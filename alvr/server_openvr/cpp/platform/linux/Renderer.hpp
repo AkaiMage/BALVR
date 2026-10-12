@@ -104,16 +104,21 @@ static_assert(offsetof(PushConstants, centerShifts) == 112);
 // color.comp reads this instead of the warp block. The pipeline layout range is
 // still the shared 128 bytes; this pass is only pushed the first 32.
 // contrast and saturation are already shifted by +1 (identity is 1).
+// red, green, and blue are channel gains (identity is 1).
 struct ColorCorrectionPush {
     float brightness = 0.f;
     float contrast = 1.f;
     float saturation = 1.f;
     float gamma = 1.f;
     float sharpening = 0.f;
-    float _padding[3] = {};
+    float red = 1.f;
+    float green = 1.f;
+    float blue = 1.f;
 };
 static_assert(sizeof(ColorCorrectionPush) == 32);
 static_assert(offsetof(ColorCorrectionPush, sharpening) == 16);
+static_assert(offsetof(ColorCorrectionPush, red) == 20);
+static_assert(offsetof(ColorCorrectionPush, blue) == 28);
 
 namespace detail {
 

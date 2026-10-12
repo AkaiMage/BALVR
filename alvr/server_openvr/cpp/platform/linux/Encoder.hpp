@@ -158,6 +158,9 @@ public:
                 .saturation = settings->m_saturation + 1.f,
                 .gamma = settings->m_gamma,
                 .sharpening = settings->m_sharpening,
+                .red = settings->m_red,
+                .green = settings->m_green,
+                .blue = settings->m_blue,
             };
         }
     }
@@ -307,6 +310,9 @@ private:
         cc.saturation = params.saturation + 1.f;
         cc.gamma = params.gamma;
         cc.sharpening = params.sharpening;
+        cc.red = params.red;
+        cc.green = params.green;
+        cc.blue = params.blue;
     }
 
     // Eye-tracked centers when the client supplies gaze, the negotiated static

@@ -98,19 +98,31 @@ fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> Settin
     let foveated_encoding = negotiated.and_then(|n| n.foveated_encoding);
     let foveation_params = foveated_encoding.unwrap_or_default();
 
-    let (enable_color_correction, brightness, contrast, saturation, gamma, sharpening) =
-        if let Switch::Enabled(config) = &video.color_correction {
-            (
-                true,
-                config.brightness,
-                config.contrast,
-                config.saturation,
-                usable_gamma(config.gamma),
-                config.sharpening,
-            )
-        } else {
-            (false, 0.0, 0.0, 0.0, 0.0, 0.0)
-        };
+    let (
+        enable_color_correction,
+        brightness,
+        contrast,
+        saturation,
+        gamma,
+        sharpening,
+        red,
+        green,
+        blue,
+    ) = if let Switch::Enabled(config) = &video.color_correction {
+        (
+            true,
+            config.brightness,
+            config.contrast,
+            config.saturation,
+            usable_gamma(config.gamma),
+            config.sharpening,
+            config.red,
+            config.green,
+            config.blue,
+        )
+    } else {
+        (false, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
+    };
 
     // Resolution and refresh rate come from negotiation; fall back to persisted steamvr_hmd_init_config.
     let (render_width, render_height, target_width, target_height, refresh_rate) =
@@ -172,6 +184,9 @@ fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> Settin
         m_saturation: saturation,
         m_gamma: gamma,
         m_sharpening: sharpening,
+        m_red: red,
+        m_green: green,
+        m_blue: blue,
         m_codec: codec,
         m_h264Profile: h264_profile,
         m_use10bitEncoder: use_10bit_encoder,
@@ -682,6 +697,9 @@ extern "C" fn get_color_correction() -> FfiColorCorrection {
             saturation: config.saturation,
             gamma: usable_gamma(config.gamma),
             sharpening: config.sharpening,
+            red: config.red,
+            green: config.green,
+            blue: config.blue,
         }
     } else {
         FfiColorCorrection {
@@ -691,6 +709,9 @@ extern "C" fn get_color_correction() -> FfiColorCorrection {
             saturation: 0.0,
             gamma: 1.0,
             sharpening: 0.0,
+            red: 1.0,
+            green: 1.0,
+            blue: 1.0,
         }
     }
 }

@@ -17,10 +17,16 @@ struct ColorCorrectionConstants {
     float saturation;
     float gamma;
     float sharpening;
-    float _align;
+    float red;
+    float green;
+    float blue;
+    float _pad0;
+    float _pad1;
 };
+static_assert(sizeof(ColorCorrectionConstants) == 48);
 
 // contrast and saturation are stored as offsets from identity. The shader applies (value + 1).
+// Red, green, and blue are channel gains and are uploaded as written.
 ColorCorrectionConstants colorCorrectionFromSettings() {
     const auto* settings = Settings_Instance();
     return {
@@ -31,6 +37,10 @@ ColorCorrectionConstants colorCorrectionFromSettings() {
         settings->m_saturation + 1.f,
         settings->m_gamma,
         settings->m_sharpening,
+        settings->m_red,
+        settings->m_green,
+        settings->m_blue,
+        0.f,
         0.f,
     };
 }
@@ -45,6 +55,10 @@ ColorCorrectionConstants colorCorrectionFromLive(FfiColorCorrection const& live)
         live.saturation + 1.f,
         live.gamma,
         live.sharpening,
+        live.red,
+        live.green,
+        live.blue,
+        0.f,
         0.f,
     };
 }

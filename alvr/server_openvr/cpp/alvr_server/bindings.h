@@ -89,6 +89,7 @@ struct FfiDynamicEncoderParams {
 };
 
 // Raw slider values. The renderer adds 1 to contrast and saturation, matching the shader.
+// Red, green, and blue are channel gains; 1 leaves that channel unchanged.
 // enabled == 0 means the switch is off; keep the constants already in use until SteamVR restarts.
 struct FfiColorCorrection {
     unsigned int enabled;
@@ -97,6 +98,9 @@ struct FfiColorCorrection {
     float saturation;
     float gamma;
     float sharpening;
+    float red;
+    float green;
+    float blue;
 };
 
 struct FfiFoveatedEncodingParams {
@@ -129,6 +133,9 @@ struct Settings {
     float m_saturation;
     float m_gamma;
     float m_sharpening;
+    float m_red;
+    float m_green;
+    float m_blue;
 
     int m_codec;
     int m_h264Profile;

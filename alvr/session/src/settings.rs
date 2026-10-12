@@ -505,31 +505,56 @@ pub struct ColorCorrectionConfig {
     pub contrast: f32,
 
     // Shader saturation is (value + 1): 0 is unchanged, 1 is twice the color, -1 is gray.
+    // 5 is six times the color.
     #[schema(strings(
-        help = "0 leaves colors unchanged. Positive is more vivid, negative is closer to gray."
+        help = "0 leaves colors unchanged. Positive is more vivid, negative is closer to gray. The high end is a very strong grade."
     ))]
-    #[schema(gui(slider(min = -1.0, max = 1.0, step = 0.005)))]
+    #[schema(gui(slider(min = -1.0, max = 5.0, step = 0.005)))]
     #[schema(flag = "real-time")]
     #[schema(flag = "live-preview")]
     pub saturation: f32,
 
     // pow(color, 1/gamma). 1 is unchanged. The old minimum of 0 made 0.01 a black frame.
-    #[schema(strings(
-        help = "1 leaves the image unchanged. Lower darkens, higher brightens."
-    ))]
+    #[schema(strings(help = "1 leaves the image unchanged. Lower darkens, higher brightens."))]
     #[schema(gui(slider(min = 0.5, max = 2.0, step = 0.005)))]
     #[schema(flag = "real-time")]
     #[schema(flag = "live-preview")]
     pub gamma: f32,
 
     // Unsharp amount. Past about 1.5 the halos take over; the old maximum was 5.
-    #[schema(strings(
-        help = "0 is off. Positive sharpens edges, negative softens them."
-    ))]
+    #[schema(strings(help = "0 is off. Positive sharpens edges, negative softens them."))]
     #[schema(gui(slider(min = -0.5, max = 1.5, step = 0.005)))]
     #[schema(flag = "real-time")]
     #[schema(flag = "live-preview")]
     pub sharpening: f32,
+
+    // Channel gains, applied after contrast and saturation and before gamma. 1 is unchanged.
+    #[schema(strings(
+        display_name = "Red",
+        help = "1 leaves red unchanged. Multiplies the red channel. The ends are a strong grade."
+    ))]
+    #[schema(gui(slider(min = 0.5, max = 2.0, step = 0.005)))]
+    #[schema(flag = "real-time")]
+    #[schema(flag = "live-preview")]
+    pub red: f32,
+
+    #[schema(strings(
+        display_name = "Green",
+        help = "1 leaves green unchanged. Multiplies the green channel. The ends are a strong grade."
+    ))]
+    #[schema(gui(slider(min = 0.5, max = 2.0, step = 0.005)))]
+    #[schema(flag = "real-time")]
+    #[schema(flag = "live-preview")]
+    pub green: f32,
+
+    #[schema(strings(
+        display_name = "Blue",
+        help = "1 leaves blue unchanged. Multiplies the blue channel. The ends are a strong grade."
+    ))]
+    #[schema(gui(slider(min = 0.5, max = 2.0, step = 0.005)))]
+    #[schema(flag = "real-time")]
+    #[schema(flag = "live-preview")]
+    pub blue: f32,
 }
 
 #[repr(u8)]
@@ -730,7 +755,7 @@ For eye-tracked foveation, enable Headset > Face tracking > Sink > Eye-tracked f
     pub foveated_encoding: Switch<FoveatedEncodingConfig>,
 
     #[schema(strings(
-        help = "Brightness, contrast, saturation, gamma, and sharpening apply on the next frame. Turning color correction on or off restarts SteamVR, because that adds or removes the correction pass."
+        help = "Brightness, contrast, saturation, gamma, sharpening, and the red, green, and blue channel gains apply on the next frame. Turning color correction on or off restarts SteamVR, because that adds or removes the correction pass."
     ))]
     #[schema(flag = "steamvr-restart")]
     pub color_correction: Switch<ColorCorrectionConfig>,
@@ -1942,11 +1967,15 @@ pub fn session_settings_default() -> SettingsDefault {
             color_correction: SwitchDefault {
                 enabled: false,
                 content: ColorCorrectionConfigDefault {
-                    brightness: 0.,
-                    contrast: 0.,
-                    saturation: 0.,
-                    gamma: 1.,
+                    // Pico 4 grade. Neutral is brightness 0, contrast 0, saturation 0, gamma 1.
+                    brightness: 0.021,
+                    contrast: 0.054,
+                    saturation: 1.0,
+                    gamma: 1.2,
                     sharpening: 0.,
+                    red: 1.,
+                    green: 1.,
+                    blue: 1.,
                 },
             },
         },

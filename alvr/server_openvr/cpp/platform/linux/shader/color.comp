@@ -15,6 +15,9 @@ layout (push_constant) uniform ColorCorrectionPush {
     layout (offset = 8) float saturation;
     layout (offset = 12) float gamma;
     layout (offset = 16) float sharpening;
+    layout (offset = 20) float red;
+    layout (offset = 24) float green;
+    layout (offset = 28) float blue;
 } cc;
 
 vec3 GetSharpenNeighborComponent(vec2 uv, float xoff, float yoff)
@@ -51,6 +54,7 @@ void main()
     pixel += cc.brightness; // brightness
     pixel = (pixel - 0.5) * cc.contrast + 0.5f; // contast
     pixel = blendLighten(mix(vec3(dot(pixel, vec3(0.299, 0.587, 0.114))), pixel, vec3(cc.saturation)), pixel); // saturation + lighten only
+    pixel *= vec3(cc.red, cc.green, cc.blue); // channel gains
 
     pixel = clamp(pixel, 0., 1.);
     pixel = pow(pixel, vec3(1. / cc.gamma)); // gamma
