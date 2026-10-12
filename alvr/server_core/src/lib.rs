@@ -31,7 +31,9 @@ use alvr_packets::{
     VideoPacketHeader,
 };
 use alvr_server_io::ServerSessionManager;
-use alvr_session::{CodecType, H264Profile, OpenvrProperty, Settings, SteamvrHmdInitConfig};
+use alvr_session::{
+    CodecType, ColorCorrectionConfig, H264Profile, OpenvrProperty, Settings, SteamvrHmdInitConfig,
+};
 use alvr_sockets::StreamSender;
 use bitrate::{BitrateManager, DynamicEncoderParams};
 use statistics::StatisticsManager;
@@ -165,6 +167,18 @@ pub fn notify_restart_driver() {
 
 pub fn settings() -> Settings {
     SESSION_MANAGER.read().settings().clone()
+}
+
+/// Color-correction sliders, copied without cloning the rest of the session.
+/// `None` when the correction pass is switched off.
+pub fn color_correction_config() -> Option<ColorCorrectionConfig> {
+    let session = SESSION_MANAGER.read();
+    session
+        .settings()
+        .video
+        .color_correction
+        .as_option()
+        .copied()
 }
 
 pub fn steamvr_hmd_init_config() -> SteamvrHmdInitConfig {

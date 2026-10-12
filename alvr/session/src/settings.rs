@@ -486,23 +486,28 @@ pub struct FoveatedEncodingConfig {
 #[derive(SettingsSchema, Clone, Copy, Serialize, Deserialize, Pod, Zeroable)]
 pub struct ColorCorrectionConfig {
     #[schema(gui(slider(min = -1.0, max = 1.0, step = 0.001)))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "real-time")]
+    #[schema(flag = "live-preview")]
     pub brightness: f32,
 
     #[schema(gui(slider(min = -1.0, max = 1.0, step = 0.001)))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "real-time")]
+    #[schema(flag = "live-preview")]
     pub contrast: f32,
 
     #[schema(gui(slider(min = -1.0, max = 1.0, step = 0.01)))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "real-time")]
+    #[schema(flag = "live-preview")]
     pub saturation: f32,
 
     #[schema(gui(slider(min = 0.0, max = 5.0, step = 0.01)))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "real-time")]
+    #[schema(flag = "live-preview")]
     pub gamma: f32,
 
     #[schema(gui(slider(min = -1.0, max = 5.0, step = 0.01)))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "real-time")]
+    #[schema(flag = "live-preview")]
     pub sharpening: f32,
 }
 
@@ -703,6 +708,9 @@ For eye-tracked foveation, enable Headset > Face tracking > Sink > Eye-tracked f
     #[schema(flag = "steamvr-restart")]
     pub foveated_encoding: Switch<FoveatedEncodingConfig>,
 
+    #[schema(strings(
+        help = "Brightness, contrast, saturation, gamma, and sharpening apply on the next frame. Turning color correction on or off restarts SteamVR, because that adds or removes the correction pass."
+    ))]
     #[schema(flag = "steamvr-restart")]
     pub color_correction: Switch<ColorCorrectionConfig>,
 

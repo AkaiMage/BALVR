@@ -7,6 +7,50 @@ extern uint64_t g_DriverTestMode;
 
 using namespace d3d_render_utils;
 
+namespace {
+
+struct ColorCorrectionConstants {
+    float renderWidth;
+    float renderHeight;
+    float brightness;
+    float contrast;
+    float saturation;
+    float gamma;
+    float sharpening;
+    float _align;
+};
+
+// contrast and saturation are stored as offsets from identity. The shader applies (value + 1).
+ColorCorrectionConstants colorCorrectionFromSettings() {
+    const auto* settings = Settings_Instance();
+    return {
+        static_cast<float>(settings->m_renderWidth),
+        static_cast<float>(settings->m_renderHeight),
+        settings->m_brightness,
+        settings->m_contrast + 1.f,
+        settings->m_saturation + 1.f,
+        settings->m_gamma,
+        settings->m_sharpening,
+        0.f,
+    };
+}
+
+ColorCorrectionConstants colorCorrectionFromLive(FfiColorCorrection const& live) {
+    const auto* settings = Settings_Instance();
+    return {
+        static_cast<float>(settings->m_renderWidth),
+        static_cast<float>(settings->m_renderHeight),
+        live.brightness,
+        live.contrast + 1.f,
+        live.saturation + 1.f,
+        live.gamma,
+        live.sharpening,
+        0.f,
+    };
+}
+
+}
+
 static const DirectX::XMFLOAT4X4 _identityMat = DirectX::XMFLOAT4X4(
     1.0f, 0.0f, 0.0f, 0.0f, 0.0f, -1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f
 );
@@ -406,24 +450,12 @@ bool FrameRender::Startup() {
                                              : DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
         );
 
-        struct ColorCorrection {
-            float renderWidth;
-            float renderHeight;
-            float brightness;
-            float contrast;
-            float saturation;
-            float gamma;
-            float sharpening;
-            float _align;
-        };
-        ColorCorrection colorCorrectionStruct = {
-            (float)Settings_Instance()->m_renderWidth, (float)Settings_Instance()->m_renderHeight,
-            Settings_Instance()->m_brightness,         Settings_Instance()->m_contrast + 1.f,
-            Settings_Instance()->m_saturation + 1.f,   Settings_Instance()->m_gamma,
-            Settings_Instance()->m_sharpening
-        };
-        ComPtr<ID3D11Buffer> colorCorrectionBuffer
-            = CreateBuffer(m_pD3DRender->GetDevice(), colorCorrectionStruct);
+        // DEFAULT so the sliders can replace the constants on later frames.
+        // IMMUTABLE would freeze the values from the moment streaming started.
+        auto colorCorrectionStruct = colorCorrectionFromSettings();
+        m_colorCorrectionBuffer = CreateBuffer(
+            m_pD3DRender->GetDevice(), colorCorrectionStruct, D3D11_USAGE_DEFAULT
+        );
 
         m_colorCorrectionPipeline = std::make_unique<RenderPipeline>(m_pD3DRender->GetDevice());
         m_colorCorrectionPipeline->Initialize(
@@ -431,7 +463,7 @@ bool FrameRender::Startup() {
             quadVertexShader.Get(),
             colorCorrectionShaderCSO,
             colorCorrectedTexture.Get(),
-            colorCorrectionBuffer.Get()
+            m_colorCorrectionBuffer.Get()
         );
 
         m_pStagingTexture = colorCorrectedTexture;
@@ -866,6 +898,15 @@ bool FrameRender::RenderFrame(
     m_pD3DRender->GetContext()->RSSetScissorRects(1, &m_scissor);
 
     if (enableColorCorrection) {
+        // enabled == 0 means the switch was turned off and SteamVR has not restarted yet.
+        // Keep the constants already in the buffer so the picture does not jump backward.
+        const auto live = GetColorCorrection();
+        if (live.enabled) {
+            auto colorCorrectionStruct = colorCorrectionFromLive(live);
+            UpdateBuffer(
+                m_pD3DRender->GetContext(), m_colorCorrectionBuffer.Get(), &colorCorrectionStruct
+            );
+        }
         m_colorCorrectionPipeline->Render();
     }
 

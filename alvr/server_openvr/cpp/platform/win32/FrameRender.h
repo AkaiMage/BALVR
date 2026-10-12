@@ -105,6 +105,7 @@ private:
     static const int VERTEX_INDEX_COUNT = 12;
 
     std::unique_ptr<d3d_render_utils::RenderPipeline> m_colorCorrectionPipeline;
+    ComPtr<ID3D11Buffer> m_colorCorrectionBuffer;
     bool enableColorCorrection;
 
     std::unique_ptr<FFR> m_ffr;

@@ -662,6 +662,29 @@ extern "C" fn send_video(timestamp_ns: u64, buffer_ptr: *mut u8, len: i32, is_id
     }
 }
 
+#[unsafe(export_name = "GetColorCorrection")]
+extern "C" fn get_color_correction() -> FfiColorCorrection {
+    if let Some(config) = alvr_server_core::color_correction_config() {
+        FfiColorCorrection {
+            enabled: 1,
+            brightness: config.brightness,
+            contrast: config.contrast,
+            saturation: config.saturation,
+            gamma: config.gamma,
+            sharpening: config.sharpening,
+        }
+    } else {
+        FfiColorCorrection {
+            enabled: 0,
+            brightness: 0.0,
+            contrast: 0.0,
+            saturation: 0.0,
+            gamma: 1.0,
+            sharpening: 0.0,
+        }
+    }
+}
+
 #[unsafe(export_name = "GetDynamicEncoderParams")]
 extern "C" fn get_dynamic_encoder_params() -> FfiDynamicEncoderParams {
     if let Some(context) = &*SERVER_CORE_CONTEXT.read()

@@ -164,22 +164,8 @@ pub fn compute_restart_settings_hash(
             false
         };
 
-    let mut brightness = 0.0_f32;
-    let mut contrast = 0.0_f32;
-    let mut saturation = 0.0_f32;
-    let mut gamma = 0.0_f32;
-    let mut sharpening = 0.0_f32;
-    let enable_color_correction = if let Switch::Enabled(config) = &settings.video.color_correction
-    {
-        brightness = config.brightness;
-        contrast = config.contrast;
-        saturation = config.saturation;
-        gamma = config.gamma;
-        sharpening = config.sharpening;
-        true
-    } else {
-        false
-    };
+    // Slider values are uploaded every frame. Only the on/off switch changes the pass chain.
+    let enable_color_correction = settings.video.color_correction.enabled();
 
     let nvenc = &settings.video.encoder_config.nvenc;
     let amf = &settings.video.encoder_config.amf;
@@ -253,13 +239,8 @@ pub fn compute_restart_settings_hash(
     foveation_center_shift_y.to_bits().hash(&mut h);
     foveation_edge_ratio_x.to_bits().hash(&mut h);
     foveation_edge_ratio_y.to_bits().hash(&mut h);
-    // Color correction
+    // Color correction. Slider values stay out of this hash; the renderer reads them every frame.
     enable_color_correction.hash(&mut h);
-    brightness.to_bits().hash(&mut h);
-    contrast.to_bits().hash(&mut h);
-    saturation.to_bits().hash(&mut h);
-    gamma.to_bits().hash(&mut h);
-    sharpening.to_bits().hash(&mut h);
     // Controllers
     controllers_enabled.hash(&mut h);
     controller_is_tracker.hash(&mut h);

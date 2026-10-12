@@ -101,6 +101,20 @@ struct PushConstants {
 static_assert(sizeof(PushConstants) == 128);
 static_assert(offsetof(PushConstants, centerShifts) == 112);
 
+// color.comp reads this instead of the warp block. The pipeline layout range is
+// still the shared 128 bytes; this pass is only pushed the first 32.
+// contrast and saturation are already shifted by +1 (identity is 1).
+struct ColorCorrectionPush {
+    float brightness = 0.f;
+    float contrast = 1.f;
+    float saturation = 1.f;
+    float gamma = 1.f;
+    float sharpening = 0.f;
+    float _padding[3] = {};
+};
+static_assert(sizeof(ColorCorrectionPush) == 32);
+static_assert(offsetof(ColorCorrectionPush, sharpening) == 16);
+
 namespace detail {
 
     class RenderPipeline {
@@ -119,7 +133,8 @@ namespace detail {
             vk::ImageView in,
             vk::ImageView out,
             vk::Extent2D outSize,
-            PushConstants const& pushConstants
+            void const* pushData,
+            u32 pushBytes
         );
 
         void destroy(VkContext const& ctx);
@@ -166,6 +181,11 @@ public:
     WarpParams warpParams {};
 
     FoveationCenterShifts foveationCenterShifts {};
+
+    // True when pipes[0] is the color-correction pass. That pass reads
+    // colorCorrection instead of the warp payload.
+    bool colorCorrectionEnabled = false;
+    ColorCorrectionPush colorCorrection {};
 
     Output getOutput() { return output; }
 

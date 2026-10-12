@@ -59,11 +59,12 @@ void RenderPipeline::render(
     vk::ImageView in,
     vk::ImageView out,
     vk::Extent2D outSize,
-    PushConstants const& pushConstants
+    void const* pushData,
+    u32 pushBytes
 ) {
     cmdBuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipe);
     cmdBuf.pushConstants(
-        pipeLayout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(PushConstants), &pushConstants
+        pipeLayout, vk::ShaderStageFlagBits::eCompute, 0, pushBytes, pushData
     );
 
     vk::DescriptorImageInfo descImgInfoIn {
@@ -764,9 +765,28 @@ void Renderer::render(VkContext& vkCtx, u32 leftIdx, u32 rightIdx, int const wai
             vk::PipelineStageFlagBits::eComputeShader
         );
 
-        pipes[pipeIdx].render(
-            vkCtx, cmdBuf, prev->view, nextOut->view, targetExtent, pushConstants
-        );
+        // The color pass is always first and does not sample the warp block.
+        if (pipeIdx == 0 && colorCorrectionEnabled) {
+            pipes[pipeIdx].render(
+                vkCtx,
+                cmdBuf,
+                prev->view,
+                nextOut->view,
+                targetExtent,
+                &colorCorrection,
+                sizeof(colorCorrection)
+            );
+        } else {
+            pipes[pipeIdx].render(
+                vkCtx,
+                cmdBuf,
+                prev->view,
+                nextOut->view,
+                targetExtent,
+                &pushConstants,
+                sizeof(pushConstants)
+            );
+        }
         prev = nextOut;
     }
 

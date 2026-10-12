@@ -180,4 +180,10 @@ impl SettingControl {
             }
         }
     }
+
+    pub fn set_commit_during_edit(&mut self, commit_during_edit: bool) {
+        if let Self::Numeric(control) = self {
+            control.set_commit_during_edit(commit_during_edit);
+        }
+    }
 }

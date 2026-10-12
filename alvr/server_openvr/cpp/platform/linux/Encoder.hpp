@@ -48,18 +48,10 @@ auto makeSpecs(T... args)
     return info;
 }
 
-inline auto makeColorCorrection(Settings const& settings, vk::Extent2D extent) {
-    // The order of this needs to be kept in sync with the shader!
-    // clang-format off
-    auto info = makeSpecs(
-        (float)extent.width,
-        (float)extent.height,
-        settings.m_brightness,
-        settings.m_contrast + 1.f,
-        settings.m_saturation + 1.f,
-        settings.m_gamma,
-        settings.m_sharpening);
-    // clang-format on
+inline auto makeColorCorrection(vk::Extent2D extent) {
+    // Width and height only. The slider values are push constants so they can
+    // change without rebuilding this pipeline. Order matches color.comp.
+    auto info = makeSpecs((float)extent.width, (float)extent.height);
 
     info.shaderData = std::vector(
         COLOR_SHADER_COMP_SPV_PTR, COLOR_SHADER_COMP_SPV_PTR + COLOR_SHADER_COMP_SPV_LEN
@@ -135,7 +127,7 @@ public:
         std::vector<render::PipelineCreateInfo> pipeCIs;
 
         if (settings->m_enableColorCorrection)
-            pipeCIs.push_back(makeColorCorrection(*settings, inExtent));
+            pipeCIs.push_back(makeColorCorrection(inExtent));
 
         // NOTE: This needs to be last as it needs to render into the output image
         if (settings->m_enableFoveatedEncoding) {
@@ -158,6 +150,16 @@ public:
 
         outExtent = rendererCI.outputExtent;
         renderer.emplace(vkCtx, rendererCI, pipeCIs);
+        renderer.get().colorCorrectionEnabled = settings->m_enableColorCorrection;
+        if (settings->m_enableColorCorrection) {
+            renderer.get().colorCorrection = {
+                .brightness = settings->m_brightness,
+                .contrast = settings->m_contrast + 1.f,
+                .saturation = settings->m_saturation + 1.f,
+                .gamma = settings->m_gamma,
+                .sharpening = settings->m_sharpening,
+            };
+        }
     }
 
     void initEncoding() {
@@ -260,6 +262,7 @@ public:
         renderer.get().warpParams = warp;
         ReportPresent(targetTimestampNs, 0);
         updateFoveationCenters(targetTimestampNs);
+        updateColorCorrection();
         renderer.get().render(vkCtx, leftIdx, rightIdx, waitFds);
         ReportComposed(targetTimestampNs, 0);
 
@@ -288,6 +291,24 @@ public:
     bool warpCapable() { return renderer.hasValue() && warpCapableChain; }
 
 private:
+    void updateColorCorrection() {
+        if (!renderer.hasValue() || !renderer.get().colorCorrectionEnabled) {
+            return;
+        }
+
+        auto const params = GetColorCorrection();
+        if (!params.enabled) {
+            return;
+        }
+
+        auto& cc = renderer.get().colorCorrection;
+        cc.brightness = params.brightness;
+        cc.contrast = params.contrast + 1.f;
+        cc.saturation = params.saturation + 1.f;
+        cc.gamma = params.gamma;
+        cc.sharpening = params.sharpening;
+    }
+
     // Eye-tracked centers when the client supplies gaze, the negotiated static
     // ones otherwise. Looked up and reported under the timestamp the frame is
     // sent with, which after a warp is the newest pose's, so the client

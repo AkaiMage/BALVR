@@ -49,6 +49,11 @@ impl Control {
                 let mut nesting_info = nesting_info.clone();
                 nesting_info.path.push(id.clone().into());
 
+                let mut control = SettingControl::new(nesting_info, entry.content);
+                if entry.flags.contains("live-preview") {
+                    control.set_commit_during_edit(true);
+                }
+
                 Entry {
                     id: DisplayString { id, display },
                     help,
@@ -56,7 +61,7 @@ impl Control {
                     hidden,
                     steamvr_restart_flag,
                     real_time_flag,
-                    control: SettingControl::new(nesting_info, entry.content),
+                    control,
                 }
             })
             .collect();

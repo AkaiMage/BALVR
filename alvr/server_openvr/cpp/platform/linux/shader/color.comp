@@ -6,15 +6,20 @@ layout (binding = 1, rgba8) uniform writeonly image2D out_img;
 
 layout (constant_id = 0) const float renderWidth = 0.;
 layout (constant_id = 1) const float renderHeight = 0.;
-layout (constant_id = 2) const float brightness = 0.;
-layout (constant_id = 3) const float contrast = 0.;
-layout (constant_id = 4) const float saturation = 0.;
-layout (constant_id = 5) const float gamma = 0.;
-layout (constant_id = 6) const float sharpening = 0.;
+
+// Slider values, updated every frame. Offsets match ColorCorrectionPush in Renderer.hpp.
+// Resolution stays a specialization constant: changing it still rebuilds the pass.
+layout (push_constant) uniform ColorCorrectionPush {
+    layout (offset = 0) float brightness;
+    layout (offset = 4) float contrast;
+    layout (offset = 8) float saturation;
+    layout (offset = 12) float gamma;
+    layout (offset = 16) float sharpening;
+} cc;
 
 vec3 GetSharpenNeighborComponent(vec2 uv, float xoff, float yoff)
 {
-    const float sharpenNeighbourWeight = -sharpening / 8.;
+    const float sharpenNeighbourWeight = -cc.sharpening / 8.;
     return texture(in_img, uv + vec2(xoff, yoff)).rgb * sharpenNeighbourWeight;
 }
 
@@ -33,7 +38,7 @@ void main()
     const float DY = 1. / renderHeight;
 
     // sharpening
-    vec3 pixel = texture(in_img, uv).rgb * (sharpening + 1.);
+    vec3 pixel = texture(in_img, uv).rgb * (cc.sharpening + 1.);
     pixel += GetSharpenNeighborComponent(uv, -DX, -DY);
     pixel += GetSharpenNeighborComponent(uv, 0, -DY);
     pixel += GetSharpenNeighborComponent(uv, +DX, -DY);
@@ -43,12 +48,12 @@ void main()
     pixel += GetSharpenNeighborComponent(uv, -DX, +DY);
     pixel += GetSharpenNeighborComponent(uv, -DX, 0);
 
-    pixel += brightness; // brightness
-    pixel = (pixel - 0.5) * contrast + 0.5f; // contast
-    pixel = blendLighten(mix(vec3(dot(pixel, vec3(0.299, 0.587, 0.114))), pixel, vec3(saturation)), pixel); // saturation + lighten only
+    pixel += cc.brightness; // brightness
+    pixel = (pixel - 0.5) * cc.contrast + 0.5f; // contast
+    pixel = blendLighten(mix(vec3(dot(pixel, vec3(0.299, 0.587, 0.114))), pixel, vec3(cc.saturation)), pixel); // saturation + lighten only
 
     pixel = clamp(pixel, 0., 1.);
-    pixel = pow(pixel, vec3(1. / gamma)); // gamma
+    pixel = pow(pixel, vec3(1. / cc.gamma)); // gamma
 
     imageStore(out_img, pos, vec4(pixel, 1.));
 }

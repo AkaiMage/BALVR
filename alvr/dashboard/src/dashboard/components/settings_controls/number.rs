@@ -26,6 +26,9 @@ pub struct Control {
     ty: NumberType,
     gui_type: NumericGuiType,
     suffix: Option<String>,
+    /// Send the value on each change while the control is being edited.
+    /// Used by color correction so the picture updates before the slider is released.
+    commit_during_edit: bool,
 }
 
 impl Control {
@@ -46,7 +49,12 @@ impl Control {
             ty,
             gui_type: gui,
             suffix,
+            commit_during_edit: false,
         }
+    }
+
+    pub fn set_commit_during_edit(&mut self, commit_during_edit: bool) {
+        self.commit_during_edit = commit_during_edit;
     }
 
     pub fn ui(
@@ -129,11 +137,19 @@ impl Control {
                 }
             };
 
+            // Copy before writing `editing_value_f64`: the slider borrows that slot.
+            let edited_value = *editing_value_mut;
+
+            if self.commit_during_edit && response.changed() {
+                request = get_request(&self.nesting_info, edited_value, self.ty);
+                *session_fragment = to_json_value(edited_value, self.ty);
+            }
+
             if response.drag_started() || response.gained_focus() || response.clicked() {
-                self.editing_value_f64 = Some(session_value)
+                self.editing_value_f64 = Some(edited_value);
             } else if response.drag_stopped() || response.lost_focus() {
-                request = get_request(&self.nesting_info, *editing_value_mut, self.ty);
-                *session_fragment = to_json_value(*editing_value_mut, self.ty);
+                request = get_request(&self.nesting_info, edited_value, self.ty);
+                *session_fragment = to_json_value(edited_value, self.ty);
 
                 self.editing_value_f64 = None;
             }

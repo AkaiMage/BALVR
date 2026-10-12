@@ -88,6 +88,17 @@ struct FfiDynamicEncoderParams {
     float framerate;
 };
 
+// Raw slider values. The renderer adds 1 to contrast and saturation, matching the shader.
+// enabled == 0 means the switch is off; keep the constants already in use until SteamVR restarts.
+struct FfiColorCorrection {
+    unsigned int enabled;
+    float brightness;
+    float contrast;
+    float saturation;
+    float gamma;
+    float sharpening;
+};
+
 struct FfiFoveatedEncodingParams {
     unsigned int encodedViewResolution[2];
     float viewRatio[2];
@@ -213,6 +224,7 @@ extern "C" unsigned long long PathStringToHash(const char* path);
 extern "C" void ReportPresent(unsigned long long timestamp_ns, unsigned long long offset_ns);
 extern "C" void ReportComposed(unsigned long long timestamp_ns, unsigned long long offset_ns);
 extern "C" FfiDynamicEncoderParams GetDynamicEncoderParams();
+extern "C" FfiColorCorrection GetColorCorrection();
 extern "C" FfiFoveationCenters GetEyeTrackedFoveationCenters(unsigned long long targetTimestampNs);
 extern "C" void ReportEncoderFoveationCenters(
     unsigned long long targetTimestampNs, float leftX, float leftY, float rightX, float rightY
