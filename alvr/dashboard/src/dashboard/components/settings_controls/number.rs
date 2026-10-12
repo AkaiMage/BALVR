@@ -1,10 +1,10 @@
-use super::{NestingInfo, reset};
+use super::{NestingInfo, graphics_adapters::graphics_adapters, reset};
 use crate::dashboard::components::f64_eq;
 use alvr_gui_common::theme::SCROLLBAR_DOT_DIAMETER;
-use alvr_packets::PathValuePair;
+use alvr_packets::{PathSegment, PathValuePair};
 use alvr_session::settings_schema::{NumberType, NumericGuiType};
 use eframe::{
-    egui::{DragValue, Layout, Slider, Ui},
+    egui::{ComboBox, DragValue, Layout, Slider, Ui},
     emath::Align,
 };
 use json::Number;
@@ -57,6 +57,66 @@ impl Control {
         self.commit_during_edit = commit_during_edit;
     }
 
+    fn is_adapter_index(&self) -> bool {
+        matches!(
+            self.nesting_info.path.last(),
+            Some(PathSegment::Name(name)) if name == "adapter_index"
+        )
+    }
+
+    fn adapter_dropdown(
+        &self,
+        ui: &mut Ui,
+        session_fragment: &mut json::Value,
+        adapters: &[String],
+    ) -> Option<PathValuePair> {
+        let session_value = session_fragment.as_f64().unwrap();
+        let index = session_value.max(0.0) as usize;
+        let selected = adapters
+            .get(index)
+            .cloned()
+            .unwrap_or_else(|| format!("{index}: not present"));
+
+        let mut request = None;
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            // ComboBox::show_ui does not mark its response changed when a menu item is clicked.
+            let mut chosen = None;
+            ComboBox::from_id_salt("graphics_adapter")
+                .selected_text(selected)
+                .show_ui(ui, |ui| {
+                    for (adapter_index, name) in adapters.iter().enumerate() {
+                        if ui.selectable_label(adapter_index == index, name).clicked() {
+                            chosen = Some(adapter_index);
+                        }
+                    }
+                });
+            if let Some(adapter_index) = chosen {
+                let value = adapter_index as f64;
+                request = Some(PathValuePair {
+                    path: self.nesting_info.path.clone(),
+                    value: to_json_value(value, self.ty),
+                });
+                *session_fragment = to_json_value(value, self.ty);
+            }
+
+            if reset::reset_button(
+                ui,
+                !f64_eq(session_value, self.default),
+                &self.default_string,
+            )
+            .clicked()
+            {
+                request = Some(PathValuePair {
+                    path: self.nesting_info.path.clone(),
+                    value: to_json_value(self.default, self.ty),
+                });
+                *session_fragment = to_json_value(self.default, self.ty);
+            }
+        });
+
+        request
+    }
+
     pub fn ui(
         &mut self,
         ui: &mut Ui,
@@ -64,6 +124,12 @@ impl Control {
         allow_inline: bool,
     ) -> Option<PathValuePair> {
         super::grid_flow_inline(ui, allow_inline);
+
+        if self.is_adapter_index()
+            && let Some(adapters) = graphics_adapters()
+        {
+            return self.adapter_dropdown(ui, session_fragment, adapters);
+        }
 
         let mut session_value = session_fragment.as_f64().unwrap();
 

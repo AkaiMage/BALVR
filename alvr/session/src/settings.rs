@@ -763,7 +763,8 @@ For eye-tracked foveation, enable Headset > Face tracking > Sink > Eye-tracked f
 
     #[cfg_attr(not(target_os = "windows"), schema(flag = "hidden"))]
     #[schema(strings(
-        help = "You probably don't want to change this. Allows for changing adapter for ALVR compositor."
+        display_name = "Graphics adapter",
+        help = "GPU that encodes the stream. Pick the same card SteamVR is using. A mismatch on a PC with both an AMD and an NVIDIA card makes encoding fail. Changing this restarts SteamVR."
     ))]
     #[schema(flag = "steamvr-restart")]
     pub adapter_index: u32,

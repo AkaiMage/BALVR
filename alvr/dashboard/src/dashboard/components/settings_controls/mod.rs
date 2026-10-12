@@ -3,6 +3,7 @@ pub mod boolean;
 pub mod choice;
 pub mod collapsible;
 pub mod dictionary;
+mod graphics_adapters;
 pub mod notice;
 pub mod number;
 pub mod optional;
