@@ -485,27 +485,48 @@ pub struct FoveatedEncodingConfig {
 #[repr(C)]
 #[derive(SettingsSchema, Clone, Copy, Serialize, Deserialize, Pod, Zeroable)]
 pub struct ColorCorrectionConfig {
-    #[schema(gui(slider(min = -1.0, max = 1.0, step = 0.001)))]
+    // Linear offset. 0.01 already lifts black to about 11% gray, so the old ±1 span was
+    // almost entirely "the picture is gone".
+    #[schema(strings(
+        help = "0 leaves the image unchanged. Added in linear light, so this mostly lifts or crushes shadows."
+    ))]
+    #[schema(gui(slider(min = -0.05, max = 0.05, step = 0.001)))]
     #[schema(flag = "real-time")]
     #[schema(flag = "live-preview")]
     pub brightness: f32,
 
-    #[schema(gui(slider(min = -1.0, max = 1.0, step = 0.001)))]
+    // Shader contrast is (value + 1) around mid gray. ±0.1 already clips or washes shadows.
+    #[schema(strings(
+        help = "0 leaves the image unchanged. Positive increases contrast. The ends are a strong grade."
+    ))]
+    #[schema(gui(slider(min = -0.1, max = 0.1, step = 0.001)))]
     #[schema(flag = "real-time")]
     #[schema(flag = "live-preview")]
     pub contrast: f32,
 
-    #[schema(gui(slider(min = -1.0, max = 1.0, step = 0.01)))]
+    // Shader saturation is (value + 1): 0 is unchanged, 1 is twice the color, -1 is gray.
+    #[schema(strings(
+        help = "0 leaves colors unchanged. Positive is more vivid, negative is closer to gray."
+    ))]
+    #[schema(gui(slider(min = -1.0, max = 1.0, step = 0.005)))]
     #[schema(flag = "real-time")]
     #[schema(flag = "live-preview")]
     pub saturation: f32,
 
-    #[schema(gui(slider(min = 0.0, max = 5.0, step = 0.01)))]
+    // pow(color, 1/gamma). 1 is unchanged. The old minimum of 0 made 0.01 a black frame.
+    #[schema(strings(
+        help = "1 leaves the image unchanged. Lower darkens, higher brightens."
+    ))]
+    #[schema(gui(slider(min = 0.5, max = 2.0, step = 0.005)))]
     #[schema(flag = "real-time")]
     #[schema(flag = "live-preview")]
     pub gamma: f32,
 
-    #[schema(gui(slider(min = -1.0, max = 5.0, step = 0.01)))]
+    // Unsharp amount. Past about 1.5 the halos take over; the old maximum was 5.
+    #[schema(strings(
+        help = "0 is off. Positive sharpens edges, negative softens them."
+    ))]
+    #[schema(gui(slider(min = -0.5, max = 1.5, step = 0.005)))]
     #[schema(flag = "real-time")]
     #[schema(flag = "live-preview")]
     pub sharpening: f32,
@@ -1923,9 +1944,9 @@ pub fn session_settings_default() -> SettingsDefault {
                 content: ColorCorrectionConfigDefault {
                     brightness: 0.,
                     contrast: 0.,
-                    saturation: 0.5,
+                    saturation: 0.,
                     gamma: 1.,
-                    sharpening: 0.5,
+                    sharpening: 0.,
                 },
             },
         },

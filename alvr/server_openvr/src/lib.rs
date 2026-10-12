@@ -105,7 +105,7 @@ fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> Settin
                 config.brightness,
                 config.contrast,
                 config.saturation,
-                config.gamma,
+                usable_gamma(config.gamma),
                 config.sharpening,
             )
         } else {
@@ -662,6 +662,16 @@ extern "C" fn send_video(timestamp_ns: u64, buffer_ptr: *mut u8, len: i32, is_id
     }
 }
 
+/// `pow(color, 1/gamma)` blows up at 0. The slider no longer offers that, but a saved
+/// session can still hold it.
+fn usable_gamma(gamma: f32) -> f32 {
+    if gamma.is_finite() && gamma >= 0.05 {
+        gamma
+    } else {
+        1.0
+    }
+}
+
 #[unsafe(export_name = "GetColorCorrection")]
 extern "C" fn get_color_correction() -> FfiColorCorrection {
     if let Some(config) = alvr_server_core::color_correction_config() {
@@ -670,7 +680,7 @@ extern "C" fn get_color_correction() -> FfiColorCorrection {
             brightness: config.brightness,
             contrast: config.contrast,
             saturation: config.saturation,
-            gamma: config.gamma,
+            gamma: usable_gamma(config.gamma),
             sharpening: config.sharpening,
         }
     } else {
