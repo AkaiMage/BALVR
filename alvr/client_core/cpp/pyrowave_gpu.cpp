@@ -4,10 +4,12 @@
 // BT.709 YUV 4:4:4 into an AHardwareBuffer. GLES samples that buffer. Nothing is
 // read back to the CPU.
 //
-// Pyrowave submits the decode on its graphics queue and signals a timeline
-// semaphore, which flushes Granite's queued command buffer. This thread is the
-// only user of that device, and it waits for the semaphore before submitting the
-// color pass on the same queue, so the two submits do not overlap.
+// Pyrowave submits the decode on its graphics queue and signals a semaphore,
+// which flushes Granite's queued command buffer. This thread is the only user
+// of that device. A timeline wait runs before the color pass when the driver
+// provides one. Android 10's loader does not export vkWaitSemaphores, so that
+// call is resolved with vkGetDeviceProcAddr. Without it, a binary semaphore
+// both flushes the decode and stalls the color pass.
 
 #include <android/hardware_buffer.h>
 #include <android/log.h>
@@ -60,6 +62,8 @@ struct PyroGpu {
     VkFence fence = VK_NULL_HANDLE;
     VkSemaphore timeline = VK_NULL_HANDLE;
     uint64_t timeline_value = 0;
+    // Null on loaders that have neither vkWaitSemaphores nor vkWaitSemaphoresKHR.
+    PFN_vkWaitSemaphores wait_semaphores = nullptr;
 
     VkRenderPass render_pass = VK_NULL_HANDLE;
     VkPipeline pipeline = VK_NULL_HANDLE;
@@ -139,7 +143,16 @@ bool begin_command(PyroGpu* gpu, char* error, size_t error_len) {
     return true;
 }
 
-bool submit_and_wait(PyroGpu* gpu, char* error, size_t error_len) {
+PFN_vkWaitSemaphores load_wait_semaphores(VkDevice device) {
+    auto wait = reinterpret_cast<PFN_vkWaitSemaphores>(vkGetDeviceProcAddr(device, "vkWaitSemaphores"));
+    if (!wait) {
+        // Vulkan 1.1 loaders, including Android 10, only expose the extension name.
+        wait = reinterpret_cast<PFN_vkWaitSemaphores>(vkGetDeviceProcAddr(device, "vkWaitSemaphoresKHR"));
+    }
+    return wait;
+}
+
+bool submit_and_wait(PyroGpu* gpu, char* error, size_t error_len, VkSemaphore wait_semaphore = VK_NULL_HANDLE) {
     VkResult result = vkEndCommandBuffer(gpu->command);
     if (result != VK_SUCCESS) {
         vkResetCommandBuffer(gpu->command, 0);
@@ -147,7 +160,13 @@ bool submit_and_wait(PyroGpu* gpu, char* error, size_t error_len) {
         return false;
     }
     vkResetFences(gpu->device, 1, &gpu->fence);
+    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     VkSubmitInfo submit = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    if (wait_semaphore != VK_NULL_HANDLE) {
+        submit.waitSemaphoreCount = 1;
+        submit.pWaitSemaphores = &wait_semaphore;
+        submit.pWaitDstStageMask = &wait_stage;
+    }
     submit.commandBufferCount = 1;
     submit.pCommandBuffers = &gpu->command;
     result = vkQueueSubmit(gpu->queue, 1, &submit, gpu->fence);
@@ -502,7 +521,7 @@ bool create_pipeline(PyroGpu* gpu, VkFormat format, char* error, size_t error_le
     return true;
 }
 
-bool write_rgb(PyroGpu* gpu, int buffer_index, char* error, size_t error_len) {
+bool write_rgb(PyroGpu* gpu, int buffer_index, VkSemaphore wait_semaphore, char* error, size_t error_len) {
     OutputTarget* output = &gpu->outputs[buffer_index];
     if (!begin_command(gpu, error, error_len)) {
         gpu->yuv_ready = false;
@@ -597,7 +616,7 @@ bool write_rgb(PyroGpu* gpu, int buffer_index, char* error, size_t error_len) {
         );
     }
 
-    if (!submit_and_wait(gpu, error, error_len)) {
+    if (!submit_and_wait(gpu, error, error_len, wait_semaphore)) {
         gpu->yuv_ready = false;
         return false;
     }
@@ -807,14 +826,24 @@ void* pyro_gpu_create(
         pyro_gpu_destroy(gpu);
         return nullptr;
     }
-    VkSemaphoreTypeCreateInfo timeline_type = { VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO };
-    timeline_type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
-    VkSemaphoreCreateInfo semaphore_info = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
-    semaphore_info.pNext = &timeline_type;
-    if (vkCreateSemaphore(gpu->device, &semaphore_info, nullptr, &gpu->timeline) != VK_SUCCESS) {
-        set_error(error, error_len, "timeline semaphore creation failed");
-        pyro_gpu_destroy(gpu);
-        return nullptr;
+    // Linking vkWaitSemaphores directly kills the process on Android 10: libvulkan.so
+    // does not export that Vulkan 1.2 symbol, so the loader refuses the client library.
+    gpu->wait_semaphores = load_wait_semaphores(gpu->device);
+    if (gpu->wait_semaphores) {
+        VkSemaphoreTypeCreateInfo timeline_type = { VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO };
+        timeline_type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+        VkSemaphoreCreateInfo semaphore_info = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+        semaphore_info.pNext = &timeline_type;
+        if (vkCreateSemaphore(gpu->device, &semaphore_info, nullptr, &gpu->timeline) != VK_SUCCESS) {
+            gpu->wait_semaphores = nullptr;
+        }
+    }
+    if (!gpu->wait_semaphores) {
+        __android_log_print(
+            ANDROID_LOG_INFO,
+            "alvr",
+            "PyroWave GPU: timeline wait is unavailable; flushing decode with a binary semaphore"
+        );
     }
 
     __android_log_print(
@@ -861,36 +890,63 @@ int pyro_gpu_decode(
         return -1;
     }
 
+    // A one-shot binary semaphore flushes Granite when timeline waits do not exist.
+    // value 0 is what makes pyrowave treat the semaphore as binary.
+    VkSemaphore flush = gpu->timeline;
+    VkSemaphore ephemeral = VK_NULL_HANDLE;
+    uint64_t signal_value = 0;
+    if (gpu->wait_semaphores) {
+        signal_value = ++gpu->timeline_value;
+    } else {
+        VkSemaphoreCreateInfo semaphore_info = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+        if (vkCreateSemaphore(gpu->device, &semaphore_info, nullptr, &ephemeral) != VK_SUCCESS) {
+            set_error(error, error_len, "binary semaphore creation failed");
+            return -1;
+        }
+        flush = ephemeral;
+    }
+
     pyrowave_gpu_buffers planes = {};
     for (int index = 0; index < 3; ++index) {
         planes.planes[index] = gpu->pyro_views[index];
     }
-    const uint64_t signal_value = ++gpu->timeline_value;
     pyrowave_gpu_sync_operation release = {};
-    release.sync.semaphore = gpu->timeline;
+    release.sync.semaphore = flush;
     release.sync.value = signal_value;
     if (pyrowave_decoder_decode_gpu_buffer(gpu->decoder, nullptr, &release, &planes) != PYROWAVE_SUCCESS) {
+        if (ephemeral) {
+            vkDestroySemaphore(gpu->device, ephemeral, nullptr);
+        }
         gpu->yuv_ready = false;
         pyrowave_decoder_clear(gpu->decoder);
         set_error(error, error_len, "decode_gpu_buffer failed");
         return -1;
     }
 
-    VkSemaphoreWaitInfo wait = { VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO };
-    wait.semaphoreCount = 1;
-    wait.pSemaphores = &gpu->timeline;
-    wait.pValues = &signal_value;
-    VkResult waited = vkWaitSemaphores(gpu->device, &wait, kTimeoutNs);
-    if (waited != VK_SUCCESS) {
-        vkDeviceWaitIdle(gpu->device);
-        gpu->yuv_ready = false;
-        set_error(error, error_len, "GPU decode timed out");
-        return -1;
+    if (gpu->wait_semaphores) {
+        VkSemaphoreWaitInfo wait = { VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO };
+        wait.semaphoreCount = 1;
+        wait.pSemaphores = &gpu->timeline;
+        wait.pValues = &signal_value;
+        VkResult waited = gpu->wait_semaphores(gpu->device, &wait, kTimeoutNs);
+        if (waited != VK_SUCCESS) {
+            vkDeviceWaitIdle(gpu->device);
+            gpu->yuv_ready = false;
+            set_error(error, error_len, "GPU decode timed out");
+            return -1;
+        }
     }
-    if (!write_rgb(gpu, buffer_index, error, error_len)) {
-        return -1;
+
+    bool wrote = write_rgb(gpu, buffer_index, ephemeral, error, error_len);
+    if (ephemeral) {
+        // The color submit waits on this semaphore. Destroy it only after that wait
+        // has finished, or after the device is idle if the submit never landed.
+        if (!wrote) {
+            vkDeviceWaitIdle(gpu->device);
+        }
+        vkDestroySemaphore(gpu->device, ephemeral, nullptr);
     }
-    return 0;
+    return wrote ? 0 : -1;
 }
 
 } // extern "C"
