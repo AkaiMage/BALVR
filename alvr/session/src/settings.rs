@@ -900,13 +900,13 @@ pub struct PerformanceLevelConfig {
     #[schema(flag = "real-time")]
     #[schema(strings(
         display_name = "CPU",
-        help = "When disabling this, the client needs to be restarted for the change to be applied."
+        help = "Headset CPU performance hint. Disabling this applies Sustained High on the running client."
     ))]
     pub cpu: Switch<PerformanceLevel>,
     #[schema(flag = "real-time")]
     #[schema(strings(
         display_name = "GPU",
-        help = "When disabling this, the client needs to be restarted for the change to be applied."
+        help = "Headset GPU performance hint. Disabling this applies Sustained High on the running client."
     ))]
     pub gpu: Switch<PerformanceLevel>,
 }

@@ -267,6 +267,32 @@ pub fn compute_restart_settings_hash(
     h.finish()
 }
 
+#[cfg(test)]
+mod tests {
+    use super::compute_restart_settings_hash;
+    use alvr_session::{
+        PerformanceLevel, SessionConfig, SteamvrHmdInitConfig, settings_schema::Switch,
+    };
+
+    #[test]
+    fn performance_level_does_not_change_restart_hash() {
+        let base = SessionConfig::default().to_settings();
+        let init = SteamvrHmdInitConfig::default();
+        let base_hash = compute_restart_settings_hash(&init, &base);
+
+        let mut performance = base.clone();
+        performance.headset.performance_level.cpu = Switch::Enabled(PerformanceLevel::PowerSavings);
+        performance.headset.performance_level.gpu = Switch::Disabled;
+        let performance_hash = compute_restart_settings_hash(&init, &performance);
+        assert_eq!(performance_hash, base_hash);
+
+        let mut adapter = base;
+        adapter.video.adapter_index = adapter.video.adapter_index.wrapping_add(1);
+        let adapter_hash = compute_restart_settings_hash(&init, &adapter);
+        assert_ne!(adapter_hash, base_hash);
+    }
+}
+
 // Alternate connection trials with manual IPs and clients discovered on the local network
 pub fn handshake_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<LifecycleState>>) {
     dbg_connection!("handshake_loop: Begin");

@@ -506,6 +506,37 @@ fn json_session_settings_to_settings(
 mod tests {
     use super::*;
 
+    fn schema_help(schema: &SchemaNode, path: &[&str]) -> String {
+        let mut node = schema;
+        for (index, name) in path.iter().enumerate() {
+            let SchemaNode::Section { entries, .. } = node else {
+                panic!("expected a section while looking for {name}");
+            };
+            let entry = entries
+                .iter()
+                .find(|entry| entry.name == *name)
+                .unwrap_or_else(|| panic!("schema has no entry {name}"));
+            if index + 1 == path.len() {
+                return entry.strings.get("help").cloned().unwrap_or_default();
+            }
+            node = &entry.content;
+        }
+        unreachable!("performance switch path is not empty")
+    }
+
+    #[test]
+    fn performance_switch_help_does_not_require_client_restart() {
+        let schema = Settings::schema(session_settings_default());
+        for switch in ["cpu", "gpu"] {
+            let help = schema_help(&schema, &["headset", "performance_level", switch]);
+            assert!(
+                !help.contains("client needs to be restarted"),
+                "{switch} help still tells the user to restart the client: {help}"
+            );
+            assert!(!help.is_empty(), "{switch} help is missing");
+        }
+    }
+
     #[test]
     fn test_manual_session_to_settings() {
         let default = session_settings_default();

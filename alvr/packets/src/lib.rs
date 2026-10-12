@@ -4,6 +4,7 @@ use alvr_common::{
     anyhow::{Error, Result},
     glam::{Quat, UVec2, Vec2},
     semver::Version,
+    settings_schema::Switch,
 };
 use alvr_session::{
     ClientsidePostProcessingConfig, CodecType, PassthroughMode, PerformanceLevel, SessionConfig,
@@ -414,16 +415,59 @@ impl RealTimeConfig {
                 .clientside_post_processing
                 .clone()
                 .into_option(),
-            cpu_performance_level: settings.headset.performance_level.clone().cpu.into_option(),
-            gpu_performance_level: settings.headset.performance_level.clone().gpu.into_option(),
+            cpu_performance_level: realtime_performance_level(
+                &settings.headset.performance_level.cpu,
+            ),
+            gpu_performance_level: realtime_performance_level(
+                &settings.headset.performance_level.gpu,
+            ),
             ext_str: String::new(), // No extensions for now
         }
     }
 }
 
+// XR_EXT_performance_settings cannot clear a hint. Sustained High is the normal VR
+// session level, so a disabled switch replaces the previous override on the running client.
+fn realtime_performance_level(switch: &Switch<PerformanceLevel>) -> Option<PerformanceLevel> {
+    Some(match switch {
+        Switch::Enabled(level) => level.clone(),
+        Switch::Disabled => PerformanceLevel::SustainedHigh,
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{PathSegment, parse_path, path_to_string};
+    use super::{PathSegment, RealTimeConfig, parse_path, path_to_string};
+    use crate::PerformanceLevel;
+    use alvr_session::{SessionConfig, settings_schema::Switch};
+
+    #[test]
+    fn performance_switch_disable_sends_a_present_level() {
+        let mut settings = SessionConfig::default().to_settings();
+        settings.headset.performance_level.cpu = Switch::Enabled(PerformanceLevel::PowerSavings);
+        settings.headset.performance_level.gpu = Switch::Enabled(PerformanceLevel::PowerSavings);
+
+        let enabled = RealTimeConfig::from_settings(&settings);
+        assert!(enabled.cpu_performance_level == Some(PerformanceLevel::PowerSavings));
+        assert!(enabled.gpu_performance_level == Some(PerformanceLevel::PowerSavings));
+
+        settings.headset.performance_level.cpu = Switch::Disabled;
+        let cpu_off = RealTimeConfig::from_settings(&settings);
+        let Some(cpu) = cpu_off.cpu_performance_level else {
+            panic!("cpu level is present when the switch is off");
+        };
+        assert!(cpu != PerformanceLevel::PowerSavings);
+        assert!(cpu_off.gpu_performance_level == enabled.gpu_performance_level);
+
+        settings.headset.performance_level.cpu = Switch::Enabled(PerformanceLevel::PowerSavings);
+        settings.headset.performance_level.gpu = Switch::Disabled;
+        let gpu_off = RealTimeConfig::from_settings(&settings);
+        let Some(gpu) = gpu_off.gpu_performance_level else {
+            panic!("gpu level is present when the switch is off");
+        };
+        assert!(gpu != PerformanceLevel::PowerSavings);
+        assert!(gpu_off.cpu_performance_level == Some(PerformanceLevel::PowerSavings));
+    }
 
     fn debug_path(path: &str) -> String {
         format!("{:?}", parse_path(path).unwrap())
