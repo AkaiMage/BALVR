@@ -86,8 +86,11 @@ void VideoEncoderPyrowave::Initialize() {
         "create_device_by_compat"
     );
     m_device = pyroDevice;
+    // The compositor's D3D11 work owns the graphics engine. The wavelet encode runs
+    // on async compute so the next frame can composite while this one encodes.
+    // Granite uses the graphics queue when the device has no compute queue.
     check_pyrowave(
-        pyrowave_device_set_queue_type(pyroDevice, VK_QUEUE_GRAPHICS_BIT), "set_queue_type"
+        pyrowave_device_set_queue_type(pyroDevice, VK_QUEUE_COMPUTE_BIT), "set_queue_type"
     );
 
     pyrowave_encoder_create_info encoderInfo = {};
@@ -179,7 +182,7 @@ void VideoEncoderPyrowave::Initialize() {
     );
     m_configSent = true;
 
-    Info("PyroWave encoder ready: %dx%d 4:4:4\n", m_width, m_height);
+    Info("PyroWave encoder ready: %dx%d 4:4:4, async compute\n", m_width, m_height);
 }
 
 void VideoEncoderPyrowave::Shutdown() {
@@ -245,7 +248,15 @@ void VideoEncoderPyrowave::Transmit(
     }
 
     auto* context = m_d3dRender->GetContext();
+    bool contextHeld = true;
     try {
+    if (m_gpuReleaseArmed) {
+        // The previous encode never queued its release signal. Publish it now,
+        // while this thread owns the context, so the wait below cannot hang.
+        m_context4->Signal(m_fence.Get(), m_timeline);
+        context->Flush();
+        m_gpuReleaseArmed = false;
+    }
     if (m_timeline > 0) {
         m_context4->Wait(m_fence.Get(), m_timeline);
     }
@@ -294,12 +305,21 @@ void VideoEncoderPyrowave::Transmit(
     pyrowave_rate_control rateControl = {};
     rateControl.maximum_bitstream_size = targetBytes;
 
+    // The copy is queued. The compositor can composite the next frame into the
+    // source texture while compute encodes this one. Do not touch the context
+    // after this point: the present thread owns it.
+    m_gpuReleaseArmed = true;
+    contextHeld = false;
+    ReleaseContext();
+
     check_pyrowave(
         pyrowave_encoder_encode_gpu_scaled(
             (pyrowave_encoder)m_encoder, &acquire, &release, &scaling, &rateControl
         ),
         "encode_gpu_scaled"
     );
+    // The compute queue signals releaseValue when the encode finishes.
+    m_gpuReleaseArmed = false;
 
     size_t packetCount = 0;
     check_pyrowave(
@@ -312,7 +332,9 @@ void VideoEncoderPyrowave::Transmit(
     }
 
     std::vector<pyrowave_packet> packets(packetCount);
-    std::vector<uint8_t> bitstream(targetBytes);
+    if (m_bitstream.size() < targetBytes) {
+        m_bitstream.resize(targetBytes);
+    }
     size_t writtenPackets = 0;
     check_pyrowave(
         pyrowave_encoder_packetize(
@@ -320,38 +342,44 @@ void VideoEncoderPyrowave::Transmit(
             packets.data(),
             targetBytes,
             &writtenPackets,
-            bitstream.data(),
-            bitstream.size()
+            m_bitstream.data(),
+            targetBytes
         ),
         "packetize"
     );
 
-    std::vector<uint8_t> framed;
-    framed.reserve(targetBytes + writtenPackets * 4);
+    m_framed.clear();
+    m_framed.reserve(targetBytes + writtenPackets * 4);
     for (size_t i = 0; i < writtenPackets; ++i) {
         const auto& packet = packets[i];
-        if (packet.offset + packet.size > bitstream.size()) {
+        if (packet.offset + packet.size > targetBytes) {
             throw MakeException("PyroWave packet exceeds bitstream buffer");
         }
         uint32_t size = (uint32_t)packet.size;
         const auto* sizeBytes = reinterpret_cast<const uint8_t*>(&size);
-        framed.insert(framed.end(), sizeBytes, sizeBytes + sizeof(size));
-        framed.insert(
-            framed.end(),
-            bitstream.begin() + packet.offset,
-            bitstream.begin() + packet.offset + packet.size
+        m_framed.insert(m_framed.end(), sizeBytes, sizeBytes + sizeof(size));
+        m_framed.insert(
+            m_framed.end(),
+            m_bitstream.begin() + packet.offset,
+            m_bitstream.begin() + packet.offset + packet.size
         );
     }
 
-    if (!framed.empty()) {
-        VideoSend(targetTimestampNs, framed.data(), (int)framed.size(), true);
+    if (!m_framed.empty()) {
+        VideoSend(targetTimestampNs, m_framed.data(), (int)m_framed.size(), true);
     }
     } catch (const std::exception& e) {
         Error("PyroWave encode failed: %s\n", e.what());
-        // Unblock the next frame if the GPU never reached the release value.
-        if (m_fence && m_context4 && m_timeline > 0) {
+        if (!contextHeld) {
+            // The present thread owns the context. The next Transmit publishes
+            // the armed release value before it waits.
+            return;
+        }
+        if (m_gpuReleaseArmed && m_fence && m_context4) {
             m_context4->Signal(m_fence.Get(), m_timeline);
             context->Flush();
+            m_gpuReleaseArmed = false;
         }
+        ReleaseContext();
     }
 }

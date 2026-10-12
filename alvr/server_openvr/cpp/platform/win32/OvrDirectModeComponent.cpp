@@ -334,8 +334,9 @@ void OvrDirectModeComponent::CopyTexture(uint32_t layerCount) {
     m_pD3DRender->GetContext()->Flush();
 
     if (m_pEncoder) {
-        // Wait for the encoder to be ready.  This is important because the encoder thread
-        // blocks on transmit which uses our shared d3d context (which is not thread safe).
+        // The encoder thread uses this immediate context, which is not thread safe.
+        // Wait until it releases the context. PyroWave does that after the copy and
+        // before the GPU encode, so this composite overlaps that encode.
         m_pEncoder->WaitForEncode();
 
         std::string debugText;

@@ -137,15 +137,25 @@ void CEncoder::Run() {
             break;
 
         if (m_FrameRender->GetTexture()) {
+            // PyroWave signals this after the shared-texture copy, before the
+            // GPU encode. Setting it again afterwards would race the next frame.
+            bool released = false;
+            m_videoEncoder->SetContextReleased([&] {
+                released = true;
+                m_encodeFinished.Set();
+            });
             m_videoEncoder->Transmit(
                 m_FrameRender->GetTexture().Get(),
                 m_presentationTime,
                 m_targetTimestampNs,
                 m_scheduler.CheckIDRInsertion()
             );
+            if (!released) {
+                m_encodeFinished.Set();
+            }
+        } else {
+            m_encodeFinished.Set();
         }
-
-        m_encodeFinished.Set();
     }
 }
 
