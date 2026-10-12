@@ -124,7 +124,12 @@ H264 encoding is currently NOT supported on Intel ARC GPUs on Windows."
         .into_iter()
         .collect(),
         flags: ["steamvr-restart".into()].into_iter().collect(),
-        options: [("H264", "H264"), ("HEVC", "Hevc"), ("AV1", "AV1")]
+        options: [
+            ("H264", "H264"),
+            ("HEVC", "Hevc"),
+            ("AV1", "AV1"),
+            ("Pyrowave", "Pyrowave"),
+        ]
             .into_iter()
             .map(|(key, val_codec)| HigherOrderChoiceOption {
                 display_name: key.into(),

@@ -1,5 +1,7 @@
 #[cfg(target_os = "android")]
 mod android;
+#[cfg(target_os = "android")]
+mod pyrowave;
 
 use alvr_common::anyhow::Result;
 use alvr_session::{CodecType, MediacodecProperty};
@@ -15,9 +17,21 @@ pub struct VideoDecoderConfig {
     pub config_buffer: Vec<u8>,
 }
 
+#[cfg(target_os = "android")]
+enum SinkInner {
+    Media(android::VideoDecoderSink),
+    Pyrowave(pyrowave::DecoderSink),
+}
+
+#[cfg(target_os = "android")]
+enum SourceInner {
+    Media(android::VideoDecoderSource),
+    Pyrowave(pyrowave::DecoderSource),
+}
+
 pub struct VideoDecoderSink {
     #[cfg(target_os = "android")]
-    inner: android::VideoDecoderSink,
+    inner: SinkInner,
 }
 
 impl VideoDecoderSink {
@@ -26,7 +40,11 @@ impl VideoDecoderSink {
     pub fn push_nal(&mut self, timestamp: Duration, nal: &[u8]) -> bool {
         #[cfg(target_os = "android")]
         {
-            alvr_common::show_err(self.inner.push_frame_nal(timestamp, nal)).unwrap_or(false)
+            let result = match &mut self.inner {
+                SinkInner::Media(sink) => sink.push_frame_nal(timestamp, nal),
+                SinkInner::Pyrowave(sink) => Ok(sink.push_frame(timestamp, nal)),
+            };
+            alvr_common::show_err(result).unwrap_or(false)
         }
         #[cfg(not(target_os = "android"))]
         false
@@ -35,7 +53,7 @@ impl VideoDecoderSink {
 
 pub struct VideoDecoderSource {
     #[cfg(target_os = "android")]
-    inner: android::VideoDecoderSource,
+    inner: SourceInner,
 }
 
 impl VideoDecoderSource {
@@ -43,7 +61,10 @@ impl VideoDecoderSource {
     pub fn get_frame(&mut self) -> Option<(Duration, *mut std::ffi::c_void)> {
         #[cfg(target_os = "android")]
         {
-            self.inner.dequeue_frame()
+            match &mut self.inner {
+                SourceInner::Media(source) => source.dequeue_frame(),
+                SourceInner::Pyrowave(source) => source.dequeue_frame(),
+            }
         }
         #[cfg(not(target_os = "android"))]
         None
@@ -58,6 +79,18 @@ pub fn create_decoder(
 ) -> (VideoDecoderSink, VideoDecoderSource) {
     #[cfg(target_os = "android")]
     {
+        if config.codec == CodecType::Pyrowave {
+            let (sink, source) = pyrowave::create(config, report_frame_decoded);
+            return (
+                VideoDecoderSink {
+                    inner: SinkInner::Pyrowave(sink),
+                },
+                VideoDecoderSource {
+                    inner: SourceInner::Pyrowave(source),
+                },
+            );
+        }
+
         let (sink, source) = android::video_decoder_split(
             config.clone(),
             config.config_buffer,
@@ -66,8 +99,12 @@ pub fn create_decoder(
         .unwrap();
 
         (
-            VideoDecoderSink { inner: sink },
-            VideoDecoderSource { inner: source },
+            VideoDecoderSink {
+                inner: SinkInner::Media(sink),
+            },
+            VideoDecoderSource {
+                inner: SourceInner::Media(source),
+            },
         )
     }
     #[cfg(not(target_os = "android"))]

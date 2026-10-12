@@ -47,6 +47,7 @@ pub struct ParsedStreamConfig {
     pub buffering_history_weight: f32,
     pub decoder_options: Vec<(String, MediacodecProperty)>,
     pub interaction_sources: InteractionSourcesConfig,
+    pub codec: CodecType,
 }
 
 impl ParsedStreamConfig {
@@ -76,6 +77,7 @@ impl ParsedStreamConfig {
             buffering_history_weight: config.settings.video.buffering_history_weight,
             decoder_options: config.settings.video.mediacodec_extra_options.clone(),
             interaction_sources: InteractionSourcesConfig::new(config),
+            codec: config.settings.video.preferred_codec,
         }
     }
 }
@@ -193,7 +195,10 @@ impl StreamContext {
                 || (core_ctx.platform() == Platform::SamsungGalaxyXR))
                 && config.enable_hdr),
             // TODO: Find a driver heuristic for the limited range bug instead?
-            core_ctx.platform() != Platform::SamsungGalaxyXR && !config.enable_hdr,
+            // PyroWave uploads full-range gamma RGB, so the limited-range expand would crush it.
+            core_ctx.platform() != Platform::SamsungGalaxyXR
+                && !config.enable_hdr
+                && config.codec != CodecType::Pyrowave,
             config.encoding_gamma,
             config.upscaling.clone(),
         );

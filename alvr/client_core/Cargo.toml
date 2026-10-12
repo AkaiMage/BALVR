@@ -34,3 +34,7 @@ ndk-context = "0.1"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 env_logger = "0.11"
+
+[build-dependencies]
+cc = { version = "1", features = ["parallel"] }
+naga = { version = "=25.0.1", features = ["wgsl-in", "spv-out"] }

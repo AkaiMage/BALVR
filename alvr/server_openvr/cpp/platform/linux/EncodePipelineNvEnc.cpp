@@ -21,6 +21,8 @@ const char* encoder(ALVR_CODEC codec) {
         return "hevc_nvenc";
     case ALVR_CODEC_AV1:
         return "av1_nvenc";
+    case ALVR_CODEC_PYROWAVE:
+        break;
     }
     throw std::runtime_error("invalid codec " + std::to_string(codec));
 }
@@ -119,6 +121,8 @@ alvr::EncodePipelineNvEnc::EncodePipelineNvEnc(
     case ALVR_CODEC_HEVC:
         break;
     case ALVR_CODEC_AV1:
+        break;
+    case ALVR_CODEC_PYROWAVE:
         break;
     }
 

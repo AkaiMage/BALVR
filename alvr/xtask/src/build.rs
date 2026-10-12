@@ -206,6 +206,25 @@ pub fn build_streamer(
             build_layout.openvr_driver_lib_dir(),
         )
         .unwrap();
+
+        let pyrowave_bin = afs::deps_dir().join("pyrowave/install/bin");
+        if pyrowave_bin.is_dir() {
+            for lib_path in sh
+                .read_dir(&pyrowave_bin)
+                .unwrap()
+                .into_iter()
+                .filter(|path| {
+                    path.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .ends_with(".dll")
+                })
+            {
+                sh.copy_file(lib_path.clone(), build_layout.openvr_driver_lib_dir())
+                    .unwrap();
+            }
+        }
     } else if cfg!(target_os = "linux") {
         let firewall_script = afs::crate_dir("xtask").join("firewall/alvr_fw_config.sh");
         let firewalld = afs::crate_dir("xtask").join("firewall/alvr-firewalld.xml");

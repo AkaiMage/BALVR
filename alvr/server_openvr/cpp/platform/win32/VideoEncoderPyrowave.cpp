@@ -1,0 +1,357 @@
+#include "VideoEncoderPyrowave.h"
+
+#include "alvr_server/Logger.h"
+#include "alvr_server/Settings.h"
+#include "alvr_server/Utils.h"
+#include "alvr_server/bindings.h"
+
+#include <dxgi1_2.h>
+#include <vector>
+
+#define VK_USE_PLATFORM_WIN32_KHR
+#include <vulkan/vulkan.h>
+#include <pyrowave/pyrowave.h>
+
+using Microsoft::WRL::ComPtr;
+
+namespace {
+
+void check_pyrowave(pyrowave_result result, const char* what) {
+    if (result != PYROWAVE_SUCCESS) {
+        throw MakeException("PyroWave %s failed (%d)", what, (int)result);
+    }
+}
+
+// BT.709 full-range, matching Granite's SDR scaler (chroma midpoint 128/255).
+// The client inverts the same matrix.
+
+} // namespace
+
+VideoEncoderPyrowave::VideoEncoderPyrowave(
+    std::shared_ptr<CD3DRender> d3dRender, int width, int height
+)
+    : m_d3dRender(std::move(d3dRender))
+    , m_width(width)
+    , m_height(height)
+    , m_refreshRate(Settings_Instance()->m_refreshRate) { }
+
+VideoEncoderPyrowave::~VideoEncoderPyrowave() { Shutdown(); }
+
+void VideoEncoderPyrowave::Initialize() {
+    if (m_width <= 0 || m_height <= 0) {
+        throw MakeException("PyroWave resolution %dx%d is not positive", m_width, m_height);
+    }
+    if (Settings_Instance()->m_enableHdr) {
+        throw MakeException("PyroWave does not encode HDR frames");
+    }
+
+    auto* device = m_d3dRender->GetDevice();
+    auto* context = m_d3dRender->GetContext();
+
+    ComPtr<ID3D11Device5> device5;
+    HRESULT hr = device->QueryInterface(IID_PPV_ARGS(&device5));
+    if (FAILED(hr)) {
+        throw MakeException("PyroWave requires ID3D11Device5 (%ls)", GetErrorStr(hr).c_str());
+    }
+    hr = context->QueryInterface(IID_PPV_ARGS(&m_context4));
+    if (FAILED(hr)) {
+        throw MakeException("PyroWave requires ID3D11DeviceContext4 (%ls)", GetErrorStr(hr).c_str());
+    }
+
+    ComPtr<IDXGIDevice> dxgiDevice;
+    hr = device->QueryInterface(IID_PPV_ARGS(&dxgiDevice));
+    if (FAILED(hr)) {
+        throw MakeException("QueryInterface IDXGIDevice failed (%ls)", GetErrorStr(hr).c_str());
+    }
+    ComPtr<IDXGIAdapter> adapter;
+    hr = dxgiDevice->GetAdapter(&adapter);
+    if (FAILED(hr)) {
+        throw MakeException("GetAdapter failed (%ls)", GetErrorStr(hr).c_str());
+    }
+    DXGI_ADAPTER_DESC adapterDesc = {};
+    adapter->GetDesc(&adapterDesc);
+
+    pyrowave_device pyroDevice = nullptr;
+    const auto* luid = reinterpret_cast<const pyrowave_luid*>(&adapterDesc.AdapterLuid);
+    check_pyrowave(
+        pyrowave_create_device_by_compat(
+            0,
+            0,
+            nullptr,
+            nullptr,
+            luid,
+            VK_QUEUE_GLOBAL_PRIORITY_MEDIUM,
+            &pyroDevice
+        ),
+        "create_device_by_compat"
+    );
+    m_device = pyroDevice;
+    check_pyrowave(
+        pyrowave_device_set_queue_type(pyroDevice, VK_QUEUE_GRAPHICS_BIT), "set_queue_type"
+    );
+
+    pyrowave_encoder_create_info encoderInfo = {};
+    encoderInfo.device = pyroDevice;
+    encoderInfo.width = m_width;
+    encoderInfo.height = m_height;
+    encoderInfo.chroma = PYROWAVE_CHROMA_SUBSAMPLING_444;
+    pyrowave_encoder encoder = nullptr;
+    check_pyrowave(pyrowave_encoder_create(&encoderInfo, &encoder), "encoder_create");
+    m_encoder = encoder;
+
+    D3D11_TEXTURE2D_DESC sharedDesc = {};
+    sharedDesc.Width = (UINT)m_width;
+    sharedDesc.Height = (UINT)m_height;
+    sharedDesc.MipLevels = 1;
+    sharedDesc.ArraySize = 1;
+    sharedDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sharedDesc.SampleDesc.Count = 1;
+    sharedDesc.Usage = D3D11_USAGE_DEFAULT;
+    sharedDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    sharedDesc.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+    hr = device->CreateTexture2D(&sharedDesc, nullptr, &m_sharedTexture);
+    if (FAILED(hr)) {
+        throw MakeException(
+            "PyroWave shared texture creation failed (%ls)", GetErrorStr(hr).c_str()
+        );
+    }
+
+    ComPtr<IDXGIResource1> sharedResource;
+    hr = m_sharedTexture.As(&sharedResource);
+    if (FAILED(hr)) {
+        throw MakeException("IDXGIResource1 failed (%ls)", GetErrorStr(hr).c_str());
+    }
+    HANDLE textureHandle = nullptr;
+    hr = sharedResource->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &textureHandle);
+    if (FAILED(hr)) {
+        throw MakeException("CreateSharedHandle failed (%ls)", GetErrorStr(hr).c_str());
+    }
+
+    VkImageCreateInfo imageCreateInfo = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+    imageCreateInfo.imageType = VK_IMAGE_TYPE_2D;
+    imageCreateInfo.format = VK_FORMAT_R8G8B8A8_UNORM;
+    imageCreateInfo.extent = { (uint32_t)m_width, (uint32_t)m_height, 1 };
+    imageCreateInfo.mipLevels = 1;
+    imageCreateInfo.arrayLayers = 1;
+    imageCreateInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+    imageCreateInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+    imageCreateInfo.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    imageCreateInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+    pyrowave_image_create_info imageInfo = {};
+    imageInfo.device = pyroDevice;
+    imageInfo.external_handle = (pyrowave_os_handle)textureHandle;
+    imageInfo.handle_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT;
+    imageInfo.image_create_info = &imageCreateInfo;
+    pyrowave_image image = nullptr;
+    check_pyrowave(pyrowave_image_create(&imageInfo, &image), "image_create");
+    m_image = image;
+
+    hr = device5->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(&m_fence));
+    if (FAILED(hr)) {
+        throw MakeException("CreateFence failed (%ls)", GetErrorStr(hr).c_str());
+    }
+    HANDLE fenceHandle = nullptr;
+    hr = m_fence->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &fenceHandle);
+    if (FAILED(hr)) {
+        throw MakeException("Fence CreateSharedHandle failed (%ls)", GetErrorStr(hr).c_str());
+    }
+
+    pyrowave_sync_object_create_info syncInfo = {};
+    syncInfo.device = pyroDevice;
+    syncInfo.external_handle = (pyrowave_os_handle)fenceHandle;
+    syncInfo.handle_type = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D11_FENCE_BIT;
+    syncInfo.semaphore_type = VK_SEMAPHORE_TYPE_TIMELINE;
+    pyrowave_sync_object sync = nullptr;
+    check_pyrowave(pyrowave_sync_object_create(&syncInfo, &sync), "sync_object_create");
+    m_sync = sync;
+
+    struct PyrowaveStreamConfig {
+        char magic[4];
+        uint32_t width;
+        uint32_t height;
+        uint32_t chroma;
+    } streamConfig = { { 'P', 'W', 'V', '1' }, (uint32_t)m_width, (uint32_t)m_height, 1 };
+    SetVideoConfigNals(
+        reinterpret_cast<const unsigned char*>(&streamConfig),
+        (int)sizeof(streamConfig),
+        ALVR_CODEC_PYROWAVE
+    );
+    m_configSent = true;
+
+    Info("PyroWave encoder ready: %dx%d 4:4:4\n", m_width, m_height);
+}
+
+void VideoEncoderPyrowave::Shutdown() {
+    if (m_encoder) {
+        pyrowave_encoder_destroy((pyrowave_encoder)m_encoder);
+        m_encoder = nullptr;
+    }
+    if (m_image) {
+        pyrowave_image_destroy((pyrowave_image)m_image);
+        m_image = nullptr;
+    }
+    if (m_sync) {
+        pyrowave_sync_object_destroy((pyrowave_sync_object)m_sync);
+        m_sync = nullptr;
+    }
+    if (m_device) {
+        pyrowave_device_destroy((pyrowave_device)m_device);
+        m_device = nullptr;
+    }
+    m_context4.Reset();
+    m_fence.Reset();
+    m_sharedTexture.Reset();
+}
+
+void VideoEncoderPyrowave::Transmit(
+    ID3D11Texture2D* texture,
+    uint64_t presentationTime,
+    uint64_t targetTimestampNs,
+    bool insertIDR
+) {
+    (void)presentationTime;
+    (void)insertIDR;
+
+    if (!m_encoder || !texture) {
+        return;
+    }
+
+    auto params = GetDynamicEncoderParams();
+    if (params.updated && params.bitrate_bps > 0) {
+        m_bitrateBps = params.bitrate_bps;
+        if (params.framerate > 1.0f) {
+            m_framerate = params.framerate;
+        }
+    }
+    float framerate = m_framerate > 1.0f ? m_framerate : (float)m_refreshRate;
+    uint64_t bitrate = m_bitrateBps != 0 ? m_bitrateBps : 30'000'000ULL;
+    size_t targetBytes = (size_t)((double)bitrate / (8.0 * (double)framerate));
+    if (targetBytes < 64 * 1024) {
+        targetBytes = 64 * 1024;
+    }
+    if (targetBytes > 8 * 1024 * 1024) {
+        targetBytes = 8 * 1024 * 1024;
+    }
+    static size_t loggedTarget = 0;
+    if (targetBytes != loggedTarget) {
+        loggedTarget = targetBytes;
+        Info(
+            "PyroWave target %zu bytes (%.1f Mbps at %.1f fps)\n",
+            targetBytes,
+            (double)bitrate / 1e6,
+            (double)framerate
+        );
+    }
+
+    auto* context = m_d3dRender->GetContext();
+    try {
+    if (m_timeline > 0) {
+        m_context4->Wait(m_fence.Get(), m_timeline);
+    }
+    context->CopyResource(m_sharedTexture.Get(), texture);
+    const uint64_t acquireValue = ++m_timeline;
+    m_context4->Signal(m_fence.Get(), acquireValue);
+    context->Flush();
+
+    pyrowave_image_view view = {};
+    check_pyrowave(
+        pyrowave_image_get_image_view(
+            (pyrowave_image)m_image,
+            VK_IMAGE_ASPECT_COLOR_BIT,
+            VK_IMAGE_USAGE_SAMPLED_BIT,
+            &view
+        ),
+        "get_image_view"
+    );
+
+    pyrowave_gpu_external_reference externalRef = {};
+    externalRef.image = (pyrowave_image)m_image;
+    externalRef.queue_family_index = VK_QUEUE_FAMILY_EXTERNAL;
+
+    VkSemaphore semaphore = pyrowave_sync_object_get_semaphore((pyrowave_sync_object)m_sync);
+    const uint64_t releaseValue = ++m_timeline;
+
+    pyrowave_gpu_sync_operation acquire = {};
+    acquire.images = &externalRef;
+    acquire.num_images = 1;
+    acquire.sync.semaphore = semaphore;
+    acquire.sync.value = acquireValue;
+
+    pyrowave_gpu_sync_operation release = {};
+    release.sync.semaphore = semaphore;
+    release.sync.value = releaseValue;
+
+    pyrowave_scaled_encode_info scaling = {};
+    scaling.view = view;
+    scaling.input_color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    scaling.output_color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    scaling.intermediate_plane_format = VK_FORMAT_R8_UNORM;
+    scaling.ycbcr_chroma_midpoint = 128.0f / 255.0f;
+    // 8-bit dither reads as grain on UI text. The rate-control budget covers the steps.
+    scaling.skip_dither = true;
+
+    pyrowave_rate_control rateControl = {};
+    rateControl.maximum_bitstream_size = targetBytes;
+
+    check_pyrowave(
+        pyrowave_encoder_encode_gpu_scaled(
+            (pyrowave_encoder)m_encoder, &acquire, &release, &scaling, &rateControl
+        ),
+        "encode_gpu_scaled"
+    );
+
+    size_t packetCount = 0;
+    check_pyrowave(
+        pyrowave_encoder_compute_num_packets((pyrowave_encoder)m_encoder, targetBytes, &packetCount),
+        "compute_num_packets"
+    );
+    if (packetCount == 0) {
+        Warn("PyroWave produced no packets\n");
+        return;
+    }
+
+    std::vector<pyrowave_packet> packets(packetCount);
+    std::vector<uint8_t> bitstream(targetBytes);
+    size_t writtenPackets = 0;
+    check_pyrowave(
+        pyrowave_encoder_packetize(
+            (pyrowave_encoder)m_encoder,
+            packets.data(),
+            targetBytes,
+            &writtenPackets,
+            bitstream.data(),
+            bitstream.size()
+        ),
+        "packetize"
+    );
+
+    std::vector<uint8_t> framed;
+    framed.reserve(targetBytes + writtenPackets * 4);
+    for (size_t i = 0; i < writtenPackets; ++i) {
+        const auto& packet = packets[i];
+        if (packet.offset + packet.size > bitstream.size()) {
+            throw MakeException("PyroWave packet exceeds bitstream buffer");
+        }
+        uint32_t size = (uint32_t)packet.size;
+        const auto* sizeBytes = reinterpret_cast<const uint8_t*>(&size);
+        framed.insert(framed.end(), sizeBytes, sizeBytes + sizeof(size));
+        framed.insert(
+            framed.end(),
+            bitstream.begin() + packet.offset,
+            bitstream.begin() + packet.offset + packet.size
+        );
+    }
+
+    if (!framed.empty()) {
+        VideoSend(targetTimestampNs, framed.data(), (int)framed.size(), true);
+    }
+    } catch (const std::exception& e) {
+        Error("PyroWave encode failed: %s\n", e.what());
+        // Unblock the next frame if the GPU never reached the release value.
+        if (m_fence && m_context4 && m_timeline > 0) {
+            m_context4->Signal(m_fence.Get(), m_timeline);
+            context->Flush();
+        }
+    }
+}

@@ -19,6 +19,14 @@ void CEncoder::Initialize(std::shared_ptr<CD3DRender> d3dRender) {
     uint32_t encoderWidth, encoderHeight;
     m_FrameRender->GetEncodingResolution(&encoderWidth, &encoderHeight);
 
+    if (Settings_Instance()->m_codec == ALVR_CODEC_PYROWAVE) {
+        Info("Using VideoEncoderPyrowave.\n");
+        m_videoEncoder
+            = std::make_shared<VideoEncoderPyrowave>(d3dRender, encoderWidth, encoderHeight);
+        m_videoEncoder->Initialize();
+        return;
+    }
+
     Exception vplException;
     Exception vceException;
     Exception nvencException;

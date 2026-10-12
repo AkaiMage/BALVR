@@ -133,6 +133,55 @@ fn main() {
         build.define("ONEVPL_EXPERIMENTAL", None);
         build.include(vpl_include_path);
         println!("cargo:rustc-link-lib=vpl");
+
+        let vulkan_headers = get_vulkan_headers_path("windows");
+        assert!(
+            vulkan_headers.exists(),
+            "Vulkan headers missing at {}",
+            vulkan_headers.display()
+        );
+        build.include(&vulkan_headers);
+
+        let pyrowave_root = alvr_filesystem::deps_dir().join("pyrowave/install");
+        let pyrowave_include = pyrowave_root.join("include");
+        let pyrowave_lib = pyrowave_root.join("lib");
+        assert!(
+            pyrowave_include.join("pyrowave/pyrowave.h").exists(),
+            "PyroWave headers missing at {}. Build deps/pyrowave first.",
+            pyrowave_include.display()
+        );
+        build.include(&pyrowave_include);
+        println!(
+            "cargo:rustc-link-search=native={}",
+            pyrowave_lib.to_string_lossy()
+        );
+        let import_lib = std::fs::read_dir(&pyrowave_lib)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.extension().is_some_and(|ext| ext == "lib")
+                    && path
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains("pyrowave")
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "PyroWave import library missing in {}",
+                    pyrowave_lib.display()
+                )
+            });
+        let link_name = import_lib.file_stem().unwrap().to_string_lossy();
+        println!("cargo:rustc-link-lib=dylib={link_name}");
+        println!(
+            "cargo:rerun-if-changed={}",
+            pyrowave_include
+                .join("pyrowave/pyrowave.h")
+                .to_string_lossy()
+        );
     }
 
     build.compile("bindings");

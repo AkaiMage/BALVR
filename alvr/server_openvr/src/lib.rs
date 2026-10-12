@@ -567,12 +567,11 @@ extern "C" fn send_haptics(device_id: u64, duration_s: f32, frequency: f32, ampl
 
 #[unsafe(export_name = "SetVideoConfigNals")]
 extern "C" fn set_video_config_nals(buffer_ptr: *const u8, len: i32, codec: i32) {
-    let codec = if codec == 0 {
-        CodecType::H264
-    } else if codec == 1 {
-        CodecType::Hevc
-    } else {
-        CodecType::AV1
+    let codec = match codec {
+        0 => CodecType::H264,
+        1 => CodecType::Hevc,
+        3 => CodecType::Pyrowave,
+        _ => CodecType::AV1,
     };
 
     let mut config_buffer = vec![0; len as usize];

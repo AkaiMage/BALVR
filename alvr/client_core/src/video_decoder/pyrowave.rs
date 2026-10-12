@@ -1,0 +1,372 @@
+//! Quest decoder for PyroWave.
+//!
+//! The server sends one intra frame per ALVR video packet: a 16-byte `PWV1`
+//! config, then each frame as repeated `u32le` size + PyroWave packet bytes.
+//! Decode stays on one thread. The inverse wavelet and the BT.709 full-range
+//! YUV 4:4:4 to RGB conversion both run on the GPU. The result is written into
+//! an `AHardwareBuffer` the GLES staging pass samples.
+
+use super::VideoDecoderConfig;
+use alvr_common::{
+    anyhow::{Context, Result, bail},
+    error, info,
+    parking_lot::{Condvar, Mutex},
+};
+use ndk::hardware_buffer::{
+    HardwareBuffer, HardwareBufferDesc, HardwareBufferRef, HardwareBufferUsage,
+};
+use ndk::hardware_buffer_format::HardwareBufferFormat;
+use std::{
+    collections::VecDeque,
+    ffi::c_void,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+const POOL: usize = 3;
+const CHROMA_444: i32 = 1;
+
+struct GpuDecoder(*mut c_void);
+
+impl Drop for GpuDecoder {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { pyro_gpu_destroy(self.0) };
+        }
+    }
+}
+
+unsafe extern "C" {
+    fn pyro_gpu_create(
+        width: i32,
+        height: i32,
+        chroma: i32,
+        buffers: *const *mut c_void,
+        buffer_count: i32,
+        error: *mut u8,
+        error_len: usize,
+    ) -> *mut c_void;
+    fn pyro_gpu_destroy(gpu: *mut c_void);
+    fn pyro_gpu_decode(
+        gpu: *mut c_void,
+        packets: *const *const u8,
+        sizes: *const usize,
+        packet_count: i32,
+        buffer_index: i32,
+        error: *mut u8,
+        error_len: usize,
+    ) -> i32;
+}
+
+struct SharedBuffer {
+    buffer: HardwareBufferRef,
+}
+
+unsafe impl Send for SharedBuffer {}
+
+struct Frames {
+    buffers: Vec<SharedBuffer>,
+    ready: VecDeque<(Duration, usize)>,
+    displayed: Option<usize>,
+}
+
+struct Job {
+    timestamp: Duration,
+    payload: Vec<u8>,
+}
+
+pub struct DecoderSink {
+    queue: Arc<Mutex<VecDeque<Job>>>,
+    notify: Arc<Condvar>,
+    running: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl DecoderSink {
+    pub fn push_frame(&mut self, timestamp: Duration, payload: &[u8]) -> bool {
+        if payload.is_empty() || !self.running.load(Ordering::Relaxed) {
+            return false;
+        }
+        let mut queue = self.queue.lock();
+        queue.clear();
+        queue.push_back(Job {
+            timestamp,
+            payload: payload.to_vec(),
+        });
+        self.notify.notify_one();
+        true
+    }
+}
+
+impl Drop for DecoderSink {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Relaxed);
+        self.notify.notify_one();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+pub struct DecoderSource {
+    frames: Arc<Mutex<Frames>>,
+}
+
+impl DecoderSource {
+    pub fn dequeue_frame(&mut self) -> Option<(Duration, *mut c_void)> {
+        let mut frames = self.frames.lock();
+        let (timestamp, index) = frames.ready.pop_back()?;
+        frames.ready.clear();
+        frames.displayed = Some(index);
+        let ptr = frames.buffers[index].buffer.as_ptr().cast::<c_void>();
+        Some((timestamp, ptr))
+    }
+}
+
+pub fn create(
+    config: VideoDecoderConfig,
+    report_frame_decoded: impl Fn(Result<Duration>) + Send + Sync + 'static,
+) -> (DecoderSink, DecoderSource) {
+    let queue = Arc::new(Mutex::new(VecDeque::new()));
+    let notify = Arc::new(Condvar::new());
+    let running = Arc::new(AtomicBool::new(true));
+    let frames = Arc::new(Mutex::new(Frames {
+        buffers: Vec::new(),
+        ready: VecDeque::new(),
+        displayed: None,
+    }));
+
+    let thread = thread::spawn({
+        let queue = Arc::clone(&queue);
+        let notify = Arc::clone(&notify);
+        let running = Arc::clone(&running);
+        let frames = Arc::clone(&frames);
+        move || decode_loop(config, report_frame_decoded, queue, notify, running, frames)
+    });
+
+    (
+        DecoderSink {
+            queue,
+            notify,
+            running,
+            thread: Some(thread),
+        },
+        DecoderSource { frames },
+    )
+}
+
+fn decode_loop(
+    config: VideoDecoderConfig,
+    report_frame_decoded: impl Fn(Result<Duration>),
+    queue: Arc<Mutex<VecDeque<Job>>>,
+    notify: Arc<Condvar>,
+    running: Arc<AtomicBool>,
+    frames: Arc<Mutex<Frames>>,
+) {
+    let (width, height) = match parse_config(&config.config_buffer) {
+        Ok(size) => size,
+        Err(error) => {
+            error!("PyroWave config rejected: {error:#}");
+            report_frame_decoded(Err(error));
+            return;
+        }
+    };
+
+    let buffers = match allocate_buffers(width, height) {
+        Ok(buffers) => buffers,
+        Err(error) => {
+            error!("PyroWave image allocation failed: {error:#}");
+            report_frame_decoded(Err(error));
+            return;
+        }
+    };
+    let pointers: Vec<*mut c_void> = buffers
+        .iter()
+        .map(|buffer| buffer.buffer.as_ptr().cast())
+        .collect();
+    let mut error_bytes = [0u8; 512];
+    let gpu = unsafe {
+        pyro_gpu_create(
+            width,
+            height,
+            CHROMA_444,
+            pointers.as_ptr(),
+            pointers.len() as i32,
+            error_bytes.as_mut_ptr(),
+            error_bytes.len(),
+        )
+    };
+    if gpu.is_null() {
+        let error = c_message(&error_bytes);
+        error!("PyroWave decoder init failed: {error}");
+        report_frame_decoded(Err(alvr_common::anyhow::anyhow!(error)));
+        return;
+    }
+    let gpu = GpuDecoder(gpu);
+    frames.lock().buffers = buffers;
+
+    let mut decoded_frames = 0u32;
+    let mut decode_time = Duration::ZERO;
+
+    loop {
+        let job = {
+            let mut queue = queue.lock();
+            while queue.is_empty() && running.load(Ordering::Relaxed) {
+                notify.wait(&mut queue);
+            }
+            if queue.is_empty() {
+                break;
+            }
+            queue.pop_front()
+        };
+        let Some(job) = job else {
+            break;
+        };
+
+        let started = Instant::now();
+        match decode_one(&gpu, &frames, &job) {
+            Ok(()) => {
+                decode_time += started.elapsed();
+                decoded_frames += 1;
+                if decoded_frames % 120 == 0 {
+                    info!(
+                        "PyroWave GPU decode {:.2} ms average",
+                        decode_time.as_secs_f32() * 1000.0 / decoded_frames as f32
+                    );
+                }
+                report_frame_decoded(Ok(job.timestamp));
+            }
+            Err(error) => error!("PyroWave dropped a frame: {error:#}"),
+        }
+    }
+}
+
+fn parse_config(buffer: &[u8]) -> Result<(i32, i32)> {
+    if buffer.len() < 16 {
+        bail!("config is {} bytes, expected 16", buffer.len());
+    }
+    if &buffer[..4] != b"PWV1" {
+        bail!("config magic is not PWV1");
+    }
+    let width = u32::from_le_bytes(buffer[4..8].try_into().unwrap());
+    let height = u32::from_le_bytes(buffer[8..12].try_into().unwrap());
+    let chroma = u32::from_le_bytes(buffer[12..16].try_into().unwrap());
+    if chroma != CHROMA_444 as u32 {
+        bail!("chroma mode {chroma} is not 4:4:4");
+    }
+    if width == 0 || height == 0 {
+        bail!("resolution {width}x{height} is not positive");
+    }
+    Ok((width as i32, height as i32))
+}
+
+fn allocate_buffers(width: i32, height: i32) -> Result<Vec<SharedBuffer>> {
+    let usages = [
+        HardwareBufferUsage::GPU_SAMPLED_IMAGE
+            | HardwareBufferUsage::GPU_COLOR_OUTPUT
+            | HardwareBufferUsage::GPU_FRAMEBUFFER,
+        HardwareBufferUsage::CPU_WRITE_OFTEN
+            | HardwareBufferUsage::GPU_SAMPLED_IMAGE
+            | HardwareBufferUsage::GPU_COLOR_OUTPUT,
+    ];
+    let mut last_error = None;
+    for usage in usages {
+        match allocate_pool(width, height, usage) {
+            Ok(buffers) => return Ok(buffers),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    match last_error {
+        Some(error) => Err(error),
+        None => bail!("AHardwareBuffer allocation failed"),
+    }
+}
+
+fn allocate_pool(width: i32, height: i32, usage: HardwareBufferUsage) -> Result<Vec<SharedBuffer>> {
+    let mut buffers = Vec::with_capacity(POOL);
+    for _ in 0..POOL {
+        let buffer = HardwareBuffer::allocate(HardwareBufferDesc {
+            width: width as u32,
+            height: height as u32,
+            layers: 1,
+            format: HardwareBufferFormat::R8G8B8A8_UNORM,
+            usage,
+            stride: 0,
+        })
+        .map_err(|error| alvr_common::anyhow::anyhow!(error))?;
+        buffers.push(SharedBuffer { buffer });
+    }
+    Ok(buffers)
+}
+
+fn decode_one(gpu: &GpuDecoder, frames: &Mutex<Frames>, job: &Job) -> Result<()> {
+    let packets = split_packets(&job.payload)?;
+    let pointers: Vec<*const u8> = packets.iter().map(|packet| packet.as_ptr()).collect();
+    let sizes: Vec<usize> = packets.iter().map(|packet| packet.len()).collect();
+    let index = {
+        let frames = frames.lock();
+        free_buffer(&frames).context("no free hardware buffer")?
+    };
+
+    let mut error_bytes = [0u8; 512];
+    let result = unsafe {
+        pyro_gpu_decode(
+            gpu.0,
+            pointers.as_ptr(),
+            sizes.as_ptr(),
+            pointers.len() as i32,
+            index as i32,
+            error_bytes.as_mut_ptr(),
+            error_bytes.len(),
+        )
+    };
+    if result != 0 {
+        bail!("{}", c_message(&error_bytes));
+    }
+
+    let mut frames = frames.lock();
+    if frames.displayed == Some(index) || frames.ready.iter().any(|frame| frame.1 == index) {
+        bail!("hardware buffer {index} was reused while it was still queued");
+    }
+    frames.ready.push_back((job.timestamp, index));
+    while frames.ready.len() > 1 {
+        frames.ready.pop_front();
+    }
+    Ok(())
+}
+
+fn free_buffer(frames: &Frames) -> Option<usize> {
+    (0..frames.buffers.len()).find(|index| {
+        frames.displayed != Some(*index) && frames.ready.iter().all(|frame| frame.1 != *index)
+    })
+}
+
+fn c_message(bytes: &[u8]) -> String {
+    let end = bytes
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+fn split_packets(payload: &[u8]) -> Result<Vec<&[u8]>> {
+    let mut packets = Vec::new();
+    let mut offset = 0;
+    while offset + 4 <= payload.len() {
+        let size = u32::from_le_bytes(payload[offset..offset + 4].try_into().unwrap()) as usize;
+        offset += 4;
+        if size == 0 || offset + size > payload.len() {
+            bail!("packet framing is truncated");
+        }
+        packets.push(&payload[offset..offset + size]);
+        offset += size;
+    }
+    if offset != payload.len() || packets.is_empty() {
+        bail!("packet framing has trailing bytes");
+    }
+    Ok(packets)
+}

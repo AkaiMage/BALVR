@@ -314,6 +314,7 @@ pub extern "C" fn alvr_poll_event(out_event: *mut AlvrEvent) -> bool {
                         CodecType::H264 => AlvrCodecType::H264,
                         CodecType::Hevc => AlvrCodecType::Hevc,
                         CodecType::AV1 => AlvrCodecType::AV1,
+                        CodecType::Pyrowave => AlvrCodecType::Pyrowave,
                     },
                 }
             }
@@ -884,6 +885,7 @@ pub extern "C" fn alvr_create_decoder(config: AlvrDecoderConfig) {
             AlvrCodecType::H264 => CodecType::H264,
             AlvrCodecType::Hevc => CodecType::Hevc,
             AlvrCodecType::AV1 => CodecType::AV1,
+            AlvrCodecType::Pyrowave => CodecType::Pyrowave,
         },
         force_software_decoder: config.force_software_decoder,
         max_buffering_frames: config.max_buffering_frames,

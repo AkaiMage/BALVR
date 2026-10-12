@@ -58,6 +58,9 @@ dist
 # dependencies installed by xtask
 deps
 
+# local headset captures used while tuning codecs
+/golden/
+
 # dependencies installed by node
 node_modules
 

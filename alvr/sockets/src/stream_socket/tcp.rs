@@ -141,9 +141,15 @@ impl MultiplexedSocketReader for MultiplexedTcpReader {
                         &mut *(&mut prefix_bytes as *mut [u8] as *mut [MaybeUninit<u8>])
                     })
                     .handle_try_again()?;
+                // peek returns 0 on a graceful close and does not consume bytes, so a short
+                // read must not be retried immediately or the receive thread never exits.
+                if count == 0 {
+                    con_bail!("TCP connection closed");
+                }
                 if count == PACKET_PREFIX_SIZE {
                     break;
                 }
+                std::thread::sleep(Duration::from_millis(1));
             }
 
             let stream_id = u16::from_le_bytes(prefix_bytes[0..2].try_into().unwrap());
@@ -178,7 +184,11 @@ impl MultiplexedSocketReader for MultiplexedTcpReader {
             let sub_buffer = &mut in_progress_packet.buffer.spare_capacity_mut()
                 [in_progress_packet.cursor..in_progress_packet.buffer_size];
 
-            in_progress_packet.cursor += self.inner.recv(sub_buffer).handle_try_again()?;
+            let read = self.inner.recv(sub_buffer).handle_try_again()?;
+            if read == 0 {
+                con_bail!("TCP connection closed");
+            }
+            in_progress_packet.cursor += read;
         }
 
         // All writing was done to uninit capacity, here we set the final buffer length

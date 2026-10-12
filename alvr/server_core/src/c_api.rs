@@ -449,6 +449,7 @@ pub unsafe extern "C" fn alvr_get_negotiated_config(out_config: *mut AlvrNegotia
                     CodecType::H264 => AlvrCodecType::H264,
                     CodecType::Hevc => AlvrCodecType::Hevc,
                     CodecType::AV1 => AlvrCodecType::AV1,
+                    CodecType::Pyrowave => AlvrCodecType::Pyrowave,
                 },
                 h264_profile: config.h264_profile as u32,
                 use_10bit_encoder: config.use_10bit_encoder,
@@ -491,6 +492,7 @@ pub unsafe extern "C" fn alvr_set_video_config_nals(
         AlvrCodecType::H264 => CodecType::H264,
         AlvrCodecType::Hevc => CodecType::Hevc,
         AlvrCodecType::AV1 => CodecType::AV1,
+        AlvrCodecType::Pyrowave => CodecType::Pyrowave,
     };
 
     let mut config_buffer = vec![0; len as usize];

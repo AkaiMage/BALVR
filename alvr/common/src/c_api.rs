@@ -53,6 +53,7 @@ pub enum AlvrCodecType {
     H264 = 0,
     Hevc = 1,
     AV1 = 2,
+    Pyrowave = 3,
 }
 
 pub fn to_capi_fov(fov: &Fov) -> AlvrFov {
