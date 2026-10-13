@@ -121,7 +121,9 @@ impl Drop for DecoderSink {
         self.running.store(false, Ordering::Relaxed);
         self.notify.notify_one();
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            // The decode thread can be inside a GPU wait that never returns.
+            // Detach it instead of freezing whichever thread drops the sink.
+            alvr_common::join_or_detach(thread, Duration::from_secs(2), "PyroWave decode");
         }
     }
 }

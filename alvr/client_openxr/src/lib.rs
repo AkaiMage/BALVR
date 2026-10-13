@@ -15,7 +15,8 @@ use alvr_common::{
     parking_lot::RwLock,
 };
 use alvr_graphics::GraphicsContext;
-use alvr_session::{BodyTrackingBDConfig, BodyTrackingSourcesConfig, PerformanceLevel};
+use alvr_packets::ClientStreamConfig;
+use alvr_session::{BodyTrackingBDConfig, BodyTrackingSourcesConfig, CodecType, PerformanceLevel};
 use alvr_system_info::Platform;
 use extra_extensions::{
     BD_MOTION_TRACKING_EXTENSION_NAME, META_BODY_TRACKING_FIDELITY_EXTENSION_NAME,
@@ -25,7 +26,17 @@ use interaction::{InteractionContext, InteractionSourcesConfig};
 use lobby::Lobby;
 use openxr as xr;
 use passthrough::PassthroughLayer;
-use std::{ffi::CStr, path::Path, rc::Rc, sync::Arc, thread, time::Duration};
+use std::{
+    ffi::CStr,
+    path::Path,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::Duration,
+};
 use stream::StreamContext;
 
 fn from_xr_vec3(v: xr::Vector3f) -> Vec3 {
@@ -119,6 +130,87 @@ fn set_performance_level(
     }
 }
 
+/// Use the frame timestamp only when it round-trips to a positive XrTime near
+/// the runtime's predicted display time. Otherwise the runtime's own time is
+/// the one it will accept.
+fn composition_time(presentation: Duration, predicted: xr::Time) -> xr::Time {
+    let predicted_ns = predicted.as_nanos();
+    let Ok(presentation_ns) = i64::try_from(presentation.as_nanos()) else {
+        return predicted;
+    };
+    if predicted_ns > 0
+        && presentation_ns > 0
+        && (presentation_ns - predicted_ns).abs() <= 500_000_000
+    {
+        xr::Time::from_nanos(presentation_ns)
+    } else {
+        predicted
+    }
+}
+
+fn submit_frame(
+    frame_stream: &mut xr::FrameStream<xr::OpenGlEs>,
+    display_time: xr::Time,
+    predicted_time: xr::Time,
+    layers: &[&xr::CompositionLayerBase<xr::OpenGlEs>],
+    allow_empty_retry: bool,
+) {
+    let display_time = if display_time.as_nanos() > 0 {
+        display_time
+    } else {
+        predicted_time
+    };
+    if let Err(error) = frame_stream.end(display_time, xr::EnvironmentBlendMode::OPAQUE, layers) {
+        error!("End frame failed: {error}, time: {display_time:?}");
+        let retry_time = if predicted_time.as_nanos() > 0 {
+            predicted_time
+        } else {
+            display_time
+        };
+        // Same layers, at the runtime's predicted time. An empty retry is a
+        // black frame, so it is only the last attempt.
+        if let Err(error) = frame_stream.end(retry_time, xr::EnvironmentBlendMode::OPAQUE, layers) {
+            error!("End frame retry failed: {error}, time: {retry_time:?}");
+            if allow_empty_retry
+                && let Err(error) =
+                    frame_stream.end(retry_time, xr::EnvironmentBlendMode::OPAQUE, &[])
+            {
+                error!("End frame with no layers failed: {error}");
+            }
+        }
+    }
+}
+
+fn try_start_stream(
+    core_context: &Arc<ClientCoreContext>,
+    xr_session: &xr::Session<xr::OpenGlEs>,
+    graphics_context: &Rc<GraphicsContext>,
+    interaction_context: &Arc<RwLock<InteractionContext>>,
+    config: Box<ClientStreamConfig>,
+    stream_context: &mut Option<StreamContext>,
+    passthrough_layer: &mut Option<PassthroughLayer<'_>>,
+    headset_is_worn: bool,
+) {
+    match StreamContext::new(
+        Arc::clone(core_context),
+        xr_session.clone(),
+        Rc::clone(graphics_context),
+        Arc::clone(interaction_context),
+        ParsedStreamConfig::new(&config),
+    ) {
+        Ok(context) => {
+            if !context.uses_passthrough() {
+                *passthrough_layer = None;
+            }
+            *stream_context = Some(context);
+            core_context.send_proximity_state(headset_is_worn);
+        }
+        Err(error) => {
+            error!("Failed to start the stream: {error}");
+        }
+    }
+}
+
 fn default_view() -> xr::View {
     xr::View {
         pose: xr::Posef {
@@ -139,21 +231,59 @@ fn default_view() -> xr::View {
     }
 }
 
+/// Set when this activity is destroyed. Headset sleep loses the OpenXR
+/// instance without destroying the activity, so the flag stays false and the
+/// render thread creates a new instance. Quest keeps the process after close,
+/// so each `android_main` clears the flag from the previous activity.
+static APP_QUITTING: AtomicBool = AtomicBool::new(false);
+
+/// False while the activity is paused or stopped. Headset sleep pauses the
+/// activity before the runtime can accept a new instance.
+static ACTIVITY_RESUMED: AtomicBool = AtomicBool::new(true);
+
+/// `Some(true)` means the instance is gone. `Some(false)` means only the session is.
+fn openxr_loss(error: xr::sys::Result) -> Option<bool> {
+    match error {
+        xr::sys::Result::ERROR_INSTANCE_LOST | xr::sys::Result::ERROR_RUNTIME_UNAVAILABLE => {
+            Some(true)
+        }
+        xr::sys::Result::ERROR_SESSION_LOST => Some(false),
+        _ => None,
+    }
+}
+
+fn stop_xr_session(
+    xr_session: &xr::Session<xr::OpenGlEs>,
+    session_running: &mut bool,
+    passthrough_layer: &mut Option<PassthroughLayer<'_>>,
+    core_context: &ClientCoreContext,
+) {
+    if !*session_running {
+        return;
+    }
+    *session_running = false;
+    *passthrough_layer = None;
+    // xrEndSession is only valid in STOPPING. Instance loss often skips that
+    // state; a failed end is followed by destroying the session.
+    core_context.request_idle();
+    if let Err(error) = xr_session.end() {
+        error!("End session failed: {error}");
+    }
+}
+
 // This exists to circumvent dead-code analysis
 fn create_session(
     xr_instance: &xr::Instance,
     xr_system: xr::SystemId,
     graphics_context: &GraphicsContext,
-) -> (
+) -> xr::Result<(
     xr::Session<xr::OpenGlEs>,
     xr::FrameWaiter,
     xr::FrameStream<xr::OpenGlEs>,
-) {
+)> {
     #[allow(unreachable_code)]
     unsafe {
-        xr_instance
-            .create_session(xr_system, &graphics::session_create_info(graphics_context))
-            .unwrap()
+        xr_instance.create_session(xr_system, &graphics::session_create_info(graphics_context))
     }
 }
 
@@ -252,398 +382,599 @@ pub fn entry_point() {
         })
         .collect::<Vec<_>>();
 
-    let xr_instance = xr_entry
-        .create_instance(
-            &xr::ApplicationInfo {
-                application_name: "ALVR Client",
-                application_version: 0,
-                engine_name: "ALVR",
-                engine_version: 0,
-                api_version: openxr_version,
-            },
-            &selected_exts,
-            &[],
-        )
-        .unwrap();
-
-    let platform = alvr_system_info::platform(
-        xr_instance
-            .properties()
-            .ok()
-            .map(|s| s.runtime_name.to_owned()),
-        xr_instance
-            .properties()
-            .ok()
-            .map(|s| s.runtime_version.into_raw()),
-    );
-
-    let graphics_context = Rc::new(GraphicsContext::new_gl());
+    let mut graphics_context = None;
 
     let mut last_lobby_message = String::new();
 
-    'session_loop: loop {
-        let xr_system = xr_instance
-            .system(xr::FormFactor::HEAD_MOUNTED_DISPLAY)
-            .unwrap();
+    let application_info = xr::ApplicationInfo {
+        application_name: "ALVR Client",
+        application_version: 0,
+        engine_name: "ALVR",
+        engine_version: 0,
+        api_version: openxr_version,
+    };
 
-        // mandatory call
-        let _ = xr_instance
-            .graphics_requirements::<xr::OpenGlEs>(xr_system)
-            .unwrap();
-
-        let (xr_session, mut xr_frame_waiter, mut xr_frame_stream) =
-            create_session(&xr_instance, xr_system, &graphics_context);
-
-        let views_config = xr_instance
-            .enumerate_view_configuration_views(
-                xr_system,
-                xr::ViewConfigurationType::PRIMARY_STEREO,
-            )
-            .unwrap();
-        assert_eq!(views_config.len(), 2);
-
-        let default_view_resolution = UVec2::new(
-            views_config[0].recommended_image_rect_width,
-            views_config[0].recommended_image_rect_height,
-        );
-
-        let max_view_resolution = UVec2::new(
-            views_config[0].max_image_rect_width,
-            views_config[0].max_image_rect_height,
-        );
-
-        let refresh_rates = if selected_exts.fb_display_refresh_rate {
-            xr_session.enumerate_display_refresh_rates().unwrap()
-        } else {
-            vec![90.0]
-        };
-
-        if selected_exts.fb_color_space {
-            xr_session
-                .set_color_space(xr::ColorSpaceFB::REC709)
-                .unwrap();
+    // Sleeping the headset destroys the instance and pauses the activity.
+    // Leaving this function without the activity being destroyed used to
+    // finish the process's VR session and drop the user in the home environment.
+    loop {
+        if APP_QUITTING.load(Ordering::Relaxed) {
+            break;
         }
+        if !ACTIVITY_RESUMED.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(200));
+            continue;
+        }
+        if graphics_context.is_none() {
+            graphics_context = Some(Rc::new(GraphicsContext::new_gl()));
+        }
+        let graphics_context = Rc::clone(graphics_context.as_ref().unwrap());
 
-        let capabilities = ClientCapabilities {
-            platform,
-            default_view_resolution,
-            max_view_resolution,
-            refresh_rates,
-            foveated_encoding: platform != Platform::Unknown,
-            encoder_high_profile: platform != Platform::Unknown,
-            encoder_10_bits: platform != Platform::Unknown,
-            encoder_av1: matches!(
-                platform,
-                Platform::Quest3 | Platform::Quest3S | Platform::Pico4Ultra
-            ),
-            prefer_10bit: false,
-            preferred_encoding_gamma: 1.0,
-            prefer_hdr: false,
-        };
-
-        let permissions = {
-            #[cfg(not(target_os = "android"))]
-            {
-                vec![]
-            }
-            #[cfg(target_os = "android")]
-            {
-                let mut permissions = vec![];
-
-                // Eye-tracking permission is needed for gaze input in InteractionContext.
-                if extra_extensions::supports_eye_gaze_interaction(&xr_session, xr_system) {
-                    match platform {
-                        Platform::QuestPro => {
-                            permissions.push("com.oculus.permission.EYE_TRACKING");
-                        }
-                        Platform::PicoNeo3 | Platform::Pico4Pro | Platform::Pico4Enterprise => {
-                            permissions.push("com.picovr.permission.EYE_TRACKING");
-                        }
-                        _ => {}
-                    }
-                }
-
-                permissions
-            }
-        };
-
-        let core_context = Arc::new(ClientCoreContext::new(capabilities, permissions));
-
-        let interaction_context = Arc::new(RwLock::new(InteractionContext::new(
-            xr_session.clone(),
-            other_exts.clone(),
-            xr_system,
-            platform,
-        )));
-
-        let mut lobby = Lobby::new(
-            xr_session.clone(),
-            Rc::clone(&graphics_context),
-            Arc::clone(&interaction_context),
-            platform,
-            UVec2::min(default_view_resolution * 2, max_view_resolution),
-            &last_lobby_message,
-        );
-
-        // For Meta/Quest enabling body tracking would disable multimodal input
-        let lobby_body_tracking_config = if platform.is_pico() {
-            Some(BodyTrackingSourcesConfig {
-                bd: BodyTrackingBDConfig::BodyTracking {
-                    high_accuracy: true,
-                    prompt_calibration_on_start: false,
-                },
-                meta: Default::default(),
-            })
-        } else {
-            None
-        };
-        let lobby_interaction_sources = InteractionSourcesConfig {
-            face_tracking: None,
-            body_tracking: lobby_body_tracking_config,
-            prefers_multimodal_input: true,
-        };
-        interaction_context
-            .write()
-            .select_sources(&lobby_interaction_sources);
-
-        let mut session_running = false;
-        let mut stream_context = None::<StreamContext>;
-        let mut passthrough_layer = None;
-
-        let mut event_storage = xr::EventDataBuffer::new();
-        let mut headset_is_worn = true;
-        'render_loop: loop {
-            while let Some(event) = xr_instance.poll_event(&mut event_storage).unwrap() {
-                match event {
-                    xr::Event::EventsLost(event) => {
-                        error!("OpenXR: lost {} events!", event.lost_event_count());
-                    }
-                    xr::Event::InstanceLossPending(_) => break 'session_loop,
-                    xr::Event::SessionStateChanged(event) => match event.state() {
-                        xr::SessionState::READY => {
-                            xr_session
-                                .begin(xr::ViewConfigurationType::PRIMARY_STEREO)
-                                .unwrap();
-
-                            core_context.resume();
-
-                            passthrough_layer = PassthroughLayer::new(&xr_session, platform).ok();
-
-                            session_running = true;
-                        }
-                        xr::SessionState::STOPPING => {
-                            session_running = false;
-
-                            passthrough_layer = None;
-
-                            core_context.pause();
-
-                            xr_session.end().ok();
-                        }
-                        xr::SessionState::EXITING | xr::SessionState::LOSS_PENDING => {
-                            break 'render_loop;
-                        }
-                        _ => (),
-                    },
-                    xr::Event::ReferenceSpaceChangePending(event) => {
-                        info!(
-                            "ReferenceSpaceChangePending type: {:?}",
-                            event.reference_space_type()
-                        );
-
-                        lobby.update_reference_space();
-
-                        if let Some(stream) = &mut stream_context {
-                            stream.update_reference_space();
-                        }
-                    }
-                    xr::Event::PerfSettingsEXT(event) => {
-                        info!(
-                            "Perf: from {:?} to {:?}, domain: {:?}/{:?}",
-                            event.from_level(),
-                            event.to_level(),
-                            event.domain(),
-                            event.sub_domain(),
-                        );
-                    }
-                    xr::Event::InteractionProfileChanged(_)
-                    | xr::Event::PassthroughStateChangedFB(_) => {
-                        // todo
-                    }
-                    xr::Event::UserPresenceChangedEXT(event) => {
-                        debug!("user present: {:?}", event.is_user_present());
-                        headset_is_worn = event.is_user_present();
-
-                        core_context.send_proximity_state(event.is_user_present());
-                    }
-                    _ => (),
-                }
-            }
-
-            if !session_running {
-                thread::sleep(Duration::from_millis(100));
+        let xr_instance = match xr_entry.create_instance(&application_info, &selected_exts, &[]) {
+            Ok(instance) => instance,
+            Err(error) => {
+                error!("OpenXR instance creation failed: {error}");
+                thread::sleep(Duration::from_millis(500));
                 continue;
             }
+        };
+        info!("OpenXR instance created");
 
-            while let Some(event) = core_context.poll_event() {
-                match event {
-                    ClientCoreEvent::UpdateHudMessage(message) => {
-                        last_lobby_message.clone_from(&message);
-                        lobby.update_hud_message(&message);
-                    }
-                    ClientCoreEvent::StreamingStarted(config) => {
-                        let config = ParsedStreamConfig::new(&config);
+        let platform = alvr_system_info::platform(
+            xr_instance
+                .properties()
+                .ok()
+                .map(|s| s.runtime_name.to_owned()),
+            xr_instance
+                .properties()
+                .ok()
+                .map(|s| s.runtime_version.into_raw()),
+        );
 
-                        let context = StreamContext::new(
-                            Arc::clone(&core_context),
-                            xr_session.clone(),
-                            Rc::clone(&graphics_context),
-                            Arc::clone(&interaction_context),
-                            config,
-                        );
+        loop {
+            if APP_QUITTING.load(Ordering::Relaxed) {
+                break;
+            }
 
-                        if !context.uses_passthrough() {
-                            passthrough_layer = None;
+            let xr_system = match xr_instance.system(xr::FormFactor::HEAD_MOUNTED_DISPLAY) {
+                Ok(system) => system,
+                Err(error) => {
+                    error!("OpenXR system query failed: {error}");
+                    break;
+                }
+            };
+
+            // mandatory call
+            if let Err(error) = xr_instance.graphics_requirements::<xr::OpenGlEs>(xr_system) {
+                error!("OpenXR graphics requirements failed: {error}");
+                break;
+            }
+
+            let (xr_session, mut xr_frame_waiter, mut xr_frame_stream) =
+                match create_session(&xr_instance, xr_system, &graphics_context) {
+                    Ok(session) => session,
+                    Err(error) => {
+                        error!("OpenXR session creation failed: {error}");
+                        thread::sleep(Duration::from_millis(500));
+                        if openxr_loss(error) == Some(true) {
+                            break;
                         }
-
-                        stream_context = Some(context);
-
-                        core_context.send_proximity_state(headset_is_worn);
+                        continue;
                     }
-                    ClientCoreEvent::StreamingStopped => {
-                        if passthrough_layer.is_none() {
-                            passthrough_layer = PassthroughLayer::new(&xr_session, platform).ok();
+                };
+            info!("OpenXR session created");
+
+            let views_config = match xr_instance.enumerate_view_configuration_views(
+                xr_system,
+                xr::ViewConfigurationType::PRIMARY_STEREO,
+            ) {
+                Ok(views) if views.len() == 2 => views,
+                Ok(views) => {
+                    error!("OpenXR reported {} views; expected 2", views.len());
+                    thread::sleep(Duration::from_millis(500));
+                    continue;
+                }
+                Err(error) => {
+                    error!("OpenXR view configuration failed: {error}");
+                    break;
+                }
+            };
+
+            let default_view_resolution = UVec2::new(
+                views_config[0].recommended_image_rect_width,
+                views_config[0].recommended_image_rect_height,
+            );
+
+            let max_view_resolution = UVec2::new(
+                views_config[0].max_image_rect_width,
+                views_config[0].max_image_rect_height,
+            );
+
+            let refresh_rates = if selected_exts.fb_display_refresh_rate {
+                match xr_session.enumerate_display_refresh_rates() {
+                    Ok(rates) if !rates.is_empty() => rates,
+                    Ok(_) => vec![90.0],
+                    Err(error) => {
+                        error!("Failed to enumerate display refresh rates: {error}");
+                        vec![90.0]
+                    }
+                }
+            } else {
+                vec![90.0]
+            };
+
+            if selected_exts.fb_color_space
+                && let Err(error) = xr_session.set_color_space(xr::ColorSpaceFB::REC709)
+            {
+                error!("Failed to set color space: {error}");
+            }
+
+            let capabilities = ClientCapabilities {
+                platform,
+                default_view_resolution,
+                max_view_resolution,
+                refresh_rates,
+                foveated_encoding: platform != Platform::Unknown,
+                encoder_high_profile: platform != Platform::Unknown,
+                encoder_10_bits: platform != Platform::Unknown,
+                encoder_av1: matches!(
+                    platform,
+                    Platform::Quest3 | Platform::Quest3S | Platform::Pico4Ultra
+                ),
+                prefer_10bit: false,
+                preferred_encoding_gamma: 1.0,
+                prefer_hdr: false,
+            };
+
+            let permissions = {
+                #[cfg(not(target_os = "android"))]
+                {
+                    vec![]
+                }
+                #[cfg(target_os = "android")]
+                {
+                    let mut permissions = vec![];
+
+                    // Eye-tracking permission is needed for gaze input in InteractionContext.
+                    if extra_extensions::supports_eye_gaze_interaction(&xr_session, xr_system) {
+                        match platform {
+                            Platform::QuestPro => {
+                                permissions.push("com.oculus.permission.EYE_TRACKING");
+                            }
+                            Platform::PicoNeo3 | Platform::Pico4Pro | Platform::Pico4Enterprise => {
+                                permissions.push("com.picovr.permission.EYE_TRACKING");
+                            }
+                            _ => {}
                         }
-
-                        interaction_context
-                            .write()
-                            .select_sources(&lobby_interaction_sources);
-
-                        stream_context = None;
                     }
-                    ClientCoreEvent::Haptics {
-                        device_id,
-                        duration,
-                        frequency,
-                        amplitude,
-                    } => {
-                        let idx = if device_id == *HAND_LEFT_ID { 0 } else { 1 };
-                        let action =
-                            &interaction_context.read().hands_interaction[idx].vibration_action;
 
-                        action
-                            .apply_feedback(
+                    permissions
+                }
+            };
+
+            let core_context = Arc::new(ClientCoreContext::new(capabilities, permissions));
+
+            let interaction_context = Arc::new(RwLock::new(InteractionContext::new(
+                xr_session.clone(),
+                other_exts.clone(),
+                xr_system,
+                platform,
+            )));
+
+            let mut lobby = Lobby::new(
+                xr_session.clone(),
+                Rc::clone(&graphics_context),
+                Arc::clone(&interaction_context),
+                platform,
+                UVec2::min(default_view_resolution * 2, max_view_resolution),
+                &last_lobby_message,
+            );
+
+            // For Meta/Quest enabling body tracking would disable multimodal input
+            let lobby_body_tracking_config = if platform.is_pico() {
+                Some(BodyTrackingSourcesConfig {
+                    bd: BodyTrackingBDConfig::BodyTracking {
+                        high_accuracy: true,
+                        prompt_calibration_on_start: false,
+                    },
+                    meta: Default::default(),
+                })
+            } else {
+                None
+            };
+            let lobby_interaction_sources = InteractionSourcesConfig {
+                face_tracking: None,
+                body_tracking: lobby_body_tracking_config,
+                prefers_multimodal_input: true,
+            };
+            interaction_context
+                .write()
+                .select_sources(&lobby_interaction_sources);
+
+            let mut session_running = false;
+            let mut stream_context = None::<StreamContext>;
+            let mut passthrough_layer = None;
+            // Applied once the session is running. Creating swapchains while the
+            // session is stopped fails, and a config that arrives before the stream
+            // exists used to be dropped, leaving the stream cleared to black.
+            let mut pending_stream_config = None::<Box<ClientStreamConfig>>;
+            let mut pending_decoder_config = None::<(CodecType, Vec<u8>)>;
+
+            let mut event_storage = xr::EventDataBuffer::new();
+            let mut headset_is_worn = true;
+            let mut instance_lost = false;
+            'render_loop: loop {
+                if APP_QUITTING.load(Ordering::Relaxed) {
+                    stop_xr_session(
+                        &xr_session,
+                        &mut session_running,
+                        &mut passthrough_layer,
+                        &core_context,
+                    );
+                    break;
+                }
+                loop {
+                    let event = match xr_instance.poll_event(&mut event_storage) {
+                        Ok(Some(event)) => event,
+                        Ok(None) => break,
+                        Err(error) => {
+                            error!("OpenXR event poll failed: {error}");
+                            if let Some(lost_instance) = openxr_loss(error) {
+                                stop_xr_session(
+                                    &xr_session,
+                                    &mut session_running,
+                                    &mut passthrough_layer,
+                                    &core_context,
+                                );
+                                instance_lost = lost_instance;
+                                break 'render_loop;
+                            }
+                            break;
+                        }
+                    };
+                    match event {
+                        xr::Event::EventsLost(event) => {
+                            error!("OpenXR: lost {} events!", event.lost_event_count());
+                        }
+                        xr::Event::InstanceLossPending(_) => {
+                            info!(
+                                "OpenXR instance is shutting down; it will be recreated when the runtime returns"
+                            );
+                            stop_xr_session(
+                                &xr_session,
+                                &mut session_running,
+                                &mut passthrough_layer,
+                                &core_context,
+                            );
+                            instance_lost = true;
+                            break 'render_loop;
+                        }
+                        xr::Event::SessionStateChanged(event) => match event.state() {
+                            xr::SessionState::READY => {
+                                match xr_session.begin(xr::ViewConfigurationType::PRIMARY_STEREO) {
+                                    Ok(_) => {
+                                        core_context.resume();
+                                        passthrough_layer =
+                                            PassthroughLayer::new(&xr_session, platform).ok();
+                                        session_running = true;
+                                    }
+                                    Err(error) => {
+                                        error!("Begin session failed: {error}");
+                                        if let Some(lost_instance) = openxr_loss(error) {
+                                            instance_lost = lost_instance;
+                                            break 'render_loop;
+                                        }
+                                    }
+                                }
+                            }
+                            xr::SessionState::STOPPING => {
+                                // Do not block the render thread in pause(). A missed
+                                // disconnect notification used to park it here, so
+                                // xrEndSession never ran and the compositor stayed black.
+                                stop_xr_session(
+                                    &xr_session,
+                                    &mut session_running,
+                                    &mut passthrough_layer,
+                                    &core_context,
+                                );
+                            }
+                            xr::SessionState::EXITING => {
+                                info!("OpenXR session is exiting");
+                                stop_xr_session(
+                                    &xr_session,
+                                    &mut session_running,
+                                    &mut passthrough_layer,
+                                    &core_context,
+                                );
+                                break 'render_loop;
+                            }
+                            xr::SessionState::LOSS_PENDING => {
+                                info!("OpenXR session lost; the instance will be recreated");
+                                stop_xr_session(
+                                    &xr_session,
+                                    &mut session_running,
+                                    &mut passthrough_layer,
+                                    &core_context,
+                                );
+                                instance_lost = true;
+                                break 'render_loop;
+                            }
+                            _ => (),
+                        },
+                        xr::Event::ReferenceSpaceChangePending(event) => {
+                            info!(
+                                "ReferenceSpaceChangePending type: {:?}",
+                                event.reference_space_type()
+                            );
+
+                            lobby.update_reference_space();
+
+                            if let Some(stream) = &mut stream_context {
+                                stream.update_reference_space();
+                            }
+                        }
+                        xr::Event::PerfSettingsEXT(event) => {
+                            info!(
+                                "Perf: from {:?} to {:?}, domain: {:?}/{:?}",
+                                event.from_level(),
+                                event.to_level(),
+                                event.domain(),
+                                event.sub_domain(),
+                            );
+                        }
+                        xr::Event::InteractionProfileChanged(_)
+                        | xr::Event::PassthroughStateChangedFB(_) => {
+                            // todo
+                        }
+                        xr::Event::UserPresenceChangedEXT(event) => {
+                            debug!("user present: {:?}", event.is_user_present());
+                            headset_is_worn = event.is_user_present();
+
+                            core_context.send_proximity_state(event.is_user_present());
+                        }
+                        _ => (),
+                    }
+                }
+
+                while let Some(event) = core_context.poll_event() {
+                    match event {
+                        ClientCoreEvent::UpdateHudMessage(message) => {
+                            last_lobby_message.clone_from(&message);
+                            lobby.update_hud_message(&message);
+                        }
+                        ClientCoreEvent::StreamingStarted(config) => {
+                            if session_running {
+                                try_start_stream(
+                                    &core_context,
+                                    &xr_session,
+                                    &graphics_context,
+                                    &interaction_context,
+                                    config,
+                                    &mut stream_context,
+                                    &mut passthrough_layer,
+                                    headset_is_worn,
+                                );
+                            } else {
+                                pending_stream_config = Some(config);
+                            }
+                        }
+                        ClientCoreEvent::StreamingStopped => {
+                            pending_stream_config = None;
+                            pending_decoder_config = None;
+                            if passthrough_layer.is_none() {
+                                passthrough_layer =
+                                    PassthroughLayer::new(&xr_session, platform).ok();
+                            }
+
+                            interaction_context
+                                .write()
+                                .select_sources(&lobby_interaction_sources);
+
+                            stream_context = None;
+                        }
+                        ClientCoreEvent::Haptics {
+                            device_id,
+                            duration,
+                            frequency,
+                            amplitude,
+                        } => {
+                            if !session_running {
+                                continue;
+                            }
+                            let idx = if device_id == *HAND_LEFT_ID { 0 } else { 1 };
+                            let action =
+                                &interaction_context.read().hands_interaction[idx].vibration_action;
+
+                            if let Err(error) = action.apply_feedback(
                                 &xr_session,
                                 xr::Path::NULL,
                                 &xr::HapticVibration::new()
                                     .amplitude(amplitude.clamp(0.0, 1.0))
                                     .frequency(frequency.max(0.0))
                                     .duration(xr::Duration::from_nanos(duration.as_nanos() as _)),
-                            )
-                            .unwrap();
-                    }
-                    ClientCoreEvent::DecoderConfig { codec, config_nal } => {
-                        if let Some(stream) = &mut stream_context {
-                            stream.maybe_initialize_decoder(codec, config_nal);
+                            ) {
+                                // SESSION_NOT_FOCUSED while the session is visible.
+                                error!("Haptic feedback failed: {error}");
+                            }
                         }
-                    }
-                    ClientCoreEvent::RealTimeConfig(config) => {
-                        if config.passthrough.is_some() && passthrough_layer.is_none() {
-                            passthrough_layer = PassthroughLayer::new(&xr_session, platform).ok();
-                        } else if config.passthrough.is_none() && passthrough_layer.is_some() {
-                            passthrough_layer = None;
+                        ClientCoreEvent::DecoderConfig { codec, config_nal } => {
+                            if let Some(stream) = &mut stream_context {
+                                pending_decoder_config = None;
+                                stream.maybe_initialize_decoder(codec, config_nal);
+                            } else {
+                                pending_decoder_config = Some((codec, config_nal));
+                            }
                         }
+                        ClientCoreEvent::RealTimeConfig(config) => {
+                            if session_running {
+                                if config.passthrough.is_some() && passthrough_layer.is_none() {
+                                    passthrough_layer =
+                                        PassthroughLayer::new(&xr_session, platform).ok();
+                                } else if config.passthrough.is_none()
+                                    && passthrough_layer.is_some()
+                                {
+                                    passthrough_layer = None;
+                                }
 
-                        if let Some(cpu_performance_level) = &config.cpu_performance_level {
-                            set_performance_level(
-                                &xr_instance,
-                                &xr_session,
-                                xr::PerfSettingsDomainEXT::CPU,
-                                cpu_performance_level.clone(),
-                            );
-                        }
+                                if let Some(cpu_performance_level) = &config.cpu_performance_level {
+                                    set_performance_level(
+                                        &xr_instance,
+                                        &xr_session,
+                                        xr::PerfSettingsDomainEXT::CPU,
+                                        cpu_performance_level.clone(),
+                                    );
+                                }
 
-                        if let Some(gpu_performance_level) = &config.gpu_performance_level {
-                            set_performance_level(
-                                &xr_instance,
-                                &xr_session,
-                                xr::PerfSettingsDomainEXT::GPU,
-                                gpu_performance_level.clone(),
-                            );
-                        }
+                                if let Some(gpu_performance_level) = &config.gpu_performance_level {
+                                    set_performance_level(
+                                        &xr_instance,
+                                        &xr_session,
+                                        xr::PerfSettingsDomainEXT::GPU,
+                                        gpu_performance_level.clone(),
+                                    );
+                                }
+                            }
 
-                        if let Some(stream) = &mut stream_context {
-                            stream.update_real_time_config(&config);
+                            if let Some(stream) = &mut stream_context {
+                                stream.update_real_time_config(&config);
+                            }
                         }
                     }
                 }
-            }
 
-            let frame_state = match xr_frame_waiter.wait() {
-                Ok(state) => state,
-                Err(e) => {
-                    error!("{e}");
-                    panic!();
+                if session_running && stream_context.is_none() {
+                    if let Some(config) = pending_stream_config.take() {
+                        try_start_stream(
+                            &core_context,
+                            &xr_session,
+                            &graphics_context,
+                            &interaction_context,
+                            config,
+                            &mut stream_context,
+                            &mut passthrough_layer,
+                            headset_is_worn,
+                        );
+                    }
                 }
-            };
-            let frame_interval =
-                Duration::from_nanos(frame_state.predicted_display_period.as_nanos() as _);
-            let vsync_time =
-                Duration::from_nanos(frame_state.predicted_display_time.as_nanos() as _);
+                if stream_context.is_some()
+                    && let Some((codec, config_nal)) = pending_decoder_config.take()
+                {
+                    if let Some(stream) = &mut stream_context {
+                        stream.maybe_initialize_decoder(codec, config_nal);
+                    }
+                }
 
-            xr_frame_stream.begin().unwrap();
+                if !session_running {
+                    if APP_QUITTING.load(Ordering::Relaxed) {
+                        break 'render_loop;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
 
-            if !frame_state.should_render {
-                xr_frame_stream
-                    .end(
+                let frame_state = match xr_frame_waiter.wait() {
+                    Ok(state) => state,
+                    Err(error) => {
+                        error!("Wait frame failed: {error}");
+                        if let Some(lost_instance) = openxr_loss(error) {
+                            stop_xr_session(
+                                &xr_session,
+                                &mut session_running,
+                                &mut passthrough_layer,
+                                &core_context,
+                            );
+                            instance_lost = lost_instance;
+                            break 'render_loop;
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                };
+                let frame_interval =
+                    Duration::from_nanos(frame_state.predicted_display_period.as_nanos() as _);
+                let vsync_time =
+                    Duration::from_nanos(frame_state.predicted_display_time.as_nanos() as _);
+
+                if let Err(error) = xr_frame_stream.begin() {
+                    error!("Begin frame failed: {error}");
+                    if let Some(lost_instance) = openxr_loss(error) {
+                        stop_xr_session(
+                            &xr_session,
+                            &mut session_running,
+                            &mut passthrough_layer,
+                            &core_context,
+                        );
+                        instance_lost = lost_instance;
+                        break 'render_loop;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+
+                if !frame_state.should_render {
+                    if let Err(error) = xr_frame_stream.end(
                         frame_state.predicted_display_time,
                         xr::EnvironmentBlendMode::OPAQUE,
                         &[],
-                    )
-                    .unwrap();
+                    ) {
+                        error!("End frame failed while the runtime is not rendering: {error}");
+                    }
 
-                continue;
-            }
+                    continue;
+                }
 
-            // todo: allow rendering lobby and stream layers at the same time and add cross fade
-            let (layer, display_time) = if let Some(stream) = &mut stream_context {
-                stream.render(frame_interval, vsync_time)
-            } else {
-                (lobby.render(vsync_time), vsync_time)
-            };
-
-            let layers: &[&xr::CompositionLayerBase<_>] =
-                if let Some(passthrough_layer) = &passthrough_layer {
-                    &[passthrough_layer, &layer.build()]
+                // todo: allow rendering lobby and stream layers at the same time and add cross fade
+                let rendered = if let Some(stream) = &mut stream_context {
+                    stream.render(frame_interval, vsync_time)
                 } else {
-                    &[&layer.build()]
+                    lobby.render(vsync_time).map(|layer| (layer, vsync_time))
                 };
 
-            graphics_context.make_current();
-            let res = xr_frame_stream.end(
-                to_xr_time(display_time),
-                xr::EnvironmentBlendMode::OPAQUE,
-                layers,
-            );
-
-            if let Err(e) = res {
-                let time = to_xr_time(display_time);
-                error!("End frame failed! {e}, timestamp: {display_time:?}, time: {time:?}");
-
-                if !platform.is_vive() {
-                    xr_frame_stream
-                        .end(
+                graphics_context.make_current();
+                let allow_empty_retry = !platform.is_vive();
+                match rendered {
+                    Ok((layer, display_time)) => {
+                        let layers: &[&xr::CompositionLayerBase<_>] =
+                            if let Some(passthrough_layer) = &passthrough_layer {
+                                &[passthrough_layer, &layer.build()]
+                            } else {
+                                &[&layer.build()]
+                            };
+                        submit_frame(
+                            &mut xr_frame_stream,
+                            composition_time(display_time, frame_state.predicted_display_time),
+                            frame_state.predicted_display_time,
+                            layers,
+                            allow_empty_retry,
+                        );
+                    }
+                    Err(error) => {
+                        error!("Frame render failed: {error}");
+                        if let Err(error) = xr_frame_stream.end(
                             frame_state.predicted_display_time,
                             xr::EnvironmentBlendMode::OPAQUE,
                             &[],
-                        )
-                        .unwrap();
+                        ) {
+                            error!("End frame failed after a render error: {error}");
+                        }
+                    }
                 }
             }
+
+            if instance_lost || APP_QUITTING.load(Ordering::Relaxed) {
+                break;
+            }
         }
+
+        if APP_QUITTING.load(Ordering::Relaxed) {
+            break;
+        }
+        info!("OpenXR instance lost; waiting for the runtime");
+        thread::sleep(Duration::from_millis(500));
     }
 
-    // grapics_context is dropped here
+    info!("OpenXR client shutting down");
+    // graphics_context is dropped here
 }
 
 #[allow(unused)]
@@ -655,27 +986,50 @@ fn xr_runtime_now(xr_instance: &xr::Instance) -> Option<xr::Time> {
 }
 
 #[cfg(target_os = "android")]
+fn spawn_openxr_thread() -> thread::JoinHandle<()> {
+    thread::spawn(|| {
+        // workaround for the Pico runtime
+        let context = ndk_context::android_context();
+        let vm = unsafe { jni::JavaVM::from_raw(context.vm().cast()) };
+        // A panic here used to finish the activity and leave the user in the
+        // Quest shell. Keep the thread alive from android_main's point of view
+        // so headset sleep can retry instead of closing the app.
+        match vm.attach_current_thread(|_env| {
+            if std::panic::catch_unwind(entry_point).is_err() {
+                error!("OpenXR render thread panicked");
+            }
+            jni::errors::Result::Ok(())
+        }) {
+            Ok(_) => {}
+            Err(error) => error!("Failed to attach the OpenXR thread: {error}"),
+        }
+    })
+}
+
+#[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 fn android_main(app: android_activity::AndroidApp) {
     use android_activity::{InputStatus, MainEvent, PollEvent};
 
-    let rendering_thread = thread::spawn(|| {
-        // workaround for the Pico runtime
-        let context = ndk_context::android_context();
-        let vm = unsafe { jni::JavaVM::from_raw(context.vm().cast()) };
-        vm.attach_current_thread(|_env| {
-            entry_point();
+    // The previous activity's destroy flag lives for the process. Leaving it
+    // set made this launch skip xrCreateInstance and sit on a black activity.
+    APP_QUITTING.store(false, Ordering::Relaxed);
+    ACTIVITY_RESUMED.store(true, Ordering::Relaxed);
 
-            jni::errors::Result::Ok(())
-        })
-        .unwrap();
-    });
+    let mut rendering_thread = spawn_openxr_thread();
 
     let mut should_quit = false;
     while !should_quit {
         app.poll_events(Some(Duration::from_millis(100)), |event| match event {
             PollEvent::Main(MainEvent::Destroy) => {
+                APP_QUITTING.store(true, Ordering::Relaxed);
                 should_quit = true;
+            }
+            PollEvent::Main(MainEvent::Resume { .. }) | PollEvent::Main(MainEvent::Start) => {
+                ACTIVITY_RESUMED.store(true, Ordering::Relaxed);
+            }
+            PollEvent::Main(MainEvent::Pause) | PollEvent::Main(MainEvent::Stop) => {
+                ACTIVITY_RESUMED.store(false, Ordering::Relaxed);
             }
             PollEvent::Main(MainEvent::InputAvailable) => {
                 if let Ok(mut iter) = app.input_events_iter() {
@@ -684,8 +1038,21 @@ fn android_main(app: android_activity::AndroidApp) {
             }
             _ => (),
         });
+
+        if should_quit {
+            break;
+        }
+        // Returning from android_main finishes the activity. Sleep can make
+        // this thread exit while the activity is still the foreground app.
+        if rendering_thread.is_finished() {
+            error!("OpenXR render thread stopped; starting it again");
+            rendering_thread.join().ok();
+            APP_QUITTING.store(false, Ordering::Relaxed);
+            thread::sleep(Duration::from_millis(500));
+            rendering_thread = spawn_openxr_thread();
+        }
     }
 
-    // Note: the quit event is sent from OpenXR too, this will return rather quicly.
-    rendering_thread.join().unwrap();
+    APP_QUITTING.store(true, Ordering::Relaxed);
+    rendering_thread.join().ok();
 }

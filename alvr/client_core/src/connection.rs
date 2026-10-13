@@ -10,8 +10,8 @@ use crate::{
 use alvr_common::{
     ALVR_VERSION, AnyhowToCon, ConResult, ConnectionError, ConnectionState, LifecycleState,
     dbg_connection, debug, error, info,
-    parking_lot::{Condvar, Mutex, RwLock},
-    wait_rwlock, warn,
+    parking_lot::{Condvar, Mutex, RwLock, RwLockWriteGuard},
+    warn,
 };
 use alvr_packets::{
     AUDIO, ClientConnectionResult, ClientControlPacket, ClientStatistics, ConnectionAcceptedInfo,
@@ -25,7 +25,11 @@ use alvr_sockets::{
 };
 use std::{
     collections::VecDeque,
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -67,6 +71,10 @@ pub struct ConnectionContext {
     pub decoder_callback: Mutex<Option<Box<DecoderCallback>>>,
     pub video_frame_metadata_queue: Mutex<VecDeque<(Duration, VideoFrameMetadata)>>,
     pub max_prediction: RwLock<Duration>,
+    // Set before disconnect_notif is signaled. The streaming wait cannot use
+    // the connection state as its condition: that state stays Streaming until
+    // the wait returns, so a lost wakeup would park the pipeline forever.
+    pub disconnect_requested: AtomicBool,
 }
 
 fn set_hud_message(event_queue: &Mutex<VecDeque<ClientCoreEvent>>, message: &str) {
@@ -84,6 +92,11 @@ fn set_hud_message(event_queue: &Mutex<VecDeque<ClientCoreEvent>>, message: &str
 
 fn is_streaming(ctx: &ConnectionContext) -> bool {
     *ctx.state.read() == ConnectionState::Streaming
+}
+
+fn request_disconnect(ctx: &ConnectionContext, notif: &Condvar) {
+    ctx.disconnect_requested.store(true, Ordering::Release);
+    notif.notify_one();
 }
 
 pub fn connection_lifecycle_loop(
@@ -276,6 +289,7 @@ fn connection_pipeline(
 
     let video_receive_thread = thread::spawn({
         let ctx = Arc::clone(&ctx);
+        let disconnect_notif = Arc::clone(&disconnect_notif);
         move || {
             #[cfg(target_os = "android")]
             crate::raise_thread_priority();
@@ -284,9 +298,15 @@ fn connection_pipeline(
                 let data = match video_receiver.recv(STREAMING_RECV_TIMEOUT) {
                     Ok(data) => data,
                     Err(ConnectionError::TryAgain(_)) => continue,
-                    Err(ConnectionError::Other(_)) => return,
+                    Err(ConnectionError::Other(_)) => {
+                        // A dead video socket used to leave the pipeline in
+                        // Streaming until some other thread timed out.
+                        request_disconnect(&ctx, &disconnect_notif);
+                        return;
+                    }
                 };
                 let Ok((header, nal)) = data.get() else {
+                    request_disconnect(&ctx, &disconnect_notif);
                     return;
                 };
 
@@ -468,7 +488,7 @@ fn connection_pipeline(
                 }
             }
 
-            disconnect_notif.notify_one();
+            request_disconnect(&ctx, &disconnect_notif);
         }
     });
 
@@ -493,7 +513,7 @@ fn connection_pipeline(
                     Ok(ServerControlPacket::Restarting) => {
                         info!("{SERVER_RESTART_MESSAGE}");
                         set_hud_message(&event_queue, SERVER_RESTART_MESSAGE);
-                        disconnect_notif.notify_one();
+                        request_disconnect(&ctx, &disconnect_notif);
                     }
                     Ok(ServerControlPacket::RealTimeConfig(config)) => {
                         event_queue
@@ -511,7 +531,7 @@ fn connection_pipeline(
                         if Instant::now() > disconnection_deadline {
                             info!("{CONNECTION_TIMEOUT_MESSAGE}");
                             set_hud_message(&event_queue, CONNECTION_TIMEOUT_MESSAGE);
-                            disconnect_notif.notify_one();
+                            request_disconnect(&ctx, &disconnect_notif);
                         } else {
                             continue;
                         }
@@ -519,7 +539,7 @@ fn connection_pipeline(
                     Err(e) => {
                         info!("{SERVER_DISCONNECTED_MESSAGE} Cause: {e}");
                         set_hud_message(&event_queue, SERVER_DISCONNECTED_MESSAGE);
-                        disconnect_notif.notify_one();
+                        request_disconnect(&ctx, &disconnect_notif);
                     }
                 }
 
@@ -540,7 +560,7 @@ fn connection_pipeline(
                     Err(e) => {
                         info!("Client disconnected. Cause: {e}");
                         set_hud_message(&event_queue, SERVER_DISCONNECTED_MESSAGE);
-                        disconnect_notif.notify_one();
+                        request_disconnect(&ctx, &disconnect_notif);
                     }
                 }
             }
@@ -559,12 +579,28 @@ fn connection_pipeline(
     }
     event_queue.lock().push_back(streaming_start_event);
 
+    // Threads blocked on the state lock cannot have requested a disconnect yet.
+    ctx.disconnect_requested.store(false, Ordering::Release);
     *connection_state_lock = ConnectionState::Streaming;
 
     dbg_connection!("connection_pipeline: Unlock streams");
 
-    // Unlock CONNECTION_STATE and block thread
-    wait_rwlock(&disconnect_notif, &mut connection_state_lock);
+    // Unlock CONNECTION_STATE and block until a disconnect is requested.
+    // The flag is the condition. The 200 ms wake covers a notify that lands
+    // after the flag check and before the condvar wait.
+    loop {
+        if ctx.disconnect_requested.load(Ordering::Acquire)
+            || *connection_state_lock == ConnectionState::Disconnecting
+        {
+            break;
+        }
+        let mutex = Mutex::new(());
+        let mut guard = mutex.lock();
+        let notif = &*disconnect_notif;
+        RwLockWriteGuard::unlocked(&mut connection_state_lock, move || {
+            notif.wait_for(&mut guard, Duration::from_millis(200));
+        });
+    }
 
     *connection_state_lock = ConnectionState::Disconnecting;
 
@@ -573,16 +609,30 @@ fn connection_pipeline(
     *ctx.statistics_sender.lock() = None;
     *LOG_CHANNEL_SENDER.lock() = None;
 
-    event_queue
-        .lock()
-        .push_back(ClientCoreEvent::StreamingStopped);
-
     // Remove lock to allow threads to properly exit:
     drop(connection_state_lock);
 
     dbg_connection!("connection_pipeline: Destroying streams");
 
-    video_receive_thread.join().ok();
+    // The video thread holds decoder_callback while it submits a packet. Join
+    // it before dropping the callback. The callback owns the decoder sink, so
+    // this joins the decode thread on the connection thread. The next stream's
+    // render thread must not be the one waiting on a stuck GPU queue.
+    alvr_common::join_or_detach(
+        video_receive_thread,
+        Duration::from_secs(2),
+        "video receive",
+    );
+    if let Some(mut callback) = ctx.decoder_callback.try_lock_for(Duration::from_secs(2)) {
+        *callback = None;
+    } else {
+        error!("Decoder callback is still in use; leaving the decode thread running");
+    }
+
+    event_queue
+        .lock()
+        .push_back(ClientCoreEvent::StreamingStopped);
+
     game_audio_thread.join().ok();
     microphone_thread.join().ok();
     haptics_receive_thread.join().ok();

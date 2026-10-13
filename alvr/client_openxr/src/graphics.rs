@@ -22,11 +22,11 @@ pub fn swapchain_format(
     gfx_ctx: &GraphicsContext,
     session: &xr::Session<xr::OpenGlEs>,
     enable_hdr: bool,
-) -> u32 {
+) -> xr::Result<u32> {
     gfx_ctx.make_current();
 
-    let formats = session.enumerate_swapchain_formats().unwrap();
-    alvr_graphics::choose_swapchain_format(&formats, enable_hdr)
+    let formats = session.enumerate_swapchain_formats()?;
+    Ok(alvr_graphics::choose_swapchain_format(&formats, enable_hdr))
 }
 
 #[allow(unused_variables)]
@@ -36,7 +36,7 @@ pub fn create_swapchain(
     resolution: UVec2,
     format: u32,
     foveation: Option<&xr::FoveationProfileFB>,
-) -> xr::Swapchain<xr::OpenGlEs> {
+) -> xr::Result<xr::Swapchain<xr::OpenGlEs>> {
     gfx_ctx.make_current();
 
     let swapchain_info = xr::SwapchainCreateInfo {
@@ -51,7 +51,18 @@ pub fn create_swapchain(
         mip_count: 1,
     };
 
-    session.create_swapchain(&swapchain_info).unwrap()
+    session.create_swapchain(&swapchain_info)
+}
+
+/// Acquires a swapchain image and waits up to 100 ms. On a wait failure the
+/// image is released so the render thread can end the frame and keep going.
+pub fn acquire_swapchain_image(swapchain: &mut xr::Swapchain<xr::OpenGlEs>) -> xr::Result<u32> {
+    let index = swapchain.acquire_image()?;
+    if let Err(error) = swapchain.wait_image(xr::Duration::from_nanos(100_000_000)) {
+        swapchain.release_image().ok();
+        return Err(error);
+    }
+    Ok(index)
 }
 
 pub struct ProjectionLayerAlphaConfig {

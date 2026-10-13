@@ -140,8 +140,11 @@ impl Drop for VideoDecoderSource {
     fn drop(&mut self) {
         self.running.set(false);
 
-        // Destruction of decoder, buffered images and ImageReader
-        self.dequeue_thread.take().map(|t| t.join());
+        // Destruction of decoder, buffered images and ImageReader. A codec
+        // dequeue that never returns must not freeze the thread dropping this.
+        if let Some(thread) = self.dequeue_thread.take() {
+            alvr_common::join_or_detach(thread, Duration::from_secs(2), "media codec dequeue");
+        }
     }
 }
 

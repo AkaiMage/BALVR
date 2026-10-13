@@ -2,7 +2,7 @@ use crate::{
     graphics::{self, ProjectionLayerAlphaConfig, ProjectionLayerBuilder},
     interaction::{self, InteractionContext},
 };
-use alvr_common::{Pose, ViewParams, glam::UVec2, parking_lot::RwLock};
+use alvr_common::{Pose, ViewParams, error, glam::UVec2, parking_lot::RwLock};
 use alvr_graphics::{GraphicsContext, LobbyRenderer, LobbyViewParams, SDR_FORMAT_GL};
 use alvr_system_info::Platform;
 use openxr as xr;
@@ -37,11 +37,14 @@ impl Lobby {
             xr::ReferenceSpaceType::STAGE
         };
 
-        let reference_space = interaction::get_reference_space(&xr_session, reference_space_type);
+        let reference_space =
+            interaction::get_reference_space(&xr_session, reference_space_type).unwrap();
 
         let swapchains = [
-            graphics::create_swapchain(&xr_session, &gfx_ctx, view_resolution, SDR_FORMAT_GL, None),
-            graphics::create_swapchain(&xr_session, &gfx_ctx, view_resolution, SDR_FORMAT_GL, None),
+            graphics::create_swapchain(&xr_session, &gfx_ctx, view_resolution, SDR_FORMAT_GL, None)
+                .unwrap(),
+            graphics::create_swapchain(&xr_session, &gfx_ctx, view_resolution, SDR_FORMAT_GL, None)
+                .unwrap(),
         ];
 
         let renderer = LobbyRenderer::new(
@@ -77,25 +80,24 @@ impl Lobby {
     }
 
     pub fn update_reference_space(&mut self) {
-        self.reference_space =
-            interaction::get_reference_space(&self.xr_session, self.reference_space_type);
+        match interaction::get_reference_space(&self.xr_session, self.reference_space_type) {
+            Ok(space) => self.reference_space = space,
+            Err(error) => error!("Failed to update the lobby reference space: {error:?}"),
+        }
     }
 
     pub fn update_hud_message(&self, message: &str) {
         self.renderer.update_hud_message(message);
     }
 
-    pub fn render(&mut self, vsync_time: Duration) -> ProjectionLayerBuilder<'_> {
+    pub fn render(&mut self, vsync_time: Duration) -> xr::Result<ProjectionLayerBuilder<'_>> {
         let xr_vsync_time = crate::to_xr_time(vsync_time);
 
-        let (flags, maybe_views) = self
-            .xr_session
-            .locate_views(
-                xr::ViewConfigurationType::PRIMARY_STEREO,
-                xr_vsync_time,
-                &self.reference_space,
-            )
-            .unwrap();
+        let (flags, maybe_views) = self.xr_session.locate_views(
+            xr::ViewConfigurationType::PRIMARY_STEREO,
+            xr_vsync_time,
+            &self.reference_space,
+        )?;
 
         let views = if flags.contains(xr::ViewStateFlags::ORIENTATION_VALID) {
             maybe_views
@@ -148,15 +150,14 @@ impl Lobby {
                 interaction::get_body_skeleton(source, &self.reference_space, vsync_time)
             });
 
-        let left_swapchain_idx = self.swapchains[0].acquire_image().unwrap();
-        let right_swapchain_idx = self.swapchains[1].acquire_image().unwrap();
-
-        self.swapchains[0]
-            .wait_image(xr::Duration::INFINITE)
-            .unwrap();
-        self.swapchains[1]
-            .wait_image(xr::Duration::INFINITE)
-            .unwrap();
+        let left_swapchain_idx = graphics::acquire_swapchain_image(&mut self.swapchains[0])?;
+        let right_swapchain_idx = match graphics::acquire_swapchain_image(&mut self.swapchains[1]) {
+            Ok(index) => index,
+            Err(error) => {
+                self.swapchains[0].release_image().ok();
+                return Err(error);
+            }
+        };
 
         self.renderer.render(
             [
@@ -182,8 +183,10 @@ impl Lobby {
             cfg!(debug_assertions),
         );
 
-        self.swapchains[0].release_image().unwrap();
-        self.swapchains[1].release_image().unwrap();
+        let left_release = self.swapchains[0].release_image();
+        let right_release = self.swapchains[1].release_image();
+        left_release?;
+        right_release?;
 
         let rect = xr::Rect2Di {
             offset: xr::Offset2Di { x: 0, y: 0 },
@@ -193,7 +196,7 @@ impl Lobby {
             },
         };
 
-        ProjectionLayerBuilder::new(
+        Ok(ProjectionLayerBuilder::new(
             &self.reference_space,
             [
                 xr::CompositionLayerProjectionView::new()
@@ -219,6 +222,6 @@ impl Lobby {
                 premultiplied: true,
             }),
             None,
-        )
+        ))
     }
 }

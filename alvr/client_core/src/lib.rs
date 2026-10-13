@@ -33,7 +33,7 @@ use std::{
     collections::{HashSet, VecDeque},
     sync::Arc,
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use storage::Config;
 
@@ -153,18 +153,39 @@ impl ClientCoreContext {
         *self.lifecycle_state.write() = LifecycleState::Resumed;
     }
 
+    /// Stop streaming without waiting. The OpenXR render thread uses this so a
+    /// missed disconnect notification cannot park frame submission.
+    pub fn request_idle(&self) {
+        dbg_client_core!("request_idle");
+
+        *self.lifecycle_state.write() = LifecycleState::Idle;
+    }
+
     pub fn pause(&self) {
         dbg_client_core!("pause");
 
-        let mut connection_state_lock = self.connection_context.state.write();
-
         *self.lifecycle_state.write() = LifecycleState::Idle;
 
-        // We want to shutdown streaming when pausing.
-        if *connection_state_lock != ConnectionState::Disconnected {
-            alvr_common::wait_rwlock(
-                &self.connection_context.disconnected_notif,
+        // disconnected_notif has no predicate. Recheck the connection state so
+        // a notify that arrives before the wait cannot park this thread.
+        let started = Instant::now();
+        let disconnected_notif = &self.connection_context.disconnected_notif;
+        loop {
+            let mut connection_state_lock = self.connection_context.state.write();
+            if *connection_state_lock == ConnectionState::Disconnected {
+                break;
+            }
+            if started.elapsed() > Duration::from_secs(5) {
+                error!("Timed out waiting for the stream to disconnect");
+                break;
+            }
+            let mutex = alvr_common::parking_lot::Mutex::new(());
+            let mut guard = mutex.lock();
+            alvr_common::parking_lot::RwLockWriteGuard::unlocked(
                 &mut connection_state_lock,
+                move || {
+                    disconnected_notif.wait_for(&mut guard, Duration::from_millis(200));
+                },
             );
         }
     }

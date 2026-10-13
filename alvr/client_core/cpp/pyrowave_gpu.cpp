@@ -7,9 +7,11 @@
 // Queue-family ownership stays with this device. A release to
 // VK_QUEUE_FAMILY_IGNORED deadlocks the next acquire when a decoded frame is
 // dropped or the headset leaves VR before GLES samples it: the GPU waits for a
-// foreign release that never happens, and vkDeviceWaitIdle never returns. The
-// CPU fence is the handoff. The decoder does not recycle a buffer GLES may still
-// be sampling.
+// foreign release that never happens, and vkDeviceWaitIdle never returns.
+// pyro_gpu_destroy leaks this device if the submit fence does not signal, so
+// the client can keep compositing instead of blocking until the process is
+// killed. The CPU fence is the handoff. The decoder does not recycle a buffer
+// GLES may still be sampling.
 
 #include <android/hardware_buffer.h>
 #include <android/log.h>
@@ -759,8 +761,19 @@ void pyro_gpu_destroy(void* opaque) {
     if (!gpu) {
         return;
     }
-    if (gpu->device) {
-        vkDeviceWaitIdle(gpu->device);
+    // A stuck queue never becomes idle. Granite's destructor calls
+    // vkDeviceWaitIdle with no timeout, which is the black screen that lasts
+    // until the process is killed. Leak the device and every object on it.
+    if (gpu->submit_pending && gpu->device != VK_NULL_HANDLE && gpu->fence != VK_NULL_HANDLE) {
+        VkResult result = vkWaitForFences(gpu->device, 1, &gpu->fence, VK_TRUE, kTimeoutNs);
+        if (result != VK_SUCCESS) {
+            __android_log_print(
+                ANDROID_LOG_ERROR,
+                "alvr",
+                "PyroWave decode fence did not signal; leaking the Vulkan device so rendering can continue"
+            );
+            return;
+        }
     }
     if (gpu->pipeline) {
         vkDestroyPipeline(gpu->device, gpu->pipeline, nullptr);

@@ -72,3 +72,22 @@ pub fn wait_rwlock<T>(condvar: &Condvar, guard: &mut RwLockWriteGuard<'_, T>) {
         condvar.wait(&mut inner_guard);
     });
 }
+
+/// Join `handle` until `timeout`. A thread that is still running keeps the
+/// process alive but no longer blocks the caller. Decode and input threads can
+/// wait forever on a stuck GPU queue or an OpenXR call; the render thread has
+/// to keep submitting frames instead of joining them.
+pub fn join_or_detach(
+    handle: std::thread::JoinHandle<()>,
+    timeout: std::time::Duration,
+    label: &str,
+) {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = handle.join();
+        let _ = sender.send(());
+    });
+    if receiver.recv_timeout(timeout).is_err() {
+        error!("{label} did not stop within {timeout:?}; detaching it so rendering can continue");
+    }
+}

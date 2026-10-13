@@ -654,10 +654,8 @@ impl InteractionContext {
 pub fn get_reference_space(
     xr_session: &xr::Session<xr::OpenGlEs>,
     ty: xr::ReferenceSpaceType,
-) -> xr::Space {
-    xr_session
-        .create_reference_space(ty, xr::Posef::IDENTITY)
-        .unwrap()
+) -> xr::Result<xr::Space> {
+    xr_session.create_reference_space(ty, xr::Posef::IDENTITY)
 }
 
 pub fn get_head_data(

@@ -9,7 +9,7 @@ use alvr_client_core::{
 use alvr_common::{
     AlvrFoveatedEncodingParams, DETACHED_CONTROLLER_LEFT_ID, DETACHED_CONTROLLER_RIGHT_ID,
     HAND_LEFT_ID, HAND_RIGHT_ID, HEAD_ID, Pose, RelaxedAtomic, ViewParams,
-    anyhow::Result,
+    anyhow::{Result, anyhow},
     error,
     glam::{UVec2, Vec2},
     parking_lot::RwLock,
@@ -31,6 +31,20 @@ use std::{
 };
 
 const DECODER_MAX_TIMEOUT_MULTIPLIER: f32 = 0.8;
+
+/// Keep a frame timestamp only when it is close to the current vsync. A
+/// timestamp that does not survive the OpenXR time round trip is submitted as
+/// the vsync time instead of a negative or out-of-range XrTime.
+fn presentation_time(frame_timestamp: Duration, vsync_time: Duration) -> Duration {
+    let window = Duration::from_millis(500);
+    let earliest = vsync_time.saturating_sub(window);
+    let latest = vsync_time.saturating_add(window);
+    if frame_timestamp < earliest || frame_timestamp > latest {
+        vsync_time
+    } else {
+        frame_timestamp
+    }
+}
 
 pub struct ParsedStreamConfig {
     pub view_resolution: UVec2,
@@ -109,17 +123,19 @@ impl StreamContext {
         gfx_ctx: Rc<GraphicsContext>,
         interaction_ctx: Arc<RwLock<InteractionContext>>,
         config: ParsedStreamConfig,
-    ) -> StreamContext {
+    ) -> Result<StreamContext> {
         interaction_ctx
             .write()
             .select_sources(&config.interaction_sources);
 
         let xr_exts = xr_session.instance().exts();
 
-        if xr_exts.fb_display_refresh_rate.is_some() {
-            xr_session
-                .request_display_refresh_rate(config.refresh_rate_hint)
-                .unwrap();
+        if xr_exts.fb_display_refresh_rate.is_some()
+            && let Err(error) = xr_session.request_display_refresh_rate(config.refresh_rate_hint)
+        {
+            // The session can be visible without input focus. Failing this
+            // request must not kill the render thread.
+            error!("Failed to request display refresh rate: {error:?}");
         }
 
         let foveation_profile = if let Some(config) = &config.clientside_foveation_config
@@ -155,7 +171,8 @@ impl StreamContext {
             config.view_resolution,
             &config.upscaling,
         );
-        let format = graphics::swapchain_format(&gfx_ctx, &xr_session, config.enable_hdr);
+        let format = graphics::swapchain_format(&gfx_ctx, &xr_session, config.enable_hdr)
+            .map_err(|error| anyhow!("{error:?}"))?;
 
         let swapchains = [
             graphics::create_swapchain(
@@ -164,14 +181,16 @@ impl StreamContext {
                 target_view_resolution,
                 format,
                 foveation_profile.as_ref(),
-            ),
+            )
+            .map_err(|error| anyhow!("{error:?}"))?,
             graphics::create_swapchain(
                 &xr_session,
                 &gfx_ctx,
                 target_view_resolution,
                 format,
                 foveation_profile.as_ref(),
-            ),
+            )
+            .map_err(|error| anyhow!("{error:?}"))?,
         ];
 
         let renderer = StreamRenderer::new(
@@ -181,13 +200,13 @@ impl StreamContext {
             [
                 swapchains[0]
                     .enumerate_images()
-                    .unwrap()
+                    .map_err(|error| anyhow!("{error:?}"))?
                     .iter()
                     .map(|i| *i as _)
                     .collect(),
                 swapchains[1]
                     .enumerate_images()
-                    .unwrap()
+                    .map_err(|error| anyhow!("{error:?}"))?
                     .iter()
                     .map(|i| *i as _)
                     .collect(),
@@ -222,14 +241,14 @@ impl StreamContext {
 
         let input_thread_running = Arc::new(RelaxedAtomic::new(false));
 
-        let stage_reference_space = Arc::new(interaction::get_reference_space(
-            &xr_session,
-            xr::ReferenceSpaceType::STAGE,
-        ));
-        let view_reference_space = Arc::new(interaction::get_reference_space(
-            &xr_session,
-            xr::ReferenceSpaceType::VIEW,
-        ));
+        let stage_reference_space = Arc::new(
+            interaction::get_reference_space(&xr_session, xr::ReferenceSpaceType::STAGE)
+                .map_err(|error| anyhow!("{error:?}"))?,
+        );
+        let view_reference_space = Arc::new(
+            interaction::get_reference_space(&xr_session, xr::ReferenceSpaceType::VIEW)
+                .map_err(|error| anyhow!("{error:?}"))?,
+        );
 
         let mut this = StreamContext {
             use_custom_reprojection: core_ctx.platform().is_yvr(),
@@ -254,7 +273,7 @@ impl StreamContext {
 
         this.update_reference_space();
 
-        this
+        Ok(this)
     }
 
     pub fn uses_passthrough(&self) -> bool {
@@ -262,29 +281,42 @@ impl StreamContext {
     }
 
     pub fn update_reference_space(&mut self) {
-        self.input_thread_running.set(false);
-
-        self.stage_reference_space = Arc::new(interaction::get_reference_space(
-            &self.xr_session,
-            xr::ReferenceSpaceType::STAGE,
-        ));
-        self.view_reference_space = Arc::new(interaction::get_reference_space(
+        let stage_reference_space =
+            match interaction::get_reference_space(&self.xr_session, xr::ReferenceSpaceType::STAGE)
+            {
+                Ok(space) => Arc::new(space),
+                Err(error) => {
+                    error!("Failed to recreate the stage reference space: {error:?}");
+                    return;
+                }
+            };
+        let view_reference_space = match interaction::get_reference_space(
             &self.xr_session,
             xr::ReferenceSpaceType::VIEW,
-        ));
+        ) {
+            Ok(space) => Arc::new(space),
+            Err(error) => {
+                error!("Failed to recreate the view reference space: {error:?}");
+                return;
+            }
+        };
+
+        self.input_thread_running.set(false);
+        if let Some(thread) = self.input_thread.take() {
+            alvr_common::join_or_detach(thread, Duration::from_millis(500), "stream input");
+        }
+        // A thread that missed the timeout keeps the old flag, which stays false.
+        self.input_thread_running = Arc::new(RelaxedAtomic::new(true));
+        self.stage_reference_space = stage_reference_space;
+        self.view_reference_space = view_reference_space;
 
         self.core_context.send_playspace(
             self.xr_session
                 .reference_space_bounds_rect(xr::ReferenceSpaceType::STAGE)
-                .unwrap()
+                .ok()
+                .flatten()
                 .map(|a| Vec2::new(a.width, a.height)),
         );
-
-        if let Some(running) = self.input_thread.take() {
-            running.join().ok();
-        }
-
-        self.input_thread_running.set(true);
 
         self.input_thread = Some(thread::spawn({
             let core_ctx = Arc::clone(&self.core_context);
@@ -350,7 +382,7 @@ impl StreamContext {
         &mut self,
         frame_interval: Duration,
         vsync_time: Duration,
-    ) -> (ProjectionLayerBuilder<'_>, Duration) {
+    ) -> xr::Result<(ProjectionLayerBuilder<'_>, Duration)> {
         let xr_vsync_time = xr::Time::from_nanos(vsync_time.as_nanos() as _);
         let frame_poll_deadline = Instant::now()
             + Duration::from_secs_f32(
@@ -383,24 +415,27 @@ impl StreamContext {
             };
         let view_params = frame_metadata.view_params;
 
-        let left_swapchain_idx = self.swapchains[0].acquire_image().unwrap();
-        let right_swapchain_idx = self.swapchains[1].acquire_image().unwrap();
+        let left_swapchain_idx = graphics::acquire_swapchain_image(&mut self.swapchains[0])?;
+        let right_swapchain_idx = match graphics::acquire_swapchain_image(&mut self.swapchains[1]) {
+            Ok(index) => index,
+            Err(error) => {
+                self.swapchains[0].release_image().ok();
+                return Err(error);
+            }
+        };
 
-        self.swapchains[0]
-            .wait_image(xr::Duration::INFINITE)
-            .unwrap();
-        self.swapchains[1]
-            .wait_image(xr::Duration::INFINITE)
-            .unwrap();
-
-        let (flags, maybe_views) = self
-            .xr_session
-            .locate_views(
-                xr::ViewConfigurationType::PRIMARY_STEREO,
-                xr_vsync_time,
-                &self.stage_reference_space,
-            )
-            .unwrap();
+        let (flags, maybe_views) = match self.xr_session.locate_views(
+            xr::ViewConfigurationType::PRIMARY_STEREO,
+            xr_vsync_time,
+            &self.stage_reference_space,
+        ) {
+            Ok(views) => views,
+            Err(error) => {
+                self.swapchains[0].release_image().ok();
+                self.swapchains[1].release_image().ok();
+                return Err(error);
+            }
+        };
 
         let current_headset_views = if flags.contains(xr::ViewStateFlags::ORIENTATION_VALID) {
             maybe_views
@@ -412,12 +447,9 @@ impl StreamContext {
         // altered FoVs based on settings and view conversions done for canting.
         let input_view_params = view_params;
         let mut output_view_params = input_view_params;
-        // Avoid passing invalid timestamp to runtime.
-        // `timestamp` is generally a current vsync time, but may be repeated if frames are
-        // dropped. Some runtimes dislike it if the timestamp is repeated for too long, so after
-        // one second we begin presenting a lagged vsync time instead.
-        let mut openxr_display_time =
-            Duration::max(timestamp, vsync_time.saturating_sub(Duration::from_secs(1)));
+        // A frame timestamp far from this vsync becomes a negative or out-of-range
+        // XrTime after the Duration round trip. Present at the vsync instead.
+        let mut openxr_display_time = presentation_time(timestamp, vsync_time);
 
         // (shinyquagsire23) I don't entirely trust runtimes to implement CompositionLayerProjectionView
         // correctly, but if we do trust them, avoid doing rotation ourselves. Otherwise, rerender.
@@ -457,8 +489,10 @@ impl StreamContext {
                 .map(|centers| centers.map(Vec2::from_array)),
         );
 
-        self.swapchains[0].release_image().unwrap();
-        self.swapchains[1].release_image().unwrap();
+        let left_release = self.swapchains[0].release_image();
+        let right_release = self.swapchains[1].release_image();
+        left_release?;
+        right_release?;
 
         if !buffer_ptr.is_null()
             && let Some(xr_now) = crate::xr_runtime_now(self.xr_session.instance())
@@ -522,14 +556,16 @@ impl StreamContext {
             clientside_post_processing,
         );
 
-        (layer, openxr_display_time)
+        Ok((layer, openxr_display_time))
     }
 }
 
 impl Drop for StreamContext {
     fn drop(&mut self) {
         self.input_thread_running.set(false);
-        self.input_thread.take().unwrap().join().ok();
+        if let Some(thread) = self.input_thread.take() {
+            alvr_common::join_or_detach(thread, Duration::from_millis(500), "stream input");
+        }
     }
 }
 
@@ -550,19 +586,25 @@ fn stream_input_loop(
     let frame_interval = Duration::from_secs_f32(1.0 / refresh_rate);
     while running.value() {
         let int_ctx_lock = interaction_ctx.read();
-        let int_ctx = &*int_ctx_lock;
         // Streaming related inputs are updated here. Make sure every input poll is done in this
         // thread
-        if let Err(e) = xr_session.sync_actions(&[(&int_ctx.action_set).into()]) {
-            error!("{e}");
-            return;
+        if let Err(e) = xr_session.sync_actions(&[(&int_ctx_lock.action_set).into()]) {
+            // SESSION_NOT_FOCUSED while the session is still running used to
+            // exit this thread permanently, so tracking never resumed.
+            error!("Cannot sync actions: {e}");
+            drop(int_ctx_lock);
+            thread::sleep(frame_interval);
+            continue;
         }
 
         let Some(now) = crate::xr_runtime_now(xr_session.instance()).map(crate::from_xr_time)
         else {
             error!("Cannot poll tracking: invalid time");
-            return;
+            drop(int_ctx_lock);
+            thread::sleep(frame_interval);
+            continue;
         };
+        let int_ctx = &*int_ctx_lock;
 
         let target_time = now + core_ctx.get_total_prediction_offset();
 
