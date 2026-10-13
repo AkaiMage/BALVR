@@ -1,8 +1,15 @@
 // GPU PyroWave decode for the Quest.
 //
-// The inverse wavelet and the BT.709 full-range YUV 4:4:4 conversion record into
-// one command buffer. GLES samples the AHardwareBuffer. Nothing is read back to
-// the CPU, and the GPU does not go idle between the wavelet and the color pass.
+// The final inverse-wavelet pass writes RGBA into the AHardwareBuffer, so the
+// separate BT.709 draw is not recorded. GLES samples that buffer after the
+// submit fence. Nothing is read back to the CPU.
+//
+// Queue-family ownership stays with this device. A release to
+// VK_QUEUE_FAMILY_IGNORED deadlocks the next acquire when a decoded frame is
+// dropped or the headset leaves VR before GLES samples it: the GPU waits for a
+// foreign release that never happens, and vkDeviceWaitIdle never returns. The
+// CPU fence is the handoff. The decoder does not recycle a buffer GLES may still
+// be sampling.
 
 #include <android/hardware_buffer.h>
 #include <android/log.h>
@@ -10,6 +17,7 @@
 #include <vulkan/vulkan.h>
 #include <pyrowave/pyrowave.h>
 
+#include <chrono>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
@@ -53,6 +61,23 @@ struct PyroGpu {
     VkCommandPool command_pool = VK_NULL_HANDLE;
     VkCommandBuffer command = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
+    // The command buffer is still queued. Resetting it, or waiting for the device
+    // to go idle, sticks the decode thread until the process is killed.
+    bool submit_pending = false;
+    // Output written by the pending submit, or -1 for the one-time YUV prepare.
+    int pending_output = -1;
+    double acc_push_ms = 0;
+    double acc_record_ms = 0;
+    double acc_submit_ms = 0;
+    double acc_wait_ms = 0;
+    double last_submit_ms = 0;
+    double last_wait_ms = 0;
+    double acc_wavelet_ms = 0;
+    double acc_color_ms = 0;
+    int acc_frames = 0;
+    VkQueryPool timestamps = VK_NULL_HANDLE;
+    float timestamp_period = 0;
+    uint32_t timestamp_bits = 0;
 
     VkRenderPass render_pass = VK_NULL_HANDLE;
     VkPipeline pipeline = VK_NULL_HANDLE;
@@ -69,6 +94,46 @@ struct PyroGpu {
 
     PFN_vkGetAndroidHardwareBufferPropertiesANDROID get_ahb_props = nullptr;
 };
+
+void log_queue_caps(VkPhysicalDevice physical, const VkQueueFamilyProperties* families, uint32_t family_count, uint32_t decode_family) {
+    uint32_t extension_count = 0;
+    vkEnumerateDeviceExtensionProperties(physical, nullptr, &extension_count, nullptr);
+    bool khr_priority = false;
+    bool ext_priority = false;
+    if (extension_count > 0 && extension_count <= 1024) {
+        auto* extensions = new (std::nothrow) VkExtensionProperties[extension_count];
+        if (extensions &&
+            vkEnumerateDeviceExtensionProperties(physical, nullptr, &extension_count, extensions) == VK_SUCCESS) {
+            for (uint32_t index = 0; index < extension_count; ++index) {
+                if (std::strcmp(extensions[index].extensionName, "VK_KHR_global_priority") == 0) {
+                    khr_priority = true;
+                } else if (std::strcmp(extensions[index].extensionName, "VK_EXT_global_priority") == 0) {
+                    ext_priority = true;
+                }
+            }
+        }
+        delete[] extensions;
+    }
+    __android_log_print(
+        ANDROID_LOG_INFO,
+        "alvr",
+        "PyroWave Vulkan priority extensions: KHR %d, EXT %d",
+        khr_priority ? 1 : 0,
+        ext_priority ? 1 : 0
+    );
+    for (uint32_t index = 0; index < family_count; ++index) {
+        __android_log_print(
+            ANDROID_LOG_INFO,
+            "alvr",
+            "PyroWave queue family %u flags 0x%x count %u timestamp bits %u%s",
+            index,
+            families[index].queueFlags,
+            families[index].queueCount,
+            families[index].timestampValidBits,
+            index == decode_family ? " (decode)" : ""
+        );
+    }
+}
 
 void set_error(char* error, size_t error_len, const char* message) {
     if (error && error_len > 0) {
@@ -132,10 +197,41 @@ bool begin_command(PyroGpu* gpu, char* error, size_t error_len) {
     return true;
 }
 
+void note_submit_finished(PyroGpu* gpu) {
+    gpu->submit_pending = false;
+    if (gpu->pending_output >= 0) {
+        gpu->outputs[gpu->pending_output].released = true;
+        gpu->pending_output = -1;
+    } else {
+        gpu->yuv_ready = true;
+    }
+}
+
+// Returns false when a previous submit is still on the GPU. The command buffer
+// stays pending so the next frame can try again without resetting it.
+bool reclaim_command(PyroGpu* gpu, char* error, size_t error_len) {
+    if (!gpu->submit_pending) {
+        return true;
+    }
+    VkResult result = vkWaitForFences(gpu->device, 1, &gpu->fence, VK_TRUE, 0);
+    if (result == VK_TIMEOUT) {
+        set_error(error, error_len, "decode is still running");
+        return false;
+    }
+    if (result != VK_SUCCESS) {
+        set_error(error, error_len, "vkWaitForFences failed");
+        return false;
+    }
+    vkResetCommandBuffer(gpu->command, 0);
+    note_submit_finished(gpu);
+    return true;
+}
+
 bool submit_and_wait(PyroGpu* gpu, char* error, size_t error_len) {
     VkResult result = vkEndCommandBuffer(gpu->command);
     if (result != VK_SUCCESS) {
         vkResetCommandBuffer(gpu->command, 0);
+        gpu->pending_output = -1;
         set_error(error, error_len, "vkEndCommandBuffer failed");
         return false;
     }
@@ -143,26 +239,43 @@ bool submit_and_wait(PyroGpu* gpu, char* error, size_t error_len) {
     VkSubmitInfo submit = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     submit.commandBufferCount = 1;
     submit.pCommandBuffers = &gpu->command;
+    auto submit_started = std::chrono::steady_clock::now();
     result = vkQueueSubmit(gpu->queue, 1, &submit, gpu->fence);
+    gpu->last_submit_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - submit_started
+    ).count();
     if (result != VK_SUCCESS) {
         vkResetCommandBuffer(gpu->command, 0);
+        gpu->pending_output = -1;
         set_error(error, error_len, "vkQueueSubmit failed");
         return false;
     }
+    gpu->submit_pending = true;
+    auto wait_started = std::chrono::steady_clock::now();
     result = vkWaitForFences(gpu->device, 1, &gpu->fence, VK_TRUE, kTimeoutNs);
-    vkResetCommandBuffer(gpu->command, 0);
+    gpu->last_wait_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - wait_started
+    ).count();
     if (result != VK_SUCCESS) {
-        vkDeviceWaitIdle(gpu->device);
-        set_error(error, error_len, "color pass timed out");
+        // Leave the command buffer queued. vkDeviceWaitIdle never returns when
+        // the queue is blocked, which is the black screen that lasts until the
+        // app process is restarted.
+        set_error(error, error_len, "decode timed out");
         return false;
     }
+    vkResetCommandBuffer(gpu->command, 0);
+    note_submit_finished(gpu);
     return true;
 }
 
 bool prepare_yuv(PyroGpu* gpu, char* error, size_t error_len) {
+    if (!reclaim_command(gpu, error, error_len)) {
+        return false;
+    }
     if (gpu->yuv_ready) {
         return true;
     }
+    gpu->pending_output = -1;
     if (!begin_command(gpu, error, error_len)) {
         return false;
     }
@@ -189,7 +302,6 @@ bool prepare_yuv(PyroGpu* gpu, char* error, size_t error_len) {
     if (!submit_and_wait(gpu, error, error_len)) {
         return false;
     }
-    gpu->yuv_ready = true;
     return true;
 }
 
@@ -495,7 +607,57 @@ bool create_pipeline(PyroGpu* gpu, VkFormat format, char* error, size_t error_le
     return true;
 }
 
-void record_rgb(PyroGpu* gpu, int buffer_index) {
+// The fused final pass samples nothing from the YUV planes. Its render pass
+// expects the hardware buffer in ATTACHMENT_OPTIMAL and leaves it there.
+// Both queue families stay IGNORED. A foreign release deadlocks if GLES never samples.
+void barrier_output_for_wavelet(PyroGpu* gpu, int buffer_index) {
+    OutputTarget* output = &gpu->outputs[buffer_index];
+    if (!output->released) {
+        barrier(
+            gpu->command,
+            output->image,
+            VK_IMAGE_LAYOUT_UNDEFINED,
+            VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+            0,
+            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_QUEUE_FAMILY_IGNORED,
+            VK_QUEUE_FAMILY_IGNORED
+        );
+    } else {
+        barrier(
+            gpu->command,
+            output->image,
+            VK_IMAGE_LAYOUT_GENERAL,
+            VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+            0,
+            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_QUEUE_FAMILY_IGNORED,
+            VK_QUEUE_FAMILY_IGNORED
+        );
+    }
+}
+
+void barrier_output_for_sample(PyroGpu* gpu, int buffer_index) {
+    barrier(
+        gpu->command,
+        gpu->outputs[buffer_index].image,
+        VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+        VK_IMAGE_LAYOUT_GENERAL,
+        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        0,
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+        VK_QUEUE_FAMILY_IGNORED,
+        VK_QUEUE_FAMILY_IGNORED
+    );
+}
+
+// Separate YUV draw. The fused path does not call this. It stays so the pass can be restored.
+[[maybe_unused]] void record_rgb(PyroGpu* gpu, int buffer_index) {
     OutputTarget* output = &gpu->outputs[buffer_index];
 
     VkPipelineStageFlags decode_stage = gpu->fragment
@@ -542,8 +704,8 @@ void record_rgb(PyroGpu* gpu, int buffer_index) {
             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
             VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-            VK_QUEUE_FAMILY_FOREIGN_EXT,
-            gpu->family
+            VK_QUEUE_FAMILY_IGNORED,
+            VK_QUEUE_FAMILY_IGNORED
         );
     }
 
@@ -568,8 +730,8 @@ void record_rgb(PyroGpu* gpu, int buffer_index) {
         0,
         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
         VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-        gpu->family,
-        VK_QUEUE_FAMILY_FOREIGN_EXT
+        VK_QUEUE_FAMILY_IGNORED,
+        VK_QUEUE_FAMILY_IGNORED
     );
     for (Plane& plane : gpu->planes) {
         barrier(
@@ -649,6 +811,9 @@ void pyro_gpu_destroy(void* opaque) {
     if (gpu->fence) {
         vkDestroyFence(gpu->device, gpu->fence, nullptr);
     }
+    if (gpu->timestamps) {
+        vkDestroyQueryPool(gpu->device, gpu->timestamps, nullptr);
+    }
     if (gpu->decoder) {
         pyrowave_decoder_destroy(gpu->decoder);
     }
@@ -684,8 +849,14 @@ void* pyro_gpu_create(
     gpu->width = width;
     gpu->height = height;
 
-    if (pyrowave_create_default_device(&gpu->pyro) != PYROWAVE_SUCCESS) {
-        set_error(error, error_len, "create_default_device failed");
+    // High is granted on this Quest (512). Realtime (1024) was granted too and
+    // did not shorten the fence: the wavelet is ~5.4 ms, and the command buffer
+    // still waits ~6 ms to start. Device creation falls back to medium if the
+    // driver refuses high.
+    if (pyrowave_create_device_by_compat(
+            0, 0, nullptr, nullptr, nullptr, VK_QUEUE_GLOBAL_PRIORITY_HIGH, &gpu->pyro
+        ) != PYROWAVE_SUCCESS) {
+        set_error(error, error_len, "create_device failed");
         pyro_gpu_destroy(gpu);
         return nullptr;
     }
@@ -695,10 +866,10 @@ void* pyro_gpu_create(
         pyro_gpu_destroy(gpu);
         return nullptr;
     }
-    gpu->fragment = pyrowave_decoder_device_prefers_fragment_path(gpu->pyro);
-    gpu->decode_layout = gpu->fragment
-        ? VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL
-        : VK_IMAGE_LAYOUT_GENERAL;
+    // The compute inverse was slower on this Adreno (22.6 ms decode vs 20.1 ms
+    // for the fragment path). Qualcomm's own preference is the fragment iDWT.
+    gpu->fragment = true;
+    gpu->decode_layout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
     gpu->get_ahb_props = reinterpret_cast<PFN_vkGetAndroidHardwareBufferPropertiesANDROID>(
         vkGetDeviceProcAddr(gpu->device, "vkGetAndroidHardwareBufferPropertiesANDROID")
     );
@@ -728,13 +899,18 @@ void* pyro_gpu_create(
         return nullptr;
     }
     vkGetDeviceQueue(gpu->device, gpu->family, 0, &gpu->queue);
+    log_queue_caps(gpu->physical, families, family_count, gpu->family);
+    gpu->timestamp_bits = families[gpu->family].timestampValidBits;
+    VkPhysicalDeviceProperties device_props = {};
+    vkGetPhysicalDeviceProperties(gpu->physical, &device_props);
+    gpu->timestamp_period = device_props.limits.timestampPeriod;
 
     pyrowave_decoder_create_info info = {};
     info.device = gpu->pyro;
     info.width = width;
     info.height = height;
     info.chroma = PYROWAVE_CHROMA_SUBSAMPLING_444;
-    info.fragment_path = gpu->fragment;
+    info.fragment_path = true;
     if (pyrowave_decoder_create(&info, &gpu->decoder) != PYROWAVE_SUCCESS) {
         set_error(error, error_len, "decoder_create failed");
         pyro_gpu_destroy(gpu);
@@ -787,14 +963,23 @@ void* pyro_gpu_create(
         pyro_gpu_destroy(gpu);
         return nullptr;
     }
+    if (gpu->timestamp_bits >= 36 && gpu->timestamp_period > 0.0f) {
+        VkQueryPoolCreateInfo query_info = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+        query_info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        query_info.queryCount = 3;
+        if (vkCreateQueryPool(gpu->device, &query_info, nullptr, &gpu->timestamps) != VK_SUCCESS) {
+            gpu->timestamps = VK_NULL_HANDLE;
+        }
+    }
 
     __android_log_print(
         ANDROID_LOG_INFO,
         "alvr",
-        "PyroWave GPU decoder ready: %dx%d 4:4:4, fragment path %d, one submit",
+        "PyroWave GPU decoder ready: %dx%d 4:4:4, fragment path %d, queue priority %d, fused color 1",
         width,
         height,
-        gpu->fragment ? 1 : 0
+        gpu->fragment ? 1 : 0,
+        (int)pyrowave_device_get_global_priority(gpu->pyro)
     );
     return gpu;
 }
@@ -813,10 +998,15 @@ int pyro_gpu_decode(
         set_error(error, error_len, "decode arguments are invalid");
         return -1;
     }
+    if (!reclaim_command(gpu, error, error_len)) {
+        return -1;
+    }
     if (!prepare_yuv(gpu, error, error_len)) {
         return -1;
     }
 
+    using clock = std::chrono::steady_clock;
+    auto started = clock::now();
     pyrowave_decoder_clear(gpu->decoder);
     for (int index = 0; index < packet_count; ++index) {
         int result = pyrowave_decoder_push_packet(gpu->decoder, packets[index], sizes[index]);
@@ -831,17 +1021,28 @@ int pyro_gpu_decode(
         set_error(error, error_len, "frame is missing packets");
         return -1;
     }
+    auto pushed = clock::now();
 
     if (!begin_command(gpu, error, error_len)) {
         return -1;
     }
-
-    // PyroWave records the inverse wavelet into this buffer and does not submit it.
-    // The color pass is appended below, so both run as one queue submission.
-    pyrowave_gpu_buffers planes = {};
-    for (int index = 0; index < 3; ++index) {
-        planes.planes[index] = gpu->pyro_views[index];
+    if (gpu->timestamps) {
+        vkCmdResetQueryPool(gpu->command, gpu->timestamps, 0, 3);
+        vkCmdWriteTimestamp(gpu->command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, gpu->timestamps, 0);
     }
+
+    // The final fragment pass writes this buffer. It must already be ATTACHMENT_OPTIMAL,
+    // which is the layout Granite's render pass uses for a non-GENERAL target.
+    barrier_output_for_wavelet(gpu, buffer_index);
+    pyrowave_gpu_buffers planes = {};
+    planes.planes[0].image = gpu->outputs[buffer_index].image;
+    planes.planes[0].width = (uint32_t)gpu->width;
+    planes.planes[0].height = (uint32_t)gpu->height;
+    planes.planes[0].image_format = VK_FORMAT_R8G8B8A8_UNORM;
+    planes.planes[0].view_format = VK_FORMAT_R8G8B8A8_UNORM;
+    planes.planes[0].aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+    planes.planes[0].swizzle = VK_COMPONENT_SWIZZLE_IDENTITY;
+    planes.planes[0].layout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
     pyrowave_device_set_command_buffer(gpu->pyro, gpu->command);
     pyrowave_result decoded = pyrowave_decoder_decode_gpu_buffer(gpu->decoder, nullptr, nullptr, &planes);
     pyrowave_device_set_command_buffer(gpu->pyro, VK_NULL_HANDLE);
@@ -851,13 +1052,77 @@ int pyro_gpu_decode(
         set_error(error, error_len, "decode_gpu_buffer failed");
         return -1;
     }
+    if (gpu->timestamps) {
+        vkCmdWriteTimestamp(gpu->command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, gpu->timestamps, 1);
+    }
 
-    record_rgb(gpu, buffer_index);
+    // Hand the buffer to GLES in GENERAL. The CPU fence is the only acquire.
+    barrier_output_for_sample(gpu, buffer_index);
+    if (gpu->timestamps) {
+        vkCmdWriteTimestamp(gpu->command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, gpu->timestamps, 2);
+    }
+    auto recorded = clock::now();
+    gpu->pending_output = buffer_index;
     if (!submit_and_wait(gpu, error, error_len)) {
-        gpu->yuv_ready = false;
         return -1;
     }
-    gpu->outputs[buffer_index].released = true;
+
+    auto millis = [](clock::duration span) {
+        return std::chrono::duration<double, std::milli>(span).count();
+    };
+    gpu->acc_push_ms += millis(pushed - started);
+    gpu->acc_record_ms += millis(recorded - pushed);
+    gpu->acc_submit_ms += gpu->last_submit_ms;
+    gpu->acc_wait_ms += gpu->last_wait_ms;
+    if (gpu->timestamps) {
+        uint64_t samples[3] = {};
+        VkResult stamped = vkGetQueryPoolResults(
+            gpu->device,
+            gpu->timestamps,
+            0,
+            3,
+            sizeof(samples),
+            samples,
+            sizeof(uint64_t),
+            VK_QUERY_RESULT_64_BIT
+        );
+        uint64_t mask = gpu->timestamp_bits >= 64
+            ? ~uint64_t{0}
+            : (uint64_t{1} << gpu->timestamp_bits) - 1;
+        if (stamped == VK_SUCCESS) {
+            uint64_t start = samples[0] & mask;
+            uint64_t wavelet_end = samples[1] & mask;
+            uint64_t color_end = samples[2] & mask;
+            double wavelet_ms = double(wavelet_end - start) * double(gpu->timestamp_period) / 1.0e6;
+            double color_ms = double(color_end - wavelet_end) * double(gpu->timestamp_period) / 1.0e6;
+            if (wavelet_ms >= 0.0 && wavelet_ms < 100.0 && color_ms >= 0.0 && color_ms < 100.0) {
+                gpu->acc_wavelet_ms += wavelet_ms;
+                gpu->acc_color_ms += color_ms;
+            }
+        }
+    }
+    gpu->acc_frames += 1;
+    if (gpu->acc_frames >= 120) {
+        double frames = gpu->acc_frames;
+        __android_log_print(
+            ANDROID_LOG_INFO,
+            "alvr",
+            "PyroWave decode split: push %.2f ms, record %.2f ms, submit %.2f ms, fence %.2f ms, wavelet %.2f ms, color %.2f ms",
+            gpu->acc_push_ms / frames,
+            gpu->acc_record_ms / frames,
+            gpu->acc_submit_ms / frames,
+            gpu->acc_wait_ms / frames,
+            gpu->acc_wavelet_ms / frames,
+            gpu->acc_color_ms / frames
+        );
+        gpu->acc_push_ms = 0;
+        gpu->acc_record_ms = 0;
+        gpu->acc_submit_ms = 0;
+        gpu->acc_wait_ms = 0;
+        gpu->acc_wavelet_ms = 0;
+        gpu->acc_color_ms = 0;
+        gpu->acc_frames = 0;
+    }
     return 0;
 }
 

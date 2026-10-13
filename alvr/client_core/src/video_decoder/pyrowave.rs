@@ -27,7 +27,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-const POOL: usize = 3;
+const POOL: usize = 4;
+// Frames handed to GLES stay reserved for this many presents. The compositor
+// can still be sampling the previous image after the render thread has moved on.
+const SAMPLED_HOLD: usize = 2;
 const CHROMA_444: i32 = 1;
 
 struct GpuDecoder(*mut c_void);
@@ -71,7 +74,8 @@ unsafe impl Send for SharedBuffer {}
 struct Frames {
     buffers: Vec<SharedBuffer>,
     ready: VecDeque<(Duration, usize)>,
-    displayed: Option<usize>,
+    // Newest at the back. These indices must not be decoded into again yet.
+    sampled: VecDeque<usize>,
 }
 
 struct Job {
@@ -91,11 +95,21 @@ impl DecoderSink {
         if payload.is_empty() || !self.running.load(Ordering::Relaxed) {
             return false;
         }
+        // Keep one allocation. A 1000 Mbps frame is about 1.4 MB, and this copy
+        // sits inside the measured decode interval.
+        let mut buffer = {
+            let mut queue = self.queue.lock();
+            let buffer = queue.pop_front().map(|job| job.payload).unwrap_or_default();
+            queue.clear();
+            buffer
+        };
+        buffer.clear();
+        buffer.extend_from_slice(payload);
         let mut queue = self.queue.lock();
         queue.clear();
         queue.push_back(Job {
             timestamp,
-            payload: payload.to_vec(),
+            payload: buffer,
         });
         self.notify.notify_one();
         true
@@ -142,7 +156,10 @@ impl DecoderSource {
 fn take_ready(frames: &mut Frames) -> Option<(Duration, *mut c_void)> {
     let (timestamp, index) = frames.ready.pop_back()?;
     frames.ready.clear();
-    frames.displayed = Some(index);
+    frames.sampled.push_back(index);
+    while frames.sampled.len() > SAMPLED_HOLD {
+        frames.sampled.pop_front();
+    }
     let ptr = frames.buffers[index].buffer.as_ptr().cast::<c_void>();
     Some((timestamp, ptr))
 }
@@ -157,7 +174,7 @@ pub fn create(
     let frames = Arc::new(Mutex::new(Frames {
         buffers: Vec::new(),
         ready: VecDeque::new(),
-        displayed: None,
+        sampled: VecDeque::new(),
     }));
     let ready_notify = Arc::new(Condvar::new());
 
@@ -313,7 +330,14 @@ fn allocate_buffers(width: i32, height: i32) -> Result<Vec<SharedBuffer>> {
     let mut last_error = None;
     for usage in usages {
         match allocate_pool(width, height, usage) {
-            Ok(buffers) => return Ok(buffers),
+            Ok(buffers) => {
+                info!(
+                    "PyroWave allocated {} hardware buffers, cpu write {}",
+                    buffers.len(),
+                    usage.contains(HardwareBufferUsage::CPU_WRITE_OFTEN)
+                );
+                return Ok(buffers);
+            }
             Err(error) => last_error = Some(error),
         }
     }
@@ -371,7 +395,7 @@ fn decode_one(
     }
 
     let mut frames = frames.lock();
-    if frames.displayed == Some(index) || frames.ready.iter().any(|frame| frame.1 == index) {
+    if frames.sampled.contains(&index) || frames.ready.iter().any(|frame| frame.1 == index) {
         bail!("hardware buffer {index} was reused while it was still queued");
     }
     frames.ready.push_back((job.timestamp, index));
@@ -384,7 +408,7 @@ fn decode_one(
 
 fn free_buffer(frames: &Frames) -> Option<usize> {
     (0..frames.buffers.len()).find(|index| {
-        frames.displayed != Some(*index) && frames.ready.iter().all(|frame| frame.1 != *index)
+        !frames.sampled.contains(index) && frames.ready.iter().all(|frame| frame.1 != *index)
     })
 }
 

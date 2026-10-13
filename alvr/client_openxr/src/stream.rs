@@ -97,6 +97,9 @@ pub struct StreamContext {
     renderer: StreamRenderer,
     decoder: Option<(VideoDecoderConfig, VideoDecoderSource)>,
     use_custom_reprojection: bool,
+    // Redrawn when a new decode misses the vsync, so a dropped frame does not
+    // present an untouched swapchain image. Null until the first decode.
+    last_hardware_buffer: *mut std::ffi::c_void,
 }
 
 impl StreamContext {
@@ -246,6 +249,7 @@ impl StreamContext {
             target_view_resolution,
             renderer,
             decoder: None,
+            last_hardware_buffer: ptr::null_mut(),
         };
 
         this.update_reference_space();
@@ -329,6 +333,7 @@ impl StreamContext {
                 }
             });
             self.decoder = Some((config, source));
+            self.last_hardware_buffer = ptr::null_mut();
 
             self.core_context.set_decoder_input_callback(Box::new(
                 move |timestamp, buffer| -> bool { sink.push_nal(timestamp, buffer) },
@@ -367,12 +372,13 @@ impl StreamContext {
                 }
 
                 // Keep displaying new images even when their metadata is unavailable.
+                self.last_hardware_buffer = buffer_ptr;
                 (timestamp, self.last_good_video_frame_metadata, buffer_ptr)
             } else {
                 (
                     vsync_time,
                     self.last_good_video_frame_metadata,
-                    ptr::null_mut(),
+                    self.last_hardware_buffer,
                 )
             };
         let view_params = frame_metadata.view_params;
