@@ -114,17 +114,37 @@ impl Drop for DecoderSink {
 
 pub struct DecoderSource {
     frames: Arc<Mutex<Frames>>,
+    notify: Arc<Condvar>,
 }
 
 impl DecoderSource {
     pub fn dequeue_frame(&mut self) -> Option<(Duration, *mut c_void)> {
         let mut frames = self.frames.lock();
-        let (timestamp, index) = frames.ready.pop_back()?;
-        frames.ready.clear();
-        frames.displayed = Some(index);
-        let ptr = frames.buffers[index].buffer.as_ptr().cast::<c_void>();
-        Some((timestamp, ptr))
+        take_ready(&mut frames)
     }
+
+    /// Sleep until the decode thread publishes a frame or `timeout` elapses.
+    pub fn wait_frame(&mut self, timeout: Duration) -> Option<(Duration, *mut c_void)> {
+        let deadline = Instant::now() + timeout;
+        let mut frames = self.frames.lock();
+        loop {
+            if let Some(frame) = take_ready(&mut frames) {
+                return Some(frame);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            self.notify.wait_until(&mut frames, deadline);
+        }
+    }
+}
+
+fn take_ready(frames: &mut Frames) -> Option<(Duration, *mut c_void)> {
+    let (timestamp, index) = frames.ready.pop_back()?;
+    frames.ready.clear();
+    frames.displayed = Some(index);
+    let ptr = frames.buffers[index].buffer.as_ptr().cast::<c_void>();
+    Some((timestamp, ptr))
 }
 
 pub fn create(
@@ -139,13 +159,25 @@ pub fn create(
         ready: VecDeque::new(),
         displayed: None,
     }));
+    let ready_notify = Arc::new(Condvar::new());
 
     let thread = thread::spawn({
         let queue = Arc::clone(&queue);
         let notify = Arc::clone(&notify);
         let running = Arc::clone(&running);
         let frames = Arc::clone(&frames);
-        move || decode_loop(config, report_frame_decoded, queue, notify, running, frames)
+        let ready_notify = Arc::clone(&ready_notify);
+        move || {
+            decode_loop(
+                config,
+                report_frame_decoded,
+                queue,
+                notify,
+                running,
+                frames,
+                ready_notify,
+            )
+        }
     });
 
     (
@@ -155,7 +187,10 @@ pub fn create(
             running,
             thread: Some(thread),
         },
-        DecoderSource { frames },
+        DecoderSource {
+            frames,
+            notify: ready_notify,
+        },
     )
 }
 
@@ -166,7 +201,9 @@ fn decode_loop(
     notify: Arc<Condvar>,
     running: Arc<AtomicBool>,
     frames: Arc<Mutex<Frames>>,
+    ready_notify: Arc<Condvar>,
 ) {
+    crate::raise_thread_priority();
     let (width, height) = match parse_config(&config.config_buffer) {
         Ok(size) => size,
         Err(error) => {
@@ -228,7 +265,7 @@ fn decode_loop(
         };
 
         let started = Instant::now();
-        match decode_one(&gpu, &frames, &job) {
+        match decode_one(&gpu, &frames, &ready_notify, &job) {
             Ok(()) => {
                 decode_time += started.elapsed();
                 decoded_frames += 1;
@@ -303,7 +340,12 @@ fn allocate_pool(width: i32, height: i32, usage: HardwareBufferUsage) -> Result<
     Ok(buffers)
 }
 
-fn decode_one(gpu: &GpuDecoder, frames: &Mutex<Frames>, job: &Job) -> Result<()> {
+fn decode_one(
+    gpu: &GpuDecoder,
+    frames: &Mutex<Frames>,
+    ready_notify: &Condvar,
+    job: &Job,
+) -> Result<()> {
     let packets = split_packets(&job.payload)?;
     let pointers: Vec<*const u8> = packets.iter().map(|packet| packet.as_ptr()).collect();
     let sizes: Vec<usize> = packets.iter().map(|packet| packet.len()).collect();
@@ -336,6 +378,7 @@ fn decode_one(gpu: &GpuDecoder, frames: &Mutex<Frames>, job: &Job) -> Result<()>
     while frames.ready.len() > 1 {
         frames.ready.pop_front();
     }
+    ready_notify.notify_one();
     Ok(())
 }
 

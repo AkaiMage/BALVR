@@ -231,6 +231,7 @@ dependencies = [
  "app_dirs2",
  "cc",
  "env_logger",
+ "libc",
  "mdns-sd",
  "naga 25.0.1",
  "ndk",

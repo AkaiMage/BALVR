@@ -5,6 +5,7 @@
 #include "alvr_server/Utils.h"
 #include "alvr_server/bindings.h"
 
+#include <cstring>
 #include <dxgi1_2.h>
 #include <vector>
 
@@ -73,6 +74,8 @@ void VideoEncoderPyrowave::Initialize() {
 
     pyrowave_device pyroDevice = nullptr;
     const auto* luid = reinterpret_cast<const pyrowave_luid*>(&adapterDesc.AdapterLuid);
+    // Realtime asks the wavelet to jump ahead of the game's graphics work. Granite
+    // drops to high, then medium, when the driver rejects the priority.
     check_pyrowave(
         pyrowave_create_device_by_compat(
             0,
@@ -80,7 +83,7 @@ void VideoEncoderPyrowave::Initialize() {
             nullptr,
             nullptr,
             luid,
-            VK_QUEUE_GLOBAL_PRIORITY_MEDIUM,
+            VK_QUEUE_GLOBAL_PRIORITY_REALTIME,
             &pyroDevice
         ),
         "create_device_by_compat"
@@ -88,6 +91,8 @@ void VideoEncoderPyrowave::Initialize() {
     m_device = pyroDevice;
     // The compositor's D3D11 work owns the graphics engine. The wavelet encode runs
     // on async compute so the next frame can composite while this one encodes.
+    // A realtime or high request already selects that queue. Set it again so a
+    // medium fallback still leaves the graphics engine to the compositor.
     // Granite uses the graphics queue when the device has no compute queue.
     check_pyrowave(
         pyrowave_device_set_queue_type(pyroDevice, VK_QUEUE_COMPUTE_BIT), "set_queue_type"
@@ -182,7 +187,26 @@ void VideoEncoderPyrowave::Initialize() {
     );
     m_configSent = true;
 
-    Info("PyroWave encoder ready: %dx%d 4:4:4, async compute\n", m_width, m_height);
+    const char* priority = "medium";
+    switch (pyrowave_device_get_global_priority(pyroDevice)) {
+    case VK_QUEUE_GLOBAL_PRIORITY_REALTIME:
+        priority = "realtime";
+        break;
+    case VK_QUEUE_GLOBAL_PRIORITY_HIGH:
+        priority = "high";
+        break;
+    case VK_QUEUE_GLOBAL_PRIORITY_LOW:
+        priority = "low";
+        break;
+    default:
+        break;
+    }
+    Info(
+        "PyroWave encoder ready: %dx%d 4:4:4, async compute, queue priority %s\n",
+        m_width,
+        m_height,
+        priority
+    );
 }
 
 void VideoEncoderPyrowave::Shutdown() {
@@ -328,6 +352,38 @@ void VideoEncoderPyrowave::Transmit(
     );
     if (packetCount == 0) {
         Warn("PyroWave produced no packets\n");
+        return;
+    }
+
+    // The rate-control budget is also the packet boundary, so the frame is one
+    // packet. Write that packet straight into the send buffer, after the 4-byte
+    // size the client uses to split packets.
+    if (packetCount == 1) {
+        if (m_framed.size() < 4 + targetBytes) {
+            m_framed.resize(4 + targetBytes);
+        }
+        pyrowave_packet packet = {};
+        size_t writtenPackets = 0;
+        check_pyrowave(
+            pyrowave_encoder_packetize(
+                (pyrowave_encoder)m_encoder,
+                &packet,
+                targetBytes,
+                &writtenPackets,
+                m_framed.data() + 4,
+                targetBytes
+            ),
+            "packetize"
+        );
+        if (writtenPackets != 1 || packet.offset + packet.size > targetBytes) {
+            throw MakeException("PyroWave packet exceeds bitstream buffer");
+        }
+        if (packet.offset != 0) {
+            memmove(m_framed.data() + 4, m_framed.data() + 4 + packet.offset, packet.size);
+        }
+        uint32_t size = (uint32_t)packet.size;
+        memcpy(m_framed.data(), &size, sizeof(size));
+        VideoSend(targetTimestampNs, m_framed.data(), (int)(sizeof(size) + packet.size), true);
         return;
     }
 

@@ -351,13 +351,9 @@ impl StreamContext {
             + Duration::from_secs_f32(
                 frame_interval.as_secs_f32() * DECODER_MAX_TIMEOUT_MULTIPLIER,
             );
-        let mut frame_result = None;
-        if let Some((_, source)) = &mut self.decoder {
-            while frame_result.is_none() && Instant::now() < frame_poll_deadline {
-                frame_result = source.get_frame();
-                thread::sleep(Duration::from_micros(500));
-            }
-        }
+        let frame_result = self.decoder.as_mut().and_then(|(_, source)| {
+            source.wait_frame(frame_poll_deadline.saturating_duration_since(Instant::now()))
+        });
 
         let (timestamp, frame_metadata, buffer_ptr) =
             if let Some((timestamp, buffer_ptr)) = frame_result {

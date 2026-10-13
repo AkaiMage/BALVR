@@ -39,6 +39,17 @@ use storage::Config;
 
 pub use logging_backend::init_logging;
 
+/// Ask the scheduler to run this thread ahead of ordinary app work.
+/// Decode and video receive sit on the motion-to-photon path.
+#[cfg(target_os = "android")]
+pub(crate) fn raise_thread_priority() {
+    unsafe {
+        let tid = libc::gettid();
+        // Android THREAD_PRIORITY_AUDIO. Urgent-display is only -8.
+        let _ = libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, -16);
+    }
+}
+
 pub enum ClientCoreEvent {
     UpdateHudMessage(String),
     StreamingStarted(Box<ClientStreamConfig>),

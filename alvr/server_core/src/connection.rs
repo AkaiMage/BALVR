@@ -38,7 +38,10 @@ use std::{
     hash::{Hash, Hasher},
     net::{IpAddr, Ipv4Addr},
     process::Command,
-    sync::{Arc, mpsc::RecvTimeoutError},
+    sync::{
+        Arc,
+        mpsc::{RecvTimeoutError, TryRecvError},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -560,6 +563,35 @@ fn try_connect(
     Ok(())
 }
 
+fn raise_video_send_priority() {
+    // The encode thread hands the frame off and goes back to the next wavelet.
+    // This thread is what actually puts the bytes on the wire.
+    #[cfg(windows)]
+    unsafe {
+        unsafe extern "system" {
+            fn GetCurrentThread() -> *mut core::ffi::c_void;
+            fn SetThreadPriority(thread: *mut core::ffi::c_void, priority: i32) -> i32;
+        }
+        const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    }
+}
+
+fn send_video_packet(
+    ctx: &ConnectionContext,
+    video_sender: &mut alvr_sockets::StreamSender<VideoPacketHeader>,
+    mut packet: VideoPacket,
+) {
+    ctx.tracking_manager
+        .read()
+        .unrecenter_view_params(&mut packet.header.global_view_params);
+
+    // todo: use get_buffer and make encoder write to socket buffers directly to avoid copy
+    video_sender
+        .send_header_with_payload(&packet.header, &packet.payload)
+        .ok();
+}
+
 fn connection_pipeline(
     ctx: Arc<ConnectionContext>,
     lifecycle_state: Arc<RwLock<LifecycleState>>,
@@ -952,24 +984,37 @@ fn connection_pipeline(
         let ctx = Arc::clone(&ctx);
         let client_hostname = client_hostname.clone();
         move || {
+            raise_video_send_priority();
             while is_streaming(&client_hostname) {
-                let VideoPacket {
-                    mut header,
-                    payload,
-                } = match video_channel_receiver.recv_timeout(STREAMING_RECV_TIMEOUT) {
+                let mut packet = match video_channel_receiver.recv_timeout(STREAMING_RECV_TIMEOUT) {
                     Ok(packet) => packet,
                     Err(RecvTimeoutError::Timeout) => continue,
                     Err(RecvTimeoutError::Disconnected) => return,
                 };
 
-                ctx.tracking_manager
-                    .read()
-                    .unrecenter_view_params(&mut header.global_view_params);
-
-                // todo: use get_buffer and make encoder write to socket buffers directly to avoid copy
-                video_sender
-                    .send_header_with_payload(&header, &payload)
-                    .ok();
+                // Intra frames do not depend on each other. PyroWave marks every
+                // frame as one. If a newer intra frame is already queued, the
+                // bytes still in this queue would only delay it on the wire.
+                let mut skipped = 0u32;
+                while packet.header.is_idr {
+                    match video_channel_receiver.try_recv() {
+                        Ok(newer) if newer.header.is_idr => {
+                            skipped += 1;
+                            packet = newer;
+                        }
+                        Ok(newer) => {
+                            send_video_packet(&ctx, &mut video_sender, packet);
+                            packet = newer;
+                            break;
+                        }
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => return,
+                    }
+                }
+                if skipped > 0 {
+                    debug!("Skipped {skipped} queued intra frame(s) already replaced");
+                }
+                send_video_packet(&ctx, &mut video_sender, packet);
             }
         }
     });
