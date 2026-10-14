@@ -42,6 +42,9 @@ void VideoEncoderPyrowave::Initialize() {
     if (m_width <= 0 || m_height <= 0) {
         throw MakeException("PyroWave resolution %dx%d is not positive", m_width, m_height);
     }
+    if ((m_width % 2) != 0 || (m_height % 2) != 0) {
+        throw MakeException("PyroWave 4:2:0 resolution %dx%d must be even", m_width, m_height);
+    }
     if (Settings_Instance()->m_enableHdr) {
         throw MakeException("PyroWave does not encode HDR frames");
     }
@@ -102,7 +105,9 @@ void VideoEncoderPyrowave::Initialize() {
     encoderInfo.device = pyroDevice;
     encoderInfo.width = m_width;
     encoderInfo.height = m_height;
-    encoderInfo.chroma = PYROWAVE_CHROMA_SUBSAMPLING_444;
+    // Full-size luma, half-size Cb and Cr. The Quest fused RGBA target rejects
+    // this mode, so the client expands the three planes after the wavelet.
+    encoderInfo.chroma = PYROWAVE_CHROMA_SUBSAMPLING_420;
     pyrowave_encoder encoder = nullptr;
     check_pyrowave(pyrowave_encoder_create(&encoderInfo, &encoder), "encoder_create");
     m_encoder = encoder;
@@ -179,7 +184,7 @@ void VideoEncoderPyrowave::Initialize() {
         uint32_t width;
         uint32_t height;
         uint32_t chroma;
-    } streamConfig = { { 'P', 'W', 'V', '1' }, (uint32_t)m_width, (uint32_t)m_height, 1 };
+    } streamConfig = { { 'P', 'W', 'V', '1' }, (uint32_t)m_width, (uint32_t)m_height, 0 };
     SetVideoConfigNals(
         reinterpret_cast<const unsigned char*>(&streamConfig),
         (int)sizeof(streamConfig),
@@ -202,7 +207,7 @@ void VideoEncoderPyrowave::Initialize() {
         break;
     }
     Info(
-        "PyroWave encoder ready: %dx%d 4:4:4, async compute, queue priority %s\n",
+        "PyroWave encoder ready: %dx%d 4:2:0, async compute, queue priority %s\n",
         m_width,
         m_height,
         priority

@@ -44,6 +44,7 @@ fn compile_pyrowave_gpu() {
 
 fn yuv_shader_header() -> String {
     // Full-range BT.709, chroma midpoint 128/255. Gamma-encoded RGB, matching the encoder scaler.
+    // Cb and Cr are 4:2:0: one sample covers a 2x2 block of luma texels.
     let source = r#"
 @group(0) @binding(0) var y_plane: texture_2d<f32>;
 @group(0) @binding(1) var cb_plane: texture_2d<f32>;
@@ -69,9 +70,10 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
 @fragment
 fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let texel = vec2<i32>(position.xy);
+    let chroma = vec2<i32>(texel.x / 2, texel.y / 2);
     let y = textureLoad(y_plane, texel, 0).r;
-    let cb = textureLoad(cb_plane, texel, 0).r - (128.0 / 255.0);
-    let cr = textureLoad(cr_plane, texel, 0).r - (128.0 / 255.0);
+    let cb = textureLoad(cb_plane, chroma, 0).r - (128.0 / 255.0);
+    let cr = textureLoad(cr_plane, chroma, 0).r - (128.0 / 255.0);
     let kr = 0.2126;
     let kg = 0.7152;
     let kb = 0.0722;
@@ -101,17 +103,80 @@ fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let words = naga::back::spv::write_vec(&module, &info, &options, None)
         .unwrap_or_else(|error| panic!("yuv spirv: {error:?}"));
 
-    let mut header = String::from("// Generated from the YUV to RGB shader in build.rs.\n");
-    header.push_str("static const uint32_t yuv_shader_spv[] = {\n");
-    for word in &words {
+    let mut header = String::from("// Generated from the YUV to RGB shaders in build.rs.\n");
+    emit_spirv(&mut header, "yuv_shader_spv", &words);
+    emit_spirv(
+        &mut header,
+        "color_compute_spv",
+        &spirv_words(color_compute_source()),
+    );
+    header
+}
+
+fn color_compute_source() -> &'static str {
+    // Same full-range BT.709 conversion as the fragment shader. The compute
+    // iDWT cannot store fused RGBA, so this pass writes the hardware buffer.
+    r#"
+@group(0) @binding(0) var y_plane: texture_2d<f32>;
+@group(0) @binding(1) var cb_plane: texture_2d<f32>;
+@group(0) @binding(2) var cr_plane: texture_2d<f32>;
+@group(0) @binding(3) var rgba_out: texture_storage_2d<rgba8unorm, write>;
+
+@compute @workgroup_size(8, 8)
+fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let size = textureDimensions(y_plane);
+    if (gid.x >= size.x || gid.y >= size.y) {
+        return;
+    }
+    let texel = vec2<i32>(i32(gid.x), i32(gid.y));
+    let y = textureLoad(y_plane, texel, 0).r;
+    let cb = textureLoad(cb_plane, texel, 0).r - (128.0 / 255.0);
+    let cr = textureLoad(cr_plane, texel, 0).r - (128.0 / 255.0);
+    let kr = 0.2126;
+    let kg = 0.7152;
+    let kb = 0.0722;
+    let red = y + cr * (2.0 * (1.0 - kr));
+    let blue = y + cb * (2.0 * (1.0 - kb));
+    let green = (y - kr * red - kb * blue) / kg;
+    textureStore(
+        rgba_out,
+        texel,
+        vec4<f32>(clamp(red, 0.0, 1.0), clamp(green, 0.0, 1.0), clamp(blue, 0.0, 1.0), 1.0),
+    );
+}
+"#
+}
+
+fn spirv_words(source: &str) -> Vec<u32> {
+    let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|error| {
+        panic!("wgsl: {error:?}");
+    });
+    let mut validator = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    );
+    let info = validator
+        .validate(&module)
+        .unwrap_or_else(|error| panic!("spirv validate: {error:?}"));
+    let mut options = naga::back::spv::Options::default();
+    options.lang_version = (1, 0);
+    options
+        .flags
+        .remove(naga::back::spv::WriterFlags::ADJUST_COORDINATE_SPACE);
+    naga::back::spv::write_vec(&module, &info, &options, None)
+        .unwrap_or_else(|error| panic!("spirv: {error:?}"))
+}
+
+fn emit_spirv(header: &mut String, name: &str, words: &[u32]) {
+    header.push_str(&format!("static const uint32_t {name}[] = {{\n"));
+    for word in words {
         header.push_str(&format!("    {word:#010x},\n"));
     }
     header.push_str("};\n");
     header.push_str(&format!(
-        "static const uint32_t yuv_shader_spv_words = {};\n",
+        "static const uint32_t {name}_words = {};\n",
         words.len()
     ));
-    header
 }
 
 fn link_pyrowave() {

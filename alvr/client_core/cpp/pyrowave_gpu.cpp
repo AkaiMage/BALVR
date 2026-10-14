@@ -1,8 +1,11 @@
 // GPU PyroWave decode for the Quest.
 //
-// The final inverse-wavelet pass writes RGBA into the AHardwareBuffer, so the
-// separate BT.709 draw is not recorded. GLES samples that buffer after the
-// submit fence. Nothing is read back to the CPU.
+// 4:4:4 fragment: the final inverse-wavelet pass writes RGBA into the
+// AHardwareBuffer. That fused target rejects 4:2:0. 4:2:0 fragment writes a
+// full-size Y plane and half-size Cb/Cr planes, then record_rgb expands them
+// into the same buffer. The compute path's iDWT writes three R8 planes, then
+// a compute conversion writes that buffer. GLES samples it after the submit
+// fence. Nothing is read back to the CPU.
 //
 // Queue-family ownership stays with this device. A release to
 // VK_QUEUE_FAMILY_IGNORED deadlocks the next acquire when a decoded frame is
@@ -57,6 +60,7 @@ struct PyroGpu {
     bool fragment = false;
     int width = 0;
     int height = 0;
+    int chroma = PYROWAVE_CHROMA_SUBSAMPLING_444;
     VkImageLayout decode_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     bool yuv_ready = false;
 
@@ -307,11 +311,19 @@ bool prepare_yuv(PyroGpu* gpu, char* error, size_t error_len) {
     return true;
 }
 
-bool create_plane(PyroGpu* gpu, Plane* plane, pyrowave_image_view* pyro_view, char* error, size_t error_len) {
+bool create_plane(
+    PyroGpu* gpu,
+    Plane* plane,
+    pyrowave_image_view* pyro_view,
+    int plane_width,
+    int plane_height,
+    char* error,
+    size_t error_len
+) {
     VkImageCreateInfo image_info = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
     image_info.imageType = VK_IMAGE_TYPE_2D;
     image_info.format = VK_FORMAT_R8_UNORM;
-    image_info.extent = { (uint32_t)gpu->width, (uint32_t)gpu->height, 1 };
+    image_info.extent = { (uint32_t)plane_width, (uint32_t)plane_height, 1 };
     image_info.mipLevels = 1;
     image_info.arrayLayers = 1;
     image_info.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -360,8 +372,8 @@ bool create_plane(PyroGpu* gpu, Plane* plane, pyrowave_image_view* pyro_view, ch
 
     *pyro_view = {};
     pyro_view->image = plane->image;
-    pyro_view->width = (uint32_t)gpu->width;
-    pyro_view->height = (uint32_t)gpu->height;
+    pyro_view->width = (uint32_t)plane_width;
+    pyro_view->height = (uint32_t)plane_height;
     pyro_view->image_format = VK_FORMAT_R8_UNORM;
     pyro_view->view_format = VK_FORMAT_R8_UNORM;
     pyro_view->aspect = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -386,8 +398,16 @@ bool import_buffer(PyroGpu* gpu, OutputTarget* output, VkFormat* format, char* e
         set_error(error, error_len, "AHardwareBuffer is not RGBA8");
         return false;
     }
-    if ((format_props.formatFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) == 0) {
-        set_error(error, error_len, "AHardwareBuffer cannot be a color attachment");
+    const bool storage = !gpu->fragment;
+    const VkFormatFeatureFlags needed = storage
+        ? VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT
+        : VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+    if ((format_props.formatFeatures & needed) == 0) {
+        set_error(
+            error,
+            error_len,
+            storage ? "AHardwareBuffer cannot be a storage image" : "AHardwareBuffer cannot be a color attachment"
+        );
         return false;
     }
     *format = format_props.format;
@@ -403,11 +423,18 @@ bool import_buffer(PyroGpu* gpu, OutputTarget* output, VkFormat* format, char* e
     image_info.arrayLayers = 1;
     image_info.samples = VK_SAMPLE_COUNT_1_BIT;
     image_info.tiling = VK_IMAGE_TILING_OPTIMAL;
-    image_info.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    image_info.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+    image_info.usage |= storage
+        ? VK_IMAGE_USAGE_STORAGE_BIT
+        : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     image_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     image_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (vkCreateImage(gpu->device, &image_info, nullptr, &output->image) != VK_SUCCESS) {
-        set_error(error, error_len, "AHardwareBuffer image import failed");
+        set_error(
+            error,
+            error_len,
+            storage ? "AHardwareBuffer cannot be a storage image" : "AHardwareBuffer image import failed"
+        );
         return false;
     }
 
@@ -609,20 +636,21 @@ bool create_pipeline(PyroGpu* gpu, VkFormat format, char* error, size_t error_le
     return true;
 }
 
-// The fused final pass samples nothing from the YUV planes. Its render pass
-// expects the hardware buffer in ATTACHMENT_OPTIMAL and leaves it there.
-// Both queue families stay IGNORED. A foreign release deadlocks if GLES never samples.
+// The hardware buffer stays in this queue family. A foreign release deadlocks
+// if GLES never samples. Fragment writes need ATTACHMENT_OPTIMAL. The compute
+// conversion writes the same buffer as a storage image in GENERAL.
 void barrier_output_for_wavelet(PyroGpu* gpu, int buffer_index) {
     OutputTarget* output = &gpu->outputs[buffer_index];
-    if (!output->released) {
+    const bool fresh = !output->released;
+    if (gpu->fragment) {
         barrier(
             gpu->command,
             output->image,
-            VK_IMAGE_LAYOUT_UNDEFINED,
+            fresh ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL,
             VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
             0,
             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            fresh ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
             VK_QUEUE_FAMILY_IGNORED,
             VK_QUEUE_FAMILY_IGNORED
@@ -631,12 +659,12 @@ void barrier_output_for_wavelet(PyroGpu* gpu, int buffer_index) {
         barrier(
             gpu->command,
             output->image,
+            fresh ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL,
             VK_IMAGE_LAYOUT_GENERAL,
-            VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
             0,
-            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-            VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_ACCESS_SHADER_WRITE_BIT,
+            fresh ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             VK_QUEUE_FAMILY_IGNORED,
             VK_QUEUE_FAMILY_IGNORED
         );
@@ -644,22 +672,101 @@ void barrier_output_for_wavelet(PyroGpu* gpu, int buffer_index) {
 }
 
 void barrier_output_for_sample(PyroGpu* gpu, int buffer_index) {
-    barrier(
-        gpu->command,
-        gpu->outputs[buffer_index].image,
-        VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
-        VK_IMAGE_LAYOUT_GENERAL,
-        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-        0,
-        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-        VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-        VK_QUEUE_FAMILY_IGNORED,
-        VK_QUEUE_FAMILY_IGNORED
-    );
+    if (gpu->fragment) {
+        barrier(
+            gpu->command,
+            gpu->outputs[buffer_index].image,
+            VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+            VK_IMAGE_LAYOUT_GENERAL,
+            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            0,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+            VK_QUEUE_FAMILY_IGNORED,
+            VK_QUEUE_FAMILY_IGNORED
+        );
+    } else {
+        barrier(
+            gpu->command,
+            gpu->outputs[buffer_index].image,
+            VK_IMAGE_LAYOUT_GENERAL,
+            VK_IMAGE_LAYOUT_GENERAL,
+            VK_ACCESS_SHADER_WRITE_BIT,
+            0,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+            VK_QUEUE_FAMILY_IGNORED,
+            VK_QUEUE_FAMILY_IGNORED
+        );
+    }
 }
 
-// Separate YUV draw. The fused path does not call this. It stays so the pass can be restored.
-[[maybe_unused]] void record_rgb(PyroGpu* gpu, int buffer_index) {
+void barrier_planes_for_color(PyroGpu* gpu, VkAccessFlags src_access, VkAccessFlags dst_access) {
+    for (Plane& plane : gpu->planes) {
+        barrier(
+            gpu->command,
+            plane.image,
+            VK_IMAGE_LAYOUT_GENERAL,
+            VK_IMAGE_LAYOUT_GENERAL,
+            src_access,
+            dst_access,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_QUEUE_FAMILY_IGNORED,
+            VK_QUEUE_FAMILY_IGNORED
+        );
+    }
+}
+
+// Samples the three R8 planes and stores RGBA. Recorded into the decode
+// command buffer so the graphics queue is not involved.
+void record_compute_color(PyroGpu* gpu, int buffer_index) {
+    barrier_planes_for_color(gpu, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+    barrier_output_for_wavelet(gpu, buffer_index);
+
+    VkDescriptorImageInfo infos[4] = {};
+    VkWriteDescriptorSet writes[4] = {};
+    for (int index = 0; index < 3; ++index) {
+        infos[index].imageView = gpu->planes[index].view;
+        infos[index].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        writes[index].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[index].dstSet = gpu->descriptor_set;
+        writes[index].dstBinding = (uint32_t)index;
+        writes[index].descriptorCount = 1;
+        writes[index].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        writes[index].pImageInfo = &infos[index];
+    }
+    infos[3].imageView = gpu->outputs[buffer_index].view;
+    infos[3].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    writes[3].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[3].dstSet = gpu->descriptor_set;
+    writes[3].dstBinding = 3;
+    writes[3].descriptorCount = 1;
+    writes[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    writes[3].pImageInfo = &infos[3];
+    vkUpdateDescriptorSets(gpu->device, 4, writes, 0, nullptr);
+
+    vkCmdBindPipeline(gpu->command, VK_PIPELINE_BIND_POINT_COMPUTE, gpu->pipeline);
+    vkCmdBindDescriptorSets(
+        gpu->command,
+        VK_PIPELINE_BIND_POINT_COMPUTE,
+        gpu->pipeline_layout,
+        0,
+        1,
+        &gpu->descriptor_set,
+        0,
+        nullptr
+    );
+    uint32_t groups_x = ((uint32_t)gpu->width + 7u) / 8u;
+    uint32_t groups_y = ((uint32_t)gpu->height + 7u) / 8u;
+    vkCmdDispatch(gpu->command, groups_x, groups_y, 1);
+
+    barrier_planes_for_color(gpu, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+}
+
+// Expand full-size Y and half-size Cb/Cr into the RGBA hardware buffer.
+// The fused wavelet cannot take that 4:2:0 target.
+void record_rgb(PyroGpu* gpu, int buffer_index) {
     OutputTarget* output = &gpu->outputs[buffer_index];
 
     VkPipelineStageFlags decode_stage = gpu->fragment
@@ -750,6 +857,214 @@ void barrier_output_for_sample(PyroGpu* gpu, int buffer_index) {
         );
     }
 
+}
+
+bool create_compute_color(PyroGpu* gpu, char* error, size_t error_len) {
+    VkDescriptorSetLayoutBinding bindings[4] = {};
+    for (int index = 0; index < 3; ++index) {
+        bindings[index].binding = (uint32_t)index;
+        bindings[index].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        bindings[index].descriptorCount = 1;
+        bindings[index].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    bindings[3].binding = 3;
+    bindings[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    bindings[3].descriptorCount = 1;
+    bindings[3].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+
+    VkDescriptorSetLayoutCreateInfo set_info = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+    set_info.bindingCount = 4;
+    set_info.pBindings = bindings;
+    if (vkCreateDescriptorSetLayout(gpu->device, &set_info, nullptr, &gpu->set_layout) != VK_SUCCESS) {
+        set_error(error, error_len, "compute descriptor set layout failed");
+        return false;
+    }
+
+    VkPipelineLayoutCreateInfo layout_info = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+    layout_info.setLayoutCount = 1;
+    layout_info.pSetLayouts = &gpu->set_layout;
+    if (vkCreatePipelineLayout(gpu->device, &layout_info, nullptr, &gpu->pipeline_layout) != VK_SUCCESS) {
+        set_error(error, error_len, "compute pipeline layout failed");
+        return false;
+    }
+
+    VkShaderModuleCreateInfo shader_info = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+    shader_info.codeSize = color_compute_spv_words * sizeof(uint32_t);
+    shader_info.pCode = color_compute_spv;
+    if (vkCreateShaderModule(gpu->device, &shader_info, nullptr, &gpu->shader) != VK_SUCCESS) {
+        set_error(error, error_len, "compute color shader failed");
+        return false;
+    }
+
+    VkPipelineShaderStageCreateInfo stage = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO };
+    stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    stage.module = gpu->shader;
+    stage.pName = "cs_main";
+    VkComputePipelineCreateInfo pipeline_info = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+    pipeline_info.stage = stage;
+    pipeline_info.layout = gpu->pipeline_layout;
+    if (vkCreateComputePipelines(gpu->device, VK_NULL_HANDLE, 1, &pipeline_info, nullptr, &gpu->pipeline) != VK_SUCCESS) {
+        set_error(error, error_len, "compute color pipeline failed");
+        return false;
+    }
+
+    VkDescriptorPoolSize pool_sizes[2] = {
+        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 3 },
+        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1 },
+    };
+    VkDescriptorPoolCreateInfo pool_info = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+    pool_info.maxSets = 1;
+    pool_info.poolSizeCount = 2;
+    pool_info.pPoolSizes = pool_sizes;
+    if (vkCreateDescriptorPool(gpu->device, &pool_info, nullptr, &gpu->descriptor_pool) != VK_SUCCESS) {
+        set_error(error, error_len, "compute descriptor pool failed");
+        return false;
+    }
+    VkDescriptorSetAllocateInfo allocate = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    allocate.descriptorPool = gpu->descriptor_pool;
+    allocate.descriptorSetCount = 1;
+    allocate.pSetLayouts = &gpu->set_layout;
+    if (vkAllocateDescriptorSets(gpu->device, &allocate, &gpu->descriptor_set) != VK_SUCCESS) {
+        set_error(error, error_len, "compute descriptor set failed");
+        return false;
+    }
+    return true;
+}
+
+void release_output_vulkan(PyroGpu* gpu, OutputTarget* output) {
+    if (output->framebuffer) {
+        vkDestroyFramebuffer(gpu->device, output->framebuffer, nullptr);
+        output->framebuffer = VK_NULL_HANDLE;
+    }
+    if (output->view) {
+        vkDestroyImageView(gpu->device, output->view, nullptr);
+        output->view = VK_NULL_HANDLE;
+    }
+    if (output->image) {
+        vkDestroyImage(gpu->device, output->image, nullptr);
+        output->image = VK_NULL_HANDLE;
+    }
+    if (output->memory) {
+        vkFreeMemory(gpu->device, output->memory, nullptr);
+        output->memory = VK_NULL_HANDLE;
+    }
+    output->released = false;
+}
+
+// Drops a failed compute attempt so the fragment path can import the same buffers.
+void release_decode_attempt(PyroGpu* gpu) {
+    if (gpu->pipeline) {
+        vkDestroyPipeline(gpu->device, gpu->pipeline, nullptr);
+        gpu->pipeline = VK_NULL_HANDLE;
+    }
+    if (gpu->pipeline_layout) {
+        vkDestroyPipelineLayout(gpu->device, gpu->pipeline_layout, nullptr);
+        gpu->pipeline_layout = VK_NULL_HANDLE;
+    }
+    if (gpu->descriptor_pool) {
+        vkDestroyDescriptorPool(gpu->device, gpu->descriptor_pool, nullptr);
+        gpu->descriptor_pool = VK_NULL_HANDLE;
+        gpu->descriptor_set = VK_NULL_HANDLE;
+    }
+    if (gpu->set_layout) {
+        vkDestroyDescriptorSetLayout(gpu->device, gpu->set_layout, nullptr);
+        gpu->set_layout = VK_NULL_HANDLE;
+    }
+    if (gpu->shader) {
+        vkDestroyShaderModule(gpu->device, gpu->shader, nullptr);
+        gpu->shader = VK_NULL_HANDLE;
+    }
+    if (gpu->render_pass) {
+        vkDestroyRenderPass(gpu->device, gpu->render_pass, nullptr);
+        gpu->render_pass = VK_NULL_HANDLE;
+    }
+    for (OutputTarget& output : gpu->outputs) {
+        release_output_vulkan(gpu, &output);
+    }
+    for (Plane& plane : gpu->planes) {
+        if (plane.view) {
+            vkDestroyImageView(gpu->device, plane.view, nullptr);
+            plane.view = VK_NULL_HANDLE;
+        }
+        if (plane.image) {
+            vkDestroyImage(gpu->device, plane.image, nullptr);
+            plane.image = VK_NULL_HANDLE;
+        }
+        if (plane.memory) {
+            vkFreeMemory(gpu->device, plane.memory, nullptr);
+            plane.memory = VK_NULL_HANDLE;
+        }
+    }
+    if (gpu->decoder) {
+        pyrowave_decoder_destroy(gpu->decoder);
+        gpu->decoder = nullptr;
+    }
+    gpu->yuv_ready = false;
+}
+
+bool bind_queue(PyroGpu* gpu, bool fragment, uint32_t family, char* error, size_t error_len) {
+    VkQueueFlagBits flags = fragment ? VK_QUEUE_GRAPHICS_BIT : VK_QUEUE_COMPUTE_BIT;
+    if (pyrowave_device_set_queue_type(gpu->pyro, flags) != PYROWAVE_SUCCESS) {
+        set_error(error, error_len, fragment ? "graphics queue selection failed" : "compute queue selection failed");
+        return false;
+    }
+    gpu->fragment = fragment;
+    gpu->family = family;
+    gpu->decode_layout = fragment ? VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+    gpu->queue = VK_NULL_HANDLE;
+    vkGetDeviceQueue(gpu->device, family, 0, &gpu->queue);
+    if (gpu->queue == VK_NULL_HANDLE) {
+        set_error(error, error_len, "vkGetDeviceQueue failed");
+        return false;
+    }
+    return true;
+}
+
+bool assemble_decoder(
+    PyroGpu* gpu,
+    void* const* buffers,
+    int buffer_count,
+    char* error,
+    size_t error_len
+) {
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    gpu->output_count = buffer_count;
+    for (int index = 0; index < buffer_count; ++index) {
+        gpu->outputs[index].buffer = static_cast<AHardwareBuffer*>(buffers[index]);
+        VkFormat imported = VK_FORMAT_UNDEFINED;
+        if (!import_buffer(gpu, &gpu->outputs[index], &imported, error, error_len)) {
+            return false;
+        }
+        format = imported;
+    }
+
+    pyrowave_decoder_create_info info = {};
+    info.device = gpu->pyro;
+    info.width = gpu->width;
+    info.height = gpu->height;
+    info.chroma = static_cast<pyrowave_chroma_subsampling>(gpu->chroma);
+    info.fragment_path = gpu->fragment;
+    if (pyrowave_decoder_create(&info, &gpu->decoder) != PYROWAVE_SUCCESS) {
+        set_error(error, error_len, "decoder_create failed");
+        return false;
+    }
+    for (int index = 0; index < 3; ++index) {
+        int plane_width = gpu->width;
+        int plane_height = gpu->height;
+        if (index != 0 && gpu->chroma == PYROWAVE_CHROMA_SUBSAMPLING_420) {
+            plane_width /= 2;
+            plane_height /= 2;
+        }
+        if (!create_plane(
+                gpu, &gpu->planes[index], &gpu->pyro_views[index], plane_width, plane_height, error, error_len
+            )) {
+            return false;
+        }
+    }
+    if (gpu->fragment) {
+        return create_pipeline(gpu, format, error, error_len);
+    }
+    return create_compute_color(gpu, error, error_len);
 }
 
 } // namespace
@@ -845,8 +1160,17 @@ void* pyro_gpu_create(
     char* error,
     size_t error_len
 ) {
-    if (width <= 0 || height <= 0 || chroma != PYROWAVE_CHROMA_SUBSAMPLING_444) {
-        set_error(error, error_len, "GPU decode requires a positive 4:4:4 frame");
+    if (width <= 0 || height <= 0) {
+        set_error(error, error_len, "GPU decode requires a positive frame");
+        return nullptr;
+    }
+    if (chroma == PYROWAVE_CHROMA_SUBSAMPLING_420) {
+        if ((width % 2) != 0 || (height % 2) != 0) {
+            set_error(error, error_len, "4:2:0 decode requires even width and height");
+            return nullptr;
+        }
+    } else if (chroma != PYROWAVE_CHROMA_SUBSAMPLING_444) {
+        set_error(error, error_len, "GPU decode chroma is not 4:2:0 or 4:4:4");
         return nullptr;
     }
     if (buffer_count <= 0 || buffer_count > kMaxBuffers) {
@@ -861,6 +1185,7 @@ void* pyro_gpu_create(
     }
     gpu->width = width;
     gpu->height = height;
+    gpu->chroma = chroma;
 
     // High is granted on this Quest (512). Realtime (1024) was granted too and
     // did not shorten the fence: the wavelet is ~5.4 ms, and the command buffer
@@ -874,15 +1199,6 @@ void* pyro_gpu_create(
         return nullptr;
     }
     pyrowave_device_get_vk_device_handles(gpu->pyro, nullptr, &gpu->physical, &gpu->device);
-    if (pyrowave_device_set_queue_type(gpu->pyro, VK_QUEUE_GRAPHICS_BIT) != PYROWAVE_SUCCESS) {
-        set_error(error, error_len, "graphics queue selection failed");
-        pyro_gpu_destroy(gpu);
-        return nullptr;
-    }
-    // The compute inverse was slower on this Adreno (22.6 ms decode vs 20.1 ms
-    // for the fragment path). Qualcomm's own preference is the fragment iDWT.
-    gpu->fragment = true;
-    gpu->decode_layout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
     gpu->get_ahb_props = reinterpret_cast<PFN_vkGetAndroidHardwareBufferPropertiesANDROID>(
         vkGetDeviceProcAddr(gpu->device, "vkGetAndroidHardwareBufferPropertiesANDROID")
     );
@@ -899,59 +1215,96 @@ void* pyro_gpu_create(
         family_count = 8;
     }
     vkGetPhysicalDeviceQueueFamilyProperties(gpu->physical, &family_count, families);
-    gpu->family = UINT32_MAX;
+    uint32_t graphics_family = UINT32_MAX;
+    uint32_t compute_family = UINT32_MAX;
     for (uint32_t index = 0; index < family_count; ++index) {
-        if (families[index].queueFlags & VK_QUEUE_GRAPHICS_BIT) {
-            gpu->family = index;
-            break;
+        VkQueueFlags flags = families[index].queueFlags;
+        if ((flags & VK_QUEUE_GRAPHICS_BIT) && graphics_family == UINT32_MAX) {
+            graphics_family = index;
+        }
+        if ((flags & VK_QUEUE_COMPUTE_BIT) && !(flags & VK_QUEUE_GRAPHICS_BIT) && compute_family == UINT32_MAX) {
+            compute_family = index;
         }
     }
-    if (gpu->family == UINT32_MAX) {
+    if (graphics_family == UINT32_MAX) {
         set_error(error, error_len, "no graphics queue");
         pyro_gpu_destroy(gpu);
         return nullptr;
     }
-    vkGetDeviceQueue(gpu->device, gpu->family, 0, &gpu->queue);
+
+    // Shader throughput still prefers fragment on this Adreno. That preference
+    // does not veto an async compute queue: the measured wait is the graphics
+    // queue sitting behind the compositor, not the wavelet itself.
+    bool prefers_fragment = pyrowave_decoder_device_prefers_fragment_path(gpu->pyro);
+    __android_log_print(
+        ANDROID_LOG_INFO,
+        "alvr",
+        "PyroWave device prefers fragment path: %d",
+        prefers_fragment ? 1 : 0
+    );
+
+    // The compute color shader still samples chroma at full resolution. 4:2:0
+    // stays on the fragment path, which expands half-size Cb/Cr in record_rgb.
+    bool assembled = false;
+    if (gpu->chroma != PYROWAVE_CHROMA_SUBSAMPLING_420 &&
+        compute_family != UINT32_MAX &&
+        bind_queue(gpu, false, compute_family, error, error_len) &&
+        assemble_decoder(gpu, buffers, buffer_count, error, error_len)) {
+        assembled = true;
+        __android_log_print(
+            ANDROID_LOG_INFO,
+            "alvr",
+            "PyroWave decode queue: async compute family %u",
+            compute_family
+        );
+    } else if (compute_family != UINT32_MAX) {
+        __android_log_print(
+            ANDROID_LOG_WARN,
+            "alvr",
+            "PyroWave async compute setup failed (%s); using the fragment path",
+            error && error[0] ? error : "unknown"
+        );
+        release_decode_attempt(gpu);
+    }
+    if (!assembled) {
+        // No graphics-less compute family, or the hardware buffer cannot be a
+        // storage image. Stay on the fragment path.
+        //
+        // A phase gate (record on the decode thread, then wait up to 12 ms for
+        // the OpenXR render thread before vkQueueSubmit) was measured on this
+        // Quest 3 and removed. 45 windows of 120 frames: fence mean 11.07 ms
+        // (baseline 17.87), wavelet 6.92 (baseline 6.67), wait-before-wavelet
+        // 4.15 (baseline 11.20). bench_latency decode mean rose to 28.74 ms
+        // from 24.5 and total to 92.0 ms from 81.5, because that wait sits
+        // inside the decode interval. Do not put it back.
+        //
+        // A double-buffered submit was measured and removed. Record N+1 while
+        // N's fence was pending; submit N+1 if the render-thread ping arrived
+        // during that fence, otherwise as soon as the fence signaled. 81 windows
+        // of 120 frames: ping during fence 278, immediate 9442 (2.9%). Fence mean
+        // 20.42 ms (baseline 17.87), wavelet 7.03 (baseline 6.67),
+        // wait-before-wavelet 13.38 (baseline 11.20). At 920 Mbps, bench_latency
+        // decode mean was 35.6 ms (24.5 at ~650 Mbps, 25.2 at ~930 Mbps) and
+        // total 102.5. The next ping lands after this fence, so the overlap does
+        // not fire. Do not put it back.
+        if (!bind_queue(gpu, true, graphics_family, error, error_len) ||
+            !assemble_decoder(gpu, buffers, buffer_count, error, error_len)) {
+            pyro_gpu_destroy(gpu);
+            return nullptr;
+        }
+        __android_log_print(
+            ANDROID_LOG_INFO,
+            "alvr",
+            "PyroWave decode queue: fragment graphics family %u, phase gate off",
+            graphics_family
+        );
+    }
+
     log_queue_caps(gpu->physical, families, family_count, gpu->family);
     gpu->timestamp_bits = families[gpu->family].timestampValidBits;
     VkPhysicalDeviceProperties device_props = {};
     vkGetPhysicalDeviceProperties(gpu->physical, &device_props);
     gpu->timestamp_period = device_props.limits.timestampPeriod;
-
-    pyrowave_decoder_create_info info = {};
-    info.device = gpu->pyro;
-    info.width = width;
-    info.height = height;
-    info.chroma = PYROWAVE_CHROMA_SUBSAMPLING_444;
-    info.fragment_path = true;
-    if (pyrowave_decoder_create(&info, &gpu->decoder) != PYROWAVE_SUCCESS) {
-        set_error(error, error_len, "decoder_create failed");
-        pyro_gpu_destroy(gpu);
-        return nullptr;
-    }
-
-    for (int index = 0; index < 3; ++index) {
-        if (!create_plane(gpu, &gpu->planes[index], &gpu->pyro_views[index], error, error_len)) {
-            pyro_gpu_destroy(gpu);
-            return nullptr;
-        }
-    }
-
-    VkFormat format = VK_FORMAT_UNDEFINED;
-    gpu->output_count = buffer_count;
-    for (int index = 0; index < buffer_count; ++index) {
-        gpu->outputs[index].buffer = static_cast<AHardwareBuffer*>(buffers[index]);
-        VkFormat imported = VK_FORMAT_UNDEFINED;
-        if (!import_buffer(gpu, &gpu->outputs[index], &imported, error, error_len)) {
-            pyro_gpu_destroy(gpu);
-            return nullptr;
-        }
-        format = imported;
-    }
-    if (!create_pipeline(gpu, format, error, error_len)) {
-        pyro_gpu_destroy(gpu);
-        return nullptr;
-    }
 
     VkCommandPoolCreateInfo pool_info = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
     pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -988,11 +1341,14 @@ void* pyro_gpu_create(
     __android_log_print(
         ANDROID_LOG_INFO,
         "alvr",
-        "PyroWave GPU decoder ready: %dx%d 4:4:4, fragment path %d, queue priority %d, fused color 1",
+        "PyroWave GPU decoder ready: %dx%d %s, %s path, family %u, phase gate off, queue priority %d, fused color %d",
         width,
         height,
-        gpu->fragment ? 1 : 0,
-        (int)pyrowave_device_get_global_priority(gpu->pyro)
+        gpu->chroma == PYROWAVE_CHROMA_SUBSAMPLING_420 ? "4:2:0" : "4:4:4",
+        gpu->fragment ? "fragment" : "compute",
+        gpu->family,
+        (int)pyrowave_device_get_global_priority(gpu->pyro),
+        gpu->fragment && gpu->chroma == PYROWAVE_CHROMA_SUBSAMPLING_444 ? 1 : 0
     );
     return gpu;
 }
@@ -1044,18 +1400,28 @@ int pyro_gpu_decode(
         vkCmdWriteTimestamp(gpu->command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, gpu->timestamps, 0);
     }
 
-    // The final fragment pass writes this buffer. It must already be ATTACHMENT_OPTIMAL,
-    // which is the layout Granite's render pass uses for a non-GENERAL target.
-    barrier_output_for_wavelet(gpu, buffer_index);
     pyrowave_gpu_buffers planes = {};
-    planes.planes[0].image = gpu->outputs[buffer_index].image;
-    planes.planes[0].width = (uint32_t)gpu->width;
-    planes.planes[0].height = (uint32_t)gpu->height;
-    planes.planes[0].image_format = VK_FORMAT_R8G8B8A8_UNORM;
-    planes.planes[0].view_format = VK_FORMAT_R8G8B8A8_UNORM;
-    planes.planes[0].aspect = VK_IMAGE_ASPECT_COLOR_BIT;
-    planes.planes[0].swizzle = VK_COMPONENT_SWIZZLE_IDENTITY;
-    planes.planes[0].layout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
+    const bool fused = gpu->fragment && gpu->chroma == PYROWAVE_CHROMA_SUBSAMPLING_444;
+    if (fused) {
+        // The final fragment pass writes this buffer. It must already be ATTACHMENT_OPTIMAL,
+        // which is the layout Granite's render pass uses for a non-GENERAL target.
+        barrier_output_for_wavelet(gpu, buffer_index);
+        planes.planes[0].image = gpu->outputs[buffer_index].image;
+        planes.planes[0].width = (uint32_t)gpu->width;
+        planes.planes[0].height = (uint32_t)gpu->height;
+        planes.planes[0].image_format = VK_FORMAT_R8G8B8A8_UNORM;
+        planes.planes[0].view_format = VK_FORMAT_R8G8B8A8_UNORM;
+        planes.planes[0].aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+        planes.planes[0].swizzle = VK_COMPONENT_SWIZZLE_IDENTITY;
+        planes.planes[0].layout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
+    } else {
+        // Fragment 4:2:0 writes these as color attachments (Cb and Cr are half
+        // resolution) and record_rgb expands them. Compute writes them as
+        // storage images and record_compute_color expands them.
+        for (int plane = 0; plane < 3; ++plane) {
+            planes.planes[plane] = gpu->pyro_views[plane];
+        }
+    }
     pyrowave_device_set_command_buffer(gpu->pyro, gpu->command);
     pyrowave_result decoded = pyrowave_decoder_decode_gpu_buffer(gpu->decoder, nullptr, nullptr, &planes);
     pyrowave_device_set_command_buffer(gpu->pyro, VK_NULL_HANDLE);
@@ -1068,9 +1434,18 @@ int pyro_gpu_decode(
     if (gpu->timestamps) {
         vkCmdWriteTimestamp(gpu->command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, gpu->timestamps, 1);
     }
+    if (gpu->fragment && gpu->chroma == PYROWAVE_CHROMA_SUBSAMPLING_420) {
+        // record_rgb leaves the hardware buffer in GENERAL for GLES.
+        record_rgb(gpu, buffer_index);
+    } else if (!gpu->fragment) {
+        record_compute_color(gpu, buffer_index);
+    }
 
     // Hand the buffer to GLES in GENERAL. The CPU fence is the only acquire.
-    barrier_output_for_sample(gpu, buffer_index);
+    // record_rgb already did this transition.
+    if (fused || !gpu->fragment) {
+        barrier_output_for_sample(gpu, buffer_index);
+    }
     if (gpu->timestamps) {
         vkCmdWriteTimestamp(gpu->command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, gpu->timestamps, 2);
     }

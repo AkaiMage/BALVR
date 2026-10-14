@@ -3,8 +3,9 @@
 //! The server sends one intra frame per ALVR video packet: a 16-byte `PWV1`
 //! config, then each frame as repeated `u32le` size + PyroWave packet bytes.
 //! Decode stays on one thread. The inverse wavelet and the BT.709 full-range
-//! YUV 4:4:4 to RGB conversion run on the GPU in one submission. The result is
-//! written into an `AHardwareBuffer` the GLES staging pass samples.
+//! YUV to RGB conversion run on the GPU in one submission. 4:4:4 writes RGBA
+//! in the wavelet. 4:2:0 writes full-size brightness and half-size color, then
+//! expands that into the `AHardwareBuffer` the GLES staging pass samples.
 
 use super::VideoDecoderConfig;
 use alvr_common::{
@@ -31,6 +32,7 @@ const POOL: usize = 4;
 // Frames handed to GLES stay reserved for this many presents. The compositor
 // can still be sampling the previous image after the render thread has moved on.
 const SAMPLED_HOLD: usize = 2;
+const CHROMA_420: i32 = 0;
 const CHROMA_444: i32 = 1;
 
 struct GpuDecoder(*mut c_void);
@@ -223,7 +225,7 @@ fn decode_loop(
     ready_notify: Arc<Condvar>,
 ) {
     crate::raise_thread_priority();
-    let (width, height) = match parse_config(&config.config_buffer) {
+    let (width, height, chroma) = match parse_config(&config.config_buffer) {
         Ok(size) => size,
         Err(error) => {
             error!("PyroWave config rejected: {error:#}");
@@ -249,7 +251,7 @@ fn decode_loop(
         pyro_gpu_create(
             width,
             height,
-            CHROMA_444,
+            chroma,
             pointers.as_ptr(),
             pointers.len() as i32,
             error_bytes.as_mut_ptr(),
@@ -301,7 +303,7 @@ fn decode_loop(
     }
 }
 
-fn parse_config(buffer: &[u8]) -> Result<(i32, i32)> {
+fn parse_config(buffer: &[u8]) -> Result<(i32, i32, i32)> {
     if buffer.len() < 16 {
         bail!("config is {} bytes, expected 16", buffer.len());
     }
@@ -311,24 +313,31 @@ fn parse_config(buffer: &[u8]) -> Result<(i32, i32)> {
     let width = u32::from_le_bytes(buffer[4..8].try_into().unwrap());
     let height = u32::from_le_bytes(buffer[8..12].try_into().unwrap());
     let chroma = u32::from_le_bytes(buffer[12..16].try_into().unwrap());
-    if chroma != CHROMA_444 as u32 {
-        bail!("chroma mode {chroma} is not 4:4:4");
+    if chroma != CHROMA_420 as u32 && chroma != CHROMA_444 as u32 {
+        bail!("chroma mode {chroma} is not 4:2:0 or 4:4:4");
     }
     if width == 0 || height == 0 {
         bail!("resolution {width}x{height} is not positive");
     }
-    Ok((width as i32, height as i32))
+    if chroma == CHROMA_420 as u32 && (width % 2 != 0 || height % 2 != 0) {
+        bail!("4:2:0 resolution {width}x{height} must be even");
+    }
+    Ok((width as i32, height as i32, chroma as i32))
 }
 
 fn allocate_buffers(width: i32, height: i32) -> Result<Vec<SharedBuffer>> {
-    let usages = [
-        HardwareBufferUsage::GPU_SAMPLED_IMAGE
-            | HardwareBufferUsage::GPU_COLOR_OUTPUT
-            | HardwareBufferUsage::GPU_FRAMEBUFFER,
-        HardwareBufferUsage::CPU_WRITE_OFTEN
-            | HardwareBufferUsage::GPU_SAMPLED_IMAGE
-            | HardwareBufferUsage::GPU_COLOR_OUTPUT,
-    ];
+    let sampled = HardwareBufferUsage::GPU_SAMPLED_IMAGE
+        | HardwareBufferUsage::GPU_COLOR_OUTPUT
+        | HardwareBufferUsage::GPU_FRAMEBUFFER;
+    let cpu_write = HardwareBufferUsage::CPU_WRITE_OFTEN
+        | HardwareBufferUsage::GPU_SAMPLED_IMAGE
+        | HardwareBufferUsage::GPU_COLOR_OUTPUT;
+    // GPU_DATA_BUFFER is an SSBO usage and requires AHARDWAREBUFFER_FORMAT_BLOB.
+    // On RGBA8 the Quest allocator returns status 1, and the ndk wrapper treats
+    // that as unreachable and kills the decode thread. Vulkan STORAGE_BIT is
+    // requested only when the compute path writes this image, and a missing
+    // storage feature falls back to the fragment path.
+    let usages = [sampled, cpu_write];
     let mut last_error = None;
     for usage in usages {
         match allocate_pool(width, height, usage) {
@@ -336,7 +345,7 @@ fn allocate_buffers(width: i32, height: i32) -> Result<Vec<SharedBuffer>> {
                 info!(
                     "PyroWave allocated {} hardware buffers, cpu write {}",
                     buffers.len(),
-                    usage.contains(HardwareBufferUsage::CPU_WRITE_OFTEN)
+                    usage.contains(HardwareBufferUsage::CPU_WRITE_OFTEN),
                 );
                 return Ok(buffers);
             }
