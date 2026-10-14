@@ -1,0 +1,305 @@
+//! Per-user OpenXR runtime registration and the compositor process.
+//!
+//! Games discover the runtime through `%LOCALAPPDATA%\openxr\1\active_runtime.json`. An optional
+//! elevated install also sets `HKLM\SOFTWARE\Khronos\OpenXR\1` `ActiveRuntime` for older loaders.
+
+use alvr_common::{error, info};
+use alvr_filesystem as afs;
+use serde_json::json;
+use std::{
+    ffi::OsStr,
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    thread,
+    time::Duration,
+};
+use sysinfo::{ProcessesToUpdate, System};
+
+const RUNTIME_NAME: &str = "ALVR";
+const PREVIOUS_SUFFIX: &str = "active_runtime.json.alvr-previous";
+const HKLM_KEY: &str = r"HKLM\SOFTWARE\Khronos\OpenXR\1";
+const HKLM_KEY_WOW64: &str = r"HKLM\SOFTWARE\WOW6432Node\Khronos\OpenXR\1";
+
+fn active_runtime_path() -> Option<PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA")?;
+    Some(
+        PathBuf::from(local)
+            .join("openxr")
+            .join("1")
+            .join("active_runtime.json"),
+    )
+}
+
+fn runtime_dll(layout: &afs::Layout) -> PathBuf {
+    layout
+        .executables_dir
+        .join(afs::dynlib_fname("alvr_xr_runtime"))
+}
+
+fn manifest_json(dll: &Path) -> String {
+    serde_json::to_string_pretty(&json!({
+        "file_format_version": "1.0.0",
+        "runtime": {
+            "library_path": dll,
+            "name": RUNTIME_NAME
+        }
+    }))
+    .unwrap_or_else(|_| "{}".to_owned())
+}
+
+fn is_alvr_manifest(text: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("runtime")
+                .and_then(|runtime| runtime.get("name"))
+                .and_then(|name| name.as_str())
+                .map(|name| name == RUNTIME_NAME)
+        })
+        .unwrap_or(false)
+}
+
+/// Writes the per-user active runtime, keeping the previous file so SteamVR can be restored.
+pub fn install_user_runtime(layout: &afs::Layout) -> bool {
+    let Some(active) = active_runtime_path() else {
+        error!("LOCALAPPDATA is unset; the OpenXR runtime was not registered");
+        return false;
+    };
+    if let Some(parent) = active.parent()
+        && let Err(error) = fs::create_dir_all(parent)
+    {
+        error!("Failed to create {}: {error}", parent.display());
+        return false;
+    }
+
+    let dll = runtime_dll(layout);
+    let manifest = manifest_json(&dll);
+    let shared = layout.executables_dir.join("alvr_xr_runtime.json");
+    if let Err(error) = fs::write(&shared, &manifest) {
+        error!("Failed to write {}: {error}", shared.display());
+    }
+
+    if let Ok(existing) = fs::read_to_string(&active)
+        && !is_alvr_manifest(&existing)
+        && let Some(parent) = active.parent()
+    {
+        let backup = parent.join(PREVIOUS_SUFFIX);
+        if let Err(error) = fs::write(&backup, existing) {
+            error!("Failed to save the previous OpenXR runtime: {error}");
+        }
+    }
+
+    match fs::write(&active, manifest) {
+        Ok(()) => {
+            info!("Registered ALVR as the per-user OpenXR runtime");
+            true
+        }
+        Err(error) => {
+            error!("Failed to write {}: {error}", active.display());
+            false
+        }
+    }
+}
+
+/// Puts back the runtime that was active before ALVR, if one was saved.
+pub fn restore_previous_runtime() {
+    let Some(active) = active_runtime_path() else {
+        return;
+    };
+    let Some(parent) = active.parent() else {
+        return;
+    };
+    let backup = parent.join(PREVIOUS_SUFFIX);
+    if backup.exists() {
+        if active.exists() {
+            fs::remove_file(&active).ok();
+        }
+        match fs::rename(&backup, &active) {
+            Ok(()) => info!("Restored the previous OpenXR runtime"),
+            Err(error) => error!("Failed to restore the previous OpenXR runtime: {error}"),
+        }
+    } else if fs::read_to_string(&active)
+        .ok()
+        .is_some_and(|text| is_alvr_manifest(&text))
+    {
+        fs::remove_file(&active).ok();
+    }
+}
+
+pub fn compositor_running() -> bool {
+    System::new_all()
+        .processes_by_name(OsStr::new(&afs::exec_fname("alvr_xr_compositor")))
+        .count()
+        != 0
+}
+
+pub fn stop_compositor() {
+    let mut system = System::new_all();
+    for process in system.processes_by_name(OsStr::new(&afs::exec_fname("alvr_xr_compositor"))) {
+        info!("Stopping ALVR OpenXR compositor");
+        process.kill();
+    }
+    system.refresh_processes(ProcessesToUpdate::All, true);
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_secs(3) && compositor_running() {
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+pub fn launch_compositor(layout: &afs::Layout) {
+    if compositor_running() {
+        info!("ALVR OpenXR compositor is already running");
+        return;
+    }
+    let exe = layout
+        .executables_dir
+        .join(afs::exec_fname("alvr_xr_compositor"));
+    match Command::new(&exe).spawn() {
+        Ok(mut child) => {
+            thread::spawn(move || {
+                child.wait().ok();
+            });
+            info!("Started {}", exe.display());
+        }
+        Err(error) => error!("Failed to start {}: {error}", exe.display()),
+    }
+}
+
+/// Stops SteamVR, registers the per-user runtime, and starts the compositor.
+pub fn launch_openxr(layout: &afs::Layout) {
+    #[cfg(not(windows))]
+    {
+        let _ = layout;
+        error!("The ALVR OpenXR runtime is implemented for Windows.");
+    }
+    #[cfg(windows)]
+    {
+        crate::steamvr_launcher::maybe_kill_steamvr();
+        install_user_runtime(layout);
+        launch_compositor(layout);
+    }
+}
+
+fn reg_query_active_runtime() -> Option<String> {
+    let output = Command::new("reg")
+        .args(["query", HKLM_KEY, "/v", "ActiveRuntime"])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("ActiveRuntime") {
+            let mut parts = rest.split_whitespace();
+            parts.next(); // REG_SZ
+            let path = parts.collect::<Vec<_>>().join(" ");
+            if !path.is_empty() {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+fn reg_add(key: &str, value: &str) -> bool {
+    Command::new("reg")
+        .args([
+            "add",
+            key,
+            "/v",
+            "ActiveRuntime",
+            "/t",
+            "REG_SZ",
+            "/d",
+            value,
+            "/f",
+        ])
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn reg_delete_value(key: &str) -> bool {
+    Command::new("reg")
+        .args(["delete", key, "/v", "ActiveRuntime", "/f"])
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Sets the machine-wide runtime for loaders that ignore LocalAppData. Fails without elevation.
+pub fn try_install_system_runtime(layout: &afs::Layout) -> bool {
+    let manifest = layout.executables_dir.join("alvr_xr_runtime.json");
+    if !manifest.exists() {
+        install_user_runtime(layout);
+    }
+    let path = manifest.to_string_lossy().to_string();
+    let previous_file = layout.config_dir.join("openxr_previous_hklm.txt");
+    if let Some(previous) = reg_query_active_runtime()
+        && previous != path
+    {
+        fs::write(&previous_file, &previous).ok();
+    }
+    let ok = reg_add(HKLM_KEY, &path) && reg_add(HKLM_KEY_WOW64, &path);
+    if ok {
+        info!("Registered ALVR as the system OpenXR runtime");
+    }
+    ok
+}
+
+/// Prompts for elevation and writes the HKLM ActiveRuntime value.
+pub fn install_system_runtime_elevated(layout: &afs::Layout) {
+    if try_install_system_runtime(layout) {
+        return;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = layout;
+        error!("The system OpenXR registration is implemented for Windows.");
+    }
+    #[cfg(windows)]
+    {
+        install_user_runtime(layout);
+        let manifest = layout.executables_dir.join("alvr_xr_runtime.json");
+        let path = manifest.to_string_lossy().replace('"', "");
+        let command = format!(
+            "reg add \"{HKLM_KEY}\" /v ActiveRuntime /t REG_SZ /d \"{path}\" /f & reg add \"{HKLM_KEY_WOW64}\" /v ActiveRuntime /t REG_SZ /d \"{path}\" /f"
+        );
+        // cmd /c runs both registry writes. Start-Process -Verb RunAs shows the UAC prompt.
+        let status = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "Start-Process -FilePath cmd.exe -Verb RunAs -Wait -ArgumentList @('/c', $env:ALVR_OPENXR_REG)",
+            ])
+            .env("ALVR_OPENXR_REG", &command)
+            .status();
+        if let Err(error) = status {
+            error!("Failed to request an elevated OpenXR install: {error}");
+        }
+    }
+}
+
+pub fn try_restore_system_runtime(layout: &afs::Layout) {
+    let previous_file = layout.config_dir.join("openxr_previous_hklm.txt");
+    let manifest = layout
+        .executables_dir
+        .join("alvr_xr_runtime.json")
+        .to_string_lossy()
+        .to_string();
+    let Some(current) = reg_query_active_runtime() else {
+        return;
+    };
+    if current != manifest {
+        return;
+    }
+    if let Ok(previous) = fs::read_to_string(&previous_file) {
+        let previous = previous.trim();
+        if !previous.is_empty() && reg_add(HKLM_KEY, previous) {
+            reg_add(HKLM_KEY_WOW64, previous);
+            fs::remove_file(&previous_file).ok();
+            return;
+        }
+    }
+    reg_delete_value(HKLM_KEY);
+    reg_delete_value(HKLM_KEY_WOW64);
+}

@@ -268,6 +268,13 @@ impl eframe::App for Dashboard {
                                 crate::steamvr_launcher::LAUNCHER.lock().launch_steamvr();
                             }
 
+                            #[cfg(windows)]
+                            if ui.button("Launch ALVR OpenXR").clicked() {
+                                crate::openxr_runtime::launch_openxr(
+                                    &crate::get_filesystem_layout(),
+                                );
+                            }
+
                             ui.horizontal(|ui| {
                                 ui.add_space(4.0);
                                 ui.label(RichText::new("SteamVR:").size(13.0));

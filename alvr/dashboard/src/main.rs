@@ -13,6 +13,8 @@ mod linux_checks;
 #[cfg(not(target_arch = "wasm32"))]
 mod logging_backend;
 #[cfg(not(target_arch = "wasm32"))]
+mod openxr_runtime;
+#[cfg(not(target_arch = "wasm32"))]
 mod steamvr_launcher;
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -65,10 +65,13 @@ impl DevicesTab {
                         ui.horizontal(|ui| {
                             ui.add_space(theme::FRAME_TEXT_SPACING);
                             ui.heading(
-                                RichText::new(
-                                    "ALVR requires running SteamVR! \
-                                    Devices will not be discovered or connected.",
-                                )
+                                RichText::new(if cfg!(windows) {
+                                    "Start SteamVR for OpenVR games, or ALVR OpenXR for OpenXR games. \
+                                    Devices are discovered after one of them is running."
+                                } else {
+                                    "ALVR requires running SteamVR. \
+                                    Devices will not be discovered or connected."
+                                })
                                 .color(Color32::BLACK)
                                 .size(16.0),
                             );
@@ -76,6 +79,18 @@ impl DevicesTab {
 
                         #[cfg(not(target_arch = "wasm32"))]
                         ui.with_layout(Layout::right_to_left(eframe::emath::Align::Center), |ui| {
+                            #[cfg(windows)]
+                            if ui.button("Install OpenXR for all users").clicked() {
+                                crate::openxr_runtime::install_system_runtime_elevated(
+                                    &crate::get_filesystem_layout(),
+                                );
+                            }
+                            #[cfg(windows)]
+                            if ui.button("Launch ALVR OpenXR").clicked() {
+                                crate::openxr_runtime::launch_openxr(
+                                    &crate::get_filesystem_layout(),
+                                );
+                            }
                             if ui.button("Launch SteamVR").clicked() {
                                 crate::steamvr_launcher::LAUNCHER.lock().launch_steamvr();
                             }

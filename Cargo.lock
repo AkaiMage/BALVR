@@ -456,6 +456,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "alvr_server_openxr"
+version = "21.0.0-dev14"
+dependencies = [
+ "alvr_common",
+ "alvr_filesystem",
+ "alvr_packets",
+ "alvr_server_core",
+ "alvr_session",
+ "bindgen",
+ "cc",
+ "walkdir",
+ "windows 0.62.2",
+]
+
+[[package]]
 name = "alvr_session"
 version = "21.0.0-dev14"
 dependencies = [

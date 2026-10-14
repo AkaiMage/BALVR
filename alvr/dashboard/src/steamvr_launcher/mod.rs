@@ -128,6 +128,10 @@ pub struct Launcher {
 
 impl Launcher {
     pub fn launch_steamvr(&self) {
+        crate::openxr_runtime::stop_compositor();
+        crate::openxr_runtime::restore_previous_runtime();
+        crate::openxr_runtime::try_restore_system_runtime(&crate::get_filesystem_layout());
+
         // The ADB server might be left running because of an unclean termination of SteamVR.
         // Kill it unconditionally to ensure clean state, regardless of current connection mode.
         // Note: this will also kill a system-wide ADB server not started by ALVR.

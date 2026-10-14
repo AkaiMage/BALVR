@@ -178,6 +178,52 @@ pub fn build_streamer(
         .unwrap();
     }
 
+    if cfg!(windows) {
+        let _push_guard = sh.push_dir(afs::crate_dir("server_openxr"));
+        cmd!(sh, "cargo build {common_flags_ref...}").run().unwrap();
+
+        sh.copy_file(
+            artifacts_dir.join(afs::dynlib_fname("alvr_xr_runtime")),
+            build_layout
+                .executables_dir
+                .join(afs::dynlib_fname("alvr_xr_runtime")),
+        )
+        .unwrap();
+        sh.copy_file(
+            artifacts_dir.join(afs::exec_fname("alvr_xr_compositor")),
+            build_layout
+                .executables_dir
+                .join(afs::exec_fname("alvr_xr_compositor")),
+        )
+        .unwrap();
+        for pdb in ["alvr_xr_runtime.pdb", "alvr_xr_compositor.pdb"] {
+            sh.copy_file(artifacts_dir.join(pdb), build_layout.executables_dir.join(pdb))
+                .ok();
+        }
+        sh.copy_file(
+            afs::deps_dir().join("windows/libvpl/alvr_build/bin/libvpl.dll"),
+            &build_layout.executables_dir,
+        )
+        .unwrap();
+        let pyrowave_bin = afs::deps_dir().join("pyrowave/install/bin");
+        if pyrowave_bin.is_dir() {
+            for lib_path in sh
+                .read_dir(&pyrowave_bin)
+                .unwrap()
+                .into_iter()
+                .filter(|path| {
+                    path.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .ends_with(".dll")
+                })
+            {
+                sh.copy_file(lib_path, &build_layout.executables_dir).unwrap();
+            }
+        }
+    }
+
     // copy dependencies
     if cfg!(windows) {
         sh.copy_file(
