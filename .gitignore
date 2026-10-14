@@ -80,3 +80,7 @@ settings.local.json
 
 # Claude Code
 CLAUDE.md
+
+# Python
+__pycache__/
+*.py[cod]
