@@ -10,8 +10,12 @@ fn main() {
     let openvr_cpp = alvr_filesystem::crate_dir("server_openvr").join("cpp");
 
     println!("cargo:rerun-if-changed=cpp/encode_host.cpp");
+    println!("cargo:rerun-if-changed=cpp/steamvr_pause.cpp");
 
-    let mut sources = vec![PathBuf::from("cpp/encode_host.cpp")];
+    let mut sources = vec![
+        PathBuf::from("cpp/encode_host.cpp"),
+        PathBuf::from("cpp/steamvr_pause.cpp"),
+    ];
     for entry in walkdir::WalkDir::new(&openvr_cpp)
         .into_iter()
         .filter_map(|entry| entry.ok())

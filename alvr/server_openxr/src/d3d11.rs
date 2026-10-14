@@ -65,6 +65,12 @@ pub struct GpuDevice {
 unsafe impl Send for GpuDevice {}
 
 impl GpuDevice {
+    pub fn share(&self) -> Self {
+        Self {
+            device: self.device.clone(),
+        }
+    }
+
     pub fn from_raw(device: *mut c_void) -> Option<Self> {
         if device.is_null() {
             return None;

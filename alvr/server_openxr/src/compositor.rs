@@ -1,48 +1,128 @@
 use crate::{
-    encoder_ffi::{self, CONTEXT, HEAD_POSE, LOCAL_VIEW_PARAMS},
-    settings_bridge,
+    encoder_ffi::{self, HEAD_POSE, LOCAL_VIEW_PARAMS},
+    session_link, settings_bridge,
 };
-use alvr_common::{Pose, error, info};
+use alvr_common::{error, info, Pose};
 use alvr_filesystem as afs;
-use alvr_server_core::{ServerCoreContext, ServerCoreEvent};
 use alvr_xr_runtime::protocol::{
-    self, HelloAck, PoseMsg, HELLO, HELLO_ACK, LOCATE_HEAD, POSE, SHUTDOWN, SUBMIT, SUBMIT_ACK,
-    WAIT_FRAME, WAIT_FRAME_RESULT,
+    self, HelloAck, PoseMsg, CONTROLLERS, CONTROLLERS_RESULT, HAPTICS, HAPTICS_ACK, HELLO,
+    HELLO_ACK, LOCATE_HEAD, POSE, SHUTDOWN, SUBMIT, SUBMIT_ACK, WAIT_FRAME, WAIT_FRAME_RESULT,
 };
 use std::{
+    collections::{HashMap, VecDeque},
     fs::File,
     io,
     os::windows::io::FromRawHandle,
     sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, LazyLock, Mutex,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows::{
     Win32::{
-        Foundation::{ERROR_PIPE_CONNECTED, GetLastError, INVALID_HANDLE_VALUE},
+        Foundation::{
+            CloseHandle, ERROR_PIPE_CONNECTED, GetLastError, INVALID_HANDLE_VALUE,
+        },
         Storage::FileSystem::PIPE_ACCESS_DUPLEX,
         System::{
             Pipes::{
                 ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
                 PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
             },
-            Threading::GetCurrentProcessId,
+            Threading::{CreateMutexW, GetCurrentProcessId},
         },
     },
     core::PCWSTR,
 };
+
+struct GameClient;
+
+impl Drop for GameClient {
+    fn drop(&mut self) {
+        CLIENTS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 struct SharedState {
     luid: u64,
     refresh_hz: f32,
     eye_w: u32,
     eye_h: u32,
+    photon_ns: u64,
 }
 
+struct Hands {
+    left: Pose,
+    right: Pose,
+    buttons: HashMap<u64, f32>,
+}
+
+// Video packets and dashboard graphs are keyed by the headset's tracking poll time.
+// The game's OpenXR display time is a different clock, so it never matches.
+static TRACKING_STAMP: LazyLock<alvr_common::parking_lot::Mutex<Option<(Duration, Pose)>>> =
+    LazyLock::new(|| alvr_common::parking_lot::Mutex::new(None));
+// Poses the game has been shown, oldest first. A submitted frame is stamped with the
+// sample it rendered, which is older than the sample that arrives while the GPU is busy.
+static POSE_QUEUE: LazyLock<Mutex<VecDeque<(Duration, Pose)>>> =
+    LazyLock::new(|| Mutex::new(VecDeque::new()));
+
+// SteamVR stays running for the whole session. These track the game's pipe clients so we can
+// give the headset back when the last one leaves, instead of exiting SteamVR.
+static CLIENTS: AtomicUsize = AtomicUsize::new(0);
+static HAD_CLIENT: AtomicBool = AtomicBool::new(false);
+static HAND_BACK: AtomicBool = AtomicBool::new(false);
+
+fn hand_headset_to_steamvr() {
+    if HAND_BACK.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    session_link::set_active(false);
+    eprintln!("ALVR OpenXR: game left, SteamVR is the headset session again");
+    std::process::exit(0);
+}
+
+fn watch_for_game_exit() {
+    thread::spawn(|| {
+        let mut idle: Option<Instant> = None;
+        loop {
+            thread::sleep(Duration::from_millis(200));
+            if HAND_BACK.load(Ordering::Relaxed) {
+                break;
+            }
+            if !HAD_CLIENT.load(Ordering::Relaxed) || CLIENTS.load(Ordering::Relaxed) > 0 {
+                idle = None;
+                continue;
+            }
+            let start = idle.get_or_insert_with(Instant::now);
+            // Beat Saber opens the runtime twice at startup. Wait so a reconnect is not treated
+            // as the game quitting.
+            if start.elapsed() >= Duration::from_secs(3) {
+                hand_headset_to_steamvr();
+            }
+        }
+    });
+}
+
+static HANDS: LazyLock<Mutex<Hands>> = LazyLock::new(|| {
+    Mutex::new(Hands {
+        left: Pose::IDENTITY,
+        right: Pose::IDENTITY,
+        buttons: HashMap::new(),
+    })
+});
+
 pub fn run() {
+    // Held for the life of this process so a game cannot start a second compositor.
+    unsafe {
+        let name: Vec<u16> = "Local\\ALVROpenXRCompositorAlive\0"
+            .encode_utf16()
+            .collect();
+        if let Ok(handle) = CreateMutexW(None, true, PCWSTR(name.as_ptr())) {
+            std::mem::forget(handle);
+        }
+    }
     let exe = std::env::current_exe().unwrap_or_default();
     let layout = afs::filesystem_layout_from_dashboard_exe(&exe)
         .unwrap_or_else(|| afs::Layout::new(exe.parent().unwrap_or(std::path::Path::new("."))));
@@ -59,92 +139,162 @@ pub fn run() {
 
     let initial = settings_bridge::make_settings(None);
     let (eye_w, eye_h, refresh_hz) = settings_bridge::eye_size(&initial);
-    let luid = encoder_ffi::start_encoder(&initial).unwrap_or(0);
+    let luid = encoder_ffi::prepare_device(&initial).unwrap_or(0);
     let state = Arc::new(Mutex::new(SharedState {
         luid,
         refresh_hz,
         eye_w,
         eye_h,
+        photon_ns: 20_000_000,
     }));
-    let stop = Arc::new(AtomicBool::new(false));
-
-    let (context, events) = ServerCoreContext::new();
-    {
-        let state = Arc::clone(&state);
-        thread::spawn(move || event_loop(events, state));
-        *CONTEXT.write() = Some(context);
-    }
-
     info!("ALVR OpenXR compositor listening");
     eprintln!(
         "ALVR OpenXR compositor ready (pid {}, luid {luid:#x}, {eye_w}x{eye_h} @ {refresh_hz}Hz)",
         unsafe { GetCurrentProcessId() }
     );
+    // Frames go to the driver's headset session. This process does not open a second one.
+    watch_for_game_exit();
 
-    while !stop.load(Ordering::Relaxed) {
-        if let Err(error) = serve_one_client(&state, &stop) {
-            if stop.load(Ordering::Relaxed) {
-                break;
-            }
-            eprintln!("ALVR OpenXR pipe error: {error}");
-            error!("OpenXR pipe error: {error}");
-            thread::sleep(Duration::from_millis(200));
-        }
-    }
-
-    encoder_ffi::stop_encoder();
-    CONTEXT.write().take();
-}
-
-fn event_loop(
-    events: std::sync::mpsc::Receiver<ServerCoreEvent>,
-    state: Arc<Mutex<SharedState>>,
-) {
-    if let Some(context) = &*CONTEXT.read() {
-        context.start_connection();
-    }
+    // SteamVR and the game each open the runtime. One client's xrDestroyInstance must not
+    // close the pipe for the next xrCreateInstance. The process exits only after every client
+    // has been gone for a few seconds, which is what lets SteamVR draw again.
     loop {
-        let event = match events.recv_timeout(Duration::from_millis(50)) {
-            Ok(event) => event,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-        };
-        match event {
-            ServerCoreEvent::ClientConnected(config) => {
-                let settings = settings_bridge::make_settings(Some(&config));
-                let (eye_w, eye_h, refresh_hz) = settings_bridge::eye_size(&settings);
-                encoder_ffi::stop_encoder();
-                let luid = encoder_ffi::start_encoder(&settings).unwrap_or(0);
-                if let Ok(mut state) = state.lock() {
-                    state.luid = luid;
-                    state.eye_w = eye_w;
-                    state.eye_h = eye_h;
-                    state.refresh_hz = refresh_hz;
+        match accept_client() {
+            Ok(file) => {
+                let state = Arc::clone(&state);
+                let previous = CLIENTS.fetch_add(1, Ordering::AcqRel);
+                HAD_CLIENT.store(true, Ordering::Relaxed);
+                if previous == 0 {
+                    begin_openxr_session(&state);
                 }
-                eprintln!("ALVR OpenXR: headset connected, encoder restarted at {eye_w}x{eye_h}");
+                thread::spawn(move || {
+                    let _client = GameClient;
+                    if let Err(error) = serve_connected(file, &state) {
+                        eprintln!("ALVR OpenXR pipe client ended: {error}");
+                        error!("OpenXR pipe client ended: {error}");
+                    }
+                });
             }
-            ServerCoreEvent::ClientDisconnected => {
-                eprintln!("ALVR OpenXR: headset disconnected");
+            Err(error) => {
+                eprintln!("ALVR OpenXR pipe error: {error}");
+                error!("OpenXR pipe error: {error}");
+                thread::sleep(Duration::from_millis(200));
             }
-            ServerCoreEvent::LocalViewParams(params) => {
-                *LOCAL_VIEW_PARAMS.write() = params;
-            }
-            ServerCoreEvent::Tracking { poll_timestamp } => {
-                if let Some(context) = &*CONTEXT.read()
-                    && let Some(motion) =
-                        context.get_device_motion(*alvr_common::HEAD_ID, poll_timestamp)
-                {
-                    *HEAD_POSE.lock() = motion.pose;
-                }
-            }
-            ServerCoreEvent::RequestIDR => encoder_ffi::request_idr(),
-            ServerCoreEvent::ShutdownPending => break,
-            _ => {}
         }
     }
 }
 
-fn serve_one_client(state: &Mutex<SharedState>, stop: &AtomicBool) -> io::Result<()> {
+fn begin_openxr_session(state: &Mutex<SharedState>) {
+    if let Some(snapshot) = session_link::snapshot() {
+        apply_snapshot(state, &snapshot);
+    }
+    session_link::set_active(true);
+    encoder_ffi::request_idr();
+    eprintln!("ALVR OpenXR: session begun on the driver headset connection");
+}
+
+fn ensure_encoder(state: &Mutex<SharedState>, snapshot: &alvr_common::openxr_session::SessionSnapshot) {
+    if snapshot.eye_w == 0 || snapshot.eye_h == 0 {
+        return;
+    }
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut settings = settings_bridge::make_settings(None);
+    settings.m_renderWidth = snapshot.eye_w * 2;
+    settings.m_renderHeight = snapshot.eye_h;
+    let emulated_w = if snapshot.emulated_w > 0 {
+        snapshot.emulated_w
+    } else {
+        snapshot.eye_w
+    };
+    let emulated_h = if snapshot.emulated_h > 0 {
+        snapshot.emulated_h
+    } else {
+        snapshot.eye_h
+    };
+    settings.m_recommendedTargetWidth = (emulated_w * 2) as i32;
+    settings.m_recommendedTargetHeight = emulated_h as i32;
+    settings.m_refreshRate = snapshot.refresh_hz.max(1.0) as i32;
+    settings.m_codec = snapshot.codec;
+    settings.m_h264Profile = snapshot.h264_profile;
+    settings.m_use10bitEncoder = snapshot.use_10bit;
+    settings.m_enableHdr = snapshot.enable_hdr;
+    settings.m_encodingGamma = f64::from(snapshot.encoding_gamma.max(0.05));
+    settings.m_enableFoveatedEncoding = snapshot.foveated.is_some();
+    if let Some(params) = snapshot.foveated {
+        settings.m_foveatedEncoding = settings_bridge::bindings::FfiFoveatedEncodingParams {
+            encodedViewResolution: params.encoded_view_resolution,
+            viewRatio: params.view_ratio,
+            centerSize: params.center_size,
+            centerShifts: params.center_shifts,
+            edgeRatio: params.edge_ratio,
+        };
+    }
+    let _encoder = ENCODER.lock().unwrap_or_else(|error| error.into_inner());
+    encoder_ffi::stop_encoder();
+    if let Some(luid) = encoder_ffi::start_encoder(&settings) {
+        STARTED.store(true, Ordering::Relaxed);
+        if let Ok(mut shared) = state.lock() {
+            shared.luid = luid;
+        }
+        let encoded = snapshot
+            .foveated
+            .map(|params| params.encoded_view_resolution)
+            .unwrap_or([snapshot.eye_w, snapshot.eye_h]);
+        error!(
+            "OpenXR encoder started {}x{} codec {} foveated {}",
+            encoded[0] * 2,
+            encoded[1],
+            snapshot.codec,
+            snapshot.foveated.is_some()
+        );
+    } else {
+        error!("OpenXR encoder failed to start");
+    }
+    encoder_ffi::request_idr();
+}
+
+fn apply_snapshot(state: &Mutex<SharedState>, snapshot: &alvr_common::openxr_session::SessionSnapshot) {
+    ensure_encoder(state, snapshot);
+    let stamp = Duration::from_nanos(snapshot.stamp_ns);
+    *HEAD_POSE.lock() = snapshot.head;
+    *LOCAL_VIEW_PARAMS.write() = snapshot.views;
+    *TRACKING_STAMP.lock() = Some((stamp, snapshot.head));
+    if let Ok(mut queue) = POSE_QUEUE.lock() {
+        queue.push_back((stamp, snapshot.head));
+        while queue.len() > 360 {
+            queue.pop_front();
+        }
+    }
+    if let Ok(mut hands) = HANDS.lock() {
+        hands.left = snapshot.left_hand;
+        hands.right = snapshot.right_hand;
+        hands.buttons.clear();
+        for (id, value) in &snapshot.buttons {
+            hands.buttons.insert(*id, *value);
+        }
+    }
+    if let Ok(mut shared) = state.lock() {
+        if snapshot.refresh_hz > 1.0 {
+            shared.refresh_hz = snapshot.refresh_hz;
+        }
+        if snapshot.eye_w > 0 && snapshot.eye_h > 0 {
+            shared.eye_w = snapshot.eye_w;
+            shared.eye_h = snapshot.eye_h;
+        }
+        if snapshot.photon_ns > 0 {
+            shared.photon_ns = snapshot.photon_ns;
+        }
+    }
+    if snapshot.request_idr {
+        encoder_ffi::request_idr();
+    }
+}
+static ENCODER: Mutex<()> = Mutex::new(());
+
+fn accept_client() -> io::Result<File> {
     let name: Vec<u16> = protocol::PIPE_NAME
         .encode_utf16()
         .chain(std::iter::once(0))
@@ -170,14 +320,16 @@ fn serve_one_client(state: &Mutex<SharedState>, stop: &AtomicBool) -> io::Result
     if let Err(error) = unsafe { ConnectNamedPipe(handle, None) }
         && error.code() != ERROR_PIPE_CONNECTED.to_hresult()
     {
+        unsafe { CloseHandle(handle).ok() };
         return Err(io::Error::other(error.to_string()));
     }
 
-    let mut file = unsafe { File::from_raw_handle(handle.0 as *mut _) };
+    // `HANDLE` is Copy and does not close on drop. `File` owns the kernel handle.
+    Ok(unsafe { File::from_raw_handle(handle.0 as *mut _) })
+}
+
+fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()> {
     loop {
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
         let (tag, payload) = protocol::read_packet(&mut file)?;
         match tag {
             HELLO => {
@@ -196,8 +348,13 @@ fn serve_one_client(state: &Mutex<SharedState>, stop: &AtomicBool) -> io::Result
                 };
                 drop(snapshot);
                 protocol::write_packet(&mut file, HELLO_ACK, &protocol::encode_hello_ack(&ack))?;
+                eprintln!("ALVR OpenXR: game connected");
+                error!("OpenXR pipe client connected");
             }
             WAIT_FRAME => {
+                if let Some(snapshot) = session_link::snapshot() {
+                    apply_snapshot(state, &snapshot);
+                }
                 let (period_ns, latency_ns) = pace(state);
                 let result = protocol::WaitFrameResult {
                     period_ns,
@@ -211,37 +368,114 @@ fn serve_one_client(state: &Mutex<SharedState>, stop: &AtomicBool) -> io::Result
                 )?;
             }
             LOCATE_HEAD => {
-                let pose = *HEAD_POSE.lock();
-                protocol::write_packet(&mut file, POSE, &protocol::encode_pose(pose_msg(pose)))?;
+                if let Some(snapshot) = session_link::snapshot() {
+                    apply_snapshot(state, &snapshot);
+                }
+                let (head, stamp_ns) = TRACKING_STAMP
+                    .lock()
+                    .clone()
+                    .map(|(stamp, pose)| {
+                        (
+                            pose,
+                            u64::try_from(stamp.as_nanos()).unwrap_or(0),
+                        )
+                    })
+                    .unwrap_or_else(|| (*HEAD_POSE.lock(), 0));
+                let local = *LOCAL_VIEW_PARAMS.read();
+                let views = protocol::EyeViews {
+                    head: pose_msg(head),
+                    stamp_ns,
+                    eyes: [pose_msg(local[0].pose), pose_msg(local[1].pose)],
+                    fov: [
+                        [
+                            local[0].fov.left,
+                            local[0].fov.right,
+                            local[0].fov.up,
+                            local[0].fov.down,
+                        ],
+                        [
+                            local[1].fov.left,
+                            local[1].fov.right,
+                            local[1].fov.up,
+                            local[1].fov.down,
+                        ],
+                    ],
+                };
+                protocol::write_packet(&mut file, POSE, &protocol::encode_eye_views(&views))?;
             }
             SUBMIT => {
                 let submit = protocol::decode_submit(&payload)?;
-                let pose = pose_from_msg(submit.pose);
-                let timestamp = submit.time_ns.max(0) as u64;
-                encoder_ffi::remember_pose(timestamp, pose);
+                let requested = Duration::from_nanos(submit.time_ns.max(0) as u64);
+                let matched = POSE_QUEUE.lock().ok().and_then(|queue| {
+                    queue
+                        .iter()
+                        .rev()
+                        .find(|(stamp, _)| *stamp == requested)
+                        .cloned()
+                });
+                let (timestamp, pose) = matched.unwrap_or_else(|| {
+                    TRACKING_STAMP.lock().clone().unwrap_or((
+                        requested,
+                        pose_from_msg(submit.pose),
+                    ))
+                });
+                let timestamp_ns = u64::try_from(timestamp.as_nanos()).unwrap_or(0);
+                encoder_ffi::remember_pose(timestamp_ns, pose);
                 let head = encoder_ffi::pose_from_glam(pose);
+                let _encoder = ENCODER.lock().unwrap_or_else(|error| error.into_inner());
                 let ok = unsafe {
                     encoder_ffi::alvr_openxr_encoder_submit(
                         submit.left_handle,
                         submit.right_handle,
+                        submit.left_slice,
+                        submit.right_slice,
                         submit.left_fov.as_ptr(),
                         submit.right_fov.as_ptr(),
                         submit.left_bounds.as_ptr(),
                         submit.right_bounds.as_ptr(),
                         head.as_ptr(),
-                        timestamp,
-                        timestamp,
+                        timestamp_ns,
+                        timestamp_ns,
                     )
                 };
                 if ok {
-                    eprintln!("ALVR OpenXR: accepted frame t={timestamp}");
+                    static LOGGED_FRAME: AtomicBool = AtomicBool::new(false);
+                    if !LOGGED_FRAME.swap(true, Ordering::Relaxed) {
+                        eprintln!(
+                            "ALVR OpenXR: accepted frame slices {}/{} stamp {}",
+                            submit.left_slice,
+                            submit.right_slice,
+                            timestamp_ns
+                        );
+                    }
                 }
                 protocol::write_packet(&mut file, SUBMIT_ACK, &[u8::from(ok)])?;
             }
-            SHUTDOWN => {
-                stop.store(true, Ordering::Relaxed);
-                break;
+            CONTROLLERS => {
+                let hands = HANDS.lock().unwrap_or_else(|error| error.into_inner());
+                let msg = protocol::ControllersMsg {
+                    left: pose_msg(hands.left),
+                    right: pose_msg(hands.right),
+                    buttons: hands.buttons.iter().map(|(id, value)| (*id, *value)).collect(),
+                };
+                drop(hands);
+                protocol::write_packet(
+                    &mut file,
+                    CONTROLLERS_RESULT,
+                    &protocol::encode_controllers(&msg),
+                )?;
             }
+            HAPTICS => {
+                let haptic = protocol::decode_haptics(&payload)?;
+                session_link::send_haptics(
+                    haptic.hand,
+                    haptic.duration_ns.max(0) as u64,
+                    haptic.frequency,
+                    haptic.amplitude,
+                );
+                protocol::write_packet(&mut file, HAPTICS_ACK, &[1])?;
+            }
+            SHUTDOWN => break,
             _ => return Err(io::Error::other(format!("unknown ipc tag {tag}"))),
         }
     }
@@ -249,29 +483,14 @@ fn serve_one_client(state: &Mutex<SharedState>, stop: &AtomicBool) -> io::Result
 }
 
 fn pace(state: &Mutex<SharedState>) -> (i64, i64) {
-    let refresh = state
+    let (refresh, photon_ns) = state
         .lock()
-        .map(|state| state.refresh_hz)
-        .unwrap_or(72.0)
-        .max(1.0);
+        .map(|state| (state.refresh_hz, state.photon_ns))
+        .unwrap_or((72.0, 20_000_000));
+    let refresh = refresh.max(1.0);
     let period_ns = (1_000_000_000.0 / refresh) as i64;
-    let latency_ns = CONTEXT
-        .read()
-        .as_ref()
-        .map(|context| context.get_motion_to_photon_latency())
-        .unwrap_or_else(|| Duration::from_millis(20))
-        .as_nanos()
-        .min(i64::MAX as u128) as i64;
-    if let Some(wait) = CONTEXT
-        .read()
-        .as_ref()
-        .and_then(|context| context.duration_until_next_vsync())
-    {
-        thread::sleep(wait.min(Duration::from_millis(50)));
-    } else {
-        thread::sleep(Duration::from_nanos(period_ns as u64));
-    }
-    (period_ns, latency_ns.max(period_ns / 2))
+    thread::sleep(Duration::from_nanos(period_ns as u64));
+    (period_ns, photon_ns.min(i64::MAX as u64) as i64)
 }
 
 fn pose_msg(pose: Pose) -> PoseMsg {

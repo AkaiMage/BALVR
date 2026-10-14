@@ -208,11 +208,33 @@ void OvrDirectModeComponent::SubmitLayer(const SubmitLayerPerEye_t (&perEye)[2])
     m_presentMutex.unlock();
 }
 
+extern "C" bool OpenxrSessionActive();
+
 /** Submits queued layers for display. */
 void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
     Debug("OvrDirectModeComponent::Present");
 
     m_presentMutex.lock();
+
+    // An OpenXR session is the ovr_EndFrame for this headset. Still take the sync
+    // texture so vrcompositor's frame loop keeps running, and do not encode it.
+    // Encoding SteamVR on top of the OpenXR frame is what made the game stutter.
+    if (OpenxrSessionActive()) {
+        m_submitLayer = 0;
+        ID3D11Texture2D* pSyncTexture = m_pD3DRender->GetSharedTexture((HANDLE)syncTexture);
+        if (pSyncTexture) {
+            IDXGIKeyedMutex* keyed = nullptr;
+            if (SUCCEEDED(pSyncTexture->QueryInterface(__uuidof(IDXGIKeyedMutex), (void**)&keyed))
+                && keyed) {
+                if (keyed->AcquireSync(0, 10) == S_OK) {
+                    keyed->ReleaseSync(0);
+                }
+                keyed->Release();
+            }
+        }
+        m_presentMutex.unlock();
+        return;
+    }
 
     ReportPresent(m_targetTimestampNs, 0);
 
@@ -254,13 +276,18 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
         }
     }
 
-    CopyTexture(layerCount);
+    bool copied = CopyTexture(layerCount);
 
     if (useMutex) {
         if (pKeyedMutex) {
             pKeyedMutex->ReleaseSync(0);
             pKeyedMutex->Release();
         }
+    }
+
+    if (!copied) {
+        m_presentMutex.unlock();
+        return;
     }
 
     ReportComposed(m_targetTimestampNs, 0);
@@ -278,7 +305,7 @@ void OvrDirectModeComponent::PostPresent(const vr::IVRDriverDirectModeComponent:
     WaitForVSync();
 }
 
-void OvrDirectModeComponent::CopyTexture(uint32_t layerCount) {
+bool OvrDirectModeComponent::CopyTexture(uint32_t layerCount) {
 
     uint64_t presentationTime = GetTimestampUs();
 
@@ -337,7 +364,10 @@ void OvrDirectModeComponent::CopyTexture(uint32_t layerCount) {
         // The encoder thread uses this immediate context, which is not thread safe.
         // Wait until it releases the context. PyroWave does that after the copy and
         // before the GPU encode, so this composite overlaps that encode.
-        m_pEncoder->WaitForEncode();
+        // A finite wait so a stuck encode cannot pin SteamVR's frame thread forever.
+        if (!m_pEncoder->WaitForEncodeTimed(200)) {
+            return false;
+        }
 
         std::string debugText;
 
@@ -358,4 +388,5 @@ void OvrDirectModeComponent::CopyTexture(uint32_t layerCount) {
 
         m_pD3DRender->GetContext()->Flush();
     }
+    return true;
 }

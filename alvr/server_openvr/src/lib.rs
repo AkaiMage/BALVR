@@ -1,5 +1,7 @@
 mod foveated_encoding;
 mod graphics;
+#[cfg(windows)]
+mod openxr_session;
 mod props;
 mod tracking;
 mod vsync;
@@ -33,10 +35,10 @@ use alvr_session::{
 };
 use foveated_encoding::EyeTrackedFoveation;
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     ffi::{CString, OsStr, c_char, c_void},
     ptr,
-    sync::{Once, mpsc},
+    sync::{LazyLock, Once, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -45,6 +47,40 @@ const FOVEATION_CENTER_HISTORY_CAPACITY: usize = 360;
 
 static SERVER_CORE_CONTEXT: RwLock<Option<ServerCoreContext>> = RwLock::new(None);
 static LOCAL_VIEW_PARAMS: RwLock<[ViewParams; 2]> = RwLock::new([ViewParams::DUMMY; 2]);
+pub(crate) static BUTTONS: LazyLock<Mutex<HashMap<u64, f32>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+#[derive(Clone, Copy)]
+pub(crate) struct LiveStream {
+    pub eye_w: u32,
+    pub eye_h: u32,
+    pub emulated_w: u32,
+    pub emulated_h: u32,
+    pub refresh: f32,
+    pub codec: i32,
+    pub h264_profile: i32,
+    pub use_10bit: bool,
+    pub encoding_gamma: f32,
+    pub enable_hdr: bool,
+    pub foveated: Option<alvr_common::AlvrFoveatedEncodingParams>,
+}
+impl LiveStream {
+    pub const fn empty() -> Self {
+        Self {
+            eye_w: 0,
+            eye_h: 0,
+            emulated_w: 0,
+            emulated_h: 0,
+            refresh: 72.0,
+            codec: 3,
+            h264_profile: 0,
+            use_10bit: false,
+            encoding_gamma: 1.0,
+            enable_hdr: false,
+            foveated: None,
+        }
+    }
+}
+pub(crate) static LIVE_STREAM: Mutex<LiveStream> = Mutex::new(LiveStream::empty());
 static HEAD_POSE_QUEUE: Mutex<VecDeque<(Duration, Pose)>> = Mutex::new(VecDeque::new());
 static FOVEATION_CENTER_QUEUE: Mutex<VecDeque<(Duration, [[f32; 2]; 2])>> =
     Mutex::new(VecDeque::new());
@@ -268,6 +304,19 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                         .map(|params| {
                             EyeTrackedFoveation::new(params, config.transcoding_view_resolution)
                         });
+                    *LIVE_STREAM.lock() = LiveStream {
+                        eye_w: config.transcoding_view_resolution.x,
+                        eye_h: config.transcoding_view_resolution.y,
+                        emulated_w: config.emulated_headset_view_resolution.x,
+                        emulated_h: config.emulated_headset_view_resolution.y,
+                        refresh: config.refresh_rate,
+                        codec: config.codec as i32,
+                        h264_profile: config.h264_profile as i32,
+                        use_10bit: config.use_10bit_encoder,
+                        encoding_gamma: config.encoding_gamma,
+                        enable_hdr: config.enable_hdr,
+                        foveated: config.foveated_encoding,
+                    };
                     if InitializeStreaming(make_settings(Some(&config))) {
                         RequestDriverResync();
                     } else {
@@ -278,6 +327,7 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                 },
 
                 ServerCoreEvent::ClientDisconnected => unsafe {
+                    *LIVE_STREAM.lock() = LiveStream::empty();
                     DeinitializeStreaming();
                     *EYE_TRACKED_FOVEATION.lock() = None;
                     FOVEATION_CENTER_QUEUE.lock().clear();
@@ -495,9 +545,17 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                             },
                         };
                         unsafe { SetButton(entry.path_id, value) };
+                        BUTTONS.lock().insert(entry.path_id, match entry.value {
+                            ButtonValue::Binary(pressed) => f32::from(pressed),
+                            ButtonValue::Scalar(value) => value,
+                        });
                     }
                 }
-                ServerCoreEvent::RequestIDR => unsafe { RequestIDR() },
+                ServerCoreEvent::RequestIDR => {
+                    #[cfg(windows)]
+                    openxr_session::note_idr();
+                    unsafe { RequestIDR() }
+                },
                 ServerCoreEvent::GameRenderLatencyFeedback(game_latency) => {
                     if cfg!(target_os = "linux") && game_latency.as_secs_f32() > 0.25 {
                         let now = Instant::now();
@@ -721,9 +779,12 @@ extern "C" fn get_dynamic_encoder_params() -> FfiDynamicEncoderParams {
     if let Some(context) = &*SERVER_CORE_CONTEXT.read()
         && let Some(params) = context.get_dynamic_encoder_params()
     {
+        let bitrate_bps = params.bitrate_bps as u64;
+        #[cfg(windows)]
+        openxr_session::note_bitrate(bitrate_bps, params.framerate);
         FfiDynamicEncoderParams {
             updated: 1,
-            bitrate_bps: params.bitrate_bps as u64,
+            bitrate_bps,
             framerate: params.framerate,
         }
     } else {
@@ -915,5 +976,8 @@ pub extern "C" fn initialize_runtime() {
         *SERVER_CORE_CONTEXT.write() = Some(context);
 
         spawn_event_loop(events_receiver);
+        // The OpenXR compositor submits into this session. It does not get its own socket.
+        #[cfg(windows)]
+        thread::spawn(openxr_session::serve);
     });
 }

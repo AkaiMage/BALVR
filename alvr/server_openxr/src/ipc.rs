@@ -5,23 +5,35 @@ use std::{
     fs::File,
     io::{self, Read, Write},
     os::windows::io::FromRawHandle,
+    path::PathBuf,
     time::Duration,
 };
 
 use windows::{
     Win32::{
-        Foundation::{GENERIC_READ, GENERIC_WRITE},
+        Foundation::{
+            CloseHandle, ERROR_ALREADY_EXISTS, GENERIC_READ, GENERIC_WRITE,
+            GetLastError, HMODULE,
+        },
         Storage::FileSystem::{
             CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
         },
-        System::Pipes::WaitNamedPipeW,
+        System::{
+            LibraryLoader::{
+                GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            },
+            Pipes::WaitNamedPipeW,
+            Threading::{CreateMutexW, GetCurrentProcessId, ReleaseMutex, WaitForSingleObject},
+        },
     },
     core::PCWSTR,
 };
 
 use crate::protocol::{
-    self, HelloAck, PoseMsg, Submit, WaitFrameResult, HELLO, HELLO_ACK, LOCATE_HEAD, POSE,
-    SHUTDOWN, SUBMIT, SUBMIT_ACK, WAIT_FRAME, WAIT_FRAME_RESULT,
+    self, ControllersMsg, HelloAck, HapticsMsg, Submit, WaitFrameResult, CONTROLLERS,
+    CONTROLLERS_RESULT, HAPTICS, HAPTICS_ACK, HELLO, HELLO_ACK, LOCATE_HEAD, POSE, SHUTDOWN,
+    SUBMIT, SUBMIT_ACK, WAIT_FRAME, WAIT_FRAME_RESULT,
 };
 
 pub struct SendHandle {
@@ -33,12 +45,133 @@ pub struct CompositorLink {
     pub ack: HelloAck,
 }
 
+fn pipe_name() -> Vec<u16> {
+    protocol::PIPE_NAME
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+/// True when a pipe instance is free to connect. A 1ms timeout (ERROR_SEM_TIMEOUT) is not
+/// proof the pipe exists: WaitNamedPipe can leave that code when nothing is listening.
+fn compositor_pipe_present() -> bool {
+    let wide = pipe_name();
+    unsafe { WaitNamedPipeW(PCWSTR(wide.as_ptr()), 1) }.as_bool()
+}
+
+pub(crate) fn trace_runtime(message: &str) {
+    let message = format!("pid {}: {message}", unsafe { GetCurrentProcessId() });
+    eprintln!("ALVR OpenXR: {message}");
+    let Some(dir) = runtime_directory() else {
+        return;
+    };
+    let path = dir.join("openxr_connect.log");
+    let line = format!("{message}\r\n");
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| {
+            use std::io::Write;
+            file.write_all(line.as_bytes())
+        });
+}
+
+fn runtime_directory() -> Option<PathBuf> {
+    unsafe {
+        let mut module = HMODULE::default();
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            PCWSTR(runtime_directory as *const () as *const u16),
+            &mut module,
+        )
+        .ok()?;
+        let mut buffer = vec![0u16; 4096];
+        let length = GetModuleFileNameW(Some(module), &mut buffer) as usize;
+        if length == 0 || length >= buffer.len() {
+            return None;
+        }
+        Some(PathBuf::from(String::from_utf16_lossy(&buffer[..length])).parent()?.to_owned())
+    }
+}
+
+fn wide_name(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// The compositor holds this mutex until it exits. Creating it here only tests that.
+fn compositor_already_running() -> bool {
+    let name = wide_name(r"Local\ALVROpenXRCompositorAlive");
+    let handle = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) };
+    let running = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    if let Ok(handle) = handle {
+        unsafe { CloseHandle(handle).ok() };
+    }
+    running
+}
+
+fn spawn_compositor() {
+    let Some(dir) = runtime_directory() else {
+        eprintln!("ALVR OpenXR: could not locate the runtime DLL");
+        return;
+    };
+    let exe = dir.join("alvr_xr_compositor.exe");
+    if !exe.exists() {
+        eprintln!("ALVR OpenXR: compositor missing at {}", exe.display());
+        return;
+    }
+    match std::process::Command::new(&exe).current_dir(&dir).spawn() {
+        Ok(child) => eprintln!(
+            "ALVR OpenXR: started compositor {} (pid {})",
+            exe.display(),
+            child.id()
+        ),
+        Err(error) => eprintln!("ALVR OpenXR: could not start compositor: {error}"),
+    }
+}
+
+/// Games load only this DLL. If the dashboard did not start the compositor (SteamVR launches stop
+/// it), start the exe that sits beside the DLL so the game does not become the server.
+fn ensure_compositor() {
+    if compositor_pipe_present() || compositor_already_running() {
+        return;
+    }
+    let name = wide_name(r"Local\ALVROpenXRCompositorStart");
+    let Ok(start) = (unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) }) else {
+        return;
+    };
+    unsafe { WaitForSingleObject(start, 0xFFFFFFFF) };
+    if !compositor_pipe_present() && !compositor_already_running() {
+        spawn_compositor();
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while !compositor_pipe_present() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    unsafe {
+        ReleaseMutex(start).ok();
+        CloseHandle(start).ok();
+    }
+}
+
 impl CompositorLink {
     pub fn connect() -> io::Result<Self> {
-        let wide: Vec<u16> = protocol::PIPE_NAME
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
+        match Self::connect_inner() {
+            Ok(link) => {
+                trace_runtime("connect: hello ok");
+                Ok(link)
+            }
+            Err(error) => {
+                trace_runtime(&format!("connect failed: {error}"));
+                Err(error)
+            }
+        }
+    }
+
+    fn connect_inner() -> io::Result<Self> {
+        trace_runtime("connect: start");
+        ensure_compositor();
+        let wide = pipe_name();
         let name = PCWSTR(wide.as_ptr());
         let started = std::time::Instant::now();
         let handle = loop {
@@ -58,7 +191,7 @@ impl CompositorLink {
                 Err(error) => {
                     if started.elapsed() > Duration::from_secs(10) {
                         return Err(io::Error::other(format!(
-                            "ALVR OpenXR compositor is not running ({error}). Launch it from the dashboard."
+                            "ALVR OpenXR compositor did not start ({error})"
                         )));
                     }
                     std::thread::sleep(Duration::from_millis(50));
@@ -95,13 +228,13 @@ impl CompositorLink {
         protocol::decode_wait_frame_result(&payload)
     }
 
-    pub fn locate_head(&mut self) -> io::Result<PoseMsg> {
+    pub fn locate_head(&mut self) -> io::Result<protocol::EyeViews> {
         protocol::write_packet(&mut self.file, LOCATE_HEAD, &[])?;
         let (tag, payload) = protocol::read_packet(&mut self.file)?;
         if tag != POSE {
             return Err(io::Error::other("unexpected pose reply"));
         }
-        protocol::decode_pose(&payload)
+        protocol::decode_eye_views(&payload)
     }
 
     pub fn submit(&mut self, submit: &Submit) -> io::Result<bool> {
@@ -111,6 +244,24 @@ impl CompositorLink {
             return Err(io::Error::other("unexpected submit reply"));
         }
         Ok(payload[0] != 0)
+    }
+
+    pub fn controllers(&mut self) -> io::Result<ControllersMsg> {
+        protocol::write_packet(&mut self.file, CONTROLLERS, &[])?;
+        let (tag, payload) = protocol::read_packet(&mut self.file)?;
+        if tag != CONTROLLERS_RESULT {
+            return Err(io::Error::other("unexpected controller reply"));
+        }
+        protocol::decode_controllers(&payload)
+    }
+
+    pub fn haptics(&mut self, msg: &HapticsMsg) -> io::Result<()> {
+        protocol::write_packet(&mut self.file, HAPTICS, &protocol::encode_haptics(msg))?;
+        let (tag, _) = protocol::read_packet(&mut self.file)?;
+        if tag != HAPTICS_ACK {
+            return Err(io::Error::other("unexpected haptics reply"));
+        }
+        Ok(())
     }
 
     pub fn shutdown(&mut self) -> io::Result<()> {

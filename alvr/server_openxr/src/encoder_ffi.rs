@@ -2,7 +2,6 @@
 
 use crate::settings_bridge::bindings;
 use alvr_common::{Pose, ViewParams};
-use alvr_server_core::ServerCoreContext;
 use alvr_session::CodecType;
 use std::{
     collections::VecDeque,
@@ -10,9 +9,6 @@ use std::{
     sync::LazyLock,
     time::Duration,
 };
-
-pub static CONTEXT: LazyLock<alvr_common::parking_lot::RwLock<Option<ServerCoreContext>>> =
-    LazyLock::new(|| alvr_common::parking_lot::RwLock::new(None));
 
 pub static LOCAL_VIEW_PARAMS: LazyLock<alvr_common::parking_lot::RwLock<[ViewParams; 2]>> =
     LazyLock::new(|| alvr_common::parking_lot::RwLock::new([ViewParams::DUMMY; 2]));
@@ -22,6 +18,10 @@ pub static HEAD_POSE: LazyLock<alvr_common::parking_lot::Mutex<Pose>> =
 
 pub static HEAD_POSE_QUEUE: LazyLock<alvr_common::parking_lot::Mutex<VecDeque<(Duration, Pose)>>> =
     LazyLock::new(|| alvr_common::parking_lot::Mutex::new(VecDeque::new()));
+
+static FOVEATION_CENTERS: LazyLock<
+    alvr_common::parking_lot::Mutex<VecDeque<(u64, [[f32; 2]; 2])>>,
+> = LazyLock::new(|| alvr_common::parking_lot::Mutex::new(VecDeque::new()));
 
 static SHADERS_READY: std::sync::Once = std::sync::Once::new();
 
@@ -93,12 +93,15 @@ pub fn prepare_native(session_path: &str, driver_root: &str) {
 
 unsafe extern "C" {
     fn alvr_openxr_settings_size() -> u32;
+    fn alvr_openxr_device_init(settings: *const bindings::Settings, out_luid: *mut u64) -> bool;
     fn alvr_openxr_encoder_init(settings: *const bindings::Settings, out_luid: *mut u64) -> bool;
     fn alvr_openxr_encoder_shutdown();
     fn alvr_openxr_encoder_insert_idr();
     pub fn alvr_openxr_encoder_submit(
         left_handle: u64,
         right_handle: u64,
+        left_slice: u32,
+        right_slice: u32,
         left_fov: *const f32,
         right_fov: *const f32,
         left_bounds: *const f32,
@@ -107,6 +110,24 @@ unsafe extern "C" {
         presentation_time: u64,
         target_timestamp_ns: u64,
     ) -> bool;
+}
+
+pub fn prepare_device(settings: &bindings::Settings) -> Option<u64> {
+    let native = unsafe { alvr_openxr_settings_size() } as usize;
+    let rust = std::mem::size_of::<bindings::Settings>();
+    if native != rust {
+        eprintln!(
+            "ALVR OpenXR: Settings layout mismatch (C++ {native} bytes, Rust {rust} bytes); encoder disabled"
+        );
+        return None;
+    }
+    let mut luid = 0u64;
+    let ok = unsafe { alvr_openxr_device_init(settings, &mut luid) };
+    if !ok {
+        eprintln!("ALVR OpenXR: graphics device failed to start");
+        return None;
+    }
+    Some(luid)
 }
 
 pub fn start_encoder(settings: &bindings::Settings) -> Option<u64> {
@@ -191,10 +212,14 @@ extern "C" fn SetVideoConfigNals(buffer_ptr: *const u8, len: i32, codec: i32) {
         3 => CodecType::Pyrowave,
         _ => CodecType::AV1,
     };
-    let buffer = unsafe { std::slice::from_raw_parts(buffer_ptr, len as usize) }.to_vec();
-    if let Some(context) = &*CONTEXT.read() {
-        context.set_video_config_nals(buffer, codec);
-    }
+    let buffer = unsafe { std::slice::from_raw_parts(buffer_ptr, len as usize) };
+    let codec_id = match codec {
+        CodecType::H264 => 0,
+        CodecType::Hevc => 1,
+        CodecType::Pyrowave => 3,
+        CodecType::AV1 => 2,
+    };
+    crate::session_link::config_nals(codec_id, buffer);
 }
 
 #[unsafe(no_mangle)]
@@ -202,18 +227,20 @@ extern "C" fn VideoSend(timestamp_ns: u64, buffer_ptr: *mut u8, len: i32, is_idr
     if buffer_ptr.is_null() || len < 0 {
         return;
     }
-    let Some(context) = &*CONTEXT.read() else {
-        return;
-    };
     let timestamp = Duration::from_nanos(timestamp_ns);
-    let Some(head_pose) = HEAD_POSE_QUEUE
-        .lock()
+    let queue = HEAD_POSE_QUEUE.lock();
+    let head_pose = queue
         .iter()
         .find_map(|(ts, pose)| (*ts == timestamp).then_some(*pose))
-    else {
+        .or_else(|| queue.back().map(|(_, pose)| *pose));
+    drop(queue);
+    let Some(head_pose) = head_pose else {
         eprintln!("ALVR OpenXR: dropping encoded frame without a pose");
         return;
     };
+    let centers = FOVEATION_CENTERS.lock().iter().rev().find_map(|(ts, centers)| {
+        (*ts == timestamp_ns).then_some(*centers)
+    });
     let local = *LOCAL_VIEW_PARAMS.read();
     let global_view_params = [
         ViewParams {
@@ -225,8 +252,10 @@ extern "C" fn VideoSend(timestamp_ns: u64, buffer_ptr: *mut u8, len: i32, is_idr
             fov: local[1].fov,
         },
     ];
-    let buffer = unsafe { std::slice::from_raw_parts(buffer_ptr, len as usize) }.to_vec();
-    context.send_video_nal(timestamp, global_view_params, None, is_idr, buffer);
+    let buffer = unsafe { std::slice::from_raw_parts(buffer_ptr, len as usize) };
+    if !crate::session_link::send_video(timestamp_ns, is_idr, global_view_params, centers, buffer) {
+        eprintln!("ALVR OpenXR: driver session did not take the frame");
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -244,24 +273,51 @@ extern "C" fn PathStringToHash(path: *const c_char) -> u64 {
 extern "C" fn ReportPresent(_timestamp_ns: u64, _offset_ns: u64) {}
 
 #[unsafe(no_mangle)]
-extern "C" fn ReportComposed(timestamp_ns: u64, offset_ns: u64) {
-    if let Some(context) = &*CONTEXT.read() {
-        context.report_composed(
-            Duration::from_nanos(timestamp_ns),
-            Duration::from_nanos(offset_ns),
-        );
-    }
+extern "C" fn ReportComposed(_timestamp_ns: u64, _offset_ns: u64) {
+    // The driver records composed time when it accepts the frame on the shared session.
+}
+
+static LAST_BITRATE: std::sync::Mutex<(u64, f32)> = std::sync::Mutex::new((0, 0.0));
+
+fn session_bitrate() -> (u64, f32) {
+    let settings = alvr_server_core::settings();
+    let mbps = match &settings.video.bitrate.mode {
+        alvr_session::BitrateMode::ConstantMbps(mbps) => *mbps as f32,
+        alvr_session::BitrateMode::Adaptive {
+            max_throughput_mbps,
+            min_throughput_mbps,
+            ..
+        } => match max_throughput_mbps {
+            alvr_common::settings_schema::Switch::Enabled(max) => *max as f32,
+            alvr_common::settings_schema::Switch::Disabled => match min_throughput_mbps {
+                alvr_common::settings_schema::Switch::Enabled(min) => *min as f32,
+                alvr_common::settings_schema::Switch::Disabled => 100.0,
+            },
+        },
+    };
+    ((mbps * 1_000_000.0) as u64, settings.video.preferred_fps.max(1.0))
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn GetDynamicEncoderParams() -> bindings::FfiDynamicEncoderParams {
-    if let Some(context) = &*CONTEXT.read()
-        && let Some(params) = context.get_dynamic_encoder_params()
-    {
+    let resolved = if let Some(params) = crate::session_link::encoder_params() {
+        params
+    } else {
+        let cached = LAST_BITRATE.lock().ok().map(|guard| *guard).unwrap_or((0, 0.0));
+        if cached.0 > 0 {
+            cached
+        } else {
+            session_bitrate()
+        }
+    };
+    if resolved.0 > 0 {
+        if let Ok(mut guard) = LAST_BITRATE.lock() {
+            *guard = resolved;
+        }
         bindings::FfiDynamicEncoderParams {
             updated: 1,
-            bitrate_bps: params.bitrate_bps as u64,
-            framerate: params.framerate,
+            bitrate_bps: resolved.0,
+            framerate: resolved.1,
         }
     } else {
         bindings::FfiDynamicEncoderParams::default()
@@ -304,12 +360,17 @@ extern "C" fn GetEyeTrackedFoveationCenters(_timestamp_ns: u64) -> bindings::Ffi
 
 #[unsafe(no_mangle)]
 extern "C" fn ReportEncoderFoveationCenters(
-    _timestamp_ns: u64,
-    _left_x: f32,
-    _left_y: f32,
-    _right_x: f32,
-    _right_y: f32,
+    timestamp_ns: u64,
+    left_x: f32,
+    left_y: f32,
+    right_x: f32,
+    right_y: f32,
 ) {
+    let mut queue = FOVEATION_CENTERS.lock();
+    queue.push_back((timestamp_ns, [[left_x, left_y], [right_x, right_y]]));
+    while queue.len() > 360 {
+        queue.pop_front();
+    }
 }
 
 #[unsafe(no_mangle)]

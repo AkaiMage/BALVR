@@ -48,7 +48,8 @@ public:
      * successfully acquired the sync texture in Present.*/
     virtual void PostPresent(const vr::IVRDriverDirectModeComponent::Throttling_t* pThrottling);
 
-    void CopyTexture(uint32_t layerCount);
+    // False when the encoder still owns the D3D context. The frame is skipped.
+    bool CopyTexture(uint32_t layerCount);
 
 private:
     std::shared_ptr<CD3DRender> m_pD3DRender;

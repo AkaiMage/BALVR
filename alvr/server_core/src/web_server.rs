@@ -2,7 +2,7 @@ use crate::{
     ConnectionContext, FILESYSTEM_LAYOUT, SESSION_MANAGER, ServerCoreEvent,
     logging_backend::EVENTS_SENDER,
 };
-use alvr_common::{ConnectionState, LogEntry, anyhow::Result, error, info, log};
+use alvr_common::{ConnectionState, LogEntry, anyhow::Result, error, info, log, warn};
 use alvr_events::{ButtonEvent, EventType};
 use alvr_packets::{ButtonEntry, ClientConnectionsAction, FirewallRulesAction, PathValuePair};
 use alvr_session::SessionConfig;
@@ -22,6 +22,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::Arc,
+    time::Duration,
 };
 use tokio::{net::TcpListener, sync::broadcast::error::RecvError};
 use tower_http::{
@@ -130,13 +131,25 @@ pub async fn web_server(connection_context: Arc<ConnectionContext>) -> Result<()
         .layer(middleware::from_fn(ensure_preflight))
         .with_state(connection_context);
 
-    axum::serve(
-        TcpListener::bind(SocketAddr::new(bind_address.into(), web_server_port))
-            .await
-            .unwrap(),
-        router,
-    )
-    .await?;
+    // SteamVR's driver and the OpenXR compositor both start a server. The one that loses the
+    // port waits until the other releases it instead of panicking the process.
+    let mut announced = false;
+    let listener = loop {
+        match TcpListener::bind(SocketAddr::new(bind_address.into(), web_server_port)).await {
+            Ok(listener) => break listener,
+            Err(error) => {
+                if !announced {
+                    warn!(
+                        "Web server port {web_server_port} is in use ({error}). Waiting for it."
+                    );
+                    announced = true;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+    };
+
+    axum::serve(listener, router).await?;
 
     Ok(())
 }

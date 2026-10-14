@@ -16,6 +16,10 @@ pub const POSE: u32 = 6;
 pub const SUBMIT: u32 = 7;
 pub const SUBMIT_ACK: u32 = 8;
 pub const SHUTDOWN: u32 = 9;
+pub const CONTROLLERS: u32 = 10;
+pub const CONTROLLERS_RESULT: u32 = 11;
+pub const HAPTICS: u32 = 12;
+pub const HAPTICS_ACK: u32 = 13;
 
 #[derive(Clone, Debug)]
 pub struct HelloAck {
@@ -59,11 +63,24 @@ impl PoseMsg {
     };
 }
 
+/// Head pose plus the headset's per-eye poses and tangents. The game renders from these,
+/// and the encoded frame is displayed with the same values.
+#[derive(Clone, Copy, Debug)]
+pub struct EyeViews {
+    pub head: PoseMsg,
+    pub eyes: [PoseMsg; 2],
+    pub fov: [[f32; 4]; 2],
+    /// Tracking poll time that produced `head`. The submitted frame must use this same value.
+    pub stamp_ns: u64,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Submit {
     pub time_ns: i64,
     pub left_handle: u64,
     pub right_handle: u64,
+    pub left_slice: u32,
+    pub right_slice: u32,
     pub left_fov: [f32; 4],
     pub right_fov: [f32; 4],
     pub left_bounds: [f32; 4],
@@ -71,11 +88,29 @@ pub struct Submit {
     pub pose: PoseMsg,
 }
 
+#[derive(Clone, Debug)]
+pub struct ControllersMsg {
+    pub left: PoseMsg,
+    pub right: PoseMsg,
+    pub buttons: Vec<(u64, f32)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct HapticsMsg {
+    pub hand: u8,
+    pub duration_ns: i64,
+    pub frequency: f32,
+    pub amplitude: f32,
+}
+
 pub fn write_packet(writer: &mut impl Write, tag: u32, payload: &[u8]) -> io::Result<()> {
     writer.write_all(&tag.to_le_bytes())?;
     writer.write_all(&(payload.len() as u32).to_le_bytes())?;
     writer.write_all(payload)?;
-    writer.flush()
+    // `File::flush` calls FlushFileBuffers. On a named pipe that returns
+    // ERROR_INVALID_FUNCTION immediately, or it waits until the other end reads
+    // and deadlocks the hello handshake. WriteFile has already queued the bytes.
+    Ok(())
 }
 
 pub fn read_packet(reader: &mut impl Read) -> io::Result<(u32, Vec<u8>)> {
@@ -139,6 +174,19 @@ impl<'a> Cursor<'a> {
 
     fn fov(&mut self) -> io::Result<[f32; 4]> {
         Ok([self.f32()?, self.f32()?, self.f32()?, self.f32()?])
+    }
+
+    fn pose(&mut self) -> io::Result<PoseMsg> {
+        Ok(PoseMsg {
+            valid: self.u8()? != 0,
+            px: self.f32()?,
+            py: self.f32()?,
+            pz: self.f32()?,
+            qx: self.f32()?,
+            qy: self.f32()?,
+            qz: self.f32()?,
+            qw: self.f32()?,
+        })
     }
 }
 
@@ -225,6 +273,10 @@ pub fn encode_pose(pose: PoseMsg) -> Vec<u8> {
 
 pub fn decode_pose(payload: &[u8]) -> io::Result<PoseMsg> {
     let mut cursor = Cursor::new(payload);
+    decode_pose_cursor(&mut cursor)
+}
+
+fn decode_pose_cursor(cursor: &mut Cursor<'_>) -> io::Result<PoseMsg> {
     Ok(PoseMsg {
         valid: cursor.u8()? != 0,
         px: cursor.f32()?,
@@ -237,11 +289,37 @@ pub fn decode_pose(payload: &[u8]) -> io::Result<PoseMsg> {
     })
 }
 
+pub fn encode_eye_views(views: &EyeViews) -> Vec<u8> {
+    let mut out = encode_pose(views.head);
+    out.extend_from_slice(&encode_pose(views.eyes[0]));
+    out.extend_from_slice(&encode_pose(views.eyes[1]));
+    for eye in views.fov {
+        push_fov(&mut out, eye);
+    }
+    push_u64(&mut out, views.stamp_ns);
+    out
+}
+
+pub fn decode_eye_views(payload: &[u8]) -> io::Result<EyeViews> {
+    let mut cursor = Cursor::new(payload);
+    let head = decode_pose_cursor(&mut cursor)?;
+    let left = decode_pose_cursor(&mut cursor)?;
+    let right = decode_pose_cursor(&mut cursor)?;
+    Ok(EyeViews {
+        head,
+        eyes: [left, right],
+        fov: [cursor.fov()?, cursor.fov()?],
+        stamp_ns: cursor.u64()?,
+    })
+}
+
 pub fn encode_submit(submit: &Submit) -> Vec<u8> {
     let mut out = Vec::new();
     push_i64(&mut out, submit.time_ns);
     push_u64(&mut out, submit.left_handle);
     push_u64(&mut out, submit.right_handle);
+    push_u32(&mut out, submit.left_slice);
+    push_u32(&mut out, submit.right_slice);
     push_fov(&mut out, submit.left_fov);
     push_fov(&mut out, submit.right_fov);
     push_fov(&mut out, submit.left_bounds);
@@ -256,20 +334,59 @@ pub fn decode_submit(payload: &[u8]) -> io::Result<Submit> {
         time_ns: cursor.i64()?,
         left_handle: cursor.u64()?,
         right_handle: cursor.u64()?,
+        left_slice: cursor.u32()?,
+        right_slice: cursor.u32()?,
         left_fov: cursor.fov()?,
         right_fov: cursor.fov()?,
         left_bounds: cursor.fov()?,
         right_bounds: cursor.fov()?,
-        pose: PoseMsg {
-            valid: cursor.u8()? != 0,
-            px: cursor.f32()?,
-            py: cursor.f32()?,
-            pz: cursor.f32()?,
-            qx: cursor.f32()?,
-            qy: cursor.f32()?,
-            qz: cursor.f32()?,
-            qw: cursor.f32()?,
-        },
+        pose: cursor.pose()?,
+    })
+}
+
+pub fn encode_controllers(msg: &ControllersMsg) -> Vec<u8> {
+    let mut out = encode_pose(msg.left);
+    out.extend_from_slice(&encode_pose(msg.right));
+    push_u32(&mut out, msg.buttons.len() as u32);
+    for (id, value) in &msg.buttons {
+        push_u64(&mut out, *id);
+        push_f32(&mut out, *value);
+    }
+    out
+}
+
+pub fn decode_controllers(payload: &[u8]) -> io::Result<ControllersMsg> {
+    let mut cursor = Cursor::new(payload);
+    let left = cursor.pose()?;
+    let right = cursor.pose()?;
+    let count = cursor.u32()? as usize;
+    let mut buttons = Vec::with_capacity(count);
+    for _ in 0..count {
+        buttons.push((cursor.u64()?, cursor.f32()?));
+    }
+    Ok(ControllersMsg {
+        left,
+        right,
+        buttons,
+    })
+}
+
+pub fn encode_haptics(msg: &HapticsMsg) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(msg.hand);
+    push_i64(&mut out, msg.duration_ns);
+    push_f32(&mut out, msg.frequency);
+    push_f32(&mut out, msg.amplitude);
+    out
+}
+
+pub fn decode_haptics(payload: &[u8]) -> io::Result<HapticsMsg> {
+    let mut cursor = Cursor::new(payload);
+    Ok(HapticsMsg {
+        hand: cursor.u8()?,
+        duration_ns: cursor.i64()?,
+        frequency: cursor.f32()?,
+        amplitude: cursor.f32()?,
     })
 }
 
@@ -300,6 +417,8 @@ mod tests {
             time_ns: 1234,
             left_handle: 7,
             right_handle: 8,
+            left_slice: 0,
+            right_slice: 1,
             left_fov: [-0.9, 0.8, 0.9, -0.95],
             right_fov: [-0.8, 0.9, 0.9, -0.95],
             left_bounds: [0.0, 0.0, 1.0, 1.0],

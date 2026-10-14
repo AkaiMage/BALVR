@@ -66,6 +66,9 @@ fn main() {
 
     data_sources::clean_session();
 
+    #[cfg(windows)]
+    openxr_runtime::ensure_system_runtime(&get_filesystem_layout());
+
     if data_sources::get_read_only_local_session()
         .settings()
         .extra

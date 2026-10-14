@@ -130,6 +130,7 @@ impl StructureType {
     pub const SESSION_BEGIN_INFO: Self = Self(10);
     pub const VIEW_STATE: Self = Self(11);
     pub const FRAME_END_INFO: Self = Self(12);
+    pub const HAPTIC_VIBRATION: Self = Self(13);
     pub const EVENT_DATA_BUFFER: Self = Self(16);
     pub const EVENT_DATA_SESSION_STATE_CHANGED: Self = Self(18);
     pub const ACTION_STATE_BOOLEAN: Self = Self(23);
@@ -182,6 +183,9 @@ impl ReferenceSpaceType {
     pub const VIEW: Self = Self(1);
     pub const LOCAL: Self = Self(2);
     pub const STAGE: Self = Self(3);
+    /// Floor under the headset. OpenXR 1.1 / `XR_EXT_local_floor`. Unity's floor origin uses this.
+    pub const LOCAL_FLOOR: Self = Self(1000426000);
+    pub const UNBOUNDED_MSFT: Self = Self(1000038000);
 }
 
 #[repr(transparent)]
@@ -619,11 +623,24 @@ pub struct ActionSetCreateInfo {
 pub struct ActionCreateInfo {
     pub ty: StructureType,
     pub next: *const c_void,
+    pub action_name: [i8; 64],
+    pub action_type: i32,
+    pub count_subaction_paths: u32,
+    pub subaction_paths: *const Path,
+    pub localized_action_name: [i8; 128],
+}
+#[repr(C)]
+pub struct ActionSuggestedBinding {
+    pub action: Action,
+    pub binding: Path,
 }
 #[repr(C)]
 pub struct InteractionProfileSuggestedBinding {
     pub ty: StructureType,
     pub next: *const c_void,
+    pub interaction_profile: Path,
+    pub count_suggested_bindings: u32,
+    pub suggested_bindings: *const ActionSuggestedBinding,
 }
 #[repr(C)]
 pub struct SessionActionSetsAttachInfo {
@@ -645,6 +662,8 @@ pub struct ActionsSyncInfo {
 pub struct ActionStateGetInfo {
     pub ty: StructureType,
     pub next: *const c_void,
+    pub action: Action,
+    pub subaction_path: Path,
 }
 #[repr(C)]
 pub struct ActionStateBoolean {
@@ -683,6 +702,7 @@ pub struct ActionStatePose {
 pub struct BoundSourcesForActionEnumerateInfo {
     pub ty: StructureType,
     pub next: *const c_void,
+    pub action: Action,
 }
 #[repr(C)]
 pub struct InputSourceLocalizedNameGetInfo {
@@ -693,6 +713,16 @@ pub struct InputSourceLocalizedNameGetInfo {
 pub struct HapticActionInfo {
     pub ty: StructureType,
     pub next: *const c_void,
+    pub action: Action,
+    pub subaction_path: Path,
+}
+#[repr(C)]
+pub struct HapticVibration {
+    pub ty: StructureType,
+    pub next: *const c_void,
+    pub duration: Duration,
+    pub frequency: f32,
+    pub amplitude: f32,
 }
 #[repr(C)]
 pub struct HapticBaseHeader {

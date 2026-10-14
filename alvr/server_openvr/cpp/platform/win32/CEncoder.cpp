@@ -173,6 +173,12 @@ void CEncoder::NewFrameReady() {
 
 void CEncoder::WaitForEncode() { m_encodeFinished.Wait(); }
 
+bool CEncoder::WaitForEncodeTimed(uint32_t timeoutMs) { return m_encodeFinished.Wait(timeoutMs); }
+
+bool CEncoder::TryWaitForEncode() { return m_encodeFinished.Wait(0); }
+
+void CEncoder::SignalEncodeFinished() { m_encodeFinished.Set(); }
+
 void CEncoder::OnStreamStart() { m_scheduler.OnStreamStart(); }
 
 void CEncoder::InsertIDR() { m_scheduler.InsertIDR(); }

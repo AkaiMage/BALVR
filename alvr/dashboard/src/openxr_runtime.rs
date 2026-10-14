@@ -104,6 +104,7 @@ pub fn install_user_runtime(layout: &afs::Layout) -> bool {
 }
 
 /// Puts back the runtime that was active before ALVR, if one was saved.
+#[cfg_attr(windows, allow(dead_code))]
 pub fn restore_previous_runtime() {
     let Some(active) = active_runtime_path() else {
         return;
@@ -135,6 +136,7 @@ pub fn compositor_running() -> bool {
         != 0
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 pub fn stop_compositor() {
     let mut system = System::new_all();
     for process in system.processes_by_name(OsStr::new(&afs::exec_fname("alvr_xr_compositor"))) {
@@ -167,7 +169,8 @@ pub fn launch_compositor(layout: &afs::Layout) {
     }
 }
 
-/// Stops SteamVR, registers the per-user runtime, and starts the compositor.
+/// Registers the per-user runtime and starts the compositor. SteamVR stays running so quitting
+/// an OpenXR game hands the headset back to it instead of leaving a black screen.
 pub fn launch_openxr(layout: &afs::Layout) {
     #[cfg(not(windows))]
     {
@@ -176,8 +179,7 @@ pub fn launch_openxr(layout: &afs::Layout) {
     }
     #[cfg(windows)]
     {
-        crate::steamvr_launcher::maybe_kill_steamvr();
-        install_user_runtime(layout);
+        ensure_system_runtime(layout);
         launch_compositor(layout);
     }
 }
@@ -219,11 +221,44 @@ fn reg_add(key: &str, value: &str) -> bool {
         .is_ok_and(|status| status.success())
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn reg_delete_value(key: &str) -> bool {
     Command::new("reg")
         .args(["delete", key, "/v", "ActiveRuntime", "/f"])
         .status()
         .is_ok_and(|status| status.success())
+}
+
+fn paths_equal(left: &str, right: &str) -> bool {
+    let normalize = |path: &str| path.replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    normalize(left) == normalize(right)
+}
+
+fn system_runtime_is_alvr(layout: &afs::Layout) -> bool {
+    let manifest = layout.executables_dir.join("alvr_xr_runtime.json");
+    reg_query_active_runtime().is_some_and(|current| paths_equal(&current, &manifest.to_string_lossy()))
+}
+
+/// Writes the per-user runtime, then the system registry SteamVR's OpenXR page reads.
+/// Elevation is requested only when the system value is not already ALVR.
+pub fn ensure_system_runtime(layout: &afs::Layout) {
+    #[cfg(not(windows))]
+    {
+        let _ = layout;
+    }
+    #[cfg(windows)]
+    {
+        install_user_runtime(layout);
+        if system_runtime_is_alvr(layout) || try_install_system_runtime(layout) {
+            return;
+        }
+        install_system_runtime_elevated(layout);
+        if !system_runtime_is_alvr(layout) {
+            error!(
+                "ALVR is not the system OpenXR runtime. SteamVR's OpenXR page will keep showing SteamVR."
+            );
+        }
+    }
 }
 
 /// Sets the machine-wide runtime for loaders that ignore LocalAppData. Fails without elevation.
@@ -279,6 +314,7 @@ pub fn install_system_runtime_elevated(layout: &afs::Layout) {
     }
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 pub fn try_restore_system_runtime(layout: &afs::Layout) {
     let previous_file = layout.config_dir.join("openxr_previous_hklm.txt");
     let manifest = layout

@@ -15,4 +15,6 @@ mod compositor;
 #[cfg(windows)]
 mod encoder_ffi;
 #[cfg(windows)]
+mod session_link;
+#[cfg(windows)]
 mod settings_bridge;

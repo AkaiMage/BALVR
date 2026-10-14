@@ -453,6 +453,7 @@ dependencies = [
  "serde_json",
  "sysinfo",
  "walkdir",
+ "windows 0.62.2",
 ]
 
 [[package]]

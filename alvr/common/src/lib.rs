@@ -2,6 +2,7 @@ mod average;
 mod c_api;
 mod connection_result;
 pub mod inputs;
+pub mod openxr_session;
 mod logging;
 mod primitives;
 mod version;

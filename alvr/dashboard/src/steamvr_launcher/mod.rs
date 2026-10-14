@@ -128,9 +128,19 @@ pub struct Launcher {
 
 impl Launcher {
     pub fn launch_steamvr(&self) {
+        // SteamVR 2.x reports Hmd Not Found unless the ALVR OpenVR driver is registered.
+        // It does not render through an external OpenXR runtime. Stop the compositor so the
+        // driver is the only ALVR server, and leave ALVR registered as the OpenXR runtime
+        // for games that should skip SteamVR.
+        let layout = crate::get_filesystem_layout();
         crate::openxr_runtime::stop_compositor();
-        crate::openxr_runtime::restore_previous_runtime();
-        crate::openxr_runtime::try_restore_system_runtime(&crate::get_filesystem_layout());
+        #[cfg(windows)]
+        crate::openxr_runtime::ensure_system_runtime(&layout);
+        #[cfg(not(windows))]
+        {
+            crate::openxr_runtime::restore_previous_runtime();
+            crate::openxr_runtime::try_restore_system_runtime(&layout);
+        }
 
         // The ADB server might be left running because of an unclean termination of SteamVR.
         // Kill it unconditionally to ensure clean state, regardless of current connection mode.

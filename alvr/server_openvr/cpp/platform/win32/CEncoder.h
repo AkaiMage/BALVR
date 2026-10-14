@@ -61,6 +61,12 @@ public:
     void NewFrameReady();
 
     void WaitForEncode();
+    // False when the encoder has not released the context before timeoutMs.
+    // The caller must not composite or call NewFrameReady in that case.
+    bool WaitForEncodeTimed(uint32_t timeoutMs);
+    // Encoder thread still owns the immediate context. Do not start another composite.
+    bool TryWaitForEncode();
+    void SignalEncodeFinished();
 
     void OnStreamStart();
 
