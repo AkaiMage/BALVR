@@ -34,18 +34,22 @@ pub fn resolution_schema() -> PresetSchemaNode {
         name: "Resolution".into(),
         strings: [(
             "help".into(),
-            "Choosing too high resolution (commonly 'High (width: 5184)') may result in high latency or black screen.".into(),
+            "Choosing too high resolution (commonly 'High (width: 5120)') may result in high latency or black screen.".into(),
         )]
         .into_iter()
         .collect(),
         flags: ["steamvr-restart".into()].into_iter().collect(),
+        // Each label is the side-by-side encoded width. The value is the per-eye width.
+        // Height follows that width. Every size is a multiple of 64, so AMF's encoded
+        // frame (both eyes wide, one eye tall) stays on a 64-pixel grid.
+        // Medium was 2144/4288, High 2592/5184, Extreme 3040/6080.
         options: [
             ("Very Low (width: 3072)", "1536"),
             ("Low (width: 3712)", "1856"),
-            ("Medium (width: 4288)", "2144"),
-            ("High (width: 5184)", "2592"),
+            ("Medium (width: 4224)", "2112"),
+            ("High (width: 5120)", "2560"),
             ("Ultra (width: 5632)", "2816"),
-            ("Extreme (width: 6080)", "3040"),
+            ("Extreme (width: 6016)", "3008"),
         ]
         .into_iter()
         .map(|(key, value)| HigherOrderChoiceOption {
@@ -81,7 +85,7 @@ pub fn resolution_schema() -> PresetSchemaNode {
             content: None,
         })
         .collect(),
-        default_option_display_name: "Medium (width: 4288)".into(),
+        default_option_display_name: "Medium (width: 4224)".into(),
         gui: ChoiceControlType::Dropdown,
     })
 }

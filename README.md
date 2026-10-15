@@ -7,6 +7,21 @@
 Stream VR games from your PC to your headset over Wi-Fi.  
 This is a fork of [ALVR](https://github.com/polygraphene/ALVR).
 
+## Resolution presets
+
+The Resolution dropdown stores a per-eye width. The label is the side-by-side encoded width, and the height follows the per-eye width. Every preset is a multiple of 64, so the encoded frame (both eyes wide, one eye tall) stays on a 64-pixel grid for AMF.
+
+| Preset | Per eye | Encoded frame |
+| --- | --- | --- |
+| Very Low | 1536 | 3072×1536 |
+| Low | 1856 | 3712×1856 |
+| Medium | 2112 | 4224×2112 |
+| High | 2560 | 5120×2560 |
+| Ultra | 2816 | 5632×2816 |
+| Extreme | 3008 | 6016×3008 |
+
+Medium is the default. Very Low, Low, and Ultra were already on this grid. Medium was 2144/4288, High was 2592/5184, and Extreme was 3040/6080.
+
 ### Direct download (latest version):
 ### [Windows Launcher](https://github.com/alvr-org/ALVR/releases/latest/download/alvr_launcher_windows.zip) | [Linux Launcher](https://github.com/alvr-org/ALVR/releases/latest/download/alvr_launcher_linux.tar.gz)
 
