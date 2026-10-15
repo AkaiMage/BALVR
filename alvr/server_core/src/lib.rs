@@ -413,6 +413,7 @@ impl ServerCoreContext {
         global_view_params: [ViewParams; 2],
         foveation_center_shifts: Option<[[f32; 2]; 2]>,
         is_idr: bool,
+        is_frame_complete: bool,
         nal_buffer: Vec<u8>,
     ) {
         dbg_server_core!("send_video_nal");
@@ -421,9 +422,30 @@ impl ServerCoreContext {
         static STREAM_CORRUPTED: AtomicBool = AtomicBool::new(true);
         static LAST_IDR_INSTANT: LazyLock<Mutex<Instant>> =
             LazyLock::new(|| Mutex::new(Instant::now()));
+        static PENDING_FRAME_BYTES: Mutex<Option<(Duration, usize)>> = Mutex::new(None);
+        // A failed send of one slice must not be followed by the rest of that frame, or the
+        // client would decode a picture with a hole in it.
+        static BROKEN_FRAME: Mutex<Option<Duration>> = Mutex::new(None);
 
         if let Some(sender) = &*self.connection_context.video_channel_sender.lock() {
             let buffer_size = nal_buffer.len();
+            let total_bytes = {
+                let mut pending = PENDING_FRAME_BYTES.lock();
+                let total = match pending.as_mut() {
+                    Some((pending_timestamp, bytes)) if *pending_timestamp == timestamp => {
+                        *bytes += buffer_size;
+                        *bytes
+                    }
+                    _ => {
+                        *pending = Some((timestamp, buffer_size));
+                        buffer_size
+                    }
+                };
+                if is_frame_complete {
+                    *pending = None;
+                }
+                total
+            };
 
             if is_idr {
                 STREAM_CORRUPTED.store(false, Ordering::SeqCst);
@@ -452,7 +474,12 @@ impl ServerCoreContext {
                 }
             }
 
-            if !STREAM_CORRUPTED.load(Ordering::SeqCst)
+            let frame_already_broken = *BROKEN_FRAME.lock() == Some(timestamp);
+            if frame_already_broken {
+                if is_frame_complete {
+                    *BROKEN_FRAME.lock() = None;
+                }
+            } else if !STREAM_CORRUPTED.load(Ordering::SeqCst)
                 || !SESSION_MANAGER
                     .read()
                     .settings()
@@ -473,11 +500,13 @@ impl ServerCoreContext {
                         global_view_params,
                         foveation_center_shifts,
                         is_idr,
+                        is_frame_complete,
                     },
                     payload: nal_buffer,
                 });
                 if matches!(sender_result, Err(TrySendError::Full(_))) {
                     STREAM_CORRUPTED.store(true, Ordering::SeqCst);
+                    *BROKEN_FRAME.lock() = Some(timestamp);
                     self.connection_context
                         .events_sender
                         .send(ServerCoreEvent::RequestIDR)
@@ -485,16 +514,19 @@ impl ServerCoreContext {
                     warn!("Dropping video packet. Reason: Can't push to network");
                 }
             } else {
+                *BROKEN_FRAME.lock() = Some(timestamp);
                 warn!("Dropping video packet. Reason: Waiting for IDR frame");
             }
 
-            if let Some(stats) = &mut *self.connection_context.statistics_manager.write() {
-                let encoder_latency = stats.report_frame_encoded(timestamp, buffer_size);
+            if is_frame_complete {
+                if let Some(stats) = &mut *self.connection_context.statistics_manager.write() {
+                    let encoder_latency = stats.report_frame_encoded(timestamp, total_bytes);
 
-                self.connection_context
-                    .bitrate_manager
-                    .lock()
-                    .report_frame_encoded(timestamp, encoder_latency, buffer_size);
+                    self.connection_context
+                        .bitrate_manager
+                        .lock()
+                        .report_frame_encoded(timestamp, encoder_latency, total_bytes);
+                }
             }
         }
     }

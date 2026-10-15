@@ -223,8 +223,14 @@ extern "C" fn SetVideoConfigNals(buffer_ptr: *const u8, len: i32, codec: i32) {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn VideoSend(timestamp_ns: u64, buffer_ptr: *mut u8, len: i32, is_idr: bool) {
-    if buffer_ptr.is_null() || len < 0 {
+extern "C" fn VideoSend(
+    timestamp_ns: u64,
+    buffer_ptr: *mut u8,
+    len: i32,
+    is_idr: bool,
+    is_frame_complete: bool,
+) {
+    if buffer_ptr.is_null() && len != 0 || len < 0 {
         return;
     }
     let timestamp = Duration::from_nanos(timestamp_ns);
@@ -252,8 +258,19 @@ extern "C" fn VideoSend(timestamp_ns: u64, buffer_ptr: *mut u8, len: i32, is_idr
             fov: local[1].fov,
         },
     ];
-    let buffer = unsafe { std::slice::from_raw_parts(buffer_ptr, len as usize) };
-    if !crate::session_link::send_video(timestamp_ns, is_idr, global_view_params, centers, buffer) {
+    let buffer = if len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(buffer_ptr, len as usize) }
+    };
+    if !crate::session_link::send_video(
+        timestamp_ns,
+        is_idr,
+        is_frame_complete,
+        global_view_params,
+        centers,
+        buffer,
+    ) {
         eprintln!("ALVR OpenXR: driver session did not take the frame");
     }
 }

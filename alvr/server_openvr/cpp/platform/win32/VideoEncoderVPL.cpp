@@ -112,7 +112,8 @@ void VideoEncoderVPL::Transmit(
                             ),
                             m_vplBitstream.DataLength,
                             targetTimestampNs,
-                            insertIDR
+                            insertIDR,
+                            true
                         );
                         m_vplBitstream.DataLength = 0;
                     }

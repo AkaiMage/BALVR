@@ -517,6 +517,7 @@ pub unsafe extern "C" fn alvr_send_video_nal(
     global_view_params: *const AlvrViewParams,
     foveation_center_shifts: *const [[f32; 2]; 2],
     is_idr: bool,
+    is_frame_complete: bool,
     buffer_ptr: *mut u8,
     len: i32,
 ) {
@@ -536,6 +537,7 @@ pub unsafe extern "C" fn alvr_send_video_nal(
             // # Safety: the caller provides either null or a valid 2x2 centers array.
             unsafe { foveation_center_shifts.as_ref() }.copied(),
             is_idr,
+            is_frame_complete,
             buffer.to_vec(),
         );
     }

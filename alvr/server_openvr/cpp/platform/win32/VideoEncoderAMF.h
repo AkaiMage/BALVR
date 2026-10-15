@@ -4,6 +4,7 @@
 #include "../../shared/amf/public/common/AMFFactory.h"
 #include "../../shared/amf/public/common/AMFSTL.h"
 #include "../../shared/amf/public/common/Thread.h"
+#include "../../shared/amf/public/include/components/ComponentCaps.h"
 #include "../../shared/amf/public/include/components/PreProcessing.h"
 #include "../../shared/amf/public/include/components/VideoConverter.h"
 #include "../../shared/amf/public/include/components/VideoEncoderAV1.h"
@@ -46,6 +47,9 @@ public:
 
     void Connect(AMFPipePtr pipe);
     void Run(bool hasQueryTimeout);
+    // Converter and preprocessor pipes only. Slice output drains the encoder itself so each
+    // slice can be sent before the next one has finished encoding.
+    void RunUpstream(bool hasQueryTimeout);
 
 protected:
     uint32_t m_timerResolution;
@@ -90,7 +94,8 @@ private:
         int height,
         int codec,
         int refreshRate,
-        int bitrateInMbits
+        int bitrateInMbits,
+        bool requestSliceOutput
     );
     amf::AMFContextPtr m_amfContext;
     AMFPipelinePtr m_pipeline;
@@ -112,5 +117,18 @@ private:
     bool m_hasQueryTimeout;
     bool m_hasPreAnalysis;
 
+    bool m_sliceOutput;
+    int m_slicesPerFrame;
+    int m_packetSlices;
+    int m_slicesSeen;
+    int m_buffersThisFrame;
+    bool m_sawBufferType;
+    bool m_frameComplete;
+    bool m_frameIsIdr;
+    uint64_t m_activeTimestamp;
+    bool m_loggedSlices;
+
     void ApplyFrameProperties(const amf::AMFSurfacePtr& surface, bool insertIDR);
+    void EnableSliceOutput(const amf::AMFComponentPtr& encoder, int codec);
+    void DrainEncoder();
 };

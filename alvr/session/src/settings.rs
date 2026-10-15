@@ -462,7 +462,7 @@ pub struct AmfEncoderOptions {
     pub intra_refresh_size: i64,
     #[schema(strings(
         display_name = "Slices / tiles per frame",
-        help = "H.264 and HEVC slices, or AV1 tiles. -1 leaves the default of 1. This does not switch the encoder to slice or tile output."
+        help = "H.264 and HEVC slices, or AV1 tiles. -1 or 1 sends one packet per frame. Above 1, AMD encodes that many slices. GPUs that support slice output send each slice while the rest of the frame is still encoding. Others packetize the slices once the frame is finished. The headset assembles them before decode. AV1 tiles stay in one packet."
     ))]
     #[schema(flag = "steamvr-restart")]
     pub slices_per_frame: i64,
@@ -2580,7 +2580,7 @@ pub fn session_settings_default() -> SettingsDefault {
                         intra_period: -1,
                         max_ref_frames: -1,
                         intra_refresh_size: -1,
-                        slices_per_frame: -1,
+                        slices_per_frame: 4,
                         header_insertion_spacing: -1,
                         header_insertion_mode: AmfHeaderInsertionDefault {
                             variant: AmfHeaderInsertionDefaultVariant::Default,

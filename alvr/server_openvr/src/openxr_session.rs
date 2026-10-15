@@ -156,14 +156,26 @@ fn snapshot() -> SessionSnapshot {
 }
 
 fn deliver_video(payload: &[u8]) -> io::Result<()> {
-    let (timestamp_ns, is_idr, views, centers, nal) = openxr_session::decode_video(payload)?;
+    let (timestamp_ns, is_idr, is_frame_complete, views, centers, nal) =
+        openxr_session::decode_video(payload)?;
     let timestamp = Duration::from_nanos(timestamp_ns);
     let Some(context) = &*SERVER_CORE_CONTEXT.read() else {
         return Ok(());
     };
-    context.report_present(timestamp, Duration::ZERO);
-    context.send_video_nal(timestamp, views, centers, is_idr, nal.to_vec());
-    context.report_composed(timestamp, Duration::ZERO);
+    if is_frame_complete {
+        context.report_present(timestamp, Duration::ZERO);
+    }
+    context.send_video_nal(
+        timestamp,
+        views,
+        centers,
+        is_idr,
+        is_frame_complete,
+        nal.to_vec(),
+    );
+    if is_frame_complete {
+        context.report_composed(timestamp, Duration::ZERO);
+    }
     Ok(())
 }
 

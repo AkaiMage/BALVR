@@ -781,10 +781,23 @@ extern "C" fn report_encoder_foveation_centers(
 }
 
 #[unsafe(export_name = "VideoSend")]
-extern "C" fn send_video(timestamp_ns: u64, buffer_ptr: *mut u8, len: i32, is_idr: bool) {
+extern "C" fn send_video(
+    timestamp_ns: u64,
+    buffer_ptr: *mut u8,
+    len: i32,
+    is_idr: bool,
+    is_frame_complete: bool,
+) {
     if let Some(context) = &*SERVER_CORE_CONTEXT.read() {
         let timestamp = Duration::from_nanos(timestamp_ns);
-        let buffer = unsafe { std::slice::from_raw_parts(buffer_ptr, len as usize) };
+        if len < 0 || (buffer_ptr.is_null() && len != 0) {
+            return;
+        }
+        let buffer = if len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(buffer_ptr, len as usize) }
+        };
 
         let Some(head_pose) = HEAD_POSE_QUEUE
             .lock()
@@ -823,6 +836,7 @@ extern "C" fn send_video(timestamp_ns: u64, buffer_ptr: *mut u8, len: i32, is_id
             global_view_params,
             foveation_center_shifts,
             is_idr,
+            is_frame_complete,
             buffer.to_vec(),
         );
     }

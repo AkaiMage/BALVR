@@ -25,6 +25,7 @@ pub fn set_active(active: bool) {
 pub fn send_video(
     timestamp_ns: u64,
     is_idr: bool,
+    is_frame_complete: bool,
     views: [ViewParams; 2],
     centers: Option<[[f32; 2]; 2]>,
     nal: &[u8],
@@ -32,6 +33,7 @@ pub fn send_video(
     let payload = openxr_session::encode_video(VideoFrame {
         timestamp_ns,
         is_idr,
+        is_frame_complete,
         views,
         centers,
         nal,

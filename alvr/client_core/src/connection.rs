@@ -277,8 +277,10 @@ fn connection_pipeline(
 
     info!("Connected to server");
 
+    // A sliced frame is several packets. The socket recycles a buffer only after the
+    // receive thread drops it, so the pool has to cover a few frames of slices.
     let mut video_receiver =
-        stream_socket.subscribe_to_stream::<VideoPacketHeader>(VIDEO, MAX_UNREAD_PACKETS);
+        stream_socket.subscribe_to_stream::<VideoPacketHeader>(VIDEO, MAX_UNREAD_PACKETS * 8);
     let mut game_audio_receiver = stream_socket.subscribe_to_stream(AUDIO, MAX_UNREAD_PACKETS);
     let tracking_sender = stream_socket.request_stream(TRACKING);
     let mut haptics_receiver =
@@ -294,6 +296,8 @@ fn connection_pipeline(
             #[cfg(target_os = "android")]
             crate::raise_thread_priority();
             let mut stream_corrupted = true;
+            let mut assembly_timestamp: Option<Duration> = None;
+            let mut assembly: Vec<u8> = Vec::new();
             while is_streaming(&ctx) {
                 let data = match video_receiver.recv(STREAMING_RECV_TIMEOUT) {
                     Ok(data) => data,
@@ -310,55 +314,85 @@ fn connection_pipeline(
                     return;
                 };
 
-                if let Some(stats) = &mut *ctx.statistics_manager.lock() {
-                    stats.report_video_packet_received(header.timestamp);
-                }
-
-                if header.is_idr {
-                    stream_corrupted = false;
-                } else if data.had_packet_loss() {
+                if let Some(pending) = assembly_timestamp
+                    && pending != header.timestamp
+                    && !assembly.is_empty()
+                {
+                    assembly.clear();
+                    assembly_timestamp = None;
                     stream_corrupted = true;
                     if let Some(sender) = &mut *ctx.control_sender.lock() {
                         sender.send(&ClientControlPacket::RequestIdr).ok();
                     }
-                    warn!("Network dropped video packet");
+                    warn!("Dropped incomplete sliced frame");
                 }
 
-                if !stream_corrupted || !settings.connection.avoid_video_glitching {
-                    // Metadata must be available before the decoder can return this frame.
-                    {
-                        let queue_mut = &mut *ctx.video_frame_metadata_queue.lock();
-                        queue_mut.push_back((
-                            header.timestamp,
-                            VideoFrameMetadata {
-                                view_params: header.global_view_params,
-                                foveation_center_shifts: header.foveation_center_shifts,
-                            },
-                        ));
-
-                        while queue_mut.len() > VIDEO_FRAME_METADATA_HISTORY_SIZE {
-                            queue_mut.pop_front();
-                        }
-                    }
-
-                    let submitted = ctx
-                        .decoder_callback
-                        .lock()
-                        .as_mut()
-                        .is_some_and(|callback| callback(header.timestamp, nal));
-
-                    if !submitted {
-                        stream_corrupted = true;
-                        if let Some(sender) = &mut *ctx.control_sender.lock() {
-                            sender.send(&ClientControlPacket::RequestIdr).ok();
-                        }
-                        warn!("Dropped video packet. Reason: Decoder saturation")
-                    }
-                } else {
+                if data.had_packet_loss() {
+                    stream_corrupted = true;
+                    assembly.clear();
+                    assembly_timestamp = None;
                     if let Some(sender) = &mut *ctx.control_sender.lock() {
                         sender.send(&ClientControlPacket::RequestIdr).ok();
                     }
-                    warn!("Dropped video packet. Reason: Waiting for IDR frame")
+                    warn!("Network dropped video packet");
+                    continue;
+                }
+
+                if header.is_idr {
+                    stream_corrupted = false;
+                }
+
+                if stream_corrupted && settings.connection.avoid_video_glitching && !header.is_idr {
+                    if let Some(sender) = &mut *ctx.control_sender.lock() {
+                        sender.send(&ClientControlPacket::RequestIdr).ok();
+                    }
+                    warn!("Dropped video packet. Reason: Waiting for IDR frame");
+                    continue;
+                }
+
+                if assembly_timestamp != Some(header.timestamp) {
+                    assembly_timestamp = Some(header.timestamp);
+                    assembly.clear();
+                }
+                assembly.extend_from_slice(nal);
+                if !header.is_frame_complete {
+                    continue;
+                }
+
+                if let Some(stats) = &mut *ctx.statistics_manager.lock() {
+                    stats.report_video_packet_received(header.timestamp);
+                }
+
+                // Metadata must be available before the decoder can return this frame.
+                {
+                    let queue_mut = &mut *ctx.video_frame_metadata_queue.lock();
+                    queue_mut.push_back((
+                        header.timestamp,
+                        VideoFrameMetadata {
+                            view_params: header.global_view_params,
+                            foveation_center_shifts: header.foveation_center_shifts,
+                        },
+                    ));
+
+                    while queue_mut.len() > VIDEO_FRAME_METADATA_HISTORY_SIZE {
+                        queue_mut.pop_front();
+                    }
+                }
+
+                let frame = std::mem::take(&mut assembly);
+                assembly_timestamp = None;
+                let submitted = ctx
+                    .decoder_callback
+                    .lock()
+                    .as_mut()
+                    .is_some_and(|callback| callback(header.timestamp, &frame));
+
+                if !submitted {
+                    stream_corrupted = true;
+                    if let Some(sender) = &mut *ctx.control_sender.lock() {
+                        sender.send(&ClientControlPacket::RequestIdr).ok();
+                    }
+                    warn!("Dropped video packet. Reason: Decoder saturation")
                 }
             }
         }

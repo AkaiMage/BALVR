@@ -388,7 +388,7 @@ void VideoEncoderPyrowave::Transmit(
         }
         uint32_t size = (uint32_t)packet.size;
         memcpy(m_framed.data(), &size, sizeof(size));
-        VideoSend(targetTimestampNs, m_framed.data(), (int)(sizeof(size) + packet.size), true);
+        VideoSend(targetTimestampNs, m_framed.data(), (int)(sizeof(size) + packet.size), true, true);
         return;
     }
 
@@ -427,7 +427,7 @@ void VideoEncoderPyrowave::Transmit(
     }
 
     if (!m_framed.empty()) {
-        VideoSend(targetTimestampNs, m_framed.data(), (int)m_framed.size(), true);
+        VideoSend(targetTimestampNs, m_framed.data(), (int)m_framed.size(), true, true);
     }
     } catch (const std::exception& e) {
         Error("PyroWave encode failed: %s\n", e.what());

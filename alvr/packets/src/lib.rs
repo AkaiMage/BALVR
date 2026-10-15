@@ -248,6 +248,9 @@ pub struct VideoPacketHeader {
     /// Centers used to encode this frame, already aligned. Normally absent when FFR is disabled.
     pub foveation_center_shifts: Option<[[f32; 2]; 2]>,
     pub is_idr: bool,
+    /// False while more slices of this timestamp are still coming. The decoder submits the
+    /// concatenated slices once, on the packet that finishes the frame.
+    pub is_frame_complete: bool,
 }
 
 #[derive(Serialize, Deserialize)]

@@ -93,6 +93,15 @@ void AMFPipeline::Run(bool hasQueryTimeout) {
     }
 }
 
+void AMFPipeline::RunUpstream(bool hasQueryTimeout) {
+    if (m_pipes.size() < 2) {
+        return;
+    }
+    for (size_t i = 0; i + 1 < m_pipes.size(); ++i) {
+        m_pipes[i]->doPassthrough(hasQueryTimeout, m_timerResolution);
+    }
+}
+
 //
 // VideoEncoderAMF
 //
@@ -766,7 +775,17 @@ VideoEncoderAMF::VideoEncoderAMF(std::shared_ptr<CD3DRender> d3dRender, int widt
     , m_bitrateInMBits(30)
     , m_surfaceFormat(amf::AMF_SURFACE_RGBA)
     , m_use10bit(Settings_Instance()->m_use10bitEncoder)
-    , m_hasQueryTimeout(false) {
+    , m_hasQueryTimeout(false)
+    , m_sliceOutput(false)
+    , m_slicesPerFrame(1)
+    , m_packetSlices(1)
+    , m_slicesSeen(0)
+    , m_buffersThisFrame(0)
+    , m_sawBufferType(false)
+    , m_frameComplete(true)
+    , m_frameIsIdr(false)
+    , m_activeTimestamp(0)
+    , m_loggedSlices(false) {
     if (Settings_Instance()->m_enableHdr) {
         // Bypass preprocessor and converters for HDR, since it will already be YUV
         m_surfaceFormat = m_use10bit ? amf::AMF_SURFACE_P010 : amf::AMF_SURFACE_NV12;
@@ -781,7 +800,8 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
     int height,
     int codec,
     int refreshRate,
-    int bitrateInMbits
+    int bitrateInMbits,
+    bool requestSliceOutput
 ) {
     const wchar_t* pCodec;
 
@@ -1261,10 +1281,27 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
     }
     }
 
+    if (requestSliceOutput) {
+        EnableSliceOutput(amfEncoder, codec);
+    }
+
     Debug("Configured %s.\n", pCodec);
-    AMF_THROW_IF(amfEncoder->Init(inputFormat, width, height));
+    AMF_RESULT initRes = amfEncoder->Init(inputFormat, width, height);
+    if (initRes != AMF_OK) {
+        throw MakeException("AMF Error %d. amfEncoder->Init", (int)initRes);
+    }
 
     Debug("Initialized %s.\n", pCodec);
+
+    if (!m_sliceOutput) {
+        const long long requested = Settings_Instance()->m_amf.slicesPerFrame;
+        if (requested > 1 && codec != ALVR_CODEC_AV1) {
+            // This GPU did not accept slice output. The frame is still encoded as several
+            // slices, and each one is sent as soon as the bitstream is in hand.
+            m_packetSlices = static_cast<int>(requested);
+            Info("AMF packetizing %d slices from each finished frame.\n", m_packetSlices);
+        }
+    }
 
     return amfEncoder;
 }
@@ -1342,9 +1379,23 @@ void VideoEncoderAMF::Initialize() {
             m_amfComponents.emplace_back(MakePreprocessor(inFormat, m_renderWidth, m_renderHeight));
         }
     }
-    m_amfComponents.emplace_back(MakeEncoder(
-        inFormat, m_renderWidth, m_renderHeight, m_codec, m_refreshRate, m_bitrateInMBits
-    ));
+    amf::AMFComponentPtr encoder;
+    try {
+        encoder = MakeEncoder(
+            inFormat, m_renderWidth, m_renderHeight, m_codec, m_refreshRate, m_bitrateInMBits, true
+        );
+    } catch (const Exception& e) {
+        Warn(
+            "AMF slice output is not supported (%s). Slices are packetized after the frame is encoded.\n",
+            e.what()
+        );
+        m_sliceOutput = false;
+        m_slicesPerFrame = 1;
+        encoder = MakeEncoder(
+            inFormat, m_renderWidth, m_renderHeight, m_codec, m_refreshRate, m_bitrateInMBits, false
+        );
+    }
+    m_amfComponents.emplace_back(encoder);
 
     m_pipeline = new AMFPipeline();
     for (int i = 0; i < m_amfComponents.size() - 1; i++) {
@@ -1446,37 +1497,360 @@ void VideoEncoderAMF::Transmit(
 
     ApplyFrameProperties(surface, insertIDR);
 
-    m_amfComponents.front()->SubmitInput(surface);
-    m_pipeline->Run(m_hasQueryTimeout);
+    m_activeTimestamp = targetTimestampNs;
+    m_frameIsIdr = insertIDR;
+    m_slicesSeen = 0;
+    m_buffersThisFrame = 0;
+    m_sawBufferType = false;
+    m_frameComplete = !m_sliceOutput;
+
+    AMF_RESULT submitRes = m_amfComponents.front()->SubmitInput(surface);
+    if (submitRes != AMF_OK && submitRes != AMF_INPUT_FULL) {
+        Warn("AMF SubmitInput failed (%d).\n", (int)submitRes);
+        RequestIDR();
+        return;
+    }
+    if (m_sliceOutput) {
+        // The converter still produces one surface. The encoder is drained below, one slice at a
+        // time, so slice 0 is on the wire while slice 1 is still encoding.
+        m_pipeline->RunUpstream(m_hasQueryTimeout);
+        DrainEncoder();
+    } else {
+        m_pipeline->Run(m_hasQueryTimeout);
+    }
+}
+
+static bool IsVclNal(int codec, unsigned char nalHeader) {
+    if (codec == ALVR_CODEC_H264) {
+        unsigned int nalType = nalHeader & 0x1F;
+        return nalType == 1 || nalType == 5;
+    }
+    if (codec == ALVR_CODEC_HEVC) {
+        unsigned int nalType = (nalHeader >> 1) & 0x3F;
+        return nalType <= 31;
+    }
+    return false;
+}
+
+static int CountVclNals(int codec, const unsigned char* buf, int len) {
+    int count = 0;
+    for (int i = 0; i + 3 < len; ++i) {
+        int prefix = 0;
+        if (buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1) {
+            prefix = 3;
+        } else if (i + 4 < len && buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 0 && buf[i + 3] == 1) {
+            prefix = 4;
+        }
+        if (prefix != 0 && i + prefix < len && IsVclNal(codec, buf[i + prefix])) {
+            count++;
+            i += prefix;
+        }
+    }
+    return count;
+}
+
+void VideoEncoderAMF::EnableSliceOutput(const amf::AMFComponentPtr& encoder, int codec) {
+    m_sliceOutput = false;
+    m_slicesPerFrame = 1;
+
+    long long requested = Settings_Instance()->m_amf.slicesPerFrame;
+    if (requested <= 1 || codec == ALVR_CODEC_AV1) {
+        return;
+    }
+    // One slice needs at least one macroblock row (H.264) or CTB row (HEVC).
+    const int row = codec == ALVR_CODEC_HEVC ? 64 : 16;
+    const int maxSlices = (m_renderHeight + row - 1) / row;
+    if (maxSlices > 1 && requested > maxSlices) {
+        Warn(
+            "AMF slices per frame %lld exceeds %d rows. Clamping.\n", requested, maxSlices
+        );
+        requested = maxSlices;
+    }
+    if (requested <= 1) {
+        return;
+    }
+
+    const wchar_t* capName = codec == ALVR_CODEC_H264
+        ? AMF_VIDEO_ENCODER_CAP_SUPPORT_SLICE_OUTPUT
+        : AMF_VIDEO_ENCODER_HEVC_CAP_SUPPORT_SLICE_OUTPUT;
+    const wchar_t* modeName = codec == ALVR_CODEC_H264 ? AMF_VIDEO_ENCODER_OUTPUT_MODE
+                                                       : AMF_VIDEO_ENCODER_HEVC_OUTPUT_MODE;
+    const amf_int64 sliceMode = codec == ALVR_CODEC_H264
+        ? static_cast<amf_int64>(AMF_VIDEO_ENCODER_OUTPUT_MODE_SLICE)
+        : static_cast<amf_int64>(AMF_VIDEO_ENCODER_HEVC_OUTPUT_MODE_SLICE);
+
+    // The cap is often false until the encoder is initialized, including on Navi 1.
+    // SetProperty is the real check. A failed init falls back below.
+    amf::AMFCapsPtr caps;
+    if (encoder->GetCaps(&caps) == AMF_OK && caps != nullptr) {
+        amf_int64 capInt = -1;
+        if (caps->GetProperty(capName, &capInt) == AMF_OK) {
+            Info("AMF slice-output capability reported as %lld.\n", (long long)capInt);
+        }
+    }
+
+    AMF_RESULT res = encoder->SetProperty(modeName, sliceMode);
+    if (res != AMF_OK) {
+        Warn("AMF sliced encoding could not be enabled (%d). Sending whole frames.\n", (int)res);
+        return;
+    }
+    // Usage presets can leave the encoder holding a full frame. Low-latency mode is what makes
+    // QueryOutput return each slice while the rows below it are still encoding.
+    if (codec == ALVR_CODEC_H264) {
+        encoder->SetProperty(AMF_VIDEO_ENCODER_LOWLATENCY_MODE, true);
+    } else {
+        encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_LOWLATENCY_MODE, true);
+    }
+    // 0 is AMF's default and means QueryOutput does not block. Setting it on a GPU that does
+    // not advertise the property makes Init return AMF_INVALID_ARG.
+    if (m_hasQueryTimeout) {
+        if (codec == ALVR_CODEC_H264) {
+            encoder->SetProperty(AMF_VIDEO_ENCODER_QUERY_TIMEOUT, static_cast<amf_int64>(0));
+        } else {
+            encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_QUERY_TIMEOUT, static_cast<amf_int64>(0));
+        }
+    }
+
+    m_sliceOutput = true;
+    m_slicesPerFrame = static_cast<int>(requested);
+    Info("AMF sliced encoding enabled: %d slices per frame.\n", m_slicesPerFrame);
+}
+
+void VideoEncoderAMF::DrainEncoder() {
+    amf::AMFComponentPtr encoder = m_amfComponents.back();
+    int waitedMs = 0;
+    int idleMs = 0;
+    while (!m_frameComplete && waitedMs < 1000) {
+        amf::AMFDataPtr data;
+        AMF_RESULT res = encoder->QueryOutput(&data);
+        if (res == AMF_OK && data != nullptr) {
+            Receive(data);
+            idleMs = 0;
+            continue;
+        }
+        // No OutputBufferType from this driver. If NALs have stopped arriving, the frame is
+        // done even when the VCL count does not match the requested slice count.
+        if (!m_sawBufferType && m_buffersThisFrame > 0 && idleMs >= 30) {
+            if (!m_loggedSlices) {
+                Info(
+                    "AMF slice output stopped at %d/%d buffers. Closing the frame.\n",
+                    m_buffersThisFrame,
+                    m_slicesPerFrame
+                );
+            }
+            static unsigned char marker = 0;
+            VideoSend(m_activeTimestamp, &marker, 0, m_frameIsIdr, true);
+            m_frameComplete = true;
+            m_slicesSeen = 0;
+            m_buffersThisFrame = 0;
+            return;
+        }
+        amf_sleep(1);
+        waitedMs++;
+        idleMs++;
+    }
+    if (!m_frameComplete) {
+        Warn(
+            "AMF sliced encoding timed out with %d/%d slices. Flushing the encoder.\n",
+            m_slicesSeen,
+            m_slicesPerFrame
+        );
+        encoder->Flush();
+        m_frameComplete = true;
+        m_slicesSeen = 0;
+        m_buffersThisFrame = 0;
+        RequestIDR();
+    }
+}
+
+static void SendAnnexBAsSlices(
+    int codec, unsigned char* buf, int len, uint64_t timestamp, bool isIdr, int wantSlices
+) {
+    if (wantSlices <= 1 || len < 4) {
+        ParseFrameNals(codec, buf, len, timestamp, isIdr, true);
+        return;
+    }
+
+    struct Nal {
+        int start;
+        int size;
+        bool vcl;
+    };
+    Nal nals[64];
+    int nalCount = 0;
+    int vclCount = 0;
+    for (int i = 0; i + 3 < len && nalCount < 64;) {
+        int prefix = 0;
+        if (buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1) {
+            prefix = 3;
+        } else if (
+            i + 4 < len && buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 0 && buf[i + 3] == 1
+        ) {
+            prefix = 4;
+        }
+        if (prefix == 0) {
+            i++;
+            continue;
+        }
+        int payload = i + prefix;
+        int next = payload;
+        while (next + 3 < len) {
+            if (buf[next] == 0 && buf[next + 1] == 0
+                && (buf[next + 2] == 1
+                    || (next + 4 < len && buf[next + 2] == 0 && buf[next + 3] == 1))) {
+                break;
+            }
+            next++;
+        }
+        if (next + 3 >= len) {
+            next = len;
+        }
+        bool vcl = payload < len && IsVclNal(codec, buf[payload]);
+        nals[nalCount++] = Nal { i, next - i, vcl };
+        if (vcl) {
+            vclCount++;
+        }
+        i = next;
+    }
+    if (vclCount <= 1) {
+        static bool loggedSingle = false;
+        if (!loggedSingle) {
+            loggedSingle = true;
+            Warn("AMF frame contained %d slice. Sending it whole.\n", vclCount);
+        }
+        ParseFrameNals(codec, buf, len, timestamp, isIdr, true);
+        return;
+    }
+
+    static bool loggedSplit = false;
+    if (!loggedSplit) {
+        loggedSplit = true;
+        Warn("AMF sent a frame as %d slice packets.\n", vclCount);
+    }
+
+    int chunkStart = nals[0].start;
+    for (int idx = 0; idx < nalCount; ++idx) {
+        if (!nals[idx].vcl) {
+            continue;
+        }
+        int chunkEnd = nals[idx].start + nals[idx].size;
+        bool last = true;
+        for (int later = idx + 1; later < nalCount; ++later) {
+            if (nals[later].vcl) {
+                last = false;
+                break;
+            }
+        }
+        ParseFrameNals(codec, buf + chunkStart, chunkEnd - chunkStart, timestamp, isIdr, last);
+        chunkStart = chunkEnd;
+    }
 }
 
 void VideoEncoderAMF::Receive(AMFDataPtr data) {
-    amf_pts current_time = amf_high_precision_clock();
     amf_pts start_time = 0;
-    uint64_t targetTimestampNs;
+    uint64_t targetTimestampNs = m_activeTimestamp;
     data->GetProperty(START_TIME_PROPERTY, &start_time);
-    data->GetProperty(FRAME_INDEX_PROPERTY, &targetTimestampNs);
+    uint64_t fromBuffer = 0;
+    if (data->GetProperty(FRAME_INDEX_PROPERTY, &fromBuffer) == AMF_OK && fromBuffer != 0) {
+        targetTimestampNs = fromBuffer;
+    }
 
-    amf::AMFBufferPtr buffer(data); // query for buffer interface
+    amf::AMFBufferPtr buffer(data);
+    if (buffer == nullptr) {
+        Warn("AMF encoder output was not a bitstream buffer.\n");
+        m_frameComplete = true;
+        return;
+    }
 
     char* p = reinterpret_cast<char*>(buffer->GetNative());
     int length = static_cast<int>(buffer->GetSize());
+    if (p == nullptr || length <= 0) {
+        return;
+    }
 
     if (fpOut) {
         fpOut.write(p, length);
     }
 
-    uint64_t type;
-    bool isIdr;
+    uint64_t type = 0;
+    bool isIdr = false;
     if (m_codec == ALVR_CODEC_H264) {
-        data->GetProperty(AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE, &type);
-        isIdr = type == AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE_IDR;
-    } else {
-        data->GetProperty(AMF_VIDEO_ENCODER_HEVC_OUTPUT_DATA_TYPE, &type);
+        if (data->GetProperty(AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE, &type) == AMF_OK) {
+            isIdr = type == AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE_IDR;
+        }
+    } else if (data->GetProperty(AMF_VIDEO_ENCODER_HEVC_OUTPUT_DATA_TYPE, &type) == AMF_OK) {
         isIdr = type == AMF_VIDEO_ENCODER_HEVC_OUTPUT_DATA_TYPE_IDR;
     }
 
-    ParseFrameNals(m_codec, reinterpret_cast<uint8_t*>(p), length, targetTimestampNs, isIdr);
+    bool frameComplete = true;
+    if (m_sliceOutput) {
+        m_buffersThisFrame++;
+        amf_int64 bufferType = -1;
+        const wchar_t* typeProp = m_codec == ALVR_CODEC_H264
+            ? AMF_VIDEO_ENCODER_OUTPUT_BUFFER_TYPE
+            : AMF_VIDEO_ENCODER_HEVC_OUTPUT_BUFFER_TYPE;
+        // H.264 and HEVC use the same values: frame 0, slice 1, last slice 2.
+        const bool gotType = data->GetProperty(typeProp, &bufferType) == AMF_OK;
+        if (gotType) {
+            m_sawBufferType = true;
+        }
+
+        int vcl = CountVclNals(m_codec, reinterpret_cast<unsigned char*>(p), length);
+        if (vcl > 0 && m_slicesSeen == 0) {
+            m_frameIsIdr = isIdr;
+        } else if (isIdr) {
+            m_frameIsIdr = true;
+        }
+        isIdr = m_frameIsIdr;
+        m_slicesSeen += vcl;
+        if (gotType) {
+            frameComplete = bufferType == AMF_VIDEO_ENCODER_OUTPUT_BUFFER_TYPE_SLICE_LAST
+                || bufferType == AMF_VIDEO_ENCODER_OUTPUT_BUFFER_TYPE_FRAME
+                || (m_slicesSeen >= m_slicesPerFrame && m_slicesSeen > 0);
+        } else {
+            frameComplete = m_slicesSeen >= m_slicesPerFrame && m_slicesSeen > 0;
+        }
+        if (!m_loggedSlices) {
+            Info(
+                "AMF slice buffer: %d bytes, type %lld, %d slice NALs, %d/%d, complete=%d\n",
+                length,
+                (long long)bufferType,
+                vcl,
+                m_slicesSeen,
+                m_slicesPerFrame,
+                frameComplete ? 1 : 0
+            );
+            if (frameComplete) {
+                m_loggedSlices = true;
+            }
+        }
+    }
+    m_frameComplete = frameComplete;
+    if (frameComplete) {
+        m_slicesSeen = 0;
+        m_buffersThisFrame = 0;
+    }
+
+    if (!m_sliceOutput && m_packetSlices > 1) {
+        SendAnnexBAsSlices(
+            m_codec,
+            reinterpret_cast<unsigned char*>(p),
+            length,
+            targetTimestampNs,
+            isIdr,
+            m_packetSlices
+        );
+        return;
+    }
+
+    ParseFrameNals(
+        m_codec,
+        reinterpret_cast<uint8_t*>(p),
+        length,
+        targetTimestampNs,
+        isIdr,
+        frameComplete
+    );
 }
 
 void VideoEncoderAMF::ApplyFrameProperties(const amf::AMFSurfacePtr& surface, bool insertIDR) {

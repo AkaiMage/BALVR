@@ -981,6 +981,7 @@ fn connection_pipeline(
         let client_hostname = client_hostname.clone();
         move || {
             raise_video_send_priority();
+            let mut last_sent_timestamp: Option<Duration> = None;
             while is_streaming(&client_hostname) {
                 let mut packet = match video_channel_receiver.recv_timeout(STREAMING_RECV_TIMEOUT) {
                     Ok(packet) => packet,
@@ -991,15 +992,25 @@ fn connection_pipeline(
                 // Intra frames do not depend on each other. PyroWave marks every
                 // frame as one. If a newer intra frame is already queued, the
                 // bytes still in this queue would only delay it on the wire.
+                // Sliced frames are different: earlier slices of this timestamp may
+                // already have been sent, so only a still-whole intra packet can be skipped.
                 let mut skipped = 0u32;
-                while packet.header.is_idr {
+                while packet.header.is_idr
+                    && packet.header.is_frame_complete
+                    && last_sent_timestamp != Some(packet.header.timestamp)
+                {
                     match video_channel_receiver.try_recv() {
-                        Ok(newer) if newer.header.is_idr => {
+                        Ok(newer)
+                            if newer.header.is_idr
+                                && newer.header.timestamp != packet.header.timestamp =>
+                        {
                             skipped += 1;
                             packet = newer;
                         }
                         Ok(newer) => {
+                            let sent_timestamp = packet.header.timestamp;
                             send_video_packet(&ctx, &mut video_sender, packet);
+                            last_sent_timestamp = Some(sent_timestamp);
                             packet = newer;
                             break;
                         }
@@ -1010,7 +1021,9 @@ fn connection_pipeline(
                 if skipped > 0 {
                     debug!("Skipped {skipped} queued intra frame(s) already replaced");
                 }
+                let sent_timestamp = packet.header.timestamp;
                 send_video_packet(&ctx, &mut video_sender, packet);
+                last_sent_timestamp = Some(sent_timestamp);
             }
         }
     });
