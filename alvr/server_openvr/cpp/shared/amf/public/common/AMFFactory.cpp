@@ -70,7 +70,7 @@ AMFFactoryHelper::~AMFFactoryHelper()
 //-------------------------------------------------------------------------------------------------
 AMF_RESULT AMFFactoryHelper::Init(const wchar_t* dllName)
 {
-    dllName;
+    (void)dllName;
 
 #ifndef AMF_CORE_STATIC
     if (m_hDLLHandle != NULL)
@@ -84,6 +84,12 @@ AMF_RESULT AMFFactoryHelper::Init(const wchar_t* dllName)
     m_hDLLHandle = amf_load_library(dllName_);
 #else
     m_hDLLHandle = amf_load_library1(dllName_, false); //load with local flags
+#endif
+#ifdef AMFLITE_DLL_NAME
+    if (m_hDLLHandle == NULL && dllName == nullptr)
+    {
+        m_hDLLHandle = amf_load_library(AMFLITE_DLL_NAME);
+    }
 #endif
     if(m_hDLLHandle == NULL)
     {

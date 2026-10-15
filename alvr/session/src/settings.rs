@@ -1,6 +1,6 @@
 use alvr_common::{
-    ALVR_VERSION, DebugGroupsConfig, DebugGroupsConfigDefault, LogSeverity, LogSeverityDefault,
-    LogSeverityDefaultVariant,
+    DebugGroupsConfig, DebugGroupsConfigDefault, LogSeverity, LogSeverityDefault,
+    LogSeverityDefaultVariant, ALVR_VERSION,
 };
 use alvr_system_info::{ClientFlavor, ClientFlavorDefault, ClientFlavorDefaultVariant};
 use bytemuck::{Pod, Zeroable};
@@ -159,7 +159,614 @@ Temporal: Helps improve overall encoding quality, very small trade-off in speed.
     pub enable_weighted_prediction: bool,
 }
 
-#[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
+/// AMF usage preset. Numeric values match the H.264/HEVC enums; AV1 is mapped in the encoder.
+#[repr(u32)]
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AmfUsage {
+    Transcoding = 0,
+    #[schema(strings(display_name = "Ultra low latency"))]
+    UltraLowLatency = 1,
+    #[schema(strings(display_name = "Low latency"))]
+    LowLatency = 2,
+    Webcam = 3,
+    #[schema(strings(display_name = "High quality"))]
+    HighQuality = 4,
+    #[schema(strings(display_name = "Low latency high quality"))]
+    LowLatencyHighQuality = 5,
+}
+
+/// AMF-specific rate control. `Default` keeps the shared CBR / latency-constrained VBR choice.
+#[repr(u32)]
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AmfRateControlMethod {
+    #[schema(strings(
+        display_name = "Default",
+        help = "Use the shared rate control setting: CBR, or latency-constrained VBR."
+    ))]
+    Default = 0,
+    #[schema(strings(display_name = "Constant QP"))]
+    ConstantQp = 1,
+    #[schema(strings(display_name = "CBR"))]
+    Cbr = 2,
+    #[schema(strings(display_name = "Peak constrained VBR"))]
+    PeakConstrainedVbr = 3,
+    #[schema(strings(display_name = "Latency constrained VBR"))]
+    LatencyConstrainedVbr = 4,
+    #[schema(strings(display_name = "Quality VBR"))]
+    QualityVbr = 5,
+    #[schema(strings(display_name = "High quality VBR"))]
+    HighQualityVbr = 6,
+    #[schema(strings(display_name = "High quality CBR"))]
+    HighQualityCbr = 7,
+}
+
+/// -1 leaves the driver or ALVR default. 0 is off, 1 is on.
+#[repr(i32)]
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AmfToggle {
+    #[schema(strings(display_name = "Default"))]
+    Default = -1,
+    Off = 0,
+    On = 1,
+}
+
+#[repr(i32)]
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AmfLevel {
+    #[schema(strings(display_name = "Default"))]
+    Default = -1,
+    Low = 0,
+    Medium = 1,
+    High = 2,
+}
+
+#[repr(i32)]
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AmfLtrMode {
+    #[schema(strings(display_name = "Default"))]
+    Default = -1,
+    #[schema(strings(display_name = "Reset unused"))]
+    ResetUnused = 0,
+    #[schema(strings(display_name = "Keep unused"))]
+    KeepUnused = 1,
+}
+
+#[repr(i32)]
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AmfHevcTier {
+    #[schema(strings(display_name = "Default"))]
+    Default = -1,
+    Main = 0,
+    High = 1,
+}
+
+/// Overrides the shared quality preset. `Default` keeps that shared setting.
+#[repr(u32)]
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AmfQualityPreset {
+    #[schema(strings(display_name = "Default"))]
+    Default = 0,
+    Balanced = 1,
+    Speed = 2,
+    Quality = 3,
+    #[schema(strings(display_name = "High quality"))]
+    HighQuality = 4,
+}
+
+#[repr(i32)]
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AmfHeaderInsertion {
+    #[schema(strings(display_name = "Default"))]
+    Default = -1,
+    None = 0,
+    #[schema(strings(display_name = "GOP aligned"))]
+    GopAligned = 1,
+    #[schema(strings(display_name = "IDR / keyframe aligned"))]
+    IdrOrKeyAligned = 2,
+    #[schema(strings(display_name = "Suppressed"))]
+    Suppressed = 3,
+}
+
+#[repr(i32)]
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AmfActivity {
+    #[schema(strings(display_name = "Default"))]
+    Default = -1,
+    #[schema(strings(display_name = "Luma only"))]
+    Luma = 0,
+    #[schema(strings(display_name = "YUV"))]
+    Yuv = 1,
+}
+
+#[repr(i32)]
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AmfPaqMode {
+    #[schema(strings(display_name = "Default"))]
+    Default = -1,
+    None = 0,
+    #[schema(strings(display_name = "CAQ"))]
+    Caq = 1,
+}
+
+#[repr(i32)]
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AmfTaqMode {
+    #[schema(strings(display_name = "Default"))]
+    Default = -1,
+    None = 0,
+    #[schema(strings(display_name = "Mode 1"))]
+    Mode1 = 1,
+    #[schema(strings(display_name = "Mode 2"))]
+    Mode2 = 2,
+}
+
+#[repr(i32)]
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AmfHmqbMode {
+    #[schema(strings(display_name = "Default"))]
+    Default = -1,
+    None = 0,
+    Auto = 1,
+}
+
+#[repr(i32)]
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AmfAv1Latency {
+    #[schema(strings(display_name = "Default"))]
+    Default = -1,
+    None = 0,
+    #[schema(strings(display_name = "Power saving real time"))]
+    PowerSavingRealTime = 1,
+    #[schema(strings(display_name = "Real time"))]
+    RealTime = 2,
+    #[schema(strings(display_name = "Lowest latency"))]
+    LowestLatency = 3,
+}
+
+#[repr(i32)]
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AmfAv1Alignment {
+    #[schema(strings(display_name = "Default"))]
+    Default = -1,
+    #[schema(strings(display_name = "64x16 only"))]
+    Only64x16 = 1,
+    #[schema(strings(display_name = "64x16, 1080p coded as 1082"))]
+    Coded1082 = 2,
+    #[schema(strings(display_name = "No restrictions"))]
+    NoRestrictions = 3,
+    #[schema(strings(display_name = "8x2 only"))]
+    Only8x2 = 4,
+}
+
+#[repr(i32)]
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AmfAv1IntraRefresh {
+    #[schema(strings(display_name = "Default"))]
+    Default = -1,
+    Disabled = 0,
+    #[schema(strings(display_name = "GOP aligned"))]
+    GopAligned = 1,
+    Continuous = 2,
+}
+
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq, Eq, Hash)]
+#[schema(collapsible)]
+pub struct AmfEncoderOptions {
+    #[schema(strings(
+        display_name = "Pre-encode",
+        help = "Pre-encode assisted rate control. Default leaves the usage preset. Off = 0, On = 1."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub preencode: AmfToggle,
+    #[schema(strings(
+        display_name = "QVBR quality level",
+        help = "Quality target for Quality VBR, from 1 to 51. -1 leaves the driver default (23)."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub qvbr_quality_level: i64,
+    #[schema(strings(
+        display_name = "VBV buffer (hundredths of a frame)",
+        help = "How many hundredths of a frame of bitrate to allow in the VBV buffer. 110 is 1.10 frames. -1 keeps ALVR's formula (1.10 frames, or 1.20 for AV1 at startup)."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub vbv_buffer_hundredths: i64,
+    #[schema(strings(
+        display_name = "Initial VBV fullness",
+        help = "0 is empty and 64 is full. -1 leaves the driver default (64)."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub initial_vbv_fullness: i64,
+    #[schema(strings(
+        display_name = "Peak bitrate percent",
+        help = "Peak bitrate as a percent of the current target. -1 keeps the peak equal to the target."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub peak_bitrate_percent: i64,
+    #[schema(strings(
+        display_name = "Min QP",
+        help = "H.264 minimum QP, also used for HEVC I and P when the per-frame limits below are -1. Range 0-51. -1 leaves the default. Not used for AV1."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub min_qp: i64,
+    #[schema(strings(
+        display_name = "Max QP",
+        help = "H.264 maximum QP, also used for HEVC I and P when the per-frame limits below are -1. Range 0-51. -1 leaves the default."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub max_qp: i64,
+    #[schema(strings(display_name = "HEVC min QP (I)", help = "Range 0-51. -1 uses Min QP."))]
+    #[schema(flag = "steamvr-restart")]
+    pub min_qp_i: i64,
+    #[schema(strings(display_name = "HEVC max QP (I)", help = "Range 0-51. -1 uses Max QP."))]
+    #[schema(flag = "steamvr-restart")]
+    pub max_qp_i: i64,
+    #[schema(strings(display_name = "HEVC min QP (P)", help = "Range 0-51. -1 uses Min QP."))]
+    #[schema(flag = "steamvr-restart")]
+    pub min_qp_p: i64,
+    #[schema(strings(display_name = "HEVC max QP (P)", help = "Range 0-51. -1 uses Max QP."))]
+    #[schema(flag = "steamvr-restart")]
+    pub max_qp_p: i64,
+    #[schema(strings(
+        display_name = "QP (I)",
+        help = "Constant-QP I-frame quantizer, 0-51. -1 leaves the default. AV1 uses the Q index settings instead."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub qp_i: i64,
+    #[schema(strings(
+        display_name = "QP (P)",
+        help = "Constant-QP P-frame quantizer, 0-51. -1 leaves the default."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub qp_p: i64,
+    #[schema(strings(
+        display_name = "QP (B)",
+        help = "H.264 constant-QP B-frame quantizer, 0-51. -1 leaves the default. B frames add latency."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub qp_b: i64,
+    #[schema(strings(
+        display_name = "Max access-unit size",
+        help = "Maximum compressed frame size in bits. 0 means no limit. -1 leaves the default. AV1 maps this to the max compressed frame size."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub max_au_size: i64,
+    #[schema(strings(
+        display_name = "GOP size",
+        help = "Distance between automatic keyframes. 0 keeps a single keyframe at the start, which is ALVR's behavior when this is -1. H.264 uses this as the IDR period."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub gop_size: i64,
+    #[schema(strings(
+        display_name = "HEVC GOPs per IDR",
+        help = "How many GOPs to encode before inserting an IDR. 0 disables periodic IDRs. -1 keeps ALVR's default of 0."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub hevc_gops_per_idr: i64,
+    #[schema(strings(
+        display_name = "Intra period",
+        help = "H.264 and AV1 intra period in frames. 0 leaves intra frames to the GOP setting. -1 does not change the driver value."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub intra_period: i64,
+    #[schema(strings(
+        display_name = "Max reference frames",
+        help = "-1 keeps ALVR's default of 0. Raising this can improve quality and increase latency."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub max_ref_frames: i64,
+    #[schema(strings(
+        display_name = "Intra refresh size",
+        help = "H.264 macroblocks or HEVC 64x64 CTBs refreshed per slot. -1 leaves the usage default. AV1 uses the stripes setting."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub intra_refresh_size: i64,
+    #[schema(strings(
+        display_name = "Slices / tiles per frame",
+        help = "H.264 and HEVC slices, or AV1 tiles. -1 leaves the default of 1. This does not switch the encoder to slice or tile output."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub slices_per_frame: i64,
+    #[schema(strings(
+        display_name = "H.264 header spacing",
+        help = "Frames between SPS/PPS insertions, 0-1000. -1 leaves the usage default."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub header_insertion_spacing: i64,
+    #[schema(strings(
+        display_name = "HEVC/AV1 header insertion",
+        help = "When to insert VPS/SPS/PPS or the AV1 sequence header."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub header_insertion_mode: AmfHeaderInsertion,
+    #[schema(strings(
+        display_name = "B-frame pattern",
+        help = "H.264 and AV1 B-frame count. -1 keeps ALVR's default of 0. B frames add latency and many headsets decode them poorly."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub b_pic_pattern: i64,
+    #[schema(strings(
+        display_name = "B-frame delta QP",
+        help = "H.264 only. -1 leaves the usage default."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub b_pic_delta_qp: i64,
+    #[schema(strings(
+        display_name = "Reference B-frame delta QP",
+        help = "H.264 only. -1 leaves the usage default."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub ref_b_pic_delta_qp: i64,
+    #[schema(strings(
+        display_name = "Max consecutive B frames",
+        help = "H.264 and AV1. -1 leaves the driver default."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub max_consecutive_b_frames: i64,
+    #[schema(strings(display_name = "B frames as references", help = "H.264 only."))]
+    #[schema(flag = "steamvr-restart")]
+    pub b_reference: AmfToggle,
+    #[schema(strings(
+        display_name = "Max long-term references",
+        help = "Maximum number of LTR frames. -1 leaves the usage default, usually 0."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub max_ltr_frames: i64,
+    #[schema(strings(display_name = "LTR mode"))]
+    #[schema(flag = "steamvr-restart")]
+    pub ltr_mode: AmfLtrMode,
+    #[schema(strings(
+        display_name = "Profile level",
+        help = "Raw AMF level for the active codec. -1 keeps H.264 at 4.2 and does not change HEVC or AV1. H.264 uses 42 for 4.2. HEVC uses 120 for 4.0, 123 for 4.1, 150 for 5.0, 186 for 6.2. AV1 uses 0 for level 2.0 through 23 for level 7.3."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub profile_level: i64,
+    #[schema(strings(display_name = "HEVC tier"))]
+    #[schema(flag = "steamvr-restart")]
+    pub hevc_tier: AmfHevcTier,
+    #[schema(strings(
+        display_name = "Input queue size",
+        help = "HEVC and AV1 encoder input queue. -1 leaves the default of 16. Lower values can reduce latency."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub input_queue_size: i64,
+    #[schema(strings(
+        display_name = "Encoder instance",
+        help = "Hardware encoder instance index. -1 leaves the driver choice."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub encoder_instance: i64,
+    #[schema(strings(
+        display_name = "Max temporal layers",
+        help = "SVC temporal layers the encoder may use. Values above 1 can break headset decoders. -1 leaves the default of 1."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub max_temporal_layers: i64,
+    #[schema(strings(
+        display_name = "Temporal layers",
+        help = "Active temporal layer count. Values above 1 can break headset decoders. -1 leaves the default of 1."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub num_temporal_layers: i64,
+    #[schema(strings(
+        display_name = "Deblocking filter",
+        help = "On enables the in-loop deblocking filter. Default leaves the usage preset."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub deblocking: AmfToggle,
+    #[schema(strings(
+        display_name = "Enforce HRD",
+        help = "On makes the encoder obey the hypothetical reference decoder buffer model."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub enforce_hrd: AmfToggle,
+    #[schema(strings(
+        display_name = "Skip frames",
+        help = "Lets rate control skip frames when the bitrate budget is exhausted. Skipping frames is usually wrong for VR."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub skip_frame: AmfToggle,
+    #[schema(strings(
+        display_name = "Low latency mode",
+        help = "H.264 and HEVC internal low-latency mode."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub low_latency_mode: AmfToggle,
+    #[schema(strings(
+        display_name = "Half-pixel motion",
+        help = "H.264 and HEVC half-pixel motion estimation."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub half_pixel: AmfToggle,
+    #[schema(strings(
+        display_name = "Quarter-pixel motion",
+        help = "H.264 and HEVC quarter-pixel motion estimation."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub quarter_pixel: AmfToggle,
+    #[schema(strings(display_name = "Adaptive mini GOP", help = "H.264 and AV1."))]
+    #[schema(flag = "steamvr-restart")]
+    pub adaptive_mini_gop: AmfToggle,
+    #[schema(strings(
+        display_name = "SmartAccess Video",
+        help = "Enables AMD SmartAccess Video on systems that support it."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub smart_access_video: AmfToggle,
+    #[schema(strings(
+        display_name = "Multi VCN encode",
+        help = "HEVC and AV1 only. Lets the driver split encode work across video-core instances. Default leaves the driver setting."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub multi_hw_instance: AmfToggle,
+}
+
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq, Eq, Hash)]
+#[schema(collapsible)]
+pub struct AmfPreAnalysisOptions {
+    #[schema(strings(
+        display_name = "Lookahead depth",
+        help = "Frames of lookahead. 0 disables lookahead. Larger values add latency. -1 leaves the default of 0."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub lookahead_depth: i64,
+    #[schema(strings(display_name = "Scene change detection"))]
+    #[schema(flag = "steamvr-restart")]
+    pub scene_change_detection: AmfToggle,
+    #[schema(strings(display_name = "Scene change sensitivity"))]
+    #[schema(flag = "steamvr-restart")]
+    pub scene_change_sensitivity: AmfLevel,
+    #[schema(strings(display_name = "Static scene detection"))]
+    #[schema(flag = "steamvr-restart")]
+    pub static_scene_detection: AmfToggle,
+    #[schema(strings(display_name = "Static scene sensitivity"))]
+    #[schema(flag = "steamvr-restart")]
+    pub static_scene_sensitivity: AmfLevel,
+    #[schema(strings(display_name = "Frame SAD"))]
+    #[schema(flag = "steamvr-restart")]
+    pub frame_sad: AmfToggle,
+    #[schema(strings(display_name = "Activity calculation"))]
+    #[schema(flag = "steamvr-restart")]
+    pub activity_type: AmfActivity,
+    #[schema(strings(display_name = "Automatic long-term references"))]
+    #[schema(flag = "steamvr-restart")]
+    pub ltr: AmfToggle,
+    #[schema(strings(display_name = "Perceptual AQ"))]
+    #[schema(flag = "steamvr-restart")]
+    pub paq_mode: AmfPaqMode,
+    #[schema(strings(display_name = "Temporal AQ"))]
+    #[schema(flag = "steamvr-restart")]
+    pub taq_mode: AmfTaqMode,
+    #[schema(strings(display_name = "High-motion boost mode"))]
+    #[schema(flag = "steamvr-restart")]
+    pub high_motion_quality_boost_mode: AmfHmqbMode,
+    #[schema(strings(display_name = "CAQ strength"))]
+    #[schema(flag = "steamvr-restart")]
+    pub caq_strength: AmfLevel,
+    #[schema(strings(
+        display_name = "QP after scene change",
+        help = "Base QP used on the frame after a scene change, 0-51. -1 lets pre-analysis choose."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub initial_qp_after_scene_change: i64,
+    #[schema(strings(
+        display_name = "Max QP before skip",
+        help = "Static scenes insert a skip only when the previous frame's average QP is at or below this value, 0-51. -1 leaves the default of 35."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub max_qp_before_force_skip: i64,
+}
+
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq, Eq, Hash)]
+#[schema(collapsible)]
+pub struct AmfAv1Options {
+    #[schema(strings(display_name = "Encoding latency mode"))]
+    #[schema(flag = "steamvr-restart")]
+    pub latency_mode: AmfAv1Latency,
+    #[schema(strings(
+        display_name = "CDEF",
+        help = "Constrained directional enhancement filter. Default leaves the usage preset. Off disables it, On uses the encoder default strength."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub cdef: AmfToggle,
+    #[schema(strings(
+        display_name = "AQ mode",
+        help = "Default follows the shared VBAQ/CAQ switch. None and CAQ override that switch."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub aq_mode: AmfPaqMode,
+    #[schema(strings(display_name = "Screen content tools"))]
+    #[schema(flag = "steamvr-restart")]
+    pub screen_content_tools: AmfToggle,
+    #[schema(strings(
+        display_name = "Palette mode",
+        help = "Used only when screen content tools are enabled."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub palette_mode: AmfToggle,
+    #[schema(strings(
+        display_name = "Force integer motion vectors",
+        help = "Used only when screen content tools are enabled."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub force_integer_mv: AmfToggle,
+    #[schema(strings(display_name = "Error resilient mode"))]
+    #[schema(flag = "steamvr-restart")]
+    pub error_resilient_mode: AmfToggle,
+    #[schema(strings(display_name = "CDF update"))]
+    #[schema(flag = "steamvr-restart")]
+    pub cdf_update: AmfToggle,
+    #[schema(strings(display_name = "CDF frame-end update"))]
+    #[schema(flag = "steamvr-restart")]
+    pub cdf_frame_end_update: AmfToggle,
+    #[schema(strings(display_name = "Alignment"))]
+    #[schema(flag = "steamvr-restart")]
+    pub alignment: AmfAv1Alignment,
+    #[schema(strings(display_name = "Intra refresh"))]
+    #[schema(flag = "steamvr-restart")]
+    pub intra_refresh_mode: AmfAv1IntraRefresh,
+    #[schema(strings(
+        display_name = "Intra refresh stripes",
+        help = "Stripe count while intra refresh is enabled. -1 leaves the driver value."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub intra_refresh_stripes: i64,
+    #[schema(strings(
+        display_name = "Min Q index (intra)",
+        help = "Range 1-255. -1 leaves the usage default."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub min_q_index_intra: i64,
+    #[schema(strings(
+        display_name = "Max Q index (intra)",
+        help = "Range 1-255. -1 leaves the usage default."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub max_q_index_intra: i64,
+    #[schema(strings(
+        display_name = "Min Q index (inter)",
+        help = "Range 1-255. -1 leaves the usage default."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub min_q_index_inter: i64,
+    #[schema(strings(
+        display_name = "Max Q index (inter)",
+        help = "Range 1-255. -1 leaves the usage default."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub max_q_index_inter: i64,
+    #[schema(strings(
+        display_name = "Q index (intra)",
+        help = "Constant-quality intra Q index, 1-255. -1 leaves the usage default."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub q_index_intra: i64,
+    #[schema(strings(
+        display_name = "Q index (inter)",
+        help = "Constant-quality inter Q index, 1-255. -1 leaves the usage default."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub q_index_inter: i64,
+    #[schema(strings(
+        display_name = "Min Q index (B)",
+        help = "Range 1-255. Used by AV1 B frames on newer AMD hardware. -1 leaves the usage default."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub min_q_index_inter_b: i64,
+    #[schema(strings(
+        display_name = "Max Q index (B)",
+        help = "Range 1-255. -1 leaves the usage default."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub max_q_index_inter_b: i64,
+    #[schema(strings(
+        display_name = "Q index (B)",
+        help = "Constant-quality B-frame Q index, 1-255. B frames add latency. -1 leaves the usage default."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub q_index_inter_b: i64,
+}
+
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq, Eq, Hash)]
 #[schema(collapsible)]
 pub struct AmfConfig {
     #[schema(
@@ -188,6 +795,45 @@ Does not work with the "Reduce color banding" option, requires enabling "Use pre
         flag = "steamvr-restart"
     )]
     pub enable_pre_analysis: bool,
+    #[schema(strings(
+        display_name = "Enable adaptive filter",
+        help = "Turns on the pre-processor adaptive filter while \"Use preproc\" is enabled. Strength and sensitivity apply to that filter."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub enable_adaptive_filter: bool,
+    #[schema(strings(
+        display_name = "Usage",
+        help = "Baseline encoder preset. Ultra low latency matches ALVR's previous behavior. Options below still override the preset."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub usage: AmfUsage,
+    #[schema(strings(
+        display_name = "Quality preset",
+        help = "Default keeps the shared encoder quality preset. High quality is slower than Quality."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub quality_preset: AmfQualityPreset,
+    #[schema(strings(
+        display_name = "Rate control method",
+        help = "Default uses the shared CBR/VBR setting. Constant QP uses the QP values in Encoder options."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub rate_control_method: AmfRateControlMethod,
+    #[schema(strings(
+        display_name = "Encoder options",
+        help = "Static AMF encoder overrides. Numeric values are ignored when set to -1, which keeps ALVR's current behavior or the driver default. On/off options use Default, Off, and On."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub encoder: AmfEncoderOptions,
+    #[schema(strings(
+        display_name = "Pre-analysis options",
+        help = "Applied to the encoder pre-analysis module. These have an effect when pre-analysis is enabled."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub pre_analysis_options: AmfPreAnalysisOptions,
+    #[schema(strings(display_name = "AV1 options"))]
+    #[schema(flag = "steamvr-restart")]
+    pub av1: AmfAv1Options,
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
@@ -1679,6 +2325,16 @@ pub struct Settings {
 }
 
 pub fn session_settings_default() -> SettingsDefault {
+    fn amf_toggle() -> AmfToggleDefault {
+        AmfToggleDefault {
+            variant: AmfToggleDefaultVariant::Default,
+        }
+    }
+    fn amf_level() -> AmfLevelDefault {
+        AmfLevelDefault {
+            variant: AmfLevelDefaultVariant::Default,
+        }
+    }
     let view_resolution = FrameSizeDefault {
         variant: FrameSizeDefaultVariant::Absolute,
         Scale: 1.0,
@@ -1892,6 +2548,127 @@ pub fn session_settings_default() -> SettingsDefault {
                     use_preproc: false,
                     preproc_sigma: 4,
                     preproc_tor: 7,
+                    enable_adaptive_filter: false,
+                    usage: AmfUsageDefault {
+                        variant: AmfUsageDefaultVariant::UltraLowLatency,
+                    },
+                    quality_preset: AmfQualityPresetDefault {
+                        variant: AmfQualityPresetDefaultVariant::Default,
+                    },
+                    rate_control_method: AmfRateControlMethodDefault {
+                        variant: AmfRateControlMethodDefaultVariant::Default,
+                    },
+                    encoder: AmfEncoderOptionsDefault {
+                        gui_collapsed: true,
+                        preencode: amf_toggle(),
+                        qvbr_quality_level: -1,
+                        vbv_buffer_hundredths: -1,
+                        initial_vbv_fullness: -1,
+                        peak_bitrate_percent: -1,
+                        min_qp: -1,
+                        max_qp: -1,
+                        min_qp_i: -1,
+                        max_qp_i: -1,
+                        min_qp_p: -1,
+                        max_qp_p: -1,
+                        qp_i: -1,
+                        qp_p: -1,
+                        qp_b: -1,
+                        max_au_size: -1,
+                        gop_size: -1,
+                        hevc_gops_per_idr: -1,
+                        intra_period: -1,
+                        max_ref_frames: -1,
+                        intra_refresh_size: -1,
+                        slices_per_frame: -1,
+                        header_insertion_spacing: -1,
+                        header_insertion_mode: AmfHeaderInsertionDefault {
+                            variant: AmfHeaderInsertionDefaultVariant::Default,
+                        },
+                        b_pic_pattern: -1,
+                        b_pic_delta_qp: -1,
+                        ref_b_pic_delta_qp: -1,
+                        max_consecutive_b_frames: -1,
+                        b_reference: amf_toggle(),
+                        max_ltr_frames: -1,
+                        ltr_mode: AmfLtrModeDefault {
+                            variant: AmfLtrModeDefaultVariant::Default,
+                        },
+                        profile_level: -1,
+                        hevc_tier: AmfHevcTierDefault {
+                            variant: AmfHevcTierDefaultVariant::Default,
+                        },
+                        input_queue_size: -1,
+                        encoder_instance: -1,
+                        max_temporal_layers: -1,
+                        num_temporal_layers: -1,
+                        deblocking: amf_toggle(),
+                        enforce_hrd: amf_toggle(),
+                        skip_frame: amf_toggle(),
+                        low_latency_mode: amf_toggle(),
+                        half_pixel: amf_toggle(),
+                        quarter_pixel: amf_toggle(),
+                        adaptive_mini_gop: amf_toggle(),
+                        smart_access_video: amf_toggle(),
+                        multi_hw_instance: amf_toggle(),
+                    },
+                    pre_analysis_options: AmfPreAnalysisOptionsDefault {
+                        gui_collapsed: true,
+                        lookahead_depth: -1,
+                        scene_change_detection: amf_toggle(),
+                        scene_change_sensitivity: amf_level(),
+                        static_scene_detection: amf_toggle(),
+                        static_scene_sensitivity: amf_level(),
+                        frame_sad: amf_toggle(),
+                        activity_type: AmfActivityDefault {
+                            variant: AmfActivityDefaultVariant::Default,
+                        },
+                        ltr: amf_toggle(),
+                        paq_mode: AmfPaqModeDefault {
+                            variant: AmfPaqModeDefaultVariant::Default,
+                        },
+                        taq_mode: AmfTaqModeDefault {
+                            variant: AmfTaqModeDefaultVariant::Default,
+                        },
+                        high_motion_quality_boost_mode: AmfHmqbModeDefault {
+                            variant: AmfHmqbModeDefaultVariant::Default,
+                        },
+                        caq_strength: amf_level(),
+                        initial_qp_after_scene_change: -1,
+                        max_qp_before_force_skip: -1,
+                    },
+                    av1: AmfAv1OptionsDefault {
+                        gui_collapsed: true,
+                        latency_mode: AmfAv1LatencyDefault {
+                            variant: AmfAv1LatencyDefaultVariant::Default,
+                        },
+                        cdef: amf_toggle(),
+                        aq_mode: AmfPaqModeDefault {
+                            variant: AmfPaqModeDefaultVariant::Default,
+                        },
+                        screen_content_tools: amf_toggle(),
+                        palette_mode: amf_toggle(),
+                        force_integer_mv: amf_toggle(),
+                        error_resilient_mode: amf_toggle(),
+                        cdf_update: amf_toggle(),
+                        cdf_frame_end_update: amf_toggle(),
+                        alignment: AmfAv1AlignmentDefault {
+                            variant: AmfAv1AlignmentDefaultVariant::Default,
+                        },
+                        intra_refresh_mode: AmfAv1IntraRefreshDefault {
+                            variant: AmfAv1IntraRefreshDefaultVariant::Default,
+                        },
+                        intra_refresh_stripes: -1,
+                        min_q_index_intra: -1,
+                        max_q_index_intra: -1,
+                        min_q_index_inter: -1,
+                        max_q_index_inter: -1,
+                        q_index_intra: -1,
+                        q_index_inter: -1,
+                        min_q_index_inter_b: -1,
+                        max_q_index_inter_b: -1,
+                        q_index_inter_b: -1,
+                    },
                 },
                 software: SoftwareEncodingConfigDefault {
                     gui_collapsed: true,

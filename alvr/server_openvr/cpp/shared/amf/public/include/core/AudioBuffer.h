@@ -85,7 +85,7 @@ namespace amf
     } AMF_AUDIO_CHANNEL_LAYOUT;
 
     // get the most common layout for a given number of speakers
-    inline int GetDefaultChannelLayout(int channels)
+    static inline int GetDefaultChannelLayout(int channels)
     {
         switch (channels)
         {
@@ -151,8 +151,15 @@ namespace amf
     #pragma clang diagnostic push
     #pragma clang diagnostic ignored "-Woverloaded-virtual"
 #endif
+#ifdef __GNUC__
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Woverloaded-virtual"
+#endif
         virtual void                AMF_STD_CALL AddObserver(AMFAudioBufferObserver* pObserver) = 0;
         virtual void                AMF_STD_CALL RemoveObserver(AMFAudioBufferObserver* pObserver) = 0;
+#ifdef __GNUC__
+#pragma GCC diagnostic pop
+#endif
 #ifdef __clang__
     #pragma clang diagnostic pop
 #endif

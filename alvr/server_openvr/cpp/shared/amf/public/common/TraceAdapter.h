@@ -40,7 +40,7 @@
 #include "../include/core/Debug.h"
 #include "../include/core/Trace.h"
 #include "../include/core/Result.h"
-#include "../common/AMFFactory.h"
+#include "AMFFactory.h"
 #include "AMFSTL.h"
 
 #ifndef WIN32
@@ -180,20 +180,6 @@ AMF_RESULT AMF_CDECL_CALL AMFTraceFlush();
 */
 void AMF_CDECL_CALL AMFTraceW(const wchar_t* src_path, amf_int32 line, amf_int32 level, const wchar_t* scope,
         amf_int32 countArgs, const wchar_t* format, ...);
-
-/**
-*******************************************************************************
-*   AMF_UNICODE
-*
-*   @brief
-*       Macro to convert string constant into wide char string constant
-*
-*   Auxilary AMF_UNICODE_ macro is needed as otherwise it is not possible to use AMF_UNICODE(__FILE__)
-*   Microsoft macro _T also uses 2 passes to accomplish that
-*******************************************************************************
-*/
-#define AMF_UNICODE(s) AMF_UNICODE_(s)
-#define AMF_UNICODE_(s) L ## s
 
 /**
 *******************************************************************************
@@ -483,6 +469,7 @@ inline bool AMFSucceeded(AMF_RESULT result) { return result == AMF_OK || result 
 */
 amf_wstring AMF_CDECL_CALL  AMFFormatResult(AMF_RESULT result);
 
+#if defined(WIN32)
 /**
 *******************************************************************************
 *   AMFHResultSucceded
@@ -500,7 +487,8 @@ inline bool AMFHResultSucceded(HRESULT result) { return SUCCEEDED(result); }
 *       Formats HRESULT into descriptive string
 *******************************************************************************
 */
-inline amf_wstring AMFFormatHResult(HRESULT result)  { return amf::amf_string_format(L"COM failed, HR = %0X:", result); }
+inline amf_wstring AMFFormatHResult(HRESULT result)  { return amf::amf_string_format(L"COM failed, HR = 0x%0X:", result); }
+#endif
 
 /**
 *******************************************************************************
@@ -594,6 +582,7 @@ inline amf_wstring AMFFormatVkResult(int result) { return amf::amf_string_format
 #define ASSERT_RETURN_IF_CL_FAILED(exp, /*optional format, args,*/...) AMF_BASE_RETURN(exp, int, amf::AMFOpenCLSucceeded, amf::AMFFormatOpenCLError, AMF_TRACE_ERROR, AMF_FACILITY, AMF_OPENCL_FAILED, L###exp, ##__VA_ARGS__)
 #define AMF_RETURN_IF_CL_FAILED(exp, /*optional format, args,*/...) AMF_BASE_RETURN(exp, int, amf::AMFOpenCLSucceeded, amf::AMFFormatOpenCLError, AMF_TRACE_ERROR, AMF_FACILITY, AMF_OPENCL_FAILED, L###exp, ##__VA_ARGS__)
 
+#if defined(WIN32)
 /**
 *******************************************************************************
 *   ASSERT_RETURN_IF_HR_FAILED
@@ -605,6 +594,7 @@ inline amf_wstring AMFFormatVkResult(int result) { return amf::amf_string_format
 *******************************************************************************
 */
 #define ASSERT_RETURN_IF_HR_FAILED(exp, reterr, /*optional format, args,*/...) AMF_BASE_RETURN(exp, HRESULT, amf::AMFHResultSucceded, amf::AMFFormatHResult, AMF_TRACE_ERROR, AMF_FACILITY, reterr, L###exp, ##__VA_ARGS__)
+#endif
 
 /**
 *******************************************************************************

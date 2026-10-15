@@ -209,11 +209,7 @@ pub fn compute_restart_settings_hash(
     hdr.force_hdr_srgb_correction.hash(&mut h);
     hdr.clamp_hdr_extended_range.hash(&mut h);
     // AMF
-    amf.enable_pre_analysis.hash(&mut h);
-    amf.enable_hmqb.hash(&mut h);
-    amf.use_preproc.hash(&mut h);
-    amf.preproc_sigma.hash(&mut h);
-    amf.preproc_tor.hash(&mut h);
+    amf.hash(&mut h);
     // NVENC
     (nvenc.quality_preset as u32).hash(&mut h);
     (nvenc.tuning_preset as u32).hash(&mut h);

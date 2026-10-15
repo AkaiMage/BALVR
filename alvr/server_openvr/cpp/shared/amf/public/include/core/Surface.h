@@ -62,17 +62,22 @@ namespace amf
         AMF_SURFACE_P010,               ///< 10 - planar 4:2:0 Y width x height + packed UV width/2 x height/2 - 10 bit per component (16 allocated, upper 10 bits are used)
         AMF_SURFACE_RGBA_F16,           ///< 11 - packed 4:4:4 - 16 bit per component float
         AMF_SURFACE_UYVY,               ///< 12 - packed 4:2:2 the similar to YUY2 but Y and UV swapped: Byte 0=8-bit Cb; Byte 1=8-bit Y'0; Byte 2=8-bit Cr Byte 3=8-bit Y'1; (used the same DX/CL/Vulkan storage as YUY2)
-        AMF_SURFACE_R10G10B10A2,        ///< 13 - packed 4:4:4 to 4 bytes, 10 bit per RGB component, 2 bits per A
+        AMF_SURFACE_R10G10B10A2,        ///< 13 - packed 4:4:4 to 4 bytes, 10 bit per RGB component, 2 bits per A, ABGR
         AMF_SURFACE_Y210,               ///< 14 - packed 4:2:2 - Word 0=10-bit Y'0; Word 1=10-bit Cb; Word 2=10-bit Y'1; Word 3=10-bit Cr
-        AMF_SURFACE_AYUV,               ///< 15 - packed 4:4:4 - 8 bit per component YUVA
+        AMF_SURFACE_AYUV,               ///< 15 - packed 4:4:4 - 8 bit per component VUYA
         AMF_SURFACE_Y410,               ///< 16 - packed 4:4:4 - 10 bit per YUV component, 2 bits per A, AVYU
-        AMF_SURFACE_Y416,               ///< 16 - packed 4:4:4 - 16 bit per component 4 bytes, AVYU
-        AMF_SURFACE_GRAY32,             ///< 17 - single component - 32 bit
-        AMF_SURFACE_P012,               ///< 18 - planar 4:2:0 Y width x height + packed UV width/2 x height/2 - 12 bit per component (16 allocated, upper 12 bits are used)
-        AMF_SURFACE_P016,               ///< 19 - planar 4:2:0 Y width x height + packed UV width/2 x height/2 - 16 bit per component (16 allocated, all bits are used)
+        AMF_SURFACE_Y416,               ///< 17 - packed 4:4:4 - 16 bit per component 8 bytes, UYVA
+        AMF_SURFACE_GRAY32,             ///< 18 - single component - 32 bit
+        AMF_SURFACE_P012,               ///< 19 - planar 4:2:0 Y width x height + packed UV width/2 x height/2 - 12 bit per component (16 allocated, upper 12 bits are used)
+        AMF_SURFACE_P016,               ///< 20 - planar 4:2:0 Y width x height + packed UV width/2 x height/2 - 16 bit per component (16 allocated, all bits are used)
+        AMF_SURFACE_Y216,               ///< 21 - packed 4:2:2 - Word 0=16-bit Y'0; Word 1=16-bit Cb; Word 2=16-bit Y'1; Word 3=16-bit Cr
+        AMF_SURFACE_R16G16,             ///< 22 - packed 4:4 - 16-bit R; 16-bit G
+        AMF_SURFACE_R24G8,              ///< 23 - packed 4:4 - 24-bit R; 8-bit G
+        AMF_SURFACE_R32,                ///< 24 - single component float - 32 bit
+        AMF_SURFACE_R16,                ///< 25 - single component float - 16 bit
 
         AMF_SURFACE_FIRST = AMF_SURFACE_NV12,
-        AMF_SURFACE_LAST = AMF_SURFACE_P016
+        AMF_SURFACE_LAST = AMF_SURFACE_R16
     } AMF_SURFACE_FORMAT;
     //----------------------------------------------------------------------------------------------
     // AMF_SURFACE_USAGE translates to D3D11_BIND_FLAG or VkImageUsageFlags
@@ -89,8 +94,9 @@ namespace amf
         AMF_SURFACE_USAGE_TRANSFER_DST      = 0x00000010,   //								D3D12_RESOURCE_FLAG_NONE		            VK_IMAGE_USAGE_TRANSFER_DST_BIT
         AMF_SURFACE_USAGE_LINEAR            = 0x00000020,   //
         AMF_SURFACE_USAGE_NOSYNC            = 0x00000040,   //							    no fence (AMFFenceGUID) created	            no semaphore (AMFVulkanSync::hSemaphore) created
-        AMF_SURFACE_USAGE_DECODER_DST       = 0x00000080,   //							    	                                        VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR
+        AMF_SURFACE_USAGE_DECODER_DST       = 0x00000080,   //							    AMFResourceDecodeGUID is set to 1           VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR
         AMF_SURFACE_USAGE_DECODER_DPB       = 0x00000100,   //							    	                                        VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR
+        AMF_SURFACE_USAGE_NO_TRANSITION     = 0x00000200,   //							    	                                        no layout transition
     } AMF_SURFACE_USAGE_BITS;
     typedef amf_flags AMF_SURFACE_USAGE;
     //----------------------------------------------------------------------------------------------
@@ -158,6 +164,7 @@ namespace amf
     };
 #else // #if defined(__cplusplus)
     typedef struct AMFSurface AMFSurface;
+    typedef struct AMFSurface1 AMFSurface1;
     typedef struct AMFSurfaceObserver AMFSurfaceObserver;
 
     typedef struct AMFSurfaceObserverVtbl
@@ -198,8 +205,15 @@ namespace amf
     #pragma clang diagnostic push
     #pragma clang diagnostic ignored "-Woverloaded-virtual"
 #endif
+#ifdef __GNUC__
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Woverloaded-virtual"
+#endif
         virtual void                AMF_STD_CALL AddObserver(AMFSurfaceObserver* pObserver) = 0;
         virtual void                AMF_STD_CALL RemoveObserver(AMFSurfaceObserver* pObserver) = 0;
+#ifdef __GNUC__
+#pragma GCC diagnostic pop
+#endif
 #ifdef __clang__
     #pragma clang diagnostic pop
 #endif
@@ -210,8 +224,29 @@ namespace amf
     //----------------------------------------------------------------------------------------------
     typedef AMFInterfacePtr_T<AMFSurface> AMFSurfacePtr;
     //----------------------------------------------------------------------------------------------
+
+
+    //----------------------------------------------------------------------------------------------
+    // AMFSurface1 interface
+    //----------------------------------------------------------------------------------------------
+    class AMF_NO_VTABLE AMFSurface1 : public AMFSurface
+    {
+    public:
+        AMF_DECLARE_IID(0xd236db3e, 0x6945, 0x4158, 0xad, 0x29, 0x4a, 0x8a, 0x38, 0x6b, 0xfc, 0x61)
+
+        virtual AMF_RESULT  AMF_STD_CALL Map(AMF_MEMORY_CPU_ACCESS flags, amf_size planeCount, amf_size* pRowPitches, void** ppData) = 0; // only READ and WRITE flags are valid
+        virtual AMF_RESULT  AMF_STD_CALL Unmap() = 0;
+    };
+    //----------------------------------------------------------------------------------------------
+    // smart pointer
+    //----------------------------------------------------------------------------------------------
+    typedef AMFInterfacePtr_T<AMFSurface1> AMFSurface1Ptr;
+    //----------------------------------------------------------------------------------------------
+
+
 #else // #if defined(__cplusplus)
-        AMF_DECLARE_IID(AMFSurface, 0x3075dbe3, 0x8718, 0x4cfa, 0x86, 0xfb, 0x21, 0x14, 0xc0, 0xa5, 0xa4, 0x51)
+    AMF_DECLARE_IID(AMFSurface, 0x3075dbe3, 0x8718, 0x4cfa, 0x86, 0xfb, 0x21, 0x14, 0xc0, 0xa5, 0xa4, 0x51)
+
     typedef struct AMFSurfaceVtbl
     {
         // AMFInterface interface
@@ -273,6 +308,76 @@ namespace amf
     struct AMFSurface
     {
         const AMFSurfaceVtbl *pVtbl;
+    };
+
+
+    AMF_DECLARE_IID(AMFSurface1, 0xd236db3e, 0x6945, 0x4158, 0xad, 0x29, 0x4a, 0x8a, 0x38, 0x6b, 0xfc, 0x61)
+
+    typedef struct AMFSurface1Vtbl
+    {
+        // AMFInterface interface
+        amf_long            (AMF_STD_CALL *Acquire)(AMFSurface1* pThis);
+        amf_long            (AMF_STD_CALL *Release)(AMFSurface1* pThis);
+        enum AMF_RESULT     (AMF_STD_CALL *QueryInterface)(AMFSurface1* pThis, const struct AMFGuid *interfaceID, void** ppInterface);
+
+        // AMFPropertyStorage interface
+        AMF_RESULT          (AMF_STD_CALL *SetProperty)(AMFSurface1* pThis, const wchar_t* name, AMFVariantStruct value);
+        AMF_RESULT          (AMF_STD_CALL *GetProperty)(AMFSurface1* pThis, const wchar_t* name, AMFVariantStruct* pValue);
+        amf_bool            (AMF_STD_CALL *HasProperty)(AMFSurface1* pThis, const wchar_t* name);
+        amf_size            (AMF_STD_CALL *GetPropertyCount)(AMFSurface1* pThis);
+        AMF_RESULT          (AMF_STD_CALL *GetPropertyAt)(AMFSurface1* pThis, amf_size index, wchar_t* name, amf_size nameSize, AMFVariantStruct* pValue);
+        AMF_RESULT          (AMF_STD_CALL *Clear)(AMFSurface1* pThis);
+        AMF_RESULT          (AMF_STD_CALL *AddTo)(AMFSurface1* pThis, AMFPropertyStorage* pDest, amf_bool overwrite, amf_bool deep);
+        AMF_RESULT          (AMF_STD_CALL *CopyTo)(AMFSurface1* pThis, AMFPropertyStorage* pDest, amf_bool deep);
+        void                (AMF_STD_CALL *AddObserver)(AMFSurface1* pThis, AMFPropertyStorageObserver* pObserver);
+        void                (AMF_STD_CALL *RemoveObserver)(AMFSurface1* pThis, AMFPropertyStorageObserver* pObserver);
+
+        // AMFData interface
+
+        AMF_MEMORY_TYPE     (AMF_STD_CALL *GetMemoryType)(AMFSurface1* pThis);
+
+        AMF_RESULT          (AMF_STD_CALL *Duplicate)(AMFSurface1* pThis, AMF_MEMORY_TYPE type, AMFData** ppData);
+        AMF_RESULT          (AMF_STD_CALL *Convert)(AMFSurface1* pThis, AMF_MEMORY_TYPE type); // optimal interop if possilble. Copy through host memory if needed
+        AMF_RESULT          (AMF_STD_CALL *Interop)(AMFSurface1* pThis, AMF_MEMORY_TYPE type); // only optimal interop if possilble. No copy through host memory for GPU objects
+
+        AMF_DATA_TYPE       (AMF_STD_CALL *GetDataType)(AMFSurface1* pThis);
+
+        amf_bool            (AMF_STD_CALL *IsReusable)(AMFSurface1* pThis);
+
+        void                (AMF_STD_CALL *SetPts)(AMFSurface1* pThis, amf_pts pts);
+        amf_pts             (AMF_STD_CALL *GetPts)(AMFSurface1* pThis);
+        void                (AMF_STD_CALL *SetDuration)(AMFSurface1* pThis, amf_pts duration);
+        amf_pts             (AMF_STD_CALL *GetDuration)(AMFSurface1* pThis);
+
+        // AMFSurface interface
+
+        AMF_SURFACE_FORMAT  (AMF_STD_CALL *GetFormat)(AMFSurface1* pThis);
+
+        // do not store planes outside. should be used together with Surface
+        amf_size            (AMF_STD_CALL *GetPlanesCount)(AMFSurface1* pThis);
+        AMFPlane*           (AMF_STD_CALL *GetPlaneAt)(AMFSurface1* pThis, amf_size index);
+        AMFPlane*           (AMF_STD_CALL *GetPlane)(AMFSurface1* pThis, AMF_PLANE_TYPE type);
+
+        AMF_FRAME_TYPE      (AMF_STD_CALL *GetFrameType)(AMFSurface1* pThis);
+        void                (AMF_STD_CALL *SetFrameType)(AMFSurface1* pThis, AMF_FRAME_TYPE type);
+
+        AMF_RESULT          (AMF_STD_CALL *SetCrop)(AMFSurface1* pThis, amf_int32 x,amf_int32 y, amf_int32 width, amf_int32 height);
+        AMF_RESULT          (AMF_STD_CALL *CopySurfaceRegion)(AMFSurface1* pThis, AMFSurface1* pDest, amf_int32 dstX, amf_int32 dstY, amf_int32 srcX, amf_int32 srcY, amf_int32 width, amf_int32 height);
+
+
+        // Observer management
+        void                (AMF_STD_CALL *AddObserver_Surface)(AMFSurface1* pThis, AMFSurfaceObserver* pObserver);
+        void                (AMF_STD_CALL *RemoveObserver_Surface)(AMFSurface1* pThis, AMFSurfaceObserver* pObserver);
+
+        // AMFSurface1 interface
+
+        AMF_RESULT          (AMF_STD_CALL *Map)(AMFSurface1* pThis, AMF_MEMORY_CPU_ACCESS flags, amf_size planeCount, amf_size* pRowPitches, void** ppData); // only READ and WRITE flags are valid
+        AMF_RESULT          (AMF_STD_CALL *Unmap)(AMFSurface1* pThis);
+    } AMFSurface1Vtbl;
+
+    struct AMFSurface1
+    {
+        const AMFSurface1Vtbl *pVtbl;
     };
 #endif // #if defined(__cplusplus)
 #if defined(__cplusplus)

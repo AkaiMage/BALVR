@@ -97,6 +97,666 @@ void AMFPipeline::Run(bool hasQueryTimeout) {
 // VideoEncoderAMF
 //
 
+static const wchar_t*
+AmfProp(int codec, const wchar_t* h264, const wchar_t* hevc, const wchar_t* av1) {
+    switch (codec) {
+    case ALVR_CODEC_H264:
+        return h264;
+    case ALVR_CODEC_HEVC:
+        return hevc;
+    default:
+        return av1;
+    }
+}
+
+static void SetAmfOptInt(const amf::AMFComponentPtr& encoder, const wchar_t* name, long long value) {
+    if (name != nullptr && value != -1) {
+        encoder->SetProperty(name, static_cast<amf_int64>(value));
+    }
+}
+
+static amf_int64 AmfPeakBitrate(amf_int64 bitRateIn) {
+    const long long percent = Settings_Instance()->m_amf.peakBitratePercent;
+    if (percent < 0) {
+        return bitRateIn;
+    }
+    return bitRateIn * percent / 100;
+}
+
+static amf_int64
+AmfVbvBufferSize(int codec, amf_int64 bitRateIn, amf_int32 frameRate, bool startup) {
+    if (frameRate <= 0) {
+        frameRate = 1;
+    }
+    const long long hundredths = Settings_Instance()->m_amf.vbvBufferHundredths;
+    if (hundredths >= 0) {
+        return static_cast<amf_int64>(bitRateIn / frameRate * (hundredths / 100.0));
+    }
+    if (codec == ALVR_CODEC_AV1 && startup) {
+        return static_cast<amf_int64>(bitRateIn / frameRate * 1.2);
+    }
+    return static_cast<amf_int64>(bitRateIn / frameRate * 1.1);
+}
+
+static void SetAmfUsage(const amf::AMFComponentPtr& encoder, int codec) {
+    const unsigned int usage = Settings_Instance()->m_amf.usage;
+    if (codec == ALVR_CODEC_H264) {
+        amf_int64 value = AMF_VIDEO_ENCODER_USAGE_ULTRA_LOW_LATENCY;
+        switch (usage) {
+        case 0:
+            value = AMF_VIDEO_ENCODER_USAGE_TRANSCODING;
+            break;
+        case 2:
+            value = AMF_VIDEO_ENCODER_USAGE_LOW_LATENCY;
+            break;
+        case 3:
+            value = AMF_VIDEO_ENCODER_USAGE_WEBCAM;
+            break;
+        case 4:
+            value = AMF_VIDEO_ENCODER_USAGE_HIGH_QUALITY;
+            break;
+        case 5:
+            value = AMF_VIDEO_ENCODER_USAGE_LOW_LATENCY_HIGH_QUALITY;
+            break;
+        case 1:
+        default:
+            value = AMF_VIDEO_ENCODER_USAGE_ULTRA_LOW_LATENCY;
+            break;
+        }
+        encoder->SetProperty(AMF_VIDEO_ENCODER_USAGE, value);
+    } else if (codec == ALVR_CODEC_HEVC) {
+        amf_int64 value = AMF_VIDEO_ENCODER_HEVC_USAGE_ULTRA_LOW_LATENCY;
+        switch (usage) {
+        case 0:
+            value = AMF_VIDEO_ENCODER_HEVC_USAGE_TRANSCODING;
+            break;
+        case 2:
+            value = AMF_VIDEO_ENCODER_HEVC_USAGE_LOW_LATENCY;
+            break;
+        case 3:
+            value = AMF_VIDEO_ENCODER_HEVC_USAGE_WEBCAM;
+            break;
+        case 4:
+            value = AMF_VIDEO_ENCODER_HEVC_USAGE_HIGH_QUALITY;
+            break;
+        case 5:
+            value = AMF_VIDEO_ENCODER_HEVC_USAGE_LOW_LATENCY_HIGH_QUALITY;
+            break;
+        case 1:
+        default:
+            value = AMF_VIDEO_ENCODER_HEVC_USAGE_ULTRA_LOW_LATENCY;
+            break;
+        }
+        encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_USAGE, value);
+    } else {
+        amf_int64 value = AMF_VIDEO_ENCODER_AV1_USAGE_ULTRA_LOW_LATENCY;
+        switch (usage) {
+        case 0:
+            value = AMF_VIDEO_ENCODER_AV1_USAGE_TRANSCODING;
+            break;
+        case 2:
+            value = AMF_VIDEO_ENCODER_AV1_USAGE_LOW_LATENCY;
+            break;
+        case 3:
+            value = AMF_VIDEO_ENCODER_AV1_USAGE_WEBCAM;
+            break;
+        case 4:
+            value = AMF_VIDEO_ENCODER_AV1_USAGE_HIGH_QUALITY;
+            break;
+        case 5:
+            value = AMF_VIDEO_ENCODER_AV1_USAGE_LOW_LATENCY_HIGH_QUALITY;
+            break;
+        case 1:
+        default:
+            value = AMF_VIDEO_ENCODER_AV1_USAGE_ULTRA_LOW_LATENCY;
+            break;
+        }
+        encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_USAGE, value);
+    }
+}
+
+static bool AmfRateControlValue(int codec, unsigned int method, amf_int64* value) {
+    if (codec == ALVR_CODEC_H264) {
+        switch (method) {
+        case 1:
+            *value = AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_CONSTANT_QP;
+            return true;
+        case 2:
+            *value = AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_CBR;
+            return true;
+        case 3:
+            *value = AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_PEAK_CONSTRAINED_VBR;
+            return true;
+        case 4:
+            *value = AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_LATENCY_CONSTRAINED_VBR;
+            return true;
+        case 5:
+            *value = AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_QUALITY_VBR;
+            return true;
+        case 6:
+            *value = AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_HIGH_QUALITY_VBR;
+            return true;
+        case 7:
+            *value = AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_HIGH_QUALITY_CBR;
+            return true;
+        default:
+            return false;
+        }
+    }
+    if (codec == ALVR_CODEC_HEVC) {
+        switch (method) {
+        case 1:
+            *value = AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_CONSTANT_QP;
+            return true;
+        case 2:
+            *value = AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_CBR;
+            return true;
+        case 3:
+            *value = AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_PEAK_CONSTRAINED_VBR;
+            return true;
+        case 4:
+            *value = AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_LATENCY_CONSTRAINED_VBR;
+            return true;
+        case 5:
+            *value = AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_QUALITY_VBR;
+            return true;
+        case 6:
+            *value = AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_HIGH_QUALITY_VBR;
+            return true;
+        case 7:
+            *value = AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_HIGH_QUALITY_CBR;
+            return true;
+        default:
+            return false;
+        }
+    }
+    switch (method) {
+    case 1:
+        *value = AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD_CONSTANT_QP;
+        return true;
+    case 2:
+        *value = AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD_CBR;
+        return true;
+    case 3:
+        *value = AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD_PEAK_CONSTRAINED_VBR;
+        return true;
+    case 4:
+        *value = AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD_LATENCY_CONSTRAINED_VBR;
+        return true;
+    case 5:
+        *value = AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD_QUALITY_VBR;
+        return true;
+    case 6:
+        *value = AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD_HIGH_QUALITY_VBR;
+        return true;
+    case 7:
+        *value = AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD_HIGH_QUALITY_CBR;
+        return true;
+    default:
+        return false;
+    }
+}
+
+static long long Prefer(long long specific, long long fallback) {
+    return specific != -1 ? specific : fallback;
+}
+
+static void ApplyAmfQualityPreset(const amf::AMFComponentPtr& encoder, int codec, unsigned int preset) {
+    if (preset == 0) {
+        return;
+    }
+    if (codec == ALVR_CODEC_H264) {
+        amf_int64 value = AMF_VIDEO_ENCODER_QUALITY_PRESET_SPEED;
+        switch (preset) {
+        case 1:
+            value = AMF_VIDEO_ENCODER_QUALITY_PRESET_BALANCED;
+            break;
+        case 3:
+            value = AMF_VIDEO_ENCODER_QUALITY_PRESET_QUALITY;
+            break;
+        case 4:
+            value = AMF_VIDEO_ENCODER_QUALITY_PRESET_HIGH_QUALITY;
+            break;
+        case 2:
+        default:
+            value = AMF_VIDEO_ENCODER_QUALITY_PRESET_SPEED;
+            break;
+        }
+        encoder->SetProperty(AMF_VIDEO_ENCODER_QUALITY_PRESET, value);
+    } else if (codec == ALVR_CODEC_HEVC) {
+        amf_int64 value = AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_SPEED;
+        switch (preset) {
+        case 1:
+            value = AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_BALANCED;
+            break;
+        case 3:
+            value = AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_QUALITY;
+            break;
+        case 4:
+            value = AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_HIGH_QUALITY;
+            break;
+        case 2:
+        default:
+            value = AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_SPEED;
+            break;
+        }
+        encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET, value);
+    } else {
+        amf_int64 value = AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET_SPEED;
+        switch (preset) {
+        case 1:
+            value = AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET_BALANCED;
+            break;
+        case 3:
+            value = AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET_QUALITY;
+            break;
+        case 4:
+            value = AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET_HIGH_QUALITY;
+            break;
+        case 2:
+        default:
+            value = AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET_SPEED;
+            break;
+        }
+        encoder->SetProperty(AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET, value);
+    }
+}
+
+static void ApplyAmfOverrides(const amf::AMFComponentPtr& encoder, int codec) {
+    const FfiAmfSettings& amf = Settings_Instance()->m_amf;
+
+    ApplyAmfQualityPreset(encoder, codec, amf.qualityPreset);
+
+    amf_int64 rateControl = 0;
+    if (AmfRateControlValue(codec, amf.rateControlMethod, &rateControl)) {
+        encoder->SetProperty(
+            AmfProp(
+                codec,
+                AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD,
+                AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD,
+                AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD
+            ),
+            rateControl
+        );
+        const bool cbr = amf.rateControlMethod == 2 || amf.rateControlMethod == 7;
+        encoder->SetProperty(
+            AmfProp(
+                codec,
+                AMF_VIDEO_ENCODER_FILLER_DATA_ENABLE,
+                AMF_VIDEO_ENCODER_HEVC_FILLER_DATA_ENABLE,
+                AMF_VIDEO_ENCODER_AV1_FILLER_DATA
+            ),
+            cbr && Settings_Instance()->m_fillerData
+        );
+    }
+
+    SetAmfOptInt(
+        encoder,
+        AmfProp(
+            codec,
+            AMF_VIDEO_ENCODER_PREENCODE_ENABLE,
+            AMF_VIDEO_ENCODER_HEVC_PREENCODE_ENABLE,
+            AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_PREENCODE
+        ),
+        amf.preencode
+    );
+    SetAmfOptInt(
+        encoder,
+        AmfProp(
+            codec,
+            AMF_VIDEO_ENCODER_QVBR_QUALITY_LEVEL,
+            AMF_VIDEO_ENCODER_HEVC_QVBR_QUALITY_LEVEL,
+            AMF_VIDEO_ENCODER_AV1_QVBR_QUALITY_LEVEL
+        ),
+        amf.qvbrQualityLevel
+    );
+    SetAmfOptInt(
+        encoder,
+        AmfProp(
+            codec,
+            AMF_VIDEO_ENCODER_INITIAL_VBV_BUFFER_FULLNESS,
+            AMF_VIDEO_ENCODER_HEVC_INITIAL_VBV_BUFFER_FULLNESS,
+            AMF_VIDEO_ENCODER_AV1_INITIAL_VBV_BUFFER_FULLNESS
+        ),
+        amf.initialVbvFullness
+    );
+    SetAmfOptInt(encoder, AmfProp(codec, AMF_VIDEO_ENCODER_MIN_QP, nullptr, nullptr), amf.minQp);
+    SetAmfOptInt(encoder, AmfProp(codec, AMF_VIDEO_ENCODER_MAX_QP, nullptr, nullptr), amf.maxQp);
+    SetAmfOptInt(
+        encoder,
+        AmfProp(codec, nullptr, AMF_VIDEO_ENCODER_HEVC_MIN_QP_I, nullptr),
+        Prefer(amf.minQpI, amf.minQp)
+    );
+    SetAmfOptInt(
+        encoder,
+        AmfProp(codec, nullptr, AMF_VIDEO_ENCODER_HEVC_MAX_QP_I, nullptr),
+        Prefer(amf.maxQpI, amf.maxQp)
+    );
+    SetAmfOptInt(
+        encoder,
+        AmfProp(codec, nullptr, AMF_VIDEO_ENCODER_HEVC_MIN_QP_P, nullptr),
+        Prefer(amf.minQpP, amf.minQp)
+    );
+    SetAmfOptInt(
+        encoder,
+        AmfProp(codec, nullptr, AMF_VIDEO_ENCODER_HEVC_MAX_QP_P, nullptr),
+        Prefer(amf.maxQpP, amf.maxQp)
+    );
+    SetAmfOptInt(
+        encoder,
+        AmfProp(codec, AMF_VIDEO_ENCODER_QP_I, AMF_VIDEO_ENCODER_HEVC_QP_I, nullptr),
+        amf.qpI
+    );
+    SetAmfOptInt(
+        encoder,
+        AmfProp(codec, AMF_VIDEO_ENCODER_QP_P, AMF_VIDEO_ENCODER_HEVC_QP_P, nullptr),
+        amf.qpP
+    );
+    SetAmfOptInt(encoder, AmfProp(codec, AMF_VIDEO_ENCODER_QP_B, nullptr, nullptr), amf.qpB);
+    SetAmfOptInt(
+        encoder,
+        AmfProp(
+            codec,
+            AMF_VIDEO_ENCODER_MAX_AU_SIZE,
+            AMF_VIDEO_ENCODER_HEVC_MAX_AU_SIZE,
+            AMF_VIDEO_ENCODER_AV1_MAX_COMPRESSED_FRAME_SIZE
+        ),
+        amf.maxAuSize
+    );
+    SetAmfOptInt(
+        encoder,
+        AmfProp(codec, AMF_VIDEO_ENCODER_IDR_PERIOD, AMF_VIDEO_ENCODER_HEVC_GOP_SIZE, AMF_VIDEO_ENCODER_AV1_GOP_SIZE),
+        amf.gopSize
+    );
+    SetAmfOptInt(
+        encoder,
+        AmfProp(codec, nullptr, AMF_VIDEO_ENCODER_HEVC_NUM_GOPS_PER_IDR, nullptr),
+        amf.hevcGopsPerIdr
+    );
+    SetAmfOptInt(
+        encoder,
+        AmfProp(codec, AMF_VIDEO_ENCODER_INTRA_PERIOD, nullptr, AMF_VIDEO_ENCODER_AV1_INTRA_PERIOD),
+        amf.intraPeriod
+    );
+    SetAmfOptInt(
+        encoder,
+        AmfProp(
+            codec,
+            AMF_VIDEO_ENCODER_MAX_NUM_REFRAMES,
+            AMF_VIDEO_ENCODER_HEVC_MAX_NUM_REFRAMES,
+            AMF_VIDEO_ENCODER_AV1_MAX_NUM_REFRAMES
+        ),
+        amf.maxRefFrames
+    );
+    SetAmfOptInt(
+        encoder,
+        AmfProp(
+            codec,
+            AMF_VIDEO_ENCODER_INTRA_REFRESH_NUM_MBS_PER_SLOT,
+            AMF_VIDEO_ENCODER_HEVC_INTRA_REFRESH_NUM_CTBS_PER_SLOT,
+            nullptr
+        ),
+        amf.intraRefreshSize
+    );
+    SetAmfOptInt(
+        encoder,
+        AmfProp(
+            codec,
+            AMF_VIDEO_ENCODER_SLICES_PER_FRAME,
+            AMF_VIDEO_ENCODER_HEVC_SLICES_PER_FRAME,
+            AMF_VIDEO_ENCODER_AV1_TILES_PER_FRAME
+        ),
+        amf.slicesPerFrame
+    );
+    SetAmfOptInt(
+        encoder,
+        AmfProp(codec, AMF_VIDEO_ENCODER_HEADER_INSERTION_SPACING, nullptr, nullptr),
+        amf.headerInsertionSpacing
+    );
+    SetAmfOptInt(
+        encoder,
+        AmfProp(
+            codec,
+            nullptr,
+            AMF_VIDEO_ENCODER_HEVC_HEADER_INSERTION_MODE,
+            AMF_VIDEO_ENCODER_AV1_HEADER_INSERTION_MODE
+        ),
+        amf.headerInsertionMode
+    );
+    SetAmfOptInt(
+        encoder,
+        AmfProp(
+            codec,
+            AMF_VIDEO_ENCODER_B_PIC_PATTERN,
+            nullptr,
+            AMF_VIDEO_ENCODER_AV1_B_PIC_PATTERN
+        ),
+        amf.bPicPattern
+    );
+    SetAmfOptInt(
+        encoder,
+        AmfProp(codec, AMF_VIDEO_ENCODER_B_PIC_DELTA_QP, nullptr, nullptr),
+        amf.bPicDeltaQp
+    );
+    SetAmfOptInt(
+        encoder,
+        AmfProp(codec, AMF_VIDEO_ENCODER_REF_B_PIC_DELTA_QP, nullptr, nullptr),
+        amf.refBPicDeltaQp
+    );
+    SetAmfOptInt(
+        encoder,
+        AmfProp(
+            codec,
+            AMF_VIDEO_ENCODER_MAX_CONSECUTIVE_BPICTURES,
+            nullptr,
+            AMF_VIDEO_ENCODER_AV1_MAX_CONSECUTIVE_BPICTURES
+        ),
+        amf.maxConsecutiveBFrames
+    );
+    SetAmfOptInt(
+        encoder,
+        AmfProp(codec, AMF_VIDEO_ENCODER_B_REFERENCE_ENABLE, nullptr, nullptr),
+        amf.bReference
+    );
+    SetAmfOptInt(
+        encoder,
+        AmfProp(
+            codec,
+            AMF_VIDEO_ENCODER_MAX_LTR_FRAMES,
+            AMF_VIDEO_ENCODER_HEVC_MAX_LTR_FRAMES,
+            AMF_VIDEO_ENCODER_AV1_MAX_LTR_FRAMES
+        ),
+        amf.maxLtrFrames
+    );
+    SetAmfOptInt(
+        encoder,
+        AmfProp(
+            codec,
+            AMF_VIDEO_ENCODER_LTR_MODE,
+            AMF_VIDEO_ENCODER_HEVC_LTR_MODE,
+            AMF_VIDEO_ENCODER_AV1_LTR_MODE
+        ),
+        amf.ltrMode
+    );
+    SetAmfOptInt(
+        encoder,
+        AmfProp(
+            codec,
+            AMF_VIDEO_ENCODER_PROFILE_LEVEL,
+            AMF_VIDEO_ENCODER_HEVC_PROFILE_LEVEL,
+            AMF_VIDEO_ENCODER_AV1_LEVEL
+        ),
+        amf.profileLevel
+    );
+    SetAmfOptInt(
+        encoder, AmfProp(codec, nullptr, AMF_VIDEO_ENCODER_HEVC_TIER, nullptr), amf.hevcTier
+    );
+    SetAmfOptInt(
+        encoder,
+        AmfProp(
+            codec, nullptr, AMF_VIDEO_ENCODER_HEVC_INPUT_QUEUE_SIZE, AMF_VIDEO_ENCODER_AV1_INPUT_QUEUE_SIZE
+        ),
+        amf.inputQueueSize
+    );
+    SetAmfOptInt(
+        encoder,
+        AmfProp(
+            codec,
+            AMF_VIDEO_ENCODER_INSTANCE_INDEX,
+            AMF_VIDEO_ENCODER_HEVC_INSTANCE_INDEX,
+            AMF_VIDEO_ENCODER_AV1_ENCODER_INSTANCE_INDEX
+        ),
+        amf.encoderInstance
+    );
+    SetAmfOptInt(
+        encoder,
+        AmfProp(
+            codec,
+            AMF_VIDEO_ENCODER_MAX_NUM_TEMPORAL_LAYERS,
+            AMF_VIDEO_ENCODER_HEVC_MAX_NUM_TEMPORAL_LAYERS,
+            AMF_VIDEO_ENCODER_AV1_MAX_NUM_TEMPORAL_LAYERS
+        ),
+        amf.maxTemporalLayers
+    );
+    SetAmfOptInt(
+        encoder,
+        AmfProp(
+            codec,
+            AMF_VIDEO_ENCODER_NUM_TEMPORAL_ENHANCMENT_LAYERS,
+            AMF_VIDEO_ENCODER_HEVC_NUM_TEMPORAL_LAYERS,
+            AMF_VIDEO_ENCODER_AV1_NUM_TEMPORAL_LAYERS
+        ),
+        amf.numTemporalLayers
+    );
+    if (codec == ALVR_CODEC_HEVC && amf.deblocking != -1) {
+        // The HEVC property is a disable flag. On in the UI enables the filter.
+        encoder->SetProperty(
+            AMF_VIDEO_ENCODER_HEVC_DE_BLOCKING_FILTER_DISABLE, amf.deblocking == 0
+        );
+    } else {
+        SetAmfOptInt(
+            encoder,
+            AmfProp(codec, AMF_VIDEO_ENCODER_DE_BLOCKING_FILTER, nullptr, nullptr),
+            amf.deblocking
+        );
+    }
+    SetAmfOptInt(
+        encoder,
+        AmfProp(
+            codec,
+            AMF_VIDEO_ENCODER_ENFORCE_HRD,
+            AMF_VIDEO_ENCODER_HEVC_ENFORCE_HRD,
+            AMF_VIDEO_ENCODER_AV1_ENFORCE_HRD
+        ),
+        amf.enforceHrd
+    );
+    SetAmfOptInt(
+        encoder,
+        AmfProp(
+            codec,
+            AMF_VIDEO_ENCODER_RATE_CONTROL_SKIP_FRAME_ENABLE,
+            AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_SKIP_FRAME_ENABLE,
+            AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_SKIP_FRAME
+        ),
+        amf.skipFrame
+    );
+    SetAmfOptInt(
+        encoder,
+        AmfProp(
+            codec,
+            AMF_VIDEO_ENCODER_LOWLATENCY_MODE,
+            AMF_VIDEO_ENCODER_HEVC_LOWLATENCY_MODE,
+            nullptr
+        ),
+        amf.lowLatencyMode
+    );
+    SetAmfOptInt(
+        encoder,
+        AmfProp(
+            codec, AMF_VIDEO_ENCODER_MOTION_HALF_PIXEL, AMF_VIDEO_ENCODER_HEVC_MOTION_HALF_PIXEL, nullptr
+        ),
+        amf.halfPixel
+    );
+    SetAmfOptInt(
+        encoder,
+        AmfProp(
+            codec,
+            AMF_VIDEO_ENCODER_MOTION_QUARTERPIXEL,
+            AMF_VIDEO_ENCODER_HEVC_MOTION_QUARTERPIXEL,
+            nullptr
+        ),
+        amf.quarterPixel
+    );
+    SetAmfOptInt(
+        encoder,
+        AmfProp(
+            codec, AMF_VIDEO_ENCODER_ADAPTIVE_MINIGOP, nullptr, AMF_VIDEO_ENCODER_AV1_ADAPTIVE_MINIGOP
+        ),
+        amf.adaptiveMiniGop
+    );
+    SetAmfOptInt(
+        encoder,
+        AmfProp(
+            codec,
+            AMF_VIDEO_ENCODER_ENABLE_SMART_ACCESS_VIDEO,
+            AMF_VIDEO_ENCODER_HEVC_ENABLE_SMART_ACCESS_VIDEO,
+            AMF_VIDEO_ENCODER_AV1_ENABLE_SMART_ACCESS_VIDEO
+        ),
+        amf.smartAccessVideo
+    );
+    SetAmfOptInt(
+        encoder,
+        AmfProp(
+            codec,
+            nullptr,
+            AMF_VIDEO_ENCODER_HEVC_MULTI_HW_INSTANCE_ENCODE,
+            AMF_VIDEO_ENCODER_AV1_MULTI_HW_INSTANCE_ENCODE
+        ),
+        amf.multiHwInstance
+    );
+
+    SetAmfOptInt(encoder, AMF_PA_LOOKAHEAD_BUFFER_DEPTH, amf.paLookaheadDepth);
+    SetAmfOptInt(encoder, AMF_PA_SCENE_CHANGE_DETECTION_ENABLE, amf.paSceneChangeDetection);
+    SetAmfOptInt(encoder, AMF_PA_SCENE_CHANGE_DETECTION_SENSITIVITY, amf.paSceneChangeSensitivity);
+    SetAmfOptInt(encoder, AMF_PA_STATIC_SCENE_DETECTION_ENABLE, amf.paStaticSceneDetection);
+    SetAmfOptInt(encoder, AMF_PA_STATIC_SCENE_DETECTION_SENSITIVITY, amf.paStaticSceneSensitivity);
+    SetAmfOptInt(encoder, AMF_PA_FRAME_SAD_ENABLE, amf.paFrameSad);
+    SetAmfOptInt(encoder, AMF_PA_ACTIVITY_TYPE, amf.paActivityType);
+    SetAmfOptInt(encoder, AMF_PA_LTR_ENABLE, amf.paLtr);
+    SetAmfOptInt(encoder, AMF_PA_PAQ_MODE, amf.paPaqMode);
+    SetAmfOptInt(encoder, AMF_PA_TAQ_MODE, amf.paTaqMode);
+    SetAmfOptInt(encoder, AMF_PA_HIGH_MOTION_QUALITY_BOOST_MODE, amf.paHmqbMode);
+    SetAmfOptInt(encoder, AMF_PA_CAQ_STRENGTH, amf.paCaqStrength);
+    SetAmfOptInt(encoder, AMF_PA_INITIAL_QP_AFTER_SCENE_CHANGE, amf.paInitialQpAfterSceneChange);
+    SetAmfOptInt(encoder, AMF_PA_MAX_QP_BEFORE_FORCE_SKIP, amf.paMaxQpBeforeForceSkip);
+
+    if (codec == ALVR_CODEC_AV1) {
+        SetAmfOptInt(encoder, AMF_VIDEO_ENCODER_AV1_ENCODING_LATENCY_MODE, amf.av1LatencyMode);
+        SetAmfOptInt(encoder, AMF_VIDEO_ENCODER_AV1_CDEF_MODE, amf.av1CdefMode);
+        SetAmfOptInt(encoder, AMF_VIDEO_ENCODER_AV1_AQ_MODE, amf.av1AqMode);
+        SetAmfOptInt(encoder, AMF_VIDEO_ENCODER_AV1_SCREEN_CONTENT_TOOLS, amf.av1ScreenContentTools);
+        SetAmfOptInt(encoder, AMF_VIDEO_ENCODER_AV1_PALETTE_MODE, amf.av1PaletteMode);
+        SetAmfOptInt(encoder, AMF_VIDEO_ENCODER_AV1_FORCE_INTEGER_MV, amf.av1ForceIntegerMv);
+        SetAmfOptInt(encoder, AMF_VIDEO_ENCODER_AV1_ERROR_RESILIENT_MODE, amf.av1ErrorResilientMode);
+        SetAmfOptInt(encoder, AMF_VIDEO_ENCODER_AV1_CDF_UPDATE, amf.av1CdfUpdate);
+        SetAmfOptInt(
+            encoder, AMF_VIDEO_ENCODER_AV1_CDF_FRAME_END_UPDATE_MODE, amf.av1CdfFrameEndUpdate
+        );
+        SetAmfOptInt(encoder, AMF_VIDEO_ENCODER_AV1_ALIGNMENT_MODE, amf.av1AlignmentMode);
+        SetAmfOptInt(encoder, AMF_VIDEO_ENCODER_AV1_INTRA_REFRESH_MODE, amf.av1IntraRefreshMode);
+        SetAmfOptInt(encoder, AMF_VIDEO_ENCODER_AV1_INTRAREFRESH_STRIPES, amf.av1IntraRefreshStripes);
+        SetAmfOptInt(encoder, AMF_VIDEO_ENCODER_AV1_MIN_Q_INDEX_INTRA, amf.av1MinQIndexIntra);
+        SetAmfOptInt(encoder, AMF_VIDEO_ENCODER_AV1_MAX_Q_INDEX_INTRA, amf.av1MaxQIndexIntra);
+        SetAmfOptInt(encoder, AMF_VIDEO_ENCODER_AV1_MIN_Q_INDEX_INTER, amf.av1MinQIndexInter);
+        SetAmfOptInt(encoder, AMF_VIDEO_ENCODER_AV1_MAX_Q_INDEX_INTER, amf.av1MaxQIndexInter);
+        SetAmfOptInt(encoder, AMF_VIDEO_ENCODER_AV1_Q_INDEX_INTRA, amf.av1QIndexIntra);
+        SetAmfOptInt(encoder, AMF_VIDEO_ENCODER_AV1_Q_INDEX_INTER, amf.av1QIndexInter);
+        SetAmfOptInt(encoder, AMF_VIDEO_ENCODER_AV1_MIN_Q_INDEX_INTER_B, amf.av1MinQIndexInterB);
+        SetAmfOptInt(encoder, AMF_VIDEO_ENCODER_AV1_MAX_Q_INDEX_INTER_B, amf.av1MaxQIndexInterB);
+        SetAmfOptInt(encoder, AMF_VIDEO_ENCODER_AV1_Q_INDEX_INTER_B, amf.av1QIndexInterB);
+    }
+}
+
 VideoEncoderAMF::VideoEncoderAMF(std::shared_ptr<CD3DRender> d3dRender, int width, int height)
     : m_d3dRender(d3dRender)
     , m_codec(Settings_Instance()->m_codec)
@@ -151,7 +811,7 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
 
     switch (codec) {
     case ALVR_CODEC_H264: {
-        amfEncoder->SetProperty(AMF_VIDEO_ENCODER_USAGE, AMF_VIDEO_ENCODER_USAGE_ULTRA_LOW_LATENCY);
+        SetAmfUsage(amfEncoder, ALVR_CODEC_H264);
         switch (Settings_Instance()->m_h264Profile) {
         case ALVR_H264_PROFILE_BASELINE:
             amfEncoder->SetProperty(AMF_VIDEO_ENCODER_PROFILE, AMF_VIDEO_ENCODER_PROFILE_BASELINE);
@@ -193,7 +853,7 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
         }
 
         amfEncoder->SetProperty(AMF_VIDEO_ENCODER_TARGET_BITRATE, bitRateIn);
-        amfEncoder->SetProperty(AMF_VIDEO_ENCODER_PEAK_BITRATE, bitRateIn);
+        amfEncoder->SetProperty(AMF_VIDEO_ENCODER_PEAK_BITRATE, AmfPeakBitrate(bitRateIn));
         amfEncoder->SetProperty(AMF_VIDEO_ENCODER_FRAMESIZE, ::AMFConstructSize(width, height));
         amfEncoder->SetProperty(AMF_VIDEO_ENCODER_FRAMERATE, ::AMFConstructRate(frameRateIn, 1));
         amfEncoder->SetProperty(AMF_VIDEO_ENCODER_B_PIC_PATTERN, 0);
@@ -296,18 +956,22 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
         // FIXME: This option doesn't work in 22.10.3, but works in versions prior 22.5.1
         amfEncoder->SetProperty(AMF_VIDEO_ENCODER_INSERT_AUD, false);
 
-        amfEncoder->SetProperty(AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE, bitRateIn / frameRateIn * 1.1);
+        amfEncoder->SetProperty(
+            AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE,
+            AmfVbvBufferSize(ALVR_CODEC_H264, bitRateIn, frameRateIn, true)
+        );
 
         amfEncoder->SetProperty(AMF_VIDEO_ENCODER_MAX_NUM_REFRAMES, 0);
 
         if (m_hasQueryTimeout) {
             amfEncoder->SetProperty(AMF_VIDEO_ENCODER_QUERY_TIMEOUT, 1000); // 1s timeout
         }
+
+        ApplyAmfOverrides(amfEncoder, ALVR_CODEC_H264);
+        break;
     }
     case ALVR_CODEC_HEVC: {
-        amfEncoder->SetProperty(
-            AMF_VIDEO_ENCODER_HEVC_USAGE, AMF_VIDEO_ENCODER_HEVC_USAGE_ULTRA_LOW_LATENCY
-        );
+        SetAmfUsage(amfEncoder, ALVR_CODEC_HEVC);
         switch (Settings_Instance()->m_rateControlMode) {
         case ALVR_CBR:
             amfEncoder->SetProperty(
@@ -327,7 +991,7 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
             break;
         }
         amfEncoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE, bitRateIn);
-        amfEncoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE, bitRateIn);
+        amfEncoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE, AmfPeakBitrate(bitRateIn));
         amfEncoder->SetProperty(
             AMF_VIDEO_ENCODER_HEVC_FRAMESIZE, ::AMFConstructSize(width, height)
         );
@@ -459,7 +1123,8 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
         amfEncoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_INSERT_AUD, false);
 
         amfEncoder->SetProperty(
-            AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE, bitRateIn / frameRateIn * 1.1
+            AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE,
+            AmfVbvBufferSize(ALVR_CODEC_HEVC, bitRateIn, frameRateIn, true)
         );
 
         amfEncoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_MAX_NUM_REFRAMES, 0);
@@ -467,11 +1132,12 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
         if (m_hasQueryTimeout) {
             amfEncoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_QUERY_TIMEOUT, 1000); // 1s timeout
         }
+
+        ApplyAmfOverrides(amfEncoder, ALVR_CODEC_HEVC);
+        break;
     }
     case ALVR_CODEC_AV1: {
-        amfEncoder->SetProperty(
-            AMF_VIDEO_ENCODER_AV1_USAGE, AMF_VIDEO_ENCODER_AV1_USAGE_ULTRA_LOW_LATENCY
-        );
+        SetAmfUsage(amfEncoder, ALVR_CODEC_AV1);
         switch (Settings_Instance()->m_rateControlMode) {
         case ALVR_CBR:
             amfEncoder->SetProperty(
@@ -491,7 +1157,7 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
             break;
         }
         amfEncoder->SetProperty(AMF_VIDEO_ENCODER_AV1_TARGET_BITRATE, bitRateIn);
-        amfEncoder->SetProperty(AMF_VIDEO_ENCODER_AV1_PEAK_BITRATE, bitRateIn);
+        amfEncoder->SetProperty(AMF_VIDEO_ENCODER_AV1_PEAK_BITRATE, AmfPeakBitrate(bitRateIn));
         amfEncoder->SetProperty(AMF_VIDEO_ENCODER_AV1_FRAMESIZE, ::AMFConstructSize(width, height));
         amfEncoder->SetProperty(
             AMF_VIDEO_ENCODER_AV1_FRAMERATE, ::AMFConstructRate(frameRateIn, 1)
@@ -518,7 +1184,7 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
 
         if (m_use10bit) {
             amfEncoder->SetProperty(AMF_VIDEO_ENCODER_AV1_COLOR_BIT_DEPTH, AMF_COLOR_BIT_DEPTH_10);
-            // There's no separate profile for 10-bit for AV1 (as of AMF v1.4.33). Assumedly MAIN
+            // AV1 has a single Main profile for 8-bit and 10-bit.
             // works fine for both.
             amfEncoder->SetProperty(
                 AMF_VIDEO_ENCODER_AV1_PROFILE, AMF_VIDEO_ENCODER_AV1_PROFILE_MAIN
@@ -577,7 +1243,8 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
         amfEncoder->SetProperty(AMF_VIDEO_ENCODER_AV1_GOP_SIZE, 0);
 
         amfEncoder->SetProperty(
-            AMF_VIDEO_ENCODER_AV1_VBV_BUFFER_SIZE, bitRateIn / frameRateIn * 1.2
+            AMF_VIDEO_ENCODER_AV1_VBV_BUFFER_SIZE,
+            AmfVbvBufferSize(ALVR_CODEC_AV1, bitRateIn, frameRateIn, true)
         );
 
         amfEncoder->SetProperty(AMF_VIDEO_ENCODER_AV1_MAX_NUM_REFRAMES, 0);
@@ -588,6 +1255,9 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
         if (m_hasQueryTimeout) {
             amfEncoder->SetProperty(AMF_VIDEO_ENCODER_AV1_QUERY_TIMEOUT, 1000); // 1s timeout
         }
+
+        ApplyAmfOverrides(amfEncoder, ALVR_CODEC_AV1);
+        break;
     }
     }
 
@@ -633,6 +1303,13 @@ VideoEncoderAMF::MakePreprocessor(amf::AMF_SURFACE_FORMAT inputFormat, int width
     AMF_THROW_IF(amfPreprocessor->SetProperty(
         AMF_PP_ADAPTIVE_FILTER_SENSITIVITY, Settings_Instance()->m_amfPreProcTor
     ));
+    if (Settings_Instance()->m_amf.enableAdaptiveFilter) {
+        AMF_THROW_IF(amfPreprocessor->SetProperty(AMF_PP_ADAPTIVE_FILTER_ENABLE, true));
+        AMF_THROW_IF(amfPreprocessor->SetProperty(AMF_PP_TARGET_BITRATE, 30'000'000));
+        AMF_THROW_IF(amfPreprocessor->SetProperty(
+            AMF_PP_FRAME_RATE, ::AMFConstructRate(Settings_Instance()->m_refreshRate, 1)
+        ));
+    }
 
     AMF_THROW_IF(amfPreprocessor->Init(inputFormat, width, height));
 
@@ -724,21 +1401,30 @@ void VideoEncoderAMF::Transmit(
 
         if (m_codec == ALVR_CODEC_H264) {
             m_amfComponents.back()->SetProperty(AMF_VIDEO_ENCODER_TARGET_BITRATE, bitRateIn);
-            m_amfComponents.back()->SetProperty(AMF_VIDEO_ENCODER_PEAK_BITRATE, bitRateIn);
             m_amfComponents.back()->SetProperty(
-                AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE, bitRateIn / m_refreshRate * 1.1
+                AMF_VIDEO_ENCODER_PEAK_BITRATE, AmfPeakBitrate(bitRateIn)
+            );
+            m_amfComponents.back()->SetProperty(
+                AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE,
+                AmfVbvBufferSize(ALVR_CODEC_H264, bitRateIn, m_refreshRate, false)
             );
         } else if (m_codec == ALVR_CODEC_HEVC) {
             m_amfComponents.back()->SetProperty(AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE, bitRateIn);
-            m_amfComponents.back()->SetProperty(AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE, bitRateIn);
             m_amfComponents.back()->SetProperty(
-                AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE, bitRateIn / m_refreshRate * 1.1
+                AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE, AmfPeakBitrate(bitRateIn)
+            );
+            m_amfComponents.back()->SetProperty(
+                AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE,
+                AmfVbvBufferSize(ALVR_CODEC_HEVC, bitRateIn, m_refreshRate, false)
             );
         } else {
             m_amfComponents.back()->SetProperty(AMF_VIDEO_ENCODER_AV1_TARGET_BITRATE, bitRateIn);
-            m_amfComponents.back()->SetProperty(AMF_VIDEO_ENCODER_AV1_PEAK_BITRATE, bitRateIn);
             m_amfComponents.back()->SetProperty(
-                AMF_VIDEO_ENCODER_AV1_VBV_BUFFER_SIZE, bitRateIn / m_refreshRate * 1.1
+                AMF_VIDEO_ENCODER_AV1_PEAK_BITRATE, AmfPeakBitrate(bitRateIn)
+            );
+            m_amfComponents.back()->SetProperty(
+                AMF_VIDEO_ENCODER_AV1_VBV_BUFFER_SIZE,
+                AmfVbvBufferSize(ALVR_CODEC_AV1, bitRateIn, m_refreshRate, false)
             );
         }
 
