@@ -67,12 +67,16 @@ pub enum AlvrEvent {
     Battery(AlvrBatteryInfo),
     PlayspaceSync([f32; 2]),
     LocalViewParams([AlvrViewParams; 2]), // In relation to head
-    TrackingUpdated { sample_timestamp_ns: u64 },
+    TrackingUpdated {
+        sample_timestamp_ns: u64,
+    },
     ButtonsUpdated,
     RequestIDR,
     RestartPending,
     ShutdownPending,
     ProximityState(bool),
+    /// The stream moved to this refresh rate without a reconnection.
+    RefreshRateChanged(f32),
 }
 
 #[repr(C)]
@@ -321,6 +325,9 @@ pub unsafe extern "C" fn alvr_poll_event(out_event: *mut AlvrEvent, timeout_ns: 
             | ServerCoreEvent::SetOpenvrProperty { .. } => {} // implementation not needed
             ServerCoreEvent::ProximityState(headset_is_worn) => unsafe {
                 *out_event = AlvrEvent::ProximityState(headset_is_worn);
+            },
+            ServerCoreEvent::RefreshRateChanged(refresh_rate) => unsafe {
+                *out_event = AlvrEvent::RefreshRateChanged(refresh_rate);
             },
         }
 

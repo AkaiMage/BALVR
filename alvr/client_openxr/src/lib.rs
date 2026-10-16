@@ -805,6 +805,13 @@ pub fn entry_point() {
                                 pending_decoder_config = Some((codec, config_nal));
                             }
                         }
+                        ClientCoreEvent::RefreshRateChanged(refresh_rate) => {
+                            if let Some(stream) = &mut stream_context {
+                                stream.set_refresh_rate(refresh_rate);
+                            } else if let Some(config) = &mut pending_stream_config {
+                                config.negotiated_config.refresh_rate_hint = refresh_rate;
+                            }
+                        }
                         ClientCoreEvent::RealTimeConfig(config) => {
                             if session_running {
                                 if config.passthrough.is_some() && passthrough_layer.is_none() {

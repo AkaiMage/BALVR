@@ -348,6 +348,9 @@ extern "C" void* CppOpenvrEntryPoint(const char* pInterfaceName, int* pReturnCod
 extern "C" void InitializeRuntime();
 extern "C" bool InitializeStreaming(Settings settings);
 extern "C" void DeinitializeStreaming();
+// The connected stream moved to a new refresh rate: retime the display and rebuild the video
+// encoder, which copied the old rate when it was created.
+extern "C" void ChangeStreamRefreshRate(float refreshRate);
 // Called by the vsync grid in Rust, which owns the schedule. Declaring the vsync is the only part
 // of it that has to stay on this side, because the interface is C++. The offset is in seconds and
 // runs negative when the announcement lands after the point it describes.

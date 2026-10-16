@@ -104,6 +104,10 @@ pub enum ServerCoreEvent {
     ShutdownPending,
     RestartPending,
     ProximityState(bool),
+    /// The stream moved to a new refresh rate while connected. The client is already told; the
+    /// server integration has to retime its display and re-create anything built for the old
+    /// rate (the video encoder, vsync pacing).
+    RefreshRateChanged(f32),
 }
 
 pub struct ConnectionContext {

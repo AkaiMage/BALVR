@@ -554,6 +554,12 @@ fn connection_pipeline(
                             .lock()
                             .push_back(ClientCoreEvent::RealTimeConfig(config));
                     }
+                    Ok(ServerControlPacket::RefreshRateChanged(refresh_rate)) => {
+                        info!("Server changed the refresh rate to {refresh_rate}Hz");
+                        event_queue
+                            .lock()
+                            .push_back(ClientCoreEvent::RefreshRateChanged(refresh_rate));
+                    }
                     Ok(ServerControlPacket::StartStream) => {
                         error!("Unexpected StartStream paceket");
                     }

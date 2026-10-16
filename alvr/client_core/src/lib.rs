@@ -66,6 +66,9 @@ pub enum ClientCoreEvent {
         config_nal: Vec<u8>,
     },
     RealTimeConfig(RealTimeConfig),
+    /// The server moved the stream to this rate, one of `ClientCapabilities::refresh_rates`. The
+    /// display and anything paced by the frame interval should follow without a reconnection.
+    RefreshRateChanged(f32),
 }
 
 // Note: this struct may change without breaking network protocol changes

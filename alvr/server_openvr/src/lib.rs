@@ -425,6 +425,13 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                     *EYE_TRACKED_FOVEATION.lock() = None;
                     FOVEATION_CENTER_QUEUE.lock().clear();
                 },
+                ServerCoreEvent::RefreshRateChanged(refresh_rate) => unsafe {
+                    // The OpenXR compositor reads the rate from this snapshot and restarts its own
+                    // encoder when it changes.
+                    LIVE_STREAM.lock().refresh = refresh_rate;
+                    vsync::set_refresh_rate(refresh_rate);
+                    ChangeStreamRefreshRate(refresh_rate);
+                },
                 ServerCoreEvent::Battery(info) => unsafe {
                     SetBattery(info.device_id, info.gauge_value, info.is_plugged)
                 },

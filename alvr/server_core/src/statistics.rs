@@ -51,6 +51,7 @@ pub struct StatisticsManager {
     video_bytes_total: usize,
     video_bytes_partial_sum: usize,
     battery_gauges: HashMap<u64, BatteryData>,
+    steamvr_pipeline_frames: f32,
     steamvr_pipeline_latency: Duration,
     motion_to_photon_latency_average: SlidingWindowAverage<Duration>,
     last_vsync_time: Instant,
@@ -76,6 +77,7 @@ impl StatisticsManager {
             video_bytes_total: 0,
             video_bytes_partial_sum: 0,
             battery_gauges: HashMap::new(),
+            steamvr_pipeline_frames,
             steamvr_pipeline_latency: Duration::from_secs_f32(
                 steamvr_pipeline_frames * nominal_server_frame_interval.as_secs_f32(),
             ),
@@ -87,6 +89,14 @@ impl StatisticsManager {
             frame_interval: nominal_server_frame_interval,
             last_throughput_directives: BitrateDirectives::default(),
         }
+    }
+
+    /// The server moved to a new frame rate. The vsync estimate and the pipeline latency, which is
+    /// a number of frames, follow it.
+    pub fn set_frame_interval(&mut self, frame_interval: Duration) {
+        self.frame_interval = frame_interval;
+        self.steamvr_pipeline_latency =
+            Duration::from_secs_f32(self.steamvr_pipeline_frames * frame_interval.as_secs_f32());
     }
 
     pub fn report_tracking_received(&mut self, target_timestamp: Duration) {

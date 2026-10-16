@@ -454,6 +454,19 @@ void DeinitializeStreaming() {
     }
 }
 
+void ChangeStreamRefreshRate(float refreshRate) {
+    if (!(refreshRate > 0.0f)) {
+        return;
+    }
+
+    // Encoders and the compositor read the rate from the settings, so it changes there first.
+    g_settings.m_refreshRate = static_cast<int>(refreshRate);
+
+    if (g_driver_provider.hmd) {
+        g_driver_provider.hmd->ChangeRefreshRate();
+    }
+}
+
 void SendVSync(double offsetSeconds) { vr::VRServerDriverHost()->VsyncEvent(offsetSeconds); }
 
 void RequestIDR() {

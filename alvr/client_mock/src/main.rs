@@ -259,6 +259,9 @@ fn client_thread(
 
                     window_output.decoder_codec = Some(codec);
                 }
+                ClientCoreEvent::RefreshRateChanged(refresh_rate) => {
+                    window_output.fps = refresh_rate;
+                }
                 ClientCoreEvent::Haptics { .. } | ClientCoreEvent::RealTimeConfig(_) => (),
             }
 

@@ -60,6 +60,13 @@ impl BitrateManager {
         }
     }
 
+    /// The stream moved to a new frame rate. The measured frame interval catches up on its own as
+    /// new frames are presented; the nominal one is what the bitrate is budgeted against until then.
+    pub fn set_framerate(&mut self, framerate: f32) {
+        self.nominal_frame_interval = Duration::from_secs_f32(1. / framerate);
+        self.update_needed = true;
+    }
+
     // Note: This is used to calculate the framerate/frame interval. The frame present is the most
     // accurate event for this use.
     pub fn report_frame_present(&mut self, config: &Switch<BitrateAdaptiveFramerateConfig>) {

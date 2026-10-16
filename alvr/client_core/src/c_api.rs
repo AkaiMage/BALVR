@@ -79,6 +79,10 @@ pub enum AlvrEvent {
     },
     // Unimplemented
     RealTimeConfig {},
+    /// The stream moved to a new refresh rate while connected.
+    RefreshRateChanged {
+        refresh_rate: f32,
+    },
 }
 
 #[repr(C)]
@@ -319,6 +323,9 @@ pub extern "C" fn alvr_poll_event(out_event: *mut AlvrEvent) -> bool {
                 }
             }
             ClientCoreEvent::RealTimeConfig(_) => AlvrEvent::RealTimeConfig {},
+            ClientCoreEvent::RefreshRateChanged(refresh_rate) => {
+                AlvrEvent::RefreshRateChanged { refresh_rate }
+            }
         };
 
         unsafe { *out_event = event };

@@ -31,11 +31,17 @@ public:
     virtual ~Hmd();
     void OnPoseUpdated(uint64_t targetTimestampNs, FfiDeviceMotion motion);
     void StartStreaming();
+    // The stream moved to the rate now in Settings_Instance() while connected: tell SteamVR and
+    // rebuild what was created for the old rate.
+    void ChangeRefreshRate();
     void StopStreaming();
     void SetViewParams(const FfiViewParams params[2]);
     void SetProximityState(bool headsetIsWorn);
 
 private:
+    void AdvertiseRefreshRate();
+    void RebuildEncoderForRefreshRate();
+
     vr::VRInputComponentHandle_t m_proximity;
 
     FfiViewParams m_viewParams[2];

@@ -86,6 +86,49 @@ fn closest_refresh_rate(supported: &[f32], preferred: f32) -> f32 {
     best_match
 }
 
+/// Moves a running stream from `old_rate` to `new_rate`, one of the client's supported rates.
+/// Returns false when the client cannot be reached, which the connection's own checks turn into
+/// a disconnection.
+///
+/// The client is told first so its display is already at the new rate when the server starts
+/// producing frames for it; a client that is ahead of the server only shows a repeated frame.
+fn change_streaming_refresh_rate(
+    ctx: &ConnectionContext,
+    control_sender: &Mutex<alvr_sockets::ControlSocketSender<ServerControlPacket>>,
+    old_rate: f32,
+    new_rate: f32,
+) -> bool {
+    info!("Changing the refresh rate from {old_rate}Hz to {new_rate}Hz without reconnecting");
+
+    if let Err(e) = control_sender
+        .lock()
+        .send(&ServerControlPacket::RefreshRateChanged(new_rate))
+    {
+        info!("Cannot send the new refresh rate to the client: {e:?}");
+        return false;
+    }
+
+    let frame_interval = Duration::from_secs_f32(1.0 / new_rate);
+    if let Some(stats) = &mut *ctx.statistics_manager.write() {
+        stats.set_frame_interval(frame_interval);
+    }
+    ctx.bitrate_manager.lock().set_framerate(new_rate);
+
+    // The next SteamVR launch advertises the last rate used. The rate is not part of the restart
+    // hash, so this never restarts SteamVR.
+    SESSION_MANAGER
+        .write()
+        .session_mut()
+        .steamvr_hmd_init_config
+        .refresh_rate = new_rate as _;
+
+    ctx.events_sender
+        .send(ServerCoreEvent::RefreshRateChanged(new_rate))
+        .ok();
+
+    true
+}
+
 /// Align one center coordinate using the same rule for static and gaze-driven foveation.
 pub fn align_foveation_center_shift(center_shift: f32, edge_size: f32, edge_ratio: f32) -> f32 {
     if !center_shift.is_finite()
@@ -1276,11 +1319,13 @@ fn connection_pipeline(
     });
 
     let real_time_update_thread = thread::spawn({
+        let ctx = Arc::clone(&ctx);
         let control_sender = Arc::clone(&control_sender);
         let client_hostname = client_hostname.clone();
         let supported_refresh_rates = streaming_caps.refresh_rates.clone();
         move || {
             let mut previous_config = None;
+            let mut streaming_refresh_rate = fps;
             // The rate a changed preferred FPS asked for, seen on the previous check.
             let mut pending_refresh_rate = None;
             while is_streaming(&client_hostname) {
@@ -1307,22 +1352,22 @@ fn connection_pipeline(
                         .ok();
                 }
 
-                // The refresh rate is negotiated once per connection, so a new preferred FPS (from
-                // the dashboard or SteamVR's refresh rate picker) is applied by reconnecting the
-                // client, which negotiates the new rate. Wait for the request to survive one
-                // check so a run of quick picks reconnects once.
-                if wanted_refresh_rate == fps {
+                // A new preferred FPS (from the dashboard or SteamVR's refresh rate picker) moves
+                // the running stream to the closest rate the client supports. Wait for the request
+                // to survive one check so a run of quick picks changes the rate once.
+                if wanted_refresh_rate == streaming_refresh_rate {
                     pending_refresh_rate = None;
                 } else if pending_refresh_rate == Some(wanted_refresh_rate) {
-                    info!(
-                        "Preferred FPS changed ({fps}Hz streaming, {wanted_refresh_rate}Hz \
-                        wanted). Reconnecting the client to apply it"
-                    );
-                    SESSION_MANAGER.write().update_client_connections(
-                        client_hostname.clone(),
-                        ClientConnectionsAction::SetConnectionState(ConnectionState::Disconnecting),
-                    );
-                    return;
+                    pending_refresh_rate = None;
+                    if !change_streaming_refresh_rate(
+                        &ctx,
+                        &control_sender,
+                        streaming_refresh_rate,
+                        wanted_refresh_rate,
+                    ) {
+                        return;
+                    }
+                    streaming_refresh_rate = wanted_refresh_rate;
                 } else {
                     pending_refresh_rate = Some(wanted_refresh_rate);
                 }

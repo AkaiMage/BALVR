@@ -230,67 +230,90 @@ void Hmd::OnPoseUpdated(uint64_t targetTimestampNs, FfiDeviceMotion motion) {
         m_viveTrackerProxy->update();
 }
 
+// Tells SteamVR the rate in Settings_Instance() and puts it in its refresh rate picker, so the
+// compositor and the picker agree with what is streamed.
+void Hmd::AdvertiseRefreshRate() {
+    const float refreshRate = static_cast<float>(Settings_Instance()->m_refreshRate);
+    auto vr_properties = vr::VRProperties();
+
+    vr::ETrackedPropertyError readError = vr::TrackedProp_Success;
+    const float before = vr_properties->GetFloatProperty(
+        this->prop_container, vr::Prop_DisplayFrequency_Float, &readError
+    );
+    vr_properties->SetFloatProperty(
+        this->prop_container, vr::Prop_DisplayFrequency_Float, refreshRate
+    );
+    const float after = vr_properties->GetFloatProperty(
+        this->prop_container, vr::Prop_DisplayFrequency_Float, &readError
+    );
+    Info(
+        "Hmd::AdvertiseRefreshRate: Prop_DisplayFrequency_Float was %.2f Hz, negotiated %.2f Hz, "
+        "reads back %.2f Hz (read error %d)\n",
+        before,
+        refreshRate,
+        after,
+        static_cast<int>(readError)
+    );
+
+#if !defined(_WIN32) && !defined(__APPLE__)
+    // One frame period. A streamed display has no measured panel latency to
+    // put here. ALVR compensates streaming latency in its own tracking path,
+    // so link latency deliberately is not folded in.
+    vr_properties->SetFloatProperty(
+        this->prop_container, vr::Prop_SecondsFromVsyncToPhotons_Float, 1.0f / refreshRate
+    );
+#endif
+
+    PublishRefreshRate(refreshRate);
+}
+
+// The video encoder copies the refresh rate when it is built, so a rate that changed since it was
+// built needs a new one.
+void Hmd::RebuildEncoderForRefreshRate() {
+#ifdef _WIN32
+    const int refreshRate = Settings_Instance()->m_refreshRate;
+    if (m_encoder && m_encoderRefreshRate != refreshRate) {
+        Info(
+            "Hmd::RebuildEncoderForRefreshRate: refresh rate changed %d -> %d Hz, recreating video "
+            "encoder\n",
+            m_encoderRefreshRate,
+            refreshRate
+        );
+        if (m_encoder->RecreateVideoEncoder(m_D3DRender)) {
+            m_encoderRefreshRate = refreshRate;
+        } else {
+            Warn("Hmd::RebuildEncoderForRefreshRate: video encoder not recreated, still at %d Hz\n",
+                 m_encoderRefreshRate);
+        }
+    }
+#elif defined(__linux__)
+    // The encoder pipeline reads the rate when it is created. Reset it the way a new connection
+    // does.
+    if (m_directModeComponent) {
+        m_directModeComponent->RequestEncoderReset();
+    }
+#endif
+}
+
+void Hmd::ChangeRefreshRate() {
+    Debug("Hmd::ChangeRefreshRate");
+
+    AdvertiseRefreshRate();
+    RebuildEncoderForRefreshRate();
+}
+
 void Hmd::StartStreaming() {
     Debug("Hmd::StartStreaming");
 
     // The refresh rate is negotiated per connection and is not part of the SteamVR restart hash,
-    // so it can differ from the value advertised in activate(). Advertise the negotiated rate
-    // again, and put it in SteamVR's refresh rate picker so the two agree.
-    {
-        const float refreshRate = static_cast<float>(Settings_Instance()->m_refreshRate);
-        auto vr_properties = vr::VRProperties();
-
-        vr::ETrackedPropertyError readError = vr::TrackedProp_Success;
-        const float before = vr_properties->GetFloatProperty(
-            this->prop_container, vr::Prop_DisplayFrequency_Float, &readError
-        );
-        vr_properties->SetFloatProperty(
-            this->prop_container, vr::Prop_DisplayFrequency_Float, refreshRate
-        );
-        const float after = vr_properties->GetFloatProperty(
-            this->prop_container, vr::Prop_DisplayFrequency_Float, &readError
-        );
-        Info(
-            "Hmd::StartStreaming: Prop_DisplayFrequency_Float was %.2f Hz, negotiated %.2f Hz, "
-            "reads back %.2f Hz (read error %d)\n",
-            before,
-            refreshRate,
-            after,
-            static_cast<int>(readError)
-        );
-
-#if !defined(_WIN32) && !defined(__APPLE__)
-        // One frame period. A streamed display has no measured panel latency to
-        // put here. ALVR compensates streaming latency in its own tracking path,
-        // so link latency deliberately is not folded in.
-        vr_properties->SetFloatProperty(
-            this->prop_container, vr::Prop_SecondsFromVsyncToPhotons_Float, 1.0f / refreshRate
-        );
-#endif
-
-        PublishRefreshRate(refreshRate);
-    }
+    // so it can differ from the value advertised in activate().
+    AdvertiseRefreshRate();
 
     vr::VRDriverInput()->UpdateBooleanComponent(m_proximity, true, 0.0);
 
     if (m_streamComponentsInitialized) {
 #ifdef _WIN32
-        // The video encoder copies the refresh rate when it is built, so a rate that changed
-        // since the last connection needs a new one.
-        const int refreshRate = Settings_Instance()->m_refreshRate;
-        if (m_encoder && m_encoderRefreshRate != refreshRate) {
-            Info(
-                "Hmd::StartStreaming: refresh rate changed %d -> %d Hz, recreating video encoder\n",
-                m_encoderRefreshRate,
-                refreshRate
-            );
-            if (m_encoder->RecreateVideoEncoder(m_D3DRender)) {
-                m_encoderRefreshRate = refreshRate;
-            } else {
-                Warn("Hmd::StartStreaming: video encoder not recreated, still at %d Hz\n",
-                     m_encoderRefreshRate);
-            }
-        }
+        RebuildEncoderForRefreshRate();
 #endif
         return;
     }

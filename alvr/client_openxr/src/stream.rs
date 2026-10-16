@@ -25,7 +25,10 @@ use openxr as xr;
 use std::{
     ptr,
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -106,6 +109,8 @@ pub struct StreamContext {
     last_good_video_frame_metadata: VideoFrameMetadata,
     input_thread: Option<JoinHandle<()>>,
     input_thread_running: Arc<RelaxedAtomic>,
+    /// The refresh rate the input thread paces itself by, as `f32` bits. Changes while streaming.
+    refresh_rate: Arc<AtomicU32>,
     config: ParsedStreamConfig,
     target_view_resolution: UVec2,
     renderer: StreamRenderer,
@@ -264,6 +269,7 @@ impl StreamContext {
             },
             input_thread: None,
             input_thread_running,
+            refresh_rate: Arc::new(AtomicU32::new(config.refresh_rate_hint.to_bits())),
             config,
             target_view_resolution,
             renderer,
@@ -324,7 +330,7 @@ impl StreamContext {
             let interaction_ctx = Arc::clone(&self.interaction_context);
             let stage_reference_space = Arc::clone(&self.stage_reference_space);
             let view_reference_space = Arc::clone(&self.view_reference_space);
-            let refresh_rate = self.config.refresh_rate_hint;
+            let refresh_rate = Arc::clone(&self.refresh_rate);
             let running = Arc::clone(&self.input_thread_running);
             move || {
                 stream_input_loop(
@@ -376,6 +382,30 @@ impl StreamContext {
     pub fn update_real_time_config(&mut self, config: &RealTimeConfig) {
         self.config.passthrough = config.passthrough.clone();
         self.config.clientside_post_processing = config.clientside_post_processing.clone();
+    }
+
+    /// Moves the display and the input polling to a new refresh rate without restarting the
+    /// stream. The server switches its own pacing and encoder to the same rate.
+    pub fn set_refresh_rate(&mut self, refresh_rate: f32) {
+        if !refresh_rate.is_finite() || refresh_rate <= 0.0 {
+            error!("Ignoring invalid refresh rate {refresh_rate}");
+            return;
+        }
+
+        self.config.refresh_rate_hint = refresh_rate;
+        self.refresh_rate
+            .store(refresh_rate.to_bits(), Ordering::Relaxed);
+
+        if self
+            .xr_session
+            .instance()
+            .exts()
+            .fb_display_refresh_rate
+            .is_some()
+            && let Err(error) = self.xr_session.request_display_refresh_rate(refresh_rate)
+        {
+            error!("Failed to request display refresh rate {refresh_rate}: {error:?}");
+        }
     }
 
     pub fn render(
@@ -575,7 +605,7 @@ fn stream_input_loop(
     interaction_ctx: &RwLock<InteractionContext>,
     stage_reference_space: &xr::Space,
     view_reference_space: &xr::Space,
-    refresh_rate: f32,
+    refresh_rate: Arc<AtomicU32>,
     running: Arc<RelaxedAtomic>,
 ) {
     let mut last_controller_poses = [Pose::IDENTITY; 2];
@@ -583,8 +613,9 @@ fn stream_input_loop(
     let mut last_view_params = [ViewParams::DUMMY; 2];
 
     let mut deadline = Instant::now();
-    let frame_interval = Duration::from_secs_f32(1.0 / refresh_rate);
     while running.value() {
+        let frame_interval =
+            Duration::from_secs_f32(1.0 / f32::from_bits(refresh_rate.load(Ordering::Relaxed)));
         let int_ctx_lock = interaction_ctx.read();
         // Streaming related inputs are updated here. Make sure every input poll is done in this
         // thread

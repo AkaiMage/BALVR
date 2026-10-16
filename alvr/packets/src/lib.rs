@@ -166,6 +166,10 @@ pub enum ServerControlPacket {
     RealTimeConfig(RealTimeConfig),
     Reserved(String),
     ReservedBuffer(Vec<u8>),
+    /// The rate the client's display and input polling should run at from now on, chosen from
+    /// the client's advertised refresh rates. Sent while streaming, without a reconnection.
+    /// Kept after the reserved variants so older clients see the same indices for those.
+    RefreshRateChanged(f32),
 }
 
 #[derive(Serialize, Deserialize, Clone)]
