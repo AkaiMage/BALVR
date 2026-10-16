@@ -981,6 +981,7 @@ fn connection_pipeline(
         target_eye_resolution_width: emulated_headset_view_resolution.x,
         target_eye_resolution_height: emulated_headset_view_resolution.y,
         refresh_rate: fps as _,
+        refresh_rates: streaming_caps.refresh_rates.clone(),
     };
     let new_hash = compute_restart_settings_hash(&new_steamvr_hmd_init_config, &initial_settings);
     if session_manager_lock.session().restart_settings_hash != new_hash {
@@ -998,17 +999,22 @@ fn connection_pipeline(
     }
 
     // The refresh rate is not part of the restart hash, so a change does not restart SteamVR.
-    // Persist it anyway: the next SteamVR launch advertises it before any client connects.
+    // Persist it anyway: the next SteamVR launch advertises it, and the client's supported rates,
+    // before any client connects.
     if session_manager_lock
         .session()
         .steamvr_hmd_init_config
         .refresh_rate
         != fps as u32
-    {
-        session_manager_lock
-            .session_mut()
+        || session_manager_lock
+            .session()
             .steamvr_hmd_init_config
-            .refresh_rate = fps as _;
+            .refresh_rates
+            != streaming_caps.refresh_rates
+    {
+        let mut session = session_manager_lock.session_mut();
+        session.steamvr_hmd_init_config.refresh_rate = fps as _;
+        session.steamvr_hmd_init_config.refresh_rates = streaming_caps.refresh_rates.clone();
     }
 
     let stream_protocol = if wired {

@@ -218,6 +218,33 @@ pub fn steamvr_hmd_init_config() -> SteamvrHmdInitConfig {
         .clone()
 }
 
+/// The rates offered when no client has reported what it supports yet.
+const DEFAULT_OFFERED_REFRESH_RATES: [f32; 10] = [
+    60.0, 72.0, 80.0, 90.0, 100.0, 120.0, 144.0, 180.0, 200.0, 240.0,
+];
+
+/// The refresh rates to offer in SteamVR's refresh rate picker: what the last connected client
+/// supports, or the default list until a client has connected (or if it reported nothing usable).
+pub fn offered_refresh_rates() -> Vec<f32> {
+    offered_refresh_rates_from(&steamvr_hmd_init_config().refresh_rates)
+}
+
+fn offered_refresh_rates_from(client_rates: &[f32]) -> Vec<f32> {
+    let mut rates: Vec<f32> = client_rates
+        .iter()
+        .copied()
+        .filter(|rate| rate.is_finite() && *rate > 0.0)
+        .collect();
+    rates.sort_by(f32::total_cmp);
+    rates.dedup();
+
+    if rates.is_empty() {
+        DEFAULT_OFFERED_REFRESH_RATES.to_vec()
+    } else {
+        rates
+    }
+}
+
 pub fn registered_button_set() -> HashSet<u64> {
     let session_manager = SESSION_MANAGER.read();
     if let Switch::Enabled(input_mapping) = &session_manager.settings().headset.controllers {
@@ -686,7 +713,28 @@ impl Drop for ServerCoreContext {
 
 #[cfg(test)]
 mod tests {
-    use super::{SESSION_MANAGER, set_preferred_fps};
+    use super::{
+        DEFAULT_OFFERED_REFRESH_RATES, SESSION_MANAGER, offered_refresh_rates_from,
+        set_preferred_fps,
+    };
+
+    #[test]
+    fn offered_rates_follow_the_client_and_fall_back_to_the_default_list() {
+        assert_eq!(
+            offered_refresh_rates_from(&[120.0, 72.0, 90.0, 90.0]),
+            [72.0, 90.0, 120.0]
+        );
+
+        // Nothing reported, or nothing usable: the default list.
+        let default = DEFAULT_OFFERED_REFRESH_RATES.to_vec();
+        assert_eq!(offered_refresh_rates_from(&[]), default);
+        assert_eq!(
+            offered_refresh_rates_from(&[0.0, -72.0, f32::NAN, f32::INFINITY]),
+            default
+        );
+        // Unusable entries are dropped, not the whole list.
+        assert_eq!(offered_refresh_rates_from(&[f32::NAN, 90.0]), [90.0]);
+    }
 
     #[test]
     fn preferred_fps_is_stored_in_the_session() {

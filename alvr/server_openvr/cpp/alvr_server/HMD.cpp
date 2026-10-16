@@ -88,22 +88,12 @@ bool Hmd::activate() {
 
     // Tell SteamVR this display can run at several rates and change between them at runtime.
     // Without these it lists only DisplayFrequency and the compositor reads that once at launch;
-    // with them the picker lists the rates and the compositor follows a pick while running. The
-    // list is the rates ALVR offers; a connection still falls back to the closest rate the
-    // headset supports.
+    // with them the picker lists the rates and the compositor follows a pick while running.
     {
-        static const float kOfferedRates[]
-            = { 60.0f, 72.0f, 80.0f, 90.0f, 100.0f, 120.0f, 144.0f, 180.0f, 200.0f, 240.0f };
         const auto multiError = vr_properties->SetBoolProperty(
             this->prop_container, vr::Prop_DisplaySupportsMultipleFramerates_Bool, true
         );
-        const auto ratesError = vr_properties->SetProperty(
-            this->prop_container,
-            vr::Prop_DisplayAvailableFrameRates_Float_Array,
-            const_cast<float*>(kOfferedRates),
-            sizeof(kOfferedRates),
-            vr::k_unFloatPropertyTag
-        );
+        const auto ratesError = AdvertiseOfferedRefreshRates();
         const auto runtimeError = vr_properties->SetBoolProperty(
             this->prop_container, vr::Prop_DisplaySupportsRuntimeFramerateChange_Bool, true
         );
@@ -231,6 +221,27 @@ void Hmd::OnPoseUpdated(uint64_t targetTimestampNs, FfiDeviceMotion motion) {
         m_viveTrackerProxy->update();
 }
 
+// The rates SteamVR's refresh rate picker lists: what the last connected client supports, or a
+// default list until one has connected. A connection still falls back to the closest rate the
+// headset supports for a rate it does not.
+vr::ETrackedPropertyError Hmd::AdvertiseOfferedRefreshRates() {
+    constexpr unsigned int kMaxRates = 32;
+    float rates[kMaxRates];
+    const unsigned int count = GetOfferedRefreshRates(rates, kMaxRates);
+    if (count == 0) {
+        // Nothing to offer: leave what SteamVR already has.
+        return vr::TrackedProp_Success;
+    }
+
+    return vr::VRProperties()->SetProperty(
+        this->prop_container,
+        vr::Prop_DisplayAvailableFrameRates_Float_Array,
+        rates,
+        count * sizeof(float),
+        vr::k_unFloatPropertyTag
+    );
+}
+
 // Tells SteamVR the rate in Settings_Instance() and puts it in its refresh rate picker, so the
 // compositor and the picker agree with what is streamed.
 void Hmd::AdvertiseRefreshRate() {
@@ -255,6 +266,14 @@ void Hmd::AdvertiseRefreshRate() {
         after,
         static_cast<int>(readError)
     );
+
+    // The client that just connected may support other rates than the list the picker was given
+    // at launch.
+    const auto ratesError = AdvertiseOfferedRefreshRates();
+    if (ratesError != vr::TrackedProp_Success) {
+        Warn("Hmd::AdvertiseRefreshRate: could not update the offered refresh rates (error %d)\n",
+             static_cast<int>(ratesError));
+    }
 
 #if !defined(_WIN32) && !defined(__APPLE__)
     // One frame period. A streamed display has no measured panel latency to

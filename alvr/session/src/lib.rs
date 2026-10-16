@@ -30,6 +30,10 @@ pub struct SteamvrHmdInitConfig {
     pub target_eye_resolution_width: u32,
     pub target_eye_resolution_height: u32,
     pub refresh_rate: u32,
+    /// The refresh rates the last connected client supports, for the SteamVR refresh rate picker
+    /// before any client connects. Empty until a client has connected.
+    #[serde(default)]
+    pub refresh_rates: Vec<f32>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -66,6 +70,7 @@ impl Default for SessionConfig {
                 target_eye_resolution_width: 800,
                 target_eye_resolution_height: 900,
                 refresh_rate: 60,
+                refresh_rates: Vec::new(),
             },
         }
     }

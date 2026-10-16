@@ -370,6 +370,9 @@ extern "C" void ShutdownSteamvr();
 // The refresh rate the user picked in SteamVR's settings, in Rust, which stores it as ALVR's
 // preferred FPS.
 extern "C" void SetPreferredRefreshRate(float refreshRate);
+// The refresh rates SteamVR's picker should list: what the last connected client supports, or a
+// default list before any client has connected. Returns how many were written to `out`.
+extern "C" unsigned int GetOfferedRefreshRates(float* out, unsigned int capacity);
 
 extern "C" void SetOpenvrProperty(void* instancePtr, FfiOpenvrProperty prop);
 extern "C" void SetOpenvrPropByDeviceID(unsigned long long deviceID, FfiOpenvrProperty prop);

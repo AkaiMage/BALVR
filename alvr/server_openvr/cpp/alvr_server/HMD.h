@@ -39,6 +39,7 @@ public:
     void SetProximityState(bool headsetIsWorn);
 
 private:
+    vr::ETrackedPropertyError AdvertiseOfferedRefreshRates();
     void AdvertiseRefreshRate();
     void RebuildEncoderForRefreshRate();
 

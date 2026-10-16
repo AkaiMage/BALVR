@@ -934,6 +934,18 @@ extern "C" fn set_preferred_refresh_rate(refresh_rate: f32) {
     alvr_server_core::set_preferred_fps(refresh_rate);
 }
 
+/// Writes the refresh rates SteamVR's picker should list into `out` (at most `capacity`) and
+/// returns how many were written.
+#[unsafe(export_name = "GetOfferedRefreshRates")]
+extern "C" fn get_offered_refresh_rates(out: *mut f32, capacity: u32) -> u32 {
+    let rates = alvr_server_core::offered_refresh_rates();
+    let count = rates.len().min(capacity as usize);
+    if !out.is_null() {
+        unsafe { std::ptr::copy_nonoverlapping(rates.as_ptr(), out, count) };
+    }
+    count as u32
+}
+
 #[unsafe(export_name = "WaitForVSync")]
 extern "C" fn wait_for_vsync() {
     // Default 120Hz-ish wait if StatisticsManager isn't up.
