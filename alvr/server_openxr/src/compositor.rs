@@ -193,13 +193,40 @@ fn begin_openxr_session(state: &Mutex<SharedState>) {
     eprintln!("ALVR OpenXR: session begun on the driver headset connection");
 }
 
-fn ensure_encoder(state: &Mutex<SharedState>, snapshot: &alvr_common::openxr_session::SessionSnapshot) {
+/// What the running encoder was built for. The encoder copies the refresh rate and resolution when
+/// it starts, so a reconnect that negotiates different values needs a new one.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct EncoderKey {
+    eye_w: u32,
+    eye_h: u32,
+    refresh_hz: i32,
+    codec: i32,
+}
+
+static STARTED_ENCODER: Mutex<Option<EncoderKey>> = Mutex::new(None);
+
+fn ensure_encoder(
+    state: &Mutex<SharedState>,
+    snapshot: &alvr_common::openxr_session::SessionSnapshot,
+) {
     if snapshot.eye_w == 0 || snapshot.eye_h == 0 {
         return;
     }
-    static STARTED: AtomicBool = AtomicBool::new(false);
-    if STARTED.load(Ordering::Relaxed) {
+    let key = EncoderKey {
+        eye_w: snapshot.eye_w,
+        eye_h: snapshot.eye_h,
+        refresh_hz: snapshot.refresh_hz.max(1.0) as i32,
+        codec: snapshot.codec,
+    };
+    // Held across the restart so concurrent pipe clients cannot start two encoders.
+    let mut started = STARTED_ENCODER
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if *started == Some(key) {
         return;
+    }
+    if let Some(previous) = *started {
+        error!("OpenXR encoder restarting for new stream parameters: {previous:?} -> {key:?}");
     }
     let mut settings = settings_bridge::make_settings(None);
     settings.m_renderWidth = snapshot.eye_w * 2;
@@ -216,7 +243,7 @@ fn ensure_encoder(state: &Mutex<SharedState>, snapshot: &alvr_common::openxr_ses
     };
     settings.m_recommendedTargetWidth = (emulated_w * 2) as i32;
     settings.m_recommendedTargetHeight = emulated_h as i32;
-    settings.m_refreshRate = snapshot.refresh_hz.max(1.0) as i32;
+    settings.m_refreshRate = key.refresh_hz;
     settings.m_codec = snapshot.codec;
     settings.m_h264Profile = snapshot.h264_profile;
     settings.m_use10bitEncoder = snapshot.use_10bit;
@@ -233,9 +260,10 @@ fn ensure_encoder(state: &Mutex<SharedState>, snapshot: &alvr_common::openxr_ses
         };
     }
     let _encoder = ENCODER.lock().unwrap_or_else(|error| error.into_inner());
+    *started = None;
     encoder_ffi::stop_encoder();
     if let Some(luid) = encoder_ffi::start_encoder(&settings) {
-        STARTED.store(true, Ordering::Relaxed);
+        *started = Some(key);
         if let Ok(mut shared) = state.lock() {
             shared.luid = luid;
         }

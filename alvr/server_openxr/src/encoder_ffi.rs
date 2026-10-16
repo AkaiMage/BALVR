@@ -312,7 +312,27 @@ fn session_bitrate() -> (u64, f32) {
             },
         },
     };
-    ((mbps * 1_000_000.0) as u64, settings.video.preferred_fps.max(1.0))
+    (
+        (mbps * 1_000_000.0) as u64,
+        negotiated_refresh_hz(settings.video.preferred_fps),
+    )
+}
+
+/// The rate the client agreed to, which can differ from `preferred_fps` when the client does not
+/// support it. The driver holds the live value; the persisted init config is the fallback, and
+/// the requested rate is the last resort before anything was ever negotiated.
+fn negotiated_refresh_hz(requested: f32) -> f32 {
+    if let Some(snapshot) = crate::session_link::snapshot()
+        && snapshot.refresh_hz > 1.0
+    {
+        return snapshot.refresh_hz;
+    }
+    let persisted = alvr_server_core::steamvr_hmd_init_config().refresh_rate;
+    if persisted > 1 {
+        persisted as f32
+    } else {
+        requested.max(1.0)
+    }
 }
 
 #[unsafe(no_mangle)]

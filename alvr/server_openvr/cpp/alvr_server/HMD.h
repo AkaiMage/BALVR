@@ -52,6 +52,8 @@ private:
 
 #ifdef _WIN32
     std::shared_ptr<CD3DRender> m_D3DRender;
+    // Refresh rate the video encoder was built with.
+    int m_encoderRefreshRate = 0;
 #endif
 
 #if defined(_WIN32) || defined(__linux__)

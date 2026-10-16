@@ -13,6 +13,9 @@
 #include <d3d11.h>
 #include <d3d11_1.h>
 #include <map>
+#include <chrono>
+#include <mutex>
+#include <shared_mutex>
 #include <wincodec.h>
 #include <wincodecsdk.h>
 #include <wrl.h>
@@ -34,6 +37,11 @@ public:
     ~CEncoder();
 
     void Initialize(std::shared_ptr<CD3DRender> d3dRender);
+
+    // Replaces the video encoder so it is built from the current Settings_Instance(). Returns
+    // false and keeps the current encoder if the encoder thread does not go idle in time. If the
+    // new encoder cannot be created, frames are skipped until the next successful call.
+    bool RecreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender);
 
     void SetViewParams(
         vr::HmdRect2_t projLeft,
@@ -73,7 +81,14 @@ public:
     void InsertIDR();
 
 private:
+    // Throws if no video encoder is available.
+    void CreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender);
+
     CThreadEvent m_newFrameReady, m_encodeFinished;
+    // Held shared by CopyToStaging and exclusively while the video encoder is replaced.
+    std::shared_timed_mutex m_compositeMutex;
+    // Held by the encoder thread while it transmits one frame.
+    std::timed_mutex m_videoEncoderMutex;
     std::shared_ptr<VideoEncoder> m_videoEncoder;
     bool m_bExiting;
     uint64_t m_presentationTime;

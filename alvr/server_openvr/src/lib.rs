@@ -919,6 +919,11 @@ extern "C" fn report_present(timestamp_ns: u64, offset_ns: u64) {
     }
 }
 
+#[unsafe(export_name = "SetPreferredRefreshRate")]
+extern "C" fn set_preferred_refresh_rate(refresh_rate: f32) {
+    alvr_server_core::set_preferred_fps(refresh_rate);
+}
+
 #[unsafe(export_name = "WaitForVSync")]
 extern "C" fn wait_for_vsync() {
     // Default 120Hz-ish wait if StatisticsManager isn't up.

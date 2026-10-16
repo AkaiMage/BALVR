@@ -364,6 +364,9 @@ extern "C" void SetTracking(
 );
 extern "C" void RequestDriverResync();
 extern "C" void ShutdownSteamvr();
+// The refresh rate the user picked in SteamVR's settings, in Rust, which stores it as ALVR's
+// preferred FPS.
+extern "C" void SetPreferredRefreshRate(float refreshRate);
 
 extern "C" void SetOpenvrProperty(void* instancePtr, FfiOpenvrProperty prop);
 extern "C" void SetOpenvrPropByDeviceID(unsigned long long deviceID, FfiOpenvrProperty prop);
@@ -392,3 +395,5 @@ void HookCrashHandler();
 
 // alvr_server.cpp
 const Settings* Settings_Instance();
+// Writes the rate being streamed into SteamVR's refresh rate picker.
+void PublishRefreshRate(float refreshRate);

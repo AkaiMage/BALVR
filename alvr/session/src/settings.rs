@@ -1450,7 +1450,6 @@ For eye-tracked foveation, enable Headset > Face tracking > Sink > Eye-tracked f
 
     #[schema(strings(display_name = "Preferred FPS"))]
     #[schema(gui(slider(min = 60.0, max = 120.0)), suffix = "Hz")]
-    #[schema(flag = "steamvr-restart")]
     pub preferred_fps: f32,
 
     #[cfg_attr(not(target_os = "windows"), schema(flag = "hidden"))]

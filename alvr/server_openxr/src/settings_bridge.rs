@@ -187,7 +187,13 @@ pub fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> bi
                 eye_h,
                 openvr.target_eye_resolution_width.max(eye_w) * 2,
                 openvr.target_eye_resolution_height.max(eye_h),
-                openvr.refresh_rate.max(72) as i32,
+                // Zero only before any client has ever negotiated a rate. Any real rate,
+                // including 60Hz, is used as persisted.
+                if openvr.refresh_rate == 0 {
+                    72
+                } else {
+                    openvr.refresh_rate as i32
+                },
             )
         };
 

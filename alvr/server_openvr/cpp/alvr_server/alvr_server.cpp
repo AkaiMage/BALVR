@@ -15,6 +15,8 @@
 #include "driverlog.h"
 #include "openvr_driver_wrap.h"
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <map>
@@ -74,6 +76,81 @@ static void load_debug_privilege(void) {
 #endif
 }
 
+// SteamVR's refresh rate picker is the /settings/steamvr/preferredRefreshRate setting. The
+// compositor follows it at runtime now that the HMD advertises runtime framerate changes, so it
+// has to agree with the rate ALVR streams at, in both directions:
+//  - ALVR to SteamVR: PublishRefreshRate() writes the negotiated rate into the setting.
+//  - SteamVR to ALVR: a pick that differs from the streaming rate becomes ALVR's preferred FPS,
+//    which the next connection negotiates. The running stream keeps its rate until then.
+static const char* const kRefreshSettingSection = vr::k_pch_SteamVR_Section;
+static const char* const kRefreshSettingKey = vr::k_pch_SteamVR_PreferredRefreshRate;
+
+// The last value of the setting this driver has either written or seen, so a write of its own is
+// not mistaken for a pick in the picker. Negative until the first look after launch.
+static std::atomic<float> g_lastSeenRefreshSetting { -1.0f };
+
+void PublishRefreshRate(float refreshRate) {
+    if (refreshRate <= 0.0f) {
+        return;
+    }
+
+    vr::EVRSettingsError error = vr::VRSettingsError_None;
+    const float current
+        = vr::VRSettings()->GetFloat(kRefreshSettingSection, kRefreshSettingKey, &error);
+    g_lastSeenRefreshSetting = refreshRate;
+    if (error == vr::VRSettingsError_None && current == refreshRate) {
+        return;
+    }
+
+    Warn("[refresh-rate sync] SteamVR picker %.1f Hz -> %.1f Hz (the rate being streamed)\n",
+         error == vr::VRSettingsError_None ? current : -1.0f,
+         refreshRate);
+    vr::VRSettings()->SetFloat(kRefreshSettingSection, kRefreshSettingKey, refreshRate, &error);
+    if (error != vr::VRSettingsError_None) {
+        Warn("[refresh-rate sync] could not write the SteamVR refresh rate setting (error %d)\n",
+             static_cast<int>(error));
+    }
+}
+
+static void RefreshRateSync(bool force) {
+    using clock = std::chrono::steady_clock;
+    static auto nextPoll = clock::now();
+
+    const auto now = clock::now();
+    if (!force && now < nextPoll) {
+        return;
+    }
+    nextPoll = now + std::chrono::milliseconds(500);
+
+    vr::EVRSettingsError error = vr::VRSettingsError_None;
+    const float picked
+        = vr::VRSettings()->GetFloat(kRefreshSettingSection, kRefreshSettingKey, &error);
+    const float seen = g_lastSeenRefreshSetting;
+    if (error != vr::VRSettingsError_None || picked == seen) {
+        return;
+    }
+
+    const float streaming = static_cast<float>(Settings_Instance()->m_refreshRate);
+    if (seen < 0.0f) {
+        // First look since SteamVR launched. The setting keeps whatever was picked last time,
+        // which says nothing about what ALVR will stream, so ALVR's rate wins.
+        g_lastSeenRefreshSetting = picked;
+        PublishRefreshRate(streaming);
+        return;
+    }
+
+    g_lastSeenRefreshSetting = picked;
+    if (picked == streaming) {
+        return;
+    }
+
+    Warn("[refresh-rate sync] SteamVR picker set %.1f Hz while streaming %.1f Hz, using it as the "
+         "preferred FPS for the next connection\n",
+         picked,
+         streaming);
+    SetPreferredRefreshRate(picked);
+}
+
 class DriverProvider : public vr::IServerTrackedDeviceProvider {
 public:
     bool early_hmd_initialization = false;
@@ -123,8 +200,14 @@ public:
         return vr::ITrackedDeviceServerDriver_Version;
     }
     virtual void RunFrame() override {
+        RefreshRateSync(false);
+
         vr::VREvent_t event;
         while (vr::VRServerDriverHost()->PollNextEvent(&event, sizeof(vr::VREvent_t))) {
+            if (event.eventType == vr::VREvent_SteamVRSectionSettingChanged) {
+                RefreshRateSync(true);
+            }
+
             if (event.eventType == vr::VREvent_Input_HapticVibration) {
                 Debug("DriverProvider: Received HapticVibration event");
 

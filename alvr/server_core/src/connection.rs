@@ -70,6 +70,22 @@ fn is_streaming(client_hostname: &str) -> bool {
         .is_some_and(|c| c.connection_state == ConnectionState::Streaming)
 }
 
+/// The refresh rate the client supports that is closest to `preferred`. `0` when the client
+/// reports no refresh rates at all.
+fn closest_refresh_rate(supported: &[f32], preferred: f32) -> f32 {
+    let mut best_match = 0_f32;
+    let mut min_diff = f32::MAX;
+    for rate in supported {
+        let diff = (*rate - preferred).abs();
+        if diff < min_diff {
+            best_match = *rate;
+            min_diff = diff;
+        }
+    }
+
+    best_match
+}
+
 /// Align one center coordinate using the same rule for static and gaze-driven foveation.
 pub fn align_foveation_center_shift(center_shift: f32, edge_size: f32, edge_ratio: f32) -> f32 {
     if !center_shift.is_finite()
@@ -178,7 +194,8 @@ pub fn compute_restart_settings_hash(
 
     let mut h = DefaultHasher::new();
 
-    // Negotiated fields (persisted in SteamvrHmdInitConfig)
+    // Negotiated fields (persisted in SteamvrHmdInitConfig). The refresh rate is deliberately
+    // absent: it is applied on every connect and does not need a SteamVR restart.
     steamvr_hmd_init_config.eye_resolution_width.hash(&mut h);
     steamvr_hmd_init_config.eye_resolution_height.hash(&mut h);
     steamvr_hmd_init_config
@@ -187,7 +204,6 @@ pub fn compute_restart_settings_hash(
     steamvr_hmd_init_config
         .target_eye_resolution_height
         .hash(&mut h);
-    steamvr_hmd_init_config.refresh_rate.hash(&mut h);
     // Pre-init settings fields (read directly from settings)
     settings.video.adapter_index.hash(&mut h);
     settings.headset.tracking_ref_only.hash(&mut h);
@@ -268,7 +284,7 @@ pub fn compute_restart_settings_hash(
 
 #[cfg(test)]
 mod tests {
-    use super::compute_restart_settings_hash;
+    use super::{closest_refresh_rate, compute_restart_settings_hash};
     use alvr_session::{
         PerformanceLevel, SessionConfig, SteamvrHmdInitConfig, settings_schema::Switch,
     };
@@ -289,6 +305,32 @@ mod tests {
         adapter.video.adapter_index = adapter.video.adapter_index.wrapping_add(1);
         let adapter_hash = compute_restart_settings_hash(&init, &adapter);
         assert_ne!(adapter_hash, base_hash);
+    }
+
+    #[test]
+    fn refresh_rate_does_not_change_restart_hash_but_resolution_does() {
+        let settings = SessionConfig::default().to_settings();
+        let init = SteamvrHmdInitConfig::default();
+        let base_hash = compute_restart_settings_hash(&init, &settings);
+
+        let mut faster = init.clone();
+        faster.refresh_rate = init.refresh_rate + 18;
+        assert_eq!(compute_restart_settings_hash(&faster, &settings), base_hash);
+
+        let mut wider = init;
+        wider.eye_resolution_width += 32;
+        assert_ne!(compute_restart_settings_hash(&wider, &settings), base_hash);
+    }
+
+    #[test]
+    fn closest_refresh_rate_picks_the_nearest_supported_rate() {
+        let supported = [72.0, 90.0, 120.0];
+        assert_eq!(closest_refresh_rate(&supported, 90.0), 90.0);
+        assert_eq!(closest_refresh_rate(&supported, 80.0), 72.0);
+        assert_eq!(closest_refresh_rate(&supported, 100.0), 90.0);
+        assert_eq!(closest_refresh_rate(&supported, 60.0), 72.0);
+        assert_eq!(closest_refresh_rate(&supported, 144.0), 120.0);
+        assert_eq!(closest_refresh_rate(&[], 90.0), 0.0);
     }
 }
 
@@ -706,18 +748,10 @@ fn connection_pipeline(
         streaming_caps.default_view_resolution,
     );
 
-    let fps = {
-        let mut best_match = 0_f32;
-        let mut min_diff = f32::MAX;
-        for rate in &streaming_caps.refresh_rates {
-            let diff = (*rate - initial_settings.video.preferred_fps).abs();
-            if diff < min_diff {
-                best_match = *rate;
-                min_diff = diff;
-            }
-        }
-        best_match
-    };
+    let fps = closest_refresh_rate(
+        &streaming_caps.refresh_rates,
+        initial_settings.video.preferred_fps,
+    );
 
     if !streaming_caps
         .refresh_rates
@@ -918,6 +952,20 @@ fn connection_pipeline(
         *lifecycle_state.write() = LifecycleState::ShuttingDown;
 
         return Ok(());
+    }
+
+    // The refresh rate is not part of the restart hash, so a change does not restart SteamVR.
+    // Persist it anyway: the next SteamVR launch advertises it before any client connects.
+    if session_manager_lock
+        .session()
+        .steamvr_hmd_init_config
+        .refresh_rate
+        != fps as u32
+    {
+        session_manager_lock
+            .session_mut()
+            .steamvr_hmd_init_config
+            .refresh_rate = fps as _;
     }
 
     let stream_protocol = if wired {
@@ -1230,14 +1278,23 @@ fn connection_pipeline(
     let real_time_update_thread = thread::spawn({
         let control_sender = Arc::clone(&control_sender);
         let client_hostname = client_hostname.clone();
+        let supported_refresh_rates = streaming_caps.refresh_rates.clone();
         move || {
             let mut previous_config = None;
+            // The rate a changed preferred FPS asked for, seen on the previous check.
+            let mut pending_refresh_rate = None;
             while is_streaming(&client_hostname) {
-                let config = {
+                let (config, wanted_refresh_rate) = {
                     let session_manager_lock = SESSION_MANAGER.read();
                     let settings = session_manager_lock.settings();
 
-                    RealTimeConfig::from_settings(settings)
+                    (
+                        RealTimeConfig::from_settings(settings),
+                        closest_refresh_rate(
+                            &supported_refresh_rates,
+                            settings.video.preferred_fps,
+                        ),
+                    )
                 };
 
                 let same_config = previous_config.as_ref().is_some_and(|prev| config == *prev);
@@ -1248,6 +1305,26 @@ fn connection_pipeline(
                         .lock()
                         .send(&ServerControlPacket::RealTimeConfig(config))
                         .ok();
+                }
+
+                // The refresh rate is negotiated once per connection, so a new preferred FPS (from
+                // the dashboard or SteamVR's refresh rate picker) is applied by reconnecting the
+                // client, which negotiates the new rate. Wait for the request to survive one
+                // check so a run of quick picks reconnects once.
+                if wanted_refresh_rate == fps {
+                    pending_refresh_rate = None;
+                } else if pending_refresh_rate == Some(wanted_refresh_rate) {
+                    info!(
+                        "Preferred FPS changed ({fps}Hz streaming, {wanted_refresh_rate}Hz \
+                        wanted). Reconnecting the client to apply it"
+                    );
+                    SESSION_MANAGER.write().update_client_connections(
+                        client_hostname.clone(),
+                        ClientConnectionsAction::SetConnectionState(ConnectionState::Disconnecting),
+                    );
+                    return;
+                } else {
+                    pending_refresh_rate = Some(wanted_refresh_rate);
                 }
 
                 thread::sleep(REAL_TIME_UPDATE_INTERVAL);

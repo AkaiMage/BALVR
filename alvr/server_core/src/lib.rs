@@ -169,6 +169,31 @@ pub fn settings() -> Settings {
     SESSION_MANAGER.read().settings().clone()
 }
 
+/// Stores `fps` as the preferred FPS (`video.preferred_fps`), the way the dashboard does. The
+/// next connection negotiates the closest rate the client supports; a running stream keeps the
+/// rate it was negotiated with.
+pub fn set_preferred_fps(fps: f32) {
+    if !fps.is_finite() || fps <= 0.0 {
+        warn!("Ignoring invalid preferred FPS {fps}");
+        return;
+    }
+
+    let mut session_manager = SESSION_MANAGER.write();
+    if session_manager.settings().video.preferred_fps == fps {
+        return;
+    }
+
+    let change = alvr_packets::PathValuePair {
+        path: ["session_settings", "video", "preferred_fps"]
+            .map(|name| alvr_packets::PathSegment::Name(name.into()))
+            .to_vec(),
+        value: serde_json::json!(fps),
+    };
+    if let Err(e) = session_manager.set_session_values(vec![change]) {
+        error!("Failed to set the preferred FPS to {fps}: {e}");
+    }
+}
+
 /// Color-correction sliders, copied without cloning the rest of the session.
 /// `None` when the correction pass is switched off.
 pub fn color_correction_config() -> Option<ColorCorrectionConfig> {
@@ -652,5 +677,21 @@ impl Drop for ServerCoreContext {
         }
 
         self.webserver_runtime.take();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SESSION_MANAGER, set_preferred_fps};
+
+    #[test]
+    fn preferred_fps_is_stored_in_the_session() {
+        set_preferred_fps(90.0);
+        assert_eq!(SESSION_MANAGER.read().settings().video.preferred_fps, 90.0);
+
+        // Values that cannot be a refresh rate leave the setting alone.
+        set_preferred_fps(f32::NAN);
+        set_preferred_fps(-1.0);
+        assert_eq!(SESSION_MANAGER.read().settings().video.preferred_fps, 90.0);
     }
 }
