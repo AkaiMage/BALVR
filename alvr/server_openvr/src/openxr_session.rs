@@ -6,10 +6,11 @@
 
 use crate::{BUTTONS, HEAD_POSE_QUEUE, LIVE_STREAM, LOCAL_VIEW_PARAMS, SERVER_CORE_CONTEXT};
 use alvr_common::{
+    HAND_LEFT_ID, HAND_RIGHT_ID, Pose,
     openxr_session::{self, SessionSnapshot},
-    settings_schema::Switch,
-    warn, HAND_LEFT_ID, HAND_RIGHT_ID, Pose,
     parking_lot::Mutex,
+    settings_schema::Switch,
+    warn,
 };
 use alvr_packets::Haptics;
 use std::{
@@ -80,10 +81,7 @@ fn serve_one(file: &mut File) -> io::Result<()> {
             openxr_session::SESSION => {
                 let active = payload.first().copied().unwrap_or(0) != 0;
                 SESSION_ACTIVE.store(active, Ordering::Relaxed);
-                warn!(
-                    "OpenXR session {}",
-                    if active { "begun" } else { "ended" }
-                );
+                warn!("OpenXR session {}", if active { "begun" } else { "ended" });
                 vec![1]
             }
             openxr_session::CONFIG_NALS => {
@@ -104,7 +102,11 @@ fn snapshot() -> SessionSnapshot {
         .cloned()
         .unwrap_or((Duration::ZERO, Pose::IDENTITY));
     let views = *LOCAL_VIEW_PARAMS.read();
-    let buttons = BUTTONS.lock().iter().map(|(id, value)| (*id, *value)).collect();
+    let buttons = BUTTONS
+        .lock()
+        .iter()
+        .map(|(id, value)| (*id, *value))
+        .collect();
     let live = *LIVE_STREAM.lock();
     let mut photon_ns = 20_000_000u64;
     let mut bitrate_bps = 0u64;
@@ -114,7 +116,8 @@ fn snapshot() -> SessionSnapshot {
     let mut right_hand = Pose::IDENTITY;
     let streaming = SERVER_CORE_CONTEXT.read().is_some();
     if let Some(context) = &*SERVER_CORE_CONTEXT.read() {
-        photon_ns = u64::try_from(context.get_motion_to_photon_latency().as_nanos()).unwrap_or(photon_ns);
+        photon_ns =
+            u64::try_from(context.get_motion_to_photon_latency().as_nanos()).unwrap_or(photon_ns);
         if let Some(motion) = context.get_device_motion(*HAND_LEFT_ID, stamp) {
             left_hand = motion.pose;
         }
@@ -261,7 +264,6 @@ fn encode_encoder_params() -> Vec<u8> {
 
 fn accept() -> io::Result<File> {
     use windows::{
-        core::PCWSTR,
         Win32::{
             Foundation::{ERROR_PIPE_CONNECTED, GetLastError, INVALID_HANDLE_VALUE},
             Storage::FileSystem::PIPE_ACCESS_DUPLEX,
@@ -270,6 +272,7 @@ fn accept() -> io::Result<File> {
                 PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
             },
         },
+        core::PCWSTR,
     };
 
     let name: Vec<u16> = openxr_session::PIPE_NAME

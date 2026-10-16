@@ -197,8 +197,11 @@ pub fn build_streamer(
         )
         .unwrap();
         for pdb in ["alvr_xr_runtime.pdb", "alvr_xr_compositor.pdb"] {
-            sh.copy_file(artifacts_dir.join(pdb), build_layout.executables_dir.join(pdb))
-                .ok();
+            sh.copy_file(
+                artifacts_dir.join(pdb),
+                build_layout.executables_dir.join(pdb),
+            )
+            .ok();
         }
         sh.copy_file(
             afs::deps_dir().join("windows/libvpl/alvr_build/bin/libvpl.dll"),
@@ -219,7 +222,8 @@ pub fn build_streamer(
                         .ends_with(".dll")
                 })
             {
-                sh.copy_file(lib_path, &build_layout.executables_dir).unwrap();
+                sh.copy_file(lib_path, &build_layout.executables_dir)
+                    .unwrap();
             }
         }
     }

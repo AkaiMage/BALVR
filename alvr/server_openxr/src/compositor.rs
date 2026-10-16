@@ -2,11 +2,11 @@ use crate::{
     encoder_ffi::{self, HEAD_POSE, LOCAL_VIEW_PARAMS},
     session_link, settings_bridge,
 };
-use alvr_common::{error, info, Pose};
+use alvr_common::{Pose, error, info};
 use alvr_filesystem as afs;
 use alvr_xr_runtime::protocol::{
-    self, HelloAck, PoseMsg, CONTROLLERS, CONTROLLERS_RESULT, HAPTICS, HAPTICS_ACK, HELLO,
-    HELLO_ACK, LOCATE_HEAD, POSE, SHUTDOWN, SUBMIT, SUBMIT_ACK, WAIT_FRAME, WAIT_FRAME_RESULT,
+    self, CONTROLLERS, CONTROLLERS_RESULT, HAPTICS, HAPTICS_ACK, HELLO, HELLO_ACK, HelloAck,
+    LOCATE_HEAD, POSE, PoseMsg, SHUTDOWN, SUBMIT, SUBMIT_ACK, WAIT_FRAME, WAIT_FRAME_RESULT,
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -14,17 +14,15 @@ use std::{
     io,
     os::windows::io::FromRawHandle,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, LazyLock, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
 };
 use windows::{
     Win32::{
-        Foundation::{
-            CloseHandle, ERROR_PIPE_CONNECTED, GetLastError, INVALID_HANDLE_VALUE,
-        },
+        Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, GetLastError, INVALID_HANDLE_VALUE},
         Storage::FileSystem::PIPE_ACCESS_DUPLEX,
         System::{
             Pipes::{
@@ -284,7 +282,10 @@ fn ensure_encoder(
     encoder_ffi::request_idr();
 }
 
-fn apply_snapshot(state: &Mutex<SharedState>, snapshot: &alvr_common::openxr_session::SessionSnapshot) {
+fn apply_snapshot(
+    state: &Mutex<SharedState>,
+    snapshot: &alvr_common::openxr_session::SessionSnapshot,
+) {
     ensure_encoder(state, snapshot);
     let stamp = Duration::from_nanos(snapshot.stamp_ns);
     *HEAD_POSE.lock() = snapshot.head;
@@ -402,12 +403,7 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
                 let (head, stamp_ns) = TRACKING_STAMP
                     .lock()
                     .clone()
-                    .map(|(stamp, pose)| {
-                        (
-                            pose,
-                            u64::try_from(stamp.as_nanos()).unwrap_or(0),
-                        )
-                    })
+                    .map(|(stamp, pose)| (pose, u64::try_from(stamp.as_nanos()).unwrap_or(0)))
                     .unwrap_or_else(|| (*HEAD_POSE.lock(), 0));
                 let local = *LOCAL_VIEW_PARAMS.read();
                 let views = protocol::EyeViews {
@@ -442,10 +438,10 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
                         .cloned()
                 });
                 let (timestamp, pose) = matched.unwrap_or_else(|| {
-                    TRACKING_STAMP.lock().clone().unwrap_or((
-                        requested,
-                        pose_from_msg(submit.pose),
-                    ))
+                    TRACKING_STAMP
+                        .lock()
+                        .clone()
+                        .unwrap_or((requested, pose_from_msg(submit.pose)))
                 });
                 let timestamp_ns = u64::try_from(timestamp.as_nanos()).unwrap_or(0);
                 encoder_ffi::remember_pose(timestamp_ns, pose);
@@ -471,9 +467,7 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
                     if !LOGGED_FRAME.swap(true, Ordering::Relaxed) {
                         eprintln!(
                             "ALVR OpenXR: accepted frame slices {}/{} stamp {}",
-                            submit.left_slice,
-                            submit.right_slice,
-                            timestamp_ns
+                            submit.left_slice, submit.right_slice, timestamp_ns
                         );
                     }
                 }
@@ -484,7 +478,11 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
                 let msg = protocol::ControllersMsg {
                     left: pose_msg(hands.left),
                     right: pose_msg(hands.right),
-                    buttons: hands.buttons.iter().map(|(id, value)| (*id, *value)).collect(),
+                    buttons: hands
+                        .buttons
+                        .iter()
+                        .map(|(id, value)| (*id, *value))
+                        .collect(),
                 };
                 drop(hands);
                 protocol::write_packet(

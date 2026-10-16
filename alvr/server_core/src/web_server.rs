@@ -139,9 +139,7 @@ pub async fn web_server(connection_context: Arc<ConnectionContext>) -> Result<()
             Ok(listener) => break listener,
             Err(error) => {
                 if !announced {
-                    warn!(
-                        "Web server port {web_server_port} is in use ({error}). Waiting for it."
-                    );
+                    warn!("Web server port {web_server_port} is in use ({error}). Waiting for it.");
                     announced = true;
                 }
                 std::thread::sleep(Duration::from_millis(500));

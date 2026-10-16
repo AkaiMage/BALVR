@@ -173,7 +173,9 @@ fn c_string(ptr: *const c_char) -> String {
     if ptr.is_null() {
         return String::new();
     }
-    unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
+    unsafe { CStr::from_ptr(ptr) }
+        .to_string_lossy()
+        .into_owned()
 }
 
 #[unsafe(no_mangle)]
@@ -244,9 +246,11 @@ extern "C" fn VideoSend(
         eprintln!("ALVR OpenXR: dropping encoded frame without a pose");
         return;
     };
-    let centers = FOVEATION_CENTERS.lock().iter().rev().find_map(|(ts, centers)| {
-        (*ts == timestamp_ns).then_some(*centers)
-    });
+    let centers = FOVEATION_CENTERS
+        .lock()
+        .iter()
+        .rev()
+        .find_map(|(ts, centers)| (*ts == timestamp_ns).then_some(*centers));
     let local = *LOCAL_VIEW_PARAMS.read();
     let global_view_params = [
         ViewParams {
@@ -340,7 +344,11 @@ extern "C" fn GetDynamicEncoderParams() -> bindings::FfiDynamicEncoderParams {
     let resolved = if let Some(params) = crate::session_link::encoder_params() {
         params
     } else {
-        let cached = LAST_BITRATE.lock().ok().map(|guard| *guard).unwrap_or((0, 0.0));
+        let cached = LAST_BITRATE
+            .lock()
+            .ok()
+            .map(|guard| *guard)
+            .unwrap_or((0, 0.0));
         if cached.0 > 0 {
             cached
         } else {

@@ -4,7 +4,7 @@ use std::{ffi::c_void, mem::ManuallyDrop};
 
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE},
+        Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE},
         Graphics::{
             Direct3D11::{
                 D3D11_BIND_DEPTH_STENCIL, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
@@ -13,8 +13,8 @@ use windows::{
             },
             Dxgi::{
                 Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC},
-                IDXGIKeyedMutex, IDXGIResource1, DXGI_SHARED_RESOURCE_READ,
-                DXGI_SHARED_RESOURCE_WRITE,
+                DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE, IDXGIKeyedMutex,
+                IDXGIResource1,
             },
         },
         System::Threading::{GetCurrentProcess, OpenProcess, PROCESS_DUP_HANDLE},

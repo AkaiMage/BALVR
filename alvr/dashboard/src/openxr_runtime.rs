@@ -230,13 +230,18 @@ fn reg_delete_value(key: &str) -> bool {
 }
 
 fn paths_equal(left: &str, right: &str) -> bool {
-    let normalize = |path: &str| path.replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    let normalize = |path: &str| {
+        path.replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_lowercase()
+    };
     normalize(left) == normalize(right)
 }
 
 fn system_runtime_is_alvr(layout: &afs::Layout) -> bool {
     let manifest = layout.executables_dir.join("alvr_xr_runtime.json");
-    reg_query_active_runtime().is_some_and(|current| paths_equal(&current, &manifest.to_string_lossy()))
+    reg_query_active_runtime()
+        .is_some_and(|current| paths_equal(&current, &manifest.to_string_lossy()))
 }
 
 /// Writes the per-user runtime, then the system registry SteamVR's OpenXR page reads.

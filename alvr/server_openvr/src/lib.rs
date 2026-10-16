@@ -638,17 +638,20 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                             },
                         };
                         unsafe { SetButton(entry.path_id, value) };
-                        BUTTONS.lock().insert(entry.path_id, match entry.value {
-                            ButtonValue::Binary(pressed) => f32::from(pressed),
-                            ButtonValue::Scalar(value) => value,
-                        });
+                        BUTTONS.lock().insert(
+                            entry.path_id,
+                            match entry.value {
+                                ButtonValue::Binary(pressed) => f32::from(pressed),
+                                ButtonValue::Scalar(value) => value,
+                            },
+                        );
                     }
                 }
                 ServerCoreEvent::RequestIDR => {
                     #[cfg(windows)]
                     openxr_session::note_idr();
                     unsafe { RequestIDR() }
-                },
+                }
                 ServerCoreEvent::GameRenderLatencyFeedback(game_latency) => {
                     if cfg!(target_os = "linux") && game_latency.as_secs_f32() > 0.25 {
                         let now = Instant::now();

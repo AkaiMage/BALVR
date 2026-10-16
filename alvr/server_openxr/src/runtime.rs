@@ -191,9 +191,9 @@ pub unsafe extern "system" fn xr_get_instance_proc_addr(
 
 fn lookup(name: &str) -> Option<xr::pfn::VoidFunction> {
     let ptr: unsafe extern "system" fn() = match name {
-        "xrEnumerateInstanceExtensionProperties" => {
-            unsafe { std::mem::transmute(xr_enumerate_instance_extension_properties as usize) }
-        }
+        "xrEnumerateInstanceExtensionProperties" => unsafe {
+            std::mem::transmute(xr_enumerate_instance_extension_properties as usize)
+        },
         "xrEnumerateApiLayerProperties" => unsafe {
             std::mem::transmute(xr_enumerate_api_layer_properties as usize)
         },
@@ -210,7 +210,9 @@ fn lookup(name: &str) -> Option<xr::pfn::VoidFunction> {
             std::mem::transmute(xr_structure_type_to_string as usize)
         },
         "xrGetSystem" => unsafe { std::mem::transmute(xr_get_system as usize) },
-        "xrGetSystemProperties" => unsafe { std::mem::transmute(xr_get_system_properties as usize) },
+        "xrGetSystemProperties" => unsafe {
+            std::mem::transmute(xr_get_system_properties as usize)
+        },
         "xrEnumerateViewConfigurations" => unsafe {
             std::mem::transmute(xr_enumerate_view_configurations as usize)
         },
@@ -233,7 +235,9 @@ fn lookup(name: &str) -> Option<xr::pfn::VoidFunction> {
         "xrEnumerateReferenceSpaces" => unsafe {
             std::mem::transmute(xr_enumerate_reference_spaces as usize)
         },
-        "xrCreateReferenceSpace" => unsafe { std::mem::transmute(xr_create_reference_space as usize) },
+        "xrCreateReferenceSpace" => unsafe {
+            std::mem::transmute(xr_create_reference_space as usize)
+        },
         "xrGetReferenceSpaceBoundsRect" => unsafe {
             std::mem::transmute(xr_get_reference_space_bounds_rect as usize)
         },
@@ -277,7 +281,9 @@ fn lookup(name: &str) -> Option<xr::pfn::VoidFunction> {
         "xrGetActionStateBoolean" => unsafe {
             std::mem::transmute(xr_get_action_state_boolean as usize)
         },
-        "xrGetActionStateFloat" => unsafe { std::mem::transmute(xr_get_action_state_float as usize) },
+        "xrGetActionStateFloat" => unsafe {
+            std::mem::transmute(xr_get_action_state_float as usize)
+        },
         "xrGetActionStateVector2f" => unsafe {
             std::mem::transmute(xr_get_action_state_vector2f as usize)
         },
@@ -288,7 +294,9 @@ fn lookup(name: &str) -> Option<xr::pfn::VoidFunction> {
         "xrGetInputSourceLocalizedName" => unsafe {
             std::mem::transmute(xr_get_input_source_localized_name as usize)
         },
-        "xrApplyHapticFeedback" => unsafe { std::mem::transmute(xr_apply_haptic_feedback as usize) },
+        "xrApplyHapticFeedback" => unsafe {
+            std::mem::transmute(xr_apply_haptic_feedback as usize)
+        },
         "xrStopHapticFeedback" => unsafe { std::mem::transmute(xr_stop_haptic_feedback as usize) },
         "xrGetD3D11GraphicsRequirementsKHR" => unsafe {
             std::mem::transmute(xr_get_d3d11_graphics_requirements_khr as usize)
@@ -631,8 +639,8 @@ unsafe extern "system" fn xr_enumerate_view_configuration_views(
     if capacity < 2 {
         return xr::Result::ERROR_SIZE_INSUFFICIENT;
     }
-    let (eye_w, eye_h) = with_runtime(|runtime| (runtime.eye_w, runtime.eye_h))
-        .unwrap_or((1440, 1584));
+    let (eye_w, eye_h) =
+        with_runtime(|runtime| (runtime.eye_w, runtime.eye_h)).unwrap_or((1440, 1584));
     for index in 0..2 {
         let view = unsafe { &mut *views.add(index) };
         view.ty = xr::StructureType::VIEW_CONFIGURATION_VIEW;
@@ -764,11 +772,7 @@ impl Runtime {
     }
 
     fn binding_path(&self, action: u64, subaction: u64) -> Option<String> {
-        let subaction = self
-            .paths
-            .get(&subaction)
-            .map(String::as_str)
-            .unwrap_or("");
+        let subaction = self.paths.get(&subaction).map(String::as_str).unwrap_or("");
         let mut fallback = None;
         for binding in &self.bindings {
             if binding.action != action {
@@ -935,7 +939,10 @@ unsafe extern "system" fn xr_poll_event(
     if instance.into_raw() != INSTANCE_ID || event.is_null() {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
-    let Some(state) = (with_runtime(|runtime| runtime.events.pop_front()).ok().flatten()) else {
+    let Some(state) = (with_runtime(|runtime| runtime.events.pop_front())
+        .ok()
+        .flatten())
+    else {
         return xr::Result::EVENT_UNAVAILABLE;
     };
     let time = with_runtime(|runtime| runtime.qpc_to_time(qpc_now())).unwrap_or(0);
@@ -1030,7 +1037,11 @@ fn view_pose(head: PoseMsg, eye: PoseMsg, view_space: bool) -> xr::Posef {
     let eye = glam_pose(eye);
     // VIEW space is already at the head. STAGE and LOCAL need the tracked head pose, with the
     // eye offset in head space so turning doesn't slide the eyes along world X.
-    let pose = if view_space { eye } else { glam_pose(head) * eye };
+    let pose = if view_space {
+        eye
+    } else {
+        glam_pose(head) * eye
+    };
     pose_from_msg(msg_from_glam(pose))
 }
 
@@ -1143,9 +1154,7 @@ unsafe extern "system" fn xr_create_reference_space(
         | xr::ReferenceSpaceType::LOCAL
         | xr::ReferenceSpaceType::STAGE
         | xr::ReferenceSpaceType::LOCAL_FLOOR
-        | xr::ReferenceSpaceType::UNBOUNDED_MSFT => {
-            SpaceKind::Reference(info.reference_space_type)
-        }
+        | xr::ReferenceSpaceType::UNBOUNDED_MSFT => SpaceKind::Reference(info.reference_space_type),
         other => {
             crate::ipc::trace_runtime(&format!("rejected reference space {}", other.0));
             return xr::Result::ERROR_REFERENCE_SPACE_UNSUPPORTED;
@@ -1325,7 +1334,9 @@ unsafe extern "system" fn xr_create_swapchain(
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
     let info = unsafe { &*info };
-    let depth = info.usage_flags.contains(xr::SwapchainUsageFlags::DEPTH_STENCIL_ATTACHMENT)
+    let depth = info
+        .usage_flags
+        .contains(xr::SwapchainUsageFlags::DEPTH_STENCIL_ATTACHMENT)
         && !info
             .usage_flags
             .contains(xr::SwapchainUsageFlags::COLOR_ATTACHMENT);
@@ -1360,8 +1371,14 @@ unsafe extern "system" fn xr_create_swapchain(
     };
     let id = with_runtime(|runtime| {
         let id = runtime.alloc_id();
-        let width = images.first().map(|image| image.width).unwrap_or(info.width);
-        let height = images.first().map(|image| image.height).unwrap_or(info.height);
+        let width = images
+            .first()
+            .map(|image| image.width)
+            .unwrap_or(info.width);
+        let height = images
+            .first()
+            .map(|image| image.height)
+            .unwrap_or(info.height);
         runtime.swapchains.insert(
             id,
             SwapchainRec {
@@ -1401,16 +1418,13 @@ unsafe extern "system" fn xr_enumerate_swapchain_images(
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
     let textures = with_runtime(|runtime| {
-        runtime
-            .swapchains
-            .get(&swapchain.into_raw())
-            .map(|chain| {
-                chain
-                    .images
-                    .iter()
-                    .map(|image| image.texture_ptr())
-                    .collect::<Vec<_>>()
-            })
+        runtime.swapchains.get(&swapchain.into_raw()).map(|chain| {
+            chain
+                .images
+                .iter()
+                .map(|image| image.texture_ptr())
+                .collect::<Vec<_>>()
+        })
     });
     let Ok(Some(textures)) = textures else {
         return xr::Result::ERROR_HANDLE_INVALID;
@@ -1546,7 +1560,11 @@ unsafe extern "system" fn xr_begin_frame(
         return xr::Result::ERROR_HANDLE_INVALID;
     }
     with_runtime(|runtime| {
-        if runtime.session.as_ref().is_some_and(|session| session.running) {
+        if runtime
+            .session
+            .as_ref()
+            .is_some_and(|session| session.running)
+        {
             xr::Result::SUCCESS
         } else {
             xr::Result::ERROR_SESSION_NOT_RUNNING
@@ -1602,8 +1620,12 @@ unsafe extern "system" fn xr_end_frame(
     } else {
         left
     };
-    if let Ok(Some(device)) = with_runtime(|runtime| runtime.session.as_ref().map(|session| session.device.share()))
-    {
+    if let Ok(Some(device)) = with_runtime(|runtime| {
+        runtime
+            .session
+            .as_ref()
+            .map(|session| session.device.share())
+    }) {
         device.flush();
     }
     let submit = with_runtime(|runtime| {
@@ -1614,8 +1636,12 @@ unsafe extern "system" fn xr_end_frame(
                 info.layer_count
             );
         }
-        let left_chain = runtime.swapchains.get(&left.sub_image.swapchain.into_raw())?;
-        let right_chain = runtime.swapchains.get(&right.sub_image.swapchain.into_raw())?;
+        let left_chain = runtime
+            .swapchains
+            .get(&left.sub_image.swapchain.into_raw())?;
+        let right_chain = runtime
+            .swapchains
+            .get(&right.sub_image.swapchain.into_raw())?;
         let left_index = left_chain
             .last_released
             .or_else(|| left_chain.acquired.back().copied())
@@ -1664,7 +1690,11 @@ unsafe extern "system" fn xr_end_frame(
                 right.fov.angle_up,
                 right.fov.angle_down,
             ],
-            left_bounds: uv_bounds(left.sub_image.image_rect, left_chain.width, left_chain.height),
+            left_bounds: uv_bounds(
+                left.sub_image.image_rect,
+                left_chain.width,
+                left_chain.height,
+            ),
             right_bounds: uv_bounds(
                 right.sub_image.image_rect,
                 right_chain.width,
@@ -1803,7 +1833,9 @@ unsafe extern "system" fn xr_suggest_interaction_profile_bindings(
     }
     let profile = info.interaction_profile.into_raw();
     with_runtime(|runtime| {
-        runtime.bindings.retain(|binding| binding.profile != profile);
+        runtime
+            .bindings
+            .retain(|binding| binding.profile != profile);
         for index in 0..info.count_suggested_bindings as usize {
             let suggested = unsafe { &*info.suggested_bindings.add(index) };
             let path_id = suggested.binding.into_raw();
@@ -1990,8 +2022,8 @@ unsafe extern "system" fn xr_get_action_state_pose(
     let Ok((action, subaction)) = action_query(info) else {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     };
-    let active = with_runtime(|runtime| runtime.binding_path(action, subaction).is_some())
-        .unwrap_or(false);
+    let active =
+        with_runtime(|runtime| runtime.binding_path(action, subaction).is_some()).unwrap_or(false);
     let state = unsafe { &mut *state };
     state.ty = xr::StructureType::ACTION_STATE_POSE;
     state.is_active = if active { xr::TRUE } else { xr::FALSE };
@@ -2096,8 +2128,7 @@ unsafe extern "system" fn xr_get_d3d11_graphics_requirements_khr(
     system_id: xr::SystemId,
     requirements: *mut xr::GraphicsRequirementsD3D11KHR,
 ) -> xr::Result {
-    if instance.into_raw() != INSTANCE_ID || system_id.into_raw() != 1 || requirements.is_null()
-    {
+    if instance.into_raw() != INSTANCE_ID || system_id.into_raw() != 1 || requirements.is_null() {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
     let luid = with_runtime(|runtime| {

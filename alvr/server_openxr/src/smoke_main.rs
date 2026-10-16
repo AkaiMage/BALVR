@@ -152,10 +152,8 @@ fn run_frame(exe_dir: &std::path::Path) -> Result<(), String> {
         )
     }
     .ok_or("xrNegotiateLoaderRuntimeInterface missing")?;
-    type NegotiateFn = unsafe extern "system" fn(
-        *const NegotiateLoaderInfo,
-        *mut NegotiateRuntimeRequest,
-    ) -> i32;
+    type NegotiateFn =
+        unsafe extern "system" fn(*const NegotiateLoaderInfo, *mut NegotiateRuntimeRequest) -> i32;
     let negotiate: NegotiateFn = unsafe { std::mem::transmute(negotiate) };
 
     let loader = NegotiateLoaderInfo {
@@ -206,32 +204,27 @@ fn run_frame(exe_dir: &std::path::Path) -> Result<(), String> {
         enabled_extension_names: extensions.as_ptr(),
     };
     let mut instance = xr::Instance::NULL;
-    check(
-        "xrCreateInstance",
-        unsafe { create_instance(&info, &mut instance) },
-    )?;
+    check("xrCreateInstance", unsafe {
+        create_instance(&info, &mut instance)
+    })?;
 
     let mut get_info: xr::SystemGetInfo = unsafe { zeroed() };
     get_info.ty = xr::StructureType::SYSTEM_GET_INFO;
     get_info.form_factor = xr::FormFactor::HEAD_MOUNTED_DISPLAY;
     let mut system = xr::SystemId::NULL;
-    check(
-        "xrGetSystem",
-        unsafe { proc::<GetSystem>(get, instance, "xrGetSystem")?(instance, &get_info, &mut system) },
-    )?;
+    check("xrGetSystem", unsafe {
+        proc::<GetSystem>(get, instance, "xrGetSystem")?(instance, &get_info, &mut system)
+    })?;
 
     let mut requirements: xr::GraphicsRequirementsD3D11KHR = unsafe { zeroed() };
     requirements.ty = xr::StructureType::GRAPHICS_REQUIREMENTS_D3D11_KHR;
-    check(
-        "xrGetD3D11GraphicsRequirementsKHR",
-        unsafe {
-            proc::<GetD3D11Requirements>(get, instance, "xrGetD3D11GraphicsRequirementsKHR")?(
-                instance,
-                system,
-                &mut requirements,
-            )
-        },
-    )?;
+    check("xrGetD3D11GraphicsRequirementsKHR", unsafe {
+        proc::<GetD3D11Requirements>(get, instance, "xrGetD3D11GraphicsRequirementsKHR")?(
+            instance,
+            system,
+            &mut requirements,
+        )
+    })?;
     let (device, context) = create_device(&requirements.adapter_luid)?;
     let mut binding = xr::GraphicsBindingD3D11KHR {
         ty: xr::StructureType::GRAPHICS_BINDING_D3D11_KHR,
@@ -243,72 +236,65 @@ fn run_frame(exe_dir: &std::path::Path) -> Result<(), String> {
     session_info.next = &mut binding as *mut _ as *const c_void;
     session_info.system_id = system;
     let mut session = xr::Session::NULL;
-    check(
-        "xrCreateSession",
-        unsafe {
-            proc::<CreateSession>(get, instance, "xrCreateSession")?(
-                instance,
-                &session_info,
-                &mut session,
-            )
-        },
-    )?;
+    check("xrCreateSession", unsafe {
+        proc::<CreateSession>(get, instance, "xrCreateSession")?(
+            instance,
+            &session_info,
+            &mut session,
+        )
+    })?;
     poll_until_ready(get, instance)?;
 
     let mut begin: xr::SessionBeginInfo = unsafe { zeroed() };
     begin.ty = xr::StructureType::SESSION_BEGIN_INFO;
     begin.primary_view_configuration_type = xr::ViewConfigurationType::PRIMARY_STEREO;
-    check(
-        "xrBeginSession",
-        unsafe { proc::<BeginSession>(get, instance, "xrBeginSession")?(session, &begin) },
-    )?;
+    check("xrBeginSession", unsafe {
+        proc::<BeginSession>(get, instance, "xrBeginSession")?(session, &begin)
+    })?;
 
     let mut view_count = 0u32;
-    check(
-        "xrEnumerateViewConfigurationViews",
-        unsafe {
-            proc::<EnumerateViews>(get, instance, "xrEnumerateViewConfigurationViews")?(
-                instance,
-                system,
-                xr::ViewConfigurationType::PRIMARY_STEREO,
-                0,
-                &mut view_count,
-                std::ptr::null_mut(),
-            )
-        },
-    )?;
+    check("xrEnumerateViewConfigurationViews", unsafe {
+        proc::<EnumerateViews>(get, instance, "xrEnumerateViewConfigurationViews")?(
+            instance,
+            system,
+            xr::ViewConfigurationType::PRIMARY_STEREO,
+            0,
+            &mut view_count,
+            std::ptr::null_mut(),
+        )
+    })?;
     let mut views = vec![unsafe { zeroed::<xr::ViewConfigurationView>() }; view_count as usize];
-    check(
-        "xrEnumerateViewConfigurationViews",
-        unsafe {
-            proc::<EnumerateViews>(get, instance, "xrEnumerateViewConfigurationViews")?(
-                instance,
-                system,
-                xr::ViewConfigurationType::PRIMARY_STEREO,
-                view_count,
-                &mut view_count,
-                views.as_mut_ptr(),
-            )
-        },
-    )?;
-    let width = views.first().map(|view| view.recommended_image_rect_width).unwrap_or(64);
-    let height = views.first().map(|view| view.recommended_image_rect_height).unwrap_or(64);
+    check("xrEnumerateViewConfigurationViews", unsafe {
+        proc::<EnumerateViews>(get, instance, "xrEnumerateViewConfigurationViews")?(
+            instance,
+            system,
+            xr::ViewConfigurationType::PRIMARY_STEREO,
+            view_count,
+            &mut view_count,
+            views.as_mut_ptr(),
+        )
+    })?;
+    let width = views
+        .first()
+        .map(|view| view.recommended_image_rect_width)
+        .unwrap_or(64);
+    let height = views
+        .first()
+        .map(|view| view.recommended_image_rect_height)
+        .unwrap_or(64);
 
     let mut space_info: xr::ReferenceSpaceCreateInfo = unsafe { zeroed() };
     space_info.ty = xr::StructureType::REFERENCE_SPACE_CREATE_INFO;
     space_info.reference_space_type = xr::ReferenceSpaceType::LOCAL;
     space_info.pose_in_reference_space.orientation.w = 1.0;
     let mut space = xr::Space::NULL;
-    check(
-        "xrCreateReferenceSpace",
-        unsafe {
-            proc::<CreateReferenceSpace>(get, instance, "xrCreateReferenceSpace")?(
-                session,
-                &space_info,
-                &mut space,
-            )
-        },
-    )?;
+    check("xrCreateReferenceSpace", unsafe {
+        proc::<CreateReferenceSpace>(get, instance, "xrCreateReferenceSpace")?(
+            session,
+            &space_info,
+            &mut space,
+        )
+    })?;
 
     let mut swapchains = [xr::Swapchain::NULL, xr::Swapchain::NULL];
     let mut images = [Vec::new(), Vec::new()];
@@ -323,60 +309,47 @@ fn run_frame(exe_dir: &std::path::Path) -> Result<(), String> {
         create.face_count = 1;
         create.array_size = 1;
         create.mip_count = 1;
-        check(
-            "xrCreateSwapchain",
-            unsafe {
-                proc::<CreateSwapchain>(get, instance, "xrCreateSwapchain")?(
-                    session,
-                    &create,
-                    &mut swapchains[eye],
-                )
-            },
-        )?;
+        check("xrCreateSwapchain", unsafe {
+            proc::<CreateSwapchain>(get, instance, "xrCreateSwapchain")?(
+                session,
+                &create,
+                &mut swapchains[eye],
+            )
+        })?;
         let mut count = 0u32;
-        check(
-            "xrEnumerateSwapchainImages",
-            unsafe {
-                proc::<EnumerateImages>(get, instance, "xrEnumerateSwapchainImages")?(
-                    swapchains[eye],
-                    0,
-                    &mut count,
-                    std::ptr::null_mut(),
-                )
-            },
-        )?;
+        check("xrEnumerateSwapchainImages", unsafe {
+            proc::<EnumerateImages>(get, instance, "xrEnumerateSwapchainImages")?(
+                swapchains[eye],
+                0,
+                &mut count,
+                std::ptr::null_mut(),
+            )
+        })?;
         images[eye] = vec![unsafe { zeroed::<xr::SwapchainImageD3D11KHR>() }; count as usize];
         for image in &mut images[eye] {
             image.ty = xr::StructureType::SWAPCHAIN_IMAGE_D3D11_KHR;
         }
-        check(
-            "xrEnumerateSwapchainImages",
-            unsafe {
-                proc::<EnumerateImages>(get, instance, "xrEnumerateSwapchainImages")?(
-                    swapchains[eye],
-                    count,
-                    &mut count,
-                    images[eye].as_mut_ptr() as *mut xr::SwapchainImageBaseHeader,
-                )
-            },
-        )?;
+        check("xrEnumerateSwapchainImages", unsafe {
+            proc::<EnumerateImages>(get, instance, "xrEnumerateSwapchainImages")?(
+                swapchains[eye],
+                count,
+                &mut count,
+                images[eye].as_mut_ptr() as *mut xr::SwapchainImageBaseHeader,
+            )
+        })?;
     }
 
     let mut wait_info: xr::FrameWaitInfo = unsafe { zeroed() };
     wait_info.ty = xr::StructureType::FRAME_WAIT_INFO;
     let mut frame_state: xr::FrameState = unsafe { zeroed() };
-    check(
-        "xrWaitFrame",
-        unsafe {
-            proc::<WaitFrame>(get, instance, "xrWaitFrame")?(session, &wait_info, &mut frame_state)
-        },
-    )?;
+    check("xrWaitFrame", unsafe {
+        proc::<WaitFrame>(get, instance, "xrWaitFrame")?(session, &wait_info, &mut frame_state)
+    })?;
     let mut begin_info: xr::FrameBeginInfo = unsafe { zeroed() };
     begin_info.ty = xr::StructureType::FRAME_BEGIN_INFO;
-    check(
-        "xrBeginFrame",
-        unsafe { proc::<BeginFrame>(get, instance, "xrBeginFrame")?(session, &begin_info) },
-    )?;
+    check("xrBeginFrame", unsafe {
+        proc::<BeginFrame>(get, instance, "xrBeginFrame")?(session, &begin_info)
+    })?;
 
     let mut locate: xr::ViewLocateInfo = unsafe { zeroed() };
     locate.ty = xr::StructureType::VIEW_LOCATE_INFO;
@@ -386,55 +359,40 @@ fn run_frame(exe_dir: &std::path::Path) -> Result<(), String> {
     let mut view_state: xr::ViewState = unsafe { zeroed() };
     let mut located = [unsafe { zeroed::<xr::View>() }, unsafe { zeroed() }];
     let mut located_count = 0u32;
-    check(
-        "xrLocateViews",
-        unsafe {
-            proc::<LocateViews>(get, instance, "xrLocateViews")?(
-                session,
-                &locate,
-                &mut view_state,
-                2,
-                &mut located_count,
-                located.as_mut_ptr(),
-            )
-        },
-    )?;
+    check("xrLocateViews", unsafe {
+        proc::<LocateViews>(get, instance, "xrLocateViews")?(
+            session,
+            &locate,
+            &mut view_state,
+            2,
+            &mut located_count,
+            located.as_mut_ptr(),
+        )
+    })?;
 
     let mut projection_views = [unsafe { zeroed::<xr::CompositionLayerProjectionView>() }; 2];
     for eye in 0..2 {
         let mut index = 0u32;
-        check(
-            "xrAcquireSwapchainImage",
-            unsafe {
-                proc::<AcquireImage>(get, instance, "xrAcquireSwapchainImage")?(
-                    swapchains[eye],
-                    std::ptr::null(),
-                    &mut index,
-                )
-            },
-        )?;
+        check("xrAcquireSwapchainImage", unsafe {
+            proc::<AcquireImage>(get, instance, "xrAcquireSwapchainImage")?(
+                swapchains[eye],
+                std::ptr::null(),
+                &mut index,
+            )
+        })?;
         let mut image_wait: xr::SwapchainImageWaitInfo = unsafe { zeroed() };
         image_wait.ty = xr::StructureType::SWAPCHAIN_IMAGE_WAIT_INFO;
         image_wait.timeout = xr::Duration::from_nanos(1_000_000_000);
-        check(
-            "xrWaitSwapchainImage",
-            unsafe {
-                proc::<WaitImage>(get, instance, "xrWaitSwapchainImage")?(
-                    swapchains[eye],
-                    &image_wait,
-                )
-            },
-        )?;
+        check("xrWaitSwapchainImage", unsafe {
+            proc::<WaitImage>(get, instance, "xrWaitSwapchainImage")?(swapchains[eye], &image_wait)
+        })?;
         clear_magenta(&device, &context, images[eye][index as usize].texture)?;
-        check(
-            "xrReleaseSwapchainImage",
-            unsafe {
-                proc::<ReleaseImage>(get, instance, "xrReleaseSwapchainImage")?(
-                    swapchains[eye],
-                    std::ptr::null(),
-                )
-            },
-        )?;
+        check("xrReleaseSwapchainImage", unsafe {
+            proc::<ReleaseImage>(get, instance, "xrReleaseSwapchainImage")?(
+                swapchains[eye],
+                std::ptr::null(),
+            )
+        })?;
         projection_views[eye].ty = xr::StructureType::COMPOSITION_LAYER_PROJECTION_VIEW;
         projection_views[eye].pose = located[eye].pose;
         projection_views[eye].fov = located[eye].fov;
@@ -451,7 +409,8 @@ fn run_frame(exe_dir: &std::path::Path) -> Result<(), String> {
         view_count: 2,
         views: projection_views.as_ptr(),
     };
-    let header = &layer as *const xr::CompositionLayerProjection as *const xr::CompositionLayerBaseHeader;
+    let header =
+        &layer as *const xr::CompositionLayerProjection as *const xr::CompositionLayerBaseHeader;
     let layers = [header];
     let end = xr::FrameEndInfo {
         ty: xr::StructureType::FRAME_END_INFO,
@@ -461,10 +420,9 @@ fn run_frame(exe_dir: &std::path::Path) -> Result<(), String> {
         layer_count: 1,
         layers: layers.as_ptr(),
     };
-    check(
-        "xrEndFrame",
-        unsafe { proc::<EndFrame>(get, instance, "xrEndFrame")?(session, &end) },
-    )?;
+    check("xrEndFrame", unsafe {
+        proc::<EndFrame>(get, instance, "xrEndFrame")?(session, &end)
+    })?;
     Ok(())
 }
 
@@ -488,7 +446,9 @@ fn poll_until_ready(
         }
         check("xrPollEvent", code)?;
         if event.ty == xr::StructureType::EVENT_DATA_SESSION_STATE_CHANGED {
-            let state = unsafe { &*(&event as *const xr::EventDataBuffer as *const xr::EventDataSessionStateChanged) };
+            let state = unsafe {
+                &*(&event as *const xr::EventDataBuffer as *const xr::EventDataSessionStateChanged)
+            };
             if state.state == xr::SessionState::READY {
                 saw_ready = true;
             }
@@ -532,12 +492,10 @@ fn create_device(
     ),
     String,
 > {
-    use windows::Win32::{
-        Graphics::{
-            Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0},
-            Direct3D11::{D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice},
-            Dxgi::{CreateDXGIFactory1, IDXGIFactory1},
-        },
+    use windows::Win32::Graphics::{
+        Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0},
+        Direct3D11::{D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice},
+        Dxgi::{CreateDXGIFactory1, IDXGIFactory1},
     };
     let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }
         .map_err(|error| format!("CreateDXGIFactory1: {error}"))?;
@@ -608,10 +566,7 @@ fn proc<T: Copy>(
     let mut slot = None;
     let code = unsafe { get(instance, c_name.as_ptr(), &mut slot) };
     let Some(function) = slot else {
-        return Err(format!(
-            "{name} unavailable ({})",
-            code.into_raw()
-        ));
+        return Err(format!("{name} unavailable ({})", code.into_raw()));
     };
     if size_of::<T>() != size_of::<xr::pfn::VoidFunction>() {
         return Err(format!("{name} pointer size mismatch"));
@@ -631,9 +586,13 @@ type GetD3D11Requirements = unsafe extern "system" fn(
     xr::SystemId,
     *mut xr::GraphicsRequirementsD3D11KHR,
 ) -> xr::Result;
-type CreateSession =
-    unsafe extern "system" fn(xr::Instance, *const xr::SessionCreateInfo, *mut xr::Session) -> xr::Result;
-type BeginSession = unsafe extern "system" fn(xr::Session, *const xr::SessionBeginInfo) -> xr::Result;
+type CreateSession = unsafe extern "system" fn(
+    xr::Instance,
+    *const xr::SessionCreateInfo,
+    *mut xr::Session,
+) -> xr::Result;
+type BeginSession =
+    unsafe extern "system" fn(xr::Session, *const xr::SessionBeginInfo) -> xr::Result;
 type EnumerateViews = unsafe extern "system" fn(
     xr::Instance,
     xr::SystemId,
@@ -642,8 +601,11 @@ type EnumerateViews = unsafe extern "system" fn(
     *mut u32,
     *mut xr::ViewConfigurationView,
 ) -> xr::Result;
-type CreateReferenceSpace =
-    unsafe extern "system" fn(xr::Session, *const xr::ReferenceSpaceCreateInfo, *mut xr::Space) -> xr::Result;
+type CreateReferenceSpace = unsafe extern "system" fn(
+    xr::Session,
+    *const xr::ReferenceSpaceCreateInfo,
+    *mut xr::Space,
+) -> xr::Result;
 type CreateSwapchain = unsafe extern "system" fn(
     xr::Session,
     *const xr::SwapchainCreateInfo,
@@ -655,8 +617,11 @@ type EnumerateImages = unsafe extern "system" fn(
     *mut u32,
     *mut xr::SwapchainImageBaseHeader,
 ) -> xr::Result;
-type WaitFrame =
-    unsafe extern "system" fn(xr::Session, *const xr::FrameWaitInfo, *mut xr::FrameState) -> xr::Result;
+type WaitFrame = unsafe extern "system" fn(
+    xr::Session,
+    *const xr::FrameWaitInfo,
+    *mut xr::FrameState,
+) -> xr::Result;
 type BeginFrame = unsafe extern "system" fn(xr::Session, *const xr::FrameBeginInfo) -> xr::Result;
 type LocateViews = unsafe extern "system" fn(
     xr::Session,
@@ -667,7 +632,8 @@ type LocateViews = unsafe extern "system" fn(
     *mut xr::View,
 ) -> xr::Result;
 type AcquireImage = unsafe extern "system" fn(xr::Swapchain, *const c_void, *mut u32) -> xr::Result;
-type WaitImage = unsafe extern "system" fn(xr::Swapchain, *const xr::SwapchainImageWaitInfo) -> xr::Result;
+type WaitImage =
+    unsafe extern "system" fn(xr::Swapchain, *const xr::SwapchainImageWaitInfo) -> xr::Result;
 type ReleaseImage = unsafe extern "system" fn(xr::Swapchain, *const c_void) -> xr::Result;
 type EndFrame = unsafe extern "system" fn(xr::Session, *const xr::FrameEndInfo) -> xr::Result;
 type PollEvent = unsafe extern "system" fn(xr::Instance, *mut xr::EventDataBuffer) -> xr::Result;

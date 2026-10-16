@@ -2,8 +2,8 @@
 //! and hands the packet to the driver, the same way VDXR hands layers to `ovr_EndFrame`.
 
 use alvr_common::{
-    openxr_session::{self, SessionSnapshot, VideoFrame},
     ViewParams,
+    openxr_session::{self, SessionSnapshot, VideoFrame},
 };
 use std::{
     fs::{File, OpenOptions},
@@ -15,7 +15,8 @@ use std::{
 static PIPE: Mutex<Option<File>> = Mutex::new(None);
 
 pub fn snapshot() -> Option<SessionSnapshot> {
-    rpc(openxr_session::SNAPSHOT, &[]).and_then(|payload| openxr_session::decode_snapshot(&payload).ok())
+    rpc(openxr_session::SNAPSHOT, &[])
+        .and_then(|payload| openxr_session::decode_snapshot(&payload).ok())
 }
 
 pub fn set_active(active: bool) {

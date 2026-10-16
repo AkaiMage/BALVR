@@ -191,7 +191,14 @@ pub fn encode_video(frame: VideoFrame<'_>) -> Vec<u8> {
 
 pub fn decode_video(
     bytes: &[u8],
-) -> io::Result<(u64, bool, bool, [ViewParams; 2], Option<[[f32; 2]; 2]>, &[u8])> {
+) -> io::Result<(
+    u64,
+    bool,
+    bool,
+    [ViewParams; 2],
+    Option<[[f32; 2]; 2]>,
+    &[u8],
+)> {
     let mut cursor = bytes;
     let timestamp_ns = take_u64(&mut cursor)?;
     let is_idr = take_u8(&mut cursor)? != 0;
@@ -209,7 +216,14 @@ pub fn decode_video(
     } else {
         None
     };
-    Ok((timestamp_ns, is_idr, is_frame_complete, views, centers, cursor))
+    Ok((
+        timestamp_ns,
+        is_idr,
+        is_frame_complete,
+        views,
+        centers,
+        cursor,
+    ))
 }
 
 fn push_foveation(out: &mut Vec<u8>, params: AlvrFoveatedEncodingParams) {
