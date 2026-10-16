@@ -95,7 +95,7 @@ pub fn framerate_schema() -> PresetSchemaNode {
         name: "Preferred framerate".into(),
         strings: HashMap::new(),
         flags: HashSet::new(),
-        options: [60, 72, 80, 90, 120]
+        options: [60, 72, 80, 90, 100, 120, 144, 180, 200, 240]
             .into_iter()
             .map(|framerate| HigherOrderChoiceOption {
                 display_name: format!("{framerate}Hz"),

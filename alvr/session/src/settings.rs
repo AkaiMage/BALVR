@@ -1449,7 +1449,7 @@ For eye-tracked foveation, enable Headset > Face tracking > Sink > Eye-tracked f
     pub emulated_headset_view_resolution: FrameSize,
 
     #[schema(strings(display_name = "Preferred FPS"))]
-    #[schema(gui(slider(min = 60.0, max = 120.0)), suffix = "Hz")]
+    #[schema(gui(slider(min = 60.0, max = 240.0)), suffix = "Hz")]
     pub preferred_fps: f32,
 
     #[cfg_attr(not(target_os = "windows"), schema(flag = "hidden"))]

@@ -92,7 +92,8 @@ bool Hmd::activate() {
     // list is the rates ALVR offers; a connection still falls back to the closest rate the
     // headset supports.
     {
-        static const float kOfferedRates[] = { 60.0f, 72.0f, 80.0f, 90.0f, 120.0f };
+        static const float kOfferedRates[]
+            = { 60.0f, 72.0f, 80.0f, 90.0f, 100.0f, 120.0f, 144.0f, 180.0f, 200.0f, 240.0f };
         const auto multiError = vr_properties->SetBoolProperty(
             this->prop_container, vr::Prop_DisplaySupportsMultipleFramerates_Bool, true
         );
