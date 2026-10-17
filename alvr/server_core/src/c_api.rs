@@ -545,6 +545,7 @@ pub unsafe extern "C" fn alvr_send_video_nal(
             unsafe { foveation_center_shifts.as_ref() }.copied(),
             is_idr,
             is_frame_complete,
+            0,
             buffer.to_vec(),
         );
     }

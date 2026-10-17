@@ -90,6 +90,9 @@ private:
     // Held by the encoder thread while it transmits one frame.
     std::timed_mutex m_videoEncoderMutex;
     std::shared_ptr<VideoEncoder> m_videoEncoder;
+    std::shared_ptr<VideoEncoder> m_rightEncoder;
+    ComPtr<ID3D11Texture2D> m_eyeTexture[2];
+    bool m_perEye = false;
     bool m_bExiting;
     uint64_t m_presentationTime;
     uint64_t m_targetTimestampNs;

@@ -91,6 +91,8 @@ pub struct AlvrVideoFrameData {
     timestamp_ns: u64,
     buffer_ptr: *const u8,
     buffer_size: u64,
+    /// 0 is the left eye or a side-by-side frame. 1 is the right eye.
+    eye_index: u8,
 }
 
 #[repr(C)]
@@ -537,7 +539,7 @@ pub extern "C" fn alvr_set_decoder_input_callback(
     let callback_context = CallbackContext(callback_context);
 
     if let Some(context) = &*CLIENT_CORE_CONTEXT.lock() {
-        context.set_decoder_input_callback(Box::new(move |timestamp, buffer| {
+        context.set_decoder_input_callback(Box::new(move |timestamp, eye_index, buffer| {
             // Make sure to capture the struct itself instead of just the pointer to make the
             // borrow checker happy
             let callback_context = &callback_context;
@@ -547,6 +549,7 @@ pub extern "C" fn alvr_set_decoder_input_callback(
                 timestamp_ns: timestamp.as_nanos() as u64,
                 buffer_ptr: buffer.as_ptr(),
                 buffer_size: buffer.len() as u64,
+                eye_index,
             })
         }));
     }
@@ -801,7 +804,8 @@ pub extern "C" fn alvr_render_stream_opengl(
             let left_params = unsafe { &*view_params };
             let right_params = unsafe { &*view_params.offset(1) };
             renderer.render(
-                hardware_buffer,
+                [hardware_buffer, std::ptr::null_mut()],
+                false,
                 [
                     StreamViewParams {
                         swapchain_index: left_params.swapchain_index,
@@ -950,7 +954,7 @@ pub extern "C" fn alvr_create_decoder(config: AlvrDecoderConfig) {
     *DECODER_SOURCE.lock() = Some(source);
 
     if let Some(context) = &*CLIENT_CORE_CONTEXT.lock() {
-        context.set_decoder_input_callback(Box::new(move |timestamp, buffer| {
+        context.set_decoder_input_callback(Box::new(move |timestamp, _eye_index, buffer| {
             sink.push_nal(timestamp, buffer)
         }));
     }

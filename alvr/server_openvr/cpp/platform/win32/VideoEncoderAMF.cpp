@@ -4,6 +4,8 @@
 #include "alvr_server/Logger.h"
 #include "alvr_server/bindings.h"
 
+#include <cmath>
+
 #define AMF_THROW_IF(expr)                                                                         \
     {                                                                                              \
         AMF_RESULT res = expr;                                                                     \
@@ -56,7 +58,14 @@ AMFSolidPipe::AMFSolidPipe(amf::AMFComponentPtr src, amf::AMFComponentPtr dst)
     : AMFPipe(src, std::bind(&AMFSolidPipe::Passthrough, this, std::placeholders::_1))
     , m_amfComponentDst(dst) { }
 
+void AMFSolidPipe::SetBeforeSubmit(std::function<void(amf::AMFData*)> before) {
+    m_beforeSubmit = std::move(before);
+}
+
 void AMFSolidPipe::Passthrough(AMFDataPtr data) {
+    if (m_beforeSubmit) {
+        m_beforeSubmit(data);
+    }
     auto res = m_amfComponentDst->SubmitInput(data);
     switch (res) {
     case AMF_OK:
@@ -776,6 +785,8 @@ VideoEncoderAMF::VideoEncoderAMF(std::shared_ptr<CD3DRender> d3dRender, int widt
     , m_surfaceFormat(amf::AMF_SURFACE_RGBA)
     , m_use10bit(Settings_Instance()->m_use10bitEncoder)
     , m_hasQueryTimeout(false)
+    , m_hasPreAnalysis(false)
+    , m_hasCenterRoi(false)
     , m_sliceOutput(false)
     , m_slicesPerFrame(1)
     , m_packetSlices(1)
@@ -844,7 +855,13 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
             amfEncoder->SetProperty(AMF_VIDEO_ENCODER_PROFILE, AMF_VIDEO_ENCODER_PROFILE_HIGH);
             break;
         }
-        amfEncoder->SetProperty(AMF_VIDEO_ENCODER_PROFILE_LEVEL, 42);
+        amf_int64 h264Level = 42;
+        if (Settings_Instance()->m_amf.centerBitratePriority
+            && Settings_Instance()->m_amf.profileLevel < 0) {
+            // Level 5.2 High is the highest H.264 level this GPU accepts, 300 Mbps.
+            h264Level = 52;
+        }
+        amfEncoder->SetProperty(AMF_VIDEO_ENCODER_PROFILE_LEVEL, h264Level);
         switch (Settings_Instance()->m_rateControlMode) {
         case ALVR_CBR:
             amfEncoder->SetProperty(
@@ -1009,6 +1026,17 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
                 AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_LATENCY_CONSTRAINED_VBR
             );
             break;
+        }
+        if (Settings_Instance()->m_amf.centerBitratePriority) {
+            if (Settings_Instance()->m_amf.profileLevel < 0) {
+                // Level 6.0 covers this foveated frame. High tier carries the 160 Mbps rate.
+                amfEncoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_PROFILE_LEVEL, (amf_int64)180);
+            }
+            if (Settings_Instance()->m_amf.hevcTier < 0) {
+                amfEncoder->SetProperty(
+                    AMF_VIDEO_ENCODER_HEVC_TIER, (amf_int64)AMF_VIDEO_ENCODER_HEVC_TIER_HIGH
+                );
+            }
         }
         amfEncoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE, bitRateIn);
         amfEncoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE, AmfPeakBitrate(bitRateIn));
@@ -1397,9 +1425,15 @@ void VideoEncoderAMF::Initialize() {
     }
     m_amfComponents.emplace_back(encoder);
 
+    PrepareCenterRoi(encoder);
+
     m_pipeline = new AMFPipeline();
-    for (int i = 0; i < m_amfComponents.size() - 1; i++) {
-        m_pipeline->Connect(new AMFSolidPipe(m_amfComponents[i], m_amfComponents[i + 1]));
+    for (int i = 0; i < (int)m_amfComponents.size() - 1; i++) {
+        auto* pipe = new AMFSolidPipe(m_amfComponents[i], m_amfComponents[i + 1]);
+        if (i + 1 == (int)m_amfComponents.size() - 1) {
+            pipe->SetBeforeSubmit([this](amf::AMFData* data) { AttachCenterRoi(data); });
+        }
+        m_pipeline->Connect(pipe);
     }
 
     m_pipeline->Connect(new AMFPipe(
@@ -1411,6 +1445,9 @@ void VideoEncoderAMF::Initialize() {
 
 void VideoEncoderAMF::Shutdown() {
     Debug("Shutting down VideoEncoderAMF.\n");
+
+    m_roiSurface = nullptr;
+    m_hasCenterRoi = false;
 
     delete m_pipeline;
 
@@ -1430,6 +1467,128 @@ void VideoEncoderAMF::Shutdown() {
     Debug("Successfully shutdown VideoEncoderAMF.\n");
 }
 
+static float CenterFraction(float center, float edge) {
+    if (center < 0.05f) {
+        center = 0.05f;
+    }
+    if (center > 1.0f) {
+        center = 1.0f;
+    }
+    if (edge < 1.01f) {
+        return center;
+    }
+    float scale = center + (1.0f - center) / edge;
+    if (scale < 0.05f) {
+        return center;
+    }
+    float fraction = center / scale;
+    if (fraction < 0.05f) {
+        return 0.05f;
+    }
+    if (fraction > 1.0f) {
+        return 1.0f;
+    }
+    return fraction;
+}
+
+void VideoEncoderAMF::PrepareCenterRoi(amf::AMFComponentPtr encoder) {
+    m_roiSurface = nullptr;
+    m_hasCenterRoi = false;
+    if (!Settings_Instance()->m_amf.centerBitratePriority) {
+        return;
+    }
+    if (m_codec != ALVR_CODEC_H264 && m_codec != ALVR_CODEC_HEVC) {
+        return;
+    }
+    if (m_renderWidth < 16 || m_renderHeight < 16) {
+        return;
+    }
+
+    const wchar_t* capName = m_codec == ALVR_CODEC_HEVC ? AMF_VIDEO_ENCODER_HEVC_CAP_ROI
+                                                        : AMF_VIDEO_ENCODER_CAP_ROI;
+    amf_bool supported = false;
+    amf::AMFCapsPtr caps;
+    if (encoder->GetCaps(&caps) != AMF_OK || caps->GetProperty(capName, &supported) != AMF_OK
+        || !supported) {
+        Warn("AMF center bitrate map is not supported by this GPU.\n");
+        return;
+    }
+
+    const int block = m_codec == ALVR_CODEC_H264 ? 16 : 64;
+    const int cols = (m_renderWidth + block - 1) / block;
+    const int rows = (m_renderHeight + block - 1) / block;
+    AMF_RESULT allocRes = m_amfContext->AllocSurface(
+        amf::AMF_MEMORY_HOST, amf::AMF_SURFACE_GRAY32, cols, rows, &m_roiSurface
+    );
+    if (allocRes != AMF_OK || !m_roiSurface) {
+        Warn("AMF center bitrate map allocation failed (%d).\n", (int)allocRes);
+        m_roiSurface = nullptr;
+        return;
+    }
+
+    amf::AMFPlane* plane = m_roiSurface->GetPlaneAt(0);
+    auto* bytes = static_cast<unsigned char*>(plane->GetNative());
+    const int pitch = plane->GetHPitch();
+    if (!bytes || pitch < cols * (int)sizeof(uint32_t)) {
+        Warn("AMF center bitrate map surface is not writable.\n");
+        m_roiSurface = nullptr;
+        return;
+    }
+
+    const bool foveated = Settings_Instance()->m_enableFoveatedEncoding;
+    const auto& fov = Settings_Instance()->m_foveatedEncoding;
+    const float fracX = foveated ? CenterFraction(fov.centerSize[0], fov.edgeRatio[0])
+                                 : CenterFraction(fov.centerSize[0], 1.0f);
+    const float fracY = foveated ? CenterFraction(fov.centerSize[1], fov.edgeRatio[1])
+                                 : CenterFraction(fov.centerSize[1], 1.0f);
+    const bool sideBySide = SideBySide() && m_renderWidth >= 2;
+    const int midX = m_renderWidth / 2;
+
+    for (int y = 0; y < rows; ++y) {
+        auto* row = reinterpret_cast<uint32_t*>(bytes + y * pitch);
+        const float blockCenterY = (y * block) + (block * 0.5f);
+        const float ny = std::fabs((blockCenterY / (float)m_renderHeight) - 0.5f) * 2.0f;
+        const float ry = ny / fracY;
+        for (int x = 0; x < cols; ++x) {
+            const float blockCenterX = (x * block) + (block * 0.5f);
+            int origin = 0;
+            int eyeWidth = m_renderWidth;
+            if (sideBySide) {
+                origin = blockCenterX >= midX ? midX : 0;
+                eyeWidth = blockCenterX >= midX ? (m_renderWidth - midX) : midX;
+            }
+            const float nx = std::fabs(((blockCenterX - origin) / (float)eyeWidth) - 0.5f) * 2.0f;
+            const float rx = nx / fracX;
+            const float radius = std::sqrt((rx * rx) + (ry * ry));
+            uint32_t importance = 0;
+            if (radius <= 1.0f) {
+                importance = 10;
+            } else if (radius < 2.0f) {
+                importance = (uint32_t)(10.0f * (2.0f - radius));
+            }
+            row[x] = importance;
+        }
+    }
+
+    m_hasCenterRoi = true;
+    Info(
+        "AMF center bitrate map on (%s, %dx%d blocks, %s).\n",
+        m_codec == ALVR_CODEC_HEVC ? "H.265+" : "H.264+",
+        cols,
+        rows,
+        sideBySide ? "both eyes" : "one eye"
+    );
+}
+
+void VideoEncoderAMF::AttachCenterRoi(amf::AMFData* data) {
+    if (!m_hasCenterRoi || !m_roiSurface || !data) {
+        return;
+    }
+    const wchar_t* name = m_codec == ALVR_CODEC_HEVC ? AMF_VIDEO_ENCODER_HEVC_ROI_DATA
+                                                     : AMF_VIDEO_ENCODER_ROI_DATA;
+    data->SetProperty(name, m_roiSurface);
+}
+
 void VideoEncoderAMF::Transmit(
     ID3D11Texture2D* pTexture, uint64_t presentationTime, uint64_t targetTimestampNs, bool insertIDR
 ) {
@@ -1439,13 +1598,28 @@ void VideoEncoderAMF::Transmit(
     auto params = GetDynamicEncoderParams();
     if (params.updated) {
         amf_int64 bitRateIn = params.bitrate_bps / params.framerate * m_refreshRate; // in bps
+        if (Settings_Instance()->m_amf.centerBitratePriority) {
+            long long plusMbps = 0;
+            if (m_codec == ALVR_CODEC_H264) {
+                plusMbps = Settings_Instance()->m_amf.h264PlusMbps;
+            } else if (m_codec == ALVR_CODEC_HEVC) {
+                plusMbps = Settings_Instance()->m_amf.hevcPlusMbps;
+            }
+            if (plusMbps > 0) {
+                bitRateIn = plusMbps * 1'000'000LL;
+            }
+        }
 
-        const amf_int64 maxRate = 1'000'000'000;
+        // This Pico 4 corrupts H.264 above 300 Mbps. H.265 keeps the AMF ceiling.
+        const amf_int64 maxRate = m_codec == ALVR_CODEC_H264 ? 300'000'000 : 1'000'000'000;
         if (bitRateIn > maxRate) {
             // Don't warn if we're within 1% (10 mbps) of the max bitrate because that case gets
             // triggered by rounding errors with the max supported rate
             if (bitRateIn > maxRate + maxRate / 100) {
-                Warn("Set bitrate over max supported by AMF, clamping to 1000mbps");
+                Warn(
+                    "Set bitrate over the cap, clamping to %d Mbps",
+                    (int)(maxRate / 1'000'000)
+                );
             }
             bitRateIn = maxRate;
         }
@@ -1487,6 +1661,9 @@ void VideoEncoderAMF::Transmit(
     AMF_THROW_IF(m_amfContext->AllocSurface(
         amf::AMF_MEMORY_DX11, m_surfaceFormat, m_renderWidth, m_renderHeight, &surface
     ));
+    if (m_amfComponents.size() == 1) {
+        AttachCenterRoi(surface);
+    }
     ID3D11Texture2D* textureDX11 = (ID3D11Texture2D*)surface->GetPlaneAt(0)->GetNative(
     ); // no reference counting - do not Release()
     m_d3dRender->GetContext()->CopyResource(textureDX11, pTexture);
@@ -1639,7 +1816,7 @@ void VideoEncoderAMF::DrainEncoder() {
                 );
             }
             static unsigned char marker = 0;
-            VideoSend(m_activeTimestamp, &marker, 0, m_frameIsIdr, true);
+            VideoSend(m_activeTimestamp, &marker, 0, m_frameIsIdr, true, (unsigned char)EyeIndex());
             m_frameComplete = true;
             m_slicesSeen = 0;
             m_buffersThisFrame = 0;
@@ -1664,10 +1841,16 @@ void VideoEncoderAMF::DrainEncoder() {
 }
 
 static void SendAnnexBAsSlices(
-    int codec, unsigned char* buf, int len, uint64_t timestamp, bool isIdr, int wantSlices
+    int codec,
+    unsigned char* buf,
+    int len,
+    uint64_t timestamp,
+    bool isIdr,
+    int wantSlices,
+    int eyeIndex
 ) {
     if (wantSlices <= 1 || len < 4) {
-        ParseFrameNals(codec, buf, len, timestamp, isIdr, true);
+        ParseFrameNals(codec, buf, len, timestamp, isIdr, true, eyeIndex);
         return;
     }
 
@@ -1718,7 +1901,7 @@ static void SendAnnexBAsSlices(
             loggedSingle = true;
             Warn("AMF frame contained %d slice. Sending it whole.\n", vclCount);
         }
-        ParseFrameNals(codec, buf, len, timestamp, isIdr, true);
+        ParseFrameNals(codec, buf, len, timestamp, isIdr, true, eyeIndex);
         return;
     }
 
@@ -1741,7 +1924,9 @@ static void SendAnnexBAsSlices(
                 break;
             }
         }
-        ParseFrameNals(codec, buf + chunkStart, chunkEnd - chunkStart, timestamp, isIdr, last);
+        ParseFrameNals(
+            codec, buf + chunkStart, chunkEnd - chunkStart, timestamp, isIdr, last, eyeIndex
+        );
         chunkStart = chunkEnd;
     }
 }
@@ -1838,7 +2023,8 @@ void VideoEncoderAMF::Receive(AMFDataPtr data) {
             length,
             targetTimestampNs,
             isIdr,
-            m_packetSlices
+            m_packetSlices,
+            EyeIndex()
         );
         return;
     }
@@ -1849,7 +2035,8 @@ void VideoEncoderAMF::Receive(AMFDataPtr data) {
         length,
         targetTimestampNs,
         isIdr,
-        frameComplete
+        frameComplete,
+        EyeIndex()
     );
 }
 

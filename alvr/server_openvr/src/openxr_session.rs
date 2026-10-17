@@ -174,6 +174,7 @@ fn deliver_video(payload: &[u8]) -> io::Result<()> {
         centers,
         is_idr,
         is_frame_complete,
+        0,
         nal.to_vec(),
     );
     if is_frame_complete {

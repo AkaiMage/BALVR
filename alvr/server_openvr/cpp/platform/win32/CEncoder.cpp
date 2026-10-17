@@ -7,6 +7,10 @@ CEncoder::CEncoder()
 }
 
 CEncoder::~CEncoder() {
+    if (m_rightEncoder) {
+        m_rightEncoder->Shutdown();
+        m_rightEncoder.reset();
+    }
     if (m_videoEncoder) {
         m_videoEncoder->Shutdown();
         m_videoEncoder.reset();
@@ -69,6 +73,74 @@ void CEncoder::CreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender) {
     uint32_t encoderWidth, encoderHeight;
     m_FrameRender->GetEncodingResolution(&encoderWidth, &encoderHeight);
 
+    const bool wantPerEye = Settings_Instance()->m_codec != ALVR_CODEC_PYROWAVE
+        && !Settings_Instance()->m_enableFoveatedEncoding && encoderWidth >= 2
+        && encoderWidth % 2 == 0;
+    if (wantPerEye) {
+        const uint32_t eyeWidth = encoderWidth / 2;
+        std::shared_ptr<VideoEncoder> left;
+        std::shared_ptr<VideoEncoder> right;
+        bool leftReady = false;
+        bool rightReady = false;
+        try {
+            left = std::make_shared<VideoEncoderAMF>(d3dRender, eyeWidth, encoderHeight);
+            left->Initialize();
+            leftReady = true;
+            right = std::make_shared<VideoEncoderAMF>(d3dRender, eyeWidth, encoderHeight);
+            right->SetEyeIndex(1);
+            right->Initialize();
+            rightReady = true;
+
+            D3D11_TEXTURE2D_DESC desc;
+            m_FrameRender->GetTexture()->GetDesc(&desc);
+            desc.Width = eyeWidth;
+            desc.Height = encoderHeight;
+            desc.MipLevels = 1;
+            desc.ArraySize = 1;
+            desc.SampleDesc.Count = 1;
+            desc.SampleDesc.Quality = 0;
+            desc.Usage = D3D11_USAGE_DEFAULT;
+            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            desc.CPUAccessFlags = 0;
+            desc.MiscFlags = 0;
+            for (int eye = 0; eye < 2; ++eye) {
+                HRESULT hr = d3dRender->GetDevice()->CreateTexture2D(
+                    &desc, nullptr, m_eyeTexture[eye].ReleaseAndGetAddressOf()
+                );
+                if (FAILED(hr)) {
+                    throw MakeException("Failed to create per-eye texture %d", eye);
+                }
+            }
+
+            m_videoEncoder = left;
+            m_rightEncoder = right;
+            m_perEye = true;
+            Info(
+                "Per-eye streams: each eye is encoded at %ux%u instead of one %ux%u frame.\n",
+                eyeWidth,
+                encoderHeight,
+                encoderWidth,
+                encoderHeight
+            );
+            return;
+        } catch (Exception e) {
+            Warn("Per-eye AMF init failed (%s). Using one side-by-side frame.\n", e.what());
+            if (rightReady && right) {
+                right->Shutdown();
+            }
+            if (leftReady && left) {
+                left->Shutdown();
+            }
+            right.reset();
+            left.reset();
+            m_videoEncoder.reset();
+            m_rightEncoder.reset();
+            m_eyeTexture[0].Reset();
+            m_eyeTexture[1].Reset();
+            m_perEye = false;
+        }
+    }
+
     if (Settings_Instance()->m_codec == ALVR_CODEC_PYROWAVE) {
         Info("Using VideoEncoderPyrowave.\n");
         m_videoEncoder
@@ -99,6 +171,7 @@ void CEncoder::CreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender) {
     try {
         Debug("Try to use VideoEncoderAMF.\n");
         m_videoEncoder = std::make_shared<VideoEncoderAMF>(d3dRender, encoderWidth, encoderHeight);
+        m_videoEncoder->SetSideBySide(true);
         m_videoEncoder->Initialize();
         return;
     } catch (Exception e) {
@@ -189,19 +262,52 @@ void CEncoder::Run() {
 
         std::lock_guard<std::timed_mutex> lock(m_videoEncoderMutex);
         if (m_videoEncoder && m_FrameRender->GetTexture()) {
+            const bool insertIdr = m_scheduler.CheckIDRInsertion();
             // PyroWave signals this after the shared-texture copy, before the
             // GPU encode. Setting it again afterwards would race the next frame.
             bool released = false;
-            m_videoEncoder->SetContextReleased([&] {
-                released = true;
-                m_encodeFinished.Set();
-            });
-            m_videoEncoder->Transmit(
-                m_FrameRender->GetTexture().Get(),
-                m_presentationTime,
-                m_targetTimestampNs,
-                m_scheduler.CheckIDRInsertion()
-            );
+            if (!m_perEye) {
+                m_videoEncoder->SetContextReleased([&] {
+                    released = true;
+                    m_encodeFinished.Set();
+                });
+            }
+            if (m_perEye && m_rightEncoder) {
+                D3D11_TEXTURE2D_DESC eyeDesc;
+                m_eyeTexture[0]->GetDesc(&eyeDesc);
+                D3D11_BOX leftBox = { 0, 0, 0, eyeDesc.Width, eyeDesc.Height, 1 };
+                D3D11_BOX rightBox = { eyeDesc.Width, 0, 0, eyeDesc.Width * 2, eyeDesc.Height, 1 };
+                ComPtr<ID3D11Device> device;
+                m_eyeTexture[0]->GetDevice(device.GetAddressOf());
+                ComPtr<ID3D11DeviceContext> deviceContext;
+                device->GetImmediateContext(deviceContext.GetAddressOf());
+                deviceContext->CopySubresourceRegion(
+                    m_eyeTexture[0].Get(), 0, 0, 0, 0, m_FrameRender->GetTexture().Get(), 0, &leftBox
+                );
+                deviceContext->CopySubresourceRegion(
+                    m_eyeTexture[1].Get(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    m_FrameRender->GetTexture().Get(),
+                    0,
+                    &rightBox
+                );
+                m_videoEncoder->Transmit(
+                    m_eyeTexture[0].Get(), m_presentationTime, m_targetTimestampNs, insertIdr
+                );
+                m_rightEncoder->Transmit(
+                    m_eyeTexture[1].Get(), m_presentationTime, m_targetTimestampNs, insertIdr
+                );
+            } else {
+                m_videoEncoder->Transmit(
+                    m_FrameRender->GetTexture().Get(),
+                    m_presentationTime,
+                    m_targetTimestampNs,
+                    insertIdr
+                );
+            }
             if (!released) {
                 m_encodeFinished.Set();
             }

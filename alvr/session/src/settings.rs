@@ -802,6 +802,26 @@ Does not work with the "Reduce color banding" option, requires enabling "Use pre
     #[schema(flag = "steamvr-restart")]
     pub enable_adaptive_filter: bool,
     #[schema(strings(
+        display_name = "Center bitrate priority",
+        help = "Gives the center of each eye more of the bitrate and the edges less. On for H.264+ and H.265+. The map follows the foveation center, and on a foveated frame it covers the sharp packed center."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub center_bitrate_priority: bool,
+    #[schema(strings(
+        display_name = "H.264+ bitrate",
+        help = "Megabits per second used while H.264+ is selected. Capped at 300. Above that, this Pico 4 corrupts the picture."
+    ))]
+    #[schema(gui(slider(min = 10, max = 300, step = 10)))]
+    #[schema(flag = "steamvr-restart")]
+    pub h264_plus_mbps: i64,
+    #[schema(strings(
+        display_name = "H.265+ bitrate",
+        help = "Megabits per second used while H.265+ is selected. 160 is the calculated maximum for the Pico 4 HEVC decoder. You can set it higher. Past that, decode delay goes up and frames start to miss."
+    ))]
+    #[schema(gui(slider(min = 10, max = 1000, step = 10)))]
+    #[schema(flag = "steamvr-restart")]
+    pub hevc_plus_mbps: i64,
+    #[schema(strings(
         display_name = "Usage",
         help = "Baseline encoder preset. Ultra low latency matches ALVR's previous behavior. Options below still override the preset."
     ))]
@@ -1208,9 +1228,9 @@ pub struct ColorCorrectionConfig {
 #[schema(gui = "button_group")]
 pub enum CodecType {
     #[default]
-    #[schema(strings(display_name = "h264"))]
+    #[schema(strings(display_name = "H.264+"))]
     H264 = 0,
-    #[schema(strings(display_name = "HEVC"))]
+    #[schema(strings(display_name = "H.265+"))]
     Hevc = 1,
     #[schema(strings(display_name = "AV1"))]
     AV1 = 2,
@@ -2548,6 +2568,9 @@ pub fn session_settings_default() -> SettingsDefault {
                     preproc_sigma: 4,
                     preproc_tor: 7,
                     enable_adaptive_filter: false,
+                    center_bitrate_priority: false,
+                    h264_plus_mbps: 300,
+                    hevc_plus_mbps: 160,
                     usage: AmfUsageDefault {
                         variant: AmfUsageDefaultVariant::UltraLowLatency,
                     },

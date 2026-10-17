@@ -282,7 +282,9 @@ public:
             framePacket.data,
             framePacket.size,
             targetTimestampNs,
-            framePacket.isIDR
+            framePacket.isIDR,
+            true,
+            0
         );
     }
 

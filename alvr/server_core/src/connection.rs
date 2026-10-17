@@ -970,6 +970,9 @@ fn connection_pipeline(
             enable_hdr,
             wired,
             ext_str: String::new(),
+            per_eye_streams: foveated_encoding.is_none()
+                && session_manager_lock.settings().video.preferred_codec
+                    != alvr_session::CodecType::Pyrowave,
         }
         .with_ext(NegotiatedStreamingConfigExt {}),
     )

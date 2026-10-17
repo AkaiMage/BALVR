@@ -101,7 +101,8 @@ void ParseFrameNals(
     int len,
     unsigned long long targetTimestampNs,
     bool isIdr,
-    bool isFrameComplete
+    bool isFrameComplete,
+    int eyeIndex
 ) {
     static bool av1GotFrame = false;
 
@@ -122,5 +123,5 @@ void ParseFrameNals(
         return;
     }
 
-    VideoSend(targetTimestampNs, buf, len, isIdr, isFrameComplete);
+    VideoSend(targetTimestampNs, buf, len, isIdr, isFrameComplete, (unsigned char)eyeIndex);
 }

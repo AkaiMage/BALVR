@@ -183,6 +183,9 @@ fn ffi_amf_settings(amf: &alvr_session::AmfConfig) -> FfiAmfSettings {
         av1MaxQIndexInterB: av1.max_q_index_inter_b,
         av1QIndexInterB: av1.q_index_inter_b,
         enableAdaptiveFilter: amf.enable_adaptive_filter,
+        centerBitratePriority: amf.center_bitrate_priority,
+        h264PlusMbps: amf.h264_plus_mbps,
+        hevcPlusMbps: amf.hevc_plus_mbps,
     }
 }
 
@@ -797,6 +800,7 @@ extern "C" fn send_video(
     len: i32,
     is_idr: bool,
     is_frame_complete: bool,
+    eye_index: u8,
 ) {
     if let Some(context) = &*SERVER_CORE_CONTEXT.read() {
         let timestamp = Duration::from_nanos(timestamp_ns);
@@ -847,6 +851,7 @@ extern "C" fn send_video(
             foveation_center_shifts,
             is_idr,
             is_frame_complete,
+            eye_index,
             buffer.to_vec(),
         );
     }
@@ -893,16 +898,31 @@ extern "C" fn get_color_correction() -> FfiColorCorrection {
 
 #[unsafe(export_name = "GetDynamicEncoderParams")]
 extern "C" fn get_dynamic_encoder_params() -> FfiDynamicEncoderParams {
+    use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+    // Constant mode publishes one update. A second encoder session would otherwise
+    // stay on the 30 Mbps AMF default, so hand that update to both sessions.
+    static PENDING: AtomicU8 = AtomicU8::new(0);
+    static BITRATE: AtomicU64 = AtomicU64::new(0);
+    static FRAMERATE_BITS: AtomicU32 = AtomicU32::new(0);
+
     if let Some(context) = &*SERVER_CORE_CONTEXT.read()
         && let Some(params) = context.get_dynamic_encoder_params()
     {
         let bitrate_bps = params.bitrate_bps as u64;
         #[cfg(windows)]
         openxr_session::note_bitrate(bitrate_bps, params.framerate);
+        BITRATE.store(bitrate_bps, Ordering::Relaxed);
+        FRAMERATE_BITS.store(params.framerate.to_bits(), Ordering::Relaxed);
+        PENDING.store(2, Ordering::Relaxed);
+    }
+
+    let pending = PENDING.load(Ordering::Relaxed);
+    if pending > 0 {
+        PENDING.fetch_sub(1, Ordering::Relaxed);
         FfiDynamicEncoderParams {
             updated: 1,
-            bitrate_bps,
-            framerate: params.framerate,
+            bitrate_bps: BITRATE.load(Ordering::Relaxed),
+            framerate: f32::from_bits(FRAMERATE_BITS.load(Ordering::Relaxed)),
         }
     } else {
         FfiDynamicEncoderParams::default()

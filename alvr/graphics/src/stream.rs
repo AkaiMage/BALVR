@@ -288,17 +288,18 @@ impl StreamRenderer {
     /// Runtime foveation centers must already be encoder-aligned. `None` uses the negotiated centers.
     ///
     /// # Safety
-    /// `hardware_buffer` must be a valid pointer to a ANativeWindowBuffer.
+    /// Each non-null entry of `hardware_buffers` must point at an ANativeWindowBuffer.
+    /// `per_eye` uses one buffer per eye. Otherwise buffer 0 is a side-by-side frame.
     pub fn render(
         &self,
-        hardware_buffer: *mut c_void,
+        hardware_buffers: [*mut c_void; 2],
+        per_eye: bool,
         view_params: [StreamViewParams; 2],
         passthrough: Option<&PassthroughMode>,
         foveation_center_shifts: Option<[Vec2; 2]>,
     ) {
-        // if hardware_buffer is available copy stream to staging texture
-        if !hardware_buffer.is_null() {
-            self.staging_renderer.render(hardware_buffer);
+        if !hardware_buffers[0].is_null() || !hardware_buffers[1].is_null() {
+            self.staging_renderer.render(hardware_buffers, per_eye);
         }
 
         if let Some(config) = &self.foveated_encoding

@@ -58,7 +58,8 @@ const STREAMING_RECV_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_UNREAD_PACKETS: usize = 10; // Applies per stream
 const VIDEO_FRAME_METADATA_HISTORY_SIZE: usize = 128;
 
-pub type DecoderCallback = dyn FnMut(Duration, &[u8]) -> bool + Send;
+/// `eye_index` is 0 for the left eye and for a side-by-side frame, 1 for the right eye.
+pub type DecoderCallback = dyn FnMut(Duration, u8, &[u8]) -> bool + Send;
 
 #[derive(Default)]
 pub struct ConnectionContext {
@@ -296,8 +297,8 @@ fn connection_pipeline(
             #[cfg(target_os = "android")]
             crate::raise_thread_priority();
             let mut stream_corrupted = true;
-            let mut assembly_timestamp: Option<Duration> = None;
-            let mut assembly: Vec<u8> = Vec::new();
+            let mut assembly_timestamp = [None; 2];
+            let mut assembly: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
             while is_streaming(&ctx) {
                 let data = match video_receiver.recv(STREAMING_RECV_TIMEOUT) {
                     Ok(data) => data,
@@ -314,12 +315,14 @@ fn connection_pipeline(
                     return;
                 };
 
-                if let Some(pending) = assembly_timestamp
+                let eye = usize::from(header.eye_index.min(1));
+
+                if let Some(pending) = assembly_timestamp[eye]
                     && pending != header.timestamp
-                    && !assembly.is_empty()
+                    && !assembly[eye].is_empty()
                 {
-                    assembly.clear();
-                    assembly_timestamp = None;
+                    assembly[eye].clear();
+                    assembly_timestamp[eye] = None;
                     stream_corrupted = true;
                     if let Some(sender) = &mut *ctx.control_sender.lock() {
                         sender.send(&ClientControlPacket::RequestIdr).ok();
@@ -329,8 +332,8 @@ fn connection_pipeline(
 
                 if data.had_packet_loss() {
                     stream_corrupted = true;
-                    assembly.clear();
-                    assembly_timestamp = None;
+                    assembly[eye].clear();
+                    assembly_timestamp[eye] = None;
                     if let Some(sender) = &mut *ctx.control_sender.lock() {
                         sender.send(&ClientControlPacket::RequestIdr).ok();
                     }
@@ -350,21 +353,23 @@ fn connection_pipeline(
                     continue;
                 }
 
-                if assembly_timestamp != Some(header.timestamp) {
-                    assembly_timestamp = Some(header.timestamp);
-                    assembly.clear();
+                if assembly_timestamp[eye] != Some(header.timestamp) {
+                    assembly_timestamp[eye] = Some(header.timestamp);
+                    assembly[eye].clear();
                 }
-                assembly.extend_from_slice(nal);
+                assembly[eye].extend_from_slice(nal);
                 if !header.is_frame_complete {
                     continue;
                 }
 
-                if let Some(stats) = &mut *ctx.statistics_manager.lock() {
-                    stats.report_video_packet_received(header.timestamp);
-                }
+                // Both eyes carry the same pose. Recording it twice would consume the
+                // metadata entry before the compositor reads it.
+                if header.eye_index == 0 {
+                    if let Some(stats) = &mut *ctx.statistics_manager.lock() {
+                        stats.report_video_packet_received(header.timestamp);
+                    }
 
-                // Metadata must be available before the decoder can return this frame.
-                {
+                    // Metadata must be available before the decoder can return this frame.
                     let queue_mut = &mut *ctx.video_frame_metadata_queue.lock();
                     queue_mut.push_back((
                         header.timestamp,
@@ -379,13 +384,13 @@ fn connection_pipeline(
                     }
                 }
 
-                let frame = std::mem::take(&mut assembly);
-                assembly_timestamp = None;
+                let frame = std::mem::take(&mut assembly[eye]);
+                assembly_timestamp[eye] = None;
                 let submitted = ctx
                     .decoder_callback
                     .lock()
                     .as_mut()
-                    .is_some_and(|callback| callback(header.timestamp, &frame));
+                    .is_some_and(|callback| callback(header.timestamp, header.eye_index, &frame));
 
                 if !submitted {
                     stream_corrupted = true;

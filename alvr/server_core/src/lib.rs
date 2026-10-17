@@ -470,6 +470,7 @@ impl ServerCoreContext {
         foveation_center_shifts: Option<[[f32; 2]; 2]>,
         is_idr: bool,
         is_frame_complete: bool,
+        eye_index: u8,
         nal_buffer: Vec<u8>,
     ) {
         dbg_server_core!("send_video_nal");
@@ -485,7 +486,9 @@ impl ServerCoreContext {
 
         if let Some(sender) = &*self.connection_context.video_channel_sender.lock() {
             let buffer_size = nal_buffer.len();
-            let total_bytes = {
+            // The right eye is a second picture of the same frame. Counting it again
+            // would double the reported bitrate. Its bytes still go on the wire below.
+            let total_bytes = if eye_index == 0 {
                 let mut pending = PENDING_FRAME_BYTES.lock();
                 let total = match pending.as_mut() {
                     Some((pending_timestamp, bytes)) if *pending_timestamp == timestamp => {
@@ -501,6 +504,8 @@ impl ServerCoreContext {
                     *pending = None;
                 }
                 total
+            } else {
+                0
             };
 
             if is_idr {
@@ -557,6 +562,7 @@ impl ServerCoreContext {
                         foveation_center_shifts,
                         is_idr,
                         is_frame_complete,
+                        eye_index,
                     },
                     payload: nal_buffer,
                 });
@@ -574,7 +580,7 @@ impl ServerCoreContext {
                 warn!("Dropping video packet. Reason: Waiting for IDR frame");
             }
 
-            if is_frame_complete {
+            if is_frame_complete && eye_index == 0 {
                 if let Some(stats) = &mut *self.connection_context.statistics_manager.write() {
                     let encoder_latency = stats.report_frame_encoded(timestamp, total_bytes);
 

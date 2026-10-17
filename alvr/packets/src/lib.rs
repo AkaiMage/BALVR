@@ -94,6 +94,8 @@ pub struct ClientNegotiatedStreamingConfig {
     pub enable_hdr: bool,
     pub wired: bool,
     pub ext_str: String,
+    /// Each eye is its own encoded picture. False keeps the side-by-side frame.
+    pub per_eye_streams: bool,
 }
 
 impl ClientNegotiatedStreamingConfig {
@@ -255,6 +257,8 @@ pub struct VideoPacketHeader {
     /// False while more slices of this timestamp are still coming. The decoder submits the
     /// concatenated slices once, on the packet that finishes the frame.
     pub is_frame_complete: bool,
+    /// 0 is the left eye, 1 is the right eye. A side-by-side frame uses 0.
+    pub eye_index: u8,
 }
 
 #[derive(Serialize, Deserialize)]

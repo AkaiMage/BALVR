@@ -52,6 +52,7 @@ pub struct StagingRenderer {
     context: Rc<GraphicsContext>,
     program: gl::Program,
     view_idx_uloc: gl::UniformLocation,
+    per_eye_uloc: gl::UniformLocation,
     surface_texture: gl::Texture,
     framebuffers: [gl::Framebuffer; 2],
     viewport_size: IVec2,
@@ -104,12 +105,14 @@ impl StagingRenderer {
             ck!(gl.bind_framebuffer(gl::FRAMEBUFFER, None));
 
             let view_idx_uloc = ck!(gl.get_uniform_location(program, "view_idx")).unwrap();
+            let per_eye_uloc = ck!(gl.get_uniform_location(program, "per_eye")).unwrap();
 
             Self {
                 context,
                 program,
                 surface_texture,
                 view_idx_uloc,
+                per_eye_uloc,
                 framebuffers: framebuffers.try_into().unwrap(),
                 viewport_size: view_resolution.as_ivec2(),
             }
@@ -117,32 +120,66 @@ impl StagingRenderer {
     }
 
     #[allow(unused_variables)]
-    pub fn render(&self, hardware_buffer: *mut c_void) {
+    pub fn render(&self, hardware_buffers: [*mut c_void; 2], per_eye: bool) {
         let gl = &self.context.gl_context;
         self.context.make_current();
 
         unsafe {
-            self.context.render_ahardwarebuffer_using_texture(
-                hardware_buffer,
-                self.surface_texture,
-                || {
-                    ck!(gl.use_program(Some(self.program)));
-
-                    ck!(gl.viewport(0, 0, self.viewport_size.x, self.viewport_size.y));
-                    ck!(gl.disable(gl::SCISSOR_TEST));
-                    ck!(gl.disable(gl::STENCIL_TEST));
-
-                    for (i, framebuffer) in self.framebuffers.iter().enumerate() {
-                        ck!(gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, Some(*framebuffer)));
-
-                        ck!(gl.active_texture(gl::TEXTURE0));
-                        ck!(gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(self.surface_texture)));
-                        ck!(gl.bind_sampler(0, None));
-                        ck!(gl.uniform_1_i32(Some(&self.view_idx_uloc), i as i32));
-                        ck!(gl.draw_arrays(gl::TRIANGLE_STRIP, 0, 4));
+            if per_eye {
+                for eye in 0..2 {
+                    let buffer = hardware_buffers[eye];
+                    if buffer.is_null() {
+                        continue;
                     }
-                },
-            )
+                    let framebuffer = self.framebuffers[eye];
+                    self.context.render_ahardwarebuffer_using_texture(
+                        buffer,
+                        self.surface_texture,
+                        || {
+                            ck!(gl.use_program(Some(self.program)));
+                            ck!(gl.viewport(0, 0, self.viewport_size.x, self.viewport_size.y));
+                            ck!(gl.disable(gl::SCISSOR_TEST));
+                            ck!(gl.disable(gl::STENCIL_TEST));
+                            ck!(gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, Some(framebuffer)));
+                            ck!(gl.active_texture(gl::TEXTURE0));
+                            ck!(gl.bind_texture(
+                                GL_TEXTURE_EXTERNAL_OES,
+                                Some(self.surface_texture)
+                            ));
+                            ck!(gl.bind_sampler(0, None));
+                            ck!(gl.uniform_1_i32(Some(&self.view_idx_uloc), eye as i32));
+                            ck!(gl.uniform_1_i32(Some(&self.per_eye_uloc), 1));
+                            ck!(gl.draw_arrays(gl::TRIANGLE_STRIP, 0, 4));
+                        },
+                    );
+                }
+            } else if !hardware_buffers[0].is_null() {
+                self.context.render_ahardwarebuffer_using_texture(
+                    hardware_buffers[0],
+                    self.surface_texture,
+                    || {
+                        ck!(gl.use_program(Some(self.program)));
+
+                        ck!(gl.viewport(0, 0, self.viewport_size.x, self.viewport_size.y));
+                        ck!(gl.disable(gl::SCISSOR_TEST));
+                        ck!(gl.disable(gl::STENCIL_TEST));
+                        ck!(gl.uniform_1_i32(Some(&self.per_eye_uloc), 0));
+
+                        for (i, framebuffer) in self.framebuffers.iter().enumerate() {
+                            ck!(gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, Some(*framebuffer)));
+
+                            ck!(gl.active_texture(gl::TEXTURE0));
+                            ck!(gl.bind_texture(
+                                GL_TEXTURE_EXTERNAL_OES,
+                                Some(self.surface_texture)
+                            ));
+                            ck!(gl.bind_sampler(0, None));
+                            ck!(gl.uniform_1_i32(Some(&self.view_idx_uloc), i as i32));
+                            ck!(gl.draw_arrays(gl::TRIANGLE_STRIP, 0, 4));
+                        }
+                    },
+                )
+            }
         };
     }
 }

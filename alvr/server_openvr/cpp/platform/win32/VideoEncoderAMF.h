@@ -38,6 +38,9 @@ protected:
     void Passthrough(AMFDataPtr);
 
     amf::AMFComponentPtr m_amfComponentDst;
+    std::function<void(amf::AMFData*)> m_beforeSubmit;
+public:
+    void SetBeforeSubmit(std::function<void(amf::AMFData*)> before);
 };
 
 class AMFPipeline {
@@ -77,6 +80,8 @@ public:
     void Receive(AMFDataPtr data);
 
 private:
+    void PrepareCenterRoi(amf::AMFComponentPtr encoder);
+    void AttachCenterRoi(amf::AMFData* data);
     static const wchar_t* START_TIME_PROPERTY;
     static const wchar_t* FRAME_INDEX_PROPERTY;
 
@@ -116,6 +121,8 @@ private:
 
     bool m_hasQueryTimeout;
     bool m_hasPreAnalysis;
+    bool m_hasCenterRoi;
+    amf::AMFSurfacePtr m_roiSurface;
 
     bool m_sliceOutput;
     int m_slicesPerFrame;

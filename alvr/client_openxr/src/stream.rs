@@ -38,6 +38,51 @@ const DECODER_MAX_TIMEOUT_MULTIPLIER: f32 = 0.8;
 /// Keep a frame timestamp only when it is close to the current vsync. A
 /// timestamp that does not survive the OpenXR time round trip is submitted as
 /// the vsync time instead of a negative or out-of-range XrTime.
+/// A side-by-side fallback is about twice an eye wide. A real per-eye buffer matches the view.
+fn hardware_buffer_width(buffer: *mut std::ffi::c_void) -> Option<u32> {
+    #[cfg(target_os = "android")]
+    {
+        #[repr(C)]
+        struct AHardwareBufferDesc {
+            width: u32,
+            height: u32,
+            layers: u32,
+            format: u32,
+            usage: u64,
+            stride: u32,
+            rfu0: u32,
+            rfu1: u64,
+        }
+        #[link(name = "android")]
+        unsafe extern "C" {
+            fn AHardwareBuffer_describe(
+                buffer: *const std::ffi::c_void,
+                desc: *mut AHardwareBufferDesc,
+            );
+        }
+        if buffer.is_null() {
+            return None;
+        }
+        let mut desc = AHardwareBufferDesc {
+            width: 0,
+            height: 0,
+            layers: 0,
+            format: 0,
+            usage: 0,
+            stride: 0,
+            rfu0: 0,
+            rfu1: 0,
+        };
+        unsafe { AHardwareBuffer_describe(buffer, &mut desc) };
+        (desc.width > 0).then_some(desc.width)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = buffer;
+        None
+    }
+}
+
 fn presentation_time(frame_timestamp: Duration, vsync_time: Duration) -> Duration {
     let window = Duration::from_millis(500);
     let earliest = vsync_time.saturating_sub(window);
@@ -65,6 +110,7 @@ pub struct ParsedStreamConfig {
     pub decoder_options: Vec<(String, MediacodecProperty)>,
     pub interaction_sources: InteractionSourcesConfig,
     pub codec: CodecType,
+    pub per_eye_streams: bool,
 }
 
 impl ParsedStreamConfig {
@@ -95,6 +141,7 @@ impl ParsedStreamConfig {
             decoder_options: config.settings.video.mediacodec_extra_options.clone(),
             interaction_sources: InteractionSourcesConfig::new(config),
             codec: config.settings.video.preferred_codec,
+            per_eye_streams: config.negotiated_config.per_eye_streams,
         }
     }
 }
@@ -114,11 +161,11 @@ pub struct StreamContext {
     config: ParsedStreamConfig,
     target_view_resolution: UVec2,
     renderer: StreamRenderer,
-    decoder: Option<(VideoDecoderConfig, VideoDecoderSource)>,
+    decoders: [Option<(VideoDecoderConfig, VideoDecoderSource)>; 2],
     use_custom_reprojection: bool,
     // Redrawn when a new decode misses the vsync, so a dropped frame does not
-    // present an untouched swapchain image. Null until the first decode.
-    last_hardware_buffer: *mut std::ffi::c_void,
+    // present an untouched swapchain image. Null until the first decode of that eye.
+    last_hardware_buffers: [*mut std::ffi::c_void; 2],
 }
 
 impl StreamContext {
@@ -273,8 +320,8 @@ impl StreamContext {
             config,
             target_view_resolution,
             renderer,
-            decoder: None,
-            last_hardware_buffer: ptr::null_mut(),
+            decoders: [None, None],
+            last_hardware_buffers: [ptr::null_mut(); 2],
         };
 
         this.update_reference_space();
@@ -356,25 +403,49 @@ impl StreamContext {
             config_buffer: config_nal,
         };
 
-        let maybe_config = if let Some((config, _)) = &self.decoder {
-            (new_config != *config).then_some(new_config)
-        } else {
-            Some(new_config)
-        };
+        if self
+            .decoders[0]
+            .as_ref()
+            .is_some_and(|(config, _)| *config == new_config)
+        {
+            return;
+        }
 
-        if let Some(config) = maybe_config {
-            let (mut sink, source) = video_decoder::create_decoder(config.clone(), {
-                let ctx = Arc::clone(&self.core_context);
-                move |maybe_timestamp: Result<Duration>| match maybe_timestamp {
-                    Ok(timestamp) => ctx.report_frame_decoded(timestamp),
-                    Err(e) => ctx.report_fatal_decoder_error(&e.to_string()),
-                }
-            });
-            self.decoder = Some((config, source));
-            self.last_hardware_buffer = ptr::null_mut();
+        let core = Arc::clone(&self.core_context);
+        let (mut sink, source) = video_decoder::create_decoder(new_config.clone(), {
+            let ctx = Arc::clone(&core);
+            move |maybe_timestamp: Result<Duration>| match maybe_timestamp {
+                Ok(timestamp) => ctx.report_frame_decoded(timestamp),
+                Err(e) => ctx.report_fatal_decoder_error(&e.to_string()),
+            }
+        });
+        self.decoders[0] = Some((new_config.clone(), source));
+        self.last_hardware_buffers = [ptr::null_mut(); 2];
 
+        if self.config.per_eye_streams {
+            let (mut sink_right, source_right) =
+                video_decoder::create_decoder(new_config.clone(), {
+                    let ctx = Arc::clone(&core);
+                    move |maybe_timestamp: Result<Duration>| {
+                        if let Err(e) = maybe_timestamp {
+                            ctx.report_fatal_decoder_error(&e.to_string());
+                        }
+                    }
+                });
+            self.decoders[1] = Some((new_config, source_right));
             self.core_context.set_decoder_input_callback(Box::new(
-                move |timestamp, buffer| -> bool { sink.push_nal(timestamp, buffer) },
+                move |timestamp, eye_index, buffer| {
+                    if eye_index == 0 {
+                        sink.push_nal(timestamp, buffer)
+                    } else {
+                        sink_right.push_nal(timestamp, buffer)
+                    }
+                },
+            ));
+        } else {
+            self.decoders[1] = None;
+            self.core_context.set_decoder_input_callback(Box::new(
+                move |timestamp, _eye_index, buffer| sink.push_nal(timestamp, buffer),
             ));
         }
     }
@@ -418,31 +489,63 @@ impl StreamContext {
             + Duration::from_secs_f32(
                 frame_interval.as_secs_f32() * DECODER_MAX_TIMEOUT_MULTIPLIER,
             );
-        let frame_result = self.decoder.as_mut().and_then(|(_, source)| {
-            source.wait_frame(frame_poll_deadline.saturating_duration_since(Instant::now()))
-        });
-
-        let (timestamp, frame_metadata, buffer_ptr) =
-            if let Some((timestamp, buffer_ptr)) = frame_result {
-                if let Some(metadata) = self.core_context.report_compositor_start(timestamp) {
-                    self.last_good_video_frame_metadata = VideoFrameMetadata {
-                        foveation_center_shifts: metadata
-                            .foveation_center_shifts
-                            .or(self.last_good_video_frame_metadata.foveation_center_shifts),
-                        ..metadata
-                    };
+        let mut decoded_timestamp = None;
+        if self.config.per_eye_streams && self.decoders.iter().any(|decoder| decoder.is_some()) {
+            let mut fresh = [false; 2];
+            while Instant::now() < frame_poll_deadline {
+                for eye in 0..2 {
+                    // dequeue_frame invalidates the buffer returned by the previous call.
+                    if fresh[eye] || self.decoders[eye].is_none() {
+                        continue;
+                    }
+                    let frame = self.decoders[eye]
+                        .as_mut()
+                        .and_then(|(_, source)| source.get_frame());
+                    if let Some((timestamp, buffer_ptr)) = frame {
+                        self.last_hardware_buffers[eye] = buffer_ptr;
+                        decoded_timestamp = Some(timestamp);
+                        fresh[eye] = true;
+                    }
                 }
+                if (0..2).all(|eye| fresh[eye] || self.decoders[eye].is_none()) {
+                    break;
+                }
+                thread::sleep(Duration::from_micros(500));
+            }
+        } else if let Some((timestamp, buffer_ptr)) = self.decoders[0].as_mut().and_then(
+            |(_, source)| {
+                source.wait_frame(frame_poll_deadline.saturating_duration_since(Instant::now()))
+            },
+        ) {
+            self.last_hardware_buffers[0] = buffer_ptr;
+            decoded_timestamp = Some(timestamp);
+        }
 
-                // Keep displaying new images even when their metadata is unavailable.
-                self.last_hardware_buffer = buffer_ptr;
-                (timestamp, self.last_good_video_frame_metadata, buffer_ptr)
-            } else {
-                (
-                    vsync_time,
-                    self.last_good_video_frame_metadata,
-                    self.last_hardware_buffer,
-                )
+        let timestamp = decoded_timestamp.unwrap_or(vsync_time);
+        if let Some(decoded_timestamp) = decoded_timestamp
+            && let Some(metadata) = self.core_context.report_compositor_start(decoded_timestamp)
+        {
+            self.last_good_video_frame_metadata = VideoFrameMetadata {
+                foveation_center_shifts: metadata
+                    .foveation_center_shifts
+                    .or(self.last_good_video_frame_metadata.foveation_center_shifts),
+                ..metadata
             };
+        }
+        let frame_metadata = self.last_good_video_frame_metadata;
+        let mut per_eye = self.config.per_eye_streams;
+        // Per-eye init can fail and fall back to one side-by-side picture on eye 0.
+        if per_eye
+            && let Some(width) = hardware_buffer_width(self.last_hardware_buffers[0])
+            && width >= self.config.view_resolution.x.saturating_mul(3) / 2
+        {
+            per_eye = false;
+        }
+        let hardware_buffers = if per_eye {
+            self.last_hardware_buffers
+        } else {
+            [self.last_hardware_buffers[0], ptr::null_mut()]
+        };
         let view_params = frame_metadata.view_params;
 
         let left_swapchain_idx = graphics::acquire_swapchain_image(&mut self.swapchains[0])?;
@@ -500,7 +603,8 @@ impl StreamContext {
         }
 
         self.renderer.render(
-            buffer_ptr,
+            hardware_buffers,
+            per_eye,
             [
                 StreamViewParams {
                     swapchain_index: left_swapchain_idx,
@@ -524,7 +628,7 @@ impl StreamContext {
         left_release?;
         right_release?;
 
-        if !buffer_ptr.is_null()
+        if hardware_buffers.iter().any(|buffer| !buffer.is_null())
             && let Some(xr_now) = crate::xr_runtime_now(self.xr_session.instance())
         {
             self.core_context.report_submit(

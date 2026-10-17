@@ -17,6 +17,14 @@ public:
         bool insertIDR
     ) = 0;
 
+    void SetEyeIndex(int eye) { m_eyeIndex = eye; }
+
+    void SetSideBySide(bool sideBySide) { m_sideBySide = sideBySide; }
+
+    int EyeIndex() const { return m_eyeIndex; }
+
+    bool SideBySide() const { return m_sideBySide; }
+
     // The encode thread and the compositor share one immediate D3D11 context.
     // An encoder that still has GPU work after its last context call can release
     // the context early so the next frame is composited during that work.
@@ -34,4 +42,6 @@ protected:
 
 private:
     std::function<void()> m_contextReleased;
+    int m_eyeIndex = 0;
+    bool m_sideBySide = false;
 };

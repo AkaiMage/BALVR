@@ -203,6 +203,9 @@ struct FfiAmfSettings {
     long long av1MaxQIndexInterB;
     long long av1QIndexInterB;
     bool enableAdaptiveFilter;
+    bool centerBitratePriority;
+    long long h264PlusMbps;
+    long long hevcPlusMbps;
 };
 
 struct Settings {
@@ -317,7 +320,8 @@ extern "C" void VideoSend(
     unsigned char* buf,
     int len,
     bool isIdr,
-    bool isFrameComplete
+    bool isFrameComplete,
+    unsigned char eyeIndex
 );
 extern "C" void
 HapticsSend(unsigned long long path, float duration_s, float frequency, float amplitude);
@@ -393,7 +397,8 @@ void ParseFrameNals(
     int len,
     unsigned long long targetTimestampNs,
     bool isIdr,
-    bool isFrameComplete
+    bool isFrameComplete,
+    int eyeIndex
 );
 
 // CrashHandler.cpp

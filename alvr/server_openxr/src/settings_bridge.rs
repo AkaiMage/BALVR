@@ -96,6 +96,9 @@ fn ffi_amf_settings(amf: &alvr_session::AmfConfig) -> bindings::FfiAmfSettings {
         av1MaxQIndexInterB: av1.max_q_index_inter_b,
         av1QIndexInterB: av1.q_index_inter_b,
         enableAdaptiveFilter: amf.enable_adaptive_filter,
+        centerBitratePriority: amf.center_bitrate_priority,
+        h264PlusMbps: amf.h264_plus_mbps,
+        hevcPlusMbps: amf.hevc_plus_mbps,
     }
 }
 
