@@ -362,6 +362,10 @@ fn connection_pipeline(
                     continue;
                 }
 
+                if let Some(stats) = &mut *ctx.statistics_manager.lock() {
+                    stats.report_eye_frame_received(header.timestamp, eye, assembly[eye].len());
+                }
+
                 // Both eyes carry the same pose. Recording it twice would consume the
                 // metadata entry before the compositor reads it.
                 if header.eye_index == 0 {

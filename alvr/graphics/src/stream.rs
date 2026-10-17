@@ -57,6 +57,7 @@ pub struct StreamRenderer {
     foveated_encoding: Option<AlvrFoveatedEncodingParams>,
     foveation_buffer: Buffer,
     last_foveation_center_shifts: Cell<Option<[Vec2; 2]>>,
+    has_staged_frame: Cell<bool>,
 }
 
 impl StreamRenderer {
@@ -216,8 +217,40 @@ impl StreamRenderer {
 
         let mut view_objects = vec![];
         let mut staging_textures_gl = vec![];
+        let mut staging_init_encoder = device.create_command_encoder(&Default::default());
         for target_swapchain in &swapchain_textures {
-            let staging_texture = super::create_texture(device, staging_resolution, target_format);
+            let staging_texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: staging_resolution.x,
+                    height: staging_resolution.y,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: target_format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            let staging_view = staging_texture.create_view(&TextureViewDescriptor::default());
+            // Initialize through wgpu once, before raw GLES uploads. Otherwise its first
+            // sampling operation lazily zeroes the texture and erases the first stereo pair.
+            {
+                let _clear_pass = staging_init_encoder.begin_render_pass(&RenderPassDescriptor {
+                    label: Some("initialize stream staging"),
+                    color_attachments: &[Some(RenderPassColorAttachment {
+                        view: &staging_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: LoadOp::Clear(Color::BLACK),
+                            store: StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+            }
 
             let bind_group = device.create_bind_group(&BindGroupDescriptor {
                 label: None,
@@ -225,9 +258,7 @@ impl StreamRenderer {
                 entries: &[
                     BindGroupEntry {
                         binding: 0,
-                        resource: BindingResource::TextureView(
-                            &staging_texture.create_view(&TextureViewDescriptor::default()),
-                        ),
+                        resource: BindingResource::TextureView(&staging_view),
                     },
                     BindGroupEntry {
                         binding: 1,
@@ -266,6 +297,9 @@ impl StreamRenderer {
                 staging_textures_gl.push(staging_texture_gl);
             }
         }
+        context
+            .queue
+            .submit(iter::once(staging_init_encoder.finish()));
 
         let staging_renderer = StagingRenderer::new(
             Rc::clone(&context),
@@ -282,10 +316,23 @@ impl StreamRenderer {
             foveated_encoding,
             foveation_buffer,
             last_foveation_center_shifts: Cell::new(None),
+            has_staged_frame: Cell::new(false),
         }
     }
 
+    /// Hide the staged stereo image until the next complete frame is uploaded.
+    ///
+    /// This only invalidates availability; it does not allocate or clear staging textures.
+    /// Subsequent renders clear both output views black until a complete frame arrives.
+    pub fn reset_frame(&self) {
+        self.has_staged_frame.set(false);
+    }
+
     /// Runtime foveation centers must already be encoder-aligned. `None` uses the negotiated centers.
+    /// Only complete stereo input is staged: both buffers for `per_eye`, or buffer 0 otherwise.
+    /// Partial input and `[null; 2]` reuse the previous complete image without another upload.
+    /// Repeated input must retain that image's input poses and foveation metadata.
+    /// Until a complete image is staged (including after `reset_frame`), both views are black.
     ///
     /// # Safety
     /// Each non-null entry of `hardware_buffers` must point at an ANativeWindowBuffer.
@@ -298,8 +345,9 @@ impl StreamRenderer {
         passthrough: Option<&PassthroughMode>,
         foveation_center_shifts: Option<[Vec2; 2]>,
     ) {
-        if !hardware_buffers[0].is_null() || !hardware_buffers[1].is_null() {
+        if !hardware_buffers[0].is_null() && (!per_eye || !hardware_buffers[1].is_null()) {
             self.staging_renderer.render(hardware_buffers, per_eye);
+            self.has_staged_frame.set(true);
         }
 
         if let Some(config) = &self.foveated_encoding
@@ -336,6 +384,10 @@ impl StreamRenderer {
                 })],
                 ..Default::default()
             });
+
+            if !self.has_staged_frame.get() {
+                continue;
+            }
 
             let input_fov = view_params.input_view_params.fov;
 

@@ -38,6 +38,7 @@ use std::{
 use storage::Config;
 
 pub use logging_backend::init_logging;
+pub use statistics::EyeSkew;
 
 /// Ask the scheduler to run this thread ahead of ordinary app work.
 /// Decode and video receive sit on the motion-to-photon path.
@@ -311,6 +312,23 @@ impl ClientCoreContext {
         }
     }
 
+    /// Per-eye streams: record when this eye's picture finished decoding.
+    pub fn report_eye_frame_decoded(&self, timestamp: Duration, eye: usize) {
+        if let Some(stats) = &mut *self.connection_context.statistics_manager.lock() {
+            stats.report_eye_frame_decoded(timestamp, eye);
+        }
+    }
+
+    /// Per-eye streams: how much later the right eye's picture of this frame arrived and
+    /// decoded than the left eye's. None until both are decoded.
+    pub fn eye_skew(&self, timestamp: Duration) -> Option<EyeSkew> {
+        self.connection_context
+            .statistics_manager
+            .lock()
+            .as_ref()?
+            .eye_skew(timestamp)
+    }
+
     pub fn report_fatal_decoder_error(&self, error: &str) {
         error!("Fatal decoder error, restarting connection: {error}");
 
@@ -327,6 +345,11 @@ impl ClientCoreContext {
             stats.report_compositor_start(timestamp);
         }
 
+        self.video_frame_metadata(timestamp)
+    }
+
+    /// Returns the metadata the server sent with the frame at `timestamp`, if it is still queued.
+    pub fn video_frame_metadata(&self, timestamp: Duration) -> Option<VideoFrameMetadata> {
         self.connection_context
             .video_frame_metadata_queue
             .lock()

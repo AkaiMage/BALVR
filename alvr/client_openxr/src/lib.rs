@@ -1,5 +1,6 @@
 mod c_api;
 mod extra_extensions;
+mod frame_pairing;
 mod graphics;
 mod interaction;
 mod lobby;

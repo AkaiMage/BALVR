@@ -1,4 +1,5 @@
 use crate::{
+    frame_pairing::StereoFrameGate,
     graphics::{self, ProjectionLayerAlphaConfig, ProjectionLayerBuilder},
     interaction::{self, InteractionContext, InteractionSourcesConfig},
 };
@@ -12,7 +13,9 @@ use alvr_common::{
     anyhow::{Result, anyhow},
     error,
     glam::{UVec2, Vec2},
+    info,
     parking_lot::RwLock,
+    warn,
 };
 use alvr_graphics::{GraphicsContext, StreamRenderer, StreamViewParams};
 use alvr_packets::{ClientStreamConfig, RealTimeConfig, TrackingData};
@@ -34,11 +37,121 @@ use std::{
 };
 
 const DECODER_MAX_TIMEOUT_MULTIPLIER: f32 = 0.8;
+const PER_EYE_REPORT_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Keep a frame timestamp only when it is close to the current vsync. A
-/// timestamp that does not survive the OpenXR time round trip is submitted as
-/// the vsync time instead of a negative or out-of-range XrTime.
-/// A side-by-side fallback is about twice an eye wide. A real per-eye buffer matches the view.
+/// Counts complete stereo updates, repeats, and candidates withheld from presentation.
+/// Network/decode skew is measured on committed pairs, never on independently displayed eyes.
+struct PerEyeReport {
+    start: Instant,
+    frames: u32,
+    updated: u32,
+    repeated: u32,
+    waiting: u32,
+    withheld: u32,
+    last_skew_timestamp: Option<Duration>,
+    skew_frames: u32,
+    received_sum: f32,
+    received_max: f32,
+    decoded_sum: f32,
+    decoded_max: f32,
+    bytes_sum: [usize; 2],
+    bytes_max: [usize; 2],
+}
+
+impl PerEyeReport {
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            frames: 0,
+            updated: 0,
+            repeated: 0,
+            waiting: 0,
+            withheld: 0,
+            last_skew_timestamp: None,
+            skew_frames: 0,
+            received_sum: 0.0,
+            received_max: f32::MIN,
+            decoded_sum: 0.0,
+            decoded_max: f32::MIN,
+            bytes_sum: [0; 2],
+            bytes_max: [0; 2],
+        }
+    }
+
+    fn record(
+        &mut self,
+        core: &ClientCoreContext,
+        timestamp: Option<Duration>,
+        updated: bool,
+        withheld: bool,
+    ) {
+        self.frames += 1;
+        if timestamp.is_none() {
+            self.waiting += 1;
+        } else if updated {
+            self.updated += 1;
+        } else {
+            self.repeated += 1;
+        }
+        self.withheld += u32::from(withheld);
+
+        if let Some(timestamp) = timestamp
+            && self.last_skew_timestamp != Some(timestamp)
+            && let Some(skew) = core.eye_skew(timestamp)
+        {
+            self.last_skew_timestamp = Some(timestamp);
+            self.skew_frames += 1;
+            self.received_sum += skew.received;
+            self.received_max = self.received_max.max(skew.received);
+            self.decoded_sum += skew.decoded;
+            self.decoded_max = self.decoded_max.max(skew.decoded);
+            for eye in 0..2 {
+                self.bytes_sum[eye] += skew.bytes[eye];
+                self.bytes_max[eye] = self.bytes_max[eye].max(skew.bytes[eye]);
+            }
+        }
+
+        let elapsed = self.start.elapsed();
+        if elapsed < PER_EYE_REPORT_INTERVAL {
+            return;
+        }
+        let mut message = format!(
+            "Stereo presentation over {:.0} s: {} refreshes, {} new matched pairs, {} repeated \
+            pairs, {} waiting for first pair; mismatched candidates withheld on {} refreshes.",
+            elapsed.as_secs_f32(),
+            self.frames,
+            self.updated,
+            self.repeated,
+            self.waiting,
+            self.withheld,
+        );
+        if self.skew_frames > 0 {
+            let count = self.skew_frames as f32;
+            let kb = |bytes: usize| bytes as f32 / 1000.0;
+            message += &format!(
+                " Right eye arrived {:.1} ms after the left on average (worst {:.1} ms) and \
+                finished decoding {:.1} ms after it (worst {:.1} ms). Frames averaged {:.0} KB \
+                left and {:.0} KB right (largest {:.0} KB and {:.0} KB).",
+                self.received_sum / count * 1000.0,
+                self.received_max * 1000.0,
+                self.decoded_sum / count * 1000.0,
+                self.decoded_max * 1000.0,
+                kb(self.bytes_sum[0]) / count,
+                kb(self.bytes_sum[1]) / count,
+                kb(self.bytes_max[0]),
+                kb(self.bytes_max[1]),
+            );
+        }
+        if self.withheld > 0 || self.waiting > 0 {
+            warn!("{message}");
+        } else {
+            info!("{message}");
+        }
+        *self = Self::new();
+    }
+}
+
+/// Width in pixels of a decoded hardware buffer.
 fn hardware_buffer_width(buffer: *mut std::ffi::c_void) -> Option<u32> {
     #[cfg(target_os = "android")]
     {
@@ -83,6 +196,9 @@ fn hardware_buffer_width(buffer: *mut std::ffi::c_void) -> Option<u32> {
     }
 }
 
+/// Keep a frame timestamp only when it is close to the current vsync. A
+/// timestamp that does not survive the OpenXR time round trip is submitted as
+/// the vsync time instead of a negative or out-of-range XrTime.
 fn presentation_time(frame_timestamp: Duration, vsync_time: Duration) -> Duration {
     let window = Duration::from_millis(500);
     let earliest = vsync_time.saturating_sub(window);
@@ -163,9 +279,9 @@ pub struct StreamContext {
     renderer: StreamRenderer,
     decoders: [Option<(VideoDecoderConfig, VideoDecoderSource)>; 2],
     use_custom_reprojection: bool,
-    // Redrawn when a new decode misses the vsync, so a dropped frame does not
-    // present an untouched swapchain image. Null until the first decode of that eye.
-    last_hardware_buffers: [*mut std::ffi::c_void; 2],
+    // Decoder candidates may differ; only complete pairs reach the persistent GPU staging image.
+    frame_gate: StereoFrameGate,
+    per_eye_report: PerEyeReport,
 }
 
 impl StreamContext {
@@ -302,6 +418,7 @@ impl StreamContext {
                 .map_err(|error| anyhow!("{error:?}"))?,
         );
 
+        let frame_gate = StereoFrameGate::new(config.per_eye_streams);
         let mut this = StreamContext {
             use_custom_reprojection: core_ctx.platform().is_yvr(),
             core_context: core_ctx,
@@ -321,7 +438,8 @@ impl StreamContext {
             target_view_resolution,
             renderer,
             decoders: [None, None],
-            last_hardware_buffers: [ptr::null_mut(); 2],
+            frame_gate,
+            per_eye_report: PerEyeReport::new(),
         };
 
         this.update_reference_space();
@@ -403,8 +521,7 @@ impl StreamContext {
             config_buffer: config_nal,
         };
 
-        if self
-            .decoders[0]
+        if self.decoders[0]
             .as_ref()
             .is_some_and(|(config, _)| *config == new_config)
         {
@@ -415,21 +532,29 @@ impl StreamContext {
         let (mut sink, source) = video_decoder::create_decoder(new_config.clone(), {
             let ctx = Arc::clone(&core);
             move |maybe_timestamp: Result<Duration>| match maybe_timestamp {
-                Ok(timestamp) => ctx.report_frame_decoded(timestamp),
+                Ok(timestamp) => {
+                    ctx.report_frame_decoded(timestamp);
+                    ctx.report_eye_frame_decoded(timestamp, 0);
+                }
                 Err(e) => ctx.report_fatal_decoder_error(&e.to_string()),
             }
         });
         self.decoders[0] = Some((new_config.clone(), source));
-        self.last_hardware_buffers = [ptr::null_mut(); 2];
+        self.frame_gate = StereoFrameGate::new(self.config.per_eye_streams);
+        self.renderer.reset_frame();
+        self.last_good_video_frame_metadata = VideoFrameMetadata {
+            view_params: [ViewParams::DUMMY; 2],
+            foveation_center_shifts: None,
+        };
+        self.per_eye_report = PerEyeReport::new();
 
         if self.config.per_eye_streams {
             let (mut sink_right, source_right) =
                 video_decoder::create_decoder(new_config.clone(), {
                     let ctx = Arc::clone(&core);
-                    move |maybe_timestamp: Result<Duration>| {
-                        if let Err(e) = maybe_timestamp {
-                            ctx.report_fatal_decoder_error(&e.to_string());
-                        }
+                    move |maybe_timestamp: Result<Duration>| match maybe_timestamp {
+                        Ok(timestamp) => ctx.report_eye_frame_decoded(timestamp, 1),
+                        Err(e) => ctx.report_fatal_decoder_error(&e.to_string()),
                     }
                 });
             self.decoders[1] = Some((new_config, source_right));
@@ -479,6 +604,18 @@ impl StreamContext {
         }
     }
 
+    /// The server falls back to one side-by-side picture on eye 0 when it cannot encode each
+    /// eye separately. That picture is about twice as wide as one eye's.
+    fn is_side_by_side(&self, buffer: *mut std::ffi::c_void) -> bool {
+        let eye_width = self
+            .config
+            .foveated_encoding_config
+            .map_or(self.config.view_resolution.x, |config| {
+                config.encoded_view_resolution[0]
+            });
+        hardware_buffer_width(buffer).is_some_and(|width| width >= eye_width.saturating_mul(3) / 2)
+    }
+
     pub fn render(
         &mut self,
         frame_interval: Duration,
@@ -489,64 +626,75 @@ impl StreamContext {
             + Duration::from_secs_f32(
                 frame_interval.as_secs_f32() * DECODER_MAX_TIMEOUT_MULTIPLIER,
             );
-        let mut decoded_timestamp = None;
-        if self.config.per_eye_streams && self.decoders.iter().any(|decoder| decoder.is_some()) {
-            let mut fresh = [false; 2];
-            while Instant::now() < frame_poll_deadline {
-                for eye in 0..2 {
-                    // dequeue_frame invalidates the buffer returned by the previous call.
-                    if fresh[eye] || self.decoders[eye].is_none() {
-                        continue;
-                    }
-                    let frame = self.decoders[eye]
-                        .as_mut()
-                        .and_then(|(_, source)| source.get_frame());
-                    if let Some((timestamp, buffer_ptr)) = frame {
-                        self.last_hardware_buffers[eye] = buffer_ptr;
-                        decoded_timestamp = Some(timestamp);
-                        fresh[eye] = true;
-                    }
-                }
-                if (0..2).all(|eye| fresh[eye] || self.decoders[eye].is_none()) {
+        let mut next_frame = None;
+        loop {
+            // A pair completed at the deadline (or retained after an XR acquisition failure)
+            // is still usable. Check readiness before checking whether more polling is allowed.
+            if let Some(frame) = self.frame_gate.ready() {
+                if let Some(metadata) = self.core_context.video_frame_metadata(frame.timestamp) {
+                    next_frame = Some((frame, metadata));
                     break;
                 }
-                thread::sleep(Duration::from_micros(500));
+                // Never unpack a new image with another frame's gaze centers or pose.
+                self.frame_gate.discard_pending();
             }
-        } else if let Some((timestamp, buffer_ptr)) = self.decoders[0].as_mut().and_then(
-            |(_, source)| {
-                source.wait_frame(frame_poll_deadline.saturating_duration_since(Instant::now()))
-            },
-        ) {
-            self.last_hardware_buffers[0] = buffer_ptr;
-            decoded_timestamp = Some(timestamp);
+            if Instant::now() >= frame_poll_deadline || self.decoders.iter().all(Option::is_none) {
+                break;
+            }
+
+            let mut progressed = false;
+            for eye in 0..2 {
+                if !self.frame_gate.needs_frame(eye) {
+                    continue;
+                }
+                let per_eye = self.frame_gate.per_eye();
+                let frame = self.decoders[eye].as_mut().and_then(|(_, source)| {
+                    if per_eye {
+                        source.get_frame()
+                    } else {
+                        source.wait_frame(
+                            frame_poll_deadline.saturating_duration_since(Instant::now()),
+                        )
+                    }
+                });
+                if let Some((timestamp, buffer)) = frame {
+                    self.frame_gate.push(eye, timestamp, buffer);
+                    if eye == 0 && per_eye && self.is_side_by_side(buffer) {
+                        // A side-by-side picture already contains both eyes; the right decoder
+                        // is unused in the server's fallback mode.
+                        self.frame_gate.use_side_by_side();
+                    }
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                thread::sleep(
+                    frame_poll_deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_micros(500)),
+                );
+            }
         }
 
-        let timestamp = decoded_timestamp.unwrap_or(vsync_time);
-        if let Some(decoded_timestamp) = decoded_timestamp
-            && let Some(metadata) = self.core_context.report_compositor_start(decoded_timestamp)
-        {
-            self.last_good_video_frame_metadata = VideoFrameMetadata {
-                foveation_center_shifts: metadata
-                    .foveation_center_shifts
-                    .or(self.last_good_video_frame_metadata.foveation_center_shifts),
-                ..metadata
-            };
-        }
-        let frame_metadata = self.last_good_video_frame_metadata;
-        let mut per_eye = self.config.per_eye_streams;
-        // Per-eye init can fail and fall back to one side-by-side picture on eye 0.
-        if per_eye
-            && let Some(width) = hardware_buffer_width(self.last_hardware_buffers[0])
-            && width >= self.config.view_resolution.x.saturating_mul(3) / 2
-        {
-            per_eye = false;
-        }
-        let hardware_buffers = if per_eye {
-            self.last_hardware_buffers
-        } else {
-            [self.last_hardware_buffers[0], ptr::null_mut()]
-        };
+        let timestamp = next_frame
+            .map(|(frame, _)| frame.timestamp)
+            .or(self.frame_gate.presented())
+            .unwrap_or(vsync_time);
+        let frame_metadata =
+            next_frame.map_or(self.last_good_video_frame_metadata, |(_, metadata)| {
+                VideoFrameMetadata {
+                    foveation_center_shifts: metadata
+                        .foveation_center_shifts
+                        .or(self.last_good_video_frame_metadata.foveation_center_shifts),
+                    ..metadata
+                }
+            });
+        // Null means reproject the retained GPU image. Never redraw a borrowed decoder buffer:
+        // dequeuing either candidate may already have released the previous decoder image.
+        let hardware_buffers = next_frame.map_or([ptr::null_mut(); 2], |(frame, _)| frame.buffers);
+        let per_eye = next_frame.map_or(self.frame_gate.per_eye(), |(frame, _)| frame.per_eye);
         let view_params = frame_metadata.view_params;
+        let foveation_center_shifts = frame_metadata.foveation_center_shifts;
 
         let left_swapchain_idx = graphics::acquire_swapchain_image(&mut self.swapchains[0])?;
         let right_swapchain_idx = match graphics::acquire_swapchain_image(&mut self.swapchains[1]) {
@@ -580,9 +728,13 @@ impl StreamContext {
         // altered FoVs based on settings and view conversions done for canting.
         let input_view_params = view_params;
         let mut output_view_params = input_view_params;
-        // A frame timestamp far from this vsync becomes a negative or out-of-range
-        // XrTime after the Duration round trip. Present at the vsync instead.
-        let mut openxr_display_time = presentation_time(timestamp, vsync_time);
+        // Reproject a retained pair at the current vsync, not its old presentation time.
+        // New frame timestamps outside the valid XrTime range also fall back to vsync.
+        let mut openxr_display_time = if next_frame.is_some() {
+            presentation_time(timestamp, vsync_time)
+        } else {
+            vsync_time
+        };
 
         // (shinyquagsire23) I don't entirely trust runtimes to implement CompositionLayerProjectionView
         // correctly, but if we do trust them, avoid doing rotation ourselves. Otherwise, rerender.
@@ -602,6 +754,9 @@ impl StreamContext {
             openxr_display_time = vsync_time;
         }
 
+        if next_frame.is_some() {
+            self.core_context.report_compositor_start(timestamp);
+        }
         self.renderer.render(
             hardware_buffers,
             per_eye,
@@ -618,17 +773,27 @@ impl StreamContext {
                 },
             ],
             self.config.passthrough.as_ref(),
-            frame_metadata
-                .foveation_center_shifts
-                .map(|centers| centers.map(Vec2::from_array)),
+            foveation_center_shifts.map(|centers| centers.map(Vec2::from_array)),
         );
+        if next_frame.is_some() {
+            self.frame_gate.commit();
+            self.last_good_video_frame_metadata = frame_metadata;
+        }
+        if per_eye {
+            self.per_eye_report.record(
+                &self.core_context,
+                self.frame_gate.presented(),
+                next_frame.is_some(),
+                self.frame_gate.has_unpaired_candidate(),
+            );
+        }
 
         let left_release = self.swapchains[0].release_image();
         let right_release = self.swapchains[1].release_image();
         left_release?;
         right_release?;
 
-        if hardware_buffers.iter().any(|buffer| !buffer.is_null())
+        if next_frame.is_some()
             && let Some(xr_now) = crate::xr_runtime_now(self.xr_session.instance())
         {
             self.core_context.report_submit(
