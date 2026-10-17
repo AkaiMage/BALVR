@@ -2731,7 +2731,7 @@ pub fn session_settings_default() -> SettingsDefault {
                     force_enable: false,
                     center_size: ArrayDefault {
                         gui_collapsed: false,
-                        content: [0.45, 0.4],
+                        content: [0.25, 0.25],
                     },
                     center_shift: ArrayDefault {
                         gui_collapsed: false,
