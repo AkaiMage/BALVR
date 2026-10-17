@@ -1,7 +1,9 @@
 #version 300 es
 #extension GL_OES_EGL_image_external_essl3 : enable
 
-precision mediump float;
+// mediump may be fp16 (Adreno): across a 1120 texel wide picture it rounds uv by up to about a
+// quarter texel, and the linear sampler then blends neighbors into the 1:1 copy.
+precision highp float;
 
 uniform samplerExternalOES tex;
 
