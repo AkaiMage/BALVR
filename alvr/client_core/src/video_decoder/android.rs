@@ -1,4 +1,4 @@
-use super::VideoDecoderConfig;
+use super::{VideoDecoderConfig, image_queue::ImageQueue};
 use alvr_common::{
     RelaxedAtomic, ToAny,
     anyhow::{Context, Result, anyhow, bail},
@@ -18,7 +18,6 @@ use ndk::{
     },
 };
 use std::{
-    collections::VecDeque,
     ffi::c_void,
     ops::Deref,
     ptr,
@@ -81,15 +80,24 @@ impl VideoDecoderSink {
 struct QueuedImage {
     timestamp: Duration,
     image: Image,
-    in_use: bool,
 }
 unsafe impl Send for QueuedImage {}
+
+const MAX_BUFFERING_FRAMES: usize = 10;
+
+struct DecoderImages {
+    queue: ImageQueue<QueuedImage>,
+    // A stopped decoder may still have an image borrowed by the source. Keep its reader alive
+    // until source teardown, and drop queued images before the reader.
+    retired_reader: Option<FakeThreadSafe<ImageReader>>,
+    source_alive: bool,
+}
 
 // Access the image queue synchronously.
 pub struct VideoDecoderSource {
     running: Arc<RelaxedAtomic>,
     dequeue_thread: Option<JoinHandle<()>>,
-    image_queue: Arc<Mutex<VecDeque<QueuedImage>>>,
+    image_queue: Arc<Mutex<DecoderImages>>,
     config: VideoDecoderConfig,
     buffering_running_average: f32,
 }
@@ -97,29 +105,24 @@ pub struct VideoDecoderSource {
 unsafe impl Send for VideoDecoderSource {}
 
 impl VideoDecoderSource {
-    // The application MUST finish using the returned buffer before calling this function again
+    // The returned buffer stays valid until a later call returns a newer one.
     pub fn dequeue_frame(&mut self) -> Option<(Duration, *mut c_void)> {
-        let mut image_queue_lock = self.image_queue.lock();
+        let mut images = self.image_queue.lock();
+        let image_queue = &mut images.queue;
 
-        if let Some(queued_image) = image_queue_lock.front()
-            && queued_image.in_use
-        {
-            // image is released and ready to be reused by the decoder
-            image_queue_lock.pop_front();
+        if image_queue.has_held_image() && image_queue.pending_len() == 0 {
+            return None;
         }
 
         // use running average to give more weight to recent samples
         self.buffering_running_average = self.buffering_running_average
             * self.config.buffering_history_weight
-            + image_queue_lock.len() as f32 * (1. - self.config.buffering_history_weight);
-        if self.buffering_running_average > self.config.max_buffering_frames as f32 {
-            image_queue_lock.pop_front();
-        }
+            + image_queue.pending_len() as f32 * (1. - self.config.buffering_history_weight);
+        let discard_oldest =
+            self.buffering_running_average > self.config.max_buffering_frames as f32;
 
-        if let Some(queued_image) = image_queue_lock.front_mut() {
-            queued_image.in_use = true;
-
-            Some((
+        image_queue.dequeue(discard_oldest).map(|queued_image| {
+            (
                 queued_image.timestamp,
                 queued_image
                     .image
@@ -127,12 +130,8 @@ impl VideoDecoderSource {
                     .unwrap()
                     .as_ptr()
                     .cast(),
-            ))
-        } else {
-            // TODO: add back when implementing proper phase sync
-            //warn!("Video frame queue underflow!");
-            None
-        }
+            )
+        })
     }
 }
 
@@ -145,6 +144,15 @@ impl Drop for VideoDecoderSource {
         if let Some(thread) = self.dequeue_thread.take() {
             alvr_common::join_or_detach(thread, Duration::from_secs(2), "media codec dequeue");
         }
+
+        let retired_reader = {
+            let mut images = self.image_queue.lock();
+            images.source_alive = false;
+            images.queue.release_all();
+            images.retired_reader.take()
+        };
+        // Reader destruction may wait for a callback, so never hold the callback's queue lock.
+        drop(retired_reader);
     }
 }
 
@@ -193,8 +201,7 @@ fn decoder_setup(
     Ok(decoder)
 }
 
-// Since we leak the ImageReader, and we pass frame_result_callback to it which contains a reference
-// to ClientCoreContext, to avoid circular references we need to use a Weak reference.
+// The reader listener must not keep either the client context or its own queue alive.
 fn decoder_lifecycle(
     config: VideoDecoderConfig,
     csd_0: Vec<u8>,
@@ -202,20 +209,23 @@ fn decoder_lifecycle(
     running: Arc<RelaxedAtomic>,
     decoder_sink: Arc<Mutex<Option<SharedMediaCodec>>>,
     decoder_ready_notifier: Arc<Condvar>,
-    image_queue: Arc<Mutex<VecDeque<QueuedImage>>>,
+    image_queue: Arc<Mutex<DecoderImages>>,
     image_reader: &mut ImageReader,
 ) -> Result<()> {
-    // 2x: keep the target buffering in the middle of the max amount of queuable frames
-    let available_buffering_frames = (2. * config.max_buffering_frames).ceil() as usize;
-
     image_reader.set_image_listener(Box::new({
-        let image_queue = Arc::clone(&image_queue);
+        let image_queue = Arc::downgrade(&image_queue);
         move |image_reader| {
-            let mut image_queue_lock = image_queue.lock();
+            let Some(image_queue) = image_queue.upgrade() else {
+                return;
+            };
+            let mut images = image_queue.lock();
+            if !images.source_alive {
+                return;
+            }
+            let image_queue = &mut images.queue;
 
-            if image_queue_lock.len() > available_buffering_frames {
+            if image_queue.prepare_for_acquire() {
                 warn!("Video frame queue overflow!");
-                image_queue_lock.pop_front();
             }
 
             match image_reader.acquire_next_image() {
@@ -226,28 +236,23 @@ fn decoder_lifecycle(
                         callback(Ok(timestamp));
                     }
 
-                    image_queue_lock.push_back(QueuedImage {
-                        timestamp,
-                        image,
-                        in_use: false,
-                    });
+                    image_queue.push(QueuedImage { timestamp, image });
                 }
                 Ok(e) => {
                     error!("ImageReader error: {e:?}");
 
-                    image_queue_lock.pop_front();
+                    image_queue.discard_oldest_unconsumed();
                 }
                 Err(e) => {
                     error!("ImageReader error: {e}");
 
-                    image_queue_lock.clear();
+                    image_queue.discard_unconsumed();
                 }
             }
         }
     }))?;
 
     // Documentation says that this call is necessary to properly dispose acquired buffers.
-    // todo: find out how to use it and avoid leaking the ImageReader
     image_reader.set_buffer_removed_listener(Box::new(|_, _| ()))?;
 
     let mime = mime_for_codec(config.codec);
@@ -362,7 +367,16 @@ pub fn video_decoder_split(
     let running = Arc::new(RelaxedAtomic::new(true));
     let decoder_sink = Arc::new(Mutex::new(None::<SharedMediaCodec>));
     let decoder_ready_notifier = Arc::new(Condvar::new());
-    let image_queue = Arc::new(Mutex::new(VecDeque::<QueuedImage>::new()));
+    // Keep the target buffering in the middle of the queue, reserving room for a held image
+    // and its replacement even when buffering is disabled. Never exceed ImageReader's limit.
+    let queue_capacity = ((2. * config.max_buffering_frames).ceil() as usize)
+        .saturating_add(1)
+        .clamp(2, MAX_BUFFERING_FRAMES);
+    let image_queue = Arc::new(Mutex::new(DecoderImages {
+        queue: ImageQueue::new(queue_capacity),
+        retired_reader: None,
+        source_alive: true,
+    }));
 
     let dequeue_thread = thread::spawn({
         let config = config.clone();
@@ -371,7 +385,6 @@ pub fn video_decoder_split(
         let decoder_ready_notifier = Arc::clone(&decoder_ready_notifier);
         let image_queue = Arc::clone(&image_queue);
         move || {
-            const MAX_BUFFERING_FRAMES: usize = 10;
             let mut image_reader = match ImageReader::new_with_usage(
                 1,
                 1,
@@ -401,7 +414,16 @@ pub fn video_decoder_split(
                 frame_result_callback(Err(e));
             }
 
-            image_queue.lock().clear();
+            let mut images = image_queue.lock();
+            images.queue.discard_unconsumed();
+            if images.source_alive {
+                images.retired_reader = Some(FakeThreadSafe(image_reader));
+            } else {
+                // A detached worker can finish after source teardown. Destroy the reader here,
+                // while this thread still owns the queue, never on the final callback's thread.
+                drop(images);
+                drop(image_reader);
+            }
         }
     });
 
