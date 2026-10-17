@@ -14,28 +14,29 @@ What remains:
 | Loss | Where |
 |---|---|
 | Codec bits per pixel | H.264+ is capped at 300 Mbps per encoder (`VideoEncoderAMF.cpp`). Per-eye mode can request 600 Mbps total; wired transport capacity and queuing must be measured rather than assumed sufficient. |
-| Render density | The default transcoding width (2112) is about the Pico 4 panel width (2160). A DisplayPort headset renders around 1.3-1.4x per axis so the lens center is 1:1 with the panel. |
+| Render density | The transcoding and emulated view resolution are now 3008, clamped by the client to 2560x2560 per eye, about 1.19x the Pico 4 panel (2160). A DisplayPort headset renders around 1.3-1.4x per axis so the lens center is 1:1 with the panel. |
 | Chroma | Every encoder path is 4:2:0. Neither AMF H.264/HEVC nor the Pico hardware decoder does 4:4:4. |
 | Center bitrate map | Built once at the eye midpoint, ignores the foveation center shift, and its falloff reaches twice its radius. Average importance is 9.6 inside the sharp center and 6.3 outside. Only 69-80% of the sharp center gets full priority, depending on gaze. |
 
 ## Bit budget
 
-300 Mbps at 90 Hz, assuming bits spread evenly over the encoded frame (edge ratio 4/5):
+300 Mbps per encoder at 90 Hz with per-eye streams, 2560x2560 views, edge ratio 4/5, assuming bits spread evenly over the encoded frame. Sizes use the server's own alignment (`connection.rs`). The sharp-center angle is an estimate for gaze straight ahead, assuming about ±50° per eye; the client FOV is not logged.
 
-| Config (transcoding width, center size) | Encoded per eye | Sharp center (MP, both eyes) | Frame (MP) | bpp, one stream | bpp, per-eye streams |
-|---|---|---|---|---|---|
-| Now: 2112, .45/.40 | 1248x1120 | 1.59 | 2.80 | 1.19 | 2.38 |
-| 2112, .25/.25 | 928x864 | 0.55 | 1.60 | 2.08 | 4.16 |
-| 2752 (1.3x), .25/.25 | 1216x1120 | 0.94 | 2.72 | 1.22 | 2.45 |
-| 2752 (1.3x), .20/.20 | 1120x992 | 0.59 | 2.22 | 1.50 | 3.00 |
+| Center size | Encoded per eye | Sharp center (MP, both eyes) | Frame (MP, both eyes) | bpp, one stream | bpp, per-eye streams | Sharp center (est.) |
+|---|---|---|---|---|---|---|
+| .45/.40 (until 2026-10-17) | 1504x1344 | 2.35 | 4.04 | 0.82 | 1.65 | ~56°x51° |
+| .35/.35 | 1312x1248 | 1.59 | 3.27 | 1.02 | 2.04 | ~45°x45° |
+| .30/.30 | 1216x1120 | 1.17 | 2.72 | 1.22 | 2.45 | ~39°x39° |
+| .25/.25 (default since 2026-10-17) | 1120x1024 | 0.82 | 2.29 | 1.45 | 2.91 | ~33°x33° |
+| .20/.20 | 1024x928 | 0.52 | 1.90 | 1.75 | 3.51 | ~27°x27° |
 
-At the current settings the sharp center is 57% of the encoded frame, so there is little to take bits from.
+At .45/.40 the sharp center is 58% of the encoded frame, so there is little to take bits from.
 
 ## Plan
 
 1. **Per-eye streams with foveated encoding.** Each eye gets its own AMF H.264 encoder and decoder at 300 Mbps, which doubles the bits per pixel. Implemented and tested on the headset; atomic stereo presentation now withholds unmatched frames rather than displaying right-eye skew.
-2. **Smaller center with eye tracking.** Settings only. A .25/.25 center gives about 1.75x the bits per center pixel. The center must stay larger than gaze error plus tracking latency.
-3. **Supersampled fovea.** Raise the transcoding width and `emulated_headset_view_resolution` together with a smaller center. The encoded frame stays about the same size while center density rises 1.3x. Costs GPU render time.
+2. **Smaller center with eye tracking.** Done 2026-10-17: .25/.25, 1.76x the bits per center pixel and 43% fewer encoded pixels. Frames stayed at about 250-380 KB per eye at 90 fps, so the extra bits went into the smaller frame. Across many headset tests the edge of the sharp region was never visible, but neither was any quality gain. Codec bits per pixel are no longer the visible limit at this bitrate, which lowers the expected value of steps 4 and 5; render density (step 3) and chroma (step 6) remain.
+3. **Supersampled fovea.** Raise the transcoding width and `emulated_headset_view_resolution` together with a smaller center. The encoded frame stays about the same size while center density rises. Costs GPU render time. Capped by the Pico runtime: the client reports the OpenXR `max_image_rect_width/height` (2560x2560) as its maximum, and the server clamps the 3008 request to it. Views are already 2560, 1.19x the panel, so going further needs the client to unpack into a swapchain smaller than the transcoded view.
 4. **Center bitrate map that follows the packed center.** Use the packed center rectangle, update it per frame from the foveation center shift, and steepen the falloff. Only pays off once the center is small (step 2).
 5. **Encoder settings A/B.** AMF quality preset, and rate control: CBR with a one-frame VBV cannot move bits between easy and hard frames.
 6. **4:4:4 foveal inset.** Either a second stream carrying the missing chroma, or a PyroWave inset for the gaze region. The PyroWave client already decodes 4:4:4; the server hard-codes 4:2:0 (`VideoEncoderPyrowave.cpp`). A 512x512 4:4:4 inset is about 570 Mbps uncompressed at 90 Hz. Large project.
@@ -58,8 +59,8 @@ The probe reproduced permanent right-eye backlog only by deliberately leaving on
 
 Three spin tests on 2026-10-17 (same world, 90 Hz) looked correct on the headset. Client new matched pairs tracked server frames one-to-one, so the gate drops no frames. Two problems remain, both on the PC side:
 
-- **Frame rate under load.** Server frames fell to about 25 fps in heavy stretches. The present path waits for the previous encode, and the submit-plus-left-`Finish()` time grew to 35–37 ms while frame sizes stayed flat, so frame time tracked encode time. The D3DKMT GPU priority fix failed in all three runs (normal launch, elevated dashboard, direct launch), so encoder GPU priority remains untested.
-- **Withheld pairs.** The right eye arrives about 2.7 ms after the left because the two AMF encodes finish sequentially. At a steady 90 fps this withheld well under 1% of pairs, but when frames stop aligning with vsync about 20–30% of new pairs show one refresh late, close to the 2.7/11.1 ms ratio. Overlapping the two encodes would recover most of that.
+- **Frame rate under load.** Server frames fell to about 25 fps in heavy stretches. The present path waits for the previous encode, and the submit-plus-left-`Finish()` time grew to 35–37 ms while frame sizes stayed flat, so frame time tracked encode time. With .25/.25 (43% fewer encoded pixels) the slow stretches were unchanged: 134 frames per 5 s at 35.5 ms. The stall is therefore not encode work; GPU contention with the game is the likely cause. The D3DKMT GPU priority fix failed in every run (normal launch, elevated dashboard, direct launch), so encoder GPU priority remains untested.
+- **Withheld pairs.** The right eye arrives after the left because the two AMF encodes finish sequentially: about 2.7 ms at .45/.40, 1.9-2.1 ms at .25/.25. At a steady 90 fps this withheld well under 1% of pairs, but when frames stop aligning with vsync about 20-30% of new pairs show one refresh late, close to the skew/11.1 ms ratio. Overlapping the two encodes would recover most of that.
 
 ### Atomic stereo presentation
 
