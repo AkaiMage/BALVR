@@ -1,5 +1,5 @@
 use crate::{
-    frame_pairing::StereoFrameGate,
+    frame_pairing::{FovealInsetSlot, StereoFrameGate},
     graphics::{self, ProjectionLayerAlphaConfig, ProjectionLayerBuilder},
     interaction::{self, InteractionContext, InteractionSourcesConfig},
 };
@@ -14,11 +14,11 @@ use alvr_common::{
     error,
     glam::{UVec2, Vec2},
     info,
-    parking_lot::RwLock,
+    parking_lot::{Mutex, RwLock},
     warn,
 };
-use alvr_graphics::{GraphicsContext, StreamRenderer, StreamViewParams};
-use alvr_packets::{ClientStreamConfig, RealTimeConfig, TrackingData};
+use alvr_graphics::{FovealInset, GraphicsContext, StreamRenderer, StreamViewParams};
+use alvr_packets::{ClientStreamConfig, FOVEAL_INSET_INDEX, RealTimeConfig, TrackingData};
 use alvr_session::{
     ClientsideFoveationConfig, ClientsideFoveationMode, ClientsidePostProcessingConfig, CodecType,
     MediacodecProperty, PassthroughMode, UpscalingConfig,
@@ -151,6 +151,117 @@ impl PerEyeReport {
     }
 }
 
+/// Inset decodes, written by the inset decoder thread.
+#[derive(Default)]
+struct FovealInsetDecodes {
+    decoded: u32,
+    latency_sum: Duration,
+    latency_count: u32,
+}
+
+/// Why a presented pair carried no foveal inset.
+#[derive(Clone, Copy)]
+enum FovealInsetMiss {
+    /// The inset had not arrived when its pair was presented.
+    NotReceived,
+    /// The inset had arrived but its decode had not finished (or failed).
+    NotDecoded,
+}
+
+/// Counts how many new pairs carried their foveal inset, to tune whether presentation should
+/// wait for a late inset.
+struct FovealInsetReport {
+    start: Instant,
+    shown: u32,
+    not_received: u32,
+    not_decoded: u32,
+    /// Pairs that waited for their inset, and the total wait.
+    waited: u32,
+    wait_sum: Duration,
+}
+
+impl FovealInsetReport {
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            shown: 0,
+            not_received: 0,
+            not_decoded: 0,
+            waited: 0,
+            wait_sum: Duration::ZERO,
+        }
+    }
+
+    /// Call on every refresh; `outcome` is set only when a new pair was presented, with the time
+    /// that pair waited for its inset.
+    fn record(
+        &mut self,
+        outcome: Option<(Result<(), FovealInsetMiss>, Duration)>,
+        decodes: &Mutex<FovealInsetDecodes>,
+    ) {
+        if let Some((result, waited)) = outcome {
+            match result {
+                Ok(()) => self.shown += 1,
+                Err(FovealInsetMiss::NotReceived) => self.not_received += 1,
+                Err(FovealInsetMiss::NotDecoded) => self.not_decoded += 1,
+            }
+            if !waited.is_zero() {
+                self.waited += 1;
+                self.wait_sum += waited;
+            }
+        }
+
+        let elapsed = self.start.elapsed();
+        if elapsed < PER_EYE_REPORT_INTERVAL {
+            return;
+        }
+        let decodes = std::mem::take(&mut *decodes.lock());
+        let latency = if decodes.latency_count > 0 {
+            format!(
+                "{:.1} ms",
+                decodes.latency_sum.as_secs_f32() * 1000.0 / decodes.latency_count as f32
+            )
+        } else {
+            "n/a".into()
+        };
+        let wait = if self.waited > 0 {
+            format!(
+                "{:.1} ms",
+                self.wait_sum.as_secs_f32() * 1000.0 / self.waited as f32
+            )
+        } else {
+            "n/a".into()
+        };
+        let message = format!(
+            "Foveal inset over {:.0} s: {} decoded (receive to decoded {latency} on average), \
+            {} shown; {} pairs waited for their inset ({wait} on average); new pairs presented \
+            without inset: {} not decoded in time, {} not received in time.",
+            elapsed.as_secs_f32(),
+            decodes.decoded,
+            self.shown,
+            self.waited,
+            self.not_decoded,
+            self.not_received,
+        );
+        if self.not_decoded > 0 || self.not_received > 0 {
+            warn!("{message}");
+        } else {
+            info!("{message}");
+        }
+        *self = Self::new();
+    }
+}
+
+/// The 16-byte PyroWave config for a `2 * size` x `size` 4:4:4 inset: `PWV1`, then width,
+/// height and chroma mode (1 = 4:4:4) as little-endian `u32`.
+fn foveal_inset_decoder_config(size: u32) -> Vec<u8> {
+    let mut config = b"PWV1".to_vec();
+    for value in [2 * size, size, 1] {
+        config.extend_from_slice(&value.to_le_bytes());
+    }
+    config
+}
+
 /// Width in pixels of a decoded hardware buffer.
 fn hardware_buffer_width(buffer: *mut std::ffi::c_void) -> Option<u32> {
     #[cfg(target_os = "android")]
@@ -220,6 +331,7 @@ pub struct ParsedStreamConfig {
     pub clientside_foveation_config: Option<ClientsideFoveationConfig>,
     pub clientside_post_processing: Option<ClientsidePostProcessingConfig>,
     pub upscaling: Option<UpscalingConfig>,
+    pub chroma_420_preview: bool,
     pub force_software_decoder: bool,
     pub max_buffering_frames: f32,
     pub buffering_history_weight: f32,
@@ -227,6 +339,10 @@ pub struct ParsedStreamConfig {
     pub interaction_sources: InteractionSourcesConfig,
     pub codec: CodecType,
     pub per_eye_streams: bool,
+    /// Side of each eye's foveal inset square. None when the server sends no inset.
+    pub foveal_inset_size: Option<u32>,
+    /// Longest a pair waits for its inset when the inset arrived but is still decoding.
+    pub foveal_inset_max_wait: Duration,
 }
 
 impl ParsedStreamConfig {
@@ -251,6 +367,7 @@ impl ParsedStreamConfig {
                 .as_option()
                 .cloned(),
             upscaling: config.settings.video.upscaling.as_option().cloned(),
+            chroma_420_preview: config.settings.video.chroma_420_preview,
             force_software_decoder: config.settings.video.force_software_decoder,
             max_buffering_frames: config.settings.video.max_buffering_frames,
             buffering_history_weight: config.settings.video.buffering_history_weight,
@@ -258,6 +375,15 @@ impl ParsedStreamConfig {
             interaction_sources: InteractionSourcesConfig::new(config),
             codec: config.settings.video.preferred_codec,
             per_eye_streams: config.negotiated_config.per_eye_streams,
+            foveal_inset_size: config.negotiated_config.foveal_inset_size,
+            foveal_inset_max_wait: config
+                .settings
+                .video
+                .foveal_chroma_inset
+                .as_option()
+                .map_or(Duration::ZERO, |inset| {
+                    Duration::from_secs_f32(inset.max_wait_ms.max(0.0) / 1000.0)
+                }),
         }
     }
 }
@@ -278,10 +404,14 @@ pub struct StreamContext {
     target_view_resolution: UVec2,
     renderer: StreamRenderer,
     decoders: [Option<(VideoDecoderConfig, VideoDecoderSource)>; 2],
+    foveal_inset_decoder: Option<VideoDecoderSource>,
     use_custom_reprojection: bool,
     // Decoder candidates may differ; only complete pairs reach the persistent GPU staging image.
     frame_gate: StereoFrameGate,
+    foveal_inset_slot: FovealInsetSlot,
+    foveal_inset_decodes: Arc<Mutex<FovealInsetDecodes>>,
     per_eye_report: PerEyeReport,
+    foveal_inset_report: FovealInsetReport,
 }
 
 impl StreamContext {
@@ -391,6 +521,7 @@ impl StreamContext {
                 && config.codec != CodecType::Pyrowave,
             config.encoding_gamma,
             config.upscaling.clone(),
+            config.chroma_420_preview,
         );
 
         {
@@ -438,8 +569,12 @@ impl StreamContext {
             target_view_resolution,
             renderer,
             decoders: [None, None],
+            foveal_inset_decoder: None,
             frame_gate,
+            foveal_inset_slot: FovealInsetSlot::new(),
+            foveal_inset_decodes: Arc::new(Mutex::new(FovealInsetDecodes::default())),
             per_eye_report: PerEyeReport::new(),
+            foveal_inset_report: FovealInsetReport::new(),
         };
 
         this.update_reference_space();
@@ -548,6 +683,42 @@ impl StreamContext {
         };
         self.per_eye_report = PerEyeReport::new();
 
+        // The inset needs no server config. It lives and dies with the H.264 decoders.
+        let mut foveal_inset_sink = self.config.foveal_inset_size.map(|size| {
+            let inset_config = VideoDecoderConfig {
+                codec: CodecType::Pyrowave,
+                force_software_decoder: false,
+                options: Vec::new(),
+                config_buffer: foveal_inset_decoder_config(size),
+                ..new_config.clone()
+            };
+            let (sink, source) = video_decoder::create_decoder(inset_config, {
+                let ctx = Arc::clone(&core);
+                let decodes = Arc::clone(&self.foveal_inset_decodes);
+                move |maybe_timestamp: Result<Duration>| match maybe_timestamp {
+                    Ok(timestamp) => {
+                        let latency = ctx.report_foveal_inset_decoded(timestamp);
+                        let mut decodes = decodes.lock();
+                        decodes.decoded += 1;
+                        if let Some(latency) = latency {
+                            decodes.latency_sum += latency;
+                            decodes.latency_count += 1;
+                        }
+                    }
+                    // The H.264 pair is complete without the inset; keep streaming.
+                    Err(e) => error!("Foveal inset decoder failed: {e}"),
+                }
+            });
+            self.foveal_inset_decoder = Some(source);
+            sink
+        });
+        if foveal_inset_sink.is_none() {
+            self.foveal_inset_decoder = None;
+        }
+        self.foveal_inset_slot = FovealInsetSlot::new();
+        *self.foveal_inset_decodes.lock() = FovealInsetDecodes::default();
+        self.foveal_inset_report = FovealInsetReport::new();
+
         if self.config.per_eye_streams {
             let (mut sink_right, source_right) =
                 video_decoder::create_decoder(new_config.clone(), {
@@ -559,18 +730,26 @@ impl StreamContext {
                 });
             self.decoders[1] = Some((new_config, source_right));
             self.core_context.set_decoder_input_callback(Box::new(
-                move |timestamp, eye_index, buffer| {
-                    if eye_index == 0 {
-                        sink.push_nal(timestamp, buffer)
-                    } else {
-                        sink_right.push_nal(timestamp, buffer)
-                    }
+                move |timestamp, eye_index, buffer| match eye_index {
+                    0 => sink.push_nal(timestamp, buffer),
+                    FOVEAL_INSET_INDEX => foveal_inset_sink
+                        .as_mut()
+                        .is_some_and(|sink| sink.push_nal(timestamp, buffer)),
+                    _ => sink_right.push_nal(timestamp, buffer),
                 },
             ));
         } else {
             self.decoders[1] = None;
             self.core_context.set_decoder_input_callback(Box::new(
-                move |timestamp, _eye_index, buffer| sink.push_nal(timestamp, buffer),
+                move |timestamp, eye_index, buffer| {
+                    if eye_index == FOVEAL_INSET_INDEX {
+                        foveal_inset_sink
+                            .as_mut()
+                            .is_some_and(|sink| sink.push_nal(timestamp, buffer))
+                    } else {
+                        sink.push_nal(timestamp, buffer)
+                    }
+                },
             ));
         }
     }
@@ -614,6 +793,63 @@ impl StreamContext {
                 config.encoded_view_resolution[0]
             });
         hardware_buffer_width(buffer).is_some_and(|width| width >= eye_width.saturating_mul(3) / 2)
+    }
+
+    /// The decoded inset of exactly this pair, or why there is none, and how long the pair
+    /// waited for it. None when insets are off.
+    ///
+    /// An inset that arrived but is still decoding is waited for until `poll_deadline` or the
+    /// configured maximum wait, whichever is first. At most two dequeues per pair: a buffer drawn
+    /// for the previous pair stays reserved through the first (see `FovealInsetSlot`).
+    fn take_foveal_inset(
+        &mut self,
+        timestamp: Duration,
+        poll_deadline: Instant,
+    ) -> Option<(Result<FovealInset, FovealInsetMiss>, Duration)> {
+        let size = self.config.foveal_inset_size?;
+        let source = self.foveal_inset_decoder.as_mut()?;
+        let mut dequeues = 0;
+        if self.foveal_inset_slot.needs_frame(timestamp)
+            && let Some((inset_timestamp, buffer)) = source.get_frame()
+        {
+            self.foveal_inset_slot.push(inset_timestamp, buffer);
+            dequeues += 1;
+        }
+        let Some(origins) = self.core_context.foveal_inset_origins(timestamp) else {
+            return Some((Err(FovealInsetMiss::NotReceived), Duration::ZERO));
+        };
+
+        let wait_start = Instant::now();
+        let wait_deadline = poll_deadline.min(wait_start + self.config.foveal_inset_max_wait);
+        let mut waited = Duration::ZERO;
+        while dequeues < 2
+            && self.foveal_inset_slot.matching(timestamp).is_none()
+            && self.foveal_inset_slot.needs_frame(timestamp)
+        {
+            let now = Instant::now();
+            if now >= wait_deadline {
+                break;
+            }
+            let frame = source.wait_frame(wait_deadline - now);
+            waited = wait_start.elapsed();
+            let Some((inset_timestamp, buffer)) = frame else {
+                break;
+            };
+            self.foveal_inset_slot.push(inset_timestamp, buffer);
+            dequeues += 1;
+        }
+
+        let Some(buffer) = self.foveal_inset_slot.matching(timestamp) else {
+            return Some((Err(FovealInsetMiss::NotDecoded), waited));
+        };
+        Some((
+            Ok(FovealInset {
+                buffer,
+                origins: origins.map(|[x, y]| UVec2::new(x.into(), y.into())),
+                size,
+            }),
+            waited,
+        ))
     }
 
     pub fn render(
@@ -693,6 +929,8 @@ impl StreamContext {
         // dequeuing either candidate may already have released the previous decoder image.
         let hardware_buffers = next_frame.map_or([ptr::null_mut(); 2], |(frame, _)| frame.buffers);
         let per_eye = next_frame.map_or(self.frame_gate.per_eye(), |(frame, _)| frame.per_eye);
+        let foveal_inset = next_frame
+            .and_then(|(frame, _)| self.take_foveal_inset(frame.timestamp, frame_poll_deadline));
         let view_params = frame_metadata.view_params;
         let foveation_center_shifts = frame_metadata.foveation_center_shifts;
 
@@ -760,6 +998,7 @@ impl StreamContext {
         self.renderer.render(
             hardware_buffers,
             per_eye,
+            foveal_inset.and_then(|(inset, _)| inset.ok()),
             [
                 StreamViewParams {
                     swapchain_index: left_swapchain_idx,
@@ -777,6 +1016,7 @@ impl StreamContext {
         );
         if next_frame.is_some() {
             self.frame_gate.commit();
+            self.foveal_inset_slot.discard_through(timestamp);
             self.last_good_video_frame_metadata = frame_metadata;
         }
         if per_eye {
@@ -785,6 +1025,12 @@ impl StreamContext {
                 self.frame_gate.presented(),
                 next_frame.is_some(),
                 self.frame_gate.has_unpaired_candidate(),
+            );
+        }
+        if self.foveal_inset_decoder.is_some() {
+            self.foveal_inset_report.record(
+                foveal_inset.map(|(inset, waited)| (inset.map(|_| ()), waited)),
+                &self.foveal_inset_decodes,
             );
         }
 

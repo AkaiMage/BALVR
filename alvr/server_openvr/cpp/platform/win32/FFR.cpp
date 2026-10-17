@@ -110,6 +110,16 @@ void FFR::Render(uint64_t targetTimestampNs) {
     }
     UpdateBuffer(mImmediateContext.Get(), mFoveatedRenderingBuffer.Get(), &fovVars);
 
+    {
+        std::lock_guard<std::mutex> lock(mRenderedMutex);
+        mRenderedValid = true;
+        mRenderedTimestampNs = targetTimestampNs;
+        mRenderedShifts[0][0] = fovVars.centerShiftLeftX;
+        mRenderedShifts[0][1] = fovVars.centerShiftLeftY;
+        mRenderedShifts[1][0] = fovVars.centerShiftRightX;
+        mRenderedShifts[1][1] = fovVars.centerShiftRightY;
+    }
+
     // Publish the same centers that were uploaded for this frame, without re-aligning them.
     ReportEncoderFoveationCenters(
         targetTimestampNs,
@@ -125,3 +135,15 @@ void FFR::Render(uint64_t targetTimestampNs) {
 }
 
 ID3D11Texture2D* FFR::GetOutputTexture() { return mOptimizedTexture.Get(); }
+
+bool FFR::GetRenderedCenterShifts(uint64_t targetTimestampNs, float shifts[2][2]) {
+    std::lock_guard<std::mutex> lock(mRenderedMutex);
+    if (!mRenderedValid || mRenderedTimestampNs != targetTimestampNs) {
+        return false;
+    }
+    for (int eye = 0; eye < 2; ++eye) {
+        shifts[eye][0] = mRenderedShifts[eye][0];
+        shifts[eye][1] = mRenderedShifts[eye][1];
+    }
+    return true;
+}

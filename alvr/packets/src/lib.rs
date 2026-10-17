@@ -96,6 +96,8 @@ pub struct ClientNegotiatedStreamingConfig {
     pub ext_str: String,
     /// Each eye is its own encoded picture. False keeps the side-by-side frame.
     pub per_eye_streams: bool,
+    /// Side of the square foveal 4:4:4 inset per eye, in encoded pixels. None when disabled.
+    pub foveal_inset_size: Option<u32>,
 }
 
 impl ClientNegotiatedStreamingConfig {
@@ -247,6 +249,9 @@ pub struct TrackingData {
     pub body: Option<BodySkeleton>,
 }
 
+/// `VideoPacketHeader::eye_index` of the foveal 4:4:4 inset stream.
+pub const FOVEAL_INSET_INDEX: u8 = 2;
+
 #[derive(Serialize, Deserialize)]
 pub struct VideoPacketHeader {
     pub timestamp: Duration,
@@ -258,7 +263,10 @@ pub struct VideoPacketHeader {
     /// concatenated slices once, on the packet that finishes the frame.
     pub is_frame_complete: bool,
     /// 0 is the left eye, 1 is the right eye. A side-by-side frame uses 0.
+    /// 2 is the foveal 4:4:4 inset: both eyes' squares side by side, left eye first.
     pub eye_index: u8,
+    /// Top-left of each eye's inset square in that eye's encoded picture. Set on inset packets.
+    pub foveal_inset_origins: Option<[[u16; 2]; 2]>,
 }
 
 #[derive(Serialize, Deserialize)]

@@ -3,6 +3,7 @@ mod staging;
 mod stream;
 
 pub use lobby::*;
+pub use staging::FovealInset;
 pub use stream::*;
 
 use alvr_common::{

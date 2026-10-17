@@ -62,6 +62,9 @@ public:
         const std::string& debugText
     );
     void GetEncodingResolution(uint32_t* width, uint32_t* height);
+    // Foveation center shifts [eye][axis] used to render targetTimestampNs. False without
+    // foveated encoding or when the last rendered frame has another timestamp.
+    bool GetFoveationCenterShifts(uint64_t targetTimestampNs, float shifts[2][2]);
 
     ComPtr<ID3D11Texture2D> GetTexture();
 

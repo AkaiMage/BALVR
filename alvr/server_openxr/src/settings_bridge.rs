@@ -259,6 +259,10 @@ pub fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> bi
         m_entropyCoding: video.encoder_config.entropy_coding as u32,
         m_forceSwEncoding: video.encoder_config.software.force_software_encoding,
         m_swThreadCount: video.encoder_config.software.thread_count,
+        m_pyrowaveChroma: video.encoder_config.pyrowave_chroma as u32,
+        // This runtime sends one side-by-side stream (eye index 0), never per-eye streams.
+        m_fovealInsetSize: 0,
+        m_fovealInsetBitrateMbps: 0,
         m_nvencTuningPreset: nvenc.tuning_preset as u32,
         m_nvencMultiPass: nvenc.multi_pass as u32,
         m_nvencAdaptiveQuantizationMode: nvenc.adaptive_quantization_mode as u32,

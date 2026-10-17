@@ -947,3 +947,7 @@ void FrameRender::GetEncodingResolution(uint32_t* width, uint32_t* height) {
         *height = Settings_Instance()->m_renderHeight;
     }
 }
+
+bool FrameRender::GetFoveationCenterShifts(uint64_t targetTimestampNs, float shifts[2][2]) {
+    return enableFFE && m_ffr && m_ffr->GetRenderedCenterShifts(targetTimestampNs, shifts);
+}

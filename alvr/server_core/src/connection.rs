@@ -472,6 +472,13 @@ pub fn compute_restart_settings_hash(
     enc.encoding_gamma.map(f32::to_bits).hash(&mut h);
     enc.software.force_software_encoding.hash(&mut h);
     enc.software.thread_count.hash(&mut h);
+    (enc.pyrowave_chroma as u8).hash(&mut h);
+    settings
+        .video
+        .foveal_chroma_inset
+        .as_option()
+        .map(|config| (config.size, config.bitrate_mbps))
+        .hash(&mut h);
     // HDR
     hdr.enable.hash(&mut h);
     hdr.force_hdr_srgb_correction.hash(&mut h);
@@ -1181,6 +1188,25 @@ fn connection_pipeline(
         None
     };
 
+    // The inset rides next to the per-eye H.264 streams and copies from the 1:1 foveated center,
+    // so it needs both. Rounded rather than floored: the center size times the resolution is a
+    // whole number of pixels up to float error.
+    let foveal_inset_size = match (
+        &initial_settings.video.foveal_chroma_inset,
+        &foveated_encoding,
+    ) {
+        (Switch::Enabled(config), Some(params))
+            if initial_settings.video.preferred_codec != alvr_session::CodecType::Pyrowave =>
+        {
+            let center = [0, 1].map(|axis| {
+                (params.center_size[axis] * transcoding_view_resolution[axis] as f32).round() as u32
+            });
+            let size = config.size.min(center[0]).min(center[1]) & !1;
+            (size > 0).then_some(size)
+        }
+        _ => None,
+    };
+
     let encoder_profile = if initial_settings.video.encoder_config.h264_profile == H264Profile::High
     {
         let profile = if streaming_caps.encoder_high_profile {
@@ -1286,6 +1312,7 @@ fn connection_pipeline(
             ext_str: String::new(),
             per_eye_streams: session_manager_lock.settings().video.preferred_codec
                 != alvr_session::CodecType::Pyrowave,
+            foveal_inset_size,
         }
         .with_ext(NegotiatedStreamingConfigExt {}),
     )
@@ -1968,6 +1995,7 @@ fn connection_pipeline(
                 use_10bit_encoder: enable_10_bits_encoding,
                 encoding_gamma,
                 enable_hdr,
+                foveal_inset_size,
             },
         ))
         .ok();

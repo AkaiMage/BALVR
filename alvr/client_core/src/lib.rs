@@ -360,6 +360,31 @@ impl ClientCoreContext {
             })
     }
 
+    /// Origins of the foveal inset received for the frame at `timestamp`, if still queued.
+    /// None when that inset has not arrived (yet).
+    pub fn foveal_inset_origins(&self, timestamp: Duration) -> Option<[[u16; 2]; 2]> {
+        self.connection_context
+            .foveal_inset_queue
+            .lock()
+            .iter()
+            .rev()
+            .find_map(|(inset_timestamp, inset)| {
+                (*inset_timestamp == timestamp).then_some(inset.origins)
+            })
+    }
+
+    /// Returns the time from receiving this foveal inset to the end of its decode.
+    pub fn report_foveal_inset_decoded(&self, timestamp: Duration) -> Option<Duration> {
+        self.connection_context
+            .foveal_inset_queue
+            .lock()
+            .iter()
+            .rev()
+            .find_map(|(inset_timestamp, inset)| {
+                (*inset_timestamp == timestamp).then(|| inset.received.elapsed())
+            })
+    }
+
     pub fn report_submit(&self, timestamp: Duration, vsync_queue: Duration) {
         dbg_client_core!("report_submit");
 

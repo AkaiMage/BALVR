@@ -1,6 +1,7 @@
 #include "CEncoder.h"
 
 #include <algorithm>
+#include <cmath>
 
 CEncoder::CEncoder()
     : m_bExiting(false)
@@ -9,6 +10,7 @@ CEncoder::CEncoder()
 }
 
 CEncoder::~CEncoder() {
+    ShutdownInsetEncoder();
     if (m_rightEncoder) {
         m_rightEncoder->Shutdown();
         m_rightEncoder.reset();
@@ -53,6 +55,7 @@ bool CEncoder::RecreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender) {
         return false;
     }
 
+    ShutdownInsetEncoder();
     if (m_videoEncoder) {
         m_videoEncoder->Shutdown();
         m_videoEncoder.reset();
@@ -123,6 +126,7 @@ void CEncoder::CreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender) {
                 encoderWidth,
                 encoderHeight
             );
+            CreateInsetEncoder(d3dRender);
             return;
         } catch (Exception e) {
             Warn("Per-eye AMF init failed (%s). Using one side-by-side frame.\n", e.what());
@@ -297,6 +301,12 @@ void CEncoder::Run() {
                 );
                 // Per-eye streams are AMF only (CreateVideoEncoder). Submit both inputs before
                 // querying either output; no CPU thread or wait is added to overlap GPU work.
+                // The inset copy and encode run while AMF encodes, so they do not delay the
+                // submits. This thread keeps the context until both Finish calls return.
+                D3D11_BOX insetBoxes[2];
+                uint16_t insetOrigins[2][2];
+                const bool sendInset = m_insetEncoder
+                    && ComputeInsetRects(m_targetTimestampNs, insetBoxes, insetOrigins);
                 auto& left = static_cast<VideoEncoderAMF&>(*m_videoEncoder);
                 const auto leftStart = std::chrono::steady_clock::now();
                 left.Submit(
@@ -305,11 +315,23 @@ void CEncoder::Run() {
                 m_rightEncoder->Submit(
                     m_eyeTexture[1].Get(), m_presentationTime, m_targetTimestampNs, insertIdr
                 );
+                std::chrono::steady_clock::duration insetDuration {};
+                if (sendInset) {
+                    const auto insetStart = std::chrono::steady_clock::now();
+                    m_insetEncoder->TransmitInset(
+                        m_FrameRender->GetTexture().Get(),
+                        m_targetTimestampNs,
+                        insetBoxes,
+                        insetOrigins
+                    );
+                    insetDuration = std::chrono::steady_clock::now() - insetStart;
+                }
                 left.Finish();
                 const auto rightStart = std::chrono::steady_clock::now();
                 m_rightEncoder->Finish();
                 ReportPerEyeEncode(
-                    rightStart - leftStart, std::chrono::steady_clock::now() - rightStart
+                    rightStart - leftStart - insetDuration,
+                    std::chrono::steady_clock::now() - rightStart
                 );
             } else {
                 m_videoEncoder->Transmit(
@@ -326,6 +348,99 @@ void CEncoder::Run() {
             m_encodeFinished.Set();
         }
     }
+}
+
+void CEncoder::CreateInsetEncoder(std::shared_ptr<CD3DRender> d3dRender) {
+    ShutdownInsetEncoder();
+    const auto* settings = Settings_Instance();
+    const int size = (int)settings->m_fovealInsetSize;
+    if (size <= 0) {
+        return;
+    }
+
+    uint32_t encoderWidth, encoderHeight;
+    m_FrameRender->GetEncodingResolution(&encoderWidth, &encoderHeight);
+    const auto& foveation = settings->m_foveatedEncoding;
+    // The rects are computed in the foveated picture's coordinates, which must be the per-eye
+    // pictures the client pastes into.
+    if (!settings->m_enableFoveatedEncoding
+        || foveation.encodedViewResolution[0] != encoderWidth / 2
+        || foveation.encodedViewResolution[1] != encoderHeight
+        || (uint32_t)size > foveation.encodedViewResolution[0]
+        || (uint32_t)size > foveation.encodedViewResolution[1]) {
+        Error(
+            "Foveal inset disabled: size %d does not fit the foveated %ux%u per-eye pictures "
+            "(encoder %ux%u, foveated encoding %s)\n",
+            size,
+            foveation.encodedViewResolution[0],
+            foveation.encodedViewResolution[1],
+            encoderWidth / 2,
+            encoderHeight,
+            settings->m_enableFoveatedEncoding ? "on" : "off"
+        );
+        return;
+    }
+
+    try {
+        auto inset = VideoEncoderPyrowave::CreateInset(d3dRender, size);
+        inset->Initialize();
+        m_insetEncoder = inset;
+        m_insetSize = size;
+        m_insetShiftsMissingLogged = false;
+    } catch (Exception e) {
+        Error("Foveal inset disabled: PyroWave inset encoder init failed (%s)\n", e.what());
+    }
+}
+
+void CEncoder::ShutdownInsetEncoder() {
+    if (m_insetEncoder) {
+        m_insetEncoder->Shutdown();
+        m_insetEncoder.reset();
+    }
+    m_insetSize = 0;
+}
+
+bool CEncoder::ComputeInsetRects(
+    uint64_t targetTimestampNs, D3D11_BOX boxes[2], uint16_t origins[2][2]
+) {
+    float shifts[2][2];
+    if (!m_FrameRender->GetFoveationCenterShifts(targetTimestampNs, shifts)) {
+        if (!m_insetShiftsMissingLogged) {
+            m_insetShiftsMissingLogged = true;
+            Warn("Foveal inset skipped: no center shifts were rendered for the encoded frame\n");
+        }
+        return false;
+    }
+
+    const auto& foveation = Settings_Instance()->m_foveatedEncoding;
+    const long size = m_insetSize;
+    for (int eye = 0; eye < 2; ++eye) {
+        long start[2];
+        for (int a = 0; a < 2; ++a) {
+            // Same piecewise bounds as CompressAxis in CompressAxisAlignedPixelShader.hlsl: the
+            // 1:1 center of this eye spans [lo, hi] of the eye's content.
+            const double resolution = foveation.encodedViewResolution[a];
+            const double content = resolution * foveation.viewRatio[a];
+            const double centerSize = foveation.centerSize[a];
+            const double edgeRatio = foveation.edgeRatio[a];
+            const double shift = shifts[eye][a];
+            const double c0 = (1.0 - centerSize) / 2.0;
+            const double c2 = (edgeRatio - 1.0) * centerSize + 1.0;
+            const double lo = c0 * (shift + 1.0) / c2;
+            const double hi = c0 * (shift - 1.0) / c2 + 1.0;
+            const long q = std::lround(lo * content + ((hi - lo) * content - size) / 2.0);
+            start[a] = (std::clamp)(q, 0L, (long)foveation.encodedViewResolution[a] - size);
+        }
+        // The right eye's eye-space x runs from the right edge of its picture (TextureToEyeUV).
+        const long x
+            = eye == 0 ? start[0] : (long)foveation.encodedViewResolution[0] - start[0] - size;
+        const long y = start[1];
+        origins[eye][0] = (uint16_t)x;
+        origins[eye][1] = (uint16_t)y;
+        const UINT packedX = (UINT)x + (eye == 0 ? 0 : foveation.encodedViewResolution[0]);
+        boxes[eye] = { packedX, (UINT)y, 0, packedX + (UINT)size, (UINT)(y + size), 1 };
+    }
+    return true;
 }
 
 void CEncoder::ReportPerEyeEncode(

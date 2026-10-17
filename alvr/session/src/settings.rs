@@ -107,6 +107,16 @@ pub enum EntropyCoding {
     Cabac = 0,
 }
 
+#[repr(u8)]
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, Copy, PartialEq)]
+#[schema(gui = "button_group")]
+pub enum PyrowaveChroma {
+    #[schema(strings(display_name = "4:2:0"))]
+    Yuv420 = 0,
+    #[schema(strings(display_name = "4:4:4"))]
+    Yuv444 = 1,
+}
+
 /// Except for preset, the value of these fields is not applied if == -1 (flag)
 #[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
 #[schema(collapsible)]
@@ -968,6 +978,13 @@ CABAC produces better compression but it's significantly slower and may lead to 
 
     #[schema(strings(display_name = "Software (CPU) encoding"))]
     pub software: SoftwareEncodingConfig,
+
+    #[schema(strings(
+        display_name = "PyroWave chroma",
+        help = "4:2:0 sends color at half resolution on each axis. 4:4:4 sends full-resolution color, which keeps colored edges and small colored text sharp, but costs bits and client decode time."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub pyrowave_chroma: PyrowaveChroma,
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -1492,6 +1509,40 @@ For eye-tracked foveation, enable Headset > Face tracking > Sink > Eye-tracked f
 
     #[schema(strings(help = "Snapdragon Game Super Resolution client-side upscaling"))]
     pub upscaling: Switch<UpscalingConfig>,
+
+    #[schema(strings(
+        display_name = "4:2:0 chroma preview",
+        help = "Debug comparison: the right half of each eye shows the stream with its color reduced to 4:2:0 on the client, the left half is unchanged. Only meaningful with a 4:4:4 stream (PyroWave chroma 4:4:4)."
+    ))]
+    pub chroma_420_preview: bool,
+
+    #[schema(strings(
+        display_name = "Foveal 4:4:4 inset",
+        help = "Sends a square from the center of each eye a second time as PyroWave 4:4:4 and draws it over the H.264 picture, for full-resolution color where you look. Needs foveated encoding and H.264/HEVC. A frame whose inset arrives late is shown without it."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub foveal_chroma_inset: Switch<FovealChromaInsetConfig>,
+}
+
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
+#[schema(collapsible)]
+pub struct FovealChromaInsetConfig {
+    #[schema(strings(
+        help = "Side of the square per eye, in encoded pixels. Clamped to the sharp center of the foveated frame and rounded down to an even size."
+    ))]
+    #[schema(gui(slider(min = 128, max = 1024, step = 32)), suffix = "px")]
+    #[schema(flag = "steamvr-restart")]
+    pub size: u32,
+
+    #[schema(gui(slider(min = 20, max = 600, step = 10)), suffix = "Mbps")]
+    #[schema(flag = "steamvr-restart")]
+    pub bitrate_mbps: u32,
+
+    #[schema(strings(
+        help = "How long a frame whose inset is still decoding waits for it before it is shown without the inset. Each skipped inset shows as a flicker of the square."
+    ))]
+    #[schema(gui(slider(min = 0.0, max = 10.0, step = 0.5)), suffix = "ms")]
+    pub max_wait_ms: f32,
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
@@ -2442,6 +2493,16 @@ pub fn session_settings_default() -> SettingsDefault {
                     upscale_factor: 1.5,
                 },
             },
+            chroma_420_preview: false,
+            foveal_chroma_inset: SwitchDefault {
+                enabled: false,
+                content: FovealChromaInsetConfigDefault {
+                    gui_collapsed: false,
+                    size: 512,
+                    bitrate_mbps: 250,
+                    max_wait_ms: 4.0,
+                },
+            },
             adapter_index: 0,
             transcoding_view_resolution: view_resolution.clone(),
             emulated_headset_view_resolution: view_resolution,
@@ -2696,6 +2757,9 @@ pub fn session_settings_default() -> SettingsDefault {
                     gui_collapsed: true,
                     force_software_encoding: false,
                     thread_count: 0,
+                },
+                pyrowave_chroma: PyrowaveChromaDefault {
+                    variant: PyrowaveChromaDefaultVariant::Yuv420,
                 },
             },
             mediacodec_extra_options: {

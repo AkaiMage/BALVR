@@ -5,6 +5,7 @@
 #include "alvr_server/Utils.h"
 #include "alvr_server/bindings.h"
 
+#include <algorithm>
 #include <cstring>
 #include <dxgi1_2.h>
 #include <vector>
@@ -37,6 +38,13 @@ VideoEncoderPyrowave::VideoEncoderPyrowave(
     , m_refreshRate(Settings_Instance()->m_refreshRate) { }
 
 VideoEncoderPyrowave::~VideoEncoderPyrowave() { Shutdown(); }
+
+std::shared_ptr<VideoEncoderPyrowave>
+VideoEncoderPyrowave::CreateInset(std::shared_ptr<CD3DRender> d3dRender, int size) {
+    auto encoder = std::make_shared<VideoEncoderPyrowave>(std::move(d3dRender), size * 2, size);
+    encoder->m_inset = true;
+    return encoder;
+}
 
 void VideoEncoderPyrowave::Initialize() {
     if (m_width <= 0 || m_height <= 0) {
@@ -105,9 +113,13 @@ void VideoEncoderPyrowave::Initialize() {
     encoderInfo.device = pyroDevice;
     encoderInfo.width = m_width;
     encoderInfo.height = m_height;
-    // Full-size luma, half-size Cb and Cr. The Quest fused RGBA target rejects
-    // this mode, so the client expands the three planes after the wavelet.
-    encoderInfo.chroma = PYROWAVE_CHROMA_SUBSAMPLING_420;
+    // 4:2:0: full-size luma, half-size Cb and Cr. The client's fused RGBA target
+    // rejects this mode, so it expands the three planes after the wavelet.
+    // The inset exists to carry full chroma, so it ignores the whole-frame chroma setting.
+    const bool chroma444 = m_inset
+        || Settings_Instance()->m_pyrowaveChroma == PYROWAVE_CHROMA_SUBSAMPLING_444;
+    encoderInfo.chroma
+        = chroma444 ? PYROWAVE_CHROMA_SUBSAMPLING_444 : PYROWAVE_CHROMA_SUBSAMPLING_420;
     pyrowave_encoder encoder = nullptr;
     check_pyrowave(pyrowave_encoder_create(&encoderInfo, &encoder), "encoder_create");
     m_encoder = encoder;
@@ -179,18 +191,31 @@ void VideoEncoderPyrowave::Initialize() {
     check_pyrowave(pyrowave_sync_object_create(&syncInfo, &sync), "sync_object_create");
     m_sync = sync;
 
-    struct PyrowaveStreamConfig {
-        char magic[4];
-        uint32_t width;
-        uint32_t height;
-        uint32_t chroma;
-    } streamConfig = { { 'P', 'W', 'V', '1' }, (uint32_t)m_width, (uint32_t)m_height, 0 };
-    SetVideoConfigNals(
-        reinterpret_cast<const unsigned char*>(&streamConfig),
-        (int)sizeof(streamConfig),
-        ALVR_CODEC_PYROWAVE
-    );
-    m_configSent = true;
+    // The client builds the inset's decoder config itself; this config is for the main stream.
+    if (!m_inset) {
+        struct PyrowaveStreamConfig {
+            char magic[4];
+            uint32_t width;
+            uint32_t height;
+            uint32_t chroma;
+        } streamConfig = { { 'P', 'W', 'V', '1' },
+                           (uint32_t)m_width,
+                           (uint32_t)m_height,
+                           (uint32_t)encoderInfo.chroma };
+        SetVideoConfigNals(
+            reinterpret_cast<const unsigned char*>(&streamConfig),
+            (int)sizeof(streamConfig),
+            ALVR_CODEC_PYROWAVE
+        );
+        m_configSent = true;
+    } else {
+        const double refreshRate = m_refreshRate > 0 ? (double)m_refreshRate : 90.0;
+        const double bytes
+            = (double)Settings_Instance()->m_fovealInsetBitrateMbps * 1e6 / (8.0 * refreshRate);
+        // A small square needs far less than a whole frame, so the floor is well below the
+        // whole-frame 64 KiB.
+        m_insetTargetBytes = (size_t)(std::min)((std::max)(bytes, 8.0 * 1024), 8.0 * 1024 * 1024);
+    }
 
     const char* priority = "medium";
     switch (pyrowave_device_get_global_priority(pyroDevice)) {
@@ -207,9 +232,11 @@ void VideoEncoderPyrowave::Initialize() {
         break;
     }
     Info(
-        "PyroWave encoder ready: %dx%d 4:2:0, async compute, queue priority %s\n",
+        "PyroWave %s ready: %dx%d %s, async compute, queue priority %s\n",
+        m_inset ? "foveal inset encoder" : "encoder",
         m_width,
         m_height,
+        chroma444 ? "4:4:4" : "4:2:0",
         priority
     );
 }
@@ -245,7 +272,7 @@ void VideoEncoderPyrowave::Transmit(
     (void)presentationTime;
     (void)insertIDR;
 
-    if (!m_encoder || !texture) {
+    if (!m_encoder || !texture || m_inset) {
         return;
     }
 
@@ -265,9 +292,8 @@ void VideoEncoderPyrowave::Transmit(
     if (targetBytes > 8 * 1024 * 1024) {
         targetBytes = 8 * 1024 * 1024;
     }
-    static size_t loggedTarget = 0;
-    if (targetBytes != loggedTarget) {
-        loggedTarget = targetBytes;
+    if (targetBytes != m_loggedTarget) {
+        m_loggedTarget = targetBytes;
         Info(
             "PyroWave target %zu bytes (%.1f Mbps at %.1f fps)\n",
             targetBytes,
@@ -276,6 +302,96 @@ void VideoEncoderPyrowave::Transmit(
         );
     }
 
+    const size_t size = Encode(texture, nullptr, targetBytes);
+    if (size > 0) {
+        VideoSend(targetTimestampNs, m_framed.data(), (int)size, true, true, 0);
+    }
+}
+
+void VideoEncoderPyrowave::TransmitInset(
+    ID3D11Texture2D* packedTexture,
+    uint64_t targetTimestampNs,
+    const D3D11_BOX boxes[2],
+    const uint16_t origins[2][2]
+) {
+    if (!m_encoder || !packedTexture || !m_inset) {
+        return;
+    }
+
+    const auto start = std::chrono::steady_clock::now();
+    const size_t size = Encode(packedTexture, boxes, m_insetTargetBytes);
+    if (size == 0) {
+        return;
+    }
+    const double encodeMs
+        = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
+              .count();
+
+    if (!m_insetFirstLogged) {
+        m_insetFirstLogged = true;
+        Info(
+            "Foveal inset: S=%d, target %zu bytes (%u Mbps at %d Hz), first rects left (%u, %u) "
+            "right (%u, %u) eye-local, packed left box x %u-%u y %u-%u, right box x %u-%u y "
+            "%u-%u\n",
+            m_height,
+            m_insetTargetBytes,
+            Settings_Instance()->m_fovealInsetBitrateMbps,
+            m_refreshRate,
+            origins[0][0],
+            origins[0][1],
+            origins[1][0],
+            origins[1][1],
+            boxes[0].left,
+            boxes[0].right,
+            boxes[0].top,
+            boxes[0].bottom,
+            boxes[1].left,
+            boxes[1].right,
+            boxes[1].top,
+            boxes[1].bottom
+        );
+    }
+
+    InsetVideoSend(
+        targetTimestampNs,
+        m_framed.data(),
+        (int)size,
+        origins[0][0],
+        origins[0][1],
+        origins[1][0],
+        origins[1][1]
+    );
+    ReportInset(size, encodeMs);
+}
+
+void VideoEncoderPyrowave::ReportInset(size_t bytes, double encodeMs) {
+    auto& report = m_insetReport;
+    report.frames++;
+    report.bytes += bytes;
+    report.encodeSumMs += encodeMs;
+    report.encodeMaxMs = (std::max)(report.encodeMaxMs, encodeMs);
+
+    const double elapsedS
+        = std::chrono::duration<double>(std::chrono::steady_clock::now() - report.start).count();
+    if (elapsedS < 5.0) {
+        return;
+    }
+    Info(
+        "Foveal inset over %.0f s: %d frames sent, %.0f bytes avg (target %zu), copy+encode "
+        "%.2f ms avg (worst %.2f ms)\n",
+        elapsedS,
+        report.frames,
+        (double)report.bytes / report.frames,
+        m_insetTargetBytes,
+        report.encodeSumMs / report.frames,
+        report.encodeMaxMs
+    );
+    report = InsetReport {};
+}
+
+size_t VideoEncoderPyrowave::Encode(
+    ID3D11Texture2D* texture, const D3D11_BOX* boxes, size_t targetBytes
+) {
     auto* context = m_d3dRender->GetContext();
     bool contextHeld = true;
     try {
@@ -289,7 +405,15 @@ void VideoEncoderPyrowave::Transmit(
     if (m_timeline > 0) {
         m_context4->Wait(m_fence.Get(), m_timeline);
     }
-    context->CopyResource(m_sharedTexture.Get(), texture);
+    if (boxes) {
+        // Left square at x 0, right square at x m_width / 2.
+        context->CopySubresourceRegion(m_sharedTexture.Get(), 0, 0, 0, 0, texture, 0, &boxes[0]);
+        context->CopySubresourceRegion(
+            m_sharedTexture.Get(), 0, (UINT)(m_width / 2), 0, 0, texture, 0, &boxes[1]
+        );
+    } else {
+        context->CopyResource(m_sharedTexture.Get(), texture);
+    }
     const uint64_t acquireValue = ++m_timeline;
     m_context4->Signal(m_fence.Get(), acquireValue);
     context->Flush();
@@ -336,7 +460,8 @@ void VideoEncoderPyrowave::Transmit(
 
     // The copy is queued. The compositor can composite the next frame into the
     // source texture while compute encodes this one. Do not touch the context
-    // after this point: the present thread owns it.
+    // after this point: the present thread may own it. The inset encoder has no
+    // release callback, so its caller keeps the context.
     m_gpuReleaseArmed = true;
     contextHeld = false;
     ReleaseContext();
@@ -357,7 +482,7 @@ void VideoEncoderPyrowave::Transmit(
     );
     if (packetCount == 0) {
         Warn("PyroWave produced no packets\n");
-        return;
+        return 0;
     }
 
     // The rate-control budget is also the packet boundary, so the frame is one
@@ -388,10 +513,7 @@ void VideoEncoderPyrowave::Transmit(
         }
         uint32_t size = (uint32_t)packet.size;
         memcpy(m_framed.data(), &size, sizeof(size));
-        VideoSend(
-            targetTimestampNs, m_framed.data(), (int)(sizeof(size) + packet.size), true, true, 0
-        );
-        return;
+        return sizeof(size) + packet.size;
     }
 
     std::vector<pyrowave_packet> packets(packetCount);
@@ -427,16 +549,13 @@ void VideoEncoderPyrowave::Transmit(
             m_bitstream.begin() + packet.offset + packet.size
         );
     }
-
-    if (!m_framed.empty()) {
-        VideoSend(targetTimestampNs, m_framed.data(), (int)m_framed.size(), true, true, 0);
-    }
+    return m_framed.size();
     } catch (const std::exception& e) {
-        Error("PyroWave encode failed: %s\n", e.what());
+        Error("PyroWave %s failed: %s\n", m_inset ? "foveal inset encode" : "encode", e.what());
         if (!contextHeld) {
-            // The present thread owns the context. The next Transmit publishes
+            // The context may belong to the present thread. The next Encode publishes
             // the armed release value before it waits.
-            return;
+            return 0;
         }
         if (m_gpuReleaseArmed && m_fence && m_context4) {
             m_context4->Signal(m_fence.Get(), m_timeline);
@@ -444,5 +563,6 @@ void VideoEncoderPyrowave::Transmit(
             m_gpuReleaseArmed = false;
         }
         ReleaseContext();
+        return 0;
     }
 }

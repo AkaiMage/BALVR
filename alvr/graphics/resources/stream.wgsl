@@ -12,6 +12,13 @@ override UPSCALE_EDGE_THRESHOLD: f32 = 4.0/255.0;
 override UPSCALE_EDGE_SHARPNESS: f32 = 2.0;
 
 override ENABLE_FFE: bool = false;
+// Debug comparison for a 4:4:4 stream: the right half of each view reduces color to 4:2:0.
+override CHROMA_420_PREVIEW: bool = false;
+
+// BT.709 luma weights, the matrix PyroWave codes in.
+const KR: f32 = 0.2126;
+const KG: f32 = 0.7152;
+const KB: f32 = 0.0722;
 
 struct PushConstant {
     reprojection_transform: mat4x4f,
@@ -120,6 +127,15 @@ fn fragment_main(@location(0) uv: vec2f) -> @location(0) vec4f {
         color = textureSample(stream_texture, stream_sampler, corrected_uv).rgb;
     }
 
+    if CHROMA_420_PREVIEW {
+        if uv.x > 0.5 {
+            color = reduce_chroma_420(corrected_uv, color);
+        }
+        if abs(uv.x - 0.5) < 0.0006 {
+            color = vec3f(0.5);
+        }
+    }
+
     if ENABLE_SRGB_CORRECTION {
         let condition = vec3f(f32(color.r < THRESHOLD), f32(color.g < THRESHOLD), f32(color.b < THRESHOLD));
         let lowValues = color * DIV12;
@@ -148,6 +164,42 @@ fn fragment_main(@location(0) uv: vec2f) -> @location(0) vec4f {
     }
 
     return vec4f(color, alpha);
+}
+
+fn rgb_to_cbcr(rgb: vec3f) -> vec2f {
+    let y = KR * rgb.r + KG * rgb.g + KB * rgb.b;
+    return vec2f((rgb.b - y) / (2.0 * (1.0 - KB)), (rgb.r - y) / (2.0 * (1.0 - KR)));
+}
+
+// Average chroma of one 2x2 block of stream texels, as a 4:2:0 encoder stores it.
+fn block_cbcr(block: vec2i) -> vec2f {
+    let origin = block * 2;
+    let sum = textureLoad(stream_texture, origin, 0).rgb
+        + textureLoad(stream_texture, origin + vec2i(1, 0), 0).rgb
+        + textureLoad(stream_texture, origin + vec2i(0, 1), 0).rgb
+        + textureLoad(stream_texture, origin + vec2i(1, 1), 0).rgb;
+    return rgb_to_cbcr(sum * 0.25);
+}
+
+// Keeps the luma of `color` and replaces its chroma with the 2x2 block averages around
+// `texel_uv`, upsampled bilinearly from center-sited samples like the PyroWave client does.
+fn reduce_chroma_420(texel_uv: vec2f, color: vec3f) -> vec3f {
+    let size = textureDimensions(stream_texture);
+    let max_block = vec2i(size / 2u) - 1;
+    let pos = (texel_uv * vec2f(size) - 1.0) * 0.5;
+    let base = floor(pos);
+    let weight = pos - base;
+    let b0 = clamp(vec2i(base), vec2i(0), max_block);
+    let b1 = clamp(vec2i(base) + 1, vec2i(0), max_block);
+    let top = mix(block_cbcr(b0), block_cbcr(vec2i(b1.x, b0.y)), weight.x);
+    let bottom = mix(block_cbcr(vec2i(b0.x, b1.y)), block_cbcr(b1), weight.x);
+    let cbcr = mix(top, bottom, weight.y);
+
+    let y = KR * color.r + KG * color.g + KB * color.b;
+    let red = y + cbcr.y * (2.0 * (1.0 - KR));
+    let blue = y + cbcr.x * (2.0 * (1.0 - KB));
+    let green = (y - KR * red - KB * blue) / KG;
+    return clamp(vec3f(red, green, blue), vec3f(0.0), vec3f(1.0));
 }
 
 fn chroma_key_mask(color: vec3f) -> f32 {

@@ -340,6 +340,13 @@ fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> Settin
         m_entropyCoding: video.encoder_config.entropy_coding as u32,
         m_forceSwEncoding: video.encoder_config.software.force_software_encoding,
         m_swThreadCount: video.encoder_config.software.thread_count,
+        m_pyrowaveChroma: video.encoder_config.pyrowave_chroma as u32,
+        m_fovealInsetSize: negotiated.and_then(|n| n.foveal_inset_size).unwrap_or(0),
+        m_fovealInsetBitrateMbps: video
+            .foveal_chroma_inset
+            .as_option()
+            .map(|config| config.bitrate_mbps)
+            .unwrap_or(0),
         m_nvencTuningPreset: nvenc.tuning_preset as u32,
         m_nvencMultiPass: nvenc.multi_pass as u32,
         m_nvencAdaptiveQuantizationMode: nvenc.adaptive_quantization_mode as u32,
@@ -804,46 +811,14 @@ extern "C" fn send_video(
 ) {
     if let Some(context) = &*SERVER_CORE_CONTEXT.read() {
         let timestamp = Duration::from_nanos(timestamp_ns);
-        if len < 0 || (buffer_ptr.is_null() && len != 0) {
+        let Some(buffer) = ffi_buffer(buffer_ptr, len) else {
             return;
-        }
-        let buffer = if len == 0 {
-            &[]
-        } else {
-            unsafe { std::slice::from_raw_parts(buffer_ptr, len as usize) }
         };
-
-        let Some(head_pose) = HEAD_POSE_QUEUE
-            .lock()
-            .iter()
-            .find_map(|(ts, pose)| (*ts == timestamp).then_some(*pose))
+        let Some((global_view_params, foveation_center_shifts)) = frame_view_params(timestamp)
         else {
             // We can't submit the frame without its pose
             return;
         };
-
-        let local_views_params = LOCAL_VIEW_PARAMS.read();
-
-        let global_view_params = [
-            ViewParams {
-                pose: head_pose * local_views_params[0].pose,
-                fov: local_views_params[0].fov,
-            },
-            ViewParams {
-                pose: head_pose * local_views_params[1].pose,
-                fov: local_views_params[1].fov,
-            },
-        ];
-
-        // Keep entries until eviction: an encoder may output multiple NALs for one frame.
-        let foveation_center_shifts =
-            FOVEATION_CENTER_QUEUE
-                .lock()
-                .iter()
-                .rev()
-                .find_map(|(frame_timestamp, centers)| {
-                    (*frame_timestamp == timestamp).then_some(*centers)
-                });
 
         context.send_video_nal(
             timestamp,
@@ -855,6 +830,77 @@ extern "C" fn send_video(
             buffer.to_vec(),
         );
     }
+}
+
+#[unsafe(export_name = "InsetVideoSend")]
+extern "C" fn send_foveal_inset(
+    timestamp_ns: u64,
+    buffer_ptr: *mut u8,
+    len: i32,
+    left_x: u16,
+    left_y: u16,
+    right_x: u16,
+    right_y: u16,
+) {
+    if let Some(context) = &*SERVER_CORE_CONTEXT.read() {
+        let timestamp = Duration::from_nanos(timestamp_ns);
+        let Some(buffer) = ffi_buffer(buffer_ptr, len) else {
+            return;
+        };
+        let Some((global_view_params, foveation_center_shifts)) = frame_view_params(timestamp)
+        else {
+            return;
+        };
+
+        context.send_foveal_inset(
+            timestamp,
+            global_view_params,
+            foveation_center_shifts,
+            [[left_x, left_y], [right_x, right_y]],
+            buffer.to_vec(),
+        );
+    }
+}
+
+fn ffi_buffer<'a>(buffer_ptr: *mut u8, len: i32) -> Option<&'a [u8]> {
+    if len < 0 || (buffer_ptr.is_null() && len != 0) {
+        None
+    } else if len == 0 {
+        Some(&[])
+    } else {
+        Some(unsafe { std::slice::from_raw_parts(buffer_ptr, len as usize) })
+    }
+}
+
+/// View params and the encoder's foveation centers of the frame with this timestamp. None when
+/// the head pose of the frame is no longer queued.
+fn frame_view_params(timestamp: Duration) -> Option<([ViewParams; 2], Option<[[f32; 2]; 2]>)> {
+    let head_pose = HEAD_POSE_QUEUE
+        .lock()
+        .iter()
+        .find_map(|(ts, pose)| (*ts == timestamp).then_some(*pose))?;
+
+    let local_views_params = LOCAL_VIEW_PARAMS.read();
+
+    let global_view_params = [
+        ViewParams {
+            pose: head_pose * local_views_params[0].pose,
+            fov: local_views_params[0].fov,
+        },
+        ViewParams {
+            pose: head_pose * local_views_params[1].pose,
+            fov: local_views_params[1].fov,
+        },
+    ];
+
+    // Keep entries until eviction: an encoder may output multiple NALs for one frame.
+    let foveation_center_shifts = FOVEATION_CENTER_QUEUE
+        .lock()
+        .iter()
+        .rev()
+        .find_map(|(frame_timestamp, centers)| (*frame_timestamp == timestamp).then_some(*centers));
+
+    Some((global_view_params, foveation_center_shifts))
 }
 
 /// `pow(color, 1/gamma)` blows up at 0. The slider no longer offers that, but a saved

@@ -15,8 +15,9 @@ use alvr_common::{
 };
 use alvr_packets::{
     AUDIO, ClientConnectionResult, ClientControlPacket, ClientStatistics, ConnectionAcceptedInfo,
-    HAPTICS, Haptics, STATISTICS, ServerControlPacket, StreamConfigPacket, TRACKING, TrackingData,
-    VIDEO, VideoPacketHeader, VideoStreamingCapabilities, VideoStreamingCapabilitiesExt,
+    FOVEAL_INSET_INDEX, HAPTICS, Haptics, STATISTICS, ServerControlPacket, StreamConfigPacket,
+    TRACKING, TrackingData, VIDEO, VideoPacketHeader, VideoStreamingCapabilities,
+    VideoStreamingCapabilitiesExt,
 };
 use alvr_session::{SocketProtocol, settings_schema::Switch};
 use alvr_sockets::{
@@ -57,9 +58,17 @@ const STREAMING_RECV_TIMEOUT: Duration = Duration::from_millis(500);
 
 const MAX_UNREAD_PACKETS: usize = 10; // Applies per stream
 const VIDEO_FRAME_METADATA_HISTORY_SIZE: usize = 128;
+const FOVEAL_INSET_HISTORY_SIZE: usize = 32;
 
-/// `eye_index` is 0 for the left eye and for a side-by-side frame, 1 for the right eye.
+/// `eye_index` is 0 for the left eye and for a side-by-side frame, 1 for the right eye, and
+/// `FOVEAL_INSET_INDEX` for the foveal inset.
 pub type DecoderCallback = dyn FnMut(Duration, u8, &[u8]) -> bool + Send;
+
+#[derive(Clone, Copy)]
+pub struct ReceivedFovealInset {
+    pub origins: [[u16; 2]; 2],
+    pub received: Instant,
+}
 
 #[derive(Default)]
 pub struct ConnectionContext {
@@ -71,6 +80,7 @@ pub struct ConnectionContext {
     pub statistics_manager: Mutex<Option<StatisticsManager>>,
     pub decoder_callback: Mutex<Option<Box<DecoderCallback>>>,
     pub video_frame_metadata_queue: Mutex<VecDeque<(Duration, VideoFrameMetadata)>>,
+    pub foveal_inset_queue: Mutex<VecDeque<(Duration, ReceivedFovealInset)>>,
     pub max_prediction: RwLock<Duration>,
     // Set before disconnect_notif is signaled. The streaming wait cannot use
     // the connection state as its condition: that state stays Streaming until
@@ -289,6 +299,7 @@ fn connection_pipeline(
     let statistics_sender = stream_socket.request_stream(STATISTICS);
 
     ctx.video_frame_metadata_queue.lock().clear();
+    ctx.foveal_inset_queue.lock().clear();
 
     let video_receive_thread = thread::spawn({
         let ctx = Arc::clone(&ctx);
@@ -314,6 +325,45 @@ fn connection_pipeline(
                     request_disconnect(&ctx, &disconnect_notif);
                     return;
                 };
+
+                if header.eye_index == FOVEAL_INSET_INDEX {
+                    // A gap in the shared video stream may have been an H.264 packet. This
+                    // inset packet itself arrived whole and is still decoded.
+                    if data.had_packet_loss() {
+                        stream_corrupted = true;
+                        if let Some(sender) = &mut *ctx.control_sender.lock() {
+                            sender.send(&ClientControlPacket::RequestIdr).ok();
+                        }
+                        warn!("Network dropped video packet");
+                    }
+                    // The inset is optional and intra-only: it never takes part in IDR
+                    // recovery, frame metadata or statistics. One packet is one whole inset.
+                    let Some(origins) = header.foveal_inset_origins else {
+                        continue;
+                    };
+                    if !header.is_frame_complete {
+                        continue;
+                    }
+                    {
+                        // Origins must be available before the decoder can return this inset.
+                        let queue_mut = &mut *ctx.foveal_inset_queue.lock();
+                        queue_mut.push_back((
+                            header.timestamp,
+                            ReceivedFovealInset {
+                                origins,
+                                received: Instant::now(),
+                            },
+                        ));
+                        while queue_mut.len() > FOVEAL_INSET_HISTORY_SIZE {
+                            queue_mut.pop_front();
+                        }
+                    }
+                    // A saturated inset decoder only costs this frame's inset.
+                    if let Some(callback) = &mut *ctx.decoder_callback.lock() {
+                        callback(header.timestamp, header.eye_index, nal);
+                    }
+                    continue;
+                }
 
                 let eye = usize::from(header.eye_index.min(1));
 

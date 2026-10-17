@@ -1,4 +1,7 @@
-use super::{GraphicsContext, MAX_PUSH_CONSTANTS_SIZE, staging::StagingRenderer};
+use super::{
+    GraphicsContext, MAX_PUSH_CONSTANTS_SIZE,
+    staging::{FovealInset, StagingRenderer},
+};
 use alvr_common::{
     AlvrFoveatedEncodingParams, ViewParams,
     glam::{Mat4, UVec2, Vec2, Vec3, Vec4},
@@ -74,6 +77,7 @@ impl StreamRenderer {
         fix_limited_range: bool,
         encoding_gamma: f32,
         upscaling: Option<UpscalingConfig>,
+        chroma_420_preview: bool,
     ) -> Self {
         let device = &context.device;
 
@@ -134,6 +138,7 @@ impl StreamRenderer {
             };
 
         constants.push(("ENABLE_FFE", foveated_encoding.is_some().into()));
+        constants.push(("CHROMA_420_PREVIEW", chroma_420_preview.into()));
 
         let foveation_buffer = device.create_buffer(&BufferDescriptor {
             label: Some("stream foveation uniforms"),
@@ -306,6 +311,7 @@ impl StreamRenderer {
             staging_textures_gl.try_into().unwrap(),
             staging_resolution,
             fix_limited_range,
+            target_format != wgpu::TextureFormat::Rgba16Float,
         );
 
         Self {
@@ -333,6 +339,7 @@ impl StreamRenderer {
     /// Partial input and `[null; 2]` reuse the previous complete image without another upload.
     /// Repeated input must retain that image's input poses and foveation metadata.
     /// Until a complete image is staged (including after `reset_frame`), both views are black.
+    /// `foveal_inset` is drawn only together with a complete image of the same frame.
     ///
     /// # Safety
     /// Each non-null entry of `hardware_buffers` must point at an ANativeWindowBuffer.
@@ -341,12 +348,14 @@ impl StreamRenderer {
         &self,
         hardware_buffers: [*mut c_void; 2],
         per_eye: bool,
+        foveal_inset: Option<FovealInset>,
         view_params: [StreamViewParams; 2],
         passthrough: Option<&PassthroughMode>,
         foveation_center_shifts: Option<[Vec2; 2]>,
     ) {
         if !hardware_buffers[0].is_null() && (!per_eye || !hardware_buffers[1].is_null()) {
-            self.staging_renderer.render(hardware_buffers, per_eye);
+            self.staging_renderer
+                .render(hardware_buffers, per_eye, foveal_inset);
             self.has_staged_frame.set(true);
         }
 

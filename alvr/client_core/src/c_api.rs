@@ -540,6 +540,11 @@ pub extern "C" fn alvr_set_decoder_input_callback(
 
     if let Some(context) = &*CLIENT_CORE_CONTEXT.lock() {
         context.set_decoder_input_callback(Box::new(move |timestamp, eye_index, buffer| {
+            // This API has no foveal inset support.
+            if eye_index == alvr_packets::FOVEAL_INSET_INDEX {
+                return false;
+            }
+
             // Make sure to capture the struct itself instead of just the pointer to make the
             // borrow checker happy
             let callback_context = &callback_context;
@@ -737,6 +742,7 @@ pub extern "C" fn alvr_start_stream_opengl(config: AlvrStreamConfig) {
         false, // TODO: limited range fix config
         1.0,   // TODO: encoding gamma config
         upscaling,
+        false,
     )));
 }
 
@@ -806,6 +812,7 @@ pub extern "C" fn alvr_render_stream_opengl(
             renderer.render(
                 [hardware_buffer, std::ptr::null_mut()],
                 false,
+                None,
                 [
                     StreamViewParams {
                         swapchain_index: left_params.swapchain_index,
@@ -954,8 +961,9 @@ pub extern "C" fn alvr_create_decoder(config: AlvrDecoderConfig) {
     *DECODER_SOURCE.lock() = Some(source);
 
     if let Some(context) = &*CLIENT_CORE_CONTEXT.lock() {
-        context.set_decoder_input_callback(Box::new(move |timestamp, _eye_index, buffer| {
-            sink.push_nal(timestamp, buffer)
+        context.set_decoder_input_callback(Box::new(move |timestamp, eye_index, buffer| {
+            // This API has no foveal inset support.
+            eye_index != alvr_packets::FOVEAL_INSET_INDEX && sink.push_nal(timestamp, buffer)
         }));
     }
 }

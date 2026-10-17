@@ -83,6 +83,13 @@ public:
 private:
     // Throws if no video encoder is available.
     void CreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender);
+    // Per-eye streams only. Leaves m_insetEncoder null when the inset is off or fails to start.
+    void CreateInsetEncoder(std::shared_ptr<CD3DRender> d3dRender);
+    void ShutdownInsetEncoder();
+    // The foveal inset squares of the frame rendered for targetTimestampNs: boxes in the packed
+    // side-by-side texture and origins [eye][x, y] in each eye's picture. False when that
+    // frame's center shifts are not available.
+    bool ComputeInsetRects(uint64_t targetTimestampNs, D3D11_BOX boxes[2], uint16_t origins[2][2]);
     // CPU call timing only. AMF output and socket completion reports match actual timestamps;
     // Finish may return an older picture, so these durations are not a same-frame send gap.
     void ReportPerEyeEncode(
@@ -98,6 +105,11 @@ private:
     // Per-eye streams only. m_videoEncoder is then the left eye's VideoEncoderAMF.
     std::shared_ptr<VideoEncoderAMF> m_rightEncoder;
     ComPtr<ID3D11Texture2D> m_eyeTexture[2];
+    // Foveal 4:4:4 inset, next to the per-eye streams only. It reads the packed frame on the
+    // encoder thread while that thread owns the context, between the AMF submits and finishes.
+    std::shared_ptr<VideoEncoderPyrowave> m_insetEncoder;
+    int m_insetSize = 0;
+    bool m_insetShiftsMissingLogged = false;
     bool m_perEye = false;
     bool m_bExiting;
     uint64_t m_presentationTime;

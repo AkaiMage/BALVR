@@ -280,6 +280,23 @@ extern "C" fn VideoSend(
 }
 
 #[unsafe(no_mangle)]
+extern "C" fn InsetVideoSend(
+    _timestamp_ns: u64,
+    _buffer_ptr: *mut u8,
+    _len: i32,
+    _left_x: u16,
+    _left_y: u16,
+    _right_x: u16,
+    _right_y: u16,
+) {
+    // The C++ encoder only builds the inset next to per-eye streams, which this runtime never
+    // creates (Settings::m_fovealInsetSize is 0 here).
+    eprintln!(
+        "ALVR OpenXR error: dropping foveal inset, this runtime sends one side-by-side stream and does not support it"
+    );
+}
+
+#[unsafe(no_mangle)]
 extern "C" fn HapticsSend(_path: u64, _duration_s: f32, _frequency: f32, _amplitude: f32) {}
 
 #[unsafe(no_mangle)]

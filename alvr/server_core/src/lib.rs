@@ -18,7 +18,7 @@ pub use tracking::HandType;
 use crate::connection::VideoPacket;
 use alvr_common::{
     AlvrFoveatedEncodingParams, ConnectionState, DEVICE_ID_TO_PATH, DeviceMotion, LifecycleState,
-    Pose, ViewParams, dbg_server_core, error,
+    Pose, ViewParams, dbg_server_core, debug, error,
     glam::{Quat, UVec2, Vec2},
     parking_lot::{Mutex, RwLock},
     settings_schema::Switch,
@@ -27,8 +27,8 @@ use alvr_common::{
 use alvr_events::{EventType, HapticsEvent};
 use alvr_filesystem as afs;
 use alvr_packets::{
-    BatteryInfo, ButtonEntry, ClientConnectionsAction, DecoderInitializationConfig, Haptics,
-    VideoPacketHeader,
+    BatteryInfo, ButtonEntry, ClientConnectionsAction, DecoderInitializationConfig,
+    FOVEAL_INSET_INDEX, Haptics, VideoPacketHeader,
 };
 use alvr_server_io::ServerSessionManager;
 use alvr_session::{
@@ -83,6 +83,7 @@ pub struct ServerNegotiatedStreamingConfig {
     pub use_10bit_encoder: bool,
     pub encoding_gamma: f32,
     pub enable_hdr: bool,
+    pub foveal_inset_size: Option<u32>,
 }
 
 pub enum ServerCoreEvent {
@@ -563,6 +564,7 @@ impl ServerCoreContext {
                         is_idr,
                         is_frame_complete,
                         eye_index,
+                        foveal_inset_origins: None,
                     },
                     payload: nal_buffer,
                     enqueued_at: Instant::now(),
@@ -590,6 +592,40 @@ impl ServerCoreContext {
                         .lock()
                         .report_frame_encoded(timestamp, encoder_latency, total_bytes);
                 }
+            }
+        }
+    }
+
+    /// Sends one foveal 4:4:4 inset picture. The inset is optional on the client, so it stays out
+    /// of the H.264 IDR and corruption bookkeeping, the statistics and the recording: a packet
+    /// that does not fit in the queue is dropped. It is not marked IDR either, so the send
+    /// thread never treats it as a newer intra frame that replaces queued H.264 data.
+    pub fn send_foveal_inset(
+        &self,
+        timestamp: Duration,
+        global_view_params: [ViewParams; 2],
+        foveation_center_shifts: Option<[[f32; 2]; 2]>,
+        origins: [[u16; 2]; 2],
+        buffer: Vec<u8>,
+    ) {
+        dbg_server_core!("send_foveal_inset");
+
+        if let Some(sender) = &*self.connection_context.video_channel_sender.lock() {
+            let result = sender.try_send(VideoPacket {
+                header: VideoPacketHeader {
+                    timestamp,
+                    global_view_params,
+                    foveation_center_shifts,
+                    is_idr: false,
+                    is_frame_complete: true,
+                    eye_index: FOVEAL_INSET_INDEX,
+                    foveal_inset_origins: Some(origins),
+                },
+                payload: buffer,
+                enqueued_at: Instant::now(),
+            });
+            if matches!(result, Err(TrySendError::Full(_))) {
+                debug!("Dropping foveal inset. Reason: Can't push to network");
             }
         }
     }

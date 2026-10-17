@@ -3,6 +3,7 @@
 #include "VideoEncoder.h"
 #include "shared/d3drender.h"
 #include <d3d11_4.h>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -15,6 +16,12 @@ public:
     VideoEncoderPyrowave(std::shared_ptr<CD3DRender> d3dRender, int width, int height);
     ~VideoEncoderPyrowave();
 
+    // Foveal inset encoder: a (2*size) x size 4:4:4 picture holding one size x size square per
+    // eye, at the fixed m_fovealInsetBitrateMbps. It sends no stream config and is never told to
+    // release the context early, so it only touches the context inside TransmitInset.
+    static std::shared_ptr<VideoEncoderPyrowave>
+    CreateInset(std::shared_ptr<CD3DRender> d3dRender, int size);
+
     void Initialize() override;
     void Shutdown() override;
 
@@ -25,11 +32,28 @@ public:
         bool insertIDR
     ) override;
 
+    // Inset mode only. packedTexture is the side-by-side foveated frame; boxes are each eye's
+    // square in it and origins the same squares in eye-local coordinates [eye][x, y].
+    void TransmitInset(
+        ID3D11Texture2D* packedTexture,
+        uint64_t targetTimestampNs,
+        const D3D11_BOX boxes[2],
+        const uint16_t origins[2][2]
+    );
+
 private:
+    // Copies the input into the shared texture (whole texture when boxes is null, else the two
+    // eye squares side by side), encodes it and leaves the framed packets in m_framed. Returns
+    // the framed size, 0 when nothing should be sent.
+    size_t Encode(ID3D11Texture2D* texture, const D3D11_BOX* boxes, size_t targetBytes);
+    void ReportInset(size_t bytes, double encodeMs);
+
     std::shared_ptr<CD3DRender> m_d3dRender;
     int m_width;
     int m_height;
     int m_refreshRate;
+    bool m_inset = false;
+    size_t m_insetTargetBytes = 0;
 
     // Opaque PyroWave handles. Held as void* so this header does not include vulkan.h.
     void* m_device = nullptr;
@@ -52,4 +76,14 @@ private:
     // which means "keep the last value", the same as the other encoders.
     uint64_t m_bitrateBps = 0;
     float m_framerate = 0;
+    size_t m_loggedTarget = 0;
+
+    struct InsetReport {
+        std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+        int frames = 0;
+        uint64_t bytes = 0;
+        double encodeSumMs = 0.0;
+        double encodeMaxMs = 0.0;
+    } m_insetReport;
+    bool m_insetFirstLogged = false;
 };

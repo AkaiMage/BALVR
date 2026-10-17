@@ -251,6 +251,10 @@ struct Settings {
     unsigned int m_entropyCoding;
     bool m_forceSwEncoding;
     unsigned int m_swThreadCount;
+    unsigned int m_pyrowaveChroma;
+    // Side of each eye's foveal 4:4:4 inset square in encoded pixels. 0 disables the inset.
+    unsigned int m_fovealInsetSize;
+    unsigned int m_fovealInsetBitrateMbps;
 
     unsigned int m_nvencTuningPreset;
     unsigned int m_nvencMultiPass;
@@ -322,6 +326,17 @@ extern "C" void VideoSend(
     bool isIdr,
     bool isFrameComplete,
     unsigned char eyeIndex
+);
+// One foveal 4:4:4 inset picture. left/right are each eye's top-left of its square in that eye's
+// encoded picture.
+extern "C" void InsetVideoSend(
+    unsigned long long targetTimestampNs,
+    unsigned char* buf,
+    int len,
+    unsigned short leftX,
+    unsigned short leftY,
+    unsigned short rightX,
+    unsigned short rightY
 );
 extern "C" void
 HapticsSend(unsigned long long path, float duration_s, float frequency, float amplitude);

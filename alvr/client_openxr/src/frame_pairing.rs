@@ -108,6 +108,48 @@ impl StereoFrameGate {
     }
 }
 
+/// Holds at most one decoded foveal inset for the pair it belongs to. The PyroWave inset
+/// decoder keeps only its newest output, and a dequeued buffer stays reserved only for the next
+/// `SAMPLED_HOLD` (2) dequeues, i.e. until the GPU is done sampling it. So dequeue at most once
+/// per new pair, and only when the held inset is older than that pair. An inset is never drawn
+/// over a pair with another timestamp.
+pub(super) struct FovealInsetSlot {
+    pending: Option<PendingFrame>,
+}
+
+impl FovealInsetSlot {
+    pub fn new() -> Self {
+        Self { pending: None }
+    }
+
+    /// An inset newer than the pair is kept for a later pair instead of dequeuing past it.
+    pub fn needs_frame(&self, pair_timestamp: Duration) -> bool {
+        self.pending
+            .is_none_or(|inset| inset.timestamp < pair_timestamp)
+    }
+
+    /// Call for every successful dequeue: the previously held buffer is no longer reserved.
+    pub fn push(&mut self, timestamp: Duration, buffer: *mut c_void) {
+        self.pending = (!buffer.is_null()).then_some(PendingFrame { timestamp, buffer });
+    }
+
+    pub fn matching(&self, pair_timestamp: Duration) -> Option<*mut c_void> {
+        self.pending
+            .filter(|inset| inset.timestamp == pair_timestamp)
+            .map(|inset| inset.buffer)
+    }
+
+    /// After a pair is committed, insets for it or older pairs can never be shown.
+    pub fn discard_through(&mut self, presented: Duration) {
+        if self
+            .pending
+            .is_some_and(|inset| inset.timestamp <= presented)
+        {
+            self.pending = None;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,5 +256,26 @@ mod tests {
         assert_eq!(gate.presented(), Some(ts(1)));
         assert!(gate.ready().is_none());
         assert!(gate.needs_frame(0) && gate.needs_frame(1));
+    }
+
+    #[test]
+    fn inset_is_shown_only_with_its_own_pair() {
+        let mut slot = FovealInsetSlot::new();
+        assert!(slot.needs_frame(ts(1)));
+        // Older than the pair: never shown, dequeue again for the next pair.
+        slot.push(ts(0), buffer(1));
+        assert_eq!(slot.matching(ts(1)), None);
+        assert!(slot.needs_frame(ts(1)));
+        // Newer than the pair: kept, and the decoder is not drained past it.
+        slot.push(ts(3), buffer(3));
+        assert_eq!(slot.matching(ts(2)), None);
+        assert!(!slot.needs_frame(ts(2)));
+        slot.discard_through(ts(2));
+        assert_eq!(slot.matching(ts(3)), Some(buffer(3)));
+        // A failed presentation keeps the inset for the retried pair.
+        assert!(!slot.needs_frame(ts(3)));
+        slot.discard_through(ts(3));
+        assert!(slot.needs_frame(ts(4)));
+        assert_eq!(slot.matching(ts(3)), None);
     }
 }
