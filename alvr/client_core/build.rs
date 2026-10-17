@@ -44,7 +44,9 @@ fn compile_pyrowave_gpu() {
 
 fn yuv_shader_header() -> String {
     // Full-range BT.709, chroma midpoint 128/255. Gamma-encoded RGB, matching the encoder scaler.
-    // Cb and Cr are 4:2:0: one sample covers a 2x2 block of luma texels.
+    // Cb and Cr are 4:2:0 with center siting: each sample sits at the middle of a 2x2 luma
+    // block. They are upsampled bilinearly; repeating one sample per block shifts color by
+    // half a luma texel and turns colored edges into 2x2 steps.
     let source = r#"
 @group(0) @binding(0) var y_plane: texture_2d<f32>;
 @group(0) @binding(1) var cb_plane: texture_2d<f32>;
@@ -70,10 +72,35 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
 @fragment
 fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let texel = vec2<i32>(position.xy);
-    let chroma = vec2<i32>(texel.x / 2, texel.y / 2);
     let y = textureLoad(y_plane, texel, 0).r;
-    let cb = textureLoad(cb_plane, chroma, 0).r - (128.0 / 255.0);
-    let cr = textureLoad(cr_plane, chroma, 0).r - (128.0 / 255.0);
+    let chroma_max = vec2<i32>(textureDimensions(cb_plane)) - 1;
+    let chroma_pos = (vec2<f32>(texel) + 0.5) * 0.5 - 0.5;
+    let chroma_floor = floor(chroma_pos);
+    let weight = chroma_pos - chroma_floor;
+    let c0 = clamp(vec2<i32>(chroma_floor), vec2<i32>(0), chroma_max);
+    let c1 = clamp(vec2<i32>(chroma_floor) + 1, vec2<i32>(0), chroma_max);
+    let cb_top = mix(
+        textureLoad(cb_plane, c0, 0).r,
+        textureLoad(cb_plane, vec2<i32>(c1.x, c0.y), 0).r,
+        weight.x,
+    );
+    let cb_bottom = mix(
+        textureLoad(cb_plane, vec2<i32>(c0.x, c1.y), 0).r,
+        textureLoad(cb_plane, c1, 0).r,
+        weight.x,
+    );
+    let cr_top = mix(
+        textureLoad(cr_plane, c0, 0).r,
+        textureLoad(cr_plane, vec2<i32>(c1.x, c0.y), 0).r,
+        weight.x,
+    );
+    let cr_bottom = mix(
+        textureLoad(cr_plane, vec2<i32>(c0.x, c1.y), 0).r,
+        textureLoad(cr_plane, c1, 0).r,
+        weight.x,
+    );
+    let cb = mix(cb_top, cb_bottom, weight.y) - (128.0 / 255.0);
+    let cr = mix(cr_top, cr_bottom, weight.y) - (128.0 / 255.0);
     let kr = 0.2126;
     let kg = 0.7152;
     let kb = 0.0722;
