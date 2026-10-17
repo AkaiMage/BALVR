@@ -15,6 +15,13 @@ const vec2 eyeSizeRatio = vec2(eyeSizeRatioX, eyeSizeRatioY);
 const vec2 centerSize = vec2(centerSizeX, centerSizeY);
 const vec2 edgeRatio = vec2(edgeRatioX, edgeRatioY);
 
+// The outermost encoded pixels cover about twice edgeRatio source texels per axis.
+const int MAX_TAPS_PER_AXIS = 16;
+// Each bilinear tap spans a bit over one texel, so a footprint up to a quarter texel past a
+// whole count keeps that tap count. This also keeps the 1:1 center at one tap despite float
+// error. Measured against an exact box filter, tighter or looser values blur or alias more.
+const float FOOTPRINT_TOLERANCE = .25;
+
 // Rotational reprojection from the pose the frame was rendered with to the
 // newest tracking pose, folded into this pass so the warp costs no extra
 // resample. rotation is the source-from-destination view rotation
@@ -87,44 +94,73 @@ float CompressAxis(float eyeUV, float centerSizeAxis, float centerShiftAxis, flo
     return center;
 }
 
-void main()
+// This eye's source UV (mirrored for the right eye) sampled for an eye-space output position,
+// including the warp.
+vec2 SourceEyeUV(vec2 eyeUV, vec2 centerShift, bool isRightEye)
 {
-    ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
-    vec2 uv = (vec2(pos) + 0.5f) / imageSize(out_img);
-
-    bool isRightEye = uv.x > 0.5;
-    vec2 eyeUV = TextureToEyeUV(uv, isRightEye) / eyeSizeRatio;
-    vec2 centerShift = isRightEye ? pc.centerShiftRight : pc.centerShiftLeft;
-
     vec2 compressedUV = vec2(
         CompressAxis(eyeUV.x, centerSize.x, centerShift.x, edgeRatio.x),
         CompressAxis(eyeUV.y, centerSize.y, centerShift.y, edgeRatio.y)
     );
 
-    vec2 sampleUV = EyeToTextureUV(compressedUV, isRightEye);
-
-    if (pc.enabled != 0) {
-        // compressedUV is in the mirrored per-eye space for the right eye;
-        // the ray math needs true orientation, so unmirror, warp, remirror.
-        vec2 warpUV = compressedUV;
-        if (isRightEye) {
-            warpUV.x = 1. - warpUV.x;
-        }
-        warpUV = WarpEyeUV(warpUV, isRightEye);
-        if (isRightEye) {
-            warpUV.x = 1. - warpUV.x;
-        }
-        sampleUV = EyeToTextureUV(warpUV, isRightEye);
-
-        // Keep the sample inside this eye's half of the shared texture, half a
-        // texel in on both axes. The sampler addresses eRepeat, so a coordinate
-        // outside the image wraps to the opposite edge rather than clamping,
-        // and the half-texel inset keeps the bilinear taps off the wrapped row.
-        vec2 texel = 1. / vec2(textureSize(in_img, 0));
-        vec2 lo = vec2(float(isRightEye) * .5 + .5 * texel.x, .5 * texel.y);
-        vec2 hi = vec2(.5 + float(isRightEye) * .5 - .5 * texel.x, 1. - .5 * texel.y);
-        sampleUV = clamp(sampleUV, lo, hi);
+    if (pc.enabled == 0) {
+        return compressedUV;
     }
 
-    imageStore(out_img, pos, texture(in_img, sampleUV));
+    // compressedUV is in the mirrored per-eye space for the right eye;
+    // the ray math needs true orientation, so unmirror, warp, remirror.
+    vec2 warpUV = compressedUV;
+    if (isRightEye) {
+        warpUV.x = 1. - warpUV.x;
+    }
+    warpUV = WarpEyeUV(warpUV, isRightEye);
+    if (isRightEye) {
+        warpUV.x = 1. - warpUV.x;
+    }
+    return warpUV;
+}
+
+void main()
+{
+    ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
+    vec2 outSize = vec2(imageSize(out_img));
+    vec2 uv = (vec2(pos) + 0.5f) / outSize;
+
+    bool isRightEye = uv.x > 0.5;
+    vec2 eyeUV = TextureToEyeUV(uv, isRightEye) / eyeSizeRatio;
+    vec2 centerShift = isRightEye ? pc.centerShiftRight : pc.centerShiftLeft;
+
+    vec2 sourceEyeSize = vec2(textureSize(in_img, 0)) * vec2(.5, 1.);
+
+    // Box-filter the source area this output pixel covers. A peripheral pixel spans
+    // several source texels per axis; one bilinear tap reads only 2x2 of them, which
+    // aliases and shimmers as content or the warp moves. Taps sit at most one texel
+    // apart along each edge of the pixel's source parallelogram, whose sides are the
+    // source-space spans of one output pixel step in x and in y.
+    vec2 halfPixel = .5 / (outSize * vec2(.5, 1.) * eyeSizeRatio);
+    vec2 halfX = vec2(halfPixel.x, 0.);
+    vec2 halfY = vec2(0., halfPixel.y);
+    vec2 center = SourceEyeUV(eyeUV, centerShift, isRightEye);
+    vec2 spanX = SourceEyeUV(eyeUV + halfX, centerShift, isRightEye)
+        - SourceEyeUV(eyeUV - halfX, centerShift, isRightEye);
+    vec2 spanY = SourceEyeUV(eyeUV + halfY, centerShift, isRightEye)
+        - SourceEyeUV(eyeUV - halfY, centerShift, isRightEye);
+    vec2 footprint = vec2(length(spanX * sourceEyeSize), length(spanY * sourceEyeSize));
+    ivec2 taps = clamp(ivec2(ceil(footprint - FOOTPRINT_TOLERANCE)), 1, MAX_TAPS_PER_AXIS);
+
+    // Stay half a texel inside this eye. The sampler addresses eRepeat, so a tap
+    // past the edge would wrap to the opposite edge or the other eye.
+    vec2 lo = .5 / sourceEyeSize;
+    vec2 hi = 1. - lo;
+
+    vec4 sum = vec4(0.);
+    for (int y = 0; y < taps.y; y++) {
+        for (int x = 0; x < taps.x; x++) {
+            // Zero offset for a single tap, so the 1:1 center samples exactly as before.
+            vec2 offset = (vec2(x, y) + .5) / vec2(taps) - .5;
+            vec2 tapUV = clamp(center + spanX * offset.x + spanY * offset.y, lo, hi);
+            sum += textureLod(in_img, EyeToTextureUV(tapUV, isRightEye), 0.);
+        }
+    }
+    imageStore(out_img, pos, sum / float(taps.x * taps.y));
 }
