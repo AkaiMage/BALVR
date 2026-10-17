@@ -56,6 +56,215 @@ const MAX_UNREAD_PACKETS: usize = 10; // Applies per stream
 pub struct VideoPacket {
     pub header: VideoPacketHeader,
     pub payload: Vec<u8>,
+    // Local queue metadata, never serialized into VideoPacketHeader.
+    pub enqueued_at: Instant,
+}
+
+const VIDEO_WRITE_REPORT_INTERVAL: Duration = Duration::from_secs(5);
+const VIDEO_WRITE_HISTORY_CAPACITY: usize = 64;
+
+#[derive(Clone, Copy)]
+struct VideoWriteCompletion {
+    enqueued_at: Instant,
+    completed_at: Instant,
+}
+
+#[derive(Clone, Copy)]
+struct VideoWriteFrame {
+    timestamp: Duration,
+    seen: [bool; 2],
+    eyes: [Option<VideoWriteCompletion>; 2],
+}
+
+#[derive(Default)]
+struct VideoWriteEyeStats {
+    succeeded: u64,
+    failed: u64,
+    write_sum_ms: f64,
+    write_max_ms: f64,
+    queue_sum_ms: f64,
+    queue_max_ms: f64,
+}
+
+#[derive(Default)]
+struct VideoWriteSkewStats {
+    count: u64,
+    sum_ms: f64,
+    min_ms: f64,
+    max_ms: f64,
+}
+
+impl VideoWriteSkewStats {
+    fn record(&mut self, left: Instant, right: Instant) {
+        let skew = if right >= left {
+            right.duration_since(left).as_secs_f64() * 1000.0
+        } else {
+            -left.duration_since(right).as_secs_f64() * 1000.0
+        };
+        if self.count == 0 {
+            self.min_ms = skew;
+            self.max_ms = skew;
+        } else {
+            self.min_ms = self.min_ms.min(skew);
+            self.max_ms = self.max_ms.max(skew);
+        }
+        self.count += 1;
+        self.sum_ms += skew;
+    }
+}
+
+// Owned by the video writer: fixed memory, no new locks or retained packet buffers.
+// Completed entries remain in the ring to suppress repeated completion markers.
+struct VideoWriteReport {
+    start: Instant,
+    history: [Option<VideoWriteFrame>; VIDEO_WRITE_HISTORY_CAPACITY],
+    next_slot: usize,
+    eyes: [VideoWriteEyeStats; 2],
+    enqueue_skew: VideoWriteSkewStats,
+    completion_skew: VideoWriteSkewStats,
+    evicted_unmatched: u64,
+    duplicates: u64,
+    invalid_eyes: u64,
+}
+
+impl VideoWriteReport {
+    fn new(start: Instant) -> Self {
+        Self {
+            start,
+            history: [None; VIDEO_WRITE_HISTORY_CAPACITY],
+            next_slot: 0,
+            eyes: std::array::from_fn(|_| VideoWriteEyeStats::default()),
+            enqueue_skew: VideoWriteSkewStats::default(),
+            completion_skew: VideoWriteSkewStats::default(),
+            evicted_unmatched: 0,
+            duplicates: 0,
+            invalid_eyes: 0,
+        }
+    }
+
+    fn record(
+        &mut self,
+        timestamp: Duration,
+        eye: u8,
+        enqueued_at: Instant,
+        write_started: Instant,
+        completed_at: Instant,
+        succeeded: bool,
+    ) {
+        let eye = usize::from(eye);
+        if eye >= self.eyes.len() {
+            self.invalid_eyes += 1;
+            return;
+        }
+        let slot = self
+            .history
+            .iter()
+            .position(|frame| frame.is_some_and(|frame| frame.timestamp == timestamp))
+            .unwrap_or_else(|| {
+                let slot = self.next_slot;
+                self.next_slot = (slot + 1) % VIDEO_WRITE_HISTORY_CAPACITY;
+                if let Some(frame) = self.history[slot]
+                    && frame.eyes[0].is_some() != frame.eyes[1].is_some()
+                {
+                    self.evicted_unmatched += 1;
+                }
+                self.history[slot] = Some(VideoWriteFrame {
+                    timestamp,
+                    seen: [false; 2],
+                    eyes: [None; 2],
+                });
+                slot
+            });
+        let frame = self.history[slot].as_mut().unwrap();
+        if frame.seen[eye] {
+            self.duplicates += 1;
+            // Still account for a failed duplicate write, never turn it into a success.
+            if !succeeded {
+                self.eyes[eye].failed += 1;
+            }
+            return;
+        }
+        frame.seen[eye] = true;
+        let stats = &mut self.eyes[eye];
+        if !succeeded {
+            stats.failed += 1;
+            return;
+        }
+        stats.succeeded += 1;
+        let write_ms = completed_at.duration_since(write_started).as_secs_f64() * 1000.0;
+        let queue_ms = completed_at.duration_since(enqueued_at).as_secs_f64() * 1000.0;
+        stats.write_sum_ms += write_ms;
+        stats.write_max_ms = stats.write_max_ms.max(write_ms);
+        stats.queue_sum_ms += queue_ms;
+        stats.queue_max_ms = stats.queue_max_ms.max(queue_ms);
+        frame.eyes[eye] = Some(VideoWriteCompletion {
+            enqueued_at,
+            completed_at,
+        });
+        if let [Some(left), Some(right)] = frame.eyes {
+            self.enqueue_skew
+                .record(left.enqueued_at, right.enqueued_at);
+            self.completion_skew
+                .record(left.completed_at, right.completed_at);
+        }
+    }
+
+    fn report_if_due(&mut self, now: Instant) {
+        let elapsed = now.duration_since(self.start);
+        if elapsed < VIDEO_WRITE_REPORT_INTERVAL {
+            return;
+        }
+        let pending_unmatched = self
+            .history
+            .iter()
+            .flatten()
+            .filter(|frame| frame.eyes[0].is_some() != frame.eyes[1].is_some())
+            .count();
+        let [left, right] = &self.eyes;
+        let left_count = left.succeeded.max(1) as f64;
+        let right_count = right.succeeded.max(1) as f64;
+        let pair_count = self.completion_skew.count.max(1) as f64;
+        info!(
+            "Per-eye socket completion over {:.1} s (final packets only; OS handoff, not USB \
+            delivery): L ok/err={}/{}, R ok/err={}/{}; successful write-call ms avg/max \
+            L={:.3}/{:.3} R={:.3}/{:.3} (includes writer-lock wait); successful \
+            enqueue-to-completion ms avg/max L={:.3}/{:.3} R={:.3}/{:.3}; \
+            timestamp-matched pairs={}; signed R-L ms \
+            avg/min/max enqueue={:.3}/{:.3}/{:.3}, completion={:.3}/{:.3}/{:.3}; \
+            pending unmatched={}, evicted unmatched={}, duplicate finals={}, invalid eyes={}",
+            elapsed.as_secs_f64(),
+            left.succeeded,
+            left.failed,
+            right.succeeded,
+            right.failed,
+            left.write_sum_ms / left_count,
+            left.write_max_ms,
+            right.write_sum_ms / right_count,
+            right.write_max_ms,
+            left.queue_sum_ms / left_count,
+            left.queue_max_ms,
+            right.queue_sum_ms / right_count,
+            right.queue_max_ms,
+            self.completion_skew.count,
+            self.enqueue_skew.sum_ms / pair_count,
+            self.enqueue_skew.min_ms,
+            self.enqueue_skew.max_ms,
+            self.completion_skew.sum_ms / pair_count,
+            self.completion_skew.min_ms,
+            self.completion_skew.max_ms,
+            pending_unmatched,
+            self.evicted_unmatched,
+            self.duplicates,
+            self.invalid_eyes,
+        );
+        self.start = now;
+        self.eyes = std::array::from_fn(|_| VideoWriteEyeStats::default());
+        self.enqueue_skew = VideoWriteSkewStats::default();
+        self.completion_skew = VideoWriteSkewStats::default();
+        self.evicted_unmatched = 0;
+        self.duplicates = 0;
+        self.invalid_eyes = 0;
+    }
 }
 
 fn align32(value: f32) -> u32 {
@@ -327,10 +536,14 @@ pub fn compute_restart_settings_hash(
 
 #[cfg(test)]
 mod tests {
-    use super::{closest_refresh_rate, compute_restart_settings_hash};
+    use super::{
+        VIDEO_WRITE_HISTORY_CAPACITY, VideoWriteReport, closest_refresh_rate,
+        compute_restart_settings_hash,
+    };
     use alvr_session::{
         PerformanceLevel, SessionConfig, SteamvrHmdInitConfig, settings_schema::Switch,
     };
+    use std::time::{Duration, Instant};
 
     #[test]
     fn performance_level_does_not_change_restart_hash() {
@@ -374,6 +587,84 @@ mod tests {
         assert_eq!(closest_refresh_rate(&supported, 60.0), 72.0);
         assert_eq!(closest_refresh_rate(&supported, 144.0), 120.0);
         assert_eq!(closest_refresh_rate(&[], 90.0), 0.0);
+    }
+
+    #[test]
+    fn video_write_matches_timestamps_in_either_eye_order_and_ignores_duplicates() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut report = VideoWriteReport::new(start);
+        let first = Duration::from_secs(1);
+        let second = Duration::from_secs(2);
+
+        report.record(first, 1, at(1), at(2), at(3), true);
+        report.record(second, 0, at(4), at(5), at(6), true);
+        assert_eq!(report.completion_skew.count, 0);
+        report.record(first, 0, at(7), at(8), at(9), true);
+        assert_eq!(report.completion_skew.count, 1);
+        assert_eq!(report.completion_skew.sum_ms, -6.0);
+        assert_eq!(report.enqueue_skew.sum_ms, -6.0);
+        report.record(first, 0, at(10), at(11), at(12), true);
+        assert_eq!(report.duplicates, 1);
+        assert_eq!(report.eyes[0].succeeded, 2);
+        assert_eq!(report.completion_skew.count, 1);
+
+        report.record(second, 1, at(10), at(11), at(12), true);
+        assert_eq!(report.completion_skew.count, 2);
+        assert_eq!(report.completion_skew.sum_ms, 0.0);
+        assert_eq!(report.completion_skew.min_ms, -6.0);
+        assert_eq!(report.completion_skew.max_ms, 6.0);
+        assert_eq!(report.eyes[0].write_sum_ms, 2.0);
+        assert_eq!(report.eyes[0].queue_sum_ms, 4.0);
+    }
+
+    #[test]
+    fn video_write_errors_and_invalid_eyes_never_form_successful_pairs() {
+        let start = Instant::now();
+        let mut report = VideoWriteReport::new(start);
+        let timestamp = Duration::from_secs(1);
+        report.record(timestamp, 0, start, start, start, false);
+        report.record(timestamp, 1, start, start, start, true);
+        report.record(timestamp, 2, start, start, start, true);
+        report.record(timestamp, u8::MAX, start, start, start, false);
+        // A repeated final marker cannot repair an earlier failed write for this timestamp.
+        report.record(timestamp, 0, start, start, start, true);
+        assert_eq!(report.eyes[0].failed, 1);
+        assert_eq!(report.eyes[0].succeeded, 0);
+        assert_eq!(report.eyes[1].succeeded, 1);
+        assert_eq!(report.completion_skew.count, 0);
+        assert_eq!(report.invalid_eyes, 2);
+        assert_eq!(report.duplicates, 1);
+    }
+
+    #[test]
+    fn video_write_history_is_bounded_and_does_not_pair_evicted_timestamps() {
+        let start = Instant::now();
+        let mut report = VideoWriteReport::new(start);
+        for timestamp in 0..VIDEO_WRITE_HISTORY_CAPACITY {
+            report.record(
+                Duration::from_nanos(timestamp as u64),
+                0,
+                start,
+                start,
+                start,
+                true,
+            );
+        }
+        assert_eq!(report.evicted_unmatched, 0);
+        assert_eq!(
+            report.history.iter().flatten().count(),
+            VIDEO_WRITE_HISTORY_CAPACITY
+        );
+        report.record(Duration::from_secs(1), 0, start, start, start, true);
+        assert_eq!(report.evicted_unmatched, 1);
+        report.record(Duration::ZERO, 1, start, start, start, true);
+        assert_eq!(report.evicted_unmatched, 2);
+        assert_eq!(report.completion_skew.count, 0);
+        // A still-retained older frame can pair, even after a newer timestamp arrived.
+        report.record(Duration::from_nanos(2), 1, start, start, start, true);
+        assert_eq!(report.completion_skew.count, 1);
+        assert_eq!(report.evicted_unmatched, 2);
     }
 }
 
@@ -661,16 +952,39 @@ fn raise_video_send_priority() {
 fn send_video_packet(
     ctx: &ConnectionContext,
     video_sender: &mut alvr_sockets::StreamSender<VideoPacketHeader>,
+    report: &mut VideoWriteReport,
     mut packet: VideoPacket,
 ) {
     ctx.tracking_manager
         .read()
         .unrecenter_view_params(&mut packet.header.global_view_params);
 
-    // todo: use get_buffer and make encoder write to socket buffers directly to avoid copy
-    video_sender
-        .send_header_with_payload(&packet.header, &packet.payload)
-        .ok();
+    // Same buffer preparation as send_header_with_payload, outside the write-call timer.
+    // The send itself includes contention on the existing multiplexed writer lock.
+    let (write_started, result) =
+        match video_sender.get_buffer(&packet.header, packet.payload.len()) {
+            Ok(mut buffer) => {
+                buffer.copy_from_slice(&packet.payload);
+                let write_started = packet.header.is_frame_complete.then(Instant::now);
+                (write_started, video_sender.send(buffer))
+            }
+            Err(error) => (
+                packet.header.is_frame_complete.then(Instant::now),
+                Err(error),
+            ),
+        };
+    if let Some(write_started) = write_started {
+        let completed_at = Instant::now();
+        report.record(
+            packet.header.timestamp,
+            packet.header.eye_index,
+            packet.enqueued_at,
+            write_started,
+            completed_at,
+            result.is_ok(),
+        );
+        report.report_if_due(completed_at);
+    }
 }
 
 fn connection_pipeline(
@@ -970,9 +1284,8 @@ fn connection_pipeline(
             enable_hdr,
             wired,
             ext_str: String::new(),
-            per_eye_streams: foveated_encoding.is_none()
-                && session_manager_lock.settings().video.preferred_codec
-                    != alvr_session::CodecType::Pyrowave,
+            per_eye_streams: session_manager_lock.settings().video.preferred_codec
+                != alvr_session::CodecType::Pyrowave,
         }
         .with_ext(NegotiatedStreamingConfigExt {}),
     )
@@ -1082,10 +1395,14 @@ fn connection_pipeline(
         move || {
             raise_video_send_priority();
             let mut last_sent_timestamp: Option<Duration> = None;
+            let mut write_report = VideoWriteReport::new(Instant::now());
             while is_streaming(&client_hostname) {
                 let mut packet = match video_channel_receiver.recv_timeout(STREAMING_RECV_TIMEOUT) {
                     Ok(packet) => packet,
-                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Timeout) => {
+                        write_report.report_if_due(Instant::now());
+                        continue;
+                    }
                     Err(RecvTimeoutError::Disconnected) => return,
                 };
 
@@ -1109,7 +1426,7 @@ fn connection_pipeline(
                         }
                         Ok(newer) => {
                             let sent_timestamp = packet.header.timestamp;
-                            send_video_packet(&ctx, &mut video_sender, packet);
+                            send_video_packet(&ctx, &mut video_sender, &mut write_report, packet);
                             last_sent_timestamp = Some(sent_timestamp);
                             packet = newer;
                             break;
@@ -1122,7 +1439,7 @@ fn connection_pipeline(
                     debug!("Skipped {skipped} queued intra frame(s) already replaced");
                 }
                 let sent_timestamp = packet.header.timestamp;
-                send_video_packet(&ctx, &mut video_sender, packet);
+                send_video_packet(&ctx, &mut video_sender, &mut write_report, packet);
                 last_sent_timestamp = Some(sent_timestamp);
             }
         }

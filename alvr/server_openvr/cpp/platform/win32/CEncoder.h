@@ -83,6 +83,11 @@ public:
 private:
     // Throws if no video encoder is available.
     void CreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender);
+    // CPU call timing only. AMF output and socket completion reports match actual timestamps;
+    // Finish may return an older picture, so these durations are not a same-frame send gap.
+    void ReportPerEyeEncode(
+        std::chrono::steady_clock::duration left, std::chrono::steady_clock::duration right
+    );
 
     CThreadEvent m_newFrameReady, m_encodeFinished;
     // Held shared by CopyToStaging and exclusively while the video encoder is replaced.
@@ -90,12 +95,22 @@ private:
     // Held by the encoder thread while it transmits one frame.
     std::timed_mutex m_videoEncoderMutex;
     std::shared_ptr<VideoEncoder> m_videoEncoder;
-    std::shared_ptr<VideoEncoder> m_rightEncoder;
+    // Per-eye streams only. m_videoEncoder is then the left eye's VideoEncoderAMF.
+    std::shared_ptr<VideoEncoderAMF> m_rightEncoder;
     ComPtr<ID3D11Texture2D> m_eyeTexture[2];
     bool m_perEye = false;
     bool m_bExiting;
     uint64_t m_presentationTime;
     uint64_t m_targetTimestampNs;
+
+    struct PerEyeEncodeReport {
+        std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+        int frames = 0;
+        double leftSumMs = 0.0;
+        double leftMaxMs = 0.0;
+        double rightSumMs = 0.0;
+        double rightMaxMs = 0.0;
+    } m_perEyeEncodeReport;
 
     std::shared_ptr<FrameRender> m_FrameRender;
 

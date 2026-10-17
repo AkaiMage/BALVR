@@ -21,7 +21,7 @@ public:
     AMFPipe(amf::AMFComponentPtr src, AMFDataReceiver receiver);
     virtual ~AMFPipe();
 
-    void doPassthrough(bool hasQueryTimeout, uint32_t timerResolution);
+    void doPassthrough(uint32_t timerResolution);
 
 protected:
     amf::AMFComponentPtr m_amfComponentSrc;
@@ -49,10 +49,10 @@ public:
     ~AMFPipeline();
 
     void Connect(AMFPipePtr pipe);
-    void Run(bool hasQueryTimeout);
+    void Run();
     // Converter and preprocessor pipes only. Slice output drains the encoder itself so each
     // slice can be sent before the next one has finished encoding.
-    void RunUpstream(bool hasQueryTimeout);
+    void RunUpstream();
 
 protected:
     uint32_t m_timerResolution;
@@ -77,6 +77,16 @@ public:
         uint64_t targetTimestampNs,
         bool insertIDR
     );
+    // Transmit is Submit followed by Finish. Per-eye streams submit both eyes before querying
+    // either output. The driver can still return an older picture or no picture.
+    void Submit(
+        ID3D11Texture2D* pTexture,
+        uint64_t presentationTime,
+        uint64_t targetTimestampNs,
+        bool insertIDR
+    );
+    // Queries the pipeline and forwards available output. Does nothing if Submit failed.
+    void Finish();
     void Receive(AMFDataPtr data);
 
 private:
@@ -134,6 +144,25 @@ private:
     bool m_frameIsIdr;
     uint64_t m_activeTimestamp;
     bool m_loggedSlices;
+    bool m_submitted = false;
+    bool m_receivedCurrentFrame = false;
+    struct OutputReport {
+        amf_pts start = amf_high_precision_clock();
+        uint32_t submissions = 0;
+        uint32_t inputFull = 0;
+        uint32_t inputErrors = 0;
+        uint32_t finishesWithoutCurrent = 0;
+        uint32_t completed = 0;
+        uint32_t older = 0;
+        uint32_t newer = 0;
+        uint32_t missingTimestamp = 0;
+        uint32_t latencySamples = 0;
+        double latencySumMs = 0;
+        double latencyMaxMs = 0;
+        uint64_t lastMismatchInput = 0;
+        uint64_t lastMismatchOutput = 0;
+    } m_outputReport;
+    void ReportOutputTiming();
 
     void ApplyFrameProperties(const amf::AMFSurfacePtr& surface, bool insertIDR);
     void EnableSliceOutput(const amf::AMFComponentPtr& encoder, int codec);

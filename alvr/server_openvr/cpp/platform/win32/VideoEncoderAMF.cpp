@@ -26,31 +26,30 @@ AMFPipe::~AMFPipe() {
     m_amfComponentSrc->Drain();
 }
 
-void AMFPipe::doPassthrough(bool hasQueryTimeout, uint32_t timerResolution) {
+void AMFPipe::doPassthrough(uint32_t timerResolution) {
     amf::AMFDataPtr data = nullptr;
-    if (hasQueryTimeout) {
-        AMF_RESULT res = m_amfComponentSrc->QueryOutput(&data);
-        if (res == AMF_OK && data) {
-            m_receiver(data);
-        } else {
-            Debug("Failed to get AMF component data. Last status: %d.\n", res);
-        }
-    } else {
-        uint16_t timeout = 1000; // 1s timeout
-        AMF_RESULT res = m_amfComponentSrc->QueryOutput(&data);
+    const auto started = amf_high_precision_clock();
+    AMF_RESULT res = m_amfComponentSrc->QueryOutput(&data);
 
+    // QueryTimeout support does not guarantee that QueryOutput waits: even with a nonzero
+    // timeout, AMF can return REPEAT immediately. Advancing to the next input then leaves an
+    // output queued and can keep one eye a frame behind indefinitely. Retry only empty/repeat
+    // responses, within the existing one-second budget; ready output takes no extra query/sleep.
+    if (!data && (res == AMF_REPEAT || res == AMF_OK)
+        && amf_high_precision_clock() - started < AMF_SECOND) {
         timeBeginPeriod(timerResolution);
-        while (!data && --timeout != 0) {
+        do {
             amf_sleep(1);
             res = m_amfComponentSrc->QueryOutput(&data);
-        }
+        } while (!data && (res == AMF_REPEAT || res == AMF_OK)
+                 && amf_high_precision_clock() - started < AMF_SECOND);
         timeEndPeriod(timerResolution);
+    }
 
-        if (data) {
-            m_receiver(data);
-        } else {
-            Debug("Failed to get AMF component data. Last status: %d.\n", res);
-        }
+    if (res == AMF_OK && data) {
+        m_receiver(data);
+    } else {
+        Debug("Failed to get AMF component data. Last status: %d.\n", res);
     }
 }
 
@@ -96,18 +95,18 @@ AMFPipeline::~AMFPipeline() {
 
 void AMFPipeline::Connect(AMFPipePtr pipe) { m_pipes.emplace_back(pipe); }
 
-void AMFPipeline::Run(bool hasQueryTimeout) {
+void AMFPipeline::Run() {
     for (auto& pipe : m_pipes) {
-        pipe->doPassthrough(hasQueryTimeout, m_timerResolution);
+        pipe->doPassthrough(m_timerResolution);
     }
 }
 
-void AMFPipeline::RunUpstream(bool hasQueryTimeout) {
+void AMFPipeline::RunUpstream() {
     if (m_pipes.size() < 2) {
         return;
     }
     for (size_t i = 0; i + 1 < m_pipes.size(); ++i) {
-        m_pipes[i]->doPassthrough(hasQueryTimeout, m_timerResolution);
+        m_pipes[i]->doPassthrough(m_timerResolution);
     }
 }
 
@@ -1592,6 +1591,16 @@ void VideoEncoderAMF::AttachCenterRoi(amf::AMFData* data) {
 void VideoEncoderAMF::Transmit(
     ID3D11Texture2D* pTexture, uint64_t presentationTime, uint64_t targetTimestampNs, bool insertIDR
 ) {
+    Submit(pTexture, presentationTime, targetTimestampNs, insertIDR);
+    Finish();
+}
+
+void VideoEncoderAMF::Submit(
+    ID3D11Texture2D* pTexture, uint64_t presentationTime, uint64_t targetTimestampNs, bool insertIDR
+) {
+    m_submitted = false;
+    m_receivedCurrentFrame = false;
+    ++m_outputReport.submissions;
     amf::AMFSurfacePtr surface;
     // Surface is cached by AMF.
 
@@ -1682,19 +1691,67 @@ void VideoEncoderAMF::Transmit(
     m_frameComplete = !m_sliceOutput;
 
     AMF_RESULT submitRes = m_amfComponents.front()->SubmitInput(surface);
+    if (submitRes == AMF_INPUT_FULL) {
+        ++m_outputReport.inputFull;
+    }
     if (submitRes != AMF_OK && submitRes != AMF_INPUT_FULL) {
+        ++m_outputReport.inputErrors;
         Warn("AMF SubmitInput failed (%d).\n", (int)submitRes);
         RequestIDR();
+        ReportOutputTiming();
         return;
     }
+    m_submitted = true;
+}
+
+void VideoEncoderAMF::Finish() {
+    if (!m_submitted) {
+        return;
+    }
+    m_submitted = false;
     if (m_sliceOutput) {
         // The converter still produces one surface. The encoder is drained below, one slice at a
         // time, so slice 0 is on the wire while slice 1 is still encoding.
-        m_pipeline->RunUpstream(m_hasQueryTimeout);
+        m_pipeline->RunUpstream();
         DrainEncoder();
     } else {
-        m_pipeline->Run(m_hasQueryTimeout);
+        m_pipeline->Run();
     }
+    if (!m_receivedCurrentFrame) {
+        ++m_outputReport.finishesWithoutCurrent;
+    }
+    ReportOutputTiming();
+}
+
+void VideoEncoderAMF::ReportOutputTiming() {
+    auto& report = m_outputReport;
+    const auto now = amf_high_precision_clock();
+    const double elapsedS = double(now - report.start) / AMF_SECOND;
+    if (elapsedS < 5.0) {
+        return;
+    }
+    Info(
+        "AMF output eye %d over %.1f s: %u submissions, %u input-full, %u input-errors; "
+        "%u completed, %u older, %u newer, %u missing timestamp; "
+        "%u Finish calls without current output. Input-to-output %.2f ms avg / %.2f ms max "
+        "(%u samples). Last mismatched input/output timestamp %llu/%llu ns.\n",
+        EyeIndex(),
+        elapsedS,
+        report.submissions,
+        report.inputFull,
+        report.inputErrors,
+        report.completed,
+        report.older,
+        report.newer,
+        report.missingTimestamp,
+        report.finishesWithoutCurrent,
+        report.latencySamples ? report.latencySumMs / report.latencySamples : 0.0,
+        report.latencyMaxMs,
+        report.latencySamples,
+        (unsigned long long)report.lastMismatchInput,
+        (unsigned long long)report.lastMismatchOutput
+    );
+    report = OutputReport {};
 }
 
 static bool IsVclNal(int codec, unsigned char nalHeader) {
@@ -1936,7 +1993,9 @@ void VideoEncoderAMF::Receive(AMFDataPtr data) {
     uint64_t targetTimestampNs = m_activeTimestamp;
     data->GetProperty(START_TIME_PROPERTY, &start_time);
     uint64_t fromBuffer = 0;
-    if (data->GetProperty(FRAME_INDEX_PROPERTY, &fromBuffer) == AMF_OK && fromBuffer != 0) {
+    const bool hasTimestamp
+        = data->GetProperty(FRAME_INDEX_PROPERTY, &fromBuffer) == AMF_OK && fromBuffer != 0;
+    if (hasTimestamp) {
         targetTimestampNs = fromBuffer;
     }
 
@@ -2012,6 +2071,30 @@ void VideoEncoderAMF::Receive(AMFDataPtr data) {
     }
     m_frameComplete = frameComplete;
     if (frameComplete) {
+        auto& report = m_outputReport;
+        ++report.completed;
+        if (!hasTimestamp) {
+            ++report.missingTimestamp;
+        } else if (fromBuffer == m_activeTimestamp) {
+            m_receivedCurrentFrame = true;
+        } else {
+            if (fromBuffer < m_activeTimestamp) {
+                ++report.older;
+            } else {
+                ++report.newer;
+            }
+            report.lastMismatchInput = m_activeTimestamp;
+            report.lastMismatchOutput = fromBuffer;
+        }
+        const auto now = amf_high_precision_clock();
+        if (start_time > 0 && now >= start_time) {
+            const double latencyMs = double(now - start_time) / (AMF_SECOND / 1000);
+            ++report.latencySamples;
+            report.latencySumMs += latencyMs;
+            if (latencyMs > report.latencyMaxMs) {
+                report.latencyMaxMs = latencyMs;
+            }
+        }
         m_slicesSeen = 0;
         m_buffersThisFrame = 0;
     }

@@ -565,6 +565,7 @@ impl ServerCoreContext {
                         eye_index,
                     },
                     payload: nal_buffer,
+                    enqueued_at: Instant::now(),
                 });
                 if matches!(sender_result, Err(TrySendError::Full(_))) {
                     STREAM_CORRUPTED.store(true, Ordering::SeqCst);

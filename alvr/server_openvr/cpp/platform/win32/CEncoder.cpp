@@ -1,5 +1,7 @@
 #include "CEncoder.h"
 
+#include <algorithm>
+
 CEncoder::CEncoder()
     : m_bExiting(false)
     , m_targetTimestampNs(0) {
@@ -74,12 +76,11 @@ void CEncoder::CreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender) {
     m_FrameRender->GetEncodingResolution(&encoderWidth, &encoderHeight);
 
     const bool wantPerEye = Settings_Instance()->m_codec != ALVR_CODEC_PYROWAVE
-        && !Settings_Instance()->m_enableFoveatedEncoding && encoderWidth >= 2
-        && encoderWidth % 2 == 0;
+        && encoderWidth >= 2 && encoderWidth % 2 == 0;
     if (wantPerEye) {
         const uint32_t eyeWidth = encoderWidth / 2;
-        std::shared_ptr<VideoEncoder> left;
-        std::shared_ptr<VideoEncoder> right;
+        std::shared_ptr<VideoEncoderAMF> left;
+        std::shared_ptr<VideoEncoderAMF> right;
         bool leftReady = false;
         bool rightReady = false;
         try {
@@ -294,11 +295,21 @@ void CEncoder::Run() {
                     0,
                     &rightBox
                 );
-                m_videoEncoder->Transmit(
+                // Per-eye streams are AMF only (CreateVideoEncoder). Submit both inputs before
+                // querying either output; no CPU thread or wait is added to overlap GPU work.
+                auto& left = static_cast<VideoEncoderAMF&>(*m_videoEncoder);
+                const auto leftStart = std::chrono::steady_clock::now();
+                left.Submit(
                     m_eyeTexture[0].Get(), m_presentationTime, m_targetTimestampNs, insertIdr
                 );
-                m_rightEncoder->Transmit(
+                m_rightEncoder->Submit(
                     m_eyeTexture[1].Get(), m_presentationTime, m_targetTimestampNs, insertIdr
+                );
+                left.Finish();
+                const auto rightStart = std::chrono::steady_clock::now();
+                m_rightEncoder->Finish();
+                ReportPerEyeEncode(
+                    rightStart - leftStart, std::chrono::steady_clock::now() - rightStart
                 );
             } else {
                 m_videoEncoder->Transmit(
@@ -315,6 +326,37 @@ void CEncoder::Run() {
             m_encodeFinished.Set();
         }
     }
+}
+
+void CEncoder::ReportPerEyeEncode(
+    std::chrono::steady_clock::duration left, std::chrono::steady_clock::duration right
+) {
+    using Ms = std::chrono::duration<double, std::milli>;
+    auto& report = m_perEyeEncodeReport;
+    const double leftMs = Ms(left).count();
+    const double rightMs = Ms(right).count();
+    report.frames++;
+    report.leftSumMs += leftMs;
+    report.leftMaxMs = (std::max)(report.leftMaxMs, leftMs);
+    report.rightSumMs += rightMs;
+    report.rightMaxMs = (std::max)(report.rightMaxMs, rightMs);
+
+    const double elapsedS
+        = std::chrono::duration<double>(std::chrono::steady_clock::now() - report.start).count();
+    if (elapsedS < 5.0) {
+        return;
+    }
+    Info(
+        "Per-eye Finish calls over %.0f s: %d pairs. Submit-both + left Finish %.1f ms avg "
+        "(worst %.1f ms), right Finish %.1f ms avg (worst %.1f ms). Not socket send timing.\n",
+        elapsedS,
+        report.frames,
+        report.leftSumMs / report.frames,
+        report.leftMaxMs,
+        report.rightSumMs / report.frames,
+        report.rightMaxMs
+    );
+    report = PerEyeEncodeReport {};
 }
 
 void CEncoder::Stop() {
