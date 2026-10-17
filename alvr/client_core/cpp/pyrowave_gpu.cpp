@@ -62,6 +62,9 @@ struct PyroGpu {
     int height = 0;
     int chroma = PYROWAVE_CHROMA_SUBSAMPLING_444;
     VkImageLayout decode_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    // ATTACHMENT_OPTIMAL needs synchronization2. The Pico 4 (Vulkan 1.1, Android 10)
+    // lacks it and takes COLOR_ATTACHMENT_OPTIMAL. Granite resolves its own layouts the same way.
+    VkImageLayout attachment_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     bool yuv_ready = false;
 
     VkCommandPool command_pool = VK_NULL_HANDLE;
@@ -637,7 +640,7 @@ bool create_pipeline(PyroGpu* gpu, VkFormat format, char* error, size_t error_le
 }
 
 // The hardware buffer stays in this queue family. A foreign release deadlocks
-// if GLES never samples. Fragment writes need ATTACHMENT_OPTIMAL. The compute
+// if GLES never samples. Fragment writes need the attachment layout. The compute
 // conversion writes the same buffer as a storage image in GENERAL.
 void barrier_output_for_wavelet(PyroGpu* gpu, int buffer_index) {
     OutputTarget* output = &gpu->outputs[buffer_index];
@@ -647,7 +650,7 @@ void barrier_output_for_wavelet(PyroGpu* gpu, int buffer_index) {
             gpu->command,
             output->image,
             fresh ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL,
-            VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+            gpu->attachment_layout,
             0,
             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
             fresh ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
@@ -676,7 +679,7 @@ void barrier_output_for_sample(PyroGpu* gpu, int buffer_index) {
         barrier(
             gpu->command,
             gpu->outputs[buffer_index].image,
-            VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+            gpu->attachment_layout,
             VK_IMAGE_LAYOUT_GENERAL,
             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
             0,
@@ -1010,7 +1013,7 @@ bool bind_queue(PyroGpu* gpu, bool fragment, uint32_t family, char* error, size_
     }
     gpu->fragment = fragment;
     gpu->family = family;
-    gpu->decode_layout = fragment ? VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+    gpu->decode_layout = fragment ? gpu->attachment_layout : VK_IMAGE_LAYOUT_GENERAL;
     gpu->queue = VK_NULL_HANDLE;
     vkGetDeviceQueue(gpu->device, family, 0, &gpu->queue);
     if (gpu->queue == VK_NULL_HANDLE) {
@@ -1199,6 +1202,7 @@ void* pyro_gpu_create(
         return nullptr;
     }
     pyrowave_device_get_vk_device_handles(gpu->pyro, nullptr, &gpu->physical, &gpu->device);
+    gpu->attachment_layout = pyrowave_device_get_attachment_layout(gpu->pyro);
     gpu->get_ahb_props = reinterpret_cast<PFN_vkGetAndroidHardwareBufferPropertiesANDROID>(
         vkGetDeviceProcAddr(gpu->device, "vkGetAndroidHardwareBufferPropertiesANDROID")
     );
@@ -1341,14 +1345,15 @@ void* pyro_gpu_create(
     __android_log_print(
         ANDROID_LOG_INFO,
         "alvr",
-        "PyroWave GPU decoder ready: %dx%d %s, %s path, family %u, phase gate off, queue priority %d, fused color %d",
+        "PyroWave GPU decoder ready: %dx%d %s, %s path, family %u, phase gate off, queue priority %d, fused color %d, synchronization2 %d",
         width,
         height,
         gpu->chroma == PYROWAVE_CHROMA_SUBSAMPLING_420 ? "4:2:0" : "4:4:4",
         gpu->fragment ? "fragment" : "compute",
         gpu->family,
         (int)pyrowave_device_get_global_priority(gpu->pyro),
-        gpu->fragment && gpu->chroma == PYROWAVE_CHROMA_SUBSAMPLING_444 ? 1 : 0
+        gpu->fragment && gpu->chroma == PYROWAVE_CHROMA_SUBSAMPLING_444 ? 1 : 0,
+        gpu->attachment_layout == VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL ? 1 : 0
     );
     return gpu;
 }
@@ -1403,8 +1408,8 @@ int pyro_gpu_decode(
     pyrowave_gpu_buffers planes = {};
     const bool fused = gpu->fragment && gpu->chroma == PYROWAVE_CHROMA_SUBSAMPLING_444;
     if (fused) {
-        // The final fragment pass writes this buffer. It must already be ATTACHMENT_OPTIMAL,
-        // which is the layout Granite's render pass uses for a non-GENERAL target.
+        // The final fragment pass writes this buffer. It must already be in the attachment
+        // layout, which is the layout Granite's render pass uses for a non-GENERAL target.
         barrier_output_for_wavelet(gpu, buffer_index);
         planes.planes[0].image = gpu->outputs[buffer_index].image;
         planes.planes[0].width = (uint32_t)gpu->width;
@@ -1413,7 +1418,7 @@ int pyro_gpu_decode(
         planes.planes[0].view_format = VK_FORMAT_R8G8B8A8_UNORM;
         planes.planes[0].aspect = VK_IMAGE_ASPECT_COLOR_BIT;
         planes.planes[0].swizzle = VK_COMPONENT_SWIZZLE_IDENTITY;
-        planes.planes[0].layout = VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
+        planes.planes[0].layout = gpu->attachment_layout;
     } else {
         // Fragment 4:2:0 writes these as color attachments (Cb and Cr are half
         // resolution) and record_rgb expands them. Compute writes them as
