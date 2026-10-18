@@ -140,6 +140,8 @@ pub fn start_encoder(settings: &bindings::Settings) -> Option<u64> {
         return None;
     }
     let mut luid = 0u64;
+    // New encoders start at the encoder's default bitrate until they are given one.
+    DYNAMIC_PARAMS.lock().sent = None;
     let ok = unsafe { alvr_openxr_encoder_init(settings, &mut luid) };
     if !ok {
         eprintln!("ALVR OpenXR: encoder failed to start");
@@ -314,7 +316,25 @@ extern "C" fn ReportComposed(_timestamp_ns: u64, _offset_ns: u64) {
     // The driver records composed time when it accepts the frame on the shared session.
 }
 
-static LAST_BITRATE: std::sync::Mutex<(u64, f32)> = std::sync::Mutex::new((0, 0.0));
+/// Each eye's encoder asks for its parameters on every frame. Applying them reconfigures the
+/// encoder's rate control, so a change is handed out once per encoder, like the driver does.
+const ENCODERS_PER_FRAME: u8 = 2;
+
+struct DynamicParams {
+    /// Last bitrate and frame rate resolved, for when the driver cannot be asked.
+    resolved: (u64, f32),
+    /// What the encoders were last given. None until the current encoders got anything.
+    sent: Option<(u64, f32)>,
+    /// Encoders still to be given `sent`.
+    pending: u8,
+}
+
+static DYNAMIC_PARAMS: alvr_common::parking_lot::Mutex<DynamicParams> =
+    alvr_common::parking_lot::Mutex::new(DynamicParams {
+        resolved: (0, 0.0),
+        sent: None,
+        pending: 0,
+    });
 
 fn session_bitrate() -> (u64, f32) {
     let settings = alvr_server_core::settings();
@@ -357,31 +377,32 @@ fn negotiated_refresh_hz(requested: f32) -> f32 {
 
 #[unsafe(no_mangle)]
 extern "C" fn GetDynamicEncoderParams() -> bindings::FfiDynamicEncoderParams {
-    let resolved = if let Some(params) = crate::session_link::encoder_params() {
-        params
-    } else {
-        let cached = LAST_BITRATE
-            .lock()
-            .ok()
-            .map(|guard| *guard)
-            .unwrap_or((0, 0.0));
+    let queried = crate::session_link::encoder_params();
+    let resolved = queried.unwrap_or_else(|| {
+        let cached = DYNAMIC_PARAMS.lock().resolved;
         if cached.0 > 0 {
             cached
         } else {
             session_bitrate()
         }
-    };
-    if resolved.0 > 0 {
-        if let Ok(mut guard) = LAST_BITRATE.lock() {
-            *guard = resolved;
-        }
-        bindings::FfiDynamicEncoderParams {
-            updated: 1,
-            bitrate_bps: resolved.0,
-            framerate: resolved.1,
-        }
-    } else {
-        bindings::FfiDynamicEncoderParams::default()
+    });
+    if resolved.0 == 0 {
+        return bindings::FfiDynamicEncoderParams::default();
+    }
+    let mut state = DYNAMIC_PARAMS.lock();
+    state.resolved = resolved;
+    if state.sent != Some(resolved) {
+        state.sent = Some(resolved);
+        state.pending = ENCODERS_PER_FRAME;
+    }
+    if state.pending == 0 {
+        return bindings::FfiDynamicEncoderParams::default();
+    }
+    state.pending -= 1;
+    bindings::FfiDynamicEncoderParams {
+        updated: 1,
+        bitrate_bps: resolved.0,
+        framerate: resolved.1,
     }
 }
 
