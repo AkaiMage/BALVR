@@ -50,6 +50,8 @@ pub struct VideoFrame<'a> {
     pub timestamp_ns: u64,
     pub is_idr: bool,
     pub is_frame_complete: bool,
+    /// 0 or 1 when each eye is its own encoded picture; 0 for one side-by-side picture.
+    pub eye_index: u8,
     pub views: [ViewParams; 2],
     pub centers: Option<[[f32; 2]; 2]>,
     pub nal: &'a [u8],
@@ -171,6 +173,7 @@ pub fn encode_video(frame: VideoFrame<'_>) -> Vec<u8> {
     push_u64(&mut out, frame.timestamp_ns);
     out.push(u8::from(frame.is_idr));
     out.push(u8::from(frame.is_frame_complete));
+    out.push(frame.eye_index);
     for view in &frame.views {
         push_pose(&mut out, view.pose);
         push_fov(&mut out, view.fov);
@@ -189,20 +192,12 @@ pub fn encode_video(frame: VideoFrame<'_>) -> Vec<u8> {
     out
 }
 
-pub fn decode_video(
-    bytes: &[u8],
-) -> io::Result<(
-    u64,
-    bool,
-    bool,
-    [ViewParams; 2],
-    Option<[[f32; 2]; 2]>,
-    &[u8],
-)> {
+pub fn decode_video(bytes: &[u8]) -> io::Result<VideoFrame<'_>> {
     let mut cursor = bytes;
     let timestamp_ns = take_u64(&mut cursor)?;
     let is_idr = take_u8(&mut cursor)? != 0;
     let is_frame_complete = take_u8(&mut cursor)? != 0;
+    let eye_index = take_u8(&mut cursor)?;
     let mut views = [ViewParams::DUMMY; 2];
     for view in &mut views {
         view.pose = take_pose(&mut cursor)?;
@@ -216,14 +211,15 @@ pub fn decode_video(
     } else {
         None
     };
-    Ok((
+    Ok(VideoFrame {
         timestamp_ns,
         is_idr,
         is_frame_complete,
+        eye_index,
         views,
         centers,
-        cursor,
-    ))
+        nal: cursor,
+    })
 }
 
 fn push_foveation(out: &mut Vec<u8>, params: AlvrFoveatedEncodingParams) {

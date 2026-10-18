@@ -231,6 +231,7 @@ extern "C" fn VideoSend(
     len: i32,
     is_idr: bool,
     is_frame_complete: bool,
+    eye_index: u8,
 ) {
     if buffer_ptr.is_null() && len != 0 || len < 0 {
         return;
@@ -271,6 +272,7 @@ extern "C" fn VideoSend(
         timestamp_ns,
         is_idr,
         is_frame_complete,
+        eye_index,
         global_view_params,
         centers,
         buffer,
@@ -289,11 +291,8 @@ extern "C" fn InsetVideoSend(
     _right_x: u16,
     _right_y: u16,
 ) {
-    // The C++ encoder only builds the inset next to per-eye streams, which this runtime never
-    // creates (Settings::m_fovealInsetSize is 0 here).
-    eprintln!(
-        "ALVR OpenXR error: dropping foveal inset, this runtime sends one side-by-side stream and does not support it"
-    );
+    // The C++ encoder builds no inset here: Settings::m_fovealInsetSize is 0 in this runtime.
+    eprintln!("ALVR OpenXR error: dropping foveal inset, this runtime does not support it");
 }
 
 #[unsafe(no_mangle)]

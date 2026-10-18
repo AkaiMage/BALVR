@@ -159,25 +159,26 @@ fn snapshot() -> SessionSnapshot {
 }
 
 fn deliver_video(payload: &[u8]) -> io::Result<()> {
-    let (timestamp_ns, is_idr, is_frame_complete, views, centers, nal) =
-        openxr_session::decode_video(payload)?;
-    let timestamp = Duration::from_nanos(timestamp_ns);
+    let frame = openxr_session::decode_video(payload)?;
+    let timestamp = Duration::from_nanos(frame.timestamp_ns);
     let Some(context) = &*SERVER_CORE_CONTEXT.read() else {
         return Ok(());
     };
-    if is_frame_complete {
+    // Both eyes of a per-eye frame share the timestamp. Report the frame once, on the left eye.
+    let reports_frame = frame.is_frame_complete && frame.eye_index == 0;
+    if reports_frame {
         context.report_present(timestamp, Duration::ZERO);
     }
     context.send_video_nal(
         timestamp,
-        views,
-        centers,
-        is_idr,
-        is_frame_complete,
-        0,
-        nal.to_vec(),
+        frame.views,
+        frame.centers,
+        frame.is_idr,
+        frame.is_frame_complete,
+        frame.eye_index,
+        frame.nal.to_vec(),
     );
-    if is_frame_complete {
+    if reports_frame {
         context.report_composed(timestamp, Duration::ZERO);
     }
     Ok(())
