@@ -434,36 +434,44 @@ extern "C" bool alvr_openxr_encoder_submit(
     if (!g_d3d || !g_encoder) {
         return false;
     }
-    // The encoder thread uses this immediate context. Waiting here stalls the game for
-    // the whole encode, and the frames that pile up during startup are what the headset
-    // has to catch up on. Skip this frame and keep the last encoded one instead.
-    if (!g_encoder->TryWaitForEncode()) {
-        return true;
-    }
     ID3D11Texture2D* left = open_shared(left_handle);
     ID3D11Texture2D* right = open_shared(right_handle);
     if (!left || !right) {
         fprintf(stderr, "ALVR OpenXR: failed to open shared eye textures\n");
-        g_encoder->SignalEncodeFinished();
         return false;
     }
 
+    // The game released these images with key 1 and its next xrWaitSwapchainImage waits for
+    // key 0. Every submit, skipped or not, has to take key 1 and hand back key 0, or the game
+    // stalls for the whole wait timeout the next time it reuses the image.
     IDXGIKeyedMutex* left_mutex = nullptr;
     IDXGIKeyedMutex* right_mutex = nullptr;
     bool left_ready = acquire_keyed(left, &left_mutex);
     bool right_ready = right == left || acquire_keyed(right, &right_mutex);
-    if (!left_ready || !right_ready) {
-        fprintf(stderr, "ALVR OpenXR: timed out waiting for the game to release an eye texture\n");
+    auto release_to_game = [&] {
         if (left_mutex) {
             left_mutex->ReleaseSync(0);
             left_mutex->Release();
+            left_mutex = nullptr;
         }
         if (right_mutex) {
             right_mutex->ReleaseSync(0);
             right_mutex->Release();
+            right_mutex = nullptr;
         }
-        g_encoder->SignalEncodeFinished();
+    };
+    if (!left_ready || !right_ready) {
+        fprintf(stderr, "ALVR OpenXR: timed out waiting for the game to release an eye texture\n");
+        release_to_game();
         return false;
+    }
+
+    // The encoder thread uses this immediate context. Waiting here stalls the game for
+    // the whole encode, and the frames that pile up during startup are what the headset
+    // has to catch up on. Skip this frame and keep the last encoded one instead.
+    if (!g_encoder->TryWaitForEncode()) {
+        release_to_game();
+        return true;
     }
 
     // Stretch each eye across its half of the encoded frame. An identity pose keeps that
@@ -544,14 +552,7 @@ extern "C" bool alvr_openxr_encoder_submit(
         ok = false;
     }
 
-    if (left_mutex) {
-        left_mutex->ReleaseSync(0);
-        left_mutex->Release();
-    }
-    if (right_mutex) {
-        right_mutex->ReleaseSync(0);
-        right_mutex->Release();
-    }
+    release_to_game();
     if (!ok) {
         g_encoder->SignalEncodeFinished();
     }
