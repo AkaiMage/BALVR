@@ -26,9 +26,24 @@ vec3 GetSharpenNeighborComponent(vec2 uv, float xoff, float yoff)
     return texture(in_img, uv + vec2(xoff, yoff)).rgb * sharpenNeighbourWeight;
 }
 
-vec3 blendLighten(vec3 base, vec3 blend)
+// The lighten-only saturation boost can push a bright saturated color past 1 in some channel,
+// where clamping flattens its gradient. `demand` is the largest share of a channel's headroom
+// the boost asks for. Up to the knee the boost is kept; past it the used share rolls off
+// toward 1 with matching slope, scaling all channels' boost alike so the hue holds.
+const float SATURATION_KNEE = .5;
+
+vec3 SaturateWithinGamut(vec3 pixel, vec3 gains)
 {
-    return vec3(max(base.r, blend.r), max(base.g, blend.g), max(base.b, blend.b));
+    vec3 boost = max(mix(vec3(dot(pixel, vec3(0.299, 0.587, 0.114))), pixel, vec3(cc.saturation)), pixel) - pixel;
+    vec3 headroom = max(1. - pixel * gains, 1e-5);
+    vec3 share = boost * gains / headroom;
+    float demand = max(share.r, max(share.g, share.b));
+    if (demand > SATURATION_KNEE) {
+        float used = SATURATION_KNEE
+            + (1. - SATURATION_KNEE) * (1. - exp((SATURATION_KNEE - demand) / (1. - SATURATION_KNEE)));
+        boost *= used / demand;
+    }
+    return (pixel + boost) * gains;
 }
 
 // https://forum.unity.com/threads/hue-saturation-brightness-contrast-shader.260649/
@@ -53,8 +68,7 @@ void main()
 
     pixel += cc.brightness; // brightness
     pixel = (pixel - 0.5) * cc.contrast + 0.5f; // contast
-    pixel = blendLighten(mix(vec3(dot(pixel, vec3(0.299, 0.587, 0.114))), pixel, vec3(cc.saturation)), pixel); // saturation + lighten only
-    pixel *= vec3(cc.red, cc.green, cc.blue); // channel gains
+    pixel = SaturateWithinGamut(pixel, vec3(cc.red, cc.green, cc.blue)); // saturation, then channel gains
 
     pixel = clamp(pixel, 0., 1.);
     pixel = pow(pixel, vec3(1. / cc.gamma)); // gamma
