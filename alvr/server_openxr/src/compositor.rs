@@ -474,6 +474,11 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
                 protocol::write_packet(&mut file, SUBMIT_ACK, &[u8::from(ok)])?;
             }
             CONTROLLERS => {
+                // xrSyncActions comes after xrWaitFrame, whose snapshot predates a full frame of
+                // pacing sleep. Take the newest tracking sample instead.
+                if let Some(snapshot) = session_link::snapshot() {
+                    apply_snapshot(state, &snapshot);
+                }
                 let hands = HANDS.lock().unwrap_or_else(|error| error.into_inner());
                 let msg = protocol::ControllersMsg {
                     left: pose_msg(hands.left),

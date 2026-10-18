@@ -116,13 +116,17 @@ fn snapshot() -> SessionSnapshot {
     let mut right_hand = Pose::IDENTITY;
     let streaming = SERVER_CORE_CONTEXT.read().is_some();
     if let Some(context) = &*SERVER_CORE_CONTEXT.read() {
-        photon_ns =
-            u64::try_from(context.get_motion_to_photon_latency().as_nanos()).unwrap_or(photon_ns);
+        let latency = context.get_motion_to_photon_latency();
+        photon_ns = u64::try_from(latency.as_nanos()).unwrap_or(photon_ns);
+        // The head in HEAD_POSE_QUEUE is already predicted to stamp + latency. The game draws
+        // the controllers into that same frame, so they need the same target. Raw samples
+        // would trail the head by the whole motion-to-photon latency.
+        let target = stamp + latency;
         if let Some(motion) = context.get_device_motion(*HAND_LEFT_ID, stamp) {
-            left_hand = motion.pose;
+            left_hand = motion.predict(stamp, target).pose;
         }
         if let Some(motion) = context.get_device_motion(*HAND_RIGHT_ID, stamp) {
-            right_hand = motion.pose;
+            right_hand = motion.predict(stamp, target).pose;
         }
         let (cached_bitrate, cached_framerate) = configured_bitrate();
         if cached_bitrate > 0 {
