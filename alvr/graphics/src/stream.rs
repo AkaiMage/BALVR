@@ -234,7 +234,10 @@ impl StreamRenderer {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: target_format,
+                // The decoded picture is already gamma-encoded RGB. An sRGB staging texture
+                // would encode it a second time in 8 bits and keep only 183 of 256 levels,
+                // 31 of 64 in the brightest quarter. The stream pass reads it as stored.
+                format: target_format.remove_srgb_suffix(),
                 usage: wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
