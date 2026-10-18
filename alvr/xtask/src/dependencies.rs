@@ -1,7 +1,15 @@
 use crate::{BuildPlatform, command};
 use alvr_filesystem as afs;
-use std::{fs, path::Path};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+};
 use xshell::{Shell, cmd};
+
+const PYROWAVE_REPO: &str = "https://github.com/AkaiMage/pyrowave";
+// Branch alvr: upstream PyroWave with ALVR's fixes, plus granite-alvr.patch for its Granite.
+const PYROWAVE_COMMIT: &str = "2fe75e597cbfe9d493cd61013c2a6f5dd8ad8d03";
+const GRANITE_REPO: &str = "https://github.com/Themaister/Granite";
 
 pub enum OpenXRLoadersSelection {
     OnlyGeneric,
@@ -106,6 +114,129 @@ fn prepare_libvpl_windows(deps_path: &Path) {
         .unwrap();
 }
 
+// Checks out the pinned PyroWave into deps/pyrowave, with the Granite commit named in its
+// checkout_granite.sh plus granite-alvr.patch. An existing PyroWave clone is reused, so local
+// work there survives; git refuses the checkout if that work conflicts.
+fn checkout_pyrowave() -> PathBuf {
+    let sh = Shell::new().unwrap();
+    let source = afs::deps_dir().join("pyrowave");
+
+    if !source.join(".git").exists() {
+        cmd!(sh, "git clone {PYROWAVE_REPO} {source}")
+            .run()
+            .unwrap();
+    }
+    let head = cmd!(sh, "git -C {source} rev-parse HEAD").read().unwrap();
+    if head.trim() != PYROWAVE_COMMIT {
+        cmd!(
+            sh,
+            "git -C {source} fetch {PYROWAVE_REPO} {PYROWAVE_COMMIT}"
+        )
+        .run()
+        .unwrap();
+        cmd!(sh, "git -C {source} checkout --detach {PYROWAVE_COMMIT}")
+            .run()
+            .unwrap();
+    }
+
+    let script = fs::read_to_string(source.join("checkout_granite.sh")).unwrap();
+    let granite_commit = script
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("GRANITE_COMMIT="))
+        .expect("GRANITE_COMMIT missing from checkout_granite.sh")
+        .trim()
+        .to_owned();
+
+    let granite = source.join("Granite");
+    let patch = source.join("granite-alvr.patch");
+    let granite_ready = granite.join(".git").exists()
+        && cmd!(sh, "git -C {granite} rev-parse HEAD")
+            .read()
+            .is_ok_and(|head| head.trim() == granite_commit)
+        && cmd!(sh, "git -C {granite} apply --reverse --check {patch}")
+            .quiet()
+            .ignore_stderr()
+            .run()
+            .is_ok();
+    if !granite_ready {
+        sh.remove_path(&granite).unwrap();
+        // The patch has LF line endings, so check out without CRLF conversion.
+        cmd!(
+            sh,
+            "git clone --no-checkout --filter=blob:none -c core.autocrlf=false {GRANITE_REPO} {granite}"
+        )
+        .run()
+        .unwrap();
+        cmd!(sh, "git -C {granite} checkout --detach {granite_commit}")
+            .run()
+            .unwrap();
+        cmd!(
+            sh,
+            "git -C {granite} submodule update --init third_party/volk third_party/khronos/vulkan-headers"
+        )
+        .run()
+        .unwrap();
+        cmd!(sh, "git -C {granite} apply {patch}").run().unwrap();
+    }
+
+    source
+}
+
+fn build_pyrowave(source: &Path, build_name: &str, install_name: &str, extra_args: &[String]) {
+    let sh = Shell::new().unwrap();
+
+    let build_dir = source.join(build_name);
+    let install_dir = source.join(install_name);
+    sh.remove_path(&build_dir).unwrap();
+    sh.remove_path(&install_dir).unwrap();
+
+    let install_prefix = format!(
+        "-DCMAKE_INSTALL_PREFIX={}",
+        install_dir.to_string_lossy().replace('\\', "/")
+    );
+    cmd!(
+        sh,
+        "cmake -S {source} -B {build_dir} -DCMAKE_BUILD_TYPE=Release {install_prefix} {extra_args...}"
+    )
+    .run()
+    .unwrap();
+    cmd!(sh, "cmake --build {build_dir} --config Release")
+        .run()
+        .unwrap();
+    cmd!(sh, "cmake --install {build_dir} --config Release")
+        .run()
+        .unwrap();
+}
+
+fn prepare_pyrowave_windows() {
+    let source = checkout_pyrowave();
+    build_pyrowave(&source, "build-windows", "install", &[]);
+}
+
+fn prepare_pyrowave_android() {
+    let ndk = env::var("ANDROID_NDK_HOME")
+        .or_else(|_| env::var("ANDROID_NDK_ROOT"))
+        .expect("Set ANDROID_NDK_HOME to build PyroWave for Android");
+    let toolchain = Path::new(&ndk).join("build/cmake/android.toolchain.cmake");
+
+    let mut args = vec![
+        format!(
+            "-DCMAKE_TOOLCHAIN_FILE={}",
+            toolchain.to_string_lossy().replace('\\', "/")
+        ),
+        "-DANDROID_ABI=arm64-v8a".to_owned(),
+        "-DANDROID_PLATFORM=android-28".to_owned(),
+        "-DANDROID_STL=c++_static".to_owned(),
+    ];
+    // The default Windows generator is Visual Studio, which cannot use the NDK toolchain.
+    if cfg!(windows) {
+        args.extend(["-G".to_owned(), "Ninja".to_owned()]);
+    }
+
+    let source = checkout_pyrowave();
+    build_pyrowave(&source, "build-android", "install-android", &args);
+}
+
 pub fn prepare_windows_deps(skip_admin_priv: bool) {
     let sh = Shell::new().unwrap();
 
@@ -121,6 +252,7 @@ pub fn prepare_windows_deps(skip_admin_priv: bool) {
     prepare_vulkan_headers(&deps_path);
     prepare_ffmpeg_windows(&deps_path);
     prepare_libvpl_windows(&deps_path);
+    prepare_pyrowave_windows();
 }
 
 pub fn prepare_linux_deps(enable_nvenc: bool) {
@@ -412,7 +544,7 @@ pub fn build_android_deps(
     let sh = Shell::new().unwrap();
 
     if cfg!(windows) && !skip_admin_priv {
-        choco_install(&sh, &["unzip", "llvm"]).unwrap();
+        choco_install(&sh, &["unzip", "llvm", "cmake", "ninja"]).unwrap();
     }
 
     cmd!(sh, "rustup target add aarch64-linux-android")
@@ -441,4 +573,5 @@ pub fn build_android_deps(
     .unwrap();
 
     get_android_openxr_loaders(openxr_loaders_selection);
+    prepare_pyrowave_android();
 }
