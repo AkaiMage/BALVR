@@ -51,7 +51,11 @@ function Stop-Image([string]$ImageName) {
     Write-Host "Stopping $ImageName"
     & taskkill.exe /F /T /IM $ImageName | Out-Host
     if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 128) {
-        throw "taskkill $ImageName failed with exit code $LASTEXITCODE"
+        # SteamVR helpers can exit with their parent while taskkill runs. Only a survivor is an error.
+        Start-Sleep -Milliseconds 500
+        if (@(Get-Process -Name $procName -ErrorAction SilentlyContinue).Count -ne 0) {
+            throw "taskkill $ImageName failed with exit code $LASTEXITCODE"
+        }
     }
 }
 
