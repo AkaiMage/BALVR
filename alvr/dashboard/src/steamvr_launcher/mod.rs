@@ -9,6 +9,7 @@ use alvr_common::{
     anyhow::{Context, Result},
     debug, error,
     glam::bool,
+    info,
     parking_lot::Mutex,
     warn,
 };
@@ -122,6 +123,47 @@ fn unblock_alvr_driver_within_vrsettings(text: &str) -> Result<String> {
     Ok(serde_json::to_string_pretty(&settings)?)
 }
 
+const STEAMVR_KEY: &str = "steamvr";
+const MANUAL_RESOLUTION_KEY: &str = "supersampleManualOverride";
+const RESOLUTION_SCALE_KEY: &str = "supersampleScale";
+
+// SteamVR's Auto render resolution scales games' eye buffers from a GPU benchmark against the
+// recommended size, which ALVR sets to the emulated headset view. On an RX 5700 XT it picked 45%
+// (1992x1992 for a 3008 view), and the streamer then upscaled that into a 2560 stream. Auto becomes
+// Custom 100%, so games render the emulated view. A Custom choice, at any percentage, is the
+// user's and stays untouched. Drivers may not write these settings, so this edits the file while
+// SteamVR is closed.
+fn replace_auto_render_resolution() -> Result<()> {
+    let path = alvr_server_io::steamvr_settings_file_path()?;
+    let text = fs::read_to_string(&path).with_context(|| format!("Failed to read {path:?}"))?;
+    let mut settings = serde_json::from_str::<serde_json::Value>(&text)?;
+    let values = settings
+        .as_object_mut()
+        .with_context(|| "Failed to parse .vrsettings.")?;
+    let steamvr = values
+        .entry(STEAMVR_KEY)
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .with_context(|| "The steamvr section of .vrsettings is not an object.")?;
+
+    let manual = steamvr
+        .get(MANUAL_RESOLUTION_KEY)
+        .and_then(|manual| manual.as_bool())
+        .unwrap_or(false);
+    if manual {
+        return Ok(());
+    }
+
+    // A scale left over from an earlier Custom choice would apply again under Custom.
+    steamvr.insert(MANUAL_RESOLUTION_KEY.into(), json!(true));
+    steamvr.insert(RESOLUTION_SCALE_KEY.into(), json!(1.0));
+    fs::write(&path, serde_json::to_string_pretty(&settings)?)
+        .with_context(|| "Failed to write .vrsettings back after changing it.")?;
+    info!("SteamVR render resolution was Auto. Set it to Custom 100% so games render the emulated headset view.");
+
+    Ok(())
+}
+
 pub struct Launcher {
     _phantom: PhantomData<()>,
 }
@@ -177,6 +219,10 @@ impl Launcher {
 
         if is_steamvr_running() {
             return;
+        }
+
+        if let Err(err) = replace_auto_render_resolution() {
+            warn!("Failed to replace SteamVR's Auto render resolution: {:?}", err);
         }
 
         debug!("SteamVR is dead. Launching...");
