@@ -34,7 +34,7 @@ pub fn resolution_schema() -> PresetSchemaNode {
         name: "Resolution".into(),
         strings: [(
             "help".into(),
-            "Choosing too high resolution (commonly 'High (width: 5120)') may result in high latency or black screen.".into(),
+            "Choosing too high resolution (commonly 'Extreme (width: 6016)') may result in high latency or black screen. A headset clamps anything above its maximum view; the Pico 4's is High.".into(),
         )]
         .into_iter()
         .collect(),
@@ -85,7 +85,7 @@ pub fn resolution_schema() -> PresetSchemaNode {
             content: None,
         })
         .collect(),
-        default_option_display_name: "Medium (width: 4224)".into(),
+        default_option_display_name: "High (width: 5120)".into(),
         gui: ChoiceControlType::Dropdown,
     })
 }

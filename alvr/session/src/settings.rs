@@ -2409,7 +2409,9 @@ pub fn session_settings_default() -> SettingsDefault {
         variant: FrameSizeDefaultVariant::Absolute,
         Scale: 1.0,
         Absolute: FrameSizeAbsoluteDefault {
-            width: 2112,
+            // The Pico 4's maximum view (OpenXR max_image_rect). Games render this size, so the
+            // stream copies their pixels 1:1 instead of resampling them.
+            width: 2560,
             height: OptionalDefault {
                 set: false,
                 content: 1072,
@@ -2831,7 +2833,9 @@ pub fn session_settings_default() -> SettingsDefault {
                 enabled: false,
                 content: ColorCorrectionConfigDefault {
                     // Pico 4 grade. Neutral is brightness 0, contrast 0, saturation 0, gamma 1.
-                    brightness: 0.021,
+                    // Brightness 0.5 * c / (1 + c) keeps black at 0 under contrast c, which acts
+                    // in linear light. Less crushes the darkest shadows to black.
+                    brightness: 0.0256,
                     contrast: 0.054,
                     saturation: 1.0,
                     gamma: 1.2,
