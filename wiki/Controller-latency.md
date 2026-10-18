@@ -14,3 +14,7 @@ You can change the 10ms offset for SteamVR in the "Other" tab of ALVR (Controlle
 The parameter defines how old the data that is fed into SteamVR is and controls the SteamVR pose prediction. Set it to 0 to disable all predictions
 
 The default is 0.01=10ms. Its the amount of time I needed to be able swing my sword in Skyrim without feeling weird. Its very possible that this value depends on the game/user, that's why it's exposed in the control panel, and you can change it on the fly
+
+## Games on the ALVR OpenXR runtime
+
+Games that load ALVR as their OpenXR runtime (for example Beat Saber) do not go through SteamVR, so the "Prediction" (SteamVR pipeline frames) slider does not apply to them. The driver predicts their controller poses to the same motion-to-photon target as the head pose of that tracking sample, capped by "Max prediction". xrSyncActions reads the newest tracking sample rather than the one taken before xrWaitFrame's pacing sleep.
