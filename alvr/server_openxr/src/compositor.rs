@@ -203,6 +203,8 @@ struct EncoderKey {
     decoder_max_level: u32,
     decoder_high_tier: bool,
     decoder_max_bitrate: u64,
+    // FFR copies these when it starts. The client unwarps with the newly negotiated ones.
+    foveated: Option<alvr_common::AlvrFoveatedEncodingParams>,
 }
 
 static STARTED_ENCODER: Mutex<Option<EncoderKey>> = Mutex::new(None);
@@ -222,6 +224,7 @@ fn ensure_encoder(
         decoder_max_level: snapshot.decoder_max_level,
         decoder_high_tier: snapshot.decoder_high_tier,
         decoder_max_bitrate: snapshot.decoder_max_bitrate,
+        foveated: snapshot.foveated,
     };
     // Held across the restart so concurrent pipe clients cannot start two encoders.
     let mut started = STARTED_ENCODER
@@ -301,6 +304,9 @@ fn apply_snapshot(
     *HEAD_POSE.lock() = snapshot.head;
     *LOCAL_VIEW_PARAMS.write() = snapshot.views;
     *TRACKING_STAMP.lock() = Some((stamp, snapshot.head));
+    if let Some(centers) = snapshot.foveation_centers {
+        encoder_ffi::remember_eye_tracked_centers(snapshot.stamp_ns, centers);
+    }
     if let Ok(mut queue) = POSE_QUEUE.lock() {
         queue.push_back((stamp, snapshot.head));
         while queue.len() > 360 {

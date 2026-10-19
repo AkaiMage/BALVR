@@ -47,6 +47,9 @@ pub struct SessionSnapshot {
     pub decoder_high_tier: bool,
     pub decoder_max_bitrate: u64,
     pub foveated: Option<AlvrFoveatedEncodingParams>,
+    /// Eye-tracked foveation centers for `stamp_ns`, already aligned, in left/right eye and X/Y
+    /// order. Absent when eye-tracked foveation is off or no gaze was usable for that sample.
+    pub foveation_centers: Option<[[f32; 2]; 2]>,
 }
 
 #[derive(Clone, Copy)]
@@ -122,6 +125,7 @@ pub fn encode_snapshot(snapshot: &SessionSnapshot) -> Vec<u8> {
         }
         None => out.push(0),
     }
+    push_centers(&mut out, snapshot.foveation_centers);
     out
 }
 
@@ -175,6 +179,7 @@ pub fn decode_snapshot(bytes: &[u8]) -> io::Result<SessionSnapshot> {
         } else {
             None
         },
+        foveation_centers: take_centers(&mut cursor)?,
     })
 }
 
@@ -188,16 +193,7 @@ pub fn encode_video(frame: VideoFrame<'_>) -> Vec<u8> {
         push_pose(&mut out, view.pose);
         push_fov(&mut out, view.fov);
     }
-    match frame.centers {
-        Some(centers) => {
-            out.push(1);
-            for eye in centers {
-                push_f32(&mut out, eye[0]);
-                push_f32(&mut out, eye[1]);
-            }
-        }
-        None => out.push(0),
-    }
+    push_centers(&mut out, frame.centers);
     out.extend_from_slice(frame.nal);
     out
 }
@@ -213,14 +209,7 @@ pub fn decode_video(bytes: &[u8]) -> io::Result<VideoFrame<'_>> {
         view.pose = take_pose(&mut cursor)?;
         view.fov = take_fov(&mut cursor)?;
     }
-    let centers = if take_u8(&mut cursor)? != 0 {
-        Some([
-            [take_f32(&mut cursor)?, take_f32(&mut cursor)?],
-            [take_f32(&mut cursor)?, take_f32(&mut cursor)?],
-        ])
-    } else {
-        None
-    };
+    let centers = take_centers(&mut cursor)?;
     Ok(VideoFrame {
         timestamp_ns,
         is_idr,
@@ -230,6 +219,29 @@ pub fn decode_video(bytes: &[u8]) -> io::Result<VideoFrame<'_>> {
         centers,
         nal: cursor,
     })
+}
+
+fn push_centers(out: &mut Vec<u8>, centers: Option<[[f32; 2]; 2]>) {
+    match centers {
+        Some(centers) => {
+            out.push(1);
+            for eye in centers {
+                push_f32(out, eye[0]);
+                push_f32(out, eye[1]);
+            }
+        }
+        None => out.push(0),
+    }
+}
+
+fn take_centers(bytes: &mut &[u8]) -> io::Result<Option<[[f32; 2]; 2]>> {
+    if take_u8(bytes)? == 0 {
+        return Ok(None);
+    }
+    Ok(Some([
+        [take_f32(bytes)?, take_f32(bytes)?],
+        [take_f32(bytes)?, take_f32(bytes)?],
+    ]))
 }
 
 fn push_foveation(out: &mut Vec<u8>, params: AlvrFoveatedEncodingParams) {

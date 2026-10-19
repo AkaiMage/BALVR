@@ -4,7 +4,10 @@
 //! app exits. This pipe is that session: encoded frames come in here, and the socket to the
 //! headset stays in this process.
 
-use crate::{BUTTONS, HEAD_POSE_QUEUE, LIVE_STREAM, LOCAL_VIEW_PARAMS, SERVER_CORE_CONTEXT};
+use crate::{
+    BUTTONS, EYE_TRACKED_FOVEATION, HEAD_POSE_QUEUE, LIVE_STREAM, LOCAL_VIEW_PARAMS,
+    SERVER_CORE_CONTEXT,
+};
 use alvr_common::{
     HAND_LEFT_ID, HAND_RIGHT_ID, Pose,
     openxr_session::{self, SessionSnapshot},
@@ -108,6 +111,12 @@ fn snapshot() -> SessionSnapshot {
         .map(|(id, value)| (*id, *value))
         .collect();
     let live = *LIVE_STREAM.lock();
+    // The driver filters gaze on every tracking sample, keyed by the same poll time the
+    // compositor stamps its frame with.
+    let foveation_centers = EYE_TRACKED_FOVEATION
+        .lock()
+        .as_ref()
+        .and_then(|foveation| foveation.centers(stamp));
     let mut photon_ns = 20_000_000u64;
     let mut bitrate_bps = 0u64;
     let mut framerate = live.refresh;
@@ -157,6 +166,7 @@ fn snapshot() -> SessionSnapshot {
         decoder_high_tier: live.decoder_high_tier,
         decoder_max_bitrate: live.decoder_max_bitrate,
         foveated: live.foveated,
+        foveation_centers,
         bitrate_bps,
         framerate,
         params_updated,

@@ -23,6 +23,12 @@ static FOVEATION_CENTERS: LazyLock<
     alvr_common::parking_lot::Mutex<VecDeque<(u64, [[f32; 2]; 2])>>,
 > = LazyLock::new(|| alvr_common::parking_lot::Mutex::new(VecDeque::new()));
 
+// Eye-tracked centers the driver computed for each tracking stamp, which is also the frame's
+// target timestamp. FFR asks for them by that timestamp before compressing the frame.
+static EYE_TRACKED_CENTERS: LazyLock<
+    alvr_common::parking_lot::Mutex<VecDeque<(u64, [[f32; 2]; 2])>>,
+> = LazyLock::new(|| alvr_common::parking_lot::Mutex::new(VecDeque::new()));
+
 static SHADERS_READY: std::sync::Once = std::sync::Once::new();
 
 static FRAME_RENDER_VS_CSO: &[u8] =
@@ -166,6 +172,18 @@ extern "C" fn RequestIDR() {
 pub fn remember_pose(timestamp_ns: u64, pose: Pose) {
     let mut queue = HEAD_POSE_QUEUE.lock();
     queue.push_back((Duration::from_nanos(timestamp_ns), pose));
+    while queue.len() > 360 {
+        queue.pop_front();
+    }
+}
+
+pub fn remember_eye_tracked_centers(timestamp_ns: u64, centers: [[f32; 2]; 2]) {
+    let mut queue = EYE_TRACKED_CENTERS.lock();
+    // The game reads several snapshots per frame, most with the same stamp.
+    if queue.back().is_some_and(|(ts, _)| *ts == timestamp_ns) {
+        return;
+    }
+    queue.push_back((timestamp_ns, centers));
     while queue.len() > 360 {
         queue.pop_front();
     }
@@ -436,8 +454,16 @@ extern "C" fn GetColorCorrection() -> bindings::FfiColorCorrection {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn GetEyeTrackedFoveationCenters(_timestamp_ns: u64) -> bindings::FfiFoveationCenters {
-    bindings::FfiFoveationCenters::default()
+extern "C" fn GetEyeTrackedFoveationCenters(timestamp_ns: u64) -> bindings::FfiFoveationCenters {
+    let centers = EYE_TRACKED_CENTERS
+        .lock()
+        .iter()
+        .rev()
+        .find_map(|(ts, centers)| (*ts == timestamp_ns).then_some(*centers));
+    bindings::FfiFoveationCenters {
+        valid: centers.is_some(),
+        centerShifts: centers.unwrap_or_default(),
+    }
 }
 
 #[unsafe(no_mangle)]
