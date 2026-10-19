@@ -1823,6 +1823,11 @@ void VideoEncoderAMF::Submit(
     auto params = GetDynamicEncoderParams();
     if (params.updated) {
         amf_int64 bitRateIn = params.bitrate_bps / params.framerate * m_refreshRate; // in bps
+        // The bitrate is for the whole frame. A per-eye encoder (the only kind that is not
+        // side by side) carries one of its two pictures, so it gets half.
+        if (!SideBySide()) {
+            bitRateIn /= 2;
+        }
         if (Settings_Instance()->m_amf.centerBitratePriority) {
             long long plusMbps = 0;
             if (m_codec == ALVR_CODEC_H264) {
