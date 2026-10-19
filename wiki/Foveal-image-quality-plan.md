@@ -32,6 +32,8 @@ What remains:
 
 At .45/.40 the sharp center is 58% of the encoded frame, so there is little to take bits from.
 
+Games on the ALVR OpenXR runtime (for example Beat Saber) used a static center until 2026-10-18: the compositor's `GetEyeTrackedFoveationCenters` always returned no centers, so the .25/.25 sharp region stayed at the configured `center_shift` while gaze moved. The driver now sends the eye-tracked centers for each tracking stamp in the session snapshot, and the compositor's FFR pass uses them for the frame rendered at that stamp, as SteamVR games do. The compositor also restarts its encoder when the negotiated foveation parameters change.
+
 ## Plan
 
 1. **Per-eye streams with foveated encoding.** Each eye gets its own AMF H.264 encoder and decoder at 300 Mbps, which doubles the bits per pixel. Implemented and tested on the headset; atomic stereo presentation now withholds unmatched frames rather than displaying right-eye skew.
