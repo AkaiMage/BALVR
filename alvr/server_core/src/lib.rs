@@ -480,33 +480,33 @@ impl ServerCoreContext {
         static STREAM_CORRUPTED: AtomicBool = AtomicBool::new(true);
         static LAST_IDR_INSTANT: LazyLock<Mutex<Instant>> =
             LazyLock::new(|| Mutex::new(Instant::now()));
-        static PENDING_FRAME_BYTES: Mutex<Option<(Duration, usize)>> = Mutex::new(None);
+        // Bytes of the picture each eye is still sending, by timestamp.
+        static PENDING_FRAME_BYTES: Mutex<[Option<(Duration, usize)>; 2]> = Mutex::new([None; 2]);
         // A failed send of one slice must not be followed by the rest of that frame, or the
         // client would decode a picture with a hole in it.
         static BROKEN_FRAME: Mutex<Option<Duration>> = Mutex::new(None);
 
         if let Some(sender) = &*self.connection_context.video_channel_sender.lock() {
             let buffer_size = nal_buffer.len();
-            // The right eye is a second picture of the same frame. Counting it again
-            // would double the reported bitrate. Its bytes still go on the wire below.
-            let total_bytes = if eye_index == 0 {
+            // Size of this eye's whole picture once its last packet is here. With per-eye
+            // streams the right eye is a second picture of the same frame and is added to it.
+            let picture_bytes = {
                 let mut pending = PENDING_FRAME_BYTES.lock();
-                let total = match pending.as_mut() {
+                let slot = &mut pending[usize::from(eye_index.min(1))];
+                let total = match slot.as_mut() {
                     Some((pending_timestamp, bytes)) if *pending_timestamp == timestamp => {
                         *bytes += buffer_size;
                         *bytes
                     }
                     _ => {
-                        *pending = Some((timestamp, buffer_size));
+                        *slot = Some((timestamp, buffer_size));
                         buffer_size
                     }
                 };
                 if is_frame_complete {
-                    *pending = None;
+                    *slot = None;
                 }
                 total
-            } else {
-                0
             };
 
             if is_idr {
@@ -583,14 +583,22 @@ impl ServerCoreContext {
                 warn!("Dropping video packet. Reason: Waiting for IDR frame");
             }
 
-            if is_frame_complete && eye_index == 0 {
+            if is_frame_complete {
                 if let Some(stats) = &mut *self.connection_context.statistics_manager.write() {
-                    let encoder_latency = stats.report_frame_encoded(timestamp, total_bytes);
+                    if eye_index == 0 {
+                        let encoder_latency = stats.report_frame_encoded(timestamp, picture_bytes);
 
-                    self.connection_context
-                        .bitrate_manager
-                        .lock()
-                        .report_frame_encoded(timestamp, encoder_latency, total_bytes);
+                        self.connection_context
+                            .bitrate_manager
+                            .lock()
+                            .report_frame_encoded(timestamp, encoder_latency, picture_bytes);
+                    } else {
+                        stats.add_frame_bytes(timestamp, picture_bytes);
+                        self.connection_context
+                            .bitrate_manager
+                            .lock()
+                            .add_frame_bytes(timestamp, picture_bytes);
+                    }
                 }
             }
         }

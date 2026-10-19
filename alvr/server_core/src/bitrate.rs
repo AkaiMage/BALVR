@@ -103,6 +103,18 @@ impl BitrateManager {
         self.packet_bytes_history.push_back((timestamp, size_bytes));
     }
 
+    /// The second eye's picture of an already reported per-eye frame.
+    pub fn add_frame_bytes(&mut self, timestamp: Duration, size_bytes: usize) {
+        if let Some((_, bytes)) = self
+            .packet_bytes_history
+            .iter_mut()
+            .rev()
+            .find(|(history_timestamp, _)| *history_timestamp == timestamp)
+        {
+            *bytes += size_bytes;
+        }
+    }
+
     // decoder_latency is used to learn a suitable maximum bitrate bound to avoid decoder runaway
     // latency
     pub fn report_frame_latencies(

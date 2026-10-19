@@ -171,6 +171,20 @@ impl StatisticsManager {
         }
     }
 
+    /// The second eye's picture of an already reported per-eye frame.
+    pub fn add_frame_bytes(&mut self, target_timestamp: Duration, bytes_count: usize) {
+        self.video_bytes_total += bytes_count;
+        self.video_bytes_partial_sum += bytes_count;
+
+        if let Some(frame) = self
+            .history_buffer
+            .iter_mut()
+            .find(|frame| frame.target_timestamp == target_timestamp)
+        {
+            frame.video_packet_bytes += bytes_count;
+        }
+    }
+
     pub fn report_battery(&mut self, device_id: u64, gauge_value: f32, is_plugged: bool) {
         *self.battery_gauges.entry(device_id).or_default() = BatteryData {
             gauge_value,
