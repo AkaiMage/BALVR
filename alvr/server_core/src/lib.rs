@@ -73,6 +73,40 @@ pub fn initialize_environment(layout: afs::Layout) {
     SESSION_MANAGER.write().session_mut();
 }
 
+/// What the client's hardware video decoder accepts for one codec. Every limit is per stream:
+/// with per-eye streams each eye has its own decoder.
+#[derive(Clone, Copy, Debug)]
+pub struct DecoderLimits {
+    /// Highest level, times ten as written in the codec's spec (61 is level 6.1).
+    pub max_level: u32,
+    /// HEVC: `max_level` holds in the high tier.
+    pub high_tier: bool,
+    /// Highest bitrate the decoder declares, in bits per second.
+    pub max_bitrate_bps: u64,
+}
+
+impl DecoderLimits {
+    /// The Pico 4 Enterprise, the headset this fork targets. Its `OMX.qcom.video.decoder.avc`
+    /// lists level 6.1 for Baseline, Main and High with a 220 Mbps bitrate range, and
+    /// `OMX.qcom.video.decoder.hevc` lists high tier 6.1 for Main and Main10 with 160 Mbps.
+    /// No hardware AV1 decoder.
+    pub fn pico_4_enterprise(codec: CodecType) -> Option<Self> {
+        match codec {
+            CodecType::H264 => Some(Self {
+                max_level: 61,
+                high_tier: false,
+                max_bitrate_bps: 220_000_000,
+            }),
+            CodecType::Hevc => Some(Self {
+                max_level: 61,
+                high_tier: true,
+                max_bitrate_bps: 160_000_000,
+            }),
+            CodecType::AV1 | CodecType::Pyrowave => None,
+        }
+    }
+}
+
 pub struct ServerNegotiatedStreamingConfig {
     pub transcoding_view_resolution: UVec2,
     pub emulated_headset_view_resolution: UVec2,
@@ -84,6 +118,8 @@ pub struct ServerNegotiatedStreamingConfig {
     pub encoding_gamma: f32,
     pub enable_hdr: bool,
     pub foveal_inset_size: Option<u32>,
+    /// The client's decoder limits for `codec`. None when not known or not applicable.
+    pub decoder_limits: Option<DecoderLimits>,
 }
 
 pub enum ServerCoreEvent {

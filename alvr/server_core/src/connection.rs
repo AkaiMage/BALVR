@@ -1264,6 +1264,14 @@ fn connection_pipeline(
         initial_settings.video.preferred_codec
     };
 
+    // A software decoder (forced by this setting) is not described by the hardware limits.
+    let decoder_limits = if initial_settings.video.force_software_decoder {
+        None
+    } else {
+        crate::DecoderLimits::pico_4_enterprise(codec)
+    };
+    info!("Client decoder limits for {codec:?}: {decoder_limits:?}");
+
     #[cfg(not(target_os = "windows"))]
     let game_audio_sample_rate = 44100;
 
@@ -1996,6 +2004,7 @@ fn connection_pipeline(
                 encoding_gamma,
                 enable_hdr,
                 foveal_inset_size,
+                decoder_limits,
             },
         ))
         .ok();

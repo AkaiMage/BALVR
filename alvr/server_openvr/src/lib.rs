@@ -61,6 +61,10 @@ pub(crate) struct LiveStream {
     pub use_10bit: bool,
     pub encoding_gamma: f32,
     pub enable_hdr: bool,
+    // Client decoder limits for the codec; 0 when unknown.
+    pub decoder_max_level: u32,
+    pub decoder_high_tier: bool,
+    pub decoder_max_bitrate: u64,
     pub foveated: Option<alvr_common::AlvrFoveatedEncodingParams>,
 }
 impl LiveStream {
@@ -76,6 +80,9 @@ impl LiveStream {
             use_10bit: false,
             encoding_gamma: 1.0,
             enable_hdr: false,
+            decoder_max_level: 0,
+            decoder_high_tier: false,
+            decoder_max_bitrate: 0,
             foveated: None,
         }
     }
@@ -289,6 +296,7 @@ fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> Settin
         } else {
             (0, 0, false, 0.0, false)
         };
+    let decoder_limits = negotiated.and_then(|n| n.decoder_limits);
 
     // The vsync grid runs at the rate the driver is told about, set here so the announcer never
     // has to read a setting back across the boundary.
@@ -323,6 +331,9 @@ fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> Settin
         m_use10bitEncoder: use_10bit_encoder,
         m_encodingGamma: encoding_gamma,
         m_enableHdr: enable_hdr,
+        m_decoderMaxLevel: decoder_limits.map_or(0, |l| l.max_level),
+        m_decoderHighTier: decoder_limits.is_some_and(|l| l.high_tier),
+        m_decoderMaxBitrate: decoder_limits.map_or(0, |l| l.max_bitrate_bps),
         m_forceHdrSrgbCorrection: hdr.force_hdr_srgb_correction,
         m_clampHdrExtendedRange: hdr.clamp_hdr_extended_range,
         m_enableAmfPreAnalysis: amf.enable_pre_analysis,
@@ -418,6 +429,9 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                         use_10bit: config.use_10bit_encoder,
                         encoding_gamma: config.encoding_gamma,
                         enable_hdr: config.enable_hdr,
+                        decoder_max_level: config.decoder_limits.map_or(0, |l| l.max_level),
+                        decoder_high_tier: config.decoder_limits.is_some_and(|l| l.high_tier),
+                        decoder_max_bitrate: config.decoder_limits.map_or(0, |l| l.max_bitrate_bps),
                         foveated: config.foveated_encoding,
                     };
                     if InitializeStreaming(make_settings(Some(&config))) {

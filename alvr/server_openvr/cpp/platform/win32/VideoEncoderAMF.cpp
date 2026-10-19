@@ -4,7 +4,10 @@
 #include "alvr_server/Logger.h"
 #include "alvr_server/bindings.h"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <string>
 
 #define AMF_THROW_IF(expr)                                                                         \
     {                                                                                              \
@@ -153,6 +156,104 @@ AmfVbvBufferSize(int codec, amf_int64 bitRateIn, amf_int32 frameRate, bool start
         return static_cast<amf_int64>(bitRateIn / frameRate * 1.2);
     }
     return static_cast<amf_int64>(bitRateIn / frameRate * 1.1);
+}
+
+// MaxBR in kbit/s by level times ten. H.264 from spec Table A-1 (scaled by the profile's
+// cpbBrVclFactor), HEVC Main/Main10 from Table A.8 for main and high tier. High tier is not
+// defined below level 4, those rows hold 0 and fall back to main tier.
+struct LevelMaxBitrate {
+    long long level10;
+    long long mainKbps;
+    long long highKbps;
+};
+
+static const LevelMaxBitrate H264_LEVEL_MAX_BITRATE[] = {
+    { 10, 64, 0 },     { 11, 192, 0 },    { 12, 384, 0 },    { 13, 768, 0 },    { 20, 2000, 0 },
+    { 21, 4000, 0 },   { 22, 4000, 0 },   { 30, 10000, 0 },  { 31, 14000, 0 },  { 32, 20000, 0 },
+    { 40, 20000, 0 },  { 41, 50000, 0 },  { 42, 50000, 0 },  { 50, 135000, 0 }, { 51, 240000, 0 },
+    { 52, 240000, 0 }, { 60, 240000, 0 }, { 61, 480000, 0 }, { 62, 800000, 0 },
+};
+
+static const LevelMaxBitrate HEVC_LEVEL_MAX_BITRATE[] = {
+    { 10, 128, 0 },         { 20, 1500, 0 },       { 21, 3000, 0 },       { 30, 6000, 0 },
+    { 31, 10000, 0 },       { 40, 12000, 30000 },  { 41, 20000, 50000 },  { 50, 25000, 100000 },
+    { 51, 40000, 160000 },  { 52, 60000, 240000 }, { 60, 60000, 240000 }, { 61, 120000, 480000 },
+    { 62, 240000, 800000 },
+};
+
+// 0 when the table doesn't list the level.
+template <size_t N>
+static long long
+LevelMaxBitrateKbps(const LevelMaxBitrate (&table)[N], long long level10, bool highTier) {
+    for (const auto& row : table) {
+        if (row.level10 == level10) {
+            return highTier && row.highKbps > 0 ? row.highKbps : row.mainKbps;
+        }
+    }
+    return 0;
+}
+
+static std::string FormatMbps(long long bps) {
+    if (bps <= 0) {
+        return "unknown";
+    }
+    return std::to_string(bps / 1'000'000) + " Mbps";
+}
+
+static std::string FormatLevel(long long level10) {
+    if (level10 <= 0) {
+        return "unknown";
+    }
+    return std::to_string(level10 / 10) + "." + std::to_string(level10 % 10);
+}
+
+// Picks the highest level both the GPU encoder and the client's decoder support, unless the
+// user set one. ApplyAmfOverrides runs later and still wins. AV1 keeps AMF's level.
+static void ApplyDefaultLevelAndTier(const amf::AMFComponentPtr& encoder, int codec) {
+    if (codec != ALVR_CODEC_H264 && codec != ALVR_CODEC_HEVC) {
+        return;
+    }
+    const auto* settings = Settings_Instance();
+    const bool hevc = codec == ALVR_CODEC_HEVC;
+
+    amf::AMFCapsPtr caps;
+    const bool haveCaps = encoder->GetCaps(&caps) == AMF_OK && caps != nullptr;
+
+    if (settings->m_amf.profileLevel < 0) {
+        // AMF's H.264 level enum is the level times ten, its HEVC enum the level times 30.
+        const amf_int64 scale = hevc ? 3 : 1;
+        amf_int64 level = -1;
+        if (haveCaps) {
+            caps->GetProperty(
+                hevc ? AMF_VIDEO_ENCODER_HEVC_CAP_MAX_LEVEL : AMF_VIDEO_ENCODER_CAP_MAX_LEVEL,
+                &level
+            );
+        }
+        if (settings->m_decoderMaxLevel != 0) {
+            const amf_int64 decoderLevel = (amf_int64)settings->m_decoderMaxLevel * scale;
+            level = level > 0 ? (std::min)(level, decoderLevel) : decoderLevel;
+        }
+        // With neither side known, AMF's own default stays.
+        if (level > 0) {
+            encoder->SetProperty(
+                hevc ? AMF_VIDEO_ENCODER_HEVC_PROFILE_LEVEL : AMF_VIDEO_ENCODER_PROFILE_LEVEL, level
+            );
+        }
+    }
+
+    if (hevc && settings->m_amf.hevcTier < 0) {
+        amf_int64 maxTier = AMF_VIDEO_ENCODER_HEVC_TIER_MAIN;
+        if (haveCaps) {
+            caps->GetProperty(AMF_VIDEO_ENCODER_HEVC_CAP_MAX_TIER, &maxTier);
+        }
+        // Without decoder limits (a forced software decoder), assume it takes the GPU's tier.
+        const bool decoderHighTier
+            = settings->m_decoderMaxLevel == 0 || settings->m_decoderHighTier;
+        const amf_int64 tier = maxTier >= AMF_VIDEO_ENCODER_HEVC_TIER_HIGH && decoderHighTier
+            ? AMF_VIDEO_ENCODER_HEVC_TIER_HIGH
+            : AMF_VIDEO_ENCODER_HEVC_TIER_MAIN;
+        encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_TIER, tier);
+    }
 }
 
 static void SetAmfUsage(const amf::AMFComponentPtr& encoder, int codec) {
@@ -781,6 +882,7 @@ VideoEncoderAMF::VideoEncoderAMF(std::shared_ptr<CD3DRender> d3dRender, int widt
     , m_renderWidth(width)
     , m_renderHeight(height)
     , m_bitrateInMBits(30)
+    , m_maxBitrate(0)
     , m_surfaceFormat(amf::AMF_SURFACE_RGBA)
     , m_use10bit(Settings_Instance()->m_use10bitEncoder)
     , m_hasQueryTimeout(false)
@@ -803,6 +905,152 @@ VideoEncoderAMF::VideoEncoderAMF(std::shared_ptr<CD3DRender> d3dRender, int widt
 }
 
 VideoEncoderAMF::~VideoEncoderAMF() { }
+
+void VideoEncoderAMF::UpdateMaxBitrate(const amf::AMFComponentPtr& encoder, int codec) {
+    const auto* settings = Settings_Instance();
+
+    std::string description;
+    long long levelBps = 0;
+    const wchar_t* capName = nullptr;
+    char buffer[128];
+    switch (codec) {
+    case ALVR_CODEC_H264: {
+        capName = AMF_VIDEO_ENCODER_CAP_MAX_BITRATE;
+        amf_int64 level = -1;
+        amf_int64 profile = -1;
+        encoder->GetProperty(AMF_VIDEO_ENCODER_PROFILE_LEVEL, &level);
+        encoder->GetProperty(AMF_VIDEO_ENCODER_PROFILE, &profile);
+        const char* profileName = "unknown profile";
+        long long cpbBrVclFactor = 1000;
+        switch (profile) {
+        case AMF_VIDEO_ENCODER_PROFILE_BASELINE:
+            profileName = "Baseline";
+            break;
+        case AMF_VIDEO_ENCODER_PROFILE_CONSTRAINED_BASELINE:
+            profileName = "Constrained Baseline";
+            break;
+        case AMF_VIDEO_ENCODER_PROFILE_MAIN:
+            profileName = "Main";
+            break;
+        case AMF_VIDEO_ENCODER_PROFILE_HIGH:
+            profileName = "High";
+            cpbBrVclFactor = 1250;
+            break;
+        case AMF_VIDEO_ENCODER_PROFILE_CONSTRAINED_HIGH:
+            profileName = "Constrained High";
+            cpbBrVclFactor = 1250;
+            break;
+        }
+        levelBps = LevelMaxBitrateKbps(H264_LEVEL_MAX_BITRATE, level, false) * cpbBrVclFactor;
+        snprintf(
+            buffer, sizeof(buffer), "H.264 level %s %s", FormatLevel(level).c_str(), profileName
+        );
+        description = buffer;
+        break;
+    }
+    case ALVR_CODEC_HEVC: {
+        capName = AMF_VIDEO_ENCODER_HEVC_CAP_MAX_BITRATE;
+        amf_int64 level = -1;
+        amf_int64 profile = -1;
+        amf_int64 tier = AMF_VIDEO_ENCODER_HEVC_TIER_MAIN;
+        encoder->GetProperty(AMF_VIDEO_ENCODER_HEVC_PROFILE_LEVEL, &level);
+        encoder->GetProperty(AMF_VIDEO_ENCODER_HEVC_PROFILE, &profile);
+        encoder->GetProperty(AMF_VIDEO_ENCODER_HEVC_TIER, &tier);
+        // AMF's HEVC level enum is the level times 30.
+        const long long level10 = level > 0 && level % 3 == 0 ? level / 3 : -1;
+        const bool highTier = tier == AMF_VIDEO_ENCODER_HEVC_TIER_HIGH;
+        const char* profileName = "unknown profile";
+        if (profile == AMF_VIDEO_ENCODER_HEVC_PROFILE_MAIN) {
+            profileName = "Main";
+        } else if (profile == AMF_VIDEO_ENCODER_HEVC_PROFILE_MAIN_10) {
+            profileName = "Main10";
+        }
+        // Main and Main10 both have a cpbBrVclFactor of 1000.
+        levelBps = LevelMaxBitrateKbps(HEVC_LEVEL_MAX_BITRATE, level10, highTier) * 1000;
+        snprintf(
+            buffer,
+            sizeof(buffer),
+            "HEVC level %s %s %s tier",
+            FormatLevel(level10).c_str(),
+            profileName,
+            highTier ? "high" : "main"
+        );
+        description = buffer;
+        break;
+    }
+    default:
+        // AV1 levels aren't tracked, the encoder and decoder bound it.
+        capName = AMF_VIDEO_ENCODER_AV1_CAP_MAX_BITRATE;
+        description = "AV1";
+        break;
+    }
+
+    amf_int64 encoderBps = 0;
+    amf::AMFCapsPtr caps;
+    if (encoder->GetCaps(&caps) == AMF_OK && caps != nullptr) {
+        caps->GetProperty(capName, &encoderBps);
+    }
+    const long long decoderBps = (long long)settings->m_decoderMaxBitrate;
+
+    long long maxBitrate = 0;
+    for (long long term : { levelBps, (long long)encoderBps, decoderBps }) {
+        if (term > 0 && (maxBitrate == 0 || term < maxBitrate)) {
+            maxBitrate = term;
+        }
+    }
+    m_maxBitrate = maxBitrate;
+
+    if (codec == ALVR_CODEC_H264 || codec == ALVR_CODEC_HEVC) {
+        description += ": level " + FormatMbps(levelBps) + ", ";
+    } else {
+        description += ": ";
+    }
+    description += "encoder " + FormatMbps(encoderBps) + ", decoder " + FormatMbps(decoderBps)
+        + " -> " + (maxBitrate > 0 ? FormatMbps(maxBitrate) + " per stream" : "no limit");
+    Info("%s\n", description.c_str());
+}
+
+void VideoEncoderAMF::SetBitrate(
+    const amf::AMFComponentPtr& encoder,
+    int codec,
+    amf_int64 bitRate,
+    amf_int32 frameRate,
+    bool startup
+) {
+    amf_int64 peak = AmfPeakBitrate(bitRate);
+    if (m_maxBitrate > 0) {
+        bitRate = (std::min)(bitRate, (amf_int64)m_maxBitrate);
+        // The peak percentage can push the peak past the limit even when the target fits.
+        peak = (std::min)(AmfPeakBitrate(bitRate), (amf_int64)m_maxBitrate);
+    }
+    encoder->SetProperty(
+        AmfProp(
+            codec,
+            AMF_VIDEO_ENCODER_TARGET_BITRATE,
+            AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE,
+            AMF_VIDEO_ENCODER_AV1_TARGET_BITRATE
+        ),
+        bitRate
+    );
+    encoder->SetProperty(
+        AmfProp(
+            codec,
+            AMF_VIDEO_ENCODER_PEAK_BITRATE,
+            AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE,
+            AMF_VIDEO_ENCODER_AV1_PEAK_BITRATE
+        ),
+        peak
+    );
+    encoder->SetProperty(
+        AmfProp(
+            codec,
+            AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE,
+            AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE,
+            AMF_VIDEO_ENCODER_AV1_VBV_BUFFER_SIZE
+        ),
+        AmfVbvBufferSize(codec, bitRate, frameRate, startup)
+    );
+}
 
 amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
     amf::AMF_SURFACE_FORMAT inputFormat,
@@ -854,13 +1102,7 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
             amfEncoder->SetProperty(AMF_VIDEO_ENCODER_PROFILE, AMF_VIDEO_ENCODER_PROFILE_HIGH);
             break;
         }
-        amf_int64 h264Level = 42;
-        if (Settings_Instance()->m_amf.centerBitratePriority
-            && Settings_Instance()->m_amf.profileLevel < 0) {
-            // Level 5.2 High is the highest H.264 level this GPU accepts, 300 Mbps.
-            h264Level = 52;
-        }
-        amfEncoder->SetProperty(AMF_VIDEO_ENCODER_PROFILE_LEVEL, h264Level);
+        ApplyDefaultLevelAndTier(amfEncoder, ALVR_CODEC_H264);
         switch (Settings_Instance()->m_rateControlMode) {
         case ALVR_CBR:
             amfEncoder->SetProperty(
@@ -888,8 +1130,6 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
             break;
         }
 
-        amfEncoder->SetProperty(AMF_VIDEO_ENCODER_TARGET_BITRATE, bitRateIn);
-        amfEncoder->SetProperty(AMF_VIDEO_ENCODER_PEAK_BITRATE, AmfPeakBitrate(bitRateIn));
         amfEncoder->SetProperty(AMF_VIDEO_ENCODER_FRAMESIZE, ::AMFConstructSize(width, height));
         amfEncoder->SetProperty(AMF_VIDEO_ENCODER_FRAMERATE, ::AMFConstructRate(frameRateIn, 1));
         amfEncoder->SetProperty(AMF_VIDEO_ENCODER_B_PIC_PATTERN, 0);
@@ -992,11 +1232,6 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
         // FIXME: This option doesn't work in 22.10.3, but works in versions prior 22.5.1
         amfEncoder->SetProperty(AMF_VIDEO_ENCODER_INSERT_AUD, false);
 
-        amfEncoder->SetProperty(
-            AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE,
-            AmfVbvBufferSize(ALVR_CODEC_H264, bitRateIn, frameRateIn, true)
-        );
-
         amfEncoder->SetProperty(AMF_VIDEO_ENCODER_MAX_NUM_REFRAMES, 0);
 
         if (m_hasQueryTimeout) {
@@ -1026,19 +1261,7 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
             );
             break;
         }
-        if (Settings_Instance()->m_amf.centerBitratePriority) {
-            if (Settings_Instance()->m_amf.profileLevel < 0) {
-                // Level 6.0 covers this foveated frame. High tier carries the 160 Mbps rate.
-                amfEncoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_PROFILE_LEVEL, (amf_int64)180);
-            }
-            if (Settings_Instance()->m_amf.hevcTier < 0) {
-                amfEncoder->SetProperty(
-                    AMF_VIDEO_ENCODER_HEVC_TIER, (amf_int64)AMF_VIDEO_ENCODER_HEVC_TIER_HIGH
-                );
-            }
-        }
-        amfEncoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE, bitRateIn);
-        amfEncoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE, AmfPeakBitrate(bitRateIn));
+        ApplyDefaultLevelAndTier(amfEncoder, ALVR_CODEC_HEVC);
         amfEncoder->SetProperty(
             AMF_VIDEO_ENCODER_HEVC_FRAMESIZE, ::AMFConstructSize(width, height)
         );
@@ -1169,11 +1392,6 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
         // FIXME: This option doesn't work in 22.10.3, but works in versions prior 22.5.1
         amfEncoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_INSERT_AUD, false);
 
-        amfEncoder->SetProperty(
-            AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE,
-            AmfVbvBufferSize(ALVR_CODEC_HEVC, bitRateIn, frameRateIn, true)
-        );
-
         amfEncoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_MAX_NUM_REFRAMES, 0);
 
         if (m_hasQueryTimeout) {
@@ -1203,8 +1421,6 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
             );
             break;
         }
-        amfEncoder->SetProperty(AMF_VIDEO_ENCODER_AV1_TARGET_BITRATE, bitRateIn);
-        amfEncoder->SetProperty(AMF_VIDEO_ENCODER_AV1_PEAK_BITRATE, AmfPeakBitrate(bitRateIn));
         amfEncoder->SetProperty(AMF_VIDEO_ENCODER_AV1_FRAMESIZE, ::AMFConstructSize(width, height));
         amfEncoder->SetProperty(
             AMF_VIDEO_ENCODER_AV1_FRAMERATE, ::AMFConstructRate(frameRateIn, 1)
@@ -1289,11 +1505,6 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
         // Set infinite GOP length
         amfEncoder->SetProperty(AMF_VIDEO_ENCODER_AV1_GOP_SIZE, 0);
 
-        amfEncoder->SetProperty(
-            AMF_VIDEO_ENCODER_AV1_VBV_BUFFER_SIZE,
-            AmfVbvBufferSize(ALVR_CODEC_AV1, bitRateIn, frameRateIn, true)
-        );
-
         amfEncoder->SetProperty(AMF_VIDEO_ENCODER_AV1_MAX_NUM_REFRAMES, 0);
 
         // AV1 assumed always has support for query timeout.
@@ -1307,6 +1518,11 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
         break;
     }
     }
+
+    // Bitrates go in once level, tier and profile are final, so they can be held to this
+    // stream's limit.
+    UpdateMaxBitrate(amfEncoder, codec);
+    SetBitrate(amfEncoder, codec, bitRateIn, frameRateIn, true);
 
     if (requestSliceOutput) {
         EnableSliceOutput(amfEncoder, codec);
@@ -1619,48 +1835,15 @@ void VideoEncoderAMF::Submit(
             }
         }
 
-        // This Pico 4 corrupts H.264 above 300 Mbps. H.265 keeps the AMF ceiling.
-        const amf_int64 maxRate = m_codec == ALVR_CODEC_H264 ? 300'000'000 : 1'000'000'000;
-        if (bitRateIn > maxRate) {
-            // Don't warn if we're within 1% (10 mbps) of the max bitrate because that case gets
-            // triggered by rounding errors with the max supported rate
-            if (bitRateIn > maxRate + maxRate / 100) {
-                Warn(
-                    "Set bitrate over the cap, clamping to %d Mbps",
-                    (int)(maxRate / 1'000'000)
-                );
-            }
-            bitRateIn = maxRate;
-        }
-
-        if (m_codec == ALVR_CODEC_H264) {
-            m_amfComponents.back()->SetProperty(AMF_VIDEO_ENCODER_TARGET_BITRATE, bitRateIn);
-            m_amfComponents.back()->SetProperty(
-                AMF_VIDEO_ENCODER_PEAK_BITRATE, AmfPeakBitrate(bitRateIn)
-            );
-            m_amfComponents.back()->SetProperty(
-                AMF_VIDEO_ENCODER_VBV_BUFFER_SIZE,
-                AmfVbvBufferSize(ALVR_CODEC_H264, bitRateIn, m_refreshRate, false)
-            );
-        } else if (m_codec == ALVR_CODEC_HEVC) {
-            m_amfComponents.back()->SetProperty(AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE, bitRateIn);
-            m_amfComponents.back()->SetProperty(
-                AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE, AmfPeakBitrate(bitRateIn)
-            );
-            m_amfComponents.back()->SetProperty(
-                AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE,
-                AmfVbvBufferSize(ALVR_CODEC_HEVC, bitRateIn, m_refreshRate, false)
-            );
-        } else {
-            m_amfComponents.back()->SetProperty(AMF_VIDEO_ENCODER_AV1_TARGET_BITRATE, bitRateIn);
-            m_amfComponents.back()->SetProperty(
-                AMF_VIDEO_ENCODER_AV1_PEAK_BITRATE, AmfPeakBitrate(bitRateIn)
-            );
-            m_amfComponents.back()->SetProperty(
-                AMF_VIDEO_ENCODER_AV1_VBV_BUFFER_SIZE,
-                AmfVbvBufferSize(ALVR_CODEC_AV1, bitRateIn, m_refreshRate, false)
+        if (m_maxBitrate > 0 && bitRateIn > m_maxBitrate + m_maxBitrate / 100) {
+            // Within 1% is rounding of a request at the limit, clamp without warning.
+            Warn(
+                "Requested %lld Mbps exceeds this stream's %lld Mbps limit; clamping\n",
+                (long long)(bitRateIn / 1'000'000),
+                (long long)(m_maxBitrate / 1'000'000)
             );
         }
+        SetBitrate(m_amfComponents.back(), m_codec, bitRateIn, m_refreshRate, false);
 
         if (Settings_Instance()->m_amdBitrateCorruptionFix) {
             RequestIDR();

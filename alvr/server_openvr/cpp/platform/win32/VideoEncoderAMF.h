@@ -112,6 +112,17 @@ private:
         int bitrateInMbits,
         bool requestSliceOutput
     );
+    // Sets m_maxBitrate from the encoder's final level, tier and profile, the GPU's cap and the
+    // client's decoder. Logs each term.
+    void UpdateMaxBitrate(const amf::AMFComponentPtr& encoder, int codec);
+    // Target, peak and VBV size for bitRate, with target and peak held to m_maxBitrate.
+    void SetBitrate(
+        const amf::AMFComponentPtr& encoder,
+        int codec,
+        amf_int64 bitRate,
+        amf_int32 frameRate,
+        bool startup
+    );
     amf::AMFContextPtr m_amfContext;
     AMFPipelinePtr m_pipeline;
     std::vector<amf::AMFComponentPtr> m_amfComponents;
@@ -128,6 +139,9 @@ private:
     int m_renderWidth;
     int m_renderHeight;
     int m_bitrateInMBits;
+    // Highest bitrate this stream may use, in bits per second. 0 when no limit is known. Each eye
+    // is its own encoder and decoder, so this holds per stream.
+    amf_int64 m_maxBitrate;
 
     bool m_hasQueryTimeout;
     bool m_hasPreAnalysis;

@@ -526,7 +526,7 @@ pub struct AmfEncoderOptions {
     pub ltr_mode: AmfLtrMode,
     #[schema(strings(
         display_name = "Profile level",
-        help = "Raw AMF level for the active codec. -1 keeps H.264 at 4.2 and does not change HEVC or AV1. H.264 uses 42 for 4.2. HEVC uses 120 for 4.0, 123 for 4.1, 150 for 5.0, 186 for 6.2. AV1 uses 0 for level 2.0 through 23 for level 7.3."
+        help = "Raw AMF level for the active codec. -1 picks the highest level both the GPU and the Pico 4 Enterprise decoder (6.1) support, and leaves AV1 alone. Each stream's bitrate is held to what the level allows. H.264 uses 42 for 4.2. HEVC uses 120 for 4.0, 123 for 4.1, 150 for 5.0, 186 for 6.2. AV1 uses 0 for level 2.0 through 23 for level 7.3."
     ))]
     #[schema(flag = "steamvr-restart")]
     pub profile_level: i64,
@@ -819,16 +819,16 @@ Does not work with the "Reduce color banding" option, requires enabling "Use pre
     pub center_bitrate_priority: bool,
     #[schema(strings(
         display_name = "H.264+ bitrate",
-        help = "Megabits per second used while H.264+ is selected. Capped at 300. Above that, this Pico 4 corrupts the picture."
+        help = "Megabits per second per eye while H.264+ is selected. Each stream is held to the lowest of the H.264 level's limit, the GPU's limit and the Pico 4 Enterprise decoder's 220 Mbps."
     ))]
-    #[schema(gui(slider(min = 10, max = 300, step = 10)))]
+    #[schema(gui(slider(min = 10, max = 220, step = 10)))]
     #[schema(flag = "steamvr-restart")]
     pub h264_plus_mbps: i64,
     #[schema(strings(
         display_name = "H.265+ bitrate",
-        help = "Megabits per second used while H.265+ is selected. 160 is the calculated maximum for the Pico 4 HEVC decoder. You can set it higher. Past that, decode delay goes up and frames start to miss."
+        help = "Megabits per second per eye while H.265+ is selected. Each stream is held to the lowest of the HEVC level's limit, the GPU's limit and the Pico 4 Enterprise decoder's 160 Mbps."
     ))]
-    #[schema(gui(slider(min = 10, max = 1000, step = 10)))]
+    #[schema(gui(slider(min = 10, max = 160, step = 10)))]
     #[schema(flag = "steamvr-restart")]
     pub hevc_plus_mbps: i64,
     #[schema(strings(
@@ -2632,7 +2632,7 @@ pub fn session_settings_default() -> SettingsDefault {
                     preproc_tor: 7,
                     enable_adaptive_filter: false,
                     center_bitrate_priority: false,
-                    h264_plus_mbps: 300,
+                    h264_plus_mbps: 220,
                     hevc_plus_mbps: 160,
                     usage: AmfUsageDefault {
                         variant: AmfUsageDefaultVariant::UltraLowLatency,

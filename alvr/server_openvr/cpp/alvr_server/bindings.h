@@ -234,6 +234,10 @@ struct Settings {
     bool m_use10bitEncoder;
     double m_encodingGamma;
     bool m_enableHdr;
+    // The client's decoder for m_codec. 0 when unknown.
+    unsigned int m_decoderMaxLevel;          // level times ten, 61 for 6.1
+    bool m_decoderHighTier;                  // HEVC: m_decoderMaxLevel holds in the high tier
+    unsigned long long m_decoderMaxBitrate;  // bits per second
     bool m_forceHdrSrgbCorrection;
     bool m_clampHdrExtendedRange;
     bool m_enableAmfPreAnalysis;

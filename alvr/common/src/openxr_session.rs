@@ -42,6 +42,10 @@ pub struct SessionSnapshot {
     pub use_10bit: bool,
     pub encoding_gamma: f32,
     pub enable_hdr: bool,
+    /// Client decoder limits for `codec`; 0 when unknown. Level is times ten (61 is 6.1).
+    pub decoder_max_level: u32,
+    pub decoder_high_tier: bool,
+    pub decoder_max_bitrate: u64,
     pub foveated: Option<AlvrFoveatedEncodingParams>,
 }
 
@@ -108,6 +112,9 @@ pub fn encode_snapshot(snapshot: &SessionSnapshot) -> Vec<u8> {
     out.push(u8::from(snapshot.use_10bit));
     out.push(u8::from(snapshot.enable_hdr));
     push_f32(&mut out, snapshot.encoding_gamma);
+    push_u32(&mut out, snapshot.decoder_max_level);
+    out.push(u8::from(snapshot.decoder_high_tier));
+    push_u64(&mut out, snapshot.decoder_max_bitrate);
     match snapshot.foveated {
         Some(params) => {
             out.push(1);
@@ -160,6 +167,9 @@ pub fn decode_snapshot(bytes: &[u8]) -> io::Result<SessionSnapshot> {
         use_10bit: take_u8(&mut cursor)? != 0,
         enable_hdr: take_u8(&mut cursor)? != 0,
         encoding_gamma: take_f32(&mut cursor)?,
+        decoder_max_level: take_u32(&mut cursor)?,
+        decoder_high_tier: take_u8(&mut cursor)? != 0,
+        decoder_max_bitrate: take_u64(&mut cursor)?,
         foveated: if take_u8(&mut cursor)? != 0 {
             Some(take_foveation(&mut cursor)?)
         } else {

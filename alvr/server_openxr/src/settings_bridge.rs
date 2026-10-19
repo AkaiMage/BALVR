@@ -212,6 +212,7 @@ pub fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> bi
         } else {
             (0, 0, false, 1.0, false)
         };
+    let decoder_limits = negotiated.and_then(|n| n.decoder_limits);
 
     bindings::Settings {
         m_refreshRate: refresh_rate,
@@ -242,6 +243,9 @@ pub fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> bi
         m_use10bitEncoder: use_10bit_encoder,
         m_encodingGamma: encoding_gamma,
         m_enableHdr: enable_hdr,
+        m_decoderMaxLevel: decoder_limits.map_or(0, |l| l.max_level),
+        m_decoderHighTier: decoder_limits.is_some_and(|l| l.high_tier),
+        m_decoderMaxBitrate: decoder_limits.map_or(0, |l| l.max_bitrate_bps),
         m_forceHdrSrgbCorrection: hdr.force_hdr_srgb_correction,
         m_clampHdrExtendedRange: hdr.clamp_hdr_extended_range,
         m_enableAmfPreAnalysis: amf.enable_pre_analysis,
@@ -260,7 +264,7 @@ pub fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> bi
         m_forceSwEncoding: video.encoder_config.software.force_software_encoding,
         m_swThreadCount: video.encoder_config.software.thread_count,
         m_pyrowaveChroma: video.encoder_config.pyrowave_chroma as u32,
-        // This runtime sends one side-by-side stream (eye index 0), never per-eye streams.
+        // The foveal inset is not built here.
         m_fovealInsetSize: 0,
         m_fovealInsetBitrateMbps: 0,
         m_nvencTuningPreset: nvenc.tuning_preset as u32,

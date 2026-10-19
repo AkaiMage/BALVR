@@ -199,6 +199,10 @@ struct EncoderKey {
     eye_h: u32,
     refresh_hz: i32,
     codec: i32,
+    // A new client's decoder may accept a different level or bitrate.
+    decoder_max_level: u32,
+    decoder_high_tier: bool,
+    decoder_max_bitrate: u64,
 }
 
 static STARTED_ENCODER: Mutex<Option<EncoderKey>> = Mutex::new(None);
@@ -215,6 +219,9 @@ fn ensure_encoder(
         eye_h: snapshot.eye_h,
         refresh_hz: snapshot.refresh_hz.max(1.0) as i32,
         codec: snapshot.codec,
+        decoder_max_level: snapshot.decoder_max_level,
+        decoder_high_tier: snapshot.decoder_high_tier,
+        decoder_max_bitrate: snapshot.decoder_max_bitrate,
     };
     // Held across the restart so concurrent pipe clients cannot start two encoders.
     let mut started = STARTED_ENCODER
@@ -246,6 +253,9 @@ fn ensure_encoder(
     settings.m_h264Profile = snapshot.h264_profile;
     settings.m_use10bitEncoder = snapshot.use_10bit;
     settings.m_enableHdr = snapshot.enable_hdr;
+    settings.m_decoderMaxLevel = snapshot.decoder_max_level;
+    settings.m_decoderHighTier = snapshot.decoder_high_tier;
+    settings.m_decoderMaxBitrate = snapshot.decoder_max_bitrate;
     settings.m_encodingGamma = f64::from(snapshot.encoding_gamma.max(0.05));
     settings.m_enableFoveatedEncoding = snapshot.foveated.is_some();
     if let Some(params) = snapshot.foveated {
