@@ -1537,6 +1537,12 @@ pub struct FovealChromaInsetConfig {
     #[schema(gui(slider(min = 20, max = 600, step = 10)), suffix = "Mbps")]
     #[schema(flag = "steamvr-restart")]
     pub bitrate_mbps: u32,
+
+    #[schema(strings(
+        help = "Fades the inset into the H.264 picture instead of drawing a hard-edged square. 0 draws the whole square; above 0 the inset is a disc that starts fading at this fraction of its radius from the edge, so 0.5 keeps the inner half of the radius at full strength. Applies from the next connection."
+    ))]
+    #[schema(gui(slider(min = 0.0, max = 1.0, step = 0.05)))]
+    pub edge_fade: f32,
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
@@ -2496,6 +2502,7 @@ pub fn session_settings_default() -> SettingsDefault {
                     gui_collapsed: false,
                     size: 512,
                     bitrate_mbps: 250,
+                    edge_fade: 0.5,
                 },
             },
             adapter_index: 0,

@@ -5,7 +5,7 @@ use crate::{
 };
 use alvr_client_core::{
     ClientCoreContext, VideoFrameMetadata,
-    video_decoder::{self, VideoDecoderConfig, VideoDecoderSource},
+    video_decoder::{self, FrameAt, VideoDecoderConfig, VideoDecoderSource},
 };
 use alvr_common::{
     AlvrFoveatedEncodingParams, DETACHED_CONTROLLER_LEFT_ID, DETACHED_CONTROLLER_RIGHT_ID,
@@ -38,7 +38,8 @@ use std::{
 
 const DECODER_MAX_TIMEOUT_MULTIPLIER: f32 = 0.8;
 const PER_EYE_REPORT_INTERVAL: Duration = Duration::from_secs(5);
-/// With no inset decoded for this long, pairs are presented without one instead of waiting.
+/// With nothing decoded by the inset decoder for this long, pairs are presented without an
+/// inset instead of waiting.
 const FOVEAL_INSET_STALL_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Counts complete stereo updates, repeats, and candidates withheld from presentation.
@@ -341,6 +342,8 @@ pub struct ParsedStreamConfig {
     pub per_eye_streams: bool,
     /// Side of each eye's foveal inset square. None when the server sends no inset.
     pub foveal_inset_size: Option<u32>,
+    /// Fraction of the inset's radius over which it fades into the H.264 picture.
+    pub foveal_inset_edge_fade: f32,
 }
 
 impl ParsedStreamConfig {
@@ -374,6 +377,12 @@ impl ParsedStreamConfig {
             codec: config.settings.video.preferred_codec,
             per_eye_streams: config.negotiated_config.per_eye_streams,
             foveal_inset_size: config.negotiated_config.foveal_inset_size,
+            foveal_inset_edge_fade: config
+                .settings
+                .video
+                .foveal_chroma_inset
+                .as_option()
+                .map_or(0.0, |inset| inset.edge_fade.clamp(0.0, 1.0)),
         }
     }
 }
@@ -793,10 +802,9 @@ impl StreamContext {
     /// can be drawn, and how long this call blocked on the inset decoder. None when insets are
     /// off.
     ///
-    /// An inset not decoded yet is waited for until `poll_deadline`, unless no inset decoded for
-    /// `FOVEAL_INSET_STALL_TIMEOUT`. At most two dequeues per call: a buffer drawn for the
-    /// previous pair stays reserved through the first (see `FovealInsetSlot`). A pair held for
-    /// a later refresh repeats this, at least one refresh after the last inset was drawn.
+    /// An inset not decoded yet is waited for until `poll_deadline`, unless the decoder has
+    /// produced nothing for `FOVEAL_INSET_STALL_TIMEOUT`. The inset is taken from the decoder
+    /// once and kept in `FovealInsetSlot` until its pair is presented.
     fn take_foveal_inset(
         &mut self,
         timestamp: Duration,
@@ -804,36 +812,28 @@ impl StreamContext {
     ) -> Option<(FovealInsetVerdict, Option<FovealInset>, Duration)> {
         let size = self.config.foveal_inset_size?;
         let source = self.foveal_inset_decoder.as_mut()?;
-        let mut dequeues = 0;
-        if self.foveal_inset_slot.needs_frame(timestamp)
-            && let Some((inset_timestamp, buffer)) = source.get_frame()
-        {
-            self.foveal_inset_slot.push(inset_timestamp, buffer);
-            if !buffer.is_null() {
-                self.foveal_inset_last_decoded = Instant::now();
-            }
-            dequeues += 1;
-        }
-
-        let wait_start = Instant::now();
         let mut waited = Duration::ZERO;
-        if self.foveal_inset_last_decoded.elapsed() < FOVEAL_INSET_STALL_TIMEOUT {
-            // needs_frame: neither this pair's inset nor a later one is held.
-            while dequeues < 2 && self.foveal_inset_slot.needs_frame(timestamp) {
-                let now = Instant::now();
-                if now >= poll_deadline {
-                    break;
-                }
-                let frame = source.wait_frame(poll_deadline - now);
+        let mut superseded = false;
+        if self.foveal_inset_slot.matching(timestamp).is_none() {
+            let mut frame = source.wait_frame_at(timestamp, Duration::ZERO);
+            if matches!(frame, FrameAt::Pending)
+                && self.foveal_inset_last_decoded.elapsed() < FOVEAL_INSET_STALL_TIMEOUT
+                && let Some(timeout) = poll_deadline.checked_duration_since(Instant::now())
+            {
+                let wait_start = Instant::now();
+                frame = source.wait_frame_at(timestamp, timeout);
                 waited = wait_start.elapsed();
-                let Some((inset_timestamp, buffer)) = frame else {
-                    break;
-                };
-                self.foveal_inset_slot.push(inset_timestamp, buffer);
-                if !buffer.is_null() {
+            }
+            match frame {
+                FrameAt::Ready(buffer) => {
+                    self.foveal_inset_slot.push(timestamp, buffer);
                     self.foveal_inset_last_decoded = Instant::now();
                 }
-                dequeues += 1;
+                FrameAt::Superseded => {
+                    superseded = true;
+                    self.foveal_inset_last_decoded = Instant::now();
+                }
+                FrameAt::Pending => (),
             }
         }
 
@@ -846,9 +846,9 @@ impl StreamContext {
                     buffer,
                     origins: origins.map(|[x, y]| UVec2::new(x.into(), y.into())),
                     size,
+                    edge_fade: self.config.foveal_inset_edge_fade,
                 });
-        let superseded = self.foveal_inset_slot.holds_newer(timestamp)
-            || (origins.is_none() && self.core_context.foveal_inset_received_after(timestamp));
+        superseded |= origins.is_none() && self.core_context.foveal_inset_received_after(timestamp);
         let verdict = FovealInsetVerdict::new(
             inset.is_some(),
             self.foveal_inset_last_decoded.elapsed() >= FOVEAL_INSET_STALL_TIMEOUT,

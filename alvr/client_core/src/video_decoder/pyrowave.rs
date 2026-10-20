@@ -7,7 +7,7 @@
 //! in the wavelet. 4:2:0 writes full-size brightness and half-size color, then
 //! expands that into the `AHardwareBuffer` the GLES staging pass samples.
 
-use super::VideoDecoderConfig;
+use super::{FrameAt, VideoDecoderConfig};
 use alvr_common::{
     anyhow::{Context, Result, bail},
     error, info,
@@ -28,10 +28,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-const POOL: usize = 4;
 // Frames handed to GLES stay reserved for this many presents. The compositor
 // can still be sampling the previous image after the render thread has moved on.
 const SAMPLED_HOLD: usize = 2;
+// Decoded frames kept until taken. The foveal inset decodes ahead of the H.264
+// pair it belongs to, so its frame must still be there when that pair is ready.
+const READY_HOLD: usize = 3;
+// One more buffer for the frame being decoded.
+const POOL: usize = SAMPLED_HOLD + READY_HOLD + 1;
 const CHROMA_420: i32 = 0;
 const CHROMA_444: i32 = 1;
 
@@ -155,17 +159,53 @@ impl DecoderSource {
             self.notify.wait_until(&mut frames, deadline);
         }
     }
+
+    /// Takes the frame for `timestamp`, waiting up to `timeout` for it to be decoded. Older
+    /// decoded frames are released; later ones stay for their own timestamps.
+    pub fn wait_frame_at(&mut self, timestamp: Duration, timeout: Duration) -> FrameAt {
+        let deadline = Instant::now() + timeout;
+        let mut frames = self.frames.lock();
+        loop {
+            let frame = take_ready_at(&mut frames, timestamp);
+            if !matches!(frame, FrameAt::Pending) || Instant::now() >= deadline {
+                return frame;
+            }
+            self.notify.wait_until(&mut frames, deadline);
+        }
+    }
+}
+
+/// Ready frames are in decode order, which is arrival order, so frames are oldest first.
+fn take_ready_at(frames: &mut Frames, timestamp: Duration) -> FrameAt {
+    while frames
+        .ready
+        .front()
+        .is_some_and(|&(ready_timestamp, _)| ready_timestamp < timestamp)
+    {
+        frames.ready.pop_front();
+    }
+    match frames.ready.front() {
+        Some(&(ready_timestamp, index)) if ready_timestamp == timestamp => {
+            frames.ready.pop_front();
+            FrameAt::Ready(mark_sampled(frames, index))
+        }
+        Some(_) => FrameAt::Superseded,
+        None => FrameAt::Pending,
+    }
 }
 
 fn take_ready(frames: &mut Frames) -> Option<(Duration, *mut c_void)> {
     let (timestamp, index) = frames.ready.pop_back()?;
     frames.ready.clear();
+    Some((timestamp, mark_sampled(frames, index)))
+}
+
+fn mark_sampled(frames: &mut Frames, index: usize) -> *mut c_void {
     frames.sampled.push_back(index);
     while frames.sampled.len() > SAMPLED_HOLD {
         frames.sampled.pop_front();
     }
-    let ptr = frames.buffers[index].buffer.as_ptr().cast::<c_void>();
-    Some((timestamp, ptr))
+    frames.buffers[index].buffer.as_ptr().cast::<c_void>()
 }
 
 pub fn create(
@@ -410,7 +450,7 @@ fn decode_one(
         bail!("hardware buffer {index} was reused while it was still queued");
     }
     frames.ready.push_back((job.timestamp, index));
-    while frames.ready.len() > 1 {
+    while frames.ready.len() > READY_HOLD {
         frames.ready.pop_front();
     }
     ready_notify.notify_one();

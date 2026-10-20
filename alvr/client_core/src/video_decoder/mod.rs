@@ -21,6 +21,15 @@ pub struct VideoDecoderConfig {
     pub config_buffer: Vec<u8>,
 }
 
+/// The decoded frame for one timestamp, taken by `VideoDecoderSource::wait_frame_at`.
+pub enum FrameAt {
+    Ready(*mut std::ffi::c_void),
+    /// A later frame is decoded instead: this one was skipped and never will be.
+    Superseded,
+    /// Neither this frame nor a later one is decoded yet.
+    Pending,
+}
+
 #[cfg(target_os = "android")]
 enum SinkInner {
     Media(android::VideoDecoderSink),
@@ -103,6 +112,39 @@ impl VideoDecoderSource {
         {
             let _ = timeout;
             None
+        }
+    }
+
+    /// Takes the frame for `timestamp`, waiting up to `timeout` for it. Decoded frames older
+    /// than `timestamp` are released. PyroWave keeps later frames for their own timestamps;
+    /// MediaCodec frames come out one by one, so a later one is consumed and lost.
+    pub fn wait_frame_at(&mut self, timestamp: Duration, timeout: Duration) -> FrameAt {
+        #[cfg(target_os = "android")]
+        {
+            match &mut self.inner {
+                SourceInner::Pyrowave(source) => source.wait_frame_at(timestamp, timeout),
+                SourceInner::Media(_) => {
+                    let deadline = Instant::now() + timeout;
+                    loop {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        match self.wait_frame(remaining) {
+                            Some((frame_timestamp, buffer)) if frame_timestamp == timestamp => {
+                                return FrameAt::Ready(buffer);
+                            }
+                            Some((frame_timestamp, _)) if frame_timestamp > timestamp => {
+                                return FrameAt::Superseded;
+                            }
+                            Some(_) => {}
+                            None => return FrameAt::Pending,
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = (timestamp, timeout);
+            FrameAt::Pending
         }
     }
 }

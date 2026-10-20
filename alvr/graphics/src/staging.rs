@@ -1,7 +1,7 @@
 use super::{GraphicsContext, ck};
 use crate::GL_TEXTURE_EXTERNAL_OES;
 use alvr_common::{
-    glam::{IVec2, UVec2},
+    glam::{IVec2, UVec2, Vec2},
     warn,
 };
 use glow::{self as gl, HasContext};
@@ -66,6 +66,22 @@ pub struct FovealInset {
     pub buffer: *mut c_void,
     pub origins: [UVec2; 2],
     pub size: u32,
+    /// Fraction of the radius over which the inset fades into the H.264 picture; 0 draws the
+    /// whole square.
+    pub edge_fade: f32,
+}
+
+/// Whether the inset pixel at `index` (row-major in a `size` x `size` square) is drawn at full
+/// strength, by the same radial weight as `staging_inset_fragment.glsl`.
+fn inset_full_strength(index: usize, size: usize, edge_fade: f32) -> bool {
+    if edge_fade <= 0.0 {
+        return true;
+    }
+    let local = Vec2::new(
+        ((index % size) as f32 + 0.5) / size as f32,
+        ((index / size) as f32 + 0.5) / size as f32,
+    );
+    (local - 0.5).length() * 2.0 <= 1.0 - edge_fade
 }
 
 pub struct StagingRenderer {
@@ -77,6 +93,7 @@ pub struct StagingRenderer {
     inset_program: gl::Program,
     inset_view_idx_uloc: gl::UniformLocation,
     inset_per_eye_uloc: gl::UniformLocation,
+    inset_edge_fade_uloc: gl::UniformLocation,
     inset_texture: gl::Texture,
     framebuffers: [gl::Framebuffer; 2],
     viewport_size: IVec2,
@@ -144,6 +161,8 @@ impl StagingRenderer {
                 ck!(gl.get_uniform_location(inset_program, "view_idx")).unwrap();
             let inset_per_eye_uloc =
                 ck!(gl.get_uniform_location(inset_program, "per_eye")).unwrap();
+            let inset_edge_fade_uloc =
+                ck!(gl.get_uniform_location(inset_program, "edge_fade")).unwrap();
 
             Self {
                 context,
@@ -154,6 +173,7 @@ impl StagingRenderer {
                 inset_program,
                 inset_view_idx_uloc,
                 inset_per_eye_uloc,
+                inset_edge_fade_uloc,
                 inset_texture,
                 framebuffers: framebuffers.try_into().unwrap(),
                 viewport_size: view_resolution.as_ivec2(),
@@ -192,10 +212,8 @@ impl StagingRenderer {
                             ck!(gl.disable(gl::STENCIL_TEST));
                             ck!(gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, Some(framebuffer)));
                             ck!(gl.active_texture(gl::TEXTURE0));
-                            ck!(gl.bind_texture(
-                                GL_TEXTURE_EXTERNAL_OES,
-                                Some(self.surface_texture)
-                            ));
+                            ck!(gl
+                                .bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(self.surface_texture)));
                             ck!(gl.bind_sampler(0, None));
                             ck!(gl.uniform_1_i32(Some(&self.view_idx_uloc), eye as i32));
                             ck!(gl.uniform_1_i32(Some(&self.per_eye_uloc), 1));
@@ -219,10 +237,8 @@ impl StagingRenderer {
                             ck!(gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, Some(*framebuffer)));
 
                             ck!(gl.active_texture(gl::TEXTURE0));
-                            ck!(gl.bind_texture(
-                                GL_TEXTURE_EXTERNAL_OES,
-                                Some(self.surface_texture)
-                            ));
+                            ck!(gl
+                                .bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(self.surface_texture)));
                             ck!(gl.bind_sampler(0, None));
                             ck!(gl.uniform_1_i32(Some(&self.view_idx_uloc), i as i32));
                             ck!(gl.draw_arrays(gl::TRIANGLE_STRIP, 0, 4));
@@ -277,6 +293,15 @@ impl StagingRenderer {
                         gl::NEAREST as i32
                     ));
                     ck!(gl.uniform_1_i32(Some(&self.inset_per_eye_uloc), 0));
+                    ck!(gl.uniform_1_f32(Some(&self.inset_edge_fade_uloc), inset.edge_fade));
+                    // The faded rim mixes with the H.264 picture; staging alpha stays 1.
+                    ck!(gl.enable(gl::BLEND));
+                    ck!(gl.blend_func_separate(
+                        gl::SRC_ALPHA,
+                        gl::ONE_MINUS_SRC_ALPHA,
+                        gl::ZERO,
+                        gl::ONE
+                    ));
                     for (eye, framebuffer) in self.framebuffers.iter().enumerate() {
                         let origin = inset.origins[eye].as_ivec2();
                         let check = check_colors && eye == 0;
@@ -287,9 +312,12 @@ impl StagingRenderer {
                         ck!(gl.draw_arrays(gl::TRIANGLE_STRIP, 0, 4));
                         if let Some(h264) = h264 {
                             let drawn = read_rgba(gl, *framebuffer, origin, size);
-                            log_inset_color_check(&h264, &drawn);
+                            log_inset_color_check(&h264, &drawn, |index| {
+                                inset_full_strength(index, size as usize, inset.edge_fade)
+                            });
                         }
                     }
+                    ck!(gl.disable(gl::BLEND));
                 },
             );
         }
@@ -325,15 +353,16 @@ unsafe fn read_rgba(
 /// Compares the H.264 pixels under the inset with the inset pixels that replace them, and logs
 /// the per-channel mean difference and the affine fit `h264 = matrix * inset + offset`. A wrong
 /// range or matrix in the H.264 path shows as gains off 1, offsets off 0 or cross terms; 4:2:0
-/// chroma only adds residual noise. Pixels with a clipped channel are left out of the fit.
-fn log_inset_color_check(h264: &[u8], inset: &[u8]) {
+/// chroma only adds residual noise. Pixels with a clipped channel, and pixels where the inset
+/// is faded (`full_strength` false), are left out of the fit.
+fn log_inset_color_check(h264: &[u8], inset: &[u8], full_strength: impl Fn(usize) -> bool) {
     let mut xtx = [[0.0_f64; 4]; 4];
     let mut xty = [[0.0_f64; 3]; 4];
     let mut diff_sum = [0.0_f64; 3];
     let mut diff_sq_sum = [0.0_f64; 3];
     let mut count = 0_u64;
-    for (h, i) in h264.chunks_exact(4).zip(inset.chunks_exact(4)) {
-        if h[..3].iter().chain(&i[..3]).any(|&v| v == 0 || v == 255) {
+    for (index, (h, i)) in h264.chunks_exact(4).zip(inset.chunks_exact(4)).enumerate() {
+        if !full_strength(index) || h[..3].iter().chain(&i[..3]).any(|&v| v == 0 || v == 255) {
             continue;
         }
         let x = [i[0] as f64, i[1] as f64, i[2] as f64, 1.0];

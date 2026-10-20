@@ -32,7 +32,7 @@
 
 namespace {
 
-constexpr int kMaxBuffers = 4;
+constexpr int kMaxBuffers = 8;
 constexpr uint64_t kTimeoutNs = 1000000000ull;
 
 struct Plane {

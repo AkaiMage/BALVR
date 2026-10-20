@@ -6,10 +6,21 @@ precision highp float;
 
 // PyroWave output is already full-range RGB: no limited-range expansion here.
 uniform samplerExternalOES tex;
+// Fraction of the inset's radius over which it fades into the picture below. 0 draws the
+// whole square at full strength. Mirrored by `inset_weight` in staging.rs.
+uniform float edge_fade;
 
 in vec2 uv;
 out vec4 out_color;
 
 void main() {
-    out_color = vec4(texture(tex, uv).rgb, 1.0);
+    float weight = 1.0;
+    if (edge_fade > 0.0) {
+        // Position inside this eye's square: the side-by-side uv spans both eyes' halves,
+        // and fragments sit on texel centers, never on the 0.5 seam.
+        vec2 local = vec2(fract(uv.x * 2.0), uv.y);
+        float radius = length(local - 0.5) * 2.0;
+        weight = 1.0 - smoothstep(1.0 - edge_fade, 1.0, radius);
+    }
+    out_color = vec4(texture(tex, uv).rgb, weight);
 }
