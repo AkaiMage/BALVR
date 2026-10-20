@@ -2,7 +2,7 @@ use super::{GraphicsContext, ck};
 use crate::GL_TEXTURE_EXTERNAL_OES;
 use alvr_common::{
     glam::{IVec2, UVec2, Vec2},
-    warn,
+    info, warn,
 };
 use glow::{self as gl, HasContext};
 use std::{
@@ -107,17 +107,37 @@ impl StagingRenderer {
         context: Rc<GraphicsContext>,
         staging_textures: [gl::Texture; 2],
         view_resolution: UVec2,
+        // The decoded picture is full-range BT.709 YCbCr that the driver converts to RGB as
+        // limited range, clipping below 16 and above 235.
         fix_limited_range: bool,
         inset_color_check: bool,
     ) -> Self {
         let gl = &context.gl_context;
         context.make_current();
 
+        // Measured on the Pico 4 Enterprise (Adreno 650): sampled as RGB, even with the
+        // limited-range fix, shadows below 16 and highlights above 235 clip and saturated colors
+        // lose up to 20 of 255 levels. Sampling the raw YCbCr and converting it here is exact.
+        let yuv_target =
+            fix_limited_range && gl.supported_extensions().contains("GL_EXT_YUV_target");
+        if fix_limited_range {
+            info!(
+                "Staging converts the decoded YCbCr {}",
+                if yuv_target {
+                    "itself (GL_EXT_YUV_target)"
+                } else {
+                    "through the driver with the limited-range fix"
+                }
+            );
+        }
+
         // Add #defines into the shader after the first line
         let mut frag_lines: Vec<&str> = include_str!("../resources/staging_fragment.glsl")
             .lines()
             .collect();
-        if fix_limited_range {
+        if yuv_target {
+            frag_lines.insert(1, "#line 0 1\n#define YUV_TARGET");
+        } else if fix_limited_range {
             frag_lines.insert(1, "#line 0 1\n#define FIX_LIMITED_RANGE");
         }
         let frag_str = frag_lines.join("\n");
@@ -312,7 +332,7 @@ impl StagingRenderer {
                         ck!(gl.draw_arrays(gl::TRIANGLE_STRIP, 0, 4));
                         if let Some(h264) = h264 {
                             let drawn = read_rgba(gl, *framebuffer, origin, size);
-                            log_inset_color_check(&h264, &drawn, |index| {
+                            log_inset_color_check(&h264, &drawn, size as usize, |index| {
                                 inset_full_strength(index, size as usize, inset.edge_fade)
                             });
                         }
@@ -350,67 +370,132 @@ unsafe fn read_rgba(
     pixels
 }
 
-/// Compares the H.264 pixels under the inset with the inset pixels that replace them, and logs
-/// the per-channel mean difference and the affine fit `h264 = matrix * inset + offset`. A wrong
-/// range or matrix in the H.264 path shows as gains off 1, offsets off 0 or cross terms; 4:2:0
-/// chroma only adds residual noise. Pixels with a clipped channel, and pixels where the inset
-/// is faded (`full_strength` false), are left out of the fit.
-fn log_inset_color_check(h264: &[u8], inset: &[u8], full_strength: impl Fn(usize) -> bool) {
-    let mut xtx = [[0.0_f64; 4]; 4];
-    let mut xty = [[0.0_f64; 3]; 4];
-    let mut diff_sum = [0.0_f64; 3];
-    let mut diff_sq_sum = [0.0_f64; 3];
-    let mut count = 0_u64;
-    for (index, (h, i)) in h264.chunks_exact(4).zip(inset.chunks_exact(4)).enumerate() {
-        if !full_strength(index) || h[..3].iter().chain(&i[..3]).any(|&v| v == 0 || v == 255) {
-            continue;
-        }
-        let x = [i[0] as f64, i[1] as f64, i[2] as f64, 1.0];
+/// Least-squares fit `h264 = matrix * inset + offset` with the mean and RMS of `h264 - inset`.
+#[derive(Default)]
+struct ColorFit {
+    xtx: [[f64; 4]; 4],
+    xty: [[f64; 3]; 4],
+    diff_sum: [f64; 3],
+    diff_sq_sum: [f64; 3],
+    count: u64,
+}
+
+impl ColorFit {
+    fn add(&mut self, h264: [f64; 3], inset: [f64; 3]) {
+        let x = [inset[0], inset[1], inset[2], 1.0];
         for row in 0..4 {
             for col in 0..4 {
-                xtx[row][col] += x[row] * x[col];
+                self.xtx[row][col] += x[row] * x[col];
             }
             for c in 0..3 {
-                xty[row][c] += x[row] * h[c] as f64;
+                self.xty[row][c] += x[row] * h264[c];
             }
         }
         for c in 0..3 {
-            let d = h[c] as f64 - i[c] as f64;
-            diff_sum[c] += d;
-            diff_sq_sum[c] += d * d;
+            let d = h264[c] - inset[c];
+            self.diff_sum[c] += d;
+            self.diff_sq_sum[c] += d * d;
         }
-        count += 1;
+        self.count += 1;
     }
-    if count < 1000 {
-        warn!("Foveal inset color check: only {count} unclipped pixels, skipped.");
-        return;
-    }
-    let n = count as f64;
-    let mean = diff_sum.map(|s| s / n);
-    let rms = diff_sq_sum.map(|s| (s / n).sqrt());
-    let Some(fit) = solve_normal_equations(xtx, xty) else {
-        warn!("Foveal inset color check: the inset colors are too uniform for a fit.");
-        return;
-    };
-    let row = |c: usize| {
+
+    fn describe(&self) -> String {
+        let n = self.count as f64;
+        let mean = self.diff_sum.map(|s| s / n);
+        let rms = self.diff_sq_sum.map(|s| (s / n).sqrt());
+        let fit = match solve_normal_equations(self.xtx, self.xty) {
+            Some(fit) => {
+                let row = |c: usize| {
+                    format!(
+                        "[{:.3} {:.3} {:.3}] {:+.1}",
+                        fit[0][c], fit[1][c], fit[2][c], fit[3][c]
+                    )
+                };
+                format!("R {}, G {}, B {}", row(0), row(1), row(2))
+            }
+            None => "too uniform to fit".into(),
+        };
         format!(
-            "[{:.3} {:.3} {:.3}] {:+.1}",
-            fit[0][c], fit[1][c], fit[2][c], fit[3][c]
+            "H.264 minus inset mean R {:+.2} G {:+.2} B {:+.2}, RMS {:.2} {:.2} {:.2}; \
+            fit H.264 = M * inset + offset: {fit}",
+            mean[0], mean[1], mean[2], rms[0], rms[1], rms[2]
         )
+    }
+}
+
+/// Side of the blocks whose means are compared as well as single pixels.
+const COLOR_CHECK_BLOCK: usize = 8;
+
+/// Compares the H.264 pixels under the inset with the inset pixels that replace them, per pixel
+/// and per 8x8 block mean, and logs both affine fits `h264 = matrix * inset + offset`. A wrong
+/// range or matrix in the H.264 path moves both fits off identity. Chroma detail lost to 4:2:0
+/// moves only the per-pixel fit (gains below 1, cross terms), because block means keep it.
+/// Pixels with a clipped channel and pixels where the inset is faded (`full_strength` false)
+/// are left out, and so are blocks containing any of them. `size` is the square's side.
+fn log_inset_color_check(
+    h264: &[u8],
+    inset: &[u8],
+    size: usize,
+    full_strength: impl Fn(usize) -> bool,
+) {
+    let usable = |index: usize| {
+        let pixel = index * 4;
+        full_strength(index)
+            && h264[pixel..pixel + 3]
+                .iter()
+                .chain(&inset[pixel..pixel + 3])
+                .all(|&v| v != 0 && v != 255)
     };
+    let rgb = |pixels: &[u8], index: usize| {
+        let pixel = index * 4;
+        [0, 1, 2].map(|c| pixels[pixel + c] as f64)
+    };
+
+    let mut pixel_fit = ColorFit::default();
+    for index in (0..size * size).filter(|&index| usable(index)) {
+        pixel_fit.add(rgb(h264, index), rgb(inset, index));
+    }
+    if pixel_fit.count < 1000 {
+        warn!(
+            "Foveal inset color check: only {} unclipped pixels, skipped.",
+            pixel_fit.count
+        );
+        return;
+    }
+
+    let mut block_fit = ColorFit::default();
+    let blocks = size / COLOR_CHECK_BLOCK;
+    for block in 0..blocks * blocks {
+        let (bx, by) = (block % blocks, block / blocks);
+        let indices = (0..COLOR_CHECK_BLOCK * COLOR_CHECK_BLOCK).map(|i| {
+            (by * COLOR_CHECK_BLOCK + i / COLOR_CHECK_BLOCK) * size
+                + bx * COLOR_CHECK_BLOCK
+                + i % COLOR_CHECK_BLOCK
+        });
+        if !indices.clone().all(usable) {
+            continue;
+        }
+        let mut sums = ([0.0; 3], [0.0; 3]);
+        for index in indices {
+            let (h, i) = (rgb(h264, index), rgb(inset, index));
+            for c in 0..3 {
+                sums.0[c] += h[c];
+                sums.1[c] += i[c];
+            }
+        }
+        let n = (COLOR_CHECK_BLOCK * COLOR_CHECK_BLOCK) as f64;
+        block_fit.add(sums.0.map(|s| s / n), sums.1.map(|s| s / n));
+    }
+
     warn!(
-        "Foveal inset color check (left eye, {count} px, 8-bit units): H.264 minus inset mean \
-        R {:+.2} G {:+.2} B {:+.2}, RMS {:.2} {:.2} {:.2}. Fit H.264 = M * inset + offset: \
-        R {}, G {}, B {}.",
-        mean[0],
-        mean[1],
-        mean[2],
-        rms[0],
-        rms[1],
-        rms[2],
-        row(0),
-        row(1),
-        row(2),
+        "Foveal inset color check (left eye, 8-bit units). Per pixel ({} px): {}. Per {}x{} block \
+        mean ({} blocks): {}.",
+        pixel_fit.count,
+        pixel_fit.describe(),
+        COLOR_CHECK_BLOCK,
+        COLOR_CHECK_BLOCK,
+        block_fit.count,
+        block_fit.describe(),
     );
 }
 

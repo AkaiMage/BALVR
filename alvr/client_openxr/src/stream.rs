@@ -515,8 +515,8 @@ impl StreamContext {
             !((core_ctx.platform().is_pico()
                 || (core_ctx.platform() == Platform::SamsungGalaxyXR))
                 && config.enable_hdr),
-            // TODO: Find a driver heuristic for the limited range bug instead?
-            // PyroWave uploads full-range gamma RGB, so the limited-range expand would crush it.
+            // Full-range SDR YCbCr that the driver converts as limited range. Staging samples
+            // the raw YCbCr when it can. PyroWave uploads full-range RGB and needs neither.
             core_ctx.platform() != Platform::SamsungGalaxyXR
                 && !config.enable_hdr
                 && config.codec != CodecType::Pyrowave,
