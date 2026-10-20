@@ -133,6 +133,12 @@ impl FovealInsetSlot {
         self.pending = (!buffer.is_null()).then_some(PendingFrame { timestamp, buffer });
     }
 
+    /// The held inset belongs to a later pair: this pair's inset can no longer be dequeued.
+    pub fn holds_newer(&self, pair_timestamp: Duration) -> bool {
+        self.pending
+            .is_some_and(|inset| inset.timestamp > pair_timestamp)
+    }
+
     pub fn matching(&self, pair_timestamp: Duration) -> Option<*mut c_void> {
         self.pending
             .filter(|inset| inset.timestamp == pair_timestamp)
@@ -146,6 +152,36 @@ impl FovealInsetSlot {
             .is_some_and(|inset| inset.timestamp <= presented)
         {
             self.pending = None;
+        }
+    }
+}
+
+/// What happens to a complete pair while foveal insets are on. Every presented pair carries its
+/// inset: a pair shown without it differs visibly in color, so skipped insets flicker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FovealInsetVerdict {
+    /// The pair's inset is decoded: present both.
+    Draw,
+    /// No inset has decoded for a long time (the server sends none, or the decoder is stuck):
+    /// present the pair without one rather than freezing the stream.
+    Stalled,
+    /// The pair's inset will never be decoded: drop the pair.
+    Lost,
+    /// Keep the pair for the next refresh; the last presented image is reprojected meanwhile.
+    Wait,
+}
+
+impl FovealInsetVerdict {
+    /// `superseded`: a later inset was decoded or received while this pair's was not.
+    pub fn new(decoded: bool, stalled: bool, superseded: bool) -> Self {
+        if decoded {
+            Self::Draw
+        } else if stalled {
+            Self::Stalled
+        } else if superseded {
+            Self::Lost
+        } else {
+            Self::Wait
         }
     }
 }
@@ -270,6 +306,7 @@ mod tests {
         slot.push(ts(3), buffer(3));
         assert_eq!(slot.matching(ts(2)), None);
         assert!(!slot.needs_frame(ts(2)));
+        assert!(slot.holds_newer(ts(2)));
         slot.discard_through(ts(2));
         assert_eq!(slot.matching(ts(3)), Some(buffer(3)));
         // A failed presentation keeps the inset for the retried pair.
@@ -277,5 +314,17 @@ mod tests {
         slot.discard_through(ts(3));
         assert!(slot.needs_frame(ts(4)));
         assert_eq!(slot.matching(ts(3)), None);
+    }
+
+    #[test]
+    fn inset_verdict_never_presents_a_pair_without_its_inset_unless_stalled() {
+        use FovealInsetVerdict::*;
+        // A decoded inset is drawn even if the stream was about to count as stalled.
+        assert_eq!(FovealInsetVerdict::new(true, true, true), Draw);
+        // A stuck decoder keeps receiving newer insets; dropping every pair would freeze the
+        // stream, so a stall wins over a superseded inset.
+        assert_eq!(FovealInsetVerdict::new(false, true, true), Stalled);
+        assert_eq!(FovealInsetVerdict::new(false, false, true), Lost);
+        assert_eq!(FovealInsetVerdict::new(false, false, false), Wait);
     }
 }

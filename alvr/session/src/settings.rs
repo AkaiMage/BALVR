@@ -1518,7 +1518,7 @@ For eye-tracked foveation, enable Headset > Face tracking > Sink > Eye-tracked f
 
     #[schema(strings(
         display_name = "Foveal 4:4:4 inset",
-        help = "Sends a square from the center of each eye a second time as PyroWave 4:4:4 and draws it over the H.264 picture, for full-resolution color where you look. Needs foveated encoding and H.264/HEVC. A frame whose inset arrives late is shown without it."
+        help = "Sends a square from the center of each eye a second time as PyroWave 4:4:4 and draws it over the H.264 picture, for full-resolution color where you look. Needs foveated encoding and H.264/HEVC. A frame is only shown together with its inset: while the inset is late the previous frame stays on screen, and a frame whose inset was lost is skipped. Only when no inset has decoded for half a second are frames shown without one."
     ))]
     #[schema(flag = "steamvr-restart")]
     pub foveal_chroma_inset: Switch<FovealChromaInsetConfig>,
@@ -1537,12 +1537,6 @@ pub struct FovealChromaInsetConfig {
     #[schema(gui(slider(min = 20, max = 600, step = 10)), suffix = "Mbps")]
     #[schema(flag = "steamvr-restart")]
     pub bitrate_mbps: u32,
-
-    #[schema(strings(
-        help = "How long a frame whose inset is still decoding waits for it before it is shown without the inset. Each skipped inset shows as a flicker of the square."
-    ))]
-    #[schema(gui(slider(min = 0.0, max = 10.0, step = 0.5)), suffix = "ms")]
-    pub max_wait_ms: f32,
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
@@ -2502,7 +2496,6 @@ pub fn session_settings_default() -> SettingsDefault {
                     gui_collapsed: false,
                     size: 512,
                     bitrate_mbps: 250,
-                    max_wait_ms: 4.0,
                 },
             },
             adapter_index: 0,
