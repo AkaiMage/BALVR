@@ -242,17 +242,23 @@ static void ApplyDefaultLevelAndTier(const amf::AMFComponentPtr& encoder, int co
     }
 
     if (hevc && settings->m_amf.hevcTier < 0) {
-        amf_int64 maxTier = AMF_VIDEO_ENCODER_HEVC_TIER_MAIN;
+        // Navi 1 (RX 5700 XT) does not report its maximum tier but encodes high tier: with
+        // AMF_VIDEO_ENCODER_HEVC_TIER_HIGH the SPS carries general_tier_flag 1. Main tier would
+        // hold level 6.1 to 120 Mbps instead of high tier's 480. So an unreported tier is
+        // tried as high, and main is kept only when the GPU reports it or rejects high.
+        amf_int64 maxTier = AMF_VIDEO_ENCODER_HEVC_TIER_HIGH;
         if (haveCaps) {
             caps->GetProperty(AMF_VIDEO_ENCODER_HEVC_CAP_MAX_TIER, &maxTier);
         }
         // Without decoder limits (a forced software decoder), assume it takes the GPU's tier.
         const bool decoderHighTier
             = settings->m_decoderMaxLevel == 0 || settings->m_decoderHighTier;
-        const amf_int64 tier = maxTier >= AMF_VIDEO_ENCODER_HEVC_TIER_HIGH && decoderHighTier
-            ? AMF_VIDEO_ENCODER_HEVC_TIER_HIGH
-            : AMF_VIDEO_ENCODER_HEVC_TIER_MAIN;
-        encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_TIER, tier);
+        const bool highTier = maxTier >= AMF_VIDEO_ENCODER_HEVC_TIER_HIGH && decoderHighTier;
+        if (!highTier
+            || encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_TIER, AMF_VIDEO_ENCODER_HEVC_TIER_HIGH)
+                != AMF_OK) {
+            encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_TIER, AMF_VIDEO_ENCODER_HEVC_TIER_MAIN);
+        }
     }
 }
 
