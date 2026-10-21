@@ -6,12 +6,16 @@
 //   cl /nologo /EHsc /std:c++17 /O2 /I alvr/server_openvr/cpp/shared/amf/public/include
 //      scripts/color-probe/amf_color_probe.cpp /Fe:amf_color_probe.exe
 // Run:
-//   amf_color_probe OUT.h264 PATCHES.bin [PATCH_SIZE]
+//   amf_color_probe OUT.h264 PATCHES.bin [PATCH_SIZE [QP [converter]]]
 // PATCHES.bin receives the patch colors as RGB bytes, row-major over the patch grid of the
 // 1024 x 1024 picture. The default 16 x 16 patches are aligned to macroblocks, so their means
-// are exact up to quantization; small patches (e.g. 4) exercise chroma reconstruction.
+// are exact up to quantization; small patches (e.g. 4) exercise chroma reconstruction. QP
+// defaults to 1. "converter" converts RGBA to NV12 with an AMFVideoConverter set to full-range
+// BT.709 before the encoder, instead of letting the encoder convert. With PATCH_SIZE 0,
+// PATCHES.bin is instead read as a sequence of 1024 x 1024 RGBA frames to encode.
 
 #include "components/VideoEncoderVCE.h"
+#include "components/VideoConverter.h"
 #include "core/Factory.h"
 
 #include <windows.h>
@@ -53,7 +57,10 @@ int main(int argc, char** argv) {
         return 2;
     }
     const int patch = argc > 3 ? atoi(argv[3]) : 16;
-    const int grid = kSize / patch;
+    const int grid = patch > 0 ? kSize / patch : 0;
+    const int qp = argc > 4 ? atoi(argv[4]) : 1;
+    const bool useConverter = argc > 5 && std::string(argv[5]) == "converter";
+    const auto encoderInput = useConverter ? amf::AMF_SURFACE_NV12 : amf::AMF_SURFACE_RGBA;
 
     HMODULE lib = LoadLibraryW(AMF_DLL_NAME);
     if (!lib) {
@@ -91,52 +98,118 @@ int main(int argc, char** argv) {
     encoder->SetProperty(
         AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD, AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_CONSTANT_QP
     );
-    encoder->SetProperty(AMF_VIDEO_ENCODER_QP_I, (amf_int64)1);
+    encoder->SetProperty(AMF_VIDEO_ENCODER_QP_I, (amf_int64)qp);
+    encoder->SetProperty(AMF_VIDEO_ENCODER_QP_P, (amf_int64)qp);
     encoder->SetProperty(AMF_VIDEO_ENCODER_MIN_QP, (amf_int64)0);
-    if ((res = encoder->Init(amf::AMF_SURFACE_RGBA, kSize, kSize)) != AMF_OK) {
+    if ((res = encoder->Init(encoderInput, kSize, kSize)) != AMF_OK) {
         return Fail("encoder Init", res);
     }
 
-    const std::vector<uint8_t> colors = PatchColors(grid);
-    amf::AMFSurfacePtr surface;
-    res = context->AllocSurface(amf::AMF_MEMORY_HOST, amf::AMF_SURFACE_RGBA, kSize, kSize, &surface);
-    if (res != AMF_OK) return Fail("AllocSurface", res);
-    amf::AMFPlanePtr plane = surface->GetPlaneAt(0);
-    const int pitch = plane->GetHPitch();
-    auto* pixels = static_cast<uint8_t*>(plane->GetNative());
-    for (int y = 0; y < kSize; y++) {
-        for (int x = 0; x < kSize; x++) {
-            const uint8_t* c = &colors[((y / patch) * grid + x / patch) * 3];
-            uint8_t* p = pixels + y * pitch + x * 4;
-            p[0] = c[0];
-            p[1] = c[1];
-            p[2] = c[2];
-            p[3] = 255;
+    amf::AMFComponentPtr converter;
+    if (useConverter) {
+        res = factory->CreateComponent(context, AMFVideoConverter, &converter);
+        if (res != AMF_OK) return Fail("CreateComponent converter", res);
+        converter->SetProperty(AMF_VIDEO_CONVERTER_MEMORY_TYPE, amf::AMF_MEMORY_DX11);
+        converter->SetProperty(AMF_VIDEO_CONVERTER_OUTPUT_FORMAT, amf::AMF_SURFACE_NV12);
+        converter->SetProperty(AMF_VIDEO_CONVERTER_OUTPUT_SIZE, ::AMFConstructSize(kSize, kSize));
+        converter->SetProperty(
+            AMF_VIDEO_CONVERTER_COLOR_PROFILE, AMF_VIDEO_CONVERTER_COLOR_PROFILE_FULL_709
+        );
+        converter->SetProperty(AMF_VIDEO_CONVERTER_OUTPUT_COLOR_RANGE, AMF_COLOR_RANGE_FULL);
+        if ((res = converter->Init(amf::AMF_SURFACE_RGBA, kSize, kSize)) != AMF_OK) {
+            return Fail("converter Init", res);
         }
     }
-    // ALVR copies its frame into an AMF DX11 surface; do the same.
-    if ((res = surface->Convert(amf::AMF_MEMORY_DX11)) != AMF_OK) return Fail("Convert", res);
-    if ((res = encoder->SubmitInput(surface)) != AMF_OK) return Fail("SubmitInput", res);
-    encoder->Drain();
+
+    // PATCH_SIZE 0 encodes the 1024 x 1024 RGBA frames in the file named by PATCHES.bin as one
+    // IDR followed by P frames at QP, for real content (see the header).
+    std::vector<uint8_t> frames;
+    int frameCount = 1;
+    std::vector<uint8_t> colors;
+    if (patch == 0) {
+        FILE* in = fopen(argv[2], "rb");
+        if (!in) {
+            fprintf(stderr, "cannot open %s\n", argv[2]);
+            return 1;
+        }
+        fseek(in, 0, SEEK_END);
+        frames.resize((size_t)ftell(in));
+        fseek(in, 0, SEEK_SET);
+        fread(frames.data(), 1, frames.size(), in);
+        fclose(in);
+        frameCount = (int)(frames.size() / ((size_t)kSize * kSize * 4));
+    } else {
+        colors = PatchColors(grid);
+    }
 
     FILE* out = fopen(argv[1], "wb");
-    for (int attempt = 0; attempt < 2000; attempt++) {
-        amf::AMFDataPtr data;
-        res = encoder->QueryOutput(&data);
-        if (res == AMF_EOF) break;
-        if (data) {
-            amf::AMFBufferPtr buffer(data);
-            fwrite(buffer->GetNative(), 1, buffer->GetSize(), out);
-        } else {
-            Sleep(1);
+    auto drainOutput = [&](bool untilEof) {
+        for (int attempt = 0; attempt < 2000; attempt++) {
+            amf::AMFDataPtr data;
+            AMF_RESULT r = encoder->QueryOutput(&data);
+            if (r == AMF_EOF) return;
+            if (data) {
+                amf::AMFBufferPtr buffer(data);
+                fwrite(buffer->GetNative(), 1, buffer->GetSize(), out);
+                if (!untilEof) return;
+            } else {
+                Sleep(1);
+            }
         }
+    };
+    for (int frame = 0; frame < frameCount; frame++) {
+        amf::AMFSurfacePtr surface;
+        res = context->AllocSurface(
+            amf::AMF_MEMORY_HOST, amf::AMF_SURFACE_RGBA, kSize, kSize, &surface
+        );
+        if (res != AMF_OK) return Fail("AllocSurface", res);
+        amf::AMFPlanePtr plane = surface->GetPlaneAt(0);
+        const int pitch = plane->GetHPitch();
+        auto* pixels = static_cast<uint8_t*>(plane->GetNative());
+        for (int y = 0; y < kSize; y++) {
+            for (int x = 0; x < kSize; x++) {
+                uint8_t* p = pixels + y * pitch + x * 4;
+                if (patch == 0) {
+                    memcpy(p, &frames[(((size_t)frame * kSize + y) * kSize + x) * 4], 4);
+                } else {
+                    const uint8_t* c = &colors[((y / patch) * grid + x / patch) * 3];
+                    p[0] = c[0];
+                    p[1] = c[1];
+                    p[2] = c[2];
+                    p[3] = 255;
+                }
+            }
+        }
+        // ALVR copies its frame into an AMF DX11 surface; do the same.
+        if ((res = surface->Convert(amf::AMF_MEMORY_DX11)) != AMF_OK) return Fail("Convert", res);
+        if (useConverter) {
+            if ((res = converter->SubmitInput(surface)) != AMF_OK) {
+                return Fail("converter Submit", res);
+            }
+            amf::AMFDataPtr converted;
+            for (int attempt = 0; attempt < 2000 && !converted; attempt++) {
+                if (converter->QueryOutput(&converted) != AMF_OK || !converted) Sleep(1);
+            }
+            if (!converted) {
+                fprintf(stderr, "converter produced no output\n");
+                return 1;
+            }
+            surface = amf::AMFSurfacePtr(converted);
+        }
+        if ((res = encoder->SubmitInput(surface)) != AMF_OK) return Fail("SubmitInput", res);
+        drainOutput(false);
     }
+    encoder->Drain();
+    drainOutput(true);
     fclose(out);
-    FILE* patches = fopen(argv[2], "wb");
-    fwrite(colors.data(), 1, colors.size(), patches);
-    fclose(patches);
+    if (patch != 0) {
+        FILE* patches = fopen(argv[2], "wb");
+        fwrite(colors.data(), 1, colors.size(), patches);
+        fclose(patches);
+    }
 
     encoder->Terminate();
+    if (converter) converter->Terminate();
     context->Terminate();
     printf("wrote %s\n", argv[1]);
     return 0;
