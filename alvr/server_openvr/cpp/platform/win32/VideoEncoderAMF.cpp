@@ -2044,14 +2044,23 @@ void VideoEncoderAMF::EnableSliceOutput(const amf::AMFComponentPtr& encoder, int
         ? static_cast<amf_int64>(AMF_VIDEO_ENCODER_OUTPUT_MODE_SLICE)
         : static_cast<amf_int64>(AMF_VIDEO_ENCODER_HEVC_OUTPUT_MODE_SLICE);
 
-    // The cap is often false until the encoder is initialized, including on Navi 1.
-    // SetProperty is the real check. A failed init falls back below.
+    // For H.264 the cap is often false until the encoder is initialized, including on Navi 1,
+    // so SetProperty is the real check and a failed init falls back below.
+    amf_int64 capInt = -1;
     amf::AMFCapsPtr caps;
     if (encoder->GetCaps(&caps) == AMF_OK && caps != nullptr) {
-        amf_int64 capInt = -1;
         if (caps->GetProperty(capName, &capInt) == AMF_OK) {
             Info("AMF slice-output capability reported as %lld.\n", (long long)capInt);
         }
+    }
+    // HEVC is not: on Navi 1 (RX 5700 XT) the slice output mode with more than one slice per
+    // frame initializes fine but never produces output, and each QueryOutput blocks for about
+    // 5 s despite the zero query timeout, so no frame ever reaches the client. HEVC slice output
+    // is used only where the cap advertises it; otherwise MakeEncoder packetizes the slices of
+    // each finished frame.
+    if (codec == ALVR_CODEC_HEVC && capInt <= 0) {
+        Info("AMF HEVC slice output is not advertised by this GPU.\n");
+        return;
     }
 
     AMF_RESULT res = encoder->SetProperty(modeName, sliceMode);
