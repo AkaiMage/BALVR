@@ -120,3 +120,5 @@ Verification on Pico 4 Enterprise: real AHardwareBuffer/GLES/wgpu readback confi
   | 4 px random patches (chroma detail), RMS against the source | 36.9 | 25.0 |
 
   The last row means AMF's own chroma downsampling also fit the client's center-sited reconstruction worse, not just the rounding.
+
+  Headset run with the inset (2026-10-20, 70 color checks over 6 minutes). Block-mean H.264 minus inset, across checks: mean R +0.30, G -0.01, B +0.33; median +0.41, -0.01, +0.46; per check between -0.8 and +1.3. Median diagonal gains were 0.98-1.00. The 8 checks before this fix had mean -0.90, -0.54, -0.94. G is now centered, and R and B swing around a few tenths of a level depending on content. [INFERENCE] That swing comes from RGB clamping after 4:2:0 reconstruction of saturated chroma, not from the conversion; the patch probe has no such content and measures -0.06, +0.03, -0.06. Every AMF submission completed, and submitting both eyes plus the left Finish took 1.2 ms (median) in that run.
