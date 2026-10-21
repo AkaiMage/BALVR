@@ -89,10 +89,12 @@ pub struct StagingRenderer {
     program: gl::Program,
     view_idx_uloc: gl::UniformLocation,
     per_eye_uloc: gl::UniformLocation,
+    picture_scale_uloc: gl::UniformLocation,
     surface_texture: gl::Texture,
     inset_program: gl::Program,
     inset_view_idx_uloc: gl::UniformLocation,
     inset_per_eye_uloc: gl::UniformLocation,
+    inset_picture_scale_uloc: gl::UniformLocation,
     inset_edge_fade_uloc: gl::UniformLocation,
     inset_texture: gl::Texture,
     framebuffers: [gl::Framebuffer; 2],
@@ -100,6 +102,8 @@ pub struct StagingRenderer {
     /// The staging textures are 8-bit, so their pixels can be read back as RGBA bytes.
     inset_color_check: bool,
     last_inset_color_check: Cell<Option<Instant>>,
+    /// Buffer size last reported as larger than the picture, so it is logged once.
+    logged_padded_buffer: Cell<Option<UVec2>>,
 }
 
 impl StagingRenderer {
@@ -177,10 +181,14 @@ impl StagingRenderer {
 
             let view_idx_uloc = ck!(gl.get_uniform_location(program, "view_idx")).unwrap();
             let per_eye_uloc = ck!(gl.get_uniform_location(program, "per_eye")).unwrap();
+            let picture_scale_uloc =
+                ck!(gl.get_uniform_location(program, "picture_scale")).unwrap();
             let inset_view_idx_uloc =
                 ck!(gl.get_uniform_location(inset_program, "view_idx")).unwrap();
             let inset_per_eye_uloc =
                 ck!(gl.get_uniform_location(inset_program, "per_eye")).unwrap();
+            let inset_picture_scale_uloc =
+                ck!(gl.get_uniform_location(inset_program, "picture_scale")).unwrap();
             let inset_edge_fade_uloc =
                 ck!(gl.get_uniform_location(inset_program, "edge_fade")).unwrap();
 
@@ -190,15 +198,18 @@ impl StagingRenderer {
                 surface_texture,
                 view_idx_uloc,
                 per_eye_uloc,
+                picture_scale_uloc,
                 inset_program,
                 inset_view_idx_uloc,
                 inset_per_eye_uloc,
+                inset_picture_scale_uloc,
                 inset_edge_fade_uloc,
                 inset_texture,
                 framebuffers: framebuffers.try_into().unwrap(),
                 viewport_size: view_resolution.as_ivec2(),
                 inset_color_check,
                 last_inset_color_check: Cell::new(None),
+                logged_padded_buffer: Cell::new(None),
             }
         }
     }
@@ -222,6 +233,7 @@ impl StagingRenderer {
                         continue;
                     }
                     let framebuffer = self.framebuffers[eye];
+                    let picture_scale = self.picture_scale(buffer, self.viewport_size.as_uvec2());
                     self.context.render_ahardwarebuffer_using_texture(
                         buffer,
                         self.surface_texture,
@@ -237,11 +249,18 @@ impl StagingRenderer {
                             ck!(gl.bind_sampler(0, None));
                             ck!(gl.uniform_1_i32(Some(&self.view_idx_uloc), eye as i32));
                             ck!(gl.uniform_1_i32(Some(&self.per_eye_uloc), 1));
+                            ck!(gl.uniform_2_f32(
+                                Some(&self.picture_scale_uloc),
+                                picture_scale.x,
+                                picture_scale.y
+                            ));
                             ck!(gl.draw_arrays(gl::TRIANGLE_STRIP, 0, 4));
                         },
                     );
                 }
             } else if !hardware_buffers[0].is_null() {
+                let picture = self.viewport_size.as_uvec2() * UVec2::new(2, 1);
+                let picture_scale = self.picture_scale(hardware_buffers[0], picture);
                 self.context.render_ahardwarebuffer_using_texture(
                     hardware_buffers[0],
                     self.surface_texture,
@@ -252,6 +271,11 @@ impl StagingRenderer {
                         ck!(gl.disable(gl::SCISSOR_TEST));
                         ck!(gl.disable(gl::STENCIL_TEST));
                         ck!(gl.uniform_1_i32(Some(&self.per_eye_uloc), 0));
+                        ck!(gl.uniform_2_f32(
+                            Some(&self.picture_scale_uloc),
+                            picture_scale.x,
+                            picture_scale.y
+                        ));
 
                         for (i, framebuffer) in self.framebuffers.iter().enumerate() {
                             ck!(gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, Some(*framebuffer)));
@@ -273,9 +297,31 @@ impl StagingRenderer {
         }
     }
 
-    // The full copy draws a quad with uv = screen_uv, so FBO row r (GL window coordinates,
-    // counted from the bottom) samples t = (r + 0.5) / height: image row r of the decoded
-    // buffer, whose row 0 is the top of the encoded picture. The staging texture therefore
+    /// Part of `buffer` covered by a decoded picture of size `picture`, which starts at the
+    /// buffer's top-left corner: encoders pad the coded size on the right and bottom. 1 on each
+    /// axis when the buffer is the picture's size or its size is unknown. `buffer` is a decoded
+    /// AHardwareBuffer, as `render` requires.
+    fn picture_scale(&self, buffer: *mut c_void, picture: UVec2) -> Vec2 {
+        // Safety: `render` is only given valid AHardwareBuffers.
+        let Some(buffer_size) = (unsafe { crate::hardware_buffer_size(buffer) }) else {
+            return Vec2::ONE;
+        };
+        if buffer_size == picture || buffer_size.x < picture.x || buffer_size.y < picture.y {
+            return Vec2::ONE;
+        }
+        if self.logged_padded_buffer.get() != Some(buffer_size) {
+            self.logged_padded_buffer.set(Some(buffer_size));
+            info!(
+                "Decoded buffer is {}x{} for a {}x{} picture; sampling only the picture",
+                buffer_size.x, buffer_size.y, picture.x, picture.y
+            );
+        }
+        picture.as_vec2() / buffer_size.as_vec2()
+    }
+
+    // The full copy draws a quad with uv = screen_uv * picture_scale, so FBO row r (GL window
+    // coordinates, counted from the bottom) samples image row r of the decoded buffer, whose
+    // row 0 is the top of the encoded picture. The staging texture therefore
     // stores encoded row y at FBO row y. The inset buffer has the same top-row-first layout,
     // so inset row j goes to FBO row origin.y + j: the viewport starts at the received
     // top-left origin unflipped. Its side-by-side uv mapping (per_eye = 0) selects the eye's
@@ -313,6 +359,8 @@ impl StagingRenderer {
                         gl::NEAREST as i32
                     ));
                     ck!(gl.uniform_1_i32(Some(&self.inset_per_eye_uloc), 0));
+                    // The inset buffer is exactly the inset picture.
+                    ck!(gl.uniform_2_f32(Some(&self.inset_picture_scale_uloc), 1.0, 1.0));
                     ck!(gl.uniform_1_f32(Some(&self.inset_edge_fade_uloc), inset.edge_fade));
                     // The faded rim mixes with the H.264 picture; staging alpha stays 1.
                     ck!(gl.enable(gl::BLEND));

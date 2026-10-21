@@ -2,6 +2,9 @@
 
 uniform int view_idx;
 uniform int per_eye;
+// Part of the buffer holding the picture, from its top-left corner. Below 1 when the decoder
+// allocated the coded size, e.g. an HEVC picture padded to 64 pixel CTBs.
+uniform vec2 picture_scale;
 
 out vec2 uv;
 
@@ -13,4 +16,5 @@ void main() {
     } else {
         uv = vec2((screen_uv.x + float(view_idx)) / 2.f, screen_uv.y);
     }
+    uv *= picture_scale;
 }

@@ -263,51 +263,6 @@ fn foveal_inset_decoder_config(size: u32) -> Vec<u8> {
     config
 }
 
-/// Width in pixels of a decoded hardware buffer.
-fn hardware_buffer_width(buffer: *mut std::ffi::c_void) -> Option<u32> {
-    #[cfg(target_os = "android")]
-    {
-        #[repr(C)]
-        struct AHardwareBufferDesc {
-            width: u32,
-            height: u32,
-            layers: u32,
-            format: u32,
-            usage: u64,
-            stride: u32,
-            rfu0: u32,
-            rfu1: u64,
-        }
-        #[link(name = "android")]
-        unsafe extern "C" {
-            fn AHardwareBuffer_describe(
-                buffer: *const std::ffi::c_void,
-                desc: *mut AHardwareBufferDesc,
-            );
-        }
-        if buffer.is_null() {
-            return None;
-        }
-        let mut desc = AHardwareBufferDesc {
-            width: 0,
-            height: 0,
-            layers: 0,
-            format: 0,
-            usage: 0,
-            stride: 0,
-            rfu0: 0,
-            rfu1: 0,
-        };
-        unsafe { AHardwareBuffer_describe(buffer, &mut desc) };
-        (desc.width > 0).then_some(desc.width)
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        let _ = buffer;
-        None
-    }
-}
-
 /// Keep a frame timestamp only when it is close to the current vsync. A
 /// timestamp that does not survive the OpenXR time round trip is submitted as
 /// the vsync time instead of a negative or out-of-range XrTime.
@@ -795,7 +750,9 @@ impl StreamContext {
             .map_or(self.config.view_resolution.x, |config| {
                 config.encoded_view_resolution[0]
             });
-        hardware_buffer_width(buffer).is_some_and(|width| width >= eye_width.saturating_mul(3) / 2)
+        // Safety: `buffer` is the decoder's AHardwareBuffer, valid until its next frame.
+        unsafe { alvr_graphics::hardware_buffer_size(buffer) }
+            .is_some_and(|size| size.x >= eye_width.saturating_mul(3) / 2)
     }
 
     /// Whether the complete pair at `timestamp` can be presented, its decoded inset when it

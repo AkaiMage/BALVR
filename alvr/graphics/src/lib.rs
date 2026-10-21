@@ -60,6 +60,54 @@ macro_rules! ck {
 }
 pub(crate) use ck;
 
+/// Size in pixels of an AHardwareBuffer. A decoded buffer can be larger than the picture: the
+/// decoder allocates the coded size, and the stream's cropping (e.g. HEVC's conformance window)
+/// is not part of the buffer. None off Android, for a null buffer or a buffer without a size.
+///
+/// # Safety
+/// `buffer` must be null or a valid AHardwareBuffer.
+pub unsafe fn hardware_buffer_size(buffer: *const c_void) -> Option<UVec2> {
+    #[cfg(target_os = "android")]
+    {
+        #[repr(C)]
+        struct AHardwareBufferDesc {
+            width: u32,
+            height: u32,
+            layers: u32,
+            format: u32,
+            usage: u64,
+            stride: u32,
+            rfu0: u32,
+            rfu1: u64,
+        }
+        #[link(name = "android")]
+        unsafe extern "C" {
+            fn AHardwareBuffer_describe(buffer: *const c_void, desc: *mut AHardwareBufferDesc);
+        }
+        if buffer.is_null() {
+            return None;
+        }
+        let mut desc = AHardwareBufferDesc {
+            width: 0,
+            height: 0,
+            layers: 0,
+            format: 0,
+            usage: 0,
+            stride: 0,
+            rfu0: 0,
+            rfu1: 0,
+        };
+        // Safety: the caller passes a valid AHardwareBuffer; null is handled above.
+        unsafe { AHardwareBuffer_describe(buffer, &mut desc) };
+        (desc.width > 0 && desc.height > 0).then(|| UVec2::new(desc.width, desc.height))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = buffer;
+        None
+    }
+}
+
 fn projection_from_fov(fov: Fov) -> Mat4 {
     const NEAR: f32 = 0.1;
 
