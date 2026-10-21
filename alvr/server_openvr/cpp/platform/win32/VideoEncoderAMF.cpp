@@ -1214,6 +1214,13 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
             amfEncoder->SetProperty(
                 AMF_VIDEO_ENCODER_OUTPUT_COLOR_PRIMARIES, AMF_COLOR_PRIMARIES_BT709
             );
+            if (m_rgbToNv12) {
+                // Already full-range BT.709: AMF must not convert it again.
+                amfEncoder->SetProperty(
+                    AMF_VIDEO_ENCODER_INPUT_COLOR_PROFILE,
+                    AMF_VIDEO_CONVERTER_COLOR_PROFILE_FULL_709
+                );
+            }
         }
 
         // No noticable performance difference and should improve subjective quality by allocating
@@ -1369,6 +1376,13 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
             amfEncoder->SetProperty(
                 AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PRIMARIES, AMF_COLOR_PRIMARIES_BT709
             );
+            if (m_rgbToNv12) {
+                // Already full-range BT.709: AMF must not convert it again.
+                amfEncoder->SetProperty(
+                    AMF_VIDEO_ENCODER_HEVC_INPUT_COLOR_PROFILE,
+                    AMF_VIDEO_CONVERTER_COLOR_PROFILE_FULL_709
+                );
+            }
         }
 
         // No noticable performance difference and should improve subjective quality by allocating
@@ -1613,14 +1627,35 @@ void VideoEncoderAMF::Initialize() {
         m_amfComponents.emplace_back(
             MakeConverter(m_surfaceFormat, m_renderWidth, m_renderHeight, inFormat)
         );
-    } else {
-        if (Settings_Instance()->m_useAmfPreproc) {
-            inFormat = amf::AMF_SURFACE_NV12;
-            m_amfComponents.emplace_back(
-                MakeConverter(m_surfaceFormat, m_renderWidth, m_renderHeight, inFormat)
+    } else if (m_codec != ALVR_CODEC_AV1) {
+        // AMF's RGB-to-YCbCr conversions truncate: luma about 0.35 and chroma about 0.4 code
+        // values low on every frame (scripts/color-probe). Convert here with rounding instead,
+        // and hand AMF NV12 that its BT.709 full-range input profile leaves untouched.
+        std::vector<uint8_t> quadShader(
+            QUAD_SHADER_CSO_PTR, QUAD_SHADER_CSO_PTR + QUAD_SHADER_CSO_LEN
+        );
+        std::vector<uint8_t> nv12Shader(
+            RGB_TO_NV12_CSO_PTR, RGB_TO_NV12_CSO_PTR + RGB_TO_NV12_CSO_LEN
+        );
+        try {
+            m_rgbToNv12 = std::make_unique<RgbToNv12>(
+                m_d3dRender->GetDevice(), quadShader, nv12Shader, m_renderWidth, m_renderHeight
             );
+        } catch (const std::runtime_error& e) {
+            throw MakeException("%s", e.what());
+        }
+        m_surfaceFormat = amf::AMF_SURFACE_NV12;
+        inFormat = amf::AMF_SURFACE_NV12;
+        if (Settings_Instance()->m_useAmfPreproc) {
             m_amfComponents.emplace_back(MakePreprocessor(inFormat, m_renderWidth, m_renderHeight));
         }
+    } else if (Settings_Instance()->m_useAmfPreproc) {
+        // AV1 is tagged with AMF's JPEG (BT.601) profile, so it keeps AMF's own conversion.
+        inFormat = amf::AMF_SURFACE_NV12;
+        m_amfComponents.emplace_back(
+            MakeConverter(m_surfaceFormat, m_renderWidth, m_renderHeight, inFormat)
+        );
+        m_amfComponents.emplace_back(MakePreprocessor(inFormat, m_renderWidth, m_renderHeight));
     }
     amf::AMFComponentPtr encoder;
     try {
@@ -1863,7 +1898,15 @@ void VideoEncoderAMF::Submit(
     }
     ID3D11Texture2D* textureDX11 = (ID3D11Texture2D*)surface->GetPlaneAt(0)->GetNative(
     ); // no reference counting - do not Release()
-    m_d3dRender->GetContext()->CopyResource(textureDX11, pTexture);
+    auto* context = m_d3dRender->GetContext();
+    if (m_rgbToNv12) {
+        m_rgbToNv12->Convert(context, pTexture);
+        // AMF may pad its surfaces, so copy only the picture.
+        const D3D11_BOX picture = { 0, 0, 0, (UINT)m_renderWidth, (UINT)m_renderHeight, 1 };
+        context->CopySubresourceRegion(textureDX11, 0, 0, 0, 0, m_rgbToNv12->Output(), 0, &picture);
+    } else {
+        context->CopyResource(textureDX11, pTexture);
+    }
 
     amf_pts start_time = amf_high_precision_clock();
     surface->SetProperty(START_TIME_PROPERTY, start_time);

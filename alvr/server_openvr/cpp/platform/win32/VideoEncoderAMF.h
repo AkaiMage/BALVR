@@ -1,5 +1,8 @@
 #pragma once
+#include "RgbToNv12.h"
 #include "VideoEncoder.h"
+
+#include <memory>
 
 #include "../../shared/amf/public/common/AMFFactory.h"
 #include "../../shared/amf/public/common/AMFSTL.h"
@@ -133,6 +136,8 @@ private:
 
     bool m_use10bit;
     amf::AMF_SURFACE_FORMAT m_surfaceFormat;
+    // RGB to NV12 for the encoder, set for SDR 8-bit H.264 and HEVC. Null when AMF converts.
+    std::unique_ptr<RgbToNv12> m_rgbToNv12;
 
     int m_codec;
     int m_refreshRate;

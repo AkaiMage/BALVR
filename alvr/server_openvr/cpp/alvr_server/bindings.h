@@ -302,6 +302,8 @@ extern "C" const unsigned char* COLOR_CORRECTION_CSO_PTR;
 extern "C" unsigned int COLOR_CORRECTION_CSO_LEN;
 extern "C" const unsigned char* RGBTOYUV420_CSO_PTR;
 extern "C" unsigned int RGBTOYUV420_CSO_LEN;
+extern "C" const unsigned char* RGB_TO_NV12_CSO_PTR;
+extern "C" unsigned int RGB_TO_NV12_CSO_LEN;
 
 extern "C" const unsigned char* QUAD_SHADER_COMP_SPV_PTR;
 extern "C" unsigned int QUAD_SHADER_COMP_SPV_LEN;

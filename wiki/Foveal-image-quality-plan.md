@@ -110,3 +110,13 @@ Verification on Pico 4 Enterprise: real AHardwareBuffer/GLES/wgpu readback confi
   | Client YCbCr to RGB (`YUV_TARGET`), measured against the decoded YCbCr | | -0.005, -0.010, -0.007 |
 
   AMF's conversions truncate instead of rounding: luma inside the encoder, chroma in both. The bias barely changes with QP, frame type or content. The predicted H.264 minus inset is about (-0.84, -0.07, -0.97). The live checks varied around that, from -0.1 to -1.7 per channel, depending on content.
+
+  Fixed 2026-10-20 at the source. For SDR 8-bit H.264 and HEVC, `VideoEncoderAMF` no longer lets AMF convert. Before each submit, `RgbToNv12` runs `RgbToNv12PixelShader` in two draws into an NV12 texture: luma rounded per pixel, and chroma averaged over each 2x2 block, sited at its center as the client interpolates it. The result is copied into the AMF surface, and the encoder is told its input is already full-range BT.709 (`AMF_VIDEO_ENCODER_(HEVC_)INPUT_COLOR_PROFILE`). The VUI still signals full range, BT.709. The preprocessor, when enabled, now takes this NV12 instead of `AMFVideoConverter`'s. AV1 is unchanged: AMF tags it with its JPEG (BT.601) profile. The probe runs the same class (`amf_color_probe ... shader`):
+  | Measurement | AMF converts | `RgbToNv12` |
+  |---|---|---|
+  | 16 px patches, R, G, B bias (levels) | -0.93, -0.07, -1.07 | -0.06, +0.03, -0.06 |
+  | 16 px patches, R, G, B RMS | 1.10, 0.34, 1.26 | 0.59, 0.33, 0.60 |
+  | `park_joy` at QP 12, 20 frames, 8x8 block mean bias | -0.92, -0.20, -0.88 | +0.04, +0.01, +0.03 |
+  | 4 px random patches (chroma detail), RMS against the source | 36.9 | 25.0 |
+
+  The last row means AMF's own chroma downsampling also fit the client's center-sited reconstruction worse, not just the rounding.

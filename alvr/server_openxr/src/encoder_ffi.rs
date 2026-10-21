@@ -43,6 +43,8 @@ static COLOR_CORRECTION_CSO: &[u8] =
     include_bytes!("../../server_openvr/cpp/platform/win32/ColorCorrectionPixelShader.cso");
 static RGBTOYUV420_CSO: &[u8] =
     include_bytes!("../../server_openvr/cpp/platform/win32/rgbtoyuv420.cso");
+static RGB_TO_NV12_CSO: &[u8] =
+    include_bytes!("../../server_openvr/cpp/platform/win32/RgbToNv12PixelShader.cso");
 
 #[unsafe(no_mangle)]
 pub static mut FRAME_RENDER_VS_CSO_PTR: *const u8 = std::ptr::null();
@@ -68,6 +70,10 @@ pub static mut COLOR_CORRECTION_CSO_LEN: u32 = 0;
 pub static mut RGBTOYUV420_CSO_PTR: *const u8 = std::ptr::null();
 #[unsafe(no_mangle)]
 pub static mut RGBTOYUV420_CSO_LEN: u32 = 0;
+#[unsafe(no_mangle)]
+pub static mut RGB_TO_NV12_CSO_PTR: *const u8 = std::ptr::null();
+#[unsafe(no_mangle)]
+pub static mut RGB_TO_NV12_CSO_LEN: u32 = 0;
 
 #[unsafe(no_mangle)]
 pub static mut g_sessionPath: *const c_char = std::ptr::null();
@@ -88,6 +94,8 @@ pub fn prepare_native(session_path: &str, driver_root: &str) {
         COLOR_CORRECTION_CSO_LEN = COLOR_CORRECTION_CSO.len() as u32;
         RGBTOYUV420_CSO_PTR = RGBTOYUV420_CSO.as_ptr();
         RGBTOYUV420_CSO_LEN = RGBTOYUV420_CSO.len() as u32;
+        RGB_TO_NV12_CSO_PTR = RGB_TO_NV12_CSO.as_ptr();
+        RGB_TO_NV12_CSO_LEN = RGB_TO_NV12_CSO.len() as u32;
     });
     let session = std::ffi::CString::new(session_path).unwrap();
     let root = std::ffi::CString::new(driver_root).unwrap();
