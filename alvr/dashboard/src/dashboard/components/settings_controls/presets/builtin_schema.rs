@@ -471,7 +471,7 @@ pub fn eye_face_tracking_schema() -> PresetSchemaNode {
                 content: None,
             },
             HigherOrderChoiceOption {
-                display_name: "VRChat Eye OSC".into(),
+                display_name: "VRChat OSC".into(),
                 modifiers: vec![
                     bool_modifier("session_settings.headset.face_tracking.enabled", true),
                     bool_modifier(
@@ -480,7 +480,7 @@ pub fn eye_face_tracking_schema() -> PresetSchemaNode {
                     ),
                     string_modifier(
                         "session_settings.headset.face_tracking.content.sink.social_presence.content.variant",
-                        "VrchatEyeOsc",
+                        "VrchatOsc",
                     ),
                 ],
                 content: None,

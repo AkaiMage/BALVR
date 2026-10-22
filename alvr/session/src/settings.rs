@@ -1681,8 +1681,11 @@ pub enum FaceTrackingSourcesConfig {
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
 pub enum FaceTrackingSocialPresenceSinkConfig {
-    #[schema(strings(display_name = "VRChat Eye OSC"))]
-    VrchatEyeOsc { port: u16 },
+    #[schema(strings(
+        display_name = "VRChat OSC",
+        help = "Eye gaze and eyelids via /tracking/eye/*, plus native face tracking via /tracking/face/v1 (Unified Expressions, PICO/BD face tracking only)"
+    ))]
+    VrchatOsc { port: u16 },
     #[schema(strings(display_name = "VRCFaceTracking"))]
     VrcFaceTracking,
 }
@@ -2921,12 +2924,11 @@ pub fn session_settings_default() -> SettingsDefault {
                         social_presence: SwitchDefault {
                             enabled: true,
                             content: FaceTrackingSocialPresenceSinkConfigDefault {
-                                VrchatEyeOsc:
-                                    FaceTrackingSocialPresenceSinkConfigVrchatEyeOscDefault {
-                                        port: 9000,
-                                    },
+                                VrchatOsc: FaceTrackingSocialPresenceSinkConfigVrchatOscDefault {
+                                    port: 9000,
+                                },
                                 variant:
-                                    FaceTrackingSocialPresenceSinkConfigDefaultVariant::VrchatEyeOsc,
+                                    FaceTrackingSocialPresenceSinkConfigDefaultVariant::VrchatOsc,
                             },
                         },
                         eye_tracked_foveated_encoding: true,
