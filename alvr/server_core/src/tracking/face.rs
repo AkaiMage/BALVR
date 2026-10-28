@@ -69,6 +69,136 @@ mod bd {
     pub const TONGUE_OUT: usize = 51;
 }
 
+// xrGetFaceTrackingDataPICO blendshape indices (Pico 4 Pro / Enterprise).
+mod pico {
+    pub const EYE_LOOK_DOWN_L: usize = 0;
+    pub const NOSE_SNEER_L: usize = 1;
+    pub const EYE_LOOK_IN_L: usize = 2;
+    pub const BROW_INNER_UP: usize = 3;
+    pub const BROW_DOWN_R: usize = 4;
+    pub const MOUTH_CLOSE: usize = 5;
+    pub const MOUTH_LOWER_DOWN_R: usize = 6;
+    pub const JAW_OPEN: usize = 7;
+    pub const MOUTH_UPPER_UP_R: usize = 8;
+    pub const MOUTH_SHRUG_UPPER: usize = 9;
+    pub const MOUTH_FUNNEL: usize = 10;
+    pub const EYE_LOOK_IN_R: usize = 11;
+    pub const EYE_LOOK_DOWN_R: usize = 12;
+    pub const NOSE_SNEER_R: usize = 13;
+    pub const MOUTH_ROLL_UPPER: usize = 14;
+    pub const JAW_RIGHT: usize = 15;
+    pub const BROW_DOWN_L: usize = 16;
+    pub const MOUTH_SHRUG_LOWER: usize = 17;
+    pub const MOUTH_ROLL_LOWER: usize = 18;
+    pub const MOUTH_SMILE_L: usize = 19;
+    pub const MOUTH_PRESS_L: usize = 20;
+    pub const MOUTH_SMILE_R: usize = 21;
+    pub const MOUTH_PRESS_R: usize = 22;
+    pub const MOUTH_DIMPLE_R: usize = 23;
+    pub const MOUTH_LEFT: usize = 24;
+    pub const JAW_FORWARD: usize = 25;
+    pub const EYE_SQUINT_L: usize = 26;
+    pub const MOUTH_FROWN_L: usize = 27;
+    pub const EYE_BLINK_L: usize = 28;
+    pub const CHEEK_SQUINT_L: usize = 29;
+    pub const BROW_OUTER_UP_L: usize = 30;
+    pub const EYE_LOOK_UP_L: usize = 31;
+    pub const JAW_LEFT: usize = 32;
+    pub const MOUTH_STRETCH_L: usize = 33;
+    pub const MOUTH_PUCKER: usize = 34;
+    pub const EYE_LOOK_UP_R: usize = 35;
+    pub const BROW_OUTER_UP_R: usize = 36;
+    pub const CHEEK_SQUINT_R: usize = 37;
+    pub const EYE_BLINK_R: usize = 38;
+    pub const MOUTH_UPPER_UP_L: usize = 39;
+    pub const MOUTH_FROWN_R: usize = 40;
+    pub const EYE_SQUINT_R: usize = 41;
+    pub const MOUTH_STRETCH_R: usize = 42;
+    pub const CHEEK_PUFF: usize = 43;
+    pub const EYE_LOOK_OUT_L: usize = 44;
+    pub const EYE_LOOK_OUT_R: usize = 45;
+    pub const EYE_WIDE_R: usize = 46;
+    pub const EYE_WIDE_L: usize = 47;
+    pub const MOUTH_RIGHT: usize = 48;
+    pub const MOUTH_DIMPLE_L: usize = 49;
+    pub const MOUTH_LOWER_DOWN_L: usize = 50;
+    pub const TONGUE_OUT: usize = 51;
+}
+
+fn pico_to_bd(weights: &[f32; BD_FACE_EXPRESSION_COUNT]) -> [f32; BD_FACE_EXPRESSION_COUNT] {
+    use bd::*;
+
+    let mut w = [0.0; BD_FACE_EXPRESSION_COUNT];
+    w[BROW_DROP_L] = weights[pico::BROW_DOWN_L];
+    w[BROW_DROP_R] = weights[pico::BROW_DOWN_R];
+    w[BROW_INNER_UPWARDS] = weights[pico::BROW_INNER_UP];
+    w[BROW_OUTER_UPWARDS_L] = weights[pico::BROW_OUTER_UP_L];
+    w[BROW_OUTER_UPWARDS_R] = weights[pico::BROW_OUTER_UP_R];
+    w[EYE_BLINK_L] = weights[pico::EYE_BLINK_L];
+    w[EYE_LOOK_DROP_L] = weights[pico::EYE_LOOK_DOWN_L];
+    w[EYE_LOOK_IN_L] = weights[pico::EYE_LOOK_IN_L];
+    w[EYE_LOOK_OUT_L] = weights[pico::EYE_LOOK_OUT_L];
+    w[EYE_LOOK_UPWARDS_L] = weights[pico::EYE_LOOK_UP_L];
+    w[EYE_LOOK_SQUINT_L] = weights[pico::EYE_SQUINT_L];
+    w[EYE_LOOK_WIDE_L] = weights[pico::EYE_WIDE_L];
+    w[EYE_BLINK_R] = weights[pico::EYE_BLINK_R];
+    w[EYE_LOOK_DROP_R] = weights[pico::EYE_LOOK_DOWN_R];
+    w[EYE_LOOK_IN_R] = weights[pico::EYE_LOOK_IN_R];
+    w[EYE_LOOK_OUT_R] = weights[pico::EYE_LOOK_OUT_R];
+    w[EYE_LOOK_UPWARDS_R] = weights[pico::EYE_LOOK_UP_R];
+    w[EYE_LOOK_SQUINT_R] = weights[pico::EYE_SQUINT_R];
+    w[EYE_LOOK_WIDE_R] = weights[pico::EYE_WIDE_R];
+    w[NOSE_SNEER_L] = weights[pico::NOSE_SNEER_L];
+    w[NOSE_SNEER_R] = weights[pico::NOSE_SNEER_R];
+    w[CHEEK_PUFF] = weights[pico::CHEEK_PUFF];
+    w[CHEEK_SQUINT_L] = weights[pico::CHEEK_SQUINT_L];
+    w[CHEEK_SQUINT_R] = weights[pico::CHEEK_SQUINT_R];
+    w[MOUTH_CLOSE] = weights[pico::MOUTH_CLOSE];
+    w[MOUTH_FUNNEL] = weights[pico::MOUTH_FUNNEL];
+    w[MOUTH_PUCKER] = weights[pico::MOUTH_PUCKER];
+    w[MOUTH_L] = weights[pico::MOUTH_LEFT];
+    w[MOUTH_R] = weights[pico::MOUTH_RIGHT];
+    w[MOUTH_SMILE_L] = weights[pico::MOUTH_SMILE_L];
+    w[MOUTH_SMILE_R] = weights[pico::MOUTH_SMILE_R];
+    w[MOUTH_FROWN_L] = weights[pico::MOUTH_FROWN_L];
+    w[MOUTH_FROWN_R] = weights[pico::MOUTH_FROWN_R];
+    w[MOUTH_DIMPLE_L] = weights[pico::MOUTH_DIMPLE_L];
+    w[MOUTH_DIMPLE_R] = weights[pico::MOUTH_DIMPLE_R];
+    w[MOUTH_STRETCH_L] = weights[pico::MOUTH_STRETCH_L];
+    w[MOUTH_STRETCH_R] = weights[pico::MOUTH_STRETCH_R];
+    w[MOUTH_ROLL_LOWER] = weights[pico::MOUTH_ROLL_LOWER];
+    w[MOUTH_ROLL_UPPER] = weights[pico::MOUTH_ROLL_UPPER];
+    w[MOUTH_SHRUG_LOWER] = weights[pico::MOUTH_SHRUG_LOWER];
+    w[MOUTH_SHRUG_UPPER] = weights[pico::MOUTH_SHRUG_UPPER];
+    w[MOUTH_PRESS_L] = weights[pico::MOUTH_PRESS_L];
+    w[MOUTH_PRESS_R] = weights[pico::MOUTH_PRESS_R];
+    w[MOUTH_LOWER_DROP_L] = weights[pico::MOUTH_LOWER_DOWN_L];
+    w[MOUTH_LOWER_DROP_R] = weights[pico::MOUTH_LOWER_DOWN_R];
+    w[MOUTH_UPPER_UPWARDS_L] = weights[pico::MOUTH_UPPER_UP_L];
+    w[MOUTH_UPPER_UPWARDS_R] = weights[pico::MOUTH_UPPER_UP_R];
+    w[JAW_FORWARD] = weights[pico::JAW_FORWARD];
+    w[JAW_L] = weights[pico::JAW_LEFT];
+    w[JAW_R] = weights[pico::JAW_RIGHT];
+    w[JAW_OPEN] = weights[pico::JAW_OPEN];
+    w[TONGUE_OUT] = weights[pico::TONGUE_OUT];
+    w
+}
+
+fn weights_52(items: &[f32]) -> Option<&[f32; BD_FACE_EXPRESSION_COUNT]> {
+    <&[f32; BD_FACE_EXPRESSION_COUNT]>::try_from(items).ok()
+}
+
+/// BD-ordered weights for the VRChat `/tracking/face/v1` blob.
+fn face_bd_weights(
+    face_expressions: &Option<FaceExpressions>,
+) -> Option<[f32; BD_FACE_EXPRESSION_COUNT]> {
+    match face_expressions {
+        Some(FaceExpressions::Bd(items)) => weights_52(items).copied(),
+        Some(FaceExpressions::Pico(items)) => weights_52(items).map(pico_to_bd),
+        _ => None,
+    }
+}
+
 // Maps BD (ARKit-like) weights to VRChat's Unified Expressions key order. Keys the BD runtime
 // does not provide stay at 0, as required by the OSC payload format.
 fn bd_to_unified_expressions(w: &[f32; BD_FACE_EXPRESSION_COUNT]) -> [f32; VRCHAT_FACE_KEY_COUNT] {
@@ -231,15 +361,20 @@ impl FaceTrackingSink {
                     );
                 }
 
-                let (left_eye_blink, right_eye_blink) = match &face_data.face_expressions {
-                    Some(FaceExpressions::Fb(items)) => (Some(items[12]), Some(items[13])),
-                    Some(FaceExpressions::Bd(items)) => {
-                        (Some(items[bd::EYE_BLINK_L]), Some(items[bd::EYE_BLINK_R]))
+                let bd_weights = face_bd_weights(&face_data.face_expressions);
+                let (left_eye_blink, right_eye_blink) = if let Some(weights) = &bd_weights {
+                    (
+                        Some(weights[bd::EYE_BLINK_L]),
+                        Some(weights[bd::EYE_BLINK_R]),
+                    )
+                } else {
+                    match &face_data.face_expressions {
+                        Some(FaceExpressions::Fb(items)) => (Some(items[12]), Some(items[13])),
+                        Some(FaceExpressions::Htc { eye, .. }) => {
+                            (eye.as_ref().map(|v| v[0]), eye.as_ref().map(|v| v[2]))
+                        }
+                        _ => (None, None),
                     }
-                    Some(FaceExpressions::Htc { eye, .. }) => {
-                        (eye.as_ref().map(|v| v[0]), eye.as_ref().map(|v| v[2]))
-                    }
-                    _ => (None, None),
                 };
 
                 if let (Some(left), Some(right)) = (left_eye_blink, right_eye_blink) {
@@ -254,9 +389,7 @@ impl FaceTrackingSink {
                     );
                 }
 
-                if let Some(FaceExpressions::Bd(items)) = &face_data.face_expressions
-                    && let Ok(weights) = <&[f32; BD_FACE_EXPRESSION_COUNT]>::try_from(&items[..])
-                {
+                if let Some(weights) = &bd_weights {
                     let keys = bd_to_unified_expressions(weights);
                     self.send_osc_message(
                         VRCHAT_FACE_OSC_PATH,
@@ -282,6 +415,9 @@ impl FaceTrackingSink {
                     Some(FaceExpressions::Bd(items)) => {
                         self.append_packet_vrcft(*b"FacePico", items);
                     }
+                    Some(FaceExpressions::Pico(items)) => {
+                        self.append_packet_vrcft(*b"FacePico", items);
+                    }
                     Some(FaceExpressions::Htc { eye, lip }) => {
                         if let Some(arr) = eye {
                             self.append_packet_vrcft(*b"EyesHtc\0", arr);
@@ -297,5 +433,39 @@ impl FaceTrackingSink {
                 self.socket.send(&self.packet_buffer).ok();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pico_jaw_open_fills_vrchat_face_blob() {
+        let mut pico = [0.0; BD_FACE_EXPRESSION_COUNT];
+        pico[pico::JAW_OPEN] = 1.0;
+
+        let keys = bd_to_unified_expressions(&pico_to_bd(&pico));
+        let blob = encode_vrchat_face_payload(&keys);
+
+        assert_eq!(blob.len(), VRCHAT_FACE_KEY_COUNT);
+        assert_eq!(blob[36], 255);
+        assert!(
+            blob.iter()
+                .enumerate()
+                .all(|(i, byte)| i == 36 || *byte == 0)
+        );
+    }
+
+    #[test]
+    fn pico_blinks_fill_eye_closed_keys() {
+        let mut pico = [0.0; BD_FACE_EXPRESSION_COUNT];
+        pico[pico::EYE_BLINK_L] = 1.0;
+        pico[pico::EYE_BLINK_R] = 1.0;
+
+        let keys = bd_to_unified_expressions(&pico_to_bd(&pico));
+
+        assert_eq!(keys[8], 1.0);
+        assert_eq!(keys[9], 1.0);
     }
 }

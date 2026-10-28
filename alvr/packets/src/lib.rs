@@ -226,6 +226,8 @@ pub enum FaceExpressions {
         eye: Option<Vec<f32>>, // 14 values
         lip: Option<Vec<f32>>, // 37 values
     },
+    /// Legacy Pico 4 Pro / Enterprise blendshapes from `xrGetFaceTrackingDataPICO` (52 values).
+    Pico(Vec<f32>),
 }
 
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]

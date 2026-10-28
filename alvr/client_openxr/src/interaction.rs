@@ -2,7 +2,7 @@ use crate::{
     Platform,
     extra_extensions::{
         self, BodyTrackerBD, BodyTrackerFB, EyeTrackerSocial, FaceTracker2FB, FaceTrackerBD,
-        FacialTrackerHTC, MotionTrackerBD, MultimodalMeta,
+        FaceTrackerPico, FacialTrackerHTC, MotionTrackerBD, MultimodalMeta,
     },
 };
 use alvr_common::{
@@ -118,6 +118,7 @@ pub struct HandInteraction {
 pub enum FaceExpressionsTracker {
     Fb(FaceTracker2FB),
     Bd(FaceTrackerBD),
+    Pico(FaceTrackerPico),
     Htc {
         eye: Option<FacialTrackerHTC>,
         lip: Option<FacialTrackerHTC>,
@@ -558,21 +559,34 @@ impl InteractionContext {
                 check_ext_object("EyeTrackerSocial", EyeTrackerSocial::new(&self.xr_session));
 
             if matches!(config, FaceTrackingSourcesConfig::PreferFullFaceTracking) {
+                // Leave an existing HTC tracker in place when these are unavailable. It is created
+                // at startup and cannot be destroyed early.
                 if let Some(tracker) = check_ext_object(
                     "FaceTracker2FB",
                     FaceTracker2FB::new(self.xr_session.clone(), true, true),
                 ) {
                     self.face_sources.face_expressions_tracker =
-                        Some(FaceExpressionsTracker::Fb(tracker))
-                } else if let Some(tracker) = check_ext_object(
-                    "FaceTrackerBD",
-                    FaceTrackerBD::new(self.xr_session.clone(), self.xr_system),
+                        Some(FaceExpressionsTracker::Fb(tracker));
+                } else if let Some(tracker) = open_pico_face_tracker(
+                    &self.xr_session,
+                    self.xr_system,
+                    // Pico 4 Pro / Enterprise implement the private face API, not
+                    // XR_BD_facial_simulation. Prefer that API there, and keep BD as the
+                    // fallback for runtimes that only expose the newer extension.
+                    matches!(
+                        self.platform,
+                        Platform::PicoNeo3 | Platform::Pico4Pro | Platform::Pico4Enterprise
+                    ),
                 ) {
-                    self.face_sources.face_expressions_tracker =
-                        Some(FaceExpressionsTracker::Bd(tracker));
+                    self.face_sources.face_expressions_tracker = Some(tracker);
+                } else if matches!(
+                    self.platform,
+                    Platform::Pico4Pro | Platform::Pico4Enterprise | Platform::Pico4Ultra
+                ) {
+                    warn!(
+                        "Full face tracking was requested but no Pico face tracker could be created"
+                    );
                 }
-                // For vive, face trackers are always created at startup regardless of settings, and
-                // also cannot be destroyed early.
             }
         }
 
@@ -951,6 +965,31 @@ pub fn update_buttons(
     button_entries
 }
 
+fn open_pico_face_tracker(
+    session: &xr::Session<xr::OpenGlEs>,
+    system: xr::SystemId,
+    legacy_first: bool,
+) -> Option<FaceExpressionsTracker> {
+    let legacy = || {
+        let tracker = check_ext_object("FaceTrackerPico", FaceTrackerPico::new(session.clone()))?;
+        if let Err(error) = tracker.start_face_tracking() {
+            warn!("Failed to start Pico face tracking: {error}");
+            return None;
+        }
+        Some(FaceExpressionsTracker::Pico(tracker))
+    };
+    let bd = || {
+        check_ext_object("FaceTrackerBD", FaceTrackerBD::new(session.clone(), system))
+            .map(FaceExpressionsTracker::Bd)
+    };
+
+    if legacy_first {
+        legacy().or_else(bd)
+    } else {
+        bd().or_else(legacy)
+    }
+}
+
 // Return native combined and per-eye social gazes separately, both in head-local space.
 // For foveation, the server prefers combined gaze and only derives a common gaze from
 // the social pair when native combined gaze is absent.
@@ -1022,6 +1061,11 @@ pub fn get_face_data(
                 .ok()
                 .flatten()
                 .map(FaceExpressions::Bd),
+            FaceExpressionsTracker::Pico(tracker) => tracker
+                .get_face_tracking_data(xr_time)
+                .ok()
+                .flatten()
+                .map(FaceExpressions::Pico),
             FaceExpressionsTracker::Htc { eye, lip } => {
                 let eye = eye
                     .as_ref()

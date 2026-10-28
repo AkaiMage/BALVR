@@ -474,6 +474,10 @@ pub fn eye_face_tracking_schema() -> PresetSchemaNode {
                 display_name: "VRChat OSC".into(),
                 modifiers: vec![
                     bool_modifier("session_settings.headset.face_tracking.enabled", true),
+                    string_modifier(
+                        "session_settings.headset.face_tracking.content.sources.variant",
+                        "PreferFullFaceTracking",
+                    ),
                     bool_modifier(
                         "session_settings.headset.face_tracking.content.sink.social_presence.enabled",
                         true,
@@ -503,7 +507,7 @@ pub fn eye_face_tracking_schema() -> PresetSchemaNode {
         ]
         .into_iter()
         .collect(),
-        default_option_display_name: "Disabled".into(),
+        default_option_display_name: "VRChat OSC".into(),
         gui: ChoiceControlType::ButtonGroup,
     })
 }
