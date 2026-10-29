@@ -159,7 +159,9 @@ fn replace_auto_render_resolution() -> Result<()> {
     steamvr.insert(RESOLUTION_SCALE_KEY.into(), json!(1.0));
     fs::write(&path, serde_json::to_string_pretty(&settings)?)
         .with_context(|| "Failed to write .vrsettings back after changing it.")?;
-    info!("SteamVR render resolution was Auto. Set it to Custom 100% so games render the emulated headset view.");
+    info!(
+        "SteamVR render resolution was Auto. Set it to Custom 100% so games render the emulated headset view."
+    );
 
     Ok(())
 }
@@ -222,7 +224,10 @@ impl Launcher {
         }
 
         if let Err(err) = replace_auto_render_resolution() {
-            warn!("Failed to replace SteamVR's Auto render resolution: {:?}", err);
+            warn!(
+                "Failed to replace SteamVR's Auto render resolution: {:?}",
+                err
+            );
         }
 
         debug!("SteamVR is dead. Launching...");
