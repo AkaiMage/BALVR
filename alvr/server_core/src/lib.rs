@@ -11,7 +11,10 @@ mod tracking;
 mod web_server;
 
 pub use c_api::*;
-pub use connection::align_foveation_center_shift;
+pub use connection::{
+    align_foveation_center_shift, compute_bitstream_contract_hash, compute_frame_pipeline_hash,
+    compute_stream_settings_hash,
+};
 pub use logging_backend::init_logging;
 pub use tracking::HandType;
 
@@ -20,6 +23,7 @@ use alvr_common::{
     AlvrFoveatedEncodingParams, ConnectionState, DEVICE_ID_TO_PATH, DeviceMotion, LifecycleState,
     Pose, ViewParams, dbg_server_core, debug, error,
     glam::{Quat, UVec2, Vec2},
+    info,
     parking_lot::{Mutex, RwLock},
     settings_schema::Switch,
     warn,
@@ -107,6 +111,7 @@ impl DecoderLimits {
     }
 }
 
+#[derive(Clone)]
 pub struct ServerNegotiatedStreamingConfig {
     pub transcoding_view_resolution: UVec2,
     pub emulated_headset_view_resolution: UVec2,
@@ -145,6 +150,9 @@ pub enum ServerCoreEvent {
     /// server integration has to retime its display and re-create anything built for the old
     /// rate (the video encoder, vsync pacing).
     RefreshRateChanged(f32),
+    /// Encoder knobs changed. The picture format is the same, so the headset stays connected and
+    /// the encoder is rebuilt in place.
+    StreamSettingsChanged,
 }
 
 pub struct ConnectionContext {
@@ -208,6 +216,75 @@ pub fn notify_restart_driver() {
 
 pub fn settings() -> Settings {
     SESSION_MANAGER.read().settings().clone()
+}
+
+fn disconnect_streaming_clients() {
+    let mut session_manager = SESSION_MANAGER.write();
+    let hostnames = session_manager
+        .client_list()
+        .iter()
+        .filter(|(_, info)| {
+            matches!(
+                info.connection_state,
+                ConnectionState::Streaming
+                    | ConnectionState::Connecting
+                    | ConnectionState::Connected
+            )
+        })
+        .map(|(hostname, _)| hostname.clone())
+        .collect::<Vec<_>>();
+    for hostname in hostnames {
+        session_manager.update_client_connections(
+            hostname,
+            ClientConnectionsAction::SetConnectionState(ConnectionState::Disconnecting),
+        );
+    }
+}
+
+/// After a session write: rebuild the encoder in place when only encoder knobs changed, or drop
+/// the headset connection when the picture format changed. SteamVR is left running. A SteamVR-hash
+/// change is still applied on the next connection, which restarts the driver.
+pub fn apply_changed_stream_settings(ctx: &ConnectionContext) {
+    let settings = settings();
+    let stream_hash = connection::compute_stream_settings_hash(&settings);
+    let contract_hash = connection::compute_bitstream_contract_hash(&settings);
+    let (old_stream, old_contract, streaming) = {
+        let session_manager = SESSION_MANAGER.read();
+        let streaming = session_manager
+            .client_list()
+            .values()
+            .any(|info| info.connection_state == ConnectionState::Streaming);
+        let session = session_manager.session();
+        (
+            session.stream_settings_hash,
+            session.bitstream_contract_hash,
+            streaming,
+        )
+    };
+    if stream_hash == old_stream && contract_hash == old_contract {
+        return;
+    }
+
+    let contract_changed = contract_hash != old_contract;
+    {
+        let mut session_manager = SESSION_MANAGER.write();
+        let mut session = session_manager.session_mut();
+        session.stream_settings_hash = stream_hash;
+        session.bitstream_contract_hash = contract_hash;
+    }
+
+    if !streaming {
+        return;
+    }
+
+    if contract_changed {
+        info!("Picture format changed. Reconnecting the headset. SteamVR stays open.");
+        disconnect_streaming_clients();
+    } else {
+        ctx.events_sender
+            .send(ServerCoreEvent::StreamSettingsChanged)
+            .ok();
+    }
 }
 
 /// Stores `fps` as the preferred FPS (`video.preferred_fps`), the way the dashboard does. The
@@ -782,6 +859,9 @@ impl Drop for ServerCoreContext {
             let mut session = session_manager_lock.session_mut();
             session.steamvr_hmd_init_config = new_steamvr_hmd_init_config;
             session.restart_settings_hash = new_hash;
+            session.stream_settings_hash = connection::compute_stream_settings_hash(&settings);
+            session.bitstream_contract_hash =
+                connection::compute_bitstream_contract_hash(&settings);
         }
 
         // todo: check if this is still needed

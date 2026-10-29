@@ -27,7 +27,7 @@ void CEncoder::Initialize(std::shared_ptr<CD3DRender> d3dRender) {
     CreateVideoEncoder(d3dRender);
 }
 
-bool CEncoder::RecreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender) {
+bool CEncoder::RecreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender, bool resetFrameRender) {
     if (!m_FrameRender) {
         return false;
     }
@@ -53,6 +53,14 @@ bool CEncoder::RecreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender) {
         Warn("CEncoder: a frame is still being encoded after 1s, keeping the current video "
              "encoder\n");
         return false;
+    }
+
+    if (resetFrameRender) {
+        m_FrameRender->Reset();
+        if (!m_FrameRender->Startup()) {
+            Error("CEncoder: failed to rebuild the frame renderer\n");
+            return false;
+        }
     }
 
     ShutdownInsetEncoder();

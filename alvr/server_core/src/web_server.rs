@@ -185,14 +185,23 @@ async fn get_session() {
     )));
 }
 
-async fn update_session(Json(config): Json<SessionConfig>) {
+async fn update_session(
+    State(ctx): State<Arc<ConnectionContext>>,
+    Json(config): Json<SessionConfig>,
+) {
     *SESSION_MANAGER.write().session_mut() = config;
+    crate::apply_changed_stream_settings(&ctx);
 }
 
-async fn set_session_values(Json(descs): Json<Vec<PathValuePair>>) {
+async fn set_session_values(
+    State(ctx): State<Arc<ConnectionContext>>,
+    Json(descs): Json<Vec<PathValuePair>>,
+) {
     if let Err(e) = SESSION_MANAGER.write().set_session_values(descs) {
         error!("Failed to set session values: {e}");
+        return;
     }
+    crate::apply_changed_stream_settings(&ctx);
 }
 
 async fn update_client_connections(

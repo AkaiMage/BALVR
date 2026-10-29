@@ -322,6 +322,49 @@ void Hmd::ChangeRefreshRate() {
     RebuildEncoderForRefreshRate();
 }
 
+void Hmd::RebuildEncoderForStreamSettings() {
+    const auto* settings = Settings_Instance();
+    const bool streamChanged = settings->m_streamGeneration != m_builtStreamGeneration;
+    const bool frameChanged = settings->m_framePipelineGeneration != m_builtFramePipelineGeneration;
+    if (!streamChanged && !frameChanged) {
+        return;
+    }
+
+    if (!m_streamComponentsInitialized) {
+        // StartStreaming records the generations when it builds the encoder.
+        return;
+    }
+
+    Info(
+        "Hmd::RebuildEncoderForStreamSettings: stream %llu -> %llu, frame pipeline %llu -> %llu\n",
+        m_builtStreamGeneration,
+        settings->m_streamGeneration,
+        m_builtFramePipelineGeneration,
+        settings->m_framePipelineGeneration
+    );
+
+#ifdef _WIN32
+    if (m_encoder && m_encoder->RecreateVideoEncoder(m_D3DRender, frameChanged)) {
+        m_builtStreamGeneration = settings->m_streamGeneration;
+        m_builtFramePipelineGeneration = settings->m_framePipelineGeneration;
+        m_encoderRefreshRate = settings->m_refreshRate;
+    } else if (m_encoder) {
+        Warn("Hmd::RebuildEncoderForStreamSettings: video encoder was not recreated\n");
+    }
+#elif defined(__linux__)
+    // The encoder pipeline reads settings when it is created. Reset it the way a new connection
+    // does. The composition target is recreated with that encoder.
+    if (m_directModeComponent) {
+        m_directModeComponent->RequestEncoderReset();
+    }
+    m_builtStreamGeneration = settings->m_streamGeneration;
+    m_builtFramePipelineGeneration = settings->m_framePipelineGeneration;
+#else
+    m_builtStreamGeneration = settings->m_streamGeneration;
+    m_builtFramePipelineGeneration = settings->m_framePipelineGeneration;
+#endif
+}
+
 void Hmd::StartStreaming() {
     Debug("Hmd::StartStreaming");
 
@@ -335,6 +378,9 @@ void Hmd::StartStreaming() {
 #ifdef _WIN32
         RebuildEncoderForRefreshRate();
 #endif
+        // A later connection can carry new encoder settings. The first connection builds them
+        // below and records the generations there.
+        RebuildEncoderForStreamSettings();
         return;
     }
 
@@ -358,6 +404,8 @@ void Hmd::StartStreaming() {
         m_directModeComponent->SetEncoder(m_encoder);
         m_encoder->OnStreamStart();
         m_encoderRefreshRate = Settings_Instance()->m_refreshRate;
+        m_builtStreamGeneration = Settings_Instance()->m_streamGeneration;
+        m_builtFramePipelineGeneration = Settings_Instance()->m_framePipelineGeneration;
 
 #elif __APPLE__
         m_encoder = std::make_shared<CEncoder>();
@@ -365,6 +413,8 @@ void Hmd::StartStreaming() {
 #endif
     }
 
+    m_builtStreamGeneration = Settings_Instance()->m_streamGeneration;
+    m_builtFramePipelineGeneration = Settings_Instance()->m_framePipelineGeneration;
     m_streamComponentsInitialized = true;
 }
 

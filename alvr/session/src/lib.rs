@@ -52,6 +52,15 @@ pub struct SessionConfig {
     pub client_connections: HashMap<String, ClientConnectionConfig>,
     pub session_settings: SessionSettings,
     pub restart_settings_hash: u64,
+    /// Encoder and picture settings. A change rebuilds the encoder and may reconnect the headset.
+    /// It does not restart SteamVR. Missing from older session files, which then apply the current
+    /// settings on the next connection.
+    #[serde(default)]
+    pub stream_settings_hash: u64,
+    /// The part of the stream settings the decoder was set up for. A change reconnects the headset
+    /// so it can negotiate the new picture. Missing from older session files.
+    #[serde(default)]
+    pub bitstream_contract_hash: u64,
     pub steamvr_hmd_init_config: SteamvrHmdInitConfig,
 }
 
@@ -62,6 +71,8 @@ impl Default for SessionConfig {
             client_connections: HashMap::new(),
             session_settings: settings::session_settings_default(),
             restart_settings_hash: 0,
+            stream_settings_hash: 0,
+            bitstream_contract_hash: 0,
             steamvr_hmd_init_config: SteamvrHmdInitConfig {
                 // avoid realistic resolutions, as on first start, on Linux, it
                 // could trigger direct mode on an existing monitor

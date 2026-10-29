@@ -150,6 +150,20 @@ FrameRender::FrameRender(std::shared_ptr<CD3DRender> pD3DRender)
 
 FrameRender::~FrameRender() { }
 
+void FrameRender::Reset() {
+    m_ffr.reset();
+    m_yuvPipeline.reset();
+    m_colorCorrectionPipeline.reset();
+    m_colorCorrectionBuffer.Reset();
+    m_pStagingTexture.Reset();
+    m_pRenderTargetView.Reset();
+    m_pBlendState.Reset();
+    m_pBlendStateFirst.Reset();
+    m_depthStencilState.Reset();
+    enableColorCorrection = false;
+    enableFFE = false;
+}
+
 bool FrameRender::Startup() {
     if (m_pStagingTexture) {
         return true;

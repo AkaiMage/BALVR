@@ -17,6 +17,7 @@ struct Entry {
     notice: Option<String>,
     hidden: bool,
     steamvr_restart_flag: bool,
+    stream_restart_flag: bool,
     real_time_flag: bool,
     control: SettingControl,
 }
@@ -44,6 +45,7 @@ impl Control {
                 let notice = entry.strings.get("notice").cloned();
                 let hidden = entry.flags.contains("hidden");
                 let steamvr_restart_flag = entry.flags.contains("steamvr-restart");
+                let stream_restart_flag = entry.flags.contains("stream-restart");
                 let real_time_flag = entry.flags.contains("real-time");
 
                 let mut nesting_info = nesting_info.clone();
@@ -60,6 +62,7 @@ impl Control {
                     notice,
                     hidden,
                     steamvr_restart_flag,
+                    stream_restart_flag,
                     real_time_flag,
                     control,
                 }
@@ -128,6 +131,13 @@ impl Control {
                             .on_hover_text_at_pointer(
                                 "Changing this setting will make SteamVR restart!\n\
                                 Please save your in-game progress first",
+                            );
+                    }
+                    if entry.stream_restart_flag {
+                        ui.colored_label(WARNING_LIGHT, "⚠")
+                            .on_hover_text_at_pointer(
+                                "SteamVR stays open. The encoder is rebuilt, and the headset \
+                                 reconnects if the picture format changes.",
                             );
                     }
                     if entry.real_time_flag {

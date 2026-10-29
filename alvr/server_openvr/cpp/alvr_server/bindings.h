@@ -288,6 +288,12 @@ struct Settings {
     bool m_enableBodyTrackingFakeVive = false;
     bool m_bodyTrackingHasLegs = false;
     bool m_useSeparateHandTrackers = false;
+
+    // Encoder settings currently applied. The running encoder rebuilds when either changes.
+    // The frame-pipeline value also covers the composition target (resolution, HDR, 10-bit,
+    // color correction, foveation).
+    unsigned long long m_streamGeneration = 0;
+    unsigned long long m_framePipelineGeneration = 0;
 };
 
 extern "C" const unsigned char* FRAME_RENDER_VS_CSO_PTR;
@@ -373,6 +379,9 @@ extern "C" void* CppOpenvrEntryPoint(const char* pInterfaceName, int* pReturnCod
 extern "C" void InitializeRuntime();
 extern "C" bool InitializeStreaming(Settings settings);
 extern "C" void DeinitializeStreaming();
+// Copy settings into the running driver and rebuild the video encoder. SteamVR stays up.
+// The headset stays connected; the caller inserts an IDR by recreating the encoder.
+extern "C" void ApplyStreamSettings(Settings settings);
 // The connected stream moved to a new refresh rate: retime the display and rebuild the video
 // encoder, which copied the old rate when it was created.
 extern "C" void ChangeStreamRefreshRate(float refreshRate);

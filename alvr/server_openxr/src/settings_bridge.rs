@@ -292,6 +292,15 @@ pub fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> bi
         m_enableBodyTrackingFakeVive: body_tracking_vive_enabled,
         m_bodyTrackingHasLegs: body_tracking_has_legs,
         m_useSeparateHandTrackers: use_separate_hand_trackers,
+        m_streamGeneration: alvr_server_core::compute_stream_settings_hash(&settings),
+        m_framePipelineGeneration: alvr_server_core::compute_frame_pipeline_hash(
+            render_width,
+            render_height,
+            enable_hdr,
+            use_10bit_encoder,
+            enable_color_correction,
+            &settings,
+        ),
     }
 }
 

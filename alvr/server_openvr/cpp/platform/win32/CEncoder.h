@@ -41,7 +41,9 @@ public:
     // Replaces the video encoder so it is built from the current Settings_Instance(). Returns
     // false and keeps the current encoder if the encoder thread does not go idle in time. If the
     // new encoder cannot be created, frames are skipped until the next successful call.
-    bool RecreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender);
+    // `resetFrameRender` rebuilds the composition target before the encoder. The encoder reads
+    // that target's resolution when it is created.
+    bool RecreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender, bool resetFrameRender = false);
 
     void SetViewParams(
         vr::HmdRect2_t projLeft,

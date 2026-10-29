@@ -444,6 +444,14 @@ bool InitializeStreaming(Settings settings) {
     return true;
 }
 
+void ApplyStreamSettings(Settings settings) {
+    g_settings = settings;
+
+    if (g_driver_provider.hmd) {
+        g_driver_provider.hmd->RebuildEncoderForStreamSettings();
+    }
+}
+
 void DeinitializeStreaming() {
 #ifdef __linux__
     if (g_driver_provider.hmd && g_driver_provider.hmd->m_directModeComponent) {

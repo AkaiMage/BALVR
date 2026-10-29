@@ -124,48 +124,48 @@ pub struct NvencConfig {
     #[schema(strings(
         help = "P1 is the fastest preset and P7 is the preset that produces better quality. P6 and P7 are too slow to be usable."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub quality_preset: EncoderQualityPresetNvidia,
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub tuning_preset: NvencTuningPreset,
     #[schema(strings(
         help = "Reduce compression artifacts at the cost of small performance penalty"
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub multi_pass: NvencMultiPass,
     #[schema(strings(
         help = r#"Spatial: Helps reduce color banding, but high-complexity scenes might look worse.
 Temporal: Helps improve overall encoding quality, very small trade-off in speed."#
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub adaptive_quantization_mode: NvencAdaptiveQuantizationMode,
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub low_delay_key_frame_scale: i64,
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub refresh_rate: i64,
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub enable_intra_refresh: bool,
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub intra_refresh_period: i64,
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub intra_refresh_count: i64,
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub max_num_ref_frames: i64,
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub gop_length: i64,
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub p_frame_strategy: i64,
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub rate_control_mode: i64,
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub rc_buffer_size: i64,
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub rc_initial_delay: i64,
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub rc_max_bitrate: i64,
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub rc_average_bitrate: i64,
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub enable_weighted_prediction: bool,
 }
 
@@ -366,247 +366,247 @@ pub struct AmfEncoderOptions {
         display_name = "Pre-encode",
         help = "Pre-encode assisted rate control. Default leaves the usage preset. Off = 0, On = 1."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub preencode: AmfToggle,
     #[schema(strings(
         display_name = "QVBR quality level",
         help = "Quality target for Quality VBR, from 1 to 51. -1 leaves the driver default (23)."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub qvbr_quality_level: i64,
     #[schema(strings(
         display_name = "VBV buffer (hundredths of a frame)",
         help = "How many hundredths of a frame of bitrate to allow in the VBV buffer. 110 is 1.10 frames. -1 keeps ALVR's formula (1.10 frames, or 1.20 for AV1 at startup)."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub vbv_buffer_hundredths: i64,
     #[schema(strings(
         display_name = "Initial VBV fullness",
         help = "0 is empty and 64 is full. -1 leaves the driver default (64)."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub initial_vbv_fullness: i64,
     #[schema(strings(
         display_name = "Peak bitrate percent",
         help = "Peak bitrate as a percent of the current target. -1 keeps the peak equal to the target."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub peak_bitrate_percent: i64,
     #[schema(strings(
         display_name = "Min QP",
         help = "H.264 minimum QP, also used for HEVC I and P when the per-frame limits below are -1. Range 0-51. -1 leaves the default. Not used for AV1."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub min_qp: i64,
     #[schema(strings(
         display_name = "Max QP",
         help = "H.264 maximum QP, also used for HEVC I and P when the per-frame limits below are -1. Range 0-51. -1 leaves the default."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub max_qp: i64,
     #[schema(strings(display_name = "HEVC min QP (I)", help = "Range 0-51. -1 uses Min QP."))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub min_qp_i: i64,
     #[schema(strings(display_name = "HEVC max QP (I)", help = "Range 0-51. -1 uses Max QP."))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub max_qp_i: i64,
     #[schema(strings(display_name = "HEVC min QP (P)", help = "Range 0-51. -1 uses Min QP."))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub min_qp_p: i64,
     #[schema(strings(display_name = "HEVC max QP (P)", help = "Range 0-51. -1 uses Max QP."))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub max_qp_p: i64,
     #[schema(strings(
         display_name = "QP (I)",
         help = "Constant-QP I-frame quantizer, 0-51. -1 leaves the default. AV1 uses the Q index settings instead."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub qp_i: i64,
     #[schema(strings(
         display_name = "QP (P)",
         help = "Constant-QP P-frame quantizer, 0-51. -1 leaves the default."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub qp_p: i64,
     #[schema(strings(
         display_name = "QP (B)",
         help = "H.264 constant-QP B-frame quantizer, 0-51. -1 leaves the default. B frames add latency."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub qp_b: i64,
     #[schema(strings(
         display_name = "Max access-unit size",
         help = "Maximum compressed frame size in bits. 0 means no limit. -1 leaves the default. AV1 maps this to the max compressed frame size."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub max_au_size: i64,
     #[schema(strings(
         display_name = "GOP size",
         help = "Distance between automatic keyframes. 0 keeps a single keyframe at the start, which is ALVR's behavior when this is -1. H.264 uses this as the IDR period."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub gop_size: i64,
     #[schema(strings(
         display_name = "HEVC GOPs per IDR",
         help = "How many GOPs to encode before inserting an IDR. 0 disables periodic IDRs. -1 keeps ALVR's default of 0."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub hevc_gops_per_idr: i64,
     #[schema(strings(
         display_name = "Intra period",
         help = "H.264 and AV1 intra period in frames. 0 leaves intra frames to the GOP setting. -1 does not change the driver value."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub intra_period: i64,
     #[schema(strings(
         display_name = "Max reference frames",
         help = "-1 keeps ALVR's default of 0. Raising this can improve quality and increase latency."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub max_ref_frames: i64,
     #[schema(strings(
         display_name = "Intra refresh size",
         help = "H.264 macroblocks or HEVC 64x64 CTBs refreshed per slot. -1 leaves the usage default. AV1 uses the stripes setting."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub intra_refresh_size: i64,
     #[schema(strings(
         display_name = "Slices / tiles per frame",
         help = "H.264 and HEVC slices, or AV1 tiles. -1 or 1 sends one packet per frame. Above 1, AMD encodes that many slices. GPUs that support slice output send each slice while the rest of the frame is still encoding. Others packetize the slices once the frame is finished. The headset assembles them before decode. AV1 tiles stay in one packet."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub slices_per_frame: i64,
     #[schema(strings(
         display_name = "H.264 header spacing",
         help = "Frames between SPS/PPS insertions, 0-1000. -1 leaves the usage default."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub header_insertion_spacing: i64,
     #[schema(strings(
         display_name = "HEVC/AV1 header insertion",
         help = "When to insert VPS/SPS/PPS or the AV1 sequence header."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub header_insertion_mode: AmfHeaderInsertion,
     #[schema(strings(
         display_name = "B-frame pattern",
         help = "H.264 and AV1 B-frame count. -1 keeps ALVR's default of 0. B frames add latency and many headsets decode them poorly."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub b_pic_pattern: i64,
     #[schema(strings(
         display_name = "B-frame delta QP",
         help = "H.264 only. -1 leaves the usage default."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub b_pic_delta_qp: i64,
     #[schema(strings(
         display_name = "Reference B-frame delta QP",
         help = "H.264 only. -1 leaves the usage default."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub ref_b_pic_delta_qp: i64,
     #[schema(strings(
         display_name = "Max consecutive B frames",
         help = "H.264 and AV1. -1 leaves the driver default."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub max_consecutive_b_frames: i64,
     #[schema(strings(display_name = "B frames as references", help = "H.264 only."))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub b_reference: AmfToggle,
     #[schema(strings(
         display_name = "Max long-term references",
         help = "Maximum number of LTR frames. -1 leaves the usage default, usually 0."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub max_ltr_frames: i64,
     #[schema(strings(display_name = "LTR mode"))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub ltr_mode: AmfLtrMode,
     #[schema(strings(
         display_name = "Profile level",
         help = "Raw AMF level for the active codec. -1 picks the highest level both the GPU and the Pico 4 Enterprise decoder (6.1) support, and leaves AV1 alone. Each stream's bitrate is held to what the level allows. H.264 uses 42 for 4.2. HEVC uses 120 for 4.0, 123 for 4.1, 150 for 5.0, 186 for 6.2. AV1 uses 0 for level 2.0 through 23 for level 7.3."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub profile_level: i64,
     #[schema(strings(display_name = "HEVC tier"))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub hevc_tier: AmfHevcTier,
     #[schema(strings(
         display_name = "Input queue size",
         help = "HEVC and AV1 encoder input queue. -1 leaves the default of 16. Lower values can reduce latency."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub input_queue_size: i64,
     #[schema(strings(
         display_name = "Encoder instance",
         help = "Hardware encoder instance index. -1 leaves the driver choice."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub encoder_instance: i64,
     #[schema(strings(
         display_name = "Max temporal layers",
         help = "SVC temporal layers the encoder may use. Values above 1 can break headset decoders. -1 leaves the default of 1."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub max_temporal_layers: i64,
     #[schema(strings(
         display_name = "Temporal layers",
         help = "Active temporal layer count. Values above 1 can break headset decoders. -1 leaves the default of 1."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub num_temporal_layers: i64,
     #[schema(strings(
         display_name = "Deblocking filter",
         help = "On enables the in-loop deblocking filter. Default leaves the usage preset."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub deblocking: AmfToggle,
     #[schema(strings(
         display_name = "Enforce HRD",
         help = "On makes the encoder obey the hypothetical reference decoder buffer model."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub enforce_hrd: AmfToggle,
     #[schema(strings(
         display_name = "Skip frames",
         help = "Lets rate control skip frames when the bitrate budget is exhausted. Skipping frames is usually wrong for VR."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub skip_frame: AmfToggle,
     #[schema(strings(
         display_name = "Low latency mode",
         help = "H.264 and HEVC internal low-latency mode."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub low_latency_mode: AmfToggle,
     #[schema(strings(
         display_name = "Half-pixel motion",
         help = "H.264 and HEVC half-pixel motion estimation."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub half_pixel: AmfToggle,
     #[schema(strings(
         display_name = "Quarter-pixel motion",
         help = "H.264 and HEVC quarter-pixel motion estimation."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub quarter_pixel: AmfToggle,
     #[schema(strings(display_name = "Adaptive mini GOP", help = "H.264 and AV1."))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub adaptive_mini_gop: AmfToggle,
     #[schema(strings(
         display_name = "SmartAccess Video",
         help = "Enables AMD SmartAccess Video on systems that support it."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub smart_access_video: AmfToggle,
     #[schema(strings(
         display_name = "Multi VCN encode",
         help = "HEVC and AV1 only. Lets the driver split encode work across video-core instances. Default leaves the driver setting."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub multi_hw_instance: AmfToggle,
 }
 
@@ -617,52 +617,52 @@ pub struct AmfPreAnalysisOptions {
         display_name = "Lookahead depth",
         help = "Frames of lookahead. 0 disables lookahead. Larger values add latency. -1 leaves the default of 0."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub lookahead_depth: i64,
     #[schema(strings(display_name = "Scene change detection"))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub scene_change_detection: AmfToggle,
     #[schema(strings(display_name = "Scene change sensitivity"))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub scene_change_sensitivity: AmfLevel,
     #[schema(strings(display_name = "Static scene detection"))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub static_scene_detection: AmfToggle,
     #[schema(strings(display_name = "Static scene sensitivity"))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub static_scene_sensitivity: AmfLevel,
     #[schema(strings(display_name = "Frame SAD"))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub frame_sad: AmfToggle,
     #[schema(strings(display_name = "Activity calculation"))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub activity_type: AmfActivity,
     #[schema(strings(display_name = "Automatic long-term references"))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub ltr: AmfToggle,
     #[schema(strings(display_name = "Perceptual AQ"))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub paq_mode: AmfPaqMode,
     #[schema(strings(display_name = "Temporal AQ"))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub taq_mode: AmfTaqMode,
     #[schema(strings(display_name = "High-motion boost mode"))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub high_motion_quality_boost_mode: AmfHmqbMode,
     #[schema(strings(display_name = "CAQ strength"))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub caq_strength: AmfLevel,
     #[schema(strings(
         display_name = "QP after scene change",
         help = "Base QP used on the frame after a scene change, 0-51. -1 lets pre-analysis choose."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub initial_qp_after_scene_change: i64,
     #[schema(strings(
         display_name = "Max QP before skip",
         help = "Static scenes insert a skip only when the previous frame's average QP is at or below this value, 0-51. -1 leaves the default of 35."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub max_qp_before_force_skip: i64,
 }
 
@@ -670,109 +670,109 @@ pub struct AmfPreAnalysisOptions {
 #[schema(collapsible)]
 pub struct AmfAv1Options {
     #[schema(strings(display_name = "Encoding latency mode"))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub latency_mode: AmfAv1Latency,
     #[schema(strings(
         display_name = "CDEF",
         help = "Constrained directional enhancement filter. Default leaves the usage preset. Off disables it, On uses the encoder default strength."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub cdef: AmfToggle,
     #[schema(strings(
         display_name = "AQ mode",
         help = "Default follows the shared VBAQ/CAQ switch. None and CAQ override that switch."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub aq_mode: AmfPaqMode,
     #[schema(strings(display_name = "Screen content tools"))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub screen_content_tools: AmfToggle,
     #[schema(strings(
         display_name = "Palette mode",
         help = "Used only when screen content tools are enabled."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub palette_mode: AmfToggle,
     #[schema(strings(
         display_name = "Force integer motion vectors",
         help = "Used only when screen content tools are enabled."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub force_integer_mv: AmfToggle,
     #[schema(strings(display_name = "Error resilient mode"))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub error_resilient_mode: AmfToggle,
     #[schema(strings(display_name = "CDF update"))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub cdf_update: AmfToggle,
     #[schema(strings(display_name = "CDF frame-end update"))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub cdf_frame_end_update: AmfToggle,
     #[schema(strings(display_name = "Alignment"))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub alignment: AmfAv1Alignment,
     #[schema(strings(display_name = "Intra refresh"))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub intra_refresh_mode: AmfAv1IntraRefresh,
     #[schema(strings(
         display_name = "Intra refresh stripes",
         help = "Stripe count while intra refresh is enabled. -1 leaves the driver value."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub intra_refresh_stripes: i64,
     #[schema(strings(
         display_name = "Min Q index (intra)",
         help = "Range 1-255. -1 leaves the usage default."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub min_q_index_intra: i64,
     #[schema(strings(
         display_name = "Max Q index (intra)",
         help = "Range 1-255. -1 leaves the usage default."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub max_q_index_intra: i64,
     #[schema(strings(
         display_name = "Min Q index (inter)",
         help = "Range 1-255. -1 leaves the usage default."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub min_q_index_inter: i64,
     #[schema(strings(
         display_name = "Max Q index (inter)",
         help = "Range 1-255. -1 leaves the usage default."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub max_q_index_inter: i64,
     #[schema(strings(
         display_name = "Q index (intra)",
         help = "Constant-quality intra Q index, 1-255. -1 leaves the usage default."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub q_index_intra: i64,
     #[schema(strings(
         display_name = "Q index (inter)",
         help = "Constant-quality inter Q index, 1-255. -1 leaves the usage default."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub q_index_inter: i64,
     #[schema(strings(
         display_name = "Min Q index (B)",
         help = "Range 1-255. Used by AV1 B frames on newer AMD hardware. -1 leaves the usage default."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub min_q_index_inter_b: i64,
     #[schema(strings(
         display_name = "Max Q index (B)",
         help = "Range 1-255. -1 leaves the usage default."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub max_q_index_inter_b: i64,
     #[schema(strings(
         display_name = "Q index (B)",
         help = "Constant-quality B-frame Q index, 1-255. B frames add latency. -1 leaves the usage default."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub q_index_inter_b: i64,
 }
 
@@ -785,16 +785,16 @@ pub struct AmfConfig {
             help = r#"Enables high motion quality boost mode.
 Allows the encoder to perform pre-analysis the motion of the video and use the information for better encoding"#
         ),
-        flag = "steamvr-restart"
+        flag = "stream-restart"
     )]
     pub enable_hmqb: bool,
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub use_preproc: bool,
     #[schema(gui(slider(min = 0, max = 10)))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub preproc_sigma: u32,
     #[schema(gui(slider(min = 0, max = 10)))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub preproc_tor: u32,
     #[schema(
         strings(
@@ -802,67 +802,67 @@ Allows the encoder to perform pre-analysis the motion of the video and use the i
             help = r#"Enables pre-analysis during encoding. This will likely result in reduced performance, but may increase quality.
 Does not work with the "Reduce color banding" option, requires enabling "Use preproc""#
         ),
-        flag = "steamvr-restart"
+        flag = "stream-restart"
     )]
     pub enable_pre_analysis: bool,
     #[schema(strings(
         display_name = "Enable adaptive filter",
         help = "Turns on the pre-processor adaptive filter while \"Use preproc\" is enabled. Strength and sensitivity apply to that filter."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub enable_adaptive_filter: bool,
     #[schema(strings(
         display_name = "Center bitrate priority",
         help = "Gives the center of each eye more of the bitrate and the edges less. On for H.264+ and H.265+. The map follows the foveation center, and on a foveated frame it covers the sharp packed center."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub center_bitrate_priority: bool,
     #[schema(strings(
         display_name = "H.264+ bitrate",
         help = "Megabits per second per eye while H.264+ is selected. Each stream is held to the lowest of the H.264 level's limit, the GPU's limit and the Pico 4 Enterprise decoder's 220 Mbps."
     ))]
     #[schema(gui(slider(min = 10, max = 220, step = 10)))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub h264_plus_mbps: i64,
     #[schema(strings(
         display_name = "H.265+ bitrate",
         help = "Megabits per second per eye while H.265+ is selected. Each stream is held to the lowest of the HEVC level's limit, the GPU's limit and the Pico 4 Enterprise decoder's 160 Mbps."
     ))]
     #[schema(gui(slider(min = 10, max = 160, step = 10)))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub hevc_plus_mbps: i64,
     #[schema(strings(
         display_name = "Usage",
         help = "Baseline encoder preset. Ultra low latency matches ALVR's previous behavior. Options below still override the preset."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub usage: AmfUsage,
     #[schema(strings(
         display_name = "Quality preset",
         help = "Default keeps the shared encoder quality preset. High quality is slower than Quality."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub quality_preset: AmfQualityPreset,
     #[schema(strings(
         display_name = "Rate control method",
         help = "Default uses the shared CBR/VBR setting. Constant QP uses the QP values in Encoder options."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub rate_control_method: AmfRateControlMethod,
     #[schema(strings(
         display_name = "Encoder options",
         help = "Static AMF encoder overrides. Numeric values are ignored when set to -1, which keeps ALVR's current behavior or the driver default. On/off options use Default, Off, and On."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub encoder: AmfEncoderOptions,
     #[schema(strings(
         display_name = "Pre-analysis options",
         help = "Applied to the encoder pre-analysis module. These have an effect when pre-analysis is enabled."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub pre_analysis_options: AmfPreAnalysisOptions,
     #[schema(strings(display_name = "AV1 options"))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub av1: AmfAv1Options,
 }
 
@@ -873,11 +873,11 @@ pub struct SoftwareEncodingConfig {
         display_name = "Force software encoding",
         help = "Forces the encoder to use CPU instead of GPU"
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub force_software_encoding: bool,
 
     #[schema(strings(display_name = "Encoder thread count"))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub thread_count: u32,
 }
 
@@ -888,28 +888,28 @@ pub struct HDRConfig {
         display_name = "Enable HDR",
         help = "If the client has no preference, enables compositing VR layers to an RGBA float16 framebuffer, and doing sRGB/YUV conversions in shader code."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub enable: Option<bool>,
 
     #[schema(strings(
         display_name = "Force HDR sRGB Correction",
         help = "Forces sRGB correction on all composited SteamVR layers. Useful if an HDR-injected game is too dark."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub force_hdr_srgb_correction: bool,
 
     #[schema(strings(
         display_name = "Clamp HDR extended range",
         help = "Clamps HDR extended range to 0.0~1.0, useful if you only want HDR to reduce banding."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub clamp_hdr_extended_range: bool,
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
 #[schema(collapsible)]
 pub struct EncoderConfig {
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     #[schema(strings(
         display_name = "Quality preset",
         help = "Controls overall quality preset of the encoder. Works only on Windows AMD AMF, Linux VAAPI (AMD/Intel)."
@@ -921,59 +921,59 @@ pub struct EncoderConfig {
             display_name = "Enable VBAQ/CAQ",
             help = "Enables Variance Based Adaptive Quantization on h264 and HEVC, and Content Adaptive Quantization on AV1"
         ),
-        flag = "steamvr-restart"
+        flag = "stream-restart"
     )]
     pub enable_vbaq: bool,
 
     #[cfg_attr(not(target_os = "windows"), schema(flag = "hidden"))]
     #[schema(strings(help = r#"CBR: Constant BitRate mode. This is recommended.
 VBR: Variable BitRate mode. Not commended because it may throw off the adaptive bitrate algorithm. This is only supported on Windows and only with AMD/Nvidia GPUs"#))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub rate_control_mode: RateControlMode,
 
     #[schema(strings(
         display_name = "h264: Profile",
         help = "Whenever possible, attempts to use this profile. May increase compatibility with varying mobile devices. Only has an effect for h264. Doesn't affect NVENC on Windows."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub h264_profile: H264Profile,
 
     #[schema(strings(help = r#"CAVLC algorithm is recommended.
 CABAC produces better compression but it's significantly slower and may lead to runaway latency"#))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub entropy_coding: EntropyCoding,
 
     #[schema(strings(
         help = r#"In CBR mode, this makes sure the bitrate does not fall below the assigned value. This is mostly useful for debugging."#
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub filler_data: bool,
 
     #[schema(strings(
         display_name = "10-bit encoding",
         help = "Sets the encoder to use 10 bits per channel instead of 8, if the client has no preference. Does not work on Linux with Nvidia"
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub use_10bit: Option<bool>,
 
     #[schema(strings(
         display_name = "Encoding Gamma",
         help = "To prioritize darker pixels at the expense of potentially additional banding in midtones, set to 2.2. To allow the encoder to decide priority on its own, set to 1.0."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub encoding_gamma: Option<f32>,
 
     #[schema(strings(display_name = "HDR"))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub hdr: HDRConfig,
 
     #[schema(strings(display_name = "NVENC"))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub nvenc: NvencConfig,
 
     #[cfg_attr(not(target_os = "windows"), schema(flag = "hidden"))]
     #[schema(strings(display_name = "AMF"))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub amf: AmfConfig,
 
     #[schema(strings(display_name = "Software (CPU) encoding"))]
@@ -983,7 +983,7 @@ CABAC produces better compression but it's significantly slower and may lead to 
         display_name = "PyroWave chroma",
         help = "4:2:0 sends color at half resolution on each axis. 4:4:4 sends full-resolution color, which keeps colored edges and small colored text sharp, but costs bits and client decode time."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub pyrowave_chroma: PyrowaveChroma,
 }
 
@@ -1110,7 +1110,7 @@ pub struct BitrateConfig {
         help = "When this is enabled, an IDR frame is requested after the bitrate is changed.
 This has an effect only on AMD GPUs."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub image_corruption_fix: bool,
 }
 
@@ -1148,7 +1148,7 @@ pub struct FoveatedEncodingConfig {
         help = "Width and height, in X/Y order"
     ))]
     #[schema(gui(slider(min = 0.0, max = 1.0, step = 0.01)))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub center_size: [f32; 2],
 
     #[schema(strings(
@@ -1156,12 +1156,12 @@ pub struct FoveatedEncodingConfig {
         help = "Horizontal and vertical shift, in X/Y order. Used for fixed foveated encoding and when eye tracking is unavailable. Eye-tracking centers replace this shift rather than adding to it."
     ))]
     #[schema(gui(slider(min = -1.0, max = 1.0, step = 0.01)))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub center_shift: [f32; 2],
 
     #[schema(strings(help = "Horizontal and vertical compression ratios, in X/Y order"))]
     #[schema(gui(slider(min = 1.0, max = 10.0, step = 1.0)))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub edge_ratio: [f32; 2],
 }
 
@@ -1426,7 +1426,7 @@ pub struct VideoConfig {
     #[schema(strings(
         help = "HEVC may provide better visual fidelity at the cost of increased encoder latency"
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub preferred_codec: CodecType,
 
     #[schema(strings(
@@ -1434,13 +1434,13 @@ pub struct VideoConfig {
 If you want to reduce the amount of pixelation on the edges, increase the center region width and height.
 For eye-tracked foveation, enable Headset > Face tracking > Sink > Eye-tracked foveated encoding."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub foveated_encoding: Switch<FoveatedEncodingConfig>,
 
     #[schema(strings(
-        help = "Brightness, contrast, saturation, gamma, sharpening, and the red, green, and blue channel gains apply on the next frame. Turning color correction on or off restarts SteamVR, because that adds or removes the correction pass."
+        help = "Brightness, contrast, saturation, gamma, sharpening, and the red, green, and blue channel gains apply on the next frame. Turning color correction on or off rebuilds the composition pass. SteamVR stays open."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub color_correction: Switch<ColorCorrectionConfig>,
 
     #[schema(
@@ -1463,7 +1463,7 @@ For eye-tracked foveation, enable Headset > Face tracking > Sink > Eye-tracked f
     #[schema(flag = "real-time")]
     pub enforce_server_frame_pacing: bool,
 
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub encoder_config: EncoderConfig,
 
     #[schema(strings(
@@ -1520,7 +1520,7 @@ For eye-tracked foveation, enable Headset > Face tracking > Sink > Eye-tracked f
         display_name = "Foveal 4:4:4 inset",
         help = "Sends a square from the center of each eye a second time as PyroWave 4:4:4 and draws it over the H.264 picture, for full-resolution color where you look. Needs foveated encoding and H.264/HEVC. A frame is only shown together with its inset: while the inset is late the previous frame stays on screen, and a frame whose inset was lost is skipped. Only when no inset has decoded for half a second are frames shown without one."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub foveal_chroma_inset: Switch<FovealChromaInsetConfig>,
 }
 
@@ -1531,11 +1531,11 @@ pub struct FovealChromaInsetConfig {
         help = "Side of the square per eye, in encoded pixels. Clamped to the sharp center of the foveated frame and rounded down to an even size."
     ))]
     #[schema(gui(slider(min = 128, max = 1024, step = 32)), suffix = "px")]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub size: u32,
 
     #[schema(gui(slider(min = 20, max = 600, step = 10)), suffix = "Mbps")]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub bitrate_mbps: u32,
 
     #[schema(strings(
@@ -1698,7 +1698,7 @@ pub struct FaceTrackingSinkConfig {
         display_name = "Eye-tracked foveated encoding",
         help = "Use the selected eye tracking input to move the foveation center. Requires Video > Foveated encoding to be enabled. Turn this off to keep fixed foveated encoding."
     ))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub eye_tracked_foveated_encoding: bool,
 }
 
@@ -1950,7 +1950,7 @@ pub struct HapticsConfig {
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
 pub struct HandSkeletonConfig {
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     #[schema(strings(
         display_name = "SteamVR input 2.0",
         help = r"Enabling this will use separate tracker objects with the full skeletal tracking level when hand tracking is detected. This is required for VRChat hand tracking."
@@ -1971,7 +1971,7 @@ pub struct ControllersConfig {
     #[schema(flag = "real-time")]
     pub tracked: bool,
 
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     #[schema(strings(
         help = "Enabling this passes skeletal hand data (finger tracking) to SteamVR."
     ))]
@@ -2058,7 +2058,7 @@ pub enum RecenteringMode {
 pub struct MultimodalTracking {
     pub enabled: bool,
 
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     #[schema(strings(
         display_name = "Map non-held controllers to SteamVR trackers",
         help = "Non-held controllers are mapped to left and right feet.
@@ -2104,17 +2104,17 @@ This is mainly for Quest headsets, mileage may vary on other devices."#
 
     pub face_tracking: Switch<FaceTrackingConfig>,
 
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     #[schema(strings(
         help = r"Track hand skeleton while holding controllers. This will reduce hand tracking frequency to 30Hz.
 Because of runtime limitations, this option is ignored when body tracking is active."
     ))]
     pub multimodal_tracking: Switch<MultimodalTracking>,
 
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub body_tracking: Switch<BodyTrackingConfig>,
 
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     #[schema(strings(display_name = "VMC"))]
     pub vmc: Switch<VMCConfig>,
 
@@ -2258,7 +2258,7 @@ This could happen on TCP. A IDR frame is requested in this case."#
     pub statistics_history_size: usize,
 
     #[schema(strings(display_name = "Minimum IDR interval"))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     #[schema(gui(slider(min = 5, max = 1000, step = 5)), suffix = "ms")]
     pub minimum_idr_interval_ms: u64,
 
@@ -2302,7 +2302,7 @@ pub struct LoggingConfig {
     pub show_notification_tip: bool,
 
     #[schema(strings(help = "This applies only to certain error or warning messages."))]
-    #[schema(flag = "steamvr-restart")]
+    #[schema(flag = "stream-restart")]
     pub prefer_backtrace: bool,
 
     #[schema(flag = "real-time")]

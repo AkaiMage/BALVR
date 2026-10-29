@@ -362,9 +362,9 @@ pub fn align_foveation_center_shift(center_shift: f32, edge_size: f32, edge_rati
     aligned.clamp(-1.0 + step, 1.0 - step)
 }
 
-// Compute a hash over all steamvr-restart settings and client-negotiated values.
-// The small SteamvrHmdInitConfig carries the negotiated resolution/fps; everything else comes from
-// Settings directly, using the same derivation as the old full SteamvrHmdInitConfig did.
+// SteamVR has to restart for these: the headset's render target, the GPU the D3D device was
+// created on, and the OpenVR devices registered once at driver start. The refresh rate is absent
+// on purpose. It is applied on every connect.
 pub fn compute_restart_settings_hash(
     steamvr_hmd_init_config: &SteamvrHmdInitConfig,
     settings: &Settings,
@@ -413,35 +413,6 @@ pub fn compute_restart_settings_hash(
         .map(|c| c.sources.meta.prefer_full_body)
         .unwrap_or(false);
 
-    let mut foveation_eye_tracking = false;
-    let mut foveation_center_size_x = 0.0_f32;
-    let mut foveation_center_size_y = 0.0_f32;
-    let mut foveation_center_shift_x = 0.0_f32;
-    let mut foveation_center_shift_y = 0.0_f32;
-    let mut foveation_edge_ratio_x = 0.0_f32;
-    let mut foveation_edge_ratio_y = 0.0_f32;
-    let enable_foveated_encoding =
-        if let Switch::Enabled(config) = &settings.video.foveated_encoding {
-            foveation_eye_tracking = settings
-                .headset
-                .face_tracking
-                .as_option()
-                .is_some_and(|config| config.sink.eye_tracked_foveated_encoding);
-            [foveation_center_size_x, foveation_center_size_y] = config.center_size;
-            [foveation_center_shift_x, foveation_center_shift_y] = config.center_shift;
-            [foveation_edge_ratio_x, foveation_edge_ratio_y] = config.edge_ratio;
-            true
-        } else {
-            false
-        };
-
-    // Slider values are uploaded every frame. Only the on/off switch changes the pass chain.
-    let enable_color_correction = settings.video.color_correction.enabled();
-
-    let nvenc = &settings.video.encoder_config.nvenc;
-    let amf = &settings.video.encoder_config.amf;
-    let hdr = &settings.video.encoder_config.hdr;
-    let enc = &settings.video.encoder_config;
     let dbg = &settings.extra.logging.debug_groups;
 
     let mut h = DefaultHasher::new();
@@ -456,11 +427,84 @@ pub fn compute_restart_settings_hash(
     steamvr_hmd_init_config
         .target_eye_resolution_height
         .hash(&mut h);
-    // Pre-init settings fields (read directly from settings)
     settings.video.adapter_index.hash(&mut h);
     settings.headset.tracking_ref_only.hash(&mut h);
     settings.headset.enable_vive_tracker_proxy.hash(&mut h);
-    // Encoder / codec
+    // Controllers
+    controllers_enabled.hash(&mut h);
+    controller_is_tracker.hash(&mut h);
+    controller_profile.hash(&mut h);
+    use_separate_hand_trackers.hash(&mut h);
+    // Body tracking
+    body_tracking_vive_enabled.hash(&mut h);
+    body_tracking_has_legs.hash(&mut h);
+    // Debug groups. The filter copies these once at startup, so they still restart SteamVR.
+    dbg.server_impl.hash(&mut h);
+    dbg.client_impl.hash(&mut h);
+    dbg.server_core.hash(&mut h);
+    dbg.client_core.hash(&mut h);
+    dbg.connection.hash(&mut h);
+    dbg.sockets.hash(&mut h);
+    dbg.server_gfx.hash(&mut h);
+    dbg.client_gfx.hash(&mut h);
+    dbg.encoder.hash(&mut h);
+    dbg.decoder.hash(&mut h);
+
+    h.finish()
+}
+
+struct FoveationHash {
+    enabled: bool,
+    eye_tracking: bool,
+    center_size: [f32; 2],
+    center_shift: [f32; 2],
+    edge_ratio: [f32; 2],
+}
+
+fn foveation_hash(settings: &Settings) -> FoveationHash {
+    if let Switch::Enabled(config) = &settings.video.foveated_encoding {
+        FoveationHash {
+            enabled: true,
+            eye_tracking: settings
+                .headset
+                .face_tracking
+                .as_option()
+                .is_some_and(|config| config.sink.eye_tracked_foveated_encoding),
+            center_size: config.center_size,
+            center_shift: config.center_shift,
+            edge_ratio: config.edge_ratio,
+        }
+    } else {
+        FoveationHash {
+            enabled: false,
+            eye_tracking: false,
+            center_size: [0.0, 0.0],
+            center_shift: [0.0, 0.0],
+            edge_ratio: [0.0, 0.0],
+        }
+    }
+}
+
+fn hash_foveation(foveation: &FoveationHash, hasher: &mut DefaultHasher) {
+    foveation.enabled.hash(hasher);
+    foveation.eye_tracking.hash(hasher);
+    foveation.center_size[0].to_bits().hash(hasher);
+    foveation.center_size[1].to_bits().hash(hasher);
+    foveation.center_shift[0].to_bits().hash(hasher);
+    foveation.center_shift[1].to_bits().hash(hasher);
+    foveation.edge_ratio[0].to_bits().hash(hasher);
+    foveation.edge_ratio[1].to_bits().hash(hasher);
+}
+
+/// Encoder and picture settings. Changing these rebuilds the encoder. It does not restart SteamVR.
+pub fn compute_stream_settings_hash(settings: &Settings) -> u64 {
+    let nvenc = &settings.video.encoder_config.nvenc;
+    let amf = &settings.video.encoder_config.amf;
+    let hdr = &settings.video.encoder_config.hdr;
+    let enc = &settings.video.encoder_config;
+    let foveation = foveation_hash(settings);
+
+    let mut h = DefaultHasher::new();
     (settings.video.preferred_codec as u8).hash(&mut h);
     (enc.h264_profile as u32).hash(&mut h);
     (enc.rate_control_mode as u32).hash(&mut h);
@@ -479,13 +523,10 @@ pub fn compute_restart_settings_hash(
         .as_option()
         .map(|config| (config.size, config.bitrate_mbps))
         .hash(&mut h);
-    // HDR
     hdr.enable.hash(&mut h);
     hdr.force_hdr_srgb_correction.hash(&mut h);
     hdr.clamp_hdr_extended_range.hash(&mut h);
-    // AMF
     amf.hash(&mut h);
-    // NVENC
     (nvenc.quality_preset as u32).hash(&mut h);
     (nvenc.tuning_preset as u32).hash(&mut h);
     (nvenc.multi_pass as u32).hash(&mut h);
@@ -504,40 +545,53 @@ pub fn compute_restart_settings_hash(
     nvenc.rc_max_bitrate.hash(&mut h);
     nvenc.rc_average_bitrate.hash(&mut h);
     nvenc.enable_weighted_prediction.hash(&mut h);
-    // Foveated encoding
-    enable_foveated_encoding.hash(&mut h);
-    foveation_eye_tracking.hash(&mut h);
-    foveation_center_size_x.to_bits().hash(&mut h);
-    foveation_center_size_y.to_bits().hash(&mut h);
-    foveation_center_shift_x.to_bits().hash(&mut h);
-    foveation_center_shift_y.to_bits().hash(&mut h);
-    foveation_edge_ratio_x.to_bits().hash(&mut h);
-    foveation_edge_ratio_y.to_bits().hash(&mut h);
-    // Color correction. Slider values stay out of this hash; the renderer reads them every frame.
-    enable_color_correction.hash(&mut h);
-    // Controllers
-    controllers_enabled.hash(&mut h);
-    controller_is_tracker.hash(&mut h);
-    controller_profile.hash(&mut h);
-    use_separate_hand_trackers.hash(&mut h);
-    // Body tracking
-    body_tracking_vive_enabled.hash(&mut h);
-    body_tracking_has_legs.hash(&mut h);
-    // Misc
+    hash_foveation(&foveation, &mut h);
+    // Slider values stay out. Only the on/off switch changes the correction pass.
+    settings.video.color_correction.enabled().hash(&mut h);
     settings.connection.minimum_idr_interval_ms.hash(&mut h);
     settings.video.bitrate.image_corruption_fix.hash(&mut h);
-    // Debug groups
-    dbg.server_impl.hash(&mut h);
-    dbg.client_impl.hash(&mut h);
-    dbg.server_core.hash(&mut h);
-    dbg.client_core.hash(&mut h);
-    dbg.connection.hash(&mut h);
-    dbg.sockets.hash(&mut h);
-    dbg.server_gfx.hash(&mut h);
-    dbg.client_gfx.hash(&mut h);
-    dbg.encoder.hash(&mut h);
-    dbg.decoder.hash(&mut h);
+    h.finish()
+}
 
+/// Codec, foveation, HDR, and 10-bit. The decoder is set up for these at connect time, so a change
+/// reconnects the headset. Encoder knobs (presets, QP, GOP, rate control) stay out.
+pub fn compute_bitstream_contract_hash(settings: &Settings) -> u64 {
+    let enc = &settings.video.encoder_config;
+    let foveation = foveation_hash(settings);
+    let mut h = DefaultHasher::new();
+    (settings.video.preferred_codec as u8).hash(&mut h);
+    (enc.h264_profile as u32).hash(&mut h);
+    enc.use_10bit.hash(&mut h);
+    enc.encoding_gamma.map(f32::to_bits).hash(&mut h);
+    enc.hdr.enable.hash(&mut h);
+    hash_foveation(&foveation, &mut h);
+    settings
+        .video
+        .foveal_chroma_inset
+        .as_option()
+        .map(|config| config.size)
+        .hash(&mut h);
+    h.finish()
+}
+
+/// Resolution, HDR, 10-bit, color-correction enable, and foveation. These change the composition
+/// target, so the frame renderer has to be built again. Color-correction sliders are not included.
+pub fn compute_frame_pipeline_hash(
+    render_width: u32,
+    render_height: u32,
+    enable_hdr: bool,
+    use_10bit: bool,
+    enable_color_correction: bool,
+    settings: &Settings,
+) -> u64 {
+    let foveation = foveation_hash(settings);
+    let mut h = DefaultHasher::new();
+    render_width.hash(&mut h);
+    render_height.hash(&mut h);
+    enable_hdr.hash(&mut h);
+    use_10bit.hash(&mut h);
+    enable_color_correction.hash(&mut h);
+    hash_foveation(&foveation, &mut h);
     h.finish()
 }
 
@@ -545,7 +599,8 @@ pub fn compute_restart_settings_hash(
 mod tests {
     use super::{
         VIDEO_WRITE_HISTORY_CAPACITY, VideoWriteReport, closest_refresh_rate,
-        compute_restart_settings_hash,
+        compute_bitstream_contract_hash, compute_restart_settings_hash,
+        compute_stream_settings_hash,
     };
     use alvr_session::{
         PerformanceLevel, SessionConfig, SteamvrHmdInitConfig, settings_schema::Switch,
@@ -583,6 +638,73 @@ mod tests {
         let mut wider = init;
         wider.eye_resolution_width += 32;
         assert_ne!(compute_restart_settings_hash(&wider, &settings), base_hash);
+    }
+
+    #[test]
+    fn encoder_preset_changes_the_stream_hash_and_not_the_steamvr_hash() {
+        let settings = SessionConfig::default().to_settings();
+        let init = SteamvrHmdInitConfig::default();
+        let steamvr_hash = compute_restart_settings_hash(&init, &settings);
+        let stream_hash = compute_stream_settings_hash(&settings);
+        let contract_hash = compute_bitstream_contract_hash(&settings);
+
+        let mut preset = settings.clone();
+        preset.video.encoder_config.nvenc.quality_preset =
+            alvr_session::EncoderQualityPresetNvidia::P7;
+        assert_eq!(compute_restart_settings_hash(&init, &preset), steamvr_hash);
+        assert_ne!(compute_stream_settings_hash(&preset), stream_hash);
+        // A preset does not change the picture the decoder was set up for.
+        assert_eq!(compute_bitstream_contract_hash(&preset), contract_hash);
+
+        let mut codec = settings;
+        codec.video.preferred_codec = alvr_session::CodecType::Hevc;
+        assert_eq!(compute_restart_settings_hash(&init, &codec), steamvr_hash);
+        assert_ne!(compute_stream_settings_hash(&codec), stream_hash);
+        assert_ne!(compute_bitstream_contract_hash(&codec), contract_hash);
+    }
+
+    #[test]
+    fn transport_step_switches_without_a_second_stream() {
+        use super::{TransportStep, transport_step};
+
+        // USB is ready while Wi-Fi is streaming: drop Wi-Fi, then the next pass connects wired.
+        assert_eq!(
+            transport_step(true, true, false, true, true),
+            TransportStep::DisconnectCurrent
+        );
+        // USB dropped, or the wired switch was turned off, while the cable stream is up.
+        assert_eq!(
+            transport_step(true, false, true, false, true),
+            TransportStep::DisconnectCurrent
+        );
+        assert_eq!(
+            transport_step(false, false, true, false, true),
+            TransportStep::DisconnectCurrent
+        );
+        // Already on the cable, and the cable is still there. Do not open Wi-Fi beside it.
+        assert_eq!(
+            transport_step(true, true, true, false, true),
+            TransportStep::Wait
+        );
+        // Disconnect is still finishing. Do not start another handshake yet.
+        assert_eq!(
+            transport_step(true, true, false, false, true),
+            TransportStep::Wait
+        );
+        // Nothing is connected. Prefer the cable when it is ready, otherwise look for Wi-Fi
+        // even if the wired entry is enabled and the headset is unplugged.
+        assert_eq!(
+            transport_step(true, true, false, false, false),
+            TransportStep::ConnectWired
+        );
+        assert_eq!(
+            transport_step(true, false, false, false, false),
+            TransportStep::ConnectWireless
+        );
+        assert_eq!(
+            transport_step(false, false, false, false, false),
+            TransportStep::ConnectWireless
+        );
     }
 
     #[test]
@@ -676,6 +798,38 @@ mod tests {
 }
 
 // Alternate connection trials with manual IPs and clients discovered on the local network
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransportStep {
+    /// Drop the stream that is up so the next pass can connect the other way.
+    DisconnectCurrent,
+    /// A connection is in progress, or the stream that is up is already the one we want.
+    Wait,
+    ConnectWired,
+    ConnectWireless,
+}
+
+/// Wired is ADB on localhost (always TCP). Wireless uses the configured stream protocol.
+/// Switching replaces the sockets and leaves the encoder and SteamVR running.
+fn transport_step(
+    wired_enabled: bool,
+    wired_ready: bool,
+    wired_streaming: bool,
+    other_streaming: bool,
+    any_busy: bool,
+) -> TransportStep {
+    if wired_enabled && wired_ready && other_streaming {
+        TransportStep::DisconnectCurrent
+    } else if wired_streaming && (!wired_enabled || !wired_ready) {
+        TransportStep::DisconnectCurrent
+    } else if any_busy {
+        TransportStep::Wait
+    } else if wired_enabled && wired_ready {
+        TransportStep::ConnectWired
+    } else {
+        TransportStep::ConnectWireless
+    }
+}
+
 pub fn handshake_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<LifecycleState>>) {
     dbg_connection!("handshake_loop: Begin");
 
@@ -690,18 +844,34 @@ pub fn handshake_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
     let mut wired_connection = None;
 
     while *lifecycle_state.read() != LifecycleState::ShuttingDown {
+        let (wired_enabled, wired_streaming, other_streaming, any_busy) = {
+            let session = SESSION_MANAGER.read();
+            let mut wired_enabled = false;
+            let mut wired_streaming = false;
+            let mut other_streaming = false;
+            let mut any_busy = false;
+            for (hostname, info) in session.client_list() {
+                let wired = hostname.as_str() == WIRED_CLIENT_HOSTNAME;
+                if wired {
+                    wired_enabled = true;
+                }
+                let busy = !matches!(info.connection_state, ConnectionState::Disconnected);
+                any_busy |= busy;
+                if info.connection_state == ConnectionState::Streaming {
+                    if wired {
+                        wired_streaming = true;
+                    } else {
+                        other_streaming = true;
+                    }
+                }
+            }
+            (wired_enabled, wired_streaming, other_streaming, any_busy)
+        };
+
         dbg_connection!("handshake_loop: Try connect to wired device");
 
-        let mut wired_client_ips = HashMap::new();
-        if SESSION_MANAGER
-            .read()
-            .client_list()
-            .iter()
-            .any(|(hostname, info)| {
-                info.connection_state == ConnectionState::Disconnected
-                    && hostname.as_str() == WIRED_CLIENT_HOSTNAME
-            })
-        {
+        let mut wired_ready = false;
+        if wired_enabled {
             // Make sure the wired connection is created once and kept alive
             let wired_connection = if let Some(connection) = &wired_connection {
                 connection
@@ -757,24 +927,49 @@ pub fn handshake_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
             #[cfg_attr(not(debug_assertions), expect(unused_variables))]
             if let WiredConnectionStatus::NotReady(s) = status {
                 dbg_connection!("handshake_loop: Wired connection not ready: {s}");
+            } else {
+                wired_ready = true;
+            }
+        }
+
+        match transport_step(
+            wired_enabled,
+            wired_ready,
+            wired_streaming,
+            other_streaming,
+            any_busy,
+        ) {
+            TransportStep::DisconnectCurrent => {
+                info!(
+                    "Switching between wired and wireless. The encoder stays up and SteamVR \
+                     stays open."
+                );
+                crate::disconnect_streaming_clients();
                 thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
                 continue;
             }
-
-            let client_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
-            wired_client_ips.insert(client_ip, WIRED_CLIENT_HOSTNAME.to_owned());
-        }
-
-        if !wired_client_ips.is_empty()
-            && try_connect(
-                Arc::clone(&ctx),
-                Arc::clone(&lifecycle_state),
-                wired_client_ips,
-            )
-            .is_ok()
-        {
-            thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
-            continue;
+            TransportStep::Wait => {
+                thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
+                continue;
+            }
+            TransportStep::ConnectWired => {
+                let mut wired_client_ips = HashMap::new();
+                wired_client_ips.insert(
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    WIRED_CLIENT_HOSTNAME.to_owned(),
+                );
+                if try_connect(
+                    Arc::clone(&ctx),
+                    Arc::clone(&lifecycle_state),
+                    wired_client_ips,
+                )
+                .is_ok()
+                {
+                    thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
+                    continue;
+                }
+            }
+            TransportStep::ConnectWireless => {}
         }
 
         dbg_connection!("handshake_loop: Try connect to manual IPs");
@@ -1335,10 +1530,14 @@ fn connection_pipeline(
         refresh_rates: streaming_caps.refresh_rates.clone(),
     };
     let new_hash = compute_restart_settings_hash(&new_steamvr_hmd_init_config, &initial_settings);
+    let new_stream_hash = compute_stream_settings_hash(&initial_settings);
+    let new_contract_hash = compute_bitstream_contract_hash(&initial_settings);
     if session_manager_lock.session().restart_settings_hash != new_hash {
         let mut session = session_manager_lock.session_mut();
         session.steamvr_hmd_init_config = new_steamvr_hmd_init_config;
         session.restart_settings_hash = new_hash;
+        session.stream_settings_hash = new_stream_hash;
+        session.bitstream_contract_hash = new_contract_hash;
 
         alvr_sockets::send_restart_signal(socket, stream_config_packet)?;
 
@@ -1347,6 +1546,16 @@ fn connection_pipeline(
         *lifecycle_state.write() = LifecycleState::ShuttingDown;
 
         return Ok(());
+    }
+
+    // Encoder and picture settings are applied by rebuilding the encoder on this connection.
+    // They must not restart SteamVR.
+    if session_manager_lock.session().stream_settings_hash != new_stream_hash
+        || session_manager_lock.session().bitstream_contract_hash != new_contract_hash
+    {
+        let mut session = session_manager_lock.session_mut();
+        session.stream_settings_hash = new_stream_hash;
+        session.bitstream_contract_hash = new_contract_hash;
     }
 
     // The refresh rate is not part of the restart hash, so a change does not restart SteamVR.

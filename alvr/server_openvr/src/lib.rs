@@ -30,6 +30,8 @@ use alvr_packets::{ButtonValue, Haptics};
 use alvr_server_core::{
     HandType, ServerCoreContext, ServerCoreEvent, ServerNegotiatedStreamingConfig,
 };
+
+static LAST_NEGOTIATED: Mutex<Option<ServerNegotiatedStreamingConfig>> = Mutex::new(None);
 use alvr_session::{
     BodyTrackingSinkConfig, CodecType, ControllersConfig, ControllersEmulationMode,
 };
@@ -383,6 +385,15 @@ fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> Settin
         m_enableBodyTrackingFakeVive: body_tracking_vive_enabled,
         m_bodyTrackingHasLegs: body_tracking_has_legs,
         m_useSeparateHandTrackers: use_separate_hand_trackers,
+        m_streamGeneration: alvr_server_core::compute_stream_settings_hash(&settings),
+        m_framePipelineGeneration: alvr_server_core::compute_frame_pipeline_hash(
+            render_width,
+            render_height,
+            enable_hdr,
+            use_10bit_encoder,
+            enable_color_correction,
+            &settings,
+        ),
     }
 }
 
@@ -405,6 +416,7 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                     props::set_openvr_prop(None, device_id, prop)
                 }
                 ServerCoreEvent::ClientConnected(config) => unsafe {
+                    *LAST_NEGOTIATED.lock() = Some(config.clone());
                     FOVEATION_CENTER_QUEUE.lock().clear();
                     *EYE_TRACKED_FOVEATION.lock() = config
                         .foveated_encoding
@@ -448,6 +460,11 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                     DeinitializeStreaming();
                     *EYE_TRACKED_FOVEATION.lock() = None;
                     FOVEATION_CENTER_QUEUE.lock().clear();
+                },
+                ServerCoreEvent::StreamSettingsChanged => unsafe {
+                    if let Some(config) = LAST_NEGOTIATED.lock().clone() {
+                        ApplyStreamSettings(make_settings(Some(&config)));
+                    }
                 },
                 ServerCoreEvent::RefreshRateChanged(refresh_rate) => unsafe {
                     // The OpenXR compositor reads the rate from this snapshot and restarts its own
@@ -958,7 +975,7 @@ extern "C" fn get_color_correction() -> FfiColorCorrection {
 
 #[unsafe(export_name = "GetDynamicEncoderParams")]
 extern "C" fn get_dynamic_encoder_params() -> FfiDynamicEncoderParams {
-    use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+    use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
     // Constant mode publishes one update. A second encoder session would otherwise
     // stay on the 30 Mbps AMF default, so hand that update to both sessions.
     static PENDING: AtomicU8 = AtomicU8::new(0);

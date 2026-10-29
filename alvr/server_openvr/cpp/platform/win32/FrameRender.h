@@ -45,6 +45,8 @@ public:
     virtual ~FrameRender();
 
     bool Startup();
+    // Drops the composition target so the next Startup builds it for the current settings.
+    void Reset();
     void SetViewParams(
         vr::HmdRect2_t projLeft,
         vr::HmdMatrix34_t eyeToHeadLeft,

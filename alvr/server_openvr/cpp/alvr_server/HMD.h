@@ -34,6 +34,9 @@ public:
     // The stream moved to the rate now in Settings_Instance() while connected: tell SteamVR and
     // rebuild what was created for the old rate.
     void ChangeRefreshRate();
+    // g_settings already holds the new encoder settings. Rebuilds the video encoder, and the
+    // composition target when the picture format changed. No work when the generations match.
+    void RebuildEncoderForStreamSettings();
     void StopStreaming();
     void SetViewParams(const FfiViewParams params[2]);
     void SetProximityState(bool headsetIsWorn);
@@ -62,6 +65,8 @@ private:
     // Refresh rate the video encoder was built with.
     int m_encoderRefreshRate = 0;
 #endif
+    unsigned long long m_builtStreamGeneration = 0;
+    unsigned long long m_builtFramePipelineGeneration = 0;
 
 #if defined(_WIN32) || defined(__linux__)
 public:
