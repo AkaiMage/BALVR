@@ -9,14 +9,12 @@ license.workspace = true
 alvr_adb.workspace = true
 alvr_common.workspace = true
 alvr_filesystem.workspace = true
-alvr_gui_common.workspace = true
+gpui-kit = "=0.8.1"
 alvr_system_info.workspace = true
 
 anyhow = "1"
-eframe = "0.35"
 flate2 = "1.0.18"
 futures-util = "0.3.28"
-ico = "0.5"
 open = "5"
 reqwest = { version = "0.13", default-features = false, features = [
     "default-tls",

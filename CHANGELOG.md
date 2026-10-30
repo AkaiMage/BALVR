@@ -3,6 +3,7 @@
 ## Unreleased
 
 * Replace the egui dashboard with a GPUI one. Home, Devices, Settings and Performance cover everyday use. The full settings tree, logs, installation tools and debug actions are under Advanced.
+* Drop egui. The launcher and mock client use GPUI, and `alvr_gui_common` is removed.
 
 ## v20.11.0
 

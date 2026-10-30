@@ -6,9 +6,17 @@ use alvr_common::{
 };
 use alvr_packets::{FaceData, TrackingData};
 use alvr_session::CodecType;
-use eframe::{
-    Frame, NativeOptions,
-    egui::{CentralPanel, RichText, Slider, Ui, ViewportBuilder},
+use gpui_kit::{
+    AppContext, Context, Entity, FontWeight, IntoElement, ParentElement, Render, Styled,
+    Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    component::{
+        ActiveTheme, Theme, ThemeMode, h_flex,
+        scroll::ScrollableElement,
+        slider::{Slider, SliderEvent, SliderState},
+        switch::Switch,
+        v_flex,
+    },
+    div, px, size,
 };
 use std::{
     f32::consts::{FRAC_PI_2, PI},
@@ -68,74 +76,174 @@ impl Default for WindowOutput {
     }
 }
 
-pub struct Window {
+struct MockWindow {
     input: WindowInput,
     input_sender: mpsc::Sender<WindowInput>,
     output: WindowOutput,
     output_receiver: mpsc::Receiver<WindowOutput>,
+    height: Entity<SliderState>,
+    yaw: Entity<SliderState>,
+    pitch: Entity<SliderState>,
+    _subscriptions: Vec<Subscription>,
 }
 
-impl Window {
+impl MockWindow {
     fn new(
         input_sender: mpsc::Sender<WindowInput>,
         output_receiver: mpsc::Receiver<WindowOutput>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Self {
+        let input = WindowInput::default();
+        let height = slider(input.height, 0.0, 2.0, cx);
+        let yaw = slider(input.yaw, -PI, PI, cx);
+        let pitch = slider(input.pitch, -FRAC_PI_2, FRAC_PI_2, cx);
+        let subscriptions = vec![
+            bind_slider(&height, window, cx, |input, value| input.height = value),
+            bind_slider(&yaw, window, cx, |input, value| input.yaw = value),
+            bind_slider(&pitch, window, cx, |input, value| input.pitch = value),
+        ];
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+                if this.update(cx, |this, cx| this.poll(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         Self {
-            input: WindowInput::default(),
+            input,
             input_sender,
             output: WindowOutput::default(),
             output_receiver,
+            height,
+            yaw,
+            pitch,
+            _subscriptions: subscriptions,
         }
+    }
+
+    fn poll(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+        while let Ok(output) = self.output_receiver.try_recv() {
+            self.output = output;
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn push_input(&self) {
+        self.input_sender.send(self.input.clone()).ok();
     }
 }
 
-impl eframe::App for Window {
-    fn ui(&mut self, ui: &mut Ui, _: &mut Frame) {
-        while let Ok(output) = self.output_receiver.try_recv() {
-            self.output = output;
-        }
+fn slider(value: f32, min: f32, max: f32, cx: &mut Context<MockWindow>) -> Entity<SliderState> {
+    cx.new(|_| {
+        SliderState::new()
+            .min(min)
+            .max(max)
+            .step(0.01)
+            .default_value(value)
+    })
+}
 
-        let mut input = self.input.clone();
+fn bind_slider(
+    state: &Entity<SliderState>,
+    window: &mut Window,
+    cx: &mut Context<MockWindow>,
+    apply: fn(&mut WindowInput, f32),
+) -> Subscription {
+    cx.subscribe_in(state, window, move |this, _, event: &SliderEvent, _, _| {
+        let value = match event {
+            SliderEvent::Change(value) | SliderEvent::Release(value) => value.end(),
+        };
+        apply(&mut this.input, value);
+        this.push_input();
+    })
+}
 
-        CentralPanel::default().show(ui, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.heading(RichText::new(&self.output.hud_message));
-            });
-            ui.label(format!("Connected: {}", self.output.connected));
-            ui.label(format!("FPS: {}", self.output.fps));
-            ui.label(format!("View resolution: {}", self.output.resolution));
-            ui.label(format!("Codec: {:?}", self.output.decoder_codec));
-            ui.label(format!(
-                "Current frame: {:?}",
-                self.output.current_frame_timestamp
-            ));
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.label("Height:");
-                ui.add(Slider::new(&mut input.height, 0.0..=2.0));
-            });
-            ui.horizontal(|ui| {
-                ui.label("Yaw:");
-                ui.add(Slider::new(&mut input.yaw, -PI..=PI));
-            });
-            ui.horizontal(|ui| {
-                ui.label("Pitch:");
-                ui.add(Slider::new(&mut input.pitch, -FRAC_PI_2..=FRAC_PI_2));
-            });
-            ui.checkbox(
-                &mut input.use_random_orientation,
-                "Use randomized orientation offset",
-            );
-        });
+impl Render for MockWindow {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let codec = self
+            .output
+            .decoder_codec
+            .map(|codec| format!("{codec:?}"))
+            .unwrap_or_else(|| "None".into());
 
-        if input != self.input {
-            self.input = input;
-
-            self.input_sender.send(self.input.clone()).ok();
-        }
-
-        ui.request_repaint();
+        v_flex()
+            .size_full()
+            .bg(cx.theme().background)
+            .px_5()
+            .py_4()
+            .gap_3()
+            .overflow_y_scrollbar()
+            .id("mock-client")
+            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(
+                if self.output.hud_message.is_empty() {
+                    "Mock client".to_string()
+                } else {
+                    self.output.hud_message.clone()
+                },
+            ))
+            .child(status_line(
+                format!("Connected: {}", self.output.connected),
+                cx,
+            ))
+            .child(status_line(format!("FPS: {}", self.output.fps), cx))
+            .child(status_line(
+                format!("View resolution: {}", self.output.resolution),
+                cx,
+            ))
+            .child(status_line(format!("Codec: {codec}"), cx))
+            .child(status_line(
+                format!("Current frame: {:?}", self.output.current_frame_timestamp),
+                cx,
+            ))
+            .child(slider_row("Height", &self.height, cx))
+            .child(slider_row("Yaw", &self.yaw, cx))
+            .child(slider_row("Pitch", &self.pitch, cx))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        Switch::new("random-orientation")
+                            .checked(self.input.use_random_orientation)
+                            .accessibility_label("Use randomized orientation offset")
+                            .on_click(cx.listener(|this, on: &bool, _, _| {
+                                this.input.use_random_orientation = *on;
+                                this.push_input();
+                            })),
+                    )
+                    .child(div().text_sm().child("Use randomized orientation offset")),
+            )
     }
+}
+
+fn status_line(text: String, cx: &mut Context<MockWindow>) -> impl IntoElement {
+    div()
+        .text_sm()
+        .text_color(cx.theme().muted_foreground)
+        .child(text)
+}
+
+fn slider_row(
+    label: &'static str,
+    state: &Entity<SliderState>,
+    _cx: &mut Context<MockWindow>,
+) -> impl IntoElement {
+    h_flex()
+        .items_center()
+        .gap_3()
+        .child(div().w(px(56.)).text_sm().child(label))
+        .child(Slider::new(state).w(px(240.)))
 }
 
 fn tracking_thread(
@@ -311,15 +419,32 @@ fn main() {
         client_thread(output_sender, input_receiver);
     });
 
-    eframe::run_native(
-        "Mock client",
-        NativeOptions {
-            viewport: ViewportBuilder::default().with_inner_size((400.0, 400.0)),
+    gpui_kit::application().run(move |cx| {
+        gpui_kit::init(cx);
+        Theme::change(ThemeMode::Dark, None, cx);
+
+        let window_options = WindowOptions {
+            window_bounds: Some(WindowBounds::centered(size(px(440.), px(460.)), cx)),
+            window_min_size: Some(size(px(360.), px(320.))),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Mock client".into()),
+                ..Default::default()
+            }),
+            app_id: Some("alvr.client_mock".into()),
             ..Default::default()
-        },
-        Box::new(|_| Ok(Box::new(Window::new(input_sender, output_receiver)))),
-    )
-    .ok();
+        };
+        gpui_kit::open_window(window_options, cx, move |window, cx| {
+            cx.new(|cx| MockWindow::new(input_sender, output_receiver, window, cx))
+        })
+        .expect("failed to open the mock client window");
+
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+    });
 
     client_thread.join().unwrap();
 }

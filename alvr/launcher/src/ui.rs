@@ -1,16 +1,22 @@
 use crate::{InstallationInfo, Progress, ReleaseChannelsInfo, UiMessage, WorkerMessage, actions};
-use alvr_gui_common::ModalButton;
-use eframe::{
-    egui::{
-        self, Button, CentralPanel, ComboBox, Context, Frame, Grid, Layout, ProgressBar, RichText,
-        Ui, ViewportCommand,
+use gpui_kit::{
+    Context, InteractiveElement, IntoElement, ParentElement, Render, Styled, Window,
+    component::{
+        ActiveTheme, Disableable, Selectable, Sizable,
+        button::{Button, ButtonVariants},
+        h_flex,
+        progress::Progress as InstallBar,
+        scroll::ScrollableElement,
+        v_flex,
     },
-    emath::Align,
-    epaint::Color32,
+    div,
+    prelude::FluentBuilder,
+    px,
 };
 use std::{
     mem,
     sync::mpsc::{Receiver, Sender},
+    time::Duration,
 };
 
 enum State {
@@ -19,28 +25,22 @@ enum State {
     Error(String),
 }
 
-#[derive(Default)]
-enum PopupType {
-    #[default]
-    None,
-    DeleteInstallation(String),
-    EditVersion(String),
-    AddVersion {
-        version_selection: Version,
-        session_version_selection: Option<String>,
-    },
-}
-
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ReleaseChannelType {
     Stable,
     Nightly,
 }
 
 #[derive(Clone, PartialEq, Eq)]
-struct Version {
-    string: String,
-    release_channel: ReleaseChannelType,
+enum Popup {
+    None,
+    Add {
+        channel: ReleaseChannelType,
+        version: String,
+        session_version: Option<String>,
+    },
+    Edit(String),
+    Delete(String),
 }
 
 pub struct Launcher {
@@ -49,16 +49,26 @@ pub struct Launcher {
     state: State,
     release_channels_info: Option<ReleaseChannelsInfo>,
     installations: Vec<InstallationInfo>,
-    popup: PopupType,
+    popup: Popup,
 }
 
 impl Launcher {
     pub fn new(
-        cc: &eframe::CreationContext,
         worker_message_receiver: Receiver<WorkerMessage>,
         ui_message_sender: Sender<UiMessage>,
+        cx: &mut Context<Self>,
     ) -> Self {
-        alvr_gui_common::theme::set_theme(&cc.egui_ctx);
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                if this.update(cx, |this, cx| this.poll(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
 
         Self {
             worker_message_receiver,
@@ -66,369 +76,675 @@ impl Launcher {
             state: State::Default,
             release_channels_info: None,
             installations: actions::get_installations(),
-            popup: PopupType::None,
+            popup: Popup::None,
         }
     }
 
-    fn version_popup(
-        &self,
-        ctx: &Context,
-        mut version: Version,
-        mut session_version: Option<String>,
-    ) -> PopupType {
-        let response = alvr_gui_common::modal(
-            ctx,
-            "Add version",
-            {
-                // Safety: unwrap is safe because the "Add release" button is available after populating the release_channels_info.
-                let release_channels_info = self.release_channels_info.as_ref().unwrap();
-                Some(|ui: &mut Ui| {
-                    let version_str = version.string.clone();
-                    let versions: Vec<_> = match &version.release_channel {
-                        ReleaseChannelType::Stable => release_channels_info
-                            .stable
-                            .iter()
-                            .map(|release| Version {
-                                string: release.version.clone(),
-                                release_channel: ReleaseChannelType::Stable,
-                            })
-                            .collect(),
-
-                        ReleaseChannelType::Nightly => release_channels_info
-                            .nightly
-                            .iter()
-                            .map(|release| Version {
-                                string: release.version.clone(),
-                                release_channel: ReleaseChannelType::Nightly,
-                            })
-                            .collect(),
-                    };
-                    let installations_with_session: Vec<_> = self
-                        .installations
-                        .iter()
-                        .filter(|installation| installation.has_session_json)
-                        .map(|installation| installation.version.clone())
-                        .collect();
-
-                    Grid::new("add-version-grid").num_columns(2).show(ui, |ui| {
-                        ui.label("Channel");
-                        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                            let channel_str = match version.release_channel {
-                                ReleaseChannelType::Stable => "Stable",
-                                ReleaseChannelType::Nightly => "Nightly",
-                            };
-
-                            ComboBox::from_id_salt("channel")
-                                .selected_text(channel_str)
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(
-                                        &mut version,
-                                        Version {
-                                            string: release_channels_info.stable[0].version.clone(),
-                                            release_channel: ReleaseChannelType::Stable,
-                                        },
-                                        "Stable",
-                                    );
-                                    ui.selectable_value(
-                                        &mut version,
-                                        Version {
-                                            string: release_channels_info.nightly[0]
-                                                .version
-                                                .clone(),
-                                            release_channel: ReleaseChannelType::Nightly,
-                                        },
-                                        "Nightly",
-                                    );
-                                })
-                        });
-                        ui.end_row();
-
-                        ui.label("Version");
-                        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                            ComboBox::from_id_salt("version")
-                                .selected_text(version_str)
-                                .show_ui(ui, |ui| {
-                                    for ver in versions {
-                                        ui.selectable_value(&mut version, ver.clone(), ver.string);
-                                    }
-                                })
-                        });
-                        ui.end_row();
-
-                        if cfg!(windows) {
-                            ui.label("Copy session from:");
-                            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                                ComboBox::from_id_salt("session")
-                                    .selected_text(session_version.clone().unwrap_or("None".into()))
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(&mut session_version, None, "None");
-                                        for ver_str in installations_with_session {
-                                            ui.selectable_value(
-                                                &mut session_version,
-                                                Some(ver_str.clone()),
-                                                ver_str,
-                                            );
-                                        }
-                                    })
-                            });
-                            ui.end_row();
-                        }
-                    });
-                })
-            },
-            &[ModalButton::Cancel, ModalButton::Custom("Install".into())],
-            None,
-        );
-
-        match response {
-            Some(ModalButton::Cancel) => PopupType::None,
-            Some(ModalButton::Custom(_)) => {
-                let release_info = match &version.release_channel {
-                    ReleaseChannelType::Stable => self
-                        .release_channels_info
-                        .as_ref()
-                        .unwrap()
-                        .stable
-                        .iter()
-                        .find(|release| release.version == version.string)
-                        .unwrap()
-                        .clone(),
-                    ReleaseChannelType::Nightly => self
-                        .release_channels_info
-                        .as_ref()
-                        .unwrap()
-                        .nightly
-                        .iter()
-                        .find(|release| release.version == version.string)
-                        .unwrap()
-                        .clone(),
-                };
-
-                self.ui_message_sender
-                    .send(UiMessage::InstallServer {
-                        release_info,
-                        session_version,
-                    })
-                    .ok();
-
-                PopupType::None
-            }
-            _ => PopupType::AddVersion {
-                version_selection: version,
-                session_version_selection: session_version,
-            },
-        }
-    }
-
-    fn edit_popup(&self, ctx: &Context, version: String) -> PopupType {
-        let mut delete_version = false;
-        let response = alvr_gui_common::modal(
-            ctx,
-            "Edit version",
-            Some(|ui: &mut Ui| {
-                ui.with_layout(Layout::top_down_justified(Align::Center), |ui| {
-                    delete_version = ui.button("Delete version").clicked();
-                });
-            }),
-            &[ModalButton::Close],
-            None,
-        );
-
-        if delete_version {
-            PopupType::DeleteInstallation(version)
-        } else if matches!(response, Some(ModalButton::Close)) {
-            PopupType::None
-        } else {
-            PopupType::EditVersion(version)
-        }
-    }
-
-    fn delete_popup(&mut self, ctx: &Context, version: String) -> PopupType {
-        let response = alvr_gui_common::modal(
-            ctx,
-            "Are you sure?",
-            Some({
-                let version = version.clone();
-                move |ui: &mut Ui| {
-                    ui.with_layout(Layout::top_down(Align::Center), |ui| {
-                        ui.label(format!("This will permanently delete version {version}"));
-                    });
-                }
-            }),
-            &[
-                ModalButton::Cancel,
-                ModalButton::Custom("Delete version".into()),
-            ],
-            None,
-        );
-
-        match response {
-            Some(ModalButton::Cancel) => PopupType::None,
-            Some(ModalButton::Custom(_)) => {
-                if let Err(e) = actions::delete_installation(&version) {
-                    self.state = State::Error(format!("Failed to delete version: {e}"));
-                }
-
-                self.installations = actions::get_installations();
-
-                PopupType::None
-            }
-            _ => PopupType::DeleteInstallation(version),
-        }
-    }
-}
-
-impl eframe::App for Launcher {
-    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+    fn poll(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
         while let Ok(msg) = self.worker_message_receiver.try_recv() {
+            changed = true;
             match msg {
                 WorkerMessage::ReleaseChannelsInfo(data) => self.release_channels_info = Some(data),
                 WorkerMessage::ProgressUpdate(progress) => {
                     self.state = State::Installing(progress);
                 }
                 WorkerMessage::Done => {
-                    // Refresh installations
                     self.installations = actions::get_installations();
                     self.state = State::Default;
                 }
                 WorkerMessage::Error(e) => self.state = State::Error(e),
             }
         }
-
-        CentralPanel::default().show(ui, |ui| match &self.state {
-            State::Default => {
-                ui.with_layout(Layout::top_down(Align::Center), |ui| {
-                    ui.label(RichText::new("ALVR Launcher").size(25.0).strong());
-                    ui.label(match &self.release_channels_info {
-                        Some(data) => format!("Latest stable release: {}", data.stable[0].version),
-                        None => "Fetching latest release...".into(),
-                    });
-
-                    for installation in &self.installations {
-                        let path = actions::installations_dir().join(&installation.version);
-
-                        Frame::group(ui.style())
-                            .fill(alvr_gui_common::theme::SECTION_BG)
-                            .inner_margin(egui::vec2(10.0, 5.0))
-                            .show(ui, |ui| {
-                                Grid::new(&installation.version)
-                                    .num_columns(2)
-                                    .show(ui, |ui| {
-                                        ui.label(&installation.version);
-                                        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                                            if ui.button("Edit").clicked() {
-                                                self.popup = PopupType::EditVersion(
-                                                    installation.version.clone(),
-                                                );
-                                            }
-
-                                            if ui.button("Open directory").clicked() {
-                                                open::that_in_background(path);
-                                            }
-
-                                            let release_info = self
-                                                .release_channels_info
-                                                .as_ref()
-                                                .and_then(|info| {
-                                                    actions::get_release(
-                                                        info,
-                                                        &installation.version,
-                                                    )
-                                                });
-                                            if ui
-                                                .add_enabled(
-                                                    release_info.is_some()
-                                                        || installation.is_apk_downloaded,
-                                                    Button::new("Install APK"),
-                                                )
-                                                .clicked()
-                                            {
-                                                if let Some(release_info) = release_info {
-                                                    self.ui_message_sender
-                                                        .send(UiMessage::InstallClient(
-                                                            release_info,
-                                                        ))
-                                                        .ok();
-                                                } else {
-                                                    self.state = State::Error(
-                                                        "Failed to get release info".into(),
-                                                    );
-                                                }
-                                            };
-
-                                            if ui.button("Launch").clicked() {
-                                                match actions::launch_dashboard(
-                                                    &installation.version,
-                                                ) {
-                                                    Ok(()) => {
-                                                        self.ui_message_sender
-                                                            .send(UiMessage::Quit)
-                                                            .ok();
-                                                        ui.send_viewport_cmd(
-                                                            ViewportCommand::Close,
-                                                        );
-                                                    }
-                                                    Err(e) => {
-                                                        self.state = State::Error(e.to_string());
-                                                    }
-                                                }
-                                            }
-                                        })
-                                    })
-                            });
-                    }
-
-                    if ui
-                        .add_enabled(
-                            self.release_channels_info.is_some(),
-                            Button::new("Add version"),
-                        )
-                        .clicked()
-                    {
-                        self.popup = PopupType::AddVersion {
-                            version_selection: Version {
-                                string: self.release_channels_info.as_ref().unwrap().stable[0]
-                                    .version
-                                    .clone(),
-                                release_channel: ReleaseChannelType::Stable,
-                            },
-                            session_version_selection: None,
-                        };
-                    }
-
-                    let popup = match mem::take(&mut self.popup) {
-                        PopupType::AddVersion {
-                            version_selection,
-                            session_version_selection,
-                        } => self.version_popup(ui, version_selection, session_version_selection),
-                        PopupType::EditVersion(version) => self.edit_popup(ui, version),
-                        PopupType::DeleteInstallation(version) => self.delete_popup(ui, version),
-                        PopupType::None => PopupType::None,
-                    };
-                    self.popup = popup;
-                });
-            }
-            State::Installing(progress) => {
-                ui.with_layout(Layout::top_down(Align::Center), |ui| {
-                    ui.label(&progress.message);
-                    ui.add(ProgressBar::new(progress.progress).animate(true));
-                });
-            }
-            State::Error(e) => {
-                let e = e.clone(); // Avoid borrowing issues with the closure for the layout
-                ui.with_layout(Layout::top_down(Align::Center), |ui| {
-                    ui.colored_label(Color32::LIGHT_RED, "Error!");
-                    ui.label(e);
-
-                    if ui.button("Close").clicked() {
-                        self.state = State::Default;
-                    }
-                });
-            }
-        });
-
-        if ui.input(|i| i.viewport().close_requested()) {
-            self.ui_message_sender.send(UiMessage::Quit).ok();
+        if changed {
+            cx.notify();
         }
     }
+
+    fn versions_for(&self, channel: ReleaseChannelType) -> Vec<String> {
+        let Some(info) = &self.release_channels_info else {
+            return Vec::new();
+        };
+        let releases = match channel {
+            ReleaseChannelType::Stable => &info.stable,
+            ReleaseChannelType::Nightly => &info.nightly,
+        };
+        releases
+            .iter()
+            .map(|release| release.version.clone())
+            .collect()
+    }
+
+    fn quit(&self, cx: &mut Context<Self>) {
+        self.ui_message_sender.send(UiMessage::Quit).ok();
+        cx.quit();
+    }
+}
+
+impl Drop for Launcher {
+    fn drop(&mut self) {
+        // Unblocks the worker if the window closed without an explicit quit
+        self.ui_message_sender.send(UiMessage::Quit).ok();
+    }
+}
+
+impl Render for Launcher {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let popup = self.popup.clone();
+        let installing = match &self.state {
+            State::Installing(progress) => Some((progress.message.clone(), progress.progress)),
+            _ => None,
+        };
+        let error = match &self.state {
+            State::Error(message) => Some(message.clone()),
+            _ => None,
+        };
+        let latest = self.release_channels_info.as_ref().and_then(|info| {
+            info.stable
+                .first()
+                .map(|release| format!("Latest stable release: {}", release.version))
+        });
+        let rows: Vec<(String, bool)> = self
+            .installations
+            .iter()
+            .map(|installation| {
+                let known = self.release_channels_info.as_ref().is_some_and(|info| {
+                    actions::get_release(info, &installation.version).is_some()
+                });
+                (
+                    installation.version.clone(),
+                    installation.is_apk_downloaded || known,
+                )
+            })
+            .collect();
+        let can_add = self
+            .release_channels_info
+            .as_ref()
+            .is_some_and(|info| !info.stable.is_empty());
+
+        div()
+            .size_full()
+            .relative()
+            .bg(cx.theme().background)
+            .child(match (installing, error) {
+                (Some((message, progress)), _) => {
+                    installing_view(message, progress).into_any_element()
+                }
+                (_, Some(message)) => error_view(message, cx).into_any_element(),
+                _ => list_view(latest, rows, can_add, cx).into_any_element(),
+            })
+            .when(
+                !matches!(popup, Popup::None) && matches!(self.state, State::Default),
+                |this| this.child(self.popup_view(popup, cx)),
+            )
+    }
+}
+
+fn installing_view(message: String, progress: f32) -> impl IntoElement {
+    v_flex()
+        .size_full()
+        .items_center()
+        .justify_center()
+        .gap_3()
+        .px_8()
+        .child(div().text_sm().child(message))
+        .child(
+            InstallBar::new("install")
+                .value(progress * 100.0)
+                .w(px(320.)),
+        )
+}
+
+fn error_view(message: String, cx: &mut Context<Launcher>) -> impl IntoElement {
+    v_flex()
+        .size_full()
+        .items_center()
+        .justify_center()
+        .gap_3()
+        .px_8()
+        .child(
+            div()
+                .text_lg()
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .text_color(cx.theme().danger)
+                .child("Error!"),
+        )
+        .child(div().text_sm().text_center().child(message))
+        .child(
+            Button::new("close-error")
+                .label("Close")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.state = State::Default;
+                    cx.notify();
+                })),
+        )
+}
+
+fn list_view(
+    latest: Option<String>,
+    rows: Vec<(String, bool)>,
+    can_add: bool,
+    cx: &mut Context<Launcher>,
+) -> impl IntoElement {
+    let empty = rows.is_empty();
+
+    v_flex()
+        .size_full()
+        .px_6()
+        .py_5()
+        .gap_4()
+        .overflow_y_scrollbar()
+        .id("launcher")
+        .child(
+            v_flex()
+                .gap_1()
+                .flex_none()
+                .child(
+                    div()
+                        .text_2xl()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .child("ALVR Launcher"),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(latest.unwrap_or_else(|| "Fetching latest release...".into())),
+                ),
+        )
+        .children(
+            rows.into_iter()
+                .map(|(version, apk_enabled)| installation_row(version, apk_enabled, cx)),
+        )
+        .when(empty, |this| {
+            this.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("No versions installed"),
+            )
+        })
+        .child(
+            Button::new("add-version")
+                .label("Add version")
+                .primary()
+                .disabled(!can_add)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let Some(version) = this
+                        .release_channels_info
+                        .as_ref()
+                        .and_then(|info| info.stable.first())
+                        .map(|release| release.version.clone())
+                    else {
+                        return;
+                    };
+                    this.popup = Popup::Add {
+                        channel: ReleaseChannelType::Stable,
+                        version,
+                        session_version: None,
+                    };
+                    cx.notify();
+                })),
+        )
+}
+
+fn installation_row(
+    version: String,
+    apk_enabled: bool,
+    cx: &mut Context<Launcher>,
+) -> gpui_kit::AnyElement {
+    let launch_version = version.clone();
+    let apk_version = version.clone();
+    let directory_version = version.clone();
+    let edit_version = version.clone();
+
+    h_flex()
+        .w_full()
+        .flex_none()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .p_3()
+        .rounded(cx.theme().radius_lg)
+        .border_1()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().group_box)
+        .child(
+            div()
+                .text_sm()
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .child(version),
+        )
+        .child(
+            h_flex()
+                .gap_2()
+                .child(
+                    Button::new(format!("launch-{launch_version}"))
+                        .label("Launch")
+                        .small()
+                        .primary()
+                        .on_click(cx.listener(
+                            move |this, _, _, cx| match actions::launch_dashboard(&launch_version) {
+                                Ok(()) => this.quit(cx),
+                                Err(e) => {
+                                    this.state = State::Error(e.to_string());
+                                    cx.notify();
+                                }
+                            },
+                        )),
+                )
+                .child(
+                    Button::new(format!("apk-{apk_version}"))
+                        .label("Install APK")
+                        .small()
+                        .outline()
+                        .disabled(!apk_enabled)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let release_info = this
+                                .release_channels_info
+                                .as_ref()
+                                .and_then(|info| actions::get_release(info, &apk_version));
+                            if let Some(release_info) = release_info {
+                                this.ui_message_sender
+                                    .send(UiMessage::InstallClient(release_info))
+                                    .ok();
+                            } else {
+                                this.state = State::Error("Failed to get release info".into());
+                                cx.notify();
+                            }
+                        })),
+                )
+                .child(
+                    Button::new(format!("dir-{directory_version}"))
+                        .label("Open directory")
+                        .small()
+                        .outline()
+                        .on_click(cx.listener(move |_, _, _, _| {
+                            open::that_in_background(
+                                actions::installations_dir().join(&directory_version),
+                            );
+                        })),
+                )
+                .child(
+                    Button::new(format!("edit-{edit_version}"))
+                        .label("Edit")
+                        .small()
+                        .outline()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.popup = Popup::Edit(edit_version.clone());
+                            cx.notify();
+                        })),
+                ),
+        )
+        .into_any_element()
+}
+
+impl Launcher {
+    fn popup_view(&mut self, popup: Popup, cx: &mut Context<Self>) -> impl IntoElement {
+        let card = v_flex()
+            .w(px(420.))
+            .max_h(px(520.))
+            .p_5()
+            .gap_4()
+            .rounded(cx.theme().radius_lg)
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background)
+            .child(match popup {
+                Popup::Add {
+                    channel,
+                    version,
+                    session_version,
+                } => self.add_dialog(channel, version, session_version, cx),
+                Popup::Edit(version) => edit_dialog(version, cx),
+                Popup::Delete(version) => delete_dialog(version, cx),
+                Popup::None => div().into_any_element(),
+            });
+
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(cx.theme().overlay)
+            .occlude()
+            .child(card)
+    }
+
+    fn add_dialog(
+        &mut self,
+        channel: ReleaseChannelType,
+        version: String,
+        session_version: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let versions = self.versions_for(channel);
+        let sessions: Vec<String> = self
+            .installations
+            .iter()
+            .filter(|installation| installation.has_session_json)
+            .map(|installation| installation.version.clone())
+            .collect();
+        let version_missing = !versions.iter().any(|candidate| candidate == &version);
+
+        v_flex()
+            .gap_4()
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child("Add version"),
+            )
+            .child(channel_row(channel, cx))
+            .child(labeled(
+                "Version",
+                version_picker(versions, version.clone(), cx),
+                cx,
+            ))
+            .when(cfg!(windows), |this| {
+                this.child(labeled(
+                    "Copy session from",
+                    session_picker(sessions, session_version.clone(), cx),
+                    cx,
+                ))
+            })
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("add-cancel")
+                            .label("Cancel")
+                            .outline()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.popup = Popup::None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("add-install")
+                            .label("Install")
+                            .primary()
+                            .disabled(version_missing)
+                            .on_click(cx.listener(|this, _, _, cx| this.install_selected(cx))),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn install_selected(&mut self, cx: &mut Context<Self>) {
+        let Popup::Add {
+            channel,
+            version,
+            session_version,
+        } = mem::replace(&mut self.popup, Popup::None)
+        else {
+            return;
+        };
+        let Some(info) = &self.release_channels_info else {
+            self.popup = Popup::Add {
+                channel,
+                version,
+                session_version,
+            };
+            return;
+        };
+        let releases = match channel {
+            ReleaseChannelType::Stable => &info.stable,
+            ReleaseChannelType::Nightly => &info.nightly,
+        };
+        let Some(release_info) = releases
+            .iter()
+            .find(|release| release.version == version)
+            .cloned()
+        else {
+            self.state = State::Error("Failed to get release info".into());
+            cx.notify();
+            return;
+        };
+        self.ui_message_sender
+            .send(UiMessage::InstallServer {
+                release_info,
+                session_version,
+            })
+            .ok();
+        cx.notify();
+    }
+}
+
+fn channel_row(channel: ReleaseChannelType, cx: &mut Context<Launcher>) -> impl IntoElement {
+    labeled(
+        "Channel",
+        h_flex()
+            .gap_2()
+            .child(channel_button(
+                "Stable",
+                ReleaseChannelType::Stable,
+                channel,
+                cx,
+            ))
+            .child(channel_button(
+                "Nightly",
+                ReleaseChannelType::Nightly,
+                channel,
+                cx,
+            ))
+            .into_any_element(),
+        cx,
+    )
+}
+
+fn channel_button(
+    label: &'static str,
+    value: ReleaseChannelType,
+    selected: ReleaseChannelType,
+    cx: &mut Context<Launcher>,
+) -> impl IntoElement {
+    let mut button = Button::new(format!("channel-{label}"))
+        .label(label)
+        .small()
+        .selected(selected == value);
+    button = if selected == value {
+        button.primary()
+    } else {
+        button.outline()
+    };
+    button.on_click(cx.listener(move |this, _, _, cx| {
+        let Popup::Add { channel, .. } = &this.popup else {
+            return;
+        };
+        if *channel == value {
+            return;
+        }
+        let next = this.versions_for(value).into_iter().next();
+        let Popup::Add {
+            channel, version, ..
+        } = &mut this.popup
+        else {
+            return;
+        };
+        *channel = value;
+        if let Some(first) = next {
+            *version = first;
+        }
+        cx.notify();
+    }))
+}
+
+fn version_picker(
+    versions: Vec<String>,
+    selected: String,
+    cx: &mut Context<Launcher>,
+) -> gpui_kit::AnyElement {
+    if versions.is_empty() {
+        return div()
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .child("No releases on this channel")
+            .into_any_element();
+    }
+
+    v_flex()
+        .max_h(px(160.))
+        .gap_1()
+        .overflow_y_scrollbar()
+        .id("version-list")
+        .children(versions.into_iter().map(|version| {
+            let chosen = version.clone();
+            let current = version == selected;
+            let mut button = Button::new(format!("version-{version}"))
+                .label(version)
+                .small()
+                .w_full()
+                .selected(current);
+            button = if current {
+                button.primary()
+            } else {
+                button.ghost()
+            };
+            button.on_click(cx.listener(move |this, _, _, cx| {
+                if let Popup::Add { version, .. } = &mut this.popup {
+                    *version = chosen.clone();
+                    cx.notify();
+                }
+            }))
+        }))
+        .into_any_element()
+}
+
+fn session_picker(
+    sessions: Vec<String>,
+    selected: Option<String>,
+    cx: &mut Context<Launcher>,
+) -> gpui_kit::AnyElement {
+    let mut options = vec![None];
+    options.extend(sessions.into_iter().map(Some));
+
+    v_flex()
+        .max_h(px(120.))
+        .gap_1()
+        .overflow_y_scrollbar()
+        .id("session-list")
+        .children(options.into_iter().map(|option| {
+            let label = option.clone().unwrap_or_else(|| "None".into());
+            let current = option == selected;
+            let mut button = Button::new(format!("session-{label}"))
+                .label(label)
+                .small()
+                .w_full()
+                .selected(current);
+            button = if current {
+                button.primary()
+            } else {
+                button.ghost()
+            };
+            button.on_click(cx.listener(move |this, _, _, cx| {
+                if let Popup::Add {
+                    session_version, ..
+                } = &mut this.popup
+                {
+                    *session_version = option.clone();
+                    cx.notify();
+                }
+            }))
+        }))
+        .into_any_element()
+}
+
+fn labeled(
+    label: &'static str,
+    control: gpui_kit::AnyElement,
+    cx: &mut Context<Launcher>,
+) -> gpui_kit::AnyElement {
+    v_flex()
+        .gap_1()
+        .child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(label),
+        )
+        .child(control)
+        .into_any_element()
+}
+
+fn edit_dialog(version: String, cx: &mut Context<Launcher>) -> gpui_kit::AnyElement {
+    let delete_version = version.clone();
+    v_flex()
+        .gap_4()
+        .child(
+            div()
+                .text_lg()
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .child("Edit version"),
+        )
+        .child(
+            Button::new("delete-version")
+                .label("Delete version")
+                .danger()
+                .w_full()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.popup = Popup::Delete(delete_version.clone());
+                    cx.notify();
+                })),
+        )
+        .child(
+            h_flex().justify_end().child(
+                Button::new("edit-close")
+                    .label("Close")
+                    .outline()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.popup = Popup::None;
+                        cx.notify();
+                    })),
+            ),
+        )
+        .into_any_element()
+}
+
+fn delete_dialog(version: String, cx: &mut Context<Launcher>) -> gpui_kit::AnyElement {
+    let confirm_version = version.clone();
+    v_flex()
+        .gap_4()
+        .child(
+            div()
+                .text_lg()
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .child("Are you sure?"),
+        )
+        .child(
+            div()
+                .text_sm()
+                .child(format!("This will permanently delete version {version}")),
+        )
+        .child(
+            h_flex()
+                .justify_end()
+                .gap_2()
+                .child(
+                    Button::new("delete-cancel")
+                        .label("Cancel")
+                        .outline()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.popup = Popup::None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("delete-confirm")
+                        .label("Delete version")
+                        .danger()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Err(e) = actions::delete_installation(&confirm_version) {
+                                this.state = State::Error(format!("Failed to delete version: {e}"));
+                            } else {
+                                this.installations = actions::get_installations();
+                            }
+                            this.popup = Popup::None;
+                            cx.notify();
+                        })),
+                ),
+        )
+        .into_any_element()
 }

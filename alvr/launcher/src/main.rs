@@ -1,9 +1,12 @@
 mod actions;
 mod ui;
 
-use eframe::egui::{IconData, ViewportBuilder};
-use ico::IconDir;
-use std::{collections::BTreeMap, env, fs, io::Cursor, sync::mpsc, thread};
+use gpui_kit::{
+    AppContext, TitlebarOptions, WindowBounds, WindowOptions,
+    component::{Theme, ThemeMode},
+    px, size,
+};
+use std::{collections::BTreeMap, env, fs, sync::mpsc, thread};
 use ui::Launcher;
 
 pub struct ReleaseChannelsInfo {
@@ -51,12 +54,6 @@ fn main() {
     let worker_handle =
         thread::spawn(|| actions::worker(ui_message_receiver, worker_message_sender));
 
-    let ico = IconDir::read(Cursor::new(include_bytes!(
-        "../../dashboard/resources/dashboard.ico"
-    )))
-    .unwrap();
-    let image = ico.entries().first().unwrap().decode().unwrap();
-
     // Workaround for the steam deck
     if fs::read_to_string("/sys/devices/virtual/dmi/id/board_vendor")
         .map(|vendor| vendor.trim() == "Valve")
@@ -65,28 +62,36 @@ fn main() {
         unsafe { env::set_var("WINIT_X11_SCALE_FACTOR", "1") };
     }
 
-    eframe::run_native(
-        "ALVR Launcher",
-        eframe::NativeOptions {
-            viewport: ViewportBuilder::default()
-                .with_app_id("alvr.launcher")
-                .with_inner_size((700.0, 400.0))
-                .with_icon(IconData {
-                    rgba: image.rgba_data().to_owned(),
-                    width: image.width(),
-                    height: image.height(),
-                }),
+    let quit_sender = ui_message_sender.clone();
+    gpui_kit::application().run(move |cx| {
+        gpui_kit::init(cx);
+        Theme::change(ThemeMode::Dark, None, cx);
+
+        let window_options = WindowOptions {
+            window_bounds: Some(WindowBounds::centered(size(px(720.), px(480.)), cx)),
+            window_min_size: Some(size(px(560.), px(360.))),
+            titlebar: Some(TitlebarOptions {
+                title: Some("ALVR Launcher".into()),
+                ..Default::default()
+            }),
+            app_id: Some("alvr.launcher".into()),
             ..Default::default()
-        },
-        Box::new(move |cc| {
-            Ok(Box::new(Launcher::new(
-                cc,
-                worker_message_receiver,
-                ui_message_sender,
-            )))
-        }),
-    )
-    .expect("Failed to run eframe");
+        };
+        let opened = gpui_kit::open_window(window_options, cx, move |_, cx| {
+            cx.new(|cx| Launcher::new(worker_message_receiver, ui_message_sender, cx))
+        });
+        if opened.is_err() {
+            quit_sender.send(UiMessage::Quit).ok();
+        }
+        opened.expect("failed to open the launcher window");
+
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+    });
 
     worker_handle.join().unwrap();
 }
