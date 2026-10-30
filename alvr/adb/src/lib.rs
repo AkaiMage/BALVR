@@ -12,6 +12,8 @@ use std::time::Duration;
 
 pub enum WiredConnectionStatus {
     Ready,
+    /// `adb devices` lists no USB headset.
+    NoDevice,
     NotReady(String),
 }
 
@@ -41,7 +43,6 @@ impl WiredConnection {
         stream_port: u16,
         client_type: &ClientFlavor,
         client_autolaunch: Option<WiredClientAutoLaunchConfig>,
-        stream_is_up: bool,
     ) -> Result<WiredConnectionStatus> {
         let Some(device_serial) = commands::list_devices(&self.adb_path)?
             .into_iter()
@@ -49,9 +50,7 @@ impl WiredConnection {
             .find(|s| !s.starts_with("127.0.0.1"))
         else {
             *self.device_serial.lock().unwrap() = None;
-            return Ok(WiredConnectionStatus::NotReady(
-                "No wired devices found".to_owned(),
-            ));
+            return Ok(WiredConnectionStatus::NoDevice);
         };
         *self.device_serial.lock().unwrap() = Some(device_serial.clone());
 
@@ -67,11 +66,6 @@ impl WiredConnection {
             dbg_connection!(
                 "setup_wired_connection: Forwarded port {port} of device {device_serial}"
             );
-        }
-
-        // pidof and dumpsys run on the headset and share adbd with the forwarded video.
-        if stream_is_up {
-            return Ok(WiredConnectionStatus::Ready);
         }
 
         let Some(process_name) = get_process_name(&self.adb_path, &device_serial, client_type)
@@ -114,6 +108,12 @@ impl WiredConnection {
         } else {
             Ok(WiredConnectionStatus::Ready)
         }
+    }
+
+    /// Whether the latest successful `adb devices` listed a USB headset. Later `setup` steps can
+    /// fail (unauthorized, offline) while the cable is still attached.
+    pub fn device_present(&self) -> bool {
+        self.device_serial.lock().unwrap().is_some()
     }
 
     /// Wi-Fi address of the USB-attached headset. `None` when the cable is unplugged or Wi-Fi

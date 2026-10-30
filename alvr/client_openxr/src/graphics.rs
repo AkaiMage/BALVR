@@ -112,9 +112,8 @@ fn create_swapchain_with_foveation(
         mip_count: 1,
     };
     let mut handle = xr::sys::Swapchain::NULL;
-    let code = unsafe {
-        (session.instance().fp().create_swapchain)(session.as_raw(), &info, &mut handle)
-    };
+    let code =
+        unsafe { (session.instance().fp().create_swapchain)(session.as_raw(), &info, &mut handle) };
     xr_ok(code)?;
     Ok(unsafe { xr::Swapchain::from_raw(session.clone(), handle) })
 }

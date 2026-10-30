@@ -155,53 +155,41 @@ fn parse_port(value: &str) -> Option<u16> {
     maybe_port.and_then(|p| p.parse::<u16>().ok())
 }
 
-/// Pick the headset Wi-Fi address from `ip -4 addr` output. USB tethering addresses are kept
-/// only when no `wlan` interface has an address.
-pub fn preferred_wifi_ipv4(text: &str) -> Option<std::net::Ipv4Addr> {
+/// Headset Wi-Fi address from `ip -4 addr` output. Only `wlan*` interfaces count: a USB
+/// tethering (`rndis0`) or Wi-Fi Direct (`p2p-wlan0-0`) address is unreachable once the cable is
+/// unplugged, so saving one would replace a working fallback with a dead one.
+pub fn wifi_ipv4(text: &str) -> Option<std::net::Ipv4Addr> {
     let mut current_iface = String::new();
-    let mut found = Vec::new();
 
     for line in text.lines() {
         let trimmed = line.trim();
-        if let Some(iface) = interface_name(trimmed) {
-            current_iface = iface;
+        if let Some(iface) = header_interface_name(trimmed) {
+            current_iface = iface.to_owned();
         }
-        if let Some(ip) = inet_ipv4(trimmed)
+        if current_iface.starts_with("wlan")
+            && let Some(ip) = inet_ipv4(trimmed)
             && !ip.is_loopback()
             && !ip.is_unspecified()
             && !ip.is_link_local()
         {
-            let iface = interface_name(trimmed).unwrap_or_else(|| current_iface.clone());
-            found.push((iface, ip));
+            return Some(ip);
         }
     }
 
-    found
-        .iter()
-        .find(|(iface, _)| iface.to_ascii_lowercase().contains("wlan"))
-        .or_else(|| {
-            found.iter().find(|(_, ip)| {
-                let octets = ip.octets();
-                octets[0] == 10
-                    || (octets[0] == 172 && (16..=31).contains(&octets[1]))
-                    || (octets[0] == 192 && octets[1] == 168)
-            })
-        })
-        .or_else(|| found.first())
-        .map(|(_, ip)| *ip)
+    None
 }
 
-fn interface_name(line: &str) -> Option<String> {
-    let rest = line.split_once(':')?.1.trim();
-    let name = rest
-        .split(|c: char| c == ':' || c.is_whitespace())
-        .next()
-        .filter(|name| !name.is_empty())?;
-    if name.chars().all(|c| c.is_ascii_digit()) {
-        None
-    } else {
-        Some(name.to_owned())
+/// Interface name from an `ip` header line (`5: wlan0: <...>`, `5: wlan0    inet ...` or
+/// `7: rmnet0@if3: <...>`). Address lines start with `inet` and yield `None`.
+fn header_interface_name(line: &str) -> Option<&str> {
+    let (index, rest) = line.split_once(':')?;
+    if index.is_empty() || !index.chars().all(|c| c.is_ascii_digit()) {
+        return None;
     }
+    rest.trim()
+        .split(|c: char| c == ':' || c == '@' || c.is_whitespace())
+        .next()
+        .filter(|name| !name.is_empty())
 }
 
 fn inet_ipv4(line: &str) -> Option<std::net::Ipv4Addr> {
@@ -217,7 +205,7 @@ fn inet_ipv4(line: &str) -> Option<std::net::Ipv4Addr> {
 
 #[cfg(test)]
 mod tests {
-    use super::preferred_wifi_ipv4;
+    use super::wifi_ipv4;
 
     #[test]
     fn wifi_address_prefers_wlan_over_usb_tethering() {
@@ -230,11 +218,22 @@ mod tests {
     inet 192.168.1.42/24 brd 192.168.1.255 scope global wlan0
 ";
         assert_eq!(
-            preferred_wifi_ipv4(text)
-                .map(|ip| ip.to_string())
-                .as_deref(),
+            wifi_ipv4(text).map(|ip| ip.to_string()).as_deref(),
             Some("192.168.1.42")
         );
+    }
+
+    #[test]
+    fn wifi_address_ignores_non_wlan_interfaces() {
+        // Wi-Fi is off: only USB tethering and Wi-Fi Direct have addresses.
+        let text = "\
+3: rndis0: <BROADCAST,MULTICAST,UP,LOWER_UP>
+    inet 192.168.42.129/24 scope global rndis0
+5: wlan0: <NO-CARRIER,BROADCAST,MULTICAST,UP>
+6: p2p-wlan0-0: <BROADCAST,MULTICAST,UP,LOWER_UP>
+    inet 192.168.49.1/24 scope global p2p-wlan0-0:1
+";
+        assert_eq!(wifi_ipv4(text), None);
     }
 
     #[test]
@@ -244,9 +243,7 @@ mod tests {
 3: wlan0    inet 10.0.0.8/24 brd 10.0.0.255 scope global wlan0
 ";
         assert_eq!(
-            preferred_wifi_ipv4(text)
-                .map(|ip| ip.to_string())
-                .as_deref(),
+            wifi_ipv4(text).map(|ip| ip.to_string()).as_deref(),
             Some("10.0.0.8")
         );
     }

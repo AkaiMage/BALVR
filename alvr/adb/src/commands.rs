@@ -203,9 +203,15 @@ pub fn wifi_ipv4(adb_path: &str, device_serial: &str) -> Result<Option<Ipv4Addr>
     )
     .output()
     .context("Failed to read the headset Wi-Fi address")?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "`ip -4 addr` failed on the headset: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
     let text = String::from_utf8_lossy(&output.stdout);
 
-    Ok(parse::preferred_wifi_ipv4(&text))
+    Ok(parse::wifi_ipv4(&text))
 }
 
 pub fn list_devices(adb_path: &str) -> Result<Vec<Device>> {

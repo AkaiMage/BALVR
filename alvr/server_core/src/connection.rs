@@ -676,10 +676,16 @@ mod tests {
             transport_step(true, true, false, true, true, true),
             TransportStep::DisconnectCurrent
         );
-        // The cable is still visible, but the last USB attempt never became the stream.
-        // Leave the Wi-Fi stream up instead of dropping it every pass.
+        // The USB window ended without a USB stream. Leave the Wi-Fi stream up instead of
+        // dropping it every pass.
         assert_eq!(
             transport_step(true, true, false, true, true, false),
+            TransportStep::Wait
+        );
+        // The cable just appeared but adb cannot use it yet (unauthorized, client not
+        // installed). Do not drop a working Wi-Fi stream for a USB link that cannot connect.
+        assert_eq!(
+            transport_step(true, false, false, true, true, true),
             TransportStep::Wait
         );
         // USB dropped, or the wired switch was turned off, while the cable stream is up.
@@ -704,60 +710,112 @@ mod tests {
         // Nothing is connected. Prefer the cable when it is ready, otherwise look for Wi-Fi
         // even if the wired entry is enabled and the headset is unplugged.
         assert_eq!(
-            transport_step(true, true, false, false, false, true),
+            transport_step(true, true, false, false, false, false),
             TransportStep::ConnectWired
         );
         assert_eq!(
-            transport_step(true, false, false, false, false, true),
+            transport_step(true, false, false, false, false, false),
             TransportStep::ConnectWireless
         );
         assert_eq!(
-            transport_step(false, false, false, false, false, true),
+            transport_step(false, false, false, false, false, false),
             TransportStep::ConnectWireless
+        );
+        // Inside the USB window the client may still look paused from leaving Wi-Fi. Keep
+        // dialing USB instead of letting Wi-Fi reconnect first.
+        assert_eq!(
+            transport_step(true, false, false, false, false, true),
+            TransportStep::ConnectWired
         );
     }
 
     #[test]
-    fn plugging_the_cable_retries_usb_before_staying_on_wifi() {
+    fn usb_is_retried_whenever_it_becomes_available() {
         use super::{WIRED_SWITCH_WINDOW, WiredAttempt, WiredPreference};
 
         let start = Instant::now();
         let mut attempt = WiredAttempt::new();
 
-        assert_eq!(attempt.observe(false, false, start), WiredPreference::Wifi);
-        assert_eq!(attempt.observe(true, false, start), WiredPreference::Wired);
+        // Plugged in: USB only for the window, then give up and leave Wi-Fi alone.
         assert_eq!(
-            attempt.observe(true, false, start + Duration::from_secs(11)),
+            attempt.observe(false, false, false, start),
+            WiredPreference::Wifi
+        );
+        assert_eq!(
+            attempt.observe(true, false, false, start),
             WiredPreference::Wired
         );
         assert_eq!(
-            attempt.observe(true, false, start + WIRED_SWITCH_WINDOW),
+            attempt.observe(true, false, false, start + Duration::from_secs(11)),
+            WiredPreference::Wired
+        );
+        assert_eq!(
+            attempt.observe(true, false, false, start + WIRED_SWITCH_WINDOW),
             WiredPreference::GaveUp
         );
         assert_eq!(
-            attempt.observe(
-                true,
-                false,
-                start + WIRED_SWITCH_WINDOW + Duration::from_secs(5)
-            ),
+            attempt.observe(true, false, false, start + Duration::from_secs(20)),
             WiredPreference::Wifi
         );
 
-        let replug = start + Duration::from_secs(30);
-        assert_eq!(attempt.observe(false, false, replug), WiredPreference::Wifi);
+        // The client on the cable becomes ready later (adb prompt accepted, headset woke up):
+        // try USB again without a replug.
+        let ready = start + Duration::from_secs(30);
         assert_eq!(
-            attempt.observe(true, false, replug + Duration::from_secs(1)),
+            attempt.observe(true, true, false, ready),
             WiredPreference::Wired
         );
+        // Ready but never connected: one window, then Wi-Fi is left alone again.
         assert_eq!(
-            attempt.observe(true, true, replug + Duration::from_secs(2)),
+            attempt.observe(true, true, false, ready + WIRED_SWITCH_WINDOW),
+            WiredPreference::GaveUp
+        );
+        assert_eq!(
+            attempt.observe(true, true, false, ready + Duration::from_secs(20)),
             WiredPreference::Wifi
         );
-        // The cable stayed plugged after USB connected. Do not open another switch window.
+
+        // A USB stream ends with the cable still in (headset slept, app restarted). USB gets
+        // the next window, so Wi-Fi cannot take over first.
+        let streamed = start + Duration::from_secs(60);
         assert_eq!(
-            attempt.observe(true, false, replug + Duration::from_secs(10)),
+            attempt.observe(true, true, true, streamed),
             WiredPreference::Wifi
         );
+        assert_eq!(
+            attempt.observe(true, false, false, streamed + Duration::from_secs(1)),
+            WiredPreference::Wired
+        );
+
+        // Unplugged: Wi-Fi right away, and the next plug-in opens a new window.
+        let unplugged = start + Duration::from_secs(90);
+        assert_eq!(
+            attempt.observe(false, false, false, unplugged),
+            WiredPreference::Wifi
+        );
+        assert_eq!(
+            attempt.observe(true, false, false, unplugged + Duration::from_secs(1)),
+            WiredPreference::Wired
+        );
+    }
+
+    #[test]
+    fn forgotten_wifi_fallback_stays_forgotten_until_replug() {
+        use super::WifiFallbackProbe;
+
+        let mut probe = WifiFallbackProbe::default();
+        assert!(!probe.wants_probe(false, false));
+        // Wi-Fi off at plug-in: keep probing until an address is saved.
+        assert!(probe.wants_probe(true, false));
+        assert!(probe.wants_probe(true, false));
+        probe.saved = true;
+        assert!(!probe.wants_probe(true, true));
+        // Forget in the dashboard while plugged in.
+        assert!(!probe.wants_probe(true, false));
+        assert!(!probe.wants_probe(true, false));
+        // Replug saves it again.
+        assert!(!probe.wants_probe(false, false));
+        assert!(probe.wants_probe(true, false));
     }
 
     #[test]
@@ -820,7 +878,7 @@ mod tests {
         let separate = plan_wireless_fallback(&named, None, "10.0.0.8".parse().unwrap());
         assert_eq!(separate.hostname, WIRELESS_CLIENT_HOSTNAME);
 
-        assert!(discovery_is_wired_headset(None, "1234.client.local."));
+        assert!(!discovery_is_wired_headset(None, "1234.client.local."));
         assert!(discovery_is_wired_headset(
             Some(WIRELESS_CLIENT_HOSTNAME),
             "1234.client.local."
@@ -938,79 +996,115 @@ enum TransportStep {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum WiredPreference {
-    /// Leave a live Wi-Fi stream alone.
+    /// No USB attempt is pending. Leave a live Wi-Fi stream alone.
     Wifi,
-    /// The cable just appeared. Dial USB and do not accept Wi-Fi yet.
+    /// USB just became available. Dial USB, drop Wi-Fi once USB is ready, and do not accept
+    /// Wi-Fi yet.
     Wired,
-    /// USB did not answer inside the window.
+    /// USB did not connect inside the window.
     GaveUp,
 }
 
+/// USB wins whenever it becomes available: the cable appears, the client on the cable becomes
+/// ready, or a USB stream ends while the cable stays in. Each of those opens a window in which
+/// only USB is dialed. A window that ends without a USB stream leaves Wi-Fi alone until USB
+/// becomes available again, so a USB link that never connects does not drop Wi-Fi every pass.
 struct WiredAttempt {
-    cable_was_ready: bool,
+    was_present: bool,
+    was_ready: bool,
     only_until: Option<Instant>,
 }
 
 impl WiredAttempt {
     fn new() -> Self {
         Self {
-            cable_was_ready: false,
+            was_present: false,
+            was_ready: false,
             only_until: None,
         }
     }
 
     fn observe(
         &mut self,
+        device_present: bool,
         wired_ready: bool,
         wired_streaming: bool,
         now: Instant,
     ) -> WiredPreference {
-        if wired_streaming {
-            self.only_until = None;
-            self.cable_was_ready = true;
-            return WiredPreference::Wifi;
-        }
-        if !wired_ready {
-            self.cable_was_ready = false;
+        if wired_streaming || !device_present {
+            // While USB streams, forget the cable state so the end of the stream with the cable
+            // still in opens a new window.
+            self.was_present = false;
+            self.was_ready = false;
             self.only_until = None;
             return WiredPreference::Wifi;
         }
-        if !self.cable_was_ready {
-            self.cable_was_ready = true;
+
+        let became_available = !self.was_present || (wired_ready && !self.was_ready);
+        self.was_present = true;
+        self.was_ready = wired_ready;
+        if became_available {
             self.only_until = Some(now + WIRED_SWITCH_WINDOW);
             return WiredPreference::Wired;
         }
-        if let Some(deadline) = self.only_until {
-            if now < deadline {
-                return WiredPreference::Wired;
+
+        match self.only_until {
+            Some(deadline) if now < deadline => WiredPreference::Wired,
+            Some(_) => {
+                self.only_until = None;
+                WiredPreference::GaveUp
             }
-            self.only_until = None;
-            return WiredPreference::GaveUp;
+            None => WiredPreference::Wifi,
         }
-        WiredPreference::Wifi
     }
 }
 
 /// Wired is ADB on localhost (always TCP). Wireless uses the configured stream protocol.
 /// Switching replaces the sockets and leaves the encoder and SteamVR running.
+///
+/// `wired_ready` means adb reports the client on the cable as resumed with ports forwarded.
+/// `trying_wired` is the USB window: Wi-Fi is dropped only once USB is ready, but USB is dialed
+/// even while the client still looks paused from leaving the Wi-Fi stream.
 fn transport_step(
     wired_enabled: bool,
     wired_ready: bool,
     wired_streaming: bool,
     other_streaming: bool,
     any_busy: bool,
-    allow_wired_preempt: bool,
+    trying_wired: bool,
 ) -> TransportStep {
-    if wired_enabled && wired_ready && other_streaming && allow_wired_preempt {
+    if wired_enabled && wired_ready && other_streaming && trying_wired {
         TransportStep::DisconnectCurrent
     } else if wired_streaming && (!wired_enabled || !wired_ready) {
         TransportStep::DisconnectCurrent
     } else if any_busy {
         TransportStep::Wait
-    } else if wired_enabled && wired_ready {
+    } else if wired_enabled && (wired_ready || trying_wired) {
         TransportStep::ConnectWired
     } else {
         TransportStep::ConnectWireless
+    }
+}
+
+/// Saves the headset Wi-Fi address once per cable plug-in. Forgetting the saved address in the
+/// dashboard holds until the cable is plugged in again.
+#[derive(Default)]
+struct WifiFallbackProbe {
+    saved: bool,
+    forgotten: bool,
+}
+
+impl WifiFallbackProbe {
+    fn wants_probe(&mut self, device_present: bool, fallback_in_session: bool) -> bool {
+        if !device_present {
+            *self = Self::default();
+            return false;
+        }
+        if self.saved && !fallback_in_session {
+            self.forgotten = true;
+        }
+
+        !self.saved && !self.forgotten
     }
 }
 
@@ -1062,10 +1156,13 @@ fn plan_wireless_fallback(
     }
 }
 
-/// `client.wireless` is a placeholder until the headset's own mDNS name is known.
+/// `client.wireless` is a placeholder until the headset's own mDNS name is known. With nothing
+/// saved (never plugged in, or forgotten in the dashboard) discovery adopts nothing: the fallback
+/// only starts from the address read over USB.
 fn discovery_is_wired_headset(remembered: Option<&str>, discovered: &str) -> bool {
     match remembered {
-        None | Some(WIRELESS_CLIENT_HOSTNAME) => true,
+        None => false,
+        Some(WIRELESS_CLIENT_HOSTNAME) => true,
         Some(name) => name == discovered,
     }
 }
@@ -1126,6 +1223,7 @@ pub fn handshake_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
 
     let mut wired_connection = None;
     let mut next_wifi_probe = Instant::now();
+    let mut wifi_fallback_probe = WifiFallbackProbe::default();
     let mut wired_attempt = WiredAttempt::new();
 
     while *lifecycle_state.read() != LifecycleState::ShuttingDown {
@@ -1202,35 +1300,35 @@ pub fn handshake_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
                 client_autolaunch = connection.wired_client_autolaunch.as_option().cloned();
             }
 
-            let status = match wired_connection.setup(
-                CONTROL_PORT,
-                stream_port,
-                &client_type,
-                client_autolaunch,
-                wired_streaming,
-            ) {
-                Ok(status) => status,
-                Err(e) => {
-                    error!("{e:?}");
-                    thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
-                    continue;
+            match wired_connection.setup(CONTROL_PORT, stream_port, &client_type, client_autolaunch)
+            {
+                Ok(WiredConnectionStatus::Ready) => wired_ready = true,
+                Ok(WiredConnectionStatus::NoDevice) => {
+                    dbg_connection!("handshake_loop: No wired devices found");
                 }
-            };
-
-            let cable_present = !matches!(
-                &status,
-                WiredConnectionStatus::NotReady(reason) if reason == "No wired devices found"
-            );
-            device_present = cable_present;
-            if let WiredConnectionStatus::NotReady(_reason) = &status {
-                dbg_connection!("handshake_loop: Wired connection not ready: {_reason}");
-            } else {
-                wired_ready = true;
+                Ok(WiredConnectionStatus::NotReady(_reason)) => {
+                    dbg_connection!("handshake_loop: Wired connection not ready: {_reason}");
+                }
+                // Unauthorized or offline adb fails here. USB is not usable, so fall through
+                // and let Wi-Fi connect.
+                Err(e) => error!("{e:?}"),
             }
-            if cable_present && Instant::now() >= next_wifi_probe {
+            device_present = wired_connection.device_present();
+
+            let fallback_in_session = SESSION_MANAGER
+                .read()
+                .session()
+                .wired_fallback_hostname
+                .is_some();
+            if wifi_fallback_probe.wants_probe(device_present, fallback_in_session)
+                && Instant::now() >= next_wifi_probe
+            {
                 next_wifi_probe = Instant::now() + RETRY_CONNECT_MIN_INTERVAL;
                 match wired_connection.wifi_ipv4() {
-                    Ok(Some(ip)) => remember_wireless_address(IpAddr::V4(ip)),
+                    Ok(Some(ip)) => {
+                        remember_wireless_address(IpAddr::V4(ip));
+                        wifi_fallback_probe.saved = true;
+                    }
                     Ok(None) => {}
                     Err(error) => debug!("Could not read the headset Wi-Fi address: {error}"),
                 }
@@ -1238,15 +1336,15 @@ pub fn handshake_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
         }
 
         let wired_preference =
-            wired_attempt.observe(device_present, wired_streaming, Instant::now());
+            wired_attempt.observe(device_present, wired_ready, wired_streaming, Instant::now());
         if wired_preference == WiredPreference::GaveUp {
-            info!("USB did not connect. Staying on Wi-Fi until the cable is unplugged.");
+            info!("USB did not connect. Staying on Wi-Fi until USB becomes available again.");
         }
         let trying_wired = wired_preference == WiredPreference::Wired;
 
         match transport_step(
             wired_enabled,
-            wired_ready || (trying_wired && device_present),
+            wired_ready,
             wired_streaming,
             other_streaming,
             any_busy,

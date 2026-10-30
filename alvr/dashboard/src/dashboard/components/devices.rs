@@ -105,6 +105,7 @@ impl DevicesTab {
                         .find(|(hostname, _)| hostname == WIRED_CLIENT_HOSTNAME),
                     wireless_fallback_client(clients, self.wired_fallback_hostname.as_deref()),
                     self.adb_download_progress,
+                    &mut self.edit_popup_state,
                 )
             {
                 requests.push(request);
@@ -222,6 +223,7 @@ fn wired_client_section(
     maybe_client: Option<&(String, ClientConnectionConfig)>,
     wireless_client: Option<&(String, ClientConnectionConfig)>,
     adb_download_progress: Option<f32>,
+    edit_popup_state: &mut Option<EditPopupState>,
 ) -> Option<ServerRequest> {
     let mut request = None;
 
@@ -299,10 +301,27 @@ fn wired_client_section(
                                     "Waiting for the headset Wi-Fi address".into()
                                 }));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.button("Forget").clicked() {
+                                    if ui
+                                        .button("Forget")
+                                        .on_hover_text(
+                                            "Not saved again until the cable is plugged back in.",
+                                        )
+                                        .clicked()
+                                    {
                                         request = Some(ServerRequest::UpdateClientList {
                                             hostname: hostname.clone(),
                                             action: ClientConnectionsAction::RemoveEntry,
+                                        });
+                                    }
+                                    if ui.button("Edit").clicked() {
+                                        *edit_popup_state = Some(EditPopupState {
+                                            new_devices: false,
+                                            hostname: hostname.clone(),
+                                            ips: data
+                                                .manual_ips
+                                                .iter()
+                                                .map(|addr| addr.to_string())
+                                                .collect(),
                                         });
                                     }
                                     connection_label(ui, &data.connection_state);

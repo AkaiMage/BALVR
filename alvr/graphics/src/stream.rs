@@ -643,3 +643,17 @@ pub fn compute_target_view_resolution(
     }
     target_resolution.as_uvec2()
 }
+
+/// Shrinks `requested` to fit inside `max` with the same aspect ratio, like the server does when
+/// it clamps the stream resolution.
+pub fn fit_view_resolution(requested: UVec2, max: UVec2) -> UVec2 {
+    if requested.x <= max.x && requested.y <= max.y {
+        return requested;
+    }
+
+    let scale = f32::min(
+        max.x as f32 / requested.x as f32,
+        max.y as f32 / requested.y as f32,
+    );
+    (requested.as_vec2() * scale).as_uvec2().min(max)
+}
