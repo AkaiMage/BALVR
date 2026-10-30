@@ -23,6 +23,7 @@ balvr_server_io = { path = "balvr/server_io" }
 balvr_session = { path = "balvr/session" }
 balvr_sockets = { path = "balvr/sockets" }
 balvr_system_info = { path = "balvr/system_info" }
+settings-schema = { path = "balvr/settings_schema" }
 
 [profile.release]
 debug = "limited"

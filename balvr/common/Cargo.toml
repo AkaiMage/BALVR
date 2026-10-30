@@ -14,5 +14,4 @@ parking_lot = "0.12"
 pastey = "0.2"
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
-settings-schema = { git = "https://github.com/alvr-org/settings-schema-rs", rev = "676185f" }
-# settings-schema = { path = "../../../../settings-schema-rs/settings-schema" }
+settings-schema.workspace = true

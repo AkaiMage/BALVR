@@ -8,6 +8,7 @@
 * The product name is BALVR. Window titles, the headset app label, and the Windows dashboard executable use that name.
 * Fresh installs use the BALVR package id, SteamVR driver name, and discovery service. An existing ALVR install will not update in place.
 * The source tree, crate names, C++ symbols, and install paths are `balvr`.
+* The settings schema crate is in-tree. The build no longer fetches it from alvr-org.
 
 ## v20.11.0
 
