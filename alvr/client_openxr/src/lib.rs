@@ -390,9 +390,9 @@ pub fn entry_point() {
     let mut last_lobby_message = String::new();
 
     let application_info = xr::ApplicationInfo {
-        application_name: "ALVR Client",
+        application_name: "BALVR Client",
         application_version: 0,
-        engine_name: "ALVR",
+        engine_name: "BALVR",
         engine_version: 0,
         api_version: openxr_version,
     };

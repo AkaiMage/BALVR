@@ -2,7 +2,7 @@ use super::models::{LogNotification, Models, SessionModel};
 use alvr_common::LogSeverity;
 use gpui_kit::{
     Context, Entity, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Render,
-    SharedString, Styled, Subscription, Task, Window, div, prelude::FluentBuilder, px,
+    SharedString, Styled, Subscription, Task, Window,
     assets::IconName,
     component::{
         ActiveTheme, Icon, Sizable,
@@ -10,6 +10,9 @@ use gpui_kit::{
         h_flex,
         scroll::ScrollableElement,
     },
+    div,
+    prelude::FluentBuilder,
+    px,
 };
 use std::{
     collections::hash_map::RandomState,
@@ -22,18 +25,18 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 const BAR_HEIGHT: f32 = 36.;
 const NOTIFICATION_TIPS: &[&str] = &[
     // The following tips are ordered roughtly in the order settings appear
-    r#"If you started having crashes after changing some settings, reset ALVR by re-running "Run setup wizard" from "Advanced"->"Installation" and clicking "Reset settings"."#,
+    r#"If you started having crashes after changing some settings, reset BALVR by re-running "Run setup wizard" from "Advanced"->"Installation" and clicking "Reset settings"."#,
     r#"Some settings are hidden inside collapsed groups in "Advanced"->"All settings". Expand them, or use the search box to find any setting by name."#,
-    r#"It's highly advisable to keep audio settings as default in ALVR and modify the default audio device in the taskbar tray."#,
+    r#"It's highly advisable to keep audio settings as default in BALVR and modify the default audio device in the taskbar tray."#,
     r#"Increasing "Advanced"->"Video"->"Maximum buffering" may reduce stutters at the cost of more latency."#,
     r#"Sometimes switching between h264 and HEVC codecs is necessary on certain GPUs to fix crashing or fallback to software encoding."#,
     r#"If you're using an NVIDIA GPU, it's best to use high-bitrate H264; if you're using an AMD GPU, HEVC might look better."#,
     r#"If you experience "white snow" flickering, set "Settings"->"Resolution" to "Low" and disable "Advanced"->"Video"->"Foveated encoding"."#,
     r#"Increasing "Advanced"->"Video"->"Color correction"->"Sharpness" may improve the perceived image quality."#,
-    r#"If you have problems syncing external controllers or trackers to ALVR tracking space, add one element to "Advanced"->"Headset"->"Extra OpenVR properties", then set a custom "Tracking system name string"."#,
+    r#"If you have problems syncing external controllers or trackers to BALVR tracking space, add one element to "Advanced"->"Headset"->"Extra OpenVR properties", then set a custom "Tracking system name string"."#,
     r#"To change the visual appearance of controllers, set "Advanced"->"Headset"->"Controllers"->"Emulation mode"."#,
-    r#"ALVR supports custom button bindings! If you need help, please ask us on our Discord server."#,
-    r#"ALVR supports hand tracking gestures ("Settings"->"Hand tracking interaction"->"ALVR bindings"). Check out wiki how to use them properly: https://github.com/alvr-org/ALVR/wiki/Hand-tracking-controller-bindings."#,
+    r#"BALVR supports custom button bindings."#,
+    r#"BALVR supports hand tracking gestures ("Settings"->"Hand tracking interaction"->"BALVR bindings")."#,
     r#"If hand tracking gestures are annoying, you can disable them in "Advanced"->"Headset"->"Controllers"->"Hand tracking interaction". Alternatively, you can enable "Hand tracking interaction"->"Only touch"."#,
     r#"You can fine-tune the controllers' responsiveness with "Advanced"->"Headset"->"Controllers"->"Prediction"."#,
     r#"If the visual controller/hand models do not match the physical controller's position, you can tweak the offset in "Advanced"->"Headset"->"Controllers"->"Left controller position/rotation offset" (affects both controllers)."#,

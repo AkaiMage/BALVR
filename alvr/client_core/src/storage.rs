@@ -47,10 +47,10 @@ impl Config {
             if let Ok(config) = serde_json::from_str(&config_string) {
                 return config;
             } else {
-                info!("Error parsing ALVR config. Using default");
+                info!("Error parsing BALVR config. Using default");
             }
         } else {
-            info!("Error reading ALVR config. Using default");
+            info!("Error reading BALVR config. Using default");
         }
 
         let config = Config::default();
@@ -62,7 +62,7 @@ impl Config {
     pub fn store(&self) {
         let config_string = serde_json::to_string(self).unwrap();
         if let Err(e) = fs::write(config_path(), config_string) {
-            error!("Error writing ALVR config: {e}")
+            error!("Error writing BALVR config: {e}")
         }
     }
 }

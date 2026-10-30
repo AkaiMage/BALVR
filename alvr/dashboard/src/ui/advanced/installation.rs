@@ -10,7 +10,6 @@ use crate::{
 };
 use gpui_kit::{
     Context, IntoElement, ParentElement, Render, SharedString, Styled, Subscription, Task, Window,
-    div, prelude::FluentBuilder,
     assets::IconName,
     component::{
         ActiveTheme, Icon, Sizable,
@@ -19,6 +18,8 @@ use gpui_kit::{
         scroll::ScrollableElement,
         v_flex,
     },
+    div,
+    prelude::FluentBuilder,
 };
 use std::{mem, time::Duration};
 
@@ -77,9 +78,7 @@ impl InstallationTab {
                     break;
                 }
 
-                cx.background_executor()
-                    .timer(DRIVER_UPDATE_INTERVAL)
-                    .await;
+                cx.background_executor().timer(DRIVER_UPDATE_INTERVAL).await;
             }
         }));
     }
@@ -114,7 +113,7 @@ impl Render for InstallationTab {
         let firewall = widgets::card(cx)
             .child(widgets::section_title("Firewall"))
             .child(widgets::caption(
-                "Allows ALVR through the system firewall so the headset can find this PC and \
+                "Allows BALVR through the system firewall so the headset can find this PC and \
                  stream from it. Removing the rules blocks incoming connections again.",
                 cx,
             ))
@@ -159,7 +158,9 @@ impl Render for InstallationTab {
                         .py_2()
                         .gap_3()
                         .items_center()
-                        .when(index > 0, |this| this.border_t_1().border_color(theme.border))
+                        .when(index > 0, |this| {
+                            this.border_t_1().border_color(theme.border)
+                        })
                         .child(
                             Icon::new(IconName::FolderOpen)
                                 .small()
@@ -195,7 +196,7 @@ impl Render for InstallationTab {
         let drivers = widgets::card(cx)
             .child(widgets::section_title("Registered OpenVR drivers"))
             .child(widgets::caption(
-                "SteamVR loads every driver listed here. Keep a single ALVR driver registered: \
+                "SteamVR loads every driver listed here. Keep a single BALVR driver registered: \
                  the one of the installation you use.",
                 cx,
             ))
@@ -203,7 +204,7 @@ impl Render for InstallationTab {
             .child(
                 h_flex().child(
                     Button::new("register-alvr-driver")
-                        .label("Register ALVR driver")
+                        .label("Register BALVR driver")
                         .icon(IconName::Plus)
                         .outline()
                         .on_click(|_, _, cx| {

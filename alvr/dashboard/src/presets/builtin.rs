@@ -88,12 +88,15 @@ pub fn framerate_schema() -> HigherOrderChoiceSchema {
         flags: HashSet::new(),
         options: [60, 72, 80, 90, 100, 120, 144, 180, 200, 240]
             .into_iter()
-            .map(|framerate| HigherOrderChoiceOption { display_name: format!("{framerate}Hz"), modifiers: [num_modifier(
-                "session_settings.video.preferred_fps",
-                &format!("{:?}", framerate as f32),
-            )]
-            .into_iter()
-            .collect() })
+            .map(|framerate| HigherOrderChoiceOption {
+                display_name: format!("{framerate}Hz"),
+                modifiers: [num_modifier(
+                    "session_settings.video.preferred_fps",
+                    &format!("{:?}", framerate as f32),
+                )]
+                .into_iter()
+                .collect(),
+            })
             .collect(),
         default_option_display_name: "72Hz".into(),
         gui: ChoiceControlType::ButtonGroup,
@@ -150,18 +153,21 @@ pub fn encoder_preset_schema() -> HigherOrderChoiceSchema {
             ("Quality", "Quality", "P5"),
         ]
         .into_iter()
-        .map(|(key, val_amd, val_nv)| HigherOrderChoiceOption { display_name: key.into(), modifiers: [
-            string_modifier(
-                "session_settings.video.encoder_config.nvenc.quality_preset.variant",
-                val_nv,
-            ),
-            string_modifier(
-                "session_settings.video.encoder_config.quality_preset.variant",
-                val_amd,
-            ),
-        ]
-        .into_iter()
-        .collect() })
+        .map(|(key, val_amd, val_nv)| HigherOrderChoiceOption {
+            display_name: key.into(),
+            modifiers: [
+                string_modifier(
+                    "session_settings.video.encoder_config.nvenc.quality_preset.variant",
+                    val_nv,
+                ),
+                string_modifier(
+                    "session_settings.video.encoder_config.quality_preset.variant",
+                    val_amd,
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        })
         .collect(),
         default_option_display_name: "Speed".into(),
         gui: ChoiceControlType::ButtonGroup,
@@ -192,28 +198,31 @@ shutterring and high encode/decode latency!"
         .map(|(key, center_size, edge_ratio)| {
             let [center_size_x, center_size_y] = center_size;
             let [edge_ratio_x, edge_ratio_y] = edge_ratio;
-    
-            HigherOrderChoiceOption { display_name: key.into(), modifiers: [
-                bool_modifier(&format!("{PREFIX}.enabled"), true),
-                num_modifier(
-                    &format!("{PREFIX}.content.center_size.content[0]"),
-                    &center_size_x.to_string(),
-                ),
-                num_modifier(
-                    &format!("{PREFIX}.content.center_size.content[1]"),
-                    &center_size_y.to_string(),
-                ),
-                num_modifier(
-                    &format!("{PREFIX}.content.edge_ratio.content[0]"),
-                    &edge_ratio_x.to_string(),
-                ),
-                num_modifier(
-                    &format!("{PREFIX}.content.edge_ratio.content[1]"),
-                    &edge_ratio_y.to_string(),
-                ),
-            ]
-            .into_iter()
-            .collect() }
+
+            HigherOrderChoiceOption {
+                display_name: key.into(),
+                modifiers: [
+                    bool_modifier(&format!("{PREFIX}.enabled"), true),
+                    num_modifier(
+                        &format!("{PREFIX}.content.center_size.content[0]"),
+                        &center_size_x.to_string(),
+                    ),
+                    num_modifier(
+                        &format!("{PREFIX}.content.center_size.content[1]"),
+                        &center_size_y.to_string(),
+                    ),
+                    num_modifier(
+                        &format!("{PREFIX}.content.edge_ratio.content[0]"),
+                        &edge_ratio_x.to_string(),
+                    ),
+                    num_modifier(
+                        &format!("{PREFIX}.content.edge_ratio.content[1]"),
+                        &edge_ratio_y.to_string(),
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+            }
         })
         .collect(),
         default_option_display_name: "High".into(),
@@ -228,14 +237,20 @@ pub fn game_audio_schema() -> HigherOrderChoiceSchema {
         strings: HashMap::new(),
         flags: HashSet::new(),
         options: [
-            HigherOrderChoiceOption { display_name: "Disabled".into(), modifiers: vec![bool_modifier(
-                "session_settings.audio.game_audio.enabled",
-                false,
-            )] },
-            HigherOrderChoiceOption { display_name: "Enabled".into(), modifiers: vec![bool_modifier(
-                "session_settings.audio.game_audio.enabled",
-                true,
-            )] },
+            HigherOrderChoiceOption {
+                display_name: "Disabled".into(),
+                modifiers: vec![bool_modifier(
+                    "session_settings.audio.game_audio.enabled",
+                    false,
+                )],
+            },
+            HigherOrderChoiceOption {
+                display_name: "Enabled".into(),
+                modifiers: vec![bool_modifier(
+                    "session_settings.audio.game_audio.enabled",
+                    true,
+                )],
+            },
         ]
         .into_iter()
         .collect(),
@@ -251,14 +266,20 @@ pub fn microphone_schema() -> HigherOrderChoiceSchema {
         strings: HashMap::new(),
         flags: HashSet::new(),
         options: [
-            HigherOrderChoiceOption { display_name: "Disabled".into(), modifiers: vec![bool_modifier(
-                "session_settings.audio.microphone.enabled",
-                false,
-            )] },
-            HigherOrderChoiceOption { display_name: "Enabled".into(), modifiers: vec![bool_modifier(
-                "session_settings.audio.microphone.enabled",
-                true,
-            )] },
+            HigherOrderChoiceOption {
+                display_name: "Disabled".into(),
+                modifiers: vec![bool_modifier(
+                    "session_settings.audio.microphone.enabled",
+                    false,
+                )],
+            },
+            HigherOrderChoiceOption {
+                display_name: "Enabled".into(),
+                modifiers: vec![bool_modifier(
+                    "session_settings.audio.microphone.enabled",
+                    true,
+                )],
+            },
         ]
         .into_iter()
         .collect(),
@@ -324,13 +345,16 @@ pub fn microphone_schema() -> HigherOrderChoiceSchema {
             ("VoiceMeeterAux", "VoiceMeeter Aux"),
             ("VoiceMeeterVaio3", "VoiceMeeter VAIO3"),
         ] {
-            microhone_options.push(HigherOrderChoiceOption { display_name: display_name.into(), modifiers: vec![
-                bool_modifier("session_settings.audio.microphone.enabled", true),
-                string_modifier(
-                    "session_settings.audio.microphone.content.devices.variant",
-                    key,
-                ),
-            ] })
+            microhone_options.push(HigherOrderChoiceOption {
+                display_name: display_name.into(),
+                modifiers: vec![
+                    bool_modifier("session_settings.audio.microphone.enabled", true),
+                    string_modifier(
+                        "session_settings.audio.microphone.content.devices.variant",
+                        key,
+                    ),
+                ],
+            })
         }
     }
 
@@ -347,7 +371,7 @@ pub fn microphone_schema() -> HigherOrderChoiceSchema {
 pub fn hand_tracking_interaction_schema() -> HigherOrderChoiceSchema {
     const HELP: &str = r"Disabled: hands cannot emulate buttons. Useful for using Joy-Cons or other non-native controllers.
 SteamVR Input 2.0: create separate SteamVR devices for hand tracking.
-ALVR bindings: use ALVR hand tracking button bindings. Check the wiki for help.
+BALVR bindings: use BALVR hand tracking button bindings. Check the wiki for help.
 ";
 
     const PREFIX: &str = "session_settings.headset.controllers.content";
@@ -357,37 +381,46 @@ ALVR bindings: use ALVR hand tracking button bindings. Check the wiki for help.
         strings: [("help".into(), HELP.into())].into_iter().collect(),
         flags: ["steamvr-restart".into()].into_iter().collect(),
         options: [
-            HigherOrderChoiceOption { display_name: "Disabled".into(), modifiers: vec![
-                bool_modifier("session_settings.headset.controllers.enabled", true),
-                bool_modifier(
-                    &format!("{PREFIX}.hand_skeleton.content.steamvr_input_2_0"),
-                    false,
-                ),
-                bool_modifier(
-                    &format!("{PREFIX}.hand_tracking_interaction.enabled"),
-                    false,
-                ),
-            ] },
-            HigherOrderChoiceOption { display_name: "SteamVR Input 2.0".into(), modifiers: vec![
-                bool_modifier("session_settings.headset.controllers.enabled", true),
-                bool_modifier(&format!("{PREFIX}.hand_skeleton.enabled"), true),
-                bool_modifier(
-                    &format!("{PREFIX}.hand_skeleton.content.steamvr_input_2_0"),
-                    true,
-                ),
-                bool_modifier(
-                    &format!("{PREFIX}.hand_tracking_interaction.enabled"),
-                    false,
-                ),
-            ] },
-            HigherOrderChoiceOption { display_name: "ALVR bindings".into(), modifiers: vec![
-                bool_modifier("session_settings.headset.controllers.enabled", true),
-                bool_modifier(
-                    &format!("{PREFIX}.hand_skeleton.content.steamvr_input_2_0"),
-                    false,
-                ),
-                bool_modifier(&format!("{PREFIX}.hand_tracking_interaction.enabled"), true),
-            ] },
+            HigherOrderChoiceOption {
+                display_name: "Disabled".into(),
+                modifiers: vec![
+                    bool_modifier("session_settings.headset.controllers.enabled", true),
+                    bool_modifier(
+                        &format!("{PREFIX}.hand_skeleton.content.steamvr_input_2_0"),
+                        false,
+                    ),
+                    bool_modifier(
+                        &format!("{PREFIX}.hand_tracking_interaction.enabled"),
+                        false,
+                    ),
+                ],
+            },
+            HigherOrderChoiceOption {
+                display_name: "SteamVR Input 2.0".into(),
+                modifiers: vec![
+                    bool_modifier("session_settings.headset.controllers.enabled", true),
+                    bool_modifier(&format!("{PREFIX}.hand_skeleton.enabled"), true),
+                    bool_modifier(
+                        &format!("{PREFIX}.hand_skeleton.content.steamvr_input_2_0"),
+                        true,
+                    ),
+                    bool_modifier(
+                        &format!("{PREFIX}.hand_tracking_interaction.enabled"),
+                        false,
+                    ),
+                ],
+            },
+            HigherOrderChoiceOption {
+                display_name: "BALVR bindings".into(),
+                modifiers: vec![
+                    bool_modifier("session_settings.headset.controllers.enabled", true),
+                    bool_modifier(
+                        &format!("{PREFIX}.hand_skeleton.content.steamvr_input_2_0"),
+                        false,
+                    ),
+                    bool_modifier(&format!("{PREFIX}.hand_tracking_interaction.enabled"), true),
+                ],
+            },
         ]
         .into_iter()
         .collect(),

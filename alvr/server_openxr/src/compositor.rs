@@ -77,7 +77,7 @@ fn hand_headset_to_steamvr() {
         return;
     }
     session_link::set_active(false);
-    eprintln!("ALVR OpenXR: game left, SteamVR is the headset session again");
+    eprintln!("BALVR OpenXR: game left, SteamVR is the headset session again");
     std::process::exit(0);
 }
 
@@ -145,9 +145,9 @@ pub fn run() {
         eye_h,
         photon_ns: 20_000_000,
     }));
-    info!("ALVR OpenXR compositor listening");
+    info!("BALVR OpenXR compositor listening");
     eprintln!(
-        "ALVR OpenXR compositor ready (pid {}, luid {luid:#x}, {eye_w}x{eye_h} @ {refresh_hz}Hz)",
+        "BALVR OpenXR compositor ready (pid {}, luid {luid:#x}, {eye_w}x{eye_h} @ {refresh_hz}Hz)",
         unsafe { GetCurrentProcessId() }
     );
     // Frames go to the driver's headset session. This process does not open a second one.
@@ -168,13 +168,13 @@ pub fn run() {
                 thread::spawn(move || {
                     let _client = GameClient;
                     if let Err(error) = serve_connected(file, &state) {
-                        eprintln!("ALVR OpenXR pipe client ended: {error}");
+                        eprintln!("BALVR OpenXR pipe client ended: {error}");
                         error!("OpenXR pipe client ended: {error}");
                     }
                 });
             }
             Err(error) => {
-                eprintln!("ALVR OpenXR pipe error: {error}");
+                eprintln!("BALVR OpenXR pipe error: {error}");
                 error!("OpenXR pipe error: {error}");
                 thread::sleep(Duration::from_millis(200));
             }
@@ -188,7 +188,7 @@ fn begin_openxr_session(state: &Mutex<SharedState>) {
     }
     session_link::set_active(true);
     encoder_ffi::request_idr();
-    eprintln!("ALVR OpenXR: session begun on the driver headset connection");
+    eprintln!("BALVR OpenXR: session begun on the driver headset connection");
 }
 
 /// What the running encoder was built for. The encoder copies the refresh rate and resolution when
@@ -393,7 +393,7 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
                 };
                 drop(snapshot);
                 protocol::write_packet(&mut file, HELLO_ACK, &protocol::encode_hello_ack(&ack))?;
-                eprintln!("ALVR OpenXR: game connected");
+                eprintln!("BALVR OpenXR: game connected");
                 error!("OpenXR pipe client connected");
             }
             WAIT_FRAME => {
@@ -482,7 +482,7 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
                     static LOGGED_FRAME: AtomicBool = AtomicBool::new(false);
                     if !LOGGED_FRAME.swap(true, Ordering::Relaxed) {
                         eprintln!(
-                            "ALVR OpenXR: accepted frame slices {}/{} stamp {}",
+                            "BALVR OpenXR: accepted frame slices {}/{} stamp {}",
                             submit.left_slice, submit.right_slice, timestamp_ns
                         );
                     }

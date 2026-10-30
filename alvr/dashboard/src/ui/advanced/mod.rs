@@ -9,12 +9,13 @@ mod settings_tree;
 use super::models::Models;
 use gpui_kit::{
     AnyElement, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement, Render,
-    Styled, Window, div,
+    Styled, Window,
     component::{
         ActiveTheme,
         tab::{Tab, TabBar},
         v_flex,
     },
+    div,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -41,7 +42,6 @@ impl AdvancedTab {
             AdvancedTab::Debug => "Debug",
         }
     }
-
 }
 
 pub struct AdvancedPage {
@@ -132,26 +132,18 @@ impl Render for AdvancedPage {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Advanced"),
                     )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child(
-                                "Every setting and maintenance tool in one place, for \
+                    .child(div().text_sm().text_color(theme.muted_foreground).child(
+                        "Every setting and maintenance tool in one place, for \
                                  troubleshooting and fine-tuning. The other pages cover \
                                  everyday use.",
-                            ),
-                    ),
+                    )),
             )
             .child(
                 div().px_8().pt_4().child(
                     TabBar::new("advanced-tabs")
                         .underline()
                         .selected_index(selected)
-                        .children(
-                            AdvancedTab::ALL
-                                .map(|tab| Tab::new().label(tab.label())),
-                        )
+                        .children(AdvancedTab::ALL.map(|tab| Tab::new().label(tab.label())))
                         .on_click(cx.listener(|this, index: &usize, _, cx| {
                             this.select(AdvancedTab::ALL[*index], cx)
                         })),

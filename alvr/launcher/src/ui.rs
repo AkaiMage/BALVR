@@ -243,7 +243,7 @@ fn list_view(
                     div()
                         .text_2xl()
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .child("ALVR Launcher"),
+                        .child("BALVR Launcher"),
                 )
                 .child(
                     div()

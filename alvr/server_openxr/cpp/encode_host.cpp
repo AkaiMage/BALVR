@@ -49,7 +49,7 @@ static ID3D11Texture2D* private_array(uint64_t handle, ID3D11Texture2D* source) 
     desc.Usage = D3D11_USAGE_DEFAULT;
     ID3D11Texture2D* copy = nullptr;
     if (FAILED(g_d3d->GetDevice()->CreateTexture2D(&desc, nullptr, &copy))) {
-        fprintf(stderr, "ALVR OpenXR: private eye copy failed\n");
+        fprintf(stderr, "BALVR OpenXR: private eye copy failed\n");
         return nullptr;
     }
     g_private.emplace(handle, copy);
@@ -107,7 +107,7 @@ static bool blit_array_slice(ID3D11Texture2D* source, ID3D11Texture2D* dest, uin
                 ps_blob->GetBufferPointer(), ps_blob->GetBufferSize(), nullptr, &ps
             ))) {
             if (errors) {
-                fprintf(stderr, "ALVR OpenXR: eye blit shader: %s\n", (char*)errors->GetBufferPointer());
+                fprintf(stderr, "BALVR OpenXR: eye blit shader: %s\n", (char*)errors->GetBufferPointer());
             }
             failed = true;
             if (vs_blob) vs_blob->Release();
@@ -170,7 +170,7 @@ static bool blit_array_slice(ID3D11Texture2D* source, ID3D11Texture2D* dest, uin
             logged_view = true;
             fprintf(
                 stderr,
-                "ALVR OpenXR: eye slice view failed srv=%08lx rtv=%08lx format %d slice %u\n",
+                "BALVR OpenXR: eye slice view failed srv=%08lx rtv=%08lx format %d slice %u\n",
                 srv_hr,
                 rtv_hr,
                 desc.Format,
@@ -251,7 +251,7 @@ static ID3D11Texture2D* flatten_slice(uint64_t handle, ID3D11Texture2D* source, 
         copy.SampleDesc.Count = 1;
         copy.SampleDesc.Quality = 0;
         if (FAILED(g_d3d->GetDevice()->CreateTexture2D(&copy, nullptr, &dest))) {
-            fprintf(stderr, "ALVR OpenXR: failed to flatten a texture array\n");
+            fprintf(stderr, "BALVR OpenXR: failed to flatten a texture array\n");
             return source;
         }
         g_flat[key] = dest;
@@ -365,7 +365,7 @@ static bool ensure_device(const Settings* settings, uint64_t* out_luid) {
         g_d3d = std::make_shared<CD3DRender>();
         uint32_t adapter = (uint32_t)g_settings.m_nAdapterIndex;
         if (!g_d3d->Initialize(adapter) && !g_d3d->Initialize(0)) {
-            fprintf(stderr, "ALVR OpenXR: D3D11 device init failed\n");
+            fprintf(stderr, "BALVR OpenXR: D3D11 device init failed\n");
             g_d3d.reset();
             return false;
         }
@@ -395,7 +395,7 @@ extern "C" bool alvr_openxr_encoder_init(const Settings* settings, uint64_t* out
         g_encoder->Start();
         g_encoder->OnStreamStart();
     } catch (const std::exception& error) {
-        fprintf(stderr, "ALVR OpenXR: encoder init failed: %s\n", error.what());
+        fprintf(stderr, "BALVR OpenXR: encoder init failed: %s\n", error.what());
         g_encoder.reset();
         return false;
     }
@@ -437,7 +437,7 @@ extern "C" bool alvr_openxr_encoder_submit(
     ID3D11Texture2D* left = open_shared(left_handle);
     ID3D11Texture2D* right = open_shared(right_handle);
     if (!left || !right) {
-        fprintf(stderr, "ALVR OpenXR: failed to open shared eye textures\n");
+        fprintf(stderr, "BALVR OpenXR: failed to open shared eye textures\n");
         return false;
     }
 
@@ -461,7 +461,7 @@ extern "C" bool alvr_openxr_encoder_submit(
         }
     };
     if (!left_ready || !right_ready) {
-        fprintf(stderr, "ALVR OpenXR: timed out waiting for the game to release an eye texture\n");
+        fprintf(stderr, "BALVR OpenXR: timed out waiting for the game to release an eye texture\n");
         release_to_game();
         return false;
     }
@@ -512,7 +512,7 @@ extern "C" bool alvr_openxr_encoder_submit(
         logged_eyes = true;
         fprintf(
             stderr,
-            "ALVR OpenXR: eye textures %ux%u array %u slices %u,%u\n",
+            "BALVR OpenXR: eye textures %ux%u array %u slices %u,%u\n",
             left_desc.Width,
             left_desc.Height,
             left_desc.ArraySize,
@@ -545,10 +545,10 @@ extern "C" bool alvr_openxr_encoder_submit(
             g_encoder->NewFrameReady();
         }
     } catch (const std::exception& error) {
-        fprintf(stderr, "ALVR OpenXR: submit threw: %s\n", error.what());
+        fprintf(stderr, "BALVR OpenXR: submit threw: %s\n", error.what());
         ok = false;
     } catch (...) {
-        fprintf(stderr, "ALVR OpenXR: submit threw an unknown exception\n");
+        fprintf(stderr, "BALVR OpenXR: submit threw an unknown exception\n");
         ok = false;
     }
 

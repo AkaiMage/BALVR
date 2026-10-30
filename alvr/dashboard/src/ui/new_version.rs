@@ -1,7 +1,7 @@
 use super::models::{self, NewVersion};
 use alvr_packets::PathValuePair;
 use gpui_kit::{
-    App, FontWeight, ParentElement, SharedString, Styled, Window, div, px,
+    App, FontWeight, ParentElement, SharedString, Styled, Window,
     assets::IconName,
     component::{
         ActiveTheme, WindowExt,
@@ -11,17 +11,18 @@ use gpui_kit::{
         text::TextView,
         v_flex,
     },
+    div, px,
 };
 use std::{path::PathBuf, process::Command, rc::Rc};
 
-const RELEASES_URL: &str = "https://github.com/alvr-org/ALVR/releases";
+const RELEASES_URL: &str = "https://github.com/AkaiMage/BALVR/releases";
 const LAUNCHER_DOWNLOAD_URL: &str = if cfg!(windows) {
-    "https://github.com/alvr-org/ALVR/releases/latest/download/alvr_launcher_windows.zip"
+    "https://github.com/AkaiMage/BALVR/releases/latest/download/alvr_launcher_windows.zip"
 } else {
-    "https://github.com/alvr-org/ALVR/releases/latest/download/alvr_launcher_linux.tar.gz"
+    "https://github.com/AkaiMage/BALVR/releases/latest/download/alvr_launcher_linux.tar.gz"
 };
 
-/// Opens the "New ALVR version available" dialog with the release notes.
+/// Opens the "New BALVR version available" dialog with the release notes.
 pub fn show(new_version: NewVersion, window: &mut Window, cx: &mut App) {
     let launcher_path: Option<Rc<PathBuf>> = crate::get_filesystem_layout()
         .launcher_exe()
@@ -53,7 +54,7 @@ pub fn show(new_version: NewVersion, window: &mut Window, cx: &mut App) {
         let hide_version = version.clone();
 
         dialog
-            .title("New ALVR version available")
+            .title("New BALVR version available")
             .w(px(560.))
             .child(
                 v_flex()
@@ -63,7 +64,7 @@ pub fn show(new_version: NewVersion, window: &mut Window, cx: &mut App) {
                         div()
                             .text_xl()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(format!("ALVR v{version}")),
+                            .child(format!("BALVR v{version}")),
                     )
                     .child(
                         h_flex()

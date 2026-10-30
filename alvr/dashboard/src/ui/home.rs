@@ -17,9 +17,7 @@ use gpui_kit::{
     AnyElement, App, AppContext, Context, Div, Entity, FontWeight, Hsla, IntoElement,
     ParentElement, PathBuilder, Render, SharedString, Styled, Subscription, Task, Window,
     assets::IconName,
-    canvas, div, point,
-    prelude::FluentBuilder,
-    px, svg,
+    canvas,
     component::{
         ActiveTheme, Icon, Sizable,
         button::{Button, ButtonVariants},
@@ -28,6 +26,9 @@ use gpui_kit::{
         tag::Tag,
         v_flex,
     },
+    div, point,
+    prelude::FluentBuilder,
+    px, svg,
 };
 use std::time::Duration;
 
@@ -140,16 +141,15 @@ impl HomePage {
             .iter()
             .map(|&id| {
                 let control = cx.new(|cx| PresetControl::new(id, models, window, cx));
-                subscriptions.push(cx.subscribe(
-                    &control,
-                    |this, _, event: &PresetApplied, cx| {
+                subscriptions.push(
+                    cx.subscribe(&control, |this, _, event: &PresetApplied, cx| {
                         if event.requires_steamvr_restart && this.session.read(cx).server_connected
                         {
                             this.restart_pending = true;
                             cx.notify();
                         }
-                    },
-                ));
+                    }),
+                );
 
                 control
             })
@@ -210,12 +210,11 @@ impl HomePage {
                 .gap_6()
                 .items_center()
                 .child(
-                    div().flex_none().w(px(200.)).h(px(116.)).child(
-                        svg()
-                            .path(art)
-                            .size_full()
-                            .text_color(art_color),
-                    ),
+                    div()
+                        .flex_none()
+                        .w(px(200.))
+                        .h(px(116.))
+                        .child(svg().path(art).size_full().text_color(art_color)),
                 )
                 .child(
                     v_flex()
@@ -323,7 +322,11 @@ impl HomePage {
                     ]
                     .into_iter()
                     .map(|(role, label)| {
-                        presence(label, streaming && status.motion_trackers.contains(&role), cx)
+                        presence(
+                            label,
+                            streaming && status.motion_trackers.contains(&role),
+                            cx,
+                        )
                     }),
                 ),
                 cx,
@@ -476,7 +479,7 @@ fn render_onboarding(waiting: Option<&str>, cx: &App) -> impl IntoElement {
         ),
         None => (
             SharedString::from("Connect your headset"),
-            "Open ALVR on the headset. When it's on the same network as this PC, or plugged in \
+            "Open BALVR on the headset. When it's on the same network as this PC, or plugged in \
              with a USB cable, it shows up on the Devices page, where you can trust it and \
              start streaming.",
             "Go to Devices",
@@ -561,7 +564,11 @@ fn battery_ring(battery: BatteryState, cx: &App) -> impl IntoElement {
                             .text_color(theme.success),
                     )
                 })
-                .child(if battery.plugged { "Charging" } else { "Battery" }),
+                .child(if battery.plugged {
+                    "Charging"
+                } else {
+                    "Battery"
+                }),
         )
 }
 
@@ -678,7 +685,11 @@ fn presence(label: impl Into<SharedString>, present: bool, cx: &App) -> impl Int
         } else {
             theme.muted_foreground
         })
-        .child(status_dot(if present { theme.success } else { theme.border }))
+        .child(status_dot(if present {
+            theme.success
+        } else {
+            theme.border
+        }))
         .child(label.into())
 }
 
@@ -800,7 +811,12 @@ impl Render for LiveCard {
                         "ms",
                         cx,
                     ))
-                    .child(stat("Frame rate", summary.client_fps.to_string(), "fps", cx))
+                    .child(stat(
+                        "Frame rate",
+                        summary.client_fps.to_string(),
+                        "fps",
+                        cx,
+                    ))
                     .child(stat(
                         "Bitrate",
                         format!("{:.1}", summary.video_mbits_per_sec),
@@ -857,7 +873,9 @@ fn stream_info_line(info: &StreamInfo, cx: &App) -> impl IntoElement {
         .when(info.ten_bit, |this| {
             this.child(Tag::secondary().small().child("10-bit"))
         })
-        .when(info.hdr, |this| this.child(Tag::secondary().small().child("HDR")))
+        .when(info.hdr, |this| {
+            this.child(Tag::secondary().small().child("HDR"))
+        })
         .when(info.foveated_encoding, |this| {
             this.child(Tag::secondary().small().child("Foveated"))
         })

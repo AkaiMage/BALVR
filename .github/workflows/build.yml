@@ -25,7 +25,7 @@ jobs:
           RUST_BACKTRACE: 1
         run: cargo xtask prepare-deps --platform windows
 
-      - name: Build and package ALVR (.zip)
+      - name: Build and package BALVR (.zip)
         env:
           RUST_BACKTRACE: 1
         run: |
@@ -60,7 +60,7 @@ jobs:
           RUST_BACKTRACE: 1
         run: cargo xtask prepare-deps --platform linux
 
-      - name: Build and package ALVR (.tar.gz)
+      - name: Build and package BALVR (.tar.gz)
         env:
           RUST_BACKTRACE: 1
         run: |

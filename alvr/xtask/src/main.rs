@@ -17,7 +17,7 @@ use xshell::{Shell, cmd};
 
 const HELP_STR: &str = r#"
 cargo xtask
-Developement actions for ALVR.
+Developement actions for BALVR.
 
 USAGE:
     cargo xtask <SUBCOMMAND> [FLAG] [ARGS]
@@ -26,10 +26,10 @@ SUBCOMMANDS:
     prepare-deps        Download and compile streamer and client external dependencies
     build-streamer      Build streamer, then copy binaries to build folder
     build-launcher      Build launcher, then copy binaries to build folder
-    build-server-lib    Build a C-ABI ALVR server library and header
+    build-server-lib    Build a C-ABI BALVR server library and header
     build-client        Build client, then copy binaries to build folder
-    build-client-lib    Build a C-ABI ALVR client library and header
-    build-client-xr-lib Build a C-ABI ALVR OpenXR entry point client library and header
+    build-client-lib    Build a C-ABI BALVR client library and header
+    build-client-xr-lib Build a C-ABI BALVR OpenXR entry point client library and header
     run-streamer        Build streamer and then open the dashboard
     run-launcher        Build launcher and then open it
     format              Autoformat all code

@@ -7,8 +7,7 @@ use crate::presets::{Preset, PresetId};
 use gpui_kit::{
     AnyElement, App, AppContext, ClickEvent, Context, Entity, EventEmitter, FontWeight,
     InteractiveElement, IntoElement, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Window, div,
-    prelude::FluentBuilder, px,
+    StatefulInteractiveElement, Styled, Subscription, Window,
     component::{
         ActiveTheme, Disableable, Icon, IndexPath, Selectable, Sizable,
         alert::Alert,
@@ -19,6 +18,9 @@ use gpui_kit::{
         tooltip::Tooltip,
         v_flex,
     },
+    div,
+    prelude::FluentBuilder,
+    px,
 };
 use settings_schema::ChoiceControlType;
 
@@ -73,11 +75,12 @@ impl PresetControl {
             && preset.options.len() <= MAX_SEGMENTS
             && label_chars <= MAX_SEGMENT_CHARS;
 
-        let mut subscriptions = vec![cx.observe_in(
-            &models.session,
-            window,
-            |this, session, window, cx| this.sync(&session, window, cx),
-        )];
+        let mut subscriptions =
+            vec![
+                cx.observe_in(&models.session, window, |this, session, window, cx| {
+                    this.sync(&session, window, cx)
+                }),
+            ];
 
         let dropdown = (!segmented).then(|| {
             let items = preset
@@ -124,7 +127,12 @@ impl PresetControl {
         }
     }
 
-    fn sync(&mut self, session: &Entity<SessionModel>, window: &mut Window, cx: &mut Context<Self>) {
+    fn sync(
+        &mut self,
+        session: &Entity<SessionModel>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let json = &session.read(cx).session_settings_json;
         let selected = self.preset.selected(json);
         let enabled = !json.is_null();
@@ -226,12 +234,18 @@ impl PresetControl {
         ButtonGroup::new(SharedString::from(format!("{}-options", self.key)))
             .outline()
             .disabled(!self.enabled)
-            .children(self.preset.options.iter().enumerate().map(|(index, option)| {
-                Button::new(index)
-                    .label(option.display_name.clone())
-                    .selected(self.selected == Some(index))
-                    .disabled(!self.enabled)
-            }))
+            .children(
+                self.preset
+                    .options
+                    .iter()
+                    .enumerate()
+                    .map(|(index, option)| {
+                        Button::new(index)
+                            .label(option.display_name.clone())
+                            .selected(self.selected == Some(index))
+                            .disabled(!self.enabled)
+                    }),
+            )
             .on_click(cx.listener(|this, clicked: &Vec<usize>, _, cx| {
                 if let Some(&index) = clicked.first() {
                     this.apply(index, cx);
@@ -257,12 +271,7 @@ impl Render for PresetControl {
 }
 
 /// Small tag explaining itself on hover.
-fn hint_tag(
-    id: String,
-    tag: Tag,
-    label: &'static str,
-    help: &'static str,
-) -> impl IntoElement {
+fn hint_tag(id: String, tag: Tag, label: &'static str, help: &'static str) -> impl IntoElement {
     div()
         .id(SharedString::from(id))
         .child(tag.small().child(label))
@@ -302,15 +311,10 @@ pub fn steamvr_restart_callout(
                         .font_weight(FontWeight::SEMIBOLD)
                         .child("Restart SteamVR to apply"),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(
-                            "Otherwise the change applies the next time the headset connects, \
+                .child(div().text_xs().text_color(theme.muted_foreground).child(
+                    "Otherwise the change applies the next time the headset connects, \
                              which restarts SteamVR then. Save your in-game progress first.",
-                        ),
-                ),
+                )),
         )
         .child(
             Button::new("steamvr-restart-later")

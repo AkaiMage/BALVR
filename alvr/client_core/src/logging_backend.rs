@@ -94,7 +94,7 @@ pub fn init_logging() {
     {
         android_logger::init_once(
             android_logger::Config::default()
-                .with_tag("[ALVR NATIVE-RUST]")
+                .with_tag("[BALVR NATIVE-RUST]")
                 .format(|f, record| {
                     if send_log(record) {
                         writeln!(f, "{}", record.args())

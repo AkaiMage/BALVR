@@ -17,15 +17,17 @@ use alvr_common::ALVR_VERSION;
 use alvr_packets::PathValuePair;
 use futures::{StreamExt, channel::mpsc as async_mpsc};
 use gpui_kit::{
-    Action, AnyView, App, AppContext, Context, Entity, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions, actions, div,
-    prelude::FluentBuilder, px, size,
+    Action, AnyView, App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, actions,
     component::{
         ActiveTheme, Icon, Sizable, Theme, ThemeMode,
         button::{Button, ButtonVariants},
         h_flex, v_flex,
     },
+    div,
+    prelude::FluentBuilder,
+    px, size,
 };
 use models::{Backend, Models, OpenSetupWizardRequested};
 use std::sync::{Arc, mpsc};
@@ -81,10 +83,7 @@ impl Page {
 #[action(namespace = dashboard, no_json)]
 pub struct OpenPage(pub Page);
 
-pub fn run(
-    events_sender: mpsc::Sender<PolledEvent>,
-    events_receiver: mpsc::Receiver<PolledEvent>,
-) {
+pub fn run(events_sender: mpsc::Sender<PolledEvent>, events_receiver: mpsc::Receiver<PolledEvent>) {
     gpui_kit::application()
         .with_assets(assets::DashboardAssets)
         .run(move |cx| {
@@ -121,7 +120,7 @@ pub fn run(
                 window_bounds: Some(WindowBounds::centered(size(px(1080.), px(720.)), cx)),
                 window_min_size: Some(size(px(860.), px(560.))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some(format!("ALVR Dashboard (streamer v{})", *ALVR_VERSION).into()),
+                    title: Some(format!("BALVR Dashboard (streamer v{})", *ALVR_VERSION).into()),
                     ..Default::default()
                 }),
                 app_id: Some("alvr.dashboard".into()),
@@ -162,8 +161,7 @@ impl Shell {
                 },
             ),
             cx.observe_in(&models.session, window, |_, session, window, cx| {
-                if let Some(new_version) = session.update(cx, |model, _| model.new_version.take())
-                {
+                if let Some(new_version) = session.update(cx, |model, _| model.new_version.take()) {
                     new_version::show(new_version, window, cx);
                 }
             }),
@@ -172,11 +170,10 @@ impl Shell {
         window.on_window_should_close(cx, {
             let session = models.session.clone();
             move |_, cx| {
-                let close_steamvr = session.read(cx).settings.as_ref().is_some_and(|s| {
-                    s.extra
-                        .steamvr_launcher
-                        .open_close_steamvr_with_dashboard
-                });
+                let close_steamvr =
+                    session.read(cx).settings.as_ref().is_some_and(|s| {
+                        s.extra.steamvr_launcher.open_close_steamvr_with_dashboard
+                    });
                 if close_steamvr {
                     shutdown_steamvr(cx);
                 }
@@ -185,7 +182,8 @@ impl Shell {
             }
         });
 
-        let notification_bar = cx.new(|cx| notifications::NotificationBar::new(&models, window, cx));
+        let notification_bar =
+            cx.new(|cx| notifications::NotificationBar::new(&models, window, cx));
 
         Self {
             models,
@@ -217,7 +215,9 @@ impl Shell {
             Page::Advanced => cx
                 .new(|cx| advanced::AdvancedPage::new(models, window, cx))
                 .into(),
-            Page::About => cx.new(|cx| about::AboutPage::new(models, window, cx)).into(),
+            Page::About => cx
+                .new(|cx| about::AboutPage::new(models, window, cx))
+                .into(),
         };
         self.pages.push((page, view.clone()));
 
@@ -338,15 +338,13 @@ impl Shell {
             .when(cfg!(windows), |this| {
                 this.child(
                     Button::new("launch-openxr")
-                        .label("Launch ALVR OpenXR")
+                        .label("Launch BALVR OpenXR")
                         .ghost()
                         .small()
                         .w_full()
                         .on_click(|_, _, _| {
                             #[cfg(windows)]
-                            crate::openxr_runtime::launch_openxr(
-                                &crate::get_filesystem_layout(),
-                            );
+                            crate::openxr_runtime::launch_openxr(&crate::get_filesystem_layout());
                         }),
                 )
             })
@@ -414,7 +412,7 @@ impl Render for Shell {
                                 .pt_1()
                                 .gap_2()
                                 .items_baseline()
-                                .child(div().text_xl().font_weight(FontWeight::BOLD).child("ALVR"))
+                                .child(div().text_xl().font_weight(FontWeight::BOLD).child("BALVR"))
                                 .child(
                                     div()
                                         .text_xs()
@@ -435,9 +433,11 @@ impl Render for Shell {
                             // Percentage heights don't resolve against a flex-grown parent, so
                             // the page is pinned to this slot. Without that, a scrollable page
                             // collapses to its title and clips everything under it.
-                            div().flex_1().min_h_0().relative().child(
-                                div().absolute().inset_0().overflow_hidden().child(page),
-                            ),
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .relative()
+                                .child(div().absolute().inset_0().overflow_hidden().child(page)),
                         )
                         .child(self.notification_bar.clone()),
                 ),

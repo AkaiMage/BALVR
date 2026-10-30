@@ -208,14 +208,20 @@ impl Node {
                 content,
             } => NodeKind::Optional {
                 default_set,
-                content: Box::new(Node::build(child_path(&path, &["content".into()]), *content)),
+                content: Box::new(Node::build(
+                    child_path(&path, &["content".into()]),
+                    *content,
+                )),
             },
             SchemaNode::Switch {
                 default_enabled,
                 content,
             } => NodeKind::Switch {
                 default_enabled,
-                content: Box::new(Node::build(child_path(&path, &["content".into()]), *content)),
+                content: Box::new(Node::build(
+                    child_path(&path, &["content".into()]),
+                    *content,
+                )),
             },
             SchemaNode::Boolean { default } => NodeKind::Boolean { default },
             SchemaNode::Number {
@@ -304,7 +310,10 @@ impl Entry {
         let help = entry.strings.get("help").cloned();
         let notice = entry.strings.get("notice").cloned();
 
-        let mut node = Node::build(child_path(parent_path, &[entry.name.clone().into()]), entry.content);
+        let mut node = Node::build(
+            child_path(parent_path, &[entry.name.clone().into()]),
+            entry.content,
+        );
         if entry.flags.contains("live-preview")
             && let NodeKind::Number(spec) = &mut node.kind
         {

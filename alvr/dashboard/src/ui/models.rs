@@ -63,12 +63,16 @@ pub struct NewVersion {
 impl SessionModel {
     /// The streaming or connecting client, if any
     pub fn active_client(&self) -> Option<(&String, &alvr_session::ClientConnectionConfig)> {
-        self.session.as_ref()?.client_connections.iter().find(|(_, c)| {
-            matches!(
-                c.connection_state,
-                ConnectionState::Streaming | ConnectionState::Connecting
-            )
-        })
+        self.session
+            .as_ref()?
+            .client_connections
+            .iter()
+            .find(|(_, c)| {
+                matches!(
+                    c.connection_state,
+                    ConnectionState::Streaming | ConnectionState::Connecting
+                )
+            })
     }
 
     pub fn restart_steamvr(&mut self, cx: &mut Context<Self>) {

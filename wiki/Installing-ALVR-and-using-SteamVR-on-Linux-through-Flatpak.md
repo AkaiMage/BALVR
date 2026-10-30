@@ -8,7 +8,7 @@
 
 4. Any scripts that affect the host will run within the sandbox
 
-5. Sometimes, a new instance of Steam will launch when launching the dashboard. To fix this, close both ALVR and Steam then launch Steam. As soon as Steam opens to the storefront, launch the ALVR dashboard.
+5. Sometimes, a new instance of Steam will launch when launching the dashboard. To fix this, close both BALVR and Steam then launch Steam. As soon as Steam opens to the storefront, launch the BALVR dashboard.
 
 6. User must setup xdg shortcut themselves - see below. Without an xdg entry the launcher has to be run from terminal.
 
@@ -59,7 +59,7 @@ On user installation of steam flatpak: `flatpak override --user --filesystem="xd
 
 On system installation of steam flatpak: `flatpak override --filesystem="xdg-run/pipewire-0" com.valvesoftware.Steam`
 
-Press enter to apply it and restart SteamVR (and close Flatpak Steam) from ALVR to apply the fix.
+Press enter to apply it and restart SteamVR (and close Flatpak Steam) from BALVR to apply the fix.
 
 #### Using Flatseal
 GUI app for managing Flatpak application permissions: [Flathub](https://flathub.org/apps/com.github.tchx84.Flatseal)
@@ -127,13 +127,13 @@ If using desktop it's recommended to disable igpu - makes things simpler.
 If using laptop then must pass extra options to ensure dgpu is used. These options are in addition to the others already mentioned.
 
 #### Amd/Intel integrated gpu + Amd/Intel discrete gpu
-Put DRI_PRIME=1 %command% into SteamVR's commandline options and in those of all VR games you intend to play with ALVR.
+Put DRI_PRIME=1 %command% into SteamVR's commandline options and in those of all VR games you intend to play with BALVR.
 ```
 DRI_PRIME=1 QT_QPA_PLATFORM=xcb ~/.var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/SteamVR/bin/vrmonitor.sh %command%
 ```
 
 #### Amd/Intel integrated gpu + Nvidia discrete gpu
-Put __NV_PRIME_RENDER_OFFLOAD=1 __VK_LAYER_NV_optimus=NVIDIA_only __GLX_VENDOR_LIBRARY_NAME=nvidia %command% into SteamVR's commandline options and in those of all VR games you intend to play with ALVR. Again - in addition to other options.
+Put __NV_PRIME_RENDER_OFFLOAD=1 __VK_LAYER_NV_optimus=NVIDIA_only __GLX_VENDOR_LIBRARY_NAME=nvidia %command% into SteamVR's commandline options and in those of all VR games you intend to play with BALVR. Again - in addition to other options.
 ```
 __NV_PRIME_RENDER_OFFLOAD=1 __VK_LAYER_NV_optimus=NVIDIA_only __GLX_VENDOR_LIBRARY_NAME=nvidia QT_QPA_PLATFORM=xcb ~/.var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/common/SteamVR/bin/vrmonitor.sh %command%
 ```

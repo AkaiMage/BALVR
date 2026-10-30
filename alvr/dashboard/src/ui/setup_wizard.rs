@@ -2,7 +2,7 @@ use super::models::{self, Models};
 use crate::data_sources::ServerRequest;
 use gpui_kit::{
     AnyElement, Context, EventEmitter, FontWeight, IntoElement, ParentElement, Render, Styled,
-    Window, div, prelude::FluentBuilder, px,
+    Window,
     assets::IconName,
     component::{
         ActiveTheme, Icon, Sizable,
@@ -11,6 +11,9 @@ use gpui_kit::{
         stepper::{Stepper, StepperItem},
         v_flex,
     },
+    div,
+    prelude::FluentBuilder,
+    px,
 };
 
 pub enum SetupWizardEvent {
@@ -69,7 +72,7 @@ impl Page {
 
     fn subtitle(self) -> &'static str {
         match self {
-            Page::Welcome => "This setup wizard will help you setup ALVR.",
+            Page::Welcome => "This setup wizard will help you setup BALVR.",
             Page::ResetSettings => "Reset settings",
             Page::HardwareRequirements => "Hardware requirements",
             Page::SoftwareRequirements => "Software requirements",
@@ -83,10 +86,10 @@ impl Page {
         match self {
             Page::Welcome => "",
             Page::ResetSettings => {
-                "It is recommended to reset your settings everytime you update ALVR."
+                "It is recommended to reset your settings everytime you update BALVR."
             }
             Page::HardwareRequirements => {
-                "ALVR requires a dedicated and recent graphics card. Low-end Intel integrated \
+                "BALVR requires a dedicated and recent graphics card. Low-end Intel integrated \
                 graphics may fail to work.\nMake sure you have at least one output audio device."
             }
             Page::SoftwareRequirements => {
@@ -105,9 +108,9 @@ impl Page {
                 requires administrator rights!"
             }
             Page::Recommendations => {
-                "ALVR supports multiple types of PC hardware and headsets but not all might work \
+                "BALVR supports multiple types of PC hardware and headsets but not all might work \
                 correctly with default settings. Please try tweaking different settings like \
-                resolution, bitrate, encoder and others if your ALVR experience is not optimal."
+                resolution, bitrate, encoder and others if your BALVR experience is not optimal."
             }
             Page::Finished => {
                 r#"You can always restart this setup wizard from "Advanced" -> "Installation" in the sidebar."#
@@ -151,10 +154,7 @@ impl SetupWizard {
                             .icon(IconName::RotateCw)
                             .outline()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                models::request(
-                                    cx,
-                                    ServerRequest::UpdateSession(Box::default()),
-                                );
+                                models::request(cx, ServerRequest::UpdateSession(Box::default()));
                                 this.settings_reset = true;
                                 cx.notify();
                             })),
@@ -218,13 +218,17 @@ impl Render for SetupWizard {
                         div()
                             .text_2xl()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Welcome to ALVR"),
+                            .child("Welcome to BALVR"),
                     )
                     .child(
                         div()
                             .text_sm()
                             .text_color(theme.muted_foreground)
-                            .child(format!("Setup wizard, step {} of {}", index + 1, Page::ALL.len())),
+                            .child(format!(
+                                "Setup wizard, step {} of {}",
+                                index + 1,
+                                Page::ALL.len()
+                            )),
                     ),
             )
             .child(
@@ -237,18 +241,24 @@ impl Render for SetupWizard {
                     })),
             );
 
-        let stepper = div().w(px(210.)).flex_none().p_6().border_r_1().border_color(theme.border).child(
-            Stepper::new("setup-wizard-steps")
-                .vertical()
-                .h(px(320.))
-                .selected_index(index)
-                .items(Page::ALL.into_iter().map(|step| {
-                    StepperItem::new()
-                        .when(step.index() < index, |item| item.icon(IconName::Check))
-                        .child(div().text_sm().child(step.step_label()))
-                }))
-                .on_click(cx.listener(|this, step: &usize, _, cx| this.go_to(*step, cx))),
-        );
+        let stepper = div()
+            .w(px(210.))
+            .flex_none()
+            .p_6()
+            .border_r_1()
+            .border_color(theme.border)
+            .child(
+                Stepper::new("setup-wizard-steps")
+                    .vertical()
+                    .h(px(320.))
+                    .selected_index(index)
+                    .items(Page::ALL.into_iter().map(|step| {
+                        StepperItem::new()
+                            .when(step.index() < index, |item| item.icon(IconName::Check))
+                            .child(div().text_sm().child(step.step_label()))
+                    }))
+                    .on_click(cx.listener(|this, step: &usize, _, cx| this.go_to(*step, cx))),
+            );
 
         let paragraph = page.paragraph();
         let content = v_flex()
@@ -281,7 +291,9 @@ impl Render for SetupWizard {
                         .children(paragraph.lines().map(|line| div().child(line))),
                 )
             })
-            .when_some(actions, |this, actions| this.child(div().pt_4().child(actions)));
+            .when_some(actions, |this, actions| {
+                this.child(div().pt_4().child(actions))
+            });
 
         let footer = h_flex()
             .px_6()
@@ -329,12 +341,7 @@ impl Render for SetupWizard {
                     .bg(theme.group_box)
                     .overflow_hidden()
                     .child(header)
-                    .child(
-                        h_flex()
-                            .min_h(px(368.))
-                            .child(stepper)
-                            .child(content),
-                    )
+                    .child(h_flex().min_h(px(368.)).child(stepper).child(content))
                     .child(footer),
             )
     }

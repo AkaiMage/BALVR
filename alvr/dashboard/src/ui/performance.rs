@@ -10,9 +10,11 @@ use alvr_events::{GraphStatistics, StatisticsSummary};
 use gpui_kit::{
     Bounds, ContentMask, Context, Div, Edges, Entity, FontWeight, Hsla, InteractiveElement,
     IntoElement, MouseMoveEvent, ParentElement, PathBuilder, Pixels, Point, Render,
-    StatefulInteractiveElement, Styled, Subscription, Window, anchored, canvas, deferred, div,
-    fill, point, prelude::FluentBuilder, px,
+    StatefulInteractiveElement, Styled, Subscription, Window, anchored, canvas,
     component::{ActiveTheme, Icon, Sizable, Theme, h_flex, v_flex},
+    deferred, div, fill, point,
+    prelude::FluentBuilder,
+    px,
 };
 use statrs::statistics::{Data, OrderStatistics};
 use std::{cell::Cell, collections::VecDeque, rc::Rc};
@@ -95,7 +97,7 @@ struct LatencyStage {
 /// Pipeline stages, stacked from the bottom of the latency graph upwards.
 const LATENCY_STAGES: [LatencyStage; 8] = [
     LatencyStage {
-        label: "Game render (not ALVR latency)",
+        label: "Game render (not BALVR latency)",
         seconds: |s| s.game_time_s,
         color: |p| p.outside_alvr,
     },
@@ -130,7 +132,7 @@ const LATENCY_STAGES: [LatencyStage; 8] = [
         color: |p| p.render,
     },
     LatencyStage {
-        label: "Client system (not ALVR latency)",
+        label: "Client system (not BALVR latency)",
         seconds: |s| s.vsync_queue_s,
         color: |p| p.outside_alvr,
     },
@@ -373,7 +375,10 @@ impl PerformancePage {
                                         window.paint_quad(fill(
                                             Bounds::from_corners(
                                                 point(bounds.origin.x, px(y)),
-                                                point(bounds.origin.x + bounds.size.width, px(y + 1.0)),
+                                                point(
+                                                    bounds.origin.x + bounds.size.width,
+                                                    px(y + 1.0),
+                                                ),
                                             ),
                                             palette.grid,
                                         ));
@@ -454,13 +459,15 @@ impl PerformancePage {
                     ("Encode and decode", palette.transcode),
                     ("Network", palette.network),
                     ("Frame buffering", palette.buffering),
-                    ("Outside ALVR", palette.outside_alvr),
+                    ("Outside BALVR", palette.outside_alvr),
                 ],
                 cx,
             ))
             .child(plot)
             .when_some(
-                hovered.zip(self.hover).map(|(sample, (_, position))| (&history[sample], position)),
+                hovered
+                    .zip(self.hover)
+                    .map(|(sample, (_, position))| (&history[sample], position)),
                 |this, (stats, position)| {
                     let alvr_s = stats.server_compositor_s
                         + stats.encoder_s
@@ -481,7 +488,7 @@ impl PerformancePage {
                                 )
                                 .font_weight(FontWeight::SEMIBOLD),
                             )
-                            .child(detail_row(None, "ALVR latency", format_ms(alvr_s)))
+                            .child(detail_row(None, "BALVR latency", format_ms(alvr_s)))
                             .child(div().h(px(1.)).my_1().bg(cx.theme().border))
                             .children(LATENCY_STAGES.iter().rev().map(|stage| {
                                 detail_row(
@@ -532,7 +539,9 @@ impl PerformancePage {
             ))
             .child(plot)
             .when_some(
-                hovered.zip(self.hover).map(|(sample, (_, position))| (&history[sample], position)),
+                hovered
+                    .zip(self.hover)
+                    .map(|(sample, (_, position))| (&history[sample], position)),
                 |this, (stats, position)| {
                     this.child(hover_details(
                         position,
@@ -598,20 +607,24 @@ impl PerformancePage {
                 cx,
             ))
             .when_some(
-                hovered.zip(self.hover).map(|(sample, (_, position))| (&history[sample], position)),
+                hovered
+                    .zip(self.hover)
+                    .map(|(sample, (_, position))| (&history[sample], position)),
                 |this, (stats, position)| {
                     this.child(hover_details(
                         position,
-                        v_flex().gap_1().children(BITRATE_SERIES.iter().filter_map(|series| {
-                            let bps = (series.bps)(stats).filter(|bps| {
-                                !series.only_when_limiting || *bps < stats.throughput_bps
-                            })?;
-                            Some(detail_row(
-                                Some((series.color)(&palette)),
-                                series.label,
-                                format!("{:.2} Mbps", bps / 1e6),
-                            ))
-                        })),
+                        v_flex()
+                            .gap_1()
+                            .children(BITRATE_SERIES.iter().filter_map(|series| {
+                                let bps = (series.bps)(stats).filter(|bps| {
+                                    !series.only_when_limiting || *bps < stats.throughput_bps
+                                })?;
+                                Some(detail_row(
+                                    Some((series.color)(&palette)),
+                                    series.label,
+                                    format!("{:.2} Mbps", bps / 1e6),
+                                ))
+                            })),
                         cx,
                     ))
                 },

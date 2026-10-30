@@ -1,12 +1,12 @@
-## ALVR native wired mode support
-As of v20.12 ALVR supports wired connections directly through the dashboard.
+## BALVR native wired mode support
+As of v20.12 BALVR supports wired connections directly through the dashboard.
 Just enable the "Wired Connection" toggle on the Devices screen, plug in your headset
 and accept the "Allow USB debugging?" popup displayed by the headset.
 
 Note that your headset will need to have Developer Mode and USB Debugging enabled to use this feature.
 
 For Quest headsets see [here](https://developers.meta.com/horizon/documentation/native/android/mobile-device-setup/) for instructions.
-The last step about installing ADB should be skipped, as ALVR downloads a copy of ADB on it's own and uses that.
+The last step about installing ADB should be skipped, as BALVR downloads a copy of ADB on it's own and uses that.
 
 If you have successfully followed all those steps and it still isn't connecting,
 ensure that the setting "Connection -> Wired Client Type" matches where you installed the client from (for the launcher also use the "Github" option).
@@ -16,7 +16,7 @@ The following sections list the old and deprecated way to get a wired connection
 
 This has exactly the same requirements as the native wired mode, but requires additional software and is more complex to setup, so native mode should be preferred.
 
-## ALVR Streamer (PC) Configuration
+## BALVR Streamer (PC) Configuration
 
 * **Switch the connection streaming protocol to TCP** in Settings > Connection.
 * If your headset is detected, click "Trust." Click "Edit", "Add new" and change the IP address to `127.0.0.1`.

@@ -71,7 +71,7 @@ fn main() {
             window_bounds: Some(WindowBounds::centered(size(px(720.), px(480.)), cx)),
             window_min_size: Some(size(px(560.), px(360.))),
             titlebar: Some(TitlebarOptions {
-                title: Some("ALVR Launcher".into()),
+                title: Some("BALVR Launcher".into()),
                 ..Default::default()
             }),
             app_id: Some("alvr.launcher".into()),

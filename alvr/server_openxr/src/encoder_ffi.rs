@@ -131,14 +131,14 @@ pub fn prepare_device(settings: &bindings::Settings) -> Option<u64> {
     let rust = std::mem::size_of::<bindings::Settings>();
     if native != rust {
         eprintln!(
-            "ALVR OpenXR: Settings layout mismatch (C++ {native} bytes, Rust {rust} bytes); encoder disabled"
+            "BALVR OpenXR: Settings layout mismatch (C++ {native} bytes, Rust {rust} bytes); encoder disabled"
         );
         return None;
     }
     let mut luid = 0u64;
     let ok = unsafe { alvr_openxr_device_init(settings, &mut luid) };
     if !ok {
-        eprintln!("ALVR OpenXR: graphics device failed to start");
+        eprintln!("BALVR OpenXR: graphics device failed to start");
         return None;
     }
     Some(luid)
@@ -149,7 +149,7 @@ pub fn start_encoder(settings: &bindings::Settings) -> Option<u64> {
     let rust = std::mem::size_of::<bindings::Settings>();
     if native != rust {
         eprintln!(
-            "ALVR OpenXR: Settings layout mismatch (C++ {native} bytes, Rust {rust} bytes); encoder disabled"
+            "BALVR OpenXR: Settings layout mismatch (C++ {native} bytes, Rust {rust} bytes); encoder disabled"
         );
         return None;
     }
@@ -158,7 +158,7 @@ pub fn start_encoder(settings: &bindings::Settings) -> Option<u64> {
     DYNAMIC_PARAMS.lock().sent = None;
     let ok = unsafe { alvr_openxr_encoder_init(settings, &mut luid) };
     if !ok {
-        eprintln!("ALVR OpenXR: encoder failed to start");
+        eprintln!("BALVR OpenXR: encoder failed to start");
         return None;
     }
     Some(luid)
@@ -208,27 +208,27 @@ fn c_string(ptr: *const c_char) -> String {
 
 #[unsafe(no_mangle)]
 extern "C" fn LogError(string_ptr: *const c_char) {
-    eprintln!("ALVR OpenXR error: {}", c_string(string_ptr));
+    eprintln!("BALVR OpenXR error: {}", c_string(string_ptr));
 }
 #[unsafe(no_mangle)]
 extern "C" fn LogWarn(string_ptr: *const c_char) {
-    eprintln!("ALVR OpenXR warn: {}", c_string(string_ptr));
+    eprintln!("BALVR OpenXR warn: {}", c_string(string_ptr));
 }
 #[unsafe(no_mangle)]
 extern "C" fn LogInfo(string_ptr: *const c_char) {
-    eprintln!("ALVR OpenXR: {}", c_string(string_ptr));
+    eprintln!("BALVR OpenXR: {}", c_string(string_ptr));
 }
 #[unsafe(no_mangle)]
 extern "C" fn LogDebug(string_ptr: *const c_char) {
-    eprintln!("ALVR OpenXR debug: {}", c_string(string_ptr));
+    eprintln!("BALVR OpenXR debug: {}", c_string(string_ptr));
 }
 #[unsafe(no_mangle)]
 extern "C" fn LogEncoder(string_ptr: *const c_char) {
-    eprintln!("ALVR OpenXR encoder: {}", c_string(string_ptr));
+    eprintln!("BALVR OpenXR encoder: {}", c_string(string_ptr));
 }
 #[unsafe(no_mangle)]
 extern "C" fn LogPeriodically(_tag: *const c_char, string_ptr: *const c_char) {
-    eprintln!("ALVR OpenXR: {}", c_string(string_ptr));
+    eprintln!("BALVR OpenXR: {}", c_string(string_ptr));
 }
 
 #[unsafe(no_mangle)]
@@ -272,7 +272,7 @@ extern "C" fn VideoSend(
         .or_else(|| queue.back().map(|(_, pose)| *pose));
     drop(queue);
     let Some(head_pose) = head_pose else {
-        eprintln!("ALVR OpenXR: dropping encoded frame without a pose");
+        eprintln!("BALVR OpenXR: dropping encoded frame without a pose");
         return;
     };
     let centers = FOVEATION_CENTERS
@@ -305,7 +305,7 @@ extern "C" fn VideoSend(
         centers,
         buffer,
     ) {
-        eprintln!("ALVR OpenXR: driver session did not take the frame");
+        eprintln!("BALVR OpenXR: driver session did not take the frame");
     }
 }
 
@@ -320,7 +320,7 @@ extern "C" fn InsetVideoSend(
     _right_y: u16,
 ) {
     // The C++ encoder builds no inset here: Settings::m_fovealInsetSize is 0 in this runtime.
-    eprintln!("ALVR OpenXR error: dropping foveal inset, this runtime does not support it");
+    eprintln!("BALVR OpenXR error: dropping foveal inset, this runtime does not support it");
 }
 
 #[unsafe(no_mangle)]

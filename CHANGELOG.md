@@ -4,6 +4,8 @@
 
 * Replace the egui dashboard with a GPUI one. Home, Devices, Settings and Performance cover everyday use. The full settings tree, logs, installation tools and debug actions are under Advanced.
 * Drop egui. The launcher and mock client use GPUI, and `alvr_gui_common` is removed.
+* About links to this fork on GitHub. Discord, upstream releases, and Open Collective are removed.
+* The product name is BALVR. Window titles, the headset app label, and the Windows dashboard executable use that name.
 
 ## v20.11.0
 

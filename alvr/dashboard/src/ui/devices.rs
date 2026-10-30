@@ -12,16 +12,21 @@ use alvr_session::ClientConnectionConfig;
 use alvr_sockets::{WIRED_CLIENT_HOSTNAME, WIRELESS_CLIENT_HOSTNAME};
 use gpui_kit::{
     App, AppContext, Context, Div, Entity, FontWeight, IntoElement, ParentElement, Render,
-    SharedString, Styled, Subscription, Window, div, prelude::FluentBuilder, px,
+    SharedString, Styled, Subscription, Window,
     assets::IconName,
     component::{
-        ActiveTheme, Icon, Sizable, WindowExt, h_flex, v_flex,
+        ActiveTheme, Icon, Sizable, WindowExt,
         button::{Button, ButtonVariants},
         dialog::{DialogAction, DialogClose, DialogFooter},
+        h_flex,
         input::{Input, InputState},
         progress::Progress,
         switch::Switch,
+        v_flex,
     },
+    div,
+    prelude::FluentBuilder,
+    px,
 };
 use std::net::IpAddr;
 
@@ -103,7 +108,10 @@ impl Render for DevicesPage {
 
 /// The Wi-Fi entry the wired headset falls back to: the one remembered from the last cable
 /// connection, else the generic wireless entry.
-fn wireless_fallback_client<'a>(clients: &'a [Client], remembered: Option<&str>) -> Option<&'a Client> {
+fn wireless_fallback_client<'a>(
+    clients: &'a [Client],
+    remembered: Option<&str>,
+) -> Option<&'a Client> {
     remembered
         .and_then(|hostname| clients.iter().find(|(name, _)| name == hostname))
         .or_else(|| {
@@ -146,10 +154,10 @@ fn streamer_stopped_banner(cx: &App) -> impl IntoElement {
                         .text_sm()
                         .text_color(theme.muted_foreground)
                         .child(if cfg!(windows) {
-                            "Launch ALVR OpenXR for OpenXR games, or SteamVR for SteamVR games. \
+                            "Launch BALVR OpenXR for OpenXR games, or SteamVR for SteamVR games. \
                              Devices are discovered after one of them is running."
                         } else {
-                            "ALVR requires running SteamVR. \
+                            "BALVR requires running SteamVR. \
                              Devices will not be discovered or connected."
                         }),
                 )
@@ -165,7 +173,7 @@ fn streamer_stopped_banner(cx: &App) -> impl IntoElement {
                 .when(cfg!(windows), |this| {
                     this.child(
                         Button::new("devices-launch-openxr")
-                            .label("Launch ALVR OpenXR")
+                            .label("Launch BALVR OpenXR")
                             .outline()
                             .small()
                             .on_click(|_, _, _| {
@@ -258,7 +266,13 @@ fn wired_section(
     } else if let Some((_, data)) = wired {
         section = section.child(
             device_row(cx)
-                .child(div().flex_1().min_w_0().text_sm().child(data.display_name.clone()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .child(data.display_name.clone()),
+                )
                 .child(connection_status(&data.connection_state, cx)),
         );
     }
@@ -368,7 +382,7 @@ fn new_devices_section(clients: &[Client], cx: &App) -> impl IntoElement {
                     .gap_0p5()
                     .child(section_title("New wireless devices"))
                     .child(caption(
-                        "Headsets running ALVR on this network. Trust one to let it connect.",
+                        "Headsets running BALVR on this network. Trust one to let it connect.",
                         cx,
                     )),
             ),
@@ -376,7 +390,7 @@ fn new_devices_section(clients: &[Client], cx: &App) -> impl IntoElement {
 
     if clients.is_empty() {
         return section.child(empty_state(
-            "No new headsets found. Open ALVR on the headset while it is on the same network \
+            "No new headsets found. Open BALVR on the headset while it is on the same network \
              as this PC.",
             cx,
         ));
@@ -732,15 +746,23 @@ impl Render for ClientEditor {
             .child(
                 v_flex()
                     .gap_1p5()
-                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).child("Hostname"))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Hostname"),
+                    )
                     .child(Input::new(&self.hostname).disabled(!self.new_device))
                     .child(if self.new_device {
                         caption(
-                            "As shown by ALVR on the headset, for example 1234.client.local.",
+                            "As shown by BALVR on the headset, for example 1234.client.local.",
                             cx,
                         )
                     } else {
-                        caption("The hostname identifies the headset and can't be changed.", cx)
+                        caption(
+                            "The hostname identifies the headset and can't be changed.",
+                            cx,
+                        )
                     })
                     .when(self.new_device && hostname_empty, |this| {
                         this.child(

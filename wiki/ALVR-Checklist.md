@@ -21,7 +21,7 @@
 
 ## Troubleshooting
 
-* [ ] The firewall settings where successfully applied with the setup of ALVR
-* [ ] I did not change the network settings since the installation of ALVR (Private/Public/Work)
-* [ ] I did not move the installation folder of ALVR since the setup
-* [ ] The path to the folder of ALVR does not contain any non latin characters or accents (ツ Л Ö ...)
+* [ ] The firewall settings where successfully applied with the setup of BALVR
+* [ ] I did not change the network settings since the installation of BALVR (Private/Public/Work)
+* [ ] I did not move the installation folder of BALVR since the setup
+* [ ] The path to the folder of BALVR does not contain any non latin characters or accents (ツ Л Ö ...)

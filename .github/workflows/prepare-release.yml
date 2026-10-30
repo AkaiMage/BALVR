@@ -58,7 +58,7 @@ jobs:
         with:
           args: install zip unzip pkgconfiglite
 
-      - name: Build and package ALVR
+      - name: Build and package BALVR
         env:
           RUST_BACKTRACE: 1
         run: |
@@ -89,7 +89,7 @@ jobs:
           sudo apt update
           sudo apt install build-essential pkg-config nasm libva-dev libdrm-dev libvulkan-dev libx264-dev libasound2-dev libxrandr-dev libunwind-dev libpipewire-0.3-dev libspa-0.2-dev libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libzstd-dev
 
-      - name: Build and package ALVR (.tar.gz)
+      - name: Build and package BALVR (.tar.gz)
         env:
           RUST_BACKTRACE: 1
         run: |
@@ -119,7 +119,7 @@ jobs:
           sudo apt-get install flatpak flatpak-builder
           sudo flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
 
-      - name: Build and package ALVR flatpak (.flatpak)
+      - name: Build and package BALVR flatpak (.flatpak)
         run: |
           sudo flatpak-builder --repo=.flatpak-repo --install-deps-from=flathub --force-clean --default-branch=stable --arch=x86_64 .flatpak-build-dir alvr/xtask/flatpak/com.valvesoftware.Steam.Utility.alvr.json
           flatpak build-bundle .flatpak-repo com.valvesoftware.Steam.Utility.alvr.flatpak com.valvesoftware.Steam.Utility.alvr stable --runtime
@@ -155,7 +155,7 @@ jobs:
         with:
           ndk-version: r26b
 
-      - name: Build and package ALVR
+      - name: Build and package BALVR
         env:
           RUST_BACKTRACE: 1
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}

@@ -1,4 +1,4 @@
-This post will continue to evolve during ALVR development.
+This post will continue to evolve during BALVR development.
 
 ## Long-term goal
 

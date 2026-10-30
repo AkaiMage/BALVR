@@ -8,8 +8,7 @@ use alvr_common::LogSeverity;
 use alvr_events::{Event, EventType};
 use gpui_kit::{
     App, AppContext, ClipboardItem, Context, Entity, FontWeight, Hsla, IntoElement, ParentElement,
-    Render, SharedString, StyleRefinement, Styled, Subscription, Window, div,
-    prelude::FluentBuilder, px,
+    Render, SharedString, StyleRefinement, Styled, Subscription, Window,
     assets::IconName,
     component::{
         ActiveTheme, Disableable, Sizable,
@@ -19,6 +18,9 @@ use gpui_kit::{
         tab::{Tab, TabBar},
         v_flex,
     },
+    div,
+    prelude::FluentBuilder,
+    px,
 };
 use std::collections::VecDeque;
 

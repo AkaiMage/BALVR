@@ -50,7 +50,7 @@ pub fn firewall_rules(
             format!(
                 "{}\n{}",
                 netsh_add_rule_command_string(
-                    "SteamVR ALVR vrserver",
+                    "SteamVR BALVR vrserver",
                     &openvrpaths::steamvr_root_dir()
                         .map_err(|_| -1)?
                         .join("bin")
@@ -58,7 +58,7 @@ pub fn firewall_rules(
                         .join("vrserver.exe")
                 ),
                 netsh_add_rule_command_string(
-                    "SteamVR ALVR vrserver",
+                    "SteamVR BALVR vrserver",
                     &openvrpaths::steamvr_root_dir()
                         .map_err(|_| -1)?
                         .join("bin")
@@ -67,7 +67,11 @@ pub fn firewall_rules(
                 ),
             )
         } else {
-            netsh_delete_rule_command_string("SteamVR ALVR vrserver")
+            format!(
+                "{}\n{}",
+                netsh_delete_rule_command_string("SteamVR BALVR vrserver"),
+                netsh_delete_rule_command_string("SteamVR ALVR vrserver"),
+            )
         };
         fs::write(&script_path, firewall_rules_script_content).map_err(|_| -1)?;
 

@@ -1,13 +1,15 @@
 //! Building blocks shared by the pages, so they share spacing, surfaces and type scale.
 
 use gpui_kit::{
-    App, Div, FontWeight, Hsla, IntoElement, ParentElement, SharedString, Styled, div,
-    prelude::FluentBuilder, px,
+    App, Div, FontWeight, Hsla, IntoElement, ParentElement, SharedString, Styled,
     component::{
         ActiveTheme, h_flex,
         scroll::{Scrollable, ScrollableElement},
         v_flex,
     },
+    div,
+    prelude::FluentBuilder,
+    px,
 };
 
 /// Scrollable page body with a title and an optional one-line description. Add the page

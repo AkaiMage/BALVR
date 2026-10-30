@@ -1,8 +1,8 @@
 ## PC
 
-- A high-end PC is a requirement; ALVR is not a cheap alternative to a PCVR HMD
-- ALVR resolution configuration and SteamVR multi-sampling may be used to influence quality in favor of performance or vice-versa.
-- Frequent dropped frames can cause a poor experience on ALVR; this can be verified using a tool such as [OVR Advanced Settings](https://github.com/OpenVR-Advanced-Settings/OpenVR-AdvancedSettings).
+- A high-end PC is a requirement; BALVR is not a cheap alternative to a PCVR HMD
+- BALVR resolution configuration and SteamVR multi-sampling may be used to influence quality in favor of performance or vice-versa.
+- Frequent dropped frames can cause a poor experience on BALVR; this can be verified using a tool such as [OVR Advanced Settings](https://github.com/OpenVR-Advanced-Settings/OpenVR-AdvancedSettings).
 - Higher bit-rates will cause higher latency.
 - Ensure all relevant software is up to date - especially graphics and network drivers.
 - A good starting point is 100% resolution (`Very low` resolution preset) and 30mbit constant bitrate. In this config it should be very smooth with almost no lag or packet loss; packet loss seen at this point is likely a result of network issues.
@@ -62,7 +62,7 @@ Some points came from [FingrMastr](https://github.com/FingrMastr)
 
 ### Encoder requirements
 
-ALVR uses FFmpeg for all encoders, so you will need to make sure the encoder of your choice works with FFmpeg.
+BALVR uses FFmpeg for all encoders, so you will need to make sure the encoder of your choice works with FFmpeg.
 Always consult Log tab in dashboard, it will tell you the reason why an encoder failed to initialize.
 
 ### VAAPI (AMD/Intel GPUs)

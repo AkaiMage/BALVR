@@ -10,10 +10,10 @@ use crate::presets::PresetId;
 use gpui_kit::{
     AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Subscription, Window,
     assets::IconName,
+    component::{ActiveTheme, Icon, Sizable, button::Button, h_flex, v_flex},
     div,
     prelude::FluentBuilder,
     px,
-    component::{ActiveTheme, Icon, Sizable, button::Button, h_flex, v_flex},
 };
 
 /// Narrowest a column gets before the groups stack into one column
@@ -188,7 +188,7 @@ impl Render for SettingsPage {
                             .gap_0p5()
                             .child(div().text_sm().child("Looking for something specific?"))
                             .child(caption(
-                                "The Advanced page lists every setting ALVR has, including \
+                                "The Advanced page lists every setting BALVR has, including \
                                  the ones these presets change.",
                                 cx,
                             )),

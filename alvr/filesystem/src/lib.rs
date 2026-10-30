@@ -57,7 +57,7 @@ pub fn streamer_build_dir() -> PathBuf {
 }
 
 pub fn launcher_fname() -> String {
-    exec_fname("ALVR Launcher")
+    exec_fname("BALVR Launcher")
 }
 
 pub fn launcher_build_dir() -> PathBuf {
@@ -74,7 +74,7 @@ pub fn installer_path() -> PathBuf {
 
 pub fn dashboard_fname() -> &'static str {
     if cfg!(windows) {
-        "ALVR Dashboard.exe"
+        "BALVR Dashboard.exe"
     } else {
         "alvr_dashboard"
     }

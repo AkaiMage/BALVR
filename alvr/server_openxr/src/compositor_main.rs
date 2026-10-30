@@ -5,7 +5,7 @@ fn main() {
     }
     #[cfg(not(windows))]
     {
-        eprintln!("The ALVR OpenXR compositor is implemented for Windows.");
+        eprintln!("The BALVR OpenXR compositor is implemented for Windows.");
         std::process::exit(1);
     }
 }

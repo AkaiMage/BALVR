@@ -1,4 +1,4 @@
-Current bindings for ALVR 20
+Current bindings for BALVR 20
 ===
 
 To control state of gestures, you can toggle `Headset -> Controllers -> Gestures -> Only touch`

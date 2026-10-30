@@ -71,7 +71,7 @@ impl WiredConnection {
         let Some(process_name) = get_process_name(&self.adb_path, &device_serial, client_type)
         else {
             return Ok(WiredConnectionStatus::NotReady(
-                "No suitable ALVR client is installed".to_owned(),
+                "No suitable BALVR client is installed".to_owned(),
             ));
         };
 
@@ -94,16 +94,16 @@ impl WiredConnection {
 
                 commands::start_application(&self.adb_path, &device_serial, &process_name)?;
                 Ok(WiredConnectionStatus::NotReady(
-                    "Starting ALVR client".to_owned(),
+                    "Starting BALVR client".to_owned(),
                 ))
             } else {
                 Ok(WiredConnectionStatus::NotReady(
-                    "ALVR client is not running".to_owned(),
+                    "BALVR client is not running".to_owned(),
                 ))
             }
         } else if !commands::is_activity_resumed(&self.adb_path, &device_serial, &process_name)? {
             Ok(WiredConnectionStatus::NotReady(
-                "ALVR client is paused".to_owned(),
+                "BALVR client is paused".to_owned(),
             ))
         } else {
             Ok(WiredConnectionStatus::Ready)

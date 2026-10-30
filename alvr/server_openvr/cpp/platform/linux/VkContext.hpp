@@ -92,7 +92,7 @@ public:
         }
 
         vk::ApplicationInfo appInfo {
-            .pApplicationName = "ALVR",
+            .pApplicationName = "BALVR",
             .apiVersion = VK_API_VERSION_1_2,
         };
         vk::InstanceCreateInfo instanceCI {

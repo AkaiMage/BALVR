@@ -39,7 +39,7 @@ pub fn include_base_licenses(root_path: &Path) {
     sh.create_dir(&licenses_dir).unwrap();
     sh.copy_file(
         afs::workspace_dir().join("LICENSE"),
-        licenses_dir.join("ALVR.txt"),
+        licenses_dir.join("BALVR.txt"),
     )
     .unwrap();
 
@@ -55,7 +55,7 @@ pub fn include_licenses(root_path: &Path, gpl: bool) {
     let licenses_dir = root_path.join("licenses");
     sh.copy_file(
         afs::workspace_dir().join("LICENSE"),
-        licenses_dir.join("ALVR.txt"),
+        licenses_dir.join("BALVR.txt"),
     )
     .unwrap();
     sh.copy_file(

@@ -15,7 +15,7 @@ use windows::core::Interface;
 
 fn main() {
     if let Err(error) = smoke() {
-        eprintln!("ALVR OpenXR smoke test failed: {error}");
+        eprintln!("BALVR OpenXR smoke test failed: {error}");
         std::process::exit(1);
     }
 }
@@ -45,7 +45,7 @@ fn smoke() -> Result<(), String> {
                     "xrEndFrame returned, but the compositor did not accept a frame.\n{log}"
                 ));
             }
-            println!("ALVR OpenXR smoke test: D3D11 frame accepted without SteamVR");
+            println!("BALVR OpenXR smoke test: D3D11 frame accepted without SteamVR");
             Ok(())
         }
         Err(error) => Err(format!("{error}\n{log}")),
@@ -186,7 +186,7 @@ fn run_frame(exe_dir: &std::path::Path) -> Result<(), String> {
     let extension = CString::new("XR_KHR_D3D11_enable").unwrap();
     let extensions = [extension.as_ptr()];
     let mut app_name = [0i8; 128];
-    write_name(&mut app_name, "ALVR OpenXR smoke");
+    write_name(&mut app_name, "BALVR OpenXR smoke");
     let info = xr::InstanceCreateInfo {
         ty: xr::StructureType::INSTANCE_CREATE_INFO,
         next: std::ptr::null(),

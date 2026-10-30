@@ -23,7 +23,11 @@ fn format_float(value: f64) -> String {
         &text
     };
 
-    if text == "-0" { "0".into() } else { text.into() }
+    if text == "-0" {
+        "0".into()
+    } else {
+        text.into()
+    }
 }
 
 pub fn format_number(value: f64, ty: NumberType) -> String {
@@ -70,7 +74,8 @@ pub fn numbers_eq(a: f64, b: f64) -> bool {
 
 fn decimals_of(step: f64) -> usize {
     let text = format_float(step);
-    text.split_once('.').map_or(0, |(_, fraction)| fraction.len())
+    text.split_once('.')
+        .map_or(0, |(_, fraction)| fraction.len())
 }
 
 /// Snaps a slider value to the slider step, removing the f32 noise the slider introduces.

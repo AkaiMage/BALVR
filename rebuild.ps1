@@ -1,5 +1,5 @@
-# Rebuild the ALVR streamer and headset client, then install the APK.
-# Stops ALVR Dashboard and SteamVR when they are running so the driver DLL can be replaced.
+# Rebuild the BALVR streamer and headset client, then install the APK.
+# Stops the dashboard and SteamVR when they are running so the driver DLL can be replaced.
 # Keeps session.json and the streamer's platform-tools. Does not relaunch the dashboard,
 # SteamVR, or the headset app.
 #
@@ -21,7 +21,7 @@ $StreamerDir = Join-Path $Root 'build\alvr_streamer_windows'
 $PlatformTools = Join-Path $StreamerDir 'platform-tools'
 $PlatformToolsStash = Join-Path $env:TEMP 'alvr-rebuild-platform-tools'
 $DriverDll = Join-Path $StreamerDir 'bin\win64\driver_alvr_server.dll'
-$DashboardExe = Join-Path $StreamerDir 'ALVR Dashboard.exe'
+$DashboardExe = Join-Path $StreamerDir 'BALVR Dashboard.exe'
 $Apk = Join-Path $Root 'build\alvr_client_android\alvr_client_android.apk'
 $ClientCargo = Join-Path $Root 'alvr\client_openxr\Cargo.toml'
 
@@ -166,6 +166,7 @@ Wait-FileUnlocked $Adb 15
 Write-Host '=== stop dashboard and SteamVR ==='
 foreach ($image in @(
         'ALVR Dashboard.exe',
+        'BALVR Dashboard.exe',
         'vrmonitor.exe',
         'vrserver.exe',
         'vrcompositor.exe',

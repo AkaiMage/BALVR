@@ -1,4 +1,4 @@
-ALVR can be built on Windows and Linux. The following instructions are for both OSes.
+BALVR can be built on Windows and Linux. The following instructions are for both OSes.
 
 # Common Prerequisites
 
@@ -8,7 +8,7 @@ You need to install [rustup](https://www.rust-lang.org/tools/install).
 
 On Windows you also need [Chocolatey](https://chocolatey.org/install).
 
-To clone the repository use `git clone --recurse-submodules https://github.com/alvr-org/ALVR.git`.
+To clone the repository use `git clone --recurse-submodules https://github.com/AkaiMage/BALVR.git`.
 If you previously cloned the repo without submodules, simply run `git submodule update --init --checkout --recursive` in it.
 
 # Streamer Building
@@ -58,7 +58,7 @@ cargo xtask prepare-deps --platform [your platform] [--gpl] [--no-nvidia]
 ```
 
 * Replace `[your platform]` with your computer OS, either `windows` or `linux`
-* **Windows only:** Use the `--gpl` flag if you want to download, build and bundle FFmpeg inside the ALVR streamer. Keep in mind that this is only needed for software encoding. As the name suggests, if you use this flag you can only redistribute the final package as GPLv2.0 licensed; because of the x264 encoder.
+* **Windows only:** Use the `--gpl` flag if you want to download, build and bundle FFmpeg inside the BALVR streamer. Keep in mind that this is only needed for software encoding. As the name suggests, if you use this flag you can only redistribute the final package as GPLv2.0 licensed; because of the x264 encoder.
 * **Linux only:** Use the `--no-nvidia` flag if you have a AMD gpu.
 
 Next up is the proper build of the streamer. Run the following:
@@ -94,7 +94,7 @@ Wait until ```modinfo -F version nvidia``` doesn't report ```"ERROR: Module nvid
 
 ### 2. Install Nvidia's CUDA
 
-In the previous step, we installed Fedora's CUDA that doesn't work with ALVR, installing Nvidia's CUDA works and creates directories instead
+In the previous step, we installed Fedora's CUDA that doesn't work with BALVR, installing Nvidia's CUDA works and creates directories instead
 
 ```bash
 sudo dnf config-manager --add-repo https://developer.download.nvidia.com/compute/cuda/repos/fedora37/x86_64/cuda-fedora37.repo
@@ -143,12 +143,12 @@ brew install gcc@11
 ### 4. Modify dependencies.rs to use correct cuda path and gcc version
 
 Because CURA installs as a symlink by default, we need to change the dependencies.rs to use the directory
-From the ALVR directory edit the ./alvr/xtask/src/dependencies.rs, and change two lines:
+From the BALVR directory edit the ./alvr/xtask/src/dependencies.rs, and change two lines:
 
 * Line 159, change ```cuda``` -> ```cuda-12.3``` (or whatever version you have)
 * Line 179, replace that line with ```--nvccflags=\"-ccbin /home/linuxbrew/.linuxbrew/bin/g++-11 -gencode arch=compute_52,code=sm_52 -O2\"``` (Change homebrew path if needed, default is used)
 
-You should be good to go! Refer to [Streamer Building](https://github.com/alvr-org/ALVR/wiki/Building-From-Source#streamer-building) for the commands to build ALVR
+You should be good to go! Refer to [Streamer Building](https://github.com/alvr-org/ALVR/wiki/Building-From-Source#streamer-building) for the commands to build BALVR
 
 # Android App Building
 
@@ -264,7 +264,7 @@ You need the headset to be connected via USB and with the screen on to successfu
 
 # Troubleshooting (Linux)
 
-On some distributions, Steam Native runs ALVR a little better. To get Steam Native on Ubuntu run it with:
+On some distributions, Steam Native runs BALVR a little better. To get Steam Native on Ubuntu run it with:
 
 ```bash
 env STEAM_RUNTIME=0 steam

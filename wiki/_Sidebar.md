@@ -1,49 +1,49 @@
 #### Start here
 
-* [Installation guide](https://github.com/alvr-org/ALVR/wiki/Installation-guide)
+* [Installation guide](https://github.com/AkaiMage/BALVR/wiki/Installation-guide)
 
-* [Hand tracking controller bindings](https://github.com/alvr-org/ALVR/wiki/Hand-tracking-controller-bindings)
+* [Hand tracking controller bindings](https://github.com/AkaiMage/BALVR/wiki/Hand-tracking-controller-bindings)
 
-* [Other resources](https://github.com/alvr-org/ALVR/wiki/Other-resources)
+* [Other resources](https://github.com/AkaiMage/BALVR/wiki/Other-resources)
 
 ***
 
 #### Configuration
 
-* [Settings tutorial](https://github.com/alvr-org/ALVR/wiki/Settings-tutorial)
+* [Settings tutorial](https://github.com/AkaiMage/BALVR/wiki/Settings-tutorial)
 
-* [Information and Recommendations](https://github.com/alvr-org/ALVR/wiki/Information-and-Recommendations)
+* [Information and Recommendations](https://github.com/AkaiMage/BALVR/wiki/Information-and-Recommendations)
 
-* [ALVR headset and streamer on separate networks](https://github.com/alvr-org/ALVR/wiki/Headset-and-ALVR-streamer-on-separate-networks)
+* [BALVR headset and streamer on separate networks](https://github.com/AkaiMage/BALVR/wiki/Headset-and-ALVR-streamer-on-separate-networks)
 
-* [Fixed Foveated Rendering (FFR)](https://github.com/alvr-org/ALVR/wiki/Fixed-Foveated-Rendering-(FFR))
+* [Fixed Foveated Rendering (FFR)](https://github.com/AkaiMage/BALVR/wiki/Fixed-Foveated-Rendering-(FFR))
 
-* [ALVR wired setup (ALVR over USB)](https://github.com/alvr-org/ALVR/wiki/ALVR-wired-setup-(ALVR-over-USB))
+* [BALVR wired setup (BALVR over USB)](https://github.com/AkaiMage/BALVR/wiki/ALVR-wired-setup-(ALVR-over-USB))
 
 ***
 
 #### Troubleshooting
 
-* [Troubleshooting](https://github.com/alvr-org/ALVR/wiki/Troubleshooting)
+* [Troubleshooting](https://github.com/AkaiMage/BALVR/wiki/Troubleshooting)
 
-* [Linux Troubleshooting](https://github.com/alvr-org/ALVR/wiki/Linux-Troubleshooting)
+* [Linux Troubleshooting](https://github.com/AkaiMage/BALVR/wiki/Linux-Troubleshooting)
 
-* [ALVR Checklist before posting a new Issue](https://github.com/alvr-org/ALVR/wiki/ALVR-Checklist)
+* [BALVR Checklist before posting a new Issue](https://github.com/AkaiMage/BALVR/wiki/ALVR-Checklist)
 
-* [Controller latency](https://github.com/alvr-org/ALVR/wiki/Controller-latency)
+* [Controller latency](https://github.com/AkaiMage/BALVR/wiki/Controller-latency)
 
-* [My game is not working properly! Help](https://github.com/alvr-org/ALVR/wiki/My-game-is-not-working-properly!-Help!)
+* [My game is not working properly! Help](https://github.com/AkaiMage/BALVR/wiki/My-game-is-not-working-properly!-Help!)
 
-* [Hardware Video Encoding Testing](https://github.com/alvr-org/ALVR/wiki/FFmpeg-Hardware-Encoding-Testing)
+* [Hardware Video Encoding Testing](https://github.com/AkaiMage/BALVR/wiki/FFmpeg-Hardware-Encoding-Testing)
 
 ***
 
 #### Development
 
-* [Roadmap](https://github.com/alvr-org/ALVR/wiki/Roadmap)
+* [Roadmap](https://github.com/AkaiMage/BALVR/wiki/Roadmap)
 
-* [Building From Source](https://github.com/alvr-org/ALVR/wiki/Building-From-Source)
+* [Building From Source](https://github.com/AkaiMage/BALVR/wiki/Building-From-Source)
 
-* [How ALVR works](https://github.com/alvr-org/ALVR/wiki/How-ALVR-works)
+* [How BALVR works](https://github.com/AkaiMage/BALVR/wiki/How-ALVR-works)
 
-* [Real time video upscaling experiments](https://github.com/alvr-org/ALVR/wiki/Real-time-video-upscaling-experiments)
+* [Real time video upscaling experiments](https://github.com/AkaiMage/BALVR/wiki/Real-time-video-upscaling-experiments)

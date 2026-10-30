@@ -9,16 +9,11 @@ use crate::{
 };
 use gpui_kit::{
     Context, IntoElement, ParentElement, Render, Styled, Subscription, Window,
-    prelude::FluentBuilder,
     assets::IconName,
     component::{
-        Disableable,
-        alert::Alert,
-        button::Button,
-        h_flex,
-        scroll::ScrollableElement,
-        v_flex,
+        Disableable, alert::Alert, button::Button, h_flex, scroll::ScrollableElement, v_flex,
     },
+    prelude::FluentBuilder,
 };
 
 pub struct DebugTab {
@@ -84,9 +79,7 @@ impl Render for DebugTab {
                             .icon(IconName::CircleStop)
                             .outline()
                             .disabled(disabled)
-                            .on_click(|_, _, cx| {
-                                models::request(cx, ServerRequest::StopRecording)
-                            }),
+                            .on_click(|_, _, cx| models::request(cx, ServerRequest::StopRecording)),
                     ),
             );
 
@@ -99,7 +92,7 @@ impl Render for DebugTab {
                 this.child(
                     Alert::info(
                         "debug-streamer-stopped",
-                        "These tools act on a running stream. Start SteamVR with ALVR to use them.",
+                        "These tools act on a running stream. Start SteamVR with BALVR to use them.",
                     )
                     .title("Streamer not running"),
                 )

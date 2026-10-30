@@ -24,7 +24,6 @@ pub enum PresetId {
 }
 
 impl PresetId {
-
     fn schema(self) -> HigherOrderChoiceSchema {
         match self {
             PresetId::Resolution => builtin::resolution_schema(),

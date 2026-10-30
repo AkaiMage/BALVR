@@ -10,22 +10,24 @@ use crate::ui::widgets;
 use alvr_packets::PathSegment;
 use gpui_kit::{
     AnyElement, AnyView, App, Context, ElementId, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    prelude::FluentBuilder,
-    px,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
     assets::IconName,
     component::{
         ActiveTheme, Disableable, Icon, Selectable, Sizable,
         alert::Alert,
         button::{Button, ButtonGroup, ButtonVariants},
+        h_flex,
         input::{Input, NumberInput},
         select::Select,
         slider::Slider,
         switch::Switch,
         tag::Tag,
         tooltip::Tooltip,
-        h_flex, v_flex,
+        v_flex,
     },
+    div,
+    prelude::FluentBuilder,
+    px,
 };
 use serde_json as json;
 use settings_schema::{ChoiceControlType, NumericGuiType};
@@ -300,8 +302,7 @@ impl SettingsTree {
                     None
                 } else {
                     let rows = self.render_entries(entries, value, filter, window, cx);
-                    (!rows.is_empty())
-                        .then(|| v_flex().gap_3().children(rows).into_any_element())
+                    (!rows.is_empty()).then(|| v_flex().gap_3().children(rows).into_any_element())
                 };
 
                 Parts {
@@ -324,16 +325,18 @@ impl SettingsTree {
                     ChoiceControlType::Dropdown => {
                         let state = self.dropdown_state(
                             node,
-                            || variants.iter().map(|variant| variant.item.clone()).collect(),
+                            || {
+                                variants
+                                    .iter()
+                                    .map(|variant| variant.item.clone())
+                                    .collect()
+                            },
                             current,
                             DropdownKind::Variant,
                             window,
                             cx,
                         );
-                        Select::new(&state)
-                            .small()
-                            .w(px(240.))
-                            .into_any_element()
+                        Select::new(&state).small().w(px(240.)).into_any_element()
                     }
                 };
                 let reset = self.reset_button(
@@ -443,16 +446,11 @@ impl SettingsTree {
                 let nested = (!collapsed).then(|| {
                     let mut rows = vec![];
                     for (index, element) in elements.iter().enumerate() {
-                        let parts = self.render_node(
-                            element,
-                            &value["content"][index],
-                            filter,
-                            window,
-                            cx,
-                        );
+                        let parts =
+                            self.render_node(element, &value["content"][index], filter, window, cx);
                         if !parts.is_empty() {
-                            let leading = widgets::caption(format!("{}", index + 1), cx)
-                                .into_any_element();
+                            let leading =
+                                widgets::caption(format!("{}", index + 1), cx).into_any_element();
                             rows.push(row(Some(leading), parts, cx));
                         }
                     }
@@ -469,9 +467,7 @@ impl SettingsTree {
                 self.list(node, default, value, window, cx)
             }
             NodeKind::Unsupported => Parts {
-                control: Some(
-                    widgets::caption("Unsupported setting type", cx).into_any_element(),
-                ),
+                control: Some(widgets::caption("Unsupported setting type", cx).into_any_element()),
                 reset: None,
                 nested: None,
             },
@@ -724,7 +720,11 @@ impl SettingsTree {
                 .outline()
                 .xsmall()
                 .icon(Icon::new(IconName::Plus))
-                .label(if dictionary { "Add entry" } else { "Add element" })
+                .label(if dictionary {
+                    "Add entry"
+                } else {
+                    "Add element"
+                })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.edit_list(
                         &list_path,
@@ -767,7 +767,12 @@ impl SettingsTree {
         let (tag, icon, tooltip, enabled) = match edit {
             ListEdit::Remove => (REMOVE, IconName::Trash, "Remove", true),
             ListEdit::MoveUp => (MOVE_UP, IconName::ArrowUp, "Move up", index > 0),
-            ListEdit::MoveDown => (MOVE_DOWN, IconName::ArrowDown, "Move down", index + 1 < count),
+            ListEdit::MoveDown => (
+                MOVE_DOWN,
+                IconName::ArrowDown,
+                "Move down",
+                index + 1 < count,
+            ),
         };
         let list_path = list.path.clone();
 

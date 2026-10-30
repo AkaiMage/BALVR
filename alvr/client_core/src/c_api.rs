@@ -143,10 +143,10 @@ pub extern "C" fn alvr_path_string_to_id(path: *const c_char) -> u64 {
 pub extern "C" fn alvr_log(level: AlvrLogLevel, message: *const c_char) {
     let message = unsafe { CStr::from_ptr(message) }.to_str().unwrap();
     match level {
-        AlvrLogLevel::Error => error!("[ALVR NATIVE] {message}"),
-        AlvrLogLevel::Warn => warn!("[ALVR NATIVE] {message}"),
-        AlvrLogLevel::Info => info!("[ALVR NATIVE] {message}"),
-        AlvrLogLevel::Debug => debug!("[ALVR NATIVE] {message}"),
+        AlvrLogLevel::Error => error!("[BALVR NATIVE] {message}"),
+        AlvrLogLevel::Warn => warn!("[BALVR NATIVE] {message}"),
+        AlvrLogLevel::Info => info!("[BALVR NATIVE] {message}"),
+        AlvrLogLevel::Debug => debug!("[BALVR NATIVE] {message}"),
     }
 }
 
@@ -165,7 +165,7 @@ pub extern "C" fn alvr_dbg_decoder(message: *const c_char) {
 #[unsafe(no_mangle)]
 pub extern "C" fn alvr_log_time(tag: *const c_char) {
     let tag = unsafe { CStr::from_ptr(tag) }.to_str().unwrap();
-    error!("[ALVR NATIVE] {tag}: {:?}", Instant::now());
+    error!("[BALVR NATIVE] {tag}: {:?}", Instant::now());
 }
 
 fn string_to_c_str(buffer: *mut c_char, value: &str) -> u64 {

@@ -188,7 +188,7 @@ def main():
     except (ConnectionRefusedError, TimeoutError, socket.timeout) as exc:
         raise SystemExit(
             f"could not read ws://127.0.0.1:{args.port}/api/events ({exc}). "
-            "Start ALVR Dashboard.exe, then SteamVR."
+            "Start BALVR Dashboard.exe, then SteamVR."
         ) from exc
 
     if len(samples) < 30:

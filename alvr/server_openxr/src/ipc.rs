@@ -61,7 +61,7 @@ fn compositor_pipe_present() -> bool {
 
 pub(crate) fn trace_runtime(message: &str) {
     let message = format!("pid {}: {message}", unsafe { GetCurrentProcessId() });
-    eprintln!("ALVR OpenXR: {message}");
+    eprintln!("BALVR OpenXR: {message}");
     let Some(dir) = runtime_directory() else {
         return;
     };
@@ -116,21 +116,21 @@ fn compositor_already_running() -> bool {
 
 fn spawn_compositor() {
     let Some(dir) = runtime_directory() else {
-        eprintln!("ALVR OpenXR: could not locate the runtime DLL");
+        eprintln!("BALVR OpenXR: could not locate the runtime DLL");
         return;
     };
     let exe = dir.join("alvr_xr_compositor.exe");
     if !exe.exists() {
-        eprintln!("ALVR OpenXR: compositor missing at {}", exe.display());
+        eprintln!("BALVR OpenXR: compositor missing at {}", exe.display());
         return;
     }
     match std::process::Command::new(&exe).current_dir(&dir).spawn() {
         Ok(child) => eprintln!(
-            "ALVR OpenXR: started compositor {} (pid {})",
+            "BALVR OpenXR: started compositor {} (pid {})",
             exe.display(),
             child.id()
         ),
-        Err(error) => eprintln!("ALVR OpenXR: could not start compositor: {error}"),
+        Err(error) => eprintln!("BALVR OpenXR: could not start compositor: {error}"),
     }
 }
 
@@ -195,7 +195,7 @@ impl CompositorLink {
                 Err(error) => {
                     if started.elapsed() > Duration::from_secs(10) {
                         return Err(io::Error::other(format!(
-                            "ALVR OpenXR compositor did not start ({error})"
+                            "BALVR OpenXR compositor did not start ({error})"
                         )));
                     }
                     std::thread::sleep(Duration::from_millis(50));

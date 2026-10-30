@@ -12,21 +12,22 @@ use crate::{
 };
 use alvr_packets::{PathSegment, PathValuePair};
 use gpui_kit::{
-    AnyElement, AppContext, Context, ElementId, Entity, FontWeight, Focusable, InteractiveElement,
+    AnyElement, AppContext, Context, ElementId, Entity, Focusable, FontWeight, InteractiveElement,
     IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Window, div,
-    prelude::FluentBuilder,
-    px,
+    Subscription, Window,
     assets::IconName,
     component::{
-        ActiveTheme, Icon, IndexPath, Sizable,
+        ActiveTheme, Icon, IndexPath, Sizable, h_flex,
         input::{Input, InputEvent, InputState, NumberInputEvent, StepAction},
         scroll::ScrollableElement,
         select::{SelectEvent, SelectState},
         slider::{SliderEvent, SliderScale, SliderState},
         tag::Tag,
-        h_flex, v_flex,
+        v_flex,
     },
+    div,
+    prelude::FluentBuilder,
+    px,
 };
 use schema::{ChoiceItem, Entry, Node, NodeKind, NumberSpec, SearchResults};
 use serde_json as json;
@@ -94,17 +95,21 @@ fn child_path(path: &[PathSegment], segment: impl Into<PathSegment>) -> Vec<Path
 
 /// Value at a full session path (starting with `session_settings`) in the `session_settings` JSON
 fn lookup<'a>(root: &'a json::Value, path: &[PathSegment]) -> Option<&'a json::Value> {
-    path.iter().skip(1).try_fold(root, |value, segment| match segment {
-        PathSegment::Name(name) => value.get(name.as_str()),
-        PathSegment::Index(index) => value.get(*index),
-    })
+    path.iter()
+        .skip(1)
+        .try_fold(root, |value, segment| match segment {
+            PathSegment::Name(name) => value.get(name.as_str()),
+            PathSegment::Index(index) => value.get(*index),
+        })
 }
 
 fn lookup_mut<'a>(root: &'a mut json::Value, path: &[PathSegment]) -> Option<&'a mut json::Value> {
-    path.iter().skip(1).try_fold(root, |value, segment| match segment {
-        PathSegment::Name(name) => value.get_mut(name.as_str()),
-        PathSegment::Index(index) => value.get_mut(*index),
-    })
+    path.iter()
+        .skip(1)
+        .try_fold(root, |value, segment| match segment {
+            PathSegment::Name(name) => value.get_mut(name.as_str()),
+            PathSegment::Index(index) => value.get_mut(*index),
+        })
 }
 
 fn control_text(value: &json::Value, number: Option<NumberType>) -> String {
@@ -122,8 +127,7 @@ impl SettingsTree {
             unreachable!("the settings schema root is a section");
         };
 
-        let search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search settings"));
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search settings"));
 
         let subscriptions = vec![
             cx.observe_in(&models.session, window, |this, _, window, cx| {
@@ -395,8 +399,8 @@ impl SettingsTree {
 
     fn update_search(&mut self, cx: &mut Context<Self>) {
         let query = self.search_input.read(cx).value().trim().to_lowercase();
-        self.search = (!query.is_empty())
-            .then(|| Rc::new(SearchResults::new(&self.top_level, &query)));
+        self.search =
+            (!query.is_empty()).then(|| Rc::new(SearchResults::new(&self.top_level, &query)));
         cx.notify();
     }
 
@@ -478,7 +482,9 @@ impl SettingsTree {
         });
         let subscription = cx.subscribe_in(&state, window, {
             let key = node.key.clone();
-            move |this, _, event: &SliderEvent, window, cx| this.slider_event(&key, event, window, cx)
+            move |this, _, event: &SliderEvent, window, cx| {
+                this.slider_event(&key, event, window, cx)
+            }
         });
 
         self.sliders.insert(

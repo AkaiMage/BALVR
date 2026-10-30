@@ -28,7 +28,7 @@ pub fn worker(
         .expect("Failed to create tokio runtime")
         .block_on(async {
             let req_client = reqwest::Client::builder()
-                .user_agent("ALVR-Launcher")
+                .user_agent("BALVR-Launcher")
                 .build()
                 .unwrap();
             let version_data = match fetch_all_releases(&req_client).await {
@@ -79,14 +79,10 @@ async fn fetch_all_releases(client: &reqwest::Client) -> Result<ReleaseChannelsI
     Ok(ReleaseChannelsInfo {
         stable: fetch_releases_for_repo(
             client,
-            "https://api.github.com/repos/alvr-org/ALVR/releases",
+            "https://api.github.com/repos/AkaiMage/BALVR/releases",
         )
         .await?,
-        nightly: fetch_releases_for_repo(
-            client,
-            "https://api.github.com/repos/alvr-org/ALVR-nightly/releases",
-        )
-        .await?,
+        nightly: Vec::new(),
     })
 }
 
@@ -312,7 +308,7 @@ async fn install_server(
 pub fn data_dir() -> PathBuf {
     if cfg!(target_os = "linux") {
         PathBuf::from(env::var("HOME").expect("Failed to determine home directory"))
-            .join(".local/share/ALVR-Launcher")
+            .join(".local/share/BALVR-Launcher")
     } else {
         env::current_exe()
             .expect("Unable to determine executable directory")
@@ -367,7 +363,7 @@ pub fn launch_dashboard(version: &str) -> Result<()> {
     let installation_dir = installations_dir().join(version);
 
     let dashboard_path = if cfg!(windows) {
-        installation_dir.join("ALVR Dashboard.exe")
+        installation_dir.join(alvr_filesystem::dashboard_fname())
     } else if cfg!(target_os = "linux") {
         installation_dir.join("alvr_streamer_linux/bin/alvr_dashboard")
     } else {

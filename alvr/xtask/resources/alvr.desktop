@@ -1,9 +1,9 @@
 [Desktop Entry]
 Version=1.0
 Type=Application
-Name=ALVR
+Name=BALVR
 GenericName=Game
-Comment=ALVR is an open source remote VR display which allows playing SteamVR games on a standalone headset such as Gear VR or Oculus Go/Quest.
+Comment=BALVR streams VR from a Windows PC to a Pico 4 Enterprise.
 Exec=alvr_dashboard
 Icon=alvr
 Categories=Game;

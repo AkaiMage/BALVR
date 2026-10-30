@@ -16,7 +16,7 @@ use std::{
 };
 use sysinfo::{ProcessesToUpdate, System};
 
-const RUNTIME_NAME: &str = "ALVR";
+const RUNTIME_NAME: &str = "BALVR";
 const PREVIOUS_SUFFIX: &str = "active_runtime.json.alvr-previous";
 const HKLM_KEY: &str = r"HKLM\SOFTWARE\Khronos\OpenXR\1";
 const HKLM_KEY_WOW64: &str = r"HKLM\SOFTWARE\WOW6432Node\Khronos\OpenXR\1";
@@ -56,7 +56,7 @@ fn is_alvr_manifest(text: &str) -> bool {
                 .get("runtime")
                 .and_then(|runtime| runtime.get("name"))
                 .and_then(|name| name.as_str())
-                .map(|name| name == RUNTIME_NAME)
+                .map(|name| name == RUNTIME_NAME || name == "ALVR")
         })
         .unwrap_or(false)
 }
@@ -93,7 +93,7 @@ pub fn install_user_runtime(layout: &afs::Layout) -> bool {
 
     match fs::write(&active, manifest) {
         Ok(()) => {
-            info!("Registered ALVR as the per-user OpenXR runtime");
+            info!("Registered BALVR as the per-user OpenXR runtime");
             true
         }
         Err(error) => {
@@ -140,7 +140,7 @@ pub fn compositor_running() -> bool {
 pub fn stop_compositor() {
     let mut system = System::new_all();
     for process in system.processes_by_name(OsStr::new(&afs::exec_fname("alvr_xr_compositor"))) {
-        info!("Stopping ALVR OpenXR compositor");
+        info!("Stopping BALVR OpenXR compositor");
         process.kill();
     }
     system.refresh_processes(ProcessesToUpdate::All, true);
@@ -152,7 +152,7 @@ pub fn stop_compositor() {
 
 pub fn launch_compositor(layout: &afs::Layout) {
     if compositor_running() {
-        info!("ALVR OpenXR compositor is already running");
+        info!("BALVR OpenXR compositor is already running");
         return;
     }
     let exe = layout
@@ -175,7 +175,7 @@ pub fn launch_openxr(layout: &afs::Layout) {
     #[cfg(not(windows))]
     {
         let _ = layout;
-        error!("The ALVR OpenXR runtime is implemented for Windows.");
+        error!("The BALVR OpenXR runtime is implemented for Windows.");
     }
     #[cfg(windows)]
     {
@@ -260,7 +260,7 @@ pub fn ensure_system_runtime(layout: &afs::Layout) {
         install_system_runtime_elevated(layout);
         if !system_runtime_is_alvr(layout) {
             error!(
-                "ALVR is not the system OpenXR runtime. SteamVR's OpenXR page will keep showing SteamVR."
+                "BALVR is not the system OpenXR runtime. SteamVR's OpenXR page will keep showing SteamVR."
             );
         }
     }
@@ -281,7 +281,7 @@ pub fn try_install_system_runtime(layout: &afs::Layout) -> bool {
     }
     let ok = reg_add(HKLM_KEY, &path) && reg_add(HKLM_KEY_WOW64, &path);
     if ok {
-        info!("Registered ALVR as the system OpenXR runtime");
+        info!("Registered BALVR as the system OpenXR runtime");
     }
     ok
 }

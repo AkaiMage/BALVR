@@ -53,7 +53,7 @@ pub fn try_load_pipewire() -> Result<()> {
             );
         }
         error!("Make sure PipeWire is installed on your system, running and it's version is at least 0.3.49.
-        To retry, please restart SteamVR with ALVR.");
+        To retry, please restart SteamVR with BALVR.");
     }
     Ok(())
 }
@@ -223,7 +223,7 @@ fn create_speaker_stream(
         pw_core.clone(),
         "alvr-audio",
         properties::properties! {
-            *keys::NODE_NAME => "ALVR Audio",
+            *keys::NODE_NAME => "BALVR Audio",
             *keys::MEDIA_NAME => "alvr-audio",
             *keys::MEDIA_TYPE => "Audio",
             *keys::MEDIA_CATEGORY => "Capture",
@@ -274,7 +274,7 @@ fn create_mic_stream(
         pw_core.clone(),
         "alvr-mic",
         properties::properties! {
-            *keys::NODE_NAME => "ALVR Microphone",
+            *keys::NODE_NAME => "BALVR Microphone",
             *keys::MEDIA_NAME => "alvr-mic",
             *keys::MEDIA_TYPE => "Audio",
             *keys::MEDIA_CATEGORY => "Playback",

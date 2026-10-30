@@ -1,6 +1,6 @@
-## (! Mandatory, apply fix if not applied yet !) Black screen even when SteamVR shows movement, Dashboard not detecting launched ALVR/SteamVR
+## (! Mandatory, apply fix if not applied yet !) Black screen even when SteamVR shows movement, Dashboard not detecting launched BALVR/SteamVR
 
-The Steam runtimes SteamVR runs in break the ALVR driver loaded by SteamVR. This causes the screen to stay black on the headset, an error to be reported that the PipeWire device is missing, or can even result in SteamVR crashing.
+The Steam runtimes SteamVR runs in break the BALVR driver loaded by SteamVR. This causes the screen to stay black on the headset, an error to be reported that the PipeWire device is missing, or can even result in SteamVR crashing.
 
 ### Fix
 
@@ -16,7 +16,7 @@ If you're on Hyprland, Sway, or another wlroots-based Wayland compositor, you mi
 Related issue:
 [[BUG] No SteamVR UI on wlroots-based wayland compositors (sway, hyprland, ...) with workaround](https://github.com/ValveSoftware/SteamVR-for-Linux/issues/637).
 
-## The ALVR driver doesn't get detected by SteamVR (even after vrmonitor fix)
+## The BALVR driver doesn't get detected by SteamVR (even after vrmonitor fix)
 
 This can be related to the use of an AUR package on Arch.
 
@@ -52,17 +52,17 @@ For other distros (e.g. Manjaro):
 
 ## Nvidia driver version requirements
 
-ALVR requires the Nvidia driver version 535 or newer and CUDA version 12.1 or newer. If your configuration doesn't meet these requirements, SteamVR or the encoder might not work.
+BALVR requires the Nvidia driver version 535 or newer and CUDA version 12.1 or newer. If your configuration doesn't meet these requirements, SteamVR or the encoder might not work.
 
 ### Fix
 
 Install the minimum or newer versions of the Nvidia and CUDA drivers.
 
-If errors saying CUDA was not detected persist, try using the latest ALVR nightly release.
+If errors saying CUDA was not detected persist, try using the latest BALVR nightly release.
 
-## Using ALVR with only integrated graphics
+## Using BALVR with only integrated graphics
 
-Beware that using **only** integrated graphics for running ALVR is highly inadvisable, as in most cases it will lead to very poor performance (even on more powerful devices like the Steam Deck, it's still very slow). Don't expect things to work perfectly in this case either, as some older integrated graphics may simply not have the best Vulkan support and might fail to work at all. 
+Beware that using **only** integrated graphics for running BALVR is highly inadvisable, as in most cases it will lead to very poor performance (even on more powerful devices like the Steam Deck, it's still very slow). Don't expect things to work perfectly in this case either, as some older integrated graphics may simply not have the best Vulkan support and might fail to work at all. 
 
 ## Hybrid graphics advice
 
@@ -72,11 +72,11 @@ If you're using a PC and can disable your integrated GPU from the BIOS/UEFI, it'
 
 ### AMD/Intel integrated GPU + AMD/Intel discrete GPU
 
-Prepend `DRI_PRIME=1` to the launch options of SteamVR and of all VR games you intend to play with ALVR.
+Prepend `DRI_PRIME=1` to the launch options of SteamVR and of all VR games you intend to play with BALVR.
 
 ### AMD/Intel integrated GPU + Nvidia discrete GPU
 
-Prepend `__NV_PRIME_RENDER_OFFLOAD=1 __VK_LAYER_NV_optimus=NVIDIA_only __GLX_VENDOR_LIBRARY_NAME=nvidia` to the launch options of SteamVR and of all VR games you intend to play with ALVR.
+Prepend `__NV_PRIME_RENDER_OFFLOAD=1 __VK_LAYER_NV_optimus=NVIDIA_only __GLX_VENDOR_LIBRARY_NAME=nvidia` to the launch options of SteamVR and of all VR games you intend to play with BALVR.
 
 If this results in errors such as `error in encoder thread: Failed to initialize vulkan frame context: Invalid argument`, then try adding `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/nvidia_icd.json` to the above launch options.
 
@@ -96,11 +96,11 @@ Prepend `WAYLAND_DISPLAY=''` to the SteamVR launch options to force XWayland on 
 
 ## The view shakes when using SlimeVR
 
-This might be fixed in future updates of ALVR.
+This might be fixed in future updates of BALVR.
 
 ### Fix
 
-Start the SlimeVR Server only after you have connected and gotten an image to ALVR at least once.
+Start the SlimeVR Server only after you have connected and gotten an image to BALVR at least once.
 
 ## Error 109
 
@@ -108,7 +108,7 @@ SteamVR displays 109 or other errors.
 
 ### Fix
 
-Start Steam first before starting SteamVR through ALVR. If SteamVR is already started, restart it.
+Start Steam first before starting SteamVR through BALVR. If SteamVR is already started, restart it.
 
 ## No audio or microphone
 
@@ -116,7 +116,7 @@ Audio and/or microphone are enabled in presets, but you still can't hear audio o
 
 ### Fix
 
-Make sure you select `ALVR Audio` and/or `ALVR Microphone` in your device list as default **after** connecting the headset. As soon as the headset is disconnected, the devices will be removed. If you set them as default, they will be automatically selected whenever they show up, and you won't need to do it manually ever again. If you don't appear to have the audio devices, or have PipeWire errors in your logs, ensure you have `pipewire` version 0.3.49 or newer installed by using the command `pipewire --version`. For older Debian (version 11 or older) or Ubuntu-based (version 22.04 or older) distributions, you can check the [pipewire-upstream](https://github.com/pipewire-debian/pipewire-debian) page for instructions on installing newer PipeWire versions.
+Make sure you select `BALVR Audio` and/or `BALVR Microphone` in your device list as default **after** connecting the headset. As soon as the headset is disconnected, the devices will be removed. If you set them as default, they will be automatically selected whenever they show up, and you won't need to do it manually ever again. If you don't appear to have the audio devices, or have PipeWire errors in your logs, ensure you have `pipewire` version 0.3.49 or newer installed by using the command `pipewire --version`. For older Debian (version 11 or older) or Ubuntu-based (version 22.04 or older) distributions, you can check the [pipewire-upstream](https://github.com/pipewire-debian/pipewire-debian) page for instructions on installing newer PipeWire versions.
 
 ## Low AMDGPU performance and shutters
 
@@ -128,7 +128,7 @@ Using CoreCtrl is highly advised (install it using your distribution's package m
 
 ## OVR Advanced Settings
 
-OVR Advanced Settings is incompatible with ALVR, and will produce a ladder-like latency graph with very bad shifting vision. Disable the OVR Advanced Settings driver, and don't use it with ALVR.
+OVR Advanced Settings is incompatible with BALVR, and will produce a ladder-like latency graph with very bad shifting vision. Disable the OVR Advanced Settings driver, and don't use it with BALVR.
 
 ## Bindings not working/high CPU usage due to bindings UI
 

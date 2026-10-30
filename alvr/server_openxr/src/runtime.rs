@@ -436,7 +436,7 @@ unsafe extern "system" fn xr_create_instance(
     let link = match CompositorLink::connect() {
         Ok(link) => link,
         Err(error) => {
-            eprintln!("ALVR OpenXR: {error}");
+            eprintln!("BALVR OpenXR: {error}");
             return xr::Result::ERROR_RUNTIME_UNAVAILABLE;
         }
     };
@@ -506,7 +506,7 @@ unsafe extern "system" fn xr_get_instance_properties(
     }
     let properties = unsafe { &mut *properties };
     properties.ty = xr::StructureType::INSTANCE_PROPERTIES;
-    write_array(&mut properties.runtime_name, "ALVR OpenXR");
+    write_array(&mut properties.runtime_name, "BALVR OpenXR");
     properties.runtime_version = xr::Version::from_raw(xr::CURRENT_API_VERSION);
     xr::Result::SUCCESS
 }
@@ -572,7 +572,7 @@ unsafe extern "system" fn xr_get_system_properties(
     properties.ty = xr::StructureType::SYSTEM_PROPERTIES;
     properties.system_id = system_id;
     properties.vendor_id = 0x414C_5652;
-    write_array(&mut properties.system_name, "ALVR");
+    write_array(&mut properties.system_name, "BALVR");
     properties.graphics_properties.max_swapchain_image_width = 8192;
     properties.graphics_properties.max_swapchain_image_height = 8192;
     properties.graphics_properties.max_layer_count = 16;
@@ -1365,7 +1365,7 @@ unsafe extern "system" fn xr_create_swapchain(
     let images = match created {
         Ok(images) => images,
         Err(error) => {
-            eprintln!("ALVR OpenXR swapchain: {error}");
+            eprintln!("BALVR OpenXR swapchain: {error}");
             return xr::Result::ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED;
         }
     };
@@ -1632,7 +1632,7 @@ unsafe extern "system" fn xr_end_frame(
         if info.layer_count > 1 && !runtime.logged_extra_layers {
             runtime.logged_extra_layers = true;
             eprintln!(
-                "ALVR OpenXR: encoding the projection layer from {} submitted layers",
+                "BALVR OpenXR: encoding the projection layer from {} submitted layers",
                 info.layer_count
             );
         }
@@ -1709,11 +1709,11 @@ unsafe extern "system" fn xr_end_frame(
     match call_pipe(|link| link.submit(&submit)) {
         Ok(Ok(true)) => xr::Result::SUCCESS,
         Ok(Ok(false)) => {
-            eprintln!("ALVR OpenXR: compositor dropped a frame");
+            eprintln!("BALVR OpenXR: compositor dropped a frame");
             xr::Result::SUCCESS
         }
         Ok(Err(error)) => {
-            eprintln!("ALVR OpenXR: submit failed: {error}");
+            eprintln!("BALVR OpenXR: submit failed: {error}");
             xr::Result::ERROR_RUNTIME_FAILURE
         }
         Err(error) => error,
@@ -2065,7 +2065,7 @@ unsafe extern "system" fn xr_get_input_source_localized_name(
     if session.into_raw() != SESSION_ID || count.is_null() {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
-    let name = "ALVR";
+    let name = "BALVR";
     unsafe { *count = name.len() as u32 + 1 };
     if capacity == 0 || buffer.is_null() {
         return xr::Result::SUCCESS;
@@ -2106,7 +2106,7 @@ unsafe extern "system" fn xr_apply_haptic_feedback(
         .flatten();
         if let Some(message) = message {
             if let Ok(Err(error)) = call_pipe(|link| link.haptics(&message)) {
-                eprintln!("ALVR OpenXR: haptics: {error}");
+                eprintln!("BALVR OpenXR: haptics: {error}");
             }
         }
     }
