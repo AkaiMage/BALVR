@@ -22,20 +22,29 @@ pub fn init_logging(event_sender: mpsc::Sender<PolledEvent>) {
         })
         .format(move |f, record| {
             let timestamp = chrono::Local::now().format("%H:%M:%S.%3f").to_string();
-
-            event_sender
-                .lock()
-                .send(PolledEvent {
-                    inner: Event {
-                        timestamp: timestamp.clone(),
-                        event_type: EventType::Log(LogEntry {
-                            severity: LogSeverity::from_log_level(record.level()),
-                            content: format!("{}", record.args()),
-                        }),
-                    },
-                    from_dashboard: true,
-                })
-                .ok();
+            let content = format!("{}", record.args());
+            // GPUI probes the DXGI debug layer on startup. Without the SDK that
+            // probe logs an empty-target error and a directx_devices warning.
+            // Neither is an ALVR failure, and the error otherwise pops a toast.
+            let dxgi_debug_probe = content.contains("0x887A002D")
+                || record
+                    .module_path()
+                    .is_some_and(|module| module.starts_with("gpui_windows::directx_devices"));
+            if !dxgi_debug_probe {
+                event_sender
+                    .lock()
+                    .send(PolledEvent {
+                        inner: Event {
+                            timestamp: timestamp.clone(),
+                            event_type: EventType::Log(LogEntry {
+                                severity: LogSeverity::from_log_level(record.level()),
+                                content,
+                            }),
+                        },
+                        from_dashboard: true,
+                    })
+                    .ok();
+            }
 
             writeln!(
                 f,

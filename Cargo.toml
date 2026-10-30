@@ -29,6 +29,13 @@ alvr_system_info = { path = "alvr/system_info" }
 debug = "limited"
 strip = false
 
+# Unoptimized GPUI renders and lays out too slowly to judge the dashboard in debug builds
+[profile.dev.package]
+gpui-pre = { opt-level = 3 }
+gpui-base = { opt-level = 3 }
+gpui-component = { opt-level = 3 }
+taffy = { opt-level = 3 }
+
 [profile.distribution]
 inherits = "release"
 lto = true

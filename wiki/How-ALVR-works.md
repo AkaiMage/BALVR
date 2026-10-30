@@ -172,24 +172,18 @@ When upgrading ALVR, the session might have a slightly different layout, usually
 
 ## The dashboard
 
-The dashboard is the main way of interacting with ALVR. Functionality is organized in tabs.
+The dashboard is the main way of interacting with ALVR. It is a GPUI application. Everyday controls are on their own pages; everything else is under Advanced.
 
 ### The User Interface
 
-These are the main components:
-
-TODO: Add screenshots
-
-* Sidebar: is used to select the tab for the main content page.
-* Devices tab: used to trust clients or add them manually specifying the IP
-* Statistics tab: shows graphs for latency and FPS and a summary page
-* Settings tab: settings page split between `Presets` and `All Settings`. `All Settings` are procedurally generated from a schema. `Presets` are controls that modify other settings.
-* Installation tab: utilities for installation: setting firewall rules, registering the driver, launching the setup wizard.
-* Logs tab: shows logs and events in a table.
-* Debug tab: debugging actions.
-* About tab: information about ALVR.
-* Lower sidebar button: can be either "Launch SteamVR" or "Restart SteamVR", depending on the driver connection status
-* Notification bar: shows log in a non-obstructive way.
+* Sidebar: selects the page. The card at the bottom launches or restarts SteamVR, and on Windows can launch the ALVR OpenXR runtime.
+* Home: the connected headset, its battery and tracking, a few live stats, and the presets people change most often.
+* Devices: trust a headset, add one by IP, and switch the wired USB connection on or off.
+* Settings: preset controls for picture, audio and input. Each preset writes the settings it groups together.
+* Performance: latency, framerate and bitrate graphs, plus a summary of the current stream.
+* Advanced: the full settings tree (generated from the settings schema), logs, installation tools (firewall rules, driver registration, setup wizard) and debug actions.
+* About: version, links and the license.
+* Notification bar: shows the latest log line, and hides when there is nothing to show.
 
 ### Driver communication
 

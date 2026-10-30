@@ -18,7 +18,7 @@ use alvr_common::{
     settings_schema::Switch,
     warn,
 };
-use alvr_events::{AdbEvent, ButtonEvent, EventType};
+use alvr_events::{AdbEvent, BatteryState, ButtonEvent, EventType, StreamInfo};
 use alvr_packets::{
     AUDIO, ClientConnectionResult, ClientConnectionsAction, ClientControlPacket,
     ClientNegotiatedStreamingConfig, ClientStatistics, HAPTICS, NegotiatedStreamingConfigExt,
@@ -326,6 +326,7 @@ fn change_streaming_refresh_rate(
         stats.set_frame_interval(frame_interval);
     }
     ctx.bitrate_manager.lock().set_framerate(new_rate);
+    ctx.dashboard_status.lock().report_refresh_rate(new_rate);
 
     // The next SteamVR launch advertises the last rate used. The rate is not part of the restart
     // hash, so this never restarts SteamVR.
@@ -2516,12 +2517,13 @@ fn connection_pipeline(
                             .send(ServerCoreEvent::Battery(packet.clone()))
                             .ok();
 
-                        if let Some(stats) = &mut *ctx.statistics_manager.write() {
-                            stats.report_battery(
-                                packet.device_id,
-                                packet.gauge_value,
-                                packet.is_plugged,
-                            );
+                        if packet.device_id == *alvr_common::HEAD_ID {
+                            ctx.dashboard_status
+                                .lock()
+                                .report_hmd_battery(BatteryState {
+                                    gauge: packet.gauge_value,
+                                    plugged: packet.is_plugged,
+                                });
                         }
                     }
                     ClientControlPacket::Buttons(entries) => {
@@ -2660,6 +2662,19 @@ fn connection_pipeline(
         ClientConnectionsAction::SetConnectionState(ConnectionState::Streaming),
     );
 
+    ctx.dashboard_status
+        .lock()
+        .report_stream_started(StreamInfo {
+            codec,
+            view_width: transcoding_view_resolution.x,
+            view_height: transcoding_view_resolution.y,
+            fps,
+            ten_bit: enable_10_bits_encoding,
+            hdr: enable_hdr,
+            foveated_encoding: foveated_encoding.is_some(),
+            wired,
+        });
+
     ctx.events_sender
         .send(ServerCoreEvent::ClientConnected(
             ServerNegotiatedStreamingConfig {
@@ -2729,6 +2744,8 @@ fn connection_pipeline(
     stream_receive_thread.join().ok();
     keepalive_thread.join().ok();
     lifecycle_check_thread.join().ok();
+
+    ctx.dashboard_status.lock().report_disconnected();
 
     ctx.events_sender
         .send(ServerCoreEvent::ClientDisconnected)

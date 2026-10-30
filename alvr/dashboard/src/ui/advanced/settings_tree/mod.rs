@@ -1,0 +1,726 @@
+//! Every session setting, rendered from the settings schema. Each top level section is a page of
+//! the side list; the search box lists matches from all of them.
+
+mod controls;
+mod format;
+mod graphics_adapters;
+mod schema;
+
+use crate::{
+    presets::json_values_eq,
+    ui::models::{self, Models, SessionModel},
+};
+use alvr_packets::{PathSegment, PathValuePair};
+use gpui_kit::{
+    AnyElement, AppContext, Context, ElementId, Entity, FontWeight, Focusable, InteractiveElement,
+    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Window, div,
+    prelude::FluentBuilder,
+    px,
+    assets::IconName,
+    component::{
+        ActiveTheme, Icon, IndexPath, Sizable,
+        input::{Input, InputEvent, InputState, NumberInputEvent, StepAction},
+        scroll::ScrollableElement,
+        select::{SelectEvent, SelectState},
+        slider::{SliderEvent, SliderScale, SliderState},
+        tag::Tag,
+        h_flex, v_flex,
+    },
+};
+use schema::{ChoiceItem, Entry, Node, NodeKind, NumberSpec, SearchResults};
+use serde_json as json;
+use settings_schema::{NumberType, NumericGuiType};
+use std::{collections::HashMap, rc::Rc};
+
+type Dropdown = SelectState<Vec<ChoiceItem>>;
+
+/// Text field of a text setting, of a number setting or of a dictionary key
+struct TextControl {
+    state: Entity<InputState>,
+    path: Vec<PathSegment>,
+    /// None for text
+    number: Option<(NumberType, NumericGuiType)>,
+    _subscriptions: Vec<Subscription>,
+}
+
+struct SliderControl {
+    state: Entity<SliderState>,
+    path: Vec<PathSegment>,
+    ty: NumberType,
+    step: f64,
+    live_preview: bool,
+    dragging: bool,
+    _subscription: Subscription,
+}
+
+#[derive(Clone, Copy)]
+enum DropdownKind {
+    /// Selects `<path>.variant`
+    Variant,
+    /// Selects the adapter index stored at the path
+    Adapter(NumberType),
+}
+
+struct DropdownControl {
+    state: Entity<Dropdown>,
+    path: Vec<PathSegment>,
+    kind: DropdownKind,
+    _subscription: Subscription,
+}
+
+pub struct SettingsTree {
+    session: Entity<SessionModel>,
+    top_level: Rc<Vec<Entry>>,
+    /// `session_settings`, with this view's edits applied until the server echoes them
+    json: Rc<json::Value>,
+    selected: usize,
+    search_input: Entity<InputState>,
+    search: Option<Rc<SearchResults>>,
+    /// Element nodes of vectors and dictionaries, keyed by the list node key
+    dynamic_nodes: HashMap<SharedString, Vec<Rc<Node>>>,
+    // Component states, keyed by node key and created when first shown
+    texts: HashMap<SharedString, TextControl>,
+    sliders: HashMap<SharedString, SliderControl>,
+    dropdowns: HashMap<SharedString, DropdownControl>,
+    _subscriptions: Vec<Subscription>,
+}
+
+fn child_path(path: &[PathSegment], segment: impl Into<PathSegment>) -> Vec<PathSegment> {
+    let mut path = path.to_vec();
+    path.push(segment.into());
+    path
+}
+
+/// Value at a full session path (starting with `session_settings`) in the `session_settings` JSON
+fn lookup<'a>(root: &'a json::Value, path: &[PathSegment]) -> Option<&'a json::Value> {
+    path.iter().skip(1).try_fold(root, |value, segment| match segment {
+        PathSegment::Name(name) => value.get(name.as_str()),
+        PathSegment::Index(index) => value.get(*index),
+    })
+}
+
+fn lookup_mut<'a>(root: &'a mut json::Value, path: &[PathSegment]) -> Option<&'a mut json::Value> {
+    path.iter().skip(1).try_fold(root, |value, segment| match segment {
+        PathSegment::Name(name) => value.get_mut(name.as_str()),
+        PathSegment::Index(index) => value.get_mut(*index),
+    })
+}
+
+fn control_text(value: &json::Value, number: Option<NumberType>) -> String {
+    match number {
+        Some(ty) => format::format_json_number(value, ty),
+        None => value.as_str().unwrap_or_default().to_owned(),
+    }
+}
+
+impl SettingsTree {
+    pub fn new(models: &Models, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let schema = alvr_session::Settings::schema(alvr_session::session_settings_default());
+        let root = Node::build(vec!["session_settings".into()], schema);
+        let NodeKind::Section { entries, .. } = root.kind else {
+            unreachable!("the settings schema root is a section");
+        };
+
+        let search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search settings"));
+
+        let subscriptions = vec![
+            cx.observe_in(&models.session, window, |this, _, window, cx| {
+                this.session_changed(window, cx)
+            }),
+            cx.subscribe_in(
+                &search_input,
+                window,
+                |this, _, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.update_search(cx);
+                    }
+                },
+            ),
+        ];
+
+        let selected = entries.iter().position(|entry| !entry.hidden).unwrap_or(0);
+
+        Self {
+            session: models.session.clone(),
+            top_level: Rc::new(entries),
+            json: Rc::new(models.session.read(cx).session_settings_json.clone()),
+            selected,
+            search_input,
+            search: None,
+            dynamic_nodes: HashMap::new(),
+            texts: HashMap::new(),
+            sliders: HashMap::new(),
+            dropdowns: HashMap::new(),
+            _subscriptions: subscriptions,
+        }
+    }
+
+    fn session_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let session_json = &self.session.read(cx).session_settings_json;
+        if *session_json == *self.json {
+            return;
+        }
+        self.json = Rc::new(session_json.clone());
+
+        self.sync_controls(window, cx);
+        cx.notify();
+    }
+
+    /// Shows the session values in the component states, except in the field being edited and
+    /// the slider being dragged. Drops the states of list elements that no longer exist.
+    fn sync_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let json = self.json.clone();
+
+        self.texts
+            .retain(|_, control| lookup(&json, &control.path).is_some());
+        self.sliders
+            .retain(|_, control| lookup(&json, &control.path).is_some());
+        self.dropdowns
+            .retain(|_, control| lookup(&json, &control.path).is_some());
+
+        for control in self.texts.values() {
+            let Some(value) = lookup(&json, &control.path) else {
+                continue;
+            };
+            let text = control_text(value, control.number.as_ref().map(|(ty, _)| *ty));
+            let state = control.state.read(cx);
+            if state.value().as_ref() != text && !state.focus_handle(cx).is_focused(window) {
+                control
+                    .state
+                    .update(cx, |state, cx| state.set_value(text, window, cx));
+            }
+        }
+
+        for control in self.sliders.values() {
+            if control.dragging {
+                continue;
+            }
+            let Some(value) = lookup(&json, &control.path).and_then(json::Value::as_f64) else {
+                continue;
+            };
+            let value = value as f32;
+            if control.state.read(cx).value().end() != value {
+                control
+                    .state
+                    .update(cx, |state, cx| state.set_value(value, window, cx));
+            }
+        }
+
+        for control in self.dropdowns.values() {
+            let Some(value) = lookup(&json, &control.path) else {
+                continue;
+            };
+            let selected: SharedString = match control.kind {
+                DropdownKind::Variant => value["variant"].as_str().unwrap_or_default().to_owned(),
+                DropdownKind::Adapter(ty) => format::format_json_number(value, ty),
+            }
+            .into();
+            if control.state.read(cx).selected_value() != Some(&selected) {
+                control.state.update(cx, |state, cx| {
+                    state.set_selected_value(&selected, window, cx)
+                });
+            }
+        }
+    }
+
+    /// Writes a value to the session, showing it right away.
+    fn commit(
+        &mut self,
+        path: Vec<PathSegment>,
+        value: json::Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if lookup(&self.json, &path) == Some(&value) {
+            return;
+        }
+        if let Some(slot) = lookup_mut(Rc::make_mut(&mut self.json), &path) {
+            *slot = value.clone();
+        }
+        models::set_session_values(cx, vec![PathValuePair { path, value }]);
+
+        self.sync_controls(window, cx);
+        cx.notify();
+    }
+
+    /// Commits a text field, or restores the session value if the text is not valid.
+    fn commit_text(&mut self, key: &SharedString, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(control) = self.texts.get(key) else {
+            return;
+        };
+        let state = control.state.clone();
+        let path = control.path.clone();
+        let ty = control.number.as_ref().map(|(ty, _)| *ty);
+        let Some(current) = lookup(&self.json, &path).cloned() else {
+            return;
+        };
+
+        let text = state.read(cx).value();
+        let new_value = match ty {
+            Some(ty) => format::parse(&text, ty),
+            None => Some(json::Value::String(text.to_string())),
+        };
+        match new_value {
+            Some(new_value) if !json_values_eq(&new_value, &current) => {
+                self.commit(path, new_value, window, cx)
+            }
+            _ => {
+                let restored = control_text(&current, ty);
+                if restored != text.as_ref() {
+                    state.update(cx, |state, cx| state.set_value(restored, window, cx));
+                }
+            }
+        }
+    }
+
+    /// Handles the +/- buttons and arrow keys of a number field.
+    fn step_number(
+        &mut self,
+        key: &SharedString,
+        action: StepAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(TextControl {
+            state,
+            path,
+            number: Some((ty, gui)),
+            ..
+        }) = self.texts.get(key)
+        else {
+            return;
+        };
+        let (ty, path) = (*ty, path.clone());
+        let current = state
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .or_else(|| lookup(&self.json, &path).and_then(json::Value::as_f64))
+            .unwrap_or(0.0);
+        let step = format::step(gui, ty, current);
+
+        let mut value = format::round_significant(match action {
+            StepAction::Increment => current + step,
+            StepAction::Decrement => current - step,
+        });
+        if matches!(ty, NumberType::UnsignedInteger) {
+            value = value.max(0.0);
+        }
+        if let Some(value) = format::to_json(value, ty) {
+            self.commit(path, value, window, cx);
+        }
+    }
+
+    fn slider_event(
+        &mut self,
+        key: &SharedString,
+        event: &SliderEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(control) = self.sliders.get_mut(key) else {
+            return;
+        };
+        let (value, released) = match event {
+            SliderEvent::Change(value) => (value.end(), false),
+            SliderEvent::Release(value) => (value.end(), true),
+        };
+        let value = format::snap_to_step(value as f64, control.step, control.ty);
+        control.dragging = !released;
+        let (path, ty) = (control.path.clone(), control.ty);
+
+        if released || control.live_preview {
+            if let Some(value) = format::to_json(value, ty) {
+                self.commit(path, value, window, cx);
+            }
+        } else if let Some(text) = self.texts.get(key) {
+            // Follow the drag in the value field
+            text.state.update(cx, |state, cx| {
+                state.set_value(format::format_number(value, ty), window, cx)
+            });
+        }
+    }
+
+    fn dropdown_confirmed(
+        &mut self,
+        key: &SharedString,
+        value: Option<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(value), Some(control)) = (value, self.dropdowns.get(key)) else {
+            return;
+        };
+        let path = control.path.clone();
+        match control.kind {
+            DropdownKind::Variant => self.commit(
+                child_path(&path, "variant"),
+                json::Value::String(value.to_string()),
+                window,
+                cx,
+            ),
+            DropdownKind::Adapter(ty) => {
+                if let Some(value) = format::parse(&value, ty) {
+                    self.commit(path, value, window, cx);
+                }
+            }
+        }
+    }
+
+    /// Applies an edit to the elements of a vector or dictionary and commits the list.
+    fn edit_list(
+        &mut self,
+        list_path: &[PathSegment],
+        edit: impl FnOnce(&mut Vec<json::Value>, &json::Value),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(list) = lookup(&self.json, list_path) else {
+            return;
+        };
+        let mut content = list["content"].as_array().cloned().unwrap_or_default();
+        edit(&mut content, list);
+
+        self.commit(
+            child_path(list_path, "content"),
+            json::Value::Array(content),
+            window,
+            cx,
+        );
+    }
+
+    fn update_search(&mut self, cx: &mut Context<Self>) {
+        let query = self.search_input.read(cx).value().trim().to_lowercase();
+        self.search = (!query.is_empty())
+            .then(|| Rc::new(SearchResults::new(&self.top_level, &query)));
+        cx.notify();
+    }
+
+    fn text_state(
+        &mut self,
+        key: &SharedString,
+        path: &[PathSegment],
+        number: Option<(NumberType, NumericGuiType)>,
+        value: &json::Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        if let Some(control) = self.texts.get(key) {
+            return control.state.clone();
+        }
+
+        let text = control_text(value, number.as_ref().map(|(ty, _)| *ty));
+        let state = cx.new(|cx| InputState::new(window, cx).default_value(text));
+
+        let mut subscriptions = vec![cx.subscribe_in(&state, window, {
+            let key = key.clone();
+            move |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    this.commit_text(&key, window, cx);
+                }
+            }
+        })];
+        if number.is_some() {
+            subscriptions.push(cx.subscribe_in(&state, window, {
+                let key = key.clone();
+                move |this, _, event: &NumberInputEvent, window, cx| {
+                    let NumberInputEvent::Step(action) = event;
+                    this.step_number(&key, *action, window, cx);
+                }
+            }));
+        }
+
+        self.texts.insert(
+            key.clone(),
+            TextControl {
+                state: state.clone(),
+                path: path.to_vec(),
+                number,
+                _subscriptions: subscriptions,
+            },
+        );
+
+        state
+    }
+
+    fn slider_state(
+        &mut self,
+        node: &Node,
+        spec: &NumberSpec,
+        value: f64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<SliderState> {
+        if let Some(control) = self.sliders.get(&node.key) {
+            return control.state.clone();
+        }
+
+        let NumericGuiType::Slider {
+            range, logarithmic, ..
+        } = &spec.gui
+        else {
+            unreachable!("slider state for a text box number");
+        };
+        let step = format::step(&spec.gui, spec.ty, value);
+        let (min, max) = (*range.start() as f32, *range.end() as f32);
+
+        let state = cx.new(|_| {
+            let mut state = SliderState::new().max(max).min(min).step(step as f32);
+            // The logarithmic scale needs a positive range
+            if *logarithmic && min > 0.0 && max > min {
+                state = state.scale(SliderScale::Logarithmic);
+            }
+            state.default_value(value as f32)
+        });
+        let subscription = cx.subscribe_in(&state, window, {
+            let key = node.key.clone();
+            move |this, _, event: &SliderEvent, window, cx| this.slider_event(&key, event, window, cx)
+        });
+
+        self.sliders.insert(
+            node.key.clone(),
+            SliderControl {
+                state: state.clone(),
+                path: node.path.clone(),
+                ty: spec.ty,
+                step,
+                live_preview: spec.live_preview,
+                dragging: false,
+                _subscription: subscription,
+            },
+        );
+
+        state
+    }
+
+    fn dropdown_state(
+        &mut self,
+        node: &Node,
+        items: impl FnOnce() -> Vec<ChoiceItem>,
+        selected: &str,
+        kind: DropdownKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<Dropdown> {
+        if let Some(control) = self.dropdowns.get(&node.key) {
+            return control.state.clone();
+        }
+
+        let items = items();
+        let selected_index = items
+            .iter()
+            .position(|item| item.value == selected)
+            .map(|row| IndexPath::default().row(row));
+        let state = cx.new(|cx| SelectState::new(items, selected_index, window, cx));
+        let subscription = cx.subscribe_in(&state, window, {
+            let key = node.key.clone();
+            move |this, _, event: &SelectEvent<Vec<ChoiceItem>>, window, cx| {
+                let SelectEvent::Confirm(value) = event;
+                this.dropdown_confirmed(&key, value.clone(), window, cx);
+            }
+        });
+
+        self.dropdowns.insert(
+            node.key.clone(),
+            DropdownControl {
+                state: state.clone(),
+                path: node.path.clone(),
+                kind,
+                _subscription: subscription,
+            },
+        );
+
+        state
+    }
+
+    /// Nodes of the elements of a vector or dictionary, built when the list grows
+    fn element_nodes(&mut self, node: &Node, count: usize) -> Vec<Rc<Node>> {
+        let elements = self.dynamic_nodes.entry(node.key.clone()).or_default();
+        elements.truncate(count);
+        while elements.len() < count {
+            let index = elements.len();
+            let (path, schema) = match &node.kind {
+                NodeKind::Vector {
+                    default_element, ..
+                } => (
+                    [node.path.as_slice(), &["content".into(), index.into()]].concat(),
+                    default_element.clone(),
+                ),
+                NodeKind::Dictionary { default_value, .. } => (
+                    [
+                        node.path.as_slice(),
+                        &["content".into(), index.into(), 1.into()],
+                    ]
+                    .concat(),
+                    default_value.clone(),
+                ),
+                _ => unreachable!("element nodes of a node that is not a list"),
+            };
+            elements.push(Rc::new(Node::build(path, schema)));
+        }
+
+        elements.clone()
+    }
+
+    fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search = None;
+        self.search_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+    }
+
+    fn render_nav(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let (radius, secondary, foreground, muted) = (
+            theme.radius,
+            theme.secondary,
+            theme.foreground,
+            theme.muted_foreground,
+        );
+
+        v_flex().gap_0p5().children(
+            self.top_level
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| !entry.hidden)
+                .map(|(index, entry)| {
+                    let count = self.search.as_ref().map(|search| search.counts[index]);
+                    let selected = count.is_none() && index == self.selected;
+
+                    h_flex()
+                        .id(ElementId::named_usize("settings-tree-nav", index))
+                        .h(px(32.))
+                        .px_3()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .rounded(radius)
+                        .text_sm()
+                        .cursor_pointer()
+                        .when(selected, |this| {
+                            this.bg(secondary)
+                                .text_color(foreground)
+                                .font_weight(FontWeight::SEMIBOLD)
+                        })
+                        .when(!selected, |this| {
+                            this.text_color(if count == Some(0) {
+                                muted.opacity(0.5)
+                            } else {
+                                muted
+                            })
+                            .hover(|this| this.bg(secondary.opacity(0.5)).text_color(foreground))
+                        })
+                        .child(entry.display.clone())
+                        .when_some(count.filter(|count| *count > 0), |this, count| {
+                            this.child(Tag::secondary().xsmall().child(count.to_string()))
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.selected = index;
+                            this.clear_search(window, cx);
+                            cx.notify();
+                        }))
+                }),
+        )
+    }
+
+    fn empty_state(
+        icon: IconName,
+        text: impl Into<SharedString>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        v_flex()
+            .py_16()
+            .gap_3()
+            .items_center()
+            .text_color(cx.theme().muted_foreground)
+            .child(Icon::new(icon).large())
+            .child(div().text_sm().child(text.into()))
+            .into_any_element()
+    }
+}
+
+impl Render for SettingsTree {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let top_level = self.top_level.clone();
+        let json = self.json.clone();
+        let search = self.search.clone();
+
+        let body: Vec<AnyElement> = if json.is_null() {
+            vec![Self::empty_state(
+                IconName::Hourglass,
+                "Waiting for the session",
+                cx,
+            )]
+        } else if let Some(search) = &search {
+            if search.total() == 0 {
+                let query = self.search_input.read(cx).value();
+                vec![Self::empty_state(
+                    IconName::Search,
+                    format!("No settings match \"{}\"", query.trim()),
+                    cx,
+                )]
+            } else {
+                top_level
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| search.counts[*index] > 0)
+                    .map(|(_, entry)| {
+                        self.render_top_level(entry, &json[entry.id.as_str()], true, window, cx)
+                    })
+                    .collect()
+            }
+        } else {
+            top_level
+                .get(self.selected)
+                .map(|entry| {
+                    self.render_top_level(entry, &json[entry.id.as_str()], false, window, cx)
+                })
+                .into_iter()
+                .collect()
+        };
+
+        let scroll_id = ElementId::named_usize(
+            "settings-tree-scroll",
+            if search.is_some() {
+                usize::MAX
+            } else {
+                self.selected
+            },
+        );
+        let muted = cx.theme().muted_foreground;
+
+        h_flex()
+            .size_full()
+            .px_8()
+            .py_4()
+            .gap_6()
+            .items_start()
+            .child(
+                v_flex()
+                    .w(px(200.))
+                    .flex_none()
+                    .gap_3()
+                    .child(
+                        Input::new(&self.search_input)
+                            .small()
+                            .cleanable(true)
+                            .prefix(Icon::new(IconName::Search).small().text_color(muted)),
+                    )
+                    .child(self.render_nav(cx)),
+            )
+            .child(
+                div().flex_1().min_w_0().h_full().child(
+                    v_flex()
+                        .size_full()
+                        .gap_4()
+                        .pb_4()
+                        .children(body)
+                        .overflow_y_scrollbar()
+                        .id(scroll_id),
+                ),
+            )
+    }
+}

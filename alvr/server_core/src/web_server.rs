@@ -1,6 +1,6 @@
 use crate::{
     ConnectionContext, FILESYSTEM_LAYOUT, SESSION_MANAGER, ServerCoreEvent,
-    logging_backend::EVENTS_SENDER,
+    logging_backend::{self, EVENTS_SENDER},
 };
 use alvr_common::{ConnectionState, LogEntry, anyhow::Result, error, info, log, warn};
 use alvr_events::{ButtonEvent, EventType};
@@ -152,9 +152,26 @@ pub async fn web_server(connection_context: Arc<ConnectionContext>) -> Result<()
     Ok(())
 }
 
-async fn events_websocket(ws: WebSocketUpgrade) -> Response {
-    ws.on_upgrade(async |mut ws| {
+async fn events_websocket(
+    State(ctx): State<Arc<ConnectionContext>>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    ws.on_upgrade(async move |mut ws| {
         let mut events_receiver = EVENTS_SENDER.subscribe();
+
+        // Status events are only sent on change; bring a dashboard that connects mid-session
+        // up to date.
+        let snapshot = ctx.dashboard_status.lock().snapshot();
+        for event_type in snapshot {
+            let event = logging_backend::timestamped_event(event_type);
+            if let Err(e) = ws
+                .send(Message::Text(json::to_string(&event).unwrap().into()))
+                .await
+            {
+                info!("Failed to send event with websocket: {e}");
+                return;
+            }
+        }
 
         loop {
             match events_receiver.recv().await {

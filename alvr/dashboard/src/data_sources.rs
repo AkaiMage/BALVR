@@ -1,18 +1,18 @@
-use crate::dashboard::ServerRequest;
 use alvr_common::{
-    ALVR_VERSION, RelaxedAtomic, debug, error, info,
+    ALVR_VERSION, LogEntry, RelaxedAtomic, debug, error, info,
     parking_lot::Mutex,
     semver::{Version, VersionReq},
     warn,
 };
 use alvr_events::{Event, EventType};
-use alvr_packets::FirewallRulesAction;
+use alvr_packets::{ClientConnectionsAction, FirewallRulesAction, PathValuePair};
 use alvr_server_io::ServerSessionManager;
-use eframe::egui;
-use serde::Serialize;
+use alvr_session::SessionConfig;
+use serde::{Deserialize, Serialize};
 use std::{
     io::ErrorKind,
     net::{SocketAddr, TcpStream},
+    path::PathBuf,
     str::FromStr,
     sync::{Arc, mpsc},
     thread::{self, JoinHandle},
@@ -22,6 +22,31 @@ use tungstenite::{
     client::IntoClientRequest,
     http::{HeaderValue, Uri},
 };
+
+#[derive(Serialize, Deserialize, Debug)]
+pub enum ServerRequest {
+    Log(LogEntry),
+    GetSession,
+    UpdateSession(Box<SessionConfig>),
+    SetSessionValues(Vec<PathValuePair>),
+    UpdateClientList {
+        hostname: String,
+        action: ClientConnectionsAction,
+    },
+    InsertIdr,
+    StartRecording,
+    StopRecording,
+    AddFirewallRules,
+    RemoveFirewallRules,
+    GetDriverList,
+    RegisterAlvrDriver,
+    UnregisterDriver(PathBuf),
+    RestartSteamvr,
+    ShutdownSteamvr,
+}
+
+/// Called from the data source threads whenever a new event is queued, so the UI can drain them.
+pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
 const LOCAL_REQUEST_TIMEOUT: Duration = Duration::from_millis(200);
 const REMOTE_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
@@ -60,11 +85,7 @@ pub fn get_read_only_local_session() -> Arc<ServerSessionManager> {
     Arc::new(get_local_session_source())
 }
 
-fn report_event_local(
-    context: &egui::Context,
-    sender: &mpsc::Sender<PolledEvent>,
-    event_type: EventType,
-) {
+fn report_event_local(waker: &Waker, sender: &mpsc::Sender<PolledEvent>, event_type: EventType) {
     sender
         .send(PolledEvent {
             inner: Event {
@@ -74,16 +95,16 @@ fn report_event_local(
             from_dashboard: false,
         })
         .ok();
-    context.request_repaint();
+    waker();
 }
 
 fn report_session_local(
-    context: &egui::Context,
+    waker: &Waker,
     sender: &mpsc::Sender<PolledEvent>,
     session_manager: &ServerSessionManager,
 ) {
     report_event_local(
-        context,
+        waker,
         sender,
         EventType::Session(Box::new(session_manager.session().clone())),
     )
@@ -107,7 +128,7 @@ pub struct DataSources {
 
 impl DataSources {
     pub fn new(
-        context: egui::Context,
+        waker: Waker,
         events_sender: mpsc::Sender<PolledEvent>,
         events_receiver: mpsc::Receiver<PolledEvent>,
     ) -> Self {
@@ -122,7 +143,7 @@ impl DataSources {
         let session_source = Arc::new(Mutex::new(SessionSource::Local(Box::new(session_manager))));
 
         let version_check_thread = thread::spawn({
-            let context = context.clone();
+            let waker = Arc::clone(&waker);
             let session_source = Arc::clone(&session_source);
             let events_sender = events_sender.clone();
             move || {
@@ -171,7 +192,7 @@ impl DataSources {
                             .unwrap_or("Error parsing release body");
 
                         report_event_local(
-                            &context,
+                            &waker,
                             &events_sender,
                             EventType::NewVersionFound {
                                 version: version_str.to_string(),
@@ -187,7 +208,7 @@ impl DataSources {
 
         let requests_thread = thread::spawn({
             let running = Arc::clone(&running);
-            let context = context.clone();
+            let waker = Arc::clone(&waker);
             let session_source = Arc::clone(&session_source);
             let events_sender = events_sender.clone();
             move || {
@@ -208,24 +229,24 @@ impl DataSources {
                             match request {
                                 ServerRequest::Log(_) => (),
                                 ServerRequest::GetSession => {
-                                    report_session_local(&context, &events_sender, session_manager);
+                                    report_session_local(&waker, &events_sender, session_manager);
                                 }
                                 ServerRequest::UpdateSession(session) => {
                                     *session_manager.session_mut() = *session;
 
-                                    report_session_local(&context, &events_sender, session_manager);
+                                    report_session_local(&waker, &events_sender, session_manager);
                                 }
                                 ServerRequest::SetSessionValues(values) => {
                                     if let Err(e) = session_manager.set_session_values(values) {
                                         error!("Failed to set session value: {e}")
                                     }
 
-                                    report_session_local(&context, &events_sender, session_manager);
+                                    report_session_local(&waker, &events_sender, session_manager);
                                 }
                                 ServerRequest::UpdateClientList { hostname, action } => {
                                     session_manager.update_client_connections(hostname, action);
 
-                                    report_session_local(&context, &events_sender, session_manager);
+                                    report_session_local(&waker, &events_sender, session_manager);
                                 }
                                 ServerRequest::AddFirewallRules => {
                                     if let Err(e) = alvr_server_io::firewall_rules(
@@ -256,7 +277,7 @@ impl DataSources {
 
                                     if let Ok(list) = alvr_server_io::get_registered_drivers() {
                                         report_event_local(
-                                            &context,
+                                            &waker,
                                             &events_sender,
                                             EventType::DriversList(list),
                                         )
@@ -267,7 +288,7 @@ impl DataSources {
 
                                     if let Ok(list) = alvr_server_io::get_registered_drivers() {
                                         report_event_local(
-                                            &context,
+                                            &waker,
                                             &events_sender,
                                             EventType::DriversList(list),
                                         )
@@ -276,7 +297,7 @@ impl DataSources {
                                 ServerRequest::GetDriverList => {
                                     if let Ok(list) = alvr_server_io::get_registered_drivers() {
                                         report_event_local(
-                                            &context,
+                                            &waker,
                                             &events_sender,
                                             EventType::DriversList(list),
                                         )
@@ -345,8 +366,8 @@ impl DataSources {
                                 ServerRequest::InsertIdr => post("insert-idr"),
                                 ServerRequest::StartRecording => post("recording/start"),
                                 ServerRequest::StopRecording => post("recording/stop"),
-                                ServerRequest::RestartSteamvr => post("restart-steamvr"),
-                                ServerRequest::ShutdownSteamvr => post("shutdown-steamvr"),
+                                ServerRequest::RestartSteamvr => post("steamvr/restart"),
+                                ServerRequest::ShutdownSteamvr => post("steamvr/shutdown"),
                             }
                         }
                     }
@@ -358,6 +379,7 @@ impl DataSources {
 
         let events_thread = thread::spawn({
             let running = Arc::clone(&running);
+            let waker = Arc::clone(&waker);
             let session_source = Arc::clone(&session_source);
             move || {
                 while running.value() {
@@ -394,15 +416,14 @@ impl DataSources {
                     while running.value() {
                         match ws.read() {
                             Ok(tungstenite::Message::Text(json_string)) => {
-                                debug!("Server event: {json_string}");
-                                if let Ok(event) = serde_json::from_str(&json_string) {
+                                if let Ok(event) = serde_json::from_str::<Event>(&json_string) {
                                     events_sender
                                         .send(PolledEvent {
                                             inner: event,
                                             from_dashboard: false,
                                         })
                                         .ok();
-                                    context.request_repaint();
+                                    waker();
                                 }
                             }
                             Err(e) => {
@@ -478,7 +499,10 @@ impl DataSources {
                         }
                     }
 
-                    server_connected.set(connected);
+                    if server_connected.value() != connected {
+                        server_connected.set(connected);
+                        waker();
+                    }
 
                     deadline += PING_INTERVAL;
 

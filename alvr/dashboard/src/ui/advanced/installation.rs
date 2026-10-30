@@ -1,0 +1,226 @@
+//! Setup wizard, firewall rules and the OpenVR driver registry.
+
+use crate::{
+    data_sources::ServerRequest,
+    ui::{
+        OpenSetupWizard,
+        models::{self, Models},
+        widgets,
+    },
+};
+use gpui_kit::{
+    Context, IntoElement, ParentElement, Render, SharedString, Styled, Subscription, Task, Window,
+    div, prelude::FluentBuilder,
+    assets::IconName,
+    component::{
+        ActiveTheme, Icon, Sizable,
+        button::{Button, ButtonVariants},
+        h_flex,
+        scroll::ScrollableElement,
+        v_flex,
+    },
+};
+use std::{mem, time::Duration};
+
+/// How often the driver list is refreshed while the tab is on screen, as SteamVR or other
+/// tools may change it at any time.
+const DRIVER_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
+
+pub struct InstallationTab {
+    models: Models,
+    /// Refreshes the driver list while the tab is on screen. Dropping it stops the refresh.
+    poll: Option<Task<()>>,
+    /// Set by every render and cleared by every refresh: still unset at the next refresh means
+    /// the tab went off screen.
+    rendered: bool,
+    _subscription: Subscription,
+}
+
+impl InstallationTab {
+    pub fn new(models: &Models, _: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self {
+            models: models.clone(),
+            poll: None,
+            rendered: false,
+            _subscription: cx.observe(&models.session, |_, _, cx| cx.notify()),
+        }
+    }
+
+    /// Stops refreshing the driver list, until the tab is shown again.
+    pub fn stop_polling(&mut self) {
+        self.poll = None;
+    }
+
+    fn ensure_polling(&mut self, cx: &mut Context<Self>) {
+        if self.poll.is_some() {
+            return;
+        }
+
+        self.poll = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let shown = this
+                    .update(cx, |this, cx| {
+                        if mem::take(&mut this.rendered) {
+                            models::request(cx, ServerRequest::GetDriverList);
+                            // Renders again only if still on screen, which marks it as shown
+                            cx.notify();
+
+                            true
+                        } else {
+                            this.poll = None;
+
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !shown {
+                    break;
+                }
+
+                cx.background_executor()
+                    .timer(DRIVER_UPDATE_INTERVAL)
+                    .await;
+            }
+        }));
+    }
+}
+
+impl Render for InstallationTab {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.rendered = true;
+        self.ensure_polling(cx);
+
+        let drivers = self.models.session.read(cx).drivers.clone();
+
+        let setup = widgets::card(cx)
+            .child(widgets::section_title("Setup wizard"))
+            .child(widgets::caption(
+                "Walks through the first-time setup again: hardware requirements, firewall and \
+                 recommended settings.",
+                cx,
+            ))
+            .child(
+                h_flex().child(
+                    Button::new("run-setup-wizard")
+                        .label("Run setup wizard")
+                        .icon(IconName::Sparkles)
+                        .primary()
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(Box::new(OpenSetupWizard), cx)
+                        }),
+                ),
+            );
+
+        let firewall = widgets::card(cx)
+            .child(widgets::section_title("Firewall"))
+            .child(widgets::caption(
+                "Allows ALVR through the system firewall so the headset can find this PC and \
+                 stream from it. Removing the rules blocks incoming connections again.",
+                cx,
+            ))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("add-firewall-rules")
+                            .label("Add firewall rules")
+                            .icon(IconName::ShieldCheck)
+                            .outline()
+                            .on_click(|_, _, cx| {
+                                models::request(cx, ServerRequest::AddFirewallRules)
+                            }),
+                    )
+                    .child(
+                        Button::new("remove-firewall-rules")
+                            .label("Remove firewall rules")
+                            .ghost()
+                            .on_click(|_, _, cx| {
+                                models::request(cx, ServerRequest::RemoveFirewallRules)
+                            }),
+                    ),
+            );
+
+        let theme = cx.theme();
+        let driver_list = if drivers.is_empty() {
+            div()
+                .py_2()
+                .child(widgets::caption("No OpenVR drivers are registered.", cx))
+                .into_any_element()
+        } else {
+            v_flex()
+                .rounded(theme.radius)
+                .border_1()
+                .border_color(theme.border)
+                .children(drivers.into_iter().enumerate().map(|(index, path)| {
+                    let label = SharedString::from(path.to_string_lossy().into_owned());
+                    h_flex()
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .gap_3()
+                        .items_center()
+                        .when(index > 0, |this| this.border_t_1().border_color(theme.border))
+                        .child(
+                            Icon::new(IconName::FolderOpen)
+                                .small()
+                                .text_color(theme.muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .font_family(theme.mono_font_family.clone())
+                                .child(label.clone()),
+                        )
+                        .child(
+                            Button::new(("unregister-driver", index))
+                                .label("Remove")
+                                .icon(IconName::Trash)
+                                .small()
+                                .ghost()
+                                .tooltip(label)
+                                .on_click(move |_, _, cx| {
+                                    models::request(
+                                        cx,
+                                        ServerRequest::UnregisterDriver(path.clone()),
+                                    )
+                                }),
+                        )
+                }))
+                .into_any_element()
+        };
+
+        let drivers = widgets::card(cx)
+            .child(widgets::section_title("Registered OpenVR drivers"))
+            .child(widgets::caption(
+                "SteamVR loads every driver listed here. Keep a single ALVR driver registered: \
+                 the one of the installation you use.",
+                cx,
+            ))
+            .child(driver_list)
+            .child(
+                h_flex().child(
+                    Button::new("register-alvr-driver")
+                        .label("Register ALVR driver")
+                        .icon(IconName::Plus)
+                        .outline()
+                        .on_click(|_, _, cx| {
+                            models::request(cx, ServerRequest::RegisterAlvrDriver)
+                        }),
+                ),
+            );
+
+        v_flex()
+            .size_full()
+            .px_8()
+            .py_5()
+            .gap_5()
+            .child(setup)
+            .child(firewall)
+            .child(drivers)
+            .overflow_y_scrollbar()
+            .id("advanced-installation")
+    }
+}

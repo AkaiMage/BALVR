@@ -10,6 +10,7 @@ pub use vmc::*;
 use crate::{
     ConnectionContext, SESSION_MANAGER, ServerCoreEvent,
     connection::STREAMING_RECV_TIMEOUT,
+    device_status::{PresenceDebouncer, TrackedPresence},
     hand_gestures::{self, HAND_GESTURE_BUTTON_SET, HandGestureManager},
     input_mapping::ButtonMappingManager,
 };
@@ -30,7 +31,7 @@ use std::{
     cmp::Ordering,
     collections::{HashMap, VecDeque},
     f32::consts::PI,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const DEG_TO_RAD: f32 = PI / 180.0;
@@ -339,6 +340,8 @@ pub fn tracking_loop(
         .into_option()
         .and_then(|config| VMCSink::new(config).ok());
 
+    let mut presence_debouncer = PresenceDebouncer::new();
+
     while is_streaming() {
         let data = match tracking_receiver.recv(STREAMING_RECV_TIMEOUT) {
             Ok(tracking) => tracking,
@@ -350,6 +353,16 @@ pub fn tracking_loop(
         };
 
         let timestamp = tracking.poll_timestamp;
+
+        // Read before the OSC override replaces the headset's eye gaze and before body trackers
+        // derived from other devices are added.
+        if let Some(presence) =
+            presence_debouncer.update(TrackedPresence::from_tracking(&tracking), Instant::now())
+        {
+            ctx.dashboard_status
+                .lock()
+                .report_tracked_presence(presence);
+        }
 
         if eye_tracking_osc_port.is_some() {
             // Select one eye input before foveation and social output consume it. Do not fall

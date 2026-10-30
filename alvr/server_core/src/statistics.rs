@@ -1,8 +1,8 @@
-use alvr_common::{HEAD_ID, SlidingWindowAverage};
+use alvr_common::SlidingWindowAverage;
 use alvr_events::{BitrateDirectives, EventType, GraphStatistics, StatisticsSummary};
 use alvr_packets::ClientStatistics;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     time::{Duration, Instant},
 };
 
@@ -34,12 +34,6 @@ impl Default for HistoryFrame {
     }
 }
 
-#[derive(Default, Clone)]
-struct BatteryData {
-    gauge_value: f32,
-    is_plugged: bool,
-}
-
 pub struct StatisticsManager {
     history_buffer: VecDeque<HistoryFrame>,
     max_history_size: usize,
@@ -50,7 +44,6 @@ pub struct StatisticsManager {
     video_packets_partial_sum: usize,
     video_bytes_total: usize,
     video_bytes_partial_sum: usize,
-    battery_gauges: HashMap<u64, BatteryData>,
     steamvr_pipeline_frames: f32,
     steamvr_pipeline_latency: Duration,
     motion_to_photon_latency_average: SlidingWindowAverage<Duration>,
@@ -76,7 +69,6 @@ impl StatisticsManager {
             video_packets_partial_sum: 0,
             video_bytes_total: 0,
             video_bytes_partial_sum: 0,
-            battery_gauges: HashMap::new(),
             steamvr_pipeline_frames,
             steamvr_pipeline_latency: Duration::from_secs_f32(
                 steamvr_pipeline_frames * nominal_server_frame_interval.as_secs_f32(),
@@ -185,13 +177,6 @@ impl StatisticsManager {
         }
     }
 
-    pub fn report_battery(&mut self, device_id: u64, gauge_value: f32, is_plugged: bool) {
-        *self.battery_gauges.entry(device_id).or_default() = BatteryData {
-            gauge_value,
-            is_plugged,
-        };
-    }
-
     pub fn report_throughput_stats(&mut self, stats: BitrateDirectives) {
         self.last_throughput_directives = stats;
     }
@@ -261,19 +246,6 @@ impl StatisticsManager {
                     decode_latency_ms: client_stats.video_decode.as_secs_f32() * 1000.,
                     client_fps: client_fps as _,
                     server_fps: server_fps as _,
-                    battery_hmd: (self
-                        .battery_gauges
-                        .get(&HEAD_ID)
-                        .cloned()
-                        .unwrap_or_default()
-                        .gauge_value
-                        * 100.) as u32,
-                    hmd_plugged: self
-                        .battery_gauges
-                        .get(&HEAD_ID)
-                        .cloned()
-                        .unwrap_or_default()
-                        .is_plugged,
                 }));
 
                 self.video_packets_partial_sum = 0;

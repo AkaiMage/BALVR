@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+* Replace the egui dashboard with a GPUI one. Home, Devices, Settings and Performance cover everyday use. The full settings tree, logs, installation tools and debug actions are under Advanced.
+
 ## v20.11.0
 
 * Add flatpak launcher (by @failboat78 #2207)

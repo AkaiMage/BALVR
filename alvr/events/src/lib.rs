@@ -1,6 +1,6 @@
 use alvr_common::{DeviceMotion, LogEntry, LogSeverity, Pose, info};
 use alvr_packets::{ButtonValue, FaceData};
-use alvr_session::SessionConfig;
+use alvr_session::{CodecType, SessionConfig};
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, time::Duration};
 
@@ -16,8 +16,6 @@ pub struct StatisticsSummary {
     pub decode_latency_ms: f32,
     pub client_fps: u32,
     pub server_fps: u32,
-    pub battery_hmd: u32,
-    pub hmd_plugged: bool,
 }
 
 // Bitrate statistics minus the empirical output value
@@ -76,6 +74,68 @@ pub struct AdbEvent {
     pub download_progress: f32,
 }
 
+/// Charge of a battery-powered device, as last reported by the headset.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct BatteryState {
+    /// 0 (empty) to 1 (full)
+    pub gauge: f32,
+    pub plugged: bool,
+}
+
+/// What the headset tracks in one hand slot.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum HandInput {
+    #[default]
+    None,
+    Controller,
+    HandTracking,
+}
+
+/// Body part a headset motion tracker stands for.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BodyTrackerRole {
+    Hips,
+    LeftFoot,
+    RightFoot,
+}
+
+/// Which face expression format the headset delivers.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaceTrackingSource {
+    Fb,
+    Bd,
+    Htc,
+    Pico,
+}
+
+/// Live state of the connected headset and its peripherals. Sent when it changes; reset to the
+/// default when the headset disconnects.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct DeviceStatus {
+    pub hmd_battery: Option<BatteryState>,
+    pub left_hand: HandInput,
+    pub right_hand: HandInput,
+    /// Motion trackers present in the latest tracking data, sorted by role.
+    pub motion_trackers: Vec<BodyTrackerRole>,
+    pub body_tracking: bool,
+    pub eye_tracking: bool,
+    pub face_tracking: Option<FaceTrackingSource>,
+}
+
+/// Parameters the current stream was negotiated with. Sent once streaming starts.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct StreamInfo {
+    pub codec: CodecType,
+    /// Per-eye stream resolution in pixels, before foveated encoding shrinks the encoded frame
+    pub view_width: u32,
+    pub view_height: u32,
+    pub fps: f32,
+    pub ten_bit: bool,
+    pub hdr: bool,
+    pub foveated_encoding: bool,
+    pub wired: bool,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(tag = "id", content = "data")]
 pub enum EventType {
@@ -90,6 +150,8 @@ pub enum EventType {
     DriversList(Vec<PathBuf>),
     ServerRequestsSelfRestart,
     Adb(AdbEvent),
+    DeviceStatus(DeviceStatus),
+    StreamInfo(StreamInfo),
     NewVersionFound { version: String, message: String },
 }
 
@@ -118,6 +180,8 @@ impl Event {
             EventType::DriversList(_) => "DRV LIST".to_string(),
             EventType::ServerRequestsSelfRestart => "RESTART".to_string(),
             EventType::Adb(_) => "ADB".to_string(),
+            EventType::DeviceStatus(_) => "DEVICES".to_string(),
+            EventType::StreamInfo(_) => "STREAM".to_string(),
             EventType::NewVersionFound { .. } => "NEW VER".to_string(),
         }
     }
@@ -134,6 +198,8 @@ impl Event {
             EventType::DriversList(drivers) => serde_json::to_string(drivers).unwrap(),
             EventType::ServerRequestsSelfRestart => "Request for server restart".into(),
             EventType::Adb(adb) => serde_json::to_string(adb).unwrap(),
+            EventType::DeviceStatus(status) => serde_json::to_string(status).unwrap(),
+            EventType::StreamInfo(info) => serde_json::to_string(info).unwrap(),
             EventType::NewVersionFound { version, .. } => version.clone(),
         }
     }

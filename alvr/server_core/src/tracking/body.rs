@@ -4,6 +4,7 @@ use alvr_common::{
     DETACHED_CONTROLLER_LEFT_ID, DETACHED_CONTROLLER_RIGHT_ID, DeviceMotion, GENERIC_TRACKER_1_ID,
     GENERIC_TRACKER_2_ID, GENERIC_TRACKER_3_ID, HEAD_ID, anyhow::Result, glam::Vec3,
 };
+use alvr_events::BodyTrackerRole;
 use alvr_session::BodyTrackingSinkConfig;
 use rosc::{OscMessage, OscPacket, OscType};
 use std::{collections::HashMap, net::UdpSocket, sync::LazyLock};
@@ -120,22 +121,39 @@ pub fn get_default_body_trackers_from_detached_controllers(
     poses
 }
 
+/// Default body part of each BD motion tracker.
 // TODO: make this customizable
+static BD_MOTION_TRACKER_ROLES: LazyLock<[(u64, BodyTrackerRole); 3]> = LazyLock::new(|| {
+    [
+        (*GENERIC_TRACKER_1_ID, BodyTrackerRole::Hips),
+        (*GENERIC_TRACKER_2_ID, BodyTrackerRole::LeftFoot),
+        (*GENERIC_TRACKER_3_ID, BodyTrackerRole::RightFoot),
+    ]
+});
+
+/// Body part the BD motion tracker with this device ID stands for.
+pub fn bd_motion_tracker_role(device_id: u64) -> Option<BodyTrackerRole> {
+    BD_MOTION_TRACKER_ROLES
+        .iter()
+        .find(|(id, _)| *id == device_id)
+        .map(|(_, role)| *role)
+}
+
+fn body_tracker_id(role: BodyTrackerRole) -> u64 {
+    match role {
+        BodyTrackerRole::Hips => *BODY_HIPS_ID,
+        BodyTrackerRole::LeftFoot => *BODY_LEFT_FOOT_ID,
+        BodyTrackerRole::RightFoot => *BODY_RIGHT_FOOT_ID,
+    }
+}
+
 pub fn get_default_body_trackers_from_motion_trackers_bd(
     device_motions: &[(u64, DeviceMotion)],
 ) -> Vec<(u64, DeviceMotion)> {
-    let mut poses = Vec::new();
-    for (id, motion) in device_motions {
-        if *id == *GENERIC_TRACKER_1_ID {
-            poses.push((*BODY_HIPS_ID, *motion));
-        } else if *id == *GENERIC_TRACKER_2_ID {
-            poses.push((*BODY_LEFT_FOOT_ID, *motion));
-        } else if *id == *GENERIC_TRACKER_3_ID {
-            poses.push((*BODY_RIGHT_FOOT_ID, *motion));
-        }
-    }
-
-    poses
+    device_motions
+        .iter()
+        .filter_map(|(id, motion)| Some((body_tracker_id(bd_motion_tracker_role(*id)?), *motion)))
+        .collect()
 }
 
 // Obtain predefined joints as trackers

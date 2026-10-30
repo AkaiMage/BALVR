@@ -1,6 +1,7 @@
 mod bitrate;
 mod c_api;
 mod connection;
+mod device_status;
 mod hand_gestures;
 mod haptics;
 mod input_mapping;
@@ -167,6 +168,7 @@ pub struct ConnectionContext {
     clients_to_be_removed: Mutex<HashSet<String>>,
     video_channel_sender: Mutex<Option<SyncSender<VideoPacket>>>,
     haptics_sender: Mutex<Option<StreamSender<Haptics>>>,
+    dashboard_status: Mutex<device_status::DashboardStatus>,
 }
 
 pub fn create_recording_file(connection_context: &ConnectionContext, settings: &Settings) {
@@ -419,6 +421,7 @@ impl ServerCoreContext {
             clients_to_be_removed: Mutex::new(HashSet::new()),
             video_channel_sender: Mutex::new(None),
             haptics_sender: Mutex::new(None),
+            dashboard_status: Mutex::new(device_status::DashboardStatus::default()),
         });
 
         let webserver_runtime = Runtime::new().unwrap();
