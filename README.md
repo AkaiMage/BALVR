@@ -1,104 +1,94 @@
 <p align="center"> <img width="500" src="resources/ALVR-Grey.svg"/> </p>
 
-# ALVR - Air Light VR
+# BALVR
 
-[![badge-discord][]][link-discord] [![badge-matrix][]][link-matrix] [![badge-opencollective][]][link-opencollective]
+BALVR streams VR from a Windows PC to a Pico 4 Enterprise. It is a fork of [ALVR](https://github.com/alvr-org/ALVR) v21.0.0-dev14. History diverges from upstream at `22f991bac` (`feat: add the PyroWave codec`). The commits after that retune the stream for this headset: its 2560 view, Adreno 650 decoder, eye tracking, and Enterprise face tracking.
 
-Stream VR games from your PC to your headset over Wi-Fi.  
-This is a fork of [ALVR](https://github.com/polygraphene/ALVR).
+Install the BALVR client built from this tree. The stream protocol has changed since upstream ALVR, so a store build or an upstream APK will not connect.
+
+The work was developed on Windows with an AMD GPU (AMF, including Navi 1). NVIDIA and Intel encoders are still in the tree from upstream.
+
+## Picture
+
+The Pico 4's largest view is 2560×2560 per eye. Transcoding resolution, the emulated headset view, and the resolution preset all default to that size (dashboard label **High**, encoded side by side as 5120×2560). Games render the streamed size and the compositor copies those pixels 1:1. Before SteamVR launches, an **Auto** render resolution in `steamvr.vrsettings` is switched to Custom 100%. A Custom percentage that is already set is left as it is. SteamVR refuses driver writes to that setting, so the dashboard edits the file while SteamVR is closed.
+
+Each eye is its own H.264 or HEVC stream. The client presents a pair only when both eyes share a timestamp, and repeats the last complete pair until the next one arrives. Foveated encoding is on, with a sharp center of 0.25×0.25 of each eye. Eye tracking moves that center for SteamVR games and for games on BALVR's OpenXR runtime. Peripheral pixels are box-filtered across the source texels they cover.
+
+The headset's hardware decoder sets the bitrate ceiling, per stream. With the level on auto, the encoder uses the highest level the GPU and the Pico decoder both allow.
+
+| Codec | Level | Cap per stream |
+| --- | --- | --- |
+| H.264 | up to 6.1 | 220 Mbps |
+| HEVC | high tier, up to 6.1 | 160 Mbps |
+
+H.264+ and H.265+ can put extra bitrate on the foveated center. Those per-eye overrides default to the same caps. On AMD, the AMF options are in the dashboard, and each slice goes out as its own packet when the GPU can emit slices. Navi 1 does not advertise HEVC slice output and stalls if it is asked for slices, so those GPUs send the finished frame as one picture. A Navi 1 that omits its HEVC tier cap is tried as high tier, which is what this decoder accepts.
+
+### Color
+
+The Adreno 650 reports a full-range picture and converts it as limited range, which crushes black, white, and saturated colors. The client samples raw YCbCr (`GL_EXT_YUV_target`) and converts full-range BT.709 in the staging shader. On the PC, SDR H.264 and HEVC frames are converted to NV12 with rounding before they reach AMF, because AMF's own conversion truncates and leaves the picture about a level dark. The staging texture stays non-sRGB, so a frame that is already gamma-encoded is sampled as stored. The saturation boost eases off as a channel runs out of headroom, so bright saturated colors keep their hue.
+
+Color-correction sliders apply on the next frame. Turning the pass on or off rebuilds the composition pass, and SteamVR stays open. The stored grade is brightness 0.0256, contrast 0.054, saturation 1.0, and gamma 1.2, with separate red, green, and blue gains. That brightness keeps black at 0 under that contrast. The pass itself starts off.
+
+## PyroWave and the foveal inset
+
+PyroWave is the experimental wavelet codec added in `22f991bac`. The Windows encoder can send 4:4:4, and the Pico client decodes it on Vulkan 1.1. This headset is Android 10: the loader has no `vkWaitSemaphores`, and the driver has no `VK_KHR_synchronization2`. Full-frame 4:4:4 does not hold 90 fps here.
+
+The use that does hold frame rate is **Foveal 4:4:4 inset** under Video, off by default. A gaze-following square (512 px by default) is copied from the sharp center of each eye, sent as one PyroWave 4:4:4 picture, and drawn over the H.264 center. A pair is shown together with its inset. A late inset keeps the previous frame up and is retried, so the square does not flicker. The edge fades into the H.264 picture (default fade 0.5).
+
+`wiki/Foveal-image-quality-plan.md` is the measurement log for this path: QP, chroma, render density, and the color probes.
+
+## Changes that apply on a live session
+
+- **Refresh rate.** Preferred FPS, including a pick in SteamVR's list, moves the running stream to the closest rate the client supports. Offered rates include 100, 144, 180, 200, and 240 Hz, narrowed to what the connected client reports. SteamVR stays open.
+- **Encoder, picture, and wired settings.** The encoder is rebuilt in place. The headset reconnects when the bitstream contract changes.
+- **USB and Wi-Fi.** Plugging or unplugging the cable moves the stream between USB and Wi-Fi on the same SteamVR session. The stream stays on Wi-Fi until a USB client can carry it, and the headset's Wi-Fi address is kept while the cable is attached.
+
+The dashboard lists graphics adapters in DXGI order, the same order the encoder uses, so a machine with both AMD and NVIDIA can pick the card by name. CPU and GPU performance hints reach the client without restarting it.
+
+## OpenXR runtime
+
+`alvr_xr_runtime.dll` and `alvr_xr_compositor.exe` let an OpenXR game talk to the headset without SteamVR. The same compositor can hand frames into a SteamVR headset session that stays up for the life of SteamVR. Those games get the same per-eye streams and the same eye-tracked foveation centers. Controller poses are predicted out to the head's motion-to-photon time, and `xrSyncActions` reads a fresh tracking sample.
+
+## Face tracking
+
+The Pico 4 Enterprise exposes the legacy Pico face API. Those weights are sent as VRChat's `/tracking/face/v1` OSC blob (102 Unified Expressions). The dashboard preset defaults to **VRChat OSC** with full eye and face tracking. Blink reads the blink weights.
 
 ## Resolution presets
 
-The Resolution dropdown stores a per-eye width. The label is the side-by-side encoded width, and the height follows the per-eye width. Every preset is a multiple of 64, so the encoded frame (both eyes wide, one eye tall) stays on a 64-pixel grid for AMF.
+The Resolution dropdown stores a per-eye width. The label is the side-by-side encoded width, and the height follows the per-eye width. Every preset is a multiple of 64, so the encoded frame (both eyes wide, one eye tall) stays on a 64-pixel grid for AMF. The Pico 4 clamps anything above its 2560 view, so Ultra and Extreme are clamped on this headset.
 
 | Preset | Per eye | Encoded frame |
 | --- | --- | --- |
 | Very Low | 1536 | 3072×1536 |
 | Low | 1856 | 3712×1856 |
 | Medium | 2112 | 4224×2112 |
-| High | 2560 | 5120×2560 |
+| High (default) | 2560 | 5120×2560 |
 | Ultra | 2816 | 5632×2816 |
 | Extreme | 3008 | 6016×3008 |
 
-Medium is the default. Very Low, Low, and Ultra were already on this grid. Medium was 2144/4288, High was 2592/5184, and Extreme was 3040/6080.
+## Requirements
 
-### Direct download (latest version):
-### [Windows Launcher](https://github.com/alvr-org/ALVR/releases/latest/download/alvr_launcher_windows.zip) | [Linux Launcher](https://github.com/alvr-org/ALVR/releases/latest/download/alvr_launcher_linux.tar.gz)
+- A Pico 4 Enterprise with the BALVR client.
+- Windows 10 or 11, SteamVR, and a GPU with a hardware encoder.
+- For the wired path, a USB cable, developer mode, and USB debugging. The dashboard's wired toggle uses the bundled `adb`. For Wi-Fi, 5 GHz on the headset and Ethernet on the PC.
 
-## Compatibility
+Firewall rules, driver registration, and the rest of the SteamVR setup are unchanged from upstream: [Installation guide](https://github.com/alvr-org/ALVR/wiki/Installation-guide), [Troubleshooting](https://github.com/alvr-org/ALVR/wiki/Troubleshooting).
 
-|          VR Headset          |                                        Support                                         |
-| :--------------------------: | :------------------------------------------------------------------------------------: |
-|       Apple Vision Pro       |    :heavy_check_mark: ([store link](https://apps.apple.com/app/alvr/id6479728026))     |
-|      Quest 1/2/3/3S/Pro      | :heavy_check_mark: ([store link](https://www.meta.com/experiences/7674846229245715) *) |
-|     Pico Neo 3/4/4 Ultra     |                                   :heavy_check_mark:                                   |
-|    Play For Dream YVR 1/2/MR |                                   :heavy_check_mark:                                   |
-| Vive Focus 3/Vision/XR Elite |                                   :heavy_check_mark:                                   |
-|     PhoneVR (smartphone)     |     :heavy_check_mark: ** ([repo](https://github.com/PhoneVR-Developers/PhoneVR))      |
-|        Android/Monado        |                                   :warning: **                                         |
-|           Lynx R1            |                                   :warning: ***                                        |
-|          Oculus Go           |                 :x: ([old repo](https://github.com/polygraphene/ALVR))                 |
+## Build
 
-\* ALVR for Quest 1 is not available through the Meta store.  
-\** Works on some smartphones, but has not been extensively tested.
-\*** Temporarily removed, last supported on version [20.14.1](https://github.com/alvr-org/ALVR/releases/tag/v20.14.1).
+On Windows, `rebuild.ps1` stops the dashboard and SteamVR, builds the release streamer and the client, keeps `session.json` and `platform-tools`, and installs the APK on the connected headset. It does not relaunch the dashboard, SteamVR, or the headset app.
 
-|     PC OS      |                                    Support                                    |
-| :------------: | :---------------------------------------------------------------------------: |
-| Windows 10/11  | :heavy_check_mark: ([store link](https://store.steampowered.com/app/3312710)) |
-| Windows XP/7/8 |                                      :x:                                      |
-|     Linux      |                             :heavy_check_mark:****                            |
-|     macOS      |                                      :x:                                      |
+```powershell
+powershell -ExecutionPolicy Bypass -File .\rebuild.ps1
+powershell -ExecutionPolicy Bypass -File .\rebuild.ps1 -Serial <adb-serial>
+```
 
-\**** Please check the wiki for detailed compatibility information.
+Toolchain prerequisites (Rust, the Android SDK and NDK, and the rest) are in the [build guide](wiki/Building-From-Source.md). `cargo xtask prepare-deps` also fetches and builds PyroWave. Clone with submodules:
 
-### Requirements
-
--   A supported standalone VR headset (see compatibility table above).
--   SteamVR.
--   A high-end gaming PC:
-    -   See the OS compatibility table above.
-    -   NVIDIA GPU with NVENC support (GTX 1000 series or newer), an AMD GPU with AMF VCE support, or an INTEL GPU with VPL support (Arc, Tiger Lake or newer), with the latest drivers.
-    -   On laptops with both an integrated GPU (Intel HD, AMD iGPU) and a dedicated GPU (NVIDIA GTX/RTX, AMD HD/R5/R7), make sure to assign the dedicated GPU (or "high performance graphics adapter") to ALVR and SteamVR for the best performance and compatibility.  
-        (NVIDIA: Nvidia Control Panel → 3D Settings → Application Settings; AMD: similar method)
-
--   Network:
-    -   802.11ac 5 GHz Wi-Fi for the headset, and wired Ethernet for the PC is recommended.
-    -   The PC and the headset must be connected to the same router (or use a routed connection as described [here](https://github.com/alvr-org/ALVR/wiki/ALVR-v14-and-Above)).
-
-## Installation
-
-Follow the [installation guide](https://github.com/alvr-org/ALVR/wiki/Installation-guide).
-
-## Troubleshooting
-
--   See the [Troubleshooting](https://github.com/alvr-org/ALVR/wiki/Troubleshooting) page, and [Linux Troubleshooting](https://github.com/alvr-org/ALVR/wiki/Linux-Troubleshooting) if applicable.
--   Configuration recommendations and additional information can be found [here](https://github.com/alvr-org/ALVR/wiki/Information-and-Recommendations).
-
-## Uninstallation
-
-Open `ALVR Dashboard.exe`, go to the `Installation` tab, then press `Remove firewall rules`.  
-Close the ALVR window and delete the ALVR folder.
-
-## Build from Source
-
-Follow the [build guide](https://github.com/alvr-org/ALVR/wiki/Building-From-Source).
+```bash
+git clone --recurse-submodules https://github.com/AkaiMage/BALVR.git
+```
 
 ## License
 
-ALVR is licensed under the [MIT License](LICENSE).
-
-## Privacy Policy
-
-ALVR apps do not directly collect any personal data.
-
-## Donate
-
-If you would like to support this project, you can donate through our [Open Source Collective account](https://opencollective.com/alvr).
-
-[badge-discord]: https://img.shields.io/discord/720612397580025886?style=for-the-badge&logo=discord&color=5865F2 "Join us on Discord"
-[link-discord]: https://discord.gg/ALVR
-[badge-matrix]: https://img.shields.io/static/v1?label=chat&message=%23alvr&style=for-the-badge&logo=matrix&color=blueviolet "Join us on Matrix"
-[link-matrix]: https://matrix.to/#/#alvr:ckie.dev?via=ckie.dev
-[badge-opencollective]: https://img.shields.io/opencollective/all/alvr?style=for-the-badge&logo=opencollective&color=79a3e6 "Donate"
-[link-opencollective]: https://opencollective.com/alvr
+BALVR is a fork of ALVR and is licensed under the [MIT License](LICENSE).
