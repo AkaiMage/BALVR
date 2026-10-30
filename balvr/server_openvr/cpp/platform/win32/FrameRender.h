@@ -16,7 +16,7 @@
 #include <windows.h>
 
 #include "FFR.h"
-#include "alvr_server/openvr_driver_wrap.h"
+#include "balvr_server/openvr_driver_wrap.h"
 #include "d3d-render-utils/RenderPipelineYUV.h"
 #include "shared/d3drender.h"
 
@@ -153,7 +153,7 @@ private:
         if (status
             == 0xc0000022) { // STATUS_ACCESS_DENIED, see http://deusexmachina.uk/ntstatus.html
             Info(
-                "[GPU PRIO FIX] Failed to set process (%d) priority class, please run ALVR as "
+                "[GPU PRIO FIX] Failed to set process (%d) priority class, please run BALVR as "
                 "Administrator.\n",
                 GetCurrentProcess()
             );

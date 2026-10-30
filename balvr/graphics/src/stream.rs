@@ -3,7 +3,7 @@ use super::{
     staging::{FovealInset, StagingRenderer},
 };
 use balvr_common::{
-    AlvrFoveatedEncodingParams, ViewParams,
+    BalvrFoveatedEncodingParams, ViewParams,
     glam::{Mat4, UVec2, Vec2, Vec3, Vec4},
 };
 use balvr_session::{PassthroughMode, UpscalingConfig};
@@ -57,7 +57,7 @@ pub struct StreamRenderer {
     staging_renderer: StagingRenderer,
     pipeline: RenderPipeline,
     views_objects: [ViewObjects; 2],
-    foveated_encoding: Option<AlvrFoveatedEncodingParams>,
+    foveated_encoding: Option<BalvrFoveatedEncodingParams>,
     foveation_buffer: Buffer,
     last_foveation_center_shifts: Cell<Option<[Vec2; 2]>>,
     has_staged_frame: Cell<bool>,
@@ -72,7 +72,7 @@ impl StreamRenderer {
         target_view_resolution: UVec2,
         swapchain_textures: [Vec<u32>; 2],
         target_format: u32,
-        foveated_encoding: Option<AlvrFoveatedEncodingParams>,
+        foveated_encoding: Option<BalvrFoveatedEncodingParams>,
         enable_srgb_correction: bool,
         fix_limited_range: bool,
         encoding_gamma: f32,
@@ -565,7 +565,7 @@ fn set_passthrough_push_constants(render_pass: &mut RenderPass, config: Option<&
 }
 
 fn foveated_encoding_data(
-    config: &AlvrFoveatedEncodingParams,
+    config: &BalvrFoveatedEncodingParams,
     center_shifts: [Vec2; 2],
 ) -> [Vec4; FOVEATION_UNIFORM_VEC4_COUNT] {
     let center_size_aligned = Vec2::from_array(config.center_size);

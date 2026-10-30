@@ -27,7 +27,7 @@ pub use logging::*;
 pub use primitives::*;
 pub use version::*;
 
-pub const ALVR_NAME: &str = "BALVR";
+pub const BALVR_NAME: &str = "BALVR";
 
 // Simple wrapper for AtomicBool when using Ordering::Relaxed. Deref cannot be implemented (cannot
 // return local reference)

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Cross-build ALVR for Windows (x86_64-pc-windows-msvc) from macOS using Docker.
+# Cross-build BALVR for Windows (x86_64-pc-windows-msvc) from macOS using Docker.
 #
 # Usage:
 #   ./docker/build-windows.sh                  # full build
@@ -7,8 +7,8 @@
 #   ./docker/build-windows.sh shell            # interactive shell for debugging
 #
 # The Windows MSVC SDK is downloaded by cargo-xwin on first run and cached in a
-# named Docker volume (alvr-xwin-cache). libvpl is cross-compiled from source on
-# first run and the result cached in deps/windows/libvpl/alvr_build/.
+# named Docker volume (balvr-xwin-cache). libvpl is cross-compiled from source on
+# first run and the result cached in deps/windows/libvpl/balvr_build/.
 #
 # Note: cargo xtask build-streamer/build-launcher do not support Linux→Windows
 # cross-compilation (they don't pass --target). The default build here compiles
@@ -24,10 +24,10 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-IMAGE_NAME="alvr-windows-build"
-CARGO_TARGET_VOLUME="alvr-windows-cargo-target"
-CARGO_REGISTRY_VOLUME="alvr-windows-cargo-registry"
-XWIN_CACHE_VOLUME="alvr-xwin-cache"
+IMAGE_NAME="balvr-windows-build"
+CARGO_TARGET_VOLUME="balvr-windows-cargo-target"
+CARGO_REGISTRY_VOLUME="balvr-windows-cargo-registry"
+XWIN_CACHE_VOLUME="balvr-xwin-cache"
 RUST_TOOLCHAIN="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$REPO_ROOT/rust-toolchain.toml")"
 
 TARGET="x86_64-pc-windows-msvc"
@@ -57,13 +57,13 @@ run_in_container() {
 }
 
 # Cross-compile libvpl for Windows x64 using clang-cl + xwin MSVC SDK.
-# Installs into deps/windows/libvpl/alvr_build/ (include/ + lib/) to match
+# Installs into deps/windows/libvpl/balvr_build/ (include/ + lib/) to match
 # the paths expected by balvr/server_openvr/build.rs.
 setup_libvpl() {
     cat <<'INNER'
 set -e
 LIBVPL_VERSION="2.15.0"
-DEST="/workspace/deps/windows/libvpl/alvr_build"
+DEST="/workspace/deps/windows/libvpl/balvr_build"
 XWIN="/root/.cache/cargo-xwin/xwin"
 
 if [ -f "$DEST/lib/vpl.lib" ]; then
@@ -92,7 +92,7 @@ set(CMAKE_AR llvm-lib)
 set(CMAKE_RANLIB true)
 set(CMAKE_C_COMPILER_WORKS ON)
 set(CMAKE_CXX_COMPILER_WORKS ON)
-# Static CRT to match ALVR's /MT build
+# Static CRT to match BALVR's /MT build
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
 set(CMAKE_C_FLAGS_RELEASE "/MT /O2 /Ob2 /DNDEBUG" CACHE STRING "" FORCE)
 set(CMAKE_CXX_FLAGS_RELEASE "/MT /O2 /Ob2 /DNDEBUG" CACHE STRING "" FORCE)

@@ -91,7 +91,7 @@ pub fn original_vrcompositor_path(steamvr_bin_dir: &Path) -> PathBuf {
     original_vrcompositor_dir(steamvr_bin_dir).join("vrcompositor")
 }
 
-// Layout of the ALVR installation. All paths are absolute
+// Layout of the BALVR installation. All paths are absolute
 #[derive(Clone, Default, Debug)]
 pub struct Layout {
     // directory containing the dashboard executable
@@ -123,19 +123,19 @@ impl Layout {
                 |opt: Option<&'static str>, path| opt.map_or(root.join(path), PathBuf::from);
 
             // Get paths from environment or use FHS compliant paths
-            let executables_dir = or_path(option_env!("ALVR_EXECUTABLES_DIR"), "bin");
-            let libraries_dir = or_path(option_env!("ALVR_LIBRARIES_DIR"), "lib64");
+            let executables_dir = or_path(option_env!("BALVR_EXECUTABLES_DIR"), "bin");
+            let libraries_dir = or_path(option_env!("BALVR_LIBRARIES_DIR"), "lib64");
             let static_resources_dir =
-                or_path(option_env!("ALVR_STATIC_RESOURCES_DIR"), "share/balvr");
+                or_path(option_env!("BALVR_STATIC_RESOURCES_DIR"), "share/balvr");
             let openvr_driver_root_dir =
-                or_path(option_env!("ALVR_OPENVR_DRIVER_ROOT_DIR"), "lib64/balvr");
+                or_path(option_env!("BALVR_OPENVR_DRIVER_ROOT_DIR"), "lib64/balvr");
             let firewall_script_dir = or_path(option_env!("FIREWALL_SCRIPT_DIR"), "libexec/balvr");
             let firewalld_config_dir = or_path(option_env!("FIREWALLD_CONFIG_DIR"), "libexec/balvr");
             let ufw_config_dir = or_path(option_env!("UFW_CONFIG_DIR"), "libexec/balvr");
 
-            let config_dir = option_env!("ALVR_CONFIG_DIR")
+            let config_dir = option_env!("BALVR_CONFIG_DIR")
                 .map_or_else(|| dirs::config_dir().unwrap().join("balvr"), PathBuf::from);
-            let log_dir = option_env!("ALVR_LOG_DIR")
+            let log_dir = option_env!("BALVR_LOG_DIR")
                 .map_or_else(|| dirs::home_dir().unwrap(), PathBuf::from);
 
             Self {
@@ -262,11 +262,11 @@ impl Layout {
     }
 
     pub fn firewalld_config(&self) -> PathBuf {
-        self.firewalld_config_dir.join("alvr-firewalld.xml")
+        self.firewalld_config_dir.join("balvr-firewalld.xml")
     }
 
     pub fn ufw_config(&self) -> PathBuf {
-        self.ufw_config_dir.join("ufw-alvr")
+        self.ufw_config_dir.join("ufw-balvr")
     }
 
     pub fn launcher_exe(&self) -> Option<PathBuf> {
@@ -281,7 +281,7 @@ fn layout_from_env() -> Option<Layout> {
 }
 
 // The path should include the executable file name
-// The path argument is used only if ALVR is built as portable
+// The path argument is used only if BALVR is built as portable
 pub fn filesystem_layout_from_dashboard_exe(path: &Path) -> Option<Layout> {
     layout_from_env().or_else(|| {
         let root = if cfg!(target_os = "linux") {
@@ -295,7 +295,7 @@ pub fn filesystem_layout_from_dashboard_exe(path: &Path) -> Option<Layout> {
     })
 }
 
-// The dir argument is used only if ALVR is built as portable
+// The dir argument is used only if BALVR is built as portable
 pub fn filesystem_layout_from_openvr_driver_root_dir(dir: &Path) -> Option<Layout> {
     layout_from_env().or_else(|| {
         let root = if cfg!(target_os = "linux") {

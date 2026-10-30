@@ -121,14 +121,14 @@ jobs:
 
       - name: Build and package BALVR flatpak (.flatpak)
         run: |
-          sudo flatpak-builder --repo=.flatpak-repo --install-deps-from=flathub --force-clean --default-branch=stable --arch=x86_64 .flatpak-build-dir balvr/xtask/flatpak/com.valvesoftware.Steam.Utility.alvr.json
-          flatpak build-bundle .flatpak-repo com.valvesoftware.Steam.Utility.alvr.flatpak com.valvesoftware.Steam.Utility.alvr stable --runtime
+          sudo flatpak-builder --repo=.flatpak-repo --install-deps-from=flathub --force-clean --default-branch=stable --arch=x86_64 .flatpak-build-dir balvr/xtask/flatpak/com.valvesoftware.Steam.Utility.balvr.json
+          flatpak build-bundle .flatpak-repo com.valvesoftware.Steam.Utility.balvr.flatpak com.valvesoftware.Steam.Utility.balvr stable --runtime
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
         with:
           name: flatpak-bundle
-          path: com.valvesoftware.Steam.Utility.alvr.flatpak
+          path: com.valvesoftware.Steam.Utility.balvr.flatpak
 
   build_android_client:
     runs-on: ubuntu-latest

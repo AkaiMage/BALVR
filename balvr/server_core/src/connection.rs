@@ -9,7 +9,7 @@ use crate::{
 };
 use balvr_adb::{WiredConnection, WiredConnectionStatus};
 use balvr_common::{
-    AlvrFoveatedEncodingParams, AnyhowToCon, BUTTON_INFO, CONTROLLER_PROFILE_INFO, ConResult,
+    BalvrFoveatedEncodingParams, AnyhowToCon, BUTTON_INFO, CONTROLLER_PROFILE_INFO, ConResult,
     ConnectionError, ConnectionState, LifecycleState, QUEST_CONTROLLER_PROFILE_PATH, con_bail,
     dbg_connection, debug, error,
     glam::{UVec2, Vec2},
@@ -1784,7 +1784,7 @@ fn connection_pipeline(
         &initial_settings.video.foveated_encoding
     {
         if streaming_caps.foveated_encoding || config.force_enable {
-            let mut params = AlvrFoveatedEncodingParams {
+            let mut params = BalvrFoveatedEncodingParams {
                 edge_ratio: config.edge_ratio,
                 ..Default::default()
             };

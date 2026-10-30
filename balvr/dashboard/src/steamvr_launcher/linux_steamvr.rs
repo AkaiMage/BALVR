@@ -19,7 +19,7 @@ pub fn terminate_process(process: &Process) {
     process.kill_with(sysinfo::Signal::Term);
 }
 
-// Release ALVR wraps SteamVR's vrcompositor to inject its capture layer, and
+// Release BALVR wraps SteamVR's vrcompositor to inject its capture layer, and
 // nothing removes that wrap when switching to this build. Direct mode drives
 // the display itself and must not run behind the wrapper, with it in place
 // SteamVR finds no HMD and fails with errors like 108. Undo it on every
@@ -36,7 +36,7 @@ pub fn maybe_unwrap_vrcompositor_launcher() -> Result<()> {
         return Ok(());
     }
 
-    // Newer builds move the real binary into an alvr subdirectory, older ones
+    // Newer builds move the real binary into an balvr subdirectory, older ones
     // rename it in place. Handle both so any install can be recovered.
     let candidates = [
         balvr_filesystem::original_vrcompositor_path(&steamvr_bin_dir),

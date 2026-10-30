@@ -6,7 +6,7 @@ members = ["balvr/*"]
 [workspace.package]
 version = "21.0.0-dev14"
 edition = "2024"
-authors = ["alvr-org"]
+authors = ["balvr-org"]
 license = "MIT"
 
 [workspace.dependencies]

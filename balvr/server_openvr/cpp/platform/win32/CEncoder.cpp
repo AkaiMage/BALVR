@@ -86,7 +86,7 @@ void CEncoder::CreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender) {
     uint32_t encoderWidth, encoderHeight;
     m_FrameRender->GetEncodingResolution(&encoderWidth, &encoderHeight);
 
-    const bool wantPerEye = Settings_Instance()->m_codec != ALVR_CODEC_PYROWAVE
+    const bool wantPerEye = Settings_Instance()->m_codec != BALVR_CODEC_PYROWAVE
         && encoderWidth >= 2 && encoderWidth % 2 == 0;
     if (wantPerEye) {
         const uint32_t eyeWidth = encoderWidth / 2;
@@ -154,7 +154,7 @@ void CEncoder::CreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender) {
         }
     }
 
-    if (Settings_Instance()->m_codec == ALVR_CODEC_PYROWAVE) {
+    if (Settings_Instance()->m_codec == BALVR_CODEC_PYROWAVE) {
         Info("Using VideoEncoderPyrowave.\n");
         m_videoEncoder
             = std::make_shared<VideoEncoderPyrowave>(d3dRender, encoderWidth, encoderHeight);
@@ -165,7 +165,7 @@ void CEncoder::CreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender) {
     Exception vplException;
     Exception vceException;
     Exception nvencException;
-#ifdef ALVR_GPL
+#ifdef BALVR_GPL
     Exception swException;
 
     if (Settings_Instance()->m_forceSwEncoding) {
@@ -207,7 +207,7 @@ void CEncoder::CreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender) {
     } catch (Exception e) {
         vplException = e;
     }
-#ifdef ALVR_GPL
+#ifdef BALVR_GPL
     try {
         Debug("Try to use VideoEncoderSW.\n");
         m_videoEncoder = std::make_shared<VideoEncoderSW>(d3dRender, encoderWidth, encoderHeight);

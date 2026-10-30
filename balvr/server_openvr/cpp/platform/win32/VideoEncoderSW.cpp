@@ -1,10 +1,10 @@
-#ifdef ALVR_GPL
+#ifdef BALVR_GPL
 
 #include "VideoEncoderSW.h"
 
-#include "alvr_server/Logger.h"
-#include "alvr_server/Utils.h"
-#include "alvr_server/bindings.h"
+#include "balvr_server/Logger.h"
+#include "balvr_server/Utils.h"
+#include "balvr_server/bindings.h"
 
 #include <algorithm>
 #include <array>
@@ -13,12 +13,12 @@
 
 VideoEncoderSW::VideoEncoderSW(std::shared_ptr<CD3DRender> d3dRender, int width, int height)
     : m_d3dRender(d3dRender)
-    , m_codec(ALVR_CODEC_H264)
+    , m_codec(BALVR_CODEC_H264)
     , m_refreshRate(Settings_Instance()->m_refreshRate)
     , m_renderWidth(width)
     , m_renderHeight(height)
     , m_bitrateInMBits(30) {
-    // #ifdef ALVR_DEBUG_LOG
+    // #ifdef BALVR_DEBUG_LOG
     //     av_log_set_level(AV_LOG_DEBUG);
     //     av_log_set_callback(LibVALog);
     //     Debug("Set FFMPEG/LibAV to debug logging");
@@ -60,22 +60,22 @@ void VideoEncoderSW::Initialize() {
     av_dict_set(&opt, "tune", "zerolatency", 0);
 
     switch (settings->m_h264Profile) {
-    case ALVR_H264_PROFILE_BASELINE:
+    case BALVR_H264_PROFILE_BASELINE:
         m_codecContext->profile = AV_PROFILE_H264_BASELINE;
         break;
-    case ALVR_H264_PROFILE_MAIN:
+    case BALVR_H264_PROFILE_MAIN:
         m_codecContext->profile = AV_PROFILE_H264_MAIN;
         break;
     default:
-    case ALVR_H264_PROFILE_HIGH:
+    case BALVR_H264_PROFILE_HIGH:
         m_codecContext->profile = AV_PROFILE_H264_HIGH;
         break;
     }
     switch (settings->m_entropyCoding) {
-    case ALVR_CABAC:
+    case BALVR_CABAC:
         av_dict_set(&opt, "coder", "ac", 0);
         break;
-    case ALVR_CAVLC:
+    case BALVR_CAVLC:
         av_dict_set(&opt, "coder", "vlc", 0);
         break;
     }
@@ -102,12 +102,12 @@ void VideoEncoderSW::Initialize() {
     m_codecContext->bit_rate = m_bitrateInMBits * 1'000'000L;
     m_codecContext->rc_buffer_size = m_codecContext->bit_rate / settings->m_refreshRate * 1.1;
     switch (settings->m_rateControlMode) {
-    case ALVR_CBR:
+    case BALVR_CBR:
         if (settings->m_fillerData) {
             av_dict_set(&opt, "nal-hrd", "cbr", 0);
         }
         break;
-    case ALVR_VBR:
+    case BALVR_VBR:
         av_dict_set(&opt, "nal-hrd", "vbr", 0);
         break;
     }
@@ -289,13 +289,13 @@ HRESULT VideoEncoderSW::CopyTexture(ID3D11Texture2D* pTexture) {
     );
 }
 
-AVCodecID VideoEncoderSW::ToFFMPEGCodec(ALVR_CODEC codec) {
+AVCodecID VideoEncoderSW::ToFFMPEGCodec(BALVR_CODEC codec) {
     switch (codec) {
-    case ALVR_CODEC_H264:
+    case BALVR_CODEC_H264:
         return AV_CODEC_ID_H264;
-    case ALVR_CODEC_HEVC:
+    case BALVR_CODEC_HEVC:
         return AV_CODEC_ID_HEVC;
-    case ALVR_CODEC_AV1:
+    case BALVR_CODEC_AV1:
         Warn("AV1 is not supported. Using HEVC instead.");
         return AV_CODEC_ID_HEVC;
     default:
@@ -303,4 +303,4 @@ AVCodecID VideoEncoderSW::ToFFMPEGCodec(ALVR_CODEC codec) {
     }
 }
 
-#endif // ALVR_GPL
+#endif // BALVR_GPL

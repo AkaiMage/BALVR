@@ -1,9 +1,9 @@
 #include "VideoEncoderPyrowave.h"
 
-#include "alvr_server/Logger.h"
-#include "alvr_server/Settings.h"
-#include "alvr_server/Utils.h"
-#include "alvr_server/bindings.h"
+#include "balvr_server/Logger.h"
+#include "balvr_server/Settings.h"
+#include "balvr_server/Utils.h"
+#include "balvr_server/bindings.h"
 
 #include <algorithm>
 #include <cstring>
@@ -205,7 +205,7 @@ void VideoEncoderPyrowave::Initialize() {
         SetVideoConfigNals(
             reinterpret_cast<const unsigned char*>(&streamConfig),
             (int)sizeof(streamConfig),
-            ALVR_CODEC_PYROWAVE
+            BALVR_CODEC_PYROWAVE
         );
         m_configSent = true;
     } else {

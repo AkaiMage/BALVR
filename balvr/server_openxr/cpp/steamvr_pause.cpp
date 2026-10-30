@@ -74,7 +74,7 @@ static bool ensure() {
     return true;
 }
 
-extern "C" bool AlvrPauseSteamvrCompositor(bool pause) {
+extern "C" bool BalvrPauseSteamvrCompositor(bool pause) {
     if (!ensure()) {
         return false;
     }
@@ -82,7 +82,7 @@ extern "C" bool AlvrPauseSteamvrCompositor(bool pause) {
     return true;
 }
 
-extern "C" void AlvrResumeSteamvrCompositor() {
+extern "C" void BalvrResumeSteamvrCompositor() {
     if (g_compositor != nullptr) {
         g_compositor->SuspendRendering(false);
     }

@@ -12,8 +12,8 @@
 #include <d3d11.h>
 #include <wrl.h>
 
-#include "alvr_server/Logger.h"
-#include "alvr_server/Utils.h"
+#include "balvr_server/Logger.h"
+#include "balvr_server/Utils.h"
 
 #define OK_OR_THROW(dxcall, msg)                                                                   \
     {                                                                                              \

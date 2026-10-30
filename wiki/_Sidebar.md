@@ -14,11 +14,11 @@
 
 * [Information and Recommendations](https://github.com/AkaiMage/BALVR/wiki/Information-and-Recommendations)
 
-* [BALVR headset and streamer on separate networks](https://github.com/AkaiMage/BALVR/wiki/Headset-and-ALVR-streamer-on-separate-networks)
+* [BALVR headset and streamer on separate networks](https://github.com/AkaiMage/BALVR/wiki/Headset-and-BALVR-streamer-on-separate-networks)
 
 * [Fixed Foveated Rendering (FFR)](https://github.com/AkaiMage/BALVR/wiki/Fixed-Foveated-Rendering-(FFR))
 
-* [BALVR wired setup (BALVR over USB)](https://github.com/AkaiMage/BALVR/wiki/ALVR-wired-setup-(ALVR-over-USB))
+* [BALVR wired setup (BALVR over USB)](https://github.com/AkaiMage/BALVR/wiki/BALVR-wired-setup-(BALVR-over-USB))
 
 ***
 
@@ -28,7 +28,7 @@
 
 * [Linux Troubleshooting](https://github.com/AkaiMage/BALVR/wiki/Linux-Troubleshooting)
 
-* [BALVR Checklist before posting a new Issue](https://github.com/AkaiMage/BALVR/wiki/ALVR-Checklist)
+* [BALVR Checklist before posting a new Issue](https://github.com/AkaiMage/BALVR/wiki/BALVR-Checklist)
 
 * [Controller latency](https://github.com/AkaiMage/BALVR/wiki/Controller-latency)
 
@@ -44,6 +44,6 @@
 
 * [Building From Source](https://github.com/AkaiMage/BALVR/wiki/Building-From-Source)
 
-* [How BALVR works](https://github.com/AkaiMage/BALVR/wiki/How-ALVR-works)
+* [How BALVR works](https://github.com/AkaiMage/BALVR/wiki/How-BALVR-works)
 
 * [Real time video upscaling experiments](https://github.com/AkaiMage/BALVR/wiki/Real-time-video-upscaling-experiments)

@@ -4,7 +4,7 @@
 
 use std::io::{self, Read, Write};
 
-pub const PIPE_NAME: &str = r"\\.\pipe\alvr-openxr";
+pub const PIPE_NAME: &str = r"\\.\pipe\balvr-openxr";
 pub const PROTOCOL_VERSION: u32 = 1;
 
 pub const HELLO: u32 = 1;

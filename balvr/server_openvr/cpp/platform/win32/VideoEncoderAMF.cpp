@@ -1,8 +1,8 @@
 #include "VideoEncoderAMF.h"
-#include "ALVR-common/packet_types.h"
+#include "BALVR-common/packet_types.h"
 
-#include "alvr_server/Logger.h"
-#include "alvr_server/bindings.h"
+#include "balvr_server/Logger.h"
+#include "balvr_server/bindings.h"
 
 #include <algorithm>
 #include <cmath>
@@ -120,9 +120,9 @@ void AMFPipeline::RunUpstream() {
 static const wchar_t*
 AmfProp(int codec, const wchar_t* h264, const wchar_t* hevc, const wchar_t* av1) {
     switch (codec) {
-    case ALVR_CODEC_H264:
+    case BALVR_CODEC_H264:
         return h264;
-    case ALVR_CODEC_HEVC:
+    case BALVR_CODEC_HEVC:
         return hevc;
     default:
         return av1;
@@ -152,7 +152,7 @@ AmfVbvBufferSize(int codec, amf_int64 bitRateIn, amf_int32 frameRate, bool start
     if (hundredths >= 0) {
         return static_cast<amf_int64>(bitRateIn / frameRate * (hundredths / 100.0));
     }
-    if (codec == ALVR_CODEC_AV1 && startup) {
+    if (codec == BALVR_CODEC_AV1 && startup) {
         return static_cast<amf_int64>(bitRateIn / frameRate * 1.2);
     }
     return static_cast<amf_int64>(bitRateIn / frameRate * 1.1);
@@ -210,11 +210,11 @@ static std::string FormatLevel(long long level10) {
 // Picks the highest level both the GPU encoder and the client's decoder support, unless the
 // user set one. ApplyAmfOverrides runs later and still wins. AV1 keeps AMF's level.
 static void ApplyDefaultLevelAndTier(const amf::AMFComponentPtr& encoder, int codec) {
-    if (codec != ALVR_CODEC_H264 && codec != ALVR_CODEC_HEVC) {
+    if (codec != BALVR_CODEC_H264 && codec != BALVR_CODEC_HEVC) {
         return;
     }
     const auto* settings = Settings_Instance();
-    const bool hevc = codec == ALVR_CODEC_HEVC;
+    const bool hevc = codec == BALVR_CODEC_HEVC;
 
     amf::AMFCapsPtr caps;
     const bool haveCaps = encoder->GetCaps(&caps) == AMF_OK && caps != nullptr;
@@ -264,7 +264,7 @@ static void ApplyDefaultLevelAndTier(const amf::AMFComponentPtr& encoder, int co
 
 static void SetAmfUsage(const amf::AMFComponentPtr& encoder, int codec) {
     const unsigned int usage = Settings_Instance()->m_amf.usage;
-    if (codec == ALVR_CODEC_H264) {
+    if (codec == BALVR_CODEC_H264) {
         amf_int64 value = AMF_VIDEO_ENCODER_USAGE_ULTRA_LOW_LATENCY;
         switch (usage) {
         case 0:
@@ -288,7 +288,7 @@ static void SetAmfUsage(const amf::AMFComponentPtr& encoder, int codec) {
             break;
         }
         encoder->SetProperty(AMF_VIDEO_ENCODER_USAGE, value);
-    } else if (codec == ALVR_CODEC_HEVC) {
+    } else if (codec == BALVR_CODEC_HEVC) {
         amf_int64 value = AMF_VIDEO_ENCODER_HEVC_USAGE_ULTRA_LOW_LATENCY;
         switch (usage) {
         case 0:
@@ -340,7 +340,7 @@ static void SetAmfUsage(const amf::AMFComponentPtr& encoder, int codec) {
 }
 
 static bool AmfRateControlValue(int codec, unsigned int method, amf_int64* value) {
-    if (codec == ALVR_CODEC_H264) {
+    if (codec == BALVR_CODEC_H264) {
         switch (method) {
         case 1:
             *value = AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_CONSTANT_QP;
@@ -367,7 +367,7 @@ static bool AmfRateControlValue(int codec, unsigned int method, amf_int64* value
             return false;
         }
     }
-    if (codec == ALVR_CODEC_HEVC) {
+    if (codec == BALVR_CODEC_HEVC) {
         switch (method) {
         case 1:
             *value = AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_CONSTANT_QP;
@@ -429,7 +429,7 @@ static void ApplyAmfQualityPreset(const amf::AMFComponentPtr& encoder, int codec
     if (preset == 0) {
         return;
     }
-    if (codec == ALVR_CODEC_H264) {
+    if (codec == BALVR_CODEC_H264) {
         amf_int64 value = AMF_VIDEO_ENCODER_QUALITY_PRESET_SPEED;
         switch (preset) {
         case 1:
@@ -447,7 +447,7 @@ static void ApplyAmfQualityPreset(const amf::AMFComponentPtr& encoder, int codec
             break;
         }
         encoder->SetProperty(AMF_VIDEO_ENCODER_QUALITY_PRESET, value);
-    } else if (codec == ALVR_CODEC_HEVC) {
+    } else if (codec == BALVR_CODEC_HEVC) {
         amf_int64 value = AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_SPEED;
         switch (preset) {
         case 1:
@@ -752,7 +752,7 @@ static void ApplyAmfOverrides(const amf::AMFComponentPtr& encoder, int codec) {
         ),
         amf.numTemporalLayers
     );
-    if (codec == ALVR_CODEC_HEVC && amf.deblocking != -1) {
+    if (codec == BALVR_CODEC_HEVC && amf.deblocking != -1) {
         // The HEVC property is a disable flag. On in the UI enables the filter.
         encoder->SetProperty(
             AMF_VIDEO_ENCODER_HEVC_DE_BLOCKING_FILTER_DISABLE, amf.deblocking == 0
@@ -854,7 +854,7 @@ static void ApplyAmfOverrides(const amf::AMFComponentPtr& encoder, int codec) {
     SetAmfOptInt(encoder, AMF_PA_INITIAL_QP_AFTER_SCENE_CHANGE, amf.paInitialQpAfterSceneChange);
     SetAmfOptInt(encoder, AMF_PA_MAX_QP_BEFORE_FORCE_SKIP, amf.paMaxQpBeforeForceSkip);
 
-    if (codec == ALVR_CODEC_AV1) {
+    if (codec == BALVR_CODEC_AV1) {
         SetAmfOptInt(encoder, AMF_VIDEO_ENCODER_AV1_ENCODING_LATENCY_MODE, amf.av1LatencyMode);
         SetAmfOptInt(encoder, AMF_VIDEO_ENCODER_AV1_CDEF_MODE, amf.av1CdefMode);
         SetAmfOptInt(encoder, AMF_VIDEO_ENCODER_AV1_AQ_MODE, amf.av1AqMode);
@@ -920,7 +920,7 @@ void VideoEncoderAMF::UpdateMaxBitrate(const amf::AMFComponentPtr& encoder, int 
     const wchar_t* capName = nullptr;
     char buffer[128];
     switch (codec) {
-    case ALVR_CODEC_H264: {
+    case BALVR_CODEC_H264: {
         capName = AMF_VIDEO_ENCODER_CAP_MAX_BITRATE;
         amf_int64 level = -1;
         amf_int64 profile = -1;
@@ -954,7 +954,7 @@ void VideoEncoderAMF::UpdateMaxBitrate(const amf::AMFComponentPtr& encoder, int 
         description = buffer;
         break;
     }
-    case ALVR_CODEC_HEVC: {
+    case BALVR_CODEC_HEVC: {
         capName = AMF_VIDEO_ENCODER_HEVC_CAP_MAX_BITRATE;
         amf_int64 level = -1;
         amf_int64 profile = -1;
@@ -1006,7 +1006,7 @@ void VideoEncoderAMF::UpdateMaxBitrate(const amf::AMFComponentPtr& encoder, int 
     }
     m_maxBitrate = maxBitrate;
 
-    if (codec == ALVR_CODEC_H264 || codec == ALVR_CODEC_HEVC) {
+    if (codec == BALVR_CODEC_H264 || codec == BALVR_CODEC_HEVC) {
         description += ": level " + FormatMbps(levelBps) + ", ";
     } else {
         description += ": ";
@@ -1073,16 +1073,16 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
     amf_int64 bitRateIn = bitrateInMbits * 1'000'000L; // in bits
 
     switch (codec) {
-    case ALVR_CODEC_H264:
+    case BALVR_CODEC_H264:
         if (m_use10bit) {
             throw MakeException("H.264 10-bit encoding is not supported");
         }
         pCodec = AMFVideoEncoderVCE_AVC;
         break;
-    case ALVR_CODEC_HEVC:
+    case BALVR_CODEC_HEVC:
         pCodec = AMFVideoEncoder_HEVC;
         break;
-    case ALVR_CODEC_AV1:
+    case BALVR_CODEC_AV1:
         pCodec = AMFVideoEncoder_AV1;
         break;
     default:
@@ -1094,23 +1094,23 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
     AMF_THROW_IF(g_AMFFactory.GetFactory()->CreateComponent(m_amfContext, pCodec, &amfEncoder));
 
     switch (codec) {
-    case ALVR_CODEC_H264: {
-        SetAmfUsage(amfEncoder, ALVR_CODEC_H264);
+    case BALVR_CODEC_H264: {
+        SetAmfUsage(amfEncoder, BALVR_CODEC_H264);
         switch (Settings_Instance()->m_h264Profile) {
-        case ALVR_H264_PROFILE_BASELINE:
+        case BALVR_H264_PROFILE_BASELINE:
             amfEncoder->SetProperty(AMF_VIDEO_ENCODER_PROFILE, AMF_VIDEO_ENCODER_PROFILE_BASELINE);
             break;
-        case ALVR_H264_PROFILE_MAIN:
+        case BALVR_H264_PROFILE_MAIN:
             amfEncoder->SetProperty(AMF_VIDEO_ENCODER_PROFILE, AMF_VIDEO_ENCODER_PROFILE_MAIN);
             break;
         default:
-        case ALVR_H264_PROFILE_HIGH:
+        case BALVR_H264_PROFILE_HIGH:
             amfEncoder->SetProperty(AMF_VIDEO_ENCODER_PROFILE, AMF_VIDEO_ENCODER_PROFILE_HIGH);
             break;
         }
-        ApplyDefaultLevelAndTier(amfEncoder, ALVR_CODEC_H264);
+        ApplyDefaultLevelAndTier(amfEncoder, BALVR_CODEC_H264);
         switch (Settings_Instance()->m_rateControlMode) {
-        case ALVR_CBR:
+        case BALVR_CBR:
             amfEncoder->SetProperty(
                 AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD, AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_CBR
             );
@@ -1119,7 +1119,7 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
                 AMF_VIDEO_ENCODER_FILLER_DATA_ENABLE, Settings_Instance()->m_fillerData
             );
             break;
-        case ALVR_VBR:
+        case BALVR_VBR:
             amfEncoder->SetProperty(
                 AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD,
                 AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_LATENCY_CONSTRAINED_VBR
@@ -1128,10 +1128,10 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
         }
 
         switch (Settings_Instance()->m_entropyCoding) {
-        case ALVR_CABAC:
+        case BALVR_CABAC:
             amfEncoder->SetProperty(AMF_VIDEO_ENCODER_CABAC_ENABLE, AMF_VIDEO_ENCODER_CABAC);
             break;
-        case ALVR_CAVLC:
+        case BALVR_CAVLC:
             amfEncoder->SetProperty(AMF_VIDEO_ENCODER_CABAC_ENABLE, AMF_VIDEO_ENCODER_CALV);
             break;
         }
@@ -1141,17 +1141,17 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
         amfEncoder->SetProperty(AMF_VIDEO_ENCODER_B_PIC_PATTERN, 0);
 
         switch (Settings_Instance()->m_encoderQualityPreset) {
-        case ALVR_QUALITY:
+        case BALVR_QUALITY:
             amfEncoder->SetProperty(
                 AMF_VIDEO_ENCODER_QUALITY_PRESET, AMF_VIDEO_ENCODER_QUALITY_PRESET_QUALITY
             );
             break;
-        case ALVR_BALANCED:
+        case BALVR_BALANCED:
             amfEncoder->SetProperty(
                 AMF_VIDEO_ENCODER_QUALITY_PRESET, AMF_VIDEO_ENCODER_QUALITY_PRESET_BALANCED
             );
             break;
-        case ALVR_SPEED:
+        case BALVR_SPEED:
         default:
             amfEncoder->SetProperty(
                 AMF_VIDEO_ENCODER_QUALITY_PRESET, AMF_VIDEO_ENCODER_QUALITY_PRESET_SPEED
@@ -1251,13 +1251,13 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
             amfEncoder->SetProperty(AMF_VIDEO_ENCODER_QUERY_TIMEOUT, 1000); // 1s timeout
         }
 
-        ApplyAmfOverrides(amfEncoder, ALVR_CODEC_H264);
+        ApplyAmfOverrides(amfEncoder, BALVR_CODEC_H264);
         break;
     }
-    case ALVR_CODEC_HEVC: {
-        SetAmfUsage(amfEncoder, ALVR_CODEC_HEVC);
+    case BALVR_CODEC_HEVC: {
+        SetAmfUsage(amfEncoder, BALVR_CODEC_HEVC);
         switch (Settings_Instance()->m_rateControlMode) {
-        case ALVR_CBR:
+        case BALVR_CBR:
             amfEncoder->SetProperty(
                 AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD,
                 AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_CBR
@@ -1267,14 +1267,14 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
                 AMF_VIDEO_ENCODER_HEVC_FILLER_DATA_ENABLE, Settings_Instance()->m_fillerData
             );
             break;
-        case ALVR_VBR:
+        case BALVR_VBR:
             amfEncoder->SetProperty(
                 AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD,
                 AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_LATENCY_CONSTRAINED_VBR
             );
             break;
         }
-        ApplyDefaultLevelAndTier(amfEncoder, ALVR_CODEC_HEVC);
+        ApplyDefaultLevelAndTier(amfEncoder, BALVR_CODEC_HEVC);
         amfEncoder->SetProperty(
             AMF_VIDEO_ENCODER_HEVC_FRAMESIZE, ::AMFConstructSize(width, height)
         );
@@ -1283,18 +1283,18 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
         );
 
         switch (Settings_Instance()->m_encoderQualityPreset) {
-        case ALVR_QUALITY:
+        case BALVR_QUALITY:
             amfEncoder->SetProperty(
                 AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET, AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_QUALITY
             );
             break;
-        case ALVR_BALANCED:
+        case BALVR_BALANCED:
             amfEncoder->SetProperty(
                 AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET,
                 AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_BALANCED
             );
             break;
-        case ALVR_SPEED:
+        case BALVR_SPEED:
         default:
             amfEncoder->SetProperty(
                 AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET, AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_SPEED
@@ -1418,13 +1418,13 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
             amfEncoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_QUERY_TIMEOUT, 1000); // 1s timeout
         }
 
-        ApplyAmfOverrides(amfEncoder, ALVR_CODEC_HEVC);
+        ApplyAmfOverrides(amfEncoder, BALVR_CODEC_HEVC);
         break;
     }
-    case ALVR_CODEC_AV1: {
-        SetAmfUsage(amfEncoder, ALVR_CODEC_AV1);
+    case BALVR_CODEC_AV1: {
+        SetAmfUsage(amfEncoder, BALVR_CODEC_AV1);
         switch (Settings_Instance()->m_rateControlMode) {
-        case ALVR_CBR:
+        case BALVR_CBR:
             amfEncoder->SetProperty(
                 AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD,
                 AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD_CBR
@@ -1434,7 +1434,7 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
                 AMF_VIDEO_ENCODER_AV1_FILLER_DATA, Settings_Instance()->m_fillerData
             );
             break;
-        case ALVR_VBR:
+        case BALVR_VBR:
             amfEncoder->SetProperty(
                 AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD,
                 AMF_VIDEO_ENCODER_AV1_RATE_CONTROL_METHOD_LATENCY_CONSTRAINED_VBR
@@ -1447,17 +1447,17 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
         );
 
         switch (Settings_Instance()->m_encoderQualityPreset) {
-        case ALVR_QUALITY:
+        case BALVR_QUALITY:
             amfEncoder->SetProperty(
                 AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET, AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET_QUALITY
             );
             break;
-        case ALVR_BALANCED:
+        case BALVR_BALANCED:
             amfEncoder->SetProperty(
                 AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET, AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET_BALANCED
             );
             break;
-        case ALVR_SPEED:
+        case BALVR_SPEED:
         default:
             amfEncoder->SetProperty(
                 AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET, AMF_VIDEO_ENCODER_AV1_QUALITY_PRESET_SPEED
@@ -1534,7 +1534,7 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
             amfEncoder->SetProperty(AMF_VIDEO_ENCODER_AV1_QUERY_TIMEOUT, 1000); // 1s timeout
         }
 
-        ApplyAmfOverrides(amfEncoder, ALVR_CODEC_AV1);
+        ApplyAmfOverrides(amfEncoder, BALVR_CODEC_AV1);
         break;
     }
     }
@@ -1558,7 +1558,7 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
 
     if (!m_sliceOutput) {
         const long long requested = Settings_Instance()->m_amf.slicesPerFrame;
-        if (requested > 1 && codec != ALVR_CODEC_AV1) {
+        if (requested > 1 && codec != BALVR_CODEC_AV1) {
             // This GPU did not accept slice output. The frame is still encoded as several
             // slices, and each one is sent as soon as the bitstream is in hand.
             m_packetSlices = static_cast<int>(requested);
@@ -1633,7 +1633,7 @@ void VideoEncoderAMF::Initialize() {
         m_amfComponents.emplace_back(
             MakeConverter(m_surfaceFormat, m_renderWidth, m_renderHeight, inFormat)
         );
-    } else if (m_codec != ALVR_CODEC_AV1) {
+    } else if (m_codec != BALVR_CODEC_AV1) {
         // AMF's RGB-to-YCbCr conversions truncate: luma about 0.35 and chroma about 0.4 code
         // values low on every frame (scripts/color-probe). Convert here with rounding instead,
         // and hand AMF NV12 that its BT.709 full-range input profile leaves untouched.
@@ -1753,14 +1753,14 @@ void VideoEncoderAMF::PrepareCenterRoi(amf::AMFComponentPtr encoder) {
     if (!Settings_Instance()->m_amf.centerBitratePriority) {
         return;
     }
-    if (m_codec != ALVR_CODEC_H264 && m_codec != ALVR_CODEC_HEVC) {
+    if (m_codec != BALVR_CODEC_H264 && m_codec != BALVR_CODEC_HEVC) {
         return;
     }
     if (m_renderWidth < 16 || m_renderHeight < 16) {
         return;
     }
 
-    const wchar_t* capName = m_codec == ALVR_CODEC_HEVC ? AMF_VIDEO_ENCODER_HEVC_CAP_ROI
+    const wchar_t* capName = m_codec == BALVR_CODEC_HEVC ? AMF_VIDEO_ENCODER_HEVC_CAP_ROI
                                                         : AMF_VIDEO_ENCODER_CAP_ROI;
     amf_bool supported = false;
     amf::AMFCapsPtr caps;
@@ -1770,7 +1770,7 @@ void VideoEncoderAMF::PrepareCenterRoi(amf::AMFComponentPtr encoder) {
         return;
     }
 
-    const int block = m_codec == ALVR_CODEC_H264 ? 16 : 64;
+    const int block = m_codec == BALVR_CODEC_H264 ? 16 : 64;
     const int cols = (m_renderWidth + block - 1) / block;
     const int rows = (m_renderHeight + block - 1) / block;
     AMF_RESULT allocRes = m_amfContext->AllocSurface(
@@ -1829,7 +1829,7 @@ void VideoEncoderAMF::PrepareCenterRoi(amf::AMFComponentPtr encoder) {
     m_hasCenterRoi = true;
     Info(
         "AMF center bitrate map on (%s, %dx%d blocks, %s).\n",
-        m_codec == ALVR_CODEC_HEVC ? "H.265+" : "H.264+",
+        m_codec == BALVR_CODEC_HEVC ? "H.265+" : "H.264+",
         cols,
         rows,
         sideBySide ? "both eyes" : "one eye"
@@ -1840,7 +1840,7 @@ void VideoEncoderAMF::AttachCenterRoi(amf::AMFData* data) {
     if (!m_hasCenterRoi || !m_roiSurface || !data) {
         return;
     }
-    const wchar_t* name = m_codec == ALVR_CODEC_HEVC ? AMF_VIDEO_ENCODER_HEVC_ROI_DATA
+    const wchar_t* name = m_codec == BALVR_CODEC_HEVC ? AMF_VIDEO_ENCODER_HEVC_ROI_DATA
                                                      : AMF_VIDEO_ENCODER_ROI_DATA;
     data->SetProperty(name, m_roiSurface);
 }
@@ -1871,9 +1871,9 @@ void VideoEncoderAMF::Submit(
         }
         if (Settings_Instance()->m_amf.centerBitratePriority) {
             long long plusMbps = 0;
-            if (m_codec == ALVR_CODEC_H264) {
+            if (m_codec == BALVR_CODEC_H264) {
                 plusMbps = Settings_Instance()->m_amf.h264PlusMbps;
-            } else if (m_codec == ALVR_CODEC_HEVC) {
+            } else if (m_codec == BALVR_CODEC_HEVC) {
                 plusMbps = Settings_Instance()->m_amf.hevcPlusMbps;
             }
             if (plusMbps > 0) {
@@ -1992,11 +1992,11 @@ void VideoEncoderAMF::ReportOutputTiming() {
 }
 
 static bool IsVclNal(int codec, unsigned char nalHeader) {
-    if (codec == ALVR_CODEC_H264) {
+    if (codec == BALVR_CODEC_H264) {
         unsigned int nalType = nalHeader & 0x1F;
         return nalType == 1 || nalType == 5;
     }
-    if (codec == ALVR_CODEC_HEVC) {
+    if (codec == BALVR_CODEC_HEVC) {
         unsigned int nalType = (nalHeader >> 1) & 0x3F;
         return nalType <= 31;
     }
@@ -2025,11 +2025,11 @@ void VideoEncoderAMF::EnableSliceOutput(const amf::AMFComponentPtr& encoder, int
     m_slicesPerFrame = 1;
 
     long long requested = Settings_Instance()->m_amf.slicesPerFrame;
-    if (requested <= 1 || codec == ALVR_CODEC_AV1) {
+    if (requested <= 1 || codec == BALVR_CODEC_AV1) {
         return;
     }
     // One slice needs at least one macroblock row (H.264) or CTB row (HEVC).
-    const int row = codec == ALVR_CODEC_HEVC ? 64 : 16;
+    const int row = codec == BALVR_CODEC_HEVC ? 64 : 16;
     const int maxSlices = (m_renderHeight + row - 1) / row;
     if (maxSlices > 1 && requested > maxSlices) {
         Warn(
@@ -2041,12 +2041,12 @@ void VideoEncoderAMF::EnableSliceOutput(const amf::AMFComponentPtr& encoder, int
         return;
     }
 
-    const wchar_t* capName = codec == ALVR_CODEC_H264
+    const wchar_t* capName = codec == BALVR_CODEC_H264
         ? AMF_VIDEO_ENCODER_CAP_SUPPORT_SLICE_OUTPUT
         : AMF_VIDEO_ENCODER_HEVC_CAP_SUPPORT_SLICE_OUTPUT;
-    const wchar_t* modeName = codec == ALVR_CODEC_H264 ? AMF_VIDEO_ENCODER_OUTPUT_MODE
+    const wchar_t* modeName = codec == BALVR_CODEC_H264 ? AMF_VIDEO_ENCODER_OUTPUT_MODE
                                                        : AMF_VIDEO_ENCODER_HEVC_OUTPUT_MODE;
-    const amf_int64 sliceMode = codec == ALVR_CODEC_H264
+    const amf_int64 sliceMode = codec == BALVR_CODEC_H264
         ? static_cast<amf_int64>(AMF_VIDEO_ENCODER_OUTPUT_MODE_SLICE)
         : static_cast<amf_int64>(AMF_VIDEO_ENCODER_HEVC_OUTPUT_MODE_SLICE);
 
@@ -2064,7 +2064,7 @@ void VideoEncoderAMF::EnableSliceOutput(const amf::AMFComponentPtr& encoder, int
     // 5 s despite the zero query timeout, so no frame ever reaches the client. HEVC slice output
     // is used only where the cap advertises it; otherwise MakeEncoder packetizes the slices of
     // each finished frame.
-    if (codec == ALVR_CODEC_HEVC && capInt <= 0) {
+    if (codec == BALVR_CODEC_HEVC && capInt <= 0) {
         Info("AMF HEVC slice output is not advertised by this GPU.\n");
         return;
     }
@@ -2076,7 +2076,7 @@ void VideoEncoderAMF::EnableSliceOutput(const amf::AMFComponentPtr& encoder, int
     }
     // Usage presets can leave the encoder holding a full frame. Low-latency mode is what makes
     // QueryOutput return each slice while the rows below it are still encoding.
-    if (codec == ALVR_CODEC_H264) {
+    if (codec == BALVR_CODEC_H264) {
         encoder->SetProperty(AMF_VIDEO_ENCODER_LOWLATENCY_MODE, true);
     } else {
         encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_LOWLATENCY_MODE, true);
@@ -2084,7 +2084,7 @@ void VideoEncoderAMF::EnableSliceOutput(const amf::AMFComponentPtr& encoder, int
     // 0 is AMF's default and means QueryOutput does not block. Setting it on a GPU that does
     // not advertise the property makes Init return AMF_INVALID_ARG.
     if (m_hasQueryTimeout) {
-        if (codec == ALVR_CODEC_H264) {
+        if (codec == BALVR_CODEC_H264) {
             encoder->SetProperty(AMF_VIDEO_ENCODER_QUERY_TIMEOUT, static_cast<amf_int64>(0));
         } else {
             encoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_QUERY_TIMEOUT, static_cast<amf_int64>(0));
@@ -2264,7 +2264,7 @@ void VideoEncoderAMF::Receive(AMFDataPtr data) {
 
     uint64_t type = 0;
     bool isIdr = false;
-    if (m_codec == ALVR_CODEC_H264) {
+    if (m_codec == BALVR_CODEC_H264) {
         if (data->GetProperty(AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE, &type) == AMF_OK) {
             isIdr = type == AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE_IDR;
         }
@@ -2276,7 +2276,7 @@ void VideoEncoderAMF::Receive(AMFDataPtr data) {
     if (m_sliceOutput) {
         m_buffersThisFrame++;
         amf_int64 bufferType = -1;
-        const wchar_t* typeProp = m_codec == ALVR_CODEC_H264
+        const wchar_t* typeProp = m_codec == BALVR_CODEC_H264
             ? AMF_VIDEO_ENCODER_OUTPUT_BUFFER_TYPE
             : AMF_VIDEO_ENCODER_HEVC_OUTPUT_BUFFER_TYPE;
         // H.264 and HEVC use the same values: frame 0, slice 1, last slice 2.
@@ -2371,7 +2371,7 @@ void VideoEncoderAMF::Receive(AMFDataPtr data) {
 
 void VideoEncoderAMF::ApplyFrameProperties(const amf::AMFSurfacePtr& surface, bool insertIDR) {
     switch (m_codec) {
-    case ALVR_CODEC_H264:
+    case BALVR_CODEC_H264:
         // FIXME: This option doesn't work in drivers 22.3.1 - 22.5.1, but works in 22.10.3
         surface->SetProperty(AMF_VIDEO_ENCODER_INSERT_AUD, false);
         if (insertIDR) {
@@ -2383,7 +2383,7 @@ void VideoEncoderAMF::ApplyFrameProperties(const amf::AMFSurfacePtr& surface, bo
             );
         }
         break;
-    case ALVR_CODEC_HEVC:
+    case BALVR_CODEC_HEVC:
         // FIXME: This option works with 22.10.3, but may not work with older drivers
         surface->SetProperty(AMF_VIDEO_ENCODER_HEVC_INSERT_AUD, false);
         if (insertIDR) {
@@ -2397,7 +2397,7 @@ void VideoEncoderAMF::ApplyFrameProperties(const amf::AMFSurfacePtr& surface, bo
             );
         }
         break;
-    case ALVR_CODEC_AV1:
+    case BALVR_CODEC_AV1:
         if (insertIDR) {
             Debug("Inserting IDR frame for AV1.\n");
             surface->SetProperty(AMF_VIDEO_ENCODER_AV1_FORCE_INSERT_SEQUENCE_HEADER, true);

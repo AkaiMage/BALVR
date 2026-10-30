@@ -1,6 +1,6 @@
 //! Quest decoder for PyroWave.
 //!
-//! The server sends one intra frame per ALVR video packet: a 16-byte `PWV1`
+//! The server sends one intra frame per BALVR video packet: a 16-byte `PWV1`
 //! config, then each frame as repeated `u32le` size + PyroWave packet bytes.
 //! Decode stays on one thread. The inverse wavelet and the BT.709 full-range
 //! YUV to RGB conversion run on the GPU in one submission. 4:4:4 writes RGBA

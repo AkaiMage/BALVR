@@ -12,11 +12,11 @@ Keep in mind that sometimes a restart of BALVR/SteamVR/PC/Headset will be enough
 Having trouble getting BALVR to work?
 ---
 
-[I'm having trouble starting BALVR.](#trouble-starting-alvr)
+[I'm having trouble starting BALVR.](#trouble-starting-balvr)
 
-[BALVR starts fine, but says X error.](#alvr-starts-fine-but)
+[BALVR starts fine, but says X error.](#balvr-starts-fine-but)
 
-[BALVR starts fine and doesn't show any error, but it doesn't see (or connect to) my headset.](#alvr-cant-see-my-headset)
+[BALVR starts fine and doesn't show any error, but it doesn't see (or connect to) my headset.](#balvr-cant-see-my-headset)
 
 If you need more help, open an issue at [https://github.com/AkaiMage/BALVR](https://github.com/AkaiMage/BALVR). When asking for help, please describe the issue, if you're getting an error message, copy it, and tell us what you already tried to fix it.
 
@@ -52,7 +52,7 @@ Failed to initialize CEncoder
 BALVR currently needs a recent AMD, Nvidia or Intel GPU to run, since it utilizes hardware video encoding (see [requirements](https://github.com/alvr-org/ALVR#requirements)). If you get an error saying something like
 
 ```
-Failed to initialize CEncoder. All VideoEncoder are not available. VCE: AMF Error 1. g_AMFFactory.Init(), NVENC: NvEnc NvEncoderD3D11 failed. Code=1 NvEncoder::LoadNvEncApi : NVENC library file is not found. Please ensure NV driver is installed at c:\src\alvr\alvr_server\nvencoder.cpp:70
+Failed to initialize CEncoder. All VideoEncoder are not available. VCE: AMF Error 1. g_AMFFactory.Init(), NVENC: NvEnc NvEncoderD3D11 failed. Code=1 NvEncoder::LoadNvEncApi : NVENC library file is not found. Please ensure NV driver is installed at c:\src\balvr\balvr_server\nvencoder.cpp:70
 ```
 
 and you have up-to-date GPU drivers, then your graphics card isn't supported. If you're using a laptop with a powerful enough discrete GPU, you _might_ be able to get BALVR to work by forcing SteamVR to use it in either Windows settings, or the Nvidia control panel.
@@ -62,7 +62,7 @@ If you have a compatible GPU, you're most likely seeing a different error after 
 Failed to start audio capture
 ---
 
-![Failed to start audio capture](images/ALVR-audio-crash.png)
+![Failed to start audio capture](images/BALVR-audio-crash.png)
 
 This error can show up when connecting your headset, when SteamVR gets started. Make sure the audio device you have selected in BALVR settings isn't disabled, it should be the device you usually use for games (speakers/headphones). BALVR does not create its own audio device.
 
@@ -81,7 +81,7 @@ This issue can have multiple causes. It is likely that the issue is with the PC 
 BALVR device list is empty
 ---
 
-![Empty BALVR device list](images/ALVRexe-no-devices.png)
+![Empty BALVR device list](images/BALVRexe-no-devices.png)
 
 Check that the PC app and the headset app run on the latest version of BALVR. If your version is v2.3.1 or v2.4.0-alpha5 then you downloaded BALVR from the wrong link. The correct link is <https://github.com/alvr-org/ALVR>.
 
@@ -114,9 +114,9 @@ If you're still getting this message (or otherwise not getting a headset icon in
 
 ### Some lines to look for and tips for them
 
-`Unable to load driver alvr_server because of error VRInitError_Init_FileNotFound(103). Skipping.` - This usually means a library that BALVR needs is missing. Make sure you followed installation instructions carefully, installed the latest Visual C++ Redistributable x64 package and no files are missing where you extracted BALVR (especially in the bin\win64 directory).
+`Unable to load driver balvr_server because of error VRInitError_Init_FileNotFound(103). Skipping.` - This usually means a library that BALVR needs is missing. Make sure you followed installation instructions carefully, installed the latest Visual C++ Redistributable x64 package and no files are missing where you extracted BALVR (especially in the bin\win64 directory).
 
-`Skipping duplicate external driver alvr_server` - This line means another BALVR driver is registered. Go to the installation tab in BALVR and remove all drivers.
+`Skipping duplicate external driver balvr_server` - This line means another BALVR driver is registered. Go to the installation tab in BALVR and remove all drivers.
 
 `Skipping external driver X:\path\to\your\balvr_streamer_windows because it is not a directory` - This can happen if you put BALVR in a OneDrive (or a similar service) directory or the path to BALVR contains characters not in UTF-8. Try putting BALVR elsewhere, preferably so that the path to BALVR contains only ASCII characters.
 

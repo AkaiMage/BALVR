@@ -14,7 +14,7 @@
 
 #include "ffmpeg_helper.h"
 
-namespace alvr::render {
+namespace balvr::render {
 
 constexpr u32 ImageCount = 6;
 constexpr usize StagingImgCount = 2;

@@ -1,10 +1,10 @@
-#ifdef ALVR_GPL
+#ifdef BALVR_GPL
 
 #pragma once
 
 #include <wrl.h>
 
-#include "ALVR-common/packet_types.h"
+#include "BALVR-common/packet_types.h"
 #include "VideoEncoder.h"
 #include "shared/d3drender.h"
 
@@ -28,7 +28,7 @@ public:
 
     static void LibVALog(void*, int level, const char* data, va_list va);
 
-    AVCodecID ToFFMPEGCodec(ALVR_CODEC codec);
+    AVCodecID ToFFMPEGCodec(BALVR_CODEC codec);
 
     void Transmit(
         ID3D11Texture2D* pTexture,
@@ -50,11 +50,11 @@ private:
     D3D11_TEXTURE2D_DESC m_stagingTexDesc;
     D3D11_MAPPED_SUBRESOURCE m_stagingTexMap;
 
-    ALVR_CODEC m_codec;
+    BALVR_CODEC m_codec;
     int m_refreshRate;
     int m_renderWidth;
     int m_renderHeight;
     int m_bitrateInMBits;
 };
 
-#endif // ALVR_GPL
+#endif // BALVR_GPL

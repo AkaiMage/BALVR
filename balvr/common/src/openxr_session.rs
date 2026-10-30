@@ -4,10 +4,10 @@
 //! submits encoded frames into that session and leaves it when the game does. SteamVR keeps
 //! acquiring compositor textures either way, so its frame loop is never paused.
 
-use crate::{AlvrFoveatedEncodingParams, Fov, Pose, ViewParams};
+use crate::{BalvrFoveatedEncodingParams, Fov, Pose, ViewParams};
 use std::io::{self, Read, Write};
 
-pub const PIPE_NAME: &str = r"\\.\pipe\alvr-openxr-session";
+pub const PIPE_NAME: &str = r"\\.\pipe\balvr-openxr-session";
 
 pub const SNAPSHOT: u32 = 1;
 pub const VIDEO: u32 = 2;
@@ -46,7 +46,7 @@ pub struct SessionSnapshot {
     pub decoder_max_level: u32,
     pub decoder_high_tier: bool,
     pub decoder_max_bitrate: u64,
-    pub foveated: Option<AlvrFoveatedEncodingParams>,
+    pub foveated: Option<BalvrFoveatedEncodingParams>,
     /// Eye-tracked foveation centers for `stamp_ns`, already aligned, in left/right eye and X/Y
     /// order. Absent when eye-tracked foveation is off or no gaze was usable for that sample.
     pub foveation_centers: Option<[[f32; 2]; 2]>,
@@ -244,7 +244,7 @@ fn take_centers(bytes: &mut &[u8]) -> io::Result<Option<[[f32; 2]; 2]>> {
     ]))
 }
 
-fn push_foveation(out: &mut Vec<u8>, params: AlvrFoveatedEncodingParams) {
+fn push_foveation(out: &mut Vec<u8>, params: BalvrFoveatedEncodingParams) {
     push_u32(out, params.encoded_view_resolution[0]);
     push_u32(out, params.encoded_view_resolution[1]);
     push_f32(out, params.view_ratio[0]);
@@ -259,8 +259,8 @@ fn push_foveation(out: &mut Vec<u8>, params: AlvrFoveatedEncodingParams) {
     push_f32(out, params.edge_ratio[1]);
 }
 
-fn take_foveation(bytes: &mut &[u8]) -> io::Result<AlvrFoveatedEncodingParams> {
-    Ok(AlvrFoveatedEncodingParams {
+fn take_foveation(bytes: &mut &[u8]) -> io::Result<BalvrFoveatedEncodingParams> {
+    Ok(BalvrFoveatedEncodingParams {
         encoded_view_resolution: [take_u32(bytes)?, take_u32(bytes)?],
         view_ratio: [take_f32(bytes)?, take_f32(bytes)?],
         center_size: [take_f32(bytes)?, take_f32(bytes)?],

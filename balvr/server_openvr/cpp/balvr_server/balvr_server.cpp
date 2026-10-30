@@ -38,7 +38,7 @@ bool IsOpenvrClientReady();
 #endif
 void _SetChaperoneArea(float areaWidth, float areaHeight);
 
-vr::EVREventType VendorEvent_ALVRDriverResync
+vr::EVREventType VendorEvent_BALVRDriverResync
     = (vr::EVREventType)(vr::VREvent_VendorSpecific_Reserved_Start + ((vr::EVREventType)0xC0));
 
 static void load_debug_privilege(void) {
@@ -78,9 +78,9 @@ static void load_debug_privilege(void) {
 
 // SteamVR's refresh rate picker is the /settings/steamvr/preferredRefreshRate setting. The
 // compositor follows it at runtime now that the HMD advertises runtime framerate changes, so it
-// has to agree with the rate ALVR streams at, in both directions:
-//  - ALVR to SteamVR: PublishRefreshRate() writes the negotiated rate into the setting.
-//  - SteamVR to ALVR: a pick that differs from the streaming rate becomes ALVR's preferred FPS,
+// has to agree with the rate BALVR streams at, in both directions:
+//  - BALVR to SteamVR: PublishRefreshRate() writes the negotiated rate into the setting.
+//  - SteamVR to BALVR: a pick that differs from the streaming rate becomes BALVR's preferred FPS,
 //    which the next connection negotiates. The running stream keeps its rate until then.
 static const char* const kRefreshSettingSection = vr::k_pch_SteamVR_Section;
 static const char* const kRefreshSettingKey = vr::k_pch_SteamVR_PreferredRefreshRate;
@@ -133,7 +133,7 @@ static void RefreshRateSync(bool force) {
     const float streaming = static_cast<float>(Settings_Instance()->m_refreshRate);
     if (seen < 0.0f) {
         // First look since SteamVR launched. The setting keeps whatever was picked last time,
-        // which says nothing about what ALVR will stream, so ALVR's rate wins.
+        // which says nothing about what BALVR will stream, so BALVR's rate wins.
         g_lastSeenRefreshSetting = picked;
         PublishRefreshRate(streaming);
         return;
@@ -234,7 +234,7 @@ public:
                      || event.eventType == vr::VREvent_SeatedZeroPoseReset
                      || event.eventType == vr::VREvent_StandingZeroPoseReset
                      || event.eventType == vr::VREvent_SceneApplicationChanged
-                     || event.eventType == VendorEvent_ALVRDriverResync) {
+                     || event.eventType == VendorEvent_BALVRDriverResync) {
                 if (hmd && hmd->m_poseHistory) {
                     auto rawZeroPose = GetRawZeroPose();
                     if (rawZeroPose != nullptr) {
@@ -551,7 +551,7 @@ void SetTracking(
 void RequestDriverResync() {
     if (g_driver_provider.hmd) {
         vr::VRServerDriverHost()->VendorSpecificEvent(
-            g_driver_provider.hmd->object_id, VendorEvent_ALVRDriverResync, {}, 0
+            g_driver_provider.hmd->object_id, VendorEvent_BALVRDriverResync, {}, 0
         );
     }
 }

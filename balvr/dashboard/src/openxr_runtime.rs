@@ -48,7 +48,7 @@ fn manifest_json(dll: &Path) -> String {
     .unwrap_or_else(|_| "{}".to_owned())
 }
 
-fn is_alvr_manifest(text: &str) -> bool {
+fn is_balvr_manifest(text: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(text)
         .ok()
         .and_then(|value| {
@@ -82,7 +82,7 @@ pub fn install_user_runtime(layout: &afs::Layout) -> bool {
     }
 
     if let Ok(existing) = fs::read_to_string(&active)
-        && !is_alvr_manifest(&existing)
+        && !is_balvr_manifest(&existing)
         && let Some(parent) = active.parent()
     {
         let backup = parent.join(PREVIOUS_SUFFIX);
@@ -103,7 +103,7 @@ pub fn install_user_runtime(layout: &afs::Layout) -> bool {
     }
 }
 
-/// Puts back the runtime that was active before ALVR, if one was saved.
+/// Puts back the runtime that was active before BALVR, if one was saved.
 #[cfg_attr(windows, allow(dead_code))]
 pub fn restore_previous_runtime() {
     let Some(active) = active_runtime_path() else {
@@ -123,7 +123,7 @@ pub fn restore_previous_runtime() {
         }
     } else if fs::read_to_string(&active)
         .ok()
-        .is_some_and(|text| is_alvr_manifest(&text))
+        .is_some_and(|text| is_balvr_manifest(&text))
     {
         fs::remove_file(&active).ok();
     }
@@ -238,14 +238,14 @@ fn paths_equal(left: &str, right: &str) -> bool {
     normalize(left) == normalize(right)
 }
 
-fn system_runtime_is_alvr(layout: &afs::Layout) -> bool {
+fn system_runtime_is_balvr(layout: &afs::Layout) -> bool {
     let manifest = layout.executables_dir.join("balvr_xr_runtime.json");
     reg_query_active_runtime()
         .is_some_and(|current| paths_equal(&current, &manifest.to_string_lossy()))
 }
 
 /// Writes the per-user runtime, then the system registry SteamVR's OpenXR page reads.
-/// Elevation is requested only when the system value is not already ALVR.
+/// Elevation is requested only when the system value is not already BALVR.
 pub fn ensure_system_runtime(layout: &afs::Layout) {
     #[cfg(not(windows))]
     {
@@ -254,11 +254,11 @@ pub fn ensure_system_runtime(layout: &afs::Layout) {
     #[cfg(windows)]
     {
         install_user_runtime(layout);
-        if system_runtime_is_alvr(layout) || try_install_system_runtime(layout) {
+        if system_runtime_is_balvr(layout) || try_install_system_runtime(layout) {
             return;
         }
         install_system_runtime_elevated(layout);
-        if !system_runtime_is_alvr(layout) {
+        if !system_runtime_is_balvr(layout) {
             error!(
                 "BALVR is not the system OpenXR runtime. SteamVR's OpenXR page will keep showing SteamVR."
             );

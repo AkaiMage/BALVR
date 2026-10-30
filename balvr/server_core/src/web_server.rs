@@ -30,7 +30,7 @@ use tower_http::{
     set_header::SetResponseHeaderLayer,
 };
 
-const X_ALVR: &str = "X-BALVR";
+const X_BALVR: &str = "X-BALVR";
 
 // This is the actual core part of cors
 // We require the X-BALVR header, but the browser forces a cors preflight
@@ -39,12 +39,12 @@ const X_ALVR: &str = "X-BALVR";
 // The dashboard can just set the header and be allowed through without the preflight
 // thus not getting blocked by allow_untrusted_http being disabled
 async fn ensure_preflight(request: Request, next: middleware::Next) -> Response {
-    if request.headers().contains_key(X_ALVR) || request.method() == Method::OPTIONS {
+    if request.headers().contains_key(X_BALVR) || request.method() == Method::OPTIONS {
         next.run(request).await
     } else {
         Response::builder()
             .status(StatusCode::BAD_REQUEST)
-            .body(format!("missing {X_ALVR} header").into())
+            .body(format!("missing {X_BALVR} header").into())
             .unwrap()
     }
 }
@@ -69,7 +69,7 @@ pub async fn web_server(connection_context: Arc<ConnectionContext>) -> Result<()
 
     let mut cors = CorsLayer::new()
         .allow_methods([Method::GET, Method::POST])
-        .allow_headers([CONTENT_TYPE, X_ALVR.parse().unwrap()]);
+        .allow_headers([CONTENT_TYPE, X_BALVR.parse().unwrap()]);
     if allow_untrusted_http {
         cors = cors.allow_origin(cors::Any);
     }
@@ -108,7 +108,7 @@ pub async fn web_server(connection_context: Arc<ConnectionContext>) -> Result<()
                     "/drivers",
                     Router::new()
                         .route("/", routing::get(get_driver_list))
-                        .route("/register-alvr", routing::post(register_alvr_driver))
+                        .route("/register-balvr", routing::post(register_balvr_driver))
                         .route("/unregister", routing::post(unregister_driver)),
                 )
                 .nest(
@@ -119,7 +119,7 @@ pub async fn web_server(connection_context: Arc<ConnectionContext>) -> Result<()
                 )
                 .route(
                     "/version",
-                    routing::get(async || balvr_common::ALVR_VERSION.to_string()),
+                    routing::get(async || balvr_common::BALVR_VERSION.to_string()),
                 )
                 .route("/ping", routing::get(async || ())),
         )
@@ -277,7 +277,7 @@ async fn get_driver_list() {
     }
 }
 
-async fn register_alvr_driver() {
+async fn register_balvr_driver() {
     balvr_server_io::driver_registration(
         &[FILESYSTEM_LAYOUT
             .get()

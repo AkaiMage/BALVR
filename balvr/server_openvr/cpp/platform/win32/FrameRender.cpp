@@ -1,7 +1,7 @@
 #include "FrameRender.h"
-#include "alvr_server/Logger.h"
-#include "alvr_server/Utils.h"
-#include "alvr_server/bindings.h"
+#include "balvr_server/Logger.h"
+#include "balvr_server/Utils.h"
+#include "balvr_server/bindings.h"
 
 extern uint64_t g_DriverTestMode;
 

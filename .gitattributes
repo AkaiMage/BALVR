@@ -1,12 +1,12 @@
 * text=auto eol=lf
 
-balvr/server_openvr/cpp/alvr_server/include/** linguist-vendored
-balvr/server_openvr/cpp/alvr_server/nvEncodeAPI.h linguist-vendored
+balvr/server_openvr/cpp/balvr_server/include/** linguist-vendored
+balvr/server_openvr/cpp/balvr_server/nvEncodeAPI.h linguist-vendored
 balvr/server_openvr/cpp/platform/win32/NvCodecUtils.h linguist-vendored
 balvr/server_openvr/cpp/platform/win32/NvEncoder.cpp linguist-vendored
 balvr/server_openvr/cpp/platform/win32/NvEncoder.h linguist-vendored
 balvr/server_openvr/cpp/shared/** linguist-vendored
-# note: some of these folders contain ALVR code, but only a minor amount
+# note: some of these folders contain BALVR code, but only a minor amount
 balvr/vulkan_layer/layer/** linguist-vendored
 balvr/vulkan_layer/util/** linguist-vendored
 balvr/vulkan_layer/wsi/** linguist-vendored

@@ -21,7 +21,7 @@ extern "C" {
 
 #include "VkContext.hpp"
 
-namespace alvr {
+namespace balvr {
 
 // Utility class to build an exception from an ffmpeg return code.
 // Messages are rarely useful however.

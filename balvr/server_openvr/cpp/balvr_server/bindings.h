@@ -116,7 +116,7 @@ struct FfiFoveationCenters {
     float centerShifts[2][2];
 };
 
-// Integer fields use -1 to keep ALVR's built-in behavior or the driver default.
+// Integer fields use -1 to keep BALVR's built-in behavior or the driver default.
 // Toggle fields use -1 for default, 0 for off, and 1 for on.
 struct FfiAmfSettings {
     unsigned int usage;
@@ -401,7 +401,7 @@ extern "C" void SetTracking(
 );
 extern "C" void RequestDriverResync();
 extern "C" void ShutdownSteamvr();
-// The refresh rate the user picked in SteamVR's settings, in Rust, which stores it as ALVR's
+// The refresh rate the user picked in SteamVR's settings, in Rust, which stores it as BALVR's
 // preferred FPS.
 extern "C" void SetPreferredRefreshRate(float refreshRate);
 // The refresh rates SteamVR's picker should list: what the last connected client supports, or a
@@ -434,7 +434,7 @@ void ParseFrameNals(
 // CrashHandler.cpp
 void HookCrashHandler();
 
-// alvr_server.cpp
+// balvr_server.cpp
 const Settings* Settings_Instance();
 // Writes the rate being streamed into SteamVR's refresh rate picker.
 void PublishRefreshRate(float refreshRate);

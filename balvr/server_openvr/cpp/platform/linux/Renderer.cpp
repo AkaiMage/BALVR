@@ -4,7 +4,7 @@
 #include <unistd.h>
 #include <vulkan/vulkan_structs.hpp>
 
-namespace alvr::render::detail {
+namespace balvr::render::detail {
 
 RenderPipeline::RenderPipeline(
     VkContext const& ctx, vk::DescriptorSetLayout& layout, PipelineCreateInfo& pipelineCI
@@ -143,8 +143,8 @@ static u32 to_drm_format(vk::Format format) {
     }
 }
 
-using namespace alvr;
-using namespace alvr::render;
+using namespace balvr;
+using namespace balvr::render;
 
 u32 memoryTypeIndex(VkContext const& ctx, vk::MemoryPropertyFlags properties, u32 typeBits) {
     auto prop = ctx.physDev.getMemoryProperties();
@@ -439,7 +439,7 @@ Output createOutputImage(
     return out;
 }
 
-namespace alvr::render {
+namespace balvr::render {
 
 Renderer::Renderer(
     VkContext const& vkCtx, RendererCreateInfo& createInfo, std::vector<PipelineCreateInfo> pipeCIs

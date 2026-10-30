@@ -1,5 +1,5 @@
 use balvr_common::{
-    ALVR_VERSION, LogEntry, RelaxedAtomic, debug, error, info,
+    BALVR_VERSION, LogEntry, RelaxedAtomic, debug, error, info,
     parking_lot::Mutex,
     semver::{Version, VersionReq},
     warn,
@@ -39,7 +39,7 @@ pub enum ServerRequest {
     AddFirewallRules,
     RemoveFirewallRules,
     GetDriverList,
-    RegisterAlvrDriver,
+    RegisterBalvrDriver,
     UnregisterDriver(PathBuf),
     RestartSteamvr,
     ShutdownSteamvr,
@@ -66,9 +66,9 @@ pub fn clean_session() {
 
     session_manager.clean_client_list();
 
-    if session_manager.session().server_version != *ALVR_VERSION {
+    if session_manager.session().server_version != *BALVR_VERSION {
         let mut session_ref = session_manager.session_mut();
-        session_ref.server_version = ALVR_VERSION.clone();
+        session_ref.server_version = BALVR_VERSION.clone();
         session_ref.client_connections.clear();
         session_ref.session_settings.extra.open_setup_wizard = true;
         session_ref
@@ -76,7 +76,7 @@ pub fn clean_session() {
             .extra
             .new_version_popup
             .content
-            .hide_while_version = ALVR_VERSION.to_string();
+            .hide_while_version = BALVR_VERSION.to_string();
     }
 }
 
@@ -268,7 +268,7 @@ impl DataSources {
                                         info!("Successfully removed firewall rules!");
                                     }
                                 }
-                                ServerRequest::RegisterAlvrDriver => {
+                                ServerRequest::RegisterBalvrDriver => {
                                     let balvr_driver_dir =
                                         filesystem_layout.openvr_driver_root_dir.clone();
 
@@ -359,7 +359,7 @@ impl DataSources {
                                 ServerRequest::AddFirewallRules => post("firewall-rules/add"),
                                 ServerRequest::RemoveFirewallRules => post("firewall-rules/remove"),
                                 ServerRequest::GetDriverList => get("drivers"),
-                                ServerRequest::RegisterAlvrDriver => post("drivers/register-alvr"),
+                                ServerRequest::RegisterBalvrDriver => post("drivers/register-balvr"),
                                 ServerRequest::UnregisterDriver(path) => {
                                     post_body(&rq, &base_uri, "drivers/unregister", Some(path))
                                 }
@@ -472,7 +472,7 @@ impl DataSources {
                         // We need exact match because we don't do session extrapolation at the
                         // dashboard level. In the future we may relax the contraint and consider
                         // protocol compatibility check for dashboard.
-                        let matches = version == *balvr_common::ALVR_VERSION;
+                        let matches = version == *balvr_common::BALVR_VERSION;
 
                         if !matches {
                             error!(

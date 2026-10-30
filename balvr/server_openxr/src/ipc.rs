@@ -105,7 +105,7 @@ fn wide_name(value: &str) -> Vec<u16> {
 
 /// The compositor holds this mutex until it exits. Creating it here only tests that.
 fn compositor_already_running() -> bool {
-    let name = wide_name(r"Local\ALVROpenXRCompositorAlive");
+    let name = wide_name(r"Local\BALVROpenXRCompositorAlive");
     let handle = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) };
     let running = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
     if let Ok(handle) = handle {
@@ -140,7 +140,7 @@ fn ensure_compositor() {
     if compositor_pipe_present() || compositor_already_running() {
         return;
     }
-    let name = wide_name(r"Local\ALVROpenXRCompositorStart");
+    let name = wide_name(r"Local\BALVROpenXRCompositorStart");
     let Ok(start) = (unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) }) else {
         return;
     };

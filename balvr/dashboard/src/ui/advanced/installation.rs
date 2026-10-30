@@ -203,12 +203,12 @@ impl Render for InstallationTab {
             .child(driver_list)
             .child(
                 h_flex().child(
-                    Button::new("register-alvr-driver")
+                    Button::new("register-balvr-driver")
                         .label("Register BALVR driver")
                         .icon(IconName::Plus)
                         .outline()
                         .on_click(|_, _, cx| {
-                            models::request(cx, ServerRequest::RegisterAlvrDriver)
+                            models::request(cx, ServerRequest::RegisterBalvrDriver)
                         }),
                 ),
             );

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Cross-build ALVR for Linux from macOS using Docker (Ubuntu 24.04).
+# Cross-build BALVR for Linux from macOS using Docker (Ubuntu 24.04).
 #
 # Usage:
 #   ./docker/build-linux.sh                    # full build: prepare-deps + build-streamer + build-launcher
@@ -10,7 +10,7 @@
 # Build artifacts land in build/balvr_streamer_linux/ and build/balvr_launcher_linux/
 # as they would from CI.
 #
-# The Rust target dir is kept in a named Docker volume (alvr-linux-cargo-target)
+# The Rust target dir is kept in a named Docker volume (balvr-linux-cargo-target)
 # so it persists across builds without conflicting with the macOS target/ dir.
 
 set -euo pipefail
@@ -18,9 +18,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-IMAGE_NAME="alvr-linux-build"
-CARGO_TARGET_VOLUME="alvr-linux-cargo-target"
-CARGO_REGISTRY_VOLUME="alvr-linux-cargo-registry"
+IMAGE_NAME="balvr-linux-build"
+CARGO_TARGET_VOLUME="balvr-linux-cargo-target"
+CARGO_REGISTRY_VOLUME="balvr-linux-cargo-registry"
 RUST_TOOLCHAIN="$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$REPO_ROOT/rust-toolchain.toml")"
 
 build_image() {

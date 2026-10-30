@@ -1,4 +1,4 @@
-// Encodes the same RGB patch grid as amf_color_probe.cpp the way ALVR's foveal inset encoder
+// Encodes the same RGB patch grid as amf_color_probe.cpp the way BALVR's foveal inset encoder
 // does (D3D11 RGBA8 texture shared with PyroWave, encode_gpu_scaled with sRGB in and out, 8-bit
 // planes, chroma midpoint 128/255, no dither, 4:4:4) and decodes it back to Y, Cb, Cr planes, so
 // the inset's conversion and coding can be compared with the patch colors.

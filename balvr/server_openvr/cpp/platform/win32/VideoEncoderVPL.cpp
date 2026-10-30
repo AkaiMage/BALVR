@@ -1,7 +1,7 @@
 #include "VideoEncoderVPL.h"
-#include "alvr_server/Logger.h"
-#include "alvr_server/Utils.h"
-#include "alvr_server/bindings.h"
+#include "balvr_server/Logger.h"
+#include "balvr_server/Utils.h"
+#include "balvr_server/bindings.h"
 
 #define VPLVERSION(major, minor) (major << 16 | minor)
 #define MAJOR_API_VERSION_REQUIRED 2
@@ -250,9 +250,9 @@ void VideoEncoderVPL::ChooseParams() {
     //
     // Results in error -15 (MFX_ERR_INVALID_VIDEO_PARAM)
     // when encoding a frame.
-    if (m_codec == ALVR_CODEC_H264) {
+    if (m_codec == BALVR_CODEC_H264) {
         VPL_WARN("h264 codec currently unsupported, forcing HEVC");
-        m_codec = ALVR_CODEC_HEVC;
+        m_codec = BALVR_CODEC_HEVC;
     }
 
     if (s->m_enableHdr) {
@@ -272,13 +272,13 @@ void VideoEncoderVPL::ChooseParams() {
     }
 
     switch (m_codec) {
-    case ALVR_CODEC_H264:
+    case BALVR_CODEC_H264:
         m_vplCodec = MFX_CODEC_AVC;
         break;
-    case ALVR_CODEC_HEVC:
+    case BALVR_CODEC_HEVC:
         m_vplCodec = MFX_CODEC_HEVC;
         break;
-    case ALVR_CODEC_AV1:
+    case BALVR_CODEC_AV1:
         m_vplCodec = MFX_CODEC_AV1;
         break;
     default:
@@ -286,15 +286,15 @@ void VideoEncoderVPL::ChooseParams() {
     }
 
     m_vplCodecProfile = MFX_PROFILE_UNKNOWN;
-    if (m_codec == ALVR_CODEC_H264) {
+    if (m_codec == BALVR_CODEC_H264) {
         switch (s->m_h264Profile) {
-        case ALVR_H264_PROFILE_BASELINE:
+        case BALVR_H264_PROFILE_BASELINE:
             m_vplCodecProfile = MFX_PROFILE_AVC_BASELINE;
             break;
-        case ALVR_H264_PROFILE_MAIN:
+        case BALVR_H264_PROFILE_MAIN:
             m_vplCodecProfile = MFX_PROFILE_AVC_MAIN;
             break;
-        case ALVR_H264_PROFILE_HIGH:
+        case BALVR_H264_PROFILE_HIGH:
             m_vplCodecProfile = MFX_PROFILE_AVC_HIGH;
             break;
         default:
@@ -304,23 +304,23 @@ void VideoEncoderVPL::ChooseParams() {
 
     if (s->m_use10bitEncoder) {
         switch (m_codec) {
-        case ALVR_CODEC_H264:
+        case BALVR_CODEC_H264:
             m_vplCodecProfile = MFX_PROFILE_AVC_HIGH10;
             break;
-        case ALVR_CODEC_HEVC:
+        case BALVR_CODEC_HEVC:
             m_vplCodecProfile = MFX_PROFILE_HEVC_MAIN10;
             break;
         }
     }
 
     switch (s->m_encoderQualityPreset) {
-    case ALVR_QUALITY:
+    case BALVR_QUALITY:
         m_vplQualityPreset = MFX_TARGETUSAGE_BEST_QUALITY;
         break;
-    case ALVR_BALANCED:
+    case BALVR_BALANCED:
         m_vplQualityPreset = MFX_TARGETUSAGE_BALANCED;
         break;
-    case ALVR_SPEED:
+    case BALVR_SPEED:
         m_vplQualityPreset = MFX_TARGETUSAGE_BEST_SPEED;
         break;
     default:
@@ -328,10 +328,10 @@ void VideoEncoderVPL::ChooseParams() {
     }
 
     switch (s->m_rateControlMode) {
-    case ALVR_CBR:
+    case BALVR_CBR:
         m_vplRateControlMode = MFX_RATECONTROL_CBR;
         break;
-    case ALVR_VBR:
+    case BALVR_VBR:
         m_vplRateControlMode = MFX_RATECONTROL_VBR;
         break;
     default:

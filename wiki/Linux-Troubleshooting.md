@@ -22,7 +22,7 @@ This can be related to the use of an AUR package on Arch.
 
 ### Fix
 
-If you're using an Nvidia-based system, ensure you are using a package which supports this (e.g. `alvr-nvidia`). Also try using a launcher (e.g. `alvr-launcher-bin`) or portable .tar.gz release from the Releases page.
+If you're using an Nvidia-based system, ensure you are using a package which supports this (e.g. `balvr-nvidia`). Also try using a launcher (e.g. `balvr-launcher-bin`) or portable .tar.gz release from the Releases page.
 
 ## Artifacting, no SteamVR Overlay or graphical glitches in streaming view
 

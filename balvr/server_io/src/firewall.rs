@@ -70,7 +70,7 @@ pub fn firewall_rules(
             format!(
                 "{}\n{}",
                 netsh_delete_rule_command_string("SteamVR BALVR vrserver"),
-                netsh_delete_rule_command_string("SteamVR ALVR vrserver"),
+                netsh_delete_rule_command_string("SteamVR BALVR vrserver"),
             )
         };
         fs::write(&script_path, firewall_rules_script_content).map_err(|_| -1)?;

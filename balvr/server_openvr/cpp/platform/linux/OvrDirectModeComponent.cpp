@@ -10,8 +10,8 @@
 
 #include "OvrDirectModeComponent.h"
 
-#include "alvr_server/Logger.h"
-#include "alvr_server/include/openvr_math.h"
+#include "balvr_server/Logger.h"
+#include "balvr_server/include/openvr_math.h"
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -99,7 +99,7 @@ static bool BuildWarpParams(
     const FfiQuat& latestOrientation,
     const FfiFov& leftFov,
     const FfiFov& rightFov,
-    alvr::render::WarpParams& params
+    balvr::render::WarpParams& params
 ) {
     float leftTans[4]
         = { tanf(leftFov.left), tanf(leftFov.right), tanf(leftFov.up), tanf(leftFov.down) };
@@ -277,7 +277,7 @@ void OvrDirectModeComponent::EncodeWorkerLoop() {
             // one without the other is what breaks world lock. Sampled here
             // rather than in Present so the target is as fresh as possible.
             uint64_t stampTimestampNs = job.targetTimestampNs;
-            alvr::render::WarpParams warpParams {};
+            balvr::render::WarpParams warpParams {};
             if (enc.warpCapable()) {
                 auto latest = m_poseHistory->GetLatestPose();
 
@@ -616,7 +616,7 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
         // Hopefully it's the same for both eyes in a layer
         auto& desc = leftIt->second.first->textDesc;
 
-        alvr::render::RendererCreateInfo rendererCI {
+        balvr::render::RendererCreateInfo rendererCI {
             .format = (vk::Format)(VkFormat)desc.nFormat,
             .inputEyeExtent {
                 .width = desc.nWidth,

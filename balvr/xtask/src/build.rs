@@ -204,7 +204,7 @@ pub fn build_streamer(
             .ok();
         }
         sh.copy_file(
-            afs::deps_dir().join("windows/libvpl/alvr_build/bin/libvpl.dll"),
+            afs::deps_dir().join("windows/libvpl/balvr_build/bin/libvpl.dll"),
             &build_layout.executables_dir,
         )
         .unwrap();
@@ -252,7 +252,7 @@ pub fn build_streamer(
 
         // copy libvpl.dll
         sh.copy_file(
-            afs::deps_dir().join("windows/libvpl/alvr_build/bin/libvpl.dll"),
+            afs::deps_dir().join("windows/libvpl/balvr_build/bin/libvpl.dll"),
             build_layout.openvr_driver_lib_dir(),
         )
         .unwrap();
@@ -277,8 +277,8 @@ pub fn build_streamer(
         }
     } else if cfg!(target_os = "linux") {
         let firewall_script = afs::crate_dir("xtask").join("firewall/balvr_fw_config.sh");
-        let firewalld = afs::crate_dir("xtask").join("firewall/alvr-firewalld.xml");
-        let ufw = afs::crate_dir("xtask").join("firewall/ufw-alvr");
+        let firewalld = afs::crate_dir("xtask").join("firewall/balvr-firewalld.xml");
+        let ufw = afs::crate_dir("xtask").join("firewall/ufw-balvr");
 
         // copy linux specific firewalls
         sh.create_dir(build_layout.firewall_script()).unwrap();
@@ -411,7 +411,7 @@ pub fn build_android_client(profile: Profile) {
             let keytool = PathBuf::from(env::var("JAVA_HOME").expect("Env var JAVA_HOME not set"))
                 .join("bin")
                 .join(afs::exec_fname("keytool"));
-            let pass = "alvrclient";
+            let pass = "balvrclient";
 
             let other = vec![
                 "-genkey",

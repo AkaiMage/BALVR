@@ -1,10 +1,10 @@
 #pragma once
-#include "alvr_server/PoseHistory.h"
-#include "alvr_server/Utils.h"
-#include "alvr_server/bindings.h"
+#include "balvr_server/PoseHistory.h"
+#include "balvr_server/Utils.h"
+#include "balvr_server/bindings.h"
 #include "openvr_driver.h"
 
-#include "alvr_server/Settings.h"
+#include "balvr_server/Settings.h"
 
 #include <atomic>
 #include <chrono>
@@ -99,7 +99,7 @@ private:
 
     std::array<vr::SharedTextureHandle_t, 6> layer0Texts {};
 
-    alvr::Encoder enc;
+    balvr::Encoder enc;
 
     // Written by the event loop thread, applied and advanced by the
     // compositor thread at the top of Present.

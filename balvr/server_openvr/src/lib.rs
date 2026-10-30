@@ -67,7 +67,7 @@ pub(crate) struct LiveStream {
     pub decoder_max_level: u32,
     pub decoder_high_tier: bool,
     pub decoder_max_bitrate: u64,
-    pub foveated: Option<balvr_common::AlvrFoveatedEncodingParams>,
+    pub foveated: Option<balvr_common::BalvrFoveatedEncodingParams>,
 }
 impl LiveStream {
     pub const fn empty() -> Self {
@@ -1106,7 +1106,7 @@ pub unsafe extern "C" fn HmdDriverFactory(
         .processes_by_name(OsStr::new(&afs::dashboard_fname()))
         .collect::<Vec<_>>();
 
-    // When there is already a ALVR dashboard running, initialize the HMD device early to
+    // When there is already a BALVR dashboard running, initialize the HMD device early to
     // avoid buggy SteamVR behavior
     // defer heavy init to InitializeRuntime() so a factory probe
     // (e.g. steam.exe enumerating drivers) doesn't spawn threads

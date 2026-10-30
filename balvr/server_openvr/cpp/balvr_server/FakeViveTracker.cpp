@@ -16,7 +16,7 @@ bool FakeViveTracker::activate() {
 
     // Normally a vive tracker emulator would (logically) always set the tracking system to
     // "lighthouse" but in order to do space calibration with existing tools such as OpenVR Space
-    // calibrator and be able to calibrate to/from ALVR HMD (and the proxy tracker) space to/from a
+    // calibrator and be able to calibrate to/from BALVR HMD (and the proxy tracker) space to/from a
     // native HMD/tracked device which is already using "lighthouse" as the tracking system the
     // proxy tracker needs to be in a different tracking system to treat them differently and
     // prevent those tools doing the same space transform to the proxy tracker.

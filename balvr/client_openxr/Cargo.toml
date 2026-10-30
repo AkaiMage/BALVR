@@ -35,11 +35,11 @@ resources = "resources"
 
 [package.metadata.android.signing.release]
 path = "../../build/balvr_client_android/debug.keystore"
-keystore_password = "alvrclient"
+keystore_password = "balvrclient"
 
 [package.metadata.android.signing.distribution]
 path = "../../build/balvr_client_android/debug.keystore"
-keystore_password = "alvrclient"
+keystore_password = "balvrclient"
 
 [package.metadata.android.sdk]
 min_sdk_version = 28

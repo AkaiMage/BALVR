@@ -19,7 +19,7 @@ Set-Location $Root
 
 $StreamerDir = Join-Path $Root 'build\balvr_streamer_windows'
 $PlatformTools = Join-Path $StreamerDir 'platform-tools'
-$PlatformToolsStash = Join-Path $env:TEMP 'alvr-rebuild-platform-tools'
+$PlatformToolsStash = Join-Path $env:TEMP 'balvr-rebuild-platform-tools'
 $DriverDll = Join-Path $StreamerDir 'bin\win64\driver_balvr_server.dll'
 $DashboardExe = Join-Path $StreamerDir 'BALVR Dashboard.exe'
 $Apk = Join-Path $Root 'build\balvr_client_android\balvr_client_android.apk'
@@ -115,7 +115,7 @@ if (Test-Path -LiteralPath (Join-Path $sdk 'ndk')) {
 
 Write-Host '=== toolchain ==='
 Set-EnvDefault 'LIBCLANG_PATH' @(
-    (Join-Path $env:LOCALAPPDATA 'alvr-build\llvm\bin')
+    (Join-Path $env:LOCALAPPDATA 'balvr-build\llvm\bin')
 )
 Set-EnvDefault 'JAVA_HOME' @(
     'C:\Program Files (x86)\openjdk-22.0.2_windows-x64_bin\jdk-22.0.2'
@@ -165,7 +165,7 @@ Wait-FileUnlocked $Adb 15
 
 Write-Host '=== stop dashboard and SteamVR ==='
 foreach ($image in @(
-        'ALVR Dashboard.exe',
+        'BALVR Dashboard.exe',
         'BALVR Dashboard.exe',
         'vrmonitor.exe',
         'vrserver.exe',

@@ -5,7 +5,7 @@ use crate::{
     video_decoder::{self, VideoDecoderConfig, VideoDecoderSource},
 };
 use balvr_common::{
-    AlvrCodecType, AlvrFov, AlvrFoveatedEncodingParams, AlvrPose, AlvrQuat, AlvrViewParams,
+    BalvrCodecType, BalvrFov, BalvrFoveatedEncodingParams, BalvrPose, BalvrQuat, BalvrViewParams,
     DeviceMotion, Pose, ViewParams,
     anyhow::Result,
     debug, error,
@@ -38,7 +38,7 @@ static DECODER_CONFIG_BUFFER: Mutex<Vec<u8>> = Mutex::new(vec![]);
 // Core interface:
 
 #[repr(C)]
-pub struct AlvrClientCapabilities {
+pub struct BalvrClientCapabilities {
     default_view_width: u32,
     default_view_height: u32,
     max_view_width: u32,
@@ -55,7 +55,7 @@ pub struct AlvrClientCapabilities {
 }
 
 #[repr(u8)]
-pub enum AlvrEvent {
+pub enum BalvrEvent {
     HudMessageUpdated,
     StreamingStarted {
         view_width: u32,
@@ -63,7 +63,7 @@ pub enum AlvrEvent {
         refresh_rate_hint: f32,
         encoding_gamma: f32,
         enable_foveated_encoding: bool,
-        foveated_encoding: AlvrFoveatedEncodingParams,
+        foveated_encoding: BalvrFoveatedEncodingParams,
         enable_hdr: bool,
     },
     StreamingStopped,
@@ -75,7 +75,7 @@ pub enum AlvrEvent {
     },
     /// Note: All subsequent DecoderConfig events should be ignored until reconnection
     DecoderConfig {
-        codec: AlvrCodecType,
+        codec: BalvrCodecType,
     },
     // Unimplemented
     RealTimeConfig {},
@@ -86,7 +86,7 @@ pub enum AlvrEvent {
 }
 
 #[repr(C)]
-pub struct AlvrVideoFrameData {
+pub struct BalvrVideoFrameData {
     callback_context: *mut c_void,
     timestamp_ns: u64,
     buffer_ptr: *const u8,
@@ -96,8 +96,8 @@ pub struct AlvrVideoFrameData {
 }
 
 #[repr(C)]
-pub struct AlvrVideoFrameMetadata {
-    view_params: [AlvrViewParams; 2],
+pub struct BalvrVideoFrameMetadata {
+    view_params: [BalvrViewParams; 2],
     /// False when no new centers are available; reuse the previous centers in that case.
     has_foveation_centers: bool,
     /// Encoder-aligned center shifts, in left/right eye and X/Y order.
@@ -106,23 +106,23 @@ pub struct AlvrVideoFrameMetadata {
 
 #[repr(C)]
 #[derive(Clone, Default)]
-pub struct AlvrDeviceMotion {
+pub struct BalvrDeviceMotion {
     device_id: u64,
-    pose: AlvrPose,
+    pose: BalvrPose,
     linear_velocity: [f32; 3],
     angular_velocity: [f32; 3],
 }
 
 #[allow(dead_code)]
 #[repr(C)]
-pub enum AlvrButtonValue {
+pub enum BalvrButtonValue {
     Binary(bool),
     Scalar(f32),
 }
 
 #[allow(dead_code)]
 #[repr(u8)]
-pub enum AlvrLogLevel {
+pub enum BalvrLogLevel {
     Error,
     Warn,
     Info,
@@ -140,13 +140,13 @@ pub extern "C" fn balvr_path_string_to_id(path: *const c_char) -> u64 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn balvr_log(level: AlvrLogLevel, message: *const c_char) {
+pub extern "C" fn balvr_log(level: BalvrLogLevel, message: *const c_char) {
     let message = unsafe { CStr::from_ptr(message) }.to_str().unwrap();
     match level {
-        AlvrLogLevel::Error => error!("[BALVR NATIVE] {message}"),
-        AlvrLogLevel::Warn => warn!("[BALVR NATIVE] {message}"),
-        AlvrLogLevel::Info => info!("[BALVR NATIVE] {message}"),
-        AlvrLogLevel::Debug => debug!("[BALVR NATIVE] {message}"),
+        BalvrLogLevel::Error => error!("[BALVR NATIVE] {message}"),
+        BalvrLogLevel::Warn => warn!("[BALVR NATIVE] {message}"),
+        BalvrLogLevel::Info => info!("[BALVR NATIVE] {message}"),
+        BalvrLogLevel::Debug => debug!("[BALVR NATIVE] {message}"),
     }
 }
 
@@ -211,7 +211,7 @@ pub extern "C" fn balvr_initialize_android_context(java_vm: *mut c_void, context
 
 /// On android, balvr_initialize_android_context() must be called first, then balvr_initialize().
 #[unsafe(no_mangle)]
-pub extern "C" fn balvr_initialize(capabilities: AlvrClientCapabilities) {
+pub extern "C" fn balvr_initialize(capabilities: BalvrClientCapabilities) {
     let default_view_resolution = UVec2::new(
         capabilities.default_view_width,
         capabilities.default_view_height,
@@ -270,7 +270,7 @@ pub extern "C" fn balvr_pause() {
 
 /// Returns true if there was a new event
 #[unsafe(no_mangle)]
-pub extern "C" fn balvr_poll_event(out_event: *mut AlvrEvent) -> bool {
+pub extern "C" fn balvr_poll_event(out_event: *mut BalvrEvent) -> bool {
     if let Some(context) = &*CLIENT_CORE_CONTEXT.lock()
         && let Some(event) = context.poll_event()
     {
@@ -278,13 +278,13 @@ pub extern "C" fn balvr_poll_event(out_event: *mut AlvrEvent) -> bool {
             ClientCoreEvent::UpdateHudMessage(message) => {
                 *HUD_MESSAGE.lock() = message;
 
-                AlvrEvent::HudMessageUpdated
+                BalvrEvent::HudMessageUpdated
             }
             ClientCoreEvent::StreamingStarted(stream_config) => {
                 *SETTINGS.lock() = serde_json::to_string(&stream_config.settings).unwrap();
                 *SERVER_VERSION.lock() = stream_config.server_version.to_string();
 
-                AlvrEvent::StreamingStarted {
+                BalvrEvent::StreamingStarted {
                     view_width: stream_config.negotiated_config.view_resolution.x,
                     view_height: stream_config.negotiated_config.view_resolution.y,
                     refresh_rate_hint: stream_config.negotiated_config.refresh_rate_hint,
@@ -300,13 +300,13 @@ pub extern "C" fn balvr_poll_event(out_event: *mut AlvrEvent) -> bool {
                     enable_hdr: stream_config.negotiated_config.enable_hdr,
                 }
             }
-            ClientCoreEvent::StreamingStopped => AlvrEvent::StreamingStopped,
+            ClientCoreEvent::StreamingStopped => BalvrEvent::StreamingStopped,
             ClientCoreEvent::Haptics {
                 device_id,
                 duration,
                 frequency,
                 amplitude,
-            } => AlvrEvent::Haptics {
+            } => BalvrEvent::Haptics {
                 device_id,
                 duration_s: duration.as_secs_f32(),
                 frequency,
@@ -315,18 +315,18 @@ pub extern "C" fn balvr_poll_event(out_event: *mut AlvrEvent) -> bool {
             ClientCoreEvent::DecoderConfig { codec, config_nal } => {
                 *DECODER_CONFIG_BUFFER.lock() = config_nal;
 
-                AlvrEvent::DecoderConfig {
+                BalvrEvent::DecoderConfig {
                     codec: match codec {
-                        CodecType::H264 => AlvrCodecType::H264,
-                        CodecType::Hevc => AlvrCodecType::Hevc,
-                        CodecType::AV1 => AlvrCodecType::AV1,
-                        CodecType::Pyrowave => AlvrCodecType::Pyrowave,
+                        CodecType::H264 => BalvrCodecType::H264,
+                        CodecType::Hevc => BalvrCodecType::Hevc,
+                        CodecType::AV1 => BalvrCodecType::AV1,
+                        CodecType::Pyrowave => BalvrCodecType::Pyrowave,
                     },
                 }
             }
-            ClientCoreEvent::RealTimeConfig(_) => AlvrEvent::RealTimeConfig {},
+            ClientCoreEvent::RealTimeConfig(_) => BalvrEvent::RealTimeConfig {},
             ClientCoreEvent::RefreshRateChanged(refresh_rate) => {
-                AlvrEvent::RefreshRateChanged { refresh_rate }
+                BalvrEvent::RefreshRateChanged { refresh_rate }
             }
         };
 
@@ -418,10 +418,10 @@ pub extern "C" fn balvr_send_active_interaction_profile(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn balvr_send_button(path_id: u64, value: AlvrButtonValue) {
+pub extern "C" fn balvr_send_button(path_id: u64, value: BalvrButtonValue) {
     let value = match value {
-        AlvrButtonValue::Binary(value) => ButtonValue::Binary(value),
-        AlvrButtonValue::Scalar(value) => ButtonValue::Scalar(value),
+        BalvrButtonValue::Binary(value) => ButtonValue::Binary(value),
+        BalvrButtonValue::Scalar(value) => ButtonValue::Scalar(value),
     };
 
     // crate::send_buttons(vec![ButtonEntry { path_id, value }]);
@@ -433,7 +433,7 @@ pub extern "C" fn balvr_send_button(path_id: u64, value: AlvrButtonValue) {
 /// The view poses need to be in local space, as if the head is at the origin.
 /// view_params: array of 2
 #[unsafe(no_mangle)]
-pub extern "C" fn balvr_send_view_params(view_params: *const AlvrViewParams) {
+pub extern "C" fn balvr_send_view_params(view_params: *const BalvrViewParams) {
     if let Some(context) = &*CLIENT_CORE_CONTEXT.lock() {
         context.send_view_params(unsafe {
             [
@@ -452,12 +452,12 @@ pub extern "C" fn balvr_send_view_params(view_params: *const AlvrViewParams) {
 #[unsafe(no_mangle)]
 pub extern "C" fn balvr_send_tracking(
     poll_timestamp_ns: u64,
-    device_motions: *const AlvrDeviceMotion,
+    device_motions: *const BalvrDeviceMotion,
     device_motions_count: u64,
-    hand_skeletons: *const *const AlvrPose,
-    combined_eye_gaze: *const AlvrQuat,
+    hand_skeletons: *const *const BalvrPose,
+    combined_eye_gaze: *const BalvrQuat,
 ) {
-    let mut raw_motions = vec![AlvrDeviceMotion::default(); device_motions_count as _];
+    let mut raw_motions = vec![BalvrDeviceMotion::default(); device_motions_count as _];
     unsafe {
         ptr::copy_nonoverlapping(
             device_motions,
@@ -531,7 +531,7 @@ pub extern "C" fn balvr_send_tracking(
 #[unsafe(no_mangle)]
 pub extern "C" fn balvr_set_decoder_input_callback(
     callback_context: *mut c_void,
-    callback: extern "C" fn(AlvrVideoFrameData) -> bool,
+    callback: extern "C" fn(BalvrVideoFrameData) -> bool,
 ) {
     struct CallbackContext(*mut c_void);
     unsafe impl Send for CallbackContext {}
@@ -549,7 +549,7 @@ pub extern "C" fn balvr_set_decoder_input_callback(
             // borrow checker happy
             let callback_context = &callback_context;
 
-            callback(AlvrVideoFrameData {
+            callback(BalvrVideoFrameData {
                 callback_context: callback_context.0,
                 timestamp_ns: timestamp.as_nanos() as u64,
                 buffer_ptr: buffer.as_ptr(),
@@ -579,11 +579,11 @@ pub extern "C" fn balvr_report_fatal_decoder_error(message: *const c_char) {
 /// If matched metadata has no centers, keep the previous centers, or use negotiated centers
 /// if none have been received yet.
 /// Reset cached metadata when a new stream starts.
-/// `out_metadata` must point to writable storage for one AlvrVideoFrameMetadata.
+/// `out_metadata` must point to writable storage for one BalvrVideoFrameMetadata.
 #[unsafe(no_mangle)]
 pub extern "C" fn balvr_report_compositor_start(
     target_timestamp_ns: u64,
-    out_metadata: *mut AlvrVideoFrameMetadata,
+    out_metadata: *mut BalvrVideoFrameMetadata,
 ) -> bool {
     if let Some(context) = &*CLIENT_CORE_CONTEXT.lock()
         && let Some(metadata) =
@@ -591,7 +591,7 @@ pub extern "C" fn balvr_report_compositor_start(
     {
         // # Safety: the caller provides writable storage for one output struct.
         unsafe {
-            *out_metadata = AlvrVideoFrameMetadata {
+            *out_metadata = BalvrVideoFrameMetadata {
                 view_params: metadata
                     .view_params
                     .map(|params| balvr_common::to_capi_view_params(&params)),
@@ -625,27 +625,27 @@ thread_local! {
 }
 
 #[repr(C)]
-pub struct AlvrLobbyViewParams {
+pub struct BalvrLobbyViewParams {
     swapchain_index: u32,
-    view_params: AlvrViewParams,
+    view_params: BalvrViewParams,
 }
 
 #[repr(C)]
-pub struct AlvrStreamViewParams {
+pub struct BalvrStreamViewParams {
     swapchain_index: u32,
-    reprojection_rotation: AlvrQuat,
-    fov: AlvrFov,
+    reprojection_rotation: BalvrQuat,
+    fov: BalvrFov,
 }
 
 #[repr(C)]
-pub struct AlvrStreamConfig {
+pub struct BalvrStreamConfig {
     view_resolution_width: u32,
     view_resolution_height: u32,
     swapchain_textures: *mut *const u32,
     swapchain_length: u32,
     enable_foveation: bool,
     /// Copy the server-aligned parameters from the StreamingStarted event.
-    foveated_encoding: AlvrFoveatedEncodingParams,
+    foveated_encoding: BalvrFoveatedEncodingParams,
     enable_upscaling: bool,
     upscaling_edge_direction: bool,
     upscaling_edge_threshold: f32,
@@ -719,7 +719,7 @@ pub extern "C" fn balvr_update_hud_message_opengl(message: *const c_char) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn balvr_start_stream_opengl(config: AlvrStreamConfig) {
+pub extern "C" fn balvr_start_stream_opengl(config: BalvrStreamConfig) {
     let view_resolution = UVec2::new(config.view_resolution_width, config.view_resolution_height);
     let swapchain_textures =
         convert_swapchain_array(config.swapchain_textures, config.swapchain_length);
@@ -749,7 +749,7 @@ pub extern "C" fn balvr_start_stream_opengl(config: AlvrStreamConfig) {
 // todo: support hands
 #[unsafe(no_mangle)]
 pub extern "C" fn balvr_render_lobby_opengl(
-    view_inputs: *const AlvrLobbyViewParams,
+    view_inputs: *const BalvrLobbyViewParams,
     render_background: bool,
 ) {
     let view_inputs = unsafe {
@@ -802,7 +802,7 @@ pub extern "C" fn balvr_render_lobby_opengl(
 #[unsafe(no_mangle)]
 pub extern "C" fn balvr_render_stream_opengl(
     hardware_buffer: *mut c_void,
-    view_params: *const AlvrStreamViewParams,
+    view_params: *const BalvrStreamViewParams,
     foveation_center_shifts: *const [[f32; 2]; 2],
 ) {
     STREAM_RENDERER.with_borrow(|renderer| {
@@ -861,7 +861,7 @@ pub extern "C" fn balvr_render_stream_opengl(
 static DECODER_SOURCE: Mutex<Option<VideoDecoderSource>> = Mutex::new(None);
 
 #[repr(u8)]
-pub enum AlvrMediacodecPropType {
+pub enum BalvrMediacodecPropType {
     Float,
     Int32,
     Int64,
@@ -869,7 +869,7 @@ pub enum AlvrMediacodecPropType {
 }
 
 #[repr(C)]
-pub union AlvrMediacodecPropValue {
+pub union BalvrMediacodecPropValue {
     float_: f32,
     int32: i32,
     int64: i64,
@@ -877,19 +877,19 @@ pub union AlvrMediacodecPropValue {
 }
 
 #[repr(C)]
-pub struct AlvrMediacodecOption {
+pub struct BalvrMediacodecOption {
     key: *const c_char,
-    ty: AlvrMediacodecPropType,
-    value: AlvrMediacodecPropValue,
+    ty: BalvrMediacodecPropType,
+    value: BalvrMediacodecPropValue,
 }
 
 #[repr(C)]
-pub struct AlvrDecoderConfig {
-    codec: AlvrCodecType,
+pub struct BalvrDecoderConfig {
+    codec: BalvrCodecType,
     force_software_decoder: bool,
     max_buffering_frames: f32,
     buffering_history_weight: f32,
-    options: *const AlvrMediacodecOption,
+    options: *const BalvrMediacodecOption,
     options_count: u64,
     config_buffer: *const u8,
     config_buffer_size: u64,
@@ -897,13 +897,13 @@ pub struct AlvrDecoderConfig {
 
 /// balvr_initialize() must be called before balvr_create_decoder
 #[unsafe(no_mangle)]
-pub extern "C" fn balvr_create_decoder(config: AlvrDecoderConfig) {
+pub extern "C" fn balvr_create_decoder(config: BalvrDecoderConfig) {
     let config = VideoDecoderConfig {
         codec: match config.codec {
-            AlvrCodecType::H264 => CodecType::H264,
-            AlvrCodecType::Hevc => CodecType::Hevc,
-            AlvrCodecType::AV1 => CodecType::AV1,
-            AlvrCodecType::Pyrowave => CodecType::Pyrowave,
+            BalvrCodecType::H264 => CodecType::H264,
+            BalvrCodecType::Hevc => CodecType::Hevc,
+            BalvrCodecType::AV1 => CodecType::AV1,
+            BalvrCodecType::Pyrowave => CodecType::Pyrowave,
         },
         force_software_decoder: config.force_software_decoder,
         max_buffering_frames: config.max_buffering_frames,
@@ -916,19 +916,19 @@ pub extern "C" fn balvr_create_decoder(config: AlvrDecoderConfig) {
                 .map(|option| unsafe {
                     let key = CStr::from_ptr(option.key).to_str().unwrap();
                     let prop = match option.ty {
-                        AlvrMediacodecPropType::Float => MediacodecProperty {
+                        BalvrMediacodecPropType::Float => MediacodecProperty {
                             ty: MediacodecPropType::Float,
                             value: option.value.float_.to_string(),
                         },
-                        AlvrMediacodecPropType::Int32 => MediacodecProperty {
+                        BalvrMediacodecPropType::Int32 => MediacodecProperty {
                             ty: MediacodecPropType::Int32,
                             value: option.value.int32.to_string(),
                         },
-                        AlvrMediacodecPropType::Int64 => MediacodecProperty {
+                        BalvrMediacodecPropType::Int64 => MediacodecProperty {
                             ty: MediacodecPropType::Int64,
                             value: option.value.int64.to_string(),
                         },
-                        AlvrMediacodecPropType::String => MediacodecProperty {
+                        BalvrMediacodecPropType::String => MediacodecProperty {
                             ty: MediacodecPropType::String,
                             value: CStr::from_ptr(option.value.string)
                                 .to_str()
@@ -994,7 +994,7 @@ pub extern "C" fn balvr_get_frame(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn balvr_rotation_delta(source: AlvrQuat, destination: AlvrQuat) -> AlvrQuat {
+pub extern "C" fn balvr_rotation_delta(source: BalvrQuat, destination: BalvrQuat) -> BalvrQuat {
     balvr_common::to_capi_quat(
         &(balvr_common::from_capi_quat(&source).inverse()
             * balvr_common::from_capi_quat(&destination)),

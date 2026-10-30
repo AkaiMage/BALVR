@@ -4,8 +4,8 @@ Type=Application
 Name=BALVR Launcher
 GenericName=Game
 Comment=BALVR streams VR from a Windows PC to a Pico 4 Enterprise.
-Exec=/usr/bin/flatpak run --command=/app/utils/alvr/bin/balvr_launcher com.valvesoftware.Steam
-Icon=application-alvr-launcher
+Exec=/usr/bin/flatpak run --command=/app/utils/balvr/bin/balvr_launcher com.valvesoftware.Steam
+Icon=application-balvr-launcher
 Categories=Game;
 StartupNotify=true
 StartupWMClass=balvr.launcher

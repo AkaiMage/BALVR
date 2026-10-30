@@ -21,7 +21,7 @@ pub use tracking::HandType;
 
 use crate::connection::VideoPacket;
 use balvr_common::{
-    AlvrFoveatedEncodingParams, ConnectionState, DEVICE_ID_TO_PATH, DeviceMotion, LifecycleState,
+    BalvrFoveatedEncodingParams, ConnectionState, DEVICE_ID_TO_PATH, DeviceMotion, LifecycleState,
     Pose, ViewParams, dbg_server_core, debug, error,
     glam::{Quat, UVec2, Vec2},
     info,
@@ -117,7 +117,7 @@ pub struct ServerNegotiatedStreamingConfig {
     pub transcoding_view_resolution: UVec2,
     pub emulated_headset_view_resolution: UVec2,
     pub refresh_rate: f32,
-    pub foveated_encoding: Option<AlvrFoveatedEncodingParams>,
+    pub foveated_encoding: Option<BalvrFoveatedEncodingParams>,
     pub codec: CodecType,
     pub h264_profile: H264Profile,
     pub use_10bit_encoder: bool,

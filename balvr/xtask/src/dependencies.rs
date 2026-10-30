@@ -7,7 +7,7 @@ use std::{
 use xshell::{Shell, cmd};
 
 const PYROWAVE_REPO: &str = "https://github.com/AkaiMage/pyrowave";
-// Branch alvr: upstream PyroWave with ALVR's fixes, plus granite-alvr.patch for its Granite.
+// Branch balvr: upstream PyroWave with BALVR's fixes, plus granite-balvr.patch for its Granite.
 const PYROWAVE_COMMIT: &str = "2fe75e597cbfe9d493cd61013c2a6f5dd8ad8d03";
 const GRANITE_REPO: &str = "https://github.com/Themaister/Granite";
 
@@ -97,7 +97,7 @@ fn prepare_libvpl_windows(deps_path: &Path) {
 
     fs::rename(deps_path.join(format!("libvpl-{VERSION}")), &final_path).unwrap();
 
-    let install_prefix = final_path.join("alvr_build");
+    let install_prefix = final_path.join("balvr_build");
     let _push_guard = sh.push_dir(final_path);
 
     cmd!(
@@ -115,7 +115,7 @@ fn prepare_libvpl_windows(deps_path: &Path) {
 }
 
 // Checks out the pinned PyroWave into deps/pyrowave, with the Granite commit named in its
-// checkout_granite.sh plus granite-alvr.patch. An existing PyroWave clone is reused, so local
+// checkout_granite.sh plus granite-balvr.patch. An existing PyroWave clone is reused, so local
 // work there survives; git refuses the checkout if that work conflicts.
 fn checkout_pyrowave() -> PathBuf {
     let sh = Shell::new().unwrap();
@@ -148,7 +148,7 @@ fn checkout_pyrowave() -> PathBuf {
         .to_owned();
 
     let granite = source.join("Granite");
-    let patch = source.join("granite-alvr.patch");
+    let patch = source.join("granite-balvr.patch");
     let granite_ready = granite.join(".git").exists()
         && cmd!(sh, "git -C {granite} rev-parse HEAD")
             .read()
@@ -287,7 +287,7 @@ pub fn build_x264_linux(deps_path: &Path) {
 
     let flags = ["--enable-static", "--disable-cli", "--enable-pic"];
 
-    let install_prefix = format!("--prefix={}", final_path.join("alvr_build").display());
+    let install_prefix = format!("--prefix={}", final_path.join("balvr_build").display());
 
     let _push_guard = sh.push_dir(final_path);
 
@@ -381,7 +381,7 @@ pub fn build_ffmpeg_linux(enable_nvenc: bool, deps_path: &Path) {
         "--enable-rpath",
         "--fatal-warnings",
     ];
-    let install_prefix = format!("--prefix={}", final_path.join("alvr_build").display());
+    let install_prefix = format!("--prefix={}", final_path.join("balvr_build").display());
     // The reason for 4x$ in LDSOFLAGS var refer to https://stackoverflow.com/a/71429999
     // all varients of --extra-ldsoflags='-Wl,-rpath,$ORIGIN' do not work! don't waste your time trying!
     //

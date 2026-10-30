@@ -1,4 +1,4 @@
-# Averages ALVR per-frame pipeline latency from the local dashboard.
+# Averages BALVR per-frame pipeline latency from the local dashboard.
 # Dashboard and SteamVR must already be streaming, and the headset must stay on.
 #   .\scripts\bench-latency.ps1
 #   .\scripts\bench-latency.ps1 --seconds 20 --warmup 3

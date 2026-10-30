@@ -1,7 +1,7 @@
 #include "EncodePipeline.h"
 
-#include "alvr_server/Logger.h"
-#include "alvr_server/bindings.h"
+#include "balvr_server/Logger.h"
+#include "balvr_server/bindings.h"
 // #include "EncodePipelineSW.h"
 #include "EncodePipelineNvEnc.h"
 #include "EncodePipelineVAAPI.h"
@@ -12,7 +12,7 @@ extern "C" {
 }
 
 // TODO: Uninheritance this
-void alvr::EncodePipeline::SetParams(FfiDynamicEncoderParams params) {
+void balvr::EncodePipeline::SetParams(FfiDynamicEncoderParams params) {
     if (params.updated) {
         encoder_ctx->bit_rate = params.bitrate_bps / params.framerate * 60.0;
         encoder_ctx->framerate = AVRational { 60, 1 };
@@ -22,19 +22,19 @@ void alvr::EncodePipeline::SetParams(FfiDynamicEncoderParams params) {
     }
 }
 
-std::unique_ptr<alvr::EncodePipeline> alvr::EncodePipeline::Create(
-    alvr::VkContext& vk_ctx,
+std::unique_ptr<balvr::EncodePipeline> balvr::EncodePipeline::Create(
+    balvr::VkContext& vk_ctx,
     std::string devicePath,
     VkFrame& input_frame,
     /* VkFrameCtx &vk_frame_ctx,  */ uint32_t width,
     uint32_t height
 ) {
-    using alvr::Vendor;
+    using balvr::Vendor;
     if (Settings_Instance()->m_forceSwEncoding == false) {
-        alvr::HWContext hwCtx(vk_ctx);
+        balvr::HWContext hwCtx(vk_ctx);
         if (vk_ctx.meta.vendor == Vendor::Nvidia) {
             try {
-                auto nvenc = std::make_unique<alvr::EncodePipelineNvEnc>(
+                auto nvenc = std::make_unique<balvr::EncodePipelineNvEnc>(
                     hwCtx, vk_ctx, input_frame, width, height
                 );
                 Info("Using NvEnc encoder");
@@ -48,7 +48,7 @@ std::unique_ptr<alvr::EncodePipeline> alvr::EncodePipeline::Create(
             }
         } else {
             try {
-                auto vaapi = std::make_unique<alvr::EncodePipelineVAAPI>(
+                auto vaapi = std::make_unique<balvr::EncodePipelineVAAPI>(
                     hwCtx, devicePath, vk_ctx.meta.vendor, input_frame, width, height
                 );
                 Info("Using VAAPI encoder");
@@ -62,18 +62,18 @@ std::unique_ptr<alvr::EncodePipeline> alvr::EncodePipeline::Create(
             }
         }
     }
-    // auto sw = std::make_unique<alvr::EncodePipelineSW>(render, width, height);
+    // auto sw = std::make_unique<balvr::EncodePipelineSW>(render, width, height);
     // Info("Using SW encoder");
     // return sw;
     return nullptr;
 }
 
-alvr::EncodePipeline::~EncodePipeline() {
+balvr::EncodePipeline::~EncodePipeline() {
     av_packet_free(&encoder_packet);
     avcodec_free_context(&encoder_ctx);
 }
 
-bool alvr::EncodePipeline::GetEncoded(FramePacket& packet) {
+bool balvr::EncodePipeline::GetEncoded(FramePacket& packet) {
     av_packet_free(&encoder_packet);
     encoder_packet = av_packet_alloc();
     int err = avcodec_receive_packet(encoder_ctx, encoder_packet);
@@ -82,7 +82,7 @@ bool alvr::EncodePipeline::GetEncoded(FramePacket& packet) {
         if (err == AVERROR(EAGAIN)) {
             return false;
         }
-        throw alvr::AvException("failed to encode", err);
+        throw balvr::AvException("failed to encode", err);
     }
     packet.data = encoder_packet->data;
     packet.size = encoder_packet->size;
@@ -91,4 +91,4 @@ bool alvr::EncodePipeline::GetEncoded(FramePacket& packet) {
     return true;
 }
 
-int alvr::EncodePipeline::GetCodec() { return Settings_Instance()->m_codec; }
+int balvr::EncodePipeline::GetCodec() { return Settings_Instance()->m_codec; }

@@ -72,7 +72,7 @@ pub fn include_licenses(root_path: &Path, gpl: bool) {
     }
     if cfg!(windows) {
         sh.copy_file(
-            afs::deps_dir().join("windows/libvpl/alvr_build/share/vpl/licensing/license.txt"),
+            afs::deps_dir().join("windows/libvpl/balvr_build/share/vpl/licensing/license.txt"),
             licenses_dir.join("libvpl.txt"),
         )
         .unwrap();

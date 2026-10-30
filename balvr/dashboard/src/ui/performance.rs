@@ -51,7 +51,7 @@ impl Graph {
 /// Graph colors, resolved from the theme once per render.
 #[derive(Clone, Copy)]
 struct Palette {
-    outside_alvr: Hsla,
+    outside_balvr: Hsla,
     render: Hsla,
     transcode: Hsla,
     network: Hsla,
@@ -70,7 +70,7 @@ struct Palette {
 impl Palette {
     fn new(theme: &Theme) -> Self {
         Self {
-            outside_alvr: theme.muted_foreground.opacity(0.35),
+            outside_balvr: theme.muted_foreground.opacity(0.35),
             render: theme.red,
             transcode: theme.green,
             network: theme.blue,
@@ -99,7 +99,7 @@ const LATENCY_STAGES: [LatencyStage; 8] = [
     LatencyStage {
         label: "Game render (not BALVR latency)",
         seconds: |s| s.game_time_s,
-        color: |p| p.outside_alvr,
+        color: |p| p.outside_balvr,
     },
     LatencyStage {
         label: "Streamer compositor",
@@ -134,7 +134,7 @@ const LATENCY_STAGES: [LatencyStage; 8] = [
     LatencyStage {
         label: "Client system (not BALVR latency)",
         seconds: |s| s.vsync_queue_s,
-        color: |p| p.outside_alvr,
+        color: |p| p.outside_balvr,
     },
 ];
 
@@ -459,7 +459,7 @@ impl PerformancePage {
                     ("Encode and decode", palette.transcode),
                     ("Network", palette.network),
                     ("Frame buffering", palette.buffering),
-                    ("Outside BALVR", palette.outside_alvr),
+                    ("Outside BALVR", palette.outside_balvr),
                 ],
                 cx,
             ))

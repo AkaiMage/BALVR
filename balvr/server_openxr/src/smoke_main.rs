@@ -124,7 +124,7 @@ fn encoder_dll_path() -> String {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let deps = manifest.join("../../deps");
     let extra = [
-        deps.join("windows/libvpl/alvr_build/bin"),
+        deps.join("windows/libvpl/balvr_build/bin"),
         deps.join("pyrowave/install/bin"),
     ];
     let mut path = std::env::var("PATH").unwrap_or_default();

@@ -1,5 +1,5 @@
 // Encodes a grid of known RGB patches with the AMF H.264 encoder, using the color properties of
-// ALVR's VideoEncoderAMF (RGBA input converted inside the encoder, full range, BT.709 output
+// BALVR's VideoEncoderAMF (RGBA input converted inside the encoder, full range, BT.709 output
 // profile), so the YCbCr that AMF produces and the VUI it signals can be measured.
 //
 // Build (x64 MSVC developer prompt, from the repository root):
@@ -14,7 +14,7 @@
 // defaults to 1. "converter" converts RGBA to NV12 with an AMFVideoConverter set to full-range
 // BT.709 before the encoder; "shader" converts with the server's RgbToNv12 (run from the
 // repository root, it loads the compiled shaders from balvr/server_openvr/cpp/platform/win32).
-// Without either, the encoder converts, as ALVR did before RgbToNv12. With PATCH_SIZE 0,
+// Without either, the encoder converts, as BALVR did before RgbToNv12. With PATCH_SIZE 0,
 // PATCHES.bin is instead read as a sequence of 1024 x 1024 RGBA frames to encode.
 
 #include "RgbToNv12.h"
@@ -228,7 +228,7 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        // ALVR copies its frame into an AMF DX11 surface; do the same.
+        // BALVR copies its frame into an AMF DX11 surface; do the same.
         if ((res = surface->Convert(amf::AMF_MEMORY_DX11)) != AMF_OK)
             return Fail("Convert", res);
         if (useConverter) {

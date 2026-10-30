@@ -1,5 +1,5 @@
 use balvr_common::{
-    AlvrFoveatedEncodingParams, BodySkeleton, ConnectionState, DeviceMotion, LogSeverity, Pose,
+    BalvrFoveatedEncodingParams, BodySkeleton, ConnectionState, DeviceMotion, LogSeverity, Pose,
     ViewParams,
     anyhow::{Error, Result},
     glam::{Quat, UVec2, Vec2},
@@ -89,7 +89,7 @@ pub struct ClientNegotiatedStreamingConfig {
     pub view_resolution: UVec2,
     pub refresh_rate_hint: f32,
     pub game_audio_sample_rate: u32,
-    pub foveated_encoding: Option<AlvrFoveatedEncodingParams>,
+    pub foveated_encoding: Option<BalvrFoveatedEncodingParams>,
     pub encoding_gamma: f32,
     pub enable_hdr: bool,
     pub wired: bool,

@@ -69,7 +69,7 @@ node_modules
 # flatpak
 .flatpak*
 
-ALVR-Launcher
+BALVR-Launcher
 
 #allows adding CMake files for some IDEs to parse C++ files correctly
 CMakeLists.txt

@@ -221,10 +221,10 @@ fn create_speaker_stream(
 ) -> Result<(StreamRc, StreamListener<i16>), pipewire::Error> {
     let stream = StreamRc::new(
         pw_core.clone(),
-        "alvr-audio",
+        "balvr-audio",
         properties::properties! {
             *keys::NODE_NAME => "BALVR Audio",
-            *keys::MEDIA_NAME => "alvr-audio",
+            *keys::MEDIA_NAME => "balvr-audio",
             *keys::MEDIA_TYPE => "Audio",
             *keys::MEDIA_CATEGORY => "Capture",
             *keys::MEDIA_CLASS => "Audio/Sink",
@@ -272,10 +272,10 @@ fn create_mic_stream(
 ) -> Result<(StreamRc, StreamListener<f32>), pipewire::Error> {
     let stream = StreamRc::new(
         pw_core.clone(),
-        "alvr-mic",
+        "balvr-mic",
         properties::properties! {
             *keys::NODE_NAME => "BALVR Microphone",
-            *keys::MEDIA_NAME => "alvr-mic",
+            *keys::MEDIA_NAME => "balvr-mic",
             *keys::MEDIA_TYPE => "Audio",
             *keys::MEDIA_CATEGORY => "Playback",
             *keys::MEDIA_CLASS => "Audio/Source",

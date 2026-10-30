@@ -80,14 +80,14 @@ pub fn maybe_kill_steamvr() {
     }
 }
 
-fn unblock_alvr_driver() -> Result<()> {
+fn unblock_balvr_driver() -> Result<()> {
     if !cfg!(target_os = "linux") {
         return Ok(());
     }
 
     let path = balvr_server_io::steamvr_settings_file_path()?;
     let text = fs::read_to_string(&path).with_context(|| format!("Failed to read {path:?}"))?;
-    let new_text = unblock_alvr_driver_within_vrsettings(text.as_str())
+    let new_text = unblock_balvr_driver_within_vrsettings(text.as_str())
         .with_context(|| "Failed to rewrite .vrsettings.")?;
     fs::write(&path, new_text)
         .with_context(|| "Failed to write .vrsettings back after changing it.")?;
@@ -95,8 +95,8 @@ fn unblock_alvr_driver() -> Result<()> {
 }
 
 // Reads and writes back steamvr.vrsettings in order to
-// ensure the ALVR driver is not blocked (safe mode).
-fn unblock_alvr_driver_within_vrsettings(text: &str) -> Result<String> {
+// ensure the BALVR driver is not blocked (safe mode).
+fn unblock_balvr_driver_within_vrsettings(text: &str) -> Result<String> {
     let mut settings = serde_json::from_str::<serde_json::Value>(text)?;
     let values = settings
         .as_object_mut()
@@ -128,7 +128,7 @@ const MANUAL_RESOLUTION_KEY: &str = "supersampleManualOverride";
 const RESOLUTION_SCALE_KEY: &str = "supersampleScale";
 
 // SteamVR's Auto render resolution scales games' eye buffers from a GPU benchmark against the
-// recommended size, which ALVR sets to the emulated headset view. On an RX 5700 XT it picked 45%
+// recommended size, which BALVR sets to the emulated headset view. On an RX 5700 XT it picked 45%
 // (1992x1992 for a 3008 view), and the streamer then upscaled that into a 2560 stream. Auto becomes
 // Custom 100%, so games render the emulated view. A Custom choice, at any percentage, is the
 // user's and stays untouched. Drivers may not write these settings, so this edits the file while
@@ -172,9 +172,9 @@ pub struct Launcher {
 
 impl Launcher {
     pub fn launch_steamvr(&self) {
-        // SteamVR 2.x reports Hmd Not Found unless the ALVR OpenVR driver is registered.
+        // SteamVR 2.x reports Hmd Not Found unless the BALVR OpenVR driver is registered.
         // It does not render through an external OpenXR runtime. Stop the compositor so the
-        // driver is the only ALVR server, and leave ALVR registered as the OpenXR runtime
+        // driver is the only BALVR server, and leave BALVR registered as the OpenXR runtime
         // for games that should skip SteamVR.
         let layout = crate::get_filesystem_layout();
         crate::openxr_runtime::stop_compositor();
@@ -188,7 +188,7 @@ impl Launcher {
 
         // The ADB server might be left running because of an unclean termination of SteamVR.
         // Kill it unconditionally to ensure clean state, regardless of current connection mode.
-        // Note: this will also kill a system-wide ADB server not started by ALVR.
+        // Note: this will also kill a system-wide ADB server not started by BALVR.
         if let Some(path) = adb::get_adb_path(&crate::get_filesystem_layout()) {
             adb::kill_server(&path).ok();
         }
@@ -203,19 +203,19 @@ impl Launcher {
 
         let balvr_driver_dir = crate::get_filesystem_layout().openvr_driver_root_dir;
 
-        // Make sure to unregister any other ALVR driver because it would cause a socket conflict
-        let other_alvr_dirs = balvr_server_io::get_registered_drivers()
+        // Make sure to unregister any other BALVR driver because it would cause a socket conflict
+        let other_balvr_dirs = balvr_server_io::get_registered_drivers()
             .unwrap_or_default()
             .into_iter()
             .filter(|path| {
-                path.to_string_lossy().to_lowercase().contains("alvr") && *path != balvr_driver_dir
+                path.to_string_lossy().to_lowercase().contains("balvr") && *path != balvr_driver_dir
             })
             .collect::<Vec<_>>();
-        balvr_server_io::driver_registration(&other_alvr_dirs, false).ok();
+        balvr_server_io::driver_registration(&other_balvr_dirs, false).ok();
 
         balvr_server_io::driver_registration(&[balvr_driver_dir], true).ok();
 
-        if let Err(err) = unblock_alvr_driver() {
+        if let Err(err) = unblock_balvr_driver() {
             warn!("Failed to unblock BALVR driver: {:?}", err);
         }
 

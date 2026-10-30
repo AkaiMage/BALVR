@@ -71,10 +71,10 @@ You should also see some other permissions there `xdg-music:ro`, `xdg-pictures:r
 
 ## Install
 
-Download `com.valvesoftware.Steam.Utility.alvr.flatpak` file from one of the latest [nightly](https://github.com/alvr-org/ALVR-nightly/releases) that contains flatpak bundle and install like so:
+Download `com.valvesoftware.Steam.Utility.balvr.flatpak` file from one of the latest [nightly](https://github.com/alvr-org/ALVR-nightly/releases) that contains flatpak bundle and install like so:
 
 ```sh
-flatpak install --user com.valvesoftware.Steam.Utility.alvr.flatpak
+flatpak install --user com.valvesoftware.Steam.Utility.balvr.flatpak
 ```
 
 ## Notes
@@ -86,17 +86,17 @@ It's recommended that user sets up an xdg shortcut - but the launcher can also b
 flatpak run --command=balvr_launcher com.valvesoftware.Steam
 ```
 
-An icon and desktop file named `com.valvesoftware.Steam.Utility.alvr.desktop` is supplied within the `balvr/xtask/flatpak` directory. Move this to where other desktop files are located on your system in order to run the dashboard without the terminal.
+An icon and desktop file named `com.valvesoftware.Steam.Utility.balvr.desktop` is supplied within the `balvr/xtask/flatpak` directory. Move this to where other desktop files are located on your system in order to run the dashboard without the terminal.
 
 ```sh
 # systemwide shortcut
-# sudo cp com.valvesoftware.Steam.Utility.alvr.desktop /var/lib/flatpak/exports/share/applications/ 
+# sudo cp com.valvesoftware.Steam.Utility.balvr.desktop /var/lib/flatpak/exports/share/applications/ 
 
 # users local folder
-cp com.valvesoftware.Steam.Utility.alvr.desktop $HOME/.local/share/flatpak/exports/share/applications/
+cp com.valvesoftware.Steam.Utility.balvr.desktop $HOME/.local/share/flatpak/exports/share/applications/
 
 # install icon as well
-xdg-icon-resource install --size 256 balvr_icon.png application-alvr-launcher
+xdg-icon-resource install --size 256 balvr_icon.png application-balvr-launcher
 ```
 
 The shortcut may not appear until desktop session is refreshed (e.g. log off then back on)
@@ -108,7 +108,7 @@ Convenience script is provided in git: run_with_adb_keys.sh
 It's likely one the keys are exposed to the flatpak in the default location it will work without needing more changes.
 ```
 export ADB_VENDOR_KEYS=~/.android/adbkey.pub
-flatpak override --user --filesystem=~/.android com.valvesoftware.Steam.Utility.alvr
+flatpak override --user --filesystem=~/.android com.valvesoftware.Steam.Utility.balvr
 flatpak run --env=ADB_VENDOR_KEYS=$ADB_VENDOR_KEYS --command=balvr_launcher com.valvesoftware.Steam
 ```
 

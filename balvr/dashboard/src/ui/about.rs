@@ -1,5 +1,5 @@
 use super::{models::Models, widgets};
-use balvr_common::ALVR_VERSION;
+use balvr_common::BALVR_VERSION;
 use gpui_kit::{
     Context, FontWeight, IntoElement, ParentElement, Render, Styled, Window,
     assets::IconName,
@@ -66,7 +66,7 @@ impl Render for AboutPage {
                             div()
                                 .text_2xl()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(format!("BALVR streamer v{}", *ALVR_VERSION)),
+                                .child(format!("BALVR streamer v{}", *BALVR_VERSION)),
                         )
                         .child(widgets::caption(
                             "Stream VR games from your PC to your headset",

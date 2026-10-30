@@ -277,7 +277,7 @@ void Hmd::AdvertiseRefreshRate() {
 
 #if !defined(_WIN32) && !defined(__APPLE__)
     // One frame period. A streamed display has no measured panel latency to
-    // put here. ALVR compensates streaming latency in its own tracking path,
+    // put here. BALVR compensates streaming latency in its own tracking path,
     // so link latency deliberately is not folded in.
     vr_properties->SetFloatProperty(
         this->prop_container, vr::Prop_SecondsFromVsyncToPhotons_Float, 1.0f / refreshRate

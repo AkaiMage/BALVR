@@ -125,7 +125,7 @@ void log_queue_caps(VkPhysicalDevice physical, const VkQueueFamilyProperties* fa
     }
     __android_log_print(
         ANDROID_LOG_INFO,
-        "alvr",
+        "balvr",
         "PyroWave Vulkan priority extensions: KHR %d, EXT %d",
         khr_priority ? 1 : 0,
         ext_priority ? 1 : 0
@@ -133,7 +133,7 @@ void log_queue_caps(VkPhysicalDevice physical, const VkQueueFamilyProperties* fa
     for (uint32_t index = 0; index < family_count; ++index) {
         __android_log_print(
             ANDROID_LOG_INFO,
-            "alvr",
+            "balvr",
             "PyroWave queue family %u flags 0x%x count %u timestamp bits %u%s",
             index,
             families[index].queueFlags,
@@ -148,7 +148,7 @@ void set_error(char* error, size_t error_len, const char* message) {
     if (error && error_len > 0) {
         std::snprintf(error, error_len, "%s", message);
     }
-    __android_log_print(ANDROID_LOG_ERROR, "alvr", "PyroWave GPU: %s", message);
+    __android_log_print(ANDROID_LOG_ERROR, "balvr", "PyroWave GPU: %s", message);
 }
 
 uint32_t memory_type(VkPhysicalDevice physical, uint32_t bits, VkMemoryPropertyFlags wanted) {
@@ -1087,7 +1087,7 @@ void pyro_gpu_destroy(void* opaque) {
         if (result != VK_SUCCESS) {
             __android_log_print(
                 ANDROID_LOG_ERROR,
-                "alvr",
+                "balvr",
                 "PyroWave decode fence did not signal; leaking the Vulkan device so rendering can continue"
             );
             return;
@@ -1242,7 +1242,7 @@ void* pyro_gpu_create(
     bool prefers_fragment = pyrowave_decoder_device_prefers_fragment_path(gpu->pyro);
     __android_log_print(
         ANDROID_LOG_INFO,
-        "alvr",
+        "balvr",
         "PyroWave device prefers fragment path: %d",
         prefers_fragment ? 1 : 0
     );
@@ -1257,14 +1257,14 @@ void* pyro_gpu_create(
         assembled = true;
         __android_log_print(
             ANDROID_LOG_INFO,
-            "alvr",
+            "balvr",
             "PyroWave decode queue: async compute family %u",
             compute_family
         );
     } else if (compute_family != UINT32_MAX) {
         __android_log_print(
             ANDROID_LOG_WARN,
-            "alvr",
+            "balvr",
             "PyroWave async compute setup failed (%s); using the fragment path",
             error && error[0] ? error : "unknown"
         );
@@ -1298,7 +1298,7 @@ void* pyro_gpu_create(
         }
         __android_log_print(
             ANDROID_LOG_INFO,
-            "alvr",
+            "balvr",
             "PyroWave decode queue: fragment graphics family %u, phase gate off",
             graphics_family
         );
@@ -1344,7 +1344,7 @@ void* pyro_gpu_create(
 
     __android_log_print(
         ANDROID_LOG_INFO,
-        "alvr",
+        "balvr",
         "PyroWave GPU decoder ready: %dx%d %s, %s path, family %u, phase gate off, queue priority %d, fused color %d, synchronization2 %d",
         width,
         height,
@@ -1499,7 +1499,7 @@ int pyro_gpu_decode(
         double frames = gpu->acc_frames;
         __android_log_print(
             ANDROID_LOG_INFO,
-            "alvr",
+            "balvr",
             "PyroWave decode split: push %.2f ms, record %.2f ms, submit %.2f ms, fence %.2f ms, wavelet %.2f ms, color %.2f ms",
             gpu->acc_push_ms / frames,
             gpu->acc_record_ms / frames,

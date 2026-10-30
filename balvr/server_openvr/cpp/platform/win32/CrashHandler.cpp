@@ -1,6 +1,6 @@
-#include "../../alvr_server/bindings.h"
+#include "../../balvr_server/bindings.h"
 
-#include "../../alvr_server/Logger.h"
+#include "../../balvr_server/Logger.h"
 #include "../../shared/backward.hpp"
 #include <ostream>
 #include <windows.h>

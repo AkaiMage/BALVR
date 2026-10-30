@@ -1,5 +1,5 @@
 use balvr_common::{
-    AlvrFoveatedEncodingParams, ViewParams,
+    BalvrFoveatedEncodingParams, ViewParams,
     glam::{Quat, UVec2, Vec2, Vec3},
 };
 use balvr_server_core::align_foveation_center_shift;
@@ -16,7 +16,7 @@ const CENTER_BOUNDARY_EPSILON: f32 = 1e-5;
 
 pub struct EyeTrackedFoveation {
     pub view_params: Option<[ViewParams; 2]>,
-    params: AlvrFoveatedEncodingParams,
+    params: BalvrFoveatedEncodingParams,
     // Total non-central extent on each axis, in pixels (both edges combined).
     edge_size: Vec2,
     last_update_timestamp: Option<Duration>,
@@ -26,7 +26,7 @@ pub struct EyeTrackedFoveation {
 }
 
 impl EyeTrackedFoveation {
-    pub fn new(params: AlvrFoveatedEncodingParams, view_resolution: UVec2) -> Self {
+    pub fn new(params: BalvrFoveatedEncodingParams, view_resolution: UVec2) -> Self {
         let resolution = view_resolution.as_vec2();
 
         Self {

@@ -1,9 +1,9 @@
 #include "VideoEncoderNVENC.h"
 #include "NvCodecUtils.h"
 
-#include "alvr_server/Logger.h"
-#include "alvr_server/Utils.h"
-#include "alvr_server/bindings.h"
+#include "balvr_server/Logger.h"
+#include "balvr_server/Utils.h"
+#include "balvr_server/bindings.h"
 
 VideoEncoderNVENC::VideoEncoderNVENC(std::shared_ptr<CD3DRender> pD3DRender, int width, int height)
     : m_pD3DRender(pD3DRender)
@@ -134,7 +134,7 @@ void VideoEncoderNVENC::Transmit(
 
         // NVENC's AV1 encoding includes a bunch of IVF wrapping,
         // so we need to strip it down to just the OBUs
-        if (m_codec == ALVR_CODEC_AV1) {
+        if (m_codec == BALVR_CODEC_AV1) {
             const uint8_t ivf_magic[4] = { 0x44, 0x4B, 0x49, 0x46 };
             if (len >= 4 && !memcmp(buf, ivf_magic, 4)) {
                 buf += 32;
@@ -170,13 +170,13 @@ void VideoEncoderNVENC::FillEncodeConfig(
 
     GUID encoderGUID;
     switch (m_codec) {
-    case ALVR_CODEC_H264:
+    case BALVR_CODEC_H264:
         encoderGUID = NV_ENC_CODEC_H264_GUID;
         break;
-    case ALVR_CODEC_HEVC:
+    case BALVR_CODEC_HEVC:
         encoderGUID = NV_ENC_CODEC_HEVC_GUID;
         break;
-    case ALVR_CODEC_AV1:
+    case BALVR_CODEC_AV1:
         encoderGUID = NV_ENC_CODEC_AV1_GUID;
         break;
     }
@@ -241,7 +241,7 @@ void VideoEncoderNVENC::FillEncodeConfig(
     }
 
     switch (m_codec) {
-    case ALVR_CODEC_H264: {
+    case BALVR_CODEC_H264: {
         auto& config = encodeConfig.encodeCodecConfig.h264Config;
         config.repeatSPSPPS = 1;
         config.enableIntraRefresh = Settings_Instance()->m_nvencEnableIntraRefresh;
@@ -254,10 +254,10 @@ void VideoEncoderNVENC::FillEncodeConfig(
         }
 
         switch (Settings_Instance()->m_entropyCoding) {
-        case ALVR_CABAC:
+        case BALVR_CABAC:
             config.entropyCodingMode = NV_ENC_H264_ENTROPY_CODING_MODE_CABAC;
             break;
-        case ALVR_CAVLC:
+        case BALVR_CAVLC:
             config.entropyCodingMode = NV_ENC_H264_ENTROPY_CODING_MODE_CAVLC;
             break;
         }
@@ -266,7 +266,7 @@ void VideoEncoderNVENC::FillEncodeConfig(
         config.idrPeriod = gopLength;
 
         if (Settings_Instance()->m_fillerData) {
-            config.enableFillerDataInsertion = Settings_Instance()->m_rateControlMode == ALVR_CBR;
+            config.enableFillerDataInsertion = Settings_Instance()->m_rateControlMode == BALVR_CBR;
         }
 
         config.h264VUIParameters.videoSignalTypePresentFlag = 1;
@@ -285,7 +285,7 @@ void VideoEncoderNVENC::FillEncodeConfig(
             config.h264VUIParameters.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
         }
     } break;
-    case ALVR_CODEC_HEVC: {
+    case BALVR_CODEC_HEVC: {
         auto& config = encodeConfig.encodeCodecConfig.hevcConfig;
         config.repeatSPSPPS = 1;
         config.enableIntraRefresh = Settings_Instance()->m_nvencEnableIntraRefresh;
@@ -305,7 +305,7 @@ void VideoEncoderNVENC::FillEncodeConfig(
         }
 
         if (Settings_Instance()->m_fillerData) {
-            config.enableFillerDataInsertion = Settings_Instance()->m_rateControlMode == ALVR_CBR;
+            config.enableFillerDataInsertion = Settings_Instance()->m_rateControlMode == BALVR_CBR;
         }
 
         config.hevcVUIParameters.videoSignalTypePresentFlag = 1;
@@ -324,7 +324,7 @@ void VideoEncoderNVENC::FillEncodeConfig(
             config.hevcVUIParameters.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
         }
     } break;
-    case ALVR_CODEC_AV1: {
+    case BALVR_CODEC_AV1: {
         auto& config = encodeConfig.encodeCodecConfig.av1Config;
         config.repeatSeqHdr = 1;
         config.enableIntraRefresh = Settings_Instance()->m_nvencEnableIntraRefresh;
@@ -344,7 +344,7 @@ void VideoEncoderNVENC::FillEncodeConfig(
         }
 
         if (Settings_Instance()->m_fillerData) {
-            config.enableBitstreamPadding = Settings_Instance()->m_rateControlMode == ALVR_CBR;
+            config.enableBitstreamPadding = Settings_Instance()->m_rateControlMode == BALVR_CBR;
         }
 
         config.chromaFormatIDC = 1; // 4:2:0, 4:4:4 currently not supported
@@ -371,10 +371,10 @@ void VideoEncoderNVENC::FillEncodeConfig(
     }
 
     switch (Settings_Instance()->m_rateControlMode) {
-    case ALVR_CBR:
+    case BALVR_CBR:
         encodeConfig.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
         break;
-    case ALVR_VBR:
+    case BALVR_VBR:
         encodeConfig.rcParams.rateControlMode = NV_ENC_PARAMS_RC_VBR;
         break;
     }

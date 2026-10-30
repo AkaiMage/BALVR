@@ -8,12 +8,12 @@
 #include "EncodePipeline.h"
 #include "Renderer.hpp"
 
-#include "alvr_server/IDRScheduler.h"
-#include "alvr_server/Settings.h"
-#include "alvr_server/bindings.h"
+#include "balvr_server/IDRScheduler.h"
+#include "balvr_server/Settings.h"
+#include "balvr_server/bindings.h"
 #include <unistd.h>
 
-namespace alvr {
+namespace balvr {
 
 // TODO: Move to source file
 template <typename... T>
@@ -272,7 +272,7 @@ public:
         encoder->SetParams(GetDynamicEncoderParams());
         encoder->PushFrame(0, idrScheduler.CheckIDRInsertion());
 
-        alvr::FramePacket framePacket;
+        balvr::FramePacket framePacket;
         if (!encoder->GetEncoded(framePacket)) {
             assert(false);
         }

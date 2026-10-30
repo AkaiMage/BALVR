@@ -1,5 +1,5 @@
 #pragma once
-#include "alvr_server/bindings.h"
+#include "balvr_server/bindings.h"
 #include <cstdint>
 #include <memory>
 
@@ -10,7 +10,7 @@ extern "C" struct AVPacket;
 
 class Renderer;
 
-namespace alvr {
+namespace balvr {
 
 class VkFrame;
 class VkFrameCtx;
@@ -39,7 +39,7 @@ public:
 
     virtual void SetParams(FfiDynamicEncoderParams params);
     static std::unique_ptr<EncodePipeline> Create(
-        alvr::VkContext& vk_ctx,
+        balvr::VkContext& vk_ctx,
         std::string devicePath,
         VkFrame& input_frame,
         /* VkFrameCtx &vk_frame_ctx,  */ uint32_t width,

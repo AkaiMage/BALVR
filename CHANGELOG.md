@@ -7,7 +7,7 @@
 * About links to this fork on GitHub. Discord, upstream releases, and Open Collective are removed.
 * The product name is BALVR. Window titles, the headset app label, and the Windows dashboard executable use that name.
 * Fresh installs use the BALVR package id, SteamVR driver name, and discovery service. An existing ALVR install will not update in place.
-* The source tree is `balvr/`, and the Rust crates are `balvr_*`.
+* The source tree, crate names, C++ symbols, and install paths are `balvr`.
 
 ## v20.11.0
 
@@ -104,7 +104,7 @@
 
 * Add tongue tracking for Quest Pro (by @zarik5)
   * This is a breaking change in the protocol, but only affects Quest Pro users.
-  * Only VRCFT ALVR module v1.2.0 and up is supported
+  * Only VRCFT BALVR module v1.2.0 and up is supported
 * Add Quest 3 emulation mode + icons for SteamVR HUD (by @Goodguy140 #1926)
 * Add Type of Service (ToS) socket settings, tested only on Linux (by @Vixea #1946)
 * Add software decoding option and fallback (by @20kdc #1933)
@@ -177,7 +177,7 @@
 
 * Add Flatpak build (by @CharlieQLe #1683 #1724 #1735 #1742, @Meister1593 #1769)
 * Finish VRCFaceTracking support (by @zarik5)
-  * You can download the ALVR Module from the VRCFaceTracking app itself.
+  * You can download the BALVR Module from the VRCFaceTracking app itself.
   * Only supports the Quest Pro at the moment.
 * New more performant sockets implementation (by @zarik5)
   * Zero copy + zero allocations, and provides better packet prioritization.
@@ -237,7 +237,7 @@
 
 ### v19.1.1 (2023-03-03)
 
-* Relax discovery protocol for future ALVR versions
+* Relax discovery protocol for future BALVR versions
 
 ## v19.1.0 (2023-02-14)
 

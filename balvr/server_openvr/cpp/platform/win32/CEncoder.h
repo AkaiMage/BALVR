@@ -9,7 +9,7 @@
 #include "VideoEncoderNVENC.h"
 #include "VideoEncoderVPL.h"
 #include "VideoEncoderPyrowave.h"
-#include "alvr_server/Utils.h"
+#include "balvr_server/Utils.h"
 #include <d3d11.h>
 #include <d3d11_1.h>
 #include <map>
@@ -19,10 +19,10 @@
 #include <wincodec.h>
 #include <wincodecsdk.h>
 #include <wrl.h>
-#ifdef ALVR_GPL
+#ifdef BALVR_GPL
 #include "VideoEncoderSW.h"
 #endif
-#include "alvr_server/IDRScheduler.h"
+#include "balvr_server/IDRScheduler.h"
 
 using Microsoft::WRL::ComPtr;
 

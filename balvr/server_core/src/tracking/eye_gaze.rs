@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const GAZE_ADDRESS: &str = "/alvr/eye/combined/v1";
+const GAZE_ADDRESS: &str = "/balvr/eye/combined/v1";
 const MAX_SAMPLE_AGE: Duration = Duration::from_millis(100);
 const SEQUENCE_RESET_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_DATAGRAM_SIZE: usize = 256;

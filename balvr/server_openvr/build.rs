@@ -20,7 +20,7 @@ fn get_ffmpeg_path(platform_name: &str) -> PathBuf {
         .join("ffmpeg");
 
     if platform_name == "linux" {
-        ffmpeg_path.join("alvr_build")
+        ffmpeg_path.join("balvr_build")
     } else {
         ffmpeg_path
     }
@@ -28,7 +28,7 @@ fn get_ffmpeg_path(platform_name: &str) -> PathBuf {
 
 #[cfg(all(target_os = "linux", feature = "gpl"))]
 fn get_linux_x264_path() -> PathBuf {
-    balvr_filesystem::deps_dir().join("linux/x264/alvr_build")
+    balvr_filesystem::deps_dir().join("linux/x264/balvr_build")
 }
 
 fn main() {
@@ -91,7 +91,7 @@ fn main() {
     }
 
     #[cfg(debug_assertions)]
-    build.define("ALVR_DEBUG_LOG", None);
+    build.define("BALVR_DEBUG_LOG", None);
 
     let gpl_or_linux = cfg!(feature = "gpl") || platform_name == "linux";
 
@@ -118,10 +118,10 @@ fn main() {
     }
 
     #[cfg(feature = "gpl")]
-    build.define("ALVR_GPL", None);
+    build.define("BALVR_GPL", None);
 
     if platform_name == "windows" {
-        let vpl_path = balvr_filesystem::deps_dir().join("windows/libvpl/alvr_build");
+        let vpl_path = balvr_filesystem::deps_dir().join("windows/libvpl/balvr_build");
         let vpl_include_path = vpl_path.join("include");
         let vpl_lib_path = vpl_path.join("lib");
 
@@ -262,7 +262,7 @@ fn main() {
 
     bindgen::builder()
         .clang_arg("-xc++")
-        .header("cpp/alvr_server/bindings.h")
+        .header("cpp/balvr_server/bindings.h")
         .derive_default(true)
         .generate()
         .unwrap()

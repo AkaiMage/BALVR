@@ -1,10 +1,10 @@
 #pragma once
 #include "CEncoder.h"
-#include "alvr_server/PoseHistory.h"
-#include "alvr_server/Utils.h"
-#include "alvr_server/openvr_driver_wrap.h"
+#include "balvr_server/PoseHistory.h"
+#include "balvr_server/Utils.h"
+#include "balvr_server/openvr_driver_wrap.h"
 
-#include "alvr_server/bindings.h"
+#include "balvr_server/bindings.h"
 
 #include <mutex>
 

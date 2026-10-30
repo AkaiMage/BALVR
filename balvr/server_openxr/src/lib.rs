@@ -1,4 +1,4 @@
-//! ALVR OpenXR runtime. Games load this DLL. The OpenVR driver owns the headset session.
+//! BALVR OpenXR runtime. Games load this DLL. The OpenVR driver owns the headset session.
 
 #[cfg(windows)]
 mod d3d11;

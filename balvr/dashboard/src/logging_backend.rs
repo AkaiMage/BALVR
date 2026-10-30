@@ -25,7 +25,7 @@ pub fn init_logging(event_sender: mpsc::Sender<PolledEvent>) {
             let content = format!("{}", record.args());
             // GPUI probes the DXGI debug layer on startup. Without the SDK that
             // probe logs an empty-target error and a directx_devices warning.
-            // Neither is an ALVR failure, and the error otherwise pops a toast.
+            // Neither is a BALVR failure, and the error otherwise pops a toast.
             let dxgi_debug_probe = content.contains("0x887A002D")
                 || record
                     .module_path()

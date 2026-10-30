@@ -114,7 +114,7 @@ static HANDS: LazyLock<Mutex<Hands>> = LazyLock::new(|| {
 pub fn run() {
     // Held for the life of this process so a game cannot start a second compositor.
     unsafe {
-        let name: Vec<u16> = "Local\\ALVROpenXRCompositorAlive\0"
+        let name: Vec<u16> = "Local\\BALVROpenXRCompositorAlive\0"
             .encode_utf16()
             .collect();
         if let Ok(handle) = CreateMutexW(None, true, PCWSTR(name.as_ptr())) {
@@ -204,7 +204,7 @@ struct EncoderKey {
     decoder_high_tier: bool,
     decoder_max_bitrate: u64,
     // FFR copies these when it starts. The client unwarps with the newly negotiated ones.
-    foveated: Option<balvr_common::AlvrFoveatedEncodingParams>,
+    foveated: Option<balvr_common::BalvrFoveatedEncodingParams>,
 }
 
 static STARTED_ENCODER: Mutex<Option<EncoderKey>> = Mutex::new(None);

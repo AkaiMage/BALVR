@@ -1,5 +1,5 @@
 use balvr_common::{
-    ALVR_VERSION, DebugGroupsConfig, DebugGroupsConfigDefault, LogSeverity, LogSeverityDefault,
+    BALVR_VERSION, DebugGroupsConfig, DebugGroupsConfigDefault, LogSeverity, LogSeverityDefault,
     LogSeverityDefaultVariant,
 };
 use balvr_system_info::{ClientFlavor, ClientFlavorDefault, ClientFlavorDefaultVariant};
@@ -210,7 +210,7 @@ pub enum AmfRateControlMethod {
     HighQualityCbr = 7,
 }
 
-/// -1 leaves the driver or ALVR default. 0 is off, 1 is on.
+/// -1 leaves the driver or BALVR default. 0 is off, 1 is on.
 #[repr(i32)]
 #[derive(SettingsSchema, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AmfToggle {
@@ -376,7 +376,7 @@ pub struct AmfEncoderOptions {
     pub qvbr_quality_level: i64,
     #[schema(strings(
         display_name = "VBV buffer (hundredths of a frame)",
-        help = "How many hundredths of a frame of bitrate to allow in the VBV buffer. 110 is 1.10 frames. -1 keeps ALVR's formula (1.10 frames, or 1.20 for AV1 at startup)."
+        help = "How many hundredths of a frame of bitrate to allow in the VBV buffer. 110 is 1.10 frames. -1 keeps BALVR's formula (1.10 frames, or 1.20 for AV1 at startup)."
     ))]
     #[schema(flag = "stream-restart")]
     pub vbv_buffer_hundredths: i64,
@@ -442,13 +442,13 @@ pub struct AmfEncoderOptions {
     pub max_au_size: i64,
     #[schema(strings(
         display_name = "GOP size",
-        help = "Distance between automatic keyframes. 0 keeps a single keyframe at the start, which is ALVR's behavior when this is -1. H.264 uses this as the IDR period."
+        help = "Distance between automatic keyframes. 0 keeps a single keyframe at the start, which is BALVR's behavior when this is -1. H.264 uses this as the IDR period."
     ))]
     #[schema(flag = "stream-restart")]
     pub gop_size: i64,
     #[schema(strings(
         display_name = "HEVC GOPs per IDR",
-        help = "How many GOPs to encode before inserting an IDR. 0 disables periodic IDRs. -1 keeps ALVR's default of 0."
+        help = "How many GOPs to encode before inserting an IDR. 0 disables periodic IDRs. -1 keeps BALVR's default of 0."
     ))]
     #[schema(flag = "stream-restart")]
     pub hevc_gops_per_idr: i64,
@@ -460,7 +460,7 @@ pub struct AmfEncoderOptions {
     pub intra_period: i64,
     #[schema(strings(
         display_name = "Max reference frames",
-        help = "-1 keeps ALVR's default of 0. Raising this can improve quality and increase latency."
+        help = "-1 keeps BALVR's default of 0. Raising this can improve quality and increase latency."
     ))]
     #[schema(flag = "stream-restart")]
     pub max_ref_frames: i64,
@@ -490,7 +490,7 @@ pub struct AmfEncoderOptions {
     pub header_insertion_mode: AmfHeaderInsertion,
     #[schema(strings(
         display_name = "B-frame pattern",
-        help = "H.264 and AV1 B-frame count. -1 keeps ALVR's default of 0. B frames add latency and many headsets decode them poorly."
+        help = "H.264 and AV1 B-frame count. -1 keeps BALVR's default of 0. B frames add latency and many headsets decode them poorly."
     ))]
     #[schema(flag = "stream-restart")]
     pub b_pic_pattern: i64,
@@ -833,7 +833,7 @@ Does not work with the "Reduce color banding" option, requires enabling "Use pre
     pub hevc_plus_mbps: i64,
     #[schema(strings(
         display_name = "Usage",
-        help = "Baseline encoder preset. Ultra low latency matches ALVR's previous behavior. Options below still override the preset."
+        help = "Baseline encoder preset. Ultra low latency matches BALVR's previous behavior. Options below still override the preset."
     ))]
     #[schema(flag = "stream-restart")]
     pub usage: AmfUsage,
@@ -851,7 +851,7 @@ Does not work with the "Reduce color banding" option, requires enabling "Use pre
     pub rate_control_method: AmfRateControlMethod,
     #[schema(strings(
         display_name = "Encoder options",
-        help = "Static AMF encoder overrides. Numeric values are ignored when set to -1, which keeps ALVR's current behavior or the driver default. On/off options use Default, Off, and On."
+        help = "Static AMF encoder overrides. Numeric values are ignored when set to -1, which keeps BALVR's current behavior or the driver default. On/off options use Default, Off, and On."
     ))]
     #[schema(flag = "stream-restart")]
     pub encoder: AmfEncoderOptions,
@@ -1593,7 +1593,7 @@ pub enum MicrophoneDevicesConfig {
     #[schema(strings(display_name = "VoiceMeeter VAIO3"))]
     VoiceMeeterVaio3,
     Custom {
-        #[schema(strings(help = "This device is used by ALVR to output microphone audio"))]
+        #[schema(strings(help = "This device is used by BALVR to output microphone audio"))]
         sink: CustomAudioDeviceConfig,
         #[schema(strings(help = "This device is set in SteamVR as the default microphone"))]
         source: CustomAudioDeviceConfig,
@@ -2178,12 +2178,12 @@ TCP: Slower than UDP, but more stable. Pick this if you experience video or audi
     pub client_discovery: Switch<DiscoveryConfig>,
 
     #[schema(strings(
-        help = r#"Which release type of client should ALVR look for when establishing a wired connection."#
+        help = r#"Which release type of client should BALVR look for when establishing a wired connection."#
     ))]
     pub wired_client_type: ClientFlavor,
 
     #[schema(strings(
-        help = r#"Wether ALVR should try to automatically launch the client when establishing a wired connection."#
+        help = r#"Wether BALVR should try to automatically launch the client when establishing a wired connection."#
     ))]
     pub wired_client_autolaunch: Switch<WiredClientAutoLaunchConfig>,
 
@@ -2218,7 +2218,7 @@ TCP: Slower than UDP, but more stable. Pick this if you experience video or audi
 
     #[schema(strings(
         display_name = "Allow untrusted HTTP",
-        help = "Allow cross-origin browser requests to control ALVR settings remotely."
+        help = "Allow cross-origin browser requests to control BALVR settings remotely."
     ))]
     pub allow_untrusted_http: bool,
 
@@ -2226,7 +2226,7 @@ TCP: Slower than UDP, but more stable. Pick this if you experience video or audi
     #[schema(strings(
         display_name = "Allow remote dashboard access",
         help = "Serve the dashboard on all network interfaces instead of localhost only. \
-                Anyone who can reach this machine can then control ALVR, as the web server \
+                Anyone who can reach this machine can then control BALVR, as the web server \
                 has no authentication."
     ))]
     pub allow_remote_dashboard: bool,
@@ -2298,7 +2298,7 @@ pub struct RawEventsConfig {
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
 pub struct LoggingConfig {
-    #[schema(strings(help = "Notification tips teach you how to use ALVR"))]
+    #[schema(strings(help = "Notification tips teach you how to use BALVR"))]
     pub show_notification_tip: bool,
 
     #[schema(strings(help = "This applies only to certain error or warning messages."))]
@@ -2334,7 +2334,7 @@ pub struct LoggingConfig {
 pub struct SteamvrLauncher {
     #[schema(strings(
         display_name = "Open and close SteamVR automatically",
-        help = "Launches SteamVR automatically when the ALVR dashboard is opened, and closes it when the dashboard is closed."
+        help = "Launches SteamVR automatically when the BALVR dashboard is opened, and closes it when the dashboard is closed."
     ))]
     pub open_close_steamvr_with_dashboard: bool,
 
@@ -2990,7 +2990,7 @@ pub fn session_settings_default() -> SettingsDefault {
                     },
                     emulation_mode: ControllersEmulationModeDefault {
                         Custom: ControllersEmulationModeCustomDefault {
-                            serial_number: "ALVR Controller".into(),
+                            serial_number: "BALVR Controller".into(),
                             button_set: VectorDefault {
                                 gui_collapsed: false,
                                 element: "/user/hand/left/input/a/click".into(),
@@ -3204,7 +3204,7 @@ pub fn session_settings_default() -> SettingsDefault {
             new_version_popup: SwitchDefault {
                 enabled: balvr_common::is_stable(),
                 content: NewVersionPopupConfigDefault {
-                    hide_while_version: ALVR_VERSION.to_string(),
+                    hide_while_version: BALVR_VERSION.to_string(),
                 },
             },
         },

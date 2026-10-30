@@ -12,20 +12,20 @@ firewalld_cfg() {
     # Iterate around each active zone
     for zone in $(firewall-cmd --get-active-zones | grep -P --only-matching '^[\w/-]+'); do
         if [ "${1}" == 'add' ]; then
-            # If running or permanent alvr service is missing, add it
-            if ! firewall-cmd --zone="${zone}" --list-services | grep 'alvr' >/dev/null 2>&1; then
-                firewall-cmd --zone="${zone}" --add-service='alvr'
+            # If running or permanent balvr service is missing, add it
+            if ! firewall-cmd --zone="${zone}" --list-services | grep 'balvr' >/dev/null 2>&1; then
+                firewall-cmd --zone="${zone}" --add-service='balvr'
             fi
-            if ! firewall-cmd --zone="${zone}" --list-services --permanent | grep 'alvr' >/dev/null 2>&1; then
-                firewall-cmd --zone="${zone}" --add-service='alvr' --permanent
+            if ! firewall-cmd --zone="${zone}" --list-services --permanent | grep 'balvr' >/dev/null 2>&1; then
+                firewall-cmd --zone="${zone}" --add-service='balvr' --permanent
             fi
         elif [ "${1}" == 'remove' ]; then
-            # If running or persistent alvr service exists, remove it
-            if firewall-cmd --zone="${zone}" --list-services | grep 'alvr' >/dev/null 2>&1; then
-                firewall-cmd --zone="${zone}" --remove-service='alvr'
+            # If running or persistent balvr service exists, remove it
+            if firewall-cmd --zone="${zone}" --list-services | grep 'balvr' >/dev/null 2>&1; then
+                firewall-cmd --zone="${zone}" --remove-service='balvr'
             fi
-            if firewall-cmd --zone="${zone}" --list-services --permanent | grep 'alvr' >/dev/null 2>&1; then
-                firewall-cmd --zone="${zone}" --remove-service='alvr' --permanent
+            if firewall-cmd --zone="${zone}" --list-services --permanent | grep 'balvr' >/dev/null 2>&1; then
+                firewall-cmd --zone="${zone}" --remove-service='balvr' --permanent
             fi
         else
             exit 2
@@ -37,10 +37,10 @@ ufw_cfg() {
     # Try and install the application file
     if ! ufw app info 'balvr'; then
         # Pull application file from local build first if the script lives inside it
-        if [ -f "$(dirname "$(realpath "${0}")")/ufw-alvr" ]; then
-            cp "$(dirname "$(realpath "${0}")")/ufw-alvr" '/etc/ufw/applications.d/'
-        elif [ -f '/usr/share/balvr/ufw-alvr' ]; then
-            cp '/usr/share/balvr/ufw-alvr' '/etc/ufw/applications.d/'
+        if [ -f "$(dirname "$(realpath "${0}")")/ufw-balvr" ]; then
+            cp "$(dirname "$(realpath "${0}")")/ufw-balvr" '/etc/ufw/applications.d/'
+        elif [ -f '/usr/share/balvr/ufw-balvr' ]; then
+            cp '/usr/share/balvr/ufw-balvr' '/etc/ufw/applications.d/'
         else
             exit 3
         fi

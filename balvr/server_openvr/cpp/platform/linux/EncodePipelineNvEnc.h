@@ -10,7 +10,7 @@ extern "C" struct AVBufferRef;
 extern "C" struct AVCodecContext;
 extern "C" struct AVFrame;
 
-namespace alvr {
+namespace balvr {
 
 class EncodePipelineNvEnc : public EncodePipeline {
 public:

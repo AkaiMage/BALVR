@@ -1,8 +1,8 @@
 #include "EncodePipelineVAAPI.h"
-#include "ALVR-common/packet_types.h"
+#include "BALVR-common/packet_types.h"
 #include "VkContext.hpp"
-#include "alvr_server/Logger.h"
-#include "alvr_server/bindings.h"
+#include "balvr_server/Logger.h"
+#include "balvr_server/bindings.h"
 #include "ffmpeg_helper.h"
 #include <chrono>
 
@@ -17,17 +17,17 @@ extern "C" {
 
 namespace {
 
-using alvr::Vendor;
+using balvr::Vendor;
 
-const char* encoder(ALVR_CODEC codec) {
+const char* encoder(BALVR_CODEC codec) {
     switch (codec) {
-    case ALVR_CODEC_H264:
+    case BALVR_CODEC_H264:
         return "h264_vaapi";
-    case ALVR_CODEC_HEVC:
+    case BALVR_CODEC_HEVC:
         return "hevc_vaapi";
-    case ALVR_CODEC_AV1:
+    case BALVR_CODEC_AV1:
         return "av1_vaapi";
-    case ALVR_CODEC_PYROWAVE:
+    case BALVR_CODEC_PYROWAVE:
         break;
     }
     throw std::runtime_error("invalid codec " + std::to_string(codec));
@@ -43,8 +43,8 @@ void set_hwframe_ctx(AVCodecContext* ctx, AVBufferRef* hw_device_ctx) {
     }
     frames_ctx = (AVHWFramesContext*)(hw_frames_ref->data);
     frames_ctx->format = AV_PIX_FMT_VAAPI;
-    frames_ctx->sw_format = (Settings_Instance()->m_codec == ALVR_CODEC_HEVC
-                             || Settings_Instance()->m_codec == ALVR_CODEC_AV1)
+    frames_ctx->sw_format = (Settings_Instance()->m_codec == BALVR_CODEC_HEVC
+                             || Settings_Instance()->m_codec == BALVR_CODEC_AV1)
             && Settings_Instance()->m_use10bitEncoder
         ? AV_PIX_FMT_P010
         : AV_PIX_FMT_NV12;
@@ -53,7 +53,7 @@ void set_hwframe_ctx(AVCodecContext* ctx, AVBufferRef* hw_device_ctx) {
     frames_ctx->initial_pool_size = 3;
     if ((err = av_hwframe_ctx_init(hw_frames_ref)) < 0) {
         av_buffer_unref(&hw_frames_ref);
-        throw alvr::AvException("Failed to initialize VAAPI frame context:", err);
+        throw balvr::AvException("Failed to initialize VAAPI frame context:", err);
     }
     ctx->hw_frames_ctx = av_buffer_ref(hw_frames_ref);
     if (!ctx->hw_frames_ctx)
@@ -64,7 +64,7 @@ void set_hwframe_ctx(AVCodecContext* ctx, AVBufferRef* hw_device_ctx) {
 
 // Map the vulkan frames to corresponding vaapi frames
 AVFrame*
-map_frame(AVBufferRef* hw_frames_ref, AVBufferRef* drm_device_ctx, alvr::VkFrame& input_frame) {
+map_frame(AVBufferRef* hw_frames_ref, AVBufferRef* drm_device_ctx, balvr::VkFrame& input_frame) {
     auto frames_ctx = (AVHWFramesContext*)(hw_frames_ref->data);
 
     AVFrame* mapped_frame = av_frame_alloc();
@@ -84,7 +84,7 @@ map_frame(AVBufferRef* hw_frames_ref, AVBufferRef* drm_device_ctx, alvr::VkFrame
     int err;
     if ((err = av_hwframe_ctx_init(drm_frames_ref)) < 0) {
         av_buffer_unref(&drm_frames_ref);
-        throw alvr::AvException("Failed to initialize DRM frame context:", err);
+        throw balvr::AvException("Failed to initialize DRM frame context:", err);
     }
 
     AVFrame* vk_frame = av_frame_alloc();
@@ -103,18 +103,18 @@ map_frame(AVBufferRef* hw_frames_ref, AVBufferRef* drm_device_ctx, alvr::VkFrame
 }
 
 // Import VA surface
-AVFrame* import_frame(AVBufferRef* hw_frames_ref, alvr::DrmImage& drm) {
+AVFrame* import_frame(AVBufferRef* hw_frames_ref, balvr::DrmImage& drm) {
     AVFrame* va_frame = av_frame_alloc();
     int err = av_hwframe_get_buffer(hw_frames_ref, va_frame, 0);
     if (err < 0) {
-        throw alvr::AvException("Failed to get hwframe buffer:", err);
+        throw balvr::AvException("Failed to get hwframe buffer:", err);
     }
 
     AVFrame* mapped_frame = av_frame_alloc();
     mapped_frame->format = AV_PIX_FMT_DRM_PRIME;
     err = av_hwframe_map(mapped_frame, va_frame, AV_HWFRAME_MAP_WRITE);
     if (err < 0) {
-        throw alvr::AvException("Failed to export va frame:", err);
+        throw balvr::AvException("Failed to export va frame:", err);
     }
 
     auto desc = reinterpret_cast<AVDRMFrameDescriptor*>(mapped_frame->data[0]);
@@ -135,10 +135,10 @@ int64_t last_known_bitrate_bps = 0;
 
 }
 
-alvr::EncodePipelineVAAPI::EncodePipelineVAAPI(
-    alvr::HWContext& vk_ctx,
+balvr::EncodePipelineVAAPI::EncodePipelineVAAPI(
+    balvr::HWContext& vk_ctx,
     std::string devicePath,
-    alvr::Vendor vendor,
+    balvr::Vendor vendor,
     VkFrame& input_frame,
     uint32_t width,
     uint32_t height
@@ -155,7 +155,7 @@ alvr::EncodePipelineVAAPI::EncodePipelineVAAPI(
      */
     int err = av_hwdevice_ctx_create(&hw_ctx, AV_HWDEVICE_TYPE_VAAPI, devicePath.c_str(), NULL, 0);
     if (err < 0) {
-        throw alvr::AvException("Failed to create a VAAPI device:", err);
+        throw balvr::AvException("Failed to create a VAAPI device:", err);
     }
 
     drm_ctx = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_DRM);
@@ -164,12 +164,12 @@ alvr::EncodePipelineVAAPI::EncodePipelineVAAPI(
     drmctx->fd = -1;
     err = av_hwdevice_ctx_init(drm_ctx);
     if (err < 0) {
-        throw alvr::AvException("Failed to create DRM device:", err);
+        throw balvr::AvException("Failed to create DRM device:", err);
     }
 
     const auto* settings = Settings_Instance();
 
-    auto codec_id = ALVR_CODEC(settings->m_codec);
+    auto codec_id = BALVR_CODEC(settings->m_codec);
     const char* encoder_name = encoder(codec_id);
     const AVCodec* codec = avcodec_find_encoder_by_name(encoder_name);
     if (codec == nullptr) {
@@ -184,47 +184,47 @@ alvr::EncodePipelineVAAPI::EncodePipelineVAAPI(
     encoder_ctx->gop_size = INT_MAX;
 
     switch (codec_id) {
-    case ALVR_CODEC_H264:
+    case BALVR_CODEC_H264:
         switch (settings->m_h264Profile) {
-        case ALVR_H264_PROFILE_BASELINE:
+        case BALVR_H264_PROFILE_BASELINE:
             encoder_ctx->profile = AV_PROFILE_H264_BASELINE;
             break;
-        case ALVR_H264_PROFILE_MAIN:
+        case BALVR_H264_PROFILE_MAIN:
             encoder_ctx->profile = AV_PROFILE_H264_MAIN;
             break;
         default:
-        case ALVR_H264_PROFILE_HIGH:
+        case BALVR_H264_PROFILE_HIGH:
             encoder_ctx->profile = AV_PROFILE_H264_HIGH;
             break;
         }
 
         switch (settings->m_entropyCoding) {
-        case ALVR_CABAC:
+        case BALVR_CABAC:
             av_opt_set(encoder_ctx->priv_data, "coder", "ac", 0);
             break;
-        case ALVR_CAVLC:
+        case BALVR_CAVLC:
             av_opt_set(encoder_ctx->priv_data, "coder", "vlc", 0);
             break;
         }
 
         break;
-    case ALVR_CODEC_HEVC:
+    case BALVR_CODEC_HEVC:
         encoder_ctx->profile = Settings_Instance()->m_use10bitEncoder ? AV_PROFILE_HEVC_MAIN_10
                                                                       : AV_PROFILE_HEVC_MAIN;
         encoder_ctx->gop_size = INT16_MAX;
         break;
-    case ALVR_CODEC_AV1:
+    case BALVR_CODEC_AV1:
         encoder_ctx->profile = AV_PROFILE_AV1_MAIN;
         break;
-    case ALVR_CODEC_PYROWAVE:
+    case BALVR_CODEC_PYROWAVE:
         break;
     }
 
     switch (settings->m_rateControlMode) {
-    case ALVR_VBR:
+    case BALVR_VBR:
         av_opt_set(encoder_ctx->priv_data, "rc_mode", "VBR", 0);
         break;
-    case ALVR_CBR:
+    case BALVR_CBR:
     default:
         av_opt_set(encoder_ctx->priv_data, "rc_mode", "CBR", 0);
         break;
@@ -260,7 +260,7 @@ alvr::EncodePipelineVAAPI::EncodePipelineVAAPI(
               ->m_enableVbaq; // No noticable performance difference and should improve subjective
                               // quality by allocating more bits to smooth areas
     switch (settings->m_encoderQualityPreset) {
-    case ALVR_QUALITY:
+    case BALVR_QUALITY:
         if (vendor == Vendor::Amd) {
             quality.preset_mode = PRESET_MODE_QUALITY;
             encoder_ctx->compression_level
@@ -269,7 +269,7 @@ alvr::EncodePipelineVAAPI::EncodePipelineVAAPI(
             encoder_ctx->compression_level = 1;
         }
         break;
-    case ALVR_BALANCED:
+    case BALVR_BALANCED:
         if (vendor == Vendor::Amd) {
             quality.preset_mode = PRESET_MODE_BALANCE;
             encoder_ctx->compression_level
@@ -278,7 +278,7 @@ alvr::EncodePipelineVAAPI::EncodePipelineVAAPI(
             encoder_ctx->compression_level = 4;
         }
         break;
-    case ALVR_SPEED:
+    case BALVR_SPEED:
     default:
         if (vendor == Vendor::Amd) {
             quality.preset_mode = PRESET_MODE_SPEED;
@@ -305,11 +305,11 @@ alvr::EncodePipelineVAAPI::EncodePipelineVAAPI(
     frames_ctx->initial_pool_size = 1;
     if ((err = av_hwframe_ctx_init(hw_frames_ref)) < 0) {
         av_buffer_unref(&hw_frames_ref);
-        throw alvr::AvException("Failed to initialize VAAPI frame context:", err);
+        throw balvr::AvException("Failed to initialize VAAPI frame context:", err);
     }
 
     encoder_frame = av_frame_alloc();
-    if (vendor == Vendor::Intel || getenv("ALVR_VAAPI_IMPORT_SURFACE")) {
+    if (vendor == Vendor::Intel || getenv("BALVR_VAAPI_IMPORT_SURFACE")) {
         // TODO: Fix output import
         Info("Importing VA surface");
         DrmImage drm;
@@ -340,13 +340,13 @@ alvr::EncodePipelineVAAPI::EncodePipelineVAAPI(
     av_buffersrc_parameters_set(filter_in, par);
     av_free(par);
     if ((err = avfilter_init_str(filter_in, buffer_filter_args.str().c_str()))) {
-        throw alvr::AvException("filter_in creation failed:", err);
+        throw balvr::AvException("filter_in creation failed:", err);
     }
 
     if ((err = avfilter_graph_create_filter(
              &filter_out, avfilter_get_by_name("buffersink"), "out", NULL, NULL, filter_graph
          ))) {
-        throw alvr::AvException("filter_out creation failed:", err);
+        throw balvr::AvException("filter_out creation failed:", err);
     }
 
     outputs->name = av_strdup("in");
@@ -361,8 +361,8 @@ alvr::EncodePipelineVAAPI::EncodePipelineVAAPI(
 
     std::string filters = "scale_vaapi=w=" + std::to_string(width) + ":h=" + std::to_string(height)
         + ":out_range=full:out_color_matrix=bt709:format=";
-    if ((Settings_Instance()->m_codec == ALVR_CODEC_HEVC
-         || Settings_Instance()->m_codec == ALVR_CODEC_AV1)
+    if ((Settings_Instance()->m_codec == BALVR_CODEC_HEVC
+         || Settings_Instance()->m_codec == BALVR_CODEC_AV1)
         && Settings_Instance()->m_use10bitEncoder) {
         filters += "p010";
     } else {
@@ -370,7 +370,7 @@ alvr::EncodePipelineVAAPI::EncodePipelineVAAPI(
     }
     if ((err = avfilter_graph_parse_ptr(filter_graph, filters.c_str(), &inputs, &outputs, NULL))
         < 0) {
-        throw alvr::AvException("avfilter_graph_parse_ptr failed:", err);
+        throw balvr::AvException("avfilter_graph_parse_ptr failed:", err);
     }
 
     avfilter_inout_free(&outputs);
@@ -381,7 +381,7 @@ alvr::EncodePipelineVAAPI::EncodePipelineVAAPI(
     }
 
     if ((err = avfilter_graph_config(filter_graph, NULL))) {
-        throw alvr::AvException("avfilter_graph_config failed:", err);
+        throw balvr::AvException("avfilter_graph_config failed:", err);
     }
 
     AVBufferRef* out_hw_frames = av_buffersink_get_hw_frames_ctx(filter_out);
@@ -394,11 +394,11 @@ alvr::EncodePipelineVAAPI::EncodePipelineVAAPI(
 
     err = avcodec_open2(encoder_ctx, codec, NULL);
     if (err < 0) {
-        throw alvr::AvException("Cannot open video encoder codec:", err);
+        throw balvr::AvException("Cannot open video encoder codec:", err);
     }
 }
 
-alvr::EncodePipelineVAAPI::~EncodePipelineVAAPI() {
+balvr::EncodePipelineVAAPI::~EncodePipelineVAAPI() {
     avcodec_send_frame(encoder_ctx, nullptr);
     avcodec_free_context(&encoder_ctx);
     avfilter_graph_free(&filter_graph);
@@ -408,7 +408,7 @@ alvr::EncodePipelineVAAPI::~EncodePipelineVAAPI() {
     av_buffer_unref(&drm_ctx);
 }
 
-void alvr::EncodePipelineVAAPI::PushFrame(uint64_t targetTimestampNs, bool idr) {
+void balvr::EncodePipelineVAAPI::PushFrame(uint64_t targetTimestampNs, bool idr) {
     timestamp.cpu = std::chrono::duration_cast<std::chrono::nanoseconds>(
                         std::chrono::steady_clock::now().time_since_epoch()
     )
@@ -417,23 +417,23 @@ void alvr::EncodePipelineVAAPI::PushFrame(uint64_t targetTimestampNs, bool idr) 
         filter_in, mapped_frame, AV_BUFFERSRC_FLAG_PUSH | AV_BUFFERSRC_FLAG_KEEP_REF
     );
     if (err != 0) {
-        throw alvr::AvException("av_buffersrc_add_frame failed", err);
+        throw balvr::AvException("av_buffersrc_add_frame failed", err);
     }
     err = av_buffersink_get_frame(filter_out, encoder_frame);
     if (err != 0) {
-        throw alvr::AvException("av_buffersink_get_frame failed", err);
+        throw balvr::AvException("av_buffersink_get_frame failed", err);
     }
 
     encoder_frame->pict_type = idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
     encoder_frame->pts = targetTimestampNs;
 
     if ((err = avcodec_send_frame(encoder_ctx, encoder_frame)) < 0) {
-        throw alvr::AvException("avcodec_send_frame failed: ", err);
+        throw balvr::AvException("avcodec_send_frame failed: ", err);
     }
     av_frame_unref(encoder_frame);
 }
 
-void alvr::EncodePipelineVAAPI::SetParams(FfiDynamicEncoderParams params) {
+void balvr::EncodePipelineVAAPI::SetParams(FfiDynamicEncoderParams params) {
     if (!params.updated) {
         return;
     }

@@ -6,7 +6,7 @@ use crate::{
     logging_backend, tracking::HandType,
 };
 use balvr_common::{
-    AlvrCodecType, AlvrFoveatedEncodingParams, AlvrPose, AlvrQuat, AlvrViewParams, log,
+    BalvrCodecType, BalvrFoveatedEncodingParams, BalvrPose, BalvrQuat, BalvrViewParams, log,
     parking_lot::{Mutex, RwLock},
 };
 use balvr_packets::{ButtonEntry, ButtonValue, Haptics};
@@ -27,33 +27,33 @@ static BUTTONS_QUEUE: Mutex<VecDeque<Vec<ButtonEntry>>> = Mutex::new(VecDeque::n
 static NEGOTIATED_CONFIG: Mutex<Option<ServerNegotiatedStreamingConfig>> = Mutex::new(None);
 
 #[repr(C)]
-pub struct AlvrDeviceMotion {
-    pub pose: AlvrPose,
+pub struct BalvrDeviceMotion {
+    pub pose: BalvrPose,
     pub linear_velocity: [f32; 3],
     pub angular_velocity: [f32; 3],
 }
 
 #[repr(u8)]
-pub enum AlvrHandType {
+pub enum BalvrHandType {
     Left = 0,
     Right = 1,
 }
 
 #[repr(C)]
-pub union AlvrButtonValue {
+pub union BalvrButtonValue {
     pub binary: bool,
     pub scalar: f32,
 }
 
 // the profile is implied
 #[repr(C)]
-pub struct AlvrButtonEntry {
+pub struct BalvrButtonEntry {
     pub id: u64,
-    pub value: AlvrButtonValue,
+    pub value: BalvrButtonValue,
 }
 
 #[repr(C)]
-pub struct AlvrBatteryInfo {
+pub struct BalvrBatteryInfo {
     pub device_id: u64,
     /// range [0, 1]
     pub gauge_value: f32,
@@ -61,12 +61,12 @@ pub struct AlvrBatteryInfo {
 }
 
 #[repr(u8)]
-pub enum AlvrEvent {
+pub enum BalvrEvent {
     ClientConnected,
     ClientDisconnected,
-    Battery(AlvrBatteryInfo),
+    Battery(BalvrBatteryInfo),
     PlayspaceSync([f32; 2]),
-    LocalViewParams([AlvrViewParams; 2]), // In relation to head
+    LocalViewParams([BalvrViewParams; 2]), // In relation to head
     TrackingUpdated {
         sample_timestamp_ns: u64,
     },
@@ -80,7 +80,7 @@ pub enum AlvrEvent {
 }
 
 #[repr(C)]
-pub struct AlvrTargetConfig {
+pub struct BalvrTargetConfig {
     game_render_width: u32,
     game_render_height: u32,
     stream_width: u32,
@@ -88,25 +88,25 @@ pub struct AlvrTargetConfig {
 }
 
 #[repr(C)]
-pub struct AlvrDeviceConfig {
+pub struct BalvrDeviceConfig {
     device_id: u64,
     interaction_profile_id: u64,
 }
 
 #[repr(C)]
-pub struct AlvrDynamicEncoderParams {
+pub struct BalvrDynamicEncoderParams {
     bitrate_bps: f32,
     framerate: f32,
 }
 
 #[repr(C)]
-pub struct AlvrNegotiatedConfig {
+pub struct BalvrNegotiatedConfig {
     pub view_resolution: [u32; 2],
     pub target_view_resolution: [u32; 2],
     pub refresh_rate: f32,
     pub enable_foveated_encoding: bool,
-    pub foveated_encoding: AlvrFoveatedEncodingParams,
-    pub codec: AlvrCodecType,
+    pub foveated_encoding: BalvrFoveatedEncodingParams,
+    pub codec: BalvrCodecType,
     pub h264_profile: u32,
     pub use_10bit_encoder: bool,
     pub encoding_gamma: f32,
@@ -126,7 +126,7 @@ fn string_to_c_str(buffer: *mut c_char, value: &str) -> u64 {
 
 static SERVER_START_INSTANT: LazyLock<Instant> = LazyLock::new(Instant::now);
 
-// Get ALVR server time. The libalvr user should provide timestamps in the provided time frame of
+// Get BALVR server time. The libalvr user should provide timestamps in the provided time frame of
 // reference in the following functions
 #[unsafe(no_mangle)]
 pub extern "C" fn balvr_get_time_ns() -> u64 {
@@ -253,7 +253,7 @@ pub unsafe extern "C" fn balvr_initialize_logging(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn balvr_initialize() -> AlvrTargetConfig {
+pub extern "C" fn balvr_initialize() -> BalvrTargetConfig {
     let (context, receiver) = ServerCoreContext::new();
     *SERVER_CORE_CONTEXT.write() = Some(context);
     *EVENTS_RECEIVER.lock() = Some(receiver);
@@ -261,7 +261,7 @@ pub extern "C" fn balvr_initialize() -> AlvrTargetConfig {
     let session_manager_lock = SESSION_MANAGER.read();
     let restart_settings = &session_manager_lock.session().steamvr_hmd_init_config;
 
-    AlvrTargetConfig {
+    BalvrTargetConfig {
         game_render_width: restart_settings.target_eye_resolution_width,
         game_render_height: restart_settings.target_eye_resolution_height,
         stream_width: restart_settings.eye_resolution_width,
@@ -277,58 +277,58 @@ pub extern "C" fn balvr_start_connection() {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn balvr_poll_event(out_event: *mut AlvrEvent, timeout_ns: u64) -> bool {
+pub unsafe extern "C" fn balvr_poll_event(out_event: *mut BalvrEvent, timeout_ns: u64) -> bool {
     if let Some(receiver) = &*EVENTS_RECEIVER.lock()
         && let Ok(event) = receiver.recv_timeout(Duration::from_nanos(timeout_ns))
     {
         match event {
             ServerCoreEvent::ClientConnected(config) => unsafe {
                 *NEGOTIATED_CONFIG.lock() = Some(config);
-                *out_event = AlvrEvent::ClientConnected;
+                *out_event = BalvrEvent::ClientConnected;
             },
             ServerCoreEvent::ClientDisconnected => unsafe {
-                *out_event = AlvrEvent::ClientDisconnected;
+                *out_event = BalvrEvent::ClientDisconnected;
             },
             ServerCoreEvent::Battery(battery) => unsafe {
-                *out_event = AlvrEvent::Battery(AlvrBatteryInfo {
+                *out_event = BalvrEvent::Battery(BalvrBatteryInfo {
                     device_id: battery.device_id,
                     gauge_value: battery.gauge_value,
                     is_plugged: battery.is_plugged,
                 });
             },
             ServerCoreEvent::PlayspaceSync(bounds) => unsafe {
-                *out_event = AlvrEvent::PlayspaceSync(bounds.to_array())
+                *out_event = BalvrEvent::PlayspaceSync(bounds.to_array())
             },
             ServerCoreEvent::LocalViewParams(config) => unsafe {
-                *out_event = AlvrEvent::LocalViewParams([
+                *out_event = BalvrEvent::LocalViewParams([
                     balvr_common::to_capi_view_params(&config[0]),
                     balvr_common::to_capi_view_params(&config[1]),
                 ])
             },
             ServerCoreEvent::Tracking { poll_timestamp } => unsafe {
-                *out_event = AlvrEvent::TrackingUpdated {
+                *out_event = BalvrEvent::TrackingUpdated {
                     sample_timestamp_ns: poll_timestamp.as_nanos() as u64,
                 };
             },
             ServerCoreEvent::Buttons(entries) => {
                 BUTTONS_QUEUE.lock().push_back(entries);
-                unsafe { *out_event = AlvrEvent::ButtonsUpdated };
+                unsafe { *out_event = BalvrEvent::ButtonsUpdated };
             }
-            ServerCoreEvent::RequestIDR => unsafe { *out_event = AlvrEvent::RequestIDR },
+            ServerCoreEvent::RequestIDR => unsafe { *out_event = BalvrEvent::RequestIDR },
             ServerCoreEvent::RestartPending => unsafe {
-                *out_event = AlvrEvent::RestartPending;
+                *out_event = BalvrEvent::RestartPending;
             },
             ServerCoreEvent::ShutdownPending => unsafe {
-                *out_event = AlvrEvent::ShutdownPending;
+                *out_event = BalvrEvent::ShutdownPending;
             },
             ServerCoreEvent::GameRenderLatencyFeedback(_)
             | ServerCoreEvent::SetOpenvrProperty { .. }
             | ServerCoreEvent::StreamSettingsChanged => {} // implementation not needed
             ServerCoreEvent::ProximityState(headset_is_worn) => unsafe {
-                *out_event = AlvrEvent::ProximityState(headset_is_worn);
+                *out_event = BalvrEvent::ProximityState(headset_is_worn);
             },
             ServerCoreEvent::RefreshRateChanged(refresh_rate) => unsafe {
-                *out_event = AlvrEvent::RefreshRateChanged(refresh_rate);
+                *out_event = BalvrEvent::RefreshRateChanged(refresh_rate);
             },
         }
 
@@ -343,14 +343,14 @@ pub unsafe extern "C" fn balvr_poll_event(out_event: *mut AlvrEvent, timeout_ns:
 pub unsafe extern "C" fn balvr_get_device_motion(
     device_id: u64,
     sample_timestamp_ns: u64,
-    out_motion: *mut AlvrDeviceMotion,
+    out_motion: *mut BalvrDeviceMotion,
 ) -> bool {
     if let Some(context) = &*SERVER_CORE_CONTEXT.read()
         && let Some(motion) =
             context.get_device_motion(device_id, Duration::from_nanos(sample_timestamp_ns))
     {
         unsafe {
-            *out_motion = AlvrDeviceMotion {
+            *out_motion = BalvrDeviceMotion {
                 pose: balvr_common::to_capi_pose(&motion.pose),
                 linear_velocity: motion.linear_velocity.to_array(),
                 angular_velocity: motion.angular_velocity.to_array(),
@@ -367,15 +367,15 @@ pub unsafe extern "C" fn balvr_get_device_motion(
 /// Returns false if there is no tracking sample for the requested sample timestamp
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn balvr_get_hand_skeleton(
-    hand_type: AlvrHandType,
+    hand_type: BalvrHandType,
     sample_timestamp_ns: u64,
-    out_skeleton: *mut AlvrPose,
+    out_skeleton: *mut BalvrPose,
 ) -> bool {
     if let Some(context) = &*SERVER_CORE_CONTEXT.read()
         && let Some(skeleton) = context.get_hand_skeleton(
             match hand_type {
-                AlvrHandType::Left => HandType::Left,
-                AlvrHandType::Right => HandType::Right,
+                BalvrHandType::Left => HandType::Left,
+                BalvrHandType::Right => HandType::Right,
             },
             Duration::from_nanos(sample_timestamp_ns),
         )
@@ -394,11 +394,11 @@ pub unsafe extern "C" fn balvr_get_hand_skeleton(
 /// Returns false without writing out_gaze if the sample has no gaze or is no longer retained.
 ///
 /// # Safety
-/// out_gaze must point to a valid, writable AlvrQuat.
+/// out_gaze must point to a valid, writable BalvrQuat.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn balvr_get_combined_eye_gaze(
     sample_timestamp_ns: u64,
-    out_gaze: *mut AlvrQuat,
+    out_gaze: *mut BalvrQuat,
 ) -> bool {
     if let Some(context) = &*SERVER_CORE_CONTEXT.read()
         && let Some(gaze) = context.get_combined_eye_gaze(Duration::from_nanos(sample_timestamp_ns))
@@ -414,7 +414,7 @@ pub unsafe extern "C" fn balvr_get_combined_eye_gaze(
 /// Call with null out_entries to get the buffer length
 /// call with non-null out_entries to get the buttons and advanced the internal queue
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn balvr_get_buttons(out_entries: *mut AlvrButtonEntry) -> u64 {
+pub unsafe extern "C" fn balvr_get_buttons(out_entries: *mut BalvrButtonEntry) -> u64 {
     let entries_count = BUTTONS_QUEUE.lock().front().map_or(0, |e| e.len()) as u64;
 
     if out_entries.is_null() {
@@ -438,10 +438,10 @@ pub unsafe extern "C" fn balvr_get_buttons(out_entries: *mut AlvrButtonEntry) ->
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn balvr_get_negotiated_config(out_config: *mut AlvrNegotiatedConfig) -> bool {
+pub unsafe extern "C" fn balvr_get_negotiated_config(out_config: *mut BalvrNegotiatedConfig) -> bool {
     if let Some(config) = &*NEGOTIATED_CONFIG.lock() {
         unsafe {
-            *out_config = AlvrNegotiatedConfig {
+            *out_config = BalvrNegotiatedConfig {
                 view_resolution: [
                     config.transcoding_view_resolution.x,
                     config.transcoding_view_resolution.y,
@@ -454,10 +454,10 @@ pub unsafe extern "C" fn balvr_get_negotiated_config(out_config: *mut AlvrNegoti
                 enable_foveated_encoding: config.foveated_encoding.is_some(),
                 foveated_encoding: config.foveated_encoding.unwrap_or_default(),
                 codec: match config.codec {
-                    CodecType::H264 => AlvrCodecType::H264,
-                    CodecType::Hevc => AlvrCodecType::Hevc,
-                    CodecType::AV1 => AlvrCodecType::AV1,
-                    CodecType::Pyrowave => AlvrCodecType::Pyrowave,
+                    CodecType::H264 => BalvrCodecType::H264,
+                    CodecType::Hevc => BalvrCodecType::Hevc,
+                    CodecType::AV1 => BalvrCodecType::AV1,
+                    CodecType::Pyrowave => BalvrCodecType::Pyrowave,
                 },
                 h264_profile: config.h264_profile as u32,
                 use_10bit_encoder: config.use_10bit_encoder,
@@ -492,15 +492,15 @@ pub extern "C" fn balvr_send_haptics(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn balvr_set_video_config_nals(
-    codec: AlvrCodecType,
+    codec: BalvrCodecType,
     buffer_ptr: *const u8,
     len: i32,
 ) {
     let codec = match codec {
-        AlvrCodecType::H264 => CodecType::H264,
-        AlvrCodecType::Hevc => CodecType::Hevc,
-        AlvrCodecType::AV1 => CodecType::AV1,
-        AlvrCodecType::Pyrowave => CodecType::Pyrowave,
+        BalvrCodecType::H264 => CodecType::H264,
+        BalvrCodecType::Hevc => CodecType::Hevc,
+        BalvrCodecType::AV1 => CodecType::AV1,
+        BalvrCodecType::Pyrowave => CodecType::Pyrowave,
     };
 
     let mut config_buffer = vec![0; len as usize];
@@ -522,7 +522,7 @@ pub unsafe extern "C" fn balvr_set_video_config_nals(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn balvr_send_video_nal(
     timestamp_ns: u64,
-    global_view_params: *const AlvrViewParams,
+    global_view_params: *const BalvrViewParams,
     foveation_center_shifts: *const [[f32; 2]; 2],
     is_idr: bool,
     is_frame_complete: bool,
@@ -555,7 +555,7 @@ pub unsafe extern "C" fn balvr_send_video_nal(
 /// Returns true if updated
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn balvr_get_dynamic_encoder_params(
-    out_params: *mut AlvrDynamicEncoderParams,
+    out_params: *mut BalvrDynamicEncoderParams,
 ) -> bool {
     if let Some(context) = &*SERVER_CORE_CONTEXT.read()
         && let Some(params) = context.get_dynamic_encoder_params()

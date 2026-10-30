@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Average ALVR's per-frame pipeline latencies.
+"""Average BALVR's per-frame pipeline latencies.
 
 Dashboard and SteamVR need to be streaming already. The script subscribes to
 ws://127.0.0.1:<port>/api/events and averages GraphStatistics once both the

@@ -26,13 +26,13 @@
 
 #include "utils.hpp"
 
-#include "alvr_server/Logger.h"
+#include "balvr_server/Logger.h"
 
 extern "C" {
 #include <libavutil/log.h>
 }
 
-namespace alvr {
+namespace balvr {
 
 enum class Vendor { Amd, Intel, Nvidia };
 

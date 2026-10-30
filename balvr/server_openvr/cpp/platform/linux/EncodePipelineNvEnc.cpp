@@ -1,8 +1,8 @@
 #include "EncodePipelineNvEnc.h"
-#include "alvr_server/Logger.h"
-#include "alvr_server/bindings.h"
+#include "balvr_server/Logger.h"
+#include "balvr_server/bindings.h"
 #include "ffmpeg_helper.h"
-#include <ALVR-common/packet_types.h>
+#include <BALVR-common/packet_types.h>
 #include <chrono>
 #include <memory>
 
@@ -13,15 +13,15 @@ extern "C" {
 
 namespace {
 
-const char* encoder(ALVR_CODEC codec) {
+const char* encoder(BALVR_CODEC codec) {
     switch (codec) {
-    case ALVR_CODEC_H264:
+    case BALVR_CODEC_H264:
         return "h264_nvenc";
-    case ALVR_CODEC_HEVC:
+    case BALVR_CODEC_HEVC:
         return "hevc_nvenc";
-    case ALVR_CODEC_AV1:
+    case BALVR_CODEC_AV1:
         return "av1_nvenc";
-    case ALVR_CODEC_PYROWAVE:
+    case BALVR_CODEC_PYROWAVE:
         break;
     }
     throw std::runtime_error("invalid codec " + std::to_string(codec));
@@ -62,7 +62,7 @@ void set_hwframe_ctx(AVCodecContext* ctx, AVBufferRef* hw_device_ctx, AVPixelFor
     frames_ctx->height = ctx->height;
     if ((err = av_hwframe_ctx_init(hw_frames_ref)) < 0) {
         av_buffer_unref(&hw_frames_ref);
-        throw alvr::AvException("Failed to initialize CUDA frame context:", err);
+        throw balvr::AvException("Failed to initialize CUDA frame context:", err);
     }
     ctx->hw_frames_ctx = av_buffer_ref(hw_frames_ref);
     if (!ctx->hw_frames_ctx)
@@ -75,7 +75,7 @@ void set_hwframe_ctx(AVCodecContext* ctx, AVBufferRef* hw_device_ctx, AVPixelFor
 int64_t last_known_bitrate_bps = 0;
 
 } // namespace
-alvr::EncodePipelineNvEnc::EncodePipelineNvEnc(
+balvr::EncodePipelineNvEnc::EncodePipelineNvEnc(
     HWContext& vk_ctx, VkContext& v_ctx, VkFrame& input_frame, uint32_t width, uint32_t height
 )
     : v_ctx(v_ctx)
@@ -90,12 +90,12 @@ alvr::EncodePipelineNvEnc::EncodePipelineNvEnc(
 
     err = av_hwdevice_ctx_create_derived(&hw_ctx, AV_HWDEVICE_TYPE_CUDA, vk_ctx.avCtx, 0);
     if (err < 0) {
-        throw alvr::AvException("Failed to create a CUDA device:", err);
+        throw balvr::AvException("Failed to create a CUDA device:", err);
     }
 
     const auto* settings = Settings_Instance();
 
-    auto codec_id = ALVR_CODEC(settings->m_codec);
+    auto codec_id = BALVR_CODEC(settings->m_codec);
     const char* encoder_name = encoder(codec_id);
     const AVCodec* codec = avcodec_find_encoder_by_name(encoder_name);
     if (codec == nullptr) {
@@ -108,43 +108,43 @@ alvr::EncodePipelineNvEnc::EncodePipelineNvEnc(
     }
 
     switch (codec_id) {
-    case ALVR_CODEC_H264:
+    case BALVR_CODEC_H264:
         switch (settings->m_entropyCoding) {
-        case ALVR_CABAC:
+        case BALVR_CABAC:
             av_opt_set(encoder_ctx->priv_data, "coder", "ac", 0);
             break;
-        case ALVR_CAVLC:
+        case BALVR_CAVLC:
             av_opt_set(encoder_ctx->priv_data, "coder", "vlc", 0);
             break;
         }
         break;
-    case ALVR_CODEC_HEVC:
+    case BALVR_CODEC_HEVC:
         break;
-    case ALVR_CODEC_AV1:
+    case BALVR_CODEC_AV1:
         break;
-    case ALVR_CODEC_PYROWAVE:
+    case BALVR_CODEC_PYROWAVE:
         break;
     }
 
     switch (settings->m_rateControlMode) {
-    case ALVR_CBR:
+    case BALVR_CBR:
         av_opt_set(encoder_ctx->priv_data, "rc", "cbr", 0);
         break;
-    case ALVR_VBR:
+    case BALVR_VBR:
         av_opt_set(encoder_ctx->priv_data, "rc", "vbr", 0);
         break;
     }
 
-    if (codec_id == ALVR_CODEC_H264) {
+    if (codec_id == BALVR_CODEC_H264) {
         switch (settings->m_h264Profile) {
-        case ALVR_H264_PROFILE_BASELINE:
+        case BALVR_H264_PROFILE_BASELINE:
             av_opt_set(encoder_ctx->priv_data, "profile", "baseline", 0);
             break;
-        case ALVR_H264_PROFILE_MAIN:
+        case BALVR_H264_PROFILE_MAIN:
             av_opt_set(encoder_ctx->priv_data, "profile", "main", 0);
             break;
         default:
-        case ALVR_H264_PROFILE_HIGH:
+        case BALVR_H264_PROFILE_HIGH:
             av_opt_set(encoder_ctx->priv_data, "profile", "high", 0);
             break;
         }
@@ -200,18 +200,18 @@ alvr::EncodePipelineNvEnc::EncodePipelineNvEnc(
 
     err = avcodec_open2(encoder_ctx, codec, NULL);
     if (err < 0) {
-        throw alvr::AvException("Cannot open video encoder codec:", err);
+        throw balvr::AvException("Cannot open video encoder codec:", err);
     }
 
     hw_frame = av_frame_alloc();
 }
 
-alvr::EncodePipelineNvEnc::~EncodePipelineNvEnc() {
+balvr::EncodePipelineNvEnc::~EncodePipelineNvEnc() {
     av_buffer_unref(&hw_ctx);
     av_frame_free(&hw_frame);
 }
 
-void alvr::EncodePipelineNvEnc::SetParams(FfiDynamicEncoderParams params) {
+void balvr::EncodePipelineNvEnc::SetParams(FfiDynamicEncoderParams params) {
     if (!params.updated) {
         return;
     }
@@ -224,7 +224,7 @@ void alvr::EncodePipelineNvEnc::SetParams(FfiDynamicEncoderParams params) {
     encoder_ctx->rc_initial_buffer_occupancy = encoder_ctx->rc_buffer_size;
 }
 
-void alvr::EncodePipelineNvEnc::PushFrame(uint64_t targetTimestampNs, bool idr) {
+void balvr::EncodePipelineNvEnc::PushFrame(uint64_t targetTimestampNs, bool idr) {
     AVVkFrame* vkf = reinterpret_cast<AVVkFrame*>(vk_frame->data[0]);
     vkf->sem_value[0]++;
 
@@ -246,18 +246,18 @@ void alvr::EncodePipelineNvEnc::PushFrame(uint64_t targetTimestampNs, bool idr) 
 
     int err = av_hwframe_get_buffer(encoder_ctx->hw_frames_ctx, hw_frame, 0);
     if (err < 0) {
-        throw alvr::AvException("Failed to allocate CUDA frame", err);
+        throw balvr::AvException("Failed to allocate CUDA frame", err);
     }
     err = av_hwframe_transfer_data(hw_frame, vk_frame.get(), 0);
     if (err < 0) {
-        throw alvr::AvException("Failed to transfer Vulkan image to CUDA frame", err);
+        throw balvr::AvException("Failed to transfer Vulkan image to CUDA frame", err);
     }
 
     hw_frame->pict_type = idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
     hw_frame->pts = targetTimestampNs;
 
     if ((err = avcodec_send_frame(encoder_ctx, hw_frame)) < 0) {
-        throw alvr::AvException("avcodec_send_frame failed:", err);
+        throw balvr::AvException("avcodec_send_frame failed:", err);
     }
 
     av_frame_unref(hw_frame);

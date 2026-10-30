@@ -44,12 +44,12 @@ fn main() {
         .define("ONEVPL_EXPERIMENTAL", None);
 
     #[cfg(debug_assertions)]
-    build.define("ALVR_DEBUG_LOG", None);
+    build.define("BALVR_DEBUG_LOG", None);
 
     let vulkan_headers = balvr_filesystem::deps_dir().join("windows/vulkan-headers/include");
     build.include(&vulkan_headers);
 
-    let vpl = balvr_filesystem::deps_dir().join("windows/libvpl/alvr_build");
+    let vpl = balvr_filesystem::deps_dir().join("windows/libvpl/balvr_build");
     build.include(vpl.join("include"));
     println!(
         "cargo:rustc-link-search=native={}",
@@ -92,7 +92,7 @@ fn main() {
 
     bindgen::builder()
         .clang_arg("-xc++")
-        .header(openvr_cpp.join("alvr_server/bindings.h").to_string_lossy())
+        .header(openvr_cpp.join("balvr_server/bindings.h").to_string_lossy())
         .derive_default(true)
         .generate()
         .unwrap()
@@ -118,7 +118,7 @@ fn encoder_source(path: &std::path::Path) -> bool {
         "CrashHandler",
         "backward.cpp",
         "driverlog.cpp",
-        "alvr_server.cpp",
+        "balvr_server.cpp",
         "HMD.cpp",
         "Controller.cpp",
         "TrackedDevice.cpp",

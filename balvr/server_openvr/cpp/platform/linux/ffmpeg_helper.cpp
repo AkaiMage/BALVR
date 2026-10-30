@@ -7,8 +7,8 @@
 #include <sys/sysmacros.h>
 #include <unistd.h>
 
-#include "alvr_server/Logger.h"
-#include "alvr_server/bindings.h"
+#include "balvr_server/Logger.h"
+#include "balvr_server/bindings.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -40,13 +40,13 @@ AVPixelFormat vk_format_to_av_format(vk::Format vk_fmt) {
 }
 }
 
-std::string alvr::AvException::makemsg(const std::string& msg, int averror) {
+std::string balvr::AvException::makemsg(const std::string& msg, int averror) {
     char av_msg[AV_ERROR_MAX_STRING_SIZE];
     av_strerror(averror, av_msg, sizeof(av_msg));
     return msg + " " + av_msg;
 }
 
-alvr::VkFrameCtx::VkFrameCtx(AVBufferRef* vulkanDevice, VkImageCreateInfo imageCI) {
+balvr::VkFrameCtx::VkFrameCtx(AVBufferRef* vulkanDevice, VkImageCreateInfo imageCI) {
     if (!(ctx = av_hwframe_ctx_alloc(vulkanDevice))) {
         throw std::runtime_error("Failed to create vulkan frame context.");
     }
@@ -62,13 +62,13 @@ alvr::VkFrameCtx::VkFrameCtx(AVBufferRef* vulkanDevice, VkImageCreateInfo imageC
     int err = av_hwframe_ctx_init(ctx);
     if (err < 0) {
         av_buffer_unref(&ctx);
-        throw alvr::AvException("Failed to initialize vulkan frame context:", err);
+        throw balvr::AvException("Failed to initialize vulkan frame context:", err);
     }
 }
 
-alvr::VkFrameCtx::~VkFrameCtx() { av_buffer_unref(&ctx); }
+balvr::VkFrameCtx::~VkFrameCtx() { av_buffer_unref(&ctx); }
 
-alvr::VkFrame::VkFrame(
+balvr::VkFrame::VkFrame(
     const VkContext& vk_ctx,
     VkImage image,
     VkImageCreateInfo image_info,
@@ -121,7 +121,7 @@ alvr::VkFrame::VkFrame(
     vkCreateSemaphore(device, &semInfo, nullptr, &av_vkframe->sem[0]);
 }
 
-alvr::VkFrame::~VkFrame() {
+balvr::VkFrame::~VkFrame() {
     free(av_drmframe);
     if (av_vkframe) {
         vkDestroySemaphore(device, av_vkframe->sem[0], nullptr);
@@ -130,7 +130,7 @@ alvr::VkFrame::~VkFrame() {
 }
 
 std::unique_ptr<AVFrame, std::function<void(AVFrame*)>>
-alvr::VkFrame::make_av_frame(VkFrameCtx& frame_ctx) {
+balvr::VkFrame::make_av_frame(VkFrameCtx& frame_ctx) {
     std::unique_ptr<AVFrame, std::function<void(AVFrame*)>> frame {
         av_frame_alloc(), [](AVFrame* p) { av_frame_free(&p); }
     };

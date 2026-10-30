@@ -64,7 +64,7 @@ There is also a portable version for the PC that requires more manual steps to m
 ### Arch Linux (AUR)
 
 * Install `rustup` and a rust toolchain, if you don't have it: <https://wiki.archlinux.org/title/Rust#Arch_Linux_package>.
-* Install [alvr](https://aur.archlinux.org/packages/alvr)<sup>AUR</sup> (stable, amdgpu), or [alvr-nvidia](https://aur.archlinux.org/packages/alvr-nvidia)<sup>AUR</sup> (stable, nvidia), or [alvr-git](https://aur.archlinux.org/packages/alvr-git)<sup>AUR</sup>(nightly, unstable)
+* Install [balvr](https://aur.archlinux.org/packages/balvr)<sup>AUR</sup> (stable, amdgpu), or [balvr-nvidia](https://aur.archlinux.org/packages/balvr-nvidia)<sup>AUR</sup> (stable, nvidia), or [balvr-git](https://aur.archlinux.org/packages/balvr-git)<sup>AUR</sup>(nightly, unstable)
 * Install SteamVR, **launch it once** then close it.
 * Run `balvr_dashboard` or BALVR from your DE's application launcher.
 

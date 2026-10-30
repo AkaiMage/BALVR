@@ -2,7 +2,7 @@
 name = "balvr_server_openvr"
 version.workspace = true
 edition.workspace = true
-authors = ["alvr-org", "Valve Corporation"]
+authors = ["balvr-org", "Valve Corporation"]
 license = "MIT"
 
 [lib]

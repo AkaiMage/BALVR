@@ -1,4 +1,4 @@
-// Decodes one H.264 picture on the headset the way the ALVR client does (MediaCodec into an
+// Decodes one H.264 picture on the headset the way the BALVR client does (MediaCodec into an
 // AImageReader, sampled as GL_TEXTURE_EXTERNAL_OES by a GLES 3 fragment shader into an RGBA8
 // target) and writes what the shaders read back, so the driver's YCbCr-to-RGB conversion can be
 // compared with the encoder's input.

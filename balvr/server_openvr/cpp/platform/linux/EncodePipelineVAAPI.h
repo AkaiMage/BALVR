@@ -11,7 +11,7 @@ extern "C" struct AVFrame;
 
 class Renderer;
 
-namespace alvr {
+namespace balvr {
 
 #define PRESET_MODE_SPEED (0)
 #define PRESET_MODE_BALANCE (1)
@@ -25,7 +25,7 @@ public:
     EncodePipelineVAAPI(
         HWContext& vk_ctx,
         std::string devicePath,
-        alvr::Vendor vendor,
+        balvr::Vendor vendor,
         VkFrame& input_frame,
         uint32_t width,
         uint32_t height

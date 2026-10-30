@@ -4,7 +4,7 @@ pub use settings::*;
 pub use settings_schema;
 
 use balvr_common::{
-    ALVR_VERSION, ConnectionState, ToAny,
+    BALVR_VERSION, ConnectionState, ToAny,
     anyhow::{Result, bail},
     semver::Version,
 };
@@ -71,7 +71,7 @@ pub struct SessionConfig {
 impl Default for SessionConfig {
     fn default() -> Self {
         Self {
-            server_version: ALVR_VERSION.clone(),
+            server_version: BALVR_VERSION.clone(),
             client_connections: HashMap::new(),
             session_settings: settings::session_settings_default(),
             restart_settings_hash: 0,
