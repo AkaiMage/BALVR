@@ -47,7 +47,7 @@ The dashboard lists graphics adapters in DXGI order, the same order the encoder 
 
 ## OpenXR runtime
 
-`alvr_xr_runtime.dll` and `alvr_xr_compositor.exe` let an OpenXR game talk to the headset without SteamVR. The same compositor can hand frames into a SteamVR headset session that stays up for the life of SteamVR. Those games get the same per-eye streams and the same eye-tracked foveation centers. Controller poses are predicted out to the head's motion-to-photon time, and `xrSyncActions` reads a fresh tracking sample.
+`balvr_xr_runtime.dll` and `balvr_xr_compositor.exe` let an OpenXR game talk to the headset without SteamVR. The same compositor can hand frames into a SteamVR headset session that stays up for the life of SteamVR. Those games get the same per-eye streams and the same eye-tracked foveation centers. Controller poses are predicted out to the head's motion-to-photon time, and `xrSyncActions` reads a fresh tracking sample.
 
 ## Face tracking
 

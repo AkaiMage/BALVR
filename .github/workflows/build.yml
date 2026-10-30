@@ -113,11 +113,11 @@ jobs:
       - name: Build client
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
-        working-directory: ./alvr/client_openxr
+        working-directory: ./balvr/client_openxr
         run: cargo xtask build-client
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
         with:
           name: Android APK
-          path: ./build/alvr_client_android/alvr_client_android.apk
+          path: ./build/balvr_client_android/balvr_client_android.apk

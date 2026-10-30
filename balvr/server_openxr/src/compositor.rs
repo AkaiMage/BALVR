@@ -1,0 +1,561 @@
+use crate::{
+    encoder_ffi::{self, HEAD_POSE, LOCAL_VIEW_PARAMS},
+    session_link, settings_bridge,
+};
+use balvr_common::{Pose, error, info};
+use balvr_filesystem as afs;
+use balvr_xr_runtime::protocol::{
+    self, CONTROLLERS, CONTROLLERS_RESULT, HAPTICS, HAPTICS_ACK, HELLO, HELLO_ACK, HelloAck,
+    LOCATE_HEAD, POSE, PoseMsg, SHUTDOWN, SUBMIT, SUBMIT_ACK, WAIT_FRAME, WAIT_FRAME_RESULT,
+};
+use std::{
+    collections::{HashMap, VecDeque},
+    fs::File,
+    io,
+    os::windows::io::FromRawHandle,
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use windows::{
+    Win32::{
+        Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, GetLastError, INVALID_HANDLE_VALUE},
+        Storage::FileSystem::PIPE_ACCESS_DUPLEX,
+        System::{
+            Pipes::{
+                ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
+                PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+            },
+            Threading::{CreateMutexW, GetCurrentProcessId},
+        },
+    },
+    core::PCWSTR,
+};
+
+struct GameClient;
+
+impl Drop for GameClient {
+    fn drop(&mut self) {
+        CLIENTS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct SharedState {
+    luid: u64,
+    refresh_hz: f32,
+    eye_w: u32,
+    eye_h: u32,
+    photon_ns: u64,
+}
+
+struct Hands {
+    left: Pose,
+    right: Pose,
+    buttons: HashMap<u64, f32>,
+}
+
+// Video packets and dashboard graphs are keyed by the headset's tracking poll time.
+// The game's OpenXR display time is a different clock, so it never matches.
+static TRACKING_STAMP: LazyLock<balvr_common::parking_lot::Mutex<Option<(Duration, Pose)>>> =
+    LazyLock::new(|| balvr_common::parking_lot::Mutex::new(None));
+// Poses the game has been shown, oldest first. A submitted frame is stamped with the
+// sample it rendered, which is older than the sample that arrives while the GPU is busy.
+static POSE_QUEUE: LazyLock<Mutex<VecDeque<(Duration, Pose)>>> =
+    LazyLock::new(|| Mutex::new(VecDeque::new()));
+
+// SteamVR stays running for the whole session. These track the game's pipe clients so we can
+// give the headset back when the last one leaves, instead of exiting SteamVR.
+static CLIENTS: AtomicUsize = AtomicUsize::new(0);
+static HAD_CLIENT: AtomicBool = AtomicBool::new(false);
+static HAND_BACK: AtomicBool = AtomicBool::new(false);
+
+fn hand_headset_to_steamvr() {
+    if HAND_BACK.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    session_link::set_active(false);
+    eprintln!("BALVR OpenXR: game left, SteamVR is the headset session again");
+    std::process::exit(0);
+}
+
+fn watch_for_game_exit() {
+    thread::spawn(|| {
+        let mut idle: Option<Instant> = None;
+        loop {
+            thread::sleep(Duration::from_millis(200));
+            if HAND_BACK.load(Ordering::Relaxed) {
+                break;
+            }
+            if !HAD_CLIENT.load(Ordering::Relaxed) || CLIENTS.load(Ordering::Relaxed) > 0 {
+                idle = None;
+                continue;
+            }
+            let start = idle.get_or_insert_with(Instant::now);
+            // Beat Saber opens the runtime twice at startup. Wait so a reconnect is not treated
+            // as the game quitting.
+            if start.elapsed() >= Duration::from_secs(3) {
+                hand_headset_to_steamvr();
+            }
+        }
+    });
+}
+
+static HANDS: LazyLock<Mutex<Hands>> = LazyLock::new(|| {
+    Mutex::new(Hands {
+        left: Pose::IDENTITY,
+        right: Pose::IDENTITY,
+        buttons: HashMap::new(),
+    })
+});
+
+pub fn run() {
+    // Held for the life of this process so a game cannot start a second compositor.
+    unsafe {
+        let name: Vec<u16> = "Local\\ALVROpenXRCompositorAlive\0"
+            .encode_utf16()
+            .collect();
+        if let Ok(handle) = CreateMutexW(None, true, PCWSTR(name.as_ptr())) {
+            std::mem::forget(handle);
+        }
+    }
+    let exe = std::env::current_exe().unwrap_or_default();
+    let layout = afs::filesystem_layout_from_dashboard_exe(&exe)
+        .unwrap_or_else(|| afs::Layout::new(exe.parent().unwrap_or(std::path::Path::new("."))));
+    balvr_server_core::initialize_environment(layout.clone());
+    let log_to_disk = balvr_server_core::settings().extra.logging.log_to_disk;
+    balvr_server_core::init_logging(
+        log_to_disk.then(|| layout.session_log()),
+        Some(layout.crash_log()),
+    );
+    encoder_ffi::prepare_native(
+        &layout.session().to_string_lossy(),
+        &layout.openvr_driver_root_dir.to_string_lossy(),
+    );
+
+    let initial = settings_bridge::make_settings(None);
+    let (eye_w, eye_h, refresh_hz) = settings_bridge::eye_size(&initial);
+    let luid = encoder_ffi::prepare_device(&initial).unwrap_or(0);
+    let state = Arc::new(Mutex::new(SharedState {
+        luid,
+        refresh_hz,
+        eye_w,
+        eye_h,
+        photon_ns: 20_000_000,
+    }));
+    info!("BALVR OpenXR compositor listening");
+    eprintln!(
+        "BALVR OpenXR compositor ready (pid {}, luid {luid:#x}, {eye_w}x{eye_h} @ {refresh_hz}Hz)",
+        unsafe { GetCurrentProcessId() }
+    );
+    // Frames go to the driver's headset session. This process does not open a second one.
+    watch_for_game_exit();
+
+    // SteamVR and the game each open the runtime. One client's xrDestroyInstance must not
+    // close the pipe for the next xrCreateInstance. The process exits only after every client
+    // has been gone for a few seconds, which is what lets SteamVR draw again.
+    loop {
+        match accept_client() {
+            Ok(file) => {
+                let state = Arc::clone(&state);
+                let previous = CLIENTS.fetch_add(1, Ordering::AcqRel);
+                HAD_CLIENT.store(true, Ordering::Relaxed);
+                if previous == 0 {
+                    begin_openxr_session(&state);
+                }
+                thread::spawn(move || {
+                    let _client = GameClient;
+                    if let Err(error) = serve_connected(file, &state) {
+                        eprintln!("BALVR OpenXR pipe client ended: {error}");
+                        error!("OpenXR pipe client ended: {error}");
+                    }
+                });
+            }
+            Err(error) => {
+                eprintln!("BALVR OpenXR pipe error: {error}");
+                error!("OpenXR pipe error: {error}");
+                thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+}
+
+fn begin_openxr_session(state: &Mutex<SharedState>) {
+    if let Some(snapshot) = session_link::snapshot() {
+        apply_snapshot(state, &snapshot);
+    }
+    session_link::set_active(true);
+    encoder_ffi::request_idr();
+    eprintln!("BALVR OpenXR: session begun on the driver headset connection");
+}
+
+/// What the running encoder was built for. The encoder copies the refresh rate and resolution when
+/// it starts, so a reconnect that negotiates different values needs a new one.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct EncoderKey {
+    eye_w: u32,
+    eye_h: u32,
+    refresh_hz: i32,
+    codec: i32,
+    // A new client's decoder may accept a different level or bitrate.
+    decoder_max_level: u32,
+    decoder_high_tier: bool,
+    decoder_max_bitrate: u64,
+    // FFR copies these when it starts. The client unwarps with the newly negotiated ones.
+    foveated: Option<balvr_common::AlvrFoveatedEncodingParams>,
+}
+
+static STARTED_ENCODER: Mutex<Option<EncoderKey>> = Mutex::new(None);
+
+fn ensure_encoder(
+    state: &Mutex<SharedState>,
+    snapshot: &balvr_common::openxr_session::SessionSnapshot,
+) {
+    if snapshot.eye_w == 0 || snapshot.eye_h == 0 {
+        return;
+    }
+    let key = EncoderKey {
+        eye_w: snapshot.eye_w,
+        eye_h: snapshot.eye_h,
+        refresh_hz: snapshot.refresh_hz.max(1.0) as i32,
+        codec: snapshot.codec,
+        decoder_max_level: snapshot.decoder_max_level,
+        decoder_high_tier: snapshot.decoder_high_tier,
+        decoder_max_bitrate: snapshot.decoder_max_bitrate,
+        foveated: snapshot.foveated,
+    };
+    // Held across the restart so concurrent pipe clients cannot start two encoders.
+    let mut started = STARTED_ENCODER
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if *started == Some(key) {
+        return;
+    }
+    if let Some(previous) = *started {
+        error!("OpenXR encoder restarting for new stream parameters: {previous:?} -> {key:?}");
+    }
+    let mut settings = settings_bridge::make_settings(None);
+    settings.m_renderWidth = snapshot.eye_w * 2;
+    settings.m_renderHeight = snapshot.eye_h;
+    let emulated_w = if snapshot.emulated_w > 0 {
+        snapshot.emulated_w
+    } else {
+        snapshot.eye_w
+    };
+    let emulated_h = if snapshot.emulated_h > 0 {
+        snapshot.emulated_h
+    } else {
+        snapshot.eye_h
+    };
+    settings.m_recommendedTargetWidth = (emulated_w * 2) as i32;
+    settings.m_recommendedTargetHeight = emulated_h as i32;
+    settings.m_refreshRate = key.refresh_hz;
+    settings.m_codec = snapshot.codec;
+    settings.m_h264Profile = snapshot.h264_profile;
+    settings.m_use10bitEncoder = snapshot.use_10bit;
+    settings.m_enableHdr = snapshot.enable_hdr;
+    settings.m_decoderMaxLevel = snapshot.decoder_max_level;
+    settings.m_decoderHighTier = snapshot.decoder_high_tier;
+    settings.m_decoderMaxBitrate = snapshot.decoder_max_bitrate;
+    settings.m_encodingGamma = f64::from(snapshot.encoding_gamma.max(0.05));
+    settings.m_enableFoveatedEncoding = snapshot.foveated.is_some();
+    if let Some(params) = snapshot.foveated {
+        settings.m_foveatedEncoding = settings_bridge::bindings::FfiFoveatedEncodingParams {
+            encodedViewResolution: params.encoded_view_resolution,
+            viewRatio: params.view_ratio,
+            centerSize: params.center_size,
+            centerShifts: params.center_shifts,
+            edgeRatio: params.edge_ratio,
+        };
+    }
+    let _encoder = ENCODER.lock().unwrap_or_else(|error| error.into_inner());
+    *started = None;
+    encoder_ffi::stop_encoder();
+    if let Some(luid) = encoder_ffi::start_encoder(&settings) {
+        *started = Some(key);
+        if let Ok(mut shared) = state.lock() {
+            shared.luid = luid;
+        }
+        let encoded = snapshot
+            .foveated
+            .map(|params| params.encoded_view_resolution)
+            .unwrap_or([snapshot.eye_w, snapshot.eye_h]);
+        error!(
+            "OpenXR encoder started {}x{} codec {} foveated {}",
+            encoded[0] * 2,
+            encoded[1],
+            snapshot.codec,
+            snapshot.foveated.is_some()
+        );
+    } else {
+        error!("OpenXR encoder failed to start");
+    }
+    encoder_ffi::request_idr();
+}
+
+fn apply_snapshot(
+    state: &Mutex<SharedState>,
+    snapshot: &balvr_common::openxr_session::SessionSnapshot,
+) {
+    ensure_encoder(state, snapshot);
+    let stamp = Duration::from_nanos(snapshot.stamp_ns);
+    *HEAD_POSE.lock() = snapshot.head;
+    *LOCAL_VIEW_PARAMS.write() = snapshot.views;
+    *TRACKING_STAMP.lock() = Some((stamp, snapshot.head));
+    if let Some(centers) = snapshot.foveation_centers {
+        encoder_ffi::remember_eye_tracked_centers(snapshot.stamp_ns, centers);
+    }
+    if let Ok(mut queue) = POSE_QUEUE.lock() {
+        queue.push_back((stamp, snapshot.head));
+        while queue.len() > 360 {
+            queue.pop_front();
+        }
+    }
+    if let Ok(mut hands) = HANDS.lock() {
+        hands.left = snapshot.left_hand;
+        hands.right = snapshot.right_hand;
+        hands.buttons.clear();
+        for (id, value) in &snapshot.buttons {
+            hands.buttons.insert(*id, *value);
+        }
+    }
+    if let Ok(mut shared) = state.lock() {
+        if snapshot.refresh_hz > 1.0 {
+            shared.refresh_hz = snapshot.refresh_hz;
+        }
+        if snapshot.eye_w > 0 && snapshot.eye_h > 0 {
+            shared.eye_w = snapshot.eye_w;
+            shared.eye_h = snapshot.eye_h;
+        }
+        if snapshot.photon_ns > 0 {
+            shared.photon_ns = snapshot.photon_ns;
+        }
+    }
+    if snapshot.request_idr {
+        encoder_ffi::request_idr();
+    }
+}
+static ENCODER: Mutex<()> = Mutex::new(());
+
+fn accept_client() -> io::Result<File> {
+    let name: Vec<u16> = protocol::PIPE_NAME
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe {
+        CreateNamedPipeW(
+            PCWSTR(name.as_ptr()),
+            PIPE_ACCESS_DUPLEX,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            PIPE_UNLIMITED_INSTANCES,
+            64 * 1024,
+            64 * 1024,
+            0,
+            None,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        let code = unsafe { GetLastError() }.0 as i32;
+        return Err(io::Error::from_raw_os_error(code));
+    }
+
+    // ERROR_PIPE_CONNECTED means the client connected before ConnectNamedPipe returned.
+    if let Err(error) = unsafe { ConnectNamedPipe(handle, None) }
+        && error.code() != ERROR_PIPE_CONNECTED.to_hresult()
+    {
+        unsafe { CloseHandle(handle).ok() };
+        return Err(io::Error::other(error.to_string()));
+    }
+
+    // `HANDLE` is Copy and does not close on drop. `File` owns the kernel handle.
+    Ok(unsafe { File::from_raw_handle(handle.0 as *mut _) })
+}
+
+fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()> {
+    loop {
+        let (tag, payload) = protocol::read_packet(&mut file)?;
+        match tag {
+            HELLO => {
+                let version = protocol::decode_hello(&payload)?;
+                if version != protocol::PROTOCOL_VERSION {
+                    return Err(io::Error::other("protocol mismatch"));
+                }
+                let snapshot = state.lock().unwrap_or_else(|error| error.into_inner());
+                let ack = HelloAck {
+                    version: protocol::PROTOCOL_VERSION,
+                    pid: unsafe { GetCurrentProcessId() },
+                    adapter_luid: snapshot.luid,
+                    refresh_hz: snapshot.refresh_hz,
+                    eye_w: snapshot.eye_w,
+                    eye_h: snapshot.eye_h,
+                };
+                drop(snapshot);
+                protocol::write_packet(&mut file, HELLO_ACK, &protocol::encode_hello_ack(&ack))?;
+                eprintln!("BALVR OpenXR: game connected");
+                error!("OpenXR pipe client connected");
+            }
+            WAIT_FRAME => {
+                if let Some(snapshot) = session_link::snapshot() {
+                    apply_snapshot(state, &snapshot);
+                }
+                let (period_ns, latency_ns) = pace(state);
+                let result = protocol::WaitFrameResult {
+                    period_ns,
+                    latency_ns,
+                    should_render: true,
+                };
+                protocol::write_packet(
+                    &mut file,
+                    WAIT_FRAME_RESULT,
+                    &protocol::encode_wait_frame_result(result),
+                )?;
+            }
+            LOCATE_HEAD => {
+                if let Some(snapshot) = session_link::snapshot() {
+                    apply_snapshot(state, &snapshot);
+                }
+                let (head, stamp_ns) = TRACKING_STAMP
+                    .lock()
+                    .clone()
+                    .map(|(stamp, pose)| (pose, u64::try_from(stamp.as_nanos()).unwrap_or(0)))
+                    .unwrap_or_else(|| (*HEAD_POSE.lock(), 0));
+                let local = *LOCAL_VIEW_PARAMS.read();
+                let views = protocol::EyeViews {
+                    head: pose_msg(head),
+                    stamp_ns,
+                    eyes: [pose_msg(local[0].pose), pose_msg(local[1].pose)],
+                    fov: [
+                        [
+                            local[0].fov.left,
+                            local[0].fov.right,
+                            local[0].fov.up,
+                            local[0].fov.down,
+                        ],
+                        [
+                            local[1].fov.left,
+                            local[1].fov.right,
+                            local[1].fov.up,
+                            local[1].fov.down,
+                        ],
+                    ],
+                };
+                protocol::write_packet(&mut file, POSE, &protocol::encode_eye_views(&views))?;
+            }
+            SUBMIT => {
+                let submit = protocol::decode_submit(&payload)?;
+                let requested = Duration::from_nanos(submit.time_ns.max(0) as u64);
+                let matched = POSE_QUEUE.lock().ok().and_then(|queue| {
+                    queue
+                        .iter()
+                        .rev()
+                        .find(|(stamp, _)| *stamp == requested)
+                        .cloned()
+                });
+                let (timestamp, pose) = matched.unwrap_or_else(|| {
+                    TRACKING_STAMP
+                        .lock()
+                        .clone()
+                        .unwrap_or((requested, pose_from_msg(submit.pose)))
+                });
+                let timestamp_ns = u64::try_from(timestamp.as_nanos()).unwrap_or(0);
+                encoder_ffi::remember_pose(timestamp_ns, pose);
+                let head = encoder_ffi::pose_from_glam(pose);
+                let _encoder = ENCODER.lock().unwrap_or_else(|error| error.into_inner());
+                let ok = unsafe {
+                    encoder_ffi::balvr_openxr_encoder_submit(
+                        submit.left_handle,
+                        submit.right_handle,
+                        submit.left_slice,
+                        submit.right_slice,
+                        submit.left_fov.as_ptr(),
+                        submit.right_fov.as_ptr(),
+                        submit.left_bounds.as_ptr(),
+                        submit.right_bounds.as_ptr(),
+                        head.as_ptr(),
+                        timestamp_ns,
+                        timestamp_ns,
+                    )
+                };
+                if ok {
+                    static LOGGED_FRAME: AtomicBool = AtomicBool::new(false);
+                    if !LOGGED_FRAME.swap(true, Ordering::Relaxed) {
+                        eprintln!(
+                            "BALVR OpenXR: accepted frame slices {}/{} stamp {}",
+                            submit.left_slice, submit.right_slice, timestamp_ns
+                        );
+                    }
+                }
+                protocol::write_packet(&mut file, SUBMIT_ACK, &[u8::from(ok)])?;
+            }
+            CONTROLLERS => {
+                // xrSyncActions comes after xrWaitFrame, whose snapshot predates a full frame of
+                // pacing sleep. Take the newest tracking sample instead.
+                if let Some(snapshot) = session_link::snapshot() {
+                    apply_snapshot(state, &snapshot);
+                }
+                let hands = HANDS.lock().unwrap_or_else(|error| error.into_inner());
+                let msg = protocol::ControllersMsg {
+                    left: pose_msg(hands.left),
+                    right: pose_msg(hands.right),
+                    buttons: hands
+                        .buttons
+                        .iter()
+                        .map(|(id, value)| (*id, *value))
+                        .collect(),
+                };
+                drop(hands);
+                protocol::write_packet(
+                    &mut file,
+                    CONTROLLERS_RESULT,
+                    &protocol::encode_controllers(&msg),
+                )?;
+            }
+            HAPTICS => {
+                let haptic = protocol::decode_haptics(&payload)?;
+                session_link::send_haptics(
+                    haptic.hand,
+                    haptic.duration_ns.max(0) as u64,
+                    haptic.frequency,
+                    haptic.amplitude,
+                );
+                protocol::write_packet(&mut file, HAPTICS_ACK, &[1])?;
+            }
+            SHUTDOWN => break,
+            _ => return Err(io::Error::other(format!("unknown ipc tag {tag}"))),
+        }
+    }
+    Ok(())
+}
+
+fn pace(state: &Mutex<SharedState>) -> (i64, i64) {
+    let (refresh, photon_ns) = state
+        .lock()
+        .map(|state| (state.refresh_hz, state.photon_ns))
+        .unwrap_or((72.0, 20_000_000));
+    let refresh = refresh.max(1.0);
+    let period_ns = (1_000_000_000.0 / refresh) as i64;
+    thread::sleep(Duration::from_nanos(period_ns as u64));
+    (period_ns, photon_ns.min(i64::MAX as u64) as i64)
+}
+
+fn pose_msg(pose: Pose) -> PoseMsg {
+    PoseMsg {
+        valid: true,
+        px: pose.position.x,
+        py: pose.position.y,
+        pz: pose.position.z,
+        qx: pose.orientation.x,
+        qy: pose.orientation.y,
+        qz: pose.orientation.z,
+        qw: pose.orientation.w,
+    }
+}
+
+fn pose_from_msg(pose: PoseMsg) -> Pose {
+    Pose {
+        position: balvr_common::glam::Vec3::new(pose.px, pose.py, pose.pz),
+        orientation: balvr_common::glam::Quat::from_xyzw(pose.qx, pose.qy, pose.qz, pose.qw),
+    }
+}

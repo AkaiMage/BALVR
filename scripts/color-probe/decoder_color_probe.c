@@ -10,7 +10,7 @@
 //   adb shell /data/local/tmp/decoder_color_probe IN.h264 WIDTH HEIGHT OUT_PREFIX [STAGING.glsl]
 // Writes OUT_PREFIX.rgb.{nearest,linear}.bin (plain external sampling) and, when the driver
 // exposes GL_EXT_YUV_target, OUT_PREFIX.yuv.{nearest,linear}.bin (raw Y, Cb, Cr read with
-// __samplerExternal2DY2YEXT). With STAGING.glsl (alvr/graphics/resources/staging_fragment.glsl)
+// __samplerExternal2DY2YEXT). With STAGING.glsl (balvr/graphics/resources/staging_fragment.glsl)
 // it also writes OUT_PREFIX.staging.linear.bin: that shader compiled with YUV_TARGET, as the
 // client does. All files are RGBA with image row 0 first.
 

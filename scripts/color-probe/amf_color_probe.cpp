@@ -3,9 +3,9 @@
 // profile), so the YCbCr that AMF produces and the VUI it signals can be measured.
 //
 // Build (x64 MSVC developer prompt, from the repository root):
-//   cl /nologo /EHsc /std:c++17 /O2 /I alvr/server_openvr/cpp/shared/amf/public/include
-//      /I alvr/server_openvr/cpp/platform/win32 scripts/color-probe/amf_color_probe.cpp
-//      alvr/server_openvr/cpp/platform/win32/RgbToNv12.cpp d3d11.lib /Fe:amf_color_probe.exe
+//   cl /nologo /EHsc /std:c++17 /O2 /I balvr/server_openvr/cpp/shared/amf/public/include
+//      /I balvr/server_openvr/cpp/platform/win32 scripts/color-probe/amf_color_probe.cpp
+//      balvr/server_openvr/cpp/platform/win32/RgbToNv12.cpp d3d11.lib /Fe:amf_color_probe.exe
 // Run:
 //   amf_color_probe OUT.h264 PATCHES.bin [PATCH_SIZE [QP [converter|shader]]]
 // PATCHES.bin receives the patch colors as RGB bytes, row-major over the patch grid of the
@@ -13,7 +13,7 @@
 // are exact up to quantization; small patches (e.g. 4) exercise chroma reconstruction. QP
 // defaults to 1. "converter" converts RGBA to NV12 with an AMFVideoConverter set to full-range
 // BT.709 before the encoder; "shader" converts with the server's RgbToNv12 (run from the
-// repository root, it loads the compiled shaders from alvr/server_openvr/cpp/platform/win32).
+// repository root, it loads the compiled shaders from balvr/server_openvr/cpp/platform/win32).
 // Without either, the encoder converts, as ALVR did before RgbToNv12. With PATCH_SIZE 0,
 // PATCHES.bin is instead read as a sequence of 1024 x 1024 RGBA frames to encode.
 
@@ -142,8 +142,8 @@ int main(int argc, char** argv) {
         device->GetImmediateContext(&d3dContext);
         rgbToNv12 = std::make_unique<RgbToNv12>(
             device,
-            readFile("alvr/server_openvr/cpp/platform/win32/QuadVertexShader.cso"),
-            readFile("alvr/server_openvr/cpp/platform/win32/RgbToNv12PixelShader.cso"),
+            readFile("balvr/server_openvr/cpp/platform/win32/QuadVertexShader.cso"),
+            readFile("balvr/server_openvr/cpp/platform/win32/RgbToNv12PixelShader.cso"),
             kSize,
             kSize
         );

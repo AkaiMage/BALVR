@@ -1,0 +1,297 @@
+#[cfg(target_os = "linux")]
+mod linux_steamvr;
+#[cfg(windows)]
+mod windows_steamvr;
+
+use crate::data_sources;
+use balvr_adb::commands as adb;
+use balvr_common::{
+    anyhow::{Context, Result},
+    debug, error,
+    glam::bool,
+    info,
+    parking_lot::Mutex,
+    warn,
+};
+use balvr_filesystem::{self as afs};
+use serde_json::{self, json};
+use std::{
+    ffi::OsStr,
+    fs,
+    marker::PhantomData,
+    process::Command,
+    thread,
+    time::{Duration, Instant},
+};
+use sysinfo::{ProcessesToUpdate, System};
+
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
+// Dropping a Child does not reap it, and a zombie's pid still passes
+// kill(pid, 0), which vrmonitor's single-instance check runs on the last holder
+// of its semaphore. An unreaped child blocks every later launch until this
+// process exits.
+pub(super) fn spawn_and_reap(command: &mut Command) -> Result<()> {
+    let mut child = command.spawn()?;
+
+    thread::spawn(move || {
+        child.wait().ok();
+    });
+
+    Ok(())
+}
+const DRIVER_KEY: &str = "driver_balvr_server";
+const BLOCKED_KEY: &str = "blocked_by_safe_mode";
+
+pub fn is_steamvr_running() -> bool {
+    System::new_all()
+        .processes_by_name(OsStr::new(&afs::exec_fname("vrserver")))
+        .count()
+        != 0
+}
+
+pub fn maybe_kill_steamvr() {
+    let mut system = System::new_all();
+
+    #[allow(unused_variables)]
+    for process in system.processes_by_name(OsStr::new(&afs::exec_fname("vrmonitor"))) {
+        debug!("Killing vrmonitor");
+
+        #[cfg(target_os = "linux")]
+        linux_steamvr::terminate_process(process);
+        #[cfg(windows)]
+        windows_steamvr::kill_process(process.pid().as_u32());
+
+        thread::sleep(Duration::from_secs(1));
+    }
+
+    system.refresh_processes(ProcessesToUpdate::All, true);
+
+    #[allow(unused_variables)]
+    for process in system.processes_by_name(OsStr::new(&afs::exec_fname("vrserver"))) {
+        debug!("Killing vrserver");
+
+        #[cfg(target_os = "linux")]
+        linux_steamvr::terminate_process(process);
+        #[cfg(windows)]
+        windows_steamvr::kill_process(process.pid().as_u32());
+
+        thread::sleep(Duration::from_secs(1));
+    }
+}
+
+fn unblock_alvr_driver() -> Result<()> {
+    if !cfg!(target_os = "linux") {
+        return Ok(());
+    }
+
+    let path = balvr_server_io::steamvr_settings_file_path()?;
+    let text = fs::read_to_string(&path).with_context(|| format!("Failed to read {path:?}"))?;
+    let new_text = unblock_alvr_driver_within_vrsettings(text.as_str())
+        .with_context(|| "Failed to rewrite .vrsettings.")?;
+    fs::write(&path, new_text)
+        .with_context(|| "Failed to write .vrsettings back after changing it.")?;
+    Ok(())
+}
+
+// Reads and writes back steamvr.vrsettings in order to
+// ensure the ALVR driver is not blocked (safe mode).
+fn unblock_alvr_driver_within_vrsettings(text: &str) -> Result<String> {
+    let mut settings = serde_json::from_str::<serde_json::Value>(text)?;
+    let values = settings
+        .as_object_mut()
+        .with_context(|| "Failed to parse .vrsettings.")?;
+    let blocked = values
+        .get(DRIVER_KEY)
+        .and_then(|driver| driver.get(BLOCKED_KEY))
+        .and_then(|blocked| blocked.as_bool())
+        .unwrap_or(false);
+
+    if blocked {
+        debug!("Unblocking BALVR driver in SteamVR.");
+        if !values.contains_key(DRIVER_KEY) {
+            values.insert(DRIVER_KEY.into(), json!({}));
+        }
+        let driver = settings[DRIVER_KEY]
+            .as_object_mut()
+            .with_context(|| "Did not find BALVR key in settings.")?;
+        driver.insert(BLOCKED_KEY.into(), json!(false)); // overwrites if present
+    } else {
+        debug!("BALVR is not blocked in SteamVR.");
+    }
+
+    Ok(serde_json::to_string_pretty(&settings)?)
+}
+
+const STEAMVR_KEY: &str = "steamvr";
+const MANUAL_RESOLUTION_KEY: &str = "supersampleManualOverride";
+const RESOLUTION_SCALE_KEY: &str = "supersampleScale";
+
+// SteamVR's Auto render resolution scales games' eye buffers from a GPU benchmark against the
+// recommended size, which ALVR sets to the emulated headset view. On an RX 5700 XT it picked 45%
+// (1992x1992 for a 3008 view), and the streamer then upscaled that into a 2560 stream. Auto becomes
+// Custom 100%, so games render the emulated view. A Custom choice, at any percentage, is the
+// user's and stays untouched. Drivers may not write these settings, so this edits the file while
+// SteamVR is closed.
+fn replace_auto_render_resolution() -> Result<()> {
+    let path = balvr_server_io::steamvr_settings_file_path()?;
+    let text = fs::read_to_string(&path).with_context(|| format!("Failed to read {path:?}"))?;
+    let mut settings = serde_json::from_str::<serde_json::Value>(&text)?;
+    let values = settings
+        .as_object_mut()
+        .with_context(|| "Failed to parse .vrsettings.")?;
+    let steamvr = values
+        .entry(STEAMVR_KEY)
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .with_context(|| "The steamvr section of .vrsettings is not an object.")?;
+
+    let manual = steamvr
+        .get(MANUAL_RESOLUTION_KEY)
+        .and_then(|manual| manual.as_bool())
+        .unwrap_or(false);
+    if manual {
+        return Ok(());
+    }
+
+    // A scale left over from an earlier Custom choice would apply again under Custom.
+    steamvr.insert(MANUAL_RESOLUTION_KEY.into(), json!(true));
+    steamvr.insert(RESOLUTION_SCALE_KEY.into(), json!(1.0));
+    fs::write(&path, serde_json::to_string_pretty(&settings)?)
+        .with_context(|| "Failed to write .vrsettings back after changing it.")?;
+    info!(
+        "SteamVR render resolution was Auto. Set it to Custom 100% so games render the emulated headset view."
+    );
+
+    Ok(())
+}
+
+pub struct Launcher {
+    _phantom: PhantomData<()>,
+}
+
+impl Launcher {
+    pub fn launch_steamvr(&self) {
+        // SteamVR 2.x reports Hmd Not Found unless the ALVR OpenVR driver is registered.
+        // It does not render through an external OpenXR runtime. Stop the compositor so the
+        // driver is the only ALVR server, and leave ALVR registered as the OpenXR runtime
+        // for games that should skip SteamVR.
+        let layout = crate::get_filesystem_layout();
+        crate::openxr_runtime::stop_compositor();
+        #[cfg(windows)]
+        crate::openxr_runtime::ensure_system_runtime(&layout);
+        #[cfg(not(windows))]
+        {
+            crate::openxr_runtime::restore_previous_runtime();
+            crate::openxr_runtime::try_restore_system_runtime(&layout);
+        }
+
+        // The ADB server might be left running because of an unclean termination of SteamVR.
+        // Kill it unconditionally to ensure clean state, regardless of current connection mode.
+        // Note: this will also kill a system-wide ADB server not started by ALVR.
+        if let Some(path) = adb::get_adb_path(&crate::get_filesystem_layout()) {
+            adb::kill_server(&path).ok();
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            if let Err(e) = linux_steamvr::maybe_unwrap_vrcompositor_launcher() {
+                error!("Could not remove a leftover vrcompositor wrapper: {e}");
+            }
+            linux_steamvr::linux_hardware_checks();
+        }
+
+        let balvr_driver_dir = crate::get_filesystem_layout().openvr_driver_root_dir;
+
+        // Make sure to unregister any other ALVR driver because it would cause a socket conflict
+        let other_alvr_dirs = balvr_server_io::get_registered_drivers()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|path| {
+                path.to_string_lossy().to_lowercase().contains("alvr") && *path != balvr_driver_dir
+            })
+            .collect::<Vec<_>>();
+        balvr_server_io::driver_registration(&other_alvr_dirs, false).ok();
+
+        balvr_server_io::driver_registration(&[balvr_driver_dir], true).ok();
+
+        if let Err(err) = unblock_alvr_driver() {
+            warn!("Failed to unblock BALVR driver: {:?}", err);
+        }
+
+        if is_steamvr_running() {
+            return;
+        }
+
+        if let Err(err) = replace_auto_render_resolution() {
+            warn!(
+                "Failed to replace SteamVR's Auto render resolution: {:?}",
+                err
+            );
+        }
+
+        debug!("SteamVR is dead. Launching...");
+
+        if data_sources::get_read_only_local_session()
+            .settings()
+            .extra
+            .steamvr_launcher
+            .direct_launch
+        {
+            let start_script = afs::filesystem_layout_invalid().server_start_script();
+
+            if start_script.exists() {
+                debug!("Running VR server start script: {}", start_script.display());
+
+                if let Err(e) = spawn_and_reap(&mut Command::new(&start_script)) {
+                    error!("Failed to run VR server start script: {e}");
+                }
+            } else if let Ok(steamvr_bin_dir) =
+                balvr_server_io::steamvr_root_dir().map(|root| root.join("bin"))
+            {
+                let steamvr_path = if cfg!(windows) {
+                    steamvr_bin_dir.join("win64").join("vrstartup.exe")
+                } else {
+                    steamvr_bin_dir.join("vrmonitor.sh")
+                };
+
+                debug!("Launching SteamVR from path: {}", steamvr_path.display());
+
+                if let Err(e) = spawn_and_reap(&mut Command::new(&steamvr_path)) {
+                    error!(
+                        "Failed to run SteamVR from automatically detected path {} with error: {e}",
+                        steamvr_path.display()
+                    );
+                }
+            } else {
+                error!("Failed to find SteamVR files to directly launch SteamVR");
+            }
+        } else {
+            #[cfg(windows)]
+            windows_steamvr::launch_steamvr_with_steam();
+
+            #[cfg(target_os = "linux")]
+            linux_steamvr::launch_steamvr_with_steam();
+        }
+    }
+
+    pub fn ensure_steamvr_shutdown(&self) {
+        debug!("Waiting for SteamVR to shutdown...");
+        let start_time = Instant::now();
+        while start_time.elapsed() < SHUTDOWN_TIMEOUT && is_steamvr_running() {
+            thread::sleep(Duration::from_millis(500));
+        }
+
+        maybe_kill_steamvr();
+    }
+
+    pub fn restart_steamvr(&self) {
+        self.ensure_steamvr_shutdown();
+        self.launch_steamvr();
+    }
+}
+
+// Singleton with exclusive access
+pub static LAUNCHER: Mutex<Launcher> = Mutex::new(Launcher {
+    _phantom: PhantomData,
+});

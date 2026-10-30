@@ -1,0 +1,48 @@
+[package]
+name = "balvr_server_openxr"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "BALVR OpenXR runtime and compositor"
+
+[lib]
+name = "balvr_xr_runtime"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "balvr_xr_compositor"
+path = "src/compositor_main.rs"
+
+[[bin]]
+name = "balvr_openxr_smoke"
+path = "src/smoke_main.rs"
+
+[dependencies]
+balvr_common.workspace = true
+balvr_filesystem.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+balvr_packets.workspace = true
+balvr_server_core.workspace = true
+balvr_session.workspace = true
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Performance",
+    "Win32_System_Pipes",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+balvr_filesystem = { path = "../filesystem" }
+bindgen = "0.72"
+cc = { version = "1", features = ["parallel"] }
+walkdir = "2"

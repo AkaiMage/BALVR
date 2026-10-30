@@ -13,7 +13,7 @@
 6. User must setup xdg shortcut themselves - see below. Without an xdg entry the launcher has to be run from terminal.
 
 ```sh
-flatpak run --command=alvr_launcher com.valvesoftware.Steam
+flatpak run --command=balvr_launcher com.valvesoftware.Steam
 ```
 
 8. This does seem to work with both steam flatpak and native steam - it calls via xdg-open. But it is not recommended to have both versions of steam installed as this creates ambiguity.
@@ -83,10 +83,10 @@ flatpak install --user com.valvesoftware.Steam.Utility.alvr.flatpak
 
 It's recommended that user sets up an xdg shortcut - but the launcher can also be run from terminal via the following command:
 ```sh
-flatpak run --command=alvr_launcher com.valvesoftware.Steam
+flatpak run --command=balvr_launcher com.valvesoftware.Steam
 ```
 
-An icon and desktop file named `com.valvesoftware.Steam.Utility.alvr.desktop` is supplied within the `alvr/xtask/flatpak` directory. Move this to where other desktop files are located on your system in order to run the dashboard without the terminal.
+An icon and desktop file named `com.valvesoftware.Steam.Utility.alvr.desktop` is supplied within the `balvr/xtask/flatpak` directory. Move this to where other desktop files are located on your system in order to run the dashboard without the terminal.
 
 ```sh
 # systemwide shortcut
@@ -96,7 +96,7 @@ An icon and desktop file named `com.valvesoftware.Steam.Utility.alvr.desktop` is
 cp com.valvesoftware.Steam.Utility.alvr.desktop $HOME/.local/share/flatpak/exports/share/applications/
 
 # install icon as well
-xdg-icon-resource install --size 256 alvr_icon.png application-alvr-launcher
+xdg-icon-resource install --size 256 balvr_icon.png application-alvr-launcher
 ```
 
 The shortcut may not appear until desktop session is refreshed (e.g. log off then back on)
@@ -109,7 +109,7 @@ It's likely one the keys are exposed to the flatpak in the default location it w
 ```
 export ADB_VENDOR_KEYS=~/.android/adbkey.pub
 flatpak override --user --filesystem=~/.android com.valvesoftware.Steam.Utility.alvr
-flatpak run --env=ADB_VENDOR_KEYS=$ADB_VENDOR_KEYS --command=alvr_launcher com.valvesoftware.Steam
+flatpak run --env=ADB_VENDOR_KEYS=$ADB_VENDOR_KEYS --command=balvr_launcher com.valvesoftware.Steam
 ```
 
 ### Wayland variable causes steamvr error:
@@ -142,7 +142,7 @@ __NV_PRIME_RENDER_OFFLOAD=1 __VK_LAYER_NV_optimus=NVIDIA_only __GLX_VENDOR_LIBRA
 
 The support for other applications that are not launched via Steam is non-existent due to the Flatpak sandbox.
 
-Various SteamVR utilities such as [WlxOverlay](https://github.com/galister/WlxOverlay) and [OpenVR-AdvancedSettings](https://github.com/OpenVR-Advanced-Settings/OpenVR-AdvancedSettings) cannot run within the Flatpak sandbox due to their usage of AppImage. However, unpacking the supplied AppImage or building the utilities from source and running their binaries from within the sandbox similiarly to `alvr_dashboard` could work, but there is no guarantee that they will work properly.
+Various SteamVR utilities such as [WlxOverlay](https://github.com/galister/WlxOverlay) and [OpenVR-AdvancedSettings](https://github.com/OpenVR-Advanced-Settings/OpenVR-AdvancedSettings) cannot run within the Flatpak sandbox due to their usage of AppImage. However, unpacking the supplied AppImage or building the utilities from source and running their binaries from within the sandbox similiarly to `balvr_dashboard` could work, but there is no guarantee that they will work properly.
 
 (at time of writing it does work properly)
 Download wlx-overlay-s appimage. 

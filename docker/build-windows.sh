@@ -58,7 +58,7 @@ run_in_container() {
 
 # Cross-compile libvpl for Windows x64 using clang-cl + xwin MSVC SDK.
 # Installs into deps/windows/libvpl/alvr_build/ (include/ + lib/) to match
-# the paths expected by alvr/server_openvr/build.rs.
+# the paths expected by balvr/server_openvr/build.rs.
 setup_libvpl() {
     cat <<'INNER'
 set -e
@@ -140,19 +140,19 @@ if [[ $# -eq 0 ]]; then
         $(setup_libvpl)
         cargo xwin build \
             --target $TARGET \
-            -p alvr_server_openvr \
-            -p alvr_dashboard \
-            -p alvr_launcher
+            -p balvr_server_openvr \
+            -p balvr_dashboard \
+            -p balvr_launcher
     "
 elif [[ "$1" == "check" ]]; then
     run_in_container bash -c "
         $(setup_libvpl)
-        cargo clean -p alvr_server_openvr -p alvr_dashboard -p alvr_launcher
+        cargo clean -p balvr_server_openvr -p balvr_dashboard -p balvr_launcher
         RUSTFLAGS='-D warnings' cargo xwin check \
             --target $TARGET \
-            -p alvr_server_openvr \
-            -p alvr_dashboard \
-            -p alvr_launcher
+            -p balvr_server_openvr \
+            -p balvr_dashboard \
+            -p balvr_launcher
     "
 elif [[ "$1" == "shell" ]]; then
     run_in_container bash

@@ -1,0 +1,927 @@
+mod bitrate;
+mod c_api;
+mod connection;
+mod device_status;
+mod hand_gestures;
+mod haptics;
+mod input_mapping;
+mod logging_backend;
+mod sockets;
+mod statistics;
+mod tracking;
+mod web_server;
+
+pub use c_api::*;
+pub use connection::{
+    align_foveation_center_shift, compute_bitstream_contract_hash, compute_frame_pipeline_hash,
+    compute_stream_settings_hash,
+};
+pub use logging_backend::init_logging;
+pub use tracking::HandType;
+
+use crate::connection::VideoPacket;
+use balvr_common::{
+    AlvrFoveatedEncodingParams, ConnectionState, DEVICE_ID_TO_PATH, DeviceMotion, LifecycleState,
+    Pose, ViewParams, dbg_server_core, debug, error,
+    glam::{Quat, UVec2, Vec2},
+    info,
+    parking_lot::{Mutex, RwLock},
+    settings_schema::Switch,
+    warn,
+};
+use balvr_events::{EventType, HapticsEvent};
+use balvr_filesystem as afs;
+use balvr_packets::{
+    BatteryInfo, ButtonEntry, ClientConnectionsAction, DecoderInitializationConfig,
+    FOVEAL_INSET_INDEX, Haptics, VideoPacketHeader,
+};
+use balvr_server_io::ServerSessionManager;
+use balvr_session::{
+    CodecType, ColorCorrectionConfig, H264Profile, OpenvrProperty, Settings, SteamvrHmdInitConfig,
+};
+use balvr_sockets::StreamSender;
+use bitrate::{BitrateManager, DynamicEncoderParams};
+use statistics::StatisticsManager;
+use std::{
+    collections::HashSet,
+    env,
+    ffi::OsStr,
+    fs::File,
+    io::Write,
+    sync::{
+        Arc, LazyLock, OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, SyncSender, TrySendError},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+use tokio::{runtime::Runtime, sync::broadcast};
+use tracking::TrackingManager;
+
+static FILESYSTEM_LAYOUT: OnceLock<afs::Layout> = OnceLock::new();
+
+// This is lazily initialized when initializing logging or ServerCoreContext. So FILESYSTEM_LAYOUT
+// needs to be initialized first using initialize_environment().
+// NB: this must remain a global because only one instance should exist for the whole application
+// execution time.
+static SESSION_MANAGER: LazyLock<RwLock<ServerSessionManager>> = LazyLock::new(|| {
+    RwLock::new(ServerSessionManager::new(
+        FILESYSTEM_LAYOUT.get().map(|l| l.session()),
+    ))
+});
+
+pub fn initialize_environment(layout: afs::Layout) {
+    FILESYSTEM_LAYOUT.set(layout).unwrap();
+
+    // This ensures that the session is written to disk
+    SESSION_MANAGER.write().session_mut();
+}
+
+/// What the client's hardware video decoder accepts for one codec. Every limit is per stream:
+/// with per-eye streams each eye has its own decoder.
+#[derive(Clone, Copy, Debug)]
+pub struct DecoderLimits {
+    /// Highest level, times ten as written in the codec's spec (61 is level 6.1).
+    pub max_level: u32,
+    /// HEVC: `max_level` holds in the high tier.
+    pub high_tier: bool,
+    /// Highest bitrate the decoder declares, in bits per second.
+    pub max_bitrate_bps: u64,
+}
+
+impl DecoderLimits {
+    /// The Pico 4 Enterprise, the headset this fork targets. Its `OMX.qcom.video.decoder.avc`
+    /// lists level 6.1 for Baseline, Main and High with a 220 Mbps bitrate range, and
+    /// `OMX.qcom.video.decoder.hevc` lists high tier 6.1 for Main and Main10 with 160 Mbps.
+    /// No hardware AV1 decoder.
+    pub fn pico_4_enterprise(codec: CodecType) -> Option<Self> {
+        match codec {
+            CodecType::H264 => Some(Self {
+                max_level: 61,
+                high_tier: false,
+                max_bitrate_bps: 220_000_000,
+            }),
+            CodecType::Hevc => Some(Self {
+                max_level: 61,
+                high_tier: true,
+                max_bitrate_bps: 160_000_000,
+            }),
+            CodecType::AV1 | CodecType::Pyrowave => None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct ServerNegotiatedStreamingConfig {
+    pub transcoding_view_resolution: UVec2,
+    pub emulated_headset_view_resolution: UVec2,
+    pub refresh_rate: f32,
+    pub foveated_encoding: Option<AlvrFoveatedEncodingParams>,
+    pub codec: CodecType,
+    pub h264_profile: H264Profile,
+    pub use_10bit_encoder: bool,
+    pub encoding_gamma: f32,
+    pub enable_hdr: bool,
+    pub foveal_inset_size: Option<u32>,
+    /// The client's decoder limits for `codec`. None when not known or not applicable.
+    pub decoder_limits: Option<DecoderLimits>,
+}
+
+pub enum ServerCoreEvent {
+    SetOpenvrProperty {
+        device_id: u64,
+        prop: OpenvrProperty,
+    },
+    ClientConnected(ServerNegotiatedStreamingConfig),
+    ClientDisconnected,
+    Battery(BatteryInfo),
+    PlayspaceSync(Vec2),
+    LocalViewParams([ViewParams; 2]), // In relation to head
+    Tracking {
+        poll_timestamp: Duration,
+    },
+    Buttons(Vec<ButtonEntry>), // Note: this is after mapping
+    RequestIDR,
+    GameRenderLatencyFeedback(Duration), // only used for SteamVR
+    ShutdownPending,
+    RestartPending,
+    ProximityState(bool),
+    /// The stream moved to a new refresh rate while connected. The client is already told; the
+    /// server integration has to retime its display and re-create anything built for the old
+    /// rate (the video encoder, vsync pacing).
+    RefreshRateChanged(f32),
+    /// Encoder knobs changed. The picture format is the same, so the headset stays connected and
+    /// the encoder is rebuilt in place.
+    StreamSettingsChanged,
+}
+
+pub struct ConnectionContext {
+    events_sender: mpsc::Sender<ServerCoreEvent>,
+    statistics_manager: RwLock<Option<StatisticsManager>>,
+    bitrate_manager: Mutex<BitrateManager>,
+    tracking_manager: RwLock<TrackingManager>,
+    decoder_config: Mutex<Option<DecoderInitializationConfig>>,
+    video_mirror_sender: Mutex<Option<broadcast::Sender<Vec<u8>>>>,
+    video_recording_file: Mutex<Option<File>>,
+    connection_threads: Mutex<Vec<JoinHandle<()>>>,
+    clients_to_be_removed: Mutex<HashSet<String>>,
+    video_channel_sender: Mutex<Option<SyncSender<VideoPacket>>>,
+    haptics_sender: Mutex<Option<StreamSender<Haptics>>>,
+    dashboard_status: Mutex<device_status::DashboardStatus>,
+}
+
+pub fn create_recording_file(connection_context: &ConnectionContext, settings: &Settings) {
+    let codec = settings.video.preferred_codec;
+    let ext = match codec {
+        CodecType::H264 => "h264",
+        CodecType::Hevc => "h265",
+        CodecType::AV1 => "av1",
+        CodecType::Pyrowave => "pyrowave",
+    };
+
+    let path = FILESYSTEM_LAYOUT.get().unwrap().log_dir.join(format!(
+        "recording.{}.{ext}",
+        chrono::Local::now().format("%F.%H-%M-%S")
+    ));
+
+    match File::create(path) {
+        Ok(mut file) => {
+            if let Some(config) = &*connection_context.decoder_config.lock() {
+                file.write_all(&config.config_buffer).ok();
+            }
+
+            *connection_context.video_recording_file.lock() = Some(file);
+
+            connection_context
+                .events_sender
+                .send(ServerCoreEvent::RequestIDR)
+                .ok();
+        }
+        Err(e) => {
+            error!("Failed to record video on disk: {e}");
+        }
+    }
+}
+
+pub fn notify_restart_driver() {
+    if sysinfo::System::new_all()
+        .processes_by_name(OsStr::new(&afs::dashboard_fname()))
+        .next()
+        .is_some()
+    {
+        balvr_events::send_event(EventType::ServerRequestsSelfRestart);
+    } else {
+        error!("Cannot restart SteamVR. No dashboard process found on local device.");
+    }
+}
+
+pub fn settings() -> Settings {
+    SESSION_MANAGER.read().settings().clone()
+}
+
+fn disconnect_streaming_clients() {
+    let mut session_manager = SESSION_MANAGER.write();
+    let hostnames = session_manager
+        .client_list()
+        .iter()
+        .filter(|(_, info)| {
+            matches!(
+                info.connection_state,
+                ConnectionState::Streaming
+                    | ConnectionState::Connecting
+                    | ConnectionState::Connected
+            )
+        })
+        .map(|(hostname, _)| hostname.clone())
+        .collect::<Vec<_>>();
+    for hostname in hostnames {
+        session_manager.update_client_connections(
+            hostname,
+            ClientConnectionsAction::SetConnectionState(ConnectionState::Disconnecting),
+        );
+    }
+}
+
+/// After a session write: rebuild the encoder in place when only encoder knobs changed, or drop
+/// the headset connection when the picture format changed. SteamVR is left running. A SteamVR-hash
+/// change is still applied on the next connection, which restarts the driver.
+pub fn apply_changed_stream_settings(ctx: &ConnectionContext) {
+    let settings = settings();
+    let stream_hash = connection::compute_stream_settings_hash(&settings);
+    let contract_hash = connection::compute_bitstream_contract_hash(&settings);
+    let (old_stream, old_contract, streaming) = {
+        let session_manager = SESSION_MANAGER.read();
+        let streaming = session_manager
+            .client_list()
+            .values()
+            .any(|info| info.connection_state == ConnectionState::Streaming);
+        let session = session_manager.session();
+        (
+            session.stream_settings_hash,
+            session.bitstream_contract_hash,
+            streaming,
+        )
+    };
+    if stream_hash == old_stream && contract_hash == old_contract {
+        return;
+    }
+
+    let contract_changed = contract_hash != old_contract;
+    {
+        let mut session_manager = SESSION_MANAGER.write();
+        let mut session = session_manager.session_mut();
+        session.stream_settings_hash = stream_hash;
+        session.bitstream_contract_hash = contract_hash;
+    }
+
+    if !streaming {
+        return;
+    }
+
+    if contract_changed {
+        info!("Picture format changed. Reconnecting the headset. SteamVR stays open.");
+        disconnect_streaming_clients();
+    } else {
+        ctx.events_sender
+            .send(ServerCoreEvent::StreamSettingsChanged)
+            .ok();
+    }
+}
+
+/// Stores `fps` as the preferred FPS (`video.preferred_fps`), the way the dashboard does. The
+/// next connection negotiates the closest rate the client supports; a running stream keeps the
+/// rate it was negotiated with.
+pub fn set_preferred_fps(fps: f32) {
+    if !fps.is_finite() || fps <= 0.0 {
+        warn!("Ignoring invalid preferred FPS {fps}");
+        return;
+    }
+
+    let mut session_manager = SESSION_MANAGER.write();
+    if session_manager.settings().video.preferred_fps == fps {
+        return;
+    }
+
+    let change = balvr_packets::PathValuePair {
+        path: ["session_settings", "video", "preferred_fps"]
+            .map(|name| balvr_packets::PathSegment::Name(name.into()))
+            .to_vec(),
+        value: serde_json::json!(fps),
+    };
+    if let Err(e) = session_manager.set_session_values(vec![change]) {
+        error!("Failed to set the preferred FPS to {fps}: {e}");
+    }
+}
+
+/// Color-correction sliders, copied without cloning the rest of the session.
+/// `None` when the correction pass is switched off.
+pub fn color_correction_config() -> Option<ColorCorrectionConfig> {
+    let session = SESSION_MANAGER.read();
+    session
+        .settings()
+        .video
+        .color_correction
+        .as_option()
+        .copied()
+}
+
+pub fn steamvr_hmd_init_config() -> SteamvrHmdInitConfig {
+    SESSION_MANAGER
+        .read()
+        .session()
+        .steamvr_hmd_init_config
+        .clone()
+}
+
+/// The rates offered when no client has reported what it supports yet.
+const DEFAULT_OFFERED_REFRESH_RATES: [f32; 10] = [
+    60.0, 72.0, 80.0, 90.0, 100.0, 120.0, 144.0, 180.0, 200.0, 240.0,
+];
+
+/// The refresh rates to offer in SteamVR's refresh rate picker: what the last connected client
+/// supports, or the default list until a client has connected (or if it reported nothing usable).
+pub fn offered_refresh_rates() -> Vec<f32> {
+    offered_refresh_rates_from(&steamvr_hmd_init_config().refresh_rates)
+}
+
+fn offered_refresh_rates_from(client_rates: &[f32]) -> Vec<f32> {
+    let mut rates: Vec<f32> = client_rates
+        .iter()
+        .copied()
+        .filter(|rate| rate.is_finite() && *rate > 0.0)
+        .collect();
+    rates.sort_by(f32::total_cmp);
+    rates.dedup();
+
+    if rates.is_empty() {
+        DEFAULT_OFFERED_REFRESH_RATES.to_vec()
+    } else {
+        rates
+    }
+}
+
+pub fn registered_button_set() -> HashSet<u64> {
+    let session_manager = SESSION_MANAGER.read();
+    if let Switch::Enabled(input_mapping) = &session_manager.settings().headset.controllers {
+        input_mapping::registered_button_set(&input_mapping.emulation_mode)
+    } else {
+        HashSet::new()
+    }
+}
+
+pub struct ServerCoreContext {
+    lifecycle_state: Arc<RwLock<LifecycleState>>,
+    connection_context: Arc<ConnectionContext>,
+    connection_thread: Arc<RwLock<Option<JoinHandle<()>>>>,
+    webserver_runtime: Option<Runtime>,
+}
+
+impl ServerCoreContext {
+    pub fn new() -> (Self, mpsc::Receiver<ServerCoreEvent>) {
+        dbg_server_core!("Creating");
+
+        if SESSION_MANAGER
+            .read()
+            .settings()
+            .extra
+            .logging
+            .prefer_backtrace
+        {
+            unsafe { env::set_var("RUST_BACKTRACE", "1") };
+        }
+
+        SESSION_MANAGER.write().clean_client_list();
+
+        let (events_sender, events_receiver) = mpsc::channel();
+
+        // Create a temporary StatisticsManager until a headset connects
+        let initial_settings = SESSION_MANAGER.read().settings().clone();
+        let stats = StatisticsManager::new(
+            initial_settings.connection.statistics_history_size,
+            Duration::from_secs_f32(1.0 / 90.0),
+            if let Switch::Enabled(config) = &initial_settings.headset.controllers {
+                config.steamvr_pipeline_frames
+            } else {
+                0.0
+            },
+        );
+
+        let connection_context = Arc::new(ConnectionContext {
+            events_sender,
+            statistics_manager: RwLock::new(Some(stats)),
+            bitrate_manager: Mutex::new(BitrateManager::new(256, 60.0)),
+            tracking_manager: RwLock::new(TrackingManager::new(
+                initial_settings.connection.statistics_history_size,
+            )),
+            decoder_config: Mutex::new(None),
+            video_mirror_sender: Mutex::new(None),
+            video_recording_file: Mutex::new(None),
+            connection_threads: Mutex::new(Vec::new()),
+            clients_to_be_removed: Mutex::new(HashSet::new()),
+            video_channel_sender: Mutex::new(None),
+            haptics_sender: Mutex::new(None),
+            dashboard_status: Mutex::new(device_status::DashboardStatus::default()),
+        });
+
+        let webserver_runtime = Runtime::new().unwrap();
+        webserver_runtime.spawn({
+            let connection_context = Arc::clone(&connection_context);
+            async move { balvr_common::show_err(web_server::web_server(connection_context).await) }
+        });
+
+        (
+            Self {
+                lifecycle_state: Arc::new(RwLock::new(LifecycleState::StartingUp)),
+                connection_context,
+                connection_thread: Arc::new(RwLock::new(None)),
+                webserver_runtime: Some(webserver_runtime),
+            },
+            events_receiver,
+        )
+    }
+
+    pub fn start_connection(&self) {
+        dbg_server_core!("start_connection");
+
+        // Note: Idle state is not used on the server side
+        *self.lifecycle_state.write() = LifecycleState::Resumed;
+
+        let connection_context = Arc::clone(&self.connection_context);
+        let lifecycle_state = Arc::clone(&self.lifecycle_state);
+        *self.connection_thread.write() = Some(thread::spawn(move || {
+            connection::handshake_loop(connection_context, lifecycle_state);
+        }));
+    }
+
+    pub fn get_device_motion(
+        &self,
+        device_id: u64,
+        sample_timestamp: Duration,
+    ) -> Option<DeviceMotion> {
+        dbg_server_core!("get_device_motion: dev={device_id} sample_ts={sample_timestamp:?}");
+
+        self.connection_context
+            .tracking_manager
+            .read()
+            .get_device_motion(device_id, sample_timestamp)
+    }
+
+    pub fn get_hand_skeleton(
+        &self,
+        hand_type: HandType,
+        timestamp: Duration,
+    ) -> Option<[Pose; 26]> {
+        dbg_server_core!("get_hand_skeleton: hand={hand_type:?} ts={timestamp:?}");
+
+        self.connection_context
+            .tracking_manager
+            .read()
+            .get_hand_skeleton(hand_type, timestamp)
+            .copied()
+    }
+
+    /// Return head-local gaze for an exact retained tracking timestamp, with -Z along the gaze.
+    /// Returns None if the sample has no gaze or is no longer in the bounded history.
+    pub fn get_combined_eye_gaze(&self, sample_timestamp: Duration) -> Option<Quat> {
+        dbg_server_core!("get_combined_eye_gaze: sample_ts={sample_timestamp:?}");
+
+        self.connection_context
+            .tracking_manager
+            .read()
+            .get_combined_eye_gaze(sample_timestamp)
+    }
+
+    pub fn get_motion_to_photon_latency(&self) -> Duration {
+        dbg_server_core!("get_motion_to_photon_latency");
+
+        let latency = self
+            .connection_context
+            .statistics_manager
+            .read()
+            .as_ref()
+            .map(|stats| stats.motion_to_photon_latency_average())
+            .unwrap_or_default();
+
+        let max_prediction =
+            Duration::from_millis(SESSION_MANAGER.read().settings().headset.max_prediction_ms);
+
+        if latency > max_prediction {
+            // Pose polling calls this many times per frame. Logging each one stalls the stream
+            // once latency is already high.
+            static LAST_WARN: Mutex<Option<Instant>> = Mutex::new(None);
+            let mut last_warn = LAST_WARN.lock();
+            let now = Instant::now();
+            if last_warn.is_none_or(|then| now.duration_since(then) >= Duration::from_secs(1)) {
+                warn!("Latency is too high. Clamping prediction");
+                *last_warn = Some(now);
+            }
+
+            max_prediction
+        } else {
+            latency
+        }
+    }
+
+    pub fn get_tracker_pose_time_offset(&self) -> Duration {
+        dbg_server_core!("get_tracker_pose_time_offset");
+
+        self.connection_context
+            .statistics_manager
+            .read()
+            .as_ref()
+            .map(|stats| stats.tracker_pose_time_offset())
+            .unwrap_or_default()
+    }
+
+    pub fn send_haptics(&self, haptics: Haptics) {
+        dbg_server_core!("send_haptics");
+
+        let haptics_config = {
+            let session_manager_lock = SESSION_MANAGER.read();
+
+            if session_manager_lock.settings().extra.logging.log_haptics {
+                balvr_events::send_event(EventType::Haptics(HapticsEvent {
+                    path: DEVICE_ID_TO_PATH.get(&haptics.device_id).map_or_else(
+                        || format!("Unknown (ID: {:#16x})", haptics.device_id),
+                        |p| (*p).to_owned(),
+                    ),
+                    duration: haptics.duration,
+                    frequency: haptics.frequency,
+                    amplitude: haptics.amplitude,
+                }))
+            }
+
+            session_manager_lock
+                .settings()
+                .headset
+                .controllers
+                .as_option()
+                .and_then(|c| c.haptics.as_option().cloned())
+        };
+
+        if let (Some(config), Some(sender)) = (
+            haptics_config,
+            &mut *self.connection_context.haptics_sender.lock(),
+        ) {
+            sender
+                .send_header(&haptics::map_haptics(&config, haptics))
+                .ok();
+        }
+    }
+
+    pub fn set_video_config_nals(&self, config_buffer: Vec<u8>, codec: CodecType) {
+        dbg_server_core!("set_video_config_nals");
+
+        if let Some(sender) = &*self.connection_context.video_mirror_sender.lock() {
+            sender.send(config_buffer.clone()).ok();
+        }
+
+        if let Some(file) = &mut *self.connection_context.video_recording_file.lock() {
+            file.write_all(&config_buffer).ok();
+        }
+
+        *self.connection_context.decoder_config.lock() = Some(DecoderInitializationConfig {
+            codec,
+            config_buffer,
+            ext_str: String::new(),
+        });
+    }
+
+    pub fn send_video_nal(
+        &self,
+        timestamp: Duration,
+        global_view_params: [ViewParams; 2],
+        foveation_center_shifts: Option<[[f32; 2]; 2]>,
+        is_idr: bool,
+        is_frame_complete: bool,
+        eye_index: u8,
+        nal_buffer: Vec<u8>,
+    ) {
+        dbg_server_core!("send_video_nal");
+
+        // start in the corrupts state, the client didn't receive the initial IDR yet.
+        static STREAM_CORRUPTED: AtomicBool = AtomicBool::new(true);
+        static LAST_IDR_INSTANT: LazyLock<Mutex<Instant>> =
+            LazyLock::new(|| Mutex::new(Instant::now()));
+        // Bytes of the picture each eye is still sending, by timestamp.
+        static PENDING_FRAME_BYTES: Mutex<[Option<(Duration, usize)>; 2]> = Mutex::new([None; 2]);
+        // A failed send of one slice must not be followed by the rest of that frame, or the
+        // client would decode a picture with a hole in it.
+        static BROKEN_FRAME: Mutex<Option<Duration>> = Mutex::new(None);
+
+        if let Some(sender) = &*self.connection_context.video_channel_sender.lock() {
+            let buffer_size = nal_buffer.len();
+            // Size of this eye's whole picture once its last packet is here. With per-eye
+            // streams the right eye is a second picture of the same frame and is added to it.
+            let picture_bytes = {
+                let mut pending = PENDING_FRAME_BYTES.lock();
+                let slot = &mut pending[usize::from(eye_index.min(1))];
+                let total = match slot.as_mut() {
+                    Some((pending_timestamp, bytes)) if *pending_timestamp == timestamp => {
+                        *bytes += buffer_size;
+                        *bytes
+                    }
+                    _ => {
+                        *slot = Some((timestamp, buffer_size));
+                        buffer_size
+                    }
+                };
+                if is_frame_complete {
+                    *slot = None;
+                }
+                total
+            };
+
+            if is_idr {
+                STREAM_CORRUPTED.store(false, Ordering::SeqCst);
+            }
+
+            if let Switch::Enabled(config) = &SESSION_MANAGER
+                .read()
+                .settings()
+                .extra
+                .capture
+                .rolling_video_files
+                && Instant::now()
+                    > *LAST_IDR_INSTANT.lock() + Duration::from_secs(config.duration_s)
+            {
+                self.connection_context
+                    .events_sender
+                    .send(ServerCoreEvent::RequestIDR)
+                    .ok();
+
+                if is_idr {
+                    create_recording_file(
+                        &self.connection_context,
+                        SESSION_MANAGER.read().settings(),
+                    );
+                    *LAST_IDR_INSTANT.lock() = Instant::now();
+                }
+            }
+
+            let frame_already_broken = *BROKEN_FRAME.lock() == Some(timestamp);
+            if frame_already_broken {
+                if is_frame_complete {
+                    *BROKEN_FRAME.lock() = None;
+                }
+            } else if !STREAM_CORRUPTED.load(Ordering::SeqCst)
+                || !SESSION_MANAGER
+                    .read()
+                    .settings()
+                    .connection
+                    .avoid_video_glitching
+            {
+                if let Some(sender) = &*self.connection_context.video_mirror_sender.lock() {
+                    sender.send(nal_buffer.clone()).ok();
+                }
+
+                if let Some(file) = &mut *self.connection_context.video_recording_file.lock() {
+                    file.write_all(&nal_buffer).ok();
+                }
+
+                let sender_result = sender.try_send(VideoPacket {
+                    header: VideoPacketHeader {
+                        timestamp,
+                        global_view_params,
+                        foveation_center_shifts,
+                        is_idr,
+                        is_frame_complete,
+                        eye_index,
+                        foveal_inset_origins: None,
+                    },
+                    payload: nal_buffer,
+                    enqueued_at: Instant::now(),
+                });
+                if matches!(sender_result, Err(TrySendError::Full(_))) {
+                    STREAM_CORRUPTED.store(true, Ordering::SeqCst);
+                    *BROKEN_FRAME.lock() = Some(timestamp);
+                    self.connection_context
+                        .events_sender
+                        .send(ServerCoreEvent::RequestIDR)
+                        .ok();
+                    warn!("Dropping video packet. Reason: Can't push to network");
+                }
+            } else {
+                *BROKEN_FRAME.lock() = Some(timestamp);
+                warn!("Dropping video packet. Reason: Waiting for IDR frame");
+            }
+
+            if is_frame_complete {
+                if let Some(stats) = &mut *self.connection_context.statistics_manager.write() {
+                    if eye_index == 0 {
+                        let encoder_latency = stats.report_frame_encoded(timestamp, picture_bytes);
+
+                        self.connection_context
+                            .bitrate_manager
+                            .lock()
+                            .report_frame_encoded(timestamp, encoder_latency, picture_bytes);
+                    } else {
+                        stats.add_frame_bytes(timestamp, picture_bytes);
+                        self.connection_context
+                            .bitrate_manager
+                            .lock()
+                            .add_frame_bytes(timestamp, picture_bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sends one foveal 4:4:4 inset picture. The inset is optional on the client, so it stays out
+    /// of the H.264 IDR and corruption bookkeeping, the statistics and the recording: a packet
+    /// that does not fit in the queue is dropped. It is not marked IDR either, so the send
+    /// thread never treats it as a newer intra frame that replaces queued H.264 data.
+    pub fn send_foveal_inset(
+        &self,
+        timestamp: Duration,
+        global_view_params: [ViewParams; 2],
+        foveation_center_shifts: Option<[[f32; 2]; 2]>,
+        origins: [[u16; 2]; 2],
+        buffer: Vec<u8>,
+    ) {
+        dbg_server_core!("send_foveal_inset");
+
+        if let Some(sender) = &*self.connection_context.video_channel_sender.lock() {
+            let result = sender.try_send(VideoPacket {
+                header: VideoPacketHeader {
+                    timestamp,
+                    global_view_params,
+                    foveation_center_shifts,
+                    is_idr: false,
+                    is_frame_complete: true,
+                    eye_index: FOVEAL_INSET_INDEX,
+                    foveal_inset_origins: Some(origins),
+                },
+                payload: buffer,
+                enqueued_at: Instant::now(),
+            });
+            if matches!(result, Err(TrySendError::Full(_))) {
+                debug!("Dropping foveal inset. Reason: Can't push to network");
+            }
+        }
+    }
+
+    pub fn get_dynamic_encoder_params(&self) -> Option<DynamicEncoderParams> {
+        dbg_server_core!("get_dynamic_encoder_params");
+
+        let pair = {
+            let session_manager_lock = SESSION_MANAGER.read();
+            self.connection_context
+                .bitrate_manager
+                .lock()
+                .get_encoder_params(&session_manager_lock.settings().video.bitrate)
+        };
+
+        pair.map(|(params, stats)| {
+            if let Some(stats_manager) = &mut *self.connection_context.statistics_manager.write() {
+                stats_manager.report_throughput_stats(stats);
+            }
+            params
+        })
+    }
+
+    pub fn report_composed(&self, target_timestamp: Duration, offset: Duration) {
+        dbg_server_core!("report_composed");
+
+        if let Some(stats) = &mut *self.connection_context.statistics_manager.write() {
+            stats.report_frame_composed(target_timestamp, offset);
+        }
+    }
+
+    pub fn report_present(&self, target_timestamp: Duration, offset: Duration) {
+        dbg_server_core!("report_present");
+
+        if let Some(stats) = &mut *self.connection_context.statistics_manager.write() {
+            stats.report_frame_present(target_timestamp, offset);
+        }
+
+        let session_manager_lock = SESSION_MANAGER.read();
+        self.connection_context
+            .bitrate_manager
+            .lock()
+            .report_frame_present(
+                &session_manager_lock
+                    .settings()
+                    .video
+                    .bitrate
+                    .adapt_to_framerate,
+            );
+    }
+
+    pub fn duration_until_next_vsync(&self) -> Option<Duration> {
+        dbg_server_core!("duration_until_next_vsync");
+
+        self.connection_context
+            .statistics_manager
+            .write()
+            .as_mut()
+            .map(|stats| stats.duration_until_next_vsync())
+    }
+}
+
+impl Drop for ServerCoreContext {
+    fn drop(&mut self) {
+        dbg_server_core!("Drop");
+
+        // Invoke connection runtimes shutdown
+        *self.lifecycle_state.write() = LifecycleState::ShuttingDown;
+
+        dbg_server_core!("Setting clients as Disconnecting");
+        {
+            let mut session_manager_lock = SESSION_MANAGER.write();
+
+            let hostnames = session_manager_lock
+                .client_list()
+                .iter()
+                .filter(|&(_, info)| {
+                    !matches!(
+                        info.connection_state,
+                        ConnectionState::Disconnected | ConnectionState::Disconnecting
+                    )
+                })
+                .map(|(hostname, _)| hostname.clone())
+                .collect::<Vec<_>>();
+
+            for hostname in hostnames {
+                session_manager_lock.update_client_connections(
+                    hostname,
+                    ClientConnectionsAction::SetConnectionState(ConnectionState::Disconnecting),
+                );
+            }
+        }
+
+        dbg_server_core!("Joining connection thread");
+        if let Some(thread) = self.connection_thread.write().take() {
+            thread.join().ok();
+        }
+
+        // apply openvr config for the next launch
+        dbg_server_core!("Setting restart settings cache");
+        {
+            let mut session_manager_lock = SESSION_MANAGER.write();
+            let new_steamvr_hmd_init_config = session_manager_lock
+                .session()
+                .steamvr_hmd_init_config
+                .clone();
+            let settings = session_manager_lock.session().to_settings();
+            let new_hash =
+                connection::compute_restart_settings_hash(&new_steamvr_hmd_init_config, &settings);
+            let mut session = session_manager_lock.session_mut();
+            session.steamvr_hmd_init_config = new_steamvr_hmd_init_config;
+            session.restart_settings_hash = new_hash;
+            session.stream_settings_hash = connection::compute_stream_settings_hash(&settings);
+            session.bitstream_contract_hash =
+                connection::compute_bitstream_contract_hash(&settings);
+        }
+
+        // todo: check if this is still needed
+        while SESSION_MANAGER
+            .read()
+            .client_list()
+            .iter()
+            .any(|(_, info)| info.connection_state != ConnectionState::Disconnected)
+        {
+            thread::sleep(Duration::from_millis(100));
+        }
+
+        self.webserver_runtime.take();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        DEFAULT_OFFERED_REFRESH_RATES, SESSION_MANAGER, offered_refresh_rates_from,
+        set_preferred_fps,
+    };
+
+    #[test]
+    fn offered_rates_follow_the_client_and_fall_back_to_the_default_list() {
+        assert_eq!(
+            offered_refresh_rates_from(&[120.0, 72.0, 90.0, 90.0]),
+            [72.0, 90.0, 120.0]
+        );
+
+        // Nothing reported, or nothing usable: the default list.
+        let default = DEFAULT_OFFERED_REFRESH_RATES.to_vec();
+        assert_eq!(offered_refresh_rates_from(&[]), default);
+        assert_eq!(
+            offered_refresh_rates_from(&[0.0, -72.0, f32::NAN, f32::INFINITY]),
+            default
+        );
+        // Unusable entries are dropped, not the whole list.
+        assert_eq!(offered_refresh_rates_from(&[f32::NAN, 90.0]), [90.0]);
+    }
+
+    #[test]
+    fn preferred_fps_is_stored_in_the_session() {
+        set_preferred_fps(90.0);
+        assert_eq!(SESSION_MANAGER.read().settings().video.preferred_fps, 90.0);
+
+        // Values that cannot be a refresh rate leave the setting alone.
+        set_preferred_fps(f32::NAN);
+        set_preferred_fps(-1.0);
+        assert_eq!(SESSION_MANAGER.read().settings().video.preferred_fps, 90.0);
+    }
+}

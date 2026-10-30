@@ -1,0 +1,16 @@
+[package]
+name = "balvr_graphics"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+balvr_common.workspace = true
+balvr_session.workspace = true
+
+glow = "0.16" # Needs to be update with wgpu
+glyph_brush_layout = "0.2"
+khronos-egl = { version = "6", features = ["dynamic"] }
+pollster = "0.4"
+wgpu = "25"

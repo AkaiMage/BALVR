@@ -42,7 +42,7 @@ This section has some advice for when BALVR shows an error (or sometimes warning
 
 If you get a warning pop-up inside the `BALVR Dashboard.exe` window saying `clientFoundInvalid`, make sure the version of BALVR you installed on your headset is compatible with the version you're trying to run on your PC.
 
-The latest release can be found [here](https://github.com/alvr-org/ALVR/releases/latest) and contains both the `alvr_client.apk` file for your headset and the `alvr_streamer_windows.zip` archive with the application for your PC.
+The latest release can be found [here](https://github.com/alvr-org/ALVR/releases/latest) and contains both the `balvr_client.apk` file for your headset and the `balvr_streamer_windows.zip` archive with the application for your PC.
 
 The version of BALVR available on the SideQuest store is compatible with the latest release on GitHub (the previous link). Keep in mind that the version on SideQuest might take us a while to update after a new version is released on GitHub.
 
@@ -118,7 +118,7 @@ If you're still getting this message (or otherwise not getting a headset icon in
 
 `Skipping duplicate external driver alvr_server` - This line means another BALVR driver is registered. Go to the installation tab in BALVR and remove all drivers.
 
-`Skipping external driver X:\path\to\your\alvr_streamer_windows because it is not a directory` - This can happen if you put BALVR in a OneDrive (or a similar service) directory or the path to BALVR contains characters not in UTF-8. Try putting BALVR elsewhere, preferably so that the path to BALVR contains only ASCII characters.
+`Skipping external driver X:\path\to\your\balvr_streamer_windows because it is not a directory` - This can happen if you put BALVR in a OneDrive (or a similar service) directory or the path to BALVR contains characters not in UTF-8. Try putting BALVR elsewhere, preferably so that the path to BALVR contains only ASCII characters.
 
 If you have trouble looking through the logs, none of the tips work, or don't apply to you, feel free to open an issue at [https://github.com/AkaiMage/BALVR](https://github.com/AkaiMage/BALVR) (you may be asked to post the log there).
 

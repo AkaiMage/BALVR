@@ -1,0 +1,45 @@
+[package]
+name = "balvr_server_core"
+version.workspace = true
+edition.workspace = true
+authors = ["alvr-org", "Valve Corporation"]
+license = "MIT"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[features]
+trace-performance = ["profiling/profile-with-tracy"]
+
+[dependencies]
+balvr_adb.workspace = true
+balvr_audio.workspace = true
+balvr_common.workspace = true
+balvr_events.workspace = true
+balvr_filesystem.workspace = true
+balvr_packets.workspace = true
+balvr_server_io.workspace = true
+balvr_session.workspace = true
+balvr_sockets.workspace = true
+
+ash = "0.38"
+axum = { version = "0.8", features = ["ws"] }
+chrono = "0.4"
+fern = "0.7"
+flume = "0.11"
+mdns-sd = "0.19"
+profiling = { version = "1", optional = true }
+rfd = "0.17"
+rosc = "0.11"
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "process",
+    "io-util",
+    "net",
+    "fs",
+] }
+tower-http = { version = "0.6", features = ["cors", "set-header"] }
+serde = "1"
+serde_json = "1"
+sysinfo = { version = "0.38", default-features = false, features = ["system"] }

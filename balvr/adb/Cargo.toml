@@ -1,0 +1,16 @@
+[package]
+name = "balvr_adb"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+balvr_common.workspace = true
+balvr_filesystem.workspace = true
+balvr_system_info.workspace = true
+balvr_session.workspace = true
+
+anyhow = "1"
+ureq = "3"
+zip = "8"

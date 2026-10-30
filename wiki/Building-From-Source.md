@@ -143,7 +143,7 @@ brew install gcc@11
 ### 4. Modify dependencies.rs to use correct cuda path and gcc version
 
 Because CURA installs as a symlink by default, we need to change the dependencies.rs to use the directory
-From the BALVR directory edit the ./alvr/xtask/src/dependencies.rs, and change two lines:
+From the BALVR directory edit the ./balvr/xtask/src/dependencies.rs, and change two lines:
 
 * Line 159, change ```cuda``` -> ```cuda-12.3``` (or whatever version you have)
 * Line 179, replace that line with ```--nvccflags=\"-ccbin /home/linuxbrew/.linuxbrew/bin/g++-11 -gencode arch=compute_52,code=sm_52 -O2\"``` (Change homebrew path if needed, default is used)
@@ -251,12 +251,12 @@ Next up is the proper build of the app. Run the following:
 cargo xtask build-client --release
 ```
 
-The built APK will be in `build/alvr_client_quest`. You can then use adb or SideQuest to install it to your headset.
+The built APK will be in `build/balvr_client_quest`. You can then use adb or SideQuest to install it to your headset.
 
 To build and run:
 
 ```bash
-cd alvr/client_openxr
+cd balvr/client_openxr
 cargo apk run
 ```
 

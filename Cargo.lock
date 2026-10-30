@@ -204,333 +204,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "alvr_adb"
-version = "21.0.0-dev14"
-dependencies = [
- "alvr_common",
- "alvr_filesystem",
- "alvr_session",
- "alvr_system_info",
- "anyhow",
- "ureq",
- "zip",
-]
-
-[[package]]
-name = "alvr_audio"
-version = "21.0.0-dev14"
-dependencies = [
- "alvr_common",
- "alvr_session",
- "alvr_sockets",
- "cpal",
- "libspa-sys",
- "pipewire",
- "rodio",
- "serde",
- "widestring",
- "windows 0.62.2",
-]
-
-[[package]]
-name = "alvr_client_core"
-version = "21.0.0-dev14"
-dependencies = [
- "alvr_audio",
- "alvr_common",
- "alvr_graphics",
- "alvr_packets",
- "alvr_session",
- "alvr_sockets",
- "alvr_system_info",
- "android_logger",
- "app_dirs2",
- "cc",
- "env_logger",
- "libc",
- "mdns-sd",
- "naga 25.0.1",
- "ndk",
- "ndk-context",
- "rand 0.10.1",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "alvr_client_mock"
-version = "21.0.0-dev14"
-dependencies = [
- "alvr_client_core",
- "alvr_common",
- "alvr_packets",
- "alvr_session",
- "alvr_system_info",
- "env_logger",
- "gpui-kit",
- "rand 0.10.1",
-]
-
-[[package]]
-name = "alvr_client_openxr"
-version = "21.0.0-dev14"
-dependencies = [
- "alvr_client_core",
- "alvr_common",
- "alvr_graphics",
- "alvr_packets",
- "alvr_session",
- "alvr_system_info",
- "android-activity",
- "jni 0.22.4",
- "libc",
- "ndk-context",
- "openxr",
-]
-
-[[package]]
-name = "alvr_common"
-version = "21.0.0-dev14"
-dependencies = [
- "anyhow",
- "backtrace",
- "glam",
- "log",
- "parking_lot",
- "pastey 0.2.1",
- "semver",
- "serde",
- "settings-schema",
-]
-
-[[package]]
-name = "alvr_dashboard"
-version = "21.0.0-dev14"
-dependencies = [
- "alvr_adb",
- "alvr_audio",
- "alvr_common",
- "alvr_events",
- "alvr_filesystem",
- "alvr_packets",
- "alvr_server_io",
- "alvr_session",
- "alvr_sockets",
- "chrono",
- "cros-libva",
- "env_logger",
- "futures",
- "gpui-kit",
- "nvml-wrapper",
- "serde",
- "serde_json",
- "settings-schema",
- "statrs",
- "sysinfo 0.38.4",
- "tungstenite",
- "ureq",
- "wgpu 25.0.2",
- "windows 0.62.2",
- "winres",
-]
-
-[[package]]
-name = "alvr_events"
-version = "21.0.0-dev14"
-dependencies = [
- "alvr_common",
- "alvr_packets",
- "alvr_session",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "alvr_filesystem"
-version = "21.0.0-dev14"
-dependencies = [
- "dirs 6.0.0",
-]
-
-[[package]]
-name = "alvr_graphics"
-version = "21.0.0-dev14"
-dependencies = [
- "alvr_common",
- "alvr_session",
- "glow 0.16.0",
- "glyph_brush_layout",
- "khronos-egl",
- "pollster",
- "wgpu 25.0.2",
-]
-
-[[package]]
-name = "alvr_launcher"
-version = "21.0.0-dev14"
-dependencies = [
- "alvr_adb",
- "alvr_common",
- "alvr_filesystem",
- "alvr_system_info",
- "anyhow",
- "flate2",
- "futures-util",
- "gpui-kit",
- "open",
- "reqwest",
- "serde_json",
- "tar",
- "tokio",
- "winres",
- "zip",
-]
-
-[[package]]
-name = "alvr_packets"
-version = "21.0.0-dev14"
-dependencies = [
- "alvr_common",
- "alvr_session",
- "regex",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "alvr_server_core"
-version = "21.0.0-dev14"
-dependencies = [
- "alvr_adb",
- "alvr_audio",
- "alvr_common",
- "alvr_events",
- "alvr_filesystem",
- "alvr_packets",
- "alvr_server_io",
- "alvr_session",
- "alvr_sockets",
- "ash",
- "axum",
- "chrono",
- "fern",
- "flume 0.11.1",
- "mdns-sd",
- "profiling",
- "rfd",
- "rosc",
- "serde",
- "serde_json",
- "sysinfo 0.38.4",
- "tokio",
- "tower-http",
-]
-
-[[package]]
-name = "alvr_server_io"
-version = "21.0.0-dev14"
-dependencies = [
- "alvr_common",
- "alvr_events",
- "alvr_filesystem",
- "alvr_packets",
- "alvr_session",
- "dirs 6.0.0",
- "encoding_rs_io",
- "runas",
- "serde_json",
-]
-
-[[package]]
-name = "alvr_server_openvr"
-version = "21.0.0-dev14"
-dependencies = [
- "alvr_common",
- "alvr_filesystem",
- "alvr_packets",
- "alvr_server_core",
- "alvr_server_io",
- "alvr_session",
- "bindgen",
- "cc",
- "pkg-config",
- "serde_json",
- "sysinfo 0.38.4",
- "walkdir",
- "windows 0.62.2",
-]
-
-[[package]]
-name = "alvr_server_openxr"
-version = "21.0.0-dev14"
-dependencies = [
- "alvr_common",
- "alvr_filesystem",
- "alvr_packets",
- "alvr_server_core",
- "alvr_session",
- "bindgen",
- "cc",
- "walkdir",
- "windows 0.62.2",
-]
-
-[[package]]
-name = "alvr_session"
-version = "21.0.0-dev14"
-dependencies = [
- "alvr_common",
- "alvr_filesystem",
- "alvr_system_info",
- "bytemuck",
- "regex",
- "serde",
- "serde_json",
- "settings-schema",
-]
-
-[[package]]
-name = "alvr_sockets"
-version = "21.0.0-dev14"
-dependencies = [
- "alvr_common",
- "alvr_packets",
- "alvr_session",
- "bincode",
- "profiling",
- "serde",
- "serde_json",
- "socket2",
-]
-
-[[package]]
-name = "alvr_system_info"
-version = "21.0.0-dev14"
-dependencies = [
- "alvr_common",
- "jni 0.22.4",
- "local-ip-address",
- "ndk",
- "ndk-context",
- "ndk-sys 0.6.0+11769913",
- "serde",
- "settings-schema",
-]
-
-[[package]]
-name = "alvr_xtask"
-version = "21.0.0-dev14"
-dependencies = [
- "alvr_filesystem",
- "pico-args",
- "pkg-config",
- "serde",
- "serde_json",
- "walkdir",
- "xshell",
-]
-
-[[package]]
 name = "android-activity"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1102,6 +775,333 @@ dependencies = [
  "object",
  "rustc-demangle",
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "balvr_adb"
+version = "21.0.0-dev14"
+dependencies = [
+ "anyhow",
+ "balvr_common",
+ "balvr_filesystem",
+ "balvr_session",
+ "balvr_system_info",
+ "ureq",
+ "zip",
+]
+
+[[package]]
+name = "balvr_audio"
+version = "21.0.0-dev14"
+dependencies = [
+ "balvr_common",
+ "balvr_session",
+ "balvr_sockets",
+ "cpal",
+ "libspa-sys",
+ "pipewire",
+ "rodio",
+ "serde",
+ "widestring",
+ "windows 0.62.2",
+]
+
+[[package]]
+name = "balvr_client_core"
+version = "21.0.0-dev14"
+dependencies = [
+ "android_logger",
+ "app_dirs2",
+ "balvr_audio",
+ "balvr_common",
+ "balvr_graphics",
+ "balvr_packets",
+ "balvr_session",
+ "balvr_sockets",
+ "balvr_system_info",
+ "cc",
+ "env_logger",
+ "libc",
+ "mdns-sd",
+ "naga 25.0.1",
+ "ndk",
+ "ndk-context",
+ "rand 0.10.1",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "balvr_client_mock"
+version = "21.0.0-dev14"
+dependencies = [
+ "balvr_client_core",
+ "balvr_common",
+ "balvr_packets",
+ "balvr_session",
+ "balvr_system_info",
+ "env_logger",
+ "gpui-kit",
+ "rand 0.10.1",
+]
+
+[[package]]
+name = "balvr_client_openxr"
+version = "21.0.0-dev14"
+dependencies = [
+ "android-activity",
+ "balvr_client_core",
+ "balvr_common",
+ "balvr_graphics",
+ "balvr_packets",
+ "balvr_session",
+ "balvr_system_info",
+ "jni 0.22.4",
+ "libc",
+ "ndk-context",
+ "openxr",
+]
+
+[[package]]
+name = "balvr_common"
+version = "21.0.0-dev14"
+dependencies = [
+ "anyhow",
+ "backtrace",
+ "glam",
+ "log",
+ "parking_lot",
+ "pastey 0.2.1",
+ "semver",
+ "serde",
+ "settings-schema",
+]
+
+[[package]]
+name = "balvr_dashboard"
+version = "21.0.0-dev14"
+dependencies = [
+ "balvr_adb",
+ "balvr_audio",
+ "balvr_common",
+ "balvr_events",
+ "balvr_filesystem",
+ "balvr_packets",
+ "balvr_server_io",
+ "balvr_session",
+ "balvr_sockets",
+ "chrono",
+ "cros-libva",
+ "env_logger",
+ "futures",
+ "gpui-kit",
+ "nvml-wrapper",
+ "serde",
+ "serde_json",
+ "settings-schema",
+ "statrs",
+ "sysinfo 0.38.4",
+ "tungstenite",
+ "ureq",
+ "wgpu 25.0.2",
+ "windows 0.62.2",
+ "winres",
+]
+
+[[package]]
+name = "balvr_events"
+version = "21.0.0-dev14"
+dependencies = [
+ "balvr_common",
+ "balvr_packets",
+ "balvr_session",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "balvr_filesystem"
+version = "21.0.0-dev14"
+dependencies = [
+ "dirs 6.0.0",
+]
+
+[[package]]
+name = "balvr_graphics"
+version = "21.0.0-dev14"
+dependencies = [
+ "balvr_common",
+ "balvr_session",
+ "glow 0.16.0",
+ "glyph_brush_layout",
+ "khronos-egl",
+ "pollster",
+ "wgpu 25.0.2",
+]
+
+[[package]]
+name = "balvr_launcher"
+version = "21.0.0-dev14"
+dependencies = [
+ "anyhow",
+ "balvr_adb",
+ "balvr_common",
+ "balvr_filesystem",
+ "balvr_system_info",
+ "flate2",
+ "futures-util",
+ "gpui-kit",
+ "open",
+ "reqwest",
+ "serde_json",
+ "tar",
+ "tokio",
+ "winres",
+ "zip",
+]
+
+[[package]]
+name = "balvr_packets"
+version = "21.0.0-dev14"
+dependencies = [
+ "balvr_common",
+ "balvr_session",
+ "regex",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "balvr_server_core"
+version = "21.0.0-dev14"
+dependencies = [
+ "ash",
+ "axum",
+ "balvr_adb",
+ "balvr_audio",
+ "balvr_common",
+ "balvr_events",
+ "balvr_filesystem",
+ "balvr_packets",
+ "balvr_server_io",
+ "balvr_session",
+ "balvr_sockets",
+ "chrono",
+ "fern",
+ "flume 0.11.1",
+ "mdns-sd",
+ "profiling",
+ "rfd",
+ "rosc",
+ "serde",
+ "serde_json",
+ "sysinfo 0.38.4",
+ "tokio",
+ "tower-http",
+]
+
+[[package]]
+name = "balvr_server_io"
+version = "21.0.0-dev14"
+dependencies = [
+ "balvr_common",
+ "balvr_events",
+ "balvr_filesystem",
+ "balvr_packets",
+ "balvr_session",
+ "dirs 6.0.0",
+ "encoding_rs_io",
+ "runas",
+ "serde_json",
+]
+
+[[package]]
+name = "balvr_server_openvr"
+version = "21.0.0-dev14"
+dependencies = [
+ "balvr_common",
+ "balvr_filesystem",
+ "balvr_packets",
+ "balvr_server_core",
+ "balvr_server_io",
+ "balvr_session",
+ "bindgen",
+ "cc",
+ "pkg-config",
+ "serde_json",
+ "sysinfo 0.38.4",
+ "walkdir",
+ "windows 0.62.2",
+]
+
+[[package]]
+name = "balvr_server_openxr"
+version = "21.0.0-dev14"
+dependencies = [
+ "balvr_common",
+ "balvr_filesystem",
+ "balvr_packets",
+ "balvr_server_core",
+ "balvr_session",
+ "bindgen",
+ "cc",
+ "walkdir",
+ "windows 0.62.2",
+]
+
+[[package]]
+name = "balvr_session"
+version = "21.0.0-dev14"
+dependencies = [
+ "balvr_common",
+ "balvr_filesystem",
+ "balvr_system_info",
+ "bytemuck",
+ "regex",
+ "serde",
+ "serde_json",
+ "settings-schema",
+]
+
+[[package]]
+name = "balvr_sockets"
+version = "21.0.0-dev14"
+dependencies = [
+ "balvr_common",
+ "balvr_packets",
+ "balvr_session",
+ "bincode",
+ "profiling",
+ "serde",
+ "serde_json",
+ "socket2",
+]
+
+[[package]]
+name = "balvr_system_info"
+version = "21.0.0-dev14"
+dependencies = [
+ "balvr_common",
+ "jni 0.22.4",
+ "local-ip-address",
+ "ndk",
+ "ndk-context",
+ "ndk-sys 0.6.0+11769913",
+ "serde",
+ "settings-schema",
+]
+
+[[package]]
+name = "balvr_xtask"
+version = "21.0.0-dev14"
+dependencies = [
+ "balvr_filesystem",
+ "pico-args",
+ "pkg-config",
+ "serde",
+ "serde_json",
+ "walkdir",
+ "xshell",
 ]
 
 [[package]]

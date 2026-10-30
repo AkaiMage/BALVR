@@ -1,0 +1,1279 @@
+use crate::{
+    frame_pairing::{FovealInsetSlot, FovealInsetVerdict, StereoFrameGate},
+    graphics::{self, ProjectionLayerAlphaConfig, ProjectionLayerBuilder},
+    interaction::{self, InteractionContext, InteractionSourcesConfig},
+};
+use balvr_client_core::{
+    ClientCoreContext, VideoFrameMetadata,
+    video_decoder::{self, FrameAt, VideoDecoderConfig, VideoDecoderSource},
+};
+use balvr_common::{
+    AlvrFoveatedEncodingParams, DETACHED_CONTROLLER_LEFT_ID, DETACHED_CONTROLLER_RIGHT_ID,
+    HAND_LEFT_ID, HAND_RIGHT_ID, HEAD_ID, Pose, RelaxedAtomic, ViewParams,
+    anyhow::{Result, anyhow},
+    error,
+    glam::{UVec2, Vec2},
+    info,
+    parking_lot::{Mutex, RwLock},
+    warn,
+};
+use balvr_graphics::{FovealInset, GraphicsContext, StreamRenderer, StreamViewParams};
+use balvr_packets::{ClientStreamConfig, FOVEAL_INSET_INDEX, RealTimeConfig, TrackingData};
+use balvr_session::{
+    ClientsideFoveationConfig, ClientsideFoveationMode, ClientsidePostProcessingConfig, CodecType,
+    MediacodecProperty, PassthroughMode, UpscalingConfig,
+};
+use balvr_system_info::Platform;
+use openxr as xr;
+use std::{
+    ptr,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+const DECODER_MAX_TIMEOUT_MULTIPLIER: f32 = 0.8;
+const PER_EYE_REPORT_INTERVAL: Duration = Duration::from_secs(5);
+/// With nothing decoded by the inset decoder for this long, pairs are presented without an
+/// inset instead of waiting.
+const FOVEAL_INSET_STALL_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Counts complete stereo updates, repeats, and candidates withheld from presentation.
+/// Network/decode skew is measured on committed pairs, never on independently displayed eyes.
+struct PerEyeReport {
+    start: Instant,
+    frames: u32,
+    updated: u32,
+    repeated: u32,
+    waiting: u32,
+    withheld: u32,
+    last_skew_timestamp: Option<Duration>,
+    skew_frames: u32,
+    received_sum: f32,
+    received_max: f32,
+    decoded_sum: f32,
+    decoded_max: f32,
+    bytes_sum: [usize; 2],
+    bytes_max: [usize; 2],
+}
+
+impl PerEyeReport {
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            frames: 0,
+            updated: 0,
+            repeated: 0,
+            waiting: 0,
+            withheld: 0,
+            last_skew_timestamp: None,
+            skew_frames: 0,
+            received_sum: 0.0,
+            received_max: f32::MIN,
+            decoded_sum: 0.0,
+            decoded_max: f32::MIN,
+            bytes_sum: [0; 2],
+            bytes_max: [0; 2],
+        }
+    }
+
+    fn record(
+        &mut self,
+        core: &ClientCoreContext,
+        timestamp: Option<Duration>,
+        updated: bool,
+        withheld: bool,
+    ) {
+        self.frames += 1;
+        if timestamp.is_none() {
+            self.waiting += 1;
+        } else if updated {
+            self.updated += 1;
+        } else {
+            self.repeated += 1;
+        }
+        self.withheld += u32::from(withheld);
+
+        if let Some(timestamp) = timestamp
+            && self.last_skew_timestamp != Some(timestamp)
+            && let Some(skew) = core.eye_skew(timestamp)
+        {
+            self.last_skew_timestamp = Some(timestamp);
+            self.skew_frames += 1;
+            self.received_sum += skew.received;
+            self.received_max = self.received_max.max(skew.received);
+            self.decoded_sum += skew.decoded;
+            self.decoded_max = self.decoded_max.max(skew.decoded);
+            for eye in 0..2 {
+                self.bytes_sum[eye] += skew.bytes[eye];
+                self.bytes_max[eye] = self.bytes_max[eye].max(skew.bytes[eye]);
+            }
+        }
+
+        let elapsed = self.start.elapsed();
+        if elapsed < PER_EYE_REPORT_INTERVAL {
+            return;
+        }
+        let mut message = format!(
+            "Stereo presentation over {:.0} s: {} refreshes, {} new matched pairs, {} repeated \
+            pairs, {} waiting for first pair; mismatched candidates withheld on {} refreshes.",
+            elapsed.as_secs_f32(),
+            self.frames,
+            self.updated,
+            self.repeated,
+            self.waiting,
+            self.withheld,
+        );
+        if self.skew_frames > 0 {
+            let count = self.skew_frames as f32;
+            let kb = |bytes: usize| bytes as f32 / 1000.0;
+            message += &format!(
+                " Right eye arrived {:.1} ms after the left on average (worst {:.1} ms) and \
+                finished decoding {:.1} ms after it (worst {:.1} ms). Frames averaged {:.0} KB \
+                left and {:.0} KB right (largest {:.0} KB and {:.0} KB).",
+                self.received_sum / count * 1000.0,
+                self.received_max * 1000.0,
+                self.decoded_sum / count * 1000.0,
+                self.decoded_max * 1000.0,
+                kb(self.bytes_sum[0]) / count,
+                kb(self.bytes_sum[1]) / count,
+                kb(self.bytes_max[0]),
+                kb(self.bytes_max[1]),
+            );
+        }
+        if self.withheld > 0 || self.waiting > 0 {
+            warn!("{message}");
+        } else {
+            info!("{message}");
+        }
+        *self = Self::new();
+    }
+}
+
+/// Inset decodes, written by the inset decoder thread.
+#[derive(Default)]
+struct FovealInsetDecodes {
+    decoded: u32,
+    latency_sum: Duration,
+    latency_count: u32,
+}
+
+/// Counts what happened to new pairs while insets are on: shown with their inset, held for a
+/// refresh because the inset was not decoded yet, dropped because it was lost, or shown without
+/// one because the inset stream stalled.
+struct FovealInsetReport {
+    start: Instant,
+    shown: u32,
+    held: u32,
+    lost: u32,
+    stalled: u32,
+    /// Calls that blocked on the inset decoder, and the total time blocked.
+    waited: u32,
+    wait_sum: Duration,
+}
+
+impl FovealInsetReport {
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            shown: 0,
+            held: 0,
+            lost: 0,
+            stalled: 0,
+            waited: 0,
+            wait_sum: Duration::ZERO,
+        }
+    }
+
+    /// Call on every refresh; `outcome` is set only when a complete pair was considered, with
+    /// the time spent waiting for its inset.
+    fn record(
+        &mut self,
+        outcome: Option<(FovealInsetVerdict, Duration)>,
+        decodes: &Mutex<FovealInsetDecodes>,
+    ) {
+        if let Some((verdict, waited)) = outcome {
+            match verdict {
+                FovealInsetVerdict::Draw => self.shown += 1,
+                FovealInsetVerdict::Wait => self.held += 1,
+                FovealInsetVerdict::Lost => self.lost += 1,
+                FovealInsetVerdict::Stalled => self.stalled += 1,
+            }
+            if !waited.is_zero() {
+                self.waited += 1;
+                self.wait_sum += waited;
+            }
+        }
+
+        let elapsed = self.start.elapsed();
+        if elapsed < PER_EYE_REPORT_INTERVAL {
+            return;
+        }
+        let decodes = std::mem::take(&mut *decodes.lock());
+        let latency = if decodes.latency_count > 0 {
+            format!(
+                "{:.1} ms",
+                decodes.latency_sum.as_secs_f32() * 1000.0 / decodes.latency_count as f32
+            )
+        } else {
+            "n/a".into()
+        };
+        let wait = if self.waited > 0 {
+            format!(
+                "{:.1} ms",
+                self.wait_sum.as_secs_f32() * 1000.0 / self.waited as f32
+            )
+        } else {
+            "n/a".into()
+        };
+        let message = format!(
+            "Foveal inset over {:.0} s: {} decoded (receive to decoded {latency} on average), \
+            {} pairs shown with their inset; {} refreshes held a pair for its inset; {} waits \
+            ({wait} on average); {} pairs dropped because their inset was lost; {} pairs shown \
+            without inset because no inset decoded for {} ms.",
+            elapsed.as_secs_f32(),
+            decodes.decoded,
+            self.shown,
+            self.held,
+            self.waited,
+            self.lost,
+            self.stalled,
+            FOVEAL_INSET_STALL_TIMEOUT.as_millis(),
+        );
+        if self.lost > 0 || self.stalled > 0 {
+            warn!("{message}");
+        } else {
+            info!("{message}");
+        }
+        *self = Self::new();
+    }
+}
+
+/// The 16-byte PyroWave config for a `2 * size` x `size` 4:4:4 inset: `PWV1`, then width,
+/// height and chroma mode (1 = 4:4:4) as little-endian `u32`.
+fn foveal_inset_decoder_config(size: u32) -> Vec<u8> {
+    let mut config = b"PWV1".to_vec();
+    for value in [2 * size, size, 1] {
+        config.extend_from_slice(&value.to_le_bytes());
+    }
+    config
+}
+
+/// Keep a frame timestamp only when it is close to the current vsync. A
+/// timestamp that does not survive the OpenXR time round trip is submitted as
+/// the vsync time instead of a negative or out-of-range XrTime.
+fn presentation_time(frame_timestamp: Duration, vsync_time: Duration) -> Duration {
+    let window = Duration::from_millis(500);
+    let earliest = vsync_time.saturating_sub(window);
+    let latest = vsync_time.saturating_add(window);
+    if frame_timestamp < earliest || frame_timestamp > latest {
+        vsync_time
+    } else {
+        frame_timestamp
+    }
+}
+
+pub struct ParsedStreamConfig {
+    pub view_resolution: UVec2,
+    pub refresh_rate_hint: f32,
+    pub encoding_gamma: f32,
+    pub enable_hdr: bool,
+    pub passthrough: Option<PassthroughMode>,
+    pub foveated_encoding_config: Option<AlvrFoveatedEncodingParams>,
+    pub clientside_foveation_config: Option<ClientsideFoveationConfig>,
+    pub clientside_post_processing: Option<ClientsidePostProcessingConfig>,
+    pub upscaling: Option<UpscalingConfig>,
+    pub chroma_420_preview: bool,
+    pub force_software_decoder: bool,
+    pub max_buffering_frames: f32,
+    pub buffering_history_weight: f32,
+    pub decoder_options: Vec<(String, MediacodecProperty)>,
+    pub interaction_sources: InteractionSourcesConfig,
+    pub codec: CodecType,
+    pub per_eye_streams: bool,
+    /// Side of each eye's foveal inset square. None when the server sends no inset.
+    pub foveal_inset_size: Option<u32>,
+    /// Fraction of the inset's radius over which it fades into the H.264 picture.
+    pub foveal_inset_edge_fade: f32,
+}
+
+impl ParsedStreamConfig {
+    pub fn new(config: &ClientStreamConfig) -> Self {
+        Self {
+            view_resolution: config.negotiated_config.view_resolution,
+            refresh_rate_hint: config.negotiated_config.refresh_rate_hint,
+            encoding_gamma: config.negotiated_config.encoding_gamma,
+            enable_hdr: config.negotiated_config.enable_hdr,
+            passthrough: config.settings.video.passthrough.as_option().cloned(),
+            foveated_encoding_config: config.negotiated_config.foveated_encoding,
+            clientside_foveation_config: config
+                .settings
+                .video
+                .clientside_foveation
+                .as_option()
+                .cloned(),
+            clientside_post_processing: config
+                .settings
+                .video
+                .clientside_post_processing
+                .as_option()
+                .cloned(),
+            upscaling: config.settings.video.upscaling.as_option().cloned(),
+            chroma_420_preview: config.settings.video.chroma_420_preview,
+            force_software_decoder: config.settings.video.force_software_decoder,
+            max_buffering_frames: config.settings.video.max_buffering_frames,
+            buffering_history_weight: config.settings.video.buffering_history_weight,
+            decoder_options: config.settings.video.mediacodec_extra_options.clone(),
+            interaction_sources: InteractionSourcesConfig::new(config),
+            codec: config.settings.video.preferred_codec,
+            per_eye_streams: config.negotiated_config.per_eye_streams,
+            foveal_inset_size: config.negotiated_config.foveal_inset_size,
+            foveal_inset_edge_fade: config
+                .settings
+                .video
+                .foveal_chroma_inset
+                .as_option()
+                .map_or(0.0, |inset| inset.edge_fade.clamp(0.0, 1.0)),
+        }
+    }
+}
+
+pub struct StreamContext {
+    core_context: Arc<ClientCoreContext>,
+    xr_session: xr::Session<xr::OpenGlEs>,
+    interaction_context: Arc<RwLock<InteractionContext>>,
+    stage_reference_space: Arc<xr::Space>,
+    view_reference_space: Arc<xr::Space>,
+    swapchains: [xr::Swapchain<xr::OpenGlEs>; 2],
+    last_good_video_frame_metadata: VideoFrameMetadata,
+    input_thread: Option<JoinHandle<()>>,
+    input_thread_running: Arc<RelaxedAtomic>,
+    /// The refresh rate the input thread paces itself by, as `f32` bits. Changes while streaming.
+    refresh_rate: Arc<AtomicU32>,
+    config: ParsedStreamConfig,
+    target_view_resolution: UVec2,
+    renderer: StreamRenderer,
+    decoders: [Option<(VideoDecoderConfig, VideoDecoderSource)>; 2],
+    foveal_inset_decoder: Option<VideoDecoderSource>,
+    use_custom_reprojection: bool,
+    // Decoder candidates may differ; only complete pairs reach the persistent GPU staging image.
+    frame_gate: StereoFrameGate,
+    foveal_inset_slot: FovealInsetSlot,
+    /// Last dequeue of a decoded inset, or the inset decoder's creation.
+    foveal_inset_last_decoded: Instant,
+    foveal_inset_decodes: Arc<Mutex<FovealInsetDecodes>>,
+    per_eye_report: PerEyeReport,
+    foveal_inset_report: FovealInsetReport,
+}
+
+impl StreamContext {
+    pub fn new(
+        core_ctx: Arc<ClientCoreContext>,
+        xr_session: xr::Session<xr::OpenGlEs>,
+        gfx_ctx: Rc<GraphicsContext>,
+        interaction_ctx: Arc<RwLock<InteractionContext>>,
+        config: ParsedStreamConfig,
+        max_view_resolution: UVec2,
+    ) -> Result<StreamContext> {
+        interaction_ctx
+            .write()
+            .select_sources(&config.interaction_sources);
+
+        let xr_exts = xr_session.instance().exts();
+
+        if xr_exts.fb_display_refresh_rate.is_some()
+            && let Err(error) = xr_session.request_display_refresh_rate(config.refresh_rate_hint)
+        {
+            // The session can be visible without input focus. Failing this
+            // request must not kill the render thread.
+            error!("Failed to request display refresh rate: {error:?}");
+        }
+
+        let foveation_profile = if let Some(config) = &config.clientside_foveation_config
+            && xr_exts.fb_swapchain_update_state.is_some()
+            && xr_exts.fb_foveation.is_some()
+            && xr_exts.fb_foveation_configuration.is_some()
+        {
+            let level;
+            let dynamic;
+            match config.mode {
+                ClientsideFoveationMode::Static { level: lvl } => {
+                    level = lvl;
+                    dynamic = false;
+                }
+                ClientsideFoveationMode::Dynamic { max_level } => {
+                    level = max_level;
+                    dynamic = true;
+                }
+            };
+
+            xr_session
+                .create_foveation_profile(Some(xr::FoveationLevelProfile {
+                    level: xr::FoveationLevelFB::from_raw(level as i32),
+                    vertical_offset: config.vertical_offset_deg,
+                    dynamic: xr::FoveationDynamicFB::from_raw(dynamic as i32),
+                }))
+                .ok()
+        } else {
+            None
+        };
+
+        let requested_view_resolution = balvr_graphics::compute_target_view_resolution(
+            config.view_resolution,
+            &config.upscaling,
+        );
+        // Upscale is a factor on the view size. 2560 with a factor of 3 asks for 7680 per eye,
+        // past what the runtime accepts for a swapchain. Shrink both axes by the same ratio so
+        // the upscaler keeps the stream's aspect ratio.
+        let target_view_resolution =
+            balvr_graphics::fit_view_resolution(requested_view_resolution, max_view_resolution);
+        let upscale = config
+            .upscaling
+            .as_ref()
+            .map(|upscaling| upscaling.upscale_factor)
+            .unwrap_or(1.0);
+        if target_view_resolution != requested_view_resolution {
+            warn!(
+                "Stream swapchain reduced from {}x{} to {}x{} per eye: view {}x{} with upscale \
+                 {upscale} exceeds the headset maximum of {}x{}",
+                requested_view_resolution.x,
+                requested_view_resolution.y,
+                target_view_resolution.x,
+                target_view_resolution.y,
+                config.view_resolution.x,
+                config.view_resolution.y,
+                max_view_resolution.x,
+                max_view_resolution.y,
+            );
+        } else {
+            info!(
+                "Stream swapchain is {}x{} per eye (view {}x{}, upscale {upscale})",
+                target_view_resolution.x,
+                target_view_resolution.y,
+                config.view_resolution.x,
+                config.view_resolution.y,
+            );
+        }
+        let format = graphics::swapchain_format(&gfx_ctx, &xr_session, config.enable_hdr)
+            .map_err(|error| anyhow!("{error:?}"))?;
+
+        let swapchains = [
+            graphics::create_swapchain(
+                &xr_session,
+                &gfx_ctx,
+                target_view_resolution,
+                format,
+                foveation_profile.as_ref(),
+            )
+            .map_err(|error| anyhow!("{error:?}"))?,
+            graphics::create_swapchain(
+                &xr_session,
+                &gfx_ctx,
+                target_view_resolution,
+                format,
+                foveation_profile.as_ref(),
+            )
+            .map_err(|error| anyhow!("{error:?}"))?,
+        ];
+
+        let renderer = StreamRenderer::new(
+            gfx_ctx,
+            config.view_resolution,
+            target_view_resolution,
+            [
+                swapchains[0]
+                    .enumerate_images()
+                    .map_err(|error| anyhow!("{error:?}"))?
+                    .iter()
+                    .map(|i| *i as _)
+                    .collect(),
+                swapchains[1]
+                    .enumerate_images()
+                    .map_err(|error| anyhow!("{error:?}"))?
+                    .iter()
+                    .map(|i| *i as _)
+                    .collect(),
+            ],
+            format,
+            config.foveated_encoding_config,
+            !((core_ctx.platform().is_pico()
+                || (core_ctx.platform() == Platform::SamsungGalaxyXR))
+                && config.enable_hdr),
+            // Full-range SDR YCbCr that the driver converts as limited range. Staging samples
+            // the raw YCbCr when it can. PyroWave uploads full-range RGB and needs neither.
+            core_ctx.platform() != Platform::SamsungGalaxyXR
+                && !config.enable_hdr
+                && config.codec != CodecType::Pyrowave,
+            config.encoding_gamma,
+            config.upscaling.clone(),
+            config.chroma_420_preview,
+        );
+
+        {
+            let int_ctx = interaction_ctx.read();
+            core_ctx.send_active_interaction_profile(
+                *HAND_LEFT_ID,
+                int_ctx.hands_interaction[0].controllers_profile_id,
+                int_ctx.hands_interaction[0].input_ids.clone(),
+            );
+            core_ctx.send_active_interaction_profile(
+                *HAND_RIGHT_ID,
+                int_ctx.hands_interaction[1].controllers_profile_id,
+                int_ctx.hands_interaction[1].input_ids.clone(),
+            );
+        }
+
+        let input_thread_running = Arc::new(RelaxedAtomic::new(false));
+
+        let stage_reference_space = Arc::new(
+            interaction::get_reference_space(&xr_session, xr::ReferenceSpaceType::STAGE)
+                .map_err(|error| anyhow!("{error:?}"))?,
+        );
+        let view_reference_space = Arc::new(
+            interaction::get_reference_space(&xr_session, xr::ReferenceSpaceType::VIEW)
+                .map_err(|error| anyhow!("{error:?}"))?,
+        );
+
+        let frame_gate = StereoFrameGate::new(config.per_eye_streams);
+        let mut this = StreamContext {
+            use_custom_reprojection: core_ctx.platform().is_yvr(),
+            core_context: core_ctx,
+            xr_session,
+            interaction_context: interaction_ctx,
+            stage_reference_space,
+            view_reference_space,
+            swapchains,
+            last_good_video_frame_metadata: VideoFrameMetadata {
+                view_params: [ViewParams::DUMMY; 2],
+                foveation_center_shifts: None,
+            },
+            input_thread: None,
+            input_thread_running,
+            refresh_rate: Arc::new(AtomicU32::new(config.refresh_rate_hint.to_bits())),
+            config,
+            target_view_resolution,
+            renderer,
+            decoders: [None, None],
+            foveal_inset_decoder: None,
+            frame_gate,
+            foveal_inset_slot: FovealInsetSlot::new(),
+            foveal_inset_last_decoded: Instant::now(),
+            foveal_inset_decodes: Arc::new(Mutex::new(FovealInsetDecodes::default())),
+            per_eye_report: PerEyeReport::new(),
+            foveal_inset_report: FovealInsetReport::new(),
+        };
+
+        this.update_reference_space();
+
+        Ok(this)
+    }
+
+    pub fn uses_passthrough(&self) -> bool {
+        self.config.passthrough.is_some()
+    }
+
+    pub fn update_reference_space(&mut self) {
+        let stage_reference_space =
+            match interaction::get_reference_space(&self.xr_session, xr::ReferenceSpaceType::STAGE)
+            {
+                Ok(space) => Arc::new(space),
+                Err(error) => {
+                    error!("Failed to recreate the stage reference space: {error:?}");
+                    return;
+                }
+            };
+        let view_reference_space = match interaction::get_reference_space(
+            &self.xr_session,
+            xr::ReferenceSpaceType::VIEW,
+        ) {
+            Ok(space) => Arc::new(space),
+            Err(error) => {
+                error!("Failed to recreate the view reference space: {error:?}");
+                return;
+            }
+        };
+
+        self.input_thread_running.set(false);
+        if let Some(thread) = self.input_thread.take() {
+            balvr_common::join_or_detach(thread, Duration::from_millis(500), "stream input");
+        }
+        // A thread that missed the timeout keeps the old flag, which stays false.
+        self.input_thread_running = Arc::new(RelaxedAtomic::new(true));
+        self.stage_reference_space = stage_reference_space;
+        self.view_reference_space = view_reference_space;
+
+        self.core_context.send_playspace(
+            self.xr_session
+                .reference_space_bounds_rect(xr::ReferenceSpaceType::STAGE)
+                .ok()
+                .flatten()
+                .map(|a| Vec2::new(a.width, a.height)),
+        );
+
+        self.input_thread = Some(thread::spawn({
+            let core_ctx = Arc::clone(&self.core_context);
+            let xr_session = self.xr_session.clone();
+            let interaction_ctx = Arc::clone(&self.interaction_context);
+            let stage_reference_space = Arc::clone(&self.stage_reference_space);
+            let view_reference_space = Arc::clone(&self.view_reference_space);
+            let refresh_rate = Arc::clone(&self.refresh_rate);
+            let running = Arc::clone(&self.input_thread_running);
+            move || {
+                stream_input_loop(
+                    &core_ctx,
+                    xr_session,
+                    &interaction_ctx,
+                    &stage_reference_space,
+                    &view_reference_space,
+                    refresh_rate,
+                    running,
+                )
+            }
+        }));
+    }
+
+    pub fn maybe_initialize_decoder(&mut self, codec: CodecType, config_nal: Vec<u8>) {
+        let new_config = VideoDecoderConfig {
+            codec,
+            force_software_decoder: self.config.force_software_decoder,
+            max_buffering_frames: self.config.max_buffering_frames,
+            buffering_history_weight: self.config.buffering_history_weight,
+            options: self.config.decoder_options.clone(),
+            config_buffer: config_nal,
+        };
+
+        if self.decoders[0]
+            .as_ref()
+            .is_some_and(|(config, _)| *config == new_config)
+        {
+            return;
+        }
+
+        let core = Arc::clone(&self.core_context);
+        let (mut sink, source) = video_decoder::create_decoder(new_config.clone(), {
+            let ctx = Arc::clone(&core);
+            move |maybe_timestamp: Result<Duration>| match maybe_timestamp {
+                Ok(timestamp) => {
+                    ctx.report_frame_decoded(timestamp);
+                    ctx.report_eye_frame_decoded(timestamp, 0);
+                }
+                Err(e) => ctx.report_fatal_decoder_error(&e.to_string()),
+            }
+        });
+        self.decoders[0] = Some((new_config.clone(), source));
+        self.frame_gate = StereoFrameGate::new(self.config.per_eye_streams);
+        self.renderer.reset_frame();
+        self.last_good_video_frame_metadata = VideoFrameMetadata {
+            view_params: [ViewParams::DUMMY; 2],
+            foveation_center_shifts: None,
+        };
+        self.per_eye_report = PerEyeReport::new();
+
+        // The inset needs no server config. It lives and dies with the H.264 decoders.
+        let mut foveal_inset_sink = self.config.foveal_inset_size.map(|size| {
+            let inset_config = VideoDecoderConfig {
+                codec: CodecType::Pyrowave,
+                force_software_decoder: false,
+                options: Vec::new(),
+                config_buffer: foveal_inset_decoder_config(size),
+                ..new_config.clone()
+            };
+            let (sink, source) = video_decoder::create_decoder(inset_config, {
+                let ctx = Arc::clone(&core);
+                let decodes = Arc::clone(&self.foveal_inset_decodes);
+                move |maybe_timestamp: Result<Duration>| match maybe_timestamp {
+                    Ok(timestamp) => {
+                        let latency = ctx.report_foveal_inset_decoded(timestamp);
+                        let mut decodes = decodes.lock();
+                        decodes.decoded += 1;
+                        if let Some(latency) = latency {
+                            decodes.latency_sum += latency;
+                            decodes.latency_count += 1;
+                        }
+                    }
+                    // The H.264 pair is complete without the inset; keep streaming.
+                    Err(e) => error!("Foveal inset decoder failed: {e}"),
+                }
+            });
+            self.foveal_inset_decoder = Some(source);
+            sink
+        });
+        if foveal_inset_sink.is_none() {
+            self.foveal_inset_decoder = None;
+        }
+        self.foveal_inset_slot = FovealInsetSlot::new();
+        self.foveal_inset_last_decoded = Instant::now();
+        *self.foveal_inset_decodes.lock() = FovealInsetDecodes::default();
+        self.foveal_inset_report = FovealInsetReport::new();
+
+        if self.config.per_eye_streams {
+            let (mut sink_right, source_right) =
+                video_decoder::create_decoder(new_config.clone(), {
+                    let ctx = Arc::clone(&core);
+                    move |maybe_timestamp: Result<Duration>| match maybe_timestamp {
+                        Ok(timestamp) => ctx.report_eye_frame_decoded(timestamp, 1),
+                        Err(e) => ctx.report_fatal_decoder_error(&e.to_string()),
+                    }
+                });
+            self.decoders[1] = Some((new_config, source_right));
+            self.core_context.set_decoder_input_callback(Box::new(
+                move |timestamp, eye_index, buffer| match eye_index {
+                    0 => sink.push_nal(timestamp, buffer),
+                    FOVEAL_INSET_INDEX => foveal_inset_sink
+                        .as_mut()
+                        .is_some_and(|sink| sink.push_nal(timestamp, buffer)),
+                    _ => sink_right.push_nal(timestamp, buffer),
+                },
+            ));
+        } else {
+            self.decoders[1] = None;
+            self.core_context.set_decoder_input_callback(Box::new(
+                move |timestamp, eye_index, buffer| {
+                    if eye_index == FOVEAL_INSET_INDEX {
+                        foveal_inset_sink
+                            .as_mut()
+                            .is_some_and(|sink| sink.push_nal(timestamp, buffer))
+                    } else {
+                        sink.push_nal(timestamp, buffer)
+                    }
+                },
+            ));
+        }
+    }
+
+    pub fn update_real_time_config(&mut self, config: &RealTimeConfig) {
+        self.config.passthrough = config.passthrough.clone();
+        self.config.clientside_post_processing = config.clientside_post_processing.clone();
+    }
+
+    /// Moves the display and the input polling to a new refresh rate without restarting the
+    /// stream. The server switches its own pacing and encoder to the same rate.
+    pub fn set_refresh_rate(&mut self, refresh_rate: f32) {
+        if !refresh_rate.is_finite() || refresh_rate <= 0.0 {
+            error!("Ignoring invalid refresh rate {refresh_rate}");
+            return;
+        }
+
+        self.config.refresh_rate_hint = refresh_rate;
+        self.refresh_rate
+            .store(refresh_rate.to_bits(), Ordering::Relaxed);
+
+        if self
+            .xr_session
+            .instance()
+            .exts()
+            .fb_display_refresh_rate
+            .is_some()
+            && let Err(error) = self.xr_session.request_display_refresh_rate(refresh_rate)
+        {
+            error!("Failed to request display refresh rate {refresh_rate}: {error:?}");
+        }
+    }
+
+    /// The server falls back to one side-by-side picture on eye 0 when it cannot encode each
+    /// eye separately. That picture is about twice as wide as one eye's.
+    fn is_side_by_side(&self, buffer: *mut std::ffi::c_void) -> bool {
+        let eye_width = self
+            .config
+            .foveated_encoding_config
+            .map_or(self.config.view_resolution.x, |config| {
+                config.encoded_view_resolution[0]
+            });
+        // Safety: `buffer` is the decoder's AHardwareBuffer, valid until its next frame.
+        unsafe { balvr_graphics::hardware_buffer_size(buffer) }
+            .is_some_and(|size| size.x >= eye_width.saturating_mul(3) / 2)
+    }
+
+    /// Whether the complete pair at `timestamp` can be presented, its decoded inset when it
+    /// can be drawn, and how long this call blocked on the inset decoder. None when insets are
+    /// off.
+    ///
+    /// An inset not decoded yet is waited for until `poll_deadline`, unless the decoder has
+    /// produced nothing for `FOVEAL_INSET_STALL_TIMEOUT`. The inset is taken from the decoder
+    /// once and kept in `FovealInsetSlot` until its pair is presented.
+    fn take_foveal_inset(
+        &mut self,
+        timestamp: Duration,
+        poll_deadline: Instant,
+    ) -> Option<(FovealInsetVerdict, Option<FovealInset>, Duration)> {
+        let size = self.config.foveal_inset_size?;
+        let source = self.foveal_inset_decoder.as_mut()?;
+        let mut waited = Duration::ZERO;
+        let mut superseded = false;
+        if self.foveal_inset_slot.matching(timestamp).is_none() {
+            let mut frame = source.wait_frame_at(timestamp, Duration::ZERO);
+            if matches!(frame, FrameAt::Pending)
+                && self.foveal_inset_last_decoded.elapsed() < FOVEAL_INSET_STALL_TIMEOUT
+                && let Some(timeout) = poll_deadline.checked_duration_since(Instant::now())
+            {
+                let wait_start = Instant::now();
+                frame = source.wait_frame_at(timestamp, timeout);
+                waited = wait_start.elapsed();
+            }
+            match frame {
+                FrameAt::Ready(buffer) => {
+                    self.foveal_inset_slot.push(timestamp, buffer);
+                    self.foveal_inset_last_decoded = Instant::now();
+                }
+                FrameAt::Superseded => {
+                    superseded = true;
+                    self.foveal_inset_last_decoded = Instant::now();
+                }
+                FrameAt::Pending => (),
+            }
+        }
+
+        let origins = self.core_context.foveal_inset_origins(timestamp);
+        let inset =
+            self.foveal_inset_slot
+                .matching(timestamp)
+                .zip(origins)
+                .map(|(buffer, origins)| FovealInset {
+                    buffer,
+                    origins: origins.map(|[x, y]| UVec2::new(x.into(), y.into())),
+                    size,
+                    edge_fade: self.config.foveal_inset_edge_fade,
+                });
+        superseded |= origins.is_none() && self.core_context.foveal_inset_received_after(timestamp);
+        let verdict = FovealInsetVerdict::new(
+            inset.is_some(),
+            self.foveal_inset_last_decoded.elapsed() >= FOVEAL_INSET_STALL_TIMEOUT,
+            superseded,
+        );
+        Some((verdict, inset, waited))
+    }
+
+    pub fn render(
+        &mut self,
+        frame_interval: Duration,
+        vsync_time: Duration,
+    ) -> xr::Result<(ProjectionLayerBuilder<'_>, Duration)> {
+        let xr_vsync_time = xr::Time::from_nanos(vsync_time.as_nanos() as _);
+        let frame_poll_deadline = Instant::now()
+            + Duration::from_secs_f32(
+                frame_interval.as_secs_f32() * DECODER_MAX_TIMEOUT_MULTIPLIER,
+            );
+        let mut next_frame = None;
+        loop {
+            // A pair completed at the deadline (or retained after an XR acquisition failure)
+            // is still usable. Check readiness before checking whether more polling is allowed.
+            if let Some(frame) = self.frame_gate.ready() {
+                if let Some(metadata) = self.core_context.video_frame_metadata(frame.timestamp) {
+                    next_frame = Some((frame, metadata));
+                    break;
+                }
+                // Never unpack a new image with another frame's gaze centers or pose.
+                self.frame_gate.discard_pending();
+            }
+            if Instant::now() >= frame_poll_deadline || self.decoders.iter().all(Option::is_none) {
+                break;
+            }
+
+            let mut progressed = false;
+            for eye in 0..2 {
+                if !self.frame_gate.needs_frame(eye) {
+                    continue;
+                }
+                let per_eye = self.frame_gate.per_eye();
+                let frame = self.decoders[eye].as_mut().and_then(|(_, source)| {
+                    if per_eye {
+                        source.get_frame()
+                    } else {
+                        source.wait_frame(
+                            frame_poll_deadline.saturating_duration_since(Instant::now()),
+                        )
+                    }
+                });
+                if let Some((timestamp, buffer)) = frame {
+                    self.frame_gate.push(eye, timestamp, buffer);
+                    if eye == 0 && per_eye && self.is_side_by_side(buffer) {
+                        // A side-by-side picture already contains both eyes; the right decoder
+                        // is unused in the server's fallback mode.
+                        self.frame_gate.use_side_by_side();
+                    }
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                thread::sleep(
+                    frame_poll_deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_micros(500)),
+                );
+            }
+        }
+
+        // A presented pair always carries its inset: one shown without it changes color visibly.
+        // Until it can, the last presented image is reprojected.
+        let mut foveal_inset = None;
+        let mut foveal_inset_outcome = None;
+        if let Some((frame, _)) = next_frame
+            && let Some((verdict, inset, waited)) =
+                self.take_foveal_inset(frame.timestamp, frame_poll_deadline)
+        {
+            match verdict {
+                FovealInsetVerdict::Draw | FovealInsetVerdict::Stalled => foveal_inset = inset,
+                FovealInsetVerdict::Wait => next_frame = None,
+                FovealInsetVerdict::Lost => {
+                    self.frame_gate.discard_pending();
+                    next_frame = None;
+                }
+            }
+            foveal_inset_outcome = Some((verdict, waited));
+        }
+
+        let timestamp = next_frame
+            .map(|(frame, _)| frame.timestamp)
+            .or(self.frame_gate.presented())
+            .unwrap_or(vsync_time);
+        let frame_metadata =
+            next_frame.map_or(self.last_good_video_frame_metadata, |(_, metadata)| {
+                VideoFrameMetadata {
+                    foveation_center_shifts: metadata
+                        .foveation_center_shifts
+                        .or(self.last_good_video_frame_metadata.foveation_center_shifts),
+                    ..metadata
+                }
+            });
+        // Null means reproject the retained GPU image. Never redraw a borrowed decoder buffer:
+        // dequeuing either candidate may already have released the previous decoder image.
+        let hardware_buffers = next_frame.map_or([ptr::null_mut(); 2], |(frame, _)| frame.buffers);
+        let per_eye = next_frame.map_or(self.frame_gate.per_eye(), |(frame, _)| frame.per_eye);
+        let view_params = frame_metadata.view_params;
+        let foveation_center_shifts = frame_metadata.foveation_center_shifts;
+
+        let left_swapchain_idx = graphics::acquire_swapchain_image(&mut self.swapchains[0])?;
+        let right_swapchain_idx = match graphics::acquire_swapchain_image(&mut self.swapchains[1]) {
+            Ok(index) => index,
+            Err(error) => {
+                self.swapchains[0].release_image().ok();
+                return Err(error);
+            }
+        };
+
+        let (flags, maybe_views) = match self.xr_session.locate_views(
+            xr::ViewConfigurationType::PRIMARY_STEREO,
+            xr_vsync_time,
+            &self.stage_reference_space,
+        ) {
+            Ok(views) => views,
+            Err(error) => {
+                self.swapchains[0].release_image().ok();
+                self.swapchains[1].release_image().ok();
+                return Err(error);
+            }
+        };
+
+        let current_headset_views = if flags.contains(xr::ViewStateFlags::ORIENTATION_VALID) {
+            maybe_views
+        } else {
+            vec![crate::default_view(), crate::default_view()]
+        };
+
+        // The poses and FoVs we received from the PC runtime, which may differ and/or include
+        // altered FoVs based on settings and view conversions done for canting.
+        let input_view_params = view_params;
+        let mut output_view_params = input_view_params;
+        // Reproject a retained pair at the current vsync, not its old presentation time.
+        // New frame timestamps outside the valid XrTime range also fall back to vsync.
+        let mut openxr_display_time = if next_frame.is_some() {
+            presentation_time(timestamp, vsync_time)
+        } else {
+            vsync_time
+        };
+
+        // (shinyquagsire23) I don't entirely trust runtimes to implement CompositionLayerProjectionView
+        // correctly, but if we do trust them, avoid doing rotation ourselves. Otherwise, rerender.
+        // Ex: YVR/PFDMR has issues with aspect ratio mismatches and passthrough compositing.
+        if self.use_custom_reprojection {
+            output_view_params = [
+                ViewParams {
+                    pose: crate::from_xr_pose(current_headset_views[0].pose),
+                    fov: crate::from_xr_fov(current_headset_views[0].fov),
+                },
+                ViewParams {
+                    pose: crate::from_xr_pose(current_headset_views[1].pose),
+                    fov: crate::from_xr_fov(current_headset_views[1].fov),
+                },
+            ];
+
+            openxr_display_time = vsync_time;
+        }
+
+        if next_frame.is_some() {
+            self.core_context.report_compositor_start(timestamp);
+        }
+        self.renderer.render(
+            hardware_buffers,
+            per_eye,
+            foveal_inset,
+            [
+                StreamViewParams {
+                    swapchain_index: left_swapchain_idx,
+                    input_view_params: input_view_params[0],
+                    output_view_params: output_view_params[0],
+                },
+                StreamViewParams {
+                    swapchain_index: right_swapchain_idx,
+                    input_view_params: input_view_params[1],
+                    output_view_params: output_view_params[1],
+                },
+            ],
+            self.config.passthrough.as_ref(),
+            foveation_center_shifts.map(|centers| centers.map(Vec2::from_array)),
+        );
+        if next_frame.is_some() {
+            self.frame_gate.commit();
+            self.foveal_inset_slot.discard_through(timestamp);
+            self.last_good_video_frame_metadata = frame_metadata;
+        }
+        if per_eye {
+            self.per_eye_report.record(
+                &self.core_context,
+                self.frame_gate.presented(),
+                next_frame.is_some(),
+                self.frame_gate.has_unpaired_candidate(),
+            );
+        }
+        if self.foveal_inset_decoder.is_some() {
+            self.foveal_inset_report
+                .record(foveal_inset_outcome, &self.foveal_inset_decodes);
+        }
+
+        let left_release = self.swapchains[0].release_image();
+        let right_release = self.swapchains[1].release_image();
+        left_release?;
+        right_release?;
+
+        if next_frame.is_some()
+            && let Some(xr_now) = crate::xr_runtime_now(self.xr_session.instance())
+        {
+            self.core_context.report_submit(
+                timestamp,
+                vsync_time.saturating_sub(Duration::from_nanos(xr_now.as_nanos() as u64)),
+            );
+        }
+
+        let rect = xr::Rect2Di {
+            offset: xr::Offset2Di { x: 0, y: 0 },
+            extent: xr::Extent2Di {
+                width: self.target_view_resolution.x as _,
+                height: self.target_view_resolution.y as _,
+            },
+        };
+
+        let clientside_post_processing = self
+            .xr_session
+            .instance()
+            .exts()
+            .fb_composition_layer_settings
+            .and(self.config.clientside_post_processing.clone());
+
+        let layer = ProjectionLayerBuilder::new(
+            &self.stage_reference_space,
+            [
+                xr::CompositionLayerProjectionView::new()
+                    .pose(crate::to_xr_pose(output_view_params[0].pose))
+                    .fov(crate::to_xr_fov(output_view_params[0].fov))
+                    .sub_image(
+                        xr::SwapchainSubImage::new()
+                            .swapchain(&self.swapchains[0])
+                            .image_array_index(0)
+                            .image_rect(rect),
+                    ),
+                xr::CompositionLayerProjectionView::new()
+                    .pose(crate::to_xr_pose(output_view_params[1].pose))
+                    .fov(crate::to_xr_fov(output_view_params[1].fov))
+                    .sub_image(
+                        xr::SwapchainSubImage::new()
+                            .swapchain(&self.swapchains[1])
+                            .image_array_index(0)
+                            .image_rect(rect),
+                    ),
+            ],
+            self.config
+                .passthrough
+                .clone()
+                .map(|mode| ProjectionLayerAlphaConfig {
+                    premultiplied: matches!(
+                        mode,
+                        PassthroughMode::Blend {
+                            premultiplied_alpha: true,
+                            ..
+                        } | PassthroughMode::RgbChromaKey(_)
+                            | PassthroughMode::HsvChromaKey(_)
+                    ),
+                }),
+            clientside_post_processing,
+        );
+
+        Ok((layer, openxr_display_time))
+    }
+}
+
+impl Drop for StreamContext {
+    fn drop(&mut self) {
+        self.input_thread_running.set(false);
+        if let Some(thread) = self.input_thread.take() {
+            balvr_common::join_or_detach(thread, Duration::from_millis(500), "stream input");
+        }
+    }
+}
+
+fn stream_input_loop(
+    core_ctx: &ClientCoreContext,
+    xr_session: xr::Session<xr::OpenGlEs>,
+    interaction_ctx: &RwLock<InteractionContext>,
+    stage_reference_space: &xr::Space,
+    view_reference_space: &xr::Space,
+    refresh_rate: Arc<AtomicU32>,
+    running: Arc<RelaxedAtomic>,
+) {
+    let mut last_controller_poses = [Pose::IDENTITY; 2];
+    let mut last_palm_poses = [Pose::IDENTITY; 2];
+    let mut last_view_params = [ViewParams::DUMMY; 2];
+
+    let mut deadline = Instant::now();
+    while running.value() {
+        let frame_interval =
+            Duration::from_secs_f32(1.0 / f32::from_bits(refresh_rate.load(Ordering::Relaxed)));
+        let int_ctx_lock = interaction_ctx.read();
+        // Streaming related inputs are updated here. Make sure every input poll is done in this
+        // thread
+        if let Err(e) = xr_session.sync_actions(&[(&int_ctx_lock.action_set).into()]) {
+            // SESSION_NOT_FOCUSED while the session is still running used to
+            // exit this thread permanently, so tracking never resumed.
+            error!("Cannot sync actions: {e}");
+            drop(int_ctx_lock);
+            thread::sleep(frame_interval);
+            continue;
+        }
+
+        let Some(now) = crate::xr_runtime_now(xr_session.instance()).map(crate::from_xr_time)
+        else {
+            error!("Cannot poll tracking: invalid time");
+            drop(int_ctx_lock);
+            thread::sleep(frame_interval);
+            continue;
+        };
+        let int_ctx = &*int_ctx_lock;
+
+        let target_time = now + core_ctx.get_total_prediction_offset();
+
+        let Some((head_motion, local_views)) = interaction::get_head_data(
+            &xr_session,
+            core_ctx.platform(),
+            stage_reference_space,
+            view_reference_space,
+            now,
+            target_time,
+            &last_view_params,
+        ) else {
+            continue;
+        };
+
+        if let Some(views) = local_views {
+            core_ctx.send_view_params(views);
+            last_view_params = views;
+        }
+
+        let mut device_motions = Vec::with_capacity(3);
+
+        device_motions.push((*HEAD_ID, head_motion));
+
+        let left_hand_data = crate::interaction::get_hand_data(
+            &xr_session,
+            core_ctx.platform(),
+            stage_reference_space,
+            now,
+            target_time,
+            &int_ctx.hands_interaction[0],
+            &mut last_controller_poses[0],
+            &mut last_palm_poses[0],
+        );
+        let right_hand_data = crate::interaction::get_hand_data(
+            &xr_session,
+            core_ctx.platform(),
+            stage_reference_space,
+            now,
+            target_time,
+            &int_ctx.hands_interaction[1],
+            &mut last_controller_poses[1],
+            &mut last_palm_poses[1],
+        );
+
+        // Note: When multimodal input is enabled, we are sure that when free hands are used
+        // (not holding controllers) the controller data is None.
+        if (int_ctx.multimodal_hands_enabled || left_hand_data.skeleton_joints.is_none())
+            && let Some(motion) = left_hand_data.grip_motion
+        {
+            device_motions.push((*HAND_LEFT_ID, motion));
+        }
+        if (int_ctx.multimodal_hands_enabled || right_hand_data.skeleton_joints.is_none())
+            && let Some(motion) = right_hand_data.grip_motion
+        {
+            device_motions.push((*HAND_RIGHT_ID, motion));
+        }
+
+        if int_ctx.multimodal_hands_enabled
+            && let Some(detached_controller) = left_hand_data.detached_grip_motion
+        {
+            device_motions.push((*DETACHED_CONTROLLER_LEFT_ID, detached_controller));
+        }
+        if int_ctx.multimodal_hands_enabled
+            && let Some(detached_controller) = right_hand_data.detached_grip_motion
+        {
+            device_motions.push((*DETACHED_CONTROLLER_RIGHT_ID, detached_controller));
+        }
+
+        let face = interaction::get_face_data(
+            &xr_session,
+            core_ctx.platform(),
+            &int_ctx.face_sources,
+            stage_reference_space,
+            view_reference_space,
+            head_motion.pose.orientation,
+            now,
+        );
+
+        let body = int_ctx
+            .body_source
+            .as_ref()
+            .and_then(|source| interaction::get_body_skeleton(source, stage_reference_space, now));
+
+        if let Some(source) = &int_ctx.body_source {
+            device_motions.append(&mut interaction::get_bd_motion_trackers(source, now));
+        }
+
+        drop(int_ctx_lock);
+
+        // Even though the server is already adding the motion-to-photon latency, here we use
+        // target_time as the poll_timestamp to compensate for the fact that video frames are sent
+        // with the poll timestamp instead of the vsync time. This is to ensure correctness when
+        // submitting frames to OpenXR. This won't cause any desync with the server because no time
+        // sync step is performed between client and server.
+        core_ctx.send_tracking(TrackingData {
+            poll_timestamp: target_time,
+            device_motions,
+            hand_skeletons: [
+                left_hand_data.skeleton_joints,
+                right_hand_data.skeleton_joints,
+            ],
+            face,
+            body,
+        });
+
+        let button_entries =
+            interaction::update_buttons(&xr_session, &interaction_ctx.read().button_actions);
+        if !button_entries.is_empty() {
+            core_ctx.send_buttons(button_entries);
+        }
+
+        deadline += frame_interval / 3;
+        thread::sleep(deadline.saturating_duration_since(Instant::now()));
+    }
+}

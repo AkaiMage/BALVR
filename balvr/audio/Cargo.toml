@@ -1,0 +1,30 @@
+[package]
+name = "balvr_audio"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+balvr_common.workspace = true
+balvr_session.workspace = true
+balvr_sockets.workspace = true
+
+cpal = "0.16"
+rodio = "0.21"
+serde = "1"
+
+[target.'cfg(windows)'.dependencies]
+widestring = "1"
+windows = { version = "0.62", features = [
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_Foundation",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+pipewire = { version = "0.9.0", features = ["v0_3_49"] }
+libspa-sys = "0.9.0"

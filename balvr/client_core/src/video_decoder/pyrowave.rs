@@ -1,0 +1,490 @@
+//! Quest decoder for PyroWave.
+//!
+//! The server sends one intra frame per ALVR video packet: a 16-byte `PWV1`
+//! config, then each frame as repeated `u32le` size + PyroWave packet bytes.
+//! Decode stays on one thread. The inverse wavelet and the BT.709 full-range
+//! YUV to RGB conversion run on the GPU in one submission. 4:4:4 writes RGBA
+//! in the wavelet. 4:2:0 writes full-size brightness and half-size color, then
+//! expands that into the `AHardwareBuffer` the GLES staging pass samples.
+
+use super::{FrameAt, VideoDecoderConfig};
+use balvr_common::{
+    anyhow::{Context, Result, bail},
+    error, info,
+    parking_lot::{Condvar, Mutex},
+};
+use ndk::hardware_buffer::{
+    HardwareBuffer, HardwareBufferDesc, HardwareBufferRef, HardwareBufferUsage,
+};
+use ndk::hardware_buffer_format::HardwareBufferFormat;
+use std::{
+    collections::VecDeque,
+    ffi::c_void,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+// Frames handed to GLES stay reserved for this many presents. The compositor
+// can still be sampling the previous image after the render thread has moved on.
+const SAMPLED_HOLD: usize = 2;
+// Decoded frames kept until taken. The foveal inset decodes ahead of the H.264
+// pair it belongs to, so its frame must still be there when that pair is ready.
+const READY_HOLD: usize = 3;
+// One more buffer for the frame being decoded.
+const POOL: usize = SAMPLED_HOLD + READY_HOLD + 1;
+const CHROMA_420: i32 = 0;
+const CHROMA_444: i32 = 1;
+
+struct GpuDecoder(*mut c_void);
+
+impl Drop for GpuDecoder {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { pyro_gpu_destroy(self.0) };
+        }
+    }
+}
+
+unsafe extern "C" {
+    fn pyro_gpu_create(
+        width: i32,
+        height: i32,
+        chroma: i32,
+        buffers: *const *mut c_void,
+        buffer_count: i32,
+        error: *mut u8,
+        error_len: usize,
+    ) -> *mut c_void;
+    fn pyro_gpu_destroy(gpu: *mut c_void);
+    fn pyro_gpu_decode(
+        gpu: *mut c_void,
+        packets: *const *const u8,
+        sizes: *const usize,
+        packet_count: i32,
+        buffer_index: i32,
+        error: *mut u8,
+        error_len: usize,
+    ) -> i32;
+}
+
+struct SharedBuffer {
+    buffer: HardwareBufferRef,
+}
+
+unsafe impl Send for SharedBuffer {}
+
+struct Frames {
+    buffers: Vec<SharedBuffer>,
+    ready: VecDeque<(Duration, usize)>,
+    // Newest at the back. These indices must not be decoded into again yet.
+    sampled: VecDeque<usize>,
+}
+
+struct Job {
+    timestamp: Duration,
+    payload: Vec<u8>,
+}
+
+pub struct DecoderSink {
+    queue: Arc<Mutex<VecDeque<Job>>>,
+    notify: Arc<Condvar>,
+    running: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl DecoderSink {
+    pub fn push_frame(&mut self, timestamp: Duration, payload: &[u8]) -> bool {
+        if payload.is_empty() || !self.running.load(Ordering::Relaxed) {
+            return false;
+        }
+        // Keep one allocation. A 1000 Mbps frame is about 1.4 MB, and this copy
+        // sits inside the measured decode interval.
+        let mut buffer = {
+            let mut queue = self.queue.lock();
+            let buffer = queue.pop_front().map(|job| job.payload).unwrap_or_default();
+            queue.clear();
+            buffer
+        };
+        buffer.clear();
+        buffer.extend_from_slice(payload);
+        let mut queue = self.queue.lock();
+        queue.clear();
+        queue.push_back(Job {
+            timestamp,
+            payload: buffer,
+        });
+        self.notify.notify_one();
+        true
+    }
+}
+
+impl Drop for DecoderSink {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Relaxed);
+        self.notify.notify_one();
+        if let Some(thread) = self.thread.take() {
+            // The decode thread can be inside a GPU wait that never returns.
+            // Detach it instead of freezing whichever thread drops the sink.
+            balvr_common::join_or_detach(thread, Duration::from_secs(2), "PyroWave decode");
+        }
+    }
+}
+
+pub struct DecoderSource {
+    frames: Arc<Mutex<Frames>>,
+    notify: Arc<Condvar>,
+}
+
+impl DecoderSource {
+    pub fn dequeue_frame(&mut self) -> Option<(Duration, *mut c_void)> {
+        let mut frames = self.frames.lock();
+        take_ready(&mut frames)
+    }
+
+    /// Sleep until the decode thread publishes a frame or `timeout` elapses.
+    pub fn wait_frame(&mut self, timeout: Duration) -> Option<(Duration, *mut c_void)> {
+        let deadline = Instant::now() + timeout;
+        let mut frames = self.frames.lock();
+        loop {
+            if let Some(frame) = take_ready(&mut frames) {
+                return Some(frame);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            self.notify.wait_until(&mut frames, deadline);
+        }
+    }
+
+    /// Takes the frame for `timestamp`, waiting up to `timeout` for it to be decoded. Older
+    /// decoded frames are released; later ones stay for their own timestamps.
+    pub fn wait_frame_at(&mut self, timestamp: Duration, timeout: Duration) -> FrameAt {
+        let deadline = Instant::now() + timeout;
+        let mut frames = self.frames.lock();
+        loop {
+            let frame = take_ready_at(&mut frames, timestamp);
+            if !matches!(frame, FrameAt::Pending) || Instant::now() >= deadline {
+                return frame;
+            }
+            self.notify.wait_until(&mut frames, deadline);
+        }
+    }
+}
+
+/// Ready frames are in decode order, which is arrival order, so frames are oldest first.
+fn take_ready_at(frames: &mut Frames, timestamp: Duration) -> FrameAt {
+    while frames
+        .ready
+        .front()
+        .is_some_and(|&(ready_timestamp, _)| ready_timestamp < timestamp)
+    {
+        frames.ready.pop_front();
+    }
+    match frames.ready.front() {
+        Some(&(ready_timestamp, index)) if ready_timestamp == timestamp => {
+            frames.ready.pop_front();
+            FrameAt::Ready(mark_sampled(frames, index))
+        }
+        Some(_) => FrameAt::Superseded,
+        None => FrameAt::Pending,
+    }
+}
+
+fn take_ready(frames: &mut Frames) -> Option<(Duration, *mut c_void)> {
+    let (timestamp, index) = frames.ready.pop_back()?;
+    frames.ready.clear();
+    Some((timestamp, mark_sampled(frames, index)))
+}
+
+fn mark_sampled(frames: &mut Frames, index: usize) -> *mut c_void {
+    frames.sampled.push_back(index);
+    while frames.sampled.len() > SAMPLED_HOLD {
+        frames.sampled.pop_front();
+    }
+    frames.buffers[index].buffer.as_ptr().cast::<c_void>()
+}
+
+pub fn create(
+    config: VideoDecoderConfig,
+    report_frame_decoded: impl Fn(Result<Duration>) + Send + Sync + 'static,
+) -> (DecoderSink, DecoderSource) {
+    let queue = Arc::new(Mutex::new(VecDeque::new()));
+    let notify = Arc::new(Condvar::new());
+    let running = Arc::new(AtomicBool::new(true));
+    let frames = Arc::new(Mutex::new(Frames {
+        buffers: Vec::new(),
+        ready: VecDeque::new(),
+        sampled: VecDeque::new(),
+    }));
+    let ready_notify = Arc::new(Condvar::new());
+
+    let thread = thread::spawn({
+        let queue = Arc::clone(&queue);
+        let notify = Arc::clone(&notify);
+        let running = Arc::clone(&running);
+        let frames = Arc::clone(&frames);
+        let ready_notify = Arc::clone(&ready_notify);
+        move || {
+            decode_loop(
+                config,
+                report_frame_decoded,
+                queue,
+                notify,
+                running,
+                frames,
+                ready_notify,
+            )
+        }
+    });
+
+    (
+        DecoderSink {
+            queue,
+            notify,
+            running,
+            thread: Some(thread),
+        },
+        DecoderSource {
+            frames,
+            notify: ready_notify,
+        },
+    )
+}
+
+fn decode_loop(
+    config: VideoDecoderConfig,
+    report_frame_decoded: impl Fn(Result<Duration>),
+    queue: Arc<Mutex<VecDeque<Job>>>,
+    notify: Arc<Condvar>,
+    running: Arc<AtomicBool>,
+    frames: Arc<Mutex<Frames>>,
+    ready_notify: Arc<Condvar>,
+) {
+    crate::raise_thread_priority();
+    let (width, height, chroma) = match parse_config(&config.config_buffer) {
+        Ok(size) => size,
+        Err(error) => {
+            error!("PyroWave config rejected: {error:#}");
+            report_frame_decoded(Err(error));
+            return;
+        }
+    };
+
+    let buffers = match allocate_buffers(width, height) {
+        Ok(buffers) => buffers,
+        Err(error) => {
+            error!("PyroWave image allocation failed: {error:#}");
+            report_frame_decoded(Err(error));
+            return;
+        }
+    };
+    let pointers: Vec<*mut c_void> = buffers
+        .iter()
+        .map(|buffer| buffer.buffer.as_ptr().cast())
+        .collect();
+    let mut error_bytes = [0u8; 512];
+    let gpu = unsafe {
+        pyro_gpu_create(
+            width,
+            height,
+            chroma,
+            pointers.as_ptr(),
+            pointers.len() as i32,
+            error_bytes.as_mut_ptr(),
+            error_bytes.len(),
+        )
+    };
+    if gpu.is_null() {
+        let error = c_message(&error_bytes);
+        error!("PyroWave decoder init failed: {error}");
+        report_frame_decoded(Err(balvr_common::anyhow::anyhow!(error)));
+        return;
+    }
+    let gpu = GpuDecoder(gpu);
+    frames.lock().buffers = buffers;
+
+    let mut decoded_frames = 0u32;
+    let mut decode_time = Duration::ZERO;
+
+    loop {
+        let job = {
+            let mut queue = queue.lock();
+            while queue.is_empty() && running.load(Ordering::Relaxed) {
+                notify.wait(&mut queue);
+            }
+            if queue.is_empty() {
+                break;
+            }
+            queue.pop_front()
+        };
+        let Some(job) = job else {
+            break;
+        };
+
+        let started = Instant::now();
+        match decode_one(&gpu, &frames, &ready_notify, &job) {
+            Ok(()) => {
+                decode_time += started.elapsed();
+                decoded_frames += 1;
+                if decoded_frames % 120 == 0 {
+                    info!(
+                        "PyroWave GPU decode {:.2} ms average",
+                        decode_time.as_secs_f32() * 1000.0 / decoded_frames as f32
+                    );
+                }
+                report_frame_decoded(Ok(job.timestamp));
+            }
+            Err(error) => error!("PyroWave dropped a frame: {error:#}"),
+        }
+    }
+}
+
+fn parse_config(buffer: &[u8]) -> Result<(i32, i32, i32)> {
+    if buffer.len() < 16 {
+        bail!("config is {} bytes, expected 16", buffer.len());
+    }
+    if &buffer[..4] != b"PWV1" {
+        bail!("config magic is not PWV1");
+    }
+    let width = u32::from_le_bytes(buffer[4..8].try_into().unwrap());
+    let height = u32::from_le_bytes(buffer[8..12].try_into().unwrap());
+    let chroma = u32::from_le_bytes(buffer[12..16].try_into().unwrap());
+    if chroma != CHROMA_420 as u32 && chroma != CHROMA_444 as u32 {
+        bail!("chroma mode {chroma} is not 4:2:0 or 4:4:4");
+    }
+    if width == 0 || height == 0 {
+        bail!("resolution {width}x{height} is not positive");
+    }
+    if chroma == CHROMA_420 as u32 && (width % 2 != 0 || height % 2 != 0) {
+        bail!("4:2:0 resolution {width}x{height} must be even");
+    }
+    Ok((width as i32, height as i32, chroma as i32))
+}
+
+fn allocate_buffers(width: i32, height: i32) -> Result<Vec<SharedBuffer>> {
+    let sampled = HardwareBufferUsage::GPU_SAMPLED_IMAGE
+        | HardwareBufferUsage::GPU_COLOR_OUTPUT
+        | HardwareBufferUsage::GPU_FRAMEBUFFER;
+    let cpu_write = HardwareBufferUsage::CPU_WRITE_OFTEN
+        | HardwareBufferUsage::GPU_SAMPLED_IMAGE
+        | HardwareBufferUsage::GPU_COLOR_OUTPUT;
+    // GPU_DATA_BUFFER is an SSBO usage and requires AHARDWAREBUFFER_FORMAT_BLOB.
+    // On RGBA8 the Quest allocator returns status 1, and the ndk wrapper treats
+    // that as unreachable and kills the decode thread. Vulkan STORAGE_BIT is
+    // requested only when the compute path writes this image, and a missing
+    // storage feature falls back to the fragment path.
+    let usages = [sampled, cpu_write];
+    let mut last_error = None;
+    for usage in usages {
+        match allocate_pool(width, height, usage) {
+            Ok(buffers) => {
+                info!(
+                    "PyroWave allocated {} hardware buffers, cpu write {}",
+                    buffers.len(),
+                    usage.contains(HardwareBufferUsage::CPU_WRITE_OFTEN),
+                );
+                return Ok(buffers);
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    match last_error {
+        Some(error) => Err(error),
+        None => bail!("AHardwareBuffer allocation failed"),
+    }
+}
+
+fn allocate_pool(width: i32, height: i32, usage: HardwareBufferUsage) -> Result<Vec<SharedBuffer>> {
+    let mut buffers = Vec::with_capacity(POOL);
+    for _ in 0..POOL {
+        let buffer = HardwareBuffer::allocate(HardwareBufferDesc {
+            width: width as u32,
+            height: height as u32,
+            layers: 1,
+            format: HardwareBufferFormat::R8G8B8A8_UNORM,
+            usage,
+            stride: 0,
+        })
+        .map_err(|error| balvr_common::anyhow::anyhow!(error))?;
+        buffers.push(SharedBuffer { buffer });
+    }
+    Ok(buffers)
+}
+
+fn decode_one(
+    gpu: &GpuDecoder,
+    frames: &Mutex<Frames>,
+    ready_notify: &Condvar,
+    job: &Job,
+) -> Result<()> {
+    let packets = split_packets(&job.payload)?;
+    let pointers: Vec<*const u8> = packets.iter().map(|packet| packet.as_ptr()).collect();
+    let sizes: Vec<usize> = packets.iter().map(|packet| packet.len()).collect();
+    let index = {
+        let frames = frames.lock();
+        free_buffer(&frames).context("no free hardware buffer")?
+    };
+
+    let mut error_bytes = [0u8; 512];
+    let result = unsafe {
+        pyro_gpu_decode(
+            gpu.0,
+            pointers.as_ptr(),
+            sizes.as_ptr(),
+            pointers.len() as i32,
+            index as i32,
+            error_bytes.as_mut_ptr(),
+            error_bytes.len(),
+        )
+    };
+    if result != 0 {
+        bail!("{}", c_message(&error_bytes));
+    }
+
+    let mut frames = frames.lock();
+    if frames.sampled.contains(&index) || frames.ready.iter().any(|frame| frame.1 == index) {
+        bail!("hardware buffer {index} was reused while it was still queued");
+    }
+    frames.ready.push_back((job.timestamp, index));
+    while frames.ready.len() > READY_HOLD {
+        frames.ready.pop_front();
+    }
+    ready_notify.notify_one();
+    Ok(())
+}
+
+fn free_buffer(frames: &Frames) -> Option<usize> {
+    (0..frames.buffers.len()).find(|index| {
+        !frames.sampled.contains(index) && frames.ready.iter().all(|frame| frame.1 != *index)
+    })
+}
+
+fn c_message(bytes: &[u8]) -> String {
+    let end = bytes
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+fn split_packets(payload: &[u8]) -> Result<Vec<&[u8]>> {
+    let mut packets = Vec::new();
+    let mut offset = 0;
+    while offset + 4 <= payload.len() {
+        let size = u32::from_le_bytes(payload[offset..offset + 4].try_into().unwrap()) as usize;
+        offset += 4;
+        if size == 0 || offset + size > payload.len() {
+            bail!("packet framing is truncated");
+        }
+        packets.push(&payload[offset..offset + size]);
+        offset += size;
+    }
+    if offset != payload.len() || packets.is_empty() {
+        bail!("packet framing has trailing bytes");
+    }
+    Ok(packets)
+}

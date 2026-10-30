@@ -40,7 +40,7 @@ This document was last updated on June 27th 2023 and refers to the master branch
 
 BALVR is made of two applications: the streamer and client. The streamer can be installed on Windows and Linux, while the client is installed on Android VR headsets. The client communicates with the driver through TCP or UDP sockets.
 
-The client is a single unified APK, named `alvr_client_android.apk`. It is powered by OpenXR and it is compatible with Quest headsets, recent Pico headsets and HTC Focus 3 and XR Elite.  
+The client is a single unified APK, named `balvr_client_android.apk`. It is powered by OpenXR and it is compatible with Quest headsets, recent Pico headsets and HTC Focus 3 and XR Elite.  
 
 The streamer is made of two main parts: the dashboard and the driver (also known as server). The driver is dynamically loaded by SteamVR. This is the file structure on Windows:
 
@@ -69,10 +69,10 @@ Rust is a system programming language focused on memory safety and ease of use. 
 BALVR code is hosted in a monorepo. This is an overview of the git tree:
 
 * `.github/`: Contains scripts used by the GitHub CI.
-* `alvr/`: Each subfolder is a Rust crate ("crate" means a code library or executable).
+* `balvr/`: Each subfolder is a Rust crate ("crate" means a code library or executable).
   * `audio/`: Utility crate hosting audio related code shared by client and driver.
-  * `client_core/`: Platform agnostic code for the client. It is used as a Rust library for `alvr_client_openxr` and can also compiled to a C ABI shared library with a .h header for integration with other projects.
-  * `client_mock/`: Client mock implemented as a thin wrapper around `alvr_client_core`.
+  * `client_core/`: Platform agnostic code for the client. It is used as a Rust library for `balvr_client_openxr` and can also compiled to a C ABI shared library with a .h header for integration with other projects.
+  * `client_mock/`: Client mock implemented as a thin wrapper around `balvr_client_core`.
   * `client_openxr/`: Client implementation using OpenXR, compiled to a APK binary.
   * `common/`: Some common code shared by other crates. It contains code for versioning, logging, struct primitives, and OpenXR paths.
   * `dashboard/`: The dashboard application.
@@ -94,13 +94,13 @@ BALVR code is hosted in a monorepo. This is an overview of the git tree:
 
 ## Logging and error management
 
-Logging is split into interface and implementation. The interface is defined in `alvr/common/src/logging.rs`, the implementations are defined in each binary crate as `logging_backend.rs`.
+Logging is split into interface and implementation. The interface is defined in `balvr/common/src/logging.rs`, the implementations are defined in each binary crate as `logging_backend.rs`.
 
 BALVR logging system is based on the crate [log](https://crates.io/crates/log). `log` is already very powerful on its own, since its macros can collect messages, file and line number of the invocation.
 
 BALVR defines some structures, macros and functions to ease error management. The base type used for error management is `StrResult<T>` that is an alias for `Result<T, String>`. Read more about Rust's Result type [here](https://doc.rust-lang.org/std/result/).
 
-There are many ways of logging in BALVR, each one for different use-cases. To make use of them you should add `use alvr_common::prelude::*` at the top of the Rust source file.
+There are many ways of logging in BALVR, each one for different use-cases. To make use of them you should add `use balvr_common::prelude::*` at the top of the Rust source file.
 
 * `error!()`, `warn!()`, `info!()`, `debug!()` (reexported macros from the `log` crate). Log is processed depending on the logging backend.
 * `show_e()` and `show_w()` are used to log a string message, additionally showing a popup.

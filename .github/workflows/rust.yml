@@ -111,7 +111,7 @@ jobs:
       - name: Build client
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
-        working-directory: ./alvr/client_openxr
+        working-directory: ./balvr/client_openxr
         run: cargo xtask build-client
 
   tests:
@@ -126,7 +126,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Run tests
-        run: cargo test -p alvr_session
+        run: cargo test -p balvr_session
 
   check-licenses:
     if: github.event.sender.login != 'pre-commit-ci-lite[bot]'
