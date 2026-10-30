@@ -286,17 +286,31 @@ impl HomePage {
                 v_flex()
                     .gap_1()
                     .pb_2()
-                    .child(section_title("Devices"))
+                    .child(section_title("Tracking"))
                     .when(!streaming, |this| {
                         this.child(caption(
-                            "Controllers, hands and trackers show up here while the headset \
+                            "Hands, eyes, face and trackers show up here while the headset \
                              streams.",
                             cx,
                         ))
                     }),
             )
-            .child(hand_row(Hand::Left, status.left_hand, pico, streaming, cx))
-            .child(hand_row(Hand::Right, status.right_hand, pico, streaming, cx))
+            .child(hand_row(
+                Hand::Left,
+                status.left_hand,
+                status.left_battery,
+                pico,
+                streaming,
+                cx,
+            ))
+            .child(hand_row(
+                Hand::Right,
+                status.right_hand,
+                status.right_battery,
+                pico,
+                streaming,
+                cx,
+            ))
             .child(device_row(
                 Icon::new(IconName::Footprints),
                 "Motion trackers",
@@ -444,8 +458,8 @@ impl Render for HomePage {
                 .gap_5()
                 .child(
                     column()
-                        .child(self.live_card.clone())
-                        .child(self.render_devices(pico, streaming, cx)),
+                        .child(self.render_devices(pico, streaming, cx))
+                        .child(self.live_card.clone()),
                 )
                 .child(column().child(quick_settings)),
         )
@@ -560,6 +574,7 @@ enum Hand {
 fn hand_row(
     hand: Hand,
     input: HandInput,
+    battery: Option<BatteryState>,
     pico: bool,
     streaming: bool,
     cx: &App,
@@ -596,6 +611,14 @@ fn hand_row(
         HandInput::Controller => "Controller",
         HandInput::HandTracking => "Hand tracking",
         HandInput::None => "Not tracked",
+    };
+    let value = match battery.filter(|_| streaming) {
+        Some(battery) => format!(
+            "{value} · {:.0}%{}",
+            battery.gauge.clamp(0., 1.) * 100.,
+            if battery.plugged { " charging" } else { "" }
+        ),
+        None => value.to_string(),
     };
 
     device_row(icon, label, streaming, presence(value, active, cx), cx)

@@ -145,9 +145,25 @@ pub struct DashboardStatus {
 }
 
 impl DashboardStatus {
-    pub fn report_hmd_battery(&mut self, battery: BatteryState) {
-        if self.device_status.hmd_battery != Some(battery) {
-            self.device_status.hmd_battery = Some(battery);
+    pub fn report_battery(&mut self, device_id: u64, battery: BatteryState) {
+        let changed = {
+            let slot = if device_id == *alvr_common::HEAD_ID {
+                &mut self.device_status.hmd_battery
+            } else if device_id == *alvr_common::HAND_LEFT_ID {
+                &mut self.device_status.left_battery
+            } else if device_id == *alvr_common::HAND_RIGHT_ID {
+                &mut self.device_status.right_battery
+            } else {
+                return;
+            };
+            if *slot == Some(battery) {
+                false
+            } else {
+                *slot = Some(battery);
+                true
+            }
+        };
+        if changed {
             self.send_device_status();
         }
     }

@@ -2517,14 +2517,13 @@ fn connection_pipeline(
                             .send(ServerCoreEvent::Battery(packet.clone()))
                             .ok();
 
-                        if packet.device_id == *alvr_common::HEAD_ID {
-                            ctx.dashboard_status
-                                .lock()
-                                .report_hmd_battery(BatteryState {
-                                    gauge: packet.gauge_value,
-                                    plugged: packet.is_plugged,
-                                });
-                        }
+                        ctx.dashboard_status.lock().report_battery(
+                            packet.device_id,
+                            BatteryState {
+                                gauge: packet.gauge_value,
+                                plugged: packet.is_plugged,
+                            },
+                        );
                     }
                     ClientControlPacket::Buttons(entries) => {
                         {

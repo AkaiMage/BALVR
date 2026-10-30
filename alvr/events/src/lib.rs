@@ -115,7 +115,11 @@ pub struct DeviceStatus {
     pub hmd_battery: Option<BatteryState>,
     pub left_hand: HandInput,
     pub right_hand: HandInput,
-    /// Motion trackers present in the latest tracking data, sorted by role.
+    /// Controller charge, when the headset reports one. Missing on runtimes that do not.
+    #[serde(default)]
+    pub left_battery: Option<BatteryState>,
+    #[serde(default)]
+    pub right_battery: Option<BatteryState>,
     pub motion_trackers: Vec<BodyTrackerRole>,
     pub body_tracking: bool,
     pub eye_tracking: bool,
