@@ -3,7 +3,7 @@ use alvr_common::ConnectionState;
 use alvr_gui_common::theme::{self, log_colors};
 use alvr_packets::ClientConnectionsAction;
 use alvr_session::{ClientConnectionConfig, SessionConfig};
-use alvr_sockets::WIRED_CLIENT_HOSTNAME;
+use alvr_sockets::{WIRED_CLIENT_HOSTNAME, WIRELESS_CLIENT_HOSTNAME};
 use eframe::{
     egui::{self, Frame, Grid, Layout, ProgressBar, RichText, TextEdit, Ui, Window},
     emath::{Align, Align2},
@@ -21,6 +21,7 @@ pub struct DevicesTab {
     trusted_devices: Option<Vec<(String, ClientConnectionConfig)>>,
     edit_popup_state: Option<EditPopupState>,
     adb_download_progress: Option<f32>,
+    wired_fallback_hostname: Option<String>,
 }
 
 impl DevicesTab {
@@ -30,10 +31,12 @@ impl DevicesTab {
             trusted_devices: None,
             edit_popup_state: None,
             adb_download_progress: None,
+            wired_fallback_hostname: None,
         }
     }
 
     pub fn update_client_list(&mut self, session: &SessionConfig) {
+        self.wired_fallback_hostname = session.wired_fallback_hostname.clone();
         let (trusted_clients, untrusted_clients) =
             session
                 .client_connections
@@ -100,6 +103,7 @@ impl DevicesTab {
                     clients
                         .iter()
                         .find(|(hostname, _)| hostname == WIRED_CLIENT_HOSTNAME),
+                    wireless_fallback_client(clients, self.wired_fallback_hostname.as_deref()),
                     self.adb_download_progress,
                 )
             {
@@ -121,7 +125,12 @@ impl DevicesTab {
                     ui,
                     clients
                         .iter()
-                        .filter(|(hostname, _)| hostname != WIRED_CLIENT_HOSTNAME)
+                        .filter(|(hostname, _)| {
+                            hostname != WIRED_CLIENT_HOSTNAME
+                                && hostname != WIRELESS_CLIENT_HOSTNAME
+                                && self.wired_fallback_hostname.as_deref()
+                                    != Some(hostname.as_str())
+                        })
                         .collect::<Vec<_>>()
                         .as_slice(),
                     &mut self.edit_popup_state,
@@ -195,9 +204,23 @@ impl DevicesTab {
     }
 }
 
+fn wireless_fallback_client<'a>(
+    clients: &'a [(String, ClientConnectionConfig)],
+    remembered: Option<&str>,
+) -> Option<&'a (String, ClientConnectionConfig)> {
+    remembered
+        .and_then(|hostname| clients.iter().find(|(name, _)| name == hostname))
+        .or_else(|| {
+            clients
+                .iter()
+                .find(|(hostname, _)| hostname == WIRELESS_CLIENT_HOSTNAME)
+        })
+}
+
 fn wired_client_section(
     ui: &mut Ui,
     maybe_client: Option<&(String, ClientConnectionConfig)>,
+    wireless_client: Option<&(String, ClientConnectionConfig)>,
     adb_download_progress: Option<f32>,
 ) -> Option<ServerRequest> {
     let mut request = None;
@@ -255,6 +278,39 @@ fn wired_client_section(
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 connection_label(ui, &data.connection_state);
                             });
+                            ui.end_row();
+                        }
+
+                        if maybe_client.is_some() || wireless_client.is_some() {
+                            ui.label("Wireless fallback");
+                            ui.label(if maybe_client.is_some() {
+                                "Unplug the cable to stream over Wi-Fi. Plug it back in to use \
+                                 USB again. Picture settings stay the same."
+                            } else {
+                                "Saved from the last time the cable was connected."
+                            });
+                            ui.end_row();
+
+                            if let Some((hostname, data)) = wireless_client {
+                                let address = data
+                                    .current_ip
+                                    .or_else(|| data.manual_ips.iter().next().copied());
+                                ui.label(address.map(|ip| ip.to_string()).unwrap_or_else(|| {
+                                    "Waiting for the headset Wi-Fi address".into()
+                                }));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.button("Forget").clicked() {
+                                        request = Some(ServerRequest::UpdateClientList {
+                                            hostname: hostname.clone(),
+                                            action: ClientConnectionsAction::RemoveEntry,
+                                        });
+                                    }
+                                    connection_label(ui, &data.connection_state);
+                                });
+                            } else if maybe_client.is_some() {
+                                ui.label("Waiting for the headset Wi-Fi address");
+                                ui.label("");
+                            }
                             ui.end_row();
                         }
                     });

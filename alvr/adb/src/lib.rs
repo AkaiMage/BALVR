@@ -17,6 +17,9 @@ pub enum WiredConnectionStatus {
 
 pub struct WiredConnection {
     adb_path: String,
+    /// Serial found by the latest `setup` call. The Wi-Fi lookup reuses it so it does not
+    /// issue a second `adb devices` on the streaming cable.
+    device_serial: std::sync::Mutex<Option<String>>,
 }
 
 impl WiredConnection {
@@ -26,7 +29,10 @@ impl WiredConnection {
     ) -> Result<Self> {
         let adb_path = commands::require_adb(layout, download_progress_callback)?;
 
-        Ok(Self { adb_path })
+        Ok(Self {
+            adb_path,
+            device_serial: std::sync::Mutex::new(None),
+        })
     }
 
     pub fn setup(
@@ -35,16 +41,19 @@ impl WiredConnection {
         stream_port: u16,
         client_type: &ClientFlavor,
         client_autolaunch: Option<WiredClientAutoLaunchConfig>,
+        stream_is_up: bool,
     ) -> Result<WiredConnectionStatus> {
         let Some(device_serial) = commands::list_devices(&self.adb_path)?
             .into_iter()
             .filter_map(|d| d.serial)
             .find(|s| !s.starts_with("127.0.0.1"))
         else {
+            *self.device_serial.lock().unwrap() = None;
             return Ok(WiredConnectionStatus::NotReady(
                 "No wired devices found".to_owned(),
             ));
         };
+        *self.device_serial.lock().unwrap() = Some(device_serial.clone());
 
         let ports = HashSet::from([control_port, stream_port]);
         let forwarded_ports: HashSet<u16> =
@@ -58,6 +67,11 @@ impl WiredConnection {
             dbg_connection!(
                 "setup_wired_connection: Forwarded port {port} of device {device_serial}"
             );
+        }
+
+        // pidof and dumpsys run on the headset and share adbd with the forwarded video.
+        if stream_is_up {
+            return Ok(WiredConnectionStatus::Ready);
         }
 
         let Some(process_name) = get_process_name(&self.adb_path, &device_serial, client_type)
@@ -100,6 +114,16 @@ impl WiredConnection {
         } else {
             Ok(WiredConnectionStatus::Ready)
         }
+    }
+
+    /// Wi-Fi address of the USB-attached headset. `None` when the cable is unplugged or Wi-Fi
+    /// has no IPv4 address. Uses the serial from the last `setup` call.
+    pub fn wifi_ipv4(&self) -> Result<Option<std::net::Ipv4Addr>> {
+        let Some(device_serial) = self.device_serial.lock().unwrap().clone() else {
+            return Ok(None);
+        };
+
+        commands::wifi_ipv4(&self.adb_path, &device_serial)
     }
 }
 

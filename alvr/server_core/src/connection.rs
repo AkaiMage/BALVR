@@ -26,12 +26,12 @@ use alvr_packets::{
     VIDEO, VideoPacketHeader,
 };
 use alvr_session::{
-    BodyTrackingSinkConfig, CodecType, ControllersEmulationMode, FrameSize, H264Profile, Settings,
-    SocketProtocol, SteamvrHmdInitConfig,
+    BodyTrackingSinkConfig, ClientConnectionConfig, CodecType, ControllersEmulationMode, FrameSize,
+    H264Profile, Settings, SocketProtocol, SteamvrHmdInitConfig,
 };
 use alvr_sockets::{
     CONTROL_PORT, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, ProtoControlSocket, SocketConnection,
-    StreamSocketConfig, WIRED_CLIENT_HOSTNAME,
+    StreamSocketConfig, WIRED_CLIENT_HOSTNAME, WIRELESS_CLIENT_HOSTNAME,
 };
 use std::{
     collections::{HashMap, hash_map::DefaultHasher},
@@ -47,6 +47,10 @@ use std::{
 };
 
 const RETRY_CONNECT_MIN_INTERVAL: Duration = Duration::from_secs(1);
+/// After the cable is plugged in, keep dialing USB and ignore Wi-Fi this long. The headset
+/// spends a few seconds leaving the old stream before it listens again, and a single one-second
+/// try loses to mDNS.
+const WIRED_SWITCH_WINDOW: Duration = Duration::from_secs(12);
 const HANDSHAKE_ACTION_TIMEOUT: Duration = Duration::from_secs(2);
 pub const STREAMING_RECV_TIMEOUT: Duration = Duration::from_millis(500);
 const REAL_TIME_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
@@ -669,42 +673,166 @@ mod tests {
 
         // USB is ready while Wi-Fi is streaming: drop Wi-Fi, then the next pass connects wired.
         assert_eq!(
-            transport_step(true, true, false, true, true),
+            transport_step(true, true, false, true, true, true),
             TransportStep::DisconnectCurrent
+        );
+        // The cable is still visible, but the last USB attempt never became the stream.
+        // Leave the Wi-Fi stream up instead of dropping it every pass.
+        assert_eq!(
+            transport_step(true, true, false, true, true, false),
+            TransportStep::Wait
         );
         // USB dropped, or the wired switch was turned off, while the cable stream is up.
         assert_eq!(
-            transport_step(true, false, true, false, true),
+            transport_step(true, false, true, false, true, true),
             TransportStep::DisconnectCurrent
         );
         assert_eq!(
-            transport_step(false, false, true, false, true),
+            transport_step(false, false, true, false, true, true),
             TransportStep::DisconnectCurrent
         );
         // Already on the cable, and the cable is still there. Do not open Wi-Fi beside it.
         assert_eq!(
-            transport_step(true, true, true, false, true),
+            transport_step(true, true, true, false, true, true),
             TransportStep::Wait
         );
         // Disconnect is still finishing. Do not start another handshake yet.
         assert_eq!(
-            transport_step(true, true, false, false, true),
+            transport_step(true, true, false, false, true, true),
             TransportStep::Wait
         );
         // Nothing is connected. Prefer the cable when it is ready, otherwise look for Wi-Fi
         // even if the wired entry is enabled and the headset is unplugged.
         assert_eq!(
-            transport_step(true, true, false, false, false),
+            transport_step(true, true, false, false, false, true),
             TransportStep::ConnectWired
         );
         assert_eq!(
-            transport_step(true, false, false, false, false),
+            transport_step(true, false, false, false, false, true),
             TransportStep::ConnectWireless
         );
         assert_eq!(
-            transport_step(false, false, false, false, false),
+            transport_step(false, false, false, false, false, true),
             TransportStep::ConnectWireless
         );
+    }
+
+    #[test]
+    fn plugging_the_cable_retries_usb_before_staying_on_wifi() {
+        use super::{WIRED_SWITCH_WINDOW, WiredAttempt, WiredPreference};
+
+        let start = Instant::now();
+        let mut attempt = WiredAttempt::new();
+
+        assert_eq!(attempt.observe(false, false, start), WiredPreference::Wifi);
+        assert_eq!(attempt.observe(true, false, start), WiredPreference::Wired);
+        assert_eq!(
+            attempt.observe(true, false, start + Duration::from_secs(11)),
+            WiredPreference::Wired
+        );
+        assert_eq!(
+            attempt.observe(true, false, start + WIRED_SWITCH_WINDOW),
+            WiredPreference::GaveUp
+        );
+        assert_eq!(
+            attempt.observe(
+                true,
+                false,
+                start + WIRED_SWITCH_WINDOW + Duration::from_secs(5)
+            ),
+            WiredPreference::Wifi
+        );
+
+        let replug = start + Duration::from_secs(30);
+        assert_eq!(attempt.observe(false, false, replug), WiredPreference::Wifi);
+        assert_eq!(
+            attempt.observe(true, false, replug + Duration::from_secs(1)),
+            WiredPreference::Wired
+        );
+        assert_eq!(
+            attempt.observe(true, true, replug + Duration::from_secs(2)),
+            WiredPreference::Wifi
+        );
+        // The cable stayed plugged after USB connected. Do not open another switch window.
+        assert_eq!(
+            attempt.observe(true, false, replug + Duration::from_secs(10)),
+            WiredPreference::Wifi
+        );
+    }
+
+    #[test]
+    fn wired_mode_saves_a_separate_wireless_client() {
+        use super::{discovery_is_wired_headset, plan_wireless_fallback};
+        use alvr_common::ConnectionState;
+        use alvr_session::ClientConnectionConfig;
+        use alvr_sockets::{WIRED_CLIENT_HOSTNAME, WIRELESS_CLIENT_HOSTNAME};
+        use std::collections::HashMap;
+
+        fn client(name: &str, ips: &[&str]) -> ClientConnectionConfig {
+            ClientConnectionConfig {
+                display_name: name.into(),
+                current_ip: None,
+                manual_ips: ips.iter().filter_map(|ip| ip.parse().ok()).collect(),
+                trusted: true,
+                connection_state: ConnectionState::Disconnected,
+            }
+        }
+
+        let wired = client("Wired", &[]);
+        let mut clients = HashMap::from([(WIRED_CLIENT_HOSTNAME.to_owned(), wired)]);
+        let planned = plan_wireless_fallback(&clients, None, "192.168.1.42".parse().unwrap());
+        assert_eq!(planned.hostname, WIRELESS_CLIENT_HOSTNAME);
+        assert!(planned.add && planned.remember && planned.set_display_name);
+        assert!(!planned.set_ips);
+
+        clients.insert(
+            WIRELESS_CLIENT_HOSTNAME.to_owned(),
+            client("Wireless", &["192.168.1.42"]),
+        );
+        let same = plan_wireless_fallback(
+            &clients,
+            Some(WIRELESS_CLIENT_HOSTNAME),
+            "192.168.1.42".parse().unwrap(),
+        );
+        assert!(!same.remember && !same.add && !same.set_ips);
+
+        let moved = plan_wireless_fallback(
+            &clients,
+            Some(WIRELESS_CLIENT_HOSTNAME),
+            "192.168.1.50".parse().unwrap(),
+        );
+        assert!(moved.set_ips && !moved.add);
+        assert_eq!(moved.hostname, WIRELESS_CLIENT_HOSTNAME);
+
+        let mut named = HashMap::from([(
+            "1234.client.local.".to_owned(),
+            client("Pico", &["10.0.0.5"]),
+        )]);
+        let adopted = plan_wireless_fallback(&named, None, "10.0.0.8".parse().unwrap());
+        assert_eq!(adopted.hostname, "1234.client.local.");
+        assert!(adopted.remember && adopted.set_ips && !adopted.add);
+
+        named.insert(WIRED_CLIENT_HOSTNAME.to_owned(), client("Wired", &[]));
+        named.insert(
+            "other.client.local.".to_owned(),
+            client("Other", &["10.0.0.9"]),
+        );
+        let separate = plan_wireless_fallback(&named, None, "10.0.0.8".parse().unwrap());
+        assert_eq!(separate.hostname, WIRELESS_CLIENT_HOSTNAME);
+
+        assert!(discovery_is_wired_headset(None, "1234.client.local."));
+        assert!(discovery_is_wired_headset(
+            Some(WIRELESS_CLIENT_HOSTNAME),
+            "1234.client.local."
+        ));
+        assert!(discovery_is_wired_headset(
+            Some("1234.client.local."),
+            "1234.client.local."
+        ));
+        assert!(!discovery_is_wired_headset(
+            Some("1234.client.local."),
+            "other.client.local."
+        ));
     }
 
     #[test]
@@ -808,6 +936,61 @@ enum TransportStep {
     ConnectWireless,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WiredPreference {
+    /// Leave a live Wi-Fi stream alone.
+    Wifi,
+    /// The cable just appeared. Dial USB and do not accept Wi-Fi yet.
+    Wired,
+    /// USB did not answer inside the window.
+    GaveUp,
+}
+
+struct WiredAttempt {
+    cable_was_ready: bool,
+    only_until: Option<Instant>,
+}
+
+impl WiredAttempt {
+    fn new() -> Self {
+        Self {
+            cable_was_ready: false,
+            only_until: None,
+        }
+    }
+
+    fn observe(
+        &mut self,
+        wired_ready: bool,
+        wired_streaming: bool,
+        now: Instant,
+    ) -> WiredPreference {
+        if wired_streaming {
+            self.only_until = None;
+            self.cable_was_ready = true;
+            return WiredPreference::Wifi;
+        }
+        if !wired_ready {
+            self.cable_was_ready = false;
+            self.only_until = None;
+            return WiredPreference::Wifi;
+        }
+        if !self.cable_was_ready {
+            self.cable_was_ready = true;
+            self.only_until = Some(now + WIRED_SWITCH_WINDOW);
+            return WiredPreference::Wired;
+        }
+        if let Some(deadline) = self.only_until {
+            if now < deadline {
+                return WiredPreference::Wired;
+            }
+            self.only_until = None;
+            return WiredPreference::GaveUp;
+        }
+        WiredPreference::Wifi
+    }
+}
+
 /// Wired is ADB on localhost (always TCP). Wireless uses the configured stream protocol.
 /// Switching replaces the sockets and leaves the encoder and SteamVR running.
 fn transport_step(
@@ -816,8 +999,9 @@ fn transport_step(
     wired_streaming: bool,
     other_streaming: bool,
     any_busy: bool,
+    allow_wired_preempt: bool,
 ) -> TransportStep {
-    if wired_enabled && wired_ready && other_streaming {
+    if wired_enabled && wired_ready && other_streaming && allow_wired_preempt {
         TransportStep::DisconnectCurrent
     } else if wired_streaming && (!wired_enabled || !wired_ready) {
         TransportStep::DisconnectCurrent
@@ -827,6 +1011,105 @@ fn transport_step(
         TransportStep::ConnectWired
     } else {
         TransportStep::ConnectWireless
+    }
+}
+
+struct WirelessFallbackPlan {
+    hostname: String,
+    /// The saved hostname does not yet name this client.
+    remember: bool,
+    add: bool,
+    set_ips: bool,
+    set_display_name: bool,
+}
+
+/// The cable and Wi-Fi are separate client records. While USB is attached, the headset's Wi-Fi
+/// address is written onto one wireless record so unplugging can connect without a new trust prompt.
+fn plan_wireless_fallback(
+    clients: &HashMap<String, ClientConnectionConfig>,
+    remembered: Option<&str>,
+    ip: IpAddr,
+) -> WirelessFallbackPlan {
+    let hostname = if let Some(name) = remembered
+        && name != WIRED_CLIENT_HOSTNAME
+        && clients.contains_key(name)
+    {
+        name.to_owned()
+    } else {
+        let mut trusted_wireless: Vec<&String> = clients
+            .iter()
+            .filter(|(host, client)| host.as_str() != WIRED_CLIENT_HOSTNAME && client.trusted)
+            .map(|(host, _)| host)
+            .collect();
+        trusted_wireless.sort();
+        if trusted_wireless.len() == 1 {
+            trusted_wireless[0].clone()
+        } else {
+            WIRELESS_CLIENT_HOSTNAME.to_owned()
+        }
+    };
+
+    let existing = clients.get(&hostname);
+    let ips_match = existing
+        .is_some_and(|client| client.manual_ips.len() == 1 && client.manual_ips.contains(&ip));
+
+    WirelessFallbackPlan {
+        remember: remembered != Some(hostname.as_str()),
+        add: existing.is_none(),
+        set_ips: existing.is_some() && !ips_match,
+        set_display_name: existing.is_none(),
+        hostname,
+    }
+}
+
+/// `client.wireless` is a placeholder until the headset's own mDNS name is known.
+fn discovery_is_wired_headset(remembered: Option<&str>, discovered: &str) -> bool {
+    match remembered {
+        None | Some(WIRELESS_CLIENT_HOSTNAME) => true,
+        Some(name) => name == discovered,
+    }
+}
+
+fn remember_wireless_address(ip: IpAddr) {
+    {
+        let manager = SESSION_MANAGER.read();
+        let remembered = manager.session().wired_fallback_hostname.clone();
+        let plan = plan_wireless_fallback(manager.client_list(), remembered.as_deref(), ip);
+        if !plan.remember && !plan.add && !plan.set_ips && !plan.set_display_name {
+            return;
+        }
+    }
+
+    let mut manager = SESSION_MANAGER.write();
+    let remembered = manager.session().wired_fallback_hostname.clone();
+    let plan = plan_wireless_fallback(manager.client_list(), remembered.as_deref(), ip);
+    if !plan.remember && !plan.add && !plan.set_ips && !plan.set_display_name {
+        return;
+    }
+
+    info!("Wireless fallback for {} is {ip}", plan.hostname);
+    if plan.remember {
+        manager.session_mut().wired_fallback_hostname = Some(plan.hostname.clone());
+    }
+    if plan.add {
+        manager.update_client_connections(
+            plan.hostname.clone(),
+            ClientConnectionsAction::AddIfMissing {
+                trusted: true,
+                manual_ips: vec![ip],
+            },
+        );
+    } else if plan.set_ips {
+        manager.update_client_connections(
+            plan.hostname.clone(),
+            ClientConnectionsAction::SetManualIps(vec![ip]),
+        );
+    }
+    if plan.set_display_name {
+        manager.update_client_connections(
+            plan.hostname,
+            ClientConnectionsAction::SetDisplayName("Wireless".to_owned()),
+        );
     }
 }
 
@@ -842,6 +1125,8 @@ pub fn handshake_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
     };
 
     let mut wired_connection = None;
+    let mut next_wifi_probe = Instant::now();
+    let mut wired_attempt = WiredAttempt::new();
 
     while *lifecycle_state.read() != LifecycleState::ShuttingDown {
         let (wired_enabled, wired_streaming, other_streaming, any_busy) = {
@@ -871,7 +1156,14 @@ pub fn handshake_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
         dbg_connection!("handshake_loop: Try connect to wired device");
 
         let mut wired_ready = false;
-        if wired_enabled {
+        // Device presence, not "the client activity is resumed". The headset looks paused for a
+        // few seconds while it leaves Wi-Fi, and that must not cancel a USB switch.
+        let mut device_present = wired_enabled && wired_streaming;
+        if wired_enabled && wired_streaming {
+            // The forwarded video owns this USB link. Another adb command stalls it. The sockets
+            // closing is what shows the cable was unplugged.
+            wired_ready = true;
+        } else if wired_enabled {
             // Make sure the wired connection is created once and kept alive
             let wired_connection = if let Some(connection) = &wired_connection {
                 connection
@@ -915,6 +1207,7 @@ pub fn handshake_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
                 stream_port,
                 &client_type,
                 client_autolaunch,
+                wired_streaming,
             ) {
                 Ok(status) => status,
                 Err(e) => {
@@ -924,20 +1217,40 @@ pub fn handshake_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
                 }
             };
 
-            #[cfg_attr(not(debug_assertions), expect(unused_variables))]
-            if let WiredConnectionStatus::NotReady(s) = status {
-                dbg_connection!("handshake_loop: Wired connection not ready: {s}");
+            let cable_present = !matches!(
+                &status,
+                WiredConnectionStatus::NotReady(reason) if reason == "No wired devices found"
+            );
+            device_present = cable_present;
+            if let WiredConnectionStatus::NotReady(_reason) = &status {
+                dbg_connection!("handshake_loop: Wired connection not ready: {_reason}");
             } else {
                 wired_ready = true;
             }
+            if cable_present && Instant::now() >= next_wifi_probe {
+                next_wifi_probe = Instant::now() + RETRY_CONNECT_MIN_INTERVAL;
+                match wired_connection.wifi_ipv4() {
+                    Ok(Some(ip)) => remember_wireless_address(IpAddr::V4(ip)),
+                    Ok(None) => {}
+                    Err(error) => debug!("Could not read the headset Wi-Fi address: {error}"),
+                }
+            }
         }
+
+        let wired_preference =
+            wired_attempt.observe(device_present, wired_streaming, Instant::now());
+        if wired_preference == WiredPreference::GaveUp {
+            info!("USB did not connect. Staying on Wi-Fi until the cable is unplugged.");
+        }
+        let trying_wired = wired_preference == WiredPreference::Wired;
 
         match transport_step(
             wired_enabled,
-            wired_ready,
+            wired_ready || (trying_wired && device_present),
             wired_streaming,
             other_streaming,
             any_busy,
+            trying_wired,
         ) {
             TransportStep::DisconnectCurrent => {
                 info!(
@@ -965,6 +1278,10 @@ pub fn handshake_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
                 )
                 .is_ok()
                 {
+                    thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
+                    continue;
+                }
+                if trying_wired {
                     thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
                     continue;
                 }
@@ -1032,6 +1349,12 @@ pub fn handshake_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
             for (client_hostname, client_ip) in clients {
                 let trusted = {
                     let mut session_manager = SESSION_MANAGER.write();
+                    let wired_enabled = session_manager
+                        .client_list()
+                        .contains_key(WIRED_CLIENT_HOSTNAME);
+                    let remembered = session_manager.session().wired_fallback_hostname.clone();
+                    let adopt = wired_enabled
+                        && discovery_is_wired_headset(remembered.as_deref(), &client_hostname);
 
                     session_manager.update_client_connections(
                         client_hostname.clone(),
@@ -1041,11 +1364,50 @@ pub fn handshake_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
                         },
                     );
 
-                    if config.auto_trust_clients {
+                    let already_trusted = session_manager
+                        .client_list()
+                        .get(&client_hostname)
+                        .is_some_and(|client| client.trusted);
+                    if (config.auto_trust_clients || adopt) && !already_trusted {
                         session_manager.update_client_connections(
                             client_hostname.clone(),
                             ClientConnectionsAction::Trust,
                         );
+                    }
+
+                    if adopt {
+                        if remembered.as_deref() != Some(client_hostname.as_str()) {
+                            session_manager.session_mut().wired_fallback_hostname =
+                                Some(client_hostname.clone());
+                        }
+                        let ips_match = session_manager
+                            .client_list()
+                            .get(&client_hostname)
+                            .is_some_and(|client| {
+                                client.manual_ips.len() == 1
+                                    && client.manual_ips.contains(&client_ip)
+                            });
+                        if !ips_match {
+                            info!("Wireless fallback for {client_hostname} is {client_ip}");
+                            session_manager.update_client_connections(
+                                client_hostname.clone(),
+                                ClientConnectionsAction::SetManualIps(vec![client_ip]),
+                            );
+                        }
+                        if client_hostname != WIRELESS_CLIENT_HOSTNAME {
+                            let placeholder_idle = session_manager
+                                .client_list()
+                                .get(WIRELESS_CLIENT_HOSTNAME)
+                                .is_some_and(|client| {
+                                    matches!(client.connection_state, ConnectionState::Disconnected)
+                                });
+                            if placeholder_idle {
+                                session_manager.update_client_connections(
+                                    WIRELESS_CLIENT_HOSTNAME.to_owned(),
+                                    ClientConnectionsAction::RemoveEntry,
+                                );
+                            }
+                        }
                     }
 
                     session_manager

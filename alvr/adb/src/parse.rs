@@ -154,3 +154,100 @@ fn parse_port(value: &str) -> Option<u16> {
 
     maybe_port.and_then(|p| p.parse::<u16>().ok())
 }
+
+/// Pick the headset Wi-Fi address from `ip -4 addr` output. USB tethering addresses are kept
+/// only when no `wlan` interface has an address.
+pub fn preferred_wifi_ipv4(text: &str) -> Option<std::net::Ipv4Addr> {
+    let mut current_iface = String::new();
+    let mut found = Vec::new();
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(iface) = interface_name(trimmed) {
+            current_iface = iface;
+        }
+        if let Some(ip) = inet_ipv4(trimmed)
+            && !ip.is_loopback()
+            && !ip.is_unspecified()
+            && !ip.is_link_local()
+        {
+            let iface = interface_name(trimmed).unwrap_or_else(|| current_iface.clone());
+            found.push((iface, ip));
+        }
+    }
+
+    found
+        .iter()
+        .find(|(iface, _)| iface.to_ascii_lowercase().contains("wlan"))
+        .or_else(|| {
+            found.iter().find(|(_, ip)| {
+                let octets = ip.octets();
+                octets[0] == 10
+                    || (octets[0] == 172 && (16..=31).contains(&octets[1]))
+                    || (octets[0] == 192 && octets[1] == 168)
+            })
+        })
+        .or_else(|| found.first())
+        .map(|(_, ip)| *ip)
+}
+
+fn interface_name(line: &str) -> Option<String> {
+    let rest = line.split_once(':')?.1.trim();
+    let name = rest
+        .split(|c: char| c == ':' || c.is_whitespace())
+        .next()
+        .filter(|name| !name.is_empty())?;
+    if name.chars().all(|c| c.is_ascii_digit()) {
+        None
+    } else {
+        Some(name.to_owned())
+    }
+}
+
+fn inet_ipv4(line: &str) -> Option<std::net::Ipv4Addr> {
+    let mut parts = line.split_whitespace();
+    while let Some(part) = parts.next() {
+        if part == "inet" {
+            let addr = parts.next()?.split('/').next()?;
+            return addr.parse().ok();
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preferred_wifi_ipv4;
+
+    #[test]
+    fn wifi_address_prefers_wlan_over_usb_tethering() {
+        let text = "\
+1: lo: <LOOPBACK,UP,LOWER_UP>
+    inet 127.0.0.1/8 scope host lo
+3: rndis0: <BROADCAST,MULTICAST,UP,LOWER_UP>
+    inet 192.168.42.129/24 scope global rndis0
+5: wlan0: <BROADCAST,MULTICAST,UP,LOWER_UP>
+    inet 192.168.1.42/24 brd 192.168.1.255 scope global wlan0
+";
+        assert_eq!(
+            preferred_wifi_ipv4(text)
+                .map(|ip| ip.to_string())
+                .as_deref(),
+            Some("192.168.1.42")
+        );
+    }
+
+    #[test]
+    fn wifi_address_reads_one_line_ip_output() {
+        let text = "\
+1: lo    inet 127.0.0.1/8 scope host lo
+3: wlan0    inet 10.0.0.8/24 brd 10.0.0.255 scope global wlan0
+";
+        assert_eq!(
+            preferred_wifi_ipv4(text)
+                .map(|ip| ip.to_string())
+                .as_deref(),
+            Some("10.0.0.8")
+        );
+    }
+}

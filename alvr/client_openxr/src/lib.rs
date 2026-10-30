@@ -191,6 +191,7 @@ fn try_start_stream(
     stream_context: &mut Option<StreamContext>,
     passthrough_layer: &mut Option<PassthroughLayer<'_>>,
     headset_is_worn: bool,
+    max_view_resolution: UVec2,
 ) {
     match StreamContext::new(
         Arc::clone(core_context),
@@ -198,6 +199,7 @@ fn try_start_stream(
         Rc::clone(graphics_context),
         Arc::clone(interaction_context),
         ParsedStreamConfig::new(&config),
+        max_view_resolution,
     ) {
         Ok(context) => {
             if !context.uses_passthrough() {
@@ -754,6 +756,7 @@ pub fn entry_point() {
                                     &mut stream_context,
                                     &mut passthrough_layer,
                                     headset_is_worn,
+                                    max_view_resolution,
                                 );
                             } else {
                                 pending_stream_config = Some(config);
@@ -861,6 +864,7 @@ pub fn entry_point() {
                             &mut stream_context,
                             &mut passthrough_layer,
                             headset_is_worn,
+                            max_view_resolution,
                         );
                     }
                 }

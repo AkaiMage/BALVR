@@ -238,7 +238,12 @@ impl ServerSessionManager {
             }
             ClientConnectionsAction::RemoveEntry => {
                 if let Entry::Occupied(entry) = maybe_client_entry {
-                    entry.remove_entry();
+                    let (hostname, _) = entry.remove_entry();
+                    if self.session_config.wired_fallback_hostname.as_deref()
+                        == Some(hostname.as_str())
+                    {
+                        self.session_config.wired_fallback_hostname = None;
+                    }
 
                     updated = true;
                 }

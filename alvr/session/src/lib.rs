@@ -61,6 +61,10 @@ pub struct SessionConfig {
     /// so it can negotiate the new picture. Missing from older session files.
     #[serde(default)]
     pub bitstream_contract_hash: u64,
+    /// mDNS hostname used when the cable is unplugged. `client.wireless` until the headset
+    /// announces itself. Missing from older session files.
+    #[serde(default)]
+    pub wired_fallback_hostname: Option<String>,
     pub steamvr_hmd_init_config: SteamvrHmdInitConfig,
 }
 
@@ -73,6 +77,7 @@ impl Default for SessionConfig {
             restart_settings_hash: 0,
             stream_settings_hash: 0,
             bitstream_contract_hash: 0,
+            wired_fallback_hostname: None,
             steamvr_hmd_init_config: SteamvrHmdInitConfig {
                 // avoid realistic resolutions, as on first start, on Linux, it
                 // could trigger direct mode on an existing monitor

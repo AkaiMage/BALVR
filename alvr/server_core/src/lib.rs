@@ -504,7 +504,15 @@ impl ServerCoreContext {
             Duration::from_millis(SESSION_MANAGER.read().settings().headset.max_prediction_ms);
 
         if latency > max_prediction {
-            warn!("Latency is too high. Clamping prediction");
+            // Pose polling calls this many times per frame. Logging each one stalls the stream
+            // once latency is already high.
+            static LAST_WARN: Mutex<Option<Instant>> = Mutex::new(None);
+            let mut last_warn = LAST_WARN.lock();
+            let now = Instant::now();
+            if last_warn.is_none_or(|then| now.duration_since(then) >= Duration::from_secs(1)) {
+                warn!("Latency is too high. Clamping prediction");
+                *last_warn = Some(now);
+            }
 
             max_prediction
         } else {

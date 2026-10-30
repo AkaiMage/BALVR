@@ -26,6 +26,8 @@ pub const MDNS_PROTOCOL_KEY: &str = "protocol";
 pub const MDNS_DEVICE_ID_KEY: &str = "device_id";
 
 pub const WIRED_CLIENT_HOSTNAME: &str = "client.wired";
+/// Saved while the cable is connected so unplugging can join the same headset over Wi-Fi.
+pub const WIRELESS_CLIENT_HOSTNAME: &str = "client.wireless";
 
 fn set_socket_buffers(socket: &socket2::Socket, buffer_config: SocketBufferConfig) -> Result<()> {
     info!(

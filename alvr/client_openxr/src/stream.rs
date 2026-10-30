@@ -377,6 +377,7 @@ impl StreamContext {
         gfx_ctx: Rc<GraphicsContext>,
         interaction_ctx: Arc<RwLock<InteractionContext>>,
         config: ParsedStreamConfig,
+        max_view_resolution: UVec2,
     ) -> Result<StreamContext> {
         interaction_ctx
             .write()
@@ -421,9 +422,29 @@ impl StreamContext {
             None
         };
 
-        let target_view_resolution = alvr_graphics::compute_target_view_resolution(
+        let requested_view_resolution = alvr_graphics::compute_target_view_resolution(
             config.view_resolution,
             &config.upscaling,
+        );
+        // Upscale is a factor on the view size. 2560 with a factor of 3 asks the GPU to shade
+        // 7680 per eye, which this headset cannot present at its refresh rate.
+        let target_view_resolution = UVec2::new(
+            requested_view_resolution.x.min(max_view_resolution.x),
+            requested_view_resolution.y.min(max_view_resolution.y),
+        );
+        let upscale = config
+            .upscaling
+            .as_ref()
+            .map(|upscaling| upscaling.upscale_factor)
+            .unwrap_or(1.0);
+        info!(
+            "Stream swapchain is {}x{} per eye (view {}x{}, upscale {upscale}, headset max {}x{})",
+            target_view_resolution.x,
+            target_view_resolution.y,
+            config.view_resolution.x,
+            config.view_resolution.y,
+            max_view_resolution.x,
+            max_view_resolution.y,
         );
         let format = graphics::swapchain_format(&gfx_ctx, &xr_session, config.enable_hdr)
             .map_err(|error| anyhow!("{error:?}"))?;

@@ -6,6 +6,7 @@ use anyhow::{Context, Result, anyhow};
 use std::{
     collections::HashSet,
     io::{Cursor, Read},
+    net::Ipv4Addr,
     process::Command,
     str::FromStr,
     time::Duration,
@@ -194,6 +195,18 @@ pub fn start_application(adb_path: &str, device_serial: &str, application_id: &s
 
 //////////
 // Devices
+
+pub fn wifi_ipv4(adb_path: &str, device_serial: &str) -> Result<Option<Ipv4Addr>> {
+    let output = get_command(
+        adb_path,
+        &["-s", device_serial, "shell", "ip", "-4", "addr"],
+    )
+    .output()
+    .context("Failed to read the headset Wi-Fi address")?;
+    let text = String::from_utf8_lossy(&output.stdout);
+
+    Ok(parse::preferred_wifi_ipv4(&text))
+}
 
 pub fn list_devices(adb_path: &str) -> Result<Vec<Device>> {
     let output = get_command(adb_path, &["devices", "-l"])
