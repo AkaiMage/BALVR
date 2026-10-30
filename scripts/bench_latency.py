@@ -70,7 +70,7 @@ def connect(port):
             "Connection: Upgrade\r\n"
             f"Sec-WebSocket-Key: {key}\r\n"
             "Sec-WebSocket-Version: 13\r\n"
-            "X-ALVR: true\r\n\r\n"
+            "X-BALVR: true\r\n\r\n"
         ).encode()
     )
     pending = [b""]

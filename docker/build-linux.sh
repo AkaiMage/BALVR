@@ -7,7 +7,7 @@
 #   ./docker/build-linux.sh <xtask-args...>    # run a specific cargo xtask subcommand
 #   ./docker/build-linux.sh shell              # drop into an interactive shell
 #
-# Build artifacts land in build/alvr_streamer_linux/ and build/alvr_launcher_linux/
+# Build artifacts land in build/balvr_streamer_linux/ and build/balvr_launcher_linux/
 # as they would from CI.
 #
 # The Rust target dir is kept in a named Docker volume (alvr-linux-cargo-target)

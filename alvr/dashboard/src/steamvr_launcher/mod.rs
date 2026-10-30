@@ -40,7 +40,7 @@ pub(super) fn spawn_and_reap(command: &mut Command) -> Result<()> {
 
     Ok(())
 }
-const DRIVER_KEY: &str = "driver_alvr_server";
+const DRIVER_KEY: &str = "driver_balvr_server";
 const BLOCKED_KEY: &str = "blocked_by_safe_mode";
 
 pub fn is_steamvr_running() -> bool {

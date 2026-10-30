@@ -3109,7 +3109,7 @@ pub fn session_settings_default() -> SettingsDefault {
                 },
             },
             wired_client_type: ClientFlavorDefault {
-                Custom: "alvr.client".to_owned(),
+                Custom: "balvr.client".to_owned(),
                 variant: if alvr_common::is_stable() {
                     ClientFlavorDefaultVariant::Store
                 } else {

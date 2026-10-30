@@ -317,7 +317,7 @@ impl DataSources {
                         } else {
                             let get = |path: &str| {
                                 rq.get(format!("{base_uri}/api/{path}"))
-                                    .header("X-ALVR", "true")
+                                    .header("X-BALVR", "true")
                                     .call()
                                     .ok();
                             };
@@ -330,7 +330,7 @@ impl DataSources {
                             ) {
                                 let builder = rq
                                     .post(format!("{base_uri}/api/{path}"))
-                                    .header("X-ALVR", "true");
+                                    .header("X-BALVR", "true");
                                 if let Some(body) = body {
                                     builder.send_json(body).ok();
                                 } else {
@@ -403,7 +403,7 @@ impl DataSources {
 
                     let mut req = uri.into_client_request().unwrap();
                     req.headers_mut()
-                        .insert("X-ALVR", HeaderValue::from_str("true").unwrap());
+                        .insert("X-BALVR", HeaderValue::from_str("true").unwrap());
 
                     let Ok((mut ws, _)) = tungstenite::client(req, socket) else {
                         thread::sleep(Duration::from_millis(500));
@@ -461,7 +461,7 @@ impl DataSources {
                 loop {
                     let maybe_server_version = request_agent
                         .get(&uri)
-                        .header("X-ALVR", "true")
+                        .header("X-BALVR", "true")
                         .call()
                         .ok()
                         .and_then(|r| {

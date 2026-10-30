@@ -69,7 +69,7 @@ cargo xtask build-streamer --release [--gpl]
 
 **Windows only:** Again, the `--gpl` flag is needed only if you want to bundle FFmpeg.
 
-You can find the resulting package in `build/alvr_streamer_[your platform]`
+You can find the resulting package in `build/balvr_streamer_[your platform]`
 
 If you want to edit and rebuild the code, you can skip the `prepare-deps` command and run only the `build-streamer` command.
 

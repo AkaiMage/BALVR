@@ -45,8 +45,8 @@ The client is a single unified APK, named `alvr_client_android.apk`. It is power
 The streamer is made of two main parts: the dashboard and the driver (also known as server). The driver is dynamically loaded by SteamVR. This is the file structure on Windows:
 
 * `bin/win64/`
-  * `driver_alvr_server.dll`: The main binary, responsible for client discovery and streaming. Loaded by SteamVR.
-  * `driver_alvr_server.pdb`: Debugging symbols
+  * `driver_balvr_server.dll`: The main binary, responsible for client discovery and streaming. Loaded by SteamVR.
+  * `driver_balvr_server.pdb`: Debugging symbols
   * `openvr_api.dll`: OpenVR SDK used for updating the chaperone.
   * `vcruntime140_1.dll`: Windows SDK used by C++ code in the driver.
 * `BALVR Dashboad.exe`: Dashboard binary used to change settings, manage clients, monitor statistics and do installation actions. It can launch SteamVR.
@@ -246,7 +246,7 @@ This is the layout of the discovery packet
 
 |      Prefix       | Protocol ID | Hostname |
 | :---------------: | :---------: | :------: |
-| "ALVR" + 0x0 x 12 |   8 bytes   | 32 bytes |
+| "BALVR" + 0x0 x 12 |   8 bytes   | 32 bytes |
 
 * The prefix is used to filter packets and ensure a packet is really sent by a BALVR client
 * The protocol ID is a unique version identifier calculated from the semver version of the client. If the client version is *semver-compatible* with the streamer, the protocol ID will match.

@@ -140,7 +140,7 @@ fn serial_number(device_id: u64) -> String {
                 | ControllersEmulationMode::PSVR2Sense
                 | ControllersEmulationMode::ValveIndex
                 | ControllersEmulationMode::ViveWand
-                | ControllersEmulationMode::ViveTracker => "ALVR Remote Controller",
+                | ControllersEmulationMode::ViveTracker => "BALVR Remote Controller",
                 ControllersEmulationMode::Custom { serial_number, .. } => serial_number,
             };
 
@@ -153,25 +153,25 @@ fn serial_number(device_id: u64) -> String {
             "Unknown".into()
         }
     } else if device_id == *HAND_TRACKER_LEFT_ID {
-        "ALVR_Left_Hand_Full_Skeletal".into()
+        "BALVR_Left_Hand_Full_Skeletal".into()
     } else if device_id == *HAND_TRACKER_RIGHT_ID {
-        "ALVR_Right_Hand_Full_Skeletal".into()
+        "BALVR_Right_Hand_Full_Skeletal".into()
     } else if device_id == *BODY_CHEST_ID {
-        "ALVR Tracker (chest)".into()
+        "BALVR Tracker (chest)".into()
     } else if device_id == *BODY_HIPS_ID {
-        "ALVR Tracker (waist)".into()
+        "BALVR Tracker (waist)".into()
     } else if device_id == *BODY_LEFT_ELBOW_ID {
-        "ALVR Tracker (left elbow)".into()
+        "BALVR Tracker (left elbow)".into()
     } else if device_id == *BODY_RIGHT_ELBOW_ID {
-        "ALVR Tracker (right elbow)".into()
+        "BALVR Tracker (right elbow)".into()
     } else if device_id == *BODY_LEFT_KNEE_ID {
-        "ALVR Tracker (left knee)".into()
+        "BALVR Tracker (left knee)".into()
     } else if device_id == *BODY_RIGHT_KNEE_ID {
-        "ALVR Tracker (right knee)".into()
+        "BALVR Tracker (right knee)".into()
     } else if device_id == *BODY_LEFT_FOOT_ID {
-        "ALVR Tracker (left foot)".into()
+        "BALVR Tracker (left foot)".into()
     } else if device_id == *BODY_RIGHT_FOOT_ID {
-        "ALVR Tracker (right foot)".into()
+        "BALVR Tracker (right foot)".into()
     } else {
         "Unknown".into()
     }
@@ -317,7 +317,7 @@ pub extern "C" fn set_device_openvr_props(instance_ptr: *mut c_void, device_id: 
             }
             HeadsetEmulationMode::Vive => {
                 set_prop(TrackingSystemNameString, "Vive Tracker");
-                set_prop(ModelNumberString, "ALVR driver server");
+                set_prop(ModelNumberString, "BALVR driver server");
                 set_prop(ManufacturerNameString, "HTC");
                 set_prop(RenderModelNameString, "generic_hmd");
                 set_prop(RegisteredDeviceTypeString, "vive");
@@ -535,13 +535,13 @@ pub extern "C" fn set_device_openvr_props(instance_ptr: *mut c_void, device_id: 
                     if left_hand {
                         set_prop(
                             ModelNumberString,
-                            "ALVR Remote Controller (Left Controller)",
+                            "BALVR Remote Controller (Left Controller)",
                         );
                         set_prop(RegisteredDeviceTypeString, "htc/vive_controller_Left");
                     } else if right_hand {
                         set_prop(
                             ModelNumberString,
-                            "ALVR Remote Controller (Right Controller)",
+                            "BALVR Remote Controller (Right Controller)",
                         );
                         set_prop(RegisteredDeviceTypeString, "htc/vive_controller_Right");
                     }
@@ -554,11 +554,11 @@ pub extern "C" fn set_device_openvr_props(instance_ptr: *mut c_void, device_id: 
                     set_prop(RenderModelNameString, "{htc}vr_tracker_vive_1_0");
                     if left_hand {
                         set_prop(ModelNumberString, "Vive Tracker Pro MV (Left Controller)");
-                        set_prop(RegisteredDeviceTypeString, "ALVR/tracker/left_foot");
+                        set_prop(RegisteredDeviceTypeString, "BALVR/tracker/left_foot");
                         set_prop(ControllerTypeString, "vive_tracker_left_foot");
                     } else if right_hand {
                         set_prop(ModelNumberString, "Vive Tracker Pro MV (Right Controller)");
-                        set_prop(RegisteredDeviceTypeString, "ALVR/tracker/right_foot");
+                        set_prop(RegisteredDeviceTypeString, "BALVR/tracker/right_foot");
                         set_prop(ControllerTypeString, "vive_tracker_right_foot");
                     }
                     set_prop(

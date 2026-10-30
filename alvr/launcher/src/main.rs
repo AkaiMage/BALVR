@@ -74,7 +74,7 @@ fn main() {
                 title: Some("BALVR Launcher".into()),
                 ..Default::default()
             }),
-            app_id: Some("alvr.launcher".into()),
+            app_id: Some("balvr.launcher".into()),
             ..Default::default()
         };
         let opened = gpui_kit::open_window(window_options, cx, move |_, cx| {

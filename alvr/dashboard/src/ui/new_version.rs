@@ -17,9 +17,9 @@ use std::{path::PathBuf, process::Command, rc::Rc};
 
 const RELEASES_URL: &str = "https://github.com/AkaiMage/BALVR/releases";
 const LAUNCHER_DOWNLOAD_URL: &str = if cfg!(windows) {
-    "https://github.com/AkaiMage/BALVR/releases/latest/download/alvr_launcher_windows.zip"
+    "https://github.com/AkaiMage/BALVR/releases/latest/download/balvr_launcher_windows.zip"
 } else {
-    "https://github.com/AkaiMage/BALVR/releases/latest/download/alvr_launcher_linux.tar.gz"
+    "https://github.com/AkaiMage/BALVR/releases/latest/download/balvr_launcher_linux.tar.gz"
 };
 
 /// Opens the "New BALVR version available" dialog with the release notes.

@@ -8,9 +8,9 @@ use alvr_common::settings_schema::SettingsSchema;
 use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};
 
-pub const PACKAGE_NAME_STORE: &str = "alvr.client";
-pub const PACKAGE_NAME_GITHUB_DEV: &str = "alvr.client.dev";
-pub const PACKAGE_NAME_GITHUB_STABLE: &str = "alvr.client.stable";
+pub const PACKAGE_NAME_STORE: &str = "balvr.client";
+pub const PACKAGE_NAME_GITHUB_DEV: &str = "balvr.client.dev";
+pub const PACKAGE_NAME_GITHUB_STABLE: &str = "balvr.client.stable";
 
 // Platform of the device. It is used to match the VR runtime and enable features conditionally.
 #[derive(PartialEq, Eq, Clone, Copy)]

@@ -24,7 +24,7 @@ impl AnnouncerSocket {
 
         self.daemon.register(ServiceInfo::new(
             alvr_sockets::MDNS_SERVICE_TYPE,
-            &format!("alvr{}", rand::random::<u16>()),
+            &format!("balvr{}", rand::random::<u16>()),
             &self.hostname,
             local_ip,
             5353,

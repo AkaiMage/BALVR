@@ -31,9 +31,9 @@ jobs:
         run: |
           mkdir artifacts/
           cargo xtask build-streamer --platform windows --ci
-          zip -r9X artifacts/alvr_streamer_windows.zip ./build/alvr_streamer*
+          zip -r9X artifacts/balvr_streamer_windows.zip ./build/balvr_streamer*
           cargo xtask build-launcher --platform windows --ci
-          zip -r9X artifacts/alvr_launcher_windows.zip ./build/alvr_launcher*
+          zip -r9X artifacts/balvr_launcher_windows.zip ./build/balvr_launcher*
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
@@ -67,9 +67,9 @@ jobs:
           set -e
           mkdir artifacts/
           cargo xtask build-streamer --platform linux --ci
-          tar -cJf artifacts/alvr_streamer_linux.tar.xz ./build/alvr_streamer*
+          tar -cJf artifacts/balvr_streamer_linux.tar.xz ./build/balvr_streamer*
           cargo xtask build-launcher --platform linux --ci
-          tar -cJf artifacts/alvr_launcher_linux.tar.xz ./build/alvr_launcher*
+          tar -cJf artifacts/balvr_launcher_linux.tar.xz ./build/balvr_launcher*
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v7

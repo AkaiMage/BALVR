@@ -430,7 +430,7 @@ fn main() {
                 title: Some("Mock client".into()),
                 ..Default::default()
             }),
-            app_id: Some("alvr.client_mock".into()),
+            app_id: Some("balvr.client_mock".into()),
             ..Default::default()
         };
         gpui_kit::open_window(window_options, cx, move |window, cx| {

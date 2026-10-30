@@ -110,7 +110,7 @@ vr::EVRInitError ViveTrackerProxy::Activate(vr::TrackedDeviceIndex_t unObjectId)
     );
     vr_properties->SetStringProperty(propertyContainer, vr::Prop_ResourceRoot_String, "htc");
     vr_properties->SetStringProperty(
-        propertyContainer, vr::Prop_RegisteredDeviceType_String, "ALVR/tracker/hmd_proxy"
+        propertyContainer, vr::Prop_RegisteredDeviceType_String, "BALVR/tracker/hmd_proxy"
     );
     vr_properties->SetStringProperty(
         propertyContainer, vr::Prop_InputProfilePath_String, "{htc}/input/vive_tracker_profile.json"

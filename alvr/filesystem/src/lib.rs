@@ -53,7 +53,7 @@ pub fn build_dir() -> PathBuf {
 }
 
 pub fn streamer_build_dir() -> PathBuf {
-    build_dir().join(format!("alvr_streamer_{OS}"))
+    build_dir().join(format!("balvr_streamer_{OS}"))
 }
 
 pub fn launcher_fname() -> String {
@@ -61,7 +61,7 @@ pub fn launcher_fname() -> String {
 }
 
 pub fn launcher_build_dir() -> PathBuf {
-    build_dir().join(format!("alvr_launcher_{OS}"))
+    build_dir().join(format!("balvr_launcher_{OS}"))
 }
 
 pub fn launcher_build_exe_path() -> PathBuf {
@@ -69,14 +69,14 @@ pub fn launcher_build_exe_path() -> PathBuf {
 }
 
 pub fn installer_path() -> PathBuf {
-    env::temp_dir().join(exec_fname("alvr_installer"))
+    env::temp_dir().join(exec_fname("balvr_installer"))
 }
 
 pub fn dashboard_fname() -> &'static str {
     if cfg!(windows) {
         "BALVR Dashboard.exe"
     } else {
-        "alvr_dashboard"
+        "balvr_dashboard"
     }
 }
 
@@ -84,7 +84,7 @@ pub fn dashboard_fname() -> &'static str {
 // vrcompositor. A suffix does not work, exec takes the process name from
 // the basename and vrcompositor.real gets cut to vrcompositor.re.
 pub fn original_vrcompositor_dir(steamvr_bin_dir: &Path) -> PathBuf {
-    steamvr_bin_dir.join("alvr")
+    steamvr_bin_dir.join("balvr")
 }
 
 pub fn original_vrcompositor_path(steamvr_bin_dir: &Path) -> PathBuf {
@@ -126,15 +126,15 @@ impl Layout {
             let executables_dir = or_path(option_env!("ALVR_EXECUTABLES_DIR"), "bin");
             let libraries_dir = or_path(option_env!("ALVR_LIBRARIES_DIR"), "lib64");
             let static_resources_dir =
-                or_path(option_env!("ALVR_STATIC_RESOURCES_DIR"), "share/alvr");
+                or_path(option_env!("ALVR_STATIC_RESOURCES_DIR"), "share/balvr");
             let openvr_driver_root_dir =
-                or_path(option_env!("ALVR_OPENVR_DRIVER_ROOT_DIR"), "lib64/alvr");
-            let firewall_script_dir = or_path(option_env!("FIREWALL_SCRIPT_DIR"), "libexec/alvr");
-            let firewalld_config_dir = or_path(option_env!("FIREWALLD_CONFIG_DIR"), "libexec/alvr");
-            let ufw_config_dir = or_path(option_env!("UFW_CONFIG_DIR"), "libexec/alvr");
+                or_path(option_env!("ALVR_OPENVR_DRIVER_ROOT_DIR"), "lib64/balvr");
+            let firewall_script_dir = or_path(option_env!("FIREWALL_SCRIPT_DIR"), "libexec/balvr");
+            let firewalld_config_dir = or_path(option_env!("FIREWALLD_CONFIG_DIR"), "libexec/balvr");
+            let ufw_config_dir = or_path(option_env!("UFW_CONFIG_DIR"), "libexec/balvr");
 
             let config_dir = option_env!("ALVR_CONFIG_DIR")
-                .map_or_else(|| dirs::config_dir().unwrap().join("alvr"), PathBuf::from);
+                .map_or_else(|| dirs::config_dir().unwrap().join("balvr"), PathBuf::from);
             let log_dir = option_env!("ALVR_LOG_DIR")
                 .map_or_else(|| dirs::home_dir().unwrap(), PathBuf::from);
 
@@ -249,7 +249,7 @@ impl Layout {
     // path to the shared library to be loaded by openVR
     pub fn openvr_driver_lib(&self) -> PathBuf {
         self.openvr_driver_lib_dir()
-            .join(format!("driver_alvr_server.{DLL_EXTENSION}"))
+            .join(format!("driver_balvr_server.{DLL_EXTENSION}"))
     }
 
     // path to the manifest file for openVR

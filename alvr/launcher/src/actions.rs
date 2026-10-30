@@ -247,9 +247,9 @@ async fn install_server(
     }))?;
 
     let file_name = if cfg!(windows) {
-        "alvr_streamer_windows.zip"
+        "balvr_streamer_windows.zip"
     } else {
-        "alvr_streamer_linux.tar.gz"
+        "balvr_streamer_linux.tar.gz"
     };
 
     let url = release_info
@@ -365,7 +365,7 @@ pub fn launch_dashboard(version: &str) -> Result<()> {
     let dashboard_path = if cfg!(windows) {
         installation_dir.join(alvr_filesystem::dashboard_fname())
     } else if cfg!(target_os = "linux") {
-        installation_dir.join("alvr_streamer_linux/bin/alvr_dashboard")
+        installation_dir.join("balvr_streamer_linux/bin/balvr_dashboard")
     } else {
         bail!("Unsupported platform")
     };

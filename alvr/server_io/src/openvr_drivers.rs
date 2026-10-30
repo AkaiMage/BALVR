@@ -52,11 +52,11 @@ pub fn get_driver_dir_from_registered() -> Result<PathBuf> {
         }();
 
         if let Ok(json::Value::String(str)) = maybe_driver_name
-            && str == "alvr_server"
+            && str == "balvr_server"
         {
             return Ok(dir);
         }
     }
 
-    bail!("ALVR driver path not registered")
+    bail!("BALVR driver path not registered")
 }

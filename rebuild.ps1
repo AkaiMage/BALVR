@@ -17,10 +17,10 @@ Set-StrictMode -Version Latest
 $Root = $PSScriptRoot
 Set-Location $Root
 
-$StreamerDir = Join-Path $Root 'build\alvr_streamer_windows'
+$StreamerDir = Join-Path $Root 'build\balvr_streamer_windows'
 $PlatformTools = Join-Path $StreamerDir 'platform-tools'
 $PlatformToolsStash = Join-Path $env:TEMP 'alvr-rebuild-platform-tools'
-$DriverDll = Join-Path $StreamerDir 'bin\win64\driver_alvr_server.dll'
+$DriverDll = Join-Path $StreamerDir 'bin\win64\driver_balvr_server.dll'
 $DashboardExe = Join-Path $StreamerDir 'BALVR Dashboard.exe'
 $Apk = Join-Path $Root 'build\alvr_client_android\alvr_client_android.apk'
 $ClientCargo = Join-Path $Root 'alvr\client_openxr\Cargo.toml'

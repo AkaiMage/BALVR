@@ -17,7 +17,7 @@ use std::{
 use sysinfo::{ProcessesToUpdate, System};
 
 const RUNTIME_NAME: &str = "BALVR";
-const PREVIOUS_SUFFIX: &str = "active_runtime.json.alvr-previous";
+const PREVIOUS_SUFFIX: &str = "active_runtime.json.balvr-previous";
 const HKLM_KEY: &str = r"HKLM\SOFTWARE\Khronos\OpenXR\1";
 const HKLM_KEY_WOW64: &str = r"HKLM\SOFTWARE\WOW6432Node\Khronos\OpenXR\1";
 
@@ -56,7 +56,7 @@ fn is_alvr_manifest(text: &str) -> bool {
                 .get("runtime")
                 .and_then(|runtime| runtime.get("name"))
                 .and_then(|name| name.as_str())
-                .map(|name| name == RUNTIME_NAME || name == "ALVR")
+                .map(|name| name == RUNTIME_NAME)
         })
         .unwrap_or(false)
 }
@@ -309,9 +309,9 @@ pub fn install_system_runtime_elevated(layout: &afs::Layout) {
             .args([
                 "-NoProfile",
                 "-Command",
-                "Start-Process -FilePath cmd.exe -Verb RunAs -Wait -ArgumentList @('/c', $env:ALVR_OPENXR_REG)",
+                "Start-Process -FilePath cmd.exe -Verb RunAs -Wait -ArgumentList @('/c', $env:BALVR_OPENXR_REG)",
             ])
-            .env("ALVR_OPENXR_REG", &command)
+            .env("BALVR_OPENXR_REG", &command)
             .status();
         if let Err(error) = status {
             error!("Failed to request an elevated OpenXR install: {error}");

@@ -571,7 +571,7 @@ unsafe extern "system" fn xr_get_system_properties(
     let properties = unsafe { &mut *properties };
     properties.ty = xr::StructureType::SYSTEM_PROPERTIES;
     properties.system_id = system_id;
-    properties.vendor_id = 0x414C_5652;
+    properties.vendor_id = 0x4241_4C56;
     write_array(&mut properties.system_name, "BALVR");
     properties.graphics_properties.max_swapchain_image_width = 8192;
     properties.graphics_properties.max_swapchain_image_height = 8192;

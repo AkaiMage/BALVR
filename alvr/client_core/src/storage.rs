@@ -8,8 +8,8 @@ fn config_path() -> PathBuf {
     app_dirs2::app_root(
         AppDataType::UserConfig,
         &AppInfo {
-            name: "ALVR Client",
-            author: "ALVR",
+            name: "BALVR Client",
+            author: "BALVR",
         },
     )
     .unwrap()

@@ -21,7 +21,7 @@ bool FakeViveTracker::activate() {
     // proxy tracker needs to be in a different tracking system to treat them differently and
     // prevent those tools doing the same space transform to the proxy tracker.
     vr_properties->SetStringProperty(
-        this->prop_container, vr::Prop_TrackingSystemName_String, "ALVRTrackerCustom"
+        this->prop_container, vr::Prop_TrackingSystemName_String, "BALVRTrackerCustom"
     ); //"lighthouse");
     vr_properties->SetStringProperty(
         this->prop_container, vr::Prop_ModelNumber_String, "Vive Tracker Pro MV"
@@ -112,23 +112,23 @@ bool FakeViveTracker::activate() {
 
     const char* name;
     if (this->device_id == BODY_CHEST_ID) {
-        name = "ALVR/tracker/chest";
+        name = "BALVR/tracker/chest";
     } else if (this->device_id == BODY_HIPS_ID) {
-        name = "ALVR/tracker/waist";
+        name = "BALVR/tracker/waist";
     } else if (this->device_id == BODY_LEFT_FOOT_ID) {
-        name = "ALVR/tracker/left_foot";
+        name = "BALVR/tracker/left_foot";
     } else if (this->device_id == BODY_RIGHT_FOOT_ID) {
-        name = "ALVR/tracker/right_foot";
+        name = "BALVR/tracker/right_foot";
     } else if (this->device_id == BODY_LEFT_KNEE_ID) {
-        name = "ALVR/tracker/left_knee";
+        name = "BALVR/tracker/left_knee";
     } else if (this->device_id == BODY_RIGHT_KNEE_ID) {
-        name = "ALVR/tracker/right_knee";
+        name = "BALVR/tracker/right_knee";
     } else if (this->device_id == BODY_LEFT_ELBOW_ID) {
-        name = "ALVR/tracker/left_elbow";
+        name = "BALVR/tracker/left_elbow";
     } else if (this->device_id == BODY_RIGHT_ELBOW_ID) {
-        name = "ALVR/tracker/right_elbow";
+        name = "BALVR/tracker/right_elbow";
     } else {
-        name = "ALVR/tracker/unknown";
+        name = "BALVR/tracker/unknown";
     }
     vr_properties->SetStringProperty(
         this->prop_container, vr::Prop_RegisteredDeviceType_String, name

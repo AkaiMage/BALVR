@@ -30,10 +30,10 @@ use tower_http::{
     set_header::SetResponseHeaderLayer,
 };
 
-const X_ALVR: &str = "X-ALVR";
+const X_ALVR: &str = "X-BALVR";
 
 // This is the actual core part of cors
-// We require the X-ALVR header, but the browser forces a cors preflight
+// We require the X-BALVR header, but the browser forces a cors preflight
 // if the site tries to send a request with it set since it's not-whitelisted
 //
 // The dashboard can just set the header and be allowed through without the preflight

@@ -4,8 +4,8 @@ Launcher will allow you to manage old, current and new installations of BALVR st
 
 ### Installation
 
-* Download `alvr_launcher_windows.zip` (on Windows) or `alvr_launcher_linux.tar.gz` (on Linux) from the release [download page](https://github.com/AkaiMage/BALVR/releases/latest) and extract into a path that contains only ASCII characters (english only) and has edit permissions without administrator or root rights.
-* Run `BALVR Launcher.exe` (on Windows) or `alvr_launcher_linux/BALVR Launcher` (on Linux)
+* Download `balvr_launcher_windows.zip` (on Windows) or `balvr_launcher_linux.tar.gz` (on Linux) from the release [download page](https://github.com/AkaiMage/BALVR/releases/latest) and extract into a path that contains only ASCII characters (english only) and has edit permissions without administrator or root rights.
+* Run `BALVR Launcher.exe` (on Windows) or `balvr_launcher_linux/BALVR Launcher` (on Linux)
 * Press `Add version` button
 * For default installation keep channel and version as is and press `Install`
 * Wait until it finishes downloading, installing (depends on your connection)
@@ -52,21 +52,21 @@ There is also a portable version for the PC that requires more manual steps to m
 
 #### Windows
 
-* Download `alvr_streamer_windows.zip` from the latest release [download page](https://github.com/AkaiMage/BALVR/releases/latest).
+* Download `balvr_streamer_windows.zip` from the latest release [download page](https://github.com/AkaiMage/BALVR/releases/latest).
 * Unzip into a path that contains only ASCII characters and has edit permissions without administrator rights.
 * Run
 
 #### Linux
 
-* Download `alvr_streamer_linux.tar.gz` from the release [download page](https://github.com/AkaiMage/BALVR/releases/latest), extract it.
-* Run `bin/alvr_dashboard`
+* Download `balvr_streamer_linux.tar.gz` from the release [download page](https://github.com/AkaiMage/BALVR/releases/latest), extract it.
+* Run `bin/balvr_dashboard`
 
 ### Arch Linux (AUR)
 
 * Install `rustup` and a rust toolchain, if you don't have it: <https://wiki.archlinux.org/title/Rust#Arch_Linux_package>.
 * Install [alvr](https://aur.archlinux.org/packages/alvr)<sup>AUR</sup> (stable, amdgpu), or [alvr-nvidia](https://aur.archlinux.org/packages/alvr-nvidia)<sup>AUR</sup> (stable, nvidia), or [alvr-git](https://aur.archlinux.org/packages/alvr-git)<sup>AUR</sup>(nightly, unstable)
 * Install SteamVR, **launch it once** then close it.
-* Run `alvr_dashboard` or BALVR from your DE's application launcher.
+* Run `balvr_dashboard` or BALVR from your DE's application launcher.
 
 ### Flatpak
 

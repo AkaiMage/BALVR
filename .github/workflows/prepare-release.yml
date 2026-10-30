@@ -69,7 +69,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: windows-streamer
-          path: ./build/alvr_*.zip
+          path: ./build/balvr_*.zip
 
   build_linux_streamer:
     runs-on: ubuntu-24.04
@@ -100,7 +100,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: linux-streamer
-          path: ./build/alvr_*_linux.tar.gz
+          path: ./build/balvr_*_linux.tar.gz
 
   build_flatpak_bundle:
     runs-on: ubuntu-latest

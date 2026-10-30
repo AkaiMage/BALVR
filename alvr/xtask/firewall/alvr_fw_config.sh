@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Basic script to add / remove firewall configuration for ALVR
+# Basic script to add / remove firewall configuration for BALVR
 # Usage: ./alvr_fw_config.sh add|remove
 # Exit codes:
 # 1 - Invalid command
@@ -35,21 +35,21 @@ firewalld_cfg() {
 
 ufw_cfg() {
     # Try and install the application file
-    if ! ufw app info 'alvr'; then
+    if ! ufw app info 'balvr'; then
         # Pull application file from local build first if the script lives inside it
         if [ -f "$(dirname "$(realpath "${0}")")/ufw-alvr" ]; then
             cp "$(dirname "$(realpath "${0}")")/ufw-alvr" '/etc/ufw/applications.d/'
-        elif [ -f '/usr/share/alvr/ufw-alvr' ]; then
-            cp '/usr/share/alvr/ufw-alvr' '/etc/ufw/applications.d/'
+        elif [ -f '/usr/share/balvr/ufw-alvr' ]; then
+            cp '/usr/share/balvr/ufw-alvr' '/etc/ufw/applications.d/'
         else
             exit 3
         fi
     fi
 
-    if [ "${1}" == 'add' ] && ! ufw status | grep 'alvr' >/dev/null 2>&1; then
-        ufw allow 'alvr'
-    elif [ "${1}" == 'remove' ] && ufw status | grep 'alvr' >/dev/null 2>&1; then
-        ufw delete allow 'alvr'
+    if [ "${1}" == 'add' ] && ! ufw status | grep 'balvr' >/dev/null 2>&1; then
+        ufw allow 'balvr'
+    elif [ "${1}" == 'remove' ] && ufw status | grep 'balvr' >/dev/null 2>&1; then
+        ufw delete allow 'balvr'
     else
         exit 2
     fi

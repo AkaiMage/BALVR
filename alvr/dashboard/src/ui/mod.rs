@@ -123,7 +123,7 @@ pub fn run(events_sender: mpsc::Sender<PolledEvent>, events_receiver: mpsc::Rece
                     title: Some(format!("BALVR Dashboard (streamer v{})", *ALVR_VERSION).into()),
                     ..Default::default()
                 }),
-                app_id: Some("alvr.dashboard".into()),
+                app_id: Some("balvr.dashboard".into()),
                 ..Default::default()
             };
             gpui_kit::open_window(window_options, cx, |window, cx| {
