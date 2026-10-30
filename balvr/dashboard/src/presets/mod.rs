@@ -24,6 +24,18 @@ pub enum PresetId {
 }
 
 impl PresetId {
+    const ALL: [Self; 9] = [
+        Self::Resolution,
+        Self::Framerate,
+        Self::Encoder,
+        Self::Foveation,
+        Self::Codec,
+        Self::GameAudio,
+        Self::Microphone,
+        Self::HandTrackingInteraction,
+        Self::EyeFaceTracking,
+    ];
+
     fn schema(self) -> HigherOrderChoiceSchema {
         match self {
             PresetId::Resolution => builtin::resolution_schema(),

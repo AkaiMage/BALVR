@@ -16,7 +16,6 @@ use gpui_kit::{
     prelude::FluentBuilder,
     px,
 };
-use statrs::statistics::{Data, OrderStatistics};
 use std::{cell::Cell, collections::VecDeque, rc::Rc};
 
 const GRAPH_HEIGHT: f32 = 200.0;
@@ -273,20 +272,19 @@ impl PerformancePage {
 
         scratch.clear();
         scratch.extend(history.iter().map(|s| s.total_pipeline_latency_s as f64));
-        let latency_max = Data::new(scratch.as_mut_slice()).quantile(UPPER_QUANTILE) * 1.2 * 1000.0;
+        let latency_max = quantile(scratch, UPPER_QUANTILE) * 1.2 * 1000.0;
 
         scratch.clear();
         scratch.extend(history.iter().map(|s| s.client_fps as f64));
         scratch.extend(history.iter().map(|s| s.server_fps as f64));
-        let mut fps = Data::new(scratch.as_mut_slice());
-        let upper = fps.quantile(UPPER_QUANTILE);
-        let lower = fps.quantile(1.0 - UPPER_QUANTILE);
+        let upper = quantile(scratch, UPPER_QUANTILE);
+        let lower = quantile(scratch, 1.0 - UPPER_QUANTILE);
         let fps_min = f64::max(0.0, lower - (upper - lower));
         let fps_max = upper + (upper - lower);
 
         scratch.clear();
         scratch.extend(history.iter().map(|s| s.throughput_bps as f64));
-        let bitrate_max = Data::new(scratch.as_mut_slice()).quantile(UPPER_QUANTILE) * 1.2 / 1e6;
+        let bitrate_max = quantile(scratch, UPPER_QUANTILE) * 1.2 / 1e6;
 
         [
             value_range(0.0, latency_max),
@@ -878,4 +876,38 @@ fn empty_state(cx: &Context<PerformancePage>) -> Div {
         "Start SteamVR and connect your headset. Latency, framerate and bitrate appear here while streaming.",
         cx,
     ))
+}
+
+/// `statrs` order-statistic quantile: `h = (n + 1/3)τ + 1/3`, then linear interpolation.
+fn quantile(values: &mut [f64], tau: f64) -> f64 {
+    if !(0.0..=1.0).contains(&tau) || values.is_empty() {
+        return f64::NAN;
+    }
+    values.sort_by(f64::total_cmp);
+    let len = values.len();
+    let h = (len as f64 + 1.0 / 3.0) * tau + 1.0 / 3.0;
+    let index = h as i64;
+    if index <= 0 || tau == 0.0 {
+        return values[0];
+    }
+    if index >= len as i64 || tau == 1.0 {
+        return values[len - 1];
+    }
+    let lower = values[index as usize - 1];
+    let upper = values[index as usize];
+    lower + (h - index as f64) * (upper - lower)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::quantile;
+
+    #[test]
+    fn quantile_matches_the_old_statrs_estimator() {
+        let mut values = [1.0, 2.0, 3.0, 4.0];
+        assert_eq!(quantile(&mut values, 0.5), 2.5);
+        assert_eq!(quantile(&mut values, 0.9), 4.0);
+        let mut empty: [f64; 0] = [];
+        assert!(quantile(&mut empty, 0.9).is_nan());
+    }
 }

@@ -360,9 +360,7 @@ fn installation_row(
                         .small()
                         .outline()
                         .on_click(cx.listener(move |_, _, _, _| {
-                            open::that_in_background(
-                                actions::installations_dir().join(&directory_version),
-                            );
+                            open_directory(actions::installations_dir().join(&directory_version));
                         })),
                 )
                 .child(
@@ -377,6 +375,26 @@ fn installation_row(
                 ),
         )
         .into_any_element()
+}
+
+fn open_directory(path: impl AsRef<std::path::Path>) {
+    let path = path.as_ref().to_owned();
+    std::thread::spawn(move || {
+        let mut command = if cfg!(windows) {
+            let mut command = std::process::Command::new("explorer");
+            command.arg(&path);
+            command
+        } else if cfg!(target_os = "macos") {
+            let mut command = std::process::Command::new("open");
+            command.arg(&path);
+            command
+        } else {
+            let mut command = std::process::Command::new("xdg-open");
+            command.arg(&path);
+            command
+        };
+        let _ = command.spawn();
+    });
 }
 
 impl Launcher {

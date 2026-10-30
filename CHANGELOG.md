@@ -10,6 +10,7 @@
 * The source tree, crate names, C++ symbols, and install paths are `balvr`.
 * The settings schema crate is in-tree. The build no longer fetches it from alvr-org.
 * Drop unused dependencies: ash, the Tracy profiling feature, and crates no source file imported.
+* Drop `statrs` and `open`. Graph scaling and opening an install folder no longer need them.
 
 ## v20.11.0
 

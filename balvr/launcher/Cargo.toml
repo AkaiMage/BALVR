@@ -15,7 +15,6 @@ balvr_system_info.workspace = true
 anyhow = "1"
 flate2 = "1.0.18"
 futures-util = "0.3.28"
-open = "5"
 reqwest = { version = "0.13", default-features = false, features = [
     "default-tls",
     "stream",
