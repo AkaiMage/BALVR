@@ -9,6 +9,7 @@
 * Fresh installs use the BALVR package id, SteamVR driver name, and discovery service. An existing ALVR install will not update in place.
 * The source tree, crate names, C++ symbols, and install paths are `balvr`.
 * The settings schema crate is in-tree. The build no longer fetches it from alvr-org.
+* Drop unused dependencies: ash, the Tracy profiling feature, and crates no source file imported.
 
 ## v20.11.0
 

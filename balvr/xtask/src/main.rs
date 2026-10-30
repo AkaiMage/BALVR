@@ -48,7 +48,6 @@ FLAGS:
     --keep-config       Preserve the configuration file between rebuilds (session.json)
     --no-nvidia         Disables nVidia support on Linux. For prepare-deps subcommand
     --release           Optimized build with less debug checks. For build subcommands
-    --profiling         Enable Profiling
     --gpl               Bundle GPL libraries (FFmpeg). Only for Windows
     --nightly           Append nightly tag to versions. For bump subcommand
     --no-rebuild        Do not rebuild the streamer with run-streamer
@@ -176,7 +175,6 @@ fn main() {
         } else {
             Profile::Debug
         };
-        let profiling = args.contains("--profiling");
         let gpl = args.contains("--gpl");
         let is_nightly = args.contains("--nightly");
         let no_rebuild = args.contains("--no-rebuild");
@@ -229,7 +227,7 @@ fn main() {
                     }
                 }
                 "build-streamer" => {
-                    build::build_streamer(profile, gpl, None, false, profiling, keep_config)
+                    build::build_streamer(profile, gpl, None, false, keep_config)
                 }
                 "build-launcher" => build::build_launcher(profile, false),
                 "build-server-lib" => build::build_server_lib(profile, None, false),
@@ -242,7 +240,7 @@ fn main() {
                 }
                 "run-streamer" => {
                     if !no_rebuild {
-                        build::build_streamer(profile, gpl, None, false, profiling, keep_config);
+                        build::build_streamer(profile, gpl, None, false, keep_config);
                     }
                     run_streamer();
                 }

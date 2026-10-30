@@ -12,10 +12,8 @@ balvr_sockets.workspace = true
 
 cpal = "0.16"
 rodio = "0.21"
-serde = "1"
 
 [target.'cfg(windows)'.dependencies]
-widestring = "1"
 windows = { version = "0.62", features = [
     "Win32_Devices_FunctionDiscovery",
     "Win32_Foundation",

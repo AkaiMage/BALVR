@@ -75,7 +75,6 @@ pub fn build_streamer(
     gpl: bool,
     root: Option<String>,
     reproducible: bool,
-    profiling: bool,
     keep_config: bool,
 ) {
     let sh = Shell::new().unwrap();
@@ -135,16 +134,11 @@ pub fn build_streamer(
             vec![]
         };
 
-        let profiling_flag = if profiling {
-            vec!["--features", "balvr_server_core/trace-performance"]
-        } else {
-            vec![]
-        };
 
         let _push_guard = sh.push_dir(afs::crate_dir("server_openvr"));
         cmd!(
             sh,
-            "cargo build {common_flags_ref...} {gpl_flag...} {profiling_flag...}"
+            "cargo build {common_flags_ref...} {gpl_flag...}"
         )
         .run()
         .unwrap();

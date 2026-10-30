@@ -90,7 +90,7 @@ pub fn package_streamer(
 
     dependencies::prepare_server_deps(platform, skip_admin_priv, enable_nvenc);
 
-    build::build_streamer(Profile::Distribution, gpl, root, true, false, false);
+    build::build_streamer(Profile::Distribution, gpl, root, true, false);
 
     include_licenses(&afs::streamer_build_dir(), gpl);
 
