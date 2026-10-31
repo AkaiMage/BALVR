@@ -6,6 +6,7 @@
 * Drop egui. The launcher and mock client use GPUI, and `alvr_gui_common` is removed.
 * About links to this fork on GitHub. Discord, upstream releases, and Open Collective are removed.
 * The product name is BALVR. Window titles, the headset app label, and the Windows dashboard executable use that name.
+* Show the build's short Git commit hash in the dashboard title, sidebar, About page, and headset lobby instead of the development version. Protocol compatibility and saved-session versioning are unchanged.
 * Fresh installs use the BALVR package id, SteamVR driver name, and discovery service. An existing ALVR install will not update in place.
 * The source tree, crate names, C++ symbols, and install paths are `balvr`.
 * The settings schema crate is in-tree. The build no longer fetches it from alvr-org.

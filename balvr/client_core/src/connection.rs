@@ -8,7 +8,7 @@ use crate::{
     storage::Config,
 };
 use balvr_common::{
-    BALVR_VERSION, AnyhowToCon, ConResult, ConnectionError, ConnectionState, LifecycleState,
+    AnyhowToCon, BALVR_GIT_COMMIT, ConResult, ConnectionError, ConnectionState, LifecycleState,
     dbg_connection, debug, error, info,
     parking_lot::{Condvar, Mutex, RwLock, RwLockWriteGuard},
     warn,
@@ -90,8 +90,7 @@ pub struct ConnectionContext {
 
 fn set_hud_message(event_queue: &Mutex<VecDeque<ClientCoreEvent>>, message: &str) {
     let message = format!(
-        "BALVR v{}\nhostname: {}\nIP: {}\n\n{message}",
-        *BALVR_VERSION,
+        "BALVR {BALVR_GIT_COMMIT}\nhostname: {}\nIP: {}\n\n{message}",
         Config::load().hostname,
         balvr_system_info::local_ip(),
     );

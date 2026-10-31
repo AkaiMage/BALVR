@@ -13,7 +13,7 @@ mod setup_wizard;
 mod widgets;
 
 use crate::data_sources::{DataSources, PolledEvent, ServerRequest, Waker};
-use balvr_common::BALVR_VERSION;
+use balvr_common::BALVR_GIT_COMMIT;
 use balvr_packets::PathValuePair;
 use futures::{StreamExt, channel::mpsc as async_mpsc};
 use gpui_kit::{
@@ -120,7 +120,7 @@ pub fn run(events_sender: mpsc::Sender<PolledEvent>, events_receiver: mpsc::Rece
                 window_bounds: Some(WindowBounds::centered(size(px(1080.), px(720.)), cx)),
                 window_min_size: Some(size(px(860.), px(560.))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some(format!("BALVR Dashboard (streamer v{})", *BALVR_VERSION).into()),
+                    title: Some(format!("BALVR Dashboard (streamer {BALVR_GIT_COMMIT})").into()),
                     ..Default::default()
                 }),
                 app_id: Some("balvr.dashboard".into()),
@@ -417,7 +417,7 @@ impl Render for Shell {
                                     div()
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
-                                        .child(format!("v{}", *BALVR_VERSION)),
+                                        .child(BALVR_GIT_COMMIT),
                                 ),
                         )
                         .child(self.render_nav(cx))

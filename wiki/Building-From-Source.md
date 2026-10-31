@@ -11,6 +11,8 @@ On Windows you also need [Chocolatey](https://chocolatey.org/install).
 To clone the repository use `git clone --recurse-submodules https://github.com/AkaiMage/BALVR.git`.
 If you previously cloned the repo without submodules, simply run `git submodule update --init --checkout --recursive` in it.
 
+Builds require Git on `PATH` and a Git checkout (including shallow clones or linked worktrees), not a source ZIP. The dashboard and headset lobby display the commit hash embedded at compile time, abbreviated to at least nine characters. Cargo refreshes it when the checked-out commit changes; Git is not needed when running the built app. Uncommitted edits do not change the displayed hash. The Cargo package version remains separate for protocol compatibility and saved sessions.
+
 # Streamer Building
 
 First you need to gather some additional resources in preparation for the build.  

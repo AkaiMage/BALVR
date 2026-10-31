@@ -5,6 +5,9 @@ use std::{
     sync::LazyLock,
 };
 
+/// Build identity for display; independent of the protocol and session version.
+pub const BALVR_GIT_COMMIT: &str = env!("BALVR_GIT_COMMIT");
+
 pub static BALVR_VERSION: LazyLock<Version> =
     LazyLock::new(|| Version::parse(env!("CARGO_PKG_VERSION")).unwrap());
 
