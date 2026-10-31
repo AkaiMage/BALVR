@@ -27,13 +27,13 @@ H.264+ and H.265+ can put extra bitrate on the foveated center. Those per-eye ov
 
 The Adreno 650 reports a full-range picture and converts it as limited range, which crushes black, white, and saturated colors. The client samples raw YCbCr (`GL_EXT_YUV_target`) and converts full-range BT.709 in the staging shader. On the PC, SDR H.264 and HEVC frames are converted to NV12 with rounding before they reach AMF, because AMF's own conversion truncates and leaves the picture about a level dark. The staging texture stays non-sRGB, so a frame that is already gamma-encoded is sampled as stored. The saturation boost eases off as a channel runs out of headroom, so bright saturated colors keep their hue.
 
-Color-correction sliders apply on the next frame. Turning the pass on or off rebuilds the composition pass, and SteamVR stays open. The stored grade is brightness 0.0256, contrast 0.054, saturation 1.0, and gamma 1.2, with separate red, green, and blue gains. That brightness keeps black at 0 under that contrast. The pass itself starts off.
+Color-correction sliders apply on the next frame. Turning the pass on or off rebuilds the composition pass, and SteamVR stays open. The stored grade starts on: brightness 0.026, contrast 0.06, saturation 1.0, gamma 1.2, and sharpening 0.8, with separate red, green, and blue gains.
 
 ## PyroWave and the foveal inset
 
-PyroWave is the experimental wavelet codec added in `22f991bac`. The Windows encoder can send 4:4:4, and the Pico client decodes it on Vulkan 1.1. This headset is Android 10: the loader has no `vkWaitSemaphores`, and the driver has no `VK_KHR_synchronization2`. Full-frame 4:4:4 does not hold 90 fps here.
+PyroWave is the experimental wavelet codec added in `22f991bac`. The Windows encoder can send 4:4:4, and the Pico client decodes it on Vulkan 1.1. PyroWave chroma defaults to 4:4:4. This headset is Android 10: the loader has no `vkWaitSemaphores`, and the driver has no `VK_KHR_synchronization2`. Full-frame 4:4:4 does not hold 90 fps here.
 
-The use that does hold frame rate is **Foveal 4:4:4 inset** under Video, off by default. A gaze-following square (512 px by default) is copied from the sharp center of each eye, sent as one PyroWave 4:4:4 picture, and drawn over the H.264 center. A pair is shown together with its inset. A late inset keeps the previous frame up and is retried, so the square does not flicker. The edge fades into the H.264 picture (default fade 0.5).
+The use that does hold frame rate is **Foveal 4:4:4 inset** under Video, on by default. A gaze-following square (400 px, 600 Mbps) is copied from the sharp center of each eye, sent as one PyroWave 4:4:4 picture, and drawn over the H.264 center. A pair is shown together with its inset. A late inset keeps the previous frame up and is retried, so the square does not flicker. The edge fades into the H.264 picture (default fade 0.5). Constant bitrate defaults to 1000 Mbps; the encoder still clamps to the codec cap above. The emulated headset defaults to Pico 4.
 
 `wiki/Foveal-image-quality-plan.md` is the measurement log for this path: QP, chroma, render density, and the color probes.
 

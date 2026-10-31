@@ -2500,11 +2500,11 @@ pub fn session_settings_default() -> SettingsDefault {
             },
             chroma_420_preview: false,
             foveal_chroma_inset: SwitchDefault {
-                enabled: false,
+                enabled: true,
                 content: FovealChromaInsetConfigDefault {
                     gui_collapsed: false,
-                    size: 512,
-                    bitrate_mbps: 250,
+                    size: 400,
+                    bitrate_mbps: 600,
                     edge_fade: 0.5,
                 },
             },
@@ -2518,7 +2518,7 @@ pub fn session_settings_default() -> SettingsDefault {
             bitrate: BitrateConfigDefault {
                 gui_collapsed: false,
                 mode: BitrateModeDefault {
-                    ConstantMbps: 30,
+                    ConstantMbps: 1000,
                     Adaptive: BitrateModeAdaptiveDefault {
                         gui_collapsed: true,
                         saturation_multiplier: 0.95,
@@ -2565,7 +2565,7 @@ pub fn session_settings_default() -> SettingsDefault {
                 variant: CodecTypeDefaultVariant::H264,
             },
             encoder_config: EncoderConfigDefault {
-                gui_collapsed: true,
+                gui_collapsed: false,
                 rate_control_mode: RateControlModeDefault {
                     variant: RateControlModeDefaultVariant::Cbr,
                 },
@@ -2764,7 +2764,7 @@ pub fn session_settings_default() -> SettingsDefault {
                     thread_count: 0,
                 },
                 pyrowave_chroma: PyrowaveChromaDefault {
-                    variant: PyrowaveChromaDefaultVariant::Yuv420,
+                    variant: PyrowaveChromaDefaultVariant::Yuv444,
                 },
             },
             mediacodec_extra_options: {
@@ -2833,16 +2833,15 @@ pub fn session_settings_default() -> SettingsDefault {
             },
             force_software_decoder: false,
             color_correction: SwitchDefault {
-                enabled: false,
+                enabled: true,
                 content: ColorCorrectionConfigDefault {
-                    // Pico 4 grade. Neutral is brightness 0, contrast 0, saturation 0, gamma 1.
-                    // Brightness 0.5 * c / (1 + c) keeps black at 0 under contrast c, which acts
-                    // in linear light. Less crushes the darkest shadows to black.
-                    brightness: 0.0256,
-                    contrast: 0.054,
+                    // Pico 4 grade from the current session. Neutral is brightness 0, contrast 0,
+                    // saturation 0, gamma 1. Sharpening 0 is off.
+                    brightness: 0.026,
+                    contrast: 0.06,
                     saturation: 1.0,
                     gamma: 1.2,
-                    sharpening: 0.,
+                    sharpening: 0.8,
                     red: 1.,
                     green: 1.,
                     blue: 1.,
@@ -2890,7 +2889,7 @@ pub fn session_settings_default() -> SettingsDefault {
                 Custom: HeadsetEmulationModeCustomDefault {
                     serial_number: "Unknown".into(),
                 },
-                variant: HeadsetEmulationModeDefaultVariant::Quest2,
+                variant: HeadsetEmulationModeDefaultVariant::Pico4,
             },
             performance_level: PerformanceLevelConfigDefault {
                 cpu: SwitchDefault {
@@ -2912,7 +2911,7 @@ pub fn session_settings_default() -> SettingsDefault {
             face_tracking: SwitchDefault {
                 enabled: true,
                 content: FaceTrackingConfigDefault {
-                    gui_collapsed: true,
+                    gui_collapsed: false,
                     sources: FaceTrackingSourcesConfigDefault {
                         variant: FaceTrackingSourcesConfigDefaultVariant::PreferFullFaceTracking,
                     },
