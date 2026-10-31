@@ -9,6 +9,7 @@
 * Show the build's short Git commit hash in the dashboard title, sidebar, About page, and headset lobby instead of the development version. Protocol compatibility and saved-session versioning are unchanged.
 * Fresh installs use the BALVR package id, SteamVR driver name, and discovery service. An existing ALVR install will not update in place.
 * The source tree, crate names, C++ symbols, and install paths are `balvr`.
+* Fix `rebuild.ps1` startup after the BALVR rename: use the existing external LLVM installation under `%LOCALAPPDATA%\alvr-build` when `LIBCLANG_PATH` is unset.
 * The settings schema crate is in-tree. The build no longer fetches it from alvr-org.
 * Drop unused dependencies: ash, the Tracy profiling feature, and crates no source file imported.
 * Drop `statrs` and `open`. Graph scaling and opening an install folder no longer need them.

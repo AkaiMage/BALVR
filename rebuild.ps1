@@ -115,7 +115,8 @@ if (Test-Path -LiteralPath (Join-Path $sdk 'ndk')) {
 
 Write-Host '=== toolchain ==='
 Set-EnvDefault 'LIBCLANG_PATH' @(
-    (Join-Path $env:LOCALAPPDATA 'balvr-build\llvm\bin')
+    # This external toolchain directory was not renamed with the BALVR source tree.
+    (Join-Path $env:LOCALAPPDATA 'alvr-build\llvm\bin')
 )
 Set-EnvDefault 'JAVA_HOME' @(
     'C:\Program Files (x86)\openjdk-22.0.2_windows-x64_bin\jdk-22.0.2'
