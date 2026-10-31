@@ -12,7 +12,7 @@
 * Drop unused dependencies: ash, the Tracy profiling feature, and crates no source file imported.
 * Drop `statrs` and `open`. Graph scaling and opening an install folder no longer need them.
 * Fix SteamVR startup after the BALVR rename: unregister other ALVR/BALVR installs by driver manifest, not folder name, so they cannot claim the HMD or dashboard port. Unrelated drivers remain registered.
-* Use the current Pico 4 session as the settings default: 1000 Mbps, color correction on, PyroWave chroma 4:4:4, the foveal inset on at 400 px and 600 Mbps, and Pico 4 headset emulation.
+* Use the current Pico 4 session as the settings default: 1000 Mbps, color correction on, PyroWave chroma 4:4:4, the foveal inset on at 400 px and 600 Mbps, and Pico 4 headset and controller emulation.
 
 ## v20.11.0
 

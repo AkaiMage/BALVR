@@ -2796,7 +2796,7 @@ pub fn session_settings_default() -> SettingsDefault {
             foveated_encoding: SwitchDefault {
                 enabled: true,
                 content: FoveatedEncodingConfigDefault {
-                    gui_collapsed: true,
+                    gui_collapsed: false,
                     force_enable: false,
                     center_size: ArrayDefault {
                         gui_collapsed: false,
@@ -2996,7 +2996,7 @@ pub fn session_settings_default() -> SettingsDefault {
                                 content: vec![],
                             },
                         },
-                        variant: ControllersEmulationModeDefaultVariant::Quest2Touch,
+                        variant: ControllersEmulationModeDefaultVariant::Pico4,
                     },
                     extra_openvr_props: default_custom_openvr_props,
                     button_mappings: OptionalDefault {

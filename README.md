@@ -33,7 +33,7 @@ Color-correction sliders apply on the next frame. Turning the pass on or off reb
 
 PyroWave is the experimental wavelet codec added in `22f991bac`. The Windows encoder can send 4:4:4, and the Pico client decodes it on Vulkan 1.1. PyroWave chroma defaults to 4:4:4. This headset is Android 10: the loader has no `vkWaitSemaphores`, and the driver has no `VK_KHR_synchronization2`. Full-frame 4:4:4 does not hold 90 fps here.
 
-The use that does hold frame rate is **Foveal 4:4:4 inset** under Video, on by default. A gaze-following square (400 px, 600 Mbps) is copied from the sharp center of each eye, sent as one PyroWave 4:4:4 picture, and drawn over the H.264 center. A pair is shown together with its inset. A late inset keeps the previous frame up and is retried, so the square does not flicker. The edge fades into the H.264 picture (default fade 0.5). Constant bitrate defaults to 1000 Mbps; the encoder still clamps to the codec cap above. The emulated headset defaults to Pico 4.
+The use that does hold frame rate is **Foveal 4:4:4 inset** under Video, on by default. A gaze-following square (400 px, 600 Mbps) is copied from the sharp center of each eye, sent as one PyroWave 4:4:4 picture, and drawn over the H.264 center. A pair is shown together with its inset. A late inset keeps the previous frame up and is retried, so the square does not flicker. The edge fades into the H.264 picture (default fade 0.5). Constant bitrate defaults to 1000 Mbps; the encoder still clamps to the codec cap above. The emulated headset and controllers default to Pico 4.
 
 `wiki/Foveal-image-quality-plan.md` is the measurement log for this path: QP, chroma, render density, and the color probes.
 
