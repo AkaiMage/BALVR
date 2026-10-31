@@ -848,6 +848,7 @@ pub extern "C" fn balvr_render_stream_opengl(
                     },
                 ],
                 None,
+                [None, None],
                 // # Safety: the caller provides either null or a valid 2x2 centers array.
                 unsafe { foveation_center_shifts.as_ref() }
                     .map(|centers| centers.map(Vec2::from_array)),

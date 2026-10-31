@@ -28,7 +28,8 @@ const TRANSFORM_CONST_OFFSET: u32 = 0;
 const VIEW_INDEX_CONST_OFFSET: u32 = TRANSFORM_SIZE;
 const PASSTHROUGH_MODE_OFFSET: u32 = VIEW_INDEX_CONST_OFFSET + U32_SIZE;
 const ALPHA_CONST_OFFSET: u32 = PASSTHROUGH_MODE_OFFSET + U32_SIZE;
-const CK_CHANNEL0_CONST_OFFSET: u32 = ALPHA_CONST_OFFSET + FLOAT_SIZE + U32_SIZE;
+const FLASHLIGHT_FLAG_OFFSET: u32 = ALPHA_CONST_OFFSET + FLOAT_SIZE;
+const CK_CHANNEL0_CONST_OFFSET: u32 = FLASHLIGHT_FLAG_OFFSET + U32_SIZE;
 const CK_CHANNEL1_CONST_OFFSET: u32 = CK_CHANNEL0_CONST_OFFSET + VEC4_SIZE;
 const CK_CHANNEL2_CONST_OFFSET: u32 = CK_CHANNEL1_CONST_OFFSET + VEC4_SIZE;
 const PUSH_CONSTANTS_SIZE: u32 = CK_CHANNEL2_CONST_OFFSET + VEC4_SIZE;
@@ -44,6 +45,15 @@ pub struct StreamViewParams {
     pub swapchain_index: u32,
     pub input_view_params: ViewParams,
     pub output_view_params: ViewParams,
+}
+
+/// A round passthrough hole in one eye's framebuffer. The center is in pixels,
+/// origin top-left, matching `@builtin(position)`.
+#[derive(Clone, Copy, Debug)]
+pub struct FlashlightHole {
+    pub center_px: Vec2,
+    pub radius_px: f32,
+    pub feather_px: f32,
 }
 
 #[derive(Debug)]
@@ -354,6 +364,7 @@ impl StreamRenderer {
         foveal_inset: Option<FovealInset>,
         view_params: [StreamViewParams; 2],
         passthrough: Option<&PassthroughMode>,
+        flashlight: [Option<FlashlightHole>; 2],
         foveation_center_shifts: Option<[Vec2; 2]>,
     ) {
         if !hardware_buffers[0].is_null() && (!per_eye || !hardware_buffers[1].is_null()) {
@@ -454,11 +465,73 @@ impl StreamRenderer {
             );
             render_pass.set_bind_group(0, &self.views_objects[view_idx].bind_group, &[]);
             set_passthrough_push_constants(&mut render_pass, passthrough);
+            set_flashlight_hole(&mut render_pass, flashlight[view_idx], passthrough);
             render_pass.draw(0..4, 0..1);
         }
 
         self.context.queue.submit(iter::once(encoder.finish()));
     }
+}
+
+fn set_flashlight_hole(
+    render_pass: &mut RenderPass,
+    hole: Option<FlashlightHole>,
+    passthrough: Option<&PassthroughMode>,
+) {
+    let Some(hole) = hole else {
+        render_pass.set_push_constants(
+            ShaderStages::VERTEX_FRAGMENT,
+            FLASHLIGHT_FLAG_OFFSET,
+            &0u32.to_le_bytes(),
+        );
+        return;
+    };
+    // The hole reuses the chroma-key channel, so this draw cannot also chroma-key.
+    render_pass.set_push_constants(
+        ShaderStages::VERTEX_FRAGMENT,
+        PASSTHROUGH_MODE_OFFSET,
+        &0u32.to_le_bytes(),
+    );
+    let alpha = match passthrough {
+        Some(PassthroughMode::Blend { threshold, .. }) => 1.0 - threshold,
+        _ => 1.0,
+    };
+    render_pass.set_push_constants(
+        ShaderStages::VERTEX_FRAGMENT,
+        ALPHA_CONST_OFFSET,
+        &alpha.to_le_bytes(),
+    );
+    render_pass.set_push_constants(
+        ShaderStages::VERTEX_FRAGMENT,
+        FLASHLIGHT_FLAG_OFFSET,
+        &1u32.to_le_bytes(),
+    );
+    let packed = Vec4::new(
+        hole.center_px.x,
+        hole.center_px.y,
+        hole.radius_px,
+        hole.feather_px,
+    );
+    render_pass.set_push_constants(
+        ShaderStages::VERTEX_FRAGMENT,
+        CK_CHANNEL0_CONST_OFFSET,
+        &packed.x.to_le_bytes(),
+    );
+    render_pass.set_push_constants(
+        ShaderStages::VERTEX_FRAGMENT,
+        CK_CHANNEL0_CONST_OFFSET + FLOAT_SIZE,
+        &packed.y.to_le_bytes(),
+    );
+    render_pass.set_push_constants(
+        ShaderStages::VERTEX_FRAGMENT,
+        CK_CHANNEL0_CONST_OFFSET + 2 * FLOAT_SIZE,
+        &packed.z.to_le_bytes(),
+    );
+    render_pass.set_push_constants(
+        ShaderStages::VERTEX_FRAGMENT,
+        CK_CHANNEL0_CONST_OFFSET + 3 * FLOAT_SIZE,
+        &packed.w.to_le_bytes(),
+    );
 }
 
 fn set_passthrough_push_constants(render_pass: &mut RenderPass, config: Option<&PassthroughMode>) {

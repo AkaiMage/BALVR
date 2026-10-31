@@ -25,7 +25,8 @@ struct PushConstant {
     view_idx: u32,
     passthrough_mode: u32, // 0: Blend, 1: RGB chroma key, 2: HSV chroma key
     blend_alpha: f32,
-    _align: u32,
+    // Nonzero: ck_channel0 is a flashlight hole (center px, radius px, feather px), not a chroma key.
+    flashlight: u32,
     ck_channel0: vec4f,
     ck_channel1: vec4f,
     ck_channel2: vec4f,
@@ -64,7 +65,7 @@ fn vertex_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
 }
 
 @fragment
-fn fragment_main(@location(0) uv: vec2f) -> @location(0) vec4f {
+fn fragment_main(@builtin(position) frag_pos: vec4f, @location(0) uv: vec2f) -> @location(0) vec4f {
     var corrected_uv = uv;
     // tell upscaler to target a lower resolution for the edges
     var upscale_source_resolution = 1.0;
@@ -161,6 +162,14 @@ fn fragment_main(@location(0) uv: vec2f) -> @location(0) vec4f {
         // Note: because of this calculation, we require premultiplied alpha option in the XR layer
         color = max(color * mask, vec3f(0.0));
         alpha = mask;
+    }
+
+    if pc.flashlight != 0u {
+        let center = pc.ck_channel0.xy;
+        let radius = pc.ck_channel0.z;
+        let feather = max(pc.ck_channel0.w, 1.0);
+        let hole = 1.0 - smoothstep(radius - feather, radius, distance(frag_pos.xy, center));
+        alpha = min(alpha, 1.0 - hole);
     }
 
     return vec4f(color, alpha);

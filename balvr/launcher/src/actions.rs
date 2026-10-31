@@ -127,6 +127,24 @@ pub fn get_release(
         })
 }
 
+fn grant_pico_capture_permission(
+    adb_path: &str,
+    device_serial: &str,
+    application_id: &str,
+) -> Result<()> {
+    let manufacturer =
+        balvr_adb::commands::device_property(adb_path, device_serial, "ro.product.manufacturer")?;
+    if !manufacturer.eq_ignore_ascii_case("pico") {
+        return Ok(());
+    }
+    balvr_adb::commands::grant_permission(
+        adb_path,
+        device_serial,
+        application_id,
+        "android.permission.WRITE_SECURE_SETTINGS",
+    )
+}
+
 fn install_and_launch_apk(
     worker_message_sender: &Sender<WorkerMessage>,
     release: ReleaseInfo,
@@ -199,6 +217,11 @@ fn install_and_launch_apk(
         progress: 0.0,
     }))?;
     balvr_adb::commands::install_package(&adb_path, &device_serial, &apk_path.to_string_lossy())?;
+    if let Err(error) = grant_pico_capture_permission(&adb_path, &device_serial, application_id) {
+        eprintln!(
+            "Pico capture button will still take screenshots: {error}. Grant android.permission.WRITE_SECURE_SETTINGS with adb."
+        );
+    }
 
     balvr_adb::commands::start_application(&adb_path, &device_serial, application_id)?;
 

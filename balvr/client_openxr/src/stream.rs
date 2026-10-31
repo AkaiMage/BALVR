@@ -12,12 +12,14 @@ use balvr_common::{
     HAND_LEFT_ID, HAND_RIGHT_ID, HEAD_ID, Pose, RelaxedAtomic, ViewParams,
     anyhow::{Result, anyhow},
     error,
-    glam::{UVec2, Vec2},
+    glam::{Mat4, UVec2, Vec2, Vec3},
     info,
     parking_lot::{Mutex, RwLock},
     warn,
 };
-use balvr_graphics::{FovealInset, GraphicsContext, StreamRenderer, StreamViewParams};
+use balvr_graphics::{
+    FlashlightHole, FovealInset, GraphicsContext, StreamRenderer, StreamViewParams,
+};
 use balvr_packets::{ClientStreamConfig, FOVEAL_INSET_INDEX, RealTimeConfig, TrackingData};
 use balvr_session::{
     ClientsideFoveationConfig, ClientsideFoveationMode, ClientsidePostProcessingConfig, CodecType,
@@ -355,6 +357,9 @@ pub struct StreamContext {
     /// The refresh rate the input thread paces itself by, as `f32` bits. Changes while streaming.
     refresh_rate: Arc<AtomicU32>,
     config: ParsedStreamConfig,
+    /// Capture-button hold plus the right trigger. A user-facing passthrough circle on that hand.
+    flashlight: bool,
+    right_grip: Arc<Mutex<Option<Pose>>>,
     target_view_resolution: UVec2,
     renderer: StreamRenderer,
     decoders: [Option<(VideoDecoderConfig, VideoDecoderSource)>; 2],
@@ -565,6 +570,8 @@ impl StreamContext {
             foveal_inset_decodes: Arc::new(Mutex::new(FovealInsetDecodes::default())),
             per_eye_report: PerEyeReport::new(),
             foveal_inset_report: FovealInsetReport::new(),
+            flashlight: false,
+            right_grip: Arc::new(Mutex::new(None)),
         };
 
         this.update_reference_space();
@@ -574,6 +581,39 @@ impl StreamContext {
 
     pub fn uses_passthrough(&self) -> bool {
         self.config.passthrough.is_some()
+    }
+
+    pub fn wants_passthrough_layer(&self) -> bool {
+        self.flashlight || self.uses_passthrough()
+    }
+
+    pub fn set_flashlight(&mut self, enabled: bool) {
+        self.flashlight = enabled;
+    }
+
+    pub fn toggle_flashlight(&mut self) -> bool {
+        self.flashlight = !self.flashlight;
+        self.flashlight
+    }
+
+    fn effective_passthrough(&self) -> Option<PassthroughMode> {
+        if self.flashlight {
+            Some(match &self.config.passthrough {
+                Some(PassthroughMode::Blend {
+                    threshold,
+                    premultiplied_alpha,
+                }) => PassthroughMode::Blend {
+                    threshold: *threshold,
+                    premultiplied_alpha: *premultiplied_alpha,
+                },
+                _ => PassthroughMode::Blend {
+                    premultiplied_alpha: false,
+                    threshold: 0.0,
+                },
+            })
+        } else {
+            self.config.passthrough.clone()
+        }
     }
 
     pub fn update_reference_space(&mut self) {
@@ -622,6 +662,7 @@ impl StreamContext {
             let view_reference_space = Arc::clone(&self.view_reference_space);
             let refresh_rate = Arc::clone(&self.refresh_rate);
             let running = Arc::clone(&self.input_thread_running);
+            let right_grip = Arc::clone(&self.right_grip);
             move || {
                 stream_input_loop(
                     &core_ctx,
@@ -631,6 +672,7 @@ impl StreamContext {
                     &view_reference_space,
                     refresh_rate,
                     running,
+                    right_grip,
                 )
             }
         }));
@@ -1007,6 +1049,27 @@ impl StreamContext {
         if next_frame.is_some() {
             self.core_context.report_compositor_start(timestamp);
         }
+        let passthrough = self.effective_passthrough();
+        let hand = *self.right_grip.lock();
+        let flashlight = if self.flashlight {
+            hand.map(|pose| {
+                [
+                    user_facing_circle(
+                        output_view_params[0],
+                        pose.position,
+                        self.target_view_resolution,
+                    ),
+                    user_facing_circle(
+                        output_view_params[1],
+                        pose.position,
+                        self.target_view_resolution,
+                    ),
+                ]
+            })
+            .unwrap_or([None, None])
+        } else {
+            [None, None]
+        };
         self.renderer.render(
             hardware_buffers,
             per_eye,
@@ -1023,7 +1086,8 @@ impl StreamContext {
                     output_view_params: output_view_params[1],
                 },
             ],
-            self.config.passthrough.as_ref(),
+            passthrough.as_ref(),
+            flashlight,
             foveation_center_shifts.map(|centers| centers.map(Vec2::from_array)),
         );
         if next_frame.is_some() {
@@ -1095,9 +1159,7 @@ impl StreamContext {
                             .image_rect(rect),
                     ),
             ],
-            self.config
-                .passthrough
-                .clone()
+            self.effective_passthrough()
                 .map(|mode| ProjectionLayerAlphaConfig {
                     premultiplied: matches!(
                         mode,
@@ -1132,10 +1194,12 @@ fn stream_input_loop(
     view_reference_space: &xr::Space,
     refresh_rate: Arc<AtomicU32>,
     running: Arc<RelaxedAtomic>,
+    right_grip: Arc<Mutex<Option<Pose>>>,
 ) {
     let mut last_controller_poses = [Pose::IDENTITY; 2];
     let mut last_palm_poses = [Pose::IDENTITY; 2];
     let mut last_view_params = [ViewParams::DUMMY; 2];
+    let mut chord_gate = crate::capture_button::ChordGate::new();
 
     let mut deadline = Instant::now();
     while running.value() {
@@ -1206,6 +1270,15 @@ fn stream_input_loop(
             &mut last_palm_poses[1],
         );
 
+        *right_grip.lock() = right_hand_data
+            .grip_motion
+            .as_ref()
+            .map(|_| last_controller_poses[1]);
+        crate::capture_button::set_right_trigger_down(interaction::right_trigger_pulled(
+            &xr_session,
+            &int_ctx.button_actions,
+        ));
+
         // Note: When multimodal input is enabled, we are sure that when free hands are used
         // (not holding controllers) the controller data is None.
         if (int_ctx.multimodal_hands_enabled || left_hand_data.skeleton_joints.is_none())
@@ -1269,11 +1342,106 @@ fn stream_input_loop(
 
         let button_entries =
             interaction::update_buttons(&xr_session, &interaction_ctx.read().button_actions);
+        let button_entries = chord_gate.filter(
+            crate::capture_button::is_held(),
+            button_entries
+                .into_iter()
+                .map(|entry| (entry.path_id, entry.value))
+                .collect(),
+        );
+        let button_entries: Vec<balvr_packets::ButtonEntry> = button_entries
+            .into_iter()
+            .map(|(path_id, value)| balvr_packets::ButtonEntry { path_id, value })
+            .collect();
         if !button_entries.is_empty() {
             core_ctx.send_buttons(button_entries);
         }
 
         deadline += frame_interval / 3;
         thread::sleep(deadline.saturating_duration_since(Instant::now()));
+    }
+}
+
+const FLASHLIGHT_RADIUS_M: f32 = 0.10;
+const FLASHLIGHT_OFFSET_M: f32 = 0.08;
+const FLASHLIGHT_FEATHER_M: f32 = 0.015;
+
+/// A screen-space circle at the hand, pulled slightly toward the eye so it sits in front of the
+/// grip and always faces the user. `None` when the hand is behind the eye or in the face.
+fn user_facing_circle(eye: ViewParams, hand: Vec3, view_size: UVec2) -> Option<FlashlightHole> {
+    if view_size.x == 0 || view_size.y == 0 {
+        return None;
+    }
+    let to_eye = eye.pose.position - hand;
+    let distance = to_eye.length();
+    if distance < 0.15 {
+        return None;
+    }
+    let center = hand + to_eye / distance * FLASHLIGHT_OFFSET_M.min(distance * 0.35);
+    let view = Mat4::from_rotation_translation(eye.pose.orientation, eye.pose.position)
+        .inverse()
+        .transform_point3(center);
+    let forward = -view.z;
+    if forward < 0.05 {
+        return None;
+    }
+    let tan_l = eye.fov.left.tan();
+    let tan_r = eye.fov.right.tan();
+    let tan_u = eye.fov.up.tan();
+    let tan_d = eye.fov.down.tan();
+    let x_span = tan_r - tan_l;
+    let y_span = tan_u - tan_d;
+    if x_span.abs() < 1e-4 || y_span.abs() < 1e-4 {
+        return None;
+    }
+    let ndc_x = ((view.x / forward) - tan_l) / x_span * 2.0 - 1.0;
+    let ndc_y = ((view.y / forward) - tan_d) / y_span * 2.0 - 1.0;
+    let width = view_size.x as f32;
+    let height = view_size.y as f32;
+    let focal_y = height / y_span;
+    // The stream viewport is already Y-flipped for wgpu, so a second `1 - y` puts the hole on the
+    // opposite side of the hand.
+    Some(FlashlightHole {
+        center_px: Vec2::new((ndc_x * 0.5 + 0.5) * width, (ndc_y * 0.5 + 0.5) * height),
+        radius_px: focal_y * (FLASHLIGHT_RADIUS_M / forward),
+        feather_px: focal_y * (FLASHLIGHT_FEATHER_M / forward),
+    })
+}
+
+#[cfg(test)]
+mod flashlight_tests {
+    use super::*;
+    use balvr_common::{Fov, Pose};
+
+    fn eye_at_origin() -> ViewParams {
+        ViewParams {
+            pose: Pose::IDENTITY,
+            fov: Fov {
+                left: -0.8,
+                right: 0.8,
+                up: 0.8,
+                down: -0.8,
+            },
+        }
+    }
+
+    #[test]
+    fn circle_sits_on_a_hand_in_front_and_hides_behind() {
+        let size = UVec2::new(2000, 2000);
+        let ahead = user_facing_circle(eye_at_origin(), Vec3::new(0.0, 0.0, -1.0), size).unwrap();
+        assert!((ahead.center_px.x - 1000.0).abs() < 2.0);
+        assert!((ahead.center_px.y - 1000.0).abs() < 2.0);
+        assert!(ahead.radius_px > 50.0);
+
+        let right = user_facing_circle(eye_at_origin(), Vec3::new(0.25, 0.0, -1.0), size).unwrap();
+        assert!(right.center_px.x > ahead.center_px.x);
+
+        let above = user_facing_circle(eye_at_origin(), Vec3::new(0.0, 0.25, -1.0), size).unwrap();
+        assert!(above.center_px.y > ahead.center_px.y);
+
+        let far = user_facing_circle(eye_at_origin(), Vec3::new(0.0, 0.0, -2.0), size).unwrap();
+        assert!(far.radius_px < ahead.radius_px);
+
+        assert!(user_facing_circle(eye_at_origin(), Vec3::new(0.0, 0.0, 1.0), size).is_none());
     }
 }

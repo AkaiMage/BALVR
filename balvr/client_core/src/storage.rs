@@ -1,5 +1,5 @@
-use balvr_common::{error, info};
 use app_dirs2::{AppDataType, AppInfo};
+use balvr_common::{error, info};
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf};

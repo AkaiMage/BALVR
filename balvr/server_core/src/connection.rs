@@ -9,7 +9,7 @@ use crate::{
 };
 use balvr_adb::{WiredConnection, WiredConnectionStatus};
 use balvr_common::{
-    BalvrFoveatedEncodingParams, AnyhowToCon, BUTTON_INFO, CONTROLLER_PROFILE_INFO, ConResult,
+    AnyhowToCon, BUTTON_INFO, BalvrFoveatedEncodingParams, CONTROLLER_PROFILE_INFO, ConResult,
     ConnectionError, ConnectionState, LifecycleState, QUEST_CONTROLLER_PROFILE_PATH, con_bail,
     dbg_connection, debug, error,
     glam::{UVec2, Vec2},
@@ -2078,7 +2078,8 @@ fn connection_pipeline(
 
     let control_sender = Arc::new(Mutex::new(socket.request_reliable_stream()?));
     let mut video_sender = socket.request_unreliable_stream(VIDEO);
-    let game_audio_sender: balvr_sockets::StreamSender<()> = socket.request_unreliable_stream(AUDIO);
+    let game_audio_sender: balvr_sockets::StreamSender<()> =
+        socket.request_unreliable_stream(AUDIO);
     let haptics_sender = socket.request_unreliable_stream(HAPTICS);
 
     let mut control_receiver = socket.subscribe_to_reliable_stream()?;
@@ -2590,7 +2591,19 @@ fn connection_pipeline(
                             .send(ServerCoreEvent::ProximityState(headset_is_worn))
                             .ok();
                     }
-                    ClientControlPacket::Reserved(_) | ClientControlPacket::ReservedBuffer(_) => (),
+                    ClientControlPacket::Reserved(message) => {
+                        if message == balvr_packets::CAPTURE_RECENTER_SIGNAL
+                            && !initial_settings.headset.tracking_ref_only
+                        {
+                            let session_manager_lock = SESSION_MANAGER.read();
+                            let config = &session_manager_lock.settings().headset;
+                            ctx.tracking_manager
+                                .write()
+                                .recenter(&config.recentering_mode);
+                            info!("Recentered from the headset capture button");
+                        }
+                    }
+                    ClientControlPacket::ReservedBuffer(_) => (),
                 }
 
                 disconnection_deadline = Instant::now() + KEEPALIVE_TIMEOUT;

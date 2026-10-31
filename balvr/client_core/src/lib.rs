@@ -222,6 +222,18 @@ impl ClientCoreContext {
         }
     }
 
+    pub fn request_recenter(&self) {
+        dbg_client_core!("request_recenter");
+
+        if let Some(sender) = &mut *self.connection_context.control_sender.lock() {
+            sender
+                .send(&ClientControlPacket::Reserved(
+                    balvr_packets::CAPTURE_RECENTER_SIGNAL.into(),
+                ))
+                .ok();
+        }
+    }
+
     pub fn send_active_interaction_profile(
         &self,
         device_id: u64,

@@ -183,7 +183,7 @@ pub struct BatteryInfo {
     pub is_plugged: bool,
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 pub enum ButtonValue {
     Binary(bool),
     Scalar(f32),
@@ -217,6 +217,10 @@ pub enum ClientControlPacket {
     Reserved(String),
     ReservedBuffer(Vec<u8>),
 }
+
+/// Reserved control message sent when the headset capture button asks for a recenter.
+/// Kept on the reserved channel so a streamer that does not know it ignores the message.
+pub const CAPTURE_RECENTER_SIGNAL: &str = "capture-recenter";
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub enum FaceExpressions {

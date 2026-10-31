@@ -1,0 +1,255 @@
+use balvr_common::parking_lot::Mutex;
+use balvr_packets::ButtonValue;
+use std::{
+    collections::{HashSet, VecDeque},
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
+
+/// Pico's right-controller capture button. Godot receives it as joy button -141, which is
+/// `keyCode - KEYCODE_BUTTON_1 + 20` for `KEYCODE_CAMERA` (27).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub const KEYCODE_CAMERA: u32 = 27;
+
+/// A press held this long is not a tap, so release does not recenter.
+const HOLD: Duration = Duration::from_millis(400);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureGesture {
+    Recenter,
+    ToggleFlashlight,
+}
+
+pub struct CaptureButton {
+    down_at: Option<Instant>,
+    flashlight_fired: bool,
+}
+
+impl CaptureButton {
+    pub fn new() -> Self {
+        Self {
+            down_at: None,
+            flashlight_fired: false,
+        }
+    }
+
+    pub fn on_down(&mut self, now: Instant, repeat: bool) {
+        if repeat || self.down_at.is_some() {
+            return;
+        }
+        self.down_at = Some(now);
+        self.flashlight_fired = false;
+        CAPTURE_HELD.store(true, Ordering::Relaxed);
+    }
+
+    pub fn on_up(&mut self, now: Instant) -> Option<CaptureGesture> {
+        let Some(down) = self.down_at.take() else {
+            return None;
+        };
+        CAPTURE_HELD.store(false, Ordering::Relaxed);
+        let consumed =
+            self.flashlight_fired || now.saturating_duration_since(down) >= HOLD;
+        self.flashlight_fired = false;
+        if consumed {
+            None
+        } else {
+            Some(CaptureGesture::Recenter)
+        }
+    }
+
+    /// While the capture button is held, the right trigger toggles the hand flashlight.
+    pub fn poll(&mut self, now: Instant, trigger_down: bool) -> Option<CaptureGesture> {
+        let _ = now;
+        if self.down_at.is_none() {
+            return None;
+        }
+        if trigger_down && !self.flashlight_fired {
+            self.flashlight_fired = true;
+            return Some(CaptureGesture::ToggleFlashlight);
+        }
+        None
+    }
+}
+
+static RIGHT_TRIGGER_DOWN: AtomicBool = AtomicBool::new(false);
+
+pub fn set_right_trigger_down(down: bool) {
+    RIGHT_TRIGGER_DOWN.store(down, Ordering::Relaxed);
+}
+
+pub fn right_trigger_down() -> bool {
+    RIGHT_TRIGGER_DOWN.load(Ordering::Relaxed)
+}
+
+static CAPTURE_HELD: AtomicBool = AtomicBool::new(false);
+
+pub fn is_held() -> bool {
+    CAPTURE_HELD.load(Ordering::Relaxed)
+}
+
+fn at_rest(value: ButtonValue) -> bool {
+    match value {
+        ButtonValue::Binary(down) => !down,
+        ButtonValue::Scalar(value) => value.abs() < 0.05,
+    }
+}
+
+/// Drops controller buttons whose press starts while the capture button is held, including the
+/// release, so SteamVR never sees that click. A button already held when the capture press began
+/// still passes, so its release is not lost.
+pub struct ChordGate {
+    was_held: bool,
+    known: Vec<(u64, ButtonValue)>,
+    grandfathered: HashSet<u64>,
+    swallowed: HashSet<u64>,
+}
+
+impl ChordGate {
+    pub fn new() -> Self {
+        Self {
+            was_held: false,
+            known: Vec::new(),
+            grandfathered: HashSet::new(),
+            swallowed: HashSet::new(),
+        }
+    }
+
+    pub fn filter(&mut self, held: bool, changed: Vec<(u64, ButtonValue)>) -> Vec<(u64, ButtonValue)> {
+        if held && !self.was_held {
+            self.grandfathered = self
+                .known
+                .iter()
+                .filter(|(_, value)| !at_rest(*value))
+                .map(|(id, _)| *id)
+                .collect();
+        }
+        if !held {
+            self.grandfathered.clear();
+        }
+        self.was_held = held;
+
+        let mut forwarded = Vec::new();
+        for (id, value) in changed {
+            self.remember(id, value);
+            if self.swallowed.contains(&id) {
+                if at_rest(value) {
+                    self.swallowed.remove(&id);
+                }
+                continue;
+            }
+            if held && !self.grandfathered.contains(&id) {
+                if !at_rest(value) {
+                    self.swallowed.insert(id);
+                }
+                continue;
+            }
+            if held && at_rest(value) {
+                self.grandfathered.remove(&id);
+            }
+            forwarded.push((id, value));
+        }
+        forwarded
+    }
+
+    fn remember(&mut self, id: u64, value: ButtonValue) {
+        if let Some((_, known)) = self.known.iter_mut().find(|(known_id, _)| *known_id == id) {
+            *known = value;
+        } else {
+            self.known.push((id, value));
+        }
+    }
+}
+
+static ACTIONS: Mutex<VecDeque<CaptureGesture>> = Mutex::new(VecDeque::new());
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn push(gesture: CaptureGesture) {
+    ACTIONS.lock().push_back(gesture);
+}
+
+pub fn drain() -> Vec<CaptureGesture> {
+    ACTIONS.lock().drain(..).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tap_recenters_and_a_long_press_does_not() {
+        let start = Instant::now();
+        let mut button = CaptureButton::new();
+
+        button.on_down(start, false);
+        button.on_down(start + Duration::from_millis(50), true);
+        assert_eq!(
+            button.on_up(start + Duration::from_millis(200)),
+            Some(CaptureGesture::Recenter)
+        );
+        assert_eq!(button.poll(start + Duration::from_millis(700), false), None);
+
+        button.on_down(start, false);
+        assert_eq!(button.poll(start + Duration::from_millis(500), false), None);
+        assert_eq!(button.on_up(start + Duration::from_millis(600)), None);
+    }
+
+    #[test]
+    fn hold_and_right_trigger_toggles_flashlight_once() {
+        let start = Instant::now();
+        let mut button = CaptureButton::new();
+
+        assert_eq!(button.poll(start, true), None);
+
+        button.on_down(start, false);
+        assert_eq!(
+            button.poll(start + Duration::from_millis(20), true),
+            Some(CaptureGesture::ToggleFlashlight)
+        );
+        assert_eq!(button.poll(start + Duration::from_millis(500), true), None);
+        assert_eq!(button.on_up(start + Duration::from_millis(600)), None);
+    }
+
+    #[test]
+    fn release_without_press_is_ignored() {
+        let mut button = CaptureButton::new();
+        assert_eq!(button.on_up(Instant::now()), None);
+    }
+
+    #[test]
+    fn presses_during_capture_hold_are_not_forwarded() {
+        let trigger_click = 7;
+        let trigger_value = 9;
+        let grip = 8;
+        let mut gate = ChordGate::new();
+
+        assert_eq!(
+            gate.filter(false, vec![(grip, ButtonValue::Binary(true))]),
+            vec![(grip, ButtonValue::Binary(true))]
+        );
+
+        let during = gate.filter(
+            true,
+            vec![
+                (trigger_click, ButtonValue::Binary(true)),
+                (trigger_value, ButtonValue::Scalar(1.0)),
+                (grip, ButtonValue::Binary(false)),
+            ],
+        );
+        assert_eq!(during, vec![(grip, ButtonValue::Binary(false))]);
+
+        assert!(
+            gate.filter(
+                false,
+                vec![
+                    (trigger_click, ButtonValue::Binary(false)),
+                    (trigger_value, ButtonValue::Scalar(0.0)),
+                ],
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            gate.filter(false, vec![(trigger_click, ButtonValue::Binary(true))]),
+            vec![(trigger_click, ButtonValue::Binary(true))]
+        );
+    }
+}

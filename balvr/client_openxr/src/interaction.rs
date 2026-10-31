@@ -965,6 +965,23 @@ pub fn update_buttons(
     button_entries
 }
 
+const RIGHT_TRIGGER_PULL: f32 = 0.65;
+
+pub fn right_trigger_pulled(
+    xr_session: &xr::Session<xr::OpenGlEs>,
+    button_actions: &HashMap<u64, ButtonAction>,
+) -> bool {
+    match button_actions.get(&*RIGHT_TRIGGER_VALUE_ID) {
+        Some(ButtonAction::Scalar(action)) => action
+            .state(xr_session, xr::Path::NULL)
+            .is_ok_and(|state| state.current_state >= RIGHT_TRIGGER_PULL),
+        Some(ButtonAction::Binary(action)) => action
+            .state(xr_session, xr::Path::NULL)
+            .is_ok_and(|state| state.current_state),
+        None => false,
+    }
+}
+
 fn open_pico_face_tracker(
     session: &xr::Session<xr::OpenGlEs>,
     system: xr::SystemId,

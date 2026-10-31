@@ -17,6 +17,7 @@
 * Use the current Pico 4 session as the settings default: 1000 Mbps, color correction on, PyroWave chroma 4:4:4, the foveal inset on at 400 px and 600 Mbps, and Pico 4 headset and controller emulation.
 * Default preferred FPS to 90, encoder quality to Balanced, microphone on, hand prediction on, controller velocity cutoffs off, and SteamVR launch to direct.
 * Fix overlapping Advanced settings labels and dropdowns. Keep editors and reset buttons together, wrap crowded controls and toolbars, and move settings navigation above the form in narrow windows.
+* The Pico capture button is a session control while BALVR is open. A tap recenters. Hold it and pull the right trigger to toggle a user-facing passthrough circle on that hand. Buttons pressed during that hold, including the trigger, are not forwarded to SteamVR. The press is not forwarded as a game button. While the activity is resumed it sets `pvr.app.data.disable_camera_key`, which is what makes Pico skip the screenshot; that write needs `WRITE_SECURE_SETTINGS`, granted over adb at install.
 * Widen the dashboard sidebar so the full "Launch BALVR OpenXR" button label fits.
 
 ## v20.11.0

@@ -181,7 +181,10 @@ pub unsafe extern "C" fn balvr_dbg_encoder(string_ptr: *const c_char) {
 
 // Should not be used in production
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn balvr_log_periodically(tag_ptr: *const c_char, message_ptr: *const c_char) {
+pub unsafe extern "C" fn balvr_log_periodically(
+    tag_ptr: *const c_char,
+    message_ptr: *const c_char,
+) {
     const INTERVAL: Duration = Duration::from_secs(1);
     static LATEST_TAG_TIMESTAMPS: LazyLock<Mutex<HashMap<String, Instant>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -438,7 +441,9 @@ pub unsafe extern "C" fn balvr_get_buttons(out_entries: *mut BalvrButtonEntry) -
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn balvr_get_negotiated_config(out_config: *mut BalvrNegotiatedConfig) -> bool {
+pub unsafe extern "C" fn balvr_get_negotiated_config(
+    out_config: *mut BalvrNegotiatedConfig,
+) -> bool {
     if let Some(config) = &*NEGOTIATED_CONFIG.lock() {
         unsafe {
             *out_config = BalvrNegotiatedConfig {

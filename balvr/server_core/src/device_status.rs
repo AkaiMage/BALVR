@@ -58,18 +58,18 @@ impl TrackedPresence {
             right_hand: hand_input(right_controller, tracking.hand_skeletons[1].is_some()),
             motion_trackers,
             body_tracking: tracking.body.is_some(),
-            eye_tracking: face.eyes_combined.is_some() || face.eyes_social.iter().any(Option::is_some),
-            face_tracking: face
-                .face_expressions
-                .as_ref()
-                .and_then(|expressions| match expressions {
+            eye_tracking: face.eyes_combined.is_some()
+                || face.eyes_social.iter().any(Option::is_some),
+            face_tracking: face.face_expressions.as_ref().and_then(
+                |expressions| match expressions {
                     FaceExpressions::Fb(_) => Some(FaceTrackingSource::Fb),
                     FaceExpressions::Bd(_) => Some(FaceTrackingSource::Bd),
                     FaceExpressions::Htc { eye, lip } => {
                         (eye.is_some() || lip.is_some()).then_some(FaceTrackingSource::Htc)
                     }
                     FaceExpressions::Pico(_) => Some(FaceTrackingSource::Pico),
-                }),
+                },
+            ),
         }
     }
 
@@ -170,9 +170,9 @@ impl DashboardStatus {
 
     pub fn report_tracked_presence(&mut self, presence: TrackedPresence) {
         let status = &mut self.device_status;
-        let motion_trackers_changed = BODY_TRACKER_ROLES
-            .into_iter()
-            .any(|role| status.motion_trackers.contains(&role) != presence.motion_trackers[role as usize]);
+        let motion_trackers_changed = BODY_TRACKER_ROLES.into_iter().any(|role| {
+            status.motion_trackers.contains(&role) != presence.motion_trackers[role as usize]
+        });
 
         if status.left_hand == presence.left_hand
             && status.right_hand == presence.right_hand
@@ -297,14 +297,20 @@ mod tests {
         ]);
         assert_eq!(
             derived.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-            [*balvr_common::BODY_HIPS_ID, *balvr_common::BODY_RIGHT_FOOT_ID]
+            [
+                *balvr_common::BODY_HIPS_ID,
+                *balvr_common::BODY_RIGHT_FOOT_ID
+            ]
         );
     }
 
     #[test]
     fn face_body_and_eyes() {
         let mut data = packet(&[*HEAD_ID], [false, false]);
-        assert_eq!(TrackedPresence::from_tracking(&data), TrackedPresence::default());
+        assert_eq!(
+            TrackedPresence::from_tracking(&data),
+            TrackedPresence::default()
+        );
 
         data.face.face_expressions = Some(FaceExpressions::Pico(vec![0.0; 52]));
         data.face.eyes_social = [None, Some(Quat::IDENTITY)];
@@ -339,15 +345,27 @@ mod tests {
         assert_eq!(debouncer.update(hands, start), None);
         // A one-frame dropout restarts the wait.
         assert_eq!(
-            debouncer.update(TrackedPresence::default(), start + Duration::from_millis(300)),
+            debouncer.update(
+                TrackedPresence::default(),
+                start + Duration::from_millis(300)
+            ),
             None
         );
-        assert_eq!(debouncer.update(hands, start + Duration::from_millis(400)), None);
-        assert_eq!(debouncer.update(hands, start + Duration::from_millis(800)), None);
+        assert_eq!(
+            debouncer.update(hands, start + Duration::from_millis(400)),
+            None
+        );
+        assert_eq!(
+            debouncer.update(hands, start + Duration::from_millis(800)),
+            None
+        );
         assert_eq!(
             debouncer.update(hands, start + Duration::from_millis(900)),
             Some(hands)
         );
-        assert_eq!(debouncer.update(hands, start + Duration::from_secs(2)), None);
+        assert_eq!(
+            debouncer.update(hands, start + Duration::from_secs(2)),
+            None
+        );
     }
 }

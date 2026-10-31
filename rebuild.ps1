@@ -239,5 +239,9 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 Write-Host "Installed $PackageName from $Apk"
+& $Adb -s $Serial shell pm grant $PackageName android.permission.WRITE_SECURE_SETTINGS
+if ($LASTEXITCODE -ne 0) {
+    Write-Warning "Could not grant WRITE_SECURE_SETTINGS. The Pico capture button will still take screenshots."
+}
 Write-Host "Streamer is in $StreamerDir"
 Write-Host "Dashboard and SteamVR were left stopped."

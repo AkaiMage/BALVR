@@ -1,4 +1,5 @@
 mod c_api;
+mod capture_button;
 mod extra_extensions;
 mod frame_pairing;
 mod graphics;
@@ -14,6 +15,7 @@ use balvr_common::{
     glam::{Quat, UVec2, Vec3},
     info,
     parking_lot::RwLock,
+    warn,
 };
 use balvr_graphics::GraphicsContext;
 use balvr_packets::ClientStreamConfig;
@@ -466,6 +468,9 @@ pub fn entry_point() {
                     }
                 };
             info!("OpenXR session created");
+            if platform.is_pico() {
+                block_system_capture();
+            }
 
             let views_config = match xr_instance.enumerate_view_configuration_views(
                 xr_system,
@@ -817,15 +822,20 @@ pub fn entry_point() {
                             }
                         }
                         ClientCoreEvent::RealTimeConfig(config) => {
+                            if let Some(stream) = &mut stream_context {
+                                stream.update_real_time_config(&config);
+                            }
                             if session_running {
-                                if config.passthrough.is_some() && passthrough_layer.is_none() {
-                                    passthrough_layer =
-                                        PassthroughLayer::new(&xr_session, platform).ok();
-                                } else if config.passthrough.is_none()
-                                    && passthrough_layer.is_some()
-                                {
-                                    passthrough_layer = None;
-                                }
+                                let want_layer = stream_context
+                                    .as_ref()
+                                    .is_some_and(|stream| stream.wants_passthrough_layer())
+                                    || (stream_context.is_none() && config.passthrough.is_some());
+                                sync_passthrough_layer(
+                                    &xr_session,
+                                    platform,
+                                    want_layer,
+                                    &mut passthrough_layer,
+                                );
 
                                 if let Some(cpu_performance_level) = &config.cpu_performance_level {
                                     set_performance_level(
@@ -845,13 +855,18 @@ pub fn entry_point() {
                                     );
                                 }
                             }
-
-                            if let Some(stream) = &mut stream_context {
-                                stream.update_real_time_config(&config);
-                            }
                         }
                     }
                 }
+
+                apply_capture_actions(
+                    &core_context,
+                    &xr_session,
+                    platform,
+                    &mut stream_context,
+                    &mut passthrough_layer,
+                    session_running,
+                );
 
                 if session_running && stream_context.is_none() {
                     if let Some(config) = pending_stream_config.take() {
@@ -1018,10 +1033,242 @@ fn spawn_openxr_thread() -> thread::JoinHandle<()> {
     })
 }
 
+fn sync_passthrough_layer<'a>(
+    xr_session: &'a xr::Session<xr::OpenGlEs>,
+    platform: Platform,
+    want_layer: bool,
+    passthrough_layer: &mut Option<PassthroughLayer<'a>>,
+) {
+    if want_layer && passthrough_layer.is_none() {
+        *passthrough_layer = PassthroughLayer::new(xr_session, platform).ok();
+    } else if !want_layer {
+        *passthrough_layer = None;
+    }
+}
+
+fn apply_capture_actions<'a>(
+    core_context: &ClientCoreContext,
+    xr_session: &'a xr::Session<xr::OpenGlEs>,
+    platform: Platform,
+    stream_context: &mut Option<StreamContext>,
+    passthrough_layer: &mut Option<PassthroughLayer<'a>>,
+    session_running: bool,
+) {
+    for action in capture_button::drain() {
+        let Some(stream) = stream_context.as_mut() else {
+            info!("Capture button ignored; stream is not running");
+            continue;
+        };
+        match action {
+            capture_button::CaptureGesture::Recenter => {
+                info!("Capture button: recenter");
+                core_context.request_recenter();
+            }
+            capture_button::CaptureGesture::ToggleFlashlight => {
+                let enable = stream.toggle_flashlight();
+                if !session_running {
+                    stream.set_flashlight(false);
+                    info!("Capture button ignored; session is not running");
+                    continue;
+                }
+                finish_passthrough_toggle(
+                    xr_session,
+                    platform,
+                    stream,
+                    passthrough_layer,
+                    enable,
+                    "hand flashlight",
+                );
+            }
+        }
+    }
+}
+
+fn finish_passthrough_toggle<'a>(
+    xr_session: &'a xr::Session<xr::OpenGlEs>,
+    platform: Platform,
+    stream: &mut StreamContext,
+    passthrough_layer: &mut Option<PassthroughLayer<'a>>,
+    enable: bool,
+    kind: &str,
+) {
+    let want_layer = stream.wants_passthrough_layer();
+    sync_passthrough_layer(xr_session, platform, want_layer, passthrough_layer);
+    if enable && passthrough_layer.is_none() {
+        stream.set_flashlight(false);
+        warn!("Capture button: {kind} is unavailable on this runtime");
+    } else {
+        info!(
+            "Capture button: {kind} {}",
+            if enable { "on" } else { "off" }
+        );
+    }
+}
+
+fn block_system_capture() {
+    #[cfg(target_os = "android")]
+    if block_system_capture_android() {
+        info!("Blocked system capture of the BALVR view");
+    }
+}
+
+#[cfg(target_os = "android")]
+fn block_system_capture_android() -> bool {
+    use balvr_system_info::{context, vm};
+    use jni::{errors::Result as JniResult, jni_sig, jni_str, objects::JObject, refs::Reference};
+
+    // FLAG_SECURE hides the window from some capture paths. Pico's controller
+    // button never consults it: PhoneWindowManager launches the screenshot
+    // itself, and only skips that when the secure setting below is set.
+    const FLAG_SECURE: i32 = 0x2000;
+    let result = vm().attach_current_thread(|env| {
+        let window = env
+            .call_method(
+                unsafe { JObject::global_kind_from_raw(context()) },
+                jni_str!("getWindow"),
+                jni_sig!("()Landroid/view/Window;"),
+                &[],
+            )?
+            .l()?;
+        env.call_method(
+            window,
+            jni_str!("addFlags"),
+            jni_sig!("(I)V"),
+            &[FLAG_SECURE.into()],
+        )?;
+        JniResult::Ok(())
+    });
+    if let Err(error) = result {
+        warn!("Could not block system capture: {error}");
+        return false;
+    }
+    true
+}
+
+/// Pico PhoneWindowManager reads `pvr.app.data.disable_camera_key` and, while
+/// it is set, ignores the capture button instead of taking a screenshot. The
+/// key still reaches this activity. The setting is global, so it is set only
+/// while this activity is resumed and cleared on pause.
+#[cfg(target_os = "android")]
+fn set_pico_capture_key_blocked(blocked: bool) -> bool {
+    use std::sync::LazyLock;
+
+    static IS_PICO: LazyLock<bool> =
+        LazyLock::new(|| balvr_system_info::manufacturer_name() == "Pico");
+    static WARNED: AtomicBool = AtomicBool::new(false);
+
+    let is_pico = *IS_PICO;
+    if !is_pico {
+        return true;
+    }
+
+    match write_disable_camera_key(blocked) {
+        Ok(true) => {
+            info!(
+                "Pico capture button {}",
+                if blocked {
+                    "handed to BALVR"
+                } else {
+                    "returned to the system"
+                }
+            );
+            true
+        }
+        Ok(false) => {
+            warn_capture_setting_once(&WARNED, "Pico refused the capture-button setting");
+            false
+        }
+        Err(error) => {
+            warn_capture_setting_once(
+                &WARNED,
+                &format!(
+                    "Could not change the Pico capture button ({error}). Grant android.permission.WRITE_SECURE_SETTINGS once: adb shell pm grant <client-package> android.permission.WRITE_SECURE_SETTINGS"
+                ),
+            );
+            false
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+fn warn_capture_setting_once(warned: &AtomicBool, message: &str) {
+    if !warned.swap(true, Ordering::Relaxed) {
+        warn!("{message}");
+    }
+}
+
+#[cfg(target_os = "android")]
+fn write_disable_camera_key(blocked: bool) -> Result<bool, String> {
+    use balvr_system_info::{context, vm};
+    use jni::objects::JObject;
+    use jni::refs::Reference;
+    use jni::{errors::Result as JniResult, jni_sig, jni_str};
+
+    let value = i32::from(blocked);
+    vm().attach_current_thread(|env| {
+        let resolver = env
+            .call_method(
+                unsafe { JObject::global_kind_from_raw(context()) },
+                jni_str!("getContentResolver"),
+                jni_sig!("()Landroid/content/ContentResolver;"),
+                &[],
+            )?
+            .l()?;
+        let key = env.new_string("pvr.app.data.disable_camera_key")?;
+        let settings = env.find_class(jni_str!("android/provider/Settings$Global"))?;
+        let written = env
+            .call_static_method(
+                settings,
+                jni_str!("putInt"),
+                jni_sig!("(Landroid/content/ContentResolver;Ljava/lang/String;I)Z"),
+                &[(&resolver).into(), (&key).into(), value.into()],
+            )?
+            .z()?;
+        JniResult::Ok(written)
+    })
+    .map_err(|error| error.to_string())
+}
+
+#[cfg(target_os = "android")]
+fn on_android_input(
+    capture_button: &mut capture_button::CaptureButton,
+    logged_capture_key: &mut bool,
+    event: &android_activity::input::InputEvent<'_>,
+) -> android_activity::InputStatus {
+    use android_activity::InputStatus;
+    use android_activity::input::{InputEvent, KeyAction};
+    use std::time::Instant;
+
+    let InputEvent::KeyEvent(key) = event else {
+        return InputStatus::Unhandled;
+    };
+    if u32::from(key.key_code()) != capture_button::KEYCODE_CAMERA {
+        return InputStatus::Unhandled;
+    }
+    if !*logged_capture_key {
+        *logged_capture_key = true;
+        info!("Pico capture button reached BALVR");
+    }
+    let now = Instant::now();
+    match key.action() {
+        KeyAction::Down => capture_button.on_down(now, key.repeat_count() > 0),
+        KeyAction::Up => {
+            if let Some(gesture) = capture_button.on_up(now) {
+                capture_button::push(gesture);
+            }
+        }
+        _ => {}
+    }
+
+    InputStatus::Handled
+}
+
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 fn android_main(app: android_activity::AndroidApp) {
-    use android_activity::{InputStatus, MainEvent, PollEvent};
+    use android_activity::{MainEvent, PollEvent};
+    use capture_button::CaptureButton;
+    use std::time::Instant;
 
     // The previous activity's destroy flag lives for the process. Leaving it
     // set made this launch skip xrCreateInstance and sit on a black activity.
@@ -1029,27 +1276,49 @@ fn android_main(app: android_activity::AndroidApp) {
     ACTIVITY_RESUMED.store(true, Ordering::Relaxed);
 
     let mut rendering_thread = spawn_openxr_thread();
+    let mut capture_button = CaptureButton::new();
+    let mut logged_capture_key = false;
+    let mut capture_key_claimed = set_pico_capture_key_blocked(true);
 
     let mut should_quit = false;
     while !should_quit {
         app.poll_events(Some(Duration::from_millis(100)), |event| match event {
             PollEvent::Main(MainEvent::Destroy) => {
                 APP_QUITTING.store(true, Ordering::Relaxed);
+                if capture_key_claimed {
+                    set_pico_capture_key_blocked(false);
+                    capture_key_claimed = false;
+                }
                 should_quit = true;
             }
             PollEvent::Main(MainEvent::Resume { .. }) | PollEvent::Main(MainEvent::Start) => {
                 ACTIVITY_RESUMED.store(true, Ordering::Relaxed);
+                if !capture_key_claimed {
+                    capture_key_claimed = set_pico_capture_key_blocked(true);
+                }
             }
             PollEvent::Main(MainEvent::Pause) | PollEvent::Main(MainEvent::Stop) => {
                 ACTIVITY_RESUMED.store(false, Ordering::Relaxed);
+                if capture_key_claimed {
+                    set_pico_capture_key_blocked(false);
+                    capture_key_claimed = false;
+                }
             }
             PollEvent::Main(MainEvent::InputAvailable) => {
                 if let Ok(mut iter) = app.input_events_iter() {
-                    while iter.next(|_| InputStatus::Unhandled) {}
+                    while iter.next(|event| {
+                        on_android_input(&mut capture_button, &mut logged_capture_key, event)
+                    }) {}
                 }
             }
             _ => (),
         });
+
+        if let Some(gesture) =
+            capture_button.poll(Instant::now(), capture_button::right_trigger_down())
+        {
+            capture_button::push(gesture);
+        }
 
         if should_quit {
             break;

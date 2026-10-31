@@ -264,6 +264,41 @@ pub fn uninstall_package(adb_path: &str, device_serial: &str, application_id: &s
     Ok(())
 }
 
+pub fn device_property(adb_path: &str, device_serial: &str, name: &str) -> Result<String> {
+    let output = get_command(adb_path, &["-s", device_serial, "shell", "getprop", name])
+        .output()
+        .with_context(|| format!("Failed to read {name}"))?;
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+pub fn grant_permission(
+    adb_path: &str,
+    device_serial: &str,
+    application_id: &str,
+    permission: &str,
+) -> Result<()> {
+    let output = get_command(
+        adb_path,
+        &[
+            "-s",
+            device_serial,
+            "shell",
+            "pm",
+            "grant",
+            application_id,
+            permission,
+        ],
+    )
+    .output()
+    .with_context(|| format!("Failed to grant {permission} to {application_id}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        return Err(anyhow!("pm grant {permission} failed: {stdout} {stderr}"));
+    }
+    Ok(())
+}
+
 pub fn list_installed_packages(adb_path: &str, device_serial: &str) -> Result<HashSet<String>> {
     let output = get_command(
         adb_path,

@@ -27,7 +27,9 @@ pub fn swapchain_format(
     gfx_ctx.make_current();
 
     let formats = session.enumerate_swapchain_formats()?;
-    Ok(balvr_graphics::choose_swapchain_format(&formats, enable_hdr))
+    Ok(balvr_graphics::choose_swapchain_format(
+        &formats, enable_hdr,
+    ))
 }
 
 pub fn create_swapchain(

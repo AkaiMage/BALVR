@@ -2,10 +2,6 @@ use crate::{
     ConnectionContext, FILESYSTEM_LAYOUT, SESSION_MANAGER, ServerCoreEvent,
     logging_backend::{self, EVENTS_SENDER},
 };
-use balvr_common::{ConnectionState, LogEntry, anyhow::Result, error, info, log, warn};
-use balvr_events::{ButtonEvent, EventType};
-use balvr_packets::{ButtonEntry, ClientConnectionsAction, FirewallRulesAction, PathValuePair};
-use balvr_session::SessionConfig;
 use axum::{
     Json, Router,
     extract::{Request, State, WebSocketUpgrade, ws::Message},
@@ -17,6 +13,10 @@ use axum::{
     response::Response,
     routing,
 };
+use balvr_common::{ConnectionState, LogEntry, anyhow::Result, error, info, log, warn};
+use balvr_events::{ButtonEvent, EventType};
+use balvr_packets::{ButtonEntry, ClientConnectionsAction, FirewallRulesAction, PathValuePair};
+use balvr_session::SessionConfig;
 use serde_json as json;
 use std::{
     net::{Ipv4Addr, SocketAddr},
