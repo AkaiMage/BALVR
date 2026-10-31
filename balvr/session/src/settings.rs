@@ -2511,7 +2511,7 @@ pub fn session_settings_default() -> SettingsDefault {
             adapter_index: 0,
             transcoding_view_resolution: view_resolution.clone(),
             emulated_headset_view_resolution: view_resolution,
-            preferred_fps: 72.,
+            preferred_fps: 90.,
             max_buffering_frames: 2.0,
             buffering_history_weight: 0.90,
             enforce_server_frame_pacing: true,
@@ -2596,7 +2596,7 @@ pub fn session_settings_default() -> SettingsDefault {
                 nvenc: NvencConfigDefault {
                     gui_collapsed: true,
                     quality_preset: EncoderQualityPresetNvidiaDefault {
-                        variant: EncoderQualityPresetNvidiaDefaultVariant::P1,
+                        variant: EncoderQualityPresetNvidiaDefaultVariant::P3,
                     },
                     tuning_preset: NvencTuningPresetDefault {
                         variant: NvencTuningPresetDefaultVariant::LowLatency,
@@ -2623,7 +2623,7 @@ pub fn session_settings_default() -> SettingsDefault {
                     enable_weighted_prediction: false,
                 },
                 quality_preset: EncoderQualityPresetDefault {
-                    variant: EncoderQualityPresetDefaultVariant::Speed,
+                    variant: EncoderQualityPresetDefaultVariant::Balanced,
                 },
                 enable_vbaq: false,
                 amf: AmfConfigDefault {
@@ -2866,7 +2866,7 @@ pub fn session_settings_default() -> SettingsDefault {
                 },
             },
             microphone: SwitchDefault {
-                enabled: cfg!(target_os = "linux"),
+                enabled: true,
                 content: MicrophoneConfigDefault {
                     gui_collapsed: true,
                     devices: MicrophoneDevicesConfigDefault {
@@ -2984,7 +2984,7 @@ pub fn session_settings_default() -> SettingsDefault {
                         enabled: true,
                         content: HandSkeletonConfigDefault {
                             steamvr_input_2_0: true,
-                            predict: false,
+                            predict: true,
                         },
                     },
                     emulation_mode: ControllersEmulationModeDefault {
@@ -3061,8 +3061,8 @@ pub fn session_settings_default() -> SettingsDefault {
                         },
                     },
                     steamvr_pipeline_frames: 2.1,
-                    linear_velocity_cutoff: 0.05,
-                    angular_velocity_cutoff: 10.0,
+                    linear_velocity_cutoff: 0.0,
+                    angular_velocity_cutoff: 0.0,
                     left_controller_position_offset: ArrayDefault {
                         gui_collapsed: true,
                         content: [0.0, 0.0, -0.11],
@@ -3189,7 +3189,7 @@ pub fn session_settings_default() -> SettingsDefault {
             },
             steamvr_launcher: SteamvrLauncherDefault {
                 open_close_steamvr_with_dashboard: false,
-                direct_launch: false,
+                direct_launch: true,
             },
             capture: CaptureConfigDefault {
                 startup_video_recording: false,

@@ -98,7 +98,7 @@ pub fn framerate_schema() -> HigherOrderChoiceSchema {
                 .collect(),
             })
             .collect(),
-        default_option_display_name: "72Hz".into(),
+        default_option_display_name: "90Hz".into(),
         gui: ChoiceControlType::ButtonGroup,
     }
 }
@@ -169,7 +169,7 @@ pub fn encoder_preset_schema() -> HigherOrderChoiceSchema {
             .collect(),
         })
         .collect(),
-        default_option_display_name: "Speed".into(),
+        default_option_display_name: "Balanced".into(),
         gui: ChoiceControlType::ButtonGroup,
     }
 }
@@ -363,7 +363,7 @@ pub fn microphone_schema() -> HigherOrderChoiceSchema {
         strings: HashMap::new(),
         flags: HashSet::new(),
         options: microhone_options.into_iter().collect(),
-        default_option_display_name: "Disabled".into(),
+        default_option_display_name: "Automatic".into(),
         gui: ChoiceControlType::Dropdown,
     }
 }
