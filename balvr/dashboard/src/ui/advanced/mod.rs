@@ -123,6 +123,7 @@ impl Render for AdvancedPage {
             .size_full()
             .child(
                 v_flex()
+                    .flex_none()
                     .px_8()
                     .pt_6()
                     .gap_1()
@@ -139,7 +140,7 @@ impl Render for AdvancedPage {
                     )),
             )
             .child(
-                div().px_8().pt_4().child(
+                div().flex_none().px_8().pt_4().child(
                     TabBar::new("advanced-tabs")
                         .underline()
                         .selected_index(selected)

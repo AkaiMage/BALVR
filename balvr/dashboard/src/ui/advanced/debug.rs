@@ -35,6 +35,7 @@ impl Render for DebugTab {
         let disabled = !self.models.session.read(cx).server_connected;
 
         let video = widgets::card(cx)
+            .flex_none()
             .child(widgets::section_title("Video stream"))
             .child(widgets::caption(
                 "Asks the encoder for a new keyframe (IDR). Clears up a corrupted or frozen \
@@ -53,6 +54,7 @@ impl Render for DebugTab {
             );
 
         let recording = widgets::card(cx)
+            .flex_none()
             .child(widgets::section_title("Stream recording"))
             .child(widgets::caption(
                 "Saves the encoded video stream to a file, to diagnose encoder and network \
@@ -62,6 +64,7 @@ impl Render for DebugTab {
             ))
             .child(
                 h_flex()
+                    .flex_wrap()
                     .gap_2()
                     .child(
                         Button::new("start-recording")

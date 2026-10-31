@@ -263,6 +263,8 @@ impl LogsTab {
 
         h_flex()
             .w_full()
+            .flex_none()
+            .flex_wrap()
             .gap_3()
             .items_center()
             .child(

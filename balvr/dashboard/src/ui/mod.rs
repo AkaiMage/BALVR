@@ -398,7 +398,7 @@ impl Render for Shell {
                 .size_full()
                 .child(
                     v_flex()
-                        .w(px(208.))
+                        .w(px(240.))
                         .h_full()
                         .flex_none()
                         .p_3()

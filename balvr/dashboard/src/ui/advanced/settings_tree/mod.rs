@@ -578,7 +578,7 @@ impl SettingsTree {
             .update(cx, |state, cx| state.set_value("", window, cx));
     }
 
-    fn render_nav(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_nav(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let (radius, secondary, foreground, muted) = (
             theme.radius,
@@ -587,49 +587,55 @@ impl SettingsTree {
             theme.muted_foreground,
         );
 
-        v_flex().gap_0p5().children(
-            self.top_level
-                .iter()
-                .enumerate()
-                .filter(|(_, entry)| !entry.hidden)
-                .map(|(index, entry)| {
-                    let count = self.search.as_ref().map(|search| search.counts[index]);
-                    let selected = count.is_none() && index == self.selected;
+        v_flex()
+            .when(compact, |this| this.flex_row().flex_wrap())
+            .gap_0p5()
+            .children(
+                self.top_level
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, entry)| !entry.hidden)
+                    .map(|(index, entry)| {
+                        let count = self.search.as_ref().map(|search| search.counts[index]);
+                        let selected = count.is_none() && index == self.selected;
 
-                    h_flex()
-                        .id(ElementId::named_usize("settings-tree-nav", index))
-                        .h(px(32.))
-                        .px_3()
-                        .gap_2()
-                        .items_center()
-                        .justify_between()
-                        .rounded(radius)
-                        .text_sm()
-                        .cursor_pointer()
-                        .when(selected, |this| {
-                            this.bg(secondary)
-                                .text_color(foreground)
-                                .font_weight(FontWeight::SEMIBOLD)
-                        })
-                        .when(!selected, |this| {
-                            this.text_color(if count == Some(0) {
-                                muted.opacity(0.5)
-                            } else {
-                                muted
+                        h_flex()
+                            .id(ElementId::named_usize("settings-tree-nav", index))
+                            .flex_none()
+                            .h(px(32.))
+                            .px_3()
+                            .gap_2()
+                            .items_center()
+                            .justify_between()
+                            .rounded(radius)
+                            .text_sm()
+                            .cursor_pointer()
+                            .when(selected, |this| {
+                                this.bg(secondary)
+                                    .text_color(foreground)
+                                    .font_weight(FontWeight::SEMIBOLD)
                             })
-                            .hover(|this| this.bg(secondary.opacity(0.5)).text_color(foreground))
-                        })
-                        .child(entry.display.clone())
-                        .when_some(count.filter(|count| *count > 0), |this, count| {
-                            this.child(Tag::secondary().xsmall().child(count.to_string()))
-                        })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.selected = index;
-                            this.clear_search(window, cx);
-                            cx.notify();
-                        }))
-                }),
-        )
+                            .when(!selected, |this| {
+                                this.text_color(if count == Some(0) {
+                                    muted.opacity(0.5)
+                                } else {
+                                    muted
+                                })
+                                .hover(|this| {
+                                    this.bg(secondary.opacity(0.5)).text_color(foreground)
+                                })
+                            })
+                            .child(entry.display.clone())
+                            .when_some(count.filter(|count| *count > 0), |this, count| {
+                                this.child(Tag::secondary().xsmall().child(count.to_string()))
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.selected = index;
+                                this.clear_search(window, cx);
+                                cx.notify();
+                            }))
+                    }),
+            )
     }
 
     fn empty_state(
@@ -653,6 +659,7 @@ impl Render for SettingsTree {
         let top_level = self.top_level.clone();
         let json = self.json.clone();
         let search = self.search.clone();
+        let compact = window.viewport_size().width < px(1100.);
 
         let body: Vec<AnyElement> = if json.is_null() {
             vec![Self::empty_state(
@@ -704,29 +711,40 @@ impl Render for SettingsTree {
             .py_4()
             .gap_6()
             .items_start()
+            .when(compact, |this| this.flex_col().gap_3())
             .child(
                 v_flex()
                     .w(px(200.))
                     .flex_none()
                     .gap_3()
+                    .when(compact, |this| this.w_full())
                     .child(
                         Input::new(&self.search_input)
                             .small()
                             .cleanable(true)
                             .prefix(Icon::new(IconName::Search).small().text_color(muted)),
                     )
-                    .child(self.render_nav(cx)),
+                    .child(self.render_nav(compact, cx)),
             )
             .child(
-                div().flex_1().min_w_0().h_full().child(
-                    v_flex()
-                        .size_full()
-                        .gap_4()
-                        .pb_4()
-                        .children(body)
-                        .overflow_y_scrollbar()
-                        .id(scroll_id),
-                ),
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .relative()
+                    .when(compact, |this| this.w_full())
+                    .when(!compact, |this| this.h_full())
+                    .child(
+                        div().absolute().inset_0().child(
+                            v_flex()
+                                .size_full()
+                                .gap_4()
+                                .pb_4()
+                                .children(body)
+                                .overflow_y_scrollbar()
+                                .id(scroll_id),
+                        ),
+                    ),
             )
     }
 }

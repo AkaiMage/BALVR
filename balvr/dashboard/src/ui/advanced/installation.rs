@@ -92,6 +92,7 @@ impl Render for InstallationTab {
         let drivers = self.models.session.read(cx).drivers.clone();
 
         let setup = widgets::card(cx)
+            .flex_none()
             .child(widgets::section_title("Setup wizard"))
             .child(widgets::caption(
                 "Walks through the first-time setup again: hardware requirements, firewall and \
@@ -111,6 +112,7 @@ impl Render for InstallationTab {
             );
 
         let firewall = widgets::card(cx)
+            .flex_none()
             .child(widgets::section_title("Firewall"))
             .child(widgets::caption(
                 "Allows BALVR through the system firewall so the headset can find this PC and \
@@ -119,6 +121,7 @@ impl Render for InstallationTab {
             ))
             .child(
                 h_flex()
+                    .flex_wrap()
                     .gap_2()
                     .child(
                         Button::new("add-firewall-rules")
@@ -194,6 +197,7 @@ impl Render for InstallationTab {
         };
 
         let drivers = widgets::card(cx)
+            .flex_none()
             .child(widgets::section_title("Registered OpenVR drivers"))
             .child(widgets::caption(
                 "SteamVR loads every driver listed here. Keep a single BALVR driver registered: \

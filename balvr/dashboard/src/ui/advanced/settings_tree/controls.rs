@@ -80,9 +80,33 @@ impl Parts {
     }
 }
 
+/// Keep the editor and its reset together, with a bounded column that can wrap below the label.
+fn control_group(control: Option<AnyElement>, reset: Option<AnyElement>) -> Option<AnyElement> {
+    if control.is_none() && reset.is_none() {
+        return None;
+    }
+
+    Some(
+        h_flex()
+            .flex_none()
+            .w(px(344.))
+            .max_w_full()
+            .min_w_0()
+            .ml_auto()
+            .gap_2()
+            .items_center()
+            .child(h_flex().flex_1().min_w_0().justify_end().children(control))
+            .when_some(reset, |this, reset| {
+                this.child(div().flex_none().child(reset))
+            })
+            .into_any_element(),
+    )
+}
+
 /// Content nested below its parent, like a section's entries or a list's elements
 fn indent(content: AnyElement, cx: &App) -> AnyElement {
     div()
+        .min_w_0()
         .ml_1()
         .pl_4()
         .border_l_1()
@@ -94,16 +118,17 @@ fn indent(content: AnyElement, cx: &App) -> AnyElement {
 /// A row without a label: the control on the right, the nested content below
 fn row(leading: Option<AnyElement>, parts: Parts, cx: &App) -> AnyElement {
     v_flex()
+        .flex_none()
+        .min_w_0()
         .gap_2()
         .child(
             h_flex()
                 .min_h(px(32.))
+                .flex_wrap()
                 .gap_2()
                 .items_center()
                 .children(leading)
-                .child(div().flex_1())
-                .children(parts.control)
-                .children(parts.reset),
+                .children(control_group(parts.control, parts.reset)),
         )
         .when_some(parts.nested, |this, nested| this.child(indent(nested, cx)))
         .into_any_element()
@@ -136,22 +161,23 @@ impl SettingsTree {
 
         widgets::card(cx)
             .flex_none()
+            .min_w_0()
             .child(
                 h_flex()
+                    .flex_wrap()
                     .gap_3()
                     .items_center()
                     .child(
                         v_flex()
                             .flex_1()
-                            .min_w_0()
+                            .min_w(px(180.))
                             .gap_1()
                             .child(widgets::section_title(entry.display.clone()))
                             .when_some(entry.help.clone(), |this, help| {
                                 this.child(widgets::caption(help, cx))
                             }),
                     )
-                    .children(parts.control)
-                    .children(parts.reset),
+                    .children(control_group(parts.control, parts.reset)),
             )
             .when_some(entry.notice.clone(), |this, notice| {
                 this.child(Alert::warning(id(&entry.node.key, NOTICE), notice).small())
@@ -216,13 +242,15 @@ impl SettingsTree {
 
         let label = h_flex()
             .flex_1()
-            .min_w_0()
+            .min_w(px(180.))
             .flex_wrap()
             .gap_2()
             .items_center()
             .child(
                 div()
                     .id(id(key, LABEL))
+                    .min_w_0()
+                    .max_w_full()
                     .text_sm()
                     .when(group, |this| this.font_weight(FontWeight::SEMIBOLD))
                     .child(entry.display.clone())
@@ -242,6 +270,7 @@ impl SettingsTree {
                 this.child(
                     div()
                         .id(id(key, STEAMVR_RESTART))
+                        .flex_none()
                         .child(Tag::warning().xsmall().child("SteamVR restart"))
                         .tooltip(tooltip(STEAMVR_RESTART_HELP)),
                 )
@@ -250,6 +279,7 @@ impl SettingsTree {
                 this.child(
                     div()
                         .id(id(key, STREAM_RESTART))
+                        .flex_none()
                         .child(Tag::secondary().outline().xsmall().child("Stream restart"))
                         .tooltip(tooltip(STREAM_RESTART_HELP)),
                 )
@@ -258,21 +288,24 @@ impl SettingsTree {
                 this.child(
                     div()
                         .id(id(key, REAL_TIME))
+                        .flex_none()
                         .child(Tag::success().outline().xsmall().child("Live"))
                         .tooltip(tooltip(REAL_TIME_HELP)),
                 )
             });
 
         v_flex()
+            .flex_none()
+            .min_w_0()
             .gap_2()
             .child(
                 h_flex()
                     .min_h(px(32.))
+                    .flex_wrap()
                     .gap_3()
                     .items_center()
                     .child(label)
-                    .children(parts.control)
-                    .children(parts.reset),
+                    .children(control_group(parts.control, parts.reset)),
             )
             .when_some(entry.notice.clone(), |this, notice| {
                 this.child(Alert::warning(id(key, NOTICE), notice).small())
@@ -336,7 +369,13 @@ impl SettingsTree {
                             window,
                             cx,
                         );
-                        Select::new(&state).small().w(px(240.)).into_any_element()
+                        // Select styles size its inner input, not its full-width outer element.
+                        div()
+                            .w(px(240.))
+                            .max_w_full()
+                            .h_6()
+                            .child(Select::new(&state).small())
+                            .into_any_element()
                     }
                 };
                 let reset = self.reset_button(
@@ -430,7 +469,13 @@ impl SettingsTree {
                 let state = self.text_state(&node.key, &node.path, None, value, window, cx);
 
                 Parts {
-                    control: Some(Input::new(&state).small().w(px(280.)).into_any_element()),
+                    control: Some(
+                        Input::new(&state)
+                            .small()
+                            .w(px(280.))
+                            .max_w_full()
+                            .into_any_element(),
+                    ),
                     reset: Some(self.reset_button(
                         node,
                         node.path.clone(),
@@ -546,6 +591,10 @@ impl SettingsTree {
         ButtonGroup::new(id(&node.key, CONTROL))
             .outline()
             .small()
+            .max_w_full()
+            .flex_wrap()
+            .gap_y_1()
+            .justify_end()
             .children(variants.iter().enumerate().map(|(index, variant)| {
                 Button::new(id(&node.key, VARIANTS + index as u64))
                     .label(variant.item.title.clone())
@@ -596,10 +645,15 @@ impl SettingsTree {
                 cx,
             );
 
-            return Select::new(&state)
-                .small()
+            return div()
                 .w(px(280.))
-                .placeholder(format!("{index}: not present"))
+                .max_w_full()
+                .h_6()
+                .child(
+                    Select::new(&state)
+                        .small()
+                        .placeholder(format!("{index}: not present")),
+                )
                 .into_any_element();
         }
 
@@ -622,12 +676,21 @@ impl SettingsTree {
                 let slider = self.slider_state(node, spec, current, window, cx);
 
                 h_flex()
+                    .w(px(302.))
+                    .max_w_full()
+                    .min_w_0()
                     .gap_3()
                     .items_center()
-                    .child(Slider::new(&slider).w(px(180.)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(60.))
+                            .child(Slider::new(&slider).w_full()),
+                    )
                     .child(
                         Input::new(&text)
                             .small()
+                            .flex_none()
                             .w(px(110.))
                             .when_some(suffix, |this, suffix| this.suffix(suffix)),
                     )
@@ -636,6 +699,7 @@ impl SettingsTree {
             NumericGuiType::TextBox => NumberInput::new(&text)
                 .small()
                 .w(px(180.))
+                .max_w_full()
                 .when_some(suffix, |this, suffix| this.suffix(suffix))
                 .into_any_element(),
         }
@@ -684,6 +748,9 @@ impl SettingsTree {
                 let parts = self.render_node(element, element_value, false, window, cx);
 
                 let mut leading = h_flex()
+                    .max_w_full()
+                    .min_w_0()
+                    .flex_wrap()
                     .gap_1()
                     .items_center()
                     .child(self.list_button(node, element, index, ListEdit::Remove, count, cx))
@@ -703,7 +770,13 @@ impl SettingsTree {
                         window,
                         cx,
                     );
-                    leading = leading.child(Input::new(&key_state).small().w(px(200.)).ml_1());
+                    leading = leading.child(
+                        Input::new(&key_state)
+                            .small()
+                            .w(px(200.))
+                            .max_w_full()
+                            .ml_1(),
+                    );
                 } else {
                     leading = leading.child(
                         div()
