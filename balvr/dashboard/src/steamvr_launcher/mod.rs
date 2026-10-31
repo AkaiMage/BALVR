@@ -19,6 +19,7 @@ use std::{
     ffi::OsStr,
     fs,
     marker::PhantomData,
+    path::Path,
     process::Command,
     thread,
     time::{Duration, Instant},
@@ -166,6 +167,24 @@ fn replace_auto_render_resolution() -> Result<()> {
     Ok(())
 }
 
+fn is_other_streamer_driver(path: &Path, current_driver: &Path) -> bool {
+    if path == current_driver {
+        return false;
+    }
+
+    let Ok(manifest) = fs::read_to_string(path.join("driver.vrdrivermanifest")) else {
+        return false;
+    };
+    let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&manifest) else {
+        return false;
+    };
+
+    matches!(
+        manifest.get("name").and_then(serde_json::Value::as_str),
+        Some("alvr_server" | "balvr_server")
+    )
+}
+
 pub struct Launcher {
     _phantom: PhantomData<()>,
 }
@@ -203,13 +222,12 @@ impl Launcher {
 
         let balvr_driver_dir = crate::get_filesystem_layout().openvr_driver_root_dir;
 
-        // Make sure to unregister any other BALVR driver because it would cause a socket conflict
+        // ALVR and BALVR cannot share the HMD or server ports. Identify other installs by
+        // their manifests: directory names can be arbitrary or belong to unrelated drivers.
         let other_balvr_dirs = balvr_server_io::get_registered_drivers()
             .unwrap_or_default()
             .into_iter()
-            .filter(|path| {
-                path.to_string_lossy().to_lowercase().contains("balvr") && *path != balvr_driver_dir
-            })
+            .filter(|path| is_other_streamer_driver(path, &balvr_driver_dir))
             .collect::<Vec<_>>();
         balvr_server_io::driver_registration(&other_balvr_dirs, false).ok();
 
@@ -295,3 +313,40 @@ impl Launcher {
 pub static LAUNCHER: Mutex<Launcher> = Mutex::new(Launcher {
     _phantom: PhantomData,
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn conflicting_drivers_are_identified_by_manifest_not_directory_name() {
+        let root = std::env::temp_dir().join(format!(
+            "balvr-driver-registration-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let current = root.join("active");
+        let cases = [
+            ("previous", Some(r#"{"name":"alvr_server"}"#), true),
+            ("another", Some(r#"{"name":"balvr_server"}"#), true),
+            ("active", Some(r#"{"name":"balvr_server"}"#), false),
+            ("balvr-tracker", Some(r#"{"name":"slimevr"}"#), false),
+            ("alvr-broken", Some("{"), false),
+            ("balvr-missing", None, false),
+        ];
+        let mut actual = Vec::new();
+        let mut expected = Vec::new();
+        for (directory, manifest, conflict) in cases {
+            let path = root.join(directory);
+            fs::create_dir_all(&path).unwrap();
+            if let Some(manifest) = manifest {
+                fs::write(path.join("driver.vrdrivermanifest"), manifest).unwrap();
+            }
+            actual.push(is_other_streamer_driver(&path, &current));
+            expected.push(conflict);
+        }
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(actual, expected);
+    }
+}

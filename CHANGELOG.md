@@ -11,6 +11,7 @@
 * The settings schema crate is in-tree. The build no longer fetches it from alvr-org.
 * Drop unused dependencies: ash, the Tracy profiling feature, and crates no source file imported.
 * Drop `statrs` and `open`. Graph scaling and opening an install folder no longer need them.
+* Fix SteamVR startup after the BALVR rename: unregister other ALVR/BALVR installs by driver manifest, not folder name, so they cannot claim the HMD or dashboard port. Unrelated drivers remain registered.
 
 ## v20.11.0
 
