@@ -13,6 +13,7 @@ Release
 # editor
 .vs/
 .idea/
+.cursor/
 
 # NuGet Packages
 *.nupkg
