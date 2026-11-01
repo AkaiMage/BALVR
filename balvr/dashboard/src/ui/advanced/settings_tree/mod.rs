@@ -70,8 +70,42 @@ struct DropdownControl {
     _subscription: Subscription,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SettingsRoot {
+    Vr,
+    Desktop,
+}
+
+impl SettingsRoot {
+    fn path_root(self) -> &'static str {
+        match self {
+            Self::Vr => "session_settings",
+            Self::Desktop => "desktop_settings",
+        }
+    }
+
+    fn json<'a>(self, session: &'a SessionModel) -> &'a json::Value {
+        match self {
+            Self::Vr => &session.session_settings_json,
+            Self::Desktop => &session.desktop_settings_json,
+        }
+    }
+
+    fn schema(self) -> settings_schema::SchemaNode {
+        match self {
+            Self::Vr => {
+                balvr_session::Settings::schema(balvr_session::session_settings_default())
+            }
+            Self::Desktop => {
+                balvr_session::DesktopSettings::schema(balvr_session::desktop_settings_default())
+            }
+        }
+    }
+}
+
 pub struct SettingsTree {
     session: Entity<SessionModel>,
+    root: SettingsRoot,
     top_level: Rc<Vec<Entry>>,
     /// `session_settings`, with this view's edits applied until the server echoes them
     json: Rc<json::Value>,
@@ -120,9 +154,14 @@ fn control_text(value: &json::Value, number: Option<NumberType>) -> String {
 }
 
 impl SettingsTree {
-    pub fn new(models: &Models, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let schema = balvr_session::Settings::schema(balvr_session::session_settings_default());
-        let root = Node::build(vec!["session_settings".into()], schema);
+    pub fn new(
+        models: &Models,
+        root_kind: SettingsRoot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let schema = root_kind.schema();
+        let root = Node::build(vec![root_kind.path_root().into()], schema);
         let NodeKind::Section { entries, .. } = root.kind else {
             unreachable!("the settings schema root is a section");
         };
@@ -148,8 +187,9 @@ impl SettingsTree {
 
         Self {
             session: models.session.clone(),
+            root: root_kind,
             top_level: Rc::new(entries),
-            json: Rc::new(models.session.read(cx).session_settings_json.clone()),
+            json: Rc::new(root_kind.json(models.session.read(cx)).clone()),
             selected,
             search_input,
             search: None,
@@ -162,7 +202,7 @@ impl SettingsTree {
     }
 
     fn session_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let session_json = &self.session.read(cx).session_settings_json;
+        let session_json = self.root.json(self.session.read(cx));
         if *session_json == *self.json {
             return;
         }

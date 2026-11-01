@@ -21,6 +21,12 @@ pub enum PresetId {
     Microphone,
     HandTrackingInteraction,
     EyeFaceTracking,
+    DesktopResolution,
+    DesktopFramerate,
+    DesktopCodec,
+    DesktopEncoder,
+    DesktopGameAudio,
+    DesktopMicrophone,
 }
 
 impl PresetId {
@@ -36,6 +42,15 @@ impl PresetId {
         Self::EyeFaceTracking,
     ];
 
+    pub const DESKTOP: [Self; 6] = [
+        Self::DesktopResolution,
+        Self::DesktopFramerate,
+        Self::DesktopCodec,
+        Self::DesktopEncoder,
+        Self::DesktopGameAudio,
+        Self::DesktopMicrophone,
+    ];
+
     fn schema(self) -> HigherOrderChoiceSchema {
         match self {
             PresetId::Resolution => builtin::resolution_schema(),
@@ -47,7 +62,17 @@ impl PresetId {
             PresetId::Microphone => builtin::microphone_schema(),
             PresetId::HandTrackingInteraction => builtin::hand_tracking_interaction_schema(),
             PresetId::EyeFaceTracking => builtin::eye_face_tracking_schema(),
+            PresetId::DesktopResolution => builtin::desktop_resolution_schema(),
+            PresetId::DesktopFramerate => builtin::desktop_framerate_schema(),
+            PresetId::DesktopCodec => builtin::desktop_codec_preset_schema(),
+            PresetId::DesktopEncoder => builtin::desktop_encoder_preset_schema(),
+            PresetId::DesktopGameAudio => builtin::desktop_game_audio_schema(),
+            PresetId::DesktopMicrophone => builtin::desktop_microphone_schema(),
         }
+    }
+
+    pub fn desktop(self) -> bool {
+        Self::DESKTOP.contains(&self)
     }
 }
 
@@ -57,7 +82,6 @@ pub struct PresetOption {
 }
 
 pub struct Preset {
-    #[allow(dead_code)]
     pub id: PresetId,
     pub name: String,
     pub help: Option<String>,
@@ -167,10 +191,19 @@ mod tests {
     // option must target existing settings and read back as selected once applied.
     #[test]
     fn every_preset_option_targets_existing_settings_and_reads_back_selected() {
-        let default_json = json::to_value(balvr_session::session_settings_default()).unwrap();
+        check_presets(
+            &PresetId::ALL,
+            &json::to_value(balvr_session::session_settings_default()).unwrap(),
+        );
+        check_presets(
+            &PresetId::DESKTOP,
+            &json::to_value(balvr_session::desktop_settings_default()).unwrap(),
+        );
+    }
 
-        for id in PresetId::ALL {
-            let preset = Preset::new(id);
+    fn check_presets(ids: &[PresetId], default_json: &json::Value) {
+        for id in ids {
+            let preset = Preset::new(*id);
             for (index, option) in preset.options.iter().enumerate() {
                 let mut session_json = default_json.clone();
                 for modifier in &option.modifiers {

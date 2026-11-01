@@ -52,6 +52,8 @@ pub struct SessionModel {
     pub settings: Option<Settings>,
     /// `session.session_settings` as JSON, the form the settings pages read and write
     pub session_settings_json: json::Value,
+    /// `session.desktop_settings` as JSON
+    pub desktop_settings_json: json::Value,
     pub drivers: Vec<PathBuf>,
     pub adb_download_progress: Option<f32>,
     pub steamvr_restarting: bool,
@@ -147,6 +149,7 @@ impl Models {
                 session: None,
                 settings: None,
                 session_settings_json: json::Value::Null,
+                desktop_settings_json: json::Value::Null,
                 drivers: vec![],
                 adb_download_progress: None,
                 steamvr_restarting: false,
@@ -198,6 +201,8 @@ impl Models {
                         model.settings = Some(session.to_settings());
                         model.session_settings_json =
                             json::to_value(&session.session_settings).unwrap();
+                        model.desktop_settings_json =
+                            json::to_value(&session.desktop_settings).unwrap();
                         model.session = Some((**session).clone());
                         session_changed = true;
                     }

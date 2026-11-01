@@ -558,6 +558,29 @@ pub fn compute_stream_settings_hash(settings: &Settings) -> u64 {
     h.finish()
 }
 
+/// Codec, foveation, HDR, and 10-bit, plus the desktop panel size and adapter. The decoder is set
+/// up for these at connect time, so a change reconnects the headset. Encoder knobs (presets, QP,
+/// GOP, rate control) stay out. A VR session does not include the panel size: that change restarts
+/// SteamVR instead.
+pub fn picture_contract_hash(settings: &Settings) -> u64 {
+    let base = compute_bitstream_contract_hash(settings);
+    if crate::streamer_kind() != crate::StreamerKind::Desktop {
+        return base;
+    }
+
+    let mut hasher = DefaultHasher::new();
+    base.hash(&mut hasher);
+    match &settings.video.transcoding_view_resolution {
+        FrameSize::Scale(scale) => scale.to_bits().hash(&mut hasher),
+        FrameSize::Absolute { width, height } => {
+            width.hash(&mut hasher);
+            height.hash(&mut hasher);
+        }
+    }
+    settings.video.adapter_index.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// Codec, foveation, HDR, and 10-bit. The decoder is set up for these at connect time, so a change
 /// reconnects the headset. Encoder knobs (presets, QP, GOP, rate control) stay out.
 pub fn compute_bitstream_contract_hash(settings: &Settings) -> u64 {
@@ -1702,7 +1725,8 @@ fn connection_pipeline(
         con_bail!("Only streaming clients are supported for now");
     };
 
-    let initial_settings = session_manager_lock.settings().clone();
+    let initial_settings = session_manager_lock
+        .streaming_settings(crate::streamer_kind() == crate::StreamerKind::Desktop);
 
     fn get_view_res(config: FrameSize, default_res: UVec2) -> UVec2 {
         let res = match config {
@@ -1843,15 +1867,6 @@ fn connection_pipeline(
     } else {
         None
     };
-    // Foveation keeps a small center at full resolution and encodes the rest of the frame at a
-    // fraction of that. On a headset that matches where the eye looks; on a monitor the user reads
-    // text anywhere on the panel, so the desktop is encoded at the full view resolution.
-    let foveated_encoding = if crate::streamer_kind() == crate::StreamerKind::Desktop {
-        info!("Desktop stream encodes the whole monitor at full resolution");
-        None
-    } else {
-        foveated_encoding
-    };
 
     // The inset rides next to the per-eye H.264 streams and copies from the 1:1 foveated center,
     // so it needs both. Rounded rather than floored: the center size times the resolution is a
@@ -1870,13 +1885,6 @@ fn connection_pipeline(
             (size > 0).then_some(size)
         }
         _ => None,
-    };
-    // The desktop encoder does not build the inset. A client told to wait for one would hold
-    // every frame.
-    let foveal_inset_size = if crate::streamer_kind() == crate::StreamerKind::Desktop {
-        None
-    } else {
-        foveal_inset_size
     };
 
     let encoder_profile = if initial_settings.video.encoder_config.h264_profile == H264Profile::High
@@ -1990,7 +1998,7 @@ fn connection_pipeline(
             enable_hdr,
             wired,
             ext_str: String::new(),
-            per_eye_streams: session_manager_lock.settings().video.preferred_codec
+            per_eye_streams: initial_settings.video.preferred_codec
                 != balvr_session::CodecType::Pyrowave,
             foveal_inset_size,
         }
@@ -2013,7 +2021,7 @@ fn connection_pipeline(
     };
     let new_hash = compute_restart_settings_hash(&new_steamvr_hmd_init_config, &initial_settings);
     let new_stream_hash = compute_stream_settings_hash(&initial_settings);
-    let new_contract_hash = compute_bitstream_contract_hash(&initial_settings);
+    let new_contract_hash = picture_contract_hash(&initial_settings);
     if session_manager_lock.session().restart_settings_hash != new_hash {
         let mut session = session_manager_lock.session_mut();
         session.steamvr_hmd_init_config = new_steamvr_hmd_init_config;
@@ -2364,8 +2372,11 @@ fn connection_pipeline(
                         .ok();
 
                     let session_manager_lock = SESSION_MANAGER.read();
+                    let bitrate_settings = session_manager_lock.streaming_settings(
+                        crate::streamer_kind() == crate::StreamerKind::Desktop,
+                    );
                     ctx.bitrate_manager.lock().report_frame_latencies(
-                        &session_manager_lock.settings().video.bitrate.mode,
+                        &bitrate_settings.video.bitrate.mode,
                         timestamp,
                         network_latency,
                         decoder_latency,
@@ -2388,10 +2399,12 @@ fn connection_pipeline(
             while is_streaming(&client_hostname) {
                 let (config, wanted_refresh_rate) = {
                     let session_manager_lock = SESSION_MANAGER.read();
-                    let settings = session_manager_lock.settings();
+                    let settings = session_manager_lock.streaming_settings(
+                        crate::streamer_kind() == crate::StreamerKind::Desktop,
+                    );
 
                     (
-                        RealTimeConfig::from_settings(settings),
+                        RealTimeConfig::from_settings(&settings),
                         closest_refresh_rate(
                             &supported_refresh_rates,
                             settings.video.preferred_fps,

@@ -733,6 +733,22 @@ impl SettingsTree {
         );
         let control = (!searching).then(|| self.collapse_button(node, collapsed, cx));
 
+        let fixed = matches!(node.kind, NodeKind::Vector { fixed: true, .. });
+        if fixed {
+            let elements = self.element_nodes(node, content.len());
+            let mut rows = vec![];
+            for (index, element) in elements.iter().enumerate() {
+                let parts = self.render_node(element, &content[index], false, window, cx);
+                rows.push(row(None, parts, cx));
+            }
+            return Parts {
+                control,
+                reset: Some(reset),
+                nested: (!collapsed && !rows.is_empty())
+                    .then(|| v_flex().gap_2().children(rows).into_any_element()),
+            };
+        }
+
         let nested = if collapsed {
             None
         } else {

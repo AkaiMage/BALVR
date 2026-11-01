@@ -260,7 +260,8 @@ pub fn desktop_aspect() -> Option<f32> {
 }
 
 pub fn settings() -> Settings {
-    SESSION_MANAGER.read().settings().clone()
+    let session_manager = SESSION_MANAGER.read();
+    session_manager.streaming_settings(streamer_kind() == StreamerKind::Desktop)
 }
 
 fn disconnect_streaming_clients() {
@@ -292,7 +293,7 @@ fn disconnect_streaming_clients() {
 pub fn apply_changed_stream_settings(ctx: &ConnectionContext) {
     let settings = settings();
     let stream_hash = connection::compute_stream_settings_hash(&settings);
-    let contract_hash = connection::compute_bitstream_contract_hash(&settings);
+    let contract_hash = connection::picture_contract_hash(&settings);
     let (old_stream, old_contract, streaming) = {
         let session_manager = SESSION_MANAGER.read();
         let streaming = session_manager
@@ -360,13 +361,7 @@ pub fn set_preferred_fps(fps: f32) {
 /// Color-correction sliders, copied without cloning the rest of the session.
 /// `None` when the correction pass is switched off.
 pub fn color_correction_config() -> Option<ColorCorrectionConfig> {
-    let session = SESSION_MANAGER.read();
-    session
-        .settings()
-        .video
-        .color_correction
-        .as_option()
-        .copied()
+    settings().video.color_correction.into_option()
 }
 
 pub fn steamvr_hmd_init_config() -> SteamvrHmdInitConfig {
@@ -810,10 +805,12 @@ impl ServerCoreContext {
 
         let pair = {
             let session_manager_lock = SESSION_MANAGER.read();
+            let bitrate_settings = session_manager_lock
+                .streaming_settings(streamer_kind() == StreamerKind::Desktop);
             self.connection_context
                 .bitrate_manager
                 .lock()
-                .get_encoder_params(&session_manager_lock.settings().video.bitrate)
+                .get_encoder_params(&bitrate_settings.video.bitrate)
         };
 
         pair.map(|(params, stats)| {
@@ -840,16 +837,12 @@ impl ServerCoreContext {
         }
 
         let session_manager_lock = SESSION_MANAGER.read();
+        let settings = session_manager_lock
+            .streaming_settings(streamer_kind() == StreamerKind::Desktop);
         self.connection_context
             .bitrate_manager
             .lock()
-            .report_frame_present(
-                &session_manager_lock
-                    .settings()
-                    .video
-                    .bitrate
-                    .adapt_to_framerate,
-            );
+            .report_frame_present(&settings.video.bitrate.adapt_to_framerate);
     }
 
     pub fn duration_until_next_vsync(&self) -> Option<Duration> {
@@ -907,15 +900,15 @@ impl Drop for ServerCoreContext {
                 .session()
                 .steamvr_hmd_init_config
                 .clone();
-            let settings = session_manager_lock.session().to_settings();
+            let settings = session_manager_lock
+                .streaming_settings(streamer_kind() == StreamerKind::Desktop);
             let new_hash =
                 connection::compute_restart_settings_hash(&new_steamvr_hmd_init_config, &settings);
             let mut session = session_manager_lock.session_mut();
             session.steamvr_hmd_init_config = new_steamvr_hmd_init_config;
             session.restart_settings_hash = new_hash;
             session.stream_settings_hash = connection::compute_stream_settings_hash(&settings);
-            session.bitstream_contract_hash =
-                connection::compute_bitstream_contract_hash(&settings);
+            session.bitstream_contract_hash = connection::picture_contract_hash(&settings);
         }
 
         // todo: check if this is still needed

@@ -81,6 +81,97 @@ pub fn resolution_schema() -> HigherOrderChoiceSchema {
     }
 }
 
+fn retarget(
+    mut schema: HigherOrderChoiceSchema,
+    from: &str,
+    to: &str,
+) -> HigherOrderChoiceSchema {
+    for option in &mut schema.options {
+        for modifier in &mut option.modifiers {
+            if let Some(rest) = modifier.target_path.strip_prefix(from) {
+                modifier.target_path = format!("{to}{rest}");
+            }
+        }
+    }
+    schema.flags.retain(|flag| flag != "steamvr-restart");
+    schema
+}
+
+pub fn desktop_resolution_schema() -> HigherOrderChoiceSchema {
+    const PREFIX: &str = "desktop_settings.panels.content[0].resolution";
+    HigherOrderChoiceSchema {
+        name: "Resolution".into(),
+        strings: [(
+            "help".into(),
+            "Encode size of the desktop panel. The headset draws it into an eye buffer of this \
+             size, so a smaller size makes the panel softer."
+                .into(),
+        )]
+        .into_iter()
+        .collect(),
+        flags: ["stream-restart".into()].into_iter().collect(),
+        options: [("1080p", "1920", "1080"), ("1440p", "2560", "1440"), ("4K", "3840", "2160")]
+            .into_iter()
+            .map(|(name, width, height)| HigherOrderChoiceOption {
+                display_name: name.into(),
+                modifiers: [
+                    string_modifier(&format!("{PREFIX}.variant"), "Absolute"),
+                    num_modifier(&format!("{PREFIX}.Absolute.width"), width),
+                    bool_modifier(&format!("{PREFIX}.Absolute.height.set"), true),
+                    num_modifier(&format!("{PREFIX}.Absolute.height.content"), height),
+                ]
+                .into_iter()
+                .collect(),
+            })
+            .collect(),
+        default_option_display_name: "1440p".into(),
+        gui: ChoiceControlType::ButtonGroup,
+    }
+}
+
+pub fn desktop_framerate_schema() -> HigherOrderChoiceSchema {
+    retarget(
+        framerate_schema(),
+        "session_settings.video",
+        "desktop_settings.picture",
+    )
+}
+
+pub fn desktop_codec_preset_schema() -> HigherOrderChoiceSchema {
+    let mut schema = codec_preset_schema();
+    for option in &mut schema.options {
+        for modifier in &mut option.modifiers {
+            modifier.target_path = "desktop_settings.panels.content[0].codec.variant".into();
+        }
+    }
+    schema.flags.retain(|flag| flag != "steamvr-restart");
+    schema
+}
+
+pub fn desktop_encoder_preset_schema() -> HigherOrderChoiceSchema {
+    retarget(
+        encoder_preset_schema(),
+        "session_settings.video",
+        "desktop_settings.picture",
+    )
+}
+
+pub fn desktop_game_audio_schema() -> HigherOrderChoiceSchema {
+    retarget(
+        game_audio_schema(),
+        "session_settings.audio",
+        "desktop_settings.audio",
+    )
+}
+
+pub fn desktop_microphone_schema() -> HigherOrderChoiceSchema {
+    retarget(
+        microphone_schema(),
+        "session_settings.audio",
+        "desktop_settings.audio",
+    )
+}
+
 pub fn framerate_schema() -> HigherOrderChoiceSchema {
     HigherOrderChoiceSchema {
         name: "Preferred framerate".into(),

@@ -13,7 +13,7 @@ use balvr_common::{
 };
 use balvr_events::EventType;
 use balvr_packets::{ClientConnectionsAction, PathSegment, PathValuePair};
-use balvr_session::{ClientConnectionConfig, SessionConfig, Settings};
+use balvr_session::{ClientConnectionConfig, DesktopSettings, SessionConfig, Settings};
 use serde_json as json;
 use std::{
     collections::{HashMap, hash_map::Entry},
@@ -34,6 +34,7 @@ pub struct SessionLock<'a> {
     session_desc: &'a mut SessionConfig,
     session_path: Option<&'a Path>,
     settings: &'a mut Settings,
+    desktop_settings: &'a mut DesktopSettings,
 }
 
 impl Deref for SessionLock<'_> {
@@ -56,6 +57,7 @@ impl Drop for SessionLock<'_> {
         }
 
         *self.settings = self.session_desc.to_settings();
+        *self.desktop_settings = self.session_desc.to_desktop_settings();
         balvr_events::send_event(EventType::Session(Box::new(self.session_desc.clone())));
     }
 }
@@ -68,6 +70,7 @@ impl Drop for SessionLock<'_> {
 pub struct ServerSessionManager {
     session_config: SessionConfig,
     settings: Settings,
+    desktop_settings: DesktopSettings,
     session_path: Option<PathBuf>,
 }
 
@@ -84,6 +87,7 @@ impl ServerSessionManager {
         Self {
             session_config: session_config.clone(),
             settings: session_config.to_settings(),
+            desktop_settings: session_config.to_desktop_settings(),
             session_path,
         }
     }
@@ -112,27 +116,30 @@ impl ServerSessionManager {
             return SessionConfig::default();
         }
 
-        json::from_value(session_json.clone()).unwrap_or_else(|_| {
-            fs::write(config_dir.join("session_old.json"), &session_string).ok();
-            let mut session_desc = SessionConfig::default();
-            match session_desc.merge_from_json(&session_json) {
-                Ok(_) => info!(
-                    "{} {}",
-                    "Session extrapolated successfully.",
-                    "Old session.json is stored as session_old.json"
-                ),
-                Err(e) => error!(
-                    "{} {} {}",
-                    "Error while extrapolating session.",
-                    "Old session.json is stored as session_old.json.",
-                    e
-                ),
-            }
-            // not essential, but useful to avoid duplicated errors
-            save_session(&session_desc, session_path).ok();
+        if let Ok(mut session) = json::from_value::<SessionConfig>(session_json.clone()) {
+            session.seed_desktop_settings(&session_json);
+            return session;
+        }
 
-            session_desc
-        })
+        fs::write(config_dir.join("session_old.json"), &session_string).ok();
+        let mut session_desc = SessionConfig::default();
+        match session_desc.merge_from_json(&session_json) {
+            Ok(_) => info!(
+                "{} {}",
+                "Session extrapolated successfully.",
+                "Old session.json is stored as session_old.json"
+            ),
+            Err(e) => error!(
+                "{} {} {}",
+                "Error while extrapolating session.",
+                "Old session.json is stored as session_old.json.",
+                e
+            ),
+        }
+        // not essential, but useful to avoid duplicated errors
+        save_session(&session_desc, session_path).ok();
+
+        session_desc
     }
 
     // prefer settings()
@@ -145,11 +152,21 @@ impl ServerSessionManager {
             session_desc: &mut self.session_config,
             session_path: self.session_path.as_deref(),
             settings: &mut self.settings,
+            desktop_settings: &mut self.desktop_settings,
         }
     }
 
     pub fn settings(&self) -> &Settings {
         &self.settings
+    }
+
+    /// VR settings, or those settings with the desktop picture and audio overlaid.
+    pub fn streaming_settings(&self, desktop: bool) -> Settings {
+        if desktop {
+            balvr_session::overlay_desktop_settings(self.settings.clone(), &self.desktop_settings)
+        } else {
+            self.settings.clone()
+        }
     }
 
     // Note: "value" can be any session subtree, in json format.
@@ -177,6 +194,7 @@ impl ServerSessionManager {
         // session_json has been updated
         self.session_config = serde_json::from_value(session_json)?;
         self.settings = self.session_config.to_settings();
+        self.desktop_settings = self.session_config.to_desktop_settings();
 
         if let Some(session_path) = &self.session_path {
             save_session(&self.session_config, session_path)?;

@@ -2397,6 +2397,100 @@ pub struct Settings {
     pub extra: ExtraConfig,
 }
 
+/// Picture choices shared by every desktop panel. A panel can differ in size and codec.
+#[derive(SettingsSchema, Serialize, Deserialize, Clone)]
+pub struct DesktopPictureDefaults {
+    #[schema(strings(display_name = "Preferred FPS"))]
+    #[schema(gui(slider(min = 60.0, max = 240.0)), suffix = "Hz")]
+    pub preferred_fps: f32,
+
+    pub bitrate: BitrateConfig,
+
+    #[schema(flag = "stream-restart")]
+    pub encoder_config: EncoderConfig,
+
+    #[schema(strings(
+        help = "Brightness, contrast, saturation, gamma, sharpening, and the channel gains apply on the next frame. Turning color correction on or off rebuilds the composition pass."
+    ))]
+    #[schema(flag = "stream-restart")]
+    pub color_correction: Switch<ColorCorrectionConfig>,
+
+    #[schema(
+        strings(
+            display_name = "Maximum buffering",
+            help = "Increasing this value will help reduce stutter but it will increase latency"
+        ),
+        gui(slider(min = 1.0, max = 10.0, step = 0.1, logarithmic)),
+        suffix = " frames"
+    )]
+    pub max_buffering_frames: f32,
+
+    #[schema(gui(slider(min = 0.50, max = 0.99, step = 0.01)))]
+    pub buffering_history_weight: f32,
+
+    #[cfg_attr(not(target_os = "windows"), schema(flag = "hidden"))]
+    #[schema(strings(
+        display_name = "Graphics adapter",
+        help = "GPU that encodes the stream. On a PC with both an AMD and an NVIDIA card, pick the card the monitor is plugged into."
+    ))]
+    #[schema(flag = "stream-restart")]
+    pub adapter_index: u32,
+
+    #[schema(strings(
+        help = "Attempts to use a software decoder on the device. Slow, but may work around broken codecs."
+    ))]
+    pub force_software_decoder: bool,
+
+    pub mediacodec_extra_options: Vec<(String, MediacodecProperty)>,
+}
+
+/// Where a desktop panel's picture comes from. A window source can be added later.
+#[derive(SettingsSchema, Serialize, Deserialize, Clone)]
+#[schema(gui = "button_group")]
+pub enum DesktopSource {
+    #[schema(strings(display_name = "Monitor"))]
+    Monitor {
+        #[schema(strings(help = "0 is the first monitor DXGI lists."))]
+        #[schema(gui(slider(min = 0, max = 8, step = 1)))]
+        index: u32,
+    },
+}
+
+/// One desktop picture. The stream encodes the first panel. Later panels are other monitors or
+/// application windows, each with its own size and codec.
+#[derive(SettingsSchema, Serialize, Deserialize, Clone)]
+pub struct DesktopPanelSettings {
+    pub source: DesktopSource,
+
+    #[schema(strings(
+        help = "Encode size of this panel. The headset draws the picture into an eye buffer of this size, so a smaller size makes the panel softer."
+    ))]
+    #[schema(flag = "stream-restart")]
+    pub resolution: FrameSize,
+
+    #[schema(strings(
+        help = "HEVC may provide better visual fidelity at the cost of increased encoder latency."
+    ))]
+    #[schema(flag = "stream-restart")]
+    pub codec: CodecType,
+}
+
+/// Settings for a desktop session. VR keeps using `Settings`.
+#[derive(SettingsSchema, Serialize, Deserialize, Clone)]
+pub struct DesktopSettings {
+    #[schema(strings(display_name = "Picture"))]
+    pub picture: DesktopPictureDefaults,
+
+    pub audio: AudioConfig,
+
+    #[schema(strings(
+        display_name = "Panels",
+        help = "Each entry is one monitor. The stream captures the first entry, the primary monitor."
+    ))]
+    #[schema(flag = "fixed-list")]
+    pub panels: Vec<DesktopPanelSettings>,
+}
+
 pub fn session_settings_default() -> SettingsDefault {
     fn amf_toggle() -> AmfToggleDefault {
         AmfToggleDefault {
@@ -3208,4 +3302,70 @@ pub fn session_settings_default() -> SettingsDefault {
             },
         },
     }
+}
+
+fn desktop_panel_default(codec: CodecTypeDefault) -> DesktopPanelSettingsDefault {
+    DesktopPanelSettingsDefault {
+        source: DesktopSourceDefault {
+            Monitor: DesktopSourceMonitorDefault { index: 0 },
+            variant: DesktopSourceDefaultVariant::Monitor,
+        },
+        resolution: FrameSizeDefault {
+            variant: FrameSizeDefaultVariant::Absolute,
+            Scale: 1.0,
+            Absolute: FrameSizeAbsoluteDefault {
+                width: 2560,
+                height: OptionalDefault {
+                    set: true,
+                    content: 1440,
+                },
+            },
+        },
+        codec,
+    }
+}
+
+pub fn desktop_settings_default() -> DesktopSettingsDefault {
+    let vr = session_settings_default();
+    let panel = desktop_panel_default(vr.video.preferred_codec);
+    DesktopSettingsDefault {
+        picture: DesktopPictureDefaultsDefault {
+            preferred_fps: vr.video.preferred_fps,
+            bitrate: vr.video.bitrate,
+            encoder_config: vr.video.encoder_config,
+            color_correction: vr.video.color_correction,
+            max_buffering_frames: vr.video.max_buffering_frames,
+            buffering_history_weight: vr.video.buffering_history_weight,
+            adapter_index: vr.video.adapter_index,
+            force_software_decoder: vr.video.force_software_decoder,
+            mediacodec_extra_options: vr.video.mediacodec_extra_options,
+        },
+        audio: vr.audio,
+        panels: VectorDefault {
+            gui_collapsed: false,
+            element: panel.clone(),
+            content: vec![panel],
+        },
+    }
+}
+
+/// Desktop settings for a session file that predates them. Picture knobs the user already chose
+/// for VR carry over. The panel size stays the desktop default, 2560×1440, rather than the square
+/// VR eye.
+pub fn desktop_settings_from_vr(session: &SettingsDefault) -> DesktopSettingsDefault {
+    let mut desktop = desktop_settings_default();
+    desktop.picture.preferred_fps = session.video.preferred_fps;
+    desktop.picture.bitrate = session.video.bitrate.clone();
+    desktop.picture.encoder_config = session.video.encoder_config.clone();
+    desktop.picture.color_correction = session.video.color_correction.clone();
+    desktop.picture.max_buffering_frames = session.video.max_buffering_frames;
+    desktop.picture.buffering_history_weight = session.video.buffering_history_weight;
+    desktop.picture.adapter_index = session.video.adapter_index;
+    desktop.picture.force_software_decoder = session.video.force_software_decoder;
+    desktop.picture.mediacodec_extra_options = session.video.mediacodec_extra_options.clone();
+    desktop.audio = session.audio.clone();
+    if let Some(panel) = desktop.panels.content.first_mut() {
+        panel.codec = session.video.preferred_codec.clone();
+    }
+    desktop
 }

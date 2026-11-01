@@ -10,11 +10,42 @@ use crate::presets::PresetId;
 use gpui_kit::{
     AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Subscription, Window,
     assets::IconName,
-    component::{ActiveTheme, Icon, Sizable, button::Button, h_flex, v_flex},
+    component::{
+        ActiveTheme, Icon, Sizable,
+        button::Button,
+        h_flex,
+        tab::{Tab, TabBar},
+        v_flex,
+    },
     div,
     prelude::FluentBuilder,
     px,
 };
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTarget {
+    Vr,
+    Desktop,
+}
+
+impl SettingsTarget {
+    pub const ALL: [Self; 2] = [Self::Vr, Self::Desktop];
+
+    pub fn from_streamer(desktop_streamer: bool) -> Self {
+        if desktop_streamer {
+            Self::Desktop
+        } else {
+            Self::Vr
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Vr => "VR",
+            Self::Desktop => "Desktop",
+        }
+    }
+}
 
 /// Narrowest a column gets before the groups stack into one column
 const COLUMN_MIN_WIDTH: f32 = 360.;
@@ -28,9 +59,14 @@ struct PresetGroup {
 
 pub struct SettingsPage {
     session: Entity<SessionModel>,
+    target: SettingsTarget,
+    /// The user picked VR or Desktop. Until then the page follows whichever streamer is running.
+    target_pinned: bool,
     video: PresetGroup,
     audio: PresetGroup,
     input: PresetGroup,
+    desktop_picture: PresetGroup,
+    desktop_audio: PresetGroup,
     /// A setting that applies on SteamVR restart changed while the streamer runs
     restart_pending: bool,
     _subscriptions: Vec<Subscription>,
@@ -39,8 +75,12 @@ pub struct SettingsPage {
 impl SettingsPage {
     pub fn new(models: &Models, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut subscriptions = vec![cx.observe(&models.session, |this, session, cx| {
-            if session.read(cx).steamvr_restarting {
+            let session = session.read(cx);
+            if session.steamvr_restarting {
                 this.restart_pending = false;
+            }
+            if !this.target_pinned {
+                this.target = SettingsTarget::from_streamer(session.desktop_streamer);
             }
             cx.notify();
         })];
@@ -94,15 +134,45 @@ impl SettingsPage {
             IconName::Gamepad2,
             &[PresetId::HandTrackingInteraction, PresetId::EyeFaceTracking],
         );
+        let desktop_picture = group(
+            "Picture",
+            "Size, frame rate, and encoder for each desktop panel.",
+            IconName::Monitor,
+            &[
+                PresetId::DesktopResolution,
+                PresetId::DesktopFramerate,
+                PresetId::DesktopCodec,
+                PresetId::DesktopEncoder,
+            ],
+        );
+        let desktop_audio = group(
+            "Audio",
+            "Sound from the PC to the headset, and from the headset microphone to the PC.",
+            IconName::Volume2,
+            &[PresetId::DesktopGameAudio, PresetId::DesktopMicrophone],
+        );
 
         Self {
             session: models.session.clone(),
+            target: SettingsTarget::from_streamer(models.session.read(cx).desktop_streamer),
+            target_pinned: false,
             video,
             audio,
             input,
+            desktop_picture,
+            desktop_audio,
             restart_pending: false,
             _subscriptions: subscriptions,
         }
+    }
+
+    fn select_target(&mut self, target: SettingsTarget, cx: &mut Context<Self>) {
+        self.target_pinned = true;
+        if self.target == target {
+            return;
+        }
+        self.target = target;
+        cx.notify();
     }
 }
 
@@ -126,13 +196,28 @@ fn render_group(group: &PresetGroup, cx: &Context<SettingsPage>) -> impl IntoEle
 
 impl Render for SettingsPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let show_restart = self.restart_pending && self.session.read(cx).server_connected;
+        let show_restart = self.target == SettingsTarget::Vr
+            && self.restart_pending
+            && self.session.read(cx).server_connected;
+        let selected = SettingsTarget::ALL
+            .iter()
+            .position(|target| *target == self.target)
+            .unwrap_or(0);
 
         page(
             "settings-page",
             "Settings",
             Some("Changes are saved as soon as you pick them.".into()),
             cx,
+        )
+        .child(
+            TabBar::new("settings-target")
+                .segmented()
+                .selected_index(selected)
+                .children(SettingsTarget::ALL.map(|target| Tab::new().label(target.label())))
+                .on_click(cx.listener(|this, index: &usize, _, cx| {
+                    this.select_target(SettingsTarget::ALL[*index], cx)
+                })),
         )
         .when(show_restart, |this| {
             this.child(steamvr_restart_callout(
@@ -149,8 +234,8 @@ impl Render for SettingsPage {
                 cx,
             ))
         })
-        .child(
-            h_flex()
+        .child(match self.target {
+            SettingsTarget::Vr => h_flex()
                 .w_full()
                 .flex_wrap()
                 .items_start()
@@ -169,8 +254,29 @@ impl Render for SettingsPage {
                         .gap_5()
                         .child(render_group(&self.audio, cx))
                         .child(render_group(&self.input, cx)),
-                ),
-        )
+                )
+                .into_any_element(),
+            SettingsTarget::Desktop => h_flex()
+                .w_full()
+                .flex_wrap()
+                .items_start()
+                .gap_5()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w(px(COLUMN_MIN_WIDTH))
+                        .gap_5()
+                        .child(render_group(&self.desktop_picture, cx)),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w(px(COLUMN_MIN_WIDTH))
+                        .gap_5()
+                        .child(render_group(&self.desktop_audio, cx)),
+                )
+                .into_any_element(),
+        })
         .child(
             card(cx).child(
                 h_flex()

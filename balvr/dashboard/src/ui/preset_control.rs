@@ -22,6 +22,7 @@ use gpui_kit::{
     prelude::FluentBuilder,
     px,
 };
+use serde_json as json;
 use settings_schema::ChoiceControlType;
 
 /// A button row stays readable up to this many options...
@@ -35,6 +36,14 @@ const STREAM_RESTART_HELP: &str = "SteamVR stays open. The encoder is rebuilt, a
     reconnects if the picture format changes.";
 const CUSTOM_HELP: &str = "The current values match none of these options. They were set on the \
     Advanced page; picking an option here replaces them.";
+
+fn preset_json<'a>(preset: &Preset, session: &'a SessionModel) -> &'a json::Value {
+    if preset.id.desktop() {
+        &session.desktop_settings_json
+    } else {
+        &session.session_settings_json
+    }
+}
 
 /// Emitted after the user picks another option.
 pub struct PresetApplied {
@@ -63,8 +72,9 @@ impl PresetControl {
         let key = SharedString::from(format!("preset-{id:?}"));
 
         let session = models.session.read(cx);
-        let selected = preset.selected(&session.session_settings_json);
-        let enabled = !session.session_settings_json.is_null();
+        let json = preset_json(&preset, &session);
+        let selected = preset.selected(json);
+        let enabled = !json.is_null();
 
         let label_chars = preset
             .options
@@ -133,7 +143,8 @@ impl PresetControl {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let json = &session.read(cx).session_settings_json;
+        let session = session.read(cx);
+        let json = preset_json(&self.preset, &session);
         let selected = self.preset.selected(json);
         let enabled = !json.is_null();
         if selected == self.selected && enabled == self.enabled {

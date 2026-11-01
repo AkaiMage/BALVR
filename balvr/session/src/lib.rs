@@ -66,6 +66,10 @@ pub struct SessionConfig {
     #[serde(default)]
     pub wired_fallback_hostname: Option<String>,
     pub steamvr_hmd_init_config: SteamvrHmdInitConfig,
+    /// Picture and audio for the desktop streamer. Missing from older session files, which are
+    /// seeded from the VR picture knobs with a 2560×1440 panel.
+    #[serde(default = "settings::desktop_settings_default")]
+    pub desktop_settings: settings::DesktopSettingsDefault,
 }
 
 impl Default for SessionConfig {
@@ -88,6 +92,7 @@ impl Default for SessionConfig {
                 refresh_rate: 60,
                 refresh_rates: Vec::new(),
             },
+            desktop_settings: settings::desktop_settings_default(),
         }
     }
 }
@@ -103,7 +108,8 @@ impl SessionConfig {
     pub fn merge_from_json(&mut self, json_value: &json::Value) -> Result<()> {
         const SESSION_SETTINGS_STR: &str = "session_settings";
 
-        if let Ok(session_desc) = json::from_value(json_value.clone()) {
+        if let Ok(mut session_desc) = json::from_value::<SessionConfig>(json_value.clone()) {
+            session_desc.seed_desktop_settings(json_value);
             *self = session_desc;
             return Ok(());
         }
@@ -144,14 +150,23 @@ impl SessionConfig {
         {
             Ok(session_settings) => {
                 session_desc_mut.session_settings = session_settings;
+                session_desc_mut.seed_desktop_settings(json_value);
                 *self = session_desc_mut;
                 Ok(())
             }
             Err(e) => {
+                session_desc_mut.seed_desktop_settings(json_value);
                 *self = session_desc_mut;
 
                 bail!("Error while deserializing extrapolated session settings: {e}")
             }
+        }
+    }
+
+    /// Older session files have no `desktop_settings`. Fill them from the VR picture knobs.
+    pub fn seed_desktop_settings(&mut self, source: &json::Value) {
+        if source.get("desktop_settings").is_none() {
+            self.desktop_settings = settings::desktop_settings_from_vr(&self.session_settings);
         }
     }
 
@@ -166,6 +181,57 @@ impl SessionConfig {
         .map_err(|e| dbg!(e))
         .unwrap()
     }
+
+    pub fn to_desktop_settings(&self) -> DesktopSettings {
+        let json = json::to_value(&self.desktop_settings).unwrap();
+        let schema = DesktopSettings::schema(settings::desktop_settings_default());
+
+        json::from_value::<DesktopSettings>(json_session_settings_to_settings(&json, &schema))
+            .map_err(|e| dbg!(e))
+            .unwrap()
+    }
+
+    /// VR settings, or the same settings with the desktop picture and audio overlaid and the
+    /// VR-only picture switches turned off.
+    pub fn settings_for_stream(&self, desktop: bool) -> Settings {
+        let settings = self.to_settings();
+        if desktop {
+            overlay_desktop_settings(settings, &self.to_desktop_settings())
+        } else {
+            settings
+        }
+    }
+}
+
+/// Copy of `vr` whose picture and audio come from a desktop session. Foveation, passthrough, and
+/// the other VR-only picture switches are off. Headset, connection, and logging stay as in `vr`.
+pub fn overlay_desktop_settings(mut vr: Settings, desktop: &DesktopSettings) -> Settings {
+    let picture = &desktop.picture;
+    vr.video.preferred_fps = picture.preferred_fps;
+    vr.video.bitrate = picture.bitrate.clone();
+    vr.video.encoder_config = picture.encoder_config.clone();
+    vr.video.color_correction = picture.color_correction;
+    vr.video.max_buffering_frames = picture.max_buffering_frames;
+    vr.video.buffering_history_weight = picture.buffering_history_weight;
+    vr.video.adapter_index = picture.adapter_index;
+    vr.video.force_software_decoder = picture.force_software_decoder;
+    vr.video.mediacodec_extra_options = picture.mediacodec_extra_options.clone();
+    vr.audio = desktop.audio.clone();
+
+    if let Some(panel) = desktop.panels.first() {
+        vr.video.transcoding_view_resolution = panel.resolution.clone();
+        vr.video.emulated_headset_view_resolution = panel.resolution.clone();
+        vr.video.preferred_codec = panel.codec;
+    }
+
+    vr.video.foveated_encoding = settings_schema::Switch::Disabled;
+    vr.video.foveal_chroma_inset = settings_schema::Switch::Disabled;
+    vr.video.passthrough = settings_schema::Switch::Disabled;
+    vr.video.clientside_foveation = settings_schema::Switch::Disabled;
+    vr.video.clientside_post_processing = settings_schema::Switch::Disabled;
+    vr.video.upscaling = settings_schema::Switch::Disabled;
+    vr.video.chroma_420_preview = false;
+    vr
 }
 
 // Current data extrapolation strategy: match both field name and value type exactly.
@@ -609,5 +675,35 @@ mod tests {
 
         assert_eq!(settings.video.preferred_fps, 60.0);
         assert!(settings.headset.controllers.as_option().is_none());
+
+        let desktop = session.to_desktop_settings();
+        assert_eq!(desktop.picture.preferred_fps, 60.0);
+        match &desktop.panels[0].resolution {
+            FrameSize::Absolute { width, height } => {
+                assert_eq!(*width, 2560);
+                assert_eq!(*height, Some(1440));
+            }
+            FrameSize::Scale(_) => panic!("desktop panel resolution should be absolute"),
+        }
+    }
+
+    #[test]
+    fn desktop_stream_turns_off_vr_picture_features() {
+        let session = SessionConfig::default();
+        let desktop = session.settings_for_stream(true);
+        assert!(desktop.video.foveated_encoding.as_option().is_none());
+        assert!(desktop.video.foveal_chroma_inset.as_option().is_none());
+        assert!(desktop.video.passthrough.as_option().is_none());
+        assert!(desktop.video.clientside_foveation.as_option().is_none());
+        match desktop.video.transcoding_view_resolution {
+            FrameSize::Absolute { width, height } => {
+                assert_eq!(width, 2560);
+                assert_eq!(height, Some(1440));
+            }
+            FrameSize::Scale(_) => panic!("desktop panel resolution should be absolute"),
+        }
+
+        let vr = session.settings_for_stream(false);
+        assert!(vr.video.foveated_encoding.enabled());
     }
 }

@@ -149,7 +149,11 @@ impl StreamConfigPacket {
     pub fn to_stream_config(self) -> Result<ClientStreamConfig> {
         let mut session_config = SessionConfig::default();
         session_config.merge_from_json(&json::from_str(&self.session)?)?;
-        let settings = session_config.to_settings();
+        let desktop = self
+            .negotiated
+            .ext()
+            .is_ok_and(|ext| ext.desktop_panel);
+        let settings = session_config.settings_for_stream(desktop);
 
         Ok(ClientStreamConfig {
             server_version: session_config.server_version,

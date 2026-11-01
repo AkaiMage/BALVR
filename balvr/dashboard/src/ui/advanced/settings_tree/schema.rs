@@ -46,6 +46,8 @@ pub enum NodeKind {
     Vector {
         default_element: SchemaNode,
         default: Vec<json::Value>,
+        /// The list stays at its saved length. Add, remove, and reorder stay hidden.
+        fixed: bool,
     },
     Dictionary {
         default_key: String,
@@ -258,6 +260,7 @@ impl Node {
             } => NodeKind::Vector {
                 default_element: *default_element,
                 default,
+                fixed: false,
             },
             SchemaNode::Dictionary {
                 default_key,
@@ -318,6 +321,11 @@ impl Entry {
             && let NodeKind::Number(spec) = &mut node.kind
         {
             spec.live_preview = true;
+        }
+        if entry.flags.contains("fixed-list")
+            && let NodeKind::Vector { fixed, .. } = &mut node.kind
+        {
+            *fixed = true;
         }
 
         let mut haystack = format!(

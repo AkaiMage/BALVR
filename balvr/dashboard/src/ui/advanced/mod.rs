@@ -6,12 +6,12 @@ mod installation;
 mod logs;
 mod settings_tree;
 
-use super::models::Models;
+use super::{models::Models, settings::SettingsTarget};
 use gpui_kit::{
     AnyElement, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement, Render,
     Styled, Window,
     component::{
-        ActiveTheme,
+        ActiveTheme, Sizable,
         tab::{Tab, TabBar},
         v_flex,
     },
@@ -47,19 +47,27 @@ impl AdvancedTab {
 pub struct AdvancedPage {
     models: Models,
     tab: AdvancedTab,
+    settings_target: SettingsTarget,
+    /// The user picked VR or Desktop. Until then All settings follows whichever streamer is running.
+    settings_target_pinned: bool,
     // Tabs are created when first shown and kept alive, so they keep their state
-    settings_tree: Option<Entity<settings_tree::SettingsTree>>,
+    vr_settings: Option<Entity<settings_tree::SettingsTree>>,
+    desktop_settings: Option<Entity<settings_tree::SettingsTree>>,
     logs: Option<Entity<logs::LogsTab>>,
     installation: Option<Entity<installation::InstallationTab>>,
     debug: Option<Entity<debug::DebugTab>>,
 }
 
 impl AdvancedPage {
-    pub fn new(models: &Models, _: &mut Window, _: &mut Context<Self>) -> Self {
+    pub fn new(models: &Models, _: &mut Window, cx: &mut Context<Self>) -> Self {
+        let desktop = models.session.read(cx).desktop_streamer;
         Self {
             models: models.clone(),
             tab: AdvancedTab::Settings,
-            settings_tree: None,
+            settings_target: SettingsTarget::from_streamer(desktop),
+            settings_target_pinned: false,
+            vr_settings: None,
+            desktop_settings: None,
             logs: None,
             installation: None,
             debug: None,
@@ -79,16 +87,75 @@ impl AdvancedPage {
         cx.notify();
     }
 
+    fn settings_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if !self.settings_target_pinned {
+            let desktop = self.models.session.read(cx).desktop_streamer;
+            self.settings_target = SettingsTarget::from_streamer(desktop);
+        }
+        let models = &self.models;
+        let selected = SettingsTarget::ALL
+            .iter()
+            .position(|target| *target == self.settings_target)
+            .unwrap_or(0);
+        let tree = match self.settings_target {
+            SettingsTarget::Vr => self
+                .vr_settings
+                .get_or_insert_with(|| {
+                    cx.new(|cx| {
+                        settings_tree::SettingsTree::new(
+                            models,
+                            settings_tree::SettingsRoot::Vr,
+                            window,
+                            cx,
+                        )
+                    })
+                })
+                .clone(),
+            SettingsTarget::Desktop => self
+                .desktop_settings
+                .get_or_insert_with(|| {
+                    cx.new(|cx| {
+                        settings_tree::SettingsTree::new(
+                            models,
+                            settings_tree::SettingsRoot::Desktop,
+                            window,
+                            cx,
+                        )
+                    })
+                })
+                .clone(),
+        };
+
+        v_flex()
+            .size_full()
+            .gap_3()
+            .child(
+                div().flex_none().px_8().pt_4().child(
+                    TabBar::new("advanced-settings-target")
+                        .segmented()
+                        .small()
+                        .selected_index(selected)
+                        .children(
+                            SettingsTarget::ALL.map(|target| Tab::new().label(target.label())),
+                        )
+                        .on_click(cx.listener(|this, index: &usize, _, cx| {
+                            this.settings_target_pinned = true;
+                            this.settings_target = SettingsTarget::ALL[*index];
+                            cx.notify();
+                        })),
+                ),
+            )
+            .child(div().flex_1().min_h_0().child(tree))
+            .into_any_element()
+    }
+
     fn tab_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.tab == AdvancedTab::Settings {
+            return self.settings_view(window, cx);
+        }
         let models = &self.models;
         match self.tab {
-            AdvancedTab::Settings => self
-                .settings_tree
-                .get_or_insert_with(|| {
-                    cx.new(|cx| settings_tree::SettingsTree::new(models, window, cx))
-                })
-                .clone()
-                .into_any_element(),
+            AdvancedTab::Settings => unreachable!(),
             AdvancedTab::Logs => self
                 .logs
                 .get_or_insert_with(|| cx.new(|cx| logs::LogsTab::new(models, window, cx)))
