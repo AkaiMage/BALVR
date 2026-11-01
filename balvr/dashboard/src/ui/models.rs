@@ -4,7 +4,9 @@
 
 use crate::data_sources::{DataSources, PolledEvent, ServerRequest};
 use balvr_common::{ConnectionState, LogEntry};
-use balvr_events::{DeviceStatus, Event, EventType, GraphStatistics, StatisticsSummary, StreamInfo};
+use balvr_events::{
+    DeviceStatus, Event, EventType, GraphStatistics, StatisticsSummary, StreamInfo,
+};
 use balvr_packets::PathValuePair;
 use balvr_session::{RawEventsConfig, SessionConfig, Settings};
 use gpui_kit::{App, AppContext, Context, Entity, EventEmitter, Global};
@@ -40,9 +42,11 @@ pub struct Models {
 }
 
 pub struct SessionModel {
-    /// Whether a streamer (SteamVR driver or OpenXR compositor) answers. While it doesn't, the
-    /// dashboard edits session.json directly.
+    /// Whether a streamer (SteamVR driver, OpenXR compositor, or desktop streamer) answers.
+    /// While it doesn't, the dashboard edits session.json directly.
     pub server_connected: bool,
+    /// The answering process is the desktop streamer, so SteamVR is not the session owner.
+    pub desktop_streamer: bool,
     pub session: Option<SessionConfig>,
     /// `session.to_settings()`, the resolved settings
     pub settings: Option<Settings>,
@@ -139,6 +143,7 @@ impl Models {
         Self {
             session: cx.new(|_| SessionModel {
                 server_connected: false,
+                desktop_streamer: false,
                 session: None,
                 settings: None,
                 session_settings_json: json::Value::Null,
@@ -167,6 +172,7 @@ impl Models {
             events.push(event);
         }
         let server_connected = cx.global::<Backend>().0.server_connected();
+        let desktop_streamer = server_connected && cx.global::<Backend>().0.desktop_streamer();
 
         let mut session_changed = false;
         let mut live_changed = false;
@@ -174,8 +180,11 @@ impl Models {
         let mut first_session = false;
 
         self.session.update(cx, |model, cx| {
-            if model.server_connected != server_connected {
+            if model.server_connected != server_connected
+                || model.desktop_streamer != desktop_streamer
+            {
                 model.server_connected = server_connected;
+                model.desktop_streamer = desktop_streamer;
                 session_changed = true;
                 if !server_connected {
                     model.adb_download_progress = None;

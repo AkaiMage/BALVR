@@ -50,7 +50,7 @@ use std::{
     io::Write,
     sync::{
         Arc, LazyLock, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc::{self, SyncSender, TrySendError},
     },
     thread::{self, JoinHandle},
@@ -213,6 +213,34 @@ pub fn notify_restart_driver() {
         balvr_events::send_event(EventType::ServerRequestsSelfRestart);
     } else {
         error!("Cannot restart SteamVR. No dashboard process found on local device.");
+    }
+}
+
+/// Which process owns the headset socket. The SteamVR driver is the default. The desktop
+/// streamer sets this before it accepts a client, so a resolution change is applied on that
+/// connection instead of asking the dashboard to restart SteamVR.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StreamerKind {
+    SteamVr,
+    Desktop,
+}
+
+static STREAMER_KIND: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_streamer_kind(kind: StreamerKind) {
+    STREAMER_KIND.store(
+        match kind {
+            StreamerKind::SteamVr => 0,
+            StreamerKind::Desktop => 1,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+pub fn streamer_kind() -> StreamerKind {
+    match STREAMER_KIND.load(Ordering::Relaxed) {
+        1 => StreamerKind::Desktop,
+        _ => StreamerKind::SteamVr,
     }
 }
 

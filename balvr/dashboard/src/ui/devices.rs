@@ -154,8 +154,9 @@ fn streamer_stopped_banner(cx: &App) -> impl IntoElement {
                         .text_sm()
                         .text_color(theme.muted_foreground)
                         .child(if cfg!(windows) {
-                            "Launch BALVR OpenXR for OpenXR games, or SteamVR for SteamVR games. \
-                             Devices are discovered after one of them is running."
+                            "Start Desktop to stream this PC's screen, Launch BALVR OpenXR for \
+                             OpenXR games, or SteamVR for SteamVR games. Devices are discovered \
+                             after one of them is running."
                         } else {
                             "BALVR requires running SteamVR. \
                              Devices will not be discovered or connected."
@@ -172,6 +173,19 @@ fn streamer_stopped_banner(cx: &App) -> impl IntoElement {
                 .gap_2()
                 .when(cfg!(windows), |this| {
                     this.child(
+                        Button::new("devices-start-desktop")
+                            .label("Start Desktop")
+                            .outline()
+                            .small()
+                            .on_click(|_, _, cx| {
+                                cx.background_executor()
+                                    .spawn(async {
+                                        crate::desktop::launch(&crate::get_filesystem_layout())
+                                    })
+                                    .detach()
+                            }),
+                    )
+                    .child(
                         Button::new("devices-launch-openxr")
                             .label("Launch BALVR OpenXR")
                             .outline()

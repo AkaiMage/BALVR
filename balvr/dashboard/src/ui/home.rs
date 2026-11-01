@@ -175,6 +175,7 @@ impl HomePage {
         hostname: &str,
         client: &ClientConnectionConfig,
         server_connected: bool,
+        desktop_streamer: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme();
@@ -264,10 +265,18 @@ impl HomePage {
                         .child(caption(address, cx).truncate())
                         .when(!server_connected, |this| {
                             this.child(caption(
-                                "The streamer is not running. Launch SteamVR from the sidebar \
-                                 to stream.",
+                                if cfg!(windows) {
+                                    "The streamer is not running. Launch SteamVR or Start Desktop \
+                                     from the sidebar to stream."
+                                } else {
+                                    "The streamer is not running. Launch SteamVR from the sidebar \
+                                     to stream."
+                                },
                                 cx,
                             ))
+                        })
+                        .when(desktop_streamer, |this| {
+                            this.child(caption("Streaming this PC's desktop.", cx))
                         }),
                 )
                 .when_some(self.device_status.hmd_battery, |this, battery| {
@@ -411,6 +420,7 @@ impl Render for HomePage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let session_model = self.session.read(cx);
         let server_connected = session_model.server_connected;
+        let desktop_streamer = session_model.desktop_streamer;
         let quick_settings = self.render_quick_settings(server_connected, cx);
         let session_model = self.session.read(cx);
 
@@ -451,7 +461,7 @@ impl Render for HomePage {
 
         let pico = is_pico(&client.display_name);
         let streaming = Link::of(client) == Link::Streaming;
-        let hero = self.render_hero(hostname, client, server_connected, cx);
+        let hero = self.render_hero(hostname, client, server_connected, desktop_streamer, cx);
 
         body.child(hero).child(
             h_flex()

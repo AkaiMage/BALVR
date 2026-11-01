@@ -6,7 +6,7 @@ use balvr_session::CodecType;
 use std::{
     collections::VecDeque,
     ffi::{CStr, c_char},
-    sync::LazyLock,
+    sync::{Arc, LazyLock},
     time::Duration,
 };
 
@@ -30,6 +30,34 @@ static EYE_TRACKED_CENTERS: LazyLock<
 > = LazyLock::new(|| balvr_common::parking_lot::Mutex::new(VecDeque::new()));
 
 static SHADERS_READY: std::sync::Once = std::sync::Once::new();
+
+/// One encoded picture, already matched to a head pose. The desktop streamer takes these
+/// directly. The OpenXR compositor leaves the sink unset and hands them to the SteamVR driver.
+pub struct EncodedFrame {
+    pub timestamp_ns: u64,
+    pub is_idr: bool,
+    pub is_frame_complete: bool,
+    pub eye_index: u8,
+    pub views: [ViewParams; 2],
+    pub centers: Option<[[f32; 2]; 2]>,
+    pub nal: Vec<u8>,
+}
+
+pub trait VideoOutput: Send + Sync {
+    fn video(&self, frame: EncodedFrame);
+    fn config_nals(&self, codec: CodecType, nal: &[u8]);
+}
+
+static VIDEO_OUTPUT: LazyLock<balvr_common::parking_lot::Mutex<Option<Arc<dyn VideoOutput>>>> =
+    LazyLock::new(|| balvr_common::parking_lot::Mutex::new(None));
+
+pub fn set_video_output(output: Option<Arc<dyn VideoOutput>>) {
+    *VIDEO_OUTPUT.lock() = output;
+}
+
+fn video_output() -> Option<Arc<dyn VideoOutput>> {
+    VIDEO_OUTPUT.lock().clone()
+}
 
 static FRAME_RENDER_VS_CSO: &[u8] =
     include_bytes!("../../server_openvr/cpp/platform/win32/FrameRenderVS.cso");
@@ -124,6 +152,11 @@ unsafe extern "C" {
         presentation_time: u64,
         target_timestamp_ns: u64,
     ) -> bool;
+    fn balvr_desktop_submit_frame(presentation_time: u64, target_timestamp_ns: u64) -> bool;
+}
+
+pub fn submit_desktop_frame(timestamp_ns: u64) -> bool {
+    unsafe { balvr_desktop_submit_frame(timestamp_ns, timestamp_ns) }
 }
 
 pub fn prepare_device(settings: &bindings::Settings) -> Option<u64> {
@@ -249,6 +282,10 @@ extern "C" fn SetVideoConfigNals(buffer_ptr: *const u8, len: i32, codec: i32) {
         CodecType::Pyrowave => 3,
         CodecType::AV1 => 2,
     };
+    if let Some(output) = video_output() {
+        output.config_nals(codec, buffer);
+        return;
+    }
     crate::session_link::config_nals(codec_id, buffer);
 }
 
@@ -271,7 +308,8 @@ extern "C" fn VideoSend(
         .find_map(|(ts, pose)| (*ts == timestamp).then_some(*pose))
         .or_else(|| queue.back().map(|(_, pose)| *pose));
     drop(queue);
-    let Some(head_pose) = head_pose else {
+    let output = video_output();
+    let Some(head_pose) = head_pose.or(output.is_some().then_some(Pose::IDENTITY)) else {
         eprintln!("BALVR OpenXR: dropping encoded frame without a pose");
         return;
     };
@@ -296,6 +334,18 @@ extern "C" fn VideoSend(
     } else {
         unsafe { std::slice::from_raw_parts(buffer_ptr, len as usize) }
     };
+    if let Some(output) = output {
+        output.video(EncodedFrame {
+            timestamp_ns,
+            is_idr,
+            is_frame_complete,
+            eye_index,
+            views: global_view_params,
+            centers,
+            nal: buffer.to_vec(),
+        });
+        return;
+    }
     if !crate::session_link::send_video(
         timestamp_ns,
         is_idr,
@@ -403,7 +453,13 @@ fn negotiated_refresh_hz(requested: f32) -> f32 {
 
 #[unsafe(no_mangle)]
 extern "C" fn GetDynamicEncoderParams() -> bindings::FfiDynamicEncoderParams {
-    let queried = crate::session_link::encoder_params();
+    // The desktop streamer has no driver pipe. Asking it blocks for the connect timeout on
+    // every frame, so the session bitrate is used directly.
+    let queried = if video_output().is_some() {
+        None
+    } else {
+        crate::session_link::encoder_params()
+    };
     let resolved = queried.unwrap_or_else(|| {
         let cached = DYNAMIC_PARAMS.lock().resolved;
         if cached.0 > 0 {

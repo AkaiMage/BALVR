@@ -285,7 +285,10 @@ impl Shell {
     }
 
     fn render_steamvr_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let connected = self.models.session.read(cx).server_connected;
+        let (connected, desktop) = {
+            let session = self.models.session.read(cx);
+            (session.server_connected, session.desktop_streamer)
+        };
         let theme = cx.theme();
 
         v_flex()
@@ -305,13 +308,23 @@ impl Shell {
                     } else {
                         theme.muted_foreground
                     }))
-                    .child(if connected {
+                    .child(if desktop {
+                        "Desktop streamer running"
+                    } else if connected {
                         "Streamer running"
                     } else {
                         "Streamer stopped"
                     }),
             )
-            .child(if connected {
+            .child(if desktop {
+                Button::new("stop-desktop")
+                    .label("Stop Desktop")
+                    .small()
+                    .w_full()
+                    .on_click(|_, _, cx| {
+                        models::request(cx, ServerRequest::ShutdownSteamvr);
+                    })
+            } else if connected {
                 Button::new("restart-steamvr")
                     .label("Restart SteamVR")
                     .small()
@@ -334,6 +347,22 @@ impl Shell {
                             })
                             .detach()
                     })
+            })
+            .when(!connected && cfg!(windows), |this| {
+                this.child(
+                    Button::new("start-desktop")
+                        .label("Start Desktop")
+                        .outline()
+                        .small()
+                        .w_full()
+                        .on_click(|_, _, cx| {
+                            cx.background_executor()
+                                .spawn(async {
+                                    crate::desktop::launch(&crate::get_filesystem_layout())
+                                })
+                                .detach()
+                        }),
+                )
             })
             .when(cfg!(windows), |this| {
                 this.child(

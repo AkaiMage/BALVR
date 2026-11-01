@@ -1862,6 +1862,13 @@ fn connection_pipeline(
         }
         _ => None,
     };
+    // The desktop encoder does not build the inset. A client told to wait for one would hold
+    // every frame.
+    let foveal_inset_size = if crate::streamer_kind() == crate::StreamerKind::Desktop {
+        None
+    } else {
+        foveal_inset_size
+    };
 
     let encoder_profile = if initial_settings.video.encoder_config.h264_profile == H264Profile::High
     {
@@ -2000,13 +2007,17 @@ fn connection_pipeline(
         session.stream_settings_hash = new_stream_hash;
         session.bitstream_contract_hash = new_contract_hash;
 
-        balvr_sockets::send_restart_signal(socket, stream_config_packet)?;
+        // SteamVR reads the new eye size from the session the next time the driver loads.
+        // The desktop streamer applies it on this connection and keeps listening.
+        if crate::streamer_kind() != crate::StreamerKind::Desktop {
+            balvr_sockets::send_restart_signal(socket, stream_config_packet)?;
 
-        crate::notify_restart_driver();
+            crate::notify_restart_driver();
 
-        *lifecycle_state.write() = LifecycleState::ShuttingDown;
+            *lifecycle_state.write() = LifecycleState::ShuttingDown;
 
-        return Ok(());
+            return Ok(());
+        }
     }
 
     // Encoder and picture settings are applied by rebuilding the encoder on this connection.

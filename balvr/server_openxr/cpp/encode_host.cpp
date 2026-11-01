@@ -7,6 +7,7 @@
 #include <d3d11_1.h>
 #include <d3dcompiler.h>
 #include <dxgi.h>
+#include <dxgi1_2.h>
 #include <map>
 #include <memory>
 #include <stdio.h>
@@ -402,6 +403,194 @@ extern "C" bool balvr_openxr_encoder_init(const Settings* settings, uint64_t* ou
     return true;
 }
 
+static IDXGIOutputDuplication* g_duplication = nullptr;
+static ID3D11Texture2D* g_desktop_copy = nullptr;
+
+static void release_desktop() {
+    if (g_desktop_copy) {
+        g_desktop_copy->Release();
+        g_desktop_copy = nullptr;
+    }
+    if (g_duplication) {
+        g_duplication->Release();
+        g_duplication = nullptr;
+    }
+}
+
+// DXGI desktop duplication has to run on the encoder's device, and that device must have been
+// created with D3D11_CREATE_DEVICE_BGRA_SUPPORT. One output on the adapter is enough: the first
+// that accepts DuplicateOutput.
+static bool ensure_duplication() {
+    if (g_duplication) {
+        return true;
+    }
+    if (!g_d3d || !g_d3d->GetDevice()) {
+        return false;
+    }
+    ID3D11Device* device = g_d3d->GetDevice();
+    IDXGIDevice* dxgi_device = nullptr;
+    if (FAILED(device->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgi_device)) || !dxgi_device) {
+        return false;
+    }
+    IDXGIAdapter* adapter = nullptr;
+    HRESULT hr = dxgi_device->GetAdapter(&adapter);
+    dxgi_device->Release();
+    if (FAILED(hr) || !adapter) {
+        return false;
+    }
+    bool ok = false;
+    for (UINT index = 0;; ++index) {
+        IDXGIOutput* output = nullptr;
+        hr = adapter->EnumOutputs(index, &output);
+        if (hr == DXGI_ERROR_NOT_FOUND) {
+            break;
+        }
+        if (FAILED(hr) || !output) {
+            continue;
+        }
+        IDXGIOutput1* output1 = nullptr;
+        hr = output->QueryInterface(__uuidof(IDXGIOutput1), (void**)&output1);
+        output->Release();
+        if (FAILED(hr) || !output1) {
+            continue;
+        }
+        IDXGIOutputDuplication* duplication = nullptr;
+        hr = output1->DuplicateOutput(device, &duplication);
+        output1->Release();
+        if (SUCCEEDED(hr) && duplication) {
+            g_duplication = duplication;
+            ok = true;
+            fprintf(stderr, "BALVR desktop: duplicating output %u\n", index);
+            break;
+        }
+    }
+    adapter->Release();
+    if (!ok) {
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            fprintf(stderr, "BALVR desktop: no output could be duplicated (%#x)\n", (unsigned)hr);
+        }
+    }
+    return ok;
+}
+
+static bool submit_desktop_texture(
+    ID3D11Texture2D* texture,
+    uint64_t presentation_time,
+    uint64_t target_timestamp_ns
+) {
+    if (!g_encoder->TryWaitForEncode()) {
+        return true;
+    }
+    // Same full-frame stretch the OpenXR path uses, so each eye is the desktop picture.
+    FfiFov full_fov{ -1.f, 1.f, 1.f, -1.f };
+    g_encoder->SetViewParams(
+        fov_to_tangents(full_fov),
+        eye_matrix(0.f),
+        fov_to_tangents(full_fov),
+        eye_matrix(0.f)
+    );
+    ID3D11Texture2D* textures[1][2] = { { texture, texture } };
+    vr::VRTextureBounds_t bounds[1][2] = {};
+    bounds[0][0] = { 0.f, 0.f, 1.f, 1.f };
+    bounds[0][1] = { 0.f, 0.f, 1.f, 1.f };
+    vr::HmdMatrix34_t poses[1] = {};
+    poses[0].m[0][0] = 1.f;
+    poses[0].m[1][1] = 1.f;
+    poses[0].m[2][2] = 1.f;
+    bool ok = false;
+    try {
+        ok = g_encoder->CopyToStaging(
+            textures, bounds, poses, 1, false, presentation_time, target_timestamp_ns, "", ""
+        );
+        if (ok) {
+            g_encoder->NewFrameReady();
+        }
+    } catch (const std::exception& error) {
+        fprintf(stderr, "BALVR desktop: submit threw: %s\n", error.what());
+        ok = false;
+    } catch (...) {
+        fprintf(stderr, "BALVR desktop: submit threw\n");
+        ok = false;
+    }
+    if (!ok) {
+        g_encoder->SignalEncodeFinished();
+    }
+    return ok;
+}
+
+extern "C" bool balvr_desktop_submit_frame(
+    uint64_t presentation_time,
+    uint64_t target_timestamp_ns
+) {
+    if (!g_d3d || !g_encoder) {
+        return false;
+    }
+    if (!ensure_duplication()) {
+        return false;
+    }
+    DXGI_OUTDUPL_FRAME_INFO info{};
+    IDXGIResource* resource = nullptr;
+    HRESULT hr = g_duplication->AcquireNextFrame(0, &info, &resource);
+    if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+        if (g_desktop_copy) {
+            return submit_desktop_texture(g_desktop_copy, presentation_time, target_timestamp_ns);
+        }
+        return true;
+    }
+    if (FAILED(hr)) {
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            fprintf(stderr, "BALVR desktop: AcquireNextFrame %#x\n", (unsigned)hr);
+        }
+        release_desktop();
+        return false;
+    }
+    ID3D11Texture2D* src = nullptr;
+    hr = resource->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&src);
+    resource->Release();
+    if (FAILED(hr) || !src) {
+        g_duplication->ReleaseFrame();
+        return false;
+    }
+    D3D11_TEXTURE2D_DESC desc{};
+    src->GetDesc(&desc);
+    bool recreate = g_desktop_copy == nullptr;
+    if (g_desktop_copy) {
+        D3D11_TEXTURE2D_DESC have{};
+        g_desktop_copy->GetDesc(&have);
+        recreate = have.Width != desc.Width || have.Height != desc.Height || have.Format != desc.Format;
+    }
+    if (recreate) {
+        if (g_desktop_copy) {
+            g_desktop_copy->Release();
+            g_desktop_copy = nullptr;
+        }
+        D3D11_TEXTURE2D_DESC copy = desc;
+        copy.MiscFlags = 0;
+        copy.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        copy.CPUAccessFlags = 0;
+        copy.Usage = D3D11_USAGE_DEFAULT;
+        copy.MipLevels = 1;
+        copy.ArraySize = 1;
+        copy.SampleDesc.Count = 1;
+        copy.SampleDesc.Quality = 0;
+        if (FAILED(g_d3d->GetDevice()->CreateTexture2D(&copy, nullptr, &g_desktop_copy))) {
+            fprintf(stderr, "BALVR desktop: copy texture failed\n");
+            src->Release();
+            g_duplication->ReleaseFrame();
+            return false;
+        }
+        fprintf(stderr, "BALVR desktop: %ux%u format %u\n", desc.Width, desc.Height, desc.Format);
+    }
+    g_d3d->GetContext()->CopySubresourceRegion(g_desktop_copy, 0, 0, 0, 0, src, 0, nullptr);
+    src->Release();
+    g_duplication->ReleaseFrame();
+    return submit_desktop_texture(g_desktop_copy, presentation_time, target_timestamp_ns);
+}
+
 extern "C" void balvr_openxr_encoder_shutdown() {
     if (g_encoder) {
         g_encoder->Stop();
@@ -409,6 +598,7 @@ extern "C" void balvr_openxr_encoder_shutdown() {
     }
     g_opened.clear();
     release_flat();
+    release_desktop();
     g_d3d.reset();
 }
 

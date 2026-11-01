@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod data_sources;
+mod desktop;
 #[cfg(target_os = "linux")]
 mod linux_checks;
 mod logging_backend;

@@ -120,6 +120,8 @@ pub struct DataSources {
     requests_sender: mpsc::Sender<ServerRequest>,
     events_receiver: mpsc::Receiver<PolledEvent>,
     server_connected: Arc<RelaxedAtomic>,
+    /// The connected streamer is `balvr_desktop_streamer` rather than the SteamVR driver.
+    desktop_streamer: Arc<RelaxedAtomic>,
     version_check_thread: Option<JoinHandle<Option<()>>>,
     requests_thread: Option<JoinHandle<()>>,
     events_thread: Option<JoinHandle<()>>,
@@ -137,6 +139,7 @@ impl DataSources {
         let running = Arc::new(RelaxedAtomic::new(true));
         let (requests_sender, requests_receiver) = mpsc::channel();
         let server_connected = Arc::new(RelaxedAtomic::new(false));
+        let desktop_streamer = Arc::new(RelaxedAtomic::new(false));
 
         let session_manager = get_local_session_source();
         let port = session_manager.settings().connection.web_server_port;
@@ -359,7 +362,9 @@ impl DataSources {
                                 ServerRequest::AddFirewallRules => post("firewall-rules/add"),
                                 ServerRequest::RemoveFirewallRules => post("firewall-rules/remove"),
                                 ServerRequest::GetDriverList => get("drivers"),
-                                ServerRequest::RegisterBalvrDriver => post("drivers/register-balvr"),
+                                ServerRequest::RegisterBalvrDriver => {
+                                    post("drivers/register-balvr")
+                                }
                                 ServerRequest::UnregisterDriver(path) => {
                                     post_body(&rq, &base_uri, "drivers/unregister", Some(path))
                                 }
@@ -448,6 +453,8 @@ impl DataSources {
             let running = Arc::clone(&running);
             let session_source = Arc::clone(&session_source);
             let server_connected = Arc::clone(&server_connected);
+            let desktop_streamer = Arc::clone(&desktop_streamer);
+            let waker = Arc::clone(&waker);
             move || {
                 const PING_INTERVAL: Duration = Duration::from_secs(1);
                 let mut deadline = Instant::now();
@@ -499,8 +506,28 @@ impl DataSources {
                         }
                     }
 
+                    let desktop = if connected {
+                        request_agent
+                            .get(format!("http://127.0.0.1:{port}/api/streamer"))
+                            .header("X-BALVR", "true")
+                            .call()
+                            .ok()
+                            .and_then(|response| response.into_body().read_to_string().ok())
+                            .is_some_and(|body| body.trim() == "desktop")
+                    } else {
+                        false
+                    };
+
+                    let mut changed = false;
                     if server_connected.value() != connected {
                         server_connected.set(connected);
+                        changed = true;
+                    }
+                    if desktop_streamer.value() != desktop {
+                        desktop_streamer.set(desktop);
+                        changed = true;
+                    }
+                    if changed {
                         waker();
                     }
 
@@ -520,6 +547,7 @@ impl DataSources {
             requests_sender,
             events_receiver,
             server_connected,
+            desktop_streamer,
             running,
             version_check_thread: Some(version_check_thread),
             requests_thread: Some(requests_thread),
@@ -538,6 +566,10 @@ impl DataSources {
 
     pub fn server_connected(&self) -> bool {
         self.server_connected.value()
+    }
+
+    pub fn desktop_streamer(&self) -> bool {
+        self.desktop_streamer.value()
     }
 }
 

@@ -190,7 +190,18 @@ pub fn build_streamer(
                 .join(afs::exec_fname("balvr_xr_compositor")),
         )
         .unwrap();
-        for pdb in ["balvr_xr_runtime.pdb", "balvr_xr_compositor.pdb"] {
+        sh.copy_file(
+            artifacts_dir.join(afs::exec_fname("balvr_desktop_streamer")),
+            build_layout
+                .executables_dir
+                .join(afs::exec_fname("balvr_desktop_streamer")),
+        )
+        .unwrap();
+        for pdb in [
+            "balvr_xr_runtime.pdb",
+            "balvr_xr_compositor.pdb",
+            "balvr_desktop_streamer.pdb",
+        ] {
             sh.copy_file(
                 artifacts_dir.join(pdb),
                 build_layout.executables_dir.join(pdb),

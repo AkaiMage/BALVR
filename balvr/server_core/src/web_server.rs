@@ -121,6 +121,13 @@ pub async fn web_server(connection_context: Arc<ConnectionContext>) -> Result<()
                     "/version",
                     routing::get(async || balvr_common::BALVR_VERSION.to_string()),
                 )
+                .route(
+                    "/streamer",
+                    routing::get(async || match crate::streamer_kind() {
+                        crate::StreamerKind::Desktop => "desktop",
+                        crate::StreamerKind::SteamVr => "steamvr",
+                    }),
+                )
                 .route("/ping", routing::get(async || ())),
         )
         .layer(cors)

@@ -45,7 +45,8 @@ namespace
 
 	bool CreateDevice( IDXGIAdapter *pDXGIAdapter, ID3D11Device **pD3D11Device, ID3D11DeviceContext **pD3D11Context )
 	{
-		UINT creationFlags = 0;
+		// BGRA is required for DXGI desktop duplication. The desktop streamer captures on this device.
+		UINT creationFlags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
 #if _DEBUG
 		creationFlags |= D3D11_CREATE_DEVICE_DEBUG;
 #endif
@@ -56,7 +57,7 @@ namespace
 		// CreateDevice fails on Win10 in debug if the Win10 SDK isn't installed.
 		if ( pD3D11Device == NULL )
 		{
-			hRes = D3D11CreateDevice( pDXGIAdapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, 0, NULL, 0, D3D11_SDK_VERSION, pD3D11Device, &eFeatureLevel, pD3D11Context );
+			hRes = D3D11CreateDevice( pDXGIAdapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, NULL, 0, D3D11_SDK_VERSION, pD3D11Device, &eFeatureLevel, pD3D11Context );
 		}
 #endif
 		if ( FAILED( hRes ) )

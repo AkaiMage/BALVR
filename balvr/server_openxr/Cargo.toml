@@ -18,6 +18,10 @@ path = "src/compositor_main.rs"
 name = "balvr_openxr_smoke"
 path = "src/smoke_main.rs"
 
+[[bin]]
+name = "balvr_desktop_streamer"
+path = "src/desktop_main.rs"
+
 [dependencies]
 balvr_common.workspace = true
 balvr_filesystem.workspace = true
