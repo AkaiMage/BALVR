@@ -1843,6 +1843,15 @@ fn connection_pipeline(
     } else {
         None
     };
+    // Foveation keeps a small center at full resolution and encodes the rest of the frame at a
+    // fraction of that. On a headset that matches where the eye looks; on a monitor the user reads
+    // text anywhere on the panel, so the desktop is encoded at the full view resolution.
+    let foveated_encoding = if crate::streamer_kind() == crate::StreamerKind::Desktop {
+        info!("Desktop stream encodes the whole monitor at full resolution");
+        None
+    } else {
+        foveated_encoding
+    };
 
     // The inset rides next to the per-eye H.264 streams and copies from the 1:1 foveated center,
     // so it needs both. Rounded rather than floored: the center size times the resolution is a
@@ -1985,7 +1994,12 @@ fn connection_pipeline(
                 != balvr_session::CodecType::Pyrowave,
             foveal_inset_size,
         }
-        .with_ext(NegotiatedStreamingConfigExt {}),
+        .with_ext(NegotiatedStreamingConfigExt {
+            desktop_panel: crate::streamer_kind() == crate::StreamerKind::Desktop,
+            desktop_aspect: (crate::streamer_kind() == crate::StreamerKind::Desktop)
+                .then(crate::desktop_aspect)
+                .flatten(),
+        }),
     )
     .to_con()?;
 

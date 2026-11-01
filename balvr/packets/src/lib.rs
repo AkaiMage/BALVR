@@ -79,9 +79,15 @@ pub enum ClientConnectionResult {
     ClientStandby,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Default)]
 pub struct NegotiatedStreamingConfigExt {
-    // Nothing for now
+    /// The picture is a desktop capture. The client draws it on a panel instead of across the view.
+    #[serde(default)]
+    pub desktop_panel: bool,
+    /// Width divided by height of the captured monitor. The encode is square, so the panel uses
+    /// this to show the picture without stretching it.
+    #[serde(default)]
+    pub desktop_aspect: Option<f32>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -109,11 +115,10 @@ impl ClientNegotiatedStreamingConfig {
     }
 
     pub fn ext(&self) -> Result<NegotiatedStreamingConfigExt> {
-        let _ext_json = json::from_str::<json::Value>(&self.ext_str)?;
-
-        // decode values here
-
-        Ok(NegotiatedStreamingConfigExt {})
+        if self.ext_str.is_empty() {
+            return Ok(NegotiatedStreamingConfigExt::default());
+        }
+        Ok(json::from_str(&self.ext_str)?)
     }
 }
 

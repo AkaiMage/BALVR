@@ -1,5 +1,6 @@
 # Rebuild the BALVR streamer and headset client, then install the APK.
-# Stops the dashboard and SteamVR when they are running so the driver DLL can be replaced.
+# Stops the dashboard, the desktop streamer, and SteamVR when they are running so those
+# binaries can be replaced.
 # Keeps session.json and the streamer's platform-tools. Does not relaunch the dashboard,
 # SteamVR, or the headset app.
 #
@@ -22,6 +23,7 @@ $PlatformTools = Join-Path $StreamerDir 'platform-tools'
 $PlatformToolsStash = Join-Path $env:TEMP 'balvr-rebuild-platform-tools'
 $DriverDll = Join-Path $StreamerDir 'bin\win64\driver_balvr_server.dll'
 $DashboardExe = Join-Path $StreamerDir 'BALVR Dashboard.exe'
+$DesktopExe = Join-Path $StreamerDir 'balvr_desktop_streamer.exe'
 $Apk = Join-Path $Root 'build\balvr_client_android\balvr_client_android.apk'
 $ClientCargo = Join-Path $Root 'balvr\client_openxr\Cargo.toml'
 
@@ -160,14 +162,13 @@ if ($Serial) {
     throw "More than one headset is connected. Pass -Serial.`n$($deviceLines -join [Environment]::NewLine)"
 }
 Write-Host "Headset: $Serial"
-Write-Host 'Stopping the adb server so platform-tools can be replaced'
-& $Adb kill-server | Out-Host
-Wait-FileUnlocked $Adb 15
 
+# The dashboard shells out to adb and keeps adb.exe mapped. Stop it before kill-server,
+# or platform-tools stays locked and the streamer build cannot replace the directory.
 Write-Host '=== stop dashboard and SteamVR ==='
 foreach ($image in @(
         'BALVR Dashboard.exe',
-        'BALVR Dashboard.exe',
+        'balvr_desktop_streamer.exe',
         'vrmonitor.exe',
         'vrserver.exe',
         'vrcompositor.exe',
@@ -177,7 +178,12 @@ foreach ($image in @(
     )) {
     Stop-Image $image
 }
+Write-Host 'Stopping the adb server so platform-tools can be replaced'
+Stop-Image 'adb.exe'
+& $Adb kill-server | Out-Host
+Wait-FileUnlocked $Adb 15
 Wait-FileUnlocked $DashboardExe 30
+Wait-FileUnlocked $DesktopExe 30
 Wait-FileUnlocked $DriverDll 30
 
 if (Test-Path -LiteralPath $PlatformTools) {

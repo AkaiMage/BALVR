@@ -1,4 +1,5 @@
 use crate::{
+    desktop_panel::DesktopPanel,
     frame_pairing::{FovealInsetSlot, FovealInsetVerdict, StereoFrameGate},
     graphics::{self, ProjectionLayerAlphaConfig, ProjectionLayerBuilder},
     interaction::{self, InteractionContext, InteractionSourcesConfig},
@@ -299,6 +300,10 @@ pub struct ParsedStreamConfig {
     pub per_eye_streams: bool,
     /// Side of each eye's foveal inset square. None when the server sends no inset.
     pub foveal_inset_size: Option<u32>,
+    /// Draw the picture on a movable panel. The server is streaming a desktop, not a game view.
+    pub desktop_panel: bool,
+    /// Captured monitor width divided by height. None uses the encoded view, which is square.
+    pub desktop_aspect: Option<f32>,
     /// Fraction of the inset's radius over which it fades into the H.264 picture.
     pub foveal_inset_edge_fade: f32,
 }
@@ -340,6 +345,15 @@ impl ParsedStreamConfig {
                 .foveal_chroma_inset
                 .as_option()
                 .map_or(0.0, |inset| inset.edge_fade.clamp(0.0, 1.0)),
+            desktop_panel: config
+                .negotiated_config
+                .ext()
+                .is_ok_and(|ext| ext.desktop_panel),
+            desktop_aspect: config
+                .negotiated_config
+                .ext()
+                .ok()
+                .and_then(|ext| ext.desktop_aspect),
         }
     }
 }
@@ -360,6 +374,7 @@ pub struct StreamContext {
     /// Capture-button hold plus the right trigger. A user-facing passthrough circle on that hand.
     flashlight: bool,
     right_grip: Arc<Mutex<Option<Pose>>>,
+    desktop_panel: Option<Arc<Mutex<DesktopPanel>>>,
     target_view_resolution: UVec2,
     renderer: StreamRenderer,
     decoders: [Option<(VideoDecoderConfig, VideoDecoderSource)>; 2],
@@ -544,8 +559,19 @@ impl StreamContext {
         );
 
         let frame_gate = StereoFrameGate::new(config.per_eye_streams);
+        let desktop_panel = config.desktop_panel.then(|| {
+            let resolution = config.view_resolution;
+            let aspect = config.desktop_aspect.unwrap_or_else(|| {
+                if resolution.y == 0 {
+                    1.0
+                } else {
+                    resolution.x as f32 / resolution.y as f32
+                }
+            });
+            Arc::new(Mutex::new(DesktopPanel::new(aspect)))
+        });
         let mut this = StreamContext {
-            use_custom_reprojection: core_ctx.platform().is_yvr(),
+            use_custom_reprojection: core_ctx.platform().is_yvr() || config.desktop_panel,
             core_context: core_ctx,
             xr_session,
             interaction_context: interaction_ctx,
@@ -572,6 +598,7 @@ impl StreamContext {
             foveal_inset_report: FovealInsetReport::new(),
             flashlight: false,
             right_grip: Arc::new(Mutex::new(None)),
+            desktop_panel,
         };
 
         this.update_reference_space();
@@ -584,7 +611,7 @@ impl StreamContext {
     }
 
     pub fn wants_passthrough_layer(&self) -> bool {
-        self.flashlight || self.uses_passthrough()
+        self.flashlight || self.uses_passthrough() || self.config.desktop_panel
     }
 
     pub fn set_flashlight(&mut self, enabled: bool) {
@@ -597,6 +624,14 @@ impl StreamContext {
     }
 
     fn effective_passthrough(&self) -> Option<PassthroughMode> {
+        if self.config.desktop_panel {
+            // The panel is opaque. Everything else in the eye stays transparent so the room shows
+            // through, which needs the passthrough layer and this blend.
+            return Some(PassthroughMode::Blend {
+                premultiplied_alpha: false,
+                threshold: 0.0,
+            });
+        }
         if self.flashlight {
             Some(match &self.config.passthrough {
                 Some(PassthroughMode::Blend {
@@ -663,6 +698,7 @@ impl StreamContext {
             let refresh_rate = Arc::clone(&self.refresh_rate);
             let running = Arc::clone(&self.input_thread_running);
             let right_grip = Arc::clone(&self.right_grip);
+            let desktop_panel = self.desktop_panel.clone();
             move || {
                 stream_input_loop(
                     &core_ctx,
@@ -673,6 +709,7 @@ impl StreamContext {
                     refresh_rate,
                     running,
                     right_grip,
+                    desktop_panel,
                 )
             }
         }));
@@ -1018,7 +1055,13 @@ impl StreamContext {
 
         // The poses and FoVs we received from the PC runtime, which may differ and/or include
         // altered FoVs based on settings and view conversions done for canting.
-        let input_view_params = view_params;
+        // A desktop session replaces both eyes with one world-locked panel.
+        let input_view_params = if let Some(panel) = &self.desktop_panel {
+            let panel_view = panel.lock().view_params();
+            [panel_view, panel_view]
+        } else {
+            view_params
+        };
         let mut output_view_params = input_view_params;
         // Reproject a retained pair at the current vsync, not its old presentation time.
         // New frame timestamps outside the valid XrTime range also fall back to vsync.
@@ -1089,6 +1132,7 @@ impl StreamContext {
             passthrough.as_ref(),
             flashlight,
             foveation_center_shifts.map(|centers| centers.map(Vec2::from_array)),
+            self.config.desktop_panel,
         );
         if next_frame.is_some() {
             self.frame_gate.commit();
@@ -1195,6 +1239,7 @@ fn stream_input_loop(
     refresh_rate: Arc<AtomicU32>,
     running: Arc<RelaxedAtomic>,
     right_grip: Arc<Mutex<Option<Pose>>>,
+    desktop_panel: Option<Arc<Mutex<DesktopPanel>>>,
 ) {
     let mut last_controller_poses = [Pose::IDENTITY; 2];
     let mut last_palm_poses = [Pose::IDENTITY; 2];
@@ -1270,10 +1315,32 @@ fn stream_input_loop(
             &mut last_palm_poses[1],
         );
 
-        *right_grip.lock() = right_hand_data
+        let left_grip = left_hand_data
+            .grip_motion
+            .as_ref()
+            .map(|_| last_controller_poses[0]);
+        let right_grip_pose = right_hand_data
             .grip_motion
             .as_ref()
             .map(|_| last_controller_poses[1]);
+        *right_grip.lock() = right_grip_pose;
+        if let Some(panel) = &desktop_panel {
+            let squeeze = [
+                interaction::squeeze_held(&xr_session, &int_ctx.button_actions, false),
+                interaction::squeeze_held(&xr_session, &int_ctx.button_actions, true),
+            ];
+            let stick_y = [
+                interaction::thumbstick_y(&xr_session, &int_ctx.button_actions, false),
+                interaction::thumbstick_y(&xr_session, &int_ctx.button_actions, true),
+            ];
+            panel.lock().update(
+                head_motion.pose,
+                [left_grip, right_grip_pose],
+                squeeze,
+                stick_y,
+                frame_interval.as_secs_f32(),
+            );
+        }
         crate::capture_button::set_right_trigger_down(interaction::right_trigger_pulled(
             &xr_session,
             &int_ctx.button_actions,

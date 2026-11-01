@@ -50,7 +50,7 @@ use std::{
     io::Write,
     sync::{
         Arc, LazyLock, OnceLock,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
         mpsc::{self, SyncSender, TrySendError},
     },
     thread::{self, JoinHandle},
@@ -242,6 +242,21 @@ pub fn streamer_kind() -> StreamerKind {
         1 => StreamerKind::Desktop,
         _ => StreamerKind::SteamVr,
     }
+}
+
+/// Width divided by height of the desktop being captured. Zero bits means it is not known yet.
+static DESKTOP_ASPECT_BITS: AtomicU32 = AtomicU32::new(0);
+
+pub fn set_desktop_frame_size(width: u32, height: u32) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    DESKTOP_ASPECT_BITS.store((width as f32 / height as f32).to_bits(), Ordering::Relaxed);
+}
+
+pub fn desktop_aspect() -> Option<f32> {
+    let bits = DESKTOP_ASPECT_BITS.load(Ordering::Relaxed);
+    (bits != 0).then(|| f32::from_bits(bits))
 }
 
 pub fn settings() -> Settings {

@@ -1,5 +1,6 @@
 //! Headset session for a desktop capture. This process listens for the headset itself, so
 //! SteamVR does not have to be running. Each frame is the primary monitor, copied into both eyes.
+//! The client is told this is a desktop session and draws it on a panel the user can move.
 
 use crate::{encoder_ffi, settings_bridge};
 use balvr_common::{HEAD_ID, Pose, error, info, parking_lot::Mutex};
@@ -19,6 +20,7 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
+        Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1},
         System::Threading::CreateMutexW,
     },
     core::PCWSTR,
@@ -86,6 +88,14 @@ pub fn run() {
         &layout.session().to_string_lossy(),
         &layout.openvr_driver_root_dir.to_string_lossy(),
     );
+    // The encoder stretches this monitor into the square eye texture. The client sizes the panel
+    // from this ratio so the picture is not stretched.
+    if let Some((width, height)) = primary_output_size() {
+        info!("Desktop capture is {width}x{height}");
+        balvr_server_core::set_desktop_frame_size(width, height);
+    } else {
+        error!("Could not read the desktop size; the panel will use the encode aspect");
+    }
 
     let (context, events) = ServerCoreContext::new();
     let context = Arc::new(context);
@@ -229,6 +239,18 @@ fn stop_capture(runtime: &Runtime) {
         handle.join().ok();
     }
     encoder_ffi::stop_encoder();
+}
+
+fn primary_output_size() -> Option<(u32, u32)> {
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let adapter = factory.EnumAdapters1(0).ok()?;
+        let output = adapter.EnumOutputs(0).ok()?;
+        let desc = output.GetDesc().ok()?;
+        let width = desc.DesktopCoordinates.right - desc.DesktopCoordinates.left;
+        let height = desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top;
+        (width > 0 && height > 0).then_some((width as u32, height as u32))
+    }
 }
 
 fn single_instance() -> bool {

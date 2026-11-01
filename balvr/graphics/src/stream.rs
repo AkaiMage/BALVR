@@ -3,7 +3,7 @@ use super::{
     staging::{FovealInset, StagingRenderer},
 };
 use balvr_common::{
-    BalvrFoveatedEncodingParams, ViewParams,
+    BalvrFoveatedEncodingParams, Fov, Pose, ViewParams,
     glam::{Mat4, UVec2, Vec2, Vec3, Vec4},
 };
 use balvr_session::{PassthroughMode, UpscalingConfig};
@@ -40,6 +40,31 @@ const _: () = assert!(
     PUSH_CONSTANTS_SIZE <= MAX_PUSH_CONSTANTS_SIZE,
     "Push constants size exceeds the maximum size"
 );
+
+/// Depth of the reprojection quad. A panel this far in front of `view_params_for_panel`'s camera
+/// is the rectangle the user sees.
+pub const STREAM_QUAD_DEPTH: f32 = 1000.0;
+
+/// View that places one flat rectangle of `width` by `height` meters on `panel`.
+///
+/// `panel.position` is the center. `panel.orientation` looks along -Z, and that direction is
+/// through the rectangle toward the far side, so a viewer looking the same way sees the picture.
+pub fn view_params_for_panel(panel: Pose, width: f32, height: f32) -> ViewParams {
+    let half_w = (width * 0.5 / STREAM_QUAD_DEPTH).atan();
+    let half_h = (height * 0.5 / STREAM_QUAD_DEPTH).atan();
+    ViewParams {
+        pose: Pose {
+            orientation: panel.orientation,
+            position: panel.position + panel.orientation * Vec3::new(0.0, 0.0, STREAM_QUAD_DEPTH),
+        },
+        fov: Fov {
+            left: -half_w,
+            right: half_w,
+            up: half_h,
+            down: -half_h,
+        },
+    }
+}
 
 pub struct StreamViewParams {
     pub swapchain_index: u32,
@@ -366,6 +391,7 @@ impl StreamRenderer {
         passthrough: Option<&PassthroughMode>,
         flashlight: [Option<FlashlightHole>; 2],
         foveation_center_shifts: Option<[Vec2; 2]>,
+        transparent_background: bool,
     ) {
         if !hardware_buffers[0].is_null() && (!per_eye || !hardware_buffers[1].is_null()) {
             self.staging_renderer
@@ -401,7 +427,11 @@ impl StreamRenderer {
                         [view_params.swapchain_index as usize],
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: LoadOp::Clear(Color::BLACK),
+                        load: LoadOp::Clear(if transparent_background {
+                            Color::TRANSPARENT
+                        } else {
+                            Color::BLACK
+                        }),
                         store: StoreOp::Store,
                     },
                 })],
@@ -412,39 +442,10 @@ impl StreamRenderer {
                 continue;
             }
 
-            let input_fov = view_params.input_view_params.fov;
-
-            let tanl = f32::tan(input_fov.left);
-            let tanr = f32::tan(input_fov.right);
-            let tanu = f32::tan(input_fov.up);
-            let tand = f32::tan(input_fov.down);
-
-            let width = tanr - tanl;
-            let height = tanu - tand;
-            let quad_depth = 1000.0;
-
-            let output_mat4 = Mat4::from_translation(view_params.output_view_params.pose.position)
-                * Mat4::from_quat(view_params.output_view_params.pose.orientation);
-            let input_mat4 = Mat4::from_translation(view_params.input_view_params.pose.position)
-                * Mat4::from_quat(view_params.input_view_params.pose.orientation);
-
-            // The image is at z = -1.0, so we use tangents for the size
-            let model_mat =
-                Mat4::from_translation(Vec3 {
-                    x: 0.0,
-                    y: 0.0,
-                    z: -quad_depth * 0.5,
-                }) * Mat4::from_scale(Vec3::new(quad_depth, quad_depth, quad_depth * 0.5))
-                    * Mat4::from_translation(Vec3::new(
-                        width / 2.0 + tanl,
-                        height / 2.0 + tand,
-                        -1.0,
-                    ))
-                    * Mat4::from_scale(Vec3::new(width, height, 1.));
-            let view_mat = output_mat4.inverse() * input_mat4;
-            let proj_mat = super::projection_from_fov(view_params.output_view_params.fov);
-
-            let transform = proj_mat * view_mat * model_mat;
+            let transform = reprojection_transform(
+                view_params.input_view_params,
+                view_params.output_view_params,
+            );
 
             let transform_bytes = transform
                 .to_cols_array()
@@ -471,6 +472,38 @@ impl StreamRenderer {
 
         self.context.queue.submit(iter::once(encoder.finish()));
     }
+}
+
+fn reprojection_transform(input: ViewParams, output: ViewParams) -> Mat4 {
+    let input_fov = input.fov;
+    let tanl = f32::tan(input_fov.left);
+    let tanr = f32::tan(input_fov.right);
+    let tanu = f32::tan(input_fov.up);
+    let tand = f32::tan(input_fov.down);
+
+    let width = tanr - tanl;
+    let height = tanu - tand;
+
+    let output_mat4 =
+        Mat4::from_translation(output.pose.position) * Mat4::from_quat(output.pose.orientation);
+    let input_mat4 =
+        Mat4::from_translation(input.pose.position) * Mat4::from_quat(input.pose.orientation);
+
+    // The image is at z = -1.0, so we use tangents for the size.
+    let model_mat =
+        Mat4::from_translation(Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: -STREAM_QUAD_DEPTH * 0.5,
+        }) * Mat4::from_scale(Vec3::new(
+            STREAM_QUAD_DEPTH,
+            STREAM_QUAD_DEPTH,
+            STREAM_QUAD_DEPTH * 0.5,
+        )) * Mat4::from_translation(Vec3::new(width / 2.0 + tanl, height / 2.0 + tand, -1.0))
+            * Mat4::from_scale(Vec3::new(width, height, 1.));
+    let view_mat = output_mat4.inverse() * input_mat4;
+    let proj_mat = super::projection_from_fov(output.fov);
+    proj_mat * view_mat * model_mat
 }
 
 fn set_flashlight_hole(
@@ -729,4 +762,43 @@ pub fn fit_view_resolution(requested: UVec2, max: UVec2) -> UVec2 {
         max.y as f32 / requested.y as f32,
     );
     (requested.as_vec2() * scale).as_uvec2().min(max)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use balvr_common::glam::Quat;
+
+    #[test]
+    fn panel_center_is_in_front_of_a_viewer_looking_the_same_way() {
+        let panel = Pose {
+            orientation: Quat::IDENTITY,
+            position: Vec3::ZERO,
+        };
+        let input = view_params_for_panel(panel, 0.8, 0.45);
+        let eye = ViewParams {
+            pose: Pose {
+                orientation: Quat::IDENTITY,
+                position: Vec3::new(0.0, 0.0, 1.2),
+            },
+            fov: Fov {
+                left: -0.8,
+                right: 0.8,
+                up: 0.8,
+                down: -0.8,
+            },
+        };
+        let transform = reprojection_transform(input, eye);
+        let center = transform * Vec4::new(0.0, 0.0, 0.0, 1.0);
+        let center_ndc = center.truncate() / center.w;
+        assert!(center_ndc.x.abs() < 1e-3, "{center_ndc:?}");
+        assert!(center_ndc.y.abs() < 1e-3, "{center_ndc:?}");
+
+        let corner = transform * Vec4::new(0.5, 0.5, 0.0, 1.0);
+        let corner_ndc = corner.truncate() / corner.w;
+        assert!(
+            (0.05..0.5).contains(&corner_ndc.x.abs()) && (0.05..0.5).contains(&corner_ndc.y.abs()),
+            "{corner_ndc:?}"
+        );
+    }
 }

@@ -1,5 +1,6 @@
 mod c_api;
 mod capture_button;
+mod desktop_panel;
 mod extra_extensions;
 mod frame_pairing;
 mod graphics;

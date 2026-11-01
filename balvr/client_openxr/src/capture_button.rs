@@ -47,8 +47,7 @@ impl CaptureButton {
             return None;
         };
         CAPTURE_HELD.store(false, Ordering::Relaxed);
-        let consumed =
-            self.flashlight_fired || now.saturating_duration_since(down) >= HOLD;
+        let consumed = self.flashlight_fired || now.saturating_duration_since(down) >= HOLD;
         self.flashlight_fired = false;
         if consumed {
             None
@@ -114,7 +113,11 @@ impl ChordGate {
         }
     }
 
-    pub fn filter(&mut self, held: bool, changed: Vec<(u64, ButtonValue)>) -> Vec<(u64, ButtonValue)> {
+    pub fn filter(
+        &mut self,
+        held: bool,
+        changed: Vec<(u64, ButtonValue)>,
+    ) -> Vec<(u64, ButtonValue)> {
         if held && !self.was_held {
             self.grandfathered = self
                 .known

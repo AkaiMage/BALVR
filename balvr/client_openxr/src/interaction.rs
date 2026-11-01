@@ -966,6 +966,69 @@ pub fn update_buttons(
 }
 
 const RIGHT_TRIGGER_PULL: f32 = 0.65;
+const SQUEEZE_PULL: f32 = 0.65;
+
+pub fn squeeze_held(
+    xr_session: &xr::Session<xr::OpenGlEs>,
+    button_actions: &HashMap<u64, ButtonAction>,
+    right: bool,
+) -> bool {
+    let click = if right {
+        *RIGHT_SQUEEZE_CLICK_ID
+    } else {
+        *LEFT_SQUEEZE_CLICK_ID
+    };
+    if let Some(held) = binary_held(xr_session, button_actions, click) {
+        return held;
+    }
+    let value = if right {
+        *RIGHT_SQUEEZE_VALUE_ID
+    } else {
+        *LEFT_SQUEEZE_VALUE_ID
+    };
+    scalar_value(xr_session, button_actions, value) >= SQUEEZE_PULL
+}
+
+pub fn thumbstick_y(
+    xr_session: &xr::Session<xr::OpenGlEs>,
+    button_actions: &HashMap<u64, ButtonAction>,
+    right: bool,
+) -> f32 {
+    let id = if right {
+        *RIGHT_THUMBSTICK_Y_ID
+    } else {
+        *LEFT_THUMBSTICK_Y_ID
+    };
+    scalar_value(xr_session, button_actions, id)
+}
+
+fn binary_held(
+    xr_session: &xr::Session<xr::OpenGlEs>,
+    button_actions: &HashMap<u64, ButtonAction>,
+    id: u64,
+) -> Option<bool> {
+    match button_actions.get(&id) {
+        Some(ButtonAction::Binary(action)) => action
+            .state(xr_session, xr::Path::NULL)
+            .ok()
+            .map(|state| state.current_state),
+        _ => None,
+    }
+}
+
+fn scalar_value(
+    xr_session: &xr::Session<xr::OpenGlEs>,
+    button_actions: &HashMap<u64, ButtonAction>,
+    id: u64,
+) -> f32 {
+    match button_actions.get(&id) {
+        Some(ButtonAction::Scalar(action)) => action
+            .state(xr_session, xr::Path::NULL)
+            .map(|state| state.current_state)
+            .unwrap_or(0.0),
+        _ => 0.0,
+    }
+}
 
 pub fn right_trigger_pulled(
     xr_session: &xr::Session<xr::OpenGlEs>,

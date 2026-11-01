@@ -133,6 +133,18 @@ pub fn prepare_native(session_path: &str, driver_root: &str) {
     }
 }
 
+// Native libs from build.rs are recorded on the runtime rlib. This binary never references that
+// rlib, so rustc drops them. Name the encoder and the libraries it calls into right here.
+#[link(name = "balvr_openxr_encode", kind = "static")]
+#[link(name = "vpl")]
+#[link(name = "pyrowave-shared", kind = "dylib")]
+#[link(name = "d3d11")]
+#[link(name = "dxgi")]
+#[link(name = "d3dcompiler")]
+#[link(name = "dxguid")]
+#[link(name = "windowscodecs")]
+#[link(name = "ole32")]
+#[link(name = "rpcrt4")]
 unsafe extern "C" {
     fn balvr_openxr_settings_size() -> u32;
     fn balvr_openxr_device_init(settings: *const bindings::Settings, out_luid: *mut u64) -> bool;
