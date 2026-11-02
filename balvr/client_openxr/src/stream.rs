@@ -1394,7 +1394,7 @@ fn stream_input_loop(
                 head_motion.pose,
                 [left_grip, right_grip_pose],
                 squeeze,
-                [stick[0].y, stick[1].y],
+                stick,
                 frame_interval.as_secs_f32(),
             );
             // The capture button borrows the right trigger for the flashlight.

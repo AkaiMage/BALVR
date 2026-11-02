@@ -52,10 +52,13 @@ pub const STREAM_QUAD_DEPTH: f32 = 1000.0;
 pub fn view_params_for_panel(panel: Pose, width: f32, height: f32) -> ViewParams {
     let half_w = (width * 0.5 / STREAM_QUAD_DEPTH).atan();
     let half_h = (height * 0.5 / STREAM_QUAD_DEPTH).atan();
+    // The camera is STREAM_QUAD_DEPTH behind the panel. A quaternion 1e-5 off unit length would
+    // move the drawn picture about 2 cm off the panel, so it must be exactly a rotation.
+    let orientation = panel.orientation.normalize();
     ViewParams {
         pose: Pose {
-            orientation: panel.orientation,
-            position: panel.position + panel.orientation * Vec3::new(0.0, 0.0, STREAM_QUAD_DEPTH),
+            orientation,
+            position: panel.position + orientation * Vec3::new(0.0, 0.0, STREAM_QUAD_DEPTH),
         },
         fov: Fov {
             left: -half_w,
@@ -1445,5 +1448,77 @@ mod tests {
             (0.05..0.5).contains(&corner_ndc.x.abs()) && (0.05..0.5).contains(&corner_ndc.y.abs()),
             "{corner_ndc:?}"
         );
+    }
+
+    #[test]
+    fn the_reprojected_quad_stays_on_the_panel_after_it_is_pushed_and_scaled() {
+        let eye = ViewParams {
+            pose: Pose {
+                orientation: Quat::from_rotation_y(0.4),
+                position: Vec3::new(0.03, 1.65, 0.05),
+            },
+            fov: Fov {
+                left: -0.9,
+                right: 1.1,
+                up: 1.0,
+                down: -0.95,
+            },
+        };
+        let view = Mat4::from_rotation_translation(eye.pose.orientation, eye.pose.position).inverse();
+        let view_proj = super::super::projection_from_fov(eye.fov) * view;
+        let inv = view_proj.inverse();
+        for (distance, width, height) in [
+            (1.35_f32, 1.28_f32, 0.72_f32),
+            (8.0, 12.0, 6.75),
+            (0.25, 12.0, 6.75),
+            (0.25, 1.28, 0.72),
+        ] {
+            let panel = Pose {
+                orientation: Quat::from_rotation_y(-0.7),
+                position: Vec3::new(0.1, 1.5, -distance),
+            };
+            let transform = reprojection_transform(view_params_for_panel(panel, width, height), eye);
+            for (lx, ly) in [(0.0, 0.0), (0.5, 0.5), (-0.5, 0.5), (0.5, -0.5), (-0.5, -0.5)] {
+                let clip = transform * Vec4::new(lx, ly, 0.0, 1.0);
+                let world_h = inv * clip;
+                let world = world_h.truncate() / world_h.w;
+                let expected = panel.position
+                    + panel.orientation * Vec3::new(lx * width, ly * height, 0.0);
+                let err = (world - expected).length();
+                assert!(
+                    err < 1e-3,
+                    "distance {distance} size {width}x{height} corner {lx},{ly} err {err} m"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_slightly_unnormalized_panel_orientation_does_not_move_the_picture() {
+        // Composing poses every frame leaves the quaternion a little off unit length. The
+        // camera sits STREAM_QUAD_DEPTH behind the panel, so that error must not reach it.
+        let eye = ViewParams {
+            pose: Pose {
+                orientation: Quat::IDENTITY,
+                position: Vec3::new(0.0, 1.6, 0.0),
+            },
+            fov: Fov {
+                left: -0.9,
+                right: 0.9,
+                up: 0.9,
+                down: -0.9,
+            },
+        };
+        let view = Mat4::from_rotation_translation(eye.pose.orientation, eye.pose.position).inverse();
+        let inv = (super::super::projection_from_fov(eye.fov) * view).inverse();
+        let panel = Pose {
+            orientation: Quat::from_rotation_y(0.3) * (1.0 + 1e-4),
+            position: Vec3::new(0.0, 1.5, -1.0),
+        };
+        let transform = reprojection_transform(view_params_for_panel(panel, 1.28, 0.72), eye);
+        let clip = transform * Vec4::new(0.0, 0.0, 0.0, 1.0);
+        let world_h = inv * clip;
+        let err = (world_h.truncate() / world_h.w - panel.position).length();
+        assert!(err < 1e-3, "err {err} m");
     }
 }

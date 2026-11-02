@@ -1,7 +1,8 @@
 //! The desktop picture, as a rectangle in the room.
 //!
-//! Squeeze grabs it and turning the controller turns the panel. The thumbstick on that hand
-//! resizes it. Otherwise the thumbstick scrolls the desktop at the ray hit. Squeezing both hands
+//! Squeeze grabs it and turning the controller turns the panel. Thumbstick up and down on that
+//! hand move the picture farther and closer, and left and right make it smaller and bigger.
+//! Otherwise the thumbstick scrolls the desktop at the ray hit. Squeezing both hands
 //! scales it by how far apart they are and rotates it to follow the line between them. The trigger
 //! clicks where that controller's aim ray meets the picture. The cursor stays there until the
 //! ray moves, so a wobble does not drag. Otherwise the cursor follows the ray that clicked last,
@@ -30,6 +31,10 @@ const MIN_WIDTH_M: f32 = 0.2;
 const MAX_WIDTH_M: f32 = 12.0;
 const STICK_DEADZONE: f32 = 0.2;
 const STICK_SCALE_PER_SEC: f32 = 0.55;
+/// Full thumbstick tilt changes the distance from the head by this fraction each second.
+const STICK_PUSH_PER_SEC: f32 = 0.6;
+const MIN_DISTANCE_M: f32 = 0.25;
+const MAX_DISTANCE_M: f32 = 8.0;
 /// One Windows wheel notch is 120. A full tilt covers this many notches each second.
 const SCROLL_NOTCHES_PER_SEC: f32 = 16.0;
 const WHEEL_NOTCH: f32 = 120.0;
@@ -48,6 +53,8 @@ const MENU_BUTTONS: usize = 4;
 const DROPDOWN_ROWS: usize = 8;
 /// Space left between a panel and the copy placed to its right.
 const DUPLICATE_GAP_M: f32 = 0.08;
+/// How far each copy is drawn toward the viewer, per copy, so overlapping pictures do not flicker.
+const SURFACE_BIAS_M: f32 = 0.002;
 const BUTTON_W_M: f32 = 0.34;
 const BUTTON_H_M: f32 = 0.064;
 const BUTTON_GAP_M: f32 = 0.018;
@@ -230,13 +237,8 @@ impl DesktopPanel {
             uv: self.uv_for(self.source, &layout),
         });
         for (order, copy) in self.copies.iter().enumerate() {
-            // A couple of millimeters keeps two pictures that overlap from trading which one
-            // is in front between frames. The ray still uses the panel's real pose.
-            let pose = Pose {
-                orientation: copy.pose.orientation,
-                position: copy.pose.position
-                    + copy.pose.orientation * Vec3::Z * ((order + 1) as f32 * 0.002),
-            };
+            // The same shift the ray uses, so the picture and the cursor stay on one surface.
+            let pose = drawn_pose(copy.pose, (order + 1) as f32 * SURFACE_BIAS_M);
             pictures.push(StreamPanel {
                 view: view_params_for_panel(pose, copy.width, copy.height),
                 uv: self.uv_for(copy.source, &layout),
@@ -292,13 +294,13 @@ impl DesktopPanel {
         self.aims = aims;
     }
 
-    /// `hands` and `squeeze` are left then right. `stick_y` is that hand's thumbstick.
+    /// `hands`, `squeeze`, and `stick` are left then right. Stick x is right and y is up.
     pub fn update(
         &mut self,
         head: Pose,
         hands: [Option<Pose>; 2],
         squeeze: [bool; 2],
-        stick_y: [f32; 2],
+        stick: [Vec2; 2],
         dt: f32,
     ) {
         self.head = head;
@@ -306,7 +308,7 @@ impl DesktopPanel {
             self.pose = upright_in_front(head, DISTANCE_M);
             self.placed = true;
             info!(
-                "Desktop panel ready. Squeeze to grab and turn it, thumbstick to resize, both hands to scale"
+                "Desktop panel ready. Squeeze to grab and turn it, thumbstick to move and size it, both hands to scale"
             );
         }
 
@@ -332,15 +334,25 @@ impl DesktopPanel {
 
         match self.grab {
             Some(Grab::One { hand, offset }) => {
-                if let Some(hand_pose) = hands[hand] {
-                    self.set_panel_pose(self.grab_panel, hand_pose * offset);
-                }
-                if stick_y[hand].abs() > STICK_DEADZONE {
+                let Some(hand_pose) = hands[hand] else {
+                    return;
+                };
+                self.set_panel_pose(self.grab_panel, hand_pose * offset);
+                let stick = stick[hand];
+                if stick.x.abs() > STICK_DEADZONE {
                     let (width, _) = self.panel_size(self.grab_panel);
                     self.scale_panel(
                         self.grab_panel,
-                        width * (1.0 + stick_y[hand] * STICK_SCALE_PER_SEC * dt),
+                        width * (1.0 + stick.x * STICK_SCALE_PER_SEC * dt),
                     );
+                }
+                if stick.y.abs() > STICK_DEADZONE {
+                    self.push_panel(self.grab_panel, stick.y * STICK_PUSH_PER_SEC * dt);
+                    let pose = self.panel_pose(self.grab_panel);
+                    self.grab = Some(Grab::One {
+                        hand,
+                        offset: hand_pose.inverse() * pose,
+                    });
                 }
             }
             Some(Grab::Two {
@@ -864,26 +876,30 @@ impl DesktopPanel {
                 }
             }
 
-            let marker_panel = self.click[hand]
-                .filter(|held| !held.dragging)
-                .map(|held| held.panel)
-                .or(live_panel)
-                .unwrap_or(PANEL_ID);
-            let toward_viewer = self.panel_pose(marker_panel).orientation * Vec3::Z * 0.008;
             self.markers[hand] = match aims[hand] {
                 Some(aim) => {
                     let direction = aim.orientation * Vec3::NEG_Z;
                     let live = live_point;
                     // Until the press becomes a drag, the ring stays on the click.
-                    let pinned = self.click[hand]
-                        .filter(|held| !held.dragging)
-                        .map(|held| self.point_on_panel(held.panel, held.x, held.y));
-                    let point = pinned.or(live);
+                    let pinned = self.click[hand].filter(|held| !held.dragging);
+                    let marked = pinned.as_ref().map(|held| held.panel).or(live_panel);
+                    let pinned_point =
+                        pinned.map(|held| self.point_on_panel(held.panel, held.x, held.y));
+                    let point = pinned_point.or(live);
+                    // The hand is on the back of the picture. A ray drawn out to that hand
+                    // continues past the picture, so the marker stops on the surface.
+                    let on_back = marked.is_some_and(|id| self.aim_on_back(id, aim));
+                    let origin = if on_back {
+                        point.unwrap_or(aim.position)
+                    } else {
+                        aim.position + direction * 0.05
+                    };
+                    let end = point.unwrap_or(aim.position + direction * 1.2);
                     Some(PointerRay {
-                        origin: aim.position + direction * 0.05,
-                        end: point
-                            .map(|point| point + toward_viewer)
-                            .unwrap_or(aim.position + direction * 1.2),
+                        origin,
+                        // On the picture. A gap in front of the panel puts the ring at the wrong
+                        // depth, so it no longer sits on the cursor.
+                        end,
                         hit: point.is_some(),
                         pressed: self.click[hand].is_some(),
                         right: self
@@ -964,8 +980,8 @@ impl DesktopPanel {
     }
 
     /// `stick` is left then right. X is right and y is up, about -1..1. A hand that is squeezing
-    /// keeps its stick for resizing. Both remaining sticks add. The cursor is whichever of those
-    /// hands was considered last.
+    /// keeps its stick for moving and sizing the picture. Both remaining sticks add. The cursor
+    /// is whichever of those hands was considered last.
     pub fn poll_scroll(
         &mut self,
         aims: [Option<Pose>; 2],
@@ -1031,33 +1047,69 @@ impl DesktopPanel {
         let (pose, width, height) = self
             .panel_geom(panel)
             .unwrap_or((self.pose, self.width, self.height));
+        let pose = self.surface_pose(panel, pose);
         let local_x = (u - 0.5) * width;
         let local_y = (0.5 - v) * height;
         pose.position + pose.orientation * Vec3::new(local_x, local_y, 0.0)
     }
 
     /// Picture coordinates where `aim` meets the panel. Origin is the top left. `None` when the
-    /// ray misses or comes from behind the picture.
+    /// aim line misses the picture.
     fn hit(&self, aim: Pose) -> Option<(f32, f32)> {
         self.raycast(aim).map(|hit| (hit.u, hit.v))
     }
 
     fn raycast(&self, aim: Pose) -> Option<RayHit> {
-        let mut best = self.raycast_rect(PANEL_ID, self.pose, self.width, self.height, aim);
-        for copy in &self.copies {
-            let Some(hit) = self.raycast_rect(copy.id, copy.pose, copy.width, copy.height, aim)
-            else {
-                continue;
-            };
-            if best
-                .as_ref()
-                .map(|current| hit.t < current.t)
-                .unwrap_or(true)
-            {
+        let aimed = self.raycast_aim(aim);
+        if let Some(hit) = &aimed
+            && !self.aim_on_back(hit.panel, aim)
+        {
+            // The controller is on the front of the picture it is pointing at.
+            return aimed;
+        }
+        // The picture was pulled between the face and the controller. The controller stays
+        // pointed forward, so its ray runs out past the picture. Use where the hand lines up
+        // with the picture instead of that far point.
+        self.raycast_from_face(aim).or(aimed)
+    }
+
+    /// Closest picture a forward aim ray meets. `t` is distance along the ray.
+    fn raycast_aim(&self, aim: Pose) -> Option<RayHit> {
+        let mut best: Option<RayHit> = None;
+        let mut consider = |hit: RayHit| {
+            if hit.t > 0.0 && best.as_ref().map(|current| hit.t < current.t).unwrap_or(true) {
                 best = Some(hit);
+            }
+        };
+        if let Some(hit) = self.raycast_rect(PANEL_ID, self.pose, self.width, self.height, aim) {
+            consider(hit);
+        }
+        for (order, copy) in self.copies.iter().enumerate() {
+            let pose = drawn_pose(copy.pose, (order + 1) as f32 * SURFACE_BIAS_M);
+            if let Some(hit) = self.raycast_rect(copy.id, pose, copy.width, copy.height, aim) {
+                consider(hit);
             }
         }
         best
+    }
+
+    /// Where the controller sits over the picture, seen from the head. Only when the picture is
+    /// between the face and the hand.
+    fn raycast_from_face(&self, aim: Pose) -> Option<RayHit> {
+        let to_hand = aim.position - self.head.position;
+        let reach = to_hand.length();
+        if reach < 1e-3 {
+            return None;
+        }
+        let sight = Pose {
+            position: self.head.position,
+            orientation: Quat::from_rotation_arc(Vec3::NEG_Z, to_hand / reach),
+        };
+        let hit = self.raycast_aim(sight)?;
+        if hit.t > reach - 0.02 || !self.aim_on_back(hit.panel, aim) {
+            return None;
+        }
+        Some(hit)
     }
 
     fn raycast_rect(
@@ -1070,11 +1122,15 @@ impl DesktopPanel {
     ) -> Option<RayHit> {
         let right = pose.orientation * Vec3::X;
         let up = pose.orientation * Vec3::Y;
-        // +Z faces the viewer. The aim ray points along -Z.
+        // +Z faces the viewer. A ray from in front travels against that normal. A ray that
+        // starts on the back and is aimed at the picture still counts while the head is there.
         let normal = pose.orientation * Vec3::Z;
         let direction = aim.orientation * Vec3::NEG_Z;
         let denom = direction.dot(normal);
-        if denom > -1e-4 {
+        let head_on_front = (self.head.position - pose.position).dot(normal) > 0.0;
+        let from_front = denom < -1e-4;
+        let from_behind = denom > 1e-4 && head_on_front;
+        if !from_front && !from_behind {
             return None;
         }
         let t = (pose.position - aim.position).dot(normal) / denom;
@@ -1112,6 +1168,30 @@ impl DesktopPanel {
         }
     }
 
+    /// The controller is on the back of this picture. Its forward ray points away from the face.
+    fn aim_on_back(&self, id: u64, aim: Pose) -> bool {
+        let Some((pose, _, _)) = self.panel_geom(id) else {
+            return false;
+        };
+        let pose = self.surface_pose(id, pose);
+        let normal = pose.orientation * Vec3::Z;
+        (aim.position - pose.position).dot(normal) < -1e-4
+    }
+
+    /// The pose the picture is drawn at. Copies step forward so two overlapping pictures keep a
+    /// stable order, and the ray hits that drawn surface.
+    fn surface_pose(&self, id: u64, pose: Pose) -> Pose {
+        if id == PANEL_ID {
+            return pose;
+        }
+        let order = self
+            .copies
+            .iter()
+            .position(|copy| copy.id == id)
+            .unwrap_or(0);
+        drawn_pose(pose, (order + 1) as f32 * SURFACE_BIAS_M)
+    }
+
     fn panel_pose(&self, id: u64) -> Pose {
         self.panel_geom(id)
             .map(|(pose, _, _)| pose)
@@ -1125,6 +1205,11 @@ impl DesktopPanel {
     }
 
     fn set_panel_pose(&mut self, id: u64, pose: Pose) {
+        // Grabs fold the runtime's not-quite-unit hand rotation into the pose every frame.
+        let pose = Pose {
+            orientation: pose.orientation.normalize(),
+            position: pose.position,
+        };
         if id == PANEL_ID {
             self.pose = pose;
         } else if let Some(copy) = self.copies.iter_mut().find(|copy| copy.id == id) {
@@ -1229,6 +1314,30 @@ impl DesktopPanel {
         self.set_panel_size(self.grab_panel, initial_width * scale, initial_height * scale);
     }
 
+    /// Positive `amount` moves the picture farther from the head, along the line between them.
+    fn push_panel(&mut self, id: u64, amount: f32) {
+        if !amount.is_finite() {
+            return;
+        }
+        let mut pose = self.panel_pose(id);
+        let away = pose.position - self.head.position;
+        let distance = away.length();
+        let dir = if distance > 1e-4 {
+            away / distance
+        } else {
+            let forward = self.head.orientation * Vec3::NEG_Z;
+            if forward.length_squared() > 1e-6 {
+                forward.normalize()
+            } else {
+                Vec3::NEG_Z
+            }
+        };
+        let distance = if distance > 1e-4 { distance } else { DISTANCE_M };
+        let next = (distance * (1.0 + amount)).clamp(MIN_DISTANCE_M, MAX_DISTANCE_M);
+        pose.position = self.head.position + dir * next;
+        self.set_panel_pose(id, pose);
+    }
+
     fn scale_panel(&mut self, id: u64, width: f32) {
         let (current_width, current_height) = self.panel_size(id);
         if current_width <= f32::EPSILON {
@@ -1237,6 +1346,16 @@ impl DesktopPanel {
         let width = width.clamp(MIN_WIDTH_M, MAX_WIDTH_M);
         let aspect = current_height / current_width;
         self.set_panel_size(id, width, width * aspect);
+    }
+}
+
+fn drawn_pose(pose: Pose, closer_m: f32) -> Pose {
+    if closer_m == 0.0 {
+        return pose;
+    }
+    Pose {
+        orientation: pose.orientation,
+        position: pose.position + pose.orientation * Vec3::Z * closer_m,
     }
 }
 
@@ -1295,7 +1414,7 @@ mod tests {
             head_looking_forward(),
             [None, None],
             [false, false],
-            [0.0, 0.0],
+            [Vec2::ZERO, Vec2::ZERO],
             0.01,
         );
         assert!(panel.placed);
@@ -1304,18 +1423,175 @@ mod tests {
     }
 
     #[test]
+    fn grip_stick_pushes_the_panel_and_scales_it() {
+        let mut panel = DesktopPanel::new(1.0);
+        let head = head_looking_forward();
+        panel.update(head, [None, None], [false, false], [Vec2::ZERO, Vec2::ZERO], 0.01);
+        let hand = panel.pose;
+        panel.update(head, [None, Some(hand)], [false, true], [Vec2::ZERO, Vec2::ZERO], 0.01);
+        let start = panel.pose.position;
+        let width = panel.width;
+        let start_distance = (start - head.position).length();
+
+        panel.update(head, [None, Some(hand)], [false, true], [Vec2::ZERO, Vec2::Y], 1.0);
+        let pushed = panel.pose.position - head.position;
+        assert!(pushed.length() > start_distance + 0.4);
+        assert!((pushed.normalize() - (start - head.position).normalize()).length() < 1e-3);
+        assert!((panel.width - width).abs() < 1e-3);
+        panel.update(head, [None, Some(hand)], [false, true], [Vec2::ZERO, Vec2::ZERO], 0.01);
+        assert!((panel.pose.position - (head.position + pushed)).length() < 1e-4);
+
+        let far = pushed.length();
+        panel.update(head, [None, Some(hand)], [false, true], [Vec2::ZERO, Vec2::NEG_Y], 1.0);
+        assert!((panel.pose.position - head.position).length() < far - 0.4);
+
+        let before = panel.width;
+        panel.update(head, [None, Some(hand)], [false, true], [Vec2::ZERO, Vec2::X], 1.0);
+        assert!(panel.width > before * 1.3);
+        let grown = panel.width;
+        panel.update(head, [None, Some(hand)], [false, true], [Vec2::ZERO, Vec2::NEG_X], 1.0);
+        assert!(panel.width < grown * 0.7);
+    }
+
+    #[test]
+    fn pushing_with_an_unnormalized_hand_keeps_the_panel_orientation_unit() {
+        // Runtime poses are not exactly unit. Each push frame folds the hand into the grab
+        // offset again, and the picture is drawn from a camera far behind the panel, so a
+        // growing quaternion length moves the picture off the surface the ray hits.
+        let mut panel = DesktopPanel::new(16.0 / 9.0);
+        let head = head_looking_forward();
+        panel.update(head, [None, None], [false, false], [Vec2::ZERO, Vec2::ZERO], 0.01);
+        let hand = Pose {
+            orientation: Quat::from_rotation_y(0.3) * (1.0 + 1e-5),
+            position: Vec3::new(0.2, 1.2, -0.4),
+        };
+        for stick in [Vec2::Y, Vec2::X, Vec2::NEG_X, Vec2::NEG_Y] {
+            for _ in 0..400 {
+                panel.update(head, [None, Some(hand)], [false, true], [Vec2::ZERO, stick], 1.0 / 72.0);
+            }
+        }
+        let err = (panel.pose.orientation.length() - 1.0).abs();
+        assert!(err < 1e-5, "{err}");
+    }
+
+    #[test]
+    fn pulling_the_panel_inside_the_hand_still_hits_where_it_is_aimed() {
+        let mut panel = DesktopPanel::new(1.0);
+        let head = head_looking_forward();
+        panel.update(head, [None, None], [false, false], [Vec2::ZERO, Vec2::ZERO], 0.01);
+        let hand = panel.pose;
+        panel.update(head, [None, Some(hand)], [false, true], [Vec2::ZERO, Vec2::ZERO], 0.01);
+        let width = panel.width;
+        // Far, then huge, then back in close, then small again. The hand stays where the grab started.
+        for _ in 0..40 {
+            panel.update(head, [None, Some(hand)], [false, true], [Vec2::ZERO, Vec2::Y], 0.1);
+        }
+        for _ in 0..40 {
+            panel.update(head, [None, Some(hand)], [false, true], [Vec2::ZERO, Vec2::X], 0.1);
+        }
+        for _ in 0..80 {
+            panel.update(head, [None, Some(hand)], [false, true], [Vec2::ZERO, Vec2::NEG_Y], 0.1);
+        }
+        for _ in 0..80 {
+            panel.update(head, [None, Some(hand)], [false, true], [Vec2::ZERO, Vec2::NEG_X], 0.1);
+        }
+        panel.update(head, [None, None], [false, false], [Vec2::ZERO, Vec2::ZERO], 0.01);
+        assert!((panel.pose.position - head.position).length() < (hand.position - head.position).length() - 0.2);
+        assert!((panel.width - width).abs() < width);
+
+        let aim = aim_through(hand.position, panel.pose.position);
+        panel.poll_pointer([None, Some(aim)], [false, false], [false, false]);
+        let ray = panel.aim_markers()[1].unwrap();
+        assert!(ray.hit);
+        let normal = panel.pose.orientation * Vec3::Z;
+        let depth = (ray.end - panel.pose.position).dot(normal);
+        assert!(depth.abs() < 1e-3, "{depth}");
+        let cursor = panel.poll_cursor([None, Some(aim)]).unwrap();
+        assert!((cursor.x - 0.5).abs() < 1e-2, "{}", cursor.x);
+        assert!((cursor.y - 0.5).abs() < 1e-2, "{}", cursor.y);
+
+        // The grab leaves the controller pointed forward, so the picture is behind that ray.
+        panel.poll_pointer([None, Some(hand)], [false, false], [false, false]);
+        let ray = panel.aim_markers()[1].unwrap();
+        assert!(ray.hit);
+        let depth = (ray.end - panel.pose.position).dot(normal);
+        assert!(depth.abs() < 1e-3, "{depth}");
+        assert!((ray.origin - ray.end).length() < 1e-4);
+        let (x, y) = panel.hit(hand).unwrap();
+        assert!((x - 0.5).abs() < 1e-2, "{x}");
+        assert!((y - 0.5).abs() < 1e-2, "{y}");
+
+        // Pointing the controller down must not send the ring off the near picture.
+        let mut down = hand;
+        down.orientation = Quat::from_rotation_arc(Vec3::NEG_Z, Vec3::NEG_Y);
+        panel.poll_pointer([None, Some(down)], [false, false], [false, false]);
+        let ray = panel.aim_markers()[1].unwrap();
+        assert!(ray.hit);
+        let depth = (ray.end - panel.pose.position).dot(normal);
+        assert!(depth.abs() < 1e-3, "{depth}");
+        let (x, y) = panel.hit(down).unwrap();
+        assert!((x - 0.5).abs() < 1e-2 && (y - 0.5).abs() < 1e-2, "{x} {y}");
+    }
+
+    #[test]
+    fn pointing_away_from_a_panel_in_front_does_not_hit_the_back_of_the_ray() {
+        let panel = placed_panel();
+        let aim = Pose {
+            position: panel.pose.position + panel.pose.orientation * Vec3::Z * 0.3,
+            orientation: Quat::from_rotation_y(std::f32::consts::PI),
+        };
+        assert!(panel.hit(aim).is_none());
+    }
+
+    #[test]
+    fn a_panel_in_front_of_the_controller_wins_over_one_behind_it() {
+        let mut panel = placed_panel();
+        duplicate(&mut panel);
+        let forward = panel.pose.orientation * Vec3::NEG_Z;
+        let head = panel.head.position;
+        panel.copies[0].pose.position = head + forward * 0.3;
+        panel.pose.position = head + forward * 2.0;
+        let aim = Pose {
+            position: head + forward * 0.8,
+            orientation: panel.pose.orientation,
+        };
+        assert_eq!(panel.raycast(aim).unwrap().panel, PANEL_ID);
+    }
+
+    #[test]
+    fn the_ring_sits_on_the_panel_the_ray_hits() {
+        let mut panel = placed_panel();
+        let aim = aim_through(panel.head.position, panel.pose.position);
+        panel.poll_pointer([None, Some(aim)], [false, false], [false, false]);
+        let ray = panel.aim_markers()[1].unwrap();
+        let normal = panel.pose.orientation * Vec3::Z;
+        let depth = (ray.end - panel.pose.position).dot(normal);
+        assert!(depth.abs() < 1e-4, "{depth}");
+
+        duplicate(&mut panel);
+        let copy = &panel.copies[0];
+        let drawn = drawn_pose(copy.pose, SURFACE_BIAS_M).position;
+        let aim = aim_through(panel.head.position, drawn);
+        panel.poll_pointer([None, Some(aim)], [false, false], [false, false]);
+        let ray = panel.aim_markers()[1].unwrap();
+        assert!((ray.end - drawn).length() < 1e-3, "{}", (ray.end - drawn).length());
+        let cursor = panel.poll_cursor([None, Some(aim)]).unwrap();
+        assert!((cursor.x - 0.5).abs() < 1e-3 && (cursor.y - 0.5).abs() < 1e-3);
+    }
+
+    #[test]
     fn one_hand_grab_follows_the_controller() {
         let mut panel = DesktopPanel::new(1.0);
         let head = head_looking_forward();
-        panel.update(head, [None, None], [false, false], [0.0, 0.0], 0.01);
+        panel.update(head, [None, None], [false, false], [Vec2::ZERO, Vec2::ZERO], 0.01);
         let start = panel.pose;
         let hand = start;
-        panel.update(head, [None, Some(hand)], [false, true], [0.0, 0.0], 0.01);
+        panel.update(head, [None, Some(hand)], [false, true], [Vec2::ZERO, Vec2::ZERO], 0.01);
         let moved = Pose {
             position: hand.position + Vec3::new(0.3, 0.1, 0.0),
             ..hand
         };
-        panel.update(head, [None, Some(moved)], [false, true], [0.0, 0.0], 0.01);
+        panel.update(head, [None, Some(moved)], [false, true], [Vec2::ZERO, Vec2::ZERO], 0.01);
         assert!((panel.pose.position - moved.position).length() < 1e-4);
     }
 
@@ -1323,7 +1599,7 @@ mod tests {
     fn two_hands_scale_with_their_distance() {
         let mut panel = DesktopPanel::new(1.0);
         let head = head_looking_forward();
-        panel.update(head, [None, None], [false, false], [0.0, 0.0], 0.01);
+        panel.update(head, [None, None], [false, false], [Vec2::ZERO, Vec2::ZERO], 0.01);
         let center = panel.pose.position;
         let width = panel.width;
         let left = Pose {
@@ -1338,7 +1614,7 @@ mod tests {
             head,
             [Some(left), Some(right)],
             [true, true],
-            [0.0, 0.0],
+            [Vec2::ZERO, Vec2::ZERO],
             0.01,
         );
         let left = Pose {
@@ -1353,7 +1629,7 @@ mod tests {
             head,
             [Some(left), Some(right)],
             [true, true],
-            [0.0, 0.0],
+            [Vec2::ZERO, Vec2::ZERO],
             0.01,
         );
         assert!((panel.width - width * 2.0).abs() < 1e-3, "{}", panel.width);
@@ -1479,12 +1755,12 @@ mod tests {
     fn the_hand_resizing_the_panel_does_not_also_scroll() {
         let mut panel = DesktopPanel::new(1.0);
         let head = head_looking_forward();
-        panel.update(head, [None, None], [false, false], [0.0, 0.0], 0.01);
+        panel.update(head, [None, None], [false, false], [Vec2::ZERO, Vec2::ZERO], 0.01);
         let hand = Pose {
             position: panel.pose.position + Vec3::new(0.0, 0.0, 0.2),
             ..Pose::IDENTITY
         };
-        panel.update(head, [None, Some(hand)], [false, true], [0.0, 1.0], 0.01);
+        panel.update(head, [None, Some(hand)], [false, true], [Vec2::ZERO, Vec2::Y], 0.01);
         let aim = aim_through(Vec3::new(0.0, 1.6, 0.0), panel.pose.position);
         assert!(
             panel
@@ -1596,7 +1872,7 @@ mod tests {
             orientation: Quat::from_rotation_y(std::f32::consts::PI),
             ..panel.head
         };
-        panel.update(away, [None, None], [false, false], [0.0, 0.0], 0.01);
+        panel.update(away, [None, None], [false, false], [Vec2::ZERO, Vec2::ZERO], 0.01);
         panel.toggle_menu();
         assert!(!panel.menu_open());
     }
@@ -1608,7 +1884,7 @@ mod tests {
             orientation: Quat::from_rotation_y(std::f32::consts::PI),
             ..panel.head
         };
-        panel.update(away, [None, None], [false, false], [0.0, 0.0], 0.01);
+        panel.update(away, [None, None], [false, false], [Vec2::ZERO, Vec2::ZERO], 0.01);
         panel.toggle_menu();
         assert!(!panel.menu_open());
 
@@ -1616,12 +1892,12 @@ mod tests {
             head_looking_forward(),
             [None, None],
             [false, false],
-            [0.0, 0.0],
+            [Vec2::ZERO, Vec2::ZERO],
             0.01,
         );
         panel.toggle_menu();
         assert!(panel.menu_open());
-        panel.update(away, [None, None], [false, false], [0.0, 0.0], 0.01);
+        panel.update(away, [None, None], [false, false], [Vec2::ZERO, Vec2::ZERO], 0.01);
         panel.toggle_menu();
         assert!(!panel.menu_open());
     }
@@ -1814,7 +2090,7 @@ mod tests {
             panel.head,
             [None, Some(hand)],
             [false, true],
-            [0.0, 0.0],
+            [Vec2::ZERO, Vec2::ZERO],
             0.01,
         );
         let moved = Pose {
@@ -1825,7 +2101,7 @@ mod tests {
             panel.head,
             [None, Some(moved)],
             [false, true],
-            [0.0, 0.0],
+            [Vec2::ZERO, Vec2::ZERO],
             0.01,
         );
         assert!((panel.pose.position - primary).length() < 1e-4);
@@ -1845,7 +2121,7 @@ mod tests {
             panel.head,
             [None, Some(hand)],
             [false, true],
-            [0.0, 0.0],
+            [Vec2::ZERO, Vec2::ZERO],
             0.01,
         );
         let moved = Pose {
@@ -1856,7 +2132,7 @@ mod tests {
             panel.head,
             [None, Some(moved)],
             [false, true],
-            [0.0, 0.0],
+            [Vec2::ZERO, Vec2::ZERO],
             0.01,
         );
         assert!((panel.pose.position - primary).length() < 1e-4);
@@ -1869,7 +2145,7 @@ mod tests {
             head_looking_forward(),
             [None, None],
             [false, false],
-            [0.0, 0.0],
+            [Vec2::ZERO, Vec2::ZERO],
             0.01,
         );
         panel
