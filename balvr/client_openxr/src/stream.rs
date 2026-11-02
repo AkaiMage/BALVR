@@ -623,6 +623,15 @@ impl StreamContext {
         self.flashlight
     }
 
+    /// The capture-button tap. On a desktop session it opens or closes the panel menu.
+    pub fn on_capture_tap(&self) -> bool {
+        let Some(panel) = &self.desktop_panel else {
+            return false;
+        };
+        panel.lock().toggle_menu();
+        true
+    }
+
     fn effective_passthrough(&self) -> Option<PassthroughMode> {
         if self.config.desktop_panel {
             // The panel is opaque. Everything else in the eye stays transparent so the room shows
@@ -1056,7 +1065,7 @@ impl StreamContext {
         // The poses and FoVs we received from the PC runtime, which may differ and/or include
         // altered FoVs based on settings and view conversions done for canting.
         // A desktop session replaces both eyes with one world-locked panel.
-        let (input_view_params, pointer_rays) = if let Some(panel) = &self.desktop_panel {
+        let (input_view_params, pointer_rays, menu_quads) = if let Some(panel) = &self.desktop_panel {
             let panel = panel.lock();
             let panel_view = panel.view_params();
             let rays = panel
@@ -1064,9 +1073,10 @@ impl StreamContext {
                 .into_iter()
                 .flatten()
                 .collect::<Vec<_>>();
-            ([panel_view, panel_view], rays)
+            let menu = panel.menu_quads();
+            ([panel_view, panel_view], rays, menu)
         } else {
-            (view_params, Vec::new())
+            (view_params, Vec::new(), Vec::new())
         };
         let mut output_view_params = input_view_params;
         // Reproject a retained pair at the current vsync, not its old presentation time.
@@ -1140,6 +1150,7 @@ impl StreamContext {
             foveation_center_shifts.map(|centers| centers.map(Vec2::from_array)),
             self.config.desktop_panel,
             &pointer_rays,
+            &menu_quads,
         );
         if next_frame.is_some() {
             self.frame_gate.commit();
@@ -1331,6 +1342,15 @@ fn stream_input_loop(
             .as_ref()
             .map(|_| last_controller_poses[1]);
         *right_grip.lock() = right_grip_pose;
+        let gaze = interaction::eye_gaze_pose(
+            &xr_session,
+            core_ctx.platform(),
+            &int_ctx.face_sources,
+            stage_reference_space,
+            view_reference_space,
+            head_motion.pose,
+            now,
+        );
         if let Some(panel) = &desktop_panel {
             let squeeze = [
                 interaction::squeeze_held(&xr_session, &int_ctx.button_actions, false),
@@ -1341,6 +1361,7 @@ fn stream_input_loop(
                 interaction::thumbstick(&xr_session, &int_ctx.button_actions, true),
             ];
             let mut panel = panel.lock();
+            panel.set_gaze(gaze);
             panel.update(
                 head_motion.pose,
                 [left_grip, right_grip_pose],

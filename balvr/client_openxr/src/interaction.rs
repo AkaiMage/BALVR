@@ -1104,6 +1104,65 @@ pub fn aim_pose(
     })
 }
 
+/// Combined eye gaze in stage space. -Z is where the user is looking.
+/// Pico reports that pose in stage space; other runtimes report it relative to the head.
+pub fn eye_gaze_pose(
+    xr_session: &xr::Session<xr::OpenGlEs>,
+    platform: Platform,
+    sources: &FaceSources,
+    stage_reference_space: &xr::Space,
+    view_reference_space: &xr::Space,
+    head: Pose,
+    time: Duration,
+) -> Option<Pose> {
+    let (action, space) = sources.eyes_combined.as_ref()?;
+    if !action
+        .is_active(xr_session, xr::Path::NULL)
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    // On the tested PICO 4 Pro, locating gaze in view space returned an identity rotation.
+    let pico = matches!(
+        platform,
+        Platform::PicoNeo3 | Platform::Pico4Pro | Platform::Pico4Enterprise
+    );
+    let location = space
+        .locate(
+            if pico {
+                stage_reference_space
+            } else {
+                view_reference_space
+            },
+            crate::to_xr_time(time),
+        )
+        .ok()?;
+    if !location
+        .location_flags
+        .contains(SpaceLocationFlags::ORIENTATION_VALID)
+    {
+        return None;
+    }
+    let orientation = crate::from_xr_quat(location.pose.orientation);
+    let position = location
+        .location_flags
+        .contains(SpaceLocationFlags::POSITION_VALID)
+        .then(|| crate::from_xr_vec3(location.pose.position));
+    if pico {
+        Some(Pose {
+            orientation,
+            position: position.unwrap_or(head.position),
+        })
+    } else {
+        Some(
+            head * Pose {
+                orientation,
+                position: position.unwrap_or(Vec3::ZERO),
+            },
+        )
+    }
+}
+
 fn open_pico_face_tracker(
     session: &xr::Session<xr::OpenGlEs>,
     system: xr::SystemId,

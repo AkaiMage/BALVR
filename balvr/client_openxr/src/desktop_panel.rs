@@ -6,14 +6,15 @@
 //! clicks where that controller's aim ray meets the picture. The cursor stays there until the
 //! ray moves, so a wobble does not drag. Otherwise the cursor follows the ray that clicked last,
 //! or the ray that entered the picture last. A thumb on the face buttons is a right click. A thumb
-//! lifted off them is a left click.
+//! lifted off them is a left click. The capture button opens a menu on the panel the eyes are
+//! looking at. Clicks stay on that menu, and a click on a different panel closes it.
 
 use balvr_common::{
     Pose, ViewParams,
     glam::{Quat, Vec2, Vec3},
     info,
 };
-use balvr_graphics::{PointerRay, view_params_for_panel};
+use balvr_graphics::{MenuQuad, PointerRay, view_params_for_panel};
 use balvr_packets::{DesktopCursor, DesktopPointer, DesktopScroll};
 
 const DISTANCE_M: f32 = 1.35;
@@ -31,6 +32,18 @@ const MIN_HAND_SPAN_M: f32 = 0.05;
 /// Hand shake while the trigger is down. The cursor stays on the press until the ray moves
 /// this far across the picture, so a click does not turn into a drag.
 const DRAG_SLOP_M: f32 = 0.02;
+/// This picture. A click on any other id closes the menu.
+const PANEL_ID: u64 = 0;
+const MENU_BUTTONS: usize = 4;
+const BUTTON_W_M: f32 = 0.34;
+const BUTTON_H_M: f32 = 0.064;
+const BUTTON_GAP_M: f32 = 0.018;
+const BUTTON_COLOR: [[f32; 4]; MENU_BUTTONS] = [
+    [0.93, 0.94, 0.96, 0.94],
+    [0.78, 0.86, 0.98, 0.94],
+    [0.98, 0.86, 0.72, 0.94],
+    [0.74, 0.9, 0.82, 0.94],
+];
 
 pub struct DesktopPanel {
     pose: Pose,
@@ -55,6 +68,14 @@ pub struct DesktopPanel {
     frame: u64,
     /// Last point sent to the desktop cursor, so a still ray does not repeat it.
     last_cursor: Option<(f32, f32)>,
+    /// Latest head pose. The menu uses it only before eye tracking has produced a sample.
+    head: Pose,
+    /// Combined eye gaze in stage space. This chooses the panel the menu opens on.
+    gaze: Option<Pose>,
+    /// Which picture the menu is covering. `None` when it is closed.
+    menu_panel: Option<u64>,
+    /// Placeholder control under a ray, while the menu is open.
+    hovered_button: Option<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -115,6 +136,13 @@ impl DesktopPanel {
             click_started: [false; 2],
             frame: 0,
             last_cursor: None,
+            head: Pose {
+                orientation: Quat::IDENTITY,
+                position: Vec3::ZERO,
+            },
+            gaze: None,
+            menu_panel: None,
+            hovered_button: None,
         }
     }
 
@@ -131,6 +159,7 @@ impl DesktopPanel {
         stick_y: [f32; 2],
         dt: f32,
     ) {
+        self.head = head;
         if !self.placed {
             self.pose = upright_in_front(head, DISTANCE_M);
             self.placed = true;
@@ -189,6 +218,119 @@ impl DesktopPanel {
 
     /// `aims`, `trigger`, and `thumb_on_buttons` are left then right. A click begins only on the
     /// frame the trigger goes down, and only when the aim ray hits the picture.
+    /// The latest combined eye gaze, in stage space. A missing sample keeps the previous one.
+    pub fn set_gaze(&mut self, gaze: Option<Pose>) {
+        if let Some(gaze) = gaze {
+            self.gaze = Some(gaze);
+        }
+    }
+
+    /// The capture button. An open menu closes. Otherwise the menu opens on the picture the
+    /// eyes are looking at.
+    pub fn toggle_menu(&mut self) {
+        if self.menu_panel.is_some() {
+            self.close_menu();
+            return;
+        }
+        if self.placed && self.raycast(self.gaze.unwrap_or(self.head)).is_some() {
+            self.menu_panel = Some(PANEL_ID);
+        }
+    }
+
+    pub fn menu_open(&self) -> bool {
+        self.menu_panel.is_some()
+    }
+
+    /// A trigger press while the menu is open. The desktop does not see it. A press on a
+    /// different picture closes the menu.
+    pub fn note_panel_click(&mut self, panel: Option<u64>) -> bool {
+        let Some(open) = self.menu_panel else {
+            return false;
+        };
+        if panel.is_some_and(|id| id != open) {
+            self.close_menu();
+        }
+        true
+    }
+
+    pub fn menu_quads(&self) -> Vec<MenuQuad> {
+        let Some(open) = self.menu_panel else {
+            return Vec::new();
+        };
+        if open != PANEL_ID {
+            return Vec::new();
+        }
+        let mut quads = Vec::with_capacity(1 + MENU_BUTTONS);
+        quads.push(self.quad(
+            0.0,
+            0.0,
+            self.width * 0.5,
+            self.height * 0.5,
+            0.008,
+            [0.0, 0.0, 0.0, 0.58],
+        ));
+        let (width, height) = self.button_size();
+        for index in 0..MENU_BUTTONS {
+            let mut color = BUTTON_COLOR[index];
+            if self.hovered_button == Some(index) {
+                color[0] = (color[0] + 0.35).min(1.0);
+                color[1] = (color[1] + 0.35).min(1.0);
+                color[2] = (color[2] + 0.35).min(1.0);
+            }
+            let center_y = self.button_center_y(index);
+            quads.push(self.quad(0.0, center_y, width * 0.5, height * 0.5, 0.016, color));
+        }
+        quads
+    }
+
+    fn close_menu(&mut self) {
+        self.menu_panel = None;
+        self.hovered_button = None;
+    }
+
+    fn button_size(&self) -> (f32, f32) {
+        (
+            BUTTON_W_M.min(self.width * 0.72),
+            BUTTON_H_M.min(self.height * 0.16),
+        )
+    }
+
+    fn button_center_y(&self, index: usize) -> f32 {
+        let (_, height) = self.button_size();
+        let total = MENU_BUTTONS as f32 * height + (MENU_BUTTONS - 1) as f32 * BUTTON_GAP_M;
+        let top = total * 0.5 - height * 0.5;
+        top - index as f32 * (height + BUTTON_GAP_M)
+    }
+
+    fn button_index(&self, u: f32, v: f32) -> Option<usize> {
+        let x = (u - 0.5) * self.width;
+        let y = (0.5 - v) * self.height;
+        let (width, height) = self.button_size();
+        (0..MENU_BUTTONS).find(|&index| {
+            let center_y = self.button_center_y(index);
+            x.abs() <= width * 0.5 && (y - center_y).abs() <= height * 0.5
+        })
+    }
+
+    fn quad(
+        &self,
+        local_x: f32,
+        local_y: f32,
+        half_width: f32,
+        half_height: f32,
+        toward_viewer: f32,
+        color: [f32; 4],
+    ) -> MenuQuad {
+        let center = self.pose.position
+            + self.pose.orientation * Vec3::new(local_x, local_y, toward_viewer);
+        MenuQuad {
+            center,
+            right: self.pose.orientation * Vec3::X * half_width,
+            up: self.pose.orientation * Vec3::Y * half_height,
+            color,
+        }
+    }
+
     pub fn poll_pointer(
         &mut self,
         aims: [Option<Pose>; 2],
@@ -196,6 +338,10 @@ impl DesktopPanel {
         thumb_on_buttons: [bool; 2],
     ) -> Vec<DesktopPointer> {
         let mut events = Vec::new();
+        let menu_open = self.menu_panel.is_some();
+        if menu_open {
+            self.hovered_button = None;
+        }
         for hand in 0..2 {
             let down = trigger[hand];
             let rising = down && !self.trigger_was_down[hand];
@@ -203,7 +349,24 @@ impl DesktopPanel {
             let cast = aims[hand].and_then(|aim| self.raycast(aim));
             let hit = cast.as_ref().map(|cast| (cast.u, cast.v));
 
-            if rising {
+            if menu_open {
+                if let Some(held) = self.click[hand].take() {
+                    events.push(DesktopPointer {
+                        x: held.x,
+                        y: held.y,
+                        right_button: held.right,
+                        pressed: false,
+                    });
+                } else if rising {
+                    self.note_panel_click(hit.map(|_| PANEL_ID));
+                }
+                if self.menu_panel.is_some()
+                    && let Some((u, v)) = hit
+                    && let Some(index) = self.button_index(u, v)
+                {
+                    self.hovered_button = Some(index);
+                }
+            } else if rising {
                 if let Some((x, y)) = hit {
                     let right = thumb_on_buttons[hand];
                     self.click[hand] = Some(HeldClick {
@@ -288,6 +451,9 @@ impl DesktopPanel {
     /// Follow the ray that should own the desktop cursor. Nothing while a button is held, so a
     /// click cannot turn into a drag, and nothing when every ray is off the picture.
     pub fn poll_cursor(&mut self, aims: [Option<Pose>; 2]) -> Option<DesktopCursor> {
+        if self.menu_panel.is_some() {
+            return None;
+        }
         self.frame = self.frame.wrapping_add(1);
         let mut hits = [None, None];
         for hand in 0..2 {
@@ -348,6 +514,9 @@ impl DesktopPanel {
         stick: [Vec2; 2],
         dt: f32,
     ) -> Option<DesktopScroll> {
+        if self.menu_panel.is_some() {
+            return None;
+        }
         let resizing = match self.grab {
             Some(Grab::One { hand, .. }) => Some(hand),
             _ => None,
@@ -806,6 +975,112 @@ mod tests {
         let right_point = panel.pose.position + panel.pose.orientation * Vec3::X * panel.width * 0.25;
         let right = aim_through(Vec3::new(0.0, 1.6, 0.0), right_point);
         (left, right)
+    }
+
+    #[test]
+    fn capture_tap_opens_the_menu_on_the_panel_being_looked_at() {
+        let mut panel = placed_panel();
+        assert!(panel.menu_quads().is_empty());
+        panel.toggle_menu();
+        assert!(panel.menu_open());
+        assert_eq!(panel.menu_quads().len(), 1 + 4);
+        panel.toggle_menu();
+        assert!(!panel.menu_open());
+        assert!(panel.menu_quads().is_empty());
+    }
+
+    #[test]
+    fn the_menu_follows_the_eyes_rather_than_the_head() {
+        let mut panel = placed_panel();
+        let beside = panel.pose.position + Vec3::new(panel.width, 0.0, 0.0);
+        panel.set_gaze(Some(aim_through(panel.head.position, beside)));
+        panel.toggle_menu();
+        assert!(!panel.menu_open());
+
+        panel.set_gaze(Some(aim_through(panel.head.position, panel.pose.position)));
+        panel.toggle_menu();
+        assert!(panel.menu_open());
+
+        let away = Pose {
+            orientation: Quat::from_rotation_y(std::f32::consts::PI),
+            ..panel.head
+        };
+        panel.update(away, [None, None], [false, false], [0.0, 0.0], 0.01);
+        panel.toggle_menu();
+        assert!(!panel.menu_open());
+    }
+
+    #[test]
+    fn capture_tap_does_nothing_when_looking_away_and_closes_from_anywhere() {
+        let mut panel = placed_panel();
+        let away = Pose {
+            orientation: Quat::from_rotation_y(std::f32::consts::PI),
+            ..panel.head
+        };
+        panel.update(away, [None, None], [false, false], [0.0, 0.0], 0.01);
+        panel.toggle_menu();
+        assert!(!panel.menu_open());
+
+        panel.update(
+            head_looking_forward(),
+            [None, None],
+            [false, false],
+            [0.0, 0.0],
+            0.01,
+        );
+        panel.toggle_menu();
+        assert!(panel.menu_open());
+        panel.update(away, [None, None], [false, false], [0.0, 0.0], 0.01);
+        panel.toggle_menu();
+        assert!(!panel.menu_open());
+    }
+
+    #[test]
+    fn a_click_on_the_open_menu_does_not_reach_the_desktop() {
+        let mut panel = placed_panel();
+        panel.toggle_menu();
+        let aim = aim_through(Vec3::new(0.0, 1.6, 0.0), panel.pose.position);
+        assert!(
+            panel
+                .poll_pointer([Some(aim), None], [true, false], [false, false])
+                .is_empty()
+        );
+        assert!(panel.menu_open());
+        assert!(panel.menu_quads().len() > 1);
+    }
+
+    #[test]
+    fn opening_the_menu_releases_a_held_click() {
+        let mut panel = placed_panel();
+        let aim = aim_through(Vec3::new(0.0, 1.6, 0.0), panel.pose.position);
+        let press = panel.poll_pointer([Some(aim), None], [true, false], [false, false]);
+        assert!(press[0].pressed);
+        panel.toggle_menu();
+        let release = panel.poll_pointer([Some(aim), None], [true, false], [false, false]);
+        assert_eq!(release.len(), 1);
+        assert!(!release[0].pressed);
+        assert!(panel.menu_open());
+    }
+
+    #[test]
+    fn clicking_another_panel_closes_the_menu() {
+        let mut panel = placed_panel();
+        panel.toggle_menu();
+        assert!(panel.note_panel_click(Some(1)));
+        assert!(!panel.menu_open());
+        assert!(!panel.note_panel_click(Some(1)));
+    }
+
+    fn placed_panel() -> DesktopPanel {
+        let mut panel = DesktopPanel::new(1.0);
+        panel.update(
+            head_looking_forward(),
+            [None, None],
+            [false, false],
+            [0.0, 0.0],
+            0.01,
+        );
+        panel
     }
 
     #[test]

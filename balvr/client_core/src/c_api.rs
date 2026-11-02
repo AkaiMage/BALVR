@@ -854,6 +854,7 @@ pub extern "C" fn balvr_render_stream_opengl(
                     .map(|centers| centers.map(Vec2::from_array)),
                 false,
                 &[],
+                &[],
             );
         }
     });

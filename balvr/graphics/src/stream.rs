@@ -72,6 +72,18 @@ pub struct StreamViewParams {
     pub output_view_params: ViewParams,
 }
 
+/// A flat rectangle in the room, such as a dimmed desktop or a menu control.
+#[derive(Clone, Copy, Debug)]
+pub struct MenuQuad {
+    pub center: Vec3,
+    /// Center to the right edge.
+    pub right: Vec3,
+    /// Center to the top edge.
+    pub up: Vec3,
+    /// Straight alpha. Drawing premultiplies it.
+    pub color: [f32; 4],
+}
+
 /// A controller ray and, when it meets the desktop, a ring at the hit.
 #[derive(Clone, Copy, Debug)]
 pub struct PointerRay {
@@ -105,6 +117,7 @@ pub struct StreamRenderer {
     foveated_encoding: Option<BalvrFoveatedEncodingParams>,
     foveation_buffer: Buffer,
     pointer_pipeline: RenderPipeline,
+    menu_pipeline: RenderPipeline,
     last_foveation_center_shifts: Cell<Option<[Vec2; 2]>>,
     has_staged_frame: Cell<bool>,
 }
@@ -364,6 +377,7 @@ impl StreamRenderer {
         );
 
         let pointer_pipeline = pointer_pipeline(device, target_format);
+        let menu_pipeline = menu_pipeline(device, target_format);
         Self {
             context,
             staging_renderer,
@@ -372,6 +386,7 @@ impl StreamRenderer {
             foveated_encoding,
             foveation_buffer,
             pointer_pipeline,
+            menu_pipeline,
             last_foveation_center_shifts: Cell::new(None),
             has_staged_frame: Cell::new(false),
         }
@@ -406,6 +421,7 @@ impl StreamRenderer {
         foveation_center_shifts: Option<[Vec2; 2]>,
         transparent_background: bool,
         pointers: &[PointerRay],
+        menu: &[MenuQuad],
     ) {
         if !hardware_buffers[0].is_null() && (!per_eye || !hardware_buffers[1].is_null()) {
             self.staging_renderer
@@ -483,6 +499,12 @@ impl StreamRenderer {
             set_flashlight_hole(&mut render_pass, flashlight[view_idx], passthrough);
             render_pass.draw(0..4, 0..1);
 
+            if !menu.is_empty() {
+                render_pass.set_pipeline(&self.menu_pipeline);
+                for quad in menu {
+                    draw_menu(&mut render_pass, &view_params.output_view_params, quad);
+                }
+            }
             if !pointers.is_empty() {
                 render_pass.set_pipeline(&self.pointer_pipeline);
                 for ray in pointers {
@@ -497,6 +519,77 @@ impl StreamRenderer {
 
         self.context.queue.submit(iter::once(encoder.finish()));
     }
+}
+
+fn menu_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat) -> RenderPipeline {
+    let shader = device.create_shader_module(include_wgsl!("../resources/menu.wgsl"));
+    device.create_render_pipeline(&RenderPipelineDescriptor {
+        label: Some("desktop menu"),
+        layout: Some(&device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[],
+            push_constant_ranges: &[PushConstantRange {
+                stages: ShaderStages::VERTEX_FRAGMENT,
+                range: 0..128,
+            }],
+        })),
+        vertex: VertexState {
+            module: &shader,
+            entry_point: None,
+            compilation_options: PipelineCompilationOptions::default(),
+            buffers: &[],
+        },
+        primitive: PrimitiveState {
+            topology: PrimitiveTopology::TriangleList,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: Default::default(),
+        fragment: Some(FragmentState {
+            module: &shader,
+            entry_point: None,
+            compilation_options: PipelineCompilationOptions::default(),
+            targets: &[Some(ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                write_mask: ColorWrites::ALL,
+            })],
+        }),
+        multiview: None,
+        cache: None,
+    })
+}
+
+fn draw_menu(pass: &mut RenderPass, eye: &ViewParams, quad: &MenuQuad) {
+    let view = Mat4::from_rotation_translation(eye.pose.orientation, eye.pose.position).inverse();
+    let view_proj = super::projection_from_fov(eye.fov) * view;
+    let mut bytes = Vec::with_capacity(128);
+    bytes.extend(
+        view_proj
+            .to_cols_array()
+            .iter()
+            .flat_map(|value| value.to_le_bytes()),
+    );
+    for value in [quad.center.x, quad.center.y, quad.center.z, 0.0] {
+        bytes.extend(value.to_le_bytes());
+    }
+    for value in [quad.right.x, quad.right.y, quad.right.z, 0.0] {
+        bytes.extend(value.to_le_bytes());
+    }
+    for value in [quad.up.x, quad.up.y, quad.up.z, 0.0] {
+        bytes.extend(value.to_le_bytes());
+    }
+    let alpha = quad.color[3];
+    for value in [
+        quad.color[0] * alpha,
+        quad.color[1] * alpha,
+        quad.color[2] * alpha,
+        alpha,
+    ] {
+        bytes.extend(value.to_le_bytes());
+    }
+    pass.set_push_constants(ShaderStages::VERTEX_FRAGMENT, 0, &bytes);
+    pass.draw(0..6, 0..1);
 }
 
 fn pointer_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat) -> RenderPipeline {
@@ -906,6 +999,7 @@ mod tests {
         ))
         .expect("device");
         let _pipeline = pointer_pipeline(&device, wgpu::TextureFormat::Rgba8Unorm);
+        let _menu = menu_pipeline(&device, wgpu::TextureFormat::Rgba8Unorm);
     }
 
     #[test]

@@ -1062,8 +1062,12 @@ fn apply_capture_actions<'a>(
         };
         match action {
             capture_button::CaptureGesture::Recenter => {
-                info!("Capture button: recenter");
-                core_context.request_recenter();
+                if stream.on_capture_tap() {
+                    info!("Capture button: panel menu");
+                } else {
+                    info!("Capture button: recenter");
+                    core_context.request_recenter();
+                }
             }
             capture_button::CaptureGesture::ToggleFlashlight => {
                 let enable = stream.toggle_flashlight();
