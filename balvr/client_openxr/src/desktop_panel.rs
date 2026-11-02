@@ -3,8 +3,10 @@
 //! Squeeze grabs it and turning the controller turns the panel. The thumbstick on that hand
 //! resizes it. Otherwise the thumbstick scrolls the desktop at the ray hit. Squeezing both hands
 //! scales it by how far apart they are and rotates it to follow the line between them. The trigger
-//! clicks where that controller's aim ray meets the picture. A thumb on the face buttons is a
-//! right click. A thumb lifted off them is a left click.
+//! clicks where that controller's aim ray meets the picture. The cursor stays there until the
+//! ray moves, so a wobble does not drag. Otherwise the cursor follows the ray that clicked last,
+//! or the ray that entered the picture last. A thumb on the face buttons is a right click. A thumb
+//! lifted off them is a left click.
 
 use balvr_common::{
     Pose, ViewParams,
@@ -12,7 +14,7 @@ use balvr_common::{
     info,
 };
 use balvr_graphics::{PointerRay, view_params_for_panel};
-use balvr_packets::{DesktopPointer, DesktopScroll};
+use balvr_packets::{DesktopCursor, DesktopPointer, DesktopScroll};
 
 const DISTANCE_M: f32 = 1.35;
 const HEIGHT_M: f32 = 0.72;
@@ -26,6 +28,9 @@ const STICK_SCALE_PER_SEC: f32 = 0.55;
 const SCROLL_NOTCHES_PER_SEC: f32 = 16.0;
 const WHEEL_NOTCH: f32 = 120.0;
 const MIN_HAND_SPAN_M: f32 = 0.05;
+/// Hand shake while the trigger is down. The cursor stays on the press until the ray moves
+/// this far across the picture, so a click does not turn into a drag.
+const DRAG_SLOP_M: f32 = 0.02;
 
 pub struct DesktopPanel {
     pose: Pose,
@@ -39,6 +44,17 @@ pub struct DesktopPanel {
     click: [Option<HeldClick>; 2],
     /// Ray from each controller, for the ring drawn where it meets the picture.
     markers: [Option<PointerRay>; 2],
+    /// This hand's aim was on the picture last poll.
+    was_on: [bool; 2],
+    /// Poll when the ray moved onto the picture.
+    entered_frame: [Option<u64>; 2],
+    /// Poll when this hand last pressed the trigger on the picture.
+    clicked_frame: [Option<u64>; 2],
+    /// Set on a press and consumed by the cursor poll in the same tick.
+    click_started: [bool; 2],
+    frame: u64,
+    /// Last point sent to the desktop cursor, so a still ray does not repeat it.
+    last_cursor: Option<(f32, f32)>,
 }
 
 #[derive(Clone, Copy)]
@@ -46,6 +62,8 @@ struct HeldClick {
     x: f32,
     y: f32,
     right: bool,
+    /// The ray has moved far enough that later motion drags. Until then the cursor stays put.
+    dragging: bool,
 }
 
 struct RayHit {
@@ -91,6 +109,12 @@ impl DesktopPanel {
             trigger_was_down: [false; 2],
             click: [None; 2],
             markers: [None; 2],
+            was_on: [false; 2],
+            entered_frame: [None; 2],
+            clicked_frame: [None; 2],
+            click_started: [false; 2],
+            frame: 0,
+            last_cursor: None,
         }
     }
 
@@ -177,29 +201,18 @@ impl DesktopPanel {
             let rising = down && !self.trigger_was_down[hand];
             self.trigger_was_down[hand] = down;
             let cast = aims[hand].and_then(|aim| self.raycast(aim));
-            let toward_viewer = self.pose.orientation * Vec3::Z * 0.008;
-            self.markers[hand] = match aims[hand] {
-                Some(aim) => {
-                    let direction = aim.orientation * Vec3::NEG_Z;
-                    let point = cast.as_ref().map(|cast| cast.point);
-                    Some(PointerRay {
-                        origin: aim.position + direction * 0.05,
-                        end: point
-                            .map(|point| point + toward_viewer)
-                            .unwrap_or(aim.position + direction * 1.2),
-                        hit: point.is_some(),
-                        pressed: down && point.is_some(),
-                        right: thumb_on_buttons[hand],
-                    })
-                }
-                None => None,
-            };
-            let hit = cast.map(|cast| (cast.u, cast.v));
+            let hit = cast.as_ref().map(|cast| (cast.u, cast.v));
 
             if rising {
                 if let Some((x, y)) = hit {
                     let right = thumb_on_buttons[hand];
-                    self.click[hand] = Some(HeldClick { x, y, right });
+                    self.click[hand] = Some(HeldClick {
+                        x,
+                        y,
+                        right,
+                        dragging: false,
+                    });
+                    self.click_started[hand] = true;
                     events.push(DesktopPointer {
                         x,
                         y,
@@ -207,42 +220,123 @@ impl DesktopPanel {
                         pressed: true,
                     });
                 }
-                continue;
+            } else if let Some(held) = self.click[hand] {
+                if !down {
+                    self.click[hand] = None;
+                    // A click releases where it was pressed. Moving first would drag.
+                    let (x, y) = if held.dragging {
+                        hit.unwrap_or((held.x, held.y))
+                    } else {
+                        (held.x, held.y)
+                    };
+                    events.push(DesktopPointer {
+                        x,
+                        y,
+                        right_button: held.right,
+                        pressed: false,
+                    });
+                } else if let Some((x, y)) = hit {
+                    let moved = self.past_drag_slop(held.x, held.y, x, y);
+                    if held.dragging || moved {
+                        if (x - held.x).abs() >= 0.001 || (y - held.y).abs() >= 0.001 {
+                            self.click[hand] = Some(HeldClick {
+                                x,
+                                y,
+                                right: held.right,
+                                dragging: true,
+                            });
+                            events.push(DesktopPointer {
+                                x,
+                                y,
+                                right_button: held.right,
+                                pressed: true,
+                            });
+                        }
+                    }
+                }
             }
 
-            let Some(held) = self.click[hand] else {
-                continue;
+            let toward_viewer = self.pose.orientation * Vec3::Z * 0.008;
+            self.markers[hand] = match aims[hand] {
+                Some(aim) => {
+                    let direction = aim.orientation * Vec3::NEG_Z;
+                    let live = cast.map(|cast| cast.point);
+                    // Until the press becomes a drag, the ring stays on the click.
+                    let pinned = self.click[hand]
+                        .filter(|held| !held.dragging)
+                        .map(|held| self.point_on_panel(held.x, held.y));
+                    let point = pinned.or(live);
+                    Some(PointerRay {
+                        origin: aim.position + direction * 0.05,
+                        end: point
+                            .map(|point| point + toward_viewer)
+                            .unwrap_or(aim.position + direction * 1.2),
+                        hit: point.is_some(),
+                        pressed: self.click[hand].is_some(),
+                        right: self
+                            .click[hand]
+                            .map(|held| held.right)
+                            .unwrap_or(thumb_on_buttons[hand]),
+                    })
+                }
+                None => None,
             };
-            if !down {
-                self.click[hand] = None;
-                let (x, y) = hit.unwrap_or((held.x, held.y));
-                events.push(DesktopPointer {
-                    x,
-                    y,
-                    right_button: held.right,
-                    pressed: false,
-                });
-                continue;
-            }
-            let Some((x, y)) = hit else {
-                continue;
-            };
-            if (x - held.x).abs() < 0.001 && (y - held.y).abs() < 0.001 {
-                continue;
-            }
-            self.click[hand] = Some(HeldClick {
-                x,
-                y,
-                right: held.right,
-            });
-            events.push(DesktopPointer {
-                x,
-                y,
-                right_button: held.right,
-                pressed: true,
-            });
         }
         events
+    }
+
+    /// Follow the ray that should own the desktop cursor. Nothing while a button is held, so a
+    /// click cannot turn into a drag, and nothing when every ray is off the picture.
+    pub fn poll_cursor(&mut self, aims: [Option<Pose>; 2]) -> Option<DesktopCursor> {
+        self.frame = self.frame.wrapping_add(1);
+        let mut hits = [None, None];
+        for hand in 0..2 {
+            if self.click_started[hand] {
+                self.clicked_frame[hand] = Some(self.frame);
+                self.click_started[hand] = false;
+            }
+            hits[hand] = aims[hand].and_then(|aim| self.hit(aim));
+            let on = hits[hand].is_some();
+            if on && !self.was_on[hand] {
+                self.entered_frame[hand] = Some(self.frame);
+            }
+            self.was_on[hand] = on;
+        }
+        if self.click.iter().any(|held| held.is_some()) {
+            return None;
+        }
+        let (x, y) = self.tracked_point(hits)?;
+        if self
+            .last_cursor
+            .is_some_and(|(px, py)| (px - x).abs() < 1e-4 && (py - y).abs() < 1e-4)
+        {
+            return None;
+        }
+        self.last_cursor = Some((x, y));
+        Some(DesktopCursor { x, y })
+    }
+
+    /// Both rays are on the picture. The hand that clicked last wins. Otherwise the hand that
+    /// moved onto the picture last wins, and the right hand wins a tie.
+    fn prefer_right_hand(&self) -> bool {
+        match (self.clicked_frame[0], self.clicked_frame[1]) {
+            (Some(left), Some(right)) => right >= left,
+            (Some(_), None) => false,
+            (None, Some(_)) => true,
+            (None, None) => match (self.entered_frame[0], self.entered_frame[1]) {
+                (Some(left), Some(right)) => right >= left,
+                (Some(_), None) => false,
+                (None, Some(_)) | (None, None) => true,
+            },
+        }
+    }
+
+    fn tracked_point(&self, hits: [Option<(f32, f32)>; 2]) -> Option<(f32, f32)> {
+        match hits {
+            [None, None] => None,
+            [Some(hit), None] | [None, Some(hit)] => Some(hit),
+            [Some(left), Some(right)] => Some(if self.prefer_right_hand() { right } else { left }),
+        }
     }
 
     /// `stick` is left then right. X is right and y is up, about -1..1. A hand that is squeezing
@@ -286,6 +380,18 @@ impl DesktopPanel {
 
     pub fn aim_markers(&self) -> [Option<PointerRay>; 2] {
         self.markers
+    }
+
+    fn past_drag_slop(&self, x0: f32, y0: f32, x1: f32, y1: f32) -> bool {
+        let dx = (x1 - x0) * self.width;
+        let dy = (y1 - y0) * self.height;
+        dx * dx + dy * dy > DRAG_SLOP_M * DRAG_SLOP_M
+    }
+
+    fn point_on_panel(&self, u: f32, v: f32) -> Vec3 {
+        let local_x = (u - 0.5) * self.width;
+        let local_y = (0.5 - v) * self.height;
+        self.pose.position + self.pose.orientation * Vec3::new(local_x, local_y, 0.0)
     }
 
     /// Picture coordinates where `aim` meets the panel. Origin is the top left. `None` when the
@@ -634,6 +740,106 @@ mod tests {
             .unwrap();
         assert!(scroll.wheel_y.abs() < 1e-3);
         assert!(scroll.wheel_x > 0.0);
+    }
+
+    #[test]
+    fn one_ray_tracks_the_cursor_and_none_does_not() {
+        let mut panel = DesktopPanel::new(1.0);
+        let center = aim_through(Vec3::new(0.0, 1.6, 0.0), panel.pose.position);
+        let cursor = panel.poll_cursor([None, Some(center)]).unwrap();
+        assert!((cursor.x - 0.5).abs() < 1e-3, "{}", cursor.x);
+        let shifted = panel.pose.position + Vec3::X * 0.08;
+        let moved = aim_through(Vec3::new(0.0, 1.6, 0.0), shifted);
+        let next = panel.poll_cursor([None, Some(moved)]).unwrap();
+        assert!(next.x > cursor.x, "{} {}", next.x, cursor.x);
+        let beside = panel.pose.position + Vec3::new(panel.width, 0.0, 0.0);
+        let miss = aim_through(Vec3::new(0.0, 1.6, 0.0), beside);
+        assert!(panel.poll_cursor([Some(miss), None]).is_none());
+    }
+
+    #[test]
+    fn both_rays_arriving_together_follow_the_right_hand() {
+        let mut panel = DesktopPanel::new(1.0);
+        let (left, right) = split_aims(&panel);
+        let cursor = panel.poll_cursor([Some(left), Some(right)]).unwrap();
+        assert!(cursor.x > 0.7, "{}", cursor.x);
+    }
+
+    #[test]
+    fn the_ray_that_entered_later_owns_the_cursor() {
+        let mut panel = DesktopPanel::new(1.0);
+        let (left, right) = split_aims(&panel);
+        let first = panel.poll_cursor([Some(left), None]).unwrap();
+        assert!((first.x - 0.5).abs() < 1e-3, "{}", first.x);
+        let right_entered = panel.poll_cursor([Some(left), Some(right)]).unwrap();
+        assert!(right_entered.x > 0.7, "{}", right_entered.x);
+
+        let mut panel = DesktopPanel::new(1.0);
+        let (left, right) = split_aims(&panel);
+        panel.poll_cursor([None, Some(right)]).unwrap();
+        let left_entered = panel.poll_cursor([Some(left), Some(right)]).unwrap();
+        assert!((left_entered.x - 0.5).abs() < 1e-3, "{}", left_entered.x);
+    }
+
+    #[test]
+    fn the_hand_that_clicked_last_owns_the_cursor() {
+        let mut panel = DesktopPanel::new(1.0);
+        let (left, right) = split_aims(&panel);
+        panel.poll_cursor([Some(left), Some(right)]).unwrap();
+        panel.poll_pointer([Some(left), Some(right)], [true, false], [false, false]);
+        assert!(panel.poll_cursor([Some(left), Some(right)]).is_none());
+        panel.poll_pointer([Some(left), Some(right)], [false, false], [false, false]);
+        let after_click = panel.poll_cursor([Some(left), Some(right)]).unwrap();
+        assert!((after_click.x - 0.5).abs() < 1e-3, "{}", after_click.x);
+
+        let beside = panel.pose.position + Vec3::new(panel.width, 0.0, 0.0);
+        let miss = aim_through(Vec3::new(0.0, 1.6, 0.0), beside);
+        let only_right = panel.poll_cursor([Some(miss), Some(right)]).unwrap();
+        assert!(only_right.x > 0.7, "{}", only_right.x);
+
+        let left_returns = panel.poll_cursor([Some(left), Some(right)]).unwrap();
+        assert!((left_returns.x - 0.5).abs() < 1e-3, "{}", left_returns.x);
+    }
+
+    fn split_aims(panel: &DesktopPanel) -> (Pose, Pose) {
+        let left = aim_through(Vec3::new(0.0, 1.6, 0.0), panel.pose.position);
+        let right_point = panel.pose.position + panel.pose.orientation * Vec3::X * panel.width * 0.25;
+        let right = aim_through(Vec3::new(0.0, 1.6, 0.0), right_point);
+        (left, right)
+    }
+
+    #[test]
+    fn a_small_wobble_stays_a_click() {
+        let mut panel = DesktopPanel::new(1.0);
+        let center = aim_through(Vec3::new(0.0, 1.6, 0.0), panel.pose.position);
+        let press = panel.poll_pointer([None, Some(center)], [false, true], [false, false]);
+        let wobble = panel.pose.position + panel.pose.orientation * Vec3::X * (DRAG_SLOP_M * 0.4);
+        let drifted = aim_through(Vec3::new(0.0, 1.6, 0.0), wobble);
+        assert!(
+            panel
+                .poll_pointer([None, Some(drifted)], [false, true], [false, false])
+                .is_empty()
+        );
+        let release = panel.poll_pointer([None, Some(drifted)], [false, false], [false, false]);
+        assert_eq!(release.len(), 1);
+        assert!(!release[0].pressed);
+        assert_eq!(release[0].x, press[0].x);
+        assert_eq!(release[0].y, press[0].y);
+    }
+
+    #[test]
+    fn moving_past_the_slop_drags() {
+        let mut panel = DesktopPanel::new(1.0);
+        let center = aim_through(Vec3::new(0.0, 1.6, 0.0), panel.pose.position);
+        let press = panel.poll_pointer([None, Some(center)], [false, true], [false, false]);
+        let shifted = panel.pose.position + panel.pose.orientation * Vec3::X * (DRAG_SLOP_M * 3.0);
+        let dragged = aim_through(Vec3::new(0.0, 1.6, 0.0), shifted);
+        let motion = panel.poll_pointer([None, Some(dragged)], [false, true], [false, false]);
+        assert_eq!(motion.len(), 1);
+        assert!(motion[0].pressed && motion[0].x > press[0].x);
+        let release = panel.poll_pointer([None, Some(dragged)], [false, false], [false, false]);
+        assert!(!release[0].pressed);
+        assert!((release[0].x - motion[0].x).abs() < 1e-4);
     }
 
     #[test]

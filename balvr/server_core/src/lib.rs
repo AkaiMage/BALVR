@@ -32,9 +32,8 @@ use balvr_common::{
 use balvr_events::{EventType, HapticsEvent};
 use balvr_filesystem as afs;
 use balvr_packets::{
-    BatteryInfo, ButtonEntry, ClientConnectionsAction, DecoderInitializationConfig, DesktopPointer,
-    DesktopScroll,
-    FOVEAL_INSET_INDEX, Haptics, VideoPacketHeader,
+    BatteryInfo, ButtonEntry, ClientConnectionsAction, DecoderInitializationConfig, DesktopCursor,
+    DesktopPointer, DesktopScroll, FOVEAL_INSET_INDEX, Haptics, VideoPacketHeader,
 };
 use balvr_server_io::ServerSessionManager;
 use balvr_session::{
@@ -159,6 +158,8 @@ pub enum ServerCoreEvent {
     DesktopPointer(DesktopPointer),
     /// Thumbstick scroll on the desktop picture. The desktop streamer turns it into a wheel.
     DesktopScroll(DesktopScroll),
+    /// Ray hover on the desktop picture. The desktop streamer moves the cursor.
+    DesktopCursor(DesktopCursor),
 }
 
 pub struct ConnectionContext {

@@ -1375,6 +1375,9 @@ fn stream_input_loop(
             for pointer in panel.poll_pointer(aims, trigger, thumb) {
                 core_ctx.send_desktop_pointer(pointer);
             }
+            if let Some(cursor) = panel.poll_cursor(aims) {
+                core_ctx.send_desktop_cursor(cursor);
+            }
             if let Some(scroll) = panel.poll_scroll(aims, stick, frame_interval.as_secs_f32()) {
                 core_ctx.send_desktop_scroll(scroll);
             }

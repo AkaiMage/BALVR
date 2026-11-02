@@ -231,6 +231,8 @@ pub enum ClientControlPacket {
     /// Thumbstick scroll at a point on the desktop picture. New variants stay at the end so
     /// existing packet indices do not move.
     DesktopScroll(DesktopScroll),
+    /// Move the desktop cursor to a ray hit. Sent while no mouse button is held.
+    DesktopCursor(DesktopCursor),
 }
 
 /// Where a controller ray hits the desktop picture, and which mouse button the trigger applies.
@@ -252,6 +254,13 @@ pub struct DesktopScroll {
     /// Wheel movement for this frame. 120 is one notch. Positive x is right, positive y is up.
     pub wheel_x: f32,
     pub wheel_y: f32,
+}
+
+/// Where the desktop cursor should rest. 0..1 across the picture, origin at the top left.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug)]
+pub struct DesktopCursor {
+    pub x: f32,
+    pub y: f32,
 }
 
 /// Reserved control message sent when the headset capture button asks for a recenter.

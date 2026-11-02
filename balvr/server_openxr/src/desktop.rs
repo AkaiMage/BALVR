@@ -179,6 +179,7 @@ pub fn run() {
             }
             ServerCoreEvent::DesktopPointer(pointer) => mouse.apply(pointer),
             ServerCoreEvent::DesktopScroll(scroll) => wheel.apply(&mut mouse, scroll),
+            ServerCoreEvent::DesktopCursor(cursor) => mouse.track(cursor),
             ServerCoreEvent::ShutdownPending => {
                 mouse.release();
                 break;
@@ -309,6 +310,18 @@ impl MouseHold {
     }
 
     fn place(&mut self, x: f32, y: f32) {
+        self.x = x;
+        self.y = y;
+    }
+
+    /// Follow a ray while no button is held. A press keeps the cursor still until it becomes a drag.
+    fn track(&mut self, cursor: balvr_packets::DesktopCursor) {
+        if self.down || !cursor.x.is_finite() || !cursor.y.is_finite() {
+            return;
+        }
+        let x = cursor.x.clamp(0.0, 1.0);
+        let y = cursor.y.clamp(0.0, 1.0);
+        place_cursor(x, y);
         self.x = x;
         self.y = y;
     }

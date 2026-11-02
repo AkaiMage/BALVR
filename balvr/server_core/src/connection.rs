@@ -2656,6 +2656,13 @@ fn connection_pipeline(
                                 .ok();
                         }
                     }
+                    ClientControlPacket::DesktopCursor(cursor) => {
+                        if crate::streamer_kind() == crate::StreamerKind::Desktop {
+                            ctx.events_sender
+                                .send(ServerCoreEvent::DesktopCursor(cursor))
+                                .ok();
+                        }
+                    }
                 }
 
                 disconnection_deadline = Instant::now() + KEEPALIVE_TIMEOUT;
