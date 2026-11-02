@@ -855,6 +855,7 @@ pub extern "C" fn balvr_render_stream_opengl(
                 false,
                 &[],
                 &[],
+                &[],
             );
         }
     });

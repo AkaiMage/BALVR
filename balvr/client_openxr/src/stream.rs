@@ -1064,20 +1064,22 @@ impl StreamContext {
 
         // The poses and FoVs we received from the PC runtime, which may differ and/or include
         // altered FoVs based on settings and view conversions done for canting.
-        // A desktop session replaces both eyes with one world-locked panel.
-        let (input_view_params, pointer_rays, menu_quads) = if let Some(panel) = &self.desktop_panel {
-            let panel = panel.lock();
-            let panel_view = panel.view_params();
-            let rays = panel
-                .aim_markers()
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>();
-            let menu = panel.menu_quads();
-            ([panel_view, panel_view], rays, menu)
-        } else {
-            (view_params, Vec::new(), Vec::new())
-        };
+        // A desktop session replaces both eyes with the world-locked panels.
+        let (input_view_params, pointer_rays, menu_quads, panel_views) =
+            if let Some(panel) = &self.desktop_panel {
+                let panel = panel.lock();
+                let views = panel.panel_views();
+                let panel_view = views[0];
+                let rays = panel
+                    .aim_markers()
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>();
+                let menu = panel.menu_quads();
+                ([panel_view, panel_view], rays, menu, views)
+            } else {
+                (view_params, Vec::new(), Vec::new(), Vec::new())
+            };
         let mut output_view_params = input_view_params;
         // Reproject a retained pair at the current vsync, not its old presentation time.
         // New frame timestamps outside the valid XrTime range also fall back to vsync.
@@ -1151,6 +1153,7 @@ impl StreamContext {
             self.config.desktop_panel,
             &pointer_rays,
             &menu_quads,
+            &panel_views,
         );
         if next_frame.is_some() {
             self.frame_gate.commit();
@@ -1360,15 +1363,6 @@ fn stream_input_loop(
                 interaction::thumbstick(&xr_session, &int_ctx.button_actions, false),
                 interaction::thumbstick(&xr_session, &int_ctx.button_actions, true),
             ];
-            let mut panel = panel.lock();
-            panel.set_gaze(gaze);
-            panel.update(
-                head_motion.pose,
-                [left_grip, right_grip_pose],
-                squeeze,
-                [stick[0].y, stick[1].y],
-                frame_interval.as_secs_f32(),
-            );
             let aims = [
                 interaction::aim_pose(
                     &xr_session,
@@ -1383,6 +1377,16 @@ fn stream_input_loop(
                     now,
                 ),
             ];
+            let mut panel = panel.lock();
+            panel.set_gaze(gaze);
+            panel.set_aims(aims);
+            panel.update(
+                head_motion.pose,
+                [left_grip, right_grip_pose],
+                squeeze,
+                [stick[0].y, stick[1].y],
+                frame_interval.as_secs_f32(),
+            );
             // The capture button borrows the right trigger for the flashlight.
             let trigger = [
                 interaction::trigger_pulled(&xr_session, &int_ctx.button_actions, false),

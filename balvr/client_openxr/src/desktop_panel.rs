@@ -8,6 +8,8 @@
 //! or the ray that entered the picture last. A thumb on the face buttons is a right click. A thumb
 //! lifted off them is a left click. The capture button opens a menu on the panel the eyes are
 //! looking at. Clicks stay on that menu, and a click on a different panel closes it.
+//! Duplicate Panel makes another picture of the same desktop, sitting beside the one the menu
+//! is open on.
 
 use balvr_common::{
     Pose, ViewParams,
@@ -32,9 +34,13 @@ const MIN_HAND_SPAN_M: f32 = 0.05;
 /// Hand shake while the trigger is down. The cursor stays on the press until the ray moves
 /// this far across the picture, so a click does not turn into a drag.
 const DRAG_SLOP_M: f32 = 0.02;
-/// This picture. A click on any other id closes the menu.
+/// The first picture. Copies use the ids after this one. A click on any other id closes the menu.
 const PANEL_ID: u64 = 0;
+/// The first menu control. It copies the panel the menu is open on.
+const DUPLICATE_BUTTON: usize = 0;
 const MENU_BUTTONS: usize = 4;
+/// Space left between a panel and the copy placed to its right.
+const DUPLICATE_GAP_M: f32 = 0.08;
 const BUTTON_W_M: f32 = 0.34;
 const BUTTON_H_M: f32 = 0.064;
 const BUTTON_GAP_M: f32 = 0.018;
@@ -76,6 +82,20 @@ pub struct DesktopPanel {
     menu_panel: Option<u64>,
     /// Placeholder control under a ray, while the menu is open.
     hovered_button: Option<usize>,
+    /// Extra pictures of the same desktop. Each one moves on its own.
+    copies: Vec<CopyPanel>,
+    next_id: u64,
+    /// Which picture `grab` is holding.
+    grab_panel: u64,
+    /// Aim rays from the latest input poll, left then right. A squeeze uses them to pick a picture.
+    aims: [Option<Pose>; 2],
+}
+
+struct CopyPanel {
+    id: u64,
+    pose: Pose,
+    width: f32,
+    height: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -85,12 +105,17 @@ struct HeldClick {
     right: bool,
     /// The ray has moved far enough that later motion drags. Until then the cursor stays put.
     dragging: bool,
+    panel: u64,
 }
 
+#[derive(Clone, Copy)]
 struct RayHit {
     u: f32,
     v: f32,
     point: Vec3,
+    panel: u64,
+    /// Distance along the aim ray. The nearer picture wins when two overlap.
+    t: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -143,11 +168,30 @@ impl DesktopPanel {
             gaze: None,
             menu_panel: None,
             hovered_button: None,
+            copies: Vec::new(),
+            next_id: PANEL_ID + 1,
+            grab_panel: PANEL_ID,
+            aims: [None, None],
         }
     }
 
     pub fn view_params(&self) -> ViewParams {
         view_params_for_panel(self.pose, self.width, self.height)
+    }
+
+    /// One camera per picture, the original first. They all show the same desktop.
+    pub fn panel_views(&self) -> Vec<ViewParams> {
+        let mut views = Vec::with_capacity(1 + self.copies.len());
+        views.push(self.view_params());
+        for copy in &self.copies {
+            views.push(view_params_for_panel(copy.pose, copy.width, copy.height));
+        }
+        views
+    }
+
+    /// Aim rays for this input tick, left then right. A squeeze grabs the picture a ray is on.
+    pub fn set_aims(&mut self, aims: [Option<Pose>; 2]) {
+        self.aims = aims;
     }
 
     /// `hands` and `squeeze` are left then right. `stick_y` is that hand's thumbstick.
@@ -180,16 +224,25 @@ impl DesktopPanel {
             None => false,
         };
         if !same_grab {
-            self.grab = self.begin_grab(hands, holding);
+            if let Some(id) = self.grab_target(holding) {
+                self.grab_panel = id;
+                self.grab = self.begin_grab(hands, holding);
+            } else {
+                self.grab = None;
+            }
         }
 
         match self.grab {
             Some(Grab::One { hand, offset }) => {
                 if let Some(hand_pose) = hands[hand] {
-                    self.pose = hand_pose * offset;
+                    self.set_panel_pose(self.grab_panel, hand_pose * offset);
                 }
                 if stick_y[hand].abs() > STICK_DEADZONE {
-                    self.scale_to(self.width * (1.0 + stick_y[hand] * STICK_SCALE_PER_SEC * dt));
+                    let (width, _) = self.panel_size(self.grab_panel);
+                    self.scale_panel(
+                        self.grab_panel,
+                        width * (1.0 + stick_y[hand] * STICK_SCALE_PER_SEC * dt),
+                    );
                 }
             }
             Some(Grab::Two {
@@ -232,8 +285,10 @@ impl DesktopPanel {
             self.close_menu();
             return;
         }
-        if self.placed && self.raycast(self.gaze.unwrap_or(self.head)).is_some() {
-            self.menu_panel = Some(PANEL_ID);
+        if self.placed
+            && let Some(hit) = self.raycast(self.gaze.unwrap_or(self.head))
+        {
+            self.menu_panel = Some(hit.panel);
         }
     }
 
@@ -254,22 +309,21 @@ impl DesktopPanel {
     }
 
     pub fn menu_quads(&self) -> Vec<MenuQuad> {
-        let Some(open) = self.menu_panel else {
+        let Some((pose, width, height)) = self.menu_geom() else {
             return Vec::new();
         };
-        if open != PANEL_ID {
-            return Vec::new();
-        }
-        let mut quads = Vec::with_capacity(1 + MENU_BUTTONS);
+        let mut quads = Vec::with_capacity(1 + MENU_BUTTONS + 1);
         quads.push(self.quad(
+            pose,
             0.0,
             0.0,
-            self.width * 0.5,
-            self.height * 0.5,
+            width * 0.5,
+            height * 0.5,
             0.008,
             [0.0, 0.0, 0.0, 0.58],
+            false,
         ));
-        let (width, height) = self.button_size();
+        let (button_width, button_height) = self.button_size();
         for index in 0..MENU_BUTTONS {
             let mut color = BUTTON_COLOR[index];
             if self.hovered_button == Some(index) {
@@ -278,9 +332,49 @@ impl DesktopPanel {
                 color[2] = (color[2] + 0.35).min(1.0);
             }
             let center_y = self.button_center_y(index);
-            quads.push(self.quad(0.0, center_y, width * 0.5, height * 0.5, 0.016, color));
+            quads.push(self.quad(
+                pose,
+                0.0,
+                center_y,
+                button_width * 0.5,
+                button_height * 0.5,
+                0.016,
+                color,
+                false,
+            ));
+            if index == DUPLICATE_BUTTON {
+                quads.push(self.quad(
+                    pose,
+                    0.0,
+                    center_y,
+                    button_width * 0.5,
+                    button_height * 0.5,
+                    0.02,
+                    [0.08, 0.09, 0.12, 1.0],
+                    true,
+                ));
+            }
         }
         quads
+    }
+
+    fn duplicate_open_panel(&mut self) {
+        let Some((pose, width, height)) = self.menu_geom() else {
+            return;
+        };
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        self.copies.push(CopyPanel {
+            id,
+            pose: Pose {
+                orientation: pose.orientation,
+                position: pose.position + pose.orientation * Vec3::X * (width + DUPLICATE_GAP_M),
+            },
+            width,
+            height,
+        });
+        self.close_menu();
+        info!("Desktop panel duplicated");
     }
 
     fn close_menu(&mut self) {
@@ -289,9 +383,10 @@ impl DesktopPanel {
     }
 
     fn button_size(&self) -> (f32, f32) {
+        let (_, width, height) = self.menu_geom().unwrap_or((self.pose, self.width, self.height));
         (
-            BUTTON_W_M.min(self.width * 0.72),
-            BUTTON_H_M.min(self.height * 0.16),
+            BUTTON_W_M.min(width * 0.72),
+            BUTTON_H_M.min(height * 0.16),
         )
     }
 
@@ -303,31 +398,35 @@ impl DesktopPanel {
     }
 
     fn button_index(&self, u: f32, v: f32) -> Option<usize> {
-        let x = (u - 0.5) * self.width;
-        let y = (0.5 - v) * self.height;
-        let (width, height) = self.button_size();
+        let (_, width, height) = self.menu_geom().unwrap_or((self.pose, self.width, self.height));
+        let x = (u - 0.5) * width;
+        let y = (0.5 - v) * height;
+        let (button_width, button_height) = self.button_size();
         (0..MENU_BUTTONS).find(|&index| {
             let center_y = self.button_center_y(index);
-            x.abs() <= width * 0.5 && (y - center_y).abs() <= height * 0.5
+            x.abs() <= button_width * 0.5 && (y - center_y).abs() <= button_height * 0.5
         })
     }
 
     fn quad(
         &self,
+        pose: Pose,
         local_x: f32,
         local_y: f32,
         half_width: f32,
         half_height: f32,
         toward_viewer: f32,
         color: [f32; 4],
+        label: bool,
     ) -> MenuQuad {
-        let center = self.pose.position
-            + self.pose.orientation * Vec3::new(local_x, local_y, toward_viewer);
+        let center =
+            pose.position + pose.orientation * Vec3::new(local_x, local_y, toward_viewer);
         MenuQuad {
             center,
-            right: self.pose.orientation * Vec3::X * half_width,
-            up: self.pose.orientation * Vec3::Y * half_height,
+            right: pose.orientation * Vec3::X * half_width,
+            up: pose.orientation * Vec3::Y * half_height,
             color,
+            label,
         }
     }
 
@@ -348,6 +447,8 @@ impl DesktopPanel {
             self.trigger_was_down[hand] = down;
             let cast = aims[hand].and_then(|aim| self.raycast(aim));
             let hit = cast.as_ref().map(|cast| (cast.u, cast.v));
+            let live_point = cast.as_ref().map(|cast| cast.point);
+            let live_panel = cast.as_ref().map(|cast| cast.panel);
 
             if menu_open {
                 if let Some(held) = self.click[hand].take() {
@@ -358,27 +459,37 @@ impl DesktopPanel {
                         pressed: false,
                     });
                 } else if rising {
-                    self.note_panel_click(hit.map(|_| PANEL_ID));
+                    let on_duplicate = cast.as_ref().is_some_and(|cast| {
+                        Some(cast.panel) == self.menu_panel
+                            && self.button_index(cast.u, cast.v) == Some(DUPLICATE_BUTTON)
+                    });
+                    if on_duplicate {
+                        self.duplicate_open_panel();
+                    } else {
+                        self.note_panel_click(live_panel);
+                    }
                 }
                 if self.menu_panel.is_some()
-                    && let Some((u, v)) = hit
-                    && let Some(index) = self.button_index(u, v)
+                    && let Some(cast) = cast.as_ref()
+                    && Some(cast.panel) == self.menu_panel
+                    && let Some(index) = self.button_index(cast.u, cast.v)
                 {
                     self.hovered_button = Some(index);
                 }
             } else if rising {
-                if let Some((x, y)) = hit {
+                if let Some(cast) = cast {
                     let right = thumb_on_buttons[hand];
                     self.click[hand] = Some(HeldClick {
-                        x,
-                        y,
+                        x: cast.u,
+                        y: cast.v,
                         right,
                         dragging: false,
+                        panel: cast.panel,
                     });
                     self.click_started[hand] = true;
                     events.push(DesktopPointer {
-                        x,
-                        y,
+                        x: cast.u,
+                        y: cast.v,
                         right_button: right,
                         pressed: true,
                     });
@@ -398,8 +509,9 @@ impl DesktopPanel {
                         right_button: held.right,
                         pressed: false,
                     });
-                } else if let Some((x, y)) = hit {
-                    let moved = self.past_drag_slop(held.x, held.y, x, y);
+                } else if let Some(cast) = cast {
+                    let (x, y) = (cast.u, cast.v);
+                    let moved = self.past_drag_slop(held.panel, held.x, held.y, x, y);
                     if held.dragging || moved {
                         if (x - held.x).abs() >= 0.001 || (y - held.y).abs() >= 0.001 {
                             self.click[hand] = Some(HeldClick {
@@ -407,6 +519,7 @@ impl DesktopPanel {
                                 y,
                                 right: held.right,
                                 dragging: true,
+                                panel: cast.panel,
                             });
                             events.push(DesktopPointer {
                                 x,
@@ -419,15 +532,20 @@ impl DesktopPanel {
                 }
             }
 
-            let toward_viewer = self.pose.orientation * Vec3::Z * 0.008;
+            let marker_panel = self.click[hand]
+                .filter(|held| !held.dragging)
+                .map(|held| held.panel)
+                .or(live_panel)
+                .unwrap_or(PANEL_ID);
+            let toward_viewer = self.panel_pose(marker_panel).orientation * Vec3::Z * 0.008;
             self.markers[hand] = match aims[hand] {
                 Some(aim) => {
                     let direction = aim.orientation * Vec3::NEG_Z;
-                    let live = cast.map(|cast| cast.point);
+                    let live = live_point;
                     // Until the press becomes a drag, the ring stays on the click.
                     let pinned = self.click[hand]
                         .filter(|held| !held.dragging)
-                        .map(|held| self.point_on_panel(held.x, held.y));
+                        .map(|held| self.point_on_panel(held.panel, held.x, held.y));
                     let point = pinned.or(live);
                     Some(PointerRay {
                         origin: aim.position + direction * 0.05,
@@ -551,16 +669,20 @@ impl DesktopPanel {
         self.markers
     }
 
-    fn past_drag_slop(&self, x0: f32, y0: f32, x1: f32, y1: f32) -> bool {
-        let dx = (x1 - x0) * self.width;
-        let dy = (y1 - y0) * self.height;
+    fn past_drag_slop(&self, panel: u64, x0: f32, y0: f32, x1: f32, y1: f32) -> bool {
+        let (width, height) = self.panel_size(panel);
+        let dx = (x1 - x0) * width;
+        let dy = (y1 - y0) * height;
         dx * dx + dy * dy > DRAG_SLOP_M * DRAG_SLOP_M
     }
 
-    fn point_on_panel(&self, u: f32, v: f32) -> Vec3 {
-        let local_x = (u - 0.5) * self.width;
-        let local_y = (0.5 - v) * self.height;
-        self.pose.position + self.pose.orientation * Vec3::new(local_x, local_y, 0.0)
+    fn point_on_panel(&self, panel: u64, u: f32, v: f32) -> Vec3 {
+        let (pose, width, height) = self
+            .panel_geom(panel)
+            .unwrap_or((self.pose, self.width, self.height));
+        let local_x = (u - 0.5) * width;
+        let local_y = (0.5 - v) * height;
+        pose.position + pose.orientation * Vec3::new(local_x, local_y, 0.0)
     }
 
     /// Picture coordinates where `aim` meets the panel. Origin is the top left. `None` when the
@@ -570,42 +692,140 @@ impl DesktopPanel {
     }
 
     fn raycast(&self, aim: Pose) -> Option<RayHit> {
-        let right = self.pose.orientation * Vec3::X;
-        let up = self.pose.orientation * Vec3::Y;
+        let mut best = self.raycast_rect(PANEL_ID, self.pose, self.width, self.height, aim);
+        for copy in &self.copies {
+            let Some(hit) = self.raycast_rect(copy.id, copy.pose, copy.width, copy.height, aim)
+            else {
+                continue;
+            };
+            if best
+                .as_ref()
+                .map(|current| hit.t < current.t)
+                .unwrap_or(true)
+            {
+                best = Some(hit);
+            }
+        }
+        best
+    }
+
+    fn raycast_rect(
+        &self,
+        panel: u64,
+        pose: Pose,
+        width: f32,
+        height: f32,
+        aim: Pose,
+    ) -> Option<RayHit> {
+        let right = pose.orientation * Vec3::X;
+        let up = pose.orientation * Vec3::Y;
         // +Z faces the viewer. The aim ray points along -Z.
-        let normal = self.pose.orientation * Vec3::Z;
+        let normal = pose.orientation * Vec3::Z;
         let direction = aim.orientation * Vec3::NEG_Z;
         let denom = direction.dot(normal);
         if denom > -1e-4 {
             return None;
         }
-        let t = (self.pose.position - aim.position).dot(normal) / denom;
+        let t = (pose.position - aim.position).dot(normal) / denom;
         if t <= 0.0 {
             return None;
         }
-        let offset = aim.position + direction * t - self.pose.position;
+        let offset = aim.position + direction * t - pose.position;
         let local_x = offset.dot(right);
         let local_y = offset.dot(up);
         // A ray that lands on the edge still counts. The extra millimeter covers float error.
-        if local_x.abs() > self.width * 0.5 + 0.001 || local_y.abs() > self.height * 0.5 + 0.001 {
+        if local_x.abs() > width * 0.5 + 0.001 || local_y.abs() > height * 0.5 + 0.001 {
             return None;
         }
         Some(RayHit {
-            u: (local_x / self.width + 0.5).clamp(0.0, 1.0),
-            v: (0.5 - local_y / self.height).clamp(0.0, 1.0),
+            u: (local_x / width + 0.5).clamp(0.0, 1.0),
+            v: (0.5 - local_y / height).clamp(0.0, 1.0),
             point: aim.position + direction * t,
+            panel,
+            t,
         })
     }
 
+    fn menu_geom(&self) -> Option<(Pose, f32, f32)> {
+        self.menu_panel.and_then(|id| self.panel_geom(id))
+    }
+
+    fn panel_geom(&self, id: u64) -> Option<(Pose, f32, f32)> {
+        if id == PANEL_ID {
+            Some((self.pose, self.width, self.height))
+        } else {
+            self.copies
+                .iter()
+                .find(|copy| copy.id == id)
+                .map(|copy| (copy.pose, copy.width, copy.height))
+        }
+    }
+
+    fn panel_pose(&self, id: u64) -> Pose {
+        self.panel_geom(id)
+            .map(|(pose, _, _)| pose)
+            .unwrap_or(self.pose)
+    }
+
+    fn panel_size(&self, id: u64) -> (f32, f32) {
+        self.panel_geom(id)
+            .map(|(_, width, height)| (width, height))
+            .unwrap_or((self.width, self.height))
+    }
+
+    fn set_panel_pose(&mut self, id: u64, pose: Pose) {
+        if id == PANEL_ID {
+            self.pose = pose;
+        } else if let Some(copy) = self.copies.iter_mut().find(|copy| copy.id == id) {
+            copy.pose = pose;
+        }
+    }
+
+    fn set_panel_size(&mut self, id: u64, width: f32, height: f32) {
+        if id == PANEL_ID {
+            self.width = width;
+            self.height = height;
+        } else if let Some(copy) = self.copies.iter_mut().find(|copy| copy.id == id) {
+            copy.width = width;
+            copy.height = height;
+        }
+    }
+
+    /// The picture a squeezing hand is pointing at. With one picture, a squeeze anywhere grabs it.
+    fn grab_target(&self, holding: [bool; 2]) -> Option<u64> {
+        if !holding[0] && !holding[1] {
+            return None;
+        }
+        let pointed = [0usize, 1]
+            .into_iter()
+            .filter(|&hand| holding[hand])
+            .filter_map(|hand| {
+                self.aims[hand]
+                    .and_then(|aim| self.raycast(aim))
+                    .map(|hit| hit.panel)
+            })
+            .collect::<Vec<_>>();
+        match (pointed.first(), pointed.get(1)) {
+            (Some(first), Some(second)) if first == second => Some(*first),
+            (Some(_), Some(_)) => None,
+            (Some(_), None) if holding == [true, true] && !self.copies.is_empty() => None,
+            (Some(only), None) => Some(*only),
+            (None, _) if self.copies.is_empty() => Some(PANEL_ID),
+            _ => None,
+        }
+    }
+
     fn begin_grab(&mut self, hands: [Option<Pose>; 2], holding: [bool; 2]) -> Option<Grab> {
+        let pose = self.panel_pose(self.grab_panel);
+        let (width, height) = self.panel_size(self.grab_panel);
         match holding {
             [true, false] => Some(Grab::One {
                 hand: 0,
-                offset: hands[0].unwrap().inverse() * self.pose,
+                offset: hands[0].unwrap().inverse() * pose,
             }),
             [false, true] => Some(Grab::One {
                 hand: 1,
-                offset: hands[1].unwrap().inverse() * self.pose,
+                offset: hands[1].unwrap().inverse() * pose,
             }),
             [true, true] => {
                 let left = hands[0].unwrap().position;
@@ -613,9 +833,9 @@ impl DesktopPanel {
                 (left.distance(right) >= MIN_HAND_SPAN_M).then_some(Grab::Two {
                     initial_left: left,
                     initial_right: right,
-                    initial_pose: self.pose,
-                    initial_width: self.width,
-                    initial_height: self.height,
+                    initial_pose: pose,
+                    initial_width: width,
+                    initial_height: height,
                 })
             }
             [false, false] => None,
@@ -648,19 +868,24 @@ impl DesktopPanel {
             (len / initial_len).clamp(MIN_WIDTH_M / initial_width, MAX_WIDTH_M / initial_width);
         let initial_mid = (initial_left + initial_right) * 0.5;
         let mid = (left + right) * 0.5;
-        self.pose = Pose {
-            orientation: rot * initial_pose.orientation,
-            position: mid + rot * (initial_pose.position - initial_mid) * scale,
-        };
-        self.width = initial_width * scale;
-        self.height = initial_height * scale;
+        self.set_panel_pose(
+            self.grab_panel,
+            Pose {
+                orientation: rot * initial_pose.orientation,
+                position: mid + rot * (initial_pose.position - initial_mid) * scale,
+            },
+        );
+        self.set_panel_size(self.grab_panel, initial_width * scale, initial_height * scale);
     }
 
-    fn scale_to(&mut self, width: f32) {
+    fn scale_panel(&mut self, id: u64, width: f32) {
+        let (current_width, current_height) = self.panel_size(id);
+        if current_width <= f32::EPSILON {
+            return;
+        }
         let width = width.clamp(MIN_WIDTH_M, MAX_WIDTH_M);
-        let aspect = self.height / self.width;
-        self.width = width;
-        self.height = width * aspect;
+        let aspect = current_height / current_width;
+        self.set_panel_size(id, width, width * aspect);
     }
 }
 
@@ -983,7 +1208,11 @@ mod tests {
         assert!(panel.menu_quads().is_empty());
         panel.toggle_menu();
         assert!(panel.menu_open());
-        assert_eq!(panel.menu_quads().len(), 1 + 4);
+        assert_eq!(panel.menu_quads().len(), 1 + MENU_BUTTONS + 1);
+        assert_eq!(
+            panel.menu_quads().iter().filter(|quad| quad.label).count(),
+            1
+        );
         panel.toggle_menu();
         assert!(!panel.menu_open());
         assert!(panel.menu_quads().is_empty());
@@ -1069,6 +1298,150 @@ mod tests {
         assert!(panel.note_panel_click(Some(1)));
         assert!(!panel.menu_open());
         assert!(!panel.note_panel_click(Some(1)));
+    }
+
+    fn duplicate(panel: &mut DesktopPanel) {
+        panel.toggle_menu();
+        let y = panel.button_center_y(DUPLICATE_BUTTON);
+        let point = panel.pose.position + panel.pose.orientation * Vec3::Y * y;
+        let aim = aim_through(panel.head.position, point);
+        panel.poll_pointer([Some(aim), None], [true, false], [false, false]);
+    }
+
+    #[test]
+    fn duplicate_panel_copies_the_picture_beside_it() {
+        let mut panel = placed_panel();
+        duplicate(&mut panel);
+        assert!(!panel.menu_open());
+        assert_eq!(panel.copies.len(), 1);
+        assert_eq!(panel.panel_views().len(), 2);
+        let expected =
+            panel.pose.position + panel.pose.orientation * Vec3::X * (panel.width + DUPLICATE_GAP_M);
+        assert!((panel.copies[0].pose.position - expected).length() < 1e-3);
+        assert!((panel.copies[0].width - panel.width).abs() < 1e-4);
+        assert!((panel.copies[0].height - panel.height).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_placeholder_does_not_add_a_panel() {
+        let mut panel = placed_panel();
+        panel.toggle_menu();
+        let y = panel.button_center_y(1);
+        let point = panel.pose.position + panel.pose.orientation * Vec3::Y * y;
+        let aim = aim_through(panel.head.position, point);
+        assert!(
+            panel
+                .poll_pointer([Some(aim), None], [true, false], [false, false])
+                .is_empty()
+        );
+        assert!(panel.copies.is_empty());
+        assert!(panel.menu_open());
+    }
+
+    #[test]
+    fn clicking_the_copy_closes_the_menu() {
+        let mut panel = placed_panel();
+        duplicate(&mut panel);
+        panel.poll_pointer([None, None], [false, false], [false, false]);
+        panel.toggle_menu();
+        assert_eq!(panel.menu_panel, Some(PANEL_ID));
+        let aim = aim_through(panel.head.position, panel.copies[0].pose.position);
+        assert!(
+            panel
+                .poll_pointer([Some(aim), None], [true, false], [false, false])
+                .is_empty()
+        );
+        assert!(!panel.menu_open());
+    }
+
+    #[test]
+    fn the_menu_opens_on_the_copy_the_eyes_are_looking_at() {
+        let mut panel = placed_panel();
+        duplicate(&mut panel);
+        panel.set_gaze(Some(aim_through(
+            panel.head.position,
+            panel.copies[0].pose.position,
+        )));
+        panel.toggle_menu();
+        assert_eq!(panel.menu_panel, Some(panel.copies[0].id));
+        let dim = &panel.menu_quads()[0];
+        let expected = panel.copies[0].pose.position
+            + panel.copies[0].pose.orientation * Vec3::Z * 0.008;
+        assert!((dim.center - expected).length() < 1e-3);
+        assert!(!dim.label);
+    }
+
+    #[test]
+    fn the_closer_copy_wins_when_the_pictures_overlap() {
+        let mut panel = placed_panel();
+        duplicate(&mut panel);
+        panel.copies[0].pose.position = panel.pose.position + Vec3::Z * 0.15;
+        let aim = aim_through(panel.head.position, panel.pose.position);
+        assert_eq!(panel.raycast(aim).unwrap().panel, panel.copies[0].id);
+    }
+
+    #[test]
+    fn grabbing_a_copy_leaves_the_first_panel_still() {
+        let mut panel = placed_panel();
+        duplicate(&mut panel);
+        let primary = panel.pose.position;
+        let copy = panel.copies[0].pose;
+        let hand = Pose {
+            position: copy.position + Vec3::new(0.0, 0.0, 0.4),
+            orientation: Quat::IDENTITY,
+        };
+        panel.set_aims([None, Some(aim_through(hand.position, copy.position))]);
+        panel.update(
+            panel.head,
+            [None, Some(hand)],
+            [false, true],
+            [0.0, 0.0],
+            0.01,
+        );
+        let moved = Pose {
+            position: hand.position + Vec3::X * 0.25,
+            ..hand
+        };
+        panel.update(
+            panel.head,
+            [None, Some(moved)],
+            [false, true],
+            [0.0, 0.0],
+            0.01,
+        );
+        assert!((panel.pose.position - primary).length() < 1e-4);
+        assert!(
+            (panel.copies[0].pose.position - (copy.position + Vec3::X * 0.25)).length() < 1e-3
+        );
+    }
+
+    #[test]
+    fn a_squeeze_that_misses_does_not_grab_when_there_are_two_panels() {
+        let mut panel = placed_panel();
+        duplicate(&mut panel);
+        let primary = panel.pose.position;
+        let copy = panel.copies[0].pose.position;
+        let hand = panel.pose;
+        panel.update(
+            panel.head,
+            [None, Some(hand)],
+            [false, true],
+            [0.0, 0.0],
+            0.01,
+        );
+        let moved = Pose {
+            position: hand.position + Vec3::X,
+            ..hand
+        };
+        panel.update(
+            panel.head,
+            [None, Some(moved)],
+            [false, true],
+            [0.0, 0.0],
+            0.01,
+        );
+        assert!((panel.pose.position - primary).length() < 1e-4);
+        assert!((panel.copies[0].pose.position - copy).length() < 1e-4);
     }
 
     fn placed_panel() -> DesktopPanel {

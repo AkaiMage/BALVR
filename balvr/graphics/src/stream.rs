@@ -82,6 +82,8 @@ pub struct MenuQuad {
     pub up: Vec3,
     /// Straight alpha. Drawing premultiplies it.
     pub color: [f32; 4],
+    /// Draw the Duplicate Panel label in this color instead of a flat fill.
+    pub label: bool,
 }
 
 /// A controller ray and, when it meets the desktop, a ring at the hit.
@@ -118,6 +120,9 @@ pub struct StreamRenderer {
     foveation_buffer: Buffer,
     pointer_pipeline: RenderPipeline,
     menu_pipeline: RenderPipeline,
+    label_pipeline: RenderPipeline,
+    label_bind_group: BindGroup,
+    _label_texture: wgpu::Texture,
     last_foveation_center_shifts: Cell<Option<[Vec2; 2]>>,
     has_staged_frame: Cell<bool>,
 }
@@ -378,6 +383,8 @@ impl StreamRenderer {
 
         let pointer_pipeline = pointer_pipeline(device, target_format);
         let menu_pipeline = menu_pipeline(device, target_format);
+        let (label_pipeline, label_bind_group, label_texture) =
+            label_resources(device, &context.queue, target_format);
         Self {
             context,
             staging_renderer,
@@ -387,6 +394,9 @@ impl StreamRenderer {
             foveation_buffer,
             pointer_pipeline,
             menu_pipeline,
+            label_pipeline,
+            label_bind_group,
+            _label_texture: label_texture,
             last_foveation_center_shifts: Cell::new(None),
             has_staged_frame: Cell::new(false),
         }
@@ -406,6 +416,8 @@ impl StreamRenderer {
     /// Repeated input must retain that image's input poses and foveation metadata.
     /// Until a complete image is staged (including after `reset_frame`), both views are black.
     /// `foveal_inset` is drawn only together with a complete image of the same frame.
+    /// `panels` draws that same picture once per view, farther ones first. An empty slice draws
+    /// `input_view_params` once.
     ///
     /// # Safety
     /// Each non-null entry of `hardware_buffers` must point at an ANativeWindowBuffer.
@@ -422,6 +434,7 @@ impl StreamRenderer {
         transparent_background: bool,
         pointers: &[PointerRay],
         menu: &[MenuQuad],
+        panels: &[ViewParams],
     ) {
         if !hardware_buffers[0].is_null() && (!per_eye || !hardware_buffers[1].is_null()) {
             self.staging_renderer
@@ -472,23 +485,19 @@ impl StreamRenderer {
                 continue;
             }
 
-            let transform = reprojection_transform(
-                view_params.input_view_params,
-                view_params.output_view_params,
-            );
-
-            let transform_bytes = transform
-                .to_cols_array()
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect::<Vec<u8>>();
+            let mut picture_views = if panels.is_empty() {
+                vec![view_params.input_view_params]
+            } else {
+                panels.to_vec()
+            };
+            let eye = view_params.output_view_params.pose.position;
+            picture_views.sort_by(|left, right| {
+                let left_distance = panel_center(left).distance_squared(eye);
+                let right_distance = panel_center(right).distance_squared(eye);
+                right_distance.total_cmp(&left_distance)
+            });
 
             render_pass.set_pipeline(&self.pipeline);
-            render_pass.set_push_constants(
-                ShaderStages::VERTEX_FRAGMENT,
-                TRANSFORM_CONST_OFFSET,
-                &transform_bytes,
-            );
             render_pass.set_push_constants(
                 ShaderStages::VERTEX_FRAGMENT,
                 VIEW_INDEX_CONST_OFFSET,
@@ -497,11 +506,30 @@ impl StreamRenderer {
             render_pass.set_bind_group(0, &self.views_objects[view_idx].bind_group, &[]);
             set_passthrough_push_constants(&mut render_pass, passthrough);
             set_flashlight_hole(&mut render_pass, flashlight[view_idx], passthrough);
-            render_pass.draw(0..4, 0..1);
+            for picture in &picture_views {
+                let transform =
+                    reprojection_transform(*picture, view_params.output_view_params);
+                let transform_bytes = transform
+                    .to_cols_array()
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<u8>>();
+                render_pass.set_push_constants(
+                    ShaderStages::VERTEX_FRAGMENT,
+                    TRANSFORM_CONST_OFFSET,
+                    &transform_bytes,
+                );
+                render_pass.draw(0..4, 0..1);
+            }
 
             if !menu.is_empty() {
-                render_pass.set_pipeline(&self.menu_pipeline);
                 for quad in menu {
+                    if quad.label {
+                        render_pass.set_pipeline(&self.label_pipeline);
+                        render_pass.set_bind_group(0, &self.label_bind_group, &[]);
+                    } else {
+                        render_pass.set_pipeline(&self.menu_pipeline);
+                    }
                     draw_menu(&mut render_pass, &view_params.output_view_params, quad);
                 }
             }
@@ -519,6 +547,181 @@ impl StreamRenderer {
 
         self.context.queue.submit(iter::once(encoder.finish()));
     }
+}
+
+fn panel_center(view: &ViewParams) -> Vec3 {
+    view.pose.position - view.pose.orientation * Vec3::Z * STREAM_QUAD_DEPTH
+}
+
+const LABEL_WIDTH: u32 = 512;
+const LABEL_HEIGHT: u32 = 96;
+const LABEL_FONT_PX: f32 = 40.0;
+
+fn raster_duplicate_label() -> Vec<u8> {
+    use glyph_brush_layout::{
+        FontId, GlyphPositioner, HorizontalAlign, Layout, SectionGeometry, SectionText,
+        VerticalAlign,
+        ab_glyph::{Font, FontRef, ScaleFont},
+    };
+
+    let font =
+        FontRef::try_from_slice(include_bytes!("../resources/Ubuntu-Medium.ttf")).unwrap();
+    let glyphs = Layout::default()
+        .h_align(HorizontalAlign::Center)
+        .v_align(VerticalAlign::Center)
+        .calculate_glyphs(
+            &[&font],
+            &SectionGeometry {
+                screen_position: (LABEL_WIDTH as f32 * 0.5, LABEL_HEIGHT as f32 * 0.5),
+                ..Default::default()
+            },
+            &[SectionText {
+                text: "Duplicate Panel",
+                scale: LABEL_FONT_PX.into(),
+                font_id: FontId(0),
+            }],
+        );
+    let scaled = font.as_scaled(LABEL_FONT_PX);
+    let mut buffer = vec![0u8; (LABEL_WIDTH * LABEL_HEIGHT * 4) as usize];
+    for glyph in glyphs {
+        let Some(outlined) = scaled.outline_glyph(glyph.glyph) else {
+            continue;
+        };
+        let bounds = outlined.px_bounds();
+        outlined.draw(|x, y, alpha| {
+            let x = x as i32 + bounds.min.x as i32;
+            let y = y as i32 + bounds.min.y as i32;
+            if x < 0 || y < 0 || x >= LABEL_WIDTH as i32 || y >= LABEL_HEIGHT as i32 {
+                return;
+            }
+            let coord = ((y as u32 * LABEL_WIDTH + x as u32) * 4) as usize;
+            let value = (alpha * 255.0) as u8;
+            buffer[coord] = 255;
+            buffer[coord + 1] = 255;
+            buffer[coord + 2] = 255;
+            buffer[coord + 3] = buffer[coord + 3].max(value);
+        });
+    }
+    buffer
+}
+
+fn label_resources(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    format: wgpu::TextureFormat,
+) -> (RenderPipeline, BindGroup, wgpu::Texture) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("duplicate panel label"),
+        size: wgpu::Extent3d {
+            width: LABEL_WIDTH,
+            height: LABEL_HEIGHT,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &raster_duplicate_label(),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(LABEL_WIDTH * 4),
+            rows_per_image: Some(LABEL_HEIGHT),
+        },
+        wgpu::Extent3d {
+            width: LABEL_WIDTH,
+            height: LABEL_HEIGHT,
+            depth_or_array_layers: 1,
+        },
+    );
+    let view = texture.create_view(&Default::default());
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("duplicate panel label"),
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
+    let layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: Some("duplicate panel label"),
+        entries: &[
+            BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::Texture {
+                    sample_type: TextureSampleType::Float { filterable: true },
+                    view_dimension: TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            BindGroupLayoutEntry {
+                binding: 1,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::Sampler(SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
+    let bind_group = device.create_bind_group(&BindGroupDescriptor {
+        label: Some("duplicate panel label"),
+        layout: &layout,
+        entries: &[
+            BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::TextureView(&view),
+            },
+            BindGroupEntry {
+                binding: 1,
+                resource: BindingResource::Sampler(&sampler),
+            },
+        ],
+    });
+    let shader = device.create_shader_module(include_wgsl!("../resources/label.wgsl"));
+    let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+        label: Some("duplicate panel label"),
+        layout: Some(&device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[&layout],
+            push_constant_ranges: &[PushConstantRange {
+                stages: ShaderStages::VERTEX_FRAGMENT,
+                range: 0..128,
+            }],
+        })),
+        vertex: VertexState {
+            module: &shader,
+            entry_point: None,
+            compilation_options: PipelineCompilationOptions::default(),
+            buffers: &[],
+        },
+        primitive: PrimitiveState {
+            topology: PrimitiveTopology::TriangleList,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: Default::default(),
+        fragment: Some(FragmentState {
+            module: &shader,
+            entry_point: None,
+            compilation_options: PipelineCompilationOptions::default(),
+            targets: &[Some(ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                write_mask: ColorWrites::ALL,
+            })],
+        }),
+        multiview: None,
+        cache: None,
+    });
+    (pipeline, bind_group, texture)
 }
 
 fn menu_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat) -> RenderPipeline {
@@ -1000,6 +1203,14 @@ mod tests {
         .expect("device");
         let _pipeline = pointer_pipeline(&device, wgpu::TextureFormat::Rgba8Unorm);
         let _menu = menu_pipeline(&device, wgpu::TextureFormat::Rgba8Unorm);
+        let (_label, _group, _texture) =
+            label_resources(&device, &_queue, wgpu::TextureFormat::Rgba8Unorm);
+    }
+
+    #[test]
+    fn duplicate_label_has_ink() {
+        let pixels = raster_duplicate_label();
+        assert!(pixels.chunks(4).any(|pixel| pixel[3] > 200));
     }
 
     #[test]
