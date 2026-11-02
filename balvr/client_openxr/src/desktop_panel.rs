@@ -1,17 +1,18 @@
 //! The desktop picture, as a rectangle in the room.
 //!
 //! Squeeze grabs it and turning the controller turns the panel. The thumbstick on that hand
-//! resizes it. Squeezing both hands scales it by how far apart they are and rotates it to follow
-//! the line between them. The trigger clicks where that controller's aim ray meets the picture.
-//! A thumb on the face buttons is a right click. A thumb lifted off them is a left click.
+//! resizes it. Otherwise the thumbstick scrolls the desktop at the ray hit. Squeezing both hands
+//! scales it by how far apart they are and rotates it to follow the line between them. The trigger
+//! clicks where that controller's aim ray meets the picture. A thumb on the face buttons is a
+//! right click. A thumb lifted off them is a left click.
 
 use balvr_common::{
     Pose, ViewParams,
-    glam::{Quat, Vec3},
+    glam::{Quat, Vec2, Vec3},
     info,
 };
 use balvr_graphics::{PointerRay, view_params_for_panel};
-use balvr_packets::DesktopPointer;
+use balvr_packets::{DesktopPointer, DesktopScroll};
 
 const DISTANCE_M: f32 = 1.35;
 const HEIGHT_M: f32 = 0.72;
@@ -21,6 +22,9 @@ const MIN_WIDTH_M: f32 = 0.2;
 const MAX_WIDTH_M: f32 = 12.0;
 const STICK_DEADZONE: f32 = 0.2;
 const STICK_SCALE_PER_SEC: f32 = 0.55;
+/// One Windows wheel notch is 120. A full tilt covers this many notches each second.
+const SCROLL_NOTCHES_PER_SEC: f32 = 16.0;
+const WHEEL_NOTCH: f32 = 120.0;
 const MIN_HAND_SPAN_M: f32 = 0.05;
 
 pub struct DesktopPanel {
@@ -241,6 +245,45 @@ impl DesktopPanel {
         events
     }
 
+    /// `stick` is left then right. X is right and y is up, about -1..1. A hand that is squeezing
+    /// keeps its stick for resizing. Both remaining sticks add. The cursor is whichever of those
+    /// hands was considered last.
+    pub fn poll_scroll(
+        &self,
+        aims: [Option<Pose>; 2],
+        stick: [Vec2; 2],
+        dt: f32,
+    ) -> Option<DesktopScroll> {
+        let resizing = match self.grab {
+            Some(Grab::One { hand, .. }) => Some(hand),
+            _ => None,
+        };
+        let dt = if dt.is_finite() { dt.clamp(0.0, 0.1) } else { 0.0 };
+        let mut wheel = Vec2::ZERO;
+        let mut cursor = None;
+        for hand in 0..2 {
+            if resizing == Some(hand) {
+                continue;
+            }
+            let deflected = stick_past_deadzone(stick[hand]);
+            if deflected == Vec2::ZERO {
+                continue;
+            }
+            let Some((x, y)) = aims[hand].and_then(|aim| self.hit(aim)) else {
+                continue;
+            };
+            wheel += deflected * SCROLL_NOTCHES_PER_SEC * WHEEL_NOTCH * dt;
+            cursor = Some((x, y));
+        }
+        let (x, y) = cursor?;
+        Some(DesktopScroll {
+            x,
+            y,
+            wheel_x: wheel.x,
+            wheel_y: wheel.y,
+        })
+    }
+
     pub fn aim_markers(&self) -> [Option<PointerRay>; 2] {
         self.markers
     }
@@ -343,6 +386,18 @@ impl DesktopPanel {
         let aspect = self.height / self.width;
         self.width = width;
         self.height = width * aspect;
+    }
+}
+
+fn stick_past_deadzone(stick: Vec2) -> Vec2 {
+    if !stick.is_finite() {
+        return Vec2::ZERO;
+    }
+    let len = stick.length();
+    if len <= STICK_DEADZONE {
+        Vec2::ZERO
+    } else {
+        stick * ((len - STICK_DEADZONE) / (len * (1.0 - STICK_DEADZONE)))
     }
 }
 
@@ -500,6 +555,85 @@ mod tests {
 
         let right = panel.poll_pointer(aims, [false, true], [false, true]);
         assert!(right[0].right_button && right[0].pressed);
+    }
+
+    #[test]
+    fn stick_up_scrolls_at_the_hit() {
+        let panel = DesktopPanel::new(1.0);
+        let aim = aim_through(Vec3::new(0.0, 1.6, 0.0), panel.pose.position);
+        let scroll = panel
+            .poll_scroll([None, Some(aim)], [Vec2::ZERO, Vec2::Y], 0.05)
+            .unwrap();
+        assert!((scroll.x - 0.5).abs() < 1e-3 && (scroll.y - 0.5).abs() < 1e-3);
+        assert!(scroll.wheel_x.abs() < 1e-3);
+        assert!(
+            (scroll.wheel_y - SCROLL_NOTCHES_PER_SEC * WHEEL_NOTCH * 0.05).abs() < 1e-2,
+            "{}",
+            scroll.wheel_y
+        );
+        assert!(
+            panel
+                .poll_scroll([None, Some(aim)], [Vec2::ZERO, Vec2::new(0.0, 0.1)], 0.05)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn both_sticks_add_and_the_later_hand_places_the_cursor() {
+        let panel = DesktopPanel::new(1.0);
+        let center = aim_through(Vec3::new(0.0, 1.6, 0.0), panel.pose.position);
+        let right = panel.pose.orientation * Vec3::X;
+        let up = panel.pose.orientation * Vec3::Y;
+        let corner = panel.pose.position - right * panel.width * 0.5 + up * panel.height * 0.5;
+        let corner_aim = aim_through(Vec3::new(0.0, 1.6, 0.2), corner);
+        let one = panel
+            .poll_scroll([Some(center), None], [Vec2::Y, Vec2::ZERO], 0.05)
+            .unwrap();
+        let both = panel
+            .poll_scroll(
+                [Some(center), Some(corner_aim)],
+                [Vec2::Y, Vec2::X],
+                0.05,
+            )
+            .unwrap();
+        assert!((both.wheel_y - one.wheel_y).abs() < 1e-2);
+        assert!((both.wheel_x - one.wheel_y).abs() < 1e-2);
+        assert!(both.x < 0.02 && both.y < 0.02, "{} {}", both.x, both.y);
+    }
+
+    #[test]
+    fn a_stick_off_the_picture_does_not_scroll() {
+        let panel = DesktopPanel::new(1.0);
+        let beside = panel.pose.position + Vec3::new(panel.width, 0.0, 0.0);
+        let aim = aim_through(Vec3::new(0.0, 1.6, 0.0), beside);
+        assert!(
+            panel
+                .poll_scroll([Some(aim), None], [Vec2::Y, Vec2::ZERO], 0.05)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn the_hand_resizing_the_panel_does_not_also_scroll() {
+        let mut panel = DesktopPanel::new(1.0);
+        let head = head_looking_forward();
+        panel.update(head, [None, None], [false, false], [0.0, 0.0], 0.01);
+        let hand = Pose {
+            position: panel.pose.position + Vec3::new(0.0, 0.0, 0.2),
+            ..Pose::IDENTITY
+        };
+        panel.update(head, [None, Some(hand)], [false, true], [0.0, 1.0], 0.01);
+        let aim = aim_through(Vec3::new(0.0, 1.6, 0.0), panel.pose.position);
+        assert!(
+            panel
+                .poll_scroll([None, Some(aim)], [Vec2::ZERO, Vec2::Y], 0.05)
+                .is_none()
+        );
+        let scroll = panel
+            .poll_scroll([Some(aim), Some(aim)], [Vec2::X, Vec2::Y], 0.05)
+            .unwrap();
+        assert!(scroll.wheel_y.abs() < 1e-3);
+        assert!(scroll.wheel_x > 0.0);
     }
 
     #[test]

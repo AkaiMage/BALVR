@@ -6,7 +6,7 @@ use crate::{
     },
 };
 use balvr_common::{
-    glam::{Quat, Vec3},
+    glam::{Quat, Vec2, Vec3},
     *,
 };
 use balvr_graphics::HandData;
@@ -987,17 +987,20 @@ pub fn squeeze_held(
     scalar_value(xr_session, button_actions, value) >= SQUEEZE_PULL
 }
 
-pub fn thumbstick_y(
+pub fn thumbstick(
     xr_session: &xr::Session<xr::OpenGlEs>,
     button_actions: &HashMap<u64, ButtonAction>,
     right: bool,
-) -> f32 {
-    let id = if right {
-        *RIGHT_THUMBSTICK_Y_ID
+) -> Vec2 {
+    let (x_id, y_id) = if right {
+        (*RIGHT_THUMBSTICK_X_ID, *RIGHT_THUMBSTICK_Y_ID)
     } else {
-        *LEFT_THUMBSTICK_Y_ID
+        (*LEFT_THUMBSTICK_X_ID, *LEFT_THUMBSTICK_Y_ID)
     };
-    scalar_value(xr_session, button_actions, id)
+    Vec2::new(
+        scalar_value(xr_session, button_actions, x_id),
+        scalar_value(xr_session, button_actions, y_id),
+    )
 }
 
 fn binary_held(

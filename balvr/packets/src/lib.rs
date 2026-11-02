@@ -228,6 +228,9 @@ pub enum ClientControlPacket {
     /// A trigger click aimed at the desktop panel. `x` and `y` are 0..1 across the captured
     /// picture, origin at the top left. `pressed` is false when the trigger is released.
     DesktopPointer(DesktopPointer),
+    /// Thumbstick scroll at a point on the desktop picture. New variants stay at the end so
+    /// existing packet indices do not move.
+    DesktopScroll(DesktopScroll),
 }
 
 /// Where a controller ray hits the desktop picture, and which mouse button the trigger applies.
@@ -238,6 +241,17 @@ pub struct DesktopPointer {
     /// Thumb resting on that controller's face buttons. Lifted off is the left button.
     pub right_button: bool,
     pub pressed: bool,
+}
+
+/// Scroll the window under a point on the desktop picture.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug)]
+pub struct DesktopScroll {
+    /// 0..1 across the picture, origin at the top left. The cursor is placed here first.
+    pub x: f32,
+    pub y: f32,
+    /// Wheel movement for this frame. 120 is one notch. Positive x is right, positive y is up.
+    pub wheel_x: f32,
+    pub wheel_y: f32,
 }
 
 /// Reserved control message sent when the headset capture button asks for a recenter.

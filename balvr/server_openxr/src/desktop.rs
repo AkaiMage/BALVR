@@ -26,7 +26,8 @@ use windows::{
         UI::{
             Input::KeyboardAndMouse::{
                 INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-                MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEINPUT, SendInput,
+                MOUSEEVENTF_HWHEEL, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL,
+                MOUSEINPUT, SendInput,
             },
             WindowsAndMessaging::SetCursorPos,
         },
@@ -114,6 +115,7 @@ pub fn run() {
     info!("Desktop streamer listening");
 
     let mut mouse = MouseHold::default();
+    let mut wheel = Wheel::default();
     let runtime = Runtime {
         context,
         config: Mutex::new(None),
@@ -176,6 +178,7 @@ pub fn run() {
                 start_capture(&runtime, config);
             }
             ServerCoreEvent::DesktopPointer(pointer) => mouse.apply(pointer),
+            ServerCoreEvent::DesktopScroll(scroll) => wheel.apply(&mut mouse, scroll),
             ServerCoreEvent::ShutdownPending => {
                 mouse.release();
                 break;
@@ -305,11 +308,78 @@ impl MouseHold {
         self.y = y;
     }
 
+    fn place(&mut self, x: f32, y: f32) {
+        self.x = x;
+        self.y = y;
+    }
+
     fn release(&mut self) {
         if self.down {
             mouse_button(self.x, self.y, self.right, false);
             self.down = false;
         }
+    }
+}
+
+#[derive(Default)]
+struct Wheel {
+    pending_x: f32,
+    pending_y: f32,
+}
+
+impl Wheel {
+    /// Place the cursor on the ray hit, then turn the summed stick into wheel notches.
+    fn apply(&mut self, mouse: &mut MouseHold, scroll: balvr_packets::DesktopScroll) {
+        if !scroll.x.is_finite() || !scroll.y.is_finite() {
+            return;
+        }
+        let x = scroll.x.clamp(0.0, 1.0);
+        let y = scroll.y.clamp(0.0, 1.0);
+        place_cursor(x, y);
+        mouse.place(x, y);
+        if !scroll.wheel_x.is_finite() || !scroll.wheel_y.is_finite() {
+            return;
+        }
+        self.pending_x += scroll.wheel_x;
+        self.pending_y += scroll.wheel_y;
+        let emit_x = (self.pending_x / WHEEL_NOTCH).trunc() * WHEEL_NOTCH;
+        let emit_y = (self.pending_y / WHEEL_NOTCH).trunc() * WHEEL_NOTCH;
+        self.pending_x -= emit_x;
+        self.pending_y -= emit_y;
+        if emit_y != 0.0 {
+            mouse_wheel(emit_y as i32, false);
+        }
+        if emit_x != 0.0 {
+            mouse_wheel(emit_x as i32, true);
+        }
+    }
+}
+
+const WHEEL_NOTCH: f32 = 120.0;
+
+fn mouse_wheel(delta: i32, horizontal: bool) {
+    if delta == 0 {
+        return;
+    }
+    let input = [INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: delta as u32,
+                dwFlags: if horizontal {
+                    MOUSEEVENTF_HWHEEL
+                } else {
+                    MOUSEEVENTF_WHEEL
+                },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }];
+    unsafe {
+        SendInput(&input, mem::size_of::<INPUT>() as i32);
     }
 }
 

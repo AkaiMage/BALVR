@@ -1336,16 +1336,16 @@ fn stream_input_loop(
                 interaction::squeeze_held(&xr_session, &int_ctx.button_actions, false),
                 interaction::squeeze_held(&xr_session, &int_ctx.button_actions, true),
             ];
-            let stick_y = [
-                interaction::thumbstick_y(&xr_session, &int_ctx.button_actions, false),
-                interaction::thumbstick_y(&xr_session, &int_ctx.button_actions, true),
+            let stick = [
+                interaction::thumbstick(&xr_session, &int_ctx.button_actions, false),
+                interaction::thumbstick(&xr_session, &int_ctx.button_actions, true),
             ];
             let mut panel = panel.lock();
             panel.update(
                 head_motion.pose,
                 [left_grip, right_grip_pose],
                 squeeze,
-                stick_y,
+                [stick[0].y, stick[1].y],
                 frame_interval.as_secs_f32(),
             );
             let aims = [
@@ -1374,6 +1374,9 @@ fn stream_input_loop(
             ];
             for pointer in panel.poll_pointer(aims, trigger, thumb) {
                 core_ctx.send_desktop_pointer(pointer);
+            }
+            if let Some(scroll) = panel.poll_scroll(aims, stick, frame_interval.as_secs_f32()) {
+                core_ctx.send_desktop_scroll(scroll);
             }
         }
         crate::capture_button::set_right_trigger_down(interaction::right_trigger_pulled(

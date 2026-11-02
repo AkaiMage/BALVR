@@ -263,6 +263,16 @@ impl ClientCoreContext {
         }
     }
 
+    pub fn send_desktop_scroll(&self, scroll: balvr_packets::DesktopScroll) {
+        dbg_client_core!("send_desktop_scroll");
+
+        if let Some(sender) = &mut *self.connection_context.control_sender.lock() {
+            sender
+                .send(&ClientControlPacket::DesktopScroll(scroll))
+                .ok();
+        }
+    }
+
     pub fn send_buttons(&self, entries: Vec<ButtonEntry>) {
         dbg_client_core!("send_buttons");
 
