@@ -326,7 +326,8 @@ pub unsafe extern "C" fn balvr_poll_event(out_event: *mut BalvrEvent, timeout_ns
             },
             ServerCoreEvent::GameRenderLatencyFeedback(_)
             | ServerCoreEvent::SetOpenvrProperty { .. }
-            | ServerCoreEvent::StreamSettingsChanged => {} // implementation not needed
+            | ServerCoreEvent::StreamSettingsChanged
+            | ServerCoreEvent::DesktopPointer(_) => {} // implementation not needed
             ServerCoreEvent::ProximityState(headset_is_worn) => unsafe {
                 *out_event = BalvrEvent::ProximityState(headset_is_worn);
             },

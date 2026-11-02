@@ -225,6 +225,19 @@ pub enum ClientControlPacket {
     ProximityState(bool),
     Reserved(String),
     ReservedBuffer(Vec<u8>),
+    /// A trigger click aimed at the desktop panel. `x` and `y` are 0..1 across the captured
+    /// picture, origin at the top left. `pressed` is false when the trigger is released.
+    DesktopPointer(DesktopPointer),
+}
+
+/// Where a controller ray hits the desktop picture, and which mouse button the trigger applies.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug)]
+pub struct DesktopPointer {
+    pub x: f32,
+    pub y: f32,
+    /// Thumb resting on that controller's face buttons. Lifted off is the left button.
+    pub right_button: bool,
+    pub pressed: bool,
 }
 
 /// Reserved control message sent when the headset capture button asks for a recenter.

@@ -32,7 +32,7 @@ use balvr_common::{
 use balvr_events::{EventType, HapticsEvent};
 use balvr_filesystem as afs;
 use balvr_packets::{
-    BatteryInfo, ButtonEntry, ClientConnectionsAction, DecoderInitializationConfig,
+    BatteryInfo, ButtonEntry, ClientConnectionsAction, DecoderInitializationConfig, DesktopPointer,
     FOVEAL_INSET_INDEX, Haptics, VideoPacketHeader,
 };
 use balvr_server_io::ServerSessionManager;
@@ -154,6 +154,8 @@ pub enum ServerCoreEvent {
     /// Encoder knobs changed. The picture format is the same, so the headset stays connected and
     /// the encoder is rebuilt in place.
     StreamSettingsChanged,
+    /// Trigger click on the desktop picture. The desktop streamer turns it into a mouse click.
+    DesktopPointer(DesktopPointer),
 }
 
 pub struct ConnectionContext {

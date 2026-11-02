@@ -3314,9 +3314,12 @@ fn desktop_panel_default(codec: CodecTypeDefault) -> DesktopPanelSettingsDefault
             variant: FrameSizeDefaultVariant::Absolute,
             Scale: 1.0,
             Absolute: FrameSizeAbsoluteDefault {
+                // Height stays unset so the encode follows the headset view, the same square
+                // that kept the desktop sharp. A fixed 16:9 size is scaled down to fit that
+                // view and the picture gets softer.
                 width: 2560,
                 height: OptionalDefault {
-                    set: true,
+                    set: false,
                     content: 1440,
                 },
             },
@@ -3350,8 +3353,8 @@ pub fn desktop_settings_default() -> DesktopSettingsDefault {
 }
 
 /// Desktop settings for a session file that predates them. Picture knobs the user already chose
-/// for VR carry over. The panel size stays the desktop default, 2560×1440, rather than the square
-/// VR eye.
+/// for VR carry over. The panel size stays the desktop default, the full headset view, rather
+/// than a fixed 16:9 size.
 pub fn desktop_settings_from_vr(session: &SettingsDefault) -> DesktopSettingsDefault {
     let mut desktop = desktop_settings_default();
     desktop.picture.preferred_fps = session.video.preferred_fps;

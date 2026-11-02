@@ -103,28 +103,43 @@ pub fn desktop_resolution_schema() -> HigherOrderChoiceSchema {
         name: "Resolution".into(),
         strings: [(
             "help".into(),
-            "Encode size of the desktop panel. The headset draws it into an eye buffer of this \
-             size, so a smaller size makes the panel softer."
+            "Full uses the whole headset view, which keeps the desktop sharp. A fixed 16:9 size \
+             is scaled down to fit that view, so the picture gets softer."
                 .into(),
         )]
         .into_iter()
         .collect(),
         flags: ["stream-restart".into()].into_iter().collect(),
-        options: [("1080p", "1920", "1080"), ("1440p", "2560", "1440"), ("4K", "3840", "2160")]
-            .into_iter()
-            .map(|(name, width, height)| HigherOrderChoiceOption {
-                display_name: name.into(),
+        options: [
+            HigherOrderChoiceOption {
+                display_name: "Full".into(),
                 modifiers: [
                     string_modifier(&format!("{PREFIX}.variant"), "Absolute"),
-                    num_modifier(&format!("{PREFIX}.Absolute.width"), width),
-                    bool_modifier(&format!("{PREFIX}.Absolute.height.set"), true),
-                    num_modifier(&format!("{PREFIX}.Absolute.height.content"), height),
+                    num_modifier(&format!("{PREFIX}.Absolute.width"), "2560"),
+                    bool_modifier(&format!("{PREFIX}.Absolute.height.set"), false),
                 ]
                 .into_iter()
                 .collect(),
-            })
-            .collect(),
-        default_option_display_name: "1440p".into(),
+            },
+        ]
+        .into_iter()
+        .chain(
+            [("1080p", "1920", "1080"), ("1440p", "2560", "1440"), ("4K", "3840", "2160")]
+                .into_iter()
+                .map(|(name, width, height)| HigherOrderChoiceOption {
+                    display_name: name.into(),
+                    modifiers: [
+                        string_modifier(&format!("{PREFIX}.variant"), "Absolute"),
+                        num_modifier(&format!("{PREFIX}.Absolute.width"), width),
+                        bool_modifier(&format!("{PREFIX}.Absolute.height.set"), true),
+                        num_modifier(&format!("{PREFIX}.Absolute.height.content"), height),
+                    ]
+                    .into_iter()
+                    .collect(),
+                }),
+        )
+        .collect(),
+        default_option_display_name: "Full".into(),
         gui: ChoiceControlType::ButtonGroup,
     }
 }

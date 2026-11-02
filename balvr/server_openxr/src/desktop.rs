@@ -10,8 +10,9 @@ use balvr_server_core::{
 };
 use balvr_session::CodecType;
 use std::{
+    mem,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
@@ -19,9 +20,16 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
+        Foundation::{ERROR_ALREADY_EXISTS, GetLastError, RECT},
         Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1},
         System::Threading::CreateMutexW,
+        UI::{
+            Input::KeyboardAndMouse::{
+                INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+                MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEINPUT, SendInput,
+            },
+            WindowsAndMessaging::SetCursorPos,
+        },
     },
     core::PCWSTR,
 };
@@ -105,6 +113,7 @@ pub fn run() {
     context.start_connection();
     info!("Desktop streamer listening");
 
+    let mut mouse = MouseHold::default();
     let runtime = Runtime {
         context,
         config: Mutex::new(None),
@@ -132,6 +141,7 @@ pub fn run() {
                 start_capture(&runtime, config);
             }
             ServerCoreEvent::ClientDisconnected => {
+                mouse.release();
                 stop_capture(&runtime);
                 *runtime.config.lock() = None;
             }
@@ -165,7 +175,11 @@ pub fn run() {
                 };
                 start_capture(&runtime, config);
             }
-            ServerCoreEvent::ShutdownPending => break,
+            ServerCoreEvent::DesktopPointer(pointer) => mouse.apply(pointer),
+            ServerCoreEvent::ShutdownPending => {
+                mouse.release();
+                break;
+            }
             // Picture changes are applied in place. This event is how the SteamVR driver is
             // asked to exit, and leaving would drop the headset.
             ServerCoreEvent::RestartPending => {}
@@ -242,15 +256,111 @@ fn stop_capture(runtime: &Runtime) {
 }
 
 fn primary_output_size() -> Option<(u32, u32)> {
-    unsafe {
+    let rect = primary_output_rect()?;
+    Some((
+        (rect.right - rect.left) as u32,
+        (rect.bottom - rect.top) as u32,
+    ))
+}
+
+fn primary_output_rect() -> Option<RECT> {
+    static CACHED: OnceLock<Option<RECT>> = OnceLock::new();
+    *CACHED.get_or_init(|| unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
         let adapter = factory.EnumAdapters1(0).ok()?;
         let output = adapter.EnumOutputs(0).ok()?;
-        let desc = output.GetDesc().ok()?;
-        let width = desc.DesktopCoordinates.right - desc.DesktopCoordinates.left;
-        let height = desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top;
-        (width > 0 && height > 0).then_some((width as u32, height as u32))
+        let rect = output.GetDesc().ok()?.DesktopCoordinates;
+        (rect.right > rect.left && rect.bottom > rect.top).then_some(rect)
+    })
+}
+
+#[derive(Default)]
+struct MouseHold {
+    down: bool,
+    right: bool,
+    x: f32,
+    y: f32,
+}
+
+impl MouseHold {
+    fn apply(&mut self, pointer: balvr_packets::DesktopPointer) {
+        if !pointer.x.is_finite() || !pointer.y.is_finite() {
+            return;
+        }
+        let x = pointer.x.clamp(0.0, 1.0);
+        let y = pointer.y.clamp(0.0, 1.0);
+        if pointer.pressed {
+            if self.down {
+                place_cursor(x, y);
+            } else {
+                mouse_button(x, y, pointer.right_button, true);
+                self.down = true;
+                self.right = pointer.right_button;
+            }
+        } else if self.down {
+            mouse_button(x, y, self.right, false);
+            self.down = false;
+        }
+        self.x = x;
+        self.y = y;
     }
+
+    fn release(&mut self) {
+        if self.down {
+            mouse_button(self.x, self.y, self.right, false);
+            self.down = false;
+        }
+    }
+}
+
+fn place_cursor(x: f32, y: f32) {
+    let Some((px, py)) = desktop_pixel(x, y) else {
+        return;
+    };
+    unsafe {
+        SetCursorPos(px, py).ok();
+    }
+}
+
+fn mouse_button(x: f32, y: f32, right: bool, pressed: bool) {
+    place_cursor(x, y);
+    let flags = if right {
+        if pressed {
+            MOUSEEVENTF_RIGHTDOWN
+        } else {
+            MOUSEEVENTF_RIGHTUP
+        }
+    } else if pressed {
+        MOUSEEVENTF_LEFTDOWN
+    } else {
+        MOUSEEVENTF_LEFTUP
+    };
+    let input = [INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }];
+    unsafe {
+        SendInput(&input, mem::size_of::<INPUT>() as i32);
+    }
+}
+
+/// `x` and `y` are 0..1 across the primary monitor, origin at the top left.
+fn desktop_pixel(x: f32, y: f32) -> Option<(i32, i32)> {
+    let rect = primary_output_rect()?;
+    let width = (rect.right - rect.left).max(1);
+    let height = (rect.bottom - rect.top).max(1);
+    let px = rect.left + (x.clamp(0.0, 1.0) * (width - 1) as f32).round() as i32;
+    let py = rect.top + (y.clamp(0.0, 1.0) * (height - 1) as f32).round() as i32;
+    Some((px, py))
 }
 
 fn single_instance() -> bool {

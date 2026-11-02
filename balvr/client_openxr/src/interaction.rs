@@ -103,9 +103,7 @@ pub struct HandInteraction {
     pub grip_action: xr::Action<xr::Posef>,
     pub grip_space: xr::Space,
 
-    #[expect(dead_code)]
     pub aim_action: xr::Action<xr::Posef>,
-    #[expect(dead_code)]
     pub aim_space: xr::Space,
 
     pub detached_grip_action: Option<xr::Action<xr::Posef>>,
@@ -1034,15 +1032,73 @@ pub fn right_trigger_pulled(
     xr_session: &xr::Session<xr::OpenGlEs>,
     button_actions: &HashMap<u64, ButtonAction>,
 ) -> bool {
-    match button_actions.get(&*RIGHT_TRIGGER_VALUE_ID) {
-        Some(ButtonAction::Scalar(action)) => action
-            .state(xr_session, xr::Path::NULL)
-            .is_ok_and(|state| state.current_state >= RIGHT_TRIGGER_PULL),
-        Some(ButtonAction::Binary(action)) => action
-            .state(xr_session, xr::Path::NULL)
-            .is_ok_and(|state| state.current_state),
-        None => false,
+    trigger_pulled(xr_session, button_actions, true)
+}
+
+pub fn trigger_pulled(
+    xr_session: &xr::Session<xr::OpenGlEs>,
+    button_actions: &HashMap<u64, ButtonAction>,
+    right: bool,
+) -> bool {
+    let value_id = if right {
+        *RIGHT_TRIGGER_VALUE_ID
+    } else {
+        *LEFT_TRIGGER_VALUE_ID
+    };
+    let click_id = if right {
+        *RIGHT_TRIGGER_CLICK_ID
+    } else {
+        *LEFT_TRIGGER_CLICK_ID
+    };
+    if scalar_value(xr_session, button_actions, value_id) >= RIGHT_TRIGGER_PULL {
+        return true;
     }
+    binary_held(xr_session, button_actions, click_id).unwrap_or(false)
+}
+
+/// The thumb is on that hand's face buttons. The thumbstick and the thumbrest do not count:
+/// resting there is the usual grip, and a lifted thumb is a left click.
+pub fn thumb_on_buttons(
+    xr_session: &xr::Session<xr::OpenGlEs>,
+    button_actions: &HashMap<u64, ButtonAction>,
+    right: bool,
+) -> bool {
+    let ids: &[u64] = if right {
+        &[*RIGHT_A_TOUCH_ID, *RIGHT_B_TOUCH_ID]
+    } else {
+        &[*LEFT_X_TOUCH_ID, *LEFT_Y_TOUCH_ID]
+    };
+    ids.iter()
+        .any(|id| binary_held(xr_session, button_actions, *id) == Some(true))
+}
+
+/// OpenXR aim pose. -Z is the direction the controller is pointing.
+pub fn aim_pose(
+    xr_session: &xr::Session<xr::OpenGlEs>,
+    hand: &HandInteraction,
+    reference_space: &xr::Space,
+    time: Duration,
+) -> Option<Pose> {
+    if !hand
+        .aim_action
+        .is_active(xr_session, xr::Path::NULL)
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let location = hand
+        .aim_space
+        .locate(reference_space, crate::to_xr_time(time))
+        .ok()?;
+    if !location.location_flags.contains(
+        xr::SpaceLocationFlags::POSITION_VALID | xr::SpaceLocationFlags::ORIENTATION_VALID,
+    ) {
+        return None;
+    }
+    Some(Pose {
+        orientation: crate::from_xr_quat(location.pose.orientation),
+        position: crate::from_xr_vec3(location.pose.position),
+    })
 }
 
 fn open_pico_face_tracker(

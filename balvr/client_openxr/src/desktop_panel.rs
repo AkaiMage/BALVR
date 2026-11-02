@@ -2,14 +2,16 @@
 //!
 //! Squeeze grabs it and turning the controller turns the panel. The thumbstick on that hand
 //! resizes it. Squeezing both hands scales it by how far apart they are and rotates it to follow
-//! the line between them.
+//! the line between them. The trigger clicks where that controller's aim ray meets the picture.
+//! A thumb on the face buttons is a right click. A thumb lifted off them is a left click.
 
 use balvr_common::{
     Pose, ViewParams,
     glam::{Quat, Vec3},
     info,
 };
-use balvr_graphics::view_params_for_panel;
+use balvr_graphics::{PointerRay, view_params_for_panel};
+use balvr_packets::DesktopPointer;
 
 const DISTANCE_M: f32 = 1.35;
 const HEIGHT_M: f32 = 0.72;
@@ -27,6 +29,25 @@ pub struct DesktopPanel {
     height: f32,
     placed: bool,
     grab: Option<Grab>,
+    /// Trigger was down last poll, per hand, so a click starts on the press.
+    trigger_was_down: [bool; 2],
+    /// Mouse button this hand is holding on the desktop.
+    click: [Option<HeldClick>; 2],
+    /// Ray from each controller, for the ring drawn where it meets the picture.
+    markers: [Option<PointerRay>; 2],
+}
+
+#[derive(Clone, Copy)]
+struct HeldClick {
+    x: f32,
+    y: f32,
+    right: bool,
+}
+
+struct RayHit {
+    u: f32,
+    v: f32,
+    point: Vec3,
 }
 
 #[derive(Clone, Copy)]
@@ -63,6 +84,9 @@ impl DesktopPanel {
             height: width / aspect,
             placed: false,
             grab: None,
+            trigger_was_down: [false; 2],
+            click: [None; 2],
+            markers: [None; 2],
         }
     }
 
@@ -133,6 +157,126 @@ impl DesktopPanel {
             }
             None => {}
         }
+    }
+
+    /// `aims`, `trigger`, and `thumb_on_buttons` are left then right. A click begins only on the
+    /// frame the trigger goes down, and only when the aim ray hits the picture.
+    pub fn poll_pointer(
+        &mut self,
+        aims: [Option<Pose>; 2],
+        trigger: [bool; 2],
+        thumb_on_buttons: [bool; 2],
+    ) -> Vec<DesktopPointer> {
+        let mut events = Vec::new();
+        for hand in 0..2 {
+            let down = trigger[hand];
+            let rising = down && !self.trigger_was_down[hand];
+            self.trigger_was_down[hand] = down;
+            let cast = aims[hand].and_then(|aim| self.raycast(aim));
+            let toward_viewer = self.pose.orientation * Vec3::Z * 0.008;
+            self.markers[hand] = match aims[hand] {
+                Some(aim) => {
+                    let direction = aim.orientation * Vec3::NEG_Z;
+                    let point = cast.as_ref().map(|cast| cast.point);
+                    Some(PointerRay {
+                        origin: aim.position + direction * 0.05,
+                        end: point
+                            .map(|point| point + toward_viewer)
+                            .unwrap_or(aim.position + direction * 1.2),
+                        hit: point.is_some(),
+                        pressed: down && point.is_some(),
+                        right: thumb_on_buttons[hand],
+                    })
+                }
+                None => None,
+            };
+            let hit = cast.map(|cast| (cast.u, cast.v));
+
+            if rising {
+                if let Some((x, y)) = hit {
+                    let right = thumb_on_buttons[hand];
+                    self.click[hand] = Some(HeldClick { x, y, right });
+                    events.push(DesktopPointer {
+                        x,
+                        y,
+                        right_button: right,
+                        pressed: true,
+                    });
+                }
+                continue;
+            }
+
+            let Some(held) = self.click[hand] else {
+                continue;
+            };
+            if !down {
+                self.click[hand] = None;
+                let (x, y) = hit.unwrap_or((held.x, held.y));
+                events.push(DesktopPointer {
+                    x,
+                    y,
+                    right_button: held.right,
+                    pressed: false,
+                });
+                continue;
+            }
+            let Some((x, y)) = hit else {
+                continue;
+            };
+            if (x - held.x).abs() < 0.001 && (y - held.y).abs() < 0.001 {
+                continue;
+            }
+            self.click[hand] = Some(HeldClick {
+                x,
+                y,
+                right: held.right,
+            });
+            events.push(DesktopPointer {
+                x,
+                y,
+                right_button: held.right,
+                pressed: true,
+            });
+        }
+        events
+    }
+
+    pub fn aim_markers(&self) -> [Option<PointerRay>; 2] {
+        self.markers
+    }
+
+    /// Picture coordinates where `aim` meets the panel. Origin is the top left. `None` when the
+    /// ray misses or comes from behind the picture.
+    fn hit(&self, aim: Pose) -> Option<(f32, f32)> {
+        self.raycast(aim).map(|hit| (hit.u, hit.v))
+    }
+
+    fn raycast(&self, aim: Pose) -> Option<RayHit> {
+        let right = self.pose.orientation * Vec3::X;
+        let up = self.pose.orientation * Vec3::Y;
+        // +Z faces the viewer. The aim ray points along -Z.
+        let normal = self.pose.orientation * Vec3::Z;
+        let direction = aim.orientation * Vec3::NEG_Z;
+        let denom = direction.dot(normal);
+        if denom > -1e-4 {
+            return None;
+        }
+        let t = (self.pose.position - aim.position).dot(normal) / denom;
+        if t <= 0.0 {
+            return None;
+        }
+        let offset = aim.position + direction * t - self.pose.position;
+        let local_x = offset.dot(right);
+        let local_y = offset.dot(up);
+        // A ray that lands on the edge still counts. The extra millimeter covers float error.
+        if local_x.abs() > self.width * 0.5 + 0.001 || local_y.abs() > self.height * 0.5 + 0.001 {
+            return None;
+        }
+        Some(RayHit {
+            u: (local_x / self.width + 0.5).clamp(0.0, 1.0),
+            v: (0.5 - local_y / self.height).clamp(0.0, 1.0),
+            point: aim.position + direction * t,
+        })
     }
 
     fn begin_grab(&mut self, hands: [Option<Pose>; 2], holding: [bool; 2]) -> Option<Grab> {
@@ -297,5 +441,76 @@ mod tests {
         );
         assert!((panel.width - width * 2.0).abs() < 1e-3, "{}", panel.width);
         assert!((panel.pose.position - center).length() < 1e-3);
+    }
+
+    fn aim_through(origin: Vec3, target: Vec3) -> Pose {
+        Pose {
+            position: origin,
+            orientation: Quat::from_rotation_arc(Vec3::NEG_Z, (target - origin).normalize()),
+        }
+    }
+
+    #[test]
+    fn aim_at_the_center_is_the_middle_of_the_picture() {
+        let panel = DesktopPanel::new(16.0 / 9.0);
+        let hit = panel
+            .hit(aim_through(
+                Vec3::new(0.0, 1.6, 0.0),
+                panel.pose.position,
+            ))
+            .unwrap();
+        assert!((hit.0 - 0.5).abs() < 1e-3, "{}", hit.0);
+        assert!((hit.1 - 0.5).abs() < 1e-3, "{}", hit.1);
+    }
+
+    #[test]
+    fn aim_at_the_corners_matches_the_picture() {
+        let panel = DesktopPanel::new(16.0 / 9.0);
+        let origin = Vec3::new(0.0, 1.6, 0.2);
+        let right = panel.pose.orientation * Vec3::X;
+        let up = panel.pose.orientation * Vec3::Y;
+        let top_left = panel.pose.position - right * panel.width * 0.5 + up * panel.height * 0.5;
+        let bottom_right =
+            panel.pose.position + right * panel.width * 0.5 - up * panel.height * 0.5;
+        let (u, v) = panel.hit(aim_through(origin, top_left)).unwrap();
+        assert!(u < 0.02 && v < 0.02, "{u} {v}");
+        let (u, v) = panel.hit(aim_through(origin, bottom_right)).unwrap();
+        assert!(u > 0.98 && v > 0.98, "{u} {v}");
+    }
+
+    #[test]
+    fn aim_past_the_edge_does_not_hit() {
+        let panel = DesktopPanel::new(1.0);
+        let beside = panel.pose.position + Vec3::new(panel.width, 0.0, 0.0);
+        assert!(panel.hit(aim_through(Vec3::new(0.0, 1.6, 0.0), beside)).is_none());
+    }
+
+    #[test]
+    fn trigger_click_follows_the_thumb() {
+        let mut panel = DesktopPanel::new(1.0);
+        let aim = aim_through(Vec3::new(0.0, 1.6, 0.0), panel.pose.position);
+        let aims = [None, Some(aim)];
+        let press = panel.poll_pointer(aims, [false, true], [false, false]);
+        assert_eq!(press.len(), 1);
+        assert!(!press[0].right_button && press[0].pressed);
+        assert!(panel.poll_pointer(aims, [false, true], [false, true]).is_empty());
+        let release = panel.poll_pointer(aims, [false, false], [false, true]);
+        assert_eq!(release.len(), 1);
+        assert!(!release[0].right_button && !release[0].pressed);
+
+        let right = panel.poll_pointer(aims, [false, true], [false, true]);
+        assert!(right[0].right_button && right[0].pressed);
+    }
+
+    #[test]
+    fn trigger_off_the_picture_does_not_click() {
+        let mut panel = DesktopPanel::new(1.0);
+        let beside = panel.pose.position + Vec3::new(panel.width, 0.0, 0.0);
+        let aim = aim_through(Vec3::new(0.0, 1.6, 0.0), beside);
+        assert!(
+            panel
+                .poll_pointer([Some(aim), None], [true, false], [false, false])
+                .is_empty()
+        );
     }
 }

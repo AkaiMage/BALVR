@@ -681,7 +681,7 @@ mod tests {
         match &desktop.panels[0].resolution {
             FrameSize::Absolute { width, height } => {
                 assert_eq!(*width, 2560);
-                assert_eq!(*height, Some(1440));
+                assert!(height.is_none());
             }
             FrameSize::Scale(_) => panic!("desktop panel resolution should be absolute"),
         }
@@ -698,7 +698,7 @@ mod tests {
         match desktop.video.transcoding_view_resolution {
             FrameSize::Absolute { width, height } => {
                 assert_eq!(width, 2560);
-                assert_eq!(height, Some(1440));
+                assert!(height.is_none());
             }
             FrameSize::Scale(_) => panic!("desktop panel resolution should be absolute"),
         }

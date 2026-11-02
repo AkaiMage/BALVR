@@ -72,6 +72,16 @@ pub struct StreamViewParams {
     pub output_view_params: ViewParams,
 }
 
+/// A controller ray and, when it meets the desktop, a ring at the hit.
+#[derive(Clone, Copy, Debug)]
+pub struct PointerRay {
+    pub origin: Vec3,
+    pub end: Vec3,
+    pub hit: bool,
+    pub pressed: bool,
+    pub right: bool,
+}
+
 /// A round passthrough hole in one eye's framebuffer. The center is in pixels,
 /// origin top-left, matching `@builtin(position)`.
 #[derive(Clone, Copy, Debug)]
@@ -94,6 +104,7 @@ pub struct StreamRenderer {
     views_objects: [ViewObjects; 2],
     foveated_encoding: Option<BalvrFoveatedEncodingParams>,
     foveation_buffer: Buffer,
+    pointer_pipeline: RenderPipeline,
     last_foveation_center_shifts: Cell<Option<[Vec2; 2]>>,
     has_staged_frame: Cell<bool>,
 }
@@ -352,6 +363,7 @@ impl StreamRenderer {
             target_format != wgpu::TextureFormat::Rgba16Float,
         );
 
+        let pointer_pipeline = pointer_pipeline(device, target_format);
         Self {
             context,
             staging_renderer,
@@ -359,6 +371,7 @@ impl StreamRenderer {
             views_objects: view_objects.try_into().unwrap(),
             foveated_encoding,
             foveation_buffer,
+            pointer_pipeline,
             last_foveation_center_shifts: Cell::new(None),
             has_staged_frame: Cell::new(false),
         }
@@ -392,6 +405,7 @@ impl StreamRenderer {
         flashlight: [Option<FlashlightHole>; 2],
         foveation_center_shifts: Option<[Vec2; 2]>,
         transparent_background: bool,
+        pointers: &[PointerRay],
     ) {
         if !hardware_buffers[0].is_null() && (!per_eye || !hardware_buffers[1].is_null()) {
             self.staging_renderer
@@ -468,10 +482,109 @@ impl StreamRenderer {
             set_passthrough_push_constants(&mut render_pass, passthrough);
             set_flashlight_hole(&mut render_pass, flashlight[view_idx], passthrough);
             render_pass.draw(0..4, 0..1);
+
+            if !pointers.is_empty() {
+                render_pass.set_pipeline(&self.pointer_pipeline);
+                for ray in pointers {
+                    draw_pointer(
+                        &mut render_pass,
+                        &view_params.output_view_params,
+                        ray,
+                    );
+                }
+            }
         }
 
         self.context.queue.submit(iter::once(encoder.finish()));
     }
+}
+
+fn pointer_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat) -> RenderPipeline {
+    let shader = device.create_shader_module(include_wgsl!("../resources/pointer.wgsl"));
+    device.create_render_pipeline(&RenderPipelineDescriptor {
+        label: Some("desktop pointer"),
+        layout: Some(&device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[],
+            push_constant_ranges: &[PushConstantRange {
+                stages: ShaderStages::VERTEX_FRAGMENT,
+                range: 0..128,
+            }],
+        })),
+        vertex: VertexState {
+            module: &shader,
+            entry_point: None,
+            compilation_options: PipelineCompilationOptions::default(),
+            buffers: &[],
+        },
+        primitive: PrimitiveState {
+            topology: PrimitiveTopology::TriangleList,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: Default::default(),
+        fragment: Some(FragmentState {
+            module: &shader,
+            entry_point: None,
+            compilation_options: PipelineCompilationOptions::default(),
+            targets: &[Some(ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                write_mask: ColorWrites::ALL,
+            })],
+        }),
+        multiview: None,
+        cache: None,
+    })
+}
+
+const POINTER_RIBBON: u32 = 6;
+const POINTER_RING: u32 = 16 * 6;
+
+fn draw_pointer(pass: &mut RenderPass, eye: &ViewParams, ray: &PointerRay) {
+    let view = Mat4::from_rotation_translation(eye.pose.orientation, eye.pose.position).inverse();
+    let view_proj = super::projection_from_fov(eye.fov) * view;
+    let mut bytes = Vec::with_capacity(128);
+    bytes.extend(
+        view_proj
+            .to_cols_array()
+            .iter()
+            .flat_map(|value| value.to_le_bytes()),
+    );
+    let half_width = if ray.pressed { 0.0045 } else { 0.0025 };
+    for value in [ray.origin.x, ray.origin.y, ray.origin.z, half_width] {
+        bytes.extend(value.to_le_bytes());
+    }
+    for value in [ray.end.x, ray.end.y, ray.end.z, 0.0] {
+        bytes.extend(value.to_le_bytes());
+    }
+    let eye_pos = eye.pose.position;
+    for value in [eye_pos.x, eye_pos.y, eye_pos.z, 1.0] {
+        bytes.extend(value.to_le_bytes());
+    }
+    let color = if ray.pressed && ray.right {
+        [1.0, 0.45, 0.1, 1.0]
+    } else if ray.pressed {
+        [0.3, 0.85, 1.0, 1.0]
+    } else {
+        [1.0, 1.0, 1.0, 0.92]
+    };
+    let color: [f32; 4] = [
+        color[0] * color[3],
+        color[1] * color[3],
+        color[2] * color[3],
+        color[3],
+    ];
+    for value in color {
+        bytes.extend(value.to_le_bytes());
+    }
+    pass.set_push_constants(ShaderStages::VERTEX_FRAGMENT, 0, &bytes);
+    let count = if ray.hit {
+        POINTER_RIBBON + POINTER_RING
+    } else {
+        POINTER_RIBBON
+    };
+    pass.draw(0..count, 0..1);
 }
 
 fn reprojection_transform(input: ViewParams, output: ViewParams) -> Mat4 {
@@ -768,6 +881,32 @@ pub fn fit_view_resolution(requested: UVec2, max: UVec2) -> UVec2 {
 mod tests {
     use super::*;
     use balvr_common::glam::Quat;
+
+    #[test]
+    fn pointer_shader_builds() {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let Some(adapter) = instance
+            .enumerate_adapters(wgpu::Backends::all())
+            .into_iter()
+            .next()
+        else {
+            return;
+        };
+        let (device, _queue) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: None,
+                required_features: wgpu::Features::PUSH_CONSTANTS,
+                required_limits: wgpu::Limits {
+                    max_push_constant_size: crate::MAX_PUSH_CONSTANTS_SIZE,
+                    ..adapter.limits()
+                },
+                memory_hints: wgpu::MemoryHints::Performance,
+                trace: wgpu::Trace::Off,
+            },
+        ))
+        .expect("device");
+        let _pipeline = pointer_pipeline(&device, wgpu::TextureFormat::Rgba8Unorm);
+    }
 
     #[test]
     fn panel_center_is_in_front_of_a_viewer_looking_the_same_way() {
