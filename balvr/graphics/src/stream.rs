@@ -109,6 +109,8 @@ pub struct FlashlightHole {
 struct ViewObjects {
     bind_group: BindGroup,
     render_target: Vec<TextureView>,
+    depth_view: TextureView,
+    _depth: wgpu::Texture,
 }
 
 pub struct StreamRenderer {
@@ -259,7 +261,15 @@ impl StreamRenderer {
                 topology: PrimitiveTopology::TriangleStrip,
                 ..Default::default()
             },
-            depth_stencil: None,
+            // The nearer picture wins per pixel. Sorting each eye on its own flips which panel
+            // is in front, so the two eyes disagree where the pictures cross.
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth24Plus,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
             multisample: Default::default(),
             fragment: Some(FragmentState {
                 module: &shader_module,
@@ -350,9 +360,26 @@ impl StreamRenderer {
                 target_format,
             );
 
+            let depth = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("stream depth"),
+                size: wgpu::Extent3d {
+                    width: target_view_resolution.x,
+                    height: target_view_resolution.y,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Depth24Plus,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            let depth_view = depth.create_view(&TextureViewDescriptor::default());
             view_objects.push(ViewObjects {
                 bind_group,
                 render_target,
+                depth_view,
+                _depth: depth,
             });
 
             #[cfg(not(any(target_os = "macos", target_os = "ios")))]
@@ -416,8 +443,8 @@ impl StreamRenderer {
     /// Repeated input must retain that image's input poses and foveation metadata.
     /// Until a complete image is staged (including after `reset_frame`), both views are black.
     /// `foveal_inset` is drawn only together with a complete image of the same frame.
-    /// `panels` draws that same picture once per view, farther ones first. An empty slice draws
-    /// `input_view_params` once.
+    /// `panels` draws that same picture once per view. Depth keeps the nearer surface, in both
+    /// eyes. An empty slice draws `input_view_params` once.
     ///
     /// # Safety
     /// Each non-null entry of `hardware_buffers` must point at an ANativeWindowBuffer.
@@ -463,65 +490,86 @@ impl StreamRenderer {
             .create_command_encoder(&Default::default());
 
         for (view_idx, view_params) in view_params.iter().enumerate() {
+            let color_view = &self.views_objects[view_idx].render_target
+                [view_params.swapchain_index as usize];
+            {
+                let mut render_pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                    label: None,
+                    color_attachments: &[Some(RenderPassColorAttachment {
+                        view: color_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: LoadOp::Clear(if transparent_background {
+                                Color::TRANSPARENT
+                            } else {
+                                Color::BLACK
+                            }),
+                            store: StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.views_objects[view_idx].depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: LoadOp::Clear(1.0),
+                            store: StoreOp::Discard,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+
+                if !self.has_staged_frame.get() {
+                    continue;
+                }
+
+                let picture_views = if panels.is_empty() {
+                    vec![view_params.input_view_params]
+                } else {
+                    panels.to_vec()
+                };
+
+                render_pass.set_pipeline(&self.pipeline);
+                render_pass.set_push_constants(
+                    ShaderStages::VERTEX_FRAGMENT,
+                    VIEW_INDEX_CONST_OFFSET,
+                    &(view_idx as u32).to_le_bytes(),
+                );
+                render_pass.set_bind_group(0, &self.views_objects[view_idx].bind_group, &[]);
+                set_passthrough_push_constants(&mut render_pass, passthrough);
+                set_flashlight_hole(&mut render_pass, flashlight[view_idx], passthrough);
+                for picture in &picture_views {
+                    let transform =
+                        reprojection_transform(*picture, view_params.output_view_params);
+                    let transform_bytes = transform
+                        .to_cols_array()
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect::<Vec<u8>>();
+                    render_pass.set_push_constants(
+                        ShaderStages::VERTEX_FRAGMENT,
+                        TRANSFORM_CONST_OFFSET,
+                        &transform_bytes,
+                    );
+                    render_pass.draw(0..4, 0..1);
+                }
+            }
+
+            if !self.has_staged_frame.get() || (menu.is_empty() && pointers.is_empty()) {
+                continue;
+            }
+
             let mut render_pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 label: None,
                 color_attachments: &[Some(RenderPassColorAttachment {
-                    view: &self.views_objects[view_idx].render_target
-                        [view_params.swapchain_index as usize],
+                    view: color_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: LoadOp::Clear(if transparent_background {
-                            Color::TRANSPARENT
-                        } else {
-                            Color::BLACK
-                        }),
+                        load: LoadOp::Load,
                         store: StoreOp::Store,
                     },
                 })],
                 ..Default::default()
             });
-
-            if !self.has_staged_frame.get() {
-                continue;
-            }
-
-            let mut picture_views = if panels.is_empty() {
-                vec![view_params.input_view_params]
-            } else {
-                panels.to_vec()
-            };
-            let eye = view_params.output_view_params.pose.position;
-            picture_views.sort_by(|left, right| {
-                let left_distance = panel_center(left).distance_squared(eye);
-                let right_distance = panel_center(right).distance_squared(eye);
-                right_distance.total_cmp(&left_distance)
-            });
-
-            render_pass.set_pipeline(&self.pipeline);
-            render_pass.set_push_constants(
-                ShaderStages::VERTEX_FRAGMENT,
-                VIEW_INDEX_CONST_OFFSET,
-                &(view_idx as u32).to_le_bytes(),
-            );
-            render_pass.set_bind_group(0, &self.views_objects[view_idx].bind_group, &[]);
-            set_passthrough_push_constants(&mut render_pass, passthrough);
-            set_flashlight_hole(&mut render_pass, flashlight[view_idx], passthrough);
-            for picture in &picture_views {
-                let transform =
-                    reprojection_transform(*picture, view_params.output_view_params);
-                let transform_bytes = transform
-                    .to_cols_array()
-                    .iter()
-                    .flat_map(|v| v.to_le_bytes())
-                    .collect::<Vec<u8>>();
-                render_pass.set_push_constants(
-                    ShaderStages::VERTEX_FRAGMENT,
-                    TRANSFORM_CONST_OFFSET,
-                    &transform_bytes,
-                );
-                render_pass.draw(0..4, 0..1);
-            }
-
             if !menu.is_empty() {
                 for quad in menu {
                     if quad.label {
@@ -547,10 +595,6 @@ impl StreamRenderer {
 
         self.context.queue.submit(iter::once(encoder.finish()));
     }
-}
-
-fn panel_center(view: &ViewParams) -> Vec3 {
-    view.pose.position - view.pose.orientation * Vec3::Z * STREAM_QUAD_DEPTH
 }
 
 const LABEL_WIDTH: u32 = 512;
