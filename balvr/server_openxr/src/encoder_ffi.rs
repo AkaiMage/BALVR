@@ -165,6 +165,55 @@ unsafe extern "C" {
         target_timestamp_ns: u64,
     ) -> bool;
     fn balvr_desktop_submit_frame(presentation_time: u64, target_timestamp_ns: u64) -> bool;
+    fn balvr_desktop_outputs(out: *mut DesktopOutputDesc, capacity: u32) -> u32;
+    fn balvr_desktop_submit_slots(
+        slots: *const DesktopSlot,
+        count: u32,
+        presentation_time: u64,
+        target_timestamp_ns: u64,
+    ) -> bool;
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DesktopOutputDesc {
+    pub index: u32,
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DesktopSlot {
+    pub kind: u32,
+    pub monitor: u32,
+    pub id: u64,
+    pub u0: f32,
+    pub v0: f32,
+    pub u1: f32,
+    pub v1: f32,
+    pub s0: f32,
+    pub t0: f32,
+    pub s1: f32,
+    pub t1: f32,
+}
+
+pub fn desktop_outputs() -> Vec<DesktopOutputDesc> {
+    let mut outputs = vec![DesktopOutputDesc::default(); 16];
+    let count = unsafe { balvr_desktop_outputs(outputs.as_mut_ptr(), outputs.len() as u32) };
+    outputs.truncate(count as usize);
+    outputs
+}
+
+pub fn submit_desktop_slots(slots: &[DesktopSlot], timestamp_ns: u64) -> bool {
+    if slots.is_empty() {
+        return false;
+    }
+    unsafe {
+        balvr_desktop_submit_slots(slots.as_ptr(), slots.len() as u32, timestamp_ns, timestamp_ns)
+    }
 }
 
 pub fn submit_desktop_frame(timestamp_ns: u64) -> bool {

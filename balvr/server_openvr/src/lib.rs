@@ -724,7 +724,8 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                 },
                 ServerCoreEvent::DesktopPointer(_)
                 | ServerCoreEvent::DesktopScroll(_)
-                | ServerCoreEvent::DesktopCursor(_) => {}
+                | ServerCoreEvent::DesktopCursor(_)
+                | ServerCoreEvent::DesktopSelect(_) => {}
             }
         }
 

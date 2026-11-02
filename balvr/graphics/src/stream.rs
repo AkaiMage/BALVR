@@ -82,8 +82,17 @@ pub struct MenuQuad {
     pub up: Vec3,
     /// Straight alpha. Drawing premultiplies it.
     pub color: [f32; 4],
-    /// Draw the Duplicate Panel label in this color instead of a flat fill.
+    /// Draw text from the label atlas in this color instead of a flat fill.
     pub label: bool,
+    /// Top and bottom of this line in the label atlas. Ignored unless `label`.
+    pub label_span: [f32; 2],
+}
+
+/// One decoded picture placed in the room. `uv` is its region of the shared frame.
+#[derive(Clone, Copy)]
+pub struct StreamPanel {
+    pub view: ViewParams,
+    pub uv: [f32; 4],
 }
 
 /// A controller ray and, when it meets the desktop, a ring at the hit.
@@ -123,8 +132,10 @@ pub struct StreamRenderer {
     pointer_pipeline: RenderPipeline,
     menu_pipeline: RenderPipeline,
     label_pipeline: RenderPipeline,
-    label_bind_group: BindGroup,
-    _label_texture: wgpu::Texture,
+    label_layout: wgpu::BindGroupLayout,
+    label_bind_group: std::cell::RefCell<BindGroup>,
+    label_texture: std::cell::RefCell<wgpu::Texture>,
+    label_lines: std::cell::RefCell<Vec<String>>,
     last_foveation_center_shifts: Cell<Option<[Vec2; 2]>>,
     has_staged_frame: Cell<bool>,
 }
@@ -410,7 +421,7 @@ impl StreamRenderer {
 
         let pointer_pipeline = pointer_pipeline(device, target_format);
         let menu_pipeline = menu_pipeline(device, target_format);
-        let (label_pipeline, label_bind_group, label_texture) =
+        let (label_pipeline, label_layout, label_bind_group, label_texture) =
             label_resources(device, &context.queue, target_format);
         Self {
             context,
@@ -422,8 +433,10 @@ impl StreamRenderer {
             pointer_pipeline,
             menu_pipeline,
             label_pipeline,
-            label_bind_group,
-            _label_texture: label_texture,
+            label_layout,
+            label_bind_group: std::cell::RefCell::new(label_bind_group),
+            label_texture: std::cell::RefCell::new(label_texture),
+            label_lines: std::cell::RefCell::new(vec!["Duplicate Panel".to_string()]),
             last_foveation_center_shifts: Cell::new(None),
             has_staged_frame: Cell::new(false),
         }
@@ -433,6 +446,71 @@ impl StreamRenderer {
     ///
     /// This only invalidates availability; it does not allocate or clear staging textures.
     /// Subsequent renders clear both output views black until a complete frame arrives.
+    /// Replace the menu text. Each line is one row, top to bottom, matching `MenuQuad::label_span`.
+    pub fn set_menu_labels(&self, lines: &[String]) {
+        if lines.is_empty() || *self.label_lines.borrow() == lines {
+            return;
+        }
+        let (pixels, width, height) = menu_label_atlas(lines);
+        let device = &self.context.device;
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("desktop menu labels"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        self.context.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view = texture.create_view(&Default::default());
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let bind_group = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("desktop menu labels"),
+            layout: &self.label_layout,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::TextureView(&view),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+        *self.label_bind_group.borrow_mut() = bind_group;
+        *self.label_texture.borrow_mut() = texture;
+        *self.label_lines.borrow_mut() = lines.to_vec();
+    }
+
     pub fn reset_frame(&self) {
         self.has_staged_frame.set(false);
     }
@@ -461,7 +539,7 @@ impl StreamRenderer {
         transparent_background: bool,
         pointers: &[PointerRay],
         menu: &[MenuQuad],
-        panels: &[ViewParams],
+        panels: &[StreamPanel],
     ) {
         if !hardware_buffers[0].is_null() && (!per_eye || !hardware_buffers[1].is_null()) {
             self.staging_renderer
@@ -523,7 +601,10 @@ impl StreamRenderer {
                 }
 
                 let picture_views = if panels.is_empty() {
-                    vec![view_params.input_view_params]
+                    vec![StreamPanel {
+                        view: view_params.input_view_params,
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                    }]
                 } else {
                     panels.to_vec()
                 };
@@ -538,8 +619,9 @@ impl StreamRenderer {
                 set_passthrough_push_constants(&mut render_pass, passthrough);
                 set_flashlight_hole(&mut render_pass, flashlight[view_idx], passthrough);
                 for picture in &picture_views {
+                    set_uv_rect(&mut render_pass, picture.uv);
                     let transform =
-                        reprojection_transform(*picture, view_params.output_view_params);
+                        reprojection_transform(picture.view, view_params.output_view_params);
                     let transform_bytes = transform
                         .to_cols_array()
                         .iter()
@@ -571,10 +653,11 @@ impl StreamRenderer {
                 ..Default::default()
             });
             if !menu.is_empty() {
+                let label_bind = self.label_bind_group.borrow();
                 for quad in menu {
                     if quad.label {
                         render_pass.set_pipeline(&self.label_pipeline);
-                        render_pass.set_bind_group(0, &self.label_bind_group, &[]);
+                        render_pass.set_bind_group(0, &*label_bind, &[]);
                     } else {
                         render_pass.set_pipeline(&self.menu_pipeline);
                     }
@@ -600,6 +683,63 @@ impl StreamRenderer {
 const LABEL_WIDTH: u32 = 512;
 const LABEL_HEIGHT: u32 = 96;
 const LABEL_FONT_PX: f32 = 40.0;
+
+const LABEL_ROW_HEIGHT: u32 = 64;
+
+fn menu_label_atlas(lines: &[String]) -> (Vec<u8>, u32, u32) {
+    use glyph_brush_layout::{
+        FontId, GlyphPositioner, HorizontalAlign, Layout, SectionGeometry, SectionText,
+        VerticalAlign,
+        ab_glyph::{Font, FontRef, ScaleFont},
+    };
+
+    let width = LABEL_WIDTH;
+    let height = LABEL_ROW_HEIGHT * lines.len().max(1) as u32;
+    let font =
+        FontRef::try_from_slice(include_bytes!("../resources/Ubuntu-Medium.ttf")).unwrap();
+    let mut buffer = vec![0u8; (width * height * 4) as usize];
+    let scaled = font.as_scaled(LABEL_FONT_PX);
+    for (index, line) in lines.iter().enumerate() {
+        let glyphs = Layout::default()
+            .h_align(HorizontalAlign::Center)
+            .v_align(VerticalAlign::Center)
+            .calculate_glyphs(
+                &[&font],
+                &SectionGeometry {
+                    screen_position: (
+                        width as f32 * 0.5,
+                        index as f32 * LABEL_ROW_HEIGHT as f32 + LABEL_ROW_HEIGHT as f32 * 0.5,
+                    ),
+                    ..Default::default()
+                },
+                &[SectionText {
+                    text: line,
+                    scale: LABEL_FONT_PX.into(),
+                    font_id: FontId(0),
+                }],
+            );
+        for glyph in glyphs {
+            let Some(outlined) = scaled.outline_glyph(glyph.glyph) else {
+                continue;
+            };
+            let bounds = outlined.px_bounds();
+            outlined.draw(|x, y, alpha| {
+                let x = x as i32 + bounds.min.x as i32;
+                let y = y as i32 + bounds.min.y as i32;
+                if x < 0 || y < 0 || x >= width as i32 || y >= height as i32 {
+                    return;
+                }
+                let coord = ((y as u32 * width + x as u32) * 4) as usize;
+                let value = (alpha * 255.0) as u8;
+                buffer[coord] = 255;
+                buffer[coord + 1] = 255;
+                buffer[coord + 2] = 255;
+                buffer[coord + 3] = buffer[coord + 3].max(value);
+            });
+        }
+    }
+    (buffer, width, height)
+}
 
 fn raster_duplicate_label() -> Vec<u8> {
     use glyph_brush_layout::{
@@ -653,7 +793,12 @@ fn label_resources(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     format: wgpu::TextureFormat,
-) -> (RenderPipeline, BindGroup, wgpu::Texture) {
+) -> (
+    RenderPipeline,
+    wgpu::BindGroupLayout,
+    BindGroup,
+    wgpu::Texture,
+) {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("duplicate panel label"),
         size: wgpu::Extent3d {
@@ -765,7 +910,7 @@ fn label_resources(
         multiview: None,
         cache: None,
     });
-    (pipeline, bind_group, texture)
+    (pipeline, layout, bind_group, texture)
 }
 
 fn menu_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat) -> RenderPipeline {
@@ -817,10 +962,10 @@ fn draw_menu(pass: &mut RenderPass, eye: &ViewParams, quad: &MenuQuad) {
             .iter()
             .flat_map(|value| value.to_le_bytes()),
     );
-    for value in [quad.center.x, quad.center.y, quad.center.z, 0.0] {
+    for value in [quad.center.x, quad.center.y, quad.center.z, quad.label_span[0]] {
         bytes.extend(value.to_le_bytes());
     }
-    for value in [quad.right.x, quad.right.y, quad.right.z, 0.0] {
+    for value in [quad.right.x, quad.right.y, quad.right.z, quad.label_span[1]] {
         bytes.extend(value.to_le_bytes());
     }
     for value in [quad.up.x, quad.up.y, quad.up.z, 0.0] {
@@ -959,6 +1104,16 @@ fn reprojection_transform(input: ViewParams, output: ViewParams) -> Mat4 {
     proj_mat * view_mat * model_mat
 }
 
+fn set_uv_rect(render_pass: &mut RenderPass, uv: [f32; 4]) {
+    for (index, value) in uv.into_iter().enumerate() {
+        render_pass.set_push_constants(
+            ShaderStages::VERTEX_FRAGMENT,
+            CK_CHANNEL2_CONST_OFFSET + index as u32 * FLOAT_SIZE,
+            &value.to_le_bytes(),
+        );
+    }
+}
+
 fn set_flashlight_hole(
     render_pass: &mut RenderPass,
     hole: Option<FlashlightHole>,
@@ -1058,10 +1213,12 @@ fn set_passthrough_push_constants(render_pass: &mut RenderPass, config: Option<&
         None => {
             set_u32(render_pass, PASSTHROUGH_MODE_OFFSET, 0);
             set_float(render_pass, ALPHA_CONST_OFFSET, 1.);
+            set_uv_rect(render_pass, [0.0, 0.0, 1.0, 1.0]);
         }
         Some(PassthroughMode::Blend { threshold, .. }) => {
             set_u32(render_pass, PASSTHROUGH_MODE_OFFSET, 0);
             set_float(render_pass, ALPHA_CONST_OFFSET, 1. - threshold);
+            set_uv_rect(render_pass, [0.0, 0.0, 1.0, 1.0]);
         }
         Some(PassthroughMode::RgbChromaKey(config)) => {
             set_u32(render_pass, PASSTHROUGH_MODE_OFFSET, 1);
@@ -1247,7 +1404,7 @@ mod tests {
         .expect("device");
         let _pipeline = pointer_pipeline(&device, wgpu::TextureFormat::Rgba8Unorm);
         let _menu = menu_pipeline(&device, wgpu::TextureFormat::Rgba8Unorm);
-        let (_label, _group, _texture) =
+        let (_label, _layout, _group, _texture) =
             label_resources(&device, &_queue, wgpu::TextureFormat::Rgba8Unorm);
     }
 

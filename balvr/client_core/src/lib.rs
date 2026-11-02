@@ -70,6 +70,7 @@ pub enum ClientCoreEvent {
     /// The server moved the stream to this rate, one of `ClientCapabilities::refresh_rates`. The
     /// display and anything paced by the frame interval should follow without a reconnection.
     RefreshRateChanged(f32),
+    DesktopSources(balvr_packets::DesktopSources),
 }
 
 // Note: this struct may change without breaking network protocol changes
@@ -269,6 +270,16 @@ impl ClientCoreContext {
         if let Some(sender) = &mut *self.connection_context.control_sender.lock() {
             sender
                 .send(&ClientControlPacket::DesktopScroll(scroll))
+                .ok();
+        }
+    }
+
+    pub fn send_desktop_select(&self, select: balvr_packets::DesktopSelect) {
+        dbg_client_core!("send_desktop_select");
+
+        if let Some(sender) = &mut *self.connection_context.control_sender.lock() {
+            sender
+                .send(&ClientControlPacket::DesktopSelect(select))
                 .ok();
         }
     }

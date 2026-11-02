@@ -857,6 +857,11 @@ pub fn entry_point() {
                                 }
                             }
                         }
+                        ClientCoreEvent::DesktopSources(sources) => {
+                            if let Some(stream) = &mut stream_context {
+                                stream.set_desktop_sources(sources);
+                            }
+                        }
                     }
                 }
 

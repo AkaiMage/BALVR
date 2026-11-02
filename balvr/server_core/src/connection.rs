@@ -2451,8 +2451,24 @@ fn connection_pipeline(
         let control_sender = Arc::clone(&control_sender);
         let disconnect_notif = Arc::clone(&disconnect_notif);
         let client_hostname = client_hostname.clone();
+        let ctx = Arc::clone(&ctx);
         move || {
+            let mut sent_sources = 0u64;
             while is_streaming(&client_hostname) {
+                let (generation, sources) = ctx.desktop_sources.lock().clone();
+                if generation != sent_sources {
+                    if let Some(sources) = sources {
+                        if let Err(e) = control_sender
+                            .lock()
+                            .send(&ServerControlPacket::DesktopSources(sources))
+                        {
+                            info!("Client disconnected. Cause: {e:?}");
+                            disconnect_notif.notify_one();
+                            return;
+                        }
+                    }
+                    sent_sources = generation;
+                }
                 if let Err(e) = control_sender.lock().send(&ServerControlPacket::KeepAlive) {
                     info!("Client disconnected. Cause: {e:?}");
 
@@ -2660,6 +2676,13 @@ fn connection_pipeline(
                         if crate::streamer_kind() == crate::StreamerKind::Desktop {
                             ctx.events_sender
                                 .send(ServerCoreEvent::DesktopCursor(cursor))
+                                .ok();
+                        }
+                    }
+                    ClientControlPacket::DesktopSelect(select) => {
+                        if crate::streamer_kind() == crate::StreamerKind::Desktop {
+                            ctx.events_sender
+                                .send(ServerCoreEvent::DesktopSelect(select))
                                 .ok();
                         }
                     }

@@ -1,8 +1,10 @@
 #include "CEncoder.h"
 #include "balvr_server/Utils.h"
 #include "shared/d3drender.h"
+#include "window_capture.h"
 
 #include <cstdarg>
+#include <cstdint>
 #include <cstring>
 #include <d3d11_1.h>
 #include <d3dcompiler.h>
@@ -405,6 +407,7 @@ extern "C" bool balvr_openxr_encoder_init(const Settings* settings, uint64_t* ou
 
 static IDXGIOutputDuplication* g_duplication = nullptr;
 static ID3D11Texture2D* g_desktop_copy = nullptr;
+static void release_desktop_sources();
 
 static void release_desktop() {
     if (g_desktop_copy) {
@@ -415,6 +418,7 @@ static void release_desktop() {
         g_duplication->Release();
         g_duplication = nullptr;
     }
+    release_desktop_sources();
 }
 
 // DXGI desktop duplication has to run on the encoder's device, and that device must have been
@@ -475,14 +479,11 @@ static bool ensure_duplication() {
     return ok;
 }
 
-static bool submit_desktop_texture(
+static bool present_desktop_texture(
     ID3D11Texture2D* texture,
     uint64_t presentation_time,
     uint64_t target_timestamp_ns
 ) {
-    if (!g_encoder->TryWaitForEncode()) {
-        return true;
-    }
     // Same full-frame stretch the OpenXR path uses, so each eye is the desktop picture.
     FfiFov full_fov{ -1.f, 1.f, 1.f, -1.f };
     g_encoder->SetViewParams(
@@ -518,6 +519,536 @@ static bool submit_desktop_texture(
         g_encoder->SignalEncodeFinished();
     }
     return ok;
+}
+
+struct DesktopOutputDesc {
+    uint32_t index;
+    int32_t left;
+    int32_t top;
+    int32_t right;
+    int32_t bottom;
+};
+
+struct DesktopSlot {
+    uint32_t kind;
+    uint32_t monitor;
+    uint64_t id;
+    // Where this picture sits in the shared frame.
+    float u0;
+    float v0;
+    float u1;
+    float v1;
+    // Region of that source's own texture. A window is not a crop of the desktop.
+    float s0;
+    float t0;
+    float s1;
+    float t1;
+};
+
+struct MonitorCapture {
+    IDXGIOutputDuplication* duplication = nullptr;
+    ID3D11Texture2D* copy = nullptr;
+};
+
+static std::map<uint32_t, MonitorCapture> g_monitors;
+static ID3D11Texture2D* g_atlas = nullptr;
+static ID3D11RenderTargetView* g_atlas_view = nullptr;
+static uint32_t g_atlas_width = 0;
+static uint32_t g_atlas_height = 0;
+static ID3D11Texture2D* g_crop = nullptr;
+static ID3D11RenderTargetView* g_crop_view = nullptr;
+static uint32_t g_crop_width = 0;
+static uint32_t g_crop_height = 0;
+
+static void release_desktop_sources() {
+    window_capture_shutdown();
+    for (auto& entry : g_monitors) {
+        if (entry.second.copy) {
+            entry.second.copy->Release();
+        }
+        if (entry.second.duplication) {
+            entry.second.duplication->Release();
+        }
+    }
+    g_monitors.clear();
+    if (g_crop_view) {
+        g_crop_view->Release();
+        g_crop_view = nullptr;
+    }
+    if (g_crop) {
+        g_crop->Release();
+        g_crop = nullptr;
+    }
+    g_crop_width = 0;
+    g_crop_height = 0;
+    if (g_atlas_view) {
+        g_atlas_view->Release();
+        g_atlas_view = nullptr;
+    }
+    if (g_atlas) {
+        g_atlas->Release();
+        g_atlas = nullptr;
+    }
+    g_atlas_width = 0;
+    g_atlas_height = 0;
+}
+
+static IDXGIAdapter* encoder_adapter() {
+    if (!g_d3d || !g_d3d->GetDevice()) {
+        return nullptr;
+    }
+    IDXGIDevice* dxgi_device = nullptr;
+    if (FAILED(g_d3d->GetDevice()->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgi_device))
+        || !dxgi_device) {
+        return nullptr;
+    }
+    IDXGIAdapter* adapter = nullptr;
+    HRESULT hr = dxgi_device->GetAdapter(&adapter);
+    dxgi_device->Release();
+    if (FAILED(hr)) {
+        return nullptr;
+    }
+    return adapter;
+}
+
+extern "C" uint32_t balvr_desktop_outputs(DesktopOutputDesc* out, uint32_t capacity) {
+    IDXGIAdapter* adapter = encoder_adapter();
+    if (!adapter) {
+        return 0;
+    }
+    uint32_t count = 0;
+    for (UINT index = 0;; ++index) {
+        IDXGIOutput* output = nullptr;
+        HRESULT hr = adapter->EnumOutputs(index, &output);
+        if (hr == DXGI_ERROR_NOT_FOUND) {
+            break;
+        }
+        if (FAILED(hr) || !output) {
+            continue;
+        }
+        DXGI_OUTPUT_DESC desc{};
+        if (SUCCEEDED(output->GetDesc(&desc))) {
+            if (out && count < capacity) {
+                out[count].index = index;
+                out[count].left = desc.DesktopCoordinates.left;
+                out[count].top = desc.DesktopCoordinates.top;
+                out[count].right = desc.DesktopCoordinates.right;
+                out[count].bottom = desc.DesktopCoordinates.bottom;
+            }
+            count++;
+        }
+        output->Release();
+    }
+    adapter->Release();
+    return count;
+}
+
+static bool open_monitor(uint32_t index, MonitorCapture& slot) {
+    if (slot.duplication) {
+        return true;
+    }
+    IDXGIAdapter* adapter = encoder_adapter();
+    if (!adapter) {
+        return false;
+    }
+    IDXGIOutput* output = nullptr;
+    HRESULT hr = adapter->EnumOutputs(index, &output);
+    adapter->Release();
+    if (FAILED(hr) || !output) {
+        return false;
+    }
+    IDXGIOutput1* output1 = nullptr;
+    hr = output->QueryInterface(__uuidof(IDXGIOutput1), (void**)&output1);
+    output->Release();
+    if (FAILED(hr) || !output1) {
+        return false;
+    }
+    IDXGIOutputDuplication* duplication = nullptr;
+    hr = output1->DuplicateOutput(g_d3d->GetDevice(), &duplication);
+    output1->Release();
+    if (FAILED(hr) || !duplication) {
+        return false;
+    }
+    slot.duplication = duplication;
+    return true;
+}
+
+static ID3D11Texture2D* capture_monitor(uint32_t index) {
+    MonitorCapture& slot = g_monitors[index];
+    if (!open_monitor(index, slot)) {
+        return slot.copy;
+    }
+    DXGI_OUTDUPL_FRAME_INFO info{};
+    IDXGIResource* resource = nullptr;
+    HRESULT hr = slot.duplication->AcquireNextFrame(0, &info, &resource);
+    if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+        return slot.copy;
+    }
+    if (FAILED(hr)) {
+        if (slot.duplication) {
+            slot.duplication->Release();
+            slot.duplication = nullptr;
+        }
+        return slot.copy;
+    }
+    ID3D11Texture2D* src = nullptr;
+    hr = resource->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&src);
+    resource->Release();
+    if (FAILED(hr) || !src) {
+        slot.duplication->ReleaseFrame();
+        return slot.copy;
+    }
+    D3D11_TEXTURE2D_DESC desc{};
+    src->GetDesc(&desc);
+    bool recreate = slot.copy == nullptr;
+    if (slot.copy) {
+        D3D11_TEXTURE2D_DESC have{};
+        slot.copy->GetDesc(&have);
+        recreate = have.Width != desc.Width || have.Height != desc.Height || have.Format != desc.Format;
+    }
+    if (recreate) {
+        if (slot.copy) {
+            slot.copy->Release();
+            slot.copy = nullptr;
+        }
+        D3D11_TEXTURE2D_DESC copy = desc;
+        copy.MiscFlags = 0;
+        copy.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        copy.CPUAccessFlags = 0;
+        copy.Usage = D3D11_USAGE_DEFAULT;
+        copy.MipLevels = 1;
+        copy.ArraySize = 1;
+        copy.SampleDesc.Count = 1;
+        copy.SampleDesc.Quality = 0;
+        if (FAILED(g_d3d->GetDevice()->CreateTexture2D(&copy, nullptr, &slot.copy))) {
+            src->Release();
+            slot.duplication->ReleaseFrame();
+            return nullptr;
+        }
+    }
+    g_d3d->GetContext()->CopySubresourceRegion(slot.copy, 0, 0, 0, 0, src, 0, nullptr);
+    src->Release();
+    slot.duplication->ReleaseFrame();
+    return slot.copy;
+}
+
+static ID3D11Texture2D* ensure_target(
+    ID3D11Texture2D** texture,
+    ID3D11RenderTargetView** view,
+    uint32_t* have_width,
+    uint32_t* have_height,
+    uint32_t width,
+    uint32_t height
+) {
+    if (width < 1 || height < 1) {
+        return nullptr;
+    }
+    if (*texture && *view && *have_width == width && *have_height == height) {
+        return *texture;
+    }
+    if (*view) {
+        (*view)->Release();
+        *view = nullptr;
+    }
+    if (*texture) {
+        (*texture)->Release();
+        *texture = nullptr;
+    }
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = width;
+    desc.Height = height;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(g_d3d->GetDevice()->CreateTexture2D(&desc, nullptr, texture))) {
+        return nullptr;
+    }
+    if (FAILED(g_d3d->GetDevice()->CreateRenderTargetView(*texture, nullptr, view))) {
+        (*texture)->Release();
+        *texture = nullptr;
+        return nullptr;
+    }
+    *have_width = width;
+    *have_height = height;
+    return *texture;
+}
+
+static ID3D11Texture2D* ensure_atlas(uint32_t width, uint32_t height) {
+    if (width < 16 || height < 16) {
+        return nullptr;
+    }
+    if (g_atlas && g_atlas_width == width && g_atlas_height == height && g_atlas_view) {
+        return g_atlas;
+    }
+    if (g_atlas_view) {
+        g_atlas_view->Release();
+        g_atlas_view = nullptr;
+    }
+    if (g_atlas) {
+        g_atlas->Release();
+        g_atlas = nullptr;
+    }
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = width;
+    desc.Height = height;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(g_d3d->GetDevice()->CreateTexture2D(&desc, nullptr, &g_atlas))) {
+        return nullptr;
+    }
+    if (FAILED(g_d3d->GetDevice()->CreateRenderTargetView(g_atlas, nullptr, &g_atlas_view))) {
+        g_atlas->Release();
+        g_atlas = nullptr;
+        return nullptr;
+    }
+    g_atlas_width = width;
+    g_atlas_height = height;
+    return g_atlas;
+}
+
+// Sample `source` through crop (s0, t0, s1, t1) into the viewport on `target`.
+static bool blit_region(
+    ID3D11Texture2D* source,
+    ID3D11RenderTargetView* target,
+    float x,
+    float y,
+    float width,
+    float height,
+    float s0,
+    float t0,
+    float s1,
+    float t1
+) {
+    static ID3D11VertexShader* vs = nullptr;
+    static ID3D11PixelShader* ps = nullptr;
+    static ID3D11SamplerState* sampler = nullptr;
+    static ID3D11RasterizerState* raster = nullptr;
+    static ID3D11Buffer* crop_cb = nullptr;
+    static bool failed = false;
+    if (failed || !source || !target || width < 1.f || height < 1.f) {
+        return false;
+    }
+    ID3D11Device* device = g_d3d->GetDevice();
+    ID3D11DeviceContext* context = g_d3d->GetContext();
+    if (!vs || !ps || !sampler || !raster || !crop_cb) {
+        const char* vs_src = R"(
+            struct Out { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+            Out main(uint id : SV_VertexID) {
+                Out o;
+                float2 corner = float2((id << 1) & 2, id & 2);
+                o.uv = corner;
+                o.pos = float4(corner.x * 2.0 - 1.0, 1.0 - corner.y * 2.0, 0.0, 1.0);
+                return o;
+            }
+        )";
+        const char* ps_src = R"(
+            cbuffer CropCB : register(b0) { float4 crop; };
+            Texture2D tex : register(t0);
+            SamplerState samp : register(s0);
+            float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+                return tex.SampleLevel(samp, lerp(crop.xy, crop.zw, uv), 0);
+            }
+        )";
+        ID3DBlob* vs_blob = nullptr;
+        ID3DBlob* ps_blob = nullptr;
+        ID3DBlob* errors = nullptr;
+        if (FAILED(D3DCompile(vs_src, strlen(vs_src), nullptr, nullptr, nullptr, "main", "vs_4_0", 0, 0, &vs_blob, &errors))
+            || FAILED(D3DCompile(ps_src, strlen(ps_src), nullptr, nullptr, nullptr, "main", "ps_4_0", 0, 0, &ps_blob, &errors))
+            || FAILED(device->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), nullptr, &vs))
+            || FAILED(device->CreatePixelShader(ps_blob->GetBufferPointer(), ps_blob->GetBufferSize(), nullptr, &ps))) {
+            failed = true;
+            if (vs_blob) vs_blob->Release();
+            if (ps_blob) ps_blob->Release();
+            if (errors) errors->Release();
+            return false;
+        }
+        vs_blob->Release();
+        ps_blob->Release();
+        if (errors) errors->Release();
+        D3D11_SAMPLER_DESC sampler_desc{};
+        sampler_desc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+        sampler_desc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sampler_desc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sampler_desc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        D3D11_RASTERIZER_DESC raster_desc{};
+        raster_desc.FillMode = D3D11_FILL_SOLID;
+        raster_desc.CullMode = D3D11_CULL_NONE;
+        D3D11_BUFFER_DESC cb_desc{};
+        cb_desc.ByteWidth = 16;
+        cb_desc.Usage = D3D11_USAGE_DYNAMIC;
+        cb_desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        cb_desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        if (FAILED(device->CreateSamplerState(&sampler_desc, &sampler))
+            || FAILED(device->CreateRasterizerState(&raster_desc, &raster))
+            || FAILED(device->CreateBuffer(&cb_desc, nullptr, &crop_cb))) {
+            failed = true;
+            return false;
+        }
+    }
+    float crop[4] = { s0, t0, s1, t1 };
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(context->Map(crop_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+        return false;
+    }
+    memcpy(mapped.pData, crop, sizeof(crop));
+    context->Unmap(crop_cb, 0);
+    D3D11_TEXTURE2D_DESC desc{};
+    source->GetDesc(&desc);
+    auto srv_format = desc.Format;
+    if (srv_format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) {
+        srv_format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    } else if (srv_format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB) {
+        srv_format = DXGI_FORMAT_B8G8R8X8_UNORM;
+    }
+    D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc{};
+    srv_desc.Format = srv_format;
+    srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    srv_desc.Texture2D.MostDetailedMip = 0;
+    srv_desc.Texture2D.MipLevels = 1;
+    ID3D11ShaderResourceView* srv = nullptr;
+    if (FAILED(device->CreateShaderResourceView(source, &srv_desc, &srv))) {
+        srv_desc.Format = desc.Format;
+        if (FAILED(device->CreateShaderResourceView(source, &srv_desc, &srv))) {
+            return false;
+        }
+    }
+    D3D11_VIEWPORT viewport{};
+    viewport.TopLeftX = x;
+    viewport.TopLeftY = y;
+    viewport.Width = width;
+    viewport.Height = height;
+    viewport.MaxDepth = 1.f;
+    context->OMSetRenderTargets(1, &target, nullptr);
+    context->RSSetViewports(1, &viewport);
+    context->RSSetState(raster);
+    context->VSSetShader(vs, nullptr, 0);
+    context->PSSetShader(ps, nullptr, 0);
+    context->PSSetShaderResources(0, 1, &srv);
+    context->PSSetSamplers(0, 1, &sampler);
+    context->PSSetConstantBuffers(0, 1, &crop_cb);
+    context->IASetInputLayout(nullptr);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context->Draw(3, 0);
+    ID3D11ShaderResourceView* unbound = nullptr;
+    ID3D11Buffer* unbound_cb = nullptr;
+    context->PSSetShaderResources(0, 1, &unbound);
+    context->PSSetConstantBuffers(0, 1, &unbound_cb);
+    srv->Release();
+    return true;
+}
+
+static bool full_source(const DesktopSlot& slot) {
+    return slot.s0 <= 0.001f && slot.t0 <= 0.001f && slot.s1 >= 0.999f && slot.t1 >= 0.999f;
+}
+
+// kind 0 is a monitor duplication. kind 1 is that window's own capture, so a window
+// covered by another window on the desktop still shows its own contents.
+static ID3D11Texture2D* texture_for_slot(const DesktopSlot& slot) {
+    if (slot.kind == 1) {
+        return capture_window(g_d3d->GetDevice(), g_d3d->GetContext(), slot.id);
+    }
+    return capture_monitor(slot.monitor);
+}
+
+static ID3D11Texture2D* crop_source(ID3D11Texture2D* source, const DesktopSlot& slot) {
+    D3D11_TEXTURE2D_DESC desc{};
+    source->GetDesc(&desc);
+    uint32_t width = static_cast<uint32_t>((slot.s1 - slot.s0) * static_cast<float>(desc.Width));
+    uint32_t height = static_cast<uint32_t>((slot.t1 - slot.t0) * static_cast<float>(desc.Height));
+    width = width < 1 ? 1 : width;
+    height = height < 1 ? 1 : height;
+    if (!ensure_target(&g_crop, &g_crop_view, &g_crop_width, &g_crop_height, width, height)) {
+        return nullptr;
+    }
+    if (!blit_region(
+            source, g_crop_view, 0.f, 0.f, static_cast<float>(width), static_cast<float>(height),
+            slot.s0, slot.t0, slot.s1, slot.t1
+        )) {
+        return nullptr;
+    }
+    ID3D11RenderTargetView* unbound = nullptr;
+    g_d3d->GetContext()->OMSetRenderTargets(1, &unbound, nullptr);
+    return g_crop;
+}
+
+extern "C" bool balvr_desktop_submit_slots(
+    const DesktopSlot* slots,
+    uint32_t count,
+    uint64_t presentation_time,
+    uint64_t target_timestamp_ns
+) {
+    if (!g_d3d || !g_encoder || !slots || count == 0) {
+        return false;
+    }
+    // The previous frame is still reading these textures until its encode finishes.
+    if (!g_encoder->TryWaitForEncode()) {
+        return true;
+    }
+    window_capture_begin_frame();
+    if (count == 1) {
+        ID3D11Texture2D* texture = texture_for_slot(slots[0]);
+        window_capture_end_frame();
+        if (!texture) {
+            return false;
+        }
+        // A whole monitor, or a window's own capture, is submitted as itself.
+        if (!full_source(slots[0])) {
+            texture = crop_source(texture, slots[0]);
+            if (!texture) {
+                return false;
+            }
+        }
+        return present_desktop_texture(texture, presentation_time, target_timestamp_ns);
+    }
+    // One eye's picture. FrameRender stretches this into each eye, so the atlas matches that
+    // eye rather than the side-by-side composition.
+    uint32_t width = g_settings.m_renderWidth / 2;
+    uint32_t height = g_settings.m_renderHeight;
+    if (width < 16) {
+        width = g_settings.m_renderWidth;
+    }
+    if (!ensure_atlas(width, height)) {
+        window_capture_end_frame();
+        return false;
+    }
+    float black[4] = { 0.f, 0.f, 0.f, 1.f };
+    g_d3d->GetContext()->ClearRenderTargetView(g_atlas_view, black);
+    for (uint32_t index = 0; index < count; ++index) {
+        ID3D11Texture2D* texture = texture_for_slot(slots[index]);
+        if (!texture) {
+            continue;
+        }
+        float x = slots[index].u0 * static_cast<float>(width);
+        float y = slots[index].v0 * static_cast<float>(height);
+        float cell_w = (slots[index].u1 - slots[index].u0) * static_cast<float>(width);
+        float cell_h = (slots[index].v1 - slots[index].v0) * static_cast<float>(height);
+        blit_region(
+            texture, g_atlas_view, x, y, cell_w, cell_h,
+            slots[index].s0, slots[index].t0, slots[index].s1, slots[index].t1
+        );
+    }
+    ID3D11RenderTargetView* unbound = nullptr;
+    g_d3d->GetContext()->OMSetRenderTargets(1, &unbound, nullptr);
+    window_capture_end_frame();
+    return present_desktop_texture(g_atlas, presentation_time, target_timestamp_ns);
+}
+
+static bool submit_desktop_texture(
+    ID3D11Texture2D* texture,
+    uint64_t presentation_time,
+    uint64_t target_timestamp_ns
+) {
+    if (!g_encoder->TryWaitForEncode()) {
+        return true;
+    }
+    return present_desktop_texture(texture, presentation_time, target_timestamp_ns);
 }
 
 extern "C" bool balvr_desktop_submit_frame(

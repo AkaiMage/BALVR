@@ -160,6 +160,8 @@ pub enum ServerCoreEvent {
     DesktopScroll(DesktopScroll),
     /// Ray hover on the desktop picture. The desktop streamer moves the cursor.
     DesktopCursor(DesktopCursor),
+    /// A panel chose a different desktop or window.
+    DesktopSelect(balvr_packets::DesktopSelect),
 }
 
 pub struct ConnectionContext {
@@ -175,6 +177,8 @@ pub struct ConnectionContext {
     video_channel_sender: Mutex<Option<SyncSender<VideoPacket>>>,
     haptics_sender: Mutex<Option<StreamSender<Haptics>>>,
     dashboard_status: Mutex<device_status::DashboardStatus>,
+    /// Latest desktop and window list, with a generation so the connection sends it once.
+    desktop_sources: Mutex<(u64, Option<balvr_packets::DesktopSources>)>,
 }
 
 pub fn create_recording_file(connection_context: &ConnectionContext, settings: &Settings) {
@@ -466,6 +470,7 @@ impl ServerCoreContext {
             video_channel_sender: Mutex::new(None),
             haptics_sender: Mutex::new(None),
             dashboard_status: Mutex::new(device_status::DashboardStatus::default()),
+            desktop_sources: Mutex::new((0, None)),
         });
 
         let webserver_runtime = Runtime::new().unwrap();
@@ -576,6 +581,13 @@ impl ServerCoreContext {
             .as_ref()
             .map(|stats| stats.tracker_pose_time_offset())
             .unwrap_or_default()
+    }
+
+    /// Replace the list of desktops and windows the headset can show. The connection sends it on.
+    pub fn publish_desktop_sources(&self, sources: balvr_packets::DesktopSources) {
+        let mut slot = self.connection_context.desktop_sources.lock();
+        slot.0 = slot.0.wrapping_add(1);
+        slot.1 = Some(sources);
     }
 
     pub fn send_haptics(&self, haptics: Haptics) {

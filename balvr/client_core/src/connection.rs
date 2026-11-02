@@ -622,6 +622,11 @@ fn connection_pipeline(
                         error!("Unexpected StartStream paceket");
                     }
                     Ok(ServerControlPacket::KeepAlive) => (),
+                    Ok(ServerControlPacket::DesktopSources(sources)) => {
+                        event_queue
+                            .lock()
+                            .push_back(ClientCoreEvent::DesktopSources(sources));
+                    }
                     Ok(
                         ServerControlPacket::Reserved(_) | ServerControlPacket::ReservedBuffer(_),
                     ) => {}

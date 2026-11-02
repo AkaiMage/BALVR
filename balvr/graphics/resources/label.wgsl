@@ -27,8 +27,9 @@ fn vertex_main(@builtin(vertex_index) vertex_index: u32) -> VertexOut {
     let point = pc.center.xyz + pc.right.xyz * x + pc.up.xyz * y;
     var out: VertexOut;
     out.clip = pc.view_proj * vec4f(point, 1.0);
-    // Quad +Y is the top. The label texture's first row is the top.
-    out.uv = vec2f(x * 0.5 + 0.5, 0.5 - y * 0.5);
+    // Quad +Y is the top. center.w and right.w are this line's rows in the label atlas.
+    let local_v = 0.5 - y * 0.5;
+    out.uv = vec2f(x * 0.5 + 0.5, mix(pc.center.w, pc.right.w, local_v));
     return out;
 }
 

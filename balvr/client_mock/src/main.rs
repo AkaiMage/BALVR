@@ -370,7 +370,9 @@ fn client_thread(
                 ClientCoreEvent::RefreshRateChanged(refresh_rate) => {
                     window_output.fps = refresh_rate;
                 }
-                ClientCoreEvent::Haptics { .. } | ClientCoreEvent::RealTimeConfig(_) => (),
+                ClientCoreEvent::Haptics { .. }
+                | ClientCoreEvent::RealTimeConfig(_)
+                | ClientCoreEvent::DesktopSources(_) => (),
             }
 
             output_sender.send(window_output.clone()).ok();

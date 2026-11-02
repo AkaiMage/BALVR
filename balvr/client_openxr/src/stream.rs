@@ -21,7 +21,9 @@ use balvr_common::{
 use balvr_graphics::{
     FlashlightHole, FovealInset, GraphicsContext, StreamRenderer, StreamViewParams,
 };
-use balvr_packets::{ClientStreamConfig, FOVEAL_INSET_INDEX, RealTimeConfig, TrackingData};
+use balvr_packets::{
+    ClientStreamConfig, DesktopSources, FOVEAL_INSET_INDEX, RealTimeConfig, TrackingData,
+};
 use balvr_session::{
     ClientsideFoveationConfig, ClientsideFoveationMode, ClientsidePostProcessingConfig, CodecType,
     MediacodecProperty, PassthroughMode, UpscalingConfig,
@@ -833,6 +835,12 @@ impl StreamContext {
         }
     }
 
+    pub fn set_desktop_sources(&mut self, sources: DesktopSources) {
+        if let Some(panel) = &self.desktop_panel {
+            panel.lock().set_sources(sources);
+        }
+    }
+
     pub fn update_real_time_config(&mut self, config: &RealTimeConfig) {
         self.config.passthrough = config.passthrough.clone();
         self.config.clientside_post_processing = config.clientside_post_processing.clone();
@@ -1068,8 +1076,10 @@ impl StreamContext {
         let (input_view_params, pointer_rays, menu_quads, panel_views) =
             if let Some(panel) = &self.desktop_panel {
                 let panel = panel.lock();
-                let views = panel.panel_views();
-                let panel_view = views[0];
+                let views = panel.panel_pictures();
+                let labels = panel.menu_labels();
+                self.renderer.set_menu_labels(&labels);
+                let panel_view = views[0].view;
                 let rays = panel
                     .aim_markers()
                     .into_iter()
@@ -1405,6 +1415,9 @@ fn stream_input_loop(
             }
             if let Some(scroll) = panel.poll_scroll(aims, stick, frame_interval.as_secs_f32()) {
                 core_ctx.send_desktop_scroll(scroll);
+            }
+            for select in panel.take_selections() {
+                core_ctx.send_desktop_select(select);
             }
         }
         crate::capture_button::set_right_trigger_down(interaction::right_trigger_pulled(

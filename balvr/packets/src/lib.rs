@@ -183,6 +183,8 @@ pub enum ServerControlPacket {
     /// the client's advertised refresh rates. Sent while streaming, without a reconnection.
     /// Kept after the reserved variants so older clients see the same indices for those.
     RefreshRateChanged(f32),
+    /// Desktops first, then windows by title. The encode size is the atlas the pictures share.
+    DesktopSources(DesktopSources),
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -233,6 +235,8 @@ pub enum ClientControlPacket {
     DesktopScroll(DesktopScroll),
     /// Move the desktop cursor to a ray hit. Sent while no mouse button is held.
     DesktopCursor(DesktopCursor),
+    /// The panel should show this desktop or window from now on.
+    DesktopSelect(DesktopSelect),
 }
 
 /// Where a controller ray hits the desktop picture, and which mouse button the trigger applies.
@@ -243,6 +247,8 @@ pub struct DesktopPointer {
     /// Thumb resting on that controller's face buttons. Lifted off is the left button.
     pub right_button: bool,
     pub pressed: bool,
+    /// Which picture this hit belongs to. The cursor lands on that desktop or window.
+    pub source: StreamSourceId,
 }
 
 /// Scroll the window under a point on the desktop picture.
@@ -254,6 +260,7 @@ pub struct DesktopScroll {
     /// Wheel movement for this frame. 120 is one notch. Positive x is right, positive y is up.
     pub wheel_x: f32,
     pub wheel_y: f32,
+    pub source: StreamSourceId,
 }
 
 /// Where the desktop cursor should rest. 0..1 across the picture, origin at the top left.
@@ -261,6 +268,94 @@ pub struct DesktopScroll {
 pub struct DesktopCursor {
     pub x: f32,
     pub y: f32,
+    pub source: StreamSourceId,
+}
+
+/// A desktop output or an application window the headset can show on a panel.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StreamSourceId {
+    Monitor(u32),
+    Window(u64),
+}
+
+impl Default for StreamSourceId {
+    fn default() -> Self {
+        Self::Monitor(0)
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct DesktopSourceInfo {
+    pub id: StreamSourceId,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// The pictures the streamer can capture, already ordered for the menu.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct DesktopSources {
+    pub encode_width: u32,
+    pub encode_height: u32,
+    pub sources: Vec<DesktopSourceInfo>,
+}
+
+/// One panel switched to a desktop or a window.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DesktopSelect {
+    pub panel: u64,
+    pub source: StreamSourceId,
+}
+
+/// Where each source sits in the shared encoded picture. One source fills the frame.
+/// Several sources share one row, each cell keeping that source's aspect.
+pub fn layout_stream_sources(
+    sources: &[(StreamSourceId, f32)],
+    encode_aspect: f32,
+) -> Vec<(StreamSourceId, [f32; 4])> {
+    let sources: Vec<(StreamSourceId, f32)> = sources
+        .iter()
+        .copied()
+        .filter(|(_, aspect)| aspect.is_finite() && *aspect > 0.05)
+        .collect();
+    if sources.is_empty() {
+        return Vec::new();
+    }
+    if sources.len() == 1 {
+        return vec![(sources[0].0, [0.0, 0.0, 1.0, 1.0])];
+    }
+    let encode_aspect = if encode_aspect.is_finite() && encode_aspect > 0.05 {
+        encode_aspect
+    } else {
+        1.0
+    };
+    let sum: f32 = sources.iter().map(|(_, aspect)| *aspect).sum();
+    if sum <= encode_aspect {
+        let mut cursor = (1.0 - sum / encode_aspect) * 0.5;
+        sources
+            .into_iter()
+            .map(|(id, aspect)| {
+                let width = aspect / encode_aspect;
+                let rect = [cursor, 0.0, cursor + width, 1.0];
+                cursor += width;
+                (id, rect)
+            })
+            .collect()
+    } else {
+        let height = encode_aspect / sum;
+        let v0 = (1.0 - height) * 0.5;
+        let v1 = v0 + height;
+        let mut cursor = 0.0;
+        sources
+            .into_iter()
+            .map(|(id, aspect)| {
+                let width = aspect / sum;
+                let rect = [cursor, v0, cursor + width, v1];
+                cursor += width;
+                (id, rect)
+            })
+            .collect()
+    }
 }
 
 /// Reserved control message sent when the headset capture button asks for a recenter.
@@ -507,7 +602,10 @@ fn realtime_performance_level(switch: &Switch<PerformanceLevel>) -> Option<Perfo
 
 #[cfg(test)]
 mod tests {
-    use super::{PathSegment, RealTimeConfig, parse_path, path_to_string};
+    use super::{
+        PathSegment, RealTimeConfig, StreamSourceId, layout_stream_sources, parse_path,
+        path_to_string,
+    };
     use crate::PerformanceLevel;
     use balvr_session::{SessionConfig, settings_schema::Switch};
 
@@ -635,5 +733,30 @@ mod tests {
             parse_path("foo[]").unwrap_err().to_string(),
             "invalid path \"foo[]\" at column 4: expected `.` or end of input, found `[`",
         );
+    }
+
+    #[test]
+    fn one_source_fills_the_frame_and_two_keep_their_aspect() {
+        let monitor = StreamSourceId::Monitor(0);
+        let window = StreamSourceId::Window(7);
+        let alone = layout_stream_sources(&[(monitor, 16.0 / 9.0)], 1.0);
+        assert_eq!(alone, vec![(monitor, [0.0, 0.0, 1.0, 1.0])]);
+
+        let shared = layout_stream_sources(&[(monitor, 2.0), (window, 1.0)], 1.0);
+        assert_eq!(shared.len(), 2);
+        let encode_aspect = 1.0;
+        for (id, rect) in &shared {
+            let aspect = id_aspect(*id);
+            let cell = ((rect[2] - rect[0]) / (rect[3] - rect[1])) * encode_aspect;
+            assert!((cell - aspect).abs() < 1e-4, "{id:?} {rect:?} {cell}");
+        }
+        assert!(shared[0].1[0] < shared[1].1[0]);
+    }
+
+    fn id_aspect(id: StreamSourceId) -> f32 {
+        match id {
+            StreamSourceId::Monitor(_) => 2.0,
+            StreamSourceId::Window(_) => 1.0,
+        }
     }
 }

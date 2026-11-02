@@ -10,10 +10,13 @@ fn main() {
     let openvr_cpp = balvr_filesystem::crate_dir("server_openvr").join("cpp");
 
     println!("cargo:rerun-if-changed=cpp/encode_host.cpp");
+    println!("cargo:rerun-if-changed=cpp/window_capture.cpp");
+    println!("cargo:rerun-if-changed=cpp/window_capture.h");
     println!("cargo:rerun-if-changed=cpp/steamvr_pause.cpp");
 
     let mut sources = vec![
         PathBuf::from("cpp/encode_host.cpp"),
+        PathBuf::from("cpp/window_capture.cpp"),
         PathBuf::from("cpp/steamvr_pause.cpp"),
     ];
     for entry in walkdir::WalkDir::new(&openvr_cpp)
@@ -27,6 +30,8 @@ fn main() {
     }
 
     let mut build = cc::Build::new();
+    // Ahead of the SDK's C winrt headers, so winrt/Windows.*.h is the C++ projection.
+    build.include(windows_sdk_cppwinrt());
     build
         .cpp(true)
         .std("c++17")
@@ -36,6 +41,7 @@ fn main() {
         .include(balvr_filesystem::workspace_dir().join("openvr/headers"))
         .debug(false)
         .flag("/EHsc")
+        .flag("/bigobj")
         .flag("/permissive-")
         .define("NOMINMAX", None)
         .define("_WINSOCKAPI_", None)
@@ -89,6 +95,9 @@ fn main() {
     println!("cargo:rustc-link-lib=windowscodecs");
     println!("cargo:rustc-link-lib=ole32");
     println!("cargo:rustc-link-lib=rpcrt4");
+    println!("cargo:rustc-link-lib=user32");
+    println!("cargo:rustc-link-lib=gdi32");
+    println!("cargo:rustc-link-lib=windowsapp");
 
     bindgen::builder()
         .clang_arg("-xc++")
@@ -102,6 +111,21 @@ fn main() {
     for path in sources {
         println!("cargo:rerun-if-changed={}", path.display());
     }
+}
+
+fn windows_sdk_cppwinrt() -> PathBuf {
+    let root = PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\Include");
+    let mut found: Vec<_> = std::fs::read_dir(&root)
+        .unwrap_or_else(|_| panic!("Windows SDK include directory is missing"))
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.join("cppwinrt").join("winrt").join("base.h").exists())
+        .collect();
+    found.sort();
+    found
+        .pop()
+        .unwrap_or_else(|| panic!("Windows SDK C++/WinRT headers are missing"))
+        .join("cppwinrt")
 }
 
 fn encoder_source(path: &std::path::Path) -> bool {
