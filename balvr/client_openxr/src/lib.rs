@@ -262,6 +262,7 @@ fn try_start_stream<'a>(
             Arc::clone(interaction_context),
             &config,
             default_view_resolution,
+            max_view_resolution,
         )
         .map(|context| {
             sync_passthrough_layer(xr_session, platform, true, passthrough_layer);
@@ -1076,27 +1077,34 @@ pub fn entry_point() {
                 let allow_empty_retry = !platform.is_vive();
                 match rendered {
                     Ok((frame_layers, display_time)) => {
-                        // Passthrough, then the stream: desktop quads far to near, then the
-                        // menu and ray overlay.
+                        // Passthrough, then the panels as geometry, then the menu and rays.
                         let mut layers = Vec::<&xr::CompositionLayerBase<xr::OpenGlEs>>::new();
                         if let Some(passthrough_layer) = &passthrough_layer {
                             layers.push(passthrough_layer);
                         }
+                        let panel_projection;
                         let projection;
                         match &frame_layers {
                             FrameLayers::Projection(builder) => {
-                                projection = builder.build();
-                                layers.push(&projection);
+                                panel_projection = None;
+                                projection = Some(builder.build());
                             }
                             FrameLayers::Desktop(frame) => {
-                                for quad in &frame.quads {
-                                    layers.push(quad);
-                                }
-                                if let Some(overlay) = &frame.overlay {
-                                    projection = overlay.build();
-                                    layers.push(&projection);
-                                }
+                                panel_projection =
+                                    frame.panels.as_ref().map(|panels| panels.build());
+                                projection = frame.overlay.as_ref().map(|overlay| overlay.build());
                             }
+                        }
+                        if let Some(panel_projection) = &panel_projection {
+                            layers.push(panel_projection);
+                        }
+                        if let FrameLayers::Desktop(frame) = &frame_layers {
+                            for quad in &frame.quads {
+                                layers.push(quad);
+                            }
+                        }
+                        if let Some(projection) = &projection {
+                            layers.push(projection);
                         }
                         submit_frame(
                             &mut xr_frame_stream,

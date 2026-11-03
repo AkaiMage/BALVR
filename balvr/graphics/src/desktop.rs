@@ -8,7 +8,7 @@ use super::{
 use crate::GL_TEXTURE_EXTERNAL_OES;
 use balvr_common::{
     Fov, Pose, ViewParams,
-    glam::{Mat4, UVec2, Vec3},
+    glam::{Mat4, UVec2, Vec3, Vec4},
 };
 use glow::{self as gl, HasContext};
 use std::{
@@ -105,6 +105,14 @@ impl DesktopPictureTarget {
             size,
             mipmapped,
         }
+    }
+
+    pub fn gl_texture(&self, index: usize) -> u32 {
+        self.textures[index].0.get()
+    }
+
+    pub fn mipmapped(&self) -> bool {
+        self.mipmapped
     }
 }
 
@@ -233,6 +241,8 @@ impl Drop for DesktopPictureBlitter {
 /// Camera far enough that a 2 cm menu offset does not shift pixels, and close enough that the
 /// panel fills the view.
 const MENU_CAMERA_M: f32 = 1000.0;
+const GL_TEXTURE_MAX_ANISOTROPY_EXT: u32 = 0x84FE;
+const GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT: u32 = 0x84FF;
 
 /// View that frames `panel`'s rectangle, so a texture rendered with it is the panel's picture.
 pub fn view_params_for_panel(panel: Pose, width: f32, height: f32) -> ViewParams {
@@ -249,6 +259,362 @@ pub fn view_params_for_panel(panel: Pose, width: f32, height: f32) -> ViewParams
             up: half_h,
             down: -half_h,
         },
+    }
+}
+
+/// One eye of the panel projection. The swapchain region matches the FOV aspect, and the FOV
+/// covers only the panels, so the distortion pass downsamples a dense image instead of a full-view one.
+pub struct PanelLayerFrame {
+    pub view: ViewParams,
+    pub origin: UVec2,
+    pub size: UVec2,
+}
+
+/// Frustum that covers the visible part of the panels. Corners behind the eye are clipped to
+/// the near plane so an oblique panel is not reduced to the corners that happen to be in front.
+/// The image is always the full swapchain: a partial rect is what the compositor was clipping.
+pub fn panel_layer_frame(
+    eye: &ViewParams,
+    panels: &[PanelSurface],
+    swapchain: UVec2,
+) -> Option<PanelLayerFrame> {
+    if swapchain.x < 16 || swapchain.y < 16 {
+        return None;
+    }
+    let to_eye = Mat4::from_rotation_translation(eye.pose.orientation, eye.pose.position).inverse();
+    let mut left = f32::MAX;
+    let mut right = f32::MIN;
+    let mut down = f32::MAX;
+    let mut up = f32::MIN;
+    let mut visible = false;
+    for panel in panels {
+        let corners = [
+            panel.center - panel.right - panel.up,
+            panel.center + panel.right - panel.up,
+            panel.center + panel.right + panel.up,
+            panel.center - panel.right + panel.up,
+        ]
+        .map(|corner| to_eye.transform_point3(corner));
+        for point in clip_to_near_plane(&corners) {
+            if point.z > -0.02 {
+                continue;
+            }
+            left = left.min(point.x.atan2(-point.z));
+            right = right.max(point.x.atan2(-point.z));
+            down = down.min(point.y.atan2(-point.z));
+            up = up.max(point.y.atan2(-point.z));
+            visible = true;
+        }
+    }
+    if !visible {
+        return None;
+    }
+    const MARGIN: f32 = 0.05;
+    left = (left - MARGIN).max(eye.fov.left);
+    right = (right + MARGIN).min(eye.fov.right);
+    down = (down - MARGIN).max(eye.fov.down);
+    up = (up + MARGIN).min(eye.fov.up);
+    if right - left < 0.02 || up - down < 0.02 {
+        return None;
+    }
+    // Match the square swapchain by widening the short axis, staying inside the eye. A partial
+    // image rect is not submitted: the runtime was treating that as a smaller window and clipping.
+    let swap_aspect = swapchain.x as f32 / swapchain.y as f32;
+    let span_x = right.tan() - left.tan();
+    let span_y = up.tan() - down.tan();
+    if span_x > 0.0 && span_y > 0.0 {
+        let aspect = span_x / span_y;
+        if aspect < swap_aspect {
+            let half = span_y * swap_aspect * 0.5;
+            let mid = (left.tan() + right.tan()) * 0.5;
+            left = (mid - half).atan().max(eye.fov.left);
+            right = (mid + half).atan().min(eye.fov.right);
+        } else if aspect > swap_aspect {
+            let half = span_x / swap_aspect * 0.5;
+            let mid = (down.tan() + up.tan()) * 0.5;
+            down = (mid - half).atan().max(eye.fov.down);
+            up = (mid + half).atan().min(eye.fov.up);
+        }
+    }
+    Some(PanelLayerFrame {
+        view: ViewParams {
+            pose: eye.pose,
+            fov: Fov {
+                left,
+                right,
+                up,
+                down,
+            },
+        },
+        origin: UVec2::ZERO,
+        size: swapchain,
+    })
+}
+
+/// Keeps the part of a panel quad in front of the eye, including the points where an edge
+/// crosses the near plane. Those points are what stops an oblique panel from being clipped.
+fn clip_to_near_plane(corners: &[Vec3; 4]) -> Vec<Vec3> {
+    const NEAR: f32 = 0.05;
+    let mut output = Vec::with_capacity(5);
+    let mut previous = corners[3];
+    let mut previous_in = previous.z <= -NEAR;
+    for &current in corners {
+        let current_in = current.z <= -NEAR;
+        if current_in != previous_in {
+            let denom = current.z - previous.z;
+            if denom.abs() > 1e-6 {
+                let t = ((-NEAR - previous.z) / denom).clamp(0.0, 1.0);
+                output.push(previous + (current - previous) * t);
+            }
+        }
+        if current_in {
+            output.push(current);
+        }
+        previous = current;
+        previous_in = current_in;
+    }
+    output
+}
+/// OpenGL view-projection for an eye that looks down -Z. Nearer points have a smaller clip z.
+pub fn eye_view_projection(eye: &ViewParams) -> Mat4 {
+    const NEAR: f32 = 0.05;
+    const FAR: f32 = 100.0;
+    let view = Mat4::from_rotation_translation(eye.pose.orientation, eye.pose.position).inverse();
+    let left = NEAR * eye.fov.left.tan();
+    let right = NEAR * eye.fov.right.tan();
+    let up = NEAR * eye.fov.up.tan();
+    let down = NEAR * eye.fov.down.tan();
+    let proj = Mat4::from_cols(
+        Vec4::new(2.0 * NEAR / (right - left), 0.0, 0.0, 0.0),
+        Vec4::new(0.0, 2.0 * NEAR / (up - down), 0.0, 0.0),
+        Vec4::new(
+            (right + left) / (right - left),
+            (up + down) / (up - down),
+            -(FAR + NEAR) / (FAR - NEAR),
+            -1.0,
+        ),
+        Vec4::new(0.0, 0.0, -2.0 * FAR * NEAR / (FAR - NEAR), 0.0),
+    );
+    proj * view
+}
+
+/// One panel rectangle sampled from a stream texture.
+pub struct PanelSurface {
+    pub texture: u32,
+    pub uv: [f32; 4],
+    pub center: Vec3,
+    pub right: Vec3,
+    pub up: Vec3,
+    pub mipmapped: bool,
+}
+
+/// Draws panel rectangles into an eye swapchain with a depth buffer, so a diagonal cross shows
+/// the nearer surface per pixel instead of one card covering the other.
+pub struct PanelGeometry {
+    context: Rc<GraphicsContext>,
+    program: gl::Program,
+    view_proj: gl::UniformLocation,
+    center: gl::UniformLocation,
+    right_edge: gl::UniformLocation,
+    up_edge: gl::UniformLocation,
+    uv_rect: gl::UniformLocation,
+    fbo: gl::Framebuffer,
+    depth: gl::Renderbuffer,
+    depth_size: Cell<UVec2>,
+    logged_incomplete: Cell<bool>,
+    /// `GL_EXT_texture_filter_anisotropic` limit, or 1 when the extension is absent.
+    anisotropy: f32,
+}
+
+impl PanelGeometry {
+    pub fn new(context: Rc<GraphicsContext>) -> Self {
+        let gl = &context.gl_context;
+        context.make_current();
+        let program = super::staging::create_program(
+            gl,
+            include_str!("../resources/panel_geometry.glsl"),
+            include_str!("../resources/panel_geometry_fragment.glsl"),
+        );
+        unsafe {
+            let view_proj = ck!(gl.get_uniform_location(program, "view_proj")).unwrap();
+            let center = ck!(gl.get_uniform_location(program, "center")).unwrap();
+            let right_edge = ck!(gl.get_uniform_location(program, "right_edge")).unwrap();
+            let up_edge = ck!(gl.get_uniform_location(program, "up_edge")).unwrap();
+            let uv_rect = ck!(gl.get_uniform_location(program, "uv_rect")).unwrap();
+            ck!(gl.use_program(Some(program)));
+            if let Some(picture) = gl.get_uniform_location(program, "picture") {
+                gl.uniform_1_i32(Some(&picture), 0);
+            }
+            let fbo = ck!(gl.create_framebuffer().unwrap());
+            let depth = ck!(gl.create_renderbuffer().unwrap());
+            let anisotropy = if gl
+                .supported_extensions()
+                .contains("GL_EXT_texture_filter_anisotropic")
+            {
+                gl.get_parameter_f32(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT)
+                    .clamp(1.0, 16.0)
+            } else {
+                1.0
+            };
+            Self {
+                context,
+                program,
+                view_proj,
+                center,
+                right_edge,
+                up_edge,
+                uv_rect,
+                fbo,
+                depth,
+                depth_size: Cell::new(UVec2::ZERO),
+                logged_incomplete: Cell::new(false),
+                anisotropy,
+            }
+        }
+    }
+
+    /// Clears `color` and draws `panels` from `eye`. `color` is a swapchain image of `size`.
+    pub fn draw(
+        &self,
+        color: u32,
+        swapchain: UVec2,
+        viewport: UVec2,
+        eye: &ViewParams,
+        panels: &[PanelSurface],
+    ) {
+        if swapchain.x == 0 || swapchain.y == 0 || viewport.x == 0 || viewport.y == 0 {
+            return;
+        }
+        let gl = &self.context.gl_context;
+        self.context.make_current();
+        unsafe {
+            if self.depth_size.get() != swapchain {
+                gl.bind_renderbuffer(gl::RENDERBUFFER, Some(self.depth));
+                gl.renderbuffer_storage(
+                    gl::RENDERBUFFER,
+                    gl::DEPTH_COMPONENT24,
+                    swapchain.x as i32,
+                    swapchain.y as i32,
+                );
+                self.depth_size.set(swapchain);
+            }
+            let color = gl::NativeTexture(NonZeroU32::new(color).unwrap());
+            gl.bind_framebuffer(gl::FRAMEBUFFER, Some(self.fbo));
+            gl.framebuffer_texture_2d(
+                gl::FRAMEBUFFER,
+                gl::COLOR_ATTACHMENT0,
+                gl::TEXTURE_2D,
+                Some(color),
+                0,
+            );
+            gl.framebuffer_renderbuffer(
+                gl::FRAMEBUFFER,
+                gl::DEPTH_ATTACHMENT,
+                gl::RENDERBUFFER,
+                Some(self.depth),
+            );
+            let status = gl.check_framebuffer_status(gl::FRAMEBUFFER);
+            if status != gl::FRAMEBUFFER_COMPLETE {
+                gl.renderbuffer_storage(
+                    gl::RENDERBUFFER,
+                    gl::DEPTH_COMPONENT16,
+                    swapchain.x as i32,
+                    swapchain.y as i32,
+                );
+                gl.framebuffer_renderbuffer(
+                    gl::FRAMEBUFFER,
+                    gl::DEPTH_ATTACHMENT,
+                    gl::RENDERBUFFER,
+                    Some(self.depth),
+                );
+                let retry = gl.check_framebuffer_status(gl::FRAMEBUFFER);
+                if retry != gl::FRAMEBUFFER_COMPLETE {
+                    if !self.logged_incomplete.replace(true) {
+                        balvr_common::error!(
+                            "Panel eye framebuffer incomplete: {status:#x} then {retry:#x}"
+                        );
+                    }
+                    gl.bind_framebuffer(gl::FRAMEBUFFER, None);
+                    return;
+                }
+            }
+            gl.viewport(0, 0, viewport.x as i32, viewport.y as i32);
+            gl.disable(gl::SCISSOR_TEST);
+            gl.disable(gl::BLEND);
+            gl.disable(gl::CULL_FACE);
+            gl.enable(gl::DEPTH_TEST);
+            gl.depth_func(gl::LESS);
+            gl.depth_mask(true);
+            gl.clear_color(0.0, 0.0, 0.0, 0.0);
+            gl.clear_depth_f32(1.0);
+            gl.clear(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT);
+            if panels.is_empty() {
+                gl.bind_framebuffer(gl::FRAMEBUFFER, None);
+                gl.disable(gl::DEPTH_TEST);
+                return;
+            }
+            gl.use_program(Some(self.program));
+            gl.uniform_matrix_4_f32_slice(
+                Some(&self.view_proj),
+                false,
+                &eye_view_projection(eye).to_cols_array(),
+            );
+            gl.active_texture(gl::TEXTURE0);
+            // The menu pass leaves a sampler object bound. While it is bound, the texture's own
+            // filter is ignored and the picture is a plain bilinear tap.
+            gl.bind_sampler(0, None);
+            for panel in panels {
+                let texture = gl::NativeTexture(NonZeroU32::new(panel.texture).unwrap());
+                gl.bind_texture(gl::TEXTURE_2D, Some(texture));
+                let min = if panel.mipmapped {
+                    gl::LINEAR_MIPMAP_LINEAR
+                } else {
+                    gl::LINEAR
+                };
+                gl.tex_parameter_i32(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, min as i32);
+                gl.tex_parameter_i32(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, gl::LINEAR as i32);
+                gl.tex_parameter_i32(gl::TEXTURE_2D, gl::TEXTURE_WRAP_S, gl::CLAMP_TO_EDGE as i32);
+                gl.tex_parameter_i32(gl::TEXTURE_2D, gl::TEXTURE_WRAP_T, gl::CLAMP_TO_EDGE as i32);
+                if self.anisotropy > 1.0 {
+                    gl.tex_parameter_f32(
+                        gl::TEXTURE_2D,
+                        GL_TEXTURE_MAX_ANISOTROPY_EXT,
+                        self.anisotropy,
+                    );
+                }
+                gl.uniform_3_f32(Some(&self.center), panel.center.x, panel.center.y, panel.center.z);
+                gl.uniform_3_f32(
+                    Some(&self.right_edge),
+                    panel.right.x,
+                    panel.right.y,
+                    panel.right.z,
+                );
+                gl.uniform_3_f32(Some(&self.up_edge), panel.up.x, panel.up.y, panel.up.z);
+                gl.uniform_4_f32(
+                    Some(&self.uv_rect),
+                    panel.uv[0],
+                    panel.uv[1],
+                    panel.uv[2],
+                    panel.uv[3],
+                );
+                gl.draw_arrays(gl::TRIANGLES, 0, 6);
+            }
+            gl.bind_texture(gl::TEXTURE_2D, None);
+            gl.bind_framebuffer(gl::FRAMEBUFFER, None);
+            gl.disable(gl::DEPTH_TEST);
+        }
+    }
+}
+
+impl Drop for PanelGeometry {
+    fn drop(&mut self) {
+        let gl = &self.context.gl_context;
+        self.context.make_current();
+        unsafe {
+            gl.delete_program(self.program);
+            gl.delete_framebuffer(self.fbo);
+            gl.delete_renderbuffer(self.depth);
+        }
     }
 }
 
@@ -928,5 +1294,90 @@ mod tests {
         assert!((view.fov.up - half_h).abs() < 1e-6);
         assert!((view.fov.left + half_w).abs() < 1e-6);
         assert!((view.fov.down + half_h).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_closer_point_projects_in_front() {
+        let eye = ViewParams {
+            pose: Pose {
+                orientation: balvr_common::glam::Quat::IDENTITY,
+                position: Vec3::ZERO,
+            },
+            fov: Fov {
+                left: -0.5,
+                right: 0.5,
+                up: 0.4,
+                down: -0.4,
+            },
+        };
+        let projection = eye_view_projection(&eye);
+        let near = projection.project_point3(Vec3::new(0.0, 0.0, -0.8));
+        let far = projection.project_point3(Vec3::new(0.0, 0.0, -2.4));
+        assert!(near.z < far.z, "near {near:?} far {far:?}");
+        assert!(near.z > -1.0 && far.z < 1.0);
+    }
+
+    #[test]
+    fn a_panel_in_front_gets_a_tighter_layer_than_the_eye() {
+        let eye = ViewParams {
+            pose: Pose {
+                orientation: balvr_common::glam::Quat::IDENTITY,
+                position: Vec3::ZERO,
+            },
+            fov: Fov {
+                left: -1.0,
+                right: 1.0,
+                up: 1.0,
+                down: -1.0,
+            },
+        };
+        let panel = PanelSurface {
+            texture: 1,
+            uv: [0.0, 0.0, 1.0, 1.0],
+            center: Vec3::new(0.0, 0.0, -1.5),
+            right: Vec3::X * 0.4,
+            up: Vec3::Y * 0.25,
+            mipmapped: false,
+        };
+        let frame = panel_layer_frame(&eye, &[panel], UVec2::new(2560, 2560)).unwrap();
+        assert!(frame.view.fov.right < 0.5, "{}", frame.view.fov.right);
+        assert!(frame.view.fov.right > 0.2, "{}", frame.view.fov.right);
+        let span_x = frame.view.fov.right.tan() - frame.view.fov.left.tan();
+        let span_y = frame.view.fov.up.tan() - frame.view.fov.down.tan();
+        let aspect = span_x / span_y;
+        let pixels = frame.size.x as f32 / frame.size.y as f32;
+        assert!((aspect - pixels).abs() < 0.05, "{aspect} vs {pixels}");
+        assert_eq!(frame.size, UVec2::new(2560, 2560));
+    }
+
+    #[test]
+    fn an_oblique_panel_keeps_the_visible_span() {
+        let eye = ViewParams {
+            pose: Pose {
+                orientation: balvr_common::glam::Quat::IDENTITY,
+                position: Vec3::ZERO,
+            },
+            fov: Fov {
+                left: -1.0,
+                right: 1.0,
+                up: 0.8,
+                down: -0.8,
+            },
+        };
+        // The far corner is behind the eye. Skipping it used to shrink the frustum and clip the edge.
+        let panel = PanelSurface {
+            texture: 1,
+            uv: [0.0, 0.0, 1.0, 1.0],
+            center: Vec3::new(0.2, 0.0, -0.3),
+            right: Vec3::new(0.5, 0.0, 0.5),
+            up: Vec3::Y * 0.2,
+            mipmapped: false,
+        };
+        let frame = panel_layer_frame(&eye, &[panel], UVec2::new(2560, 2560)).unwrap();
+        assert!(
+            frame.view.fov.right > 0.7,
+            "visible edge was clipped: {}",
+            frame.view.fov.right
+        );
     }
 }

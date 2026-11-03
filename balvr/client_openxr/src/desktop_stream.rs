@@ -1,12 +1,9 @@
-//! A desktop session: one quad layer per panel, each showing its part of a desktop stream, and a
-//! transparent projection layer on top with the panel menus and controller rays.
+//! A desktop session: panels drawn as geometry into an eye buffer, so a cross shows the nearer
+//! surface, and a transparent projection layer on top with the panel menus and controller rays.
 //!
-//! Every desktop stream has its own decoder and a swapchain at the stream's picture size. A newly
-//! decoded picture is copied into the next image of that swapchain; without one, the quads keep
-//! sampling the last released image. With antialiasing on, the swapchain has a full mip chain,
-//! rebuilt after each copy, and the quads ask for compositor supersampling through
-//! XR_FB_composition_layer_settings when the runtime has it. Runtimes without the extension (it
-//! is a Meta extension) filter through the mip chain alone.
+//! The Pico compositor samples an OpenXR quad in the distortion pass, one `texture()` of the
+//! stream image at the final display pixel. This pass samples the same way, at source-texel
+//! scale, before that distortion filter runs.
 
 use crate::{
     desktop_panel::{DesktopPanel, MenuFrame, PanelPicture},
@@ -27,15 +24,18 @@ use balvr_common::{
 };
 use balvr_graphics::{
     DesktopOverlayRenderer, DesktopOverlayView, DesktopPictureBlitter, DesktopPictureTarget,
-    GraphicsContext, MenuQuad, view_params_for_panel,
+    GraphicsContext, MenuQuad, PanelGeometry, PanelLayerFrame, PanelSurface, panel_layer_frame,
+    view_params_for_panel,
 };
 use balvr_packets::{DesktopStreamConfig, DesktopStreams};
-use balvr_session::{CodecType, MediacodecProperty};
+use balvr_session::{
+    ClientsidePostProcessingConfig, ClientsidePostProcessingSharpeningMode,
+    ClientsidePostProcessingSuperSamplingMode, CodecType, MediacodecProperty,
+};
 use balvr_system_info::Platform;
 use openxr as xr;
 use std::{
     collections::HashMap,
-    ptr,
     rc::Rc,
     sync::{
         Arc,
@@ -50,8 +50,9 @@ struct StreamPicture {
     size: UVec2,
     swapchain: xr::Swapchain<xr::OpenGlEs>,
     target: DesktopPictureTarget,
-    /// An image holding a picture has been released, so quads may sample the swapchain.
+    /// An image holding a picture has been released, so the eye pass can sample it.
     ready: bool,
+    last_image: Option<usize>,
 }
 
 
@@ -82,9 +83,11 @@ struct DecoderSettings {
 
 /// The layers of one desktop frame, to submit after the passthrough layer in this order.
 pub struct DesktopFrame<'a> {
-    /// One per panel whose stream has a picture, far to near.
+    /// Panels drawn as geometry, with a depth buffer, so a cross shows the nearer surface.
+    pub panels: Option<ProjectionLayerBuilder<'a>>,
+    /// The menu quad, when it is open.
     pub quads: Vec<xr::CompositionLayerQuad<'a, xr::OpenGlEs>>,
-    /// Menus and rays, when there are any.
+    /// Controller rays, when there are any.
     pub overlay: Option<ProjectionLayerBuilder<'a>>,
 }
 
@@ -97,8 +100,6 @@ pub struct DesktopStreamContext {
     view_reference_space: Arc<xr::Space>,
     format: u32,
     antialiasing: bool,
-    /// Chained to every quad when the runtime can supersample layers.
-    quad_settings: Option<xr::sys::CompositionLayerSettingsFB>,
     decoder_settings: DecoderSettings,
     decoders: HashMap<u8, (VideoDecoderConfig, VideoDecoderSource)>,
     /// Shared with the receive callback, which feeds each stream's NALs to its decoder.
@@ -108,8 +109,12 @@ pub struct DesktopStreamContext {
     overlay_swapchains: [xr::Swapchain<xr::OpenGlEs>; 2],
     overlay_resolution: UVec2,
     overlay: DesktopOverlayRenderer,
+    /// Eye buffers the panels are drawn into, at the runtime's maximum view size.
+    panel_swapchains: [xr::Swapchain<xr::OpenGlEs>; 2],
+    panel_images: [Vec<u32>; 2],
+    panel_resolution: UVec2,
+    panel_geometry: PanelGeometry,
     panel: Arc<Mutex<DesktopPanel>>,
-    /// High-resolution picture of the open menu. Absent until the menu is first opened.
     menu_layer: Option<MenuLayer>,
     input_thread: Option<JoinHandle<()>>,
     input_thread_running: Arc<RelaxedAtomic>,
@@ -126,6 +131,7 @@ impl DesktopStreamContext {
         interaction_ctx: Arc<RwLock<InteractionContext>>,
         config: &DesktopStreamConfig,
         overlay_resolution: UVec2,
+        panel_resolution: UVec2,
     ) -> Result<Self> {
         // The panels need controllers and eye gaze, which are always on. Nothing else is tracked.
         interaction_ctx
@@ -162,6 +168,11 @@ impl DesktopStreamContext {
             negotiated.encoding_gamma,
         );
 
+        let panel_resolution = if panel_resolution.x >= 16 && panel_resolution.y >= 16 {
+            panel_resolution
+        } else {
+            overlay_resolution
+        };
         let create_overlay_swapchain = || {
             graphics::create_swapchain(&xr_session, &gfx_ctx, overlay_resolution, format, None)
                 .map_err(|error| anyhow!("{error:?}"))
@@ -175,6 +186,17 @@ impl DesktopStreamContext {
                 .map(|image| *image as _)
                 .collect())
         };
+        let panel_swapchains = [
+            graphics::create_swapchain(&xr_session, &gfx_ctx, panel_resolution, format, None)
+                .map_err(|error| anyhow!("{error:?}"))?,
+            graphics::create_swapchain(&xr_session, &gfx_ctx, panel_resolution, format, None)
+                .map_err(|error| anyhow!("{error:?}"))?,
+        ];
+        let panel_images = [
+            overlay_images(&panel_swapchains[0])?,
+            overlay_images(&panel_swapchains[1])?,
+        ];
+        let panel_geometry = PanelGeometry::new(Rc::clone(&gfx_ctx));
         let overlay = DesktopOverlayRenderer::new(
             Rc::clone(&gfx_ctx),
             overlay_resolution,
@@ -185,22 +207,13 @@ impl DesktopStreamContext {
             format,
         );
 
-        let quad_settings = (picture.antialiasing && xr_exts.fb_composition_layer_settings.is_some())
-            .then(|| xr::sys::CompositionLayerSettingsFB {
-                ty: xr::StructureType::COMPOSITION_LAYER_SETTINGS_FB,
-                next: ptr::null(),
-                layer_flags: xr::CompositionLayerSettingsFlagsFB::NORMAL_SUPER_SAMPLING,
-            });
         if picture.antialiasing {
-            info!(
-                "Desktop antialiasing: mipmapped panels{}",
-                if quad_settings.is_some() {
-                    " with compositor supersampling"
-                } else {
-                    "; the runtime has no layer supersampling"
-                }
-            );
+            info!("Desktop antialiasing: mipmapped panels");
         }
+        info!(
+            "Desktop panels draw at {}x{}",
+            panel_resolution.x, panel_resolution.y
+        );
 
         let sinks = Arc::new(Mutex::new(HashMap::<u8, VideoDecoderSink>::new()));
         core_ctx.set_desktop_decoder_input_callback(Box::new({
@@ -231,7 +244,6 @@ impl DesktopStreamContext {
             view_reference_space,
             format,
             antialiasing: picture.antialiasing,
-            quad_settings,
             decoder_settings: DecoderSettings {
                 force_software_decoder: picture.force_software_decoder,
                 max_buffering_frames: picture.max_buffering_frames,
@@ -245,6 +257,10 @@ impl DesktopStreamContext {
             overlay_swapchains,
             overlay_resolution,
             overlay,
+            panel_swapchains,
+            panel_images,
+            panel_resolution,
+            panel_geometry,
             panel: Arc::new(Mutex::new(DesktopPanel::new(16.0 / 9.0))),
             menu_layer: None,
             input_thread: None,
@@ -405,6 +421,7 @@ impl DesktopStreamContext {
             swapchain,
             target,
             ready: false,
+            last_image: None,
         })
     }
 
@@ -451,6 +468,7 @@ impl DesktopStreamContext {
             // the stream's picture is the swapchain's size.
             unsafe { self.blitter.blit(buffer, &picture.target, index as usize) };
             picture.swapchain.release_image()?;
+            picture.last_image = Some(index as usize);
             picture.ready = true;
         }
 
@@ -464,11 +482,9 @@ impl DesktopStreamContext {
         } else {
             vec![crate::default_view(), crate::default_view()]
         };
-        let eyes = (crate::from_xr_vec3(views[0].pose.position)
-            + crate::from_xr_vec3(views[1].pose.position))
-            * 0.5;
 
-        let (mut pictures, menu, pointers, labels, menu_frame) = {
+
+        let (pictures, menu, pointers, labels, menu_frame) = {
             let panel = self.panel.lock();
             (
                 panel.panel_pictures(),
@@ -517,24 +533,59 @@ impl DesktopStreamContext {
             menu_frame.and_then(|frame| self.paint_menu(&menu, &frame))
         };
 
-        pictures.retain(|picture| {
-            self.pictures
-                .get(&picture.stream)
-                .is_some_and(|stream| stream.ready)
-        });
-        sort_far_to_near(&mut pictures, eyes);
-        let mut quads = pictures
+        let surfaces = pictures
             .iter()
-            .map(|picture| self.quad(picture, &self.pictures[&picture.stream]))
+            .filter_map(|picture| {
+                self.pictures
+                    .get(&picture.stream)
+                    .and_then(|stream| panel_surface(picture, stream))
+            })
             .collect::<Vec<_>>();
-        if let Some(placement) = menu_placement {
-            let menu_distance = placement.pose.position.distance_squared(eyes);
-            let index = pictures
-                .iter()
-                .position(|picture| picture.pose.position.distance_squared(eyes) < menu_distance)
-                .unwrap_or(pictures.len());
-            quads.insert(index, self.menu_quad(&placement));
-        }
+        let panels = if surfaces.is_empty() {
+            None
+        } else {
+            let frames = self.draw_panel_eyes(&views, &surfaces)?;
+            Some(ProjectionLayerBuilder::new(
+                &self.stage_reference_space,
+                [0, 1].map(|eye| {
+                    let frame = &frames[eye];
+                    xr::CompositionLayerProjectionView::new()
+                        .pose(crate::to_xr_pose(frame.view.pose))
+                        .fov(crate::to_xr_fov(frame.view.fov))
+                        .sub_image(
+                            xr::SwapchainSubImage::new()
+                                .swapchain(&self.panel_swapchains[eye])
+                                .image_array_index(0)
+                                .image_rect(xr::Rect2Di {
+                                    offset: xr::Offset2Di {
+                                        x: frame.origin.x as _,
+                                        y: frame.origin.y as _,
+                                    },
+                                    extent: xr::Extent2Di {
+                                        width: frame.size.x as _,
+                                        height: frame.size.y as _,
+                                    },
+                                }),
+                        )
+                }),
+                Some(ProjectionLayerAlphaConfig {
+                    premultiplied: false,
+                }),
+                self.xr_session
+                    .instance()
+                    .exts()
+                    .fb_composition_layer_settings
+                    .map(|_| ClientsidePostProcessingConfig {
+                        super_sampling: ClientsidePostProcessingSuperSamplingMode::Quality,
+                        sharpening: ClientsidePostProcessingSharpeningMode::Quality,
+                    }),
+            ))
+        };
+        let quads = if let Some(placement) = menu_placement {
+            vec![self.menu_quad(&placement)]
+        } else {
+            Vec::new()
+        };
 
         let overlay = overlay.map(|()| {
             let rect = xr::Rect2Di {
@@ -564,10 +615,53 @@ impl DesktopStreamContext {
             )
         });
 
-        Ok(DesktopFrame { quads, overlay })
+        Ok(DesktopFrame {
+            panels,
+            quads,
+            overlay,
+        })
     }
 
-    /// Draws the open menu into its own swapchain and returns where to submit it.
+    /// Draws the panels into both eye buffers. The caller submits those images as a projection.
+    fn draw_panel_eyes(
+        &mut self,
+        views: &[xr::View],
+        surfaces: &[PanelSurface],
+    ) -> xr::Result<[PanelLayerFrame; 2]> {
+        let left = graphics::acquire_swapchain_image(&mut self.panel_swapchains[0])?;
+        let right = match graphics::acquire_swapchain_image(&mut self.panel_swapchains[1]) {
+            Ok(index) => index,
+            Err(error) => {
+                self.panel_swapchains[0].release_image().ok();
+                return Err(error);
+            }
+        };
+        let mut frames = std::array::from_fn(|eye| {
+            let eye_view = ViewParams {
+                pose: crate::from_xr_pose(views[eye].pose),
+                fov: crate::from_xr_fov(views[eye].fov),
+            };
+            panel_layer_frame(&eye_view, surfaces, self.panel_resolution).unwrap_or(PanelLayerFrame {
+                view: eye_view,
+                origin: UVec2::ZERO,
+                size: self.panel_resolution,
+            })
+        });
+        for (eye, index) in [left, right].into_iter().enumerate() {
+            let frame = &mut frames[eye];
+            self.panel_geometry.draw(
+                self.panel_images[eye][index as usize],
+                self.panel_resolution,
+                frame.size,
+                &frame.view,
+                surfaces,
+            );
+        }
+        self.panel_swapchains[0].release_image()?;
+        self.panel_swapchains[1].release_image()?;
+        Ok(frames)
+    }
+
     fn paint_menu(&mut self, menu: &[MenuQuad], frame: &MenuFrame) -> Option<MenuPlacement> {
         let size = menu_texture_size(frame.width_m, frame.height_m, frame.button_height_m);
         if let Err(error) = self.ensure_menu_layer(size) {
@@ -661,39 +755,6 @@ impl DesktopStreamContext {
                 height: placement.height_m,
             })
     }
-
-    /// The quad layer showing `picture` from `stream`'s swapchain.
-    fn quad<'a>(
-        &'a self,
-        picture: &PanelPicture,
-        stream: &'a StreamPicture,
-    ) -> xr::CompositionLayerQuad<'a, xr::OpenGlEs> {
-        let quad = xr::CompositionLayerQuad::new()
-            .space(&self.stage_reference_space)
-            .eye_visibility(xr::EyeVisibility::BOTH)
-            .sub_image(
-                xr::SwapchainSubImage::new()
-                    .swapchain(&stream.swapchain)
-                    .image_array_index(0)
-                    .image_rect(image_rect(picture.uv, stream.size)),
-            )
-            .pose(crate::to_xr_pose(picture.pose))
-            .size(xr::Extent2Df {
-                width: picture.width_m,
-                height: picture.height_m,
-            });
-
-        match &self.quad_settings {
-            // Safety: the settings live in `self`, as long as the layer.
-            Some(settings) => unsafe {
-                xr::CompositionLayerQuad::from_raw(xr::sys::CompositionLayerQuad {
-                    next: ptr::from_ref(settings).cast(),
-                    ..quad.into_raw()
-                })
-            },
-            None => quad,
-        }
-    }
 }
 
 impl Drop for DesktopStreamContext {
@@ -720,33 +781,18 @@ fn menu_texture_size(width_m: f32, height_m: f32, button_h: f32) -> UVec2 {
     UVec2::new(width.max(2) & !1, height.max(2) & !1)
 }
 
-/// The pixels of a `size` swapchain image holding `uv` ([u0, v0, u1, v1] from the top left of
-/// the picture). OpenXR measures GL images from the bottom-left corner, and the copy keeps the
-/// picture upright, so v runs down from the top of the image.
-fn image_rect(uv: [f32; 4], size: UVec2) -> xr::Rect2Di {
-    let [u0, v0, u1, v1] = uv.map(|value| value.clamp(0.0, 1.0));
-    let size = size.as_vec2();
-    let left = (u0 * size.x).round() as i32;
-    let right = (u1 * size.x).round() as i32;
-    let bottom = ((1.0 - v1) * size.y).round() as i32;
-    let top = ((1.0 - v0) * size.y).round() as i32;
-    xr::Rect2Di {
-        offset: xr::Offset2Di { x: left, y: bottom },
-        extent: xr::Extent2Di {
-            width: (right - left).max(1),
-            height: (top - bottom).max(1),
-        },
-    }
-}
-
-/// Later layers cover earlier ones, so the farthest picture from the eyes goes first.
-fn sort_far_to_near(pictures: &mut [PanelPicture], eyes: balvr_common::glam::Vec3) {
-    pictures.sort_by(|a, b| {
-        b.pose
-            .position
-            .distance_squared(eyes)
-            .total_cmp(&a.pose.position.distance_squared(eyes))
-    });
+/// A panel rectangle the eye pass draws from the stream texture last copied into `stream`.
+fn panel_surface(picture: &PanelPicture, stream: &StreamPicture) -> Option<PanelSurface> {
+    let index = stream.last_image?;
+    let orientation = picture.pose.orientation.normalize();
+    Some(PanelSurface {
+        texture: stream.target.gl_texture(index),
+        uv: picture.uv,
+        center: picture.pose.position,
+        right: orientation * Vec3::X * (picture.width_m * 0.5),
+        up: orientation * Vec3::Y * (picture.height_m * 0.5),
+        mipmapped: stream.target.mipmapped(),
+    })
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -870,44 +916,6 @@ fn desktop_input_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use balvr_common::glam::{Quat, Vec3};
-
-    #[test]
-    fn a_region_maps_to_the_upright_image_rows_counted_from_the_bottom() {
-        let size = UVec2::new(2560, 1440);
-        let whole = image_rect([0.0, 0.0, 1.0, 1.0], size);
-        assert_eq!((whole.offset.x, whole.offset.y), (0, 0));
-        assert_eq!((whole.extent.width, whole.extent.height), (2560, 1440));
-
-        // The top-right quarter of the picture is the top-right quarter of the GL image, whose
-        // rows start at the bottom.
-        let top_right = image_rect([0.5, 0.0, 1.0, 0.5], size);
-        assert_eq!((top_right.offset.x, top_right.offset.y), (1280, 720));
-        assert_eq!((top_right.extent.width, top_right.extent.height), (1280, 720));
-
-        let bottom_left = image_rect([0.0, 0.75, 0.25, 1.0], size);
-        assert_eq!((bottom_left.offset.x, bottom_left.offset.y), (0, 0));
-        assert_eq!((bottom_left.extent.width, bottom_left.extent.height), (640, 360));
-    }
-
-    #[test]
-    fn the_nearest_picture_is_submitted_last() {
-        let picture = |z: f32, stream: u8| PanelPicture {
-            pose: Pose {
-                orientation: Quat::IDENTITY,
-                position: Vec3::new(0.0, 1.5, z),
-            },
-            width_m: 1.0,
-            height_m: 1.0,
-            stream,
-            uv: [0.0, 0.0, 1.0, 1.0],
-        };
-        let mut pictures = vec![picture(-1.0, 0), picture(-3.0, 1), picture(-2.0, 2)];
-        sort_far_to_near(&mut pictures, Vec3::new(0.0, 1.6, 0.0));
-        let order = pictures.iter().map(|picture| picture.stream).collect::<Vec<_>>();
-        assert_eq!(order, vec![1, 2, 0]);
-    }
-
     #[test]
     fn the_menu_texture_keeps_a_button_row_at_the_target_height() {
         let size = menu_texture_size(1.28, 0.72, 0.056);
