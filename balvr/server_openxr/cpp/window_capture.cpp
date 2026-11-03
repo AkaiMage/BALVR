@@ -173,11 +173,22 @@ bool copy_surface(
     }
     D3D11_TEXTURE2D_DESC desc{};
     src->GetDesc(&desc);
+    // The surface is often larger than the window. The content is the top-left
+    // ContentSize rectangle; the rest is black padding.
+    auto content = frame.ContentSize();
+    UINT width = desc.Width;
+    UINT height = desc.Height;
+    if (content.Width > 0 && content.Height > 0
+        && static_cast<UINT>(content.Width) <= desc.Width
+        && static_cast<UINT>(content.Height) <= desc.Height) {
+        width = static_cast<UINT>(content.Width);
+        height = static_cast<UINT>(content.Height);
+    }
     bool recreate = capture.copy == nullptr;
     if (capture.copy) {
         D3D11_TEXTURE2D_DESC have{};
         capture.copy->GetDesc(&have);
-        recreate = have.Width != desc.Width || have.Height != desc.Height || have.Format != desc.Format;
+        recreate = have.Width != width || have.Height != height || have.Format != desc.Format;
     }
     if (recreate) {
         if (capture.copy) {
@@ -185,6 +196,8 @@ bool copy_surface(
             capture.copy = nullptr;
         }
         D3D11_TEXTURE2D_DESC copy = desc;
+        copy.Width = width;
+        copy.Height = height;
         copy.MiscFlags = 0;
         copy.BindFlags = D3D11_BIND_SHADER_RESOURCE;
         copy.CPUAccessFlags = 0;
@@ -197,7 +210,11 @@ bool copy_surface(
             return false;
         }
     }
-    context->CopyResource(capture.copy, src.get());
+    D3D11_BOX box{};
+    box.right = width;
+    box.bottom = height;
+    box.back = 1;
+    context->CopySubresourceRegion(capture.copy, 0, 0, 0, 0, src.get(), 0, &box);
     return capture.copy != nullptr;
 }
 
