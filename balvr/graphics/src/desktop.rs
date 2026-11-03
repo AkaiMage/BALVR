@@ -1212,10 +1212,11 @@ fn draw_menu(pass: &mut RenderPass, eye: &ViewParams, quad: &MenuQuad) {
 }
 
 const POINTER_RIBBON: u32 = 6;
-const POINTER_RING: u32 = 16 * 6;
+const POINTER_RING: u32 = 6;
 
 fn draw_pointer(pass: &mut RenderPass, eye: &ViewParams, ray: &PointerRay) {
-    let half_width = if ray.pressed { 0.0045 } else { 0.0025 };
+    // Core half-width. The shader adds a soft fringe and a dark edge past this.
+    let half_width = if ray.pressed { 0.0045 } else { 0.0032 };
     let eye_pos = eye.pose.position;
     let color = if ray.pressed && ray.right {
         [1.0, 0.45, 0.1, 1.0]
