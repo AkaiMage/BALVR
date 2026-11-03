@@ -18,14 +18,14 @@
 //! chooses that picture from the desktops and the open windows.
 
 use balvr_common::{
-    Pose, ViewParams,
+    Pose,
     glam::{Mat3, Quat, Vec2, Vec3},
     info,
 };
-use balvr_graphics::{MenuQuad, PointerRay, StreamPanel, view_params_for_panel};
+use balvr_graphics::{MenuQuad, PointerRay};
 use balvr_packets::{
-    DesktopCursor, DesktopPointer, DesktopScroll, DesktopSelect, DesktopSourceInfo, DesktopSources,
-    StreamSourceId, layout_stream_sources,
+    DesktopCursor, DesktopPointer, DesktopScroll, DesktopSelect, DesktopSourceInfo,
+    DesktopStreamInfo, DesktopStreams, StreamSourceId,
 };
 
 const DISTANCE_M: f32 = 1.35;
@@ -122,13 +122,36 @@ pub struct DesktopPanel {
     source: StreamSourceId,
     /// Desktops first, then windows by title.
     sources: Vec<DesktopSourceInfo>,
-    encode_width: u32,
-    encode_height: u32,
+    /// What each desktop stream holds, from the PC.
+    streams: Vec<DesktopStreamInfo>,
+    /// `sources` came from the PC rather than the placeholder.
+    catalog_received: bool,
     /// The source list is open on the menu.
     dropdown_open: bool,
     dropdown_scroll: usize,
     dropdown_scroll_accum: f32,
     pending_selects: Vec<DesktopSelect>,
+}
+
+/// One picture in the room: a rectangle showing part of a desktop stream.
+#[derive(Clone, Copy, Debug)]
+pub struct PanelPicture {
+    /// Center of the rectangle. A viewer in front looks along its -Z.
+    pub pose: Pose,
+    pub width_m: f32,
+    pub height_m: f32,
+    pub stream: u8,
+    /// The part of the stream's picture shown: [u0, v0, u1, v1], origin top left.
+    pub uv: [f32; 4],
+}
+
+/// The open menu's panel rectangle, and how tall one button row is.
+#[derive(Clone, Copy, Debug)]
+pub struct MenuFrame {
+    pub pose: Pose,
+    pub width_m: f32,
+    pub height_m: f32,
+    pub button_height_m: f32,
 }
 
 struct CopyPanel {
@@ -223,8 +246,8 @@ impl DesktopPanel {
                 width: 16,
                 height: 9,
             }],
-            encode_width: 1,
-            encode_height: 1,
+            streams: Vec::new(),
+            catalog_received: false,
             dropdown_open: false,
             dropdown_scroll: 0,
             dropdown_scroll_accum: 0.0,
@@ -232,49 +255,45 @@ impl DesktopPanel {
         }
     }
 
-    pub fn view_params(&self) -> ViewParams {
-        view_params_for_panel(self.pose, self.width, self.height)
-    }
-
-    /// One camera per picture, the original first. They all show the same desktop.
-    pub fn panel_views(&self) -> Vec<ViewParams> {
-        let mut views = Vec::with_capacity(1 + self.copies.len());
-        views.push(self.view_params());
-        for copy in &self.copies {
-            views.push(view_params_for_panel(copy.pose, copy.width, copy.height));
-        }
-        views
-    }
-
-    /// Each picture and the region of the encoded frame it shows.
-    pub fn panel_pictures(&self) -> Vec<StreamPanel> {
-        let layout = layout_stream_sources(&self.unique_aspects(), self.encode_aspect());
-        let mut pictures = Vec::with_capacity(1 + self.copies.len());
-        pictures.push(StreamPanel {
-            view: self.view_params(),
-            uv: self.uv_for(self.source, &layout),
-        });
+    /// Every picture whose source a desktop stream carries, the original first, each on the
+    /// surface the rays hit.
+    pub fn panel_pictures(&self) -> Vec<PanelPicture> {
+        let mut panels = Vec::with_capacity(1 + self.copies.len());
+        panels.push((self.source, self.pose, self.width, self.height));
         for (order, copy) in self.copies.iter().enumerate() {
             // The same shift the ray uses, so the picture and the cursor stay on one surface.
             let pose = drawn_pose(copy.pose, (order + 1) as f32 * SURFACE_BIAS_M);
-            pictures.push(StreamPanel {
-                view: view_params_for_panel(pose, copy.width, copy.height),
-                uv: self.uv_for(copy.source, &layout),
-            });
+            panels.push((copy.source, pose, copy.width, copy.height));
         }
-        pictures
+        panels
+            .into_iter()
+            .filter_map(|(source, pose, width_m, height_m)| {
+                let (stream, uv) = self.stream_region(source)?;
+                Some(PanelPicture {
+                    // OpenXR rejects a layer pose whose rotation is not unit length.
+                    pose: Pose {
+                        orientation: pose.orientation.normalize(),
+                        position: pose.position,
+                    },
+                    width_m,
+                    height_m,
+                    stream,
+                    uv,
+                })
+            })
+            .collect()
     }
 
-    /// The headset chose a desktop or window. The streamer is told on the next poll.
-    pub fn set_sources(&mut self, sources: DesktopSources) {
-        if sources.encode_width > 0 && sources.encode_height > 0 {
-            self.encode_width = sources.encode_width;
-            self.encode_height = sources.encode_height;
-        }
-        if sources.sources.is_empty() {
+    /// What the PC can capture and which streams carry which sources. A changed catalog sends
+    /// every panel's choice again and moves panels off sources that are gone.
+    pub fn set_streams(&mut self, streams: DesktopStreams) {
+        self.streams = streams.streams;
+        if streams.sources.is_empty() || (self.catalog_received && streams.sources == self.sources)
+        {
             return;
         }
-        self.sources = sources.sources;
+        self.catalog_received = true;
+        self.sources = streams.sources;
         let known: Vec<StreamSourceId> = self.sources.iter().map(|source| source.id).collect();
         let fallback = self.sources[0].id;
         if !known.contains(&self.source) {
@@ -428,6 +447,18 @@ impl DesktopPanel {
         self.menu_panel.is_some()
     }
 
+
+    /// The panel the menu is drawn on, when it is open.
+    pub fn menu_frame(&self) -> Option<MenuFrame> {
+        let (pose, width_m, height_m) = self.menu_geom()?;
+        let (_, button_height_m) = self.button_size();
+        (button_height_m > 0.0).then_some(MenuFrame {
+            pose,
+            width_m,
+            height_m,
+            button_height_m,
+        })
+    }
     /// A trigger press while the menu is open. The desktop does not see it. A press on a
     /// different picture closes the menu.
     pub fn note_panel_click(&mut self, panel: Option<u64>) -> bool {
@@ -766,38 +797,14 @@ impl DesktopPanel {
         )
     }
 
-    fn encode_aspect(&self) -> f32 {
-        if self.encode_height == 0 {
-            1.0
-        } else {
-            self.encode_width as f32 / self.encode_height as f32
-        }
-    }
-
-    fn unique_aspects(&self) -> Vec<(StreamSourceId, f32)> {
-        let mut seen = Vec::new();
-        let mut aspects = Vec::new();
-        let mut panels = vec![(PANEL_ID, self.source)];
-        for copy in &self.copies {
-            panels.push((copy.id, copy.source));
-        }
-        panels.sort_by_key(|(id, _)| *id);
-        for (_, source) in panels {
-            if seen.contains(&source) {
-                continue;
-            }
-            seen.push(source);
-            aspects.push((source, self.source_aspect(source)));
-        }
-        aspects
-    }
-
-    fn uv_for(&self, source: StreamSourceId, layout: &[(StreamSourceId, [f32; 4])]) -> [f32; 4] {
-        layout
-            .iter()
-            .find(|(id, _)| *id == source)
-            .map(|(_, uv)| *uv)
-            .unwrap_or([0.0, 0.0, 1.0, 1.0])
+    /// The stream carrying `source` and the part of its picture `source` fills.
+    fn stream_region(&self, source: StreamSourceId) -> Option<(u8, [f32; 4])> {
+        self.streams.iter().find_map(|info| {
+            info.regions
+                .iter()
+                .find(|(id, _)| *id == source)
+                .map(|(_, uv)| (info.stream, *uv))
+        })
     }
 
     fn source_aspect(&self, source: StreamSourceId) -> f32 {
@@ -1639,8 +1646,8 @@ mod tests {
     #[test]
     fn pushing_with_an_unnormalized_hand_keeps_the_panel_orientation_unit() {
         // Runtime poses are not exactly unit. Each push frame folds the hand into the grab
-        // offset again, and the picture is drawn from a camera far behind the panel, so a
-        // growing quaternion length moves the picture off the surface the ray hits.
+        // offset again, and OpenXR rejects a layer pose whose rotation is not unit length, so the
+        // panel's quaternion must not drift.
         let mut panel = DesktopPanel::new(16.0 / 9.0);
         let head = head_looking_forward();
         panel.update(head, [None, None], [false, false], [Vec2::ZERO, Vec2::ZERO], 0.01);
@@ -2137,7 +2144,16 @@ mod tests {
         duplicate(&mut panel);
         assert!(!panel.menu_open());
         assert_eq!(panel.copies.len(), 1);
-        assert_eq!(panel.panel_views().len(), 2);
+        panel.set_streams(DesktopStreams {
+            sources: panel.sources.clone(),
+            streams: vec![DesktopStreamInfo {
+                stream: 0,
+                width: 2560,
+                height: 1440,
+                regions: vec![(StreamSourceId::Monitor(0), [0.0, 0.0, 1.0, 1.0])],
+            }],
+        });
+        assert_eq!(panel.panel_pictures().len(), 2);
         let copy = &panel.copies[0];
         let normal = panel.pose.orientation * Vec3::Z;
         let offset = copy.pose.position - panel.pose.position;
@@ -2311,9 +2327,7 @@ mod tests {
     #[test]
     fn choosing_a_window_matches_that_window_and_lists_desktops_first() {
         let mut panel = placed_panel();
-        panel.set_sources(DesktopSources {
-            encode_width: 2560,
-            encode_height: 2560,
+        panel.set_streams(DesktopStreams {
             sources: vec![
                 DesktopSourceInfo {
                     id: StreamSourceId::Monitor(0),
@@ -2334,6 +2348,7 @@ mod tests {
                     height: 400,
                 },
             ],
+            streams: Vec::new(),
         });
         panel.toggle_menu();
         let y = panel.button_center_y(SOURCE_BUTTON);
@@ -2361,10 +2376,8 @@ mod tests {
         );
     }
 
-    fn switching_catalog() -> DesktopSources {
-        DesktopSources {
-            encode_width: 2560,
-            encode_height: 2560,
+    fn switching_catalog() -> DesktopStreams {
+        DesktopStreams {
             sources: vec![
                 DesktopSourceInfo {
                     id: StreamSourceId::Monitor(0),
@@ -2379,6 +2392,7 @@ mod tests {
                     height: 1000,
                 },
             ],
+            streams: Vec::new(),
         }
     }
 
@@ -2419,39 +2433,131 @@ mod tests {
         assert_eq!(panel.take_selections(), vec![DesktopSelect { panel: id, source }]);
     }
 
-    fn assert_picture_sources(panel: &DesktopPanel, sources: &[(StreamSourceId, f32)]) {
+    /// Sends what the PC would encode for the panel's choices, every chosen source side by side in
+    /// one shared stream, and checks each picture shows its source at that source's aspect.
+    fn assert_picture_sources(panel: &mut DesktopPanel, sources: &[(StreamSourceId, f32)]) {
         let mut unique = Vec::new();
-        for &(source, aspect) in sources {
-            if !unique.iter().any(|&(id, _)| id == source) {
-                unique.push((source, aspect));
+        for &(source, _) in sources {
+            if !unique.contains(&source) {
+                unique.push(source);
             }
         }
-        let layout = layout_stream_sources(
-            &unique,
-            panel.encode_width as f32 / panel.encode_height as f32,
-        );
+        let cell = 1.0 / unique.len() as f32;
+        let regions = unique
+            .iter()
+            .enumerate()
+            .map(|(index, &id)| (id, [index as f32 * cell, 0.0, (index + 1) as f32 * cell, 1.0]))
+            .collect::<Vec<_>>();
+        panel.set_streams(DesktopStreams {
+            sources: panel.sources.clone(),
+            streams: vec![DesktopStreamInfo {
+                stream: 0,
+                width: 2560,
+                height: 1440,
+                regions: regions.clone(),
+            }],
+        });
+        assert!(panel.take_selections().is_empty());
+
         let pictures = panel.panel_pictures();
         assert_eq!(pictures.len(), sources.len());
-        for (picture, &(source, _)) in pictures.iter().zip(sources) {
-            let expected = layout.iter().find(|(id, _)| *id == source).unwrap().1;
+        for (picture, &(source, aspect)) in pictures.iter().zip(sources) {
+            let expected = regions.iter().find(|(id, _)| *id == source).unwrap().1;
+            assert_eq!(picture.stream, 0);
             assert_eq!(picture.uv, expected);
+            assert!((picture.width_m / picture.height_m - aspect).abs() < 1e-3);
         }
-        if unique.len() > 1 {
-            assert_ne!(pictures[0].uv, pictures[1].uv);
-            assert!(pictures[0].uv[2] <= pictures[1].uv[0]);
-        }
+        assert_eq!(pictures[0].width_m, panel.width);
+        assert_same_pose(pictures[0].pose, panel.pose);
+    }
+
+    fn assert_same_pose(drawn: Pose, expected: Pose) {
+        assert!((drawn.position - expected.position).length() < 1e-5);
+        assert!(drawn.orientation.angle_between(expected.orientation) < 1e-3);
+        assert!((drawn.orientation.length() - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn each_picture_shows_its_source_from_the_stream_that_carries_it() {
+        let mut panel = placed_panel();
+        let desktop = StreamSourceId::Monitor(0);
+        let window = StreamSourceId::Window(4);
+        panel.set_streams(switching_catalog());
+        panel.take_selections();
+        duplicate(&mut panel);
+        panel.poll_pointer([None, None], [false, false], [false, false]);
+        let copy = panel.copies[0].id;
+        panel.take_selections();
+        select_from_menu(&mut panel, copy, window);
+
+        let whole = [0.0, 0.0, 1.0, 1.0];
+        panel.set_streams(DesktopStreams {
+            sources: panel.sources.clone(),
+            streams: vec![
+                DesktopStreamInfo {
+                    stream: 0,
+                    width: 2560,
+                    height: 1440,
+                    regions: vec![(desktop, whole)],
+                },
+                DesktopStreamInfo {
+                    stream: 1,
+                    width: 2048,
+                    height: 2560,
+                    regions: vec![(window, whole)],
+                },
+            ],
+        });
+        let pictures = panel.panel_pictures();
+        assert_eq!(pictures.len(), 2);
+        assert_eq!((pictures[0].stream, pictures[0].uv), (0, whole));
+        assert_eq!((pictures[1].stream, pictures[1].uv), (1, whole));
+        // The copy is drawn where its rays hit, a little in front of where it was put.
+        let copy_pose = panel.copies[0].pose;
+        assert_same_pose(pictures[1].pose, drawn_pose(copy_pose, SURFACE_BIAS_M));
+        assert!((pictures[1].width_m / pictures[1].height_m - 0.8).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_picture_whose_source_no_stream_carries_is_not_drawn() {
+        let mut panel = placed_panel();
+        let window = StreamSourceId::Window(4);
+        panel.set_streams(switching_catalog());
+        panel.take_selections();
+        assert!(panel.panel_pictures().is_empty());
+
+        select_from_menu(&mut panel, PANEL_ID, window);
+        panel.set_streams(DesktopStreams {
+            sources: panel.sources.clone(),
+            streams: vec![DesktopStreamInfo {
+                stream: 0,
+                width: 2560,
+                height: 1440,
+                regions: vec![(StreamSourceId::Monitor(0), [0.0, 0.0, 1.0, 1.0])],
+            }],
+        });
+        assert!(panel.panel_pictures().is_empty());
+    }
+
+    #[test]
+    fn new_streams_with_the_same_catalog_do_not_resend_choices() {
+        let mut panel = placed_panel();
+        panel.set_streams(switching_catalog());
+        assert_eq!(panel.take_selections().len(), 1);
+        panel.set_streams(switching_catalog());
+        assert!(panel.take_selections().is_empty());
     }
 
     #[test]
     fn selecting_a_window_on_primary_and_duplicating_preserves_its_source() {
         let mut panel = placed_panel();
         let window = StreamSourceId::Window(4);
-        panel.set_sources(switching_catalog());
+        panel.set_streams(switching_catalog());
         panel.take_selections();
 
         select_from_menu(&mut panel, PANEL_ID, window);
         assert_eq!(panel.source, window);
-        assert_picture_sources(&panel, &[(window, 0.8)]);
+        assert_picture_sources(&mut panel, &[(window, 0.8)]);
 
         // Duplicate the selected window, not the catalog's default desktop.
         panel.toggle_menu();
@@ -2461,7 +2567,7 @@ mod tests {
         assert_eq!(panel.take_selections(), vec![DesktopSelect { panel: copy, source: window }]);
         assert_eq!(panel.source, window);
         assert_eq!(panel.copies[0].source, window);
-        assert_picture_sources(&panel, &[(window, 0.8), (window, 0.8)]);
+        assert_picture_sources(&mut panel, &[(window, 0.8), (window, 0.8)]);
     }
 
     #[test]
@@ -2469,37 +2575,37 @@ mod tests {
         let mut panel = placed_panel();
         let desktop = StreamSourceId::Monitor(0);
         let window = StreamSourceId::Window(4);
-        panel.set_sources(switching_catalog());
+        panel.set_streams(switching_catalog());
         panel.take_selections();
         duplicate(&mut panel);
         panel.poll_pointer([None, None], [false, false], [false, false]);
         let copy = panel.copies[0].id;
         assert_eq!(panel.take_selections(), vec![DesktopSelect { panel: copy, source: desktop }]);
-        assert_picture_sources(&panel, &[(desktop, 16.0 / 9.0), (desktop, 16.0 / 9.0)]);
+        assert_picture_sources(&mut panel, &[(desktop, 16.0 / 9.0), (desktop, 16.0 / 9.0)]);
 
         select_from_menu(&mut panel, copy, window);
         assert_eq!(panel.source, desktop);
         assert_eq!(panel.copies[0].source, window);
-        assert_picture_sources(&panel, &[(desktop, 16.0 / 9.0), (window, 0.8)]);
+        assert_picture_sources(&mut panel, &[(desktop, 16.0 / 9.0), (window, 0.8)]);
 
         // Catalog ordering and titles may change without changing either selection.
         let mut refreshed = switching_catalog();
         refreshed.sources.reverse();
         refreshed.sources[0].name = "Discord - another channel".into();
         refreshed.sources[0].width = 1200;
-        panel.set_sources(refreshed);
+        panel.set_streams(refreshed);
         let selections = panel.take_selections();
         assert_eq!(selections.len(), 2);
         assert!(selections.contains(&DesktopSelect { panel: PANEL_ID, source: desktop }));
         assert!(selections.contains(&DesktopSelect { panel: copy, source: window }));
         assert_eq!(panel.source, desktop);
         assert_eq!(panel.copies[0].source, window);
-        assert_picture_sources(&panel, &[(desktop, 16.0 / 9.0), (window, 1.2)]);
+        assert_picture_sources(&mut panel, &[(desktop, 16.0 / 9.0), (window, 1.2)]);
 
         select_from_menu(&mut panel, copy, desktop);
         assert_eq!(panel.source, desktop);
         assert_eq!(panel.copies[0].source, desktop);
-        assert_picture_sources(&panel, &[(desktop, 16.0 / 9.0), (desktop, 16.0 / 9.0)]);
+        assert_picture_sources(&mut panel, &[(desktop, 16.0 / 9.0), (desktop, 16.0 / 9.0)]);
     }
 
     #[test]

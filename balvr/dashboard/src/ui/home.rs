@@ -860,22 +860,27 @@ impl Render for LiveCard {
                 )
             })
             .when_some(live.stream_info.as_ref(), |this, info| {
-                this.child(stream_info_line(info, cx))
+                let desktop = self.session.read(cx).desktop_streamer;
+                this.child(stream_info_line(info, desktop, cx))
             })
     }
 }
 
-fn stream_info_line(info: &StreamInfo, cx: &App) -> impl IntoElement {
+fn stream_info_line(info: &StreamInfo, desktop: bool, cx: &App) -> impl IntoElement {
+    let size = if desktop {
+        format!("{}×{} picture", info.view_width, info.view_height)
+    } else {
+        format!("{}×{} per eye", info.view_width, info.view_height)
+    };
     h_flex()
         .gap_2()
         .items_center()
         .flex_wrap()
         .child(caption(
             format!(
-                "{} · {}×{} per eye · {:.0} Hz",
+                "{} · {} · {:.0} Hz",
                 codec_name(info.codec),
-                info.view_width,
-                info.view_height,
+                size,
                 info.fps
             ),
             cx,

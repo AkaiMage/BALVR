@@ -28,7 +28,7 @@ use balvr_packets::{
 };
 use balvr_session::CodecType;
 use balvr_system_info::Platform;
-use connection::{ConnectionContext, DecoderCallback};
+use connection::{ConnectionContext, DecoderCallback, DesktopDecoderCallback};
 use std::{
     collections::{HashSet, VecDeque},
     sync::Arc,
@@ -70,7 +70,14 @@ pub enum ClientCoreEvent {
     /// The server moved the stream to this rate, one of `ClientCapabilities::refresh_rates`. The
     /// display and anything paced by the frame interval should follow without a reconnection.
     RefreshRateChanged(f32),
-    DesktopSources(balvr_packets::DesktopSources),
+    /// What the PC can capture and which desktop streams it encodes now.
+    DesktopStreams(balvr_packets::DesktopStreams),
+    /// Decoder parameters of one desktop stream. Sent again on reconnection and IDR.
+    DesktopDecoderConfig {
+        stream: u8,
+        codec: CodecType,
+        config_nal: Vec<u8>,
+    },
 }
 
 // Note: this struct may change without breaking network protocol changes
@@ -351,6 +358,18 @@ impl ClientCoreContext {
         dbg_client_core!("set_decoder_input_callback");
 
         *self.connection_context.decoder_callback.lock() = Some(callback);
+
+        if let Some(sender) = &mut *self.connection_context.control_sender.lock() {
+            sender.send(&ClientControlPacket::RequestIdr).ok();
+        }
+    }
+
+    /// Desktop sessions: receives each assembled frame as (stream, timestamp, frame).
+    /// The callback should return true if the frame was successfully submitted to the decoder.
+    pub fn set_desktop_decoder_input_callback(&self, callback: Box<DesktopDecoderCallback>) {
+        dbg_client_core!("set_desktop_decoder_input_callback");
+
+        *self.connection_context.desktop_decoder_callback.lock() = Some(callback);
 
         if let Some(sender) = &mut *self.connection_context.control_sender.lock() {
             sender.send(&ClientControlPacket::RequestIdr).ok();

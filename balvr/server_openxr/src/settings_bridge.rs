@@ -1,6 +1,9 @@
 use balvr_common::settings_schema::Switch;
-use balvr_server_core::ServerNegotiatedStreamingConfig;
-use balvr_session::{BodyTrackingSinkConfig, ControllersEmulationMode};
+use balvr_server_core::{DecoderLimits, DesktopServerConfig, ServerNegotiatedStreamingConfig};
+use balvr_session::{
+    AppSettings, BitrateConfig, BodyTrackingSinkConfig, ColorCorrectionConfig,
+    ControllersEmulationMode, DesktopSettings, EncoderConfig,
+};
 
 #[allow(non_camel_case_types, non_snake_case, dead_code, clippy::all)]
 pub mod bindings {
@@ -102,12 +105,125 @@ fn ffi_amf_settings(amf: &balvr_session::AmfConfig) -> bindings::FfiAmfSettings 
     }
 }
 
+/// Picture format the client negotiated.
+struct PictureFormat {
+    codec: i32,
+    h264_profile: i32,
+    use_10bit_encoder: bool,
+    encoding_gamma: f64,
+    enable_hdr: bool,
+    decoder_limits: Option<DecoderLimits>,
+}
+
+/// Encoder knobs, color correction, and picture format. The picture size and rate, foveation,
+/// and the SteamVR device fields are left to the caller.
+fn encoder_settings(
+    encoder: &EncoderConfig,
+    bitrate: &BitrateConfig,
+    color_correction: &Switch<ColorCorrectionConfig>,
+    adapter_index: u32,
+    minimum_idr_interval_ms: u64,
+    format: PictureFormat,
+) -> bindings::Settings {
+    let nvenc = &encoder.nvenc;
+    let amf = &encoder.amf;
+    let hdr = &encoder.hdr;
+
+    let (
+        enable_color_correction,
+        brightness,
+        contrast,
+        saturation,
+        gamma,
+        sharpening,
+        red,
+        green,
+        blue,
+    ) = if let Switch::Enabled(config) = color_correction {
+        (
+            true,
+            config.brightness,
+            config.contrast,
+            config.saturation,
+            if config.gamma.is_finite() && config.gamma >= 0.05 {
+                config.gamma
+            } else {
+                1.0
+            },
+            config.sharpening,
+            config.red,
+            config.green,
+            config.blue,
+        )
+    } else {
+        (false, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0)
+    };
+
+    bindings::Settings {
+        m_nAdapterIndex: adapter_index as i32,
+        m_enableColorCorrection: enable_color_correction,
+        m_brightness: brightness,
+        m_contrast: contrast,
+        m_saturation: saturation,
+        m_gamma: gamma,
+        m_sharpening: sharpening,
+        m_red: red,
+        m_green: green,
+        m_blue: blue,
+        m_codec: format.codec,
+        m_h264Profile: format.h264_profile,
+        m_use10bitEncoder: format.use_10bit_encoder,
+        m_encodingGamma: format.encoding_gamma,
+        m_enableHdr: format.enable_hdr,
+        m_decoderMaxLevel: format.decoder_limits.map_or(0, |l| l.max_level),
+        m_decoderHighTier: format.decoder_limits.is_some_and(|l| l.high_tier),
+        m_decoderMaxBitrate: format.decoder_limits.map_or(0, |l| l.max_bitrate_bps),
+        m_forceHdrSrgbCorrection: hdr.force_hdr_srgb_correction,
+        m_clampHdrExtendedRange: hdr.clamp_hdr_extended_range,
+        m_enableAmfPreAnalysis: amf.enable_pre_analysis,
+        m_enableVbaq: encoder.enable_vbaq,
+        m_enableAmfHmqb: amf.enable_hmqb,
+        m_useAmfPreproc: amf.use_preproc,
+        m_amfPreProcSigma: amf.preproc_sigma,
+        m_amfPreProcTor: amf.preproc_tor,
+        m_amf: ffi_amf_settings(amf),
+        m_encoderQualityPreset: encoder.quality_preset as u32,
+        m_amdBitrateCorruptionFix: bitrate.image_corruption_fix,
+        m_nvencQualityPreset: nvenc.quality_preset as u32,
+        m_rateControlMode: encoder.rate_control_mode as u32,
+        m_fillerData: encoder.filler_data,
+        m_entropyCoding: encoder.entropy_coding as u32,
+        m_forceSwEncoding: encoder.software.force_software_encoding,
+        m_swThreadCount: encoder.software.thread_count,
+        m_pyrowaveChroma: encoder.pyrowave_chroma as u32,
+        // The foveal inset is not built here.
+        m_fovealInsetSize: 0,
+        m_fovealInsetBitrateMbps: 0,
+        m_nvencTuningPreset: nvenc.tuning_preset as u32,
+        m_nvencMultiPass: nvenc.multi_pass as u32,
+        m_nvencAdaptiveQuantizationMode: nvenc.adaptive_quantization_mode as u32,
+        m_nvencLowDelayKeyFrameScale: nvenc.low_delay_key_frame_scale,
+        m_nvencRefreshRate: nvenc.refresh_rate,
+        m_nvencEnableIntraRefresh: nvenc.enable_intra_refresh,
+        m_nvencIntraRefreshPeriod: nvenc.intra_refresh_period,
+        m_nvencIntraRefreshCount: nvenc.intra_refresh_count,
+        m_nvencMaxNumRefFrames: nvenc.max_num_ref_frames,
+        m_nvencGopLength: nvenc.gop_length,
+        m_nvencPFrameStrategy: nvenc.p_frame_strategy,
+        m_nvencRateControlMode: nvenc.rate_control_mode,
+        m_nvencRcBufferSize: nvenc.rc_buffer_size,
+        m_nvencRcInitialDelay: nvenc.rc_initial_delay,
+        m_nvencRcMaxBitrate: nvenc.rc_max_bitrate,
+        m_nvencRcAverageBitrate: nvenc.rc_average_bitrate,
+        m_nvencEnableWeightedPrediction: nvenc.enable_weighted_prediction,
+        m_minimumIdrIntervalMs: minimum_idr_interval_ms,
+        ..Default::default()
+    }
+}
+
 pub fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> bindings::Settings {
     let settings = balvr_server_core::settings();
     let video = &settings.video;
-    let nvenc = &video.encoder_config.nvenc;
-    let amf = &video.encoder_config.amf;
-    let hdr = &video.encoder_config.hdr;
 
     let (controllers_enabled, controller_is_tracker, use_separate_hand_trackers) =
         if let Switch::Enabled(config) = &settings.headset.controllers {
@@ -141,36 +257,7 @@ pub fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> bi
 
     let foveated_encoding = negotiated.and_then(|n| n.foveated_encoding);
     let foveation_params = foveated_encoding.unwrap_or_default();
-
-    let (
-        enable_color_correction,
-        brightness,
-        contrast,
-        saturation,
-        gamma,
-        sharpening,
-        red,
-        green,
-        blue,
-    ) = if let Switch::Enabled(config) = &video.color_correction {
-        (
-            true,
-            config.brightness,
-            config.contrast,
-            config.saturation,
-            if config.gamma.is_finite() && config.gamma >= 0.05 {
-                config.gamma
-            } else {
-                1.0
-            },
-            config.sharpening,
-            config.red,
-            config.green,
-            config.blue,
-        )
-    } else {
-        (false, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0)
-    };
+    let enable_color_correction = matches!(video.color_correction, Switch::Enabled(_));
 
     let (render_width, render_height, target_width, target_height, refresh_rate) =
         if let Some(n) = negotiated {
@@ -200,19 +287,26 @@ pub fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> bi
             )
         };
 
-    let (codec, h264_profile, use_10bit_encoder, encoding_gamma, enable_hdr) =
-        if let Some(n) = negotiated {
-            (
-                n.codec as i32,
-                n.h264_profile as i32,
-                n.use_10bit_encoder,
-                n.encoding_gamma as f64,
-                n.enable_hdr,
-            )
-        } else {
-            (0, 0, false, 1.0, false)
-        };
-    let decoder_limits = negotiated.and_then(|n| n.decoder_limits);
+    let format = if let Some(n) = negotiated {
+        PictureFormat {
+            codec: n.codec as i32,
+            h264_profile: n.h264_profile as i32,
+            use_10bit_encoder: n.use_10bit_encoder,
+            encoding_gamma: n.encoding_gamma as f64,
+            enable_hdr: n.enable_hdr,
+            decoder_limits: n.decoder_limits,
+        }
+    } else {
+        PictureFormat {
+            codec: 0,
+            h264_profile: 0,
+            use_10bit_encoder: false,
+            encoding_gamma: 1.0,
+            enable_hdr: false,
+            decoder_limits: None,
+        }
+    };
+    let (enable_hdr, use_10bit_encoder) = (format.enable_hdr, format.use_10bit_encoder);
 
     bindings::Settings {
         m_refreshRate: refresh_rate,
@@ -220,7 +314,6 @@ pub fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> bi
         m_renderHeight: render_height,
         m_recommendedTargetWidth: target_width as i32,
         m_recommendedTargetHeight: target_height as i32,
-        m_nAdapterIndex: video.adapter_index as i32,
         m_enableFoveatedEncoding: foveated_encoding.is_some(),
         m_foveatedEncoding: bindings::FfiFoveatedEncodingParams {
             encodedViewResolution: foveation_params.encoded_view_resolution,
@@ -229,62 +322,6 @@ pub fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> bi
             centerShifts: foveation_params.center_shifts,
             edgeRatio: foveation_params.edge_ratio,
         },
-        m_enableColorCorrection: enable_color_correction,
-        m_brightness: brightness,
-        m_contrast: contrast,
-        m_saturation: saturation,
-        m_gamma: gamma,
-        m_sharpening: sharpening,
-        m_red: red,
-        m_green: green,
-        m_blue: blue,
-        m_codec: codec,
-        m_h264Profile: h264_profile,
-        m_use10bitEncoder: use_10bit_encoder,
-        m_encodingGamma: encoding_gamma,
-        m_enableHdr: enable_hdr,
-        m_decoderMaxLevel: decoder_limits.map_or(0, |l| l.max_level),
-        m_decoderHighTier: decoder_limits.is_some_and(|l| l.high_tier),
-        m_decoderMaxBitrate: decoder_limits.map_or(0, |l| l.max_bitrate_bps),
-        m_forceHdrSrgbCorrection: hdr.force_hdr_srgb_correction,
-        m_clampHdrExtendedRange: hdr.clamp_hdr_extended_range,
-        m_enableAmfPreAnalysis: amf.enable_pre_analysis,
-        m_enableVbaq: video.encoder_config.enable_vbaq,
-        m_enableAmfHmqb: amf.enable_hmqb,
-        m_useAmfPreproc: amf.use_preproc,
-        m_amfPreProcSigma: amf.preproc_sigma,
-        m_amfPreProcTor: amf.preproc_tor,
-        m_amf: ffi_amf_settings(amf),
-        m_encoderQualityPreset: video.encoder_config.quality_preset as u32,
-        m_amdBitrateCorruptionFix: video.bitrate.image_corruption_fix,
-        m_nvencQualityPreset: nvenc.quality_preset as u32,
-        m_rateControlMode: video.encoder_config.rate_control_mode as u32,
-        m_fillerData: video.encoder_config.filler_data,
-        m_entropyCoding: video.encoder_config.entropy_coding as u32,
-        m_forceSwEncoding: video.encoder_config.software.force_software_encoding,
-        m_swThreadCount: video.encoder_config.software.thread_count,
-        m_pyrowaveChroma: video.encoder_config.pyrowave_chroma as u32,
-        // The foveal inset is not built here.
-        m_fovealInsetSize: 0,
-        m_fovealInsetBitrateMbps: 0,
-        m_nvencTuningPreset: nvenc.tuning_preset as u32,
-        m_nvencMultiPass: nvenc.multi_pass as u32,
-        m_nvencAdaptiveQuantizationMode: nvenc.adaptive_quantization_mode as u32,
-        m_nvencLowDelayKeyFrameScale: nvenc.low_delay_key_frame_scale,
-        m_nvencRefreshRate: nvenc.refresh_rate,
-        m_nvencEnableIntraRefresh: nvenc.enable_intra_refresh,
-        m_nvencIntraRefreshPeriod: nvenc.intra_refresh_period,
-        m_nvencIntraRefreshCount: nvenc.intra_refresh_count,
-        m_nvencMaxNumRefFrames: nvenc.max_num_ref_frames,
-        m_nvencGopLength: nvenc.gop_length,
-        m_nvencPFrameStrategy: nvenc.p_frame_strategy,
-        m_nvencRateControlMode: nvenc.rate_control_mode,
-        m_nvencRcBufferSize: nvenc.rc_buffer_size,
-        m_nvencRcInitialDelay: nvenc.rc_initial_delay,
-        m_nvencRcMaxBitrate: nvenc.rc_max_bitrate,
-        m_nvencRcAverageBitrate: nvenc.rc_average_bitrate,
-        m_nvencEnableWeightedPrediction: nvenc.enable_weighted_prediction,
-        m_minimumIdrIntervalMs: settings.connection.minimum_idr_interval_ms,
         m_enableViveTrackerProxy: settings.headset.enable_vive_tracker_proxy,
         m_trackingRefOnly: settings.headset.tracking_ref_only,
         m_enableControllers: controllers_enabled,
@@ -301,6 +338,14 @@ pub fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> bi
             enable_color_correction,
             &settings,
         ),
+        ..encoder_settings(
+            &video.encoder_config,
+            &video.bitrate,
+            &video.color_correction,
+            video.adapter_index,
+            settings.connection.minimum_idr_interval_ms,
+            format,
+        )
     }
 }
 
@@ -309,4 +354,46 @@ pub fn eye_size(settings: &bindings::Settings) -> (u32, u32, f32) {
     let eye_h = settings.m_renderHeight.max(1) as u32;
     let refresh = (settings.m_refreshRate as f32).max(1.0);
     (eye_w, eye_h, refresh)
+}
+
+/// One desktop stream's picture: its size in pixels and how many pictures a second it encodes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DesktopPicture {
+    pub width: u32,
+    pub height: u32,
+    pub fps: f32,
+}
+
+/// Encoder settings for one desktop stream, from the desktop settings alone. The picture is
+/// single: no second eye, no foveation, no SteamVR devices.
+pub fn make_desktop_settings(
+    desktop: &DesktopSettings,
+    app: &AppSettings,
+    config: &DesktopServerConfig,
+    picture: DesktopPicture,
+) -> bindings::Settings {
+    let settings = &desktop.picture;
+    bindings::Settings {
+        m_refreshRate: picture.fps.round().max(1.0) as i32,
+        m_renderWidth: picture.width,
+        m_renderHeight: picture.height,
+        m_recommendedTargetWidth: picture.width as i32,
+        m_recommendedTargetHeight: picture.height as i32,
+        m_streamGeneration: balvr_server_core::compute_desktop_stream_settings_hash(desktop),
+        ..encoder_settings(
+            &settings.encoder_config,
+            &settings.bitrate,
+            &settings.color_correction,
+            settings.adapter_index,
+            app.connection.minimum_idr_interval_ms,
+            PictureFormat {
+                codec: config.codec as i32,
+                h264_profile: config.h264_profile as i32,
+                use_10bit_encoder: config.use_10bit_encoder,
+                encoding_gamma: config.encoding_gamma as f64,
+                enable_hdr: config.enable_hdr,
+                decoder_limits: config.decoder_limits,
+            },
+        )
+    }
 }

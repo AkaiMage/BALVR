@@ -1,7 +1,9 @@
+mod desktop;
 mod lobby;
 mod staging;
 mod stream;
 
+pub use desktop::*;
 pub use lobby::*;
 pub use staging::FovealInset;
 pub use stream::*;

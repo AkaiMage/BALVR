@@ -327,6 +327,7 @@ pub unsafe extern "C" fn balvr_poll_event(out_event: *mut BalvrEvent, timeout_ns
             ServerCoreEvent::GameRenderLatencyFeedback(_)
             | ServerCoreEvent::SetOpenvrProperty { .. }
             | ServerCoreEvent::StreamSettingsChanged
+            | ServerCoreEvent::DesktopClientConnected(_)
             | ServerCoreEvent::DesktopPointer(_)
             | ServerCoreEvent::DesktopScroll(_)
             | ServerCoreEvent::DesktopCursor(_)

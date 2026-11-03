@@ -154,12 +154,20 @@ void CEncoder::CreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender) {
         }
     }
 
+    m_videoEncoder
+        = CreatePictureEncoder(d3dRender, encoderWidth, encoderHeight, EncodedPicture::BothEyes);
+}
+
+std::shared_ptr<VideoEncoder> CreatePictureEncoder(
+    std::shared_ptr<CD3DRender> d3dRender, uint32_t width, uint32_t height, EncodedPicture picture
+) {
+    std::shared_ptr<VideoEncoder> encoder;
     if (Settings_Instance()->m_codec == BALVR_CODEC_PYROWAVE) {
         Info("Using VideoEncoderPyrowave.\n");
-        m_videoEncoder
-            = std::make_shared<VideoEncoderPyrowave>(d3dRender, encoderWidth, encoderHeight);
-        m_videoEncoder->Initialize();
-        return;
+        encoder = std::make_shared<VideoEncoderPyrowave>(d3dRender, width, height);
+        encoder->SetPicture(picture);
+        encoder->Initialize();
+        return encoder;
     }
 
     Exception vplException;
@@ -171,10 +179,10 @@ void CEncoder::CreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender) {
     if (Settings_Instance()->m_forceSwEncoding) {
         try {
             Debug("Try to use VideoEncoderSW.\n");
-            m_videoEncoder
-                = std::make_shared<VideoEncoderSW>(d3dRender, encoderWidth, encoderHeight);
-            m_videoEncoder->Initialize();
-            return;
+            encoder = std::make_shared<VideoEncoderSW>(d3dRender, width, height);
+            encoder->SetPicture(picture);
+            encoder->Initialize();
+            return encoder;
         } catch (Exception e) {
             swException = e;
         }
@@ -183,36 +191,38 @@ void CEncoder::CreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender) {
 
     try {
         Debug("Try to use VideoEncoderAMF.\n");
-        m_videoEncoder = std::make_shared<VideoEncoderAMF>(d3dRender, encoderWidth, encoderHeight);
-        m_videoEncoder->SetSideBySide(true);
-        m_videoEncoder->Initialize();
-        return;
+        encoder = std::make_shared<VideoEncoderAMF>(d3dRender, width, height);
+        encoder->SetPicture(picture);
+        encoder->Initialize();
+        return encoder;
     } catch (Exception e) {
         vceException = e;
     }
     try {
         Debug("Try to use VideoEncoderNVENC.\n");
-        m_videoEncoder
-            = std::make_shared<VideoEncoderNVENC>(d3dRender, encoderWidth, encoderHeight);
-        m_videoEncoder->Initialize();
-        return;
+        encoder = std::make_shared<VideoEncoderNVENC>(d3dRender, width, height);
+        encoder->SetPicture(picture);
+        encoder->Initialize();
+        return encoder;
     } catch (Exception e) {
         nvencException = e;
     }
     try {
         Debug("Try to use VideoEncoderVPL.\n");
-        m_videoEncoder = std::make_shared<VideoEncoderVPL>(d3dRender, encoderWidth, encoderHeight);
-        m_videoEncoder->Initialize();
-        return;
+        encoder = std::make_shared<VideoEncoderVPL>(d3dRender, width, height);
+        encoder->SetPicture(picture);
+        encoder->Initialize();
+        return encoder;
     } catch (Exception e) {
         vplException = e;
     }
 #ifdef BALVR_GPL
     try {
         Debug("Try to use VideoEncoderSW.\n");
-        m_videoEncoder = std::make_shared<VideoEncoderSW>(d3dRender, encoderWidth, encoderHeight);
-        m_videoEncoder->Initialize();
-        return;
+        encoder = std::make_shared<VideoEncoderSW>(d3dRender, width, height);
+        encoder->SetPicture(picture);
+        encoder->Initialize();
+        return encoder;
     } catch (Exception e) {
         swException = e;
     }

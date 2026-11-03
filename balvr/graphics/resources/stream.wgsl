@@ -58,15 +58,8 @@ struct VertexOutput {
 fn vertex_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
     var result: VertexOutput;
 
-    let corner = vec2f(f32(vertex_index & 1), f32(vertex_index >> 1));
-    result.position = pc.reprojection_transform * vec4f(corner.x - 0.5, 0.5 - corner.y, 0.0, 1.0);
-    // Blend mode stores the picture's region in ck_channel2. Chroma key uses that channel itself.
-    let crop = pc.ck_channel2;
-    result.uv = select(
-        corner,
-        vec2f(mix(crop.x, crop.z, corner.x), mix(crop.y, crop.w, corner.y)),
-        pc.passthrough_mode == 0u,
-    );
+    result.uv = vec2f(f32(vertex_index & 1), f32(vertex_index >> 1));
+    result.position = pc.reprojection_transform * vec4f(result.uv.x - 0.5, 0.5 - result.uv.y, 0.0, 1.0);
 
     return result;
 }

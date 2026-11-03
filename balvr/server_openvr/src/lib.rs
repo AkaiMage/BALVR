@@ -722,7 +722,8 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                 ServerCoreEvent::ProximityState(headset_is_worn) => unsafe {
                     SetProximityState(headset_is_worn)
                 },
-                ServerCoreEvent::DesktopPointer(_)
+                ServerCoreEvent::DesktopClientConnected(_)
+                | ServerCoreEvent::DesktopPointer(_)
                 | ServerCoreEvent::DesktopScroll(_)
                 | ServerCoreEvent::DesktopCursor(_)
                 | ServerCoreEvent::DesktopSelect(_) => {}

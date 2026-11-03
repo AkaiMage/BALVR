@@ -26,6 +26,13 @@
 
 using Microsoft::WRL::ComPtr;
 
+// Starts the first encoder that works for one picture of width x height: PyroWave when that is
+// the codec, else AMF, NVENC, then VPL (and the software encoder in GPL builds). Throws if none
+// starts.
+std::shared_ptr<VideoEncoder> CreatePictureEncoder(
+    std::shared_ptr<CD3DRender> d3dRender, uint32_t width, uint32_t height, EncodedPicture picture
+);
+
 //----------------------------------------------------------------------------
 // Blocks on reading backbuffer from gpu, so WaitForPresent can return
 // as soon as we know rendering made it this frame.  This step of the pipeline

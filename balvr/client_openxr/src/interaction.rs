@@ -10,8 +10,10 @@ use balvr_common::{
     *,
 };
 use balvr_graphics::HandData;
-use balvr_packets::{ButtonEntry, ButtonValue, ClientStreamConfig, FaceData, FaceExpressions};
-use balvr_session::{BodyTrackingBDConfig, BodyTrackingSourcesConfig, FaceTrackingSourcesConfig};
+use balvr_packets::{ButtonEntry, ButtonValue, FaceData, FaceExpressions};
+use balvr_session::{
+    BodyTrackingBDConfig, BodyTrackingSourcesConfig, FaceTrackingSourcesConfig, Settings,
+};
 use openxr as xr;
 use std::{
     collections::{HashMap, HashSet},
@@ -146,8 +148,8 @@ pub struct InteractionSourcesConfig {
 }
 
 impl InteractionSourcesConfig {
-    pub fn new(config: &ClientStreamConfig) -> Self {
-        let face_tracking = config.settings.headset.face_tracking.as_option();
+    pub fn new(settings: &Settings) -> Self {
+        let face_tracking = settings.headset.face_tracking.as_option();
         let eye_tracking_osc_override =
             face_tracking.is_some_and(|c| c.eye_tracking_osc_override.enabled());
 
@@ -156,14 +158,12 @@ impl InteractionSourcesConfig {
                 !eye_tracking_osc_override
                     || *sources == FaceTrackingSourcesConfig::PreferFullFaceTracking
             }),
-            body_tracking: config
-                .settings
+            body_tracking: settings
                 .headset
                 .body_tracking
                 .as_option()
                 .map(|c| c.sources.clone()),
-            prefers_multimodal_input: config
-                .settings
+            prefers_multimodal_input: settings
                 .headset
                 .multimodal_tracking
                 .as_option()

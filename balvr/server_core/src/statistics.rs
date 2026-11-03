@@ -163,7 +163,7 @@ impl StatisticsManager {
         }
     }
 
-    /// The second eye's picture of an already reported per-eye frame.
+    /// Another picture of an already reported frame: the second eye, or another desktop stream.
     pub fn add_frame_bytes(&mut self, target_timestamp: Duration, bytes_count: usize) {
         self.video_bytes_total += bytes_count;
         self.video_bytes_partial_sum += bytes_count;
@@ -175,6 +175,14 @@ impl StatisticsManager {
         {
             frame.video_packet_bytes += bytes_count;
         }
+    }
+
+    /// The first picture of a desktop frame is being sent. A desktop frame has no tracking sample
+    /// or compositor, so this opens its history entry and counts as its present.
+    pub fn report_desktop_frame_started(&mut self, target_timestamp: Duration) {
+        self.report_tracking_received(target_timestamp);
+        self.report_frame_present(target_timestamp, Duration::ZERO);
+        self.report_frame_composed(target_timestamp, Duration::ZERO);
     }
 
     pub fn report_throughput_stats(&mut self, stats: BitrateDirectives) {

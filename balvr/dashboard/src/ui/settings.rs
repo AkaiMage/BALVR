@@ -136,10 +136,10 @@ impl SettingsPage {
         );
         let desktop_picture = group(
             "Picture",
-            "Size, frame rate, and encoder for each desktop panel.",
+            "Layout, frame rate, and encoder for the desktop pictures.",
             IconName::Monitor,
             &[
-                PresetId::DesktopResolution,
+                PresetId::DesktopLayout,
                 PresetId::DesktopFramerate,
                 PresetId::DesktopCodec,
                 PresetId::DesktopEncoder,

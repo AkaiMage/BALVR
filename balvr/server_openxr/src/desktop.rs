@@ -1,22 +1,21 @@
-//! Headset session for a desktop capture. This process listens for the headset itself, so
-//! SteamVR does not have to be running. Each frame is the primary monitor, copied into both eyes.
-//! The client is told this is a desktop session and draws it on a panel the user can move.
+//! Headset session for desktop capture. This process listens for the headset itself, so
+//! SteamVR does not have to be running. The desktops and windows the headset's panels show are
+//! encoded into numbered desktop video streams, laid out by `DesktopSettings.picture.layout`.
 
-use crate::{encoder_ffi, settings_bridge};
-use balvr_common::{HEAD_ID, Pose, error, info, parking_lot::Mutex};
+use crate::{
+    encoder_ffi::{self, DesktopEncoder, DesktopRegion},
+    settings_bridge::{self, DesktopPicture},
+};
+use balvr_common::{error, info, parking_lot::Mutex};
 use balvr_filesystem as afs;
-use balvr_packets::{
-    DesktopSourceInfo, DesktopSources, StreamSourceId, layout_stream_sources,
-};
-use balvr_server_core::{
-    ServerCoreContext, ServerCoreEvent, ServerNegotiatedStreamingConfig, StreamerKind,
-};
-use balvr_session::CodecType;
+use balvr_packets::{DesktopSourceInfo, DesktopStreamInfo, DesktopStreams, StreamSourceId};
+use balvr_server_core::{DesktopServerConfig, ServerCoreContext, ServerCoreEvent, StreamerKind};
+use balvr_session::{AppSettings, CodecType, DesktopSettings, DesktopStreamLayout};
 use std::{
     collections::BTreeMap,
     mem,
     sync::{
-        Arc, OnceLock,
+        Arc, LazyLock, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
@@ -47,53 +46,45 @@ use windows::{
     core::{BOOL, PCWSTR},
 };
 
-struct DesktopOutput {
+/// How often the list of desktops and windows is read again.
+const CATALOG_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Longest the capture thread sleeps, so it notices a stop or a first panel soon.
+const IDLE_WAIT: Duration = Duration::from_millis(50);
+
+/// Picture edges are multiples of this. Encoders and headset decoders work in 16-pixel blocks,
+/// so an aligned picture is never padded and cropped.
+const PICTURE_ALIGN: u32 = 16;
+
+/// Capture timestamps count from here, so every picture's timestamp is later than the last.
+static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+struct DesktopVideo {
     context: Arc<ServerCoreContext>,
 }
 
-impl encoder_ffi::VideoOutput for DesktopOutput {
-    fn video(&self, frame: encoder_ffi::EncodedFrame) {
-        let timestamp = Duration::from_nanos(frame.timestamp_ns);
-        // Both eyes share the timestamp. Report the frame once, on the left eye.
-        let reports_frame = frame.is_frame_complete && frame.eye_index == 0;
-        if reports_frame {
-            self.context.report_present(timestamp, Duration::ZERO);
-        }
-        self.context.send_video_nal(
-            timestamp,
-            frame.views,
-            frame.centers,
-            frame.is_idr,
-            frame.is_frame_complete,
-            frame.eye_index,
-            frame.nal,
-        );
-        if reports_frame {
-            self.context.report_composed(timestamp, Duration::ZERO);
-        }
+impl encoder_ffi::DesktopSink for DesktopVideo {
+    fn video(
+        &self,
+        stream: u8,
+        timestamp: Duration,
+        is_idr: bool,
+        is_frame_complete: bool,
+        nal: Vec<u8>,
+    ) {
+        self.context
+            .send_desktop_video(stream, timestamp, is_idr, is_frame_complete, nal);
     }
 
-    fn config_nals(&self, codec: CodecType, nal: &[u8]) {
-        self.context.set_video_config_nals(nal.to_vec(), codec);
+    fn decoder_config(&self, stream: u8, codec: CodecType, config_nal: Vec<u8>) {
+        self.context
+            .set_desktop_decoder_config(stream, codec, config_nal);
     }
-}
-
-struct Runtime {
-    context: Arc<ServerCoreContext>,
-    /// Last negotiated client. Picture-setting changes rebuild the encoder from this.
-    config: Mutex<Option<ServerNegotiatedStreamingConfig>>,
-    capture: Arc<AtomicBool>,
-    period_ns: Arc<AtomicU64>,
-    tracking_ns: Arc<AtomicU64>,
-    head: Arc<Mutex<Pose>>,
-    capture_thread: Mutex<Option<JoinHandle<()>>>,
-    sources: Arc<Mutex<LiveSources>>,
 }
 
 /// Desktops and windows the headset can show, plus which panel is showing which one.
+#[derive(Default)]
 struct LiveSources {
-    encode_width: u32,
-    encode_height: u32,
     selected: BTreeMap<u64, StreamSourceId>,
     monitors: Vec<(StreamSourceId, RECT, u32, u32)>,
     windows: Vec<DesktopSourceInfo>,
@@ -118,17 +109,276 @@ impl LiveSources {
         sources.extend(self.windows.iter().cloned());
         sources
     }
+
+    fn source_size(&self, id: StreamSourceId) -> Option<(u32, u32)> {
+        match id {
+            StreamSourceId::Monitor(_) => self
+                .monitors
+                .iter()
+                .find(|(monitor, ..)| *monitor == id)
+                .map(|(_, _, width, height)| (*width, *height)),
+            StreamSourceId::Window(_) => self
+                .windows
+                .iter()
+                .find(|window| window.id == id)
+                .map(|window| (window.width, window.height)),
+        }
+    }
+
+    /// Each source a panel shows, once, in panel order. Before any panel picked a source this
+    /// is the first monitor. A source that is gone, such as a closed window, is left out.
+    fn shown_sources(&self) -> Vec<ShownSource> {
+        let mut ids: Vec<StreamSourceId> = self.selected.values().copied().collect();
+        if ids.is_empty() {
+            ids.extend(self.monitors.first().map(|(id, ..)| *id));
+        }
+        let mut shown: Vec<ShownSource> = Vec::with_capacity(ids.len());
+        for id in ids {
+            if shown.iter().any(|source| source.id == id) {
+                continue;
+            }
+            if let Some((width, height)) = self.source_size(id) {
+                shown.push(ShownSource { id, width, height });
+            }
+        }
+        shown
+    }
 }
 
-impl Default for LiveSources {
-    fn default() -> Self {
-        Self {
-            encode_width: 1,
-            encode_height: 1,
-            selected: BTreeMap::new(),
-            monitors: Vec::new(),
-            windows: Vec::new(),
+/// A source a panel shows, with the size it is captured at.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ShownSource {
+    id: StreamSourceId,
+    width: u32,
+    height: u32,
+}
+
+/// One desktop stream: what it shows, its picture, and how often it is encoded. Size and rate
+/// are per stream, so streams can differ in fidelity.
+#[derive(Clone, Debug, PartialEq)]
+struct PlannedStream {
+    info: DesktopStreamInfo,
+    fps: f32,
+}
+
+impl PlannedStream {
+    fn picture(&self) -> DesktopPicture {
+        DesktopPicture {
+            width: self.info.width,
+            height: self.info.height,
+            fps: self.fps,
         }
+    }
+}
+
+/// Rounds a picture edge to the nearest `PICTURE_ALIGN` multiple, at least one block.
+fn align_picture(value: u32) -> u32 {
+    (value.saturating_add(PICTURE_ALIGN / 2) / PICTURE_ALIGN * PICTURE_ALIGN).max(PICTURE_ALIGN)
+}
+
+/// A per-source picture: `long_side` along the source's longer edge, the other edge from the
+/// source's aspect.
+fn per_source_size(long_side: u32, width: u32, height: u32) -> (u32, u32) {
+    let long = align_picture(long_side);
+    let (width, height) = (f64::from(width.max(1)), f64::from(height.max(1)));
+    let short = |long_edge: f64, short_edge: f64| {
+        align_picture((f64::from(long) * short_edge / long_edge).round() as u32)
+    };
+    if width >= height {
+        (long, short(width, height))
+    } else {
+        (short(height, width), long)
+    }
+}
+
+/// Where each source sits in a shared picture of `picture_aspect` (width / height). One source
+/// fills the picture. Several sources share one row, each cell keeping that source's aspect.
+fn layout_stream_sources(
+    sources: &[(StreamSourceId, f32)],
+    picture_aspect: f32,
+) -> Vec<(StreamSourceId, [f32; 4])> {
+    let sources: Vec<(StreamSourceId, f32)> = sources
+        .iter()
+        .copied()
+        .filter(|(_, aspect)| aspect.is_finite() && *aspect > 0.05)
+        .collect();
+    if sources.is_empty() {
+        return Vec::new();
+    }
+    if sources.len() == 1 {
+        return vec![(sources[0].0, [0.0, 0.0, 1.0, 1.0])];
+    }
+    let picture_aspect = if picture_aspect.is_finite() && picture_aspect > 0.05 {
+        picture_aspect
+    } else {
+        1.0
+    };
+    let sum: f32 = sources.iter().map(|(_, aspect)| *aspect).sum();
+    if sum <= picture_aspect {
+        let mut cursor = (1.0 - sum / picture_aspect) * 0.5;
+        sources
+            .into_iter()
+            .map(|(id, aspect)| {
+                let width = aspect / picture_aspect;
+                let rect = [cursor, 0.0, cursor + width, 1.0];
+                cursor += width;
+                (id, rect)
+            })
+            .collect()
+    } else {
+        let height = picture_aspect / sum;
+        let v0 = (1.0 - height) * 0.5;
+        let v1 = v0 + height;
+        let mut cursor = 0.0;
+        sources
+            .into_iter()
+            .map(|(id, aspect)| {
+                let width = aspect / sum;
+                let rect = [cursor, v0, cursor + width, v1];
+                cursor += width;
+                (id, rect)
+            })
+            .collect()
+    }
+}
+
+/// The streams that show `shown`. `previous` is the last plan: in `PerSource` a source keeps its
+/// stream number while it stays shown, so a change on another panel leaves its encoder alone.
+fn plan_streams(
+    layout: DesktopStreamLayout,
+    shown: &[ShownSource],
+    fps: f32,
+    previous: &[PlannedStream],
+) -> Vec<PlannedStream> {
+    if shown.is_empty() {
+        return Vec::new();
+    }
+    match layout {
+        DesktopStreamLayout::Shared { width, height } => {
+            let (width, height) = (align_picture(width), align_picture(height));
+            let sources: Vec<(StreamSourceId, f32)> = shown
+                .iter()
+                .map(|source| (source.id, source.width as f32 / source.height.max(1) as f32))
+                .collect();
+            vec![PlannedStream {
+                info: DesktopStreamInfo {
+                    stream: 0,
+                    width,
+                    height,
+                    regions: layout_stream_sources(&sources, width as f32 / height as f32),
+                },
+                fps,
+            }]
+        }
+        DesktopStreamLayout::PerSource { long_side } => {
+            let previous_stream = |id: StreamSourceId| {
+                previous
+                    .iter()
+                    .find(|plan| matches!(plan.info.regions.as_slice(), [(only, _)] if *only == id))
+                    .map(|plan| plan.info.stream)
+            };
+            let kept: Vec<Option<u8>> = shown
+                .iter()
+                .map(|source| previous_stream(source.id))
+                .collect();
+            let mut used: Vec<u8> = kept.iter().flatten().copied().collect();
+            shown
+                .iter()
+                .zip(kept)
+                .filter_map(|(source, kept)| {
+                    let stream = match kept {
+                        Some(stream) => stream,
+                        None => {
+                            let free = (0..=u8::MAX).find(|stream| !used.contains(stream))?;
+                            used.push(free);
+                            free
+                        }
+                    };
+                    let (width, height) = per_source_size(long_side, source.width, source.height);
+                    Some(PlannedStream {
+                        info: DesktopStreamInfo {
+                            stream,
+                            width,
+                            height,
+                            regions: vec![(source.id, [0.0, 0.0, 1.0, 1.0])],
+                        },
+                        fps,
+                    })
+                })
+                .collect()
+        }
+    }
+}
+
+/// Splits `total_bps` across the streams by their share of encoded pixels per second.
+fn split_bitrate<'a>(
+    total_bps: u64,
+    streams: impl Iterator<Item = &'a PlannedStream> + Clone,
+) -> impl Iterator<Item = (&'a PlannedStream, u64)> {
+    fn pixel_rate(plan: &PlannedStream) -> f64 {
+        f64::from(plan.info.width) * f64::from(plan.info.height) * f64::from(plan.fps.max(1.0))
+    }
+    let total_rate: f64 = streams.clone().map(pixel_rate).sum();
+    streams
+        .filter(move |_| total_rate > 0.0)
+        .map(move |plan| {
+            let share = pixel_rate(plan) / total_rate;
+            (plan, (total_bps as f64 * share) as u64)
+        })
+}
+
+/// What the capture thread encodes for. A change bumps `generation`, and every encoder is
+/// rebuilt from it.
+#[derive(Clone)]
+struct EncodeConfig {
+    server: DesktopServerConfig,
+    settings: DesktopSettings,
+    app: AppSettings,
+}
+
+struct CaptureShared {
+    running: AtomicBool,
+    config: Mutex<EncodeConfig>,
+    generation: AtomicU64,
+    idr: AtomicBool,
+}
+
+struct Capture {
+    shared: Arc<CaptureShared>,
+    thread: JoinHandle<()>,
+}
+
+impl Capture {
+    fn start(
+        context: Arc<ServerCoreContext>,
+        sources: Arc<Mutex<LiveSources>>,
+        config: EncodeConfig,
+    ) -> Self {
+        let shared = Arc::new(CaptureShared {
+            running: AtomicBool::new(true),
+            config: Mutex::new(config),
+            generation: AtomicU64::new(0),
+            idr: AtomicBool::new(false),
+        });
+        let thread = thread::spawn({
+            let shared = Arc::clone(&shared);
+            move || capture_thread(&context, &sources, &shared)
+        });
+        Self { shared, thread }
+    }
+
+    fn update(&self, change: impl FnOnce(&mut EncodeConfig)) {
+        change(&mut self.shared.config.lock());
+        self.shared.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn request_idr(&self) {
+        self.shared.idr.store(true, Ordering::Release);
+    }
+
+    fn stop(self) {
+        self.shared.running.store(false, Ordering::Release);
+        self.thread.join().ok();
     }
 }
 
@@ -143,7 +393,7 @@ pub fn run() {
     let layout = afs::filesystem_layout_from_dashboard_exe(&exe)
         .unwrap_or_else(|| afs::Layout::new(exe.parent().unwrap_or(std::path::Path::new("."))));
     balvr_server_core::initialize_environment(layout.clone());
-    let log_to_disk = balvr_server_core::settings().extra.logging.log_to_disk;
+    let log_to_disk = balvr_server_core::app_settings().extra.logging.log_to_disk;
     balvr_server_core::init_logging(
         log_to_disk.then(|| layout.session_log()),
         Some(layout.crash_log()),
@@ -152,18 +402,10 @@ pub fn run() {
         &layout.session().to_string_lossy(),
         &layout.openvr_driver_root_dir.to_string_lossy(),
     );
-    // The encoder stretches this monitor into the square eye texture. The client sizes the panel
-    // from this ratio so the picture is not stretched.
-    if let Some((width, height)) = primary_output_size() {
-        info!("Desktop capture is {width}x{height}");
-        balvr_server_core::set_desktop_frame_size(width, height);
-    } else {
-        error!("Could not read the desktop size; the panel will use the encode aspect");
-    }
 
     let (context, events) = ServerCoreContext::new();
     let context = Arc::new(context);
-    encoder_ffi::set_video_output(Some(Arc::new(DesktopOutput {
+    encoder_ffi::set_desktop_sink(Some(Arc::new(DesktopVideo {
         context: Arc::clone(&context),
     })));
     context.start_connection();
@@ -171,16 +413,8 @@ pub fn run() {
 
     let mut mouse = MouseHold::default();
     let mut wheel = Wheel::default();
-    let runtime = Runtime {
-        context,
-        config: Mutex::new(None),
-        capture: Arc::new(AtomicBool::new(false)),
-        period_ns: Arc::new(AtomicU64::new(16_666_667)),
-        tracking_ns: Arc::new(AtomicU64::new(0)),
-        head: Arc::new(Mutex::new(Pose::IDENTITY)),
-        capture_thread: Mutex::new(None),
-        sources: Arc::new(Mutex::new(LiveSources::default())),
-    };
+    let sources = Arc::new(Mutex::new(LiveSources::default()));
+    let mut capture: Option<Capture> = None;
 
     loop {
         let event = match events.recv_timeout(Duration::from_millis(50)) {
@@ -189,70 +423,62 @@ pub fn run() {
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         };
         match event {
-            ServerCoreEvent::ClientConnected(config) => {
+            ServerCoreEvent::DesktopClientConnected(server) => {
                 info!(
-                    "Desktop client connected, {}x{} @ {} Hz",
-                    config.transcoding_view_resolution.x,
-                    config.transcoding_view_resolution.y,
-                    config.refresh_rate
+                    "Desktop client connected, {:?} @ {} Hz",
+                    server.codec, server.refresh_rate
                 );
-                start_capture(&runtime, config);
+                if let Some(capture) = capture.take() {
+                    capture.stop();
+                }
+                capture = Some(Capture::start(
+                    Arc::clone(&context),
+                    Arc::clone(&sources),
+                    EncodeConfig {
+                        server,
+                        settings: balvr_server_core::desktop_settings(),
+                        app: balvr_server_core::app_settings(),
+                    },
+                ));
             }
             ServerCoreEvent::ClientDisconnected => {
-                mouse.release(&runtime.sources.lock());
-                stop_capture(&runtime);
-                *runtime.config.lock() = None;
-                runtime.sources.lock().selected.clear();
-            }
-            ServerCoreEvent::RequestIDR => encoder_ffi::request_idr(),
-            ServerCoreEvent::LocalViewParams(params) => {
-                *encoder_ffi::LOCAL_VIEW_PARAMS.write() = params;
-            }
-            ServerCoreEvent::Tracking { poll_timestamp } => {
-                if let Some(motion) = runtime.context.get_device_motion(*HEAD_ID, poll_timestamp) {
-                    *runtime.head.lock() = motion.pose;
+                mouse.release(&sources.lock());
+                if let Some(capture) = capture.take() {
+                    capture.stop();
                 }
-                runtime.tracking_ns.store(
-                    u64::try_from(poll_timestamp.as_nanos()).unwrap_or(0),
-                    Ordering::Relaxed,
-                );
+                sources.lock().selected.clear();
+            }
+            ServerCoreEvent::RequestIDR => {
+                if let Some(capture) = &capture {
+                    capture.request_idr();
+                }
             }
             ServerCoreEvent::RefreshRateChanged(refresh_hz) => {
-                let config = {
-                    let mut config = runtime.config.lock();
-                    let Some(config) = config.as_mut() else {
-                        continue;
-                    };
-                    config.refresh_rate = refresh_hz;
-                    config.clone()
-                };
-                start_capture(&runtime, config);
+                if let Some(capture) = &capture {
+                    capture.update(|config| config.server.refresh_rate = refresh_hz);
+                }
             }
             ServerCoreEvent::StreamSettingsChanged => {
-                let Some(config) = runtime.config.lock().clone() else {
-                    continue;
-                };
-                start_capture(&runtime, config);
+                if let Some(capture) = &capture {
+                    capture.update(|config| {
+                        config.settings = balvr_server_core::desktop_settings();
+                        config.app = balvr_server_core::app_settings();
+                    });
+                }
             }
-            ServerCoreEvent::DesktopPointer(pointer) => {
-                mouse.apply(&runtime.sources.lock(), pointer)
-            }
+            ServerCoreEvent::DesktopPointer(pointer) => mouse.apply(&sources.lock(), pointer),
             ServerCoreEvent::DesktopScroll(scroll) => {
-                wheel.apply(&runtime.sources.lock(), &mut mouse, scroll)
+                wheel.apply(&sources.lock(), &mut mouse, scroll)
             }
-            ServerCoreEvent::DesktopCursor(cursor) => mouse.track(&runtime.sources.lock(), cursor),
+            ServerCoreEvent::DesktopCursor(cursor) => mouse.track(&sources.lock(), cursor),
             ServerCoreEvent::DesktopSelect(select) => {
-                runtime
-                    .sources
-                    .lock()
-                    .selected
-                    .insert(select.panel, select.source);
+                sources.lock().selected.insert(select.panel, select.source);
                 if let StreamSourceId::Window(hwnd) = select.source {
                     focus_window(hwnd);
                 }
             }
             ServerCoreEvent::ShutdownPending => {
-                mouse.release(&runtime.sources.lock());
+                mouse.release(&sources.lock());
                 break;
             }
             // Picture changes are applied in place. This event is how the SteamVR driver is
@@ -262,118 +488,228 @@ pub fn run() {
         }
     }
 
-    stop_capture(&runtime);
-    encoder_ffi::set_video_output(None);
+    if let Some(capture) = capture.take() {
+        capture.stop();
+    }
+    encoder_ffi::set_desktop_sink(None);
     info!("Desktop streamer stopped");
 }
 
-fn start_capture(runtime: &Runtime, config: ServerNegotiatedStreamingConfig) {
-    stop_capture(runtime);
-    *runtime.config.lock() = Some(config.clone());
-    let settings = settings_bridge::make_settings(Some(&config));
-    if encoder_ffi::start_encoder(&settings).is_none() {
-        error!("Desktop encoder failed to start");
+/// A desktop stream being encoded.
+struct LiveStream {
+    plan: PlannedStream,
+    encoder: DesktopEncoder,
+    next_due: Instant,
+}
+
+/// Owns the capture device and every stream's encoder, so all D3D11 work stays on this thread.
+fn capture_thread(
+    context: &ServerCoreContext,
+    sources: &Mutex<LiveSources>,
+    shared: &CaptureShared,
+) {
+    let adapter_index = shared.config.lock().settings.picture.adapter_index;
+    if !encoder_ffi::init_desktop_device(adapter_index) {
+        error!("Desktop capture device did not start");
         return;
     }
-    encoder_ffi::request_idr();
-    {
-        let mut sources = runtime.sources.lock();
-        sources.encode_width = config.transcoding_view_resolution.x.max(1);
-        sources.encode_height = config.transcoding_view_resolution.y.max(1);
-    }
-    let hz = config.refresh_rate.max(1.0);
-    runtime
-        .period_ns
-        .store((1_000_000_000.0 / f64::from(hz)) as u64, Ordering::Relaxed);
-    runtime.capture.store(true, Ordering::SeqCst);
-
-    let capture = Arc::clone(&runtime.capture);
-    let period_ns = Arc::clone(&runtime.period_ns);
-    let tracking_ns = Arc::clone(&runtime.tracking_ns);
-    let head = Arc::clone(&runtime.head);
-    let sources = Arc::clone(&runtime.sources);
-    let context = Arc::clone(&runtime.context);
-    *runtime.capture_thread.lock() = Some(thread::spawn(move || {
-        capture_loop(capture, period_ns, tracking_ns, head, sources, context);
-    }));
+    capture_loop(context, sources, shared);
+    encoder_ffi::shutdown_desktop();
 }
 
-fn capture_loop(
-    capture: Arc<AtomicBool>,
-    period_ns: Arc<AtomicU64>,
-    tracking_ns: Arc<AtomicU64>,
-    head: Arc<Mutex<Pose>>,
-    sources: Arc<Mutex<LiveSources>>,
-    context: Arc<ServerCoreContext>,
-) {
-    let mut last_ts = 0u64;
+fn capture_loop(context: &ServerCoreContext, sources: &Mutex<LiveSources>, shared: &CaptureShared) {
+    let mut config = shared.config.lock().clone();
+    let mut generation = shared.generation.load(Ordering::Acquire);
+    // Last plan applied. A stream whose encoder did not start stays planned, so it is not
+    // retried every frame; it is tried again when the plan changes.
+    let mut applied: Vec<PlannedStream> = Vec::new();
+    let mut streams: Vec<LiveStream> = Vec::new();
+    let mut published: Option<DesktopStreams> = None;
+    let mut catalog: Vec<DesktopSourceInfo> = Vec::new();
+    let mut last_catalog: Option<Instant> = None;
+    let mut last_timestamp_ns = 0u64;
     let mut logged_failure = false;
-    let mut last_catalog = Instant::now() - Duration::from_secs(1);
-    let mut published: Option<DesktopSources> = None;
-    while capture.load(Ordering::SeqCst) {
-        let started = Instant::now();
-        let period = Duration::from_nanos(period_ns.load(Ordering::Relaxed).max(1_000_000));
-        if last_catalog.elapsed() >= Duration::from_millis(500) {
-            let packet = {
-                let mut sources = sources.lock();
+    let mut due: Vec<usize> = Vec::new();
+    let mut regions: Vec<DesktopRegion> = Vec::new();
+
+    while shared.running.load(Ordering::Acquire) {
+        let now_generation = shared.generation.load(Ordering::Acquire);
+        if now_generation != generation {
+            generation = now_generation;
+            config = shared.config.lock().clone();
+            // Drop the old encoders before the new ones take hardware sessions.
+            streams.clear();
+            applied.clear();
+        }
+
+        let shown = {
+            let mut sources = sources.lock();
+            if last_catalog.is_none_or(|at| at.elapsed() >= CATALOG_INTERVAL) {
                 refresh_sources(&mut sources);
-                let next = DesktopSources {
-                    encode_width: sources.encode_width,
-                    encode_height: sources.encode_height,
-                    sources: sources.catalog(),
-                };
-                if !next.sources.is_empty() && published.as_ref() != Some(&next) {
-                    published = Some(next.clone());
-                    Some(next)
-                } else {
-                    None
-                }
-            };
-            if let Some(packet) = packet {
-                context.publish_desktop_sources(packet);
+                catalog = sources.catalog();
+                last_catalog = Some(Instant::now());
             }
-            last_catalog = Instant::now();
-        }
-        let tracking = tracking_ns.load(Ordering::Relaxed);
-        let mut timestamp_ns = tracking.max(1);
-        if timestamp_ns <= last_ts {
-            timestamp_ns = last_ts + 1;
-        }
-        last_ts = timestamp_ns;
-        encoder_ffi::remember_pose(timestamp_ns, *head.lock());
-        let slots = capture_slots(&sources.lock());
-        let submitted = if slots.is_empty() {
-            encoder_ffi::submit_desktop_frame(timestamp_ns)
-        } else {
-            encoder_ffi::submit_desktop_slots(&slots, timestamp_ns)
+            sources.shown_sources()
         };
-        if submitted {
-            logged_failure = false;
-        } else if !logged_failure {
-            error!("Desktop capture did not produce a frame");
-            logged_failure = true;
+
+        let plan = plan_streams(
+            config.settings.picture.layout,
+            &shown,
+            config.server.refresh_rate,
+            &applied,
+        );
+        if plan != applied {
+            // The headset learns each stream's picture from this, and the server drops decoder
+            // configs of unpublished streams. A new encoder can send its config while starting.
+            publish_streams(
+                context,
+                &mut published,
+                &catalog,
+                plan.iter().map(|planned| &planned.info),
+            );
+            apply_plan(&mut streams, &plan, &config);
+            applied = plan;
         }
-        let elapsed = started.elapsed();
-        if elapsed < period {
-            thread::sleep(period - elapsed);
+        // Leaves out a stream whose encoder did not start.
+        publish_streams(
+            context,
+            &mut published,
+            &catalog,
+            streams.iter().map(|stream| &stream.plan.info),
+        );
+
+        if shared.idr.swap(false, Ordering::AcqRel) {
+            for stream in &streams {
+                stream.encoder.request_idr();
+            }
+        }
+
+        let total_bps = context.desktop_bitrate_bps();
+        if total_bps > 0 {
+            for (plan, bitrate_bps) in split_bitrate(total_bps, streams.iter().map(|s| &s.plan)) {
+                encoder_ffi::set_desktop_stream_rate(plan.info.stream, bitrate_bps, plan.fps);
+            }
+        }
+
+        let now = Instant::now();
+        due.clear();
+        due.extend((0..streams.len()).filter(|&index| streams[index].next_due <= now));
+        if !due.is_empty() {
+            let mut timestamp_ns = u64::try_from(EPOCH.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            if timestamp_ns <= last_timestamp_ns {
+                timestamp_ns = last_timestamp_ns + 1;
+            }
+            last_timestamp_ns = timestamp_ns;
+
+            let encoders: Vec<&DesktopEncoder> =
+                due.iter().map(|&index| &streams[index].encoder).collect();
+            regions.clear();
+            for (slot, &index) in due.iter().enumerate() {
+                regions.extend(stream_regions(slot as u32, &streams[index].plan.info));
+            }
+            if encoder_ffi::encode_desktop_frame(&encoders, &regions, timestamp_ns) {
+                logged_failure = false;
+            } else if !logged_failure {
+                error!("Desktop capture did not produce every picture");
+                logged_failure = true;
+            }
+            for &index in &due {
+                let stream = &mut streams[index];
+                let period = Duration::from_secs_f32(1.0 / stream.plan.fps.max(1.0));
+                stream.next_due = (stream.next_due + period).max(now);
+            }
+        }
+
+        let wake = streams
+            .iter()
+            .map(|stream| stream.next_due)
+            .min()
+            .unwrap_or_else(|| Instant::now() + IDLE_WAIT);
+        let sleep = wake.saturating_duration_since(Instant::now()).min(IDLE_WAIT);
+        if !sleep.is_zero() {
+            thread::sleep(sleep);
         }
     }
 }
 
-fn stop_capture(runtime: &Runtime) {
-    runtime.capture.store(false, Ordering::SeqCst);
-    if let Some(handle) = runtime.capture_thread.lock().take() {
-        handle.join().ok();
+/// Publishes the catalog and `streams` when they differ from what the headset has.
+fn publish_streams<'a>(
+    context: &ServerCoreContext,
+    published: &mut Option<DesktopStreams>,
+    catalog: &[DesktopSourceInfo],
+    streams: impl Iterator<Item = &'a DesktopStreamInfo> + Clone,
+) {
+    if catalog.is_empty()
+        || published.as_ref().is_some_and(|published| {
+            published.sources == catalog && published.streams.iter().eq(streams.clone())
+        })
+    {
+        return;
     }
-    encoder_ffi::stop_encoder();
+    let next = DesktopStreams {
+        sources: catalog.to_vec(),
+        streams: streams.cloned().collect(),
+    };
+    context.publish_desktop_streams(next.clone());
+    *published = Some(next);
 }
 
-fn primary_output_size() -> Option<(u32, u32)> {
-    let rect = primary_output_rect()?;
-    Some((
-        (rect.right - rect.left) as u32,
-        (rect.bottom - rect.top) as u32,
-    ))
+/// Keeps the encoder of every stream whose picture is unchanged and builds the rest. Encoders
+/// that go away are dropped first, so their hardware sessions are free for the new ones.
+fn apply_plan(streams: &mut Vec<LiveStream>, plan: &[PlannedStream], config: &EncodeConfig) {
+    let mut kept: Vec<LiveStream> = mem::take(streams)
+        .into_iter()
+        .filter(|stream| {
+            plan.iter().any(|planned| {
+                planned.info.stream == stream.plan.info.stream
+                    && planned.picture() == stream.plan.picture()
+            })
+        })
+        .collect();
+    for planned in plan {
+        if let Some(index) = kept
+            .iter()
+            .position(|stream| stream.plan.info.stream == planned.info.stream)
+        {
+            let mut stream = kept.swap_remove(index);
+            stream.plan = planned.clone();
+            streams.push(stream);
+            continue;
+        }
+        let settings = settings_bridge::make_desktop_settings(
+            &config.settings,
+            &config.app,
+            &config.server,
+            planned.picture(),
+        );
+        match DesktopEncoder::new(&settings, planned.info.stream) {
+            Some(encoder) => streams.push(LiveStream {
+                plan: planned.clone(),
+                encoder,
+                next_due: Instant::now(),
+            }),
+            None => error!(
+                "Desktop stream {} ({}x{}) has no encoder",
+                planned.info.stream, planned.info.width, planned.info.height
+            ),
+        }
+    }
+}
+
+/// The regions of one stream's picture, for the encoder at `encoder` in this frame's list.
+fn stream_regions(
+    encoder: u32,
+    info: &DesktopStreamInfo,
+) -> impl Iterator<Item = DesktopRegion> + '_ {
+    info.regions.iter().map(move |(source, picture)| {
+        let (kind, id) = source_capture(*source);
+        DesktopRegion {
+            encoder,
+            kind,
+            id,
+            picture: *picture,
+        }
+    })
 }
 
 fn primary_output_rect() -> Option<RECT> {
@@ -597,12 +933,12 @@ fn screen_rect(sources: &LiveSources, source: StreamSourceId) -> Option<RECT> {
     }
 }
 
-/// kind, monitor index, native id, and the region of that source's own texture.
-/// A window is captured on its own, so two windows stacked on the desktop stay distinct.
-fn source_capture(source: StreamSourceId) -> (u32, u32, u64, [f32; 4]) {
+/// Capture kind and native id. A window is captured on its own, so two windows stacked on the
+/// desktop stay distinct and its picture is the whole capture.
+fn source_capture(source: StreamSourceId) -> (u32, u64) {
     match source {
-        StreamSourceId::Monitor(index) => (0, index, index as u64, [0.0, 0.0, 1.0, 1.0]),
-        StreamSourceId::Window(hwnd) => (1, 0, hwnd, [0.0, 0.0, 1.0, 1.0]),
+        StreamSourceId::Monitor(index) => (encoder_ffi::DESKTOP_MONITOR, u64::from(index)),
+        StreamSourceId::Window(hwnd) => (encoder_ffi::DESKTOP_WINDOW, hwnd),
     }
 }
 
@@ -677,64 +1013,6 @@ fn refresh_sources(sources: &mut LiveSources) {
         ));
     }
     sources.windows = enumerate_windows();
-}
-
-fn capture_slots(sources: &LiveSources) -> Vec<encoder_ffi::DesktopSlot> {
-    let default_source = sources
-        .monitors
-        .first()
-        .map(|(id, _, _, _)| *id)
-        .unwrap_or(StreamSourceId::Monitor(0));
-    let panels: Vec<(u64, StreamSourceId)> = if sources.selected.is_empty() {
-        vec![(0, default_source)]
-    } else {
-        sources
-            .selected
-            .iter()
-            .map(|(panel, source)| (*panel, *source))
-            .collect()
-    };
-    let catalog = sources.catalog();
-    let mut unique = Vec::new();
-    for (_, source) in panels {
-        if unique.iter().any(|(id, _)| *id == source) {
-            continue;
-        }
-        let aspect = catalog
-            .iter()
-            .find(|info| info.id == source)
-            .map(|info| info.width as f32 / info.height.max(1) as f32)
-            .filter(|aspect| aspect.is_finite() && *aspect > 0.05)
-            .unwrap_or(16.0 / 9.0);
-        unique.push((source, aspect));
-    }
-    if unique.is_empty() {
-        unique.push((default_source, 16.0 / 9.0));
-    }
-    let encode_aspect = if sources.encode_height == 0 {
-        1.0
-    } else {
-        sources.encode_width as f32 / sources.encode_height as f32
-    };
-    layout_stream_sources(&unique, encode_aspect)
-        .into_iter()
-        .map(|(id, uv)| {
-            let (kind, monitor, native_id, crop) = source_capture(id);
-            encoder_ffi::DesktopSlot {
-                kind,
-                monitor,
-                id: native_id,
-                u0: uv[0],
-                v0: uv[1],
-                u1: uv[2],
-                v1: uv[3],
-                s0: crop[0],
-                t0: crop[1],
-                s1: crop[2],
-                t1: crop[3],
-            }
-        })
-        .collect()
 }
 
 struct EnumCtx {
@@ -822,5 +1100,166 @@ fn single_instance() -> bool {
             }
             Err(_) => true,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shown(id: StreamSourceId, width: u32, height: u32) -> ShownSource {
+        ShownSource { id, width, height }
+    }
+
+    #[test]
+    fn one_source_fills_the_frame_and_two_keep_their_aspect() {
+        let monitor = StreamSourceId::Monitor(0);
+        let window = StreamSourceId::Window(7);
+        let alone = layout_stream_sources(&[(monitor, 16.0 / 9.0)], 1.0);
+        assert_eq!(alone, vec![(monitor, [0.0, 0.0, 1.0, 1.0])]);
+
+        let shared = layout_stream_sources(&[(monitor, 2.0), (window, 1.0)], 1.0);
+        assert_eq!(shared.len(), 2);
+        let picture_aspect = 1.0;
+        for (id, rect) in &shared {
+            let aspect = id_aspect(*id);
+            let cell = ((rect[2] - rect[0]) / (rect[3] - rect[1])) * picture_aspect;
+            assert!((cell - aspect).abs() < 1e-4, "{id:?} {rect:?} {cell}");
+        }
+        assert!(shared[0].1[0] < shared[1].1[0]);
+    }
+
+    fn id_aspect(id: StreamSourceId) -> f32 {
+        match id {
+            StreamSourceId::Monitor(_) => 2.0,
+            StreamSourceId::Window(_) => 1.0,
+        }
+    }
+
+    #[test]
+    fn shared_layout_packs_sources_in_the_real_picture_aspect() {
+        let monitor = StreamSourceId::Monitor(0);
+        let window = StreamSourceId::Window(7);
+        let plan = plan_streams(
+            DesktopStreamLayout::Shared {
+                width: 2560,
+                height: 1440,
+            },
+            &[shown(monitor, 2560, 1440), shown(window, 800, 600)],
+            90.0,
+            &[],
+        );
+        assert_eq!(plan.len(), 1);
+        let info = &plan[0].info;
+        assert_eq!((info.stream, info.width, info.height), (0, 2560, 1440));
+        assert_eq!(plan[0].fps, 90.0);
+        assert_eq!(info.regions.len(), 2);
+        for ((id, rect), aspect) in info.regions.iter().zip([16.0 / 9.0, 4.0 / 3.0]) {
+            let cell_width = (rect[2] - rect[0]) * info.width as f32;
+            let cell_height = (rect[3] - rect[1]) * info.height as f32;
+            assert!((cell_width / cell_height - aspect).abs() < 1e-3, "{id:?} {rect:?}");
+        }
+    }
+
+    #[test]
+    fn per_source_size_follows_the_source_aspect_in_aligned_edges() {
+        assert_eq!(per_source_size(1920, 2560, 1440), (1920, 1088));
+        assert_eq!(per_source_size(1920, 1080, 1920), (1088, 1920));
+        assert_eq!(per_source_size(1920, 800, 600), (1920, 1440));
+        assert_eq!(per_source_size(1920, 1920, 1920), (1920, 1920));
+        // A sliver keeps at least one block.
+        assert_eq!(per_source_size(1920, 10_000, 10), (1920, PICTURE_ALIGN));
+        // The long side is aligned too.
+        assert_eq!(per_source_size(1000, 1000, 500), (1008, 512));
+        for (width, height) in [(1366, 768), (1280, 1024), (333, 777)] {
+            let (encoded_width, encoded_height) = per_source_size(2048, width, height);
+            assert_eq!(encoded_width % PICTURE_ALIGN, 0);
+            assert_eq!(encoded_height % PICTURE_ALIGN, 0);
+            assert_eq!(encoded_width.max(encoded_height), 2048);
+            let aspect = width as f32 / height as f32;
+            let encoded = encoded_width as f32 / encoded_height as f32;
+            // Rounding moves the short edge by at most half a block, plus the pixel rounding.
+            let short = encoded_width.min(encoded_height) as f32;
+            let slack = (PICTURE_ALIGN as f32 / 2.0 + 1.0) / short;
+            assert!((encoded / aspect - 1.0).abs() <= slack, "{width}x{height}");
+        }
+    }
+
+    #[test]
+    fn per_source_streams_keep_their_numbers_while_shown() {
+        let monitor = StreamSourceId::Monitor(0);
+        let landscape = StreamSourceId::Window(7);
+        let portrait = StreamSourceId::Window(9);
+        let layout = DesktopStreamLayout::PerSource { long_side: 1920 };
+
+        let first = plan_streams(
+            layout,
+            &[shown(monitor, 2560, 1440), shown(landscape, 800, 600)],
+            72.0,
+            &[],
+        );
+        let streams: Vec<(u8, u32, u32)> = first
+            .iter()
+            .map(|plan| (plan.info.stream, plan.info.width, plan.info.height))
+            .collect();
+        assert_eq!(streams, vec![(0, 1920, 1088), (1, 1920, 1440)]);
+        assert!(first.iter().all(|plan| plan.fps == 72.0));
+        assert_eq!(first[1].info.regions, vec![(landscape, [0.0, 0.0, 1.0, 1.0])]);
+
+        let second = plan_streams(
+            layout,
+            &[shown(landscape, 800, 600), shown(portrait, 600, 800)],
+            72.0,
+            &first,
+        );
+        let streams: Vec<(u8, u32, u32)> = second
+            .iter()
+            .map(|plan| (plan.info.stream, plan.info.width, plan.info.height))
+            .collect();
+        // The window that stayed keeps stream 1 and its picture; the new one takes the free 0.
+        assert_eq!(streams, vec![(1, 1920, 1440), (0, 1440, 1920)]);
+        assert_eq!(second[0], first[1]);
+    }
+
+    #[test]
+    fn nothing_shown_plans_no_stream() {
+        for layout in [
+            DesktopStreamLayout::Shared {
+                width: 1920,
+                height: 1080,
+            },
+            DesktopStreamLayout::PerSource { long_side: 1920 },
+        ] {
+            assert!(plan_streams(layout, &[], 90.0, &[]).is_empty());
+        }
+    }
+
+    #[test]
+    fn bitrate_is_split_by_pixel_rate() {
+        let plan = |stream: u8, width: u32, height: u32, fps: f32| PlannedStream {
+            info: DesktopStreamInfo {
+                stream,
+                width,
+                height,
+                regions: Vec::new(),
+            },
+            fps,
+        };
+        let plans = [
+            plan(0, 1920, 1080, 60.0),
+            plan(3, 960, 1080, 60.0),
+            plan(5, 960, 1080, 30.0),
+        ];
+        let split: Vec<(u8, u64)> = split_bitrate(100_000_000, plans.iter())
+            .map(|(plan, bitrate)| (plan.info.stream, bitrate))
+            .collect();
+        assert_eq!(
+            split,
+            vec![(0, 57_142_857), (3, 28_571_428), (5, 14_285_714)]
+        );
+        assert_eq!(
+            split_bitrate(100_000_000, std::iter::empty::<&PlannedStream>()).count(),
+            0
+        );
     }
 }

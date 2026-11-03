@@ -4,7 +4,7 @@ use crate::settings_bridge::bindings;
 use balvr_common::{Pose, ViewParams};
 use balvr_session::CodecType;
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     ffi::{CStr, c_char},
     sync::{Arc, LazyLock},
     time::Duration,
@@ -31,32 +31,46 @@ static EYE_TRACKED_CENTERS: LazyLock<
 
 static SHADERS_READY: std::sync::Once = std::sync::Once::new();
 
-/// One encoded picture, already matched to a head pose. The desktop streamer takes these
-/// directly. The OpenXR compositor leaves the sink unset and hands them to the SteamVR driver.
-pub struct EncodedFrame {
-    pub timestamp_ns: u64,
-    pub is_idr: bool,
-    pub is_frame_complete: bool,
-    pub eye_index: u8,
-    pub views: [ViewParams; 2],
-    pub centers: Option<[[f32; 2]; 2]>,
-    pub nal: Vec<u8>,
+/// Where desktop stream output goes. Encoders call the output callbacks on the capture thread
+/// while a desktop stream is current; VR output never reaches this.
+pub trait DesktopSink: Send + Sync {
+    fn video(
+        &self,
+        stream: u8,
+        timestamp: Duration,
+        is_idr: bool,
+        is_frame_complete: bool,
+        nal: Vec<u8>,
+    );
+    fn decoder_config(&self, stream: u8, codec: CodecType, config_nal: Vec<u8>);
 }
 
-pub trait VideoOutput: Send + Sync {
-    fn video(&self, frame: EncodedFrame);
-    fn config_nals(&self, codec: CodecType, nal: &[u8]);
-}
-
-static VIDEO_OUTPUT: LazyLock<balvr_common::parking_lot::Mutex<Option<Arc<dyn VideoOutput>>>> =
+static DESKTOP_SINK: LazyLock<balvr_common::parking_lot::Mutex<Option<Arc<dyn DesktopSink>>>> =
     LazyLock::new(|| balvr_common::parking_lot::Mutex::new(None));
 
-pub fn set_video_output(output: Option<Arc<dyn VideoOutput>>) {
-    *VIDEO_OUTPUT.lock() = output;
+pub fn set_desktop_sink(sink: Option<Arc<dyn DesktopSink>>) {
+    *DESKTOP_SINK.lock() = sink;
 }
 
-fn video_output() -> Option<Arc<dyn VideoOutput>> {
-    VIDEO_OUTPUT.lock().clone()
+fn desktop_sink() -> Option<Arc<dyn DesktopSink>> {
+    DESKTOP_SINK.lock().clone()
+}
+
+/// Bitrate and rate one desktop stream is meant to encode at, and what its encoder was given.
+#[derive(Default)]
+struct DesktopStreamRate {
+    target: (u64, f32),
+    /// None until the stream's current encoder got anything.
+    sent: Option<(u64, f32)>,
+}
+
+static DESKTOP_RATES: LazyLock<
+    balvr_common::parking_lot::Mutex<BTreeMap<u8, DesktopStreamRate>>,
+> = LazyLock::new(|| balvr_common::parking_lot::Mutex::new(BTreeMap::new()));
+
+/// The desktop stream whose encoder is running on this thread.
+fn current_desktop_stream() -> Option<u8> {
+    u8::try_from(unsafe { balvr_desktop_current_stream() }).ok()
 }
 
 static FRAME_RENDER_VS_CSO: &[u8] =
@@ -164,14 +178,30 @@ unsafe extern "C" {
         presentation_time: u64,
         target_timestamp_ns: u64,
     ) -> bool;
-    fn balvr_desktop_submit_frame(presentation_time: u64, target_timestamp_ns: u64) -> bool;
+    fn balvr_desktop_device_init(adapter_index: u32) -> bool;
+    fn balvr_desktop_shutdown();
     fn balvr_desktop_outputs(out: *mut DesktopOutputDesc, capacity: u32) -> u32;
-    fn balvr_desktop_submit_slots(
-        slots: *const DesktopSlot,
-        count: u32,
-        presentation_time: u64,
-        target_timestamp_ns: u64,
+    fn balvr_desktop_session_create(
+        settings: *const bindings::Settings,
+        stream: u8,
+    ) -> *mut DesktopEncodeSession;
+    fn balvr_desktop_session_destroy(session: *mut DesktopEncodeSession);
+    fn balvr_desktop_session_insert_idr(session: *mut DesktopEncodeSession);
+    fn balvr_desktop_current_stream() -> i32;
+    fn balvr_desktop_current_insert_idr();
+    fn balvr_desktop_encode(
+        sessions: *const *mut DesktopEncodeSession,
+        session_count: u32,
+        regions: *const DesktopRegion,
+        region_count: u32,
+        timestamp_ns: u64,
     ) -> bool;
+}
+
+/// C++ `DesktopEncodeSession`: one desktop stream's composition pass and encoder.
+#[repr(C)]
+struct DesktopEncodeSession {
+    _private: [u8; 0],
 }
 
 #[repr(C)]
@@ -184,21 +214,22 @@ pub struct DesktopOutputDesc {
     pub bottom: i32,
 }
 
+/// One source drawn into one desktop stream's picture.
 #[repr(C)]
-#[derive(Clone, Copy)]
-pub struct DesktopSlot {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DesktopRegion {
+    /// Index of the stream's encoder in the encoders passed to `encode_desktop_frame`.
+    pub encoder: u32,
+    /// `DESKTOP_MONITOR` with `id` the output index, or `DESKTOP_WINDOW` with `id` the HWND. A
+    /// window is its own capture, so one covered by another window still shows its contents.
     pub kind: u32,
-    pub monitor: u32,
     pub id: u64,
-    pub u0: f32,
-    pub v0: f32,
-    pub u1: f32,
-    pub v1: f32,
-    pub s0: f32,
-    pub t0: f32,
-    pub s1: f32,
-    pub t1: f32,
+    /// Where the source sits in the stream's picture: [u0, v0, u1, v1], origin top left.
+    pub picture: [f32; 4],
 }
+
+pub const DESKTOP_MONITOR: u32 = 0;
+pub const DESKTOP_WINDOW: u32 = 1;
 
 pub fn desktop_outputs() -> Vec<DesktopOutputDesc> {
     let mut outputs = vec![DesktopOutputDesc::default(); 16];
@@ -207,26 +238,91 @@ pub fn desktop_outputs() -> Vec<DesktopOutputDesc> {
     outputs
 }
 
-pub fn submit_desktop_slots(slots: &[DesktopSlot], timestamp_ns: u64) -> bool {
-    if slots.is_empty() {
+/// Opens the desktop streamer's D3D11 device on `adapter_index`, or the first adapter.
+pub fn init_desktop_device(adapter_index: u32) -> bool {
+    unsafe { balvr_desktop_device_init(adapter_index) }
+}
+
+/// Drops the captures and the device. Every `DesktopEncoder` must be dropped first.
+pub fn shutdown_desktop() {
+    DESKTOP_RATES.lock().clear();
+    unsafe { balvr_desktop_shutdown() };
+}
+
+/// One desktop stream's encoder, at the picture size and rate in the settings it was built with.
+pub struct DesktopEncoder {
+    session: *mut DesktopEncodeSession,
+    stream: u8,
+}
+
+impl DesktopEncoder {
+    /// `settings` holds this stream's picture: `m_renderWidth`×`m_renderHeight` at `m_refreshRate`.
+    pub fn new(settings: &bindings::Settings, stream: u8) -> Option<Self> {
+        if !settings_layout_matches() {
+            return None;
+        }
+        // A new encoder starts at its default bitrate until it is given one.
+        DESKTOP_RATES.lock().entry(stream).or_default().sent = None;
+        let session = unsafe { balvr_desktop_session_create(settings, stream) };
+        (!session.is_null()).then_some(Self { session, stream })
+    }
+
+    pub fn stream(&self) -> u8 {
+        self.stream
+    }
+
+    pub fn request_idr(&self) {
+        unsafe { balvr_desktop_session_insert_idr(self.session) };
+    }
+}
+
+impl Drop for DesktopEncoder {
+    fn drop(&mut self) {
+        unsafe { balvr_desktop_session_destroy(self.session) };
+    }
+}
+
+/// Bitrate and rate `stream`'s encoder should run at. Each encoder is handed a change once.
+pub fn set_desktop_stream_rate(stream: u8, bitrate_bps: u64, framerate: f32) {
+    DESKTOP_RATES.lock().entry(stream).or_default().target = (bitrate_bps, framerate);
+}
+
+/// Captures the sources once, then composes and encodes every encoder's picture. Output reaches
+/// the desktop sink before this returns. False when a stream had no picture this frame.
+pub fn encode_desktop_frame(
+    encoders: &[&DesktopEncoder],
+    regions: &[DesktopRegion],
+    timestamp_ns: u64,
+) -> bool {
+    if encoders.is_empty() {
         return false;
     }
+    let sessions: Vec<*mut DesktopEncodeSession> =
+        encoders.iter().map(|encoder| encoder.session).collect();
     unsafe {
-        balvr_desktop_submit_slots(slots.as_ptr(), slots.len() as u32, timestamp_ns, timestamp_ns)
+        balvr_desktop_encode(
+            sessions.as_ptr(),
+            sessions.len() as u32,
+            regions.as_ptr(),
+            regions.len() as u32,
+            timestamp_ns,
+        )
     }
 }
 
-pub fn submit_desktop_frame(timestamp_ns: u64) -> bool {
-    unsafe { balvr_desktop_submit_frame(timestamp_ns, timestamp_ns) }
-}
-
-pub fn prepare_device(settings: &bindings::Settings) -> Option<u64> {
+fn settings_layout_matches() -> bool {
     let native = unsafe { balvr_openxr_settings_size() } as usize;
     let rust = std::mem::size_of::<bindings::Settings>();
     if native != rust {
         eprintln!(
             "BALVR OpenXR: Settings layout mismatch (C++ {native} bytes, Rust {rust} bytes); encoder disabled"
         );
+    }
+    native == rust
+}
+
+pub fn prepare_device(settings: &bindings::Settings) -> Option<u64> {
+    if !settings_layout_matches() {
         return None;
     }
     let mut luid = 0u64;
@@ -239,12 +335,7 @@ pub fn prepare_device(settings: &bindings::Settings) -> Option<u64> {
 }
 
 pub fn start_encoder(settings: &bindings::Settings) -> Option<u64> {
-    let native = unsafe { balvr_openxr_settings_size() } as usize;
-    let rust = std::mem::size_of::<bindings::Settings>();
-    if native != rust {
-        eprintln!(
-            "BALVR OpenXR: Settings layout mismatch (C++ {native} bytes, Rust {rust} bytes); encoder disabled"
-        );
+    if !settings_layout_matches() {
         return None;
     }
     let mut luid = 0u64;
@@ -266,9 +357,14 @@ pub fn request_idr() {
     unsafe { balvr_openxr_encoder_insert_idr() };
 }
 
+/// An encoder asks for a key frame: the desktop stream running on this thread, else VR.
 #[unsafe(no_mangle)]
 extern "C" fn RequestIDR() {
-    request_idr();
+    if current_desktop_stream().is_some() {
+        unsafe { balvr_desktop_current_insert_idr() };
+    } else {
+        request_idr();
+    }
 }
 
 pub fn remember_pose(timestamp_ns: u64, pose: Pose) {
@@ -343,8 +439,10 @@ extern "C" fn SetVideoConfigNals(buffer_ptr: *const u8, len: i32, codec: i32) {
         CodecType::Pyrowave => 3,
         CodecType::AV1 => 2,
     };
-    if let Some(output) = video_output() {
-        output.config_nals(codec, buffer);
+    if let Some(stream) = current_desktop_stream() {
+        if let Some(sink) = desktop_sink() {
+            sink.decoder_config(stream, codec, buffer.to_vec());
+        }
         return;
     }
     crate::session_link::config_nals(codec_id, buffer);
@@ -362,6 +460,23 @@ extern "C" fn VideoSend(
     if buffer_ptr.is_null() && len != 0 || len < 0 {
         return;
     }
+    let buffer = if len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(buffer_ptr, len as usize) }
+    };
+    if let Some(stream) = current_desktop_stream() {
+        if let Some(sink) = desktop_sink() {
+            sink.video(
+                stream,
+                Duration::from_nanos(timestamp_ns),
+                is_idr,
+                is_frame_complete,
+                buffer.to_vec(),
+            );
+        }
+        return;
+    }
     let timestamp = Duration::from_nanos(timestamp_ns);
     let queue = HEAD_POSE_QUEUE.lock();
     let head_pose = queue
@@ -369,8 +484,7 @@ extern "C" fn VideoSend(
         .find_map(|(ts, pose)| (*ts == timestamp).then_some(*pose))
         .or_else(|| queue.back().map(|(_, pose)| *pose));
     drop(queue);
-    let output = video_output();
-    let Some(head_pose) = head_pose.or(output.is_some().then_some(Pose::IDENTITY)) else {
+    let Some(head_pose) = head_pose else {
         eprintln!("BALVR OpenXR: dropping encoded frame without a pose");
         return;
     };
@@ -390,23 +504,7 @@ extern "C" fn VideoSend(
             fov: local[1].fov,
         },
     ];
-    let buffer = if len == 0 {
-        &[]
-    } else {
-        unsafe { std::slice::from_raw_parts(buffer_ptr, len as usize) }
-    };
-    if let Some(output) = output {
-        output.video(EncodedFrame {
-            timestamp_ns,
-            is_idr,
-            is_frame_complete,
-            eye_index,
-            views: global_view_params,
-            centers,
-            nal: buffer.to_vec(),
-        });
-        return;
-    }
+
     if !crate::session_link::send_video(
         timestamp_ns,
         is_idr,
@@ -514,13 +612,10 @@ fn negotiated_refresh_hz(requested: f32) -> f32 {
 
 #[unsafe(no_mangle)]
 extern "C" fn GetDynamicEncoderParams() -> bindings::FfiDynamicEncoderParams {
-    // The desktop streamer has no driver pipe. Asking it blocks for the connect timeout on
-    // every frame, so the session bitrate is used directly.
-    let queried = if video_output().is_some() {
-        None
-    } else {
-        crate::session_link::encoder_params()
-    };
+    if let Some(stream) = current_desktop_stream() {
+        return desktop_stream_params(stream);
+    }
+    let queried = crate::session_link::encoder_params();
     let resolved = queried.unwrap_or_else(|| {
         let cached = DYNAMIC_PARAMS.lock().resolved;
         if cached.0 > 0 {
@@ -546,6 +641,23 @@ extern "C" fn GetDynamicEncoderParams() -> bindings::FfiDynamicEncoderParams {
         updated: 1,
         bitrate_bps: resolved.0,
         framerate: resolved.1,
+    }
+}
+
+/// A desktop stream has one encoder, so a new target is handed out once.
+fn desktop_stream_params(stream: u8) -> bindings::FfiDynamicEncoderParams {
+    let mut rates = DESKTOP_RATES.lock();
+    let Some(rate) = rates.get_mut(&stream) else {
+        return bindings::FfiDynamicEncoderParams::default();
+    };
+    if rate.target.0 == 0 || rate.sent == Some(rate.target) {
+        return bindings::FfiDynamicEncoderParams::default();
+    }
+    rate.sent = Some(rate.target);
+    bindings::FfiDynamicEncoderParams {
+        updated: 1,
+        bitrate_bps: rate.target.0,
+        framerate: rate.target.1,
     }
 }
 

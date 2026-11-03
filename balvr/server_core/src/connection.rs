@@ -1,7 +1,8 @@
 use crate::{
-    ConnectionContext, FILESYSTEM_LAYOUT, SESSION_MANAGER, ServerCoreEvent,
-    ServerNegotiatedStreamingConfig,
+    ConnectionContext, DesktopServerConfig, FILESYSTEM_LAYOUT, SESSION_MANAGER, ServerCoreEvent,
+    ServerNegotiatedStreamingConfig, StreamerKind,
     bitrate::BitrateManager,
+    desktop,
     input_mapping::ButtonMappingManager,
     sockets::WelcomeSocket,
     statistics::StatisticsManager,
@@ -21,12 +22,14 @@ use balvr_common::{
 use balvr_events::{AdbEvent, BatteryState, ButtonEvent, EventType, StreamInfo};
 use balvr_packets::{
     AUDIO, ClientConnectionResult, ClientConnectionsAction, ClientControlPacket,
-    ClientNegotiatedStreamingConfig, ClientStatistics, HAPTICS, NegotiatedStreamingConfigExt,
-    RealTimeConfig, STATISTICS, ServerControlPacket, StreamConfigPacket, TRACKING, TrackingData,
-    VIDEO, VideoPacketHeader,
+    ClientNegotiatedStreamingConfig, ClientStatistics, DESKTOP_VIDEO, DesktopVideoPacketHeader,
+    HAPTICS, NegotiatedStream, RealTimeConfig, STATISTICS, ServerControlPacket, StreamConfigPacket,
+    TRACKING, TrackingData, VIDEO, VideoPacketHeader, VideoStreamingCapabilities,
 };
+use balvr_server_io::ServerSessionManager;
 use balvr_session::{
-    BodyTrackingSinkConfig, ClientConnectionConfig, CodecType, ControllersEmulationMode, FrameSize,
+    AudioConfig, BodyTrackingSinkConfig, ClientConnectionConfig, CodecType,
+    ControllersEmulationMode, DesktopSettings, DesktopStreamLayout, EncoderConfig, FrameSize,
     H264Profile, Settings, SocketProtocol, SteamvrHmdInitConfig,
 };
 use balvr_sockets::{
@@ -285,7 +288,7 @@ fn is_streaming(client_hostname: &str) -> bool {
 
 /// The refresh rate the client supports that is closest to `preferred`. `0` when the client
 /// reports no refresh rates at all.
-fn closest_refresh_rate(supported: &[f32], preferred: f32) -> f32 {
+pub(crate) fn closest_refresh_rate(supported: &[f32], preferred: f32) -> f32 {
     let mut best_match = 0_f32;
     let mut min_diff = f32::MAX;
     for rate in supported {
@@ -330,11 +333,13 @@ fn change_streaming_refresh_rate(
 
     // The next SteamVR launch advertises the last rate used. The rate is not part of the restart
     // hash, so this never restarts SteamVR.
-    SESSION_MANAGER
-        .write()
-        .session_mut()
-        .steamvr_hmd_init_config
-        .refresh_rate = new_rate as _;
+    if crate::streamer_kind() == StreamerKind::SteamVr {
+        SESSION_MANAGER
+            .write()
+            .session_mut()
+            .steamvr_hmd_init_config
+            .refresh_rate = new_rate as _;
+    }
 
     ctx.events_sender
         .send(ServerCoreEvent::RefreshRateChanged(new_rate))
@@ -501,84 +506,64 @@ fn hash_foveation(foveation: &FoveationHash, hasher: &mut DefaultHasher) {
     foveation.edge_ratio[1].to_bits().hash(hasher);
 }
 
+/// Encoder knobs shared by the VR and desktop stream hashes: presets, rate control, bit depth,
+/// gamma, and HDR handling.
+pub(crate) fn hash_encoder_config(enc: &EncoderConfig, h: &mut DefaultHasher) {
+    let nvenc = &enc.nvenc;
+    (enc.h264_profile as u32).hash(h);
+    (enc.rate_control_mode as u32).hash(h);
+    enc.filler_data.hash(h);
+    (enc.entropy_coding as u32).hash(h);
+    (enc.quality_preset as u32).hash(h);
+    enc.enable_vbaq.hash(h);
+    enc.use_10bit.hash(h);
+    enc.encoding_gamma.map(f32::to_bits).hash(h);
+    enc.software.force_software_encoding.hash(h);
+    enc.software.thread_count.hash(h);
+    (enc.pyrowave_chroma as u8).hash(h);
+    enc.hdr.enable.hash(h);
+    enc.hdr.force_hdr_srgb_correction.hash(h);
+    enc.hdr.clamp_hdr_extended_range.hash(h);
+    enc.amf.hash(h);
+    (nvenc.quality_preset as u32).hash(h);
+    (nvenc.tuning_preset as u32).hash(h);
+    (nvenc.multi_pass as u32).hash(h);
+    (nvenc.adaptive_quantization_mode as u32).hash(h);
+    nvenc.low_delay_key_frame_scale.hash(h);
+    nvenc.refresh_rate.hash(h);
+    nvenc.enable_intra_refresh.hash(h);
+    nvenc.intra_refresh_period.hash(h);
+    nvenc.intra_refresh_count.hash(h);
+    nvenc.max_num_ref_frames.hash(h);
+    nvenc.gop_length.hash(h);
+    nvenc.p_frame_strategy.hash(h);
+    nvenc.rate_control_mode.hash(h);
+    nvenc.rc_buffer_size.hash(h);
+    nvenc.rc_initial_delay.hash(h);
+    nvenc.rc_max_bitrate.hash(h);
+    nvenc.rc_average_bitrate.hash(h);
+    nvenc.enable_weighted_prediction.hash(h);
+}
+
 /// Encoder and picture settings. Changing these rebuilds the encoder. It does not restart SteamVR.
 pub fn compute_stream_settings_hash(settings: &Settings) -> u64 {
-    let nvenc = &settings.video.encoder_config.nvenc;
-    let amf = &settings.video.encoder_config.amf;
-    let hdr = &settings.video.encoder_config.hdr;
-    let enc = &settings.video.encoder_config;
     let foveation = foveation_hash(settings);
 
     let mut h = DefaultHasher::new();
     (settings.video.preferred_codec as u8).hash(&mut h);
-    (enc.h264_profile as u32).hash(&mut h);
-    (enc.rate_control_mode as u32).hash(&mut h);
-    enc.filler_data.hash(&mut h);
-    (enc.entropy_coding as u32).hash(&mut h);
-    (enc.quality_preset as u32).hash(&mut h);
-    enc.enable_vbaq.hash(&mut h);
-    enc.use_10bit.hash(&mut h);
-    enc.encoding_gamma.map(f32::to_bits).hash(&mut h);
-    enc.software.force_software_encoding.hash(&mut h);
-    enc.software.thread_count.hash(&mut h);
-    (enc.pyrowave_chroma as u8).hash(&mut h);
+    hash_encoder_config(&settings.video.encoder_config, &mut h);
     settings
         .video
         .foveal_chroma_inset
         .as_option()
         .map(|config| (config.size, config.bitrate_mbps))
         .hash(&mut h);
-    hdr.enable.hash(&mut h);
-    hdr.force_hdr_srgb_correction.hash(&mut h);
-    hdr.clamp_hdr_extended_range.hash(&mut h);
-    amf.hash(&mut h);
-    (nvenc.quality_preset as u32).hash(&mut h);
-    (nvenc.tuning_preset as u32).hash(&mut h);
-    (nvenc.multi_pass as u32).hash(&mut h);
-    (nvenc.adaptive_quantization_mode as u32).hash(&mut h);
-    nvenc.low_delay_key_frame_scale.hash(&mut h);
-    nvenc.refresh_rate.hash(&mut h);
-    nvenc.enable_intra_refresh.hash(&mut h);
-    nvenc.intra_refresh_period.hash(&mut h);
-    nvenc.intra_refresh_count.hash(&mut h);
-    nvenc.max_num_ref_frames.hash(&mut h);
-    nvenc.gop_length.hash(&mut h);
-    nvenc.p_frame_strategy.hash(&mut h);
-    nvenc.rate_control_mode.hash(&mut h);
-    nvenc.rc_buffer_size.hash(&mut h);
-    nvenc.rc_initial_delay.hash(&mut h);
-    nvenc.rc_max_bitrate.hash(&mut h);
-    nvenc.rc_average_bitrate.hash(&mut h);
-    nvenc.enable_weighted_prediction.hash(&mut h);
     hash_foveation(&foveation, &mut h);
     // Slider values stay out. Only the on/off switch changes the correction pass.
     settings.video.color_correction.enabled().hash(&mut h);
     settings.connection.minimum_idr_interval_ms.hash(&mut h);
     settings.video.bitrate.image_corruption_fix.hash(&mut h);
     h.finish()
-}
-
-/// Codec, foveation, HDR, and 10-bit, plus the desktop panel size and adapter. The decoder is set
-/// up for these at connect time, so a change reconnects the headset. Encoder knobs (presets, QP,
-/// GOP, rate control) stay out. A VR session does not include the panel size: that change restarts
-/// SteamVR instead.
-pub fn picture_contract_hash(settings: &Settings) -> u64 {
-    let base = compute_bitstream_contract_hash(settings);
-    if crate::streamer_kind() != crate::StreamerKind::Desktop {
-        return base;
-    }
-
-    let mut hasher = DefaultHasher::new();
-    base.hash(&mut hasher);
-    match &settings.video.transcoding_view_resolution {
-        FrameSize::Scale(scale) => scale.to_bits().hash(&mut hasher),
-        FrameSize::Absolute { width, height } => {
-            width.hash(&mut hasher);
-            height.hash(&mut hasher);
-        }
-    }
-    settings.video.adapter_index.hash(&mut hasher);
-    hasher.finish()
 }
 
 /// Codec, foveation, HDR, and 10-bit. The decoder is set up for these at connect time, so a change
@@ -1725,8 +1710,942 @@ fn connection_pipeline(
         con_bail!("Only streaming clients are supported for now");
     };
 
-    let initial_settings = session_manager_lock
-        .streaming_settings(crate::streamer_kind() == crate::StreamerKind::Desktop);
+    let kind = crate::streamer_kind();
+    let wired = client_ip.is_loopback();
+    let app = session_manager_lock.settings().app();
+    let audio = match kind {
+        StreamerKind::SteamVr => session_manager_lock.settings().audio.clone(),
+        StreamerKind::Desktop => session_manager_lock.desktop_settings().audio.clone(),
+    };
+    let game_audio_sample_rate = game_audio_sample_rate(&audio)?;
+
+    dbg_connection!("connection_pipeline: send streaming config");
+    let (negotiated, stream_config_packet) = match kind {
+        StreamerKind::SteamVr => {
+            let vr = negotiate_vr(
+                &mut session_manager_lock,
+                &streaming_caps,
+                game_audio_sample_rate,
+                wired,
+            )?;
+            if vr.restart_steamvr {
+                // SteamVR reads the new eye size from the session the next time the driver loads.
+                balvr_sockets::send_restart_signal(socket, vr.stream_config_packet)?;
+
+                crate::notify_restart_driver();
+
+                *lifecycle_state.write() = LifecycleState::ShuttingDown;
+
+                return Ok(());
+            }
+
+            (
+                Negotiated::Vr {
+                    settings: Box::new(vr.settings),
+                    config: vr.config,
+                },
+                vr.stream_config_packet,
+            )
+        }
+        StreamerKind::Desktop => {
+            let (settings, config, stream_config_packet) = negotiate_desktop(
+                &mut session_manager_lock,
+                &streaming_caps,
+                game_audio_sample_rate,
+                wired,
+            )?;
+
+            (
+                Negotiated::Desktop {
+                    settings: Box::new(settings),
+                    config,
+                },
+                stream_config_packet,
+            )
+        }
+    };
+    let fps = negotiated.refresh_rate();
+    let desktop_session = matches!(negotiated, Negotiated::Desktop { .. });
+
+    let stream_protocol = if wired {
+        SocketProtocol::Tcp
+    } else {
+        app.connection.stream_protocol
+    };
+
+    dbg_connection!("connection_pipeline: Finishing handshake");
+    let mut socket = SocketConnection::from_client_connection(
+        socket,
+        HANDSHAKE_ACTION_TIMEOUT,
+        stream_config_packet,
+        StreamSocketConfig {
+            protocol: stream_protocol,
+            port: app.connection.stream_port,
+            buffer_config: app.connection.server_buffer_config,
+            max_packet_size: app.connection.packet_size as _,
+            dscp: app.connection.dscp,
+        },
+    )?;
+
+    dbg_connection!("connection_pipeline: Handshake successful, spawning threads");
+
+    let disconnect_notif = Arc::new(Condvar::new());
+
+    let (steamvr_pipeline_frames, bitrate_history_size) = match &negotiated {
+        Negotiated::Vr { settings, .. } => (
+            if let Switch::Enabled(config) = &settings.headset.controllers {
+                config.steamvr_pipeline_frames
+            } else {
+                0.0
+            },
+            settings.video.bitrate.history_size,
+        ),
+        Negotiated::Desktop { settings, .. } => (0.0, settings.picture.bitrate.history_size),
+    };
+    *ctx.statistics_manager.write() = Some(StatisticsManager::new(
+        app.connection.statistics_history_size,
+        Duration::from_secs_f32(1.0 / fps),
+        steamvr_pipeline_frames,
+    ));
+    *ctx.bitrate_manager.lock() = BitrateManager::new(bitrate_history_size, fps);
+
+    let control_sender = Arc::new(Mutex::new(socket.request_reliable_stream()?));
+    let game_audio_sender: balvr_sockets::StreamSender<()> =
+        socket.request_unreliable_stream(AUDIO);
+
+    let mut control_receiver = socket.subscribe_to_reliable_stream()?;
+    let mut microphone_receiver: balvr_sockets::StreamReceiver<()> =
+        socket.subscribe_to_unreliable_stream(AUDIO, MAX_UNREAD_PACKETS);
+    let mut statics_receiver =
+        socket.subscribe_to_unreliable_stream::<ClientStatistics>(STATISTICS, MAX_UNREAD_PACKETS);
+
+    let video_send_thread = if desktop_session {
+        let mut video_sender =
+            socket.request_unreliable_stream::<DesktopVideoPacketHeader>(DESKTOP_VIDEO);
+        let (video_channel_sender, video_channel_receiver) =
+            std::sync::mpsc::sync_channel(app.connection.max_queued_server_video_frames);
+        ctx.desktop_video.lock().connect(video_channel_sender);
+
+        let client_hostname = client_hostname.clone();
+        thread::spawn(move || {
+            raise_video_send_priority();
+            while is_streaming(&client_hostname) {
+                match video_channel_receiver.recv_timeout(STREAMING_RECV_TIMEOUT) {
+                    Ok(packet) => {
+                        video_sender
+                            .send_header_with_payload(&packet.header, &packet.payload)
+                            .ok();
+                    }
+                    Err(RecvTimeoutError::Timeout) => (),
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+            }
+        })
+    } else {
+        let mut video_sender = socket.request_unreliable_stream(VIDEO);
+        let haptics_sender = socket.request_unreliable_stream(HAPTICS);
+        let (video_channel_sender, video_channel_receiver) =
+            std::sync::mpsc::sync_channel(app.connection.max_queued_server_video_frames);
+        *ctx.video_channel_sender.lock() = Some(video_channel_sender);
+        *ctx.haptics_sender.lock() = Some(haptics_sender);
+
+        let ctx = Arc::clone(&ctx);
+        let client_hostname = client_hostname.clone();
+        thread::spawn(move || {
+            raise_video_send_priority();
+            let mut last_sent_timestamp: Option<Duration> = None;
+            let mut write_report = VideoWriteReport::new(Instant::now());
+            while is_streaming(&client_hostname) {
+                let mut packet = match video_channel_receiver.recv_timeout(STREAMING_RECV_TIMEOUT) {
+                    Ok(packet) => packet,
+                    Err(RecvTimeoutError::Timeout) => {
+                        write_report.report_if_due(Instant::now());
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => return,
+                };
+
+                // Intra frames do not depend on each other. PyroWave marks every
+                // frame as one. If a newer intra frame is already queued, the
+                // bytes still in this queue would only delay it on the wire.
+                // Sliced frames are different: earlier slices of this timestamp may
+                // already have been sent, so only a still-whole intra packet can be skipped.
+                let mut skipped = 0u32;
+                while packet.header.is_idr
+                    && packet.header.is_frame_complete
+                    && last_sent_timestamp != Some(packet.header.timestamp)
+                {
+                    match video_channel_receiver.try_recv() {
+                        Ok(newer)
+                            if newer.header.is_idr
+                                && newer.header.timestamp != packet.header.timestamp =>
+                        {
+                            skipped += 1;
+                            packet = newer;
+                        }
+                        Ok(newer) => {
+                            let sent_timestamp = packet.header.timestamp;
+                            send_video_packet(&ctx, &mut video_sender, &mut write_report, packet);
+                            last_sent_timestamp = Some(sent_timestamp);
+                            packet = newer;
+                            break;
+                        }
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => return,
+                    }
+                }
+                if skipped > 0 {
+                    debug!("Skipped {skipped} queued intra frame(s) already replaced");
+                }
+                let sent_timestamp = packet.header.timestamp;
+                send_video_packet(&ctx, &mut video_sender, &mut write_report, packet);
+                last_sent_timestamp = Some(sent_timestamp);
+            }
+        })
+    };
+
+    // The SteamVR driver points SteamVR's audio devices at the streamed ones.
+    #[cfg(windows)]
+    let set_openvr_audio_devices = !desktop_session;
+
+    #[cfg_attr(target_os = "linux", expect(unused_variables))]
+    let game_audio_thread = if let Switch::Enabled(config) = audio.game_audio.clone() {
+        #[cfg(windows)]
+        let ctx = Arc::clone(&ctx);
+
+        let client_hostname = client_hostname.clone();
+        thread::spawn(move || {
+            #[cfg(not(target_os = "linux"))]
+            while is_streaming(&client_hostname) {
+                {
+                    let device = match balvr_audio::new_output(config.device.as_ref()) {
+                        Ok(data) => data,
+                        Err(e) => {
+                            warn!("New audio device failed: {e:?}");
+                            thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
+                            continue;
+                        }
+                    };
+
+                    #[cfg(windows)]
+                    if set_openvr_audio_devices {
+                        if let Ok(id) = balvr_audio::get_windows_device_id(&device) {
+                            let prop = balvr_session::OpenvrProperty {
+                                key:
+                                    balvr_session::OpenvrPropKey::AudioDefaultPlaybackDeviceIdString,
+                                value: id,
+                            };
+                            ctx.events_sender
+                                .send(ServerCoreEvent::SetOpenvrProperty {
+                                    device_id: *balvr_common::HEAD_ID,
+                                    prop,
+                                })
+                                .ok();
+                        } else {
+                            continue;
+                        };
+                    }
+
+                    if let Err(e) = balvr_audio::record_audio_blocking(
+                        Arc::new({
+                            let client_hostname = client_hostname.clone();
+                            move || is_streaming(&client_hostname)
+                        }),
+                        game_audio_sender.clone(),
+                        &device,
+                        2,
+                        config.mute_when_streaming,
+                    ) {
+                        error!("Audio record error: {e:?}");
+                    }
+
+                    #[cfg(windows)]
+                    if set_openvr_audio_devices
+                        && let Ok(id) = balvr_audio::new_output(None)
+                            .and_then(|d| balvr_audio::get_windows_device_id(&d))
+                    {
+                        let prop = balvr_session::OpenvrProperty {
+                            key: balvr_session::OpenvrPropKey::AudioDefaultPlaybackDeviceIdString,
+                            value: id,
+                        };
+                        ctx.events_sender
+                            .send(ServerCoreEvent::SetOpenvrProperty {
+                                device_id: *balvr_common::HEAD_ID,
+                                prop,
+                            })
+                            .ok();
+                    }
+                }
+            }
+        })
+    } else {
+        thread::spawn(|| ())
+    };
+
+    #[cfg(not(target_os = "linux"))]
+    let microphone_thread = if let Switch::Enabled(config) = audio.microphone.clone() {
+        #[allow(unused_variables)]
+        let (sink, source) = balvr_audio::new_virtual_microphone_pair(config.devices).to_con()?;
+
+        #[cfg(windows)]
+        if set_openvr_audio_devices && let Ok(id) = balvr_audio::get_windows_device_id(&source) {
+            ctx.events_sender
+                .send(ServerCoreEvent::SetOpenvrProperty {
+                    device_id: *balvr_common::HEAD_ID,
+                    prop: balvr_session::OpenvrProperty {
+                        key: balvr_session::OpenvrPropKey::AudioDefaultRecordingDeviceIdString,
+                        value: id,
+                    },
+                })
+                .ok();
+        }
+
+        let client_hostname = client_hostname.clone();
+        thread::spawn(move || {
+            balvr_common::show_err(balvr_audio::play_audio_loop(
+                {
+                    let client_hostname = client_hostname.clone();
+                    move || is_streaming(&client_hostname)
+                },
+                &sink,
+                1,
+                streaming_caps.microphone_sample_rate,
+                config.buffering,
+                &mut microphone_receiver,
+            ));
+        })
+    } else {
+        thread::spawn(|| ())
+    };
+
+    #[cfg(target_os = "linux")]
+    let microphone_thread = {
+        use balvr_audio::linux::{self, AudioInfo};
+        let mic = if let Switch::Enabled(config) = audio.microphone.clone() {
+            Some((
+                AudioInfo {
+                    sample_rate: streaming_caps.microphone_sample_rate,
+                    channel_count: 1,
+                },
+                config.buffering,
+            ))
+        } else {
+            None
+        };
+
+        let audio_info = audio.game_audio.enabled().then_some(AudioInfo {
+            sample_rate: game_audio_sample_rate,
+            channel_count: 2,
+        });
+
+        if mic.is_some() || audio_info.is_some() {
+            let client_hostname = client_hostname.clone();
+            thread::spawn(move || {
+                linux::audio_loop(
+                    {
+                        let client_hostname = client_hostname.clone();
+                        move || is_streaming(&client_hostname)
+                    },
+                    game_audio_sender,
+                    audio_info,
+                    &mut microphone_receiver,
+                    mic,
+                );
+            })
+        } else {
+            thread::spawn(|| ())
+        }
+    };
+
+    // Head and controller tracking only drive a VR session.
+    let tracking_receive_thread = if let Negotiated::Vr { settings, .. } = &negotiated {
+        *ctx.tracking_manager.write() =
+            TrackingManager::new(app.connection.statistics_history_size);
+        let tracking_receiver =
+            socket.subscribe_to_unreliable_stream::<TrackingData>(TRACKING, MAX_UNREAD_PACKETS);
+
+        let ctx = Arc::clone(&ctx);
+        let settings = Settings::clone(settings);
+        let client_hostname = client_hostname.clone();
+        thread::spawn(move || {
+            tracking::tracking_loop(&ctx, settings, tracking_receiver, || {
+                is_streaming(&client_hostname)
+            });
+        })
+    } else {
+        thread::spawn(|| ())
+    };
+
+    let statistics_thread = thread::spawn({
+        let ctx = Arc::clone(&ctx);
+        let client_hostname = client_hostname.clone();
+        move || {
+            while is_streaming(&client_hostname) {
+                let data = match statics_receiver.recv(STREAMING_RECV_TIMEOUT) {
+                    Ok(stats) => stats,
+                    Err(ConnectionError::TryAgain(_)) => continue,
+                    Err(ConnectionError::Other(_)) => return,
+                };
+                let Ok(client_stats) = data.get_header() else {
+                    return;
+                };
+
+                if let Some(stats) = &mut *ctx.statistics_manager.write() {
+                    let timestamp = client_stats.target_timestamp;
+                    let decoder_latency = client_stats.video_decode;
+                    let (network_latency, game_latency) = stats.report_statistics(client_stats);
+
+                    ctx.events_sender
+                        .send(ServerCoreEvent::GameRenderLatencyFeedback(game_latency))
+                        .ok();
+
+                    let session_manager_lock = SESSION_MANAGER.read();
+                    ctx.bitrate_manager.lock().report_frame_latencies(
+                        &crate::bitrate_config(&session_manager_lock).mode,
+                        timestamp,
+                        network_latency,
+                        decoder_latency,
+                    );
+                }
+            }
+        }
+    });
+
+    let real_time_update_thread = thread::spawn({
+        let ctx = Arc::clone(&ctx);
+        let control_sender = Arc::clone(&control_sender);
+        let client_hostname = client_hostname.clone();
+        let supported_refresh_rates = streaming_caps.refresh_rates.clone();
+        move || {
+            let mut previous_config = None;
+            let mut streaming_refresh_rate = fps;
+            // The rate a changed preferred FPS asked for, seen on the previous check.
+            let mut pending_refresh_rate = None;
+            while is_streaming(&client_hostname) {
+                // The real-time headset options are VR settings. A desktop session only follows
+                // its preferred FPS.
+                let (config, wanted_refresh_rate) = {
+                    let session_manager_lock = SESSION_MANAGER.read();
+                    if desktop_session {
+                        let picture = &session_manager_lock.desktop_settings().picture;
+                        (
+                            None,
+                            closest_refresh_rate(&supported_refresh_rates, picture.preferred_fps),
+                        )
+                    } else {
+                        let settings = session_manager_lock.settings();
+                        (
+                            Some(RealTimeConfig::from_settings(settings)),
+                            closest_refresh_rate(
+                                &supported_refresh_rates,
+                                settings.video.preferred_fps,
+                            ),
+                        )
+                    }
+                };
+
+                if let Some(config) = config
+                    && previous_config.as_ref() != Some(&config)
+                {
+                    previous_config = Some(config.clone());
+
+                    control_sender
+                        .lock()
+                        .send(&ServerControlPacket::RealTimeConfig(config))
+                        .ok();
+                }
+
+                // A new preferred FPS (from the dashboard or SteamVR's refresh rate picker) moves
+                // the running stream to the closest rate the client supports. Wait for the request
+                // to survive one check so a run of quick picks changes the rate once.
+                if wanted_refresh_rate == streaming_refresh_rate {
+                    pending_refresh_rate = None;
+                } else if pending_refresh_rate == Some(wanted_refresh_rate) {
+                    pending_refresh_rate = None;
+                    if !change_streaming_refresh_rate(
+                        &ctx,
+                        &control_sender,
+                        streaming_refresh_rate,
+                        wanted_refresh_rate,
+                    ) {
+                        return;
+                    }
+                    streaming_refresh_rate = wanted_refresh_rate;
+                } else {
+                    pending_refresh_rate = Some(wanted_refresh_rate);
+                }
+
+                thread::sleep(REAL_TIME_UPDATE_INTERVAL);
+            }
+        }
+    });
+
+    let keepalive_thread = thread::spawn({
+        let control_sender = Arc::clone(&control_sender);
+        let disconnect_notif = Arc::clone(&disconnect_notif);
+        let client_hostname = client_hostname.clone();
+        move || {
+            while is_streaming(&client_hostname) {
+                if let Err(e) = control_sender.lock().send(&ServerControlPacket::KeepAlive) {
+                    info!("Client disconnected. Cause: {e:?}");
+
+                    disconnect_notif.notify_one();
+
+                    return;
+                }
+
+                thread::sleep(KEEPALIVE_INTERVAL);
+            }
+        }
+    });
+
+    let control_receive_thread = thread::spawn({
+        let ctx = Arc::clone(&ctx);
+
+        let mut vr_input = match &negotiated {
+            Negotiated::Vr { settings, .. } => {
+                let controllers_config = settings.headset.controllers.as_option();
+                Some(VrInput {
+                    tracking_ref_only: settings.headset.tracking_ref_only,
+                    button_mapping_manager: controllers_config.map(|config| {
+                        if let Some(mappings) = &config.button_mappings {
+                            ButtonMappingManager::new_manual(mappings)
+                        } else {
+                            ButtonMappingManager::new_automatic(
+                                &CONTROLLER_PROFILE_INFO
+                                    .get(&balvr_common::hash_string(QUEST_CONTROLLER_PROFILE_PATH))
+                                    .unwrap()
+                                    .button_set,
+                                &config.emulation_mode,
+                                &config.button_mapping_config,
+                            )
+                        }
+                    }),
+                    controllers_emulation_mode: controllers_config
+                        .map(|config| config.emulation_mode.clone()),
+                })
+            }
+            Negotiated::Desktop { .. } => None,
+        };
+
+        let disconnect_notif = Arc::clone(&disconnect_notif);
+        let control_sender = Arc::clone(&control_sender);
+        let client_hostname = client_hostname.clone();
+        move || {
+            let mut disconnection_deadline = Instant::now() + KEEPALIVE_TIMEOUT;
+            while is_streaming(&client_hostname) {
+                let packet = match control_receiver.recv(STREAMING_RECV_TIMEOUT) {
+                    Ok(packet) => packet,
+                    Err(ConnectionError::TryAgain(_)) => {
+                        if Instant::now() > disconnection_deadline {
+                            info!("Client disconnected. Timeout");
+                            break;
+                        } else {
+                            continue;
+                        }
+                    }
+                    Err(e) => {
+                        info!("Client disconnected. Cause: {e}");
+                        break;
+                    }
+                };
+
+                match packet {
+                    ClientControlPacket::PlayspaceSync(packet) => {
+                        if vr_input.as_ref().is_some_and(|vr| !vr.tracking_ref_only) {
+                            let session_manager_lock = SESSION_MANAGER.read();
+                            let config = &session_manager_lock.settings().headset;
+                            ctx.tracking_manager
+                                .write()
+                                .recenter(&config.recentering_mode);
+
+                            let area = packet.unwrap_or(Vec2::new(2.0, 2.0));
+                            let wh = area.x * area.y;
+                            if wh.is_finite() && wh > 0.0 {
+                                info!("Received new playspace with size: {}", area);
+                                ctx.events_sender
+                                    .send(ServerCoreEvent::PlayspaceSync(area))
+                                    .ok();
+                            } else {
+                                warn!("Received invalid playspace size: {}", area);
+                                ctx.events_sender
+                                    .send(ServerCoreEvent::PlayspaceSync(Vec2::new(2.0, 2.0)))
+                                    .ok();
+                            }
+                        }
+                    }
+                    ClientControlPacket::RequestIdr => {
+                        if desktop_session {
+                            ctx.desktop_control.lock().send_decoder_configs();
+                        } else if let Some(config) = ctx.decoder_config.lock().clone() {
+                            control_sender
+                                .lock()
+                                .send(&ServerControlPacket::DecoderConfig(config))
+                                .ok();
+                        }
+                        ctx.events_sender.send(ServerCoreEvent::RequestIDR).ok();
+                    }
+                    ClientControlPacket::LocalViewParams(params) => {
+                        if vr_input.is_some() {
+                            ctx.events_sender
+                                .send(ServerCoreEvent::LocalViewParams(params))
+                                .ok();
+                        }
+                    }
+                    ClientControlPacket::Battery(packet) => {
+                        ctx.events_sender
+                            .send(ServerCoreEvent::Battery(packet.clone()))
+                            .ok();
+
+                        ctx.dashboard_status.lock().report_battery(
+                            packet.device_id,
+                            BatteryState {
+                                gauge: packet.gauge_value,
+                                plugged: packet.is_plugged,
+                            },
+                        );
+                    }
+                    ClientControlPacket::Buttons(entries) => {
+                        {
+                            let session_manager_lock = SESSION_MANAGER.read();
+                            if session_manager_lock
+                                .settings()
+                                .extra
+                                .logging
+                                .log_button_presses
+                            {
+                                balvr_events::send_event(EventType::Buttons(
+                                    entries
+                                        .iter()
+                                        .map(|e| ButtonEvent {
+                                            path: BUTTON_INFO.get(&e.path_id).map_or_else(
+                                                || format!("Unknown (ID: {:#16x})", e.path_id),
+                                                |info| info.path.to_owned(),
+                                            ),
+                                            value: e.value,
+                                        })
+                                        .collect(),
+                                ));
+                            }
+                        }
+
+                        if let Some(manager) = vr_input
+                            .as_mut()
+                            .and_then(|vr| vr.button_mapping_manager.as_mut())
+                        {
+                            let button_entries = entries
+                                .iter()
+                                .flat_map(|entry| manager.map_button(entry))
+                                .collect::<Vec<_>>();
+
+                            if !button_entries.is_empty() {
+                                ctx.events_sender
+                                    .send(ServerCoreEvent::Buttons(button_entries))
+                                    .ok();
+                            }
+                        };
+                    }
+                    ClientControlPacket::ActiveInteractionProfile { input_ids, .. } => {
+                        if let Some(vr_input) = &mut vr_input {
+                            vr_input.button_mapping_manager = if let Switch::Enabled(config) =
+                                &SESSION_MANAGER.read().settings().headset.controllers
+                            {
+                                if let Some(mappings) = &config.button_mappings {
+                                    Some(ButtonMappingManager::new_manual(mappings))
+                                } else {
+                                    vr_input.controllers_emulation_mode.as_ref().map(
+                                        |emulation_mode| {
+                                            ButtonMappingManager::new_automatic(
+                                                &input_ids,
+                                                emulation_mode,
+                                                &config.button_mapping_config,
+                                            )
+                                        },
+                                    )
+                                }
+                            } else {
+                                None
+                            };
+                        }
+                    }
+                    ClientControlPacket::Log { level, message } => {
+                        info!("Client {client_hostname}: [{level:?}] {message}")
+                    }
+                    ClientControlPacket::KeepAlive | ClientControlPacket::StreamReady => (),
+                    ClientControlPacket::ProximityState(headset_is_worn) => {
+                        ctx.events_sender
+                            .send(ServerCoreEvent::ProximityState(headset_is_worn))
+                            .ok();
+                    }
+                    ClientControlPacket::Reserved(message) => {
+                        if message == balvr_packets::CAPTURE_RECENTER_SIGNAL
+                            && vr_input.as_ref().is_some_and(|vr| !vr.tracking_ref_only)
+                        {
+                            let session_manager_lock = SESSION_MANAGER.read();
+                            let config = &session_manager_lock.settings().headset;
+                            ctx.tracking_manager
+                                .write()
+                                .recenter(&config.recentering_mode);
+                            info!("Recentered from the headset capture button");
+                        }
+                    }
+                    ClientControlPacket::ReservedBuffer(_) => (),
+                    ClientControlPacket::DesktopPointer(pointer) => {
+                        if desktop_session {
+                            ctx.events_sender
+                                .send(ServerCoreEvent::DesktopPointer(pointer))
+                                .ok();
+                        }
+                    }
+                    ClientControlPacket::DesktopScroll(scroll) => {
+                        if desktop_session {
+                            ctx.events_sender
+                                .send(ServerCoreEvent::DesktopScroll(scroll))
+                                .ok();
+                        }
+                    }
+                    ClientControlPacket::DesktopCursor(cursor) => {
+                        if desktop_session {
+                            ctx.events_sender
+                                .send(ServerCoreEvent::DesktopCursor(cursor))
+                                .ok();
+                        }
+                    }
+                    ClientControlPacket::DesktopSelect(select) => {
+                        if desktop_session {
+                            ctx.events_sender
+                                .send(ServerCoreEvent::DesktopSelect(select))
+                                .ok();
+                        }
+                    }
+                }
+
+                disconnection_deadline = Instant::now() + KEEPALIVE_TIMEOUT;
+            }
+
+            disconnect_notif.notify_one()
+        }
+    });
+
+    let stream_receive_thread = thread::spawn({
+        let disconnect_notif = Arc::clone(&disconnect_notif);
+        let client_hostname = client_hostname.clone();
+        move || {
+            while is_streaming(&client_hostname) {
+                match socket.recv_poll() {
+                    Ok(()) => (),
+                    Err(ConnectionError::TryAgain(_)) => continue,
+                    Err(e) => {
+                        info!("Client disconnected. Cause: {e}");
+
+                        disconnect_notif.notify_one();
+
+                        return;
+                    }
+                }
+            }
+        }
+    });
+
+    let lifecycle_check_thread = thread::spawn({
+        let disconnect_notif = Arc::clone(&disconnect_notif);
+        let client_hostname = client_hostname.clone();
+        move || {
+            while SESSION_MANAGER
+                .read()
+                .client_list()
+                .get(&client_hostname)
+                .is_some_and(|c| c.connection_state == ConnectionState::Streaming)
+                && *lifecycle_state.read() == LifecycleState::Resumed
+            {
+                thread::sleep(STREAMING_RECV_TIMEOUT);
+            }
+
+            disconnect_notif.notify_one()
+        }
+    });
+
+    if app.connection.enable_on_connect_script {
+        let on_connect_script = FILESYSTEM_LAYOUT.get().map(|l| l.connect_script()).unwrap();
+        info!(
+            "Running on connect script (connect): {}",
+            on_connect_script.display()
+        );
+        if let Err(e) = Command::new(&on_connect_script)
+            .env("ACTION", "connect")
+            .spawn()
+        {
+            warn!("Failed to run connect script: {e}");
+        }
+    }
+    if !desktop_session && app.extra.capture.startup_video_recording {
+        info!("Creating recording file");
+        crate::create_recording_file(&ctx, session_manager_lock.settings());
+    }
+
+    session_manager_lock.update_client_connections(
+        client_hostname.clone(),
+        ClientConnectionsAction::SetConnectionState(ConnectionState::Streaming),
+    );
+
+    match negotiated {
+        Negotiated::Vr { config, .. } => {
+            ctx.dashboard_status
+                .lock()
+                .report_stream_started(StreamInfo {
+                    codec: config.codec,
+                    view_width: config.transcoding_view_resolution.x,
+                    view_height: config.transcoding_view_resolution.y,
+                    fps,
+                    ten_bit: config.use_10bit_encoder,
+                    hdr: config.enable_hdr,
+                    foveated_encoding: config.foveated_encoding.is_some(),
+                    wired,
+                });
+
+            ctx.events_sender
+                .send(ServerCoreEvent::ClientConnected(config))
+                .ok();
+        }
+        Negotiated::Desktop { settings, config } => {
+            ctx.desktop_control
+                .lock()
+                .attach(Arc::clone(&control_sender));
+
+            // The configured picture size: the shared picture, or each source picture's long side.
+            let (view_width, view_height) = match settings.picture.layout {
+                DesktopStreamLayout::Shared { width, height } => (width, height),
+                DesktopStreamLayout::PerSource { long_side } => (long_side, long_side),
+            };
+            ctx.dashboard_status
+                .lock()
+                .report_stream_started(StreamInfo {
+                    codec: config.codec,
+                    view_width,
+                    view_height,
+                    fps,
+                    ten_bit: config.use_10bit_encoder,
+                    hdr: config.enable_hdr,
+                    foveated_encoding: false,
+                    wired,
+                });
+
+            ctx.events_sender
+                .send(ServerCoreEvent::DesktopClientConnected(config))
+                .ok();
+        }
+    }
+
+    dbg_connection!("connection_pipeline: Threads initialized; unlocking streams");
+    balvr_common::wait_rwlock(&disconnect_notif, &mut session_manager_lock);
+    dbg_connection!("connection_pipeline: Begin connection shutdown");
+
+    // This requests shutdown from threads
+    *ctx.video_channel_sender.lock() = None;
+    *ctx.haptics_sender.lock() = None;
+    ctx.desktop_video.lock().disconnect();
+    ctx.desktop_control.lock().detach();
+
+    *ctx.video_recording_file.lock() = None;
+
+    session_manager_lock.update_client_connections(
+        client_hostname,
+        ClientConnectionsAction::SetConnectionState(ConnectionState::Disconnecting),
+    );
+
+    let enable_on_disconnect_script = session_manager_lock
+        .settings()
+        .connection
+        .enable_on_disconnect_script;
+    if enable_on_disconnect_script {
+        let on_disconnect_script = FILESYSTEM_LAYOUT
+            .get()
+            .map(|l| l.disconnect_script())
+            .unwrap();
+        info!(
+            "Running on disconnect script (disconnect): {}",
+            on_disconnect_script.display()
+        );
+        if let Err(e) = Command::new(&on_disconnect_script)
+            .env("ACTION", "disconnect")
+            .spawn()
+        {
+            warn!("Failed to run disconnect script: {e}");
+        }
+    }
+
+    // Allow threads to shutdown correctly
+    drop(session_manager_lock);
+
+    // Ensure shutdown of threads
+    dbg_connection!("connection_pipeline: Shutdown threads");
+    video_send_thread.join().ok();
+    game_audio_thread.join().ok();
+    microphone_thread.join().ok();
+    tracking_receive_thread.join().ok();
+    statistics_thread.join().ok();
+    real_time_update_thread.join().ok();
+    control_receive_thread.join().ok();
+    stream_receive_thread.join().ok();
+    keepalive_thread.join().ok();
+    lifecycle_check_thread.join().ok();
+
+    ctx.dashboard_status.lock().report_disconnected();
+
+    ctx.events_sender
+        .send(ServerCoreEvent::ClientDisconnected)
+        .ok();
+
+    dbg_connection!("connection_pipeline: End");
+
+    Ok(())
+}
+
+/// What a connection streams, with the settings it was negotiated from.
+enum Negotiated {
+    Vr {
+        settings: Box<Settings>,
+        config: ServerNegotiatedStreamingConfig,
+    },
+    Desktop {
+        settings: Box<DesktopSettings>,
+        config: DesktopServerConfig,
+    },
+}
+
+impl Negotiated {
+    fn refresh_rate(&self) -> f32 {
+        match self {
+            Self::Vr { config, .. } => config.refresh_rate,
+            Self::Desktop { config, .. } => config.refresh_rate,
+        }
+    }
+}
+
+/// Input only a VR session handles: playspace, recentering, and controller buttons.
+struct VrInput {
+    tracking_ref_only: bool,
+    button_mapping_manager: Option<ButtonMappingManager>,
+    controllers_emulation_mode: Option<ControllersEmulationMode>,
+}
+
+struct VrNegotiation {
+    settings: Settings,
+    config: ServerNegotiatedStreamingConfig,
+    stream_config_packet: StreamConfigPacket,
+    /// The SteamVR restart settings changed. SteamVR restarts before it streams.
+    restart_steamvr: bool,
+}
+
+/// The VR stream: view resolution, foveation, and picture format from the VR settings and the
+/// client's capabilities, and the SteamVR restart check.
+fn negotiate_vr(
+    session_manager: &mut ServerSessionManager,
+    streaming_caps: &VideoStreamingCapabilities,
+    game_audio_sample_rate: u32,
+    wired: bool,
+) -> ConResult<VrNegotiation> {
+    let initial_settings = session_manager.settings().clone();
 
     fn get_view_res(config: FrameSize, default_res: UVec2) -> UVec2 {
         let res = match config {
@@ -1876,7 +2795,7 @@ fn connection_pipeline(
         &foveated_encoding,
     ) {
         (Switch::Enabled(config), Some(params))
-            if initial_settings.video.preferred_codec != balvr_session::CodecType::Pyrowave =>
+            if initial_settings.video.preferred_codec != CodecType::Pyrowave =>
         {
             let center = [0, 1].map(|axis| {
                 (params.center_size[axis] * transcoding_view_resolution[axis] as f32).round() as u32
@@ -1952,44 +2871,9 @@ fn connection_pipeline(
     };
     info!("Client decoder limits for {codec:?}: {decoder_limits:?}");
 
-    #[cfg(not(target_os = "windows"))]
-    let game_audio_sample_rate = 44100;
-
-    #[cfg(target_os = "windows")]
-    let game_audio_sample_rate =
-        if let Switch::Enabled(game_audio_config) = &initial_settings.audio.game_audio {
-            let game_audio_device =
-                balvr_audio::new_output(game_audio_config.device.as_ref()).to_con()?;
-
-            if let Switch::Enabled(microphone_config) = &initial_settings.audio.microphone
-                && matches!(
-                    microphone_config.devices,
-                    balvr_session::MicrophoneDevicesConfig::VAC
-                        | balvr_session::MicrophoneDevicesConfig::VBCable
-                )
-            {
-                let (sink, _) =
-                    balvr_audio::new_virtual_microphone_pair(microphone_config.devices.clone())
-                        .to_con()?;
-
-                // VoiceMeeter and Custom devices may have arbitrary internal routing.
-                // Therefore, we cannot detect the loopback issue without knowing the routing.
-                if balvr_audio::is_same_device(&game_audio_device, &sink) {
-                    con_bail!("Game audio and microphone cannot point to the same device!");
-                }
-            }
-
-            balvr_audio::input_sample_rate(&game_audio_device).to_con()?
-        } else {
-            0
-        };
-
-    let wired = client_ip.is_loopback();
-
-    dbg_connection!("connection_pipeline: send streaming config");
     let stream_config_packet = StreamConfigPacket::new(
-        session_manager_lock.session(),
-        ClientNegotiatedStreamingConfig {
+        session_manager.session(),
+        NegotiatedStream::Vr(ClientNegotiatedStreamingConfig {
             view_resolution: transcoding_view_resolution,
             refresh_rate_hint: fps,
             game_audio_sample_rate,
@@ -1997,16 +2881,8 @@ fn connection_pipeline(
             encoding_gamma,
             enable_hdr,
             wired,
-            ext_str: String::new(),
-            per_eye_streams: initial_settings.video.preferred_codec
-                != balvr_session::CodecType::Pyrowave,
+            per_eye_streams: initial_settings.video.preferred_codec != CodecType::Pyrowave,
             foveal_inset_size,
-        }
-        .with_ext(NegotiatedStreamingConfigExt {
-            desktop_panel: crate::streamer_kind() == crate::StreamerKind::Desktop,
-            desktop_aspect: (crate::streamer_kind() == crate::StreamerKind::Desktop)
-                .then(crate::desktop_aspect)
-                .flatten(),
         }),
     )
     .to_con()?;
@@ -2021,831 +2897,123 @@ fn connection_pipeline(
     };
     let new_hash = compute_restart_settings_hash(&new_steamvr_hmd_init_config, &initial_settings);
     let new_stream_hash = compute_stream_settings_hash(&initial_settings);
-    let new_contract_hash = picture_contract_hash(&initial_settings);
-    if session_manager_lock.session().restart_settings_hash != new_hash {
-        let mut session = session_manager_lock.session_mut();
+    let new_contract_hash = compute_bitstream_contract_hash(&initial_settings);
+    let restart_steamvr = session_manager.session().restart_settings_hash != new_hash;
+    if restart_steamvr {
+        let mut session = session_manager.session_mut();
         session.steamvr_hmd_init_config = new_steamvr_hmd_init_config;
         session.restart_settings_hash = new_hash;
         session.stream_settings_hash = new_stream_hash;
         session.bitstream_contract_hash = new_contract_hash;
-
-        // SteamVR reads the new eye size from the session the next time the driver loads.
-        // The desktop streamer applies it on this connection and keeps listening.
-        if crate::streamer_kind() != crate::StreamerKind::Desktop {
-            balvr_sockets::send_restart_signal(socket, stream_config_packet)?;
-
-            crate::notify_restart_driver();
-
-            *lifecycle_state.write() = LifecycleState::ShuttingDown;
-
-            return Ok(());
-        }
-    }
-
-    // Encoder and picture settings are applied by rebuilding the encoder on this connection.
-    // They must not restart SteamVR.
-    if session_manager_lock.session().stream_settings_hash != new_stream_hash
-        || session_manager_lock.session().bitstream_contract_hash != new_contract_hash
-    {
-        let mut session = session_manager_lock.session_mut();
-        session.stream_settings_hash = new_stream_hash;
-        session.bitstream_contract_hash = new_contract_hash;
-    }
-
-    // The refresh rate is not part of the restart hash, so a change does not restart SteamVR.
-    // Persist it anyway: the next SteamVR launch advertises it, and the client's supported rates,
-    // before any client connects.
-    if session_manager_lock
-        .session()
-        .steamvr_hmd_init_config
-        .refresh_rate
-        != fps as u32
-        || session_manager_lock
-            .session()
-            .steamvr_hmd_init_config
-            .refresh_rates
-            != streaming_caps.refresh_rates
-    {
-        let mut session = session_manager_lock.session_mut();
-        session.steamvr_hmd_init_config.refresh_rate = fps as _;
-        session.steamvr_hmd_init_config.refresh_rates = streaming_caps.refresh_rates.clone();
-    }
-
-    let stream_protocol = if wired {
-        SocketProtocol::Tcp
     } else {
-        initial_settings.connection.stream_protocol
-    };
-
-    dbg_connection!("connection_pipeline: Finishing handshake");
-    let mut socket = SocketConnection::from_client_connection(
-        socket,
-        HANDSHAKE_ACTION_TIMEOUT,
-        stream_config_packet,
-        StreamSocketConfig {
-            protocol: stream_protocol,
-            port: initial_settings.connection.stream_port,
-            buffer_config: initial_settings.connection.server_buffer_config,
-            max_packet_size: initial_settings.connection.packet_size as _,
-            dscp: initial_settings.connection.dscp,
-        },
-    )?;
-
-    dbg_connection!("connection_pipeline: Handshake successful, spawning threads");
-
-    let disconnect_notif = Arc::new(Condvar::new());
-
-    *ctx.statistics_manager.write() = Some(StatisticsManager::new(
-        initial_settings.connection.statistics_history_size,
-        Duration::from_secs_f32(1.0 / fps),
-        if let Switch::Enabled(config) = &initial_settings.headset.controllers {
-            config.steamvr_pipeline_frames
-        } else {
-            0.0
-        },
-    ));
-    *ctx.bitrate_manager.lock() =
-        BitrateManager::new(initial_settings.video.bitrate.history_size, fps);
-    *ctx.tracking_manager.write() =
-        TrackingManager::new(initial_settings.connection.statistics_history_size);
-
-    let control_sender = Arc::new(Mutex::new(socket.request_reliable_stream()?));
-    let mut video_sender = socket.request_unreliable_stream(VIDEO);
-    let game_audio_sender: balvr_sockets::StreamSender<()> =
-        socket.request_unreliable_stream(AUDIO);
-    let haptics_sender = socket.request_unreliable_stream(HAPTICS);
-
-    let mut control_receiver = socket.subscribe_to_reliable_stream()?;
-    let mut microphone_receiver: balvr_sockets::StreamReceiver<()> =
-        socket.subscribe_to_unreliable_stream(AUDIO, MAX_UNREAD_PACKETS);
-    let tracking_receiver =
-        socket.subscribe_to_unreliable_stream::<TrackingData>(TRACKING, MAX_UNREAD_PACKETS);
-    let mut statics_receiver =
-        socket.subscribe_to_unreliable_stream::<ClientStatistics>(STATISTICS, MAX_UNREAD_PACKETS);
-
-    let (video_channel_sender, video_channel_receiver) =
-        std::sync::mpsc::sync_channel(initial_settings.connection.max_queued_server_video_frames);
-    *ctx.video_channel_sender.lock() = Some(video_channel_sender);
-    *ctx.haptics_sender.lock() = Some(haptics_sender);
-
-    let video_send_thread = thread::spawn({
-        let ctx = Arc::clone(&ctx);
-        let client_hostname = client_hostname.clone();
-        move || {
-            raise_video_send_priority();
-            let mut last_sent_timestamp: Option<Duration> = None;
-            let mut write_report = VideoWriteReport::new(Instant::now());
-            while is_streaming(&client_hostname) {
-                let mut packet = match video_channel_receiver.recv_timeout(STREAMING_RECV_TIMEOUT) {
-                    Ok(packet) => packet,
-                    Err(RecvTimeoutError::Timeout) => {
-                        write_report.report_if_due(Instant::now());
-                        continue;
-                    }
-                    Err(RecvTimeoutError::Disconnected) => return,
-                };
-
-                // Intra frames do not depend on each other. PyroWave marks every
-                // frame as one. If a newer intra frame is already queued, the
-                // bytes still in this queue would only delay it on the wire.
-                // Sliced frames are different: earlier slices of this timestamp may
-                // already have been sent, so only a still-whole intra packet can be skipped.
-                let mut skipped = 0u32;
-                while packet.header.is_idr
-                    && packet.header.is_frame_complete
-                    && last_sent_timestamp != Some(packet.header.timestamp)
-                {
-                    match video_channel_receiver.try_recv() {
-                        Ok(newer)
-                            if newer.header.is_idr
-                                && newer.header.timestamp != packet.header.timestamp =>
-                        {
-                            skipped += 1;
-                            packet = newer;
-                        }
-                        Ok(newer) => {
-                            let sent_timestamp = packet.header.timestamp;
-                            send_video_packet(&ctx, &mut video_sender, &mut write_report, packet);
-                            last_sent_timestamp = Some(sent_timestamp);
-                            packet = newer;
-                            break;
-                        }
-                        Err(TryRecvError::Empty) => break,
-                        Err(TryRecvError::Disconnected) => return,
-                    }
-                }
-                if skipped > 0 {
-                    debug!("Skipped {skipped} queued intra frame(s) already replaced");
-                }
-                let sent_timestamp = packet.header.timestamp;
-                send_video_packet(&ctx, &mut video_sender, &mut write_report, packet);
-                last_sent_timestamp = Some(sent_timestamp);
-            }
-        }
-    });
-
-    #[cfg_attr(target_os = "linux", expect(unused_variables))]
-    let game_audio_thread = if let Switch::Enabled(config) =
-        initial_settings.audio.game_audio.clone()
-    {
-        #[cfg(windows)]
-        let ctx = Arc::clone(&ctx);
-
-        let client_hostname = client_hostname.clone();
-        thread::spawn(move || {
-            #[cfg(not(target_os = "linux"))]
-            while is_streaming(&client_hostname) {
-                {
-                    let device = match balvr_audio::new_output(config.device.as_ref()) {
-                        Ok(data) => data,
-                        Err(e) => {
-                            warn!("New audio device failed: {e:?}");
-                            thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
-                            continue;
-                        }
-                    };
-
-                    #[cfg(windows)]
-                    if let Ok(id) = balvr_audio::get_windows_device_id(&device) {
-                        let prop = balvr_session::OpenvrProperty {
-                            key: balvr_session::OpenvrPropKey::AudioDefaultPlaybackDeviceIdString,
-                            value: id,
-                        };
-                        ctx.events_sender
-                            .send(ServerCoreEvent::SetOpenvrProperty {
-                                device_id: *balvr_common::HEAD_ID,
-                                prop,
-                            })
-                            .ok();
-                    } else {
-                        continue;
-                    };
-
-                    if let Err(e) = balvr_audio::record_audio_blocking(
-                        Arc::new({
-                            let client_hostname = client_hostname.clone();
-                            move || is_streaming(&client_hostname)
-                        }),
-                        game_audio_sender.clone(),
-                        &device,
-                        2,
-                        config.mute_when_streaming,
-                    ) {
-                        error!("Audio record error: {e:?}");
-                    }
-
-                    #[cfg(windows)]
-                    if let Ok(id) = balvr_audio::new_output(None)
-                        .and_then(|d| balvr_audio::get_windows_device_id(&d))
-                    {
-                        let prop = balvr_session::OpenvrProperty {
-                            key: balvr_session::OpenvrPropKey::AudioDefaultPlaybackDeviceIdString,
-                            value: id,
-                        };
-                        ctx.events_sender
-                            .send(ServerCoreEvent::SetOpenvrProperty {
-                                device_id: *balvr_common::HEAD_ID,
-                                prop,
-                            })
-                            .ok();
-                    }
-                }
-            }
-        })
-    } else {
-        thread::spawn(|| ())
-    };
-
-    #[cfg(not(target_os = "linux"))]
-    let microphone_thread = if let Switch::Enabled(config) =
-        initial_settings.audio.microphone.clone()
-    {
-        #[allow(unused_variables)]
-        let (sink, source) = balvr_audio::new_virtual_microphone_pair(config.devices).to_con()?;
-
-        #[cfg(windows)]
-        if let Ok(id) = balvr_audio::get_windows_device_id(&source) {
-            ctx.events_sender
-                .send(ServerCoreEvent::SetOpenvrProperty {
-                    device_id: *balvr_common::HEAD_ID,
-                    prop: balvr_session::OpenvrProperty {
-                        key: balvr_session::OpenvrPropKey::AudioDefaultRecordingDeviceIdString,
-                        value: id,
-                    },
-                })
-                .ok();
-        }
-
-        let client_hostname = client_hostname.clone();
-        thread::spawn(move || {
-            balvr_common::show_err(balvr_audio::play_audio_loop(
-                {
-                    let client_hostname = client_hostname.clone();
-                    move || is_streaming(&client_hostname)
-                },
-                &sink,
-                1,
-                streaming_caps.microphone_sample_rate,
-                config.buffering,
-                &mut microphone_receiver,
-            ));
-        })
-    } else {
-        thread::spawn(|| ())
-    };
-
-    #[cfg(target_os = "linux")]
-    let microphone_thread = {
-        use balvr_audio::linux::{self, AudioInfo};
-        let mic = if let Switch::Enabled(config) = initial_settings.audio.microphone.clone() {
-            Some((
-                AudioInfo {
-                    sample_rate: streaming_caps.microphone_sample_rate,
-                    channel_count: 1,
-                },
-                config.buffering,
-            ))
-        } else {
-            None
-        };
-
-        let audio_info = initial_settings
-            .audio
-            .game_audio
-            .enabled()
-            .then_some(AudioInfo {
-                sample_rate: game_audio_sample_rate,
-                channel_count: 2,
-            });
-
-        if mic.is_some() || audio_info.is_some() {
-            let client_hostname = client_hostname.clone();
-            thread::spawn(move || {
-                linux::audio_loop(
-                    {
-                        let client_hostname = client_hostname.clone();
-                        move || is_streaming(&client_hostname)
-                    },
-                    game_audio_sender,
-                    audio_info,
-                    &mut microphone_receiver,
-                    mic,
-                );
-            })
-        } else {
-            thread::spawn(|| ())
-        }
-    };
-
-    let tracking_receive_thread = thread::spawn({
-        let ctx = Arc::clone(&ctx);
-        let initial_settings = initial_settings.clone();
-        let client_hostname = client_hostname.clone();
-        move || {
-            tracking::tracking_loop(&ctx, initial_settings, tracking_receiver, || {
-                is_streaming(&client_hostname)
-            });
-        }
-    });
-
-    let statistics_thread = thread::spawn({
-        let ctx = Arc::clone(&ctx);
-        let client_hostname = client_hostname.clone();
-        move || {
-            while is_streaming(&client_hostname) {
-                let data = match statics_receiver.recv(STREAMING_RECV_TIMEOUT) {
-                    Ok(stats) => stats,
-                    Err(ConnectionError::TryAgain(_)) => continue,
-                    Err(ConnectionError::Other(_)) => return,
-                };
-                let Ok(client_stats) = data.get_header() else {
-                    return;
-                };
-
-                if let Some(stats) = &mut *ctx.statistics_manager.write() {
-                    let timestamp = client_stats.target_timestamp;
-                    let decoder_latency = client_stats.video_decode;
-                    let (network_latency, game_latency) = stats.report_statistics(client_stats);
-
-                    ctx.events_sender
-                        .send(ServerCoreEvent::GameRenderLatencyFeedback(game_latency))
-                        .ok();
-
-                    let session_manager_lock = SESSION_MANAGER.read();
-                    let bitrate_settings = session_manager_lock.streaming_settings(
-                        crate::streamer_kind() == crate::StreamerKind::Desktop,
-                    );
-                    ctx.bitrate_manager.lock().report_frame_latencies(
-                        &bitrate_settings.video.bitrate.mode,
-                        timestamp,
-                        network_latency,
-                        decoder_latency,
-                    );
-                }
-            }
-        }
-    });
-
-    let real_time_update_thread = thread::spawn({
-        let ctx = Arc::clone(&ctx);
-        let control_sender = Arc::clone(&control_sender);
-        let client_hostname = client_hostname.clone();
-        let supported_refresh_rates = streaming_caps.refresh_rates.clone();
-        move || {
-            let mut previous_config = None;
-            let mut streaming_refresh_rate = fps;
-            // The rate a changed preferred FPS asked for, seen on the previous check.
-            let mut pending_refresh_rate = None;
-            while is_streaming(&client_hostname) {
-                let (config, wanted_refresh_rate) = {
-                    let session_manager_lock = SESSION_MANAGER.read();
-                    let settings = session_manager_lock.streaming_settings(
-                        crate::streamer_kind() == crate::StreamerKind::Desktop,
-                    );
-
-                    (
-                        RealTimeConfig::from_settings(&settings),
-                        closest_refresh_rate(
-                            &supported_refresh_rates,
-                            settings.video.preferred_fps,
-                        ),
-                    )
-                };
-
-                let same_config = previous_config.as_ref().is_some_and(|prev| config == *prev);
-                if !same_config {
-                    previous_config = Some(config.clone());
-
-                    control_sender
-                        .lock()
-                        .send(&ServerControlPacket::RealTimeConfig(config))
-                        .ok();
-                }
-
-                // A new preferred FPS (from the dashboard or SteamVR's refresh rate picker) moves
-                // the running stream to the closest rate the client supports. Wait for the request
-                // to survive one check so a run of quick picks changes the rate once.
-                if wanted_refresh_rate == streaming_refresh_rate {
-                    pending_refresh_rate = None;
-                } else if pending_refresh_rate == Some(wanted_refresh_rate) {
-                    pending_refresh_rate = None;
-                    if !change_streaming_refresh_rate(
-                        &ctx,
-                        &control_sender,
-                        streaming_refresh_rate,
-                        wanted_refresh_rate,
-                    ) {
-                        return;
-                    }
-                    streaming_refresh_rate = wanted_refresh_rate;
-                } else {
-                    pending_refresh_rate = Some(wanted_refresh_rate);
-                }
-
-                thread::sleep(REAL_TIME_UPDATE_INTERVAL);
-            }
-        }
-    });
-
-    let keepalive_thread = thread::spawn({
-        let control_sender = Arc::clone(&control_sender);
-        let disconnect_notif = Arc::clone(&disconnect_notif);
-        let client_hostname = client_hostname.clone();
-        let ctx = Arc::clone(&ctx);
-        move || {
-            let mut sent_sources = 0u64;
-            while is_streaming(&client_hostname) {
-                let (generation, sources) = ctx.desktop_sources.lock().clone();
-                if generation != sent_sources {
-                    if let Some(sources) = sources {
-                        if let Err(e) = control_sender
-                            .lock()
-                            .send(&ServerControlPacket::DesktopSources(sources))
-                        {
-                            info!("Client disconnected. Cause: {e:?}");
-                            disconnect_notif.notify_one();
-                            return;
-                        }
-                    }
-                    sent_sources = generation;
-                }
-                if let Err(e) = control_sender.lock().send(&ServerControlPacket::KeepAlive) {
-                    info!("Client disconnected. Cause: {e:?}");
-
-                    disconnect_notif.notify_one();
-
-                    return;
-                }
-
-                thread::sleep(KEEPALIVE_INTERVAL);
-            }
-        }
-    });
-
-    let control_receive_thread = thread::spawn({
-        let ctx = Arc::clone(&ctx);
-
-        let controllers_config = session_manager_lock
-            .settings()
-            .headset
-            .controllers
-            .as_option();
-        let mut controller_button_mapping_manager = controllers_config.map(|config| {
-            if let Some(mappings) = &config.button_mappings {
-                ButtonMappingManager::new_manual(mappings)
-            } else {
-                ButtonMappingManager::new_automatic(
-                    &CONTROLLER_PROFILE_INFO
-                        .get(&balvr_common::hash_string(QUEST_CONTROLLER_PROFILE_PATH))
-                        .unwrap()
-                        .button_set,
-                    &config.emulation_mode,
-                    &config.button_mapping_config,
-                )
-            }
-        });
-        let controllers_emulation_mode =
-            controllers_config.map(|config| config.emulation_mode.clone());
-
-        let disconnect_notif = Arc::clone(&disconnect_notif);
-        let control_sender = Arc::clone(&control_sender);
-        let client_hostname = client_hostname.clone();
-        move || {
-            let mut disconnection_deadline = Instant::now() + KEEPALIVE_TIMEOUT;
-            while is_streaming(&client_hostname) {
-                let packet = match control_receiver.recv(STREAMING_RECV_TIMEOUT) {
-                    Ok(packet) => packet,
-                    Err(ConnectionError::TryAgain(_)) => {
-                        if Instant::now() > disconnection_deadline {
-                            info!("Client disconnected. Timeout");
-                            break;
-                        } else {
-                            continue;
-                        }
-                    }
-                    Err(e) => {
-                        info!("Client disconnected. Cause: {e}");
-                        break;
-                    }
-                };
-
-                match packet {
-                    ClientControlPacket::PlayspaceSync(packet) => {
-                        if !initial_settings.headset.tracking_ref_only {
-                            let session_manager_lock = SESSION_MANAGER.read();
-                            let config = &session_manager_lock.settings().headset;
-                            ctx.tracking_manager
-                                .write()
-                                .recenter(&config.recentering_mode);
-
-                            let area = packet.unwrap_or(Vec2::new(2.0, 2.0));
-                            let wh = area.x * area.y;
-                            if wh.is_finite() && wh > 0.0 {
-                                info!("Received new playspace with size: {}", area);
-                                ctx.events_sender
-                                    .send(ServerCoreEvent::PlayspaceSync(area))
-                                    .ok();
-                            } else {
-                                warn!("Received invalid playspace size: {}", area);
-                                ctx.events_sender
-                                    .send(ServerCoreEvent::PlayspaceSync(Vec2::new(2.0, 2.0)))
-                                    .ok();
-                            }
-                        }
-                    }
-                    ClientControlPacket::RequestIdr => {
-                        if let Some(config) = ctx.decoder_config.lock().clone() {
-                            control_sender
-                                .lock()
-                                .send(&ServerControlPacket::DecoderConfig(config))
-                                .ok();
-                        }
-                        ctx.events_sender.send(ServerCoreEvent::RequestIDR).ok();
-                    }
-                    ClientControlPacket::LocalViewParams(params) => {
-                        ctx.events_sender
-                            .send(ServerCoreEvent::LocalViewParams(params))
-                            .ok();
-                    }
-                    ClientControlPacket::Battery(packet) => {
-                        ctx.events_sender
-                            .send(ServerCoreEvent::Battery(packet.clone()))
-                            .ok();
-
-                        ctx.dashboard_status.lock().report_battery(
-                            packet.device_id,
-                            BatteryState {
-                                gauge: packet.gauge_value,
-                                plugged: packet.is_plugged,
-                            },
-                        );
-                    }
-                    ClientControlPacket::Buttons(entries) => {
-                        {
-                            let session_manager_lock = SESSION_MANAGER.read();
-                            if session_manager_lock
-                                .settings()
-                                .extra
-                                .logging
-                                .log_button_presses
-                            {
-                                balvr_events::send_event(EventType::Buttons(
-                                    entries
-                                        .iter()
-                                        .map(|e| ButtonEvent {
-                                            path: BUTTON_INFO.get(&e.path_id).map_or_else(
-                                                || format!("Unknown (ID: {:#16x})", e.path_id),
-                                                |info| info.path.to_owned(),
-                                            ),
-                                            value: e.value,
-                                        })
-                                        .collect(),
-                                ));
-                            }
-                        }
-
-                        if let Some(manager) = &mut controller_button_mapping_manager {
-                            let button_entries = entries
-                                .iter()
-                                .flat_map(|entry| manager.map_button(entry))
-                                .collect::<Vec<_>>();
-
-                            if !button_entries.is_empty() {
-                                ctx.events_sender
-                                    .send(ServerCoreEvent::Buttons(button_entries))
-                                    .ok();
-                            }
-                        };
-                    }
-                    ClientControlPacket::ActiveInteractionProfile { input_ids, .. } => {
-                        controller_button_mapping_manager = if let Switch::Enabled(config) =
-                            &SESSION_MANAGER.read().settings().headset.controllers
-                        {
-                            if let Some(mappings) = &config.button_mappings {
-                                Some(ButtonMappingManager::new_manual(mappings))
-                            } else {
-                                controllers_emulation_mode.as_ref().map(|emulation_mode| {
-                                    ButtonMappingManager::new_automatic(
-                                        &input_ids,
-                                        emulation_mode,
-                                        &config.button_mapping_config,
-                                    )
-                                })
-                            }
-                        } else {
-                            None
-                        };
-                    }
-                    ClientControlPacket::Log { level, message } => {
-                        info!("Client {client_hostname}: [{level:?}] {message}")
-                    }
-                    ClientControlPacket::KeepAlive | ClientControlPacket::StreamReady => (),
-                    ClientControlPacket::ProximityState(headset_is_worn) => {
-                        ctx.events_sender
-                            .send(ServerCoreEvent::ProximityState(headset_is_worn))
-                            .ok();
-                    }
-                    ClientControlPacket::Reserved(message) => {
-                        if message == balvr_packets::CAPTURE_RECENTER_SIGNAL
-                            && !initial_settings.headset.tracking_ref_only
-                        {
-                            let session_manager_lock = SESSION_MANAGER.read();
-                            let config = &session_manager_lock.settings().headset;
-                            ctx.tracking_manager
-                                .write()
-                                .recenter(&config.recentering_mode);
-                            info!("Recentered from the headset capture button");
-                        }
-                    }
-                    ClientControlPacket::ReservedBuffer(_) => (),
-                    ClientControlPacket::DesktopPointer(pointer) => {
-                        if crate::streamer_kind() == crate::StreamerKind::Desktop {
-                            ctx.events_sender
-                                .send(ServerCoreEvent::DesktopPointer(pointer))
-                                .ok();
-                        }
-                    }
-                    ClientControlPacket::DesktopScroll(scroll) => {
-                        if crate::streamer_kind() == crate::StreamerKind::Desktop {
-                            ctx.events_sender
-                                .send(ServerCoreEvent::DesktopScroll(scroll))
-                                .ok();
-                        }
-                    }
-                    ClientControlPacket::DesktopCursor(cursor) => {
-                        if crate::streamer_kind() == crate::StreamerKind::Desktop {
-                            ctx.events_sender
-                                .send(ServerCoreEvent::DesktopCursor(cursor))
-                                .ok();
-                        }
-                    }
-                    ClientControlPacket::DesktopSelect(select) => {
-                        if crate::streamer_kind() == crate::StreamerKind::Desktop {
-                            ctx.events_sender
-                                .send(ServerCoreEvent::DesktopSelect(select))
-                                .ok();
-                        }
-                    }
-                }
-
-                disconnection_deadline = Instant::now() + KEEPALIVE_TIMEOUT;
-            }
-
-            disconnect_notif.notify_one()
-        }
-    });
-
-    let stream_receive_thread = thread::spawn({
-        let disconnect_notif = Arc::clone(&disconnect_notif);
-        let client_hostname = client_hostname.clone();
-        move || {
-            while is_streaming(&client_hostname) {
-                match socket.recv_poll() {
-                    Ok(()) => (),
-                    Err(ConnectionError::TryAgain(_)) => continue,
-                    Err(e) => {
-                        info!("Client disconnected. Cause: {e}");
-
-                        disconnect_notif.notify_one();
-
-                        return;
-                    }
-                }
-            }
-        }
-    });
-
-    let lifecycle_check_thread = thread::spawn({
-        let disconnect_notif = Arc::clone(&disconnect_notif);
-        let client_hostname = client_hostname.clone();
-        move || {
-            while SESSION_MANAGER
-                .read()
-                .client_list()
-                .get(&client_hostname)
-                .is_some_and(|c| c.connection_state == ConnectionState::Streaming)
-                && *lifecycle_state.read() == LifecycleState::Resumed
-            {
-                thread::sleep(STREAMING_RECV_TIMEOUT);
-            }
-
-            disconnect_notif.notify_one()
-        }
-    });
-
-    if initial_settings.connection.enable_on_connect_script {
-        let on_connect_script = FILESYSTEM_LAYOUT.get().map(|l| l.connect_script()).unwrap();
-        info!(
-            "Running on connect script (connect): {}",
-            on_connect_script.display()
-        );
-        if let Err(e) = Command::new(&on_connect_script)
-            .env("ACTION", "connect")
-            .spawn()
+        // Encoder and picture settings are applied by rebuilding the encoder on this connection.
+        // They must not restart SteamVR.
+        if session_manager.session().stream_settings_hash != new_stream_hash
+            || session_manager.session().bitstream_contract_hash != new_contract_hash
         {
-            warn!("Failed to run connect script: {e}");
+            let mut session = session_manager.session_mut();
+            session.stream_settings_hash = new_stream_hash;
+            session.bitstream_contract_hash = new_contract_hash;
+        }
+
+        // The refresh rate is not part of the restart hash, so a change does not restart SteamVR.
+        // Persist it anyway: the next SteamVR launch advertises it, and the client's supported
+        // rates, before any client connects.
+        let init_config = &session_manager.session().steamvr_hmd_init_config;
+        if init_config.refresh_rate != fps as u32
+            || init_config.refresh_rates != streaming_caps.refresh_rates
+        {
+            let mut session = session_manager.session_mut();
+            session.steamvr_hmd_init_config.refresh_rate = fps as _;
+            session.steamvr_hmd_init_config.refresh_rates = streaming_caps.refresh_rates.clone();
         }
     }
-    if initial_settings.extra.capture.startup_video_recording {
-        info!("Creating recording file");
-        crate::create_recording_file(&ctx, session_manager_lock.settings());
-    }
 
-    session_manager_lock.update_client_connections(
-        client_hostname.clone(),
-        ClientConnectionsAction::SetConnectionState(ConnectionState::Streaming),
-    );
-
-    ctx.dashboard_status
-        .lock()
-        .report_stream_started(StreamInfo {
+    Ok(VrNegotiation {
+        config: ServerNegotiatedStreamingConfig {
+            transcoding_view_resolution,
+            emulated_headset_view_resolution: transcoding_view_resolution,
+            refresh_rate: fps,
+            foveated_encoding,
             codec,
-            view_width: transcoding_view_resolution.x,
-            view_height: transcoding_view_resolution.y,
-            fps,
-            ten_bit: enable_10_bits_encoding,
-            hdr: enable_hdr,
-            foveated_encoding: foveated_encoding.is_some(),
-            wired,
-        });
+            h264_profile: encoder_profile,
+            use_10bit_encoder: enable_10_bits_encoding,
+            encoding_gamma,
+            enable_hdr,
+            foveal_inset_size,
+            decoder_limits,
+        },
+        settings: initial_settings,
+        stream_config_packet,
+        restart_steamvr,
+    })
+}
 
-    ctx.events_sender
-        .send(ServerCoreEvent::ClientConnected(
-            ServerNegotiatedStreamingConfig {
-                transcoding_view_resolution,
-                emulated_headset_view_resolution: transcoding_view_resolution,
-                refresh_rate: fps as _,
-                foveated_encoding,
-                codec,
-                h264_profile: encoder_profile,
-                use_10bit_encoder: enable_10_bits_encoding,
-                encoding_gamma,
-                enable_hdr,
-                foveal_inset_size,
-                decoder_limits,
-            },
-        ))
-        .ok();
-
-    dbg_connection!("connection_pipeline: Threads initialized; unlocking streams");
-    balvr_common::wait_rwlock(&disconnect_notif, &mut session_manager_lock);
-    dbg_connection!("connection_pipeline: Begin connection shutdown");
-
-    // This requests shutdown from threads
-    *ctx.video_channel_sender.lock() = None;
-    *ctx.haptics_sender.lock() = None;
-
-    *ctx.video_recording_file.lock() = None;
-
-    session_manager_lock.update_client_connections(
-        client_hostname,
-        ClientConnectionsAction::SetConnectionState(ConnectionState::Disconnecting),
+/// The desktop streams. Reads only the desktop settings and the client's capabilities: no view
+/// resolution, foveation, or SteamVR restart.
+fn negotiate_desktop(
+    session_manager: &mut ServerSessionManager,
+    streaming_caps: &VideoStreamingCapabilities,
+    game_audio_sample_rate: u32,
+    wired: bool,
+) -> ConResult<(DesktopSettings, DesktopServerConfig, StreamConfigPacket)> {
+    let settings = session_manager.desktop_settings().clone();
+    let (client_config, server_config) = desktop::negotiate(
+        &settings.picture,
+        streaming_caps,
+        game_audio_sample_rate,
+        wired,
     );
+    let stream_config_packet = StreamConfigPacket::new(
+        session_manager.session(),
+        NegotiatedStream::Desktop(client_config),
+    )
+    .to_con()?;
 
-    let enable_on_disconnect_script = session_manager_lock
-        .settings()
-        .connection
-        .enable_on_disconnect_script;
-    if enable_on_disconnect_script {
-        let on_disconnect_script = FILESYSTEM_LAYOUT
-            .get()
-            .map(|l| l.disconnect_script())
-            .unwrap();
-        info!(
-            "Running on disconnect script (disconnect): {}",
-            on_disconnect_script.display()
-        );
-        if let Err(e) = Command::new(&on_disconnect_script)
-            .env("ACTION", "disconnect")
-            .spawn()
-        {
-            warn!("Failed to run disconnect script: {e}");
+    let stream_hash = desktop::compute_desktop_stream_settings_hash(&settings);
+    let contract_hash = desktop::compute_desktop_contract_hash(&settings);
+    if session_manager.session().stream_settings_hash != stream_hash
+        || session_manager.session().bitstream_contract_hash != contract_hash
+    {
+        let mut session = session_manager.session_mut();
+        session.stream_settings_hash = stream_hash;
+        session.bitstream_contract_hash = contract_hash;
+    }
+
+    Ok((settings, server_config, stream_config_packet))
+}
+
+/// Sample rate of the game audio device, 0 when game audio is off. Fails when game audio and the
+/// virtual microphone are the same device.
+#[cfg(target_os = "windows")]
+fn game_audio_sample_rate(audio: &AudioConfig) -> ConResult<u32> {
+    let Switch::Enabled(game_audio_config) = &audio.game_audio else {
+        return Ok(0);
+    };
+
+    let game_audio_device = balvr_audio::new_output(game_audio_config.device.as_ref()).to_con()?;
+
+    if let Switch::Enabled(microphone_config) = &audio.microphone
+        && matches!(
+            microphone_config.devices,
+            balvr_session::MicrophoneDevicesConfig::VAC
+                | balvr_session::MicrophoneDevicesConfig::VBCable
+        )
+    {
+        let (sink, _) =
+            balvr_audio::new_virtual_microphone_pair(microphone_config.devices.clone()).to_con()?;
+
+        // VoiceMeeter and Custom devices may have arbitrary internal routing.
+        // Therefore, we cannot detect the loopback issue without knowing the routing.
+        if balvr_audio::is_same_device(&game_audio_device, &sink) {
+            con_bail!("Game audio and microphone cannot point to the same device!");
         }
     }
 
-    // Allow threads to shutdown correctly
-    drop(session_manager_lock);
+    balvr_audio::input_sample_rate(&game_audio_device).to_con()
+}
 
-    // Ensure shutdown of threads
-    dbg_connection!("connection_pipeline: Shutdown threads");
-    video_send_thread.join().ok();
-    game_audio_thread.join().ok();
-    microphone_thread.join().ok();
-    tracking_receive_thread.join().ok();
-    statistics_thread.join().ok();
-    real_time_update_thread.join().ok();
-    control_receive_thread.join().ok();
-    stream_receive_thread.join().ok();
-    keepalive_thread.join().ok();
-    lifecycle_check_thread.join().ok();
-
-    ctx.dashboard_status.lock().report_disconnected();
-
-    ctx.events_sender
-        .send(ServerCoreEvent::ClientDisconnected)
-        .ok();
-
-    dbg_connection!("connection_pipeline: End");
-
-    Ok(())
+#[cfg(not(target_os = "windows"))]
+fn game_audio_sample_rate(_: &AudioConfig) -> ConResult<u32> {
+    Ok(44100)
 }

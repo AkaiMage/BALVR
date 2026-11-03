@@ -10,6 +10,11 @@ use schema::HigherOrderChoiceSchema;
 use serde_json as json;
 use settings_schema::ChoiceControlType;
 
+const VR_VIDEO: &str = "session_settings.video";
+const VR_AUDIO: &str = "session_settings.audio";
+const DESKTOP_PICTURE: &str = "desktop_settings.picture";
+const DESKTOP_AUDIO: &str = "desktop_settings.audio";
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum PresetId {
     Resolution,
@@ -21,7 +26,7 @@ pub enum PresetId {
     Microphone,
     HandTrackingInteraction,
     EyeFaceTracking,
-    DesktopResolution,
+    DesktopLayout,
     DesktopFramerate,
     DesktopCodec,
     DesktopEncoder,
@@ -43,7 +48,7 @@ impl PresetId {
     ];
 
     pub const DESKTOP: [Self; 6] = [
-        Self::DesktopResolution,
+        Self::DesktopLayout,
         Self::DesktopFramerate,
         Self::DesktopCodec,
         Self::DesktopEncoder,
@@ -54,20 +59,24 @@ impl PresetId {
     fn schema(self) -> HigherOrderChoiceSchema {
         match self {
             PresetId::Resolution => builtin::resolution_schema(),
-            PresetId::Framerate => builtin::framerate_schema(),
-            PresetId::Encoder => builtin::encoder_preset_schema(),
+            PresetId::Framerate => builtin::framerate_schema(VR_VIDEO),
+            PresetId::Encoder => builtin::encoder_preset_schema(VR_VIDEO),
             PresetId::Foveation => builtin::foveation_preset_schema(),
-            PresetId::Codec => builtin::codec_preset_schema(),
-            PresetId::GameAudio => builtin::game_audio_schema(),
-            PresetId::Microphone => builtin::microphone_schema(),
+            PresetId::Codec => {
+                builtin::codec_preset_schema("session_settings.video.preferred_codec.variant")
+            }
+            PresetId::GameAudio => builtin::game_audio_schema(VR_AUDIO),
+            PresetId::Microphone => builtin::microphone_schema(VR_AUDIO),
             PresetId::HandTrackingInteraction => builtin::hand_tracking_interaction_schema(),
             PresetId::EyeFaceTracking => builtin::eye_face_tracking_schema(),
-            PresetId::DesktopResolution => builtin::desktop_resolution_schema(),
-            PresetId::DesktopFramerate => builtin::desktop_framerate_schema(),
-            PresetId::DesktopCodec => builtin::desktop_codec_preset_schema(),
-            PresetId::DesktopEncoder => builtin::desktop_encoder_preset_schema(),
-            PresetId::DesktopGameAudio => builtin::desktop_game_audio_schema(),
-            PresetId::DesktopMicrophone => builtin::desktop_microphone_schema(),
+            PresetId::DesktopLayout => builtin::desktop_layout_schema(),
+            PresetId::DesktopFramerate => builtin::framerate_schema(DESKTOP_PICTURE),
+            PresetId::DesktopCodec => {
+                builtin::codec_preset_schema("desktop_settings.picture.codec.variant")
+            }
+            PresetId::DesktopEncoder => builtin::encoder_preset_schema(DESKTOP_PICTURE),
+            PresetId::DesktopGameAudio => builtin::game_audio_schema(DESKTOP_AUDIO),
+            PresetId::DesktopMicrophone => builtin::microphone_schema(DESKTOP_AUDIO),
         }
     }
 

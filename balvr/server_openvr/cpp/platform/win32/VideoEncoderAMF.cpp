@@ -1750,7 +1750,7 @@ static float CenterFraction(float center, float edge) {
 void VideoEncoderAMF::PrepareCenterRoi(amf::AMFComponentPtr encoder) {
     m_roiSurface = nullptr;
     m_hasCenterRoi = false;
-    if (!Settings_Instance()->m_amf.centerBitratePriority) {
+    if (!Settings_Instance()->m_amf.centerBitratePriority || Picture() == EncodedPicture::Flat) {
         return;
     }
     if (m_codec != BALVR_CODEC_H264 && m_codec != BALVR_CODEC_HEVC) {
@@ -1797,7 +1797,7 @@ void VideoEncoderAMF::PrepareCenterRoi(amf::AMFComponentPtr encoder) {
                                  : CenterFraction(fov.centerSize[0], 1.0f);
     const float fracY = foveated ? CenterFraction(fov.centerSize[1], fov.edgeRatio[1])
                                  : CenterFraction(fov.centerSize[1], 1.0f);
-    const bool sideBySide = SideBySide() && m_renderWidth >= 2;
+    const bool sideBySide = Picture() == EncodedPicture::BothEyes && m_renderWidth >= 2;
     const int midX = m_renderWidth / 2;
 
     for (int y = 0; y < rows; ++y) {
@@ -1864,12 +1864,14 @@ void VideoEncoderAMF::Submit(
     auto params = GetDynamicEncoderParams();
     if (params.updated) {
         amf_int64 bitRateIn = params.bitrate_bps / params.framerate * m_refreshRate; // in bps
-        // The bitrate is for the whole frame. A per-eye encoder (the only kind that is not
-        // side by side) carries one of its two pictures, so it gets half.
-        if (!SideBySide()) {
+        // The bitrate is for the whole frame. One eye of a per-eye pair carries one of its two
+        // pictures, so it gets half.
+        if (Picture() == EncodedPicture::OneEye) {
             bitRateIn /= 2;
         }
-        if (Settings_Instance()->m_amf.centerBitratePriority) {
+        // The center bitrate is for the lens center, which a flat picture does not have.
+        if (Settings_Instance()->m_amf.centerBitratePriority
+            && Picture() != EncodedPicture::Flat) {
             long long plusMbps = 0;
             if (m_codec == BALVR_CODEC_H264) {
                 plusMbps = Settings_Instance()->m_amf.h264PlusMbps;

@@ -18,7 +18,7 @@ use balvr_graphics::{
     GraphicsContext, HandData, LobbyRenderer, LobbyViewParams, SDR_FORMAT_GL, StreamRenderer,
     StreamViewParams,
 };
-use balvr_packets::{ButtonEntry, ButtonValue, FaceData, TrackingData};
+use balvr_packets::{ButtonEntry, ButtonValue, ClientStreamConfig, FaceData, TrackingData};
 use balvr_session::{CodecType, MediacodecPropType, MediacodecProperty, UpscalingConfig};
 use std::{
     cell::RefCell,
@@ -281,6 +281,10 @@ pub extern "C" fn balvr_poll_event(out_event: *mut BalvrEvent) -> bool {
                 BalvrEvent::HudMessageUpdated
             }
             ClientCoreEvent::StreamingStarted(stream_config) => {
+                // This API streams VR only; desktop sessions are not reported.
+                let ClientStreamConfig::Vr(stream_config) = *stream_config else {
+                    return false;
+                };
                 *SETTINGS.lock() = serde_json::to_string(&stream_config.settings).unwrap();
                 *SERVER_VERSION.lock() = stream_config.server_version.to_string();
 
@@ -328,7 +332,9 @@ pub extern "C" fn balvr_poll_event(out_event: *mut BalvrEvent) -> bool {
             ClientCoreEvent::RefreshRateChanged(refresh_rate) => {
                 BalvrEvent::RefreshRateChanged { refresh_rate }
             }
-            ClientCoreEvent::DesktopSources(_) => return false,
+            ClientCoreEvent::DesktopStreams(_) | ClientCoreEvent::DesktopDecoderConfig { .. } => {
+                return false;
+            }
         };
 
         unsafe { *out_event = event };
@@ -853,10 +859,6 @@ pub extern "C" fn balvr_render_stream_opengl(
                 // # Safety: the caller provides either null or a valid 2x2 centers array.
                 unsafe { foveation_center_shifts.as_ref() }
                     .map(|centers| centers.map(Vec2::from_array)),
-                false,
-                &[],
-                &[],
-                &[],
             );
         }
     });

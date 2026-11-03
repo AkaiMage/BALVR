@@ -81,113 +81,49 @@ pub fn resolution_schema() -> HigherOrderChoiceSchema {
     }
 }
 
-fn retarget(
-    mut schema: HigherOrderChoiceSchema,
-    from: &str,
-    to: &str,
-) -> HigherOrderChoiceSchema {
-    for option in &mut schema.options {
-        for modifier in &mut option.modifiers {
-            if let Some(rest) = modifier.target_path.strip_prefix(from) {
-                modifier.target_path = format!("{to}{rest}");
-            }
-        }
-    }
-    schema.flags.retain(|flag| flag != "steamvr-restart");
-    schema
-}
-
-pub fn desktop_resolution_schema() -> HigherOrderChoiceSchema {
-    const PREFIX: &str = "desktop_settings.panels.content[0].resolution";
+pub fn desktop_layout_schema() -> HigherOrderChoiceSchema {
+    const PREFIX: &str = "desktop_settings.picture.layout";
+    let shared = [("1080p", "1920", "1080"), ("1440p", "2560", "1440"), ("4K", "3840", "2160")]
+        .into_iter()
+        .map(|(name, width, height)| HigherOrderChoiceOption {
+            display_name: name.into(),
+            modifiers: [
+                string_modifier(&format!("{PREFIX}.variant"), "Shared"),
+                num_modifier(&format!("{PREFIX}.Shared.width"), width),
+                num_modifier(&format!("{PREFIX}.Shared.height"), height),
+            ]
+            .into_iter()
+            .collect(),
+        });
+    let per_source = HigherOrderChoiceOption {
+        display_name: "One per source".into(),
+        modifiers: [
+            string_modifier(&format!("{PREFIX}.variant"), "PerSource"),
+            num_modifier(&format!("{PREFIX}.PerSource.long_side"), "2560"),
+        ]
+        .into_iter()
+        .collect(),
+    };
     HigherOrderChoiceSchema {
-        name: "Resolution".into(),
+        name: "Layout".into(),
         strings: [(
             "help".into(),
-            "Full uses the whole headset view, which keeps the desktop sharp. A fixed 16:9 size \
-             is scaled down to fit that view, so the picture gets softer."
+            "A fixed size packs every shown source into one picture of that size. One per source \
+             encodes each source as its own picture, 2560 pixels on its long side, at the \
+             source's own shape."
                 .into(),
         )]
         .into_iter()
         .collect(),
         flags: ["stream-restart".into()].into_iter().collect(),
-        options: [
-            HigherOrderChoiceOption {
-                display_name: "Full".into(),
-                modifiers: [
-                    string_modifier(&format!("{PREFIX}.variant"), "Absolute"),
-                    num_modifier(&format!("{PREFIX}.Absolute.width"), "2560"),
-                    bool_modifier(&format!("{PREFIX}.Absolute.height.set"), false),
-                ]
-                .into_iter()
-                .collect(),
-            },
-        ]
-        .into_iter()
-        .chain(
-            [("1080p", "1920", "1080"), ("1440p", "2560", "1440"), ("4K", "3840", "2160")]
-                .into_iter()
-                .map(|(name, width, height)| HigherOrderChoiceOption {
-                    display_name: name.into(),
-                    modifiers: [
-                        string_modifier(&format!("{PREFIX}.variant"), "Absolute"),
-                        num_modifier(&format!("{PREFIX}.Absolute.width"), width),
-                        bool_modifier(&format!("{PREFIX}.Absolute.height.set"), true),
-                        num_modifier(&format!("{PREFIX}.Absolute.height.content"), height),
-                    ]
-                    .into_iter()
-                    .collect(),
-                }),
-        )
-        .collect(),
-        default_option_display_name: "Full".into(),
+        options: shared.chain([per_source]).collect(),
+        default_option_display_name: "1440p".into(),
         gui: ChoiceControlType::ButtonGroup,
     }
 }
 
-pub fn desktop_framerate_schema() -> HigherOrderChoiceSchema {
-    retarget(
-        framerate_schema(),
-        "session_settings.video",
-        "desktop_settings.picture",
-    )
-}
-
-pub fn desktop_codec_preset_schema() -> HigherOrderChoiceSchema {
-    let mut schema = codec_preset_schema();
-    for option in &mut schema.options {
-        for modifier in &mut option.modifiers {
-            modifier.target_path = "desktop_settings.panels.content[0].codec.variant".into();
-        }
-    }
-    schema.flags.retain(|flag| flag != "steamvr-restart");
-    schema
-}
-
-pub fn desktop_encoder_preset_schema() -> HigherOrderChoiceSchema {
-    retarget(
-        encoder_preset_schema(),
-        "session_settings.video",
-        "desktop_settings.picture",
-    )
-}
-
-pub fn desktop_game_audio_schema() -> HigherOrderChoiceSchema {
-    retarget(
-        game_audio_schema(),
-        "session_settings.audio",
-        "desktop_settings.audio",
-    )
-}
-
-pub fn desktop_microphone_schema() -> HigherOrderChoiceSchema {
-    retarget(
-        microphone_schema(),
-        "session_settings.audio",
-        "desktop_settings.audio",
-    )
-}
-
-pub fn framerate_schema() -> HigherOrderChoiceSchema {
+/// `video` is the settings section holding `preferred_fps`.
+pub fn framerate_schema(video: &str) -> HigherOrderChoiceSchema {
     HigherOrderChoiceSchema {
         name: "Preferred framerate".into(),
         strings: HashMap::new(),
@@ -197,7 +133,7 @@ pub fn framerate_schema() -> HigherOrderChoiceSchema {
             .map(|framerate| HigherOrderChoiceOption {
                 display_name: format!("{framerate}Hz"),
                 modifiers: [num_modifier(
-                    "session_settings.video.preferred_fps",
+                    &format!("{video}.preferred_fps"),
                     &format!("{:?}", framerate as f32),
                 )]
                 .into_iter()
@@ -209,7 +145,8 @@ pub fn framerate_schema() -> HigherOrderChoiceSchema {
     }
 }
 
-pub fn codec_preset_schema() -> HigherOrderChoiceSchema {
+/// `codec_variant_path` is the `variant` of the `CodecType` setting to write.
+pub fn codec_preset_schema(codec_variant_path: &str) -> HigherOrderChoiceSchema {
     HigherOrderChoiceSchema {
         name: "Codec preset".into(),
         strings: [
@@ -232,7 +169,7 @@ H264 encoding is currently NOT supported on Intel ARC GPUs on Windows."
         ]
             .into_iter()
             .map(|(key, val_codec)| HigherOrderChoiceOption { display_name: key.into(), modifiers: [string_modifier(
-                "session_settings.video.preferred_codec.variant",
+                codec_variant_path,
                 val_codec,
             )]
             .into_iter()
@@ -243,7 +180,7 @@ H264 encoding is currently NOT supported on Intel ARC GPUs on Windows."
     }
 }
 
-pub fn encoder_preset_schema() -> HigherOrderChoiceSchema {
+pub fn encoder_preset_schema(video: &str) -> HigherOrderChoiceSchema {
     HigherOrderChoiceSchema {
         name: "Encoder preset".into(),
         strings: [(
@@ -263,11 +200,11 @@ pub fn encoder_preset_schema() -> HigherOrderChoiceSchema {
             display_name: key.into(),
             modifiers: [
                 string_modifier(
-                    "session_settings.video.encoder_config.nvenc.quality_preset.variant",
+                    &format!("{video}.encoder_config.nvenc.quality_preset.variant"),
                     val_nv,
                 ),
                 string_modifier(
-                    "session_settings.video.encoder_config.quality_preset.variant",
+                    &format!("{video}.encoder_config.quality_preset.variant"),
                     val_amd,
                 ),
             ]
@@ -337,7 +274,7 @@ shutterring and high encode/decode latency!"
 }
 
 #[cfg(target_os = "linux")]
-pub fn game_audio_schema() -> HigherOrderChoiceSchema {
+pub fn game_audio_schema(audio: &str) -> HigherOrderChoiceSchema {
     HigherOrderChoiceSchema {
         name: "Headset speaker".into(),
         strings: HashMap::new(),
@@ -345,17 +282,11 @@ pub fn game_audio_schema() -> HigherOrderChoiceSchema {
         options: [
             HigherOrderChoiceOption {
                 display_name: "Disabled".into(),
-                modifiers: vec![bool_modifier(
-                    "session_settings.audio.game_audio.enabled",
-                    false,
-                )],
+                modifiers: vec![bool_modifier(&format!("{audio}.game_audio.enabled"), false)],
             },
             HigherOrderChoiceOption {
                 display_name: "Enabled".into(),
-                modifiers: vec![bool_modifier(
-                    "session_settings.audio.game_audio.enabled",
-                    true,
-                )],
+                modifiers: vec![bool_modifier(&format!("{audio}.game_audio.enabled"), true)],
             },
         ]
         .into_iter()
@@ -366,7 +297,7 @@ pub fn game_audio_schema() -> HigherOrderChoiceSchema {
 }
 
 #[cfg(target_os = "linux")]
-pub fn microphone_schema() -> HigherOrderChoiceSchema {
+pub fn microphone_schema(audio: &str) -> HigherOrderChoiceSchema {
     HigherOrderChoiceSchema {
         name: "Headset microphone".into(),
         strings: HashMap::new(),
@@ -374,17 +305,11 @@ pub fn microphone_schema() -> HigherOrderChoiceSchema {
         options: [
             HigherOrderChoiceOption {
                 display_name: "Disabled".into(),
-                modifiers: vec![bool_modifier(
-                    "session_settings.audio.microphone.enabled",
-                    false,
-                )],
+                modifiers: vec![bool_modifier(&format!("{audio}.microphone.enabled"), false)],
             },
             HigherOrderChoiceOption {
                 display_name: "Enabled".into(),
-                modifiers: vec![bool_modifier(
-                    "session_settings.audio.microphone.enabled",
-                    true,
-                )],
+                modifiers: vec![bool_modifier(&format!("{audio}.microphone.enabled"), true)],
             },
         ]
         .into_iter()
@@ -395,7 +320,7 @@ pub fn microphone_schema() -> HigherOrderChoiceSchema {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn game_audio_schema() -> HigherOrderChoiceSchema {
+pub fn game_audio_schema(audio: &str) -> HigherOrderChoiceSchema {
     HigherOrderChoiceSchema {
         name: "Headset speaker".into(),
         strings: [(
@@ -409,19 +334,13 @@ pub fn game_audio_schema() -> HigherOrderChoiceSchema {
         options: vec![
             HigherOrderChoiceOption {
                 display_name: "Disabled".into(),
-                modifiers: vec![bool_modifier(
-                    "session_settings.audio.game_audio.enabled",
-                    false,
-                )],
+                modifiers: vec![bool_modifier(&format!("{audio}.game_audio.enabled"), false)],
             },
             HigherOrderChoiceOption {
                 display_name: "System Default".to_owned(),
                 modifiers: vec![
-                    bool_modifier("session_settings.audio.game_audio.enabled", true),
-                    bool_modifier(
-                        "session_settings.audio.game_audio.content.device.set",
-                        false,
-                    ),
+                    bool_modifier(&format!("{audio}.game_audio.enabled"), true),
+                    bool_modifier(&format!("{audio}.game_audio.content.device.set"), false),
                 ],
             },
         ]
@@ -433,13 +352,10 @@ pub fn game_audio_schema() -> HigherOrderChoiceSchema {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn microphone_schema() -> HigherOrderChoiceSchema {
+pub fn microphone_schema(audio: &str) -> HigherOrderChoiceSchema {
     let mut microhone_options = vec![HigherOrderChoiceOption {
         display_name: "Disabled".to_owned(),
-        modifiers: vec![bool_modifier(
-            "session_settings.audio.microphone.enabled",
-            false,
-        )],
+        modifiers: vec![bool_modifier(&format!("{audio}.microphone.enabled"), false)],
     }];
 
     if cfg!(windows) {
@@ -454,11 +370,8 @@ pub fn microphone_schema() -> HigherOrderChoiceSchema {
             microhone_options.push(HigherOrderChoiceOption {
                 display_name: display_name.into(),
                 modifiers: vec![
-                    bool_modifier("session_settings.audio.microphone.enabled", true),
-                    string_modifier(
-                        "session_settings.audio.microphone.content.devices.variant",
-                        key,
-                    ),
+                    bool_modifier(&format!("{audio}.microphone.enabled"), true),
+                    string_modifier(&format!("{audio}.microphone.content.devices.variant"), key),
                 ],
             })
         }

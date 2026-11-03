@@ -4,7 +4,7 @@ use balvr_common::{
     glam::{Quat, UVec2, Vec3},
     parking_lot::RwLock,
 };
-use balvr_packets::{FaceData, TrackingData};
+use balvr_packets::{ClientStreamConfig, FaceData, TrackingData};
 use balvr_session::CodecType;
 use gpui_kit::{
     AppContext, Context, Entity, FontWeight, IntoElement, ParentElement, Render, Styled,
@@ -331,6 +331,9 @@ fn client_thread(
                     window_output.hud_message = message;
                 }
                 ClientCoreEvent::StreamingStarted(config) => {
+                    let ClientStreamConfig::Vr(config) = *config else {
+                        continue;
+                    };
                     window_output.fps = config.negotiated_config.refresh_rate_hint;
                     window_output.connected = true;
                     window_output.resolution = config.negotiated_config.view_resolution;
@@ -372,7 +375,8 @@ fn client_thread(
                 }
                 ClientCoreEvent::Haptics { .. }
                 | ClientCoreEvent::RealTimeConfig(_)
-                | ClientCoreEvent::DesktopSources(_) => (),
+                | ClientCoreEvent::DesktopStreams(_)
+                | ClientCoreEvent::DesktopDecoderConfig { .. } => (),
             }
 
             output_sender.send(window_output.clone()).ok();

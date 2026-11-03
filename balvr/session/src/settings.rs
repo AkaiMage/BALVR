@@ -2397,9 +2397,58 @@ pub struct Settings {
     pub extra: ExtraConfig,
 }
 
-/// Picture choices shared by every desktop panel. A panel can differ in size and codec.
+/// Settings every streamer shares: transport and logging.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct AppSettings {
+    pub connection: ConnectionConfig,
+    pub extra: ExtraConfig,
+}
+
+impl Settings {
+    pub fn app(&self) -> AppSettings {
+        AppSettings {
+            connection: self.connection.clone(),
+            extra: self.extra.clone(),
+        }
+    }
+}
+
+/// How the sources the headset shows become encoded pictures.
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+#[schema(gui = "button_group")]
+pub enum DesktopStreamLayout {
+    /// Every shown source shares one picture of this size, each at its own aspect.
+    #[schema(strings(display_name = "Shared"))]
+    Shared {
+        #[schema(gui(slider(min = 640, max = 4096, step = 16)), suffix = "px")]
+        width: u32,
+        #[schema(gui(slider(min = 360, max = 4096, step = 16)), suffix = "px")]
+        height: u32,
+    },
+    /// Each shown source gets its own picture. `long_side` is its longer edge in pixels.
+    #[schema(strings(display_name = "Per source"))]
+    PerSource {
+        #[schema(strings(display_name = "Long side"))]
+        #[schema(gui(slider(min = 640, max = 4096, step = 16)), suffix = "px")]
+        long_side: u32,
+    },
+}
+
+/// Picture, codec, and decoder choices for the desktop streams.
 #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
-pub struct DesktopPictureDefaults {
+pub struct DesktopPictureConfig {
+    #[schema(strings(
+        help = "Shared packs every shown source into one picture of this size. Per source gives each source its own picture at the source's aspect, with this long side. Changing this reconnects the headset."
+    ))]
+    #[schema(flag = "stream-restart")]
+    pub layout: DesktopStreamLayout,
+
+    #[schema(strings(
+        help = "HEVC may provide better visual fidelity at the cost of increased encoder latency."
+    ))]
+    #[schema(flag = "stream-restart")]
+    pub codec: CodecType,
+
     #[schema(strings(display_name = "Preferred FPS"))]
     #[schema(gui(slider(min = 60.0, max = 240.0)), suffix = "Hz")]
     pub preferred_fps: f32,
@@ -2415,6 +2464,20 @@ pub struct DesktopPictureDefaults {
     #[schema(flag = "stream-restart")]
     pub color_correction: Switch<ColorCorrectionConfig>,
 
+    #[schema(strings(
+        help = "The headset filters each panel through mipmaps and, where the runtime supports it, layer super-sampling, so text does not shimmer when a panel is smaller than its picture. Costs a little headset GPU time. Changing this reconnects the headset."
+    ))]
+    #[schema(flag = "stream-restart")]
+    pub antialiasing: bool,
+
+    #[cfg_attr(not(target_os = "windows"), schema(flag = "hidden"))]
+    #[schema(strings(
+        display_name = "Graphics adapter",
+        help = "GPU that encodes the streams. On a PC with both an AMD and an NVIDIA card, pick the card the monitor is plugged into."
+    ))]
+    #[schema(flag = "stream-restart")]
+    pub adapter_index: u32,
+
     #[schema(
         strings(
             display_name = "Maximum buffering",
@@ -2428,14 +2491,6 @@ pub struct DesktopPictureDefaults {
     #[schema(gui(slider(min = 0.50, max = 0.99, step = 0.01)))]
     pub buffering_history_weight: f32,
 
-    #[cfg_attr(not(target_os = "windows"), schema(flag = "hidden"))]
-    #[schema(strings(
-        display_name = "Graphics adapter",
-        help = "GPU that encodes the stream. On a PC with both an AMD and an NVIDIA card, pick the card the monitor is plugged into."
-    ))]
-    #[schema(flag = "stream-restart")]
-    pub adapter_index: u32,
-
     #[schema(strings(
         help = "Attempts to use a software decoder on the device. Slow, but may work around broken codecs."
     ))]
@@ -2444,64 +2499,16 @@ pub struct DesktopPictureDefaults {
     pub mediacodec_extra_options: Vec<(String, MediacodecProperty)>,
 }
 
-/// Where a desktop panel's picture comes from. A window source can be added later.
-#[derive(SettingsSchema, Serialize, Deserialize, Clone)]
-#[schema(gui = "button_group")]
-pub enum DesktopSource {
-    #[schema(strings(display_name = "Monitor"))]
-    Monitor {
-        #[schema(strings(help = "0 is the first monitor DXGI lists."))]
-        #[schema(gui(slider(min = 0, max = 8, step = 1)))]
-        index: u32,
-    },
-}
-
-/// One desktop picture. The stream encodes the first panel. Later panels are other monitors or
-/// application windows, each with its own size and codec.
-#[derive(SettingsSchema, Serialize, Deserialize, Clone)]
-pub struct DesktopPanelSettings {
-    pub source: DesktopSource,
-
-    #[schema(strings(
-        help = "Encode size of this panel. The headset draws the picture into an eye buffer of this size, so a smaller size makes the panel softer."
-    ))]
-    #[schema(flag = "stream-restart")]
-    pub resolution: FrameSize,
-
-    #[schema(strings(
-        help = "HEVC may provide better visual fidelity at the cost of increased encoder latency."
-    ))]
-    #[schema(flag = "stream-restart")]
-    pub codec: CodecType,
-}
-
-/// Settings for a desktop session. VR keeps using `Settings`.
+/// Settings for a desktop session. VR uses `Settings`; neither reads the other.
 #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
 pub struct DesktopSettings {
     #[schema(strings(display_name = "Picture"))]
-    pub picture: DesktopPictureDefaults,
+    pub picture: DesktopPictureConfig,
 
     pub audio: AudioConfig,
-
-    #[schema(strings(
-        display_name = "Panels",
-        help = "Each entry is one monitor. The stream captures the first entry, the primary monitor."
-    ))]
-    #[schema(flag = "fixed-list")]
-    pub panels: Vec<DesktopPanelSettings>,
 }
 
 pub fn session_settings_default() -> SettingsDefault {
-    fn amf_toggle() -> AmfToggleDefault {
-        AmfToggleDefault {
-            variant: AmfToggleDefaultVariant::Default,
-        }
-    }
-    fn amf_level() -> AmfLevelDefault {
-        AmfLevelDefault {
-            variant: AmfLevelDefaultVariant::Default,
-        }
-    }
     let view_resolution = FrameSizeDefault {
         variant: FrameSizeDefaultVariant::Absolute,
         Scale: 1.0,
@@ -2514,11 +2521,6 @@ pub fn session_settings_default() -> SettingsDefault {
                 content: 1072,
             },
         },
-    };
-    let default_custom_audio_device = CustomAudioDeviceConfigDefault {
-        NameSubstring: "".into(),
-        Index: 0,
-        variant: CustomAudioDeviceConfigDefaultVariant::NameSubstring,
     };
     let default_custom_openvr_props = VectorDefault {
         gui_collapsed: true,
@@ -2609,284 +2611,12 @@ pub fn session_settings_default() -> SettingsDefault {
             max_buffering_frames: 2.0,
             buffering_history_weight: 0.90,
             enforce_server_frame_pacing: true,
-            bitrate: BitrateConfigDefault {
-                gui_collapsed: false,
-                mode: BitrateModeDefault {
-                    ConstantMbps: 1000,
-                    Adaptive: BitrateModeAdaptiveDefault {
-                        gui_collapsed: true,
-                        saturation_multiplier: 0.95,
-                        max_throughput_mbps: SwitchDefault {
-                            enabled: false,
-                            content: 100,
-                        },
-                        min_throughput_mbps: SwitchDefault {
-                            enabled: false,
-                            content: 5,
-                        },
-                        max_network_latency_ms: SwitchDefault {
-                            enabled: false,
-                            content: 8,
-                        },
-                        encoder_latency_limiter: SwitchDefault {
-                            enabled: true,
-                            content: EncoderLatencyLimiterDefault {
-                                max_saturation_multiplier: 0.9,
-                            },
-                        },
-                        decoder_latency_limiter: SwitchDefault {
-                            enabled: true,
-                            content: DecoderLatencyLimiterDefault {
-                                gui_collapsed: false,
-                                max_decoder_latency_ms: 30,
-                                latency_overstep_frames: 90,
-                                latency_overstep_multiplier: 0.99,
-                            },
-                        },
-                    },
-                    variant: BitrateModeDefaultVariant::ConstantMbps,
-                },
-                adapt_to_framerate: SwitchDefault {
-                    enabled: false,
-                    content: BitrateAdaptiveFramerateConfigDefault {
-                        framerate_reset_threshold_multiplier: 2.0,
-                    },
-                },
-                history_size: 256,
-                image_corruption_fix: false,
-            },
+            bitrate: bitrate_config_default(),
             preferred_codec: CodecTypeDefault {
                 variant: CodecTypeDefaultVariant::H264,
             },
-            encoder_config: EncoderConfigDefault {
-                gui_collapsed: false,
-                rate_control_mode: RateControlModeDefault {
-                    variant: RateControlModeDefaultVariant::Cbr,
-                },
-                filler_data: false,
-                h264_profile: H264ProfileDefault {
-                    variant: H264ProfileDefaultVariant::High,
-                },
-                entropy_coding: EntropyCodingDefault {
-                    variant: EntropyCodingDefaultVariant::Cavlc,
-                },
-                use_10bit: OptionalDefault {
-                    set: false,
-                    content: false,
-                },
-                encoding_gamma: OptionalDefault {
-                    set: false,
-                    content: 1.0,
-                },
-                hdr: HDRConfigDefault {
-                    gui_collapsed: true,
-                    enable: OptionalDefault {
-                        set: false,
-                        content: false,
-                    },
-                    force_hdr_srgb_correction: false,
-                    clamp_hdr_extended_range: false,
-                },
-                nvenc: NvencConfigDefault {
-                    gui_collapsed: true,
-                    quality_preset: EncoderQualityPresetNvidiaDefault {
-                        variant: EncoderQualityPresetNvidiaDefaultVariant::P3,
-                    },
-                    tuning_preset: NvencTuningPresetDefault {
-                        variant: NvencTuningPresetDefaultVariant::LowLatency,
-                    },
-                    multi_pass: NvencMultiPassDefault {
-                        variant: NvencMultiPassDefaultVariant::QuarterResolution,
-                    },
-                    adaptive_quantization_mode: NvencAdaptiveQuantizationModeDefault {
-                        variant: NvencAdaptiveQuantizationModeDefaultVariant::Spatial,
-                    },
-                    low_delay_key_frame_scale: -1,
-                    refresh_rate: -1,
-                    enable_intra_refresh: false,
-                    intra_refresh_period: -1,
-                    intra_refresh_count: -1,
-                    max_num_ref_frames: -1,
-                    gop_length: -1,
-                    p_frame_strategy: -1,
-                    rate_control_mode: -1,
-                    rc_buffer_size: -1,
-                    rc_initial_delay: -1,
-                    rc_max_bitrate: -1,
-                    rc_average_bitrate: -1,
-                    enable_weighted_prediction: false,
-                },
-                quality_preset: EncoderQualityPresetDefault {
-                    variant: EncoderQualityPresetDefaultVariant::Balanced,
-                },
-                enable_vbaq: false,
-                amf: AmfConfigDefault {
-                    gui_collapsed: true,
-                    enable_pre_analysis: false,
-                    enable_hmqb: false,
-                    use_preproc: false,
-                    preproc_sigma: 4,
-                    preproc_tor: 7,
-                    enable_adaptive_filter: false,
-                    center_bitrate_priority: false,
-                    h264_plus_mbps: 220,
-                    hevc_plus_mbps: 160,
-                    usage: AmfUsageDefault {
-                        variant: AmfUsageDefaultVariant::UltraLowLatency,
-                    },
-                    quality_preset: AmfQualityPresetDefault {
-                        variant: AmfQualityPresetDefaultVariant::Default,
-                    },
-                    rate_control_method: AmfRateControlMethodDefault {
-                        variant: AmfRateControlMethodDefaultVariant::Default,
-                    },
-                    encoder: AmfEncoderOptionsDefault {
-                        gui_collapsed: true,
-                        preencode: amf_toggle(),
-                        qvbr_quality_level: -1,
-                        vbv_buffer_hundredths: -1,
-                        initial_vbv_fullness: -1,
-                        peak_bitrate_percent: -1,
-                        min_qp: -1,
-                        max_qp: -1,
-                        min_qp_i: -1,
-                        max_qp_i: -1,
-                        min_qp_p: -1,
-                        max_qp_p: -1,
-                        qp_i: -1,
-                        qp_p: -1,
-                        qp_b: -1,
-                        max_au_size: -1,
-                        gop_size: -1,
-                        hevc_gops_per_idr: -1,
-                        intra_period: -1,
-                        max_ref_frames: -1,
-                        intra_refresh_size: -1,
-                        slices_per_frame: 4,
-                        header_insertion_spacing: -1,
-                        header_insertion_mode: AmfHeaderInsertionDefault {
-                            variant: AmfHeaderInsertionDefaultVariant::Default,
-                        },
-                        b_pic_pattern: -1,
-                        b_pic_delta_qp: -1,
-                        ref_b_pic_delta_qp: -1,
-                        max_consecutive_b_frames: -1,
-                        b_reference: amf_toggle(),
-                        max_ltr_frames: -1,
-                        ltr_mode: AmfLtrModeDefault {
-                            variant: AmfLtrModeDefaultVariant::Default,
-                        },
-                        profile_level: -1,
-                        hevc_tier: AmfHevcTierDefault {
-                            variant: AmfHevcTierDefaultVariant::Default,
-                        },
-                        input_queue_size: -1,
-                        encoder_instance: -1,
-                        max_temporal_layers: -1,
-                        num_temporal_layers: -1,
-                        deblocking: amf_toggle(),
-                        enforce_hrd: amf_toggle(),
-                        skip_frame: amf_toggle(),
-                        low_latency_mode: amf_toggle(),
-                        half_pixel: amf_toggle(),
-                        quarter_pixel: amf_toggle(),
-                        adaptive_mini_gop: amf_toggle(),
-                        smart_access_video: amf_toggle(),
-                        multi_hw_instance: amf_toggle(),
-                    },
-                    pre_analysis_options: AmfPreAnalysisOptionsDefault {
-                        gui_collapsed: true,
-                        lookahead_depth: -1,
-                        scene_change_detection: amf_toggle(),
-                        scene_change_sensitivity: amf_level(),
-                        static_scene_detection: amf_toggle(),
-                        static_scene_sensitivity: amf_level(),
-                        frame_sad: amf_toggle(),
-                        activity_type: AmfActivityDefault {
-                            variant: AmfActivityDefaultVariant::Default,
-                        },
-                        ltr: amf_toggle(),
-                        paq_mode: AmfPaqModeDefault {
-                            variant: AmfPaqModeDefaultVariant::Default,
-                        },
-                        taq_mode: AmfTaqModeDefault {
-                            variant: AmfTaqModeDefaultVariant::Default,
-                        },
-                        high_motion_quality_boost_mode: AmfHmqbModeDefault {
-                            variant: AmfHmqbModeDefaultVariant::Default,
-                        },
-                        caq_strength: amf_level(),
-                        initial_qp_after_scene_change: -1,
-                        max_qp_before_force_skip: -1,
-                    },
-                    av1: AmfAv1OptionsDefault {
-                        gui_collapsed: true,
-                        latency_mode: AmfAv1LatencyDefault {
-                            variant: AmfAv1LatencyDefaultVariant::Default,
-                        },
-                        cdef: amf_toggle(),
-                        aq_mode: AmfPaqModeDefault {
-                            variant: AmfPaqModeDefaultVariant::Default,
-                        },
-                        screen_content_tools: amf_toggle(),
-                        palette_mode: amf_toggle(),
-                        force_integer_mv: amf_toggle(),
-                        error_resilient_mode: amf_toggle(),
-                        cdf_update: amf_toggle(),
-                        cdf_frame_end_update: amf_toggle(),
-                        alignment: AmfAv1AlignmentDefault {
-                            variant: AmfAv1AlignmentDefaultVariant::Default,
-                        },
-                        intra_refresh_mode: AmfAv1IntraRefreshDefault {
-                            variant: AmfAv1IntraRefreshDefaultVariant::Default,
-                        },
-                        intra_refresh_stripes: -1,
-                        min_q_index_intra: -1,
-                        max_q_index_intra: -1,
-                        min_q_index_inter: -1,
-                        max_q_index_inter: -1,
-                        q_index_intra: -1,
-                        q_index_inter: -1,
-                        min_q_index_inter_b: -1,
-                        max_q_index_inter_b: -1,
-                        q_index_inter_b: -1,
-                    },
-                },
-                software: SoftwareEncodingConfigDefault {
-                    gui_collapsed: true,
-                    force_software_encoding: false,
-                    thread_count: 0,
-                },
-                pyrowave_chroma: PyrowaveChromaDefault {
-                    variant: PyrowaveChromaDefaultVariant::Yuv444,
-                },
-            },
-            mediacodec_extra_options: {
-                fn int32_default(int32: i32) -> MediacodecPropertyDefault {
-                    MediacodecPropertyDefault {
-                        ty: MediacodecPropTypeDefault {
-                            variant: MediacodecPropTypeDefaultVariant::Int32,
-                        },
-                        value: int32.to_string(),
-                    }
-                }
-                DictionaryDefault {
-                    gui_collapsed: true,
-                    key: "".into(),
-                    value: int32_default(0),
-                    content: vec![
-                        ("operating-rate".into(), int32_default(i32::MAX)),
-                        ("priority".into(), int32_default(0)),
-                        // low-latency: only applicable on API level 30. Quest 1 and 2 might not be
-                        // cabable, since they are on level 29.
-                        // ("low-latency".into(), int32_default(1)), // Android smartphones crashes enabling this feature (https://github.com/PhoneVR-Developers/alvr-cardboard/issues/5)
-                        (
-                            "vendor.qti-ext-dec-low-latency.enable".into(),
-                            int32_default(1),
-                        ),
-                    ],
-                }
-            },
+            encoder_config: encoder_config_default(),
+            mediacodec_extra_options: mediacodec_extra_options_default(),
             foveated_encoding: SwitchDefault {
                 enabled: true,
                 content: FoveatedEncodingConfigDefault {
@@ -2926,58 +2656,9 @@ pub fn session_settings_default() -> SettingsDefault {
                 },
             },
             force_software_decoder: false,
-            color_correction: SwitchDefault {
-                enabled: true,
-                content: ColorCorrectionConfigDefault {
-                    // Pico 4 grade from the current session. Neutral is brightness 0, contrast 0,
-                    // saturation 0, gamma 1. Sharpening 0 is off.
-                    brightness: 0.026,
-                    contrast: 0.06,
-                    saturation: 1.0,
-                    gamma: 1.2,
-                    sharpening: 0.8,
-                    red: 1.,
-                    green: 1.,
-                    blue: 1.,
-                },
-            },
+            color_correction: color_correction_default(),
         },
-        audio: AudioConfigDefault {
-            game_audio: SwitchDefault {
-                enabled: true,
-                content: GameAudioConfigDefault {
-                    gui_collapsed: true,
-                    device: OptionalDefault {
-                        set: false,
-                        content: default_custom_audio_device.clone(),
-                    },
-                    mute_when_streaming: true,
-                    buffering: AudioBufferingConfigDefault {
-                        gui_collapsed: true,
-                        average_buffering_ms: 50,
-                        batch_ms: 10,
-                    },
-                },
-            },
-            microphone: SwitchDefault {
-                enabled: true,
-                content: MicrophoneConfigDefault {
-                    gui_collapsed: true,
-                    devices: MicrophoneDevicesConfigDefault {
-                        Custom: MicrophoneDevicesConfigCustomDefault {
-                            source: default_custom_audio_device.clone(),
-                            sink: default_custom_audio_device,
-                        },
-                        variant: MicrophoneDevicesConfigDefaultVariant::Automatic,
-                    },
-                    buffering: AudioBufferingConfigDefault {
-                        gui_collapsed: true,
-                        average_buffering_ms: 50,
-                        batch_ms: 10,
-                    },
-                },
-            },
-        },
+        audio: audio_config_default(),
         headset: HeadsetConfigDefault {
             emulation_mode: HeadsetEmulationModeDefault {
                 Custom: HeadsetEmulationModeCustomDefault {
@@ -3304,71 +2985,387 @@ pub fn session_settings_default() -> SettingsDefault {
     }
 }
 
-fn desktop_panel_default(codec: CodecTypeDefault) -> DesktopPanelSettingsDefault {
-    DesktopPanelSettingsDefault {
-        source: DesktopSourceDefault {
-            Monitor: DesktopSourceMonitorDefault { index: 0 },
-            variant: DesktopSourceDefaultVariant::Monitor,
+pub fn bitrate_config_default() -> BitrateConfigDefault {
+    BitrateConfigDefault {
+        gui_collapsed: false,
+        mode: BitrateModeDefault {
+            ConstantMbps: 1000,
+            Adaptive: BitrateModeAdaptiveDefault {
+                gui_collapsed: true,
+                saturation_multiplier: 0.95,
+                max_throughput_mbps: SwitchDefault {
+                    enabled: false,
+                    content: 100,
+                },
+                min_throughput_mbps: SwitchDefault {
+                    enabled: false,
+                    content: 5,
+                },
+                max_network_latency_ms: SwitchDefault {
+                    enabled: false,
+                    content: 8,
+                },
+                encoder_latency_limiter: SwitchDefault {
+                    enabled: true,
+                    content: EncoderLatencyLimiterDefault {
+                        max_saturation_multiplier: 0.9,
+                    },
+                },
+                decoder_latency_limiter: SwitchDefault {
+                    enabled: true,
+                    content: DecoderLatencyLimiterDefault {
+                        gui_collapsed: false,
+                        max_decoder_latency_ms: 30,
+                        latency_overstep_frames: 90,
+                        latency_overstep_multiplier: 0.99,
+                    },
+                },
+            },
+            variant: BitrateModeDefaultVariant::ConstantMbps,
         },
-        resolution: FrameSizeDefault {
-            variant: FrameSizeDefaultVariant::Absolute,
-            Scale: 1.0,
-            Absolute: FrameSizeAbsoluteDefault {
-                // Height stays unset so the encode follows the headset view, the same square
-                // that kept the desktop sharp. A fixed 16:9 size is scaled down to fit that
-                // view and the picture gets softer.
-                width: 2560,
-                height: OptionalDefault {
+        adapt_to_framerate: SwitchDefault {
+            enabled: false,
+            content: BitrateAdaptiveFramerateConfigDefault {
+                framerate_reset_threshold_multiplier: 2.0,
+            },
+        },
+        history_size: 256,
+        image_corruption_fix: false,
+    }
+}
+
+fn amf_toggle() -> AmfToggleDefault {
+    AmfToggleDefault {
+        variant: AmfToggleDefaultVariant::Default,
+    }
+}
+
+fn amf_level() -> AmfLevelDefault {
+    AmfLevelDefault {
+        variant: AmfLevelDefaultVariant::Default,
+    }
+}
+
+pub fn encoder_config_default() -> EncoderConfigDefault {
+    EncoderConfigDefault {
+        gui_collapsed: false,
+        rate_control_mode: RateControlModeDefault {
+            variant: RateControlModeDefaultVariant::Cbr,
+        },
+        filler_data: false,
+        h264_profile: H264ProfileDefault {
+            variant: H264ProfileDefaultVariant::High,
+        },
+        entropy_coding: EntropyCodingDefault {
+            variant: EntropyCodingDefaultVariant::Cavlc,
+        },
+        use_10bit: OptionalDefault {
+            set: false,
+            content: false,
+        },
+        encoding_gamma: OptionalDefault {
+            set: false,
+            content: 1.0,
+        },
+        hdr: HDRConfigDefault {
+            gui_collapsed: true,
+            enable: OptionalDefault {
+                set: false,
+                content: false,
+            },
+            force_hdr_srgb_correction: false,
+            clamp_hdr_extended_range: false,
+        },
+        nvenc: NvencConfigDefault {
+            gui_collapsed: true,
+            quality_preset: EncoderQualityPresetNvidiaDefault {
+                variant: EncoderQualityPresetNvidiaDefaultVariant::P3,
+            },
+            tuning_preset: NvencTuningPresetDefault {
+                variant: NvencTuningPresetDefaultVariant::LowLatency,
+            },
+            multi_pass: NvencMultiPassDefault {
+                variant: NvencMultiPassDefaultVariant::QuarterResolution,
+            },
+            adaptive_quantization_mode: NvencAdaptiveQuantizationModeDefault {
+                variant: NvencAdaptiveQuantizationModeDefaultVariant::Spatial,
+            },
+            low_delay_key_frame_scale: -1,
+            refresh_rate: -1,
+            enable_intra_refresh: false,
+            intra_refresh_period: -1,
+            intra_refresh_count: -1,
+            max_num_ref_frames: -1,
+            gop_length: -1,
+            p_frame_strategy: -1,
+            rate_control_mode: -1,
+            rc_buffer_size: -1,
+            rc_initial_delay: -1,
+            rc_max_bitrate: -1,
+            rc_average_bitrate: -1,
+            enable_weighted_prediction: false,
+        },
+        quality_preset: EncoderQualityPresetDefault {
+            variant: EncoderQualityPresetDefaultVariant::Balanced,
+        },
+        enable_vbaq: false,
+        amf: AmfConfigDefault {
+            gui_collapsed: true,
+            enable_pre_analysis: false,
+            enable_hmqb: false,
+            use_preproc: false,
+            preproc_sigma: 4,
+            preproc_tor: 7,
+            enable_adaptive_filter: false,
+            center_bitrate_priority: false,
+            h264_plus_mbps: 220,
+            hevc_plus_mbps: 160,
+            usage: AmfUsageDefault {
+                variant: AmfUsageDefaultVariant::UltraLowLatency,
+            },
+            quality_preset: AmfQualityPresetDefault {
+                variant: AmfQualityPresetDefaultVariant::Default,
+            },
+            rate_control_method: AmfRateControlMethodDefault {
+                variant: AmfRateControlMethodDefaultVariant::Default,
+            },
+            encoder: AmfEncoderOptionsDefault {
+                gui_collapsed: true,
+                preencode: amf_toggle(),
+                qvbr_quality_level: -1,
+                vbv_buffer_hundredths: -1,
+                initial_vbv_fullness: -1,
+                peak_bitrate_percent: -1,
+                min_qp: -1,
+                max_qp: -1,
+                min_qp_i: -1,
+                max_qp_i: -1,
+                min_qp_p: -1,
+                max_qp_p: -1,
+                qp_i: -1,
+                qp_p: -1,
+                qp_b: -1,
+                max_au_size: -1,
+                gop_size: -1,
+                hevc_gops_per_idr: -1,
+                intra_period: -1,
+                max_ref_frames: -1,
+                intra_refresh_size: -1,
+                slices_per_frame: 4,
+                header_insertion_spacing: -1,
+                header_insertion_mode: AmfHeaderInsertionDefault {
+                    variant: AmfHeaderInsertionDefaultVariant::Default,
+                },
+                b_pic_pattern: -1,
+                b_pic_delta_qp: -1,
+                ref_b_pic_delta_qp: -1,
+                max_consecutive_b_frames: -1,
+                b_reference: amf_toggle(),
+                max_ltr_frames: -1,
+                ltr_mode: AmfLtrModeDefault {
+                    variant: AmfLtrModeDefaultVariant::Default,
+                },
+                profile_level: -1,
+                hevc_tier: AmfHevcTierDefault {
+                    variant: AmfHevcTierDefaultVariant::Default,
+                },
+                input_queue_size: -1,
+                encoder_instance: -1,
+                max_temporal_layers: -1,
+                num_temporal_layers: -1,
+                deblocking: amf_toggle(),
+                enforce_hrd: amf_toggle(),
+                skip_frame: amf_toggle(),
+                low_latency_mode: amf_toggle(),
+                half_pixel: amf_toggle(),
+                quarter_pixel: amf_toggle(),
+                adaptive_mini_gop: amf_toggle(),
+                smart_access_video: amf_toggle(),
+                multi_hw_instance: amf_toggle(),
+            },
+            pre_analysis_options: AmfPreAnalysisOptionsDefault {
+                gui_collapsed: true,
+                lookahead_depth: -1,
+                scene_change_detection: amf_toggle(),
+                scene_change_sensitivity: amf_level(),
+                static_scene_detection: amf_toggle(),
+                static_scene_sensitivity: amf_level(),
+                frame_sad: amf_toggle(),
+                activity_type: AmfActivityDefault {
+                    variant: AmfActivityDefaultVariant::Default,
+                },
+                ltr: amf_toggle(),
+                paq_mode: AmfPaqModeDefault {
+                    variant: AmfPaqModeDefaultVariant::Default,
+                },
+                taq_mode: AmfTaqModeDefault {
+                    variant: AmfTaqModeDefaultVariant::Default,
+                },
+                high_motion_quality_boost_mode: AmfHmqbModeDefault {
+                    variant: AmfHmqbModeDefaultVariant::Default,
+                },
+                caq_strength: amf_level(),
+                initial_qp_after_scene_change: -1,
+                max_qp_before_force_skip: -1,
+            },
+            av1: AmfAv1OptionsDefault {
+                gui_collapsed: true,
+                latency_mode: AmfAv1LatencyDefault {
+                    variant: AmfAv1LatencyDefaultVariant::Default,
+                },
+                cdef: amf_toggle(),
+                aq_mode: AmfPaqModeDefault {
+                    variant: AmfPaqModeDefaultVariant::Default,
+                },
+                screen_content_tools: amf_toggle(),
+                palette_mode: amf_toggle(),
+                force_integer_mv: amf_toggle(),
+                error_resilient_mode: amf_toggle(),
+                cdf_update: amf_toggle(),
+                cdf_frame_end_update: amf_toggle(),
+                alignment: AmfAv1AlignmentDefault {
+                    variant: AmfAv1AlignmentDefaultVariant::Default,
+                },
+                intra_refresh_mode: AmfAv1IntraRefreshDefault {
+                    variant: AmfAv1IntraRefreshDefaultVariant::Default,
+                },
+                intra_refresh_stripes: -1,
+                min_q_index_intra: -1,
+                max_q_index_intra: -1,
+                min_q_index_inter: -1,
+                max_q_index_inter: -1,
+                q_index_intra: -1,
+                q_index_inter: -1,
+                min_q_index_inter_b: -1,
+                max_q_index_inter_b: -1,
+                q_index_inter_b: -1,
+            },
+        },
+        software: SoftwareEncodingConfigDefault {
+            gui_collapsed: true,
+            force_software_encoding: false,
+            thread_count: 0,
+        },
+        pyrowave_chroma: PyrowaveChromaDefault {
+            variant: PyrowaveChromaDefaultVariant::Yuv444,
+        },
+    }
+}
+
+pub fn color_correction_default() -> SwitchDefault<ColorCorrectionConfigDefault> {
+    SwitchDefault {
+        enabled: true,
+        content: ColorCorrectionConfigDefault {
+            // Pico 4 grade from the current session. Neutral is brightness 0, contrast 0,
+            // saturation 0, gamma 1. Sharpening 0 is off.
+            brightness: 0.026,
+            contrast: 0.06,
+            saturation: 1.0,
+            gamma: 1.2,
+            sharpening: 0.8,
+            red: 1.,
+            green: 1.,
+            blue: 1.,
+        },
+    }
+}
+
+pub fn mediacodec_extra_options_default() -> DictionaryDefault<MediacodecPropertyDefault> {
+    fn int32_default(int32: i32) -> MediacodecPropertyDefault {
+        MediacodecPropertyDefault {
+            ty: MediacodecPropTypeDefault {
+                variant: MediacodecPropTypeDefaultVariant::Int32,
+            },
+            value: int32.to_string(),
+        }
+    }
+    DictionaryDefault {
+        gui_collapsed: true,
+        key: "".into(),
+        value: int32_default(0),
+        content: vec![
+            ("operating-rate".into(), int32_default(i32::MAX)),
+            ("priority".into(), int32_default(0)),
+            // low-latency: only applicable on API level 30. Quest 1 and 2 might not be
+            // cabable, since they are on level 29.
+            // ("low-latency".into(), int32_default(1)), // Android smartphones crashes enabling this feature (https://github.com/PhoneVR-Developers/alvr-cardboard/issues/5)
+            (
+                "vendor.qti-ext-dec-low-latency.enable".into(),
+                int32_default(1),
+            ),
+        ],
+    }
+}
+
+pub fn audio_config_default() -> AudioConfigDefault {
+    let default_custom_audio_device = CustomAudioDeviceConfigDefault {
+        NameSubstring: "".into(),
+        Index: 0,
+        variant: CustomAudioDeviceConfigDefaultVariant::NameSubstring,
+    };
+    AudioConfigDefault {
+        game_audio: SwitchDefault {
+            enabled: true,
+            content: GameAudioConfigDefault {
+                gui_collapsed: true,
+                device: OptionalDefault {
                     set: false,
-                    content: 1440,
+                    content: default_custom_audio_device.clone(),
+                },
+                mute_when_streaming: true,
+                buffering: AudioBufferingConfigDefault {
+                    gui_collapsed: true,
+                    average_buffering_ms: 50,
+                    batch_ms: 10,
                 },
             },
         },
-        codec,
+        microphone: SwitchDefault {
+            enabled: true,
+            content: MicrophoneConfigDefault {
+                gui_collapsed: true,
+                devices: MicrophoneDevicesConfigDefault {
+                    Custom: MicrophoneDevicesConfigCustomDefault {
+                        source: default_custom_audio_device.clone(),
+                        sink: default_custom_audio_device,
+                    },
+                    variant: MicrophoneDevicesConfigDefaultVariant::Automatic,
+                },
+                buffering: AudioBufferingConfigDefault {
+                    gui_collapsed: true,
+                    average_buffering_ms: 50,
+                    batch_ms: 10,
+                },
+            },
+        },
     }
 }
 
 pub fn desktop_settings_default() -> DesktopSettingsDefault {
-    let vr = session_settings_default();
-    let panel = desktop_panel_default(vr.video.preferred_codec);
     DesktopSettingsDefault {
-        picture: DesktopPictureDefaultsDefault {
-            preferred_fps: vr.video.preferred_fps,
-            bitrate: vr.video.bitrate,
-            encoder_config: vr.video.encoder_config,
-            color_correction: vr.video.color_correction,
-            max_buffering_frames: vr.video.max_buffering_frames,
-            buffering_history_weight: vr.video.buffering_history_weight,
-            adapter_index: vr.video.adapter_index,
-            force_software_decoder: vr.video.force_software_decoder,
-            mediacodec_extra_options: vr.video.mediacodec_extra_options,
+        picture: DesktopPictureConfigDefault {
+            layout: DesktopStreamLayoutDefault {
+                Shared: DesktopStreamLayoutSharedDefault {
+                    width: 2560,
+                    height: 1440,
+                },
+                PerSource: DesktopStreamLayoutPerSourceDefault { long_side: 2560 },
+                variant: DesktopStreamLayoutDefaultVariant::Shared,
+            },
+            codec: CodecTypeDefault {
+                variant: CodecTypeDefaultVariant::H264,
+            },
+            preferred_fps: 90.,
+            bitrate: bitrate_config_default(),
+            encoder_config: encoder_config_default(),
+            color_correction: color_correction_default(),
+            antialiasing: true,
+            adapter_index: 0,
+            max_buffering_frames: 2.0,
+            buffering_history_weight: 0.90,
+            force_software_decoder: false,
+            mediacodec_extra_options: mediacodec_extra_options_default(),
         },
-        audio: vr.audio,
-        panels: VectorDefault {
-            gui_collapsed: false,
-            element: panel.clone(),
-            content: vec![panel],
-        },
+        audio: audio_config_default(),
     }
-}
-
-/// Desktop settings for a session file that predates them. Picture knobs the user already chose
-/// for VR carry over. The panel size stays the desktop default, the full headset view, rather
-/// than a fixed 16:9 size.
-pub fn desktop_settings_from_vr(session: &SettingsDefault) -> DesktopSettingsDefault {
-    let mut desktop = desktop_settings_default();
-    desktop.picture.preferred_fps = session.video.preferred_fps;
-    desktop.picture.bitrate = session.video.bitrate.clone();
-    desktop.picture.encoder_config = session.video.encoder_config.clone();
-    desktop.picture.color_correction = session.video.color_correction.clone();
-    desktop.picture.max_buffering_frames = session.video.max_buffering_frames;
-    desktop.picture.buffering_history_weight = session.video.buffering_history_weight;
-    desktop.picture.adapter_index = session.video.adapter_index;
-    desktop.picture.force_software_decoder = session.video.force_software_decoder;
-    desktop.picture.mediacodec_extra_options = session.video.mediacodec_extra_options.clone();
-    desktop.audio = session.audio.clone();
-    if let Some(panel) = desktop.panels.content.first_mut() {
-        panel.codec = session.video.preferred_codec.clone();
-    }
-    desktop
 }

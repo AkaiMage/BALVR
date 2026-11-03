@@ -38,5 +38,12 @@ void main() {
     color = LIMITED_MIN + ((LIMITED_MAX - LIMITED_MIN) * color);
 #endif
 #endif
+#ifdef SRGB_TO_LINEAR
+    // The target encodes to sRGB on write, so it is given linear light.
+    color = mix(color / 12.92, pow((color + 0.055) / 1.055, vec3(2.4)), step(0.04045, color));
+#endif
+#ifdef ENCODING_GAMMA
+    color = pow(color, vec3(ENCODING_GAMMA));
+#endif
     out_color = vec4(color, 1.0);
 }

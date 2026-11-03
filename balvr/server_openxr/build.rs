@@ -10,12 +10,15 @@ fn main() {
     let openvr_cpp = balvr_filesystem::crate_dir("server_openvr").join("cpp");
 
     println!("cargo:rerun-if-changed=cpp/encode_host.cpp");
+    println!("cargo:rerun-if-changed=cpp/desktop_encode.cpp");
+    println!("cargo:rerun-if-changed=cpp/desktop_encode.h");
     println!("cargo:rerun-if-changed=cpp/window_capture.cpp");
     println!("cargo:rerun-if-changed=cpp/window_capture.h");
     println!("cargo:rerun-if-changed=cpp/steamvr_pause.cpp");
 
     let mut sources = vec![
         PathBuf::from("cpp/encode_host.cpp"),
+        PathBuf::from("cpp/desktop_encode.cpp"),
         PathBuf::from("cpp/window_capture.cpp"),
         PathBuf::from("cpp/steamvr_pause.cpp"),
     ];

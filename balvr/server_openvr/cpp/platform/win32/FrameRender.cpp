@@ -726,34 +726,7 @@ bool FrameRender::RenderFrame(
             m_pD3DRender->GetContext()->OMSetBlendState(m_pBlendState.Get(), NULL, 0xffffffff);
         }
 
-        uint32_t inputColorAdjust = 0;
-        if (Settings_Instance()->m_enableHdr) {
-            if (SRVDesc.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
-                || SRVDesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
-                || SRVDesc.Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB) {
-                inputColorAdjust = 1; // do sRGB manually
-            }
-            if (Settings_Instance()->m_forceHdrSrgbCorrection) {
-                inputColorAdjust = 1;
-            }
-            if (Settings_Instance()->m_clampHdrExtendedRange) {
-                inputColorAdjust |= 0x10; // Clamp values to 0.0 to 1.0
-            }
-        } else {
-            if (SRVDesc.Format != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
-                && SRVDesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
-                && SRVDesc.Format != DXGI_FORMAT_B8G8R8X8_UNORM_SRGB) {
-                inputColorAdjust = 2; // undo sRGB?
-
-                if (Settings_Instance()->m_forceHdrSrgbCorrection) {
-                    inputColorAdjust = 0;
-                }
-            }
-
-            if (Settings_Instance()->m_clampHdrExtendedRange) {
-                inputColorAdjust |= 0x10; // Clamp values to 0.0 to 1.0
-            }
-        }
+        const uint32_t inputColorAdjust = InputColorAdjust(SRVDesc.Format);
 
         //
         // Update uv-coordinates in vertex buffer according to bounds.
@@ -925,6 +898,109 @@ bool FrameRender::RenderFrame(
     m_pD3DRender->GetContext()->RSSetViewports(1, &m_viewport);
     m_pD3DRender->GetContext()->RSSetScissorRects(1, &m_scissor);
 
+    RunPostPasses(targetTimestampNs);
+
+    return true;
+}
+
+bool FrameRender::RenderPicture(ID3D11Texture2D* texture, uint64_t targetTimestampNs) {
+    if (!texture) {
+        return false;
+    }
+    auto* context = m_pD3DRender->GetContext();
+
+    D3D11_TEXTURE2D_DESC srcDesc;
+    texture->GetDesc(&srcDesc);
+    D3D11_SHADER_RESOURCE_VIEW_DESC SRVDesc = {};
+    SRVDesc.Format = srcDesc.Format;
+    SRVDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    SRVDesc.Texture2D.MostDetailedMip = 0;
+    SRVDesc.Texture2D.MipLevels = 1;
+    ComPtr<ID3D11ShaderResourceView> view;
+    HRESULT hr = m_pD3DRender->GetDevice()->CreateShaderResourceView(
+        texture, &SRVDesc, view.ReleaseAndGetAddressOf()
+    );
+    if (FAILED(hr)) {
+        Error("CreateShaderResourceView %p %ls\n", hr, GetErrorStr(hr).c_str());
+        return false;
+    }
+
+    // One quad over the whole target in clip space, drawn by the first view's shader path.
+    const uint32_t view0 = InputColorAdjust(SRVDesc.Format) * 2;
+    SimpleVertex vertices[] = {
+        { DirectX::XMFLOAT4(-1.f, -1.f, 0.5f, 1.f), DirectX::XMFLOAT2(0.f, 1.f), view0 },
+        { DirectX::XMFLOAT4(1.f, 1.f, 0.5f, 1.f), DirectX::XMFLOAT2(1.f, 0.f), view0 },
+        { DirectX::XMFLOAT4(1.f, -1.f, 0.5f, 1.f), DirectX::XMFLOAT2(1.f, 1.f), view0 },
+        { DirectX::XMFLOAT4(-1.f, 1.f, 0.5f, 1.f), DirectX::XMFLOAT2(0.f, 0.f), view0 },
+    };
+    D3D11_MAPPED_SUBRESOURCE mapped = { 0 };
+    hr = context->Map(m_pVertexBuffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+    if (FAILED(hr)) {
+        Error("Map %p %ls\n", hr, GetErrorStr(hr).c_str());
+        return false;
+    }
+    memcpy(mapped.pData, vertices, sizeof(vertices));
+    context->Unmap(m_pVertexBuffer.Get(), 0);
+
+    context->OMSetRenderTargets(1, m_pRenderTargetView.GetAddressOf(), NULL);
+    context->OMSetDepthStencilState(m_depthStencilState.Get(), 0);
+    context->OMSetBlendState(m_pBlendStateFirst.Get(), NULL, 0xffffffff);
+    context->RSSetViewports(1, &m_viewport);
+    context->RSSetScissorRects(1, &m_scissor);
+
+    UINT stride = sizeof(SimpleVertex);
+    UINT offset = 0;
+    context->IASetInputLayout(m_pVertexLayout.Get());
+    context->IASetVertexBuffers(0, 1, m_pVertexBuffer.GetAddressOf(), &stride, &offset);
+    context->IASetIndexBuffer(m_pIndexBuffer.Get(), DXGI_FORMAT_R16_UINT, 0);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context->PSSetConstantBuffers(0, 1, m_pFrameRenderCBuffer.GetAddressOf());
+    context->VSSetShader(m_pVertexShader.Get(), nullptr, 0);
+    context->PSSetShader(m_pPixelShader.Get(), nullptr, 0);
+    ID3D11ShaderResourceView* views[2] = { view.Get(), view.Get() };
+    context->PSSetShaderResources(0, 2, views);
+    context->PSSetSamplers(0, 1, m_pSamplerLinear.GetAddressOf());
+    context->DrawIndexed(VERTEX_INDEX_COUNT / 2, 0, 0);
+
+    ID3D11ShaderResourceView* unbound[2] = { nullptr, nullptr };
+    context->PSSetShaderResources(0, 2, unbound);
+
+    RunPostPasses(targetTimestampNs);
+
+    return true;
+}
+
+uint32_t FrameRender::InputColorAdjust(DXGI_FORMAT format) const {
+    uint32_t inputColorAdjust = 0;
+    if (Settings_Instance()->m_enableHdr) {
+        if (format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+            || format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB) {
+            inputColorAdjust = 1; // do sRGB manually
+        }
+        if (Settings_Instance()->m_forceHdrSrgbCorrection) {
+            inputColorAdjust = 1;
+        }
+        if (Settings_Instance()->m_clampHdrExtendedRange) {
+            inputColorAdjust |= 0x10; // Clamp values to 0.0 to 1.0
+        }
+    } else {
+        if (format != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB && format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+            && format != DXGI_FORMAT_B8G8R8X8_UNORM_SRGB) {
+            inputColorAdjust = 2; // undo sRGB?
+
+            if (Settings_Instance()->m_forceHdrSrgbCorrection) {
+                inputColorAdjust = 0;
+            }
+        }
+
+        if (Settings_Instance()->m_clampHdrExtendedRange) {
+            inputColorAdjust |= 0x10; // Clamp values to 0.0 to 1.0
+        }
+    }
+    return inputColorAdjust;
+}
+
+void FrameRender::RunPostPasses(uint64_t targetTimestampNs) {
     if (enableColorCorrection) {
         // enabled == 0 means the switch was turned off and SteamVR has not restarted yet.
         // Keep the constants already in the buffer so the picture does not jump backward.
@@ -947,8 +1023,6 @@ bool FrameRender::RenderFrame(
     }
 
     m_pD3DRender->GetContext()->Flush();
-
-    return true;
 }
 
 ComPtr<ID3D11Texture2D> FrameRender::GetTexture() { return m_pStagingTexture; }

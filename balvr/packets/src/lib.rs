@@ -7,8 +7,8 @@ use balvr_common::{
     settings_schema::Switch,
 };
 use balvr_session::{
-    ClientsidePostProcessingConfig, CodecType, PassthroughMode, PerformanceLevel, SessionConfig,
-    Settings,
+    AppSettings, ClientsidePostProcessingConfig, CodecType, DesktopSettings, PassthroughMode,
+    PerformanceLevel, SessionConfig, Settings,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -26,6 +26,7 @@ pub const HAPTICS: u16 = 1;
 pub const AUDIO: u16 = 2;
 pub const VIDEO: u16 = 3;
 pub const STATISTICS: u16 = 4;
+pub const DESKTOP_VIDEO: u16 = 5;
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct VideoStreamingCapabilitiesExt {
@@ -79,17 +80,6 @@ pub enum ClientConnectionResult {
     ClientStandby,
 }
 
-#[derive(Serialize, Deserialize, Default)]
-pub struct NegotiatedStreamingConfigExt {
-    /// The picture is a desktop capture. The client draws it on a panel instead of across the view.
-    #[serde(default)]
-    pub desktop_panel: bool,
-    /// Width divided by height of the captured monitor. The encode is square, so the panel uses
-    /// this to show the picture without stretching it.
-    #[serde(default)]
-    pub desktop_aspect: Option<f32>,
-}
-
 #[derive(Serialize, Deserialize, Clone)]
 pub struct ClientNegotiatedStreamingConfig {
     pub view_resolution: UVec2,
@@ -99,47 +89,74 @@ pub struct ClientNegotiatedStreamingConfig {
     pub encoding_gamma: f32,
     pub enable_hdr: bool,
     pub wired: bool,
-    pub ext_str: String,
     /// Each eye is its own encoded picture. False keeps the side-by-side frame.
     pub per_eye_streams: bool,
     /// Side of the square foveal 4:4:4 inset per eye, in encoded pixels. None when disabled.
     pub foveal_inset_size: Option<u32>,
 }
 
-impl ClientNegotiatedStreamingConfig {
-    pub fn with_ext(self, ext: NegotiatedStreamingConfigExt) -> Self {
-        Self {
-            ext_str: json::to_string(&ext).unwrap(),
-            ..self
-        }
-    }
+/// What the client needs to show a desktop session.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct DesktopNegotiatedConfig {
+    pub refresh_rate_hint: f32,
+    pub game_audio_sample_rate: u32,
+    pub codec: CodecType,
+    pub enable_hdr: bool,
+    pub encoding_gamma: f32,
+    pub wired: bool,
+}
 
-    pub fn ext(&self) -> Result<NegotiatedStreamingConfigExt> {
-        if self.ext_str.is_empty() {
-            return Ok(NegotiatedStreamingConfigExt::default());
-        }
-        Ok(json::from_str(&self.ext_str)?)
-    }
+#[derive(Serialize, Deserialize, Clone)]
+pub enum NegotiatedStream {
+    Vr(ClientNegotiatedStreamingConfig),
+    Desktop(DesktopNegotiatedConfig),
 }
 
 #[derive(Serialize, Deserialize)]
 pub struct StreamConfigPacket {
     pub session: String, // JSON session that allows for extrapolation
-    pub negotiated: ClientNegotiatedStreamingConfig,
+    pub negotiated: NegotiatedStream,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
-pub struct ClientStreamConfig {
+#[derive(Clone)]
+pub struct VrStreamConfig {
     pub server_version: Version,
     pub settings: Settings,
     pub negotiated_config: ClientNegotiatedStreamingConfig,
 }
 
+#[derive(Clone)]
+pub struct DesktopStreamConfig {
+    pub server_version: Version,
+    pub app: AppSettings,
+    pub settings: DesktopSettings,
+    pub negotiated_config: DesktopNegotiatedConfig,
+}
+
+#[derive(Clone)]
+pub enum ClientStreamConfig {
+    Vr(VrStreamConfig),
+    Desktop(DesktopStreamConfig),
+}
+
+impl ClientStreamConfig {
+    pub fn app(&self) -> AppSettings {
+        match self {
+            Self::Vr(config) => config.settings.app(),
+            Self::Desktop(config) => config.app.clone(),
+        }
+    }
+
+    pub fn server_version(&self) -> &Version {
+        match self {
+            Self::Vr(config) => &config.server_version,
+            Self::Desktop(config) => &config.server_version,
+        }
+    }
+}
+
 impl StreamConfigPacket {
-    pub fn new(
-        session: &SessionConfig,
-        negotiated: ClientNegotiatedStreamingConfig,
-    ) -> Result<Self> {
+    pub fn new(session: &SessionConfig, negotiated: NegotiatedStream) -> Result<Self> {
         Ok(Self {
             session: json::to_string(session)?,
             negotiated,
@@ -149,16 +166,22 @@ impl StreamConfigPacket {
     pub fn to_stream_config(self) -> Result<ClientStreamConfig> {
         let mut session_config = SessionConfig::default();
         session_config.merge_from_json(&json::from_str(&self.session)?)?;
-        let desktop = self
-            .negotiated
-            .ext()
-            .is_ok_and(|ext| ext.desktop_panel);
-        let settings = session_config.settings_for_stream(desktop);
+        let settings = session_config.to_settings();
 
-        Ok(ClientStreamConfig {
-            server_version: session_config.server_version,
-            settings,
-            negotiated_config: self.negotiated,
+        Ok(match self.negotiated {
+            NegotiatedStream::Vr(negotiated_config) => ClientStreamConfig::Vr(VrStreamConfig {
+                server_version: session_config.server_version,
+                settings,
+                negotiated_config,
+            }),
+            NegotiatedStream::Desktop(negotiated_config) => {
+                ClientStreamConfig::Desktop(DesktopStreamConfig {
+                    app: settings.app(),
+                    settings: session_config.to_desktop_settings(),
+                    server_version: session_config.server_version,
+                    negotiated_config,
+                })
+            }
         })
     }
 }
@@ -183,8 +206,13 @@ pub enum ServerControlPacket {
     /// the client's advertised refresh rates. Sent while streaming, without a reconnection.
     /// Kept after the reserved variants so older clients see the same indices for those.
     RefreshRateChanged(f32),
-    /// Desktops first, then windows by title. The encode size is the atlas the pictures share.
-    DesktopSources(DesktopSources),
+    /// What the PC can capture and what each desktop stream holds.
+    DesktopStreams(DesktopStreams),
+    /// Decoder setup for one desktop stream.
+    DesktopDecoderConfig {
+        stream: u8,
+        config: DecoderInitializationConfig,
+    },
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -292,12 +320,30 @@ pub struct DesktopSourceInfo {
     pub height: u32,
 }
 
-/// The pictures the streamer can capture, already ordered for the menu.
+/// One packet of a desktop video stream. `DesktopStreams` says what each stream holds.
+#[derive(Serialize, Deserialize)]
+pub struct DesktopVideoPacketHeader {
+    pub stream: u8,
+    pub timestamp: Duration,
+    pub is_idr: bool,
+    /// False while more slices of this timestamp are still coming.
+    pub is_frame_complete: bool,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-pub struct DesktopSources {
-    pub encode_width: u32,
-    pub encode_height: u32,
+pub struct DesktopStreamInfo {
+    pub stream: u8,
+    pub width: u32,
+    pub height: u32,
+    /// Where each source sits in this stream's picture: [u0, v0, u1, v1], origin top left.
+    pub regions: Vec<(StreamSourceId, [f32; 4])>,
+}
+
+/// What the PC can capture (menu order) and what it is encoding right now.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct DesktopStreams {
     pub sources: Vec<DesktopSourceInfo>,
+    pub streams: Vec<DesktopStreamInfo>,
 }
 
 /// One panel switched to a desktop or a window.
@@ -305,57 +351,6 @@ pub struct DesktopSources {
 pub struct DesktopSelect {
     pub panel: u64,
     pub source: StreamSourceId,
-}
-
-/// Where each source sits in the shared encoded picture. One source fills the frame.
-/// Several sources share one row, each cell keeping that source's aspect.
-pub fn layout_stream_sources(
-    sources: &[(StreamSourceId, f32)],
-    encode_aspect: f32,
-) -> Vec<(StreamSourceId, [f32; 4])> {
-    let sources: Vec<(StreamSourceId, f32)> = sources
-        .iter()
-        .copied()
-        .filter(|(_, aspect)| aspect.is_finite() && *aspect > 0.05)
-        .collect();
-    if sources.is_empty() {
-        return Vec::new();
-    }
-    if sources.len() == 1 {
-        return vec![(sources[0].0, [0.0, 0.0, 1.0, 1.0])];
-    }
-    let encode_aspect = if encode_aspect.is_finite() && encode_aspect > 0.05 {
-        encode_aspect
-    } else {
-        1.0
-    };
-    let sum: f32 = sources.iter().map(|(_, aspect)| *aspect).sum();
-    if sum <= encode_aspect {
-        let mut cursor = (1.0 - sum / encode_aspect) * 0.5;
-        sources
-            .into_iter()
-            .map(|(id, aspect)| {
-                let width = aspect / encode_aspect;
-                let rect = [cursor, 0.0, cursor + width, 1.0];
-                cursor += width;
-                (id, rect)
-            })
-            .collect()
-    } else {
-        let height = encode_aspect / sum;
-        let v0 = (1.0 - height) * 0.5;
-        let v1 = v0 + height;
-        let mut cursor = 0.0;
-        sources
-            .into_iter()
-            .map(|(id, aspect)| {
-                let width = aspect / sum;
-                let rect = [cursor, v0, cursor + width, v1];
-                cursor += width;
-                (id, rect)
-            })
-            .collect()
-    }
 }
 
 /// Reserved control message sent when the headset capture button asks for a recenter.
@@ -602,10 +597,7 @@ fn realtime_performance_level(switch: &Switch<PerformanceLevel>) -> Option<Perfo
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        PathSegment, RealTimeConfig, StreamSourceId, layout_stream_sources, parse_path,
-        path_to_string,
-    };
+    use super::{PathSegment, RealTimeConfig, parse_path, path_to_string};
     use crate::PerformanceLevel;
     use balvr_session::{SessionConfig, settings_schema::Switch};
 
@@ -733,30 +725,5 @@ mod tests {
             parse_path("foo[]").unwrap_err().to_string(),
             "invalid path \"foo[]\" at column 4: expected `.` or end of input, found `[`",
         );
-    }
-
-    #[test]
-    fn one_source_fills_the_frame_and_two_keep_their_aspect() {
-        let monitor = StreamSourceId::Monitor(0);
-        let window = StreamSourceId::Window(7);
-        let alone = layout_stream_sources(&[(monitor, 16.0 / 9.0)], 1.0);
-        assert_eq!(alone, vec![(monitor, [0.0, 0.0, 1.0, 1.0])]);
-
-        let shared = layout_stream_sources(&[(monitor, 2.0), (window, 1.0)], 1.0);
-        assert_eq!(shared.len(), 2);
-        let encode_aspect = 1.0;
-        for (id, rect) in &shared {
-            let aspect = id_aspect(*id);
-            let cell = ((rect[2] - rect[0]) / (rect[3] - rect[1])) * encode_aspect;
-            assert!((cell - aspect).abs() < 1e-4, "{id:?} {rect:?} {cell}");
-        }
-        assert!(shared[0].1[0] < shared[1].1[0]);
-    }
-
-    fn id_aspect(id: StreamSourceId) -> f32 {
-        match id {
-            StreamSourceId::Monitor(_) => 2.0,
-            StreamSourceId::Window(_) => 1.0,
-        }
     }
 }

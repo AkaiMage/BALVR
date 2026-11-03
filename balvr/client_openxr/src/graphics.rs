@@ -81,6 +81,78 @@ pub fn create_swapchain(
     session.create_swapchain(&swapchain_info)
 }
 
+const GL_LINEAR: u32 = 0x2601;
+const GL_LINEAR_MIPMAP_LINEAR: u32 = 0x2703;
+const GL_CLAMP_TO_EDGE: u32 = 0x812F;
+const GL_RED: u32 = 0x1903;
+const GL_GREEN: u32 = 0x1904;
+const GL_BLUE: u32 = 0x1905;
+const GL_ALPHA: u32 = 0x1906;
+
+/// A swapchain for a quad layer, with `mip_count` levels. With more than one level the compositor
+/// is asked to sample through them (XR_FB_swapchain_update_state_opengl_es); without that
+/// extension the runtime picks its own filter.
+pub fn create_quad_swapchain(
+    session: &xr::Session<xr::OpenGlEs>,
+    gfx_ctx: &GraphicsContext,
+    resolution: UVec2,
+    format: u32,
+    mip_count: u32,
+) -> xr::Result<xr::Swapchain<xr::OpenGlEs>> {
+    gfx_ctx.make_current();
+
+    let swapchain = session.create_swapchain(&xr::SwapchainCreateInfo {
+        create_flags: xr::SwapchainCreateFlags::EMPTY,
+        usage_flags: xr::SwapchainUsageFlags::COLOR_ATTACHMENT | xr::SwapchainUsageFlags::SAMPLED,
+        format,
+        sample_count: 1,
+        width: resolution.x,
+        height: resolution.y,
+        face_count: 1,
+        array_size: 1,
+        mip_count,
+    })?;
+
+    let exts = session.instance().exts();
+    if mip_count > 1
+        && let Some(update) = exts.fb_swapchain_update_state
+        && exts.fb_swapchain_update_state_opengl_es.is_some()
+    {
+        let state = xr::sys::SwapchainStateSamplerOpenGLESFB {
+            ty: xr::sys::SwapchainStateSamplerOpenGLESFB::TYPE,
+            next: ptr::null_mut(),
+            min_filter: GL_LINEAR_MIPMAP_LINEAR,
+            mag_filter: GL_LINEAR,
+            wrap_mode_s: GL_CLAMP_TO_EDGE,
+            wrap_mode_t: GL_CLAMP_TO_EDGE,
+            swizzle_red: GL_RED,
+            swizzle_green: GL_GREEN,
+            swizzle_blue: GL_BLUE,
+            swizzle_alpha: GL_ALPHA,
+            // A tilted panel stays sharp along its short axis.
+            max_anisotropy: 16.0,
+            border_color: xr::Color4f {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            },
+        };
+        let code = unsafe {
+            (update.update_swapchain)(
+                swapchain.as_raw(),
+                &state as *const xr::sys::SwapchainStateSamplerOpenGLESFB
+                    as *const xr::sys::SwapchainStateBaseHeaderFB,
+            )
+        };
+        if let Err(code) = xr_ok(code) {
+            balvr_common::error!("Failed to set the quad layer sampler ({code:?})");
+        }
+    }
+
+    Ok(swapchain)
+}
+
 fn xr_ok(result: xr::sys::Result) -> xr::Result<()> {
     if result.into_raw() >= 0 {
         Ok(())

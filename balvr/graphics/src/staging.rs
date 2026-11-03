@@ -14,7 +14,7 @@ use std::{
 
 const INSET_COLOR_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
-fn create_program(
+pub(crate) fn create_program(
     gl: &gl::Context,
     vertex_shader_source: &str,
     fragment_shader_source: &str,
@@ -56,6 +56,78 @@ fn create_program(
 
         program
     }
+}
+
+/// The staging fragment shader with the YCbCr conversion defines and `extra_defines` added after
+/// its first line. Logs how `label` converts the decoded YCbCr.
+pub(crate) fn picture_fragment_shader(
+    gl: &gl::Context,
+    label: &str,
+    // The decoded picture is full-range BT.709 YCbCr that the driver converts to RGB as
+    // limited range, clipping below 16 and above 235.
+    fix_limited_range: bool,
+    extra_defines: &[String],
+) -> String {
+    // Measured on the Pico 4 Enterprise (Adreno 650): sampled as RGB, even with the
+    // limited-range fix, shadows below 16 and highlights above 235 clip and saturated colors
+    // lose up to 20 of 255 levels. Sampling the raw YCbCr and converting it here is exact.
+    let yuv_target = fix_limited_range && gl.supported_extensions().contains("GL_EXT_YUV_target");
+    if fix_limited_range {
+        info!(
+            "{label} converts the decoded YCbCr {}",
+            if yuv_target {
+                "itself (GL_EXT_YUV_target)"
+            } else {
+                "through the driver with the limited-range fix"
+            }
+        );
+    }
+
+    let mut defines = Vec::new();
+    if yuv_target {
+        defines.push("#define YUV_TARGET".to_owned());
+    } else if fix_limited_range {
+        defines.push("#define FIX_LIMITED_RANGE".to_owned());
+    }
+    defines.extend(extra_defines.iter().map(|define| format!("#define {define}")));
+
+    let mut lines: Vec<&str> = include_str!("../resources/staging_fragment.glsl")
+        .lines()
+        .collect();
+    let header;
+    if !defines.is_empty() {
+        header = format!("#line 0 1\n{}", defines.join("\n"));
+        lines.insert(1, &header);
+    }
+    lines.join("\n")
+}
+
+/// Part of `buffer` covered by a decoded picture of size `picture`, which starts at the buffer's
+/// top-left corner: encoders pad the coded size on the right and bottom. 1 on each axis when the
+/// buffer is the picture's size or its size is unknown. A new padded size is logged once, through
+/// `logged`.
+///
+/// # Safety
+/// `buffer` must be a decoded AHardwareBuffer.
+pub(crate) unsafe fn picture_scale(
+    buffer: *mut c_void,
+    picture: UVec2,
+    logged: &Cell<Option<UVec2>>,
+) -> Vec2 {
+    let Some(buffer_size) = (unsafe { crate::hardware_buffer_size(buffer) }) else {
+        return Vec2::ONE;
+    };
+    if buffer_size == picture || buffer_size.x < picture.x || buffer_size.y < picture.y {
+        return Vec2::ONE;
+    }
+    if logged.get() != Some(buffer_size) {
+        logged.set(Some(buffer_size));
+        info!(
+            "Decoded buffer is {}x{} for a {}x{} picture; sampling only the picture",
+            buffer_size.x, buffer_size.y, picture.x, picture.y
+        );
+    }
+    picture.as_vec2() / buffer_size.as_vec2()
 }
 
 /// Foveal 4:4:4 inset: one `2 * size` x `size` picture holding each eye's `size` x `size`
@@ -119,37 +191,10 @@ impl StagingRenderer {
         let gl = &context.gl_context;
         context.make_current();
 
-        // Measured on the Pico 4 Enterprise (Adreno 650): sampled as RGB, even with the
-        // limited-range fix, shadows below 16 and highlights above 235 clip and saturated colors
-        // lose up to 20 of 255 levels. Sampling the raw YCbCr and converting it here is exact.
-        let yuv_target =
-            fix_limited_range && gl.supported_extensions().contains("GL_EXT_YUV_target");
-        if fix_limited_range {
-            info!(
-                "Staging converts the decoded YCbCr {}",
-                if yuv_target {
-                    "itself (GL_EXT_YUV_target)"
-                } else {
-                    "through the driver with the limited-range fix"
-                }
-            );
-        }
-
-        // Add #defines into the shader after the first line
-        let mut frag_lines: Vec<&str> = include_str!("../resources/staging_fragment.glsl")
-            .lines()
-            .collect();
-        if yuv_target {
-            frag_lines.insert(1, "#line 0 1\n#define YUV_TARGET");
-        } else if fix_limited_range {
-            frag_lines.insert(1, "#line 0 1\n#define FIX_LIMITED_RANGE");
-        }
-        let frag_str = frag_lines.join("\n");
-
         let program = create_program(
             gl,
             include_str!("../resources/staging_vertex.glsl"),
-            frag_str.as_str(),
+            &picture_fragment_shader(gl, "Staging", fix_limited_range, &[]),
         );
         let inset_program = create_program(
             gl,
@@ -233,7 +278,11 @@ impl StagingRenderer {
                         continue;
                     }
                     let framebuffer = self.framebuffers[eye];
-                    let picture_scale = self.picture_scale(buffer, self.viewport_size.as_uvec2());
+                    let picture_scale = picture_scale(
+                        buffer,
+                        self.viewport_size.as_uvec2(),
+                        &self.logged_padded_buffer,
+                    );
                     self.context.render_ahardwarebuffer_using_texture(
                         buffer,
                         self.surface_texture,
@@ -260,7 +309,8 @@ impl StagingRenderer {
                 }
             } else if !hardware_buffers[0].is_null() {
                 let picture = self.viewport_size.as_uvec2() * UVec2::new(2, 1);
-                let picture_scale = self.picture_scale(hardware_buffers[0], picture);
+                let picture_scale =
+                    picture_scale(hardware_buffers[0], picture, &self.logged_padded_buffer);
                 self.context.render_ahardwarebuffer_using_texture(
                     hardware_buffers[0],
                     self.surface_texture,
@@ -295,28 +345,6 @@ impl StagingRenderer {
         if let Some(inset) = foveal_inset {
             self.render_foveal_inset(inset);
         }
-    }
-
-    /// Part of `buffer` covered by a decoded picture of size `picture`, which starts at the
-    /// buffer's top-left corner: encoders pad the coded size on the right and bottom. 1 on each
-    /// axis when the buffer is the picture's size or its size is unknown. `buffer` is a decoded
-    /// AHardwareBuffer, as `render` requires.
-    fn picture_scale(&self, buffer: *mut c_void, picture: UVec2) -> Vec2 {
-        // Safety: `render` is only given valid AHardwareBuffers.
-        let Some(buffer_size) = (unsafe { crate::hardware_buffer_size(buffer) }) else {
-            return Vec2::ONE;
-        };
-        if buffer_size == picture || buffer_size.x < picture.x || buffer_size.y < picture.y {
-            return Vec2::ONE;
-        }
-        if self.logged_padded_buffer.get() != Some(buffer_size) {
-            self.logged_padded_buffer.set(Some(buffer_size));
-            info!(
-                "Decoded buffer is {}x{} for a {}x{} picture; sampling only the picture",
-                buffer_size.x, buffer_size.y, picture.x, picture.y
-            );
-        }
-        picture.as_vec2() / buffer_size.as_vec2()
     }
 
     // The full copy draws a quad with uv = screen_uv * picture_scale, so FBO row r (GL window

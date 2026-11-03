@@ -116,8 +116,7 @@ impl ServerSessionManager {
             return SessionConfig::default();
         }
 
-        if let Ok(mut session) = json::from_value::<SessionConfig>(session_json.clone()) {
-            session.seed_desktop_settings(&session_json);
+        if let Ok(session) = json::from_value::<SessionConfig>(session_json.clone()) {
             return session;
         }
 
@@ -160,13 +159,8 @@ impl ServerSessionManager {
         &self.settings
     }
 
-    /// VR settings, or those settings with the desktop picture and audio overlaid.
-    pub fn streaming_settings(&self, desktop: bool) -> Settings {
-        if desktop {
-            balvr_session::overlay_desktop_settings(self.settings.clone(), &self.desktop_settings)
-        } else {
-            self.settings.clone()
-        }
+    pub fn desktop_settings(&self) -> &DesktopSettings {
+        &self.desktop_settings
     }
 
     // Note: "value" can be any session subtree, in json format.

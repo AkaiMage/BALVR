@@ -1,6 +1,7 @@
 mod c_api;
 mod capture_button;
 mod desktop_panel;
+mod desktop_stream;
 mod extra_extensions;
 mod frame_pairing;
 mod graphics;
@@ -9,7 +10,11 @@ mod lobby;
 mod passthrough;
 mod stream;
 
-use crate::stream::ParsedStreamConfig;
+use crate::{
+    desktop_stream::{DesktopFrame, DesktopStreamContext},
+    graphics::ProjectionLayerBuilder,
+    stream::ParsedStreamConfig,
+};
 use balvr_client_core::{ClientCapabilities, ClientCoreContext, ClientCoreEvent};
 use balvr_common::{
     Fov, HAND_LEFT_ID, Pose, debug, error,
@@ -19,7 +24,7 @@ use balvr_common::{
     warn,
 };
 use balvr_graphics::GraphicsContext;
-use balvr_packets::ClientStreamConfig;
+use balvr_packets::{ClientStreamConfig, DesktopStreams};
 use balvr_session::{BodyTrackingBDConfig, BodyTrackingSourcesConfig, CodecType, PerformanceLevel};
 use balvr_system_info::Platform;
 use extra_extensions::{
@@ -185,29 +190,86 @@ fn submit_frame(
     }
 }
 
-fn try_start_stream(
+/// The running stream: a VR game view or a desktop session.
+enum ActiveStream {
+    Vr(StreamContext),
+    Desktop(DesktopStreamContext),
+}
+
+impl ActiveStream {
+    fn update_reference_space(&mut self) {
+        match self {
+            Self::Vr(stream) => stream.update_reference_space(),
+            Self::Desktop(desktop) => desktop.update_reference_space(),
+        }
+    }
+
+    fn set_refresh_rate(&mut self, refresh_rate: f32) {
+        match self {
+            Self::Vr(stream) => stream.set_refresh_rate(refresh_rate),
+            Self::Desktop(desktop) => desktop.set_refresh_rate(refresh_rate),
+        }
+    }
+
+    /// Desktop panels float in the room, which the passthrough layer shows around them.
+    fn wants_passthrough_layer(&self) -> bool {
+        match self {
+            Self::Vr(stream) => stream.wants_passthrough_layer(),
+            Self::Desktop(_) => true,
+        }
+    }
+}
+
+/// The layers one frame submits after the passthrough layer.
+enum FrameLayers<'a> {
+    Projection(ProjectionLayerBuilder<'a>),
+    Desktop(DesktopFrame<'a>),
+}
+
+#[expect(clippy::too_many_arguments)]
+fn try_start_stream<'a>(
     core_context: &Arc<ClientCoreContext>,
-    xr_session: &xr::Session<xr::OpenGlEs>,
+    xr_session: &'a xr::Session<xr::OpenGlEs>,
     graphics_context: &Rc<GraphicsContext>,
     interaction_context: &Arc<RwLock<InteractionContext>>,
     config: Box<ClientStreamConfig>,
-    stream_context: &mut Option<StreamContext>,
-    passthrough_layer: &mut Option<PassthroughLayer<'_>>,
+    stream_context: &mut Option<ActiveStream>,
+    passthrough_layer: &mut Option<PassthroughLayer<'a>>,
+    platform: Platform,
     headset_is_worn: bool,
+    default_view_resolution: UVec2,
     max_view_resolution: UVec2,
 ) {
-    match StreamContext::new(
-        Arc::clone(core_context),
-        xr_session.clone(),
-        Rc::clone(graphics_context),
-        Arc::clone(interaction_context),
-        ParsedStreamConfig::new(&config),
-        max_view_resolution,
-    ) {
-        Ok(context) => {
+    let started = match *config {
+        ClientStreamConfig::Vr(config) => StreamContext::new(
+            Arc::clone(core_context),
+            xr_session.clone(),
+            Rc::clone(graphics_context),
+            Arc::clone(interaction_context),
+            ParsedStreamConfig::new(&config),
+            max_view_resolution,
+        )
+        .map(|context| {
             if !context.uses_passthrough() {
                 *passthrough_layer = None;
             }
+            ActiveStream::Vr(context)
+        }),
+        ClientStreamConfig::Desktop(config) => DesktopStreamContext::new(
+            Arc::clone(core_context),
+            xr_session.clone(),
+            Rc::clone(graphics_context),
+            Arc::clone(interaction_context),
+            &config,
+            default_view_resolution,
+        )
+        .map(|context| {
+            sync_passthrough_layer(xr_session, platform, true, passthrough_layer);
+            ActiveStream::Desktop(context)
+        }),
+    };
+    match started {
+        Ok(context) => {
             *stream_context = Some(context);
             core_context.send_proximity_state(headset_is_worn);
         }
@@ -350,6 +412,7 @@ pub fn entry_point() {
     selected_exts.fb_foveation_configuration = true;
     selected_exts.fb_passthrough = true;
     selected_exts.fb_swapchain_update_state = true;
+    selected_exts.fb_swapchain_update_state_opengl_es = true;
     selected_exts.htc_facial_tracking = true;
     selected_exts.htc_passthrough = true;
     selected_exts.htc_vive_focus3_controller_interaction = true;
@@ -601,13 +664,15 @@ pub fn entry_point() {
                 .select_sources(&lobby_interaction_sources);
 
             let mut session_running = false;
-            let mut stream_context = None::<StreamContext>;
+            let mut stream_context = None::<ActiveStream>;
             let mut passthrough_layer = None;
             // Applied once the session is running. Creating swapchains while the
             // session is stopped fails, and a config that arrives before the stream
             // exists used to be dropped, leaving the stream cleared to black.
             let mut pending_stream_config = None::<Box<ClientStreamConfig>>;
             let mut pending_decoder_config = None::<(CodecType, Vec<u8>)>;
+            let mut pending_desktop_streams = None::<DesktopStreams>;
+            let mut pending_desktop_decoder_configs = Vec::<(u8, CodecType, Vec<u8>)>::new();
 
             let mut event_storage = xr::EventDataBuffer::new();
             let mut headset_is_worn = true;
@@ -761,7 +826,9 @@ pub fn entry_point() {
                                     config,
                                     &mut stream_context,
                                     &mut passthrough_layer,
+                                    platform,
                                     headset_is_worn,
+                                    default_view_resolution,
                                     max_view_resolution,
                                 );
                             } else {
@@ -771,6 +838,8 @@ pub fn entry_point() {
                         ClientCoreEvent::StreamingStopped => {
                             pending_stream_config = None;
                             pending_decoder_config = None;
+                            pending_desktop_streams = None;
+                            pending_desktop_decoder_configs.clear();
                             if passthrough_layer.is_none() {
                                 passthrough_layer =
                                     PassthroughLayer::new(&xr_session, platform).ok();
@@ -808,7 +877,7 @@ pub fn entry_point() {
                             }
                         }
                         ClientCoreEvent::DecoderConfig { codec, config_nal } => {
-                            if let Some(stream) = &mut stream_context {
+                            if let Some(ActiveStream::Vr(stream)) = &mut stream_context {
                                 pending_decoder_config = None;
                                 stream.maybe_initialize_decoder(codec, config_nal);
                             } else {
@@ -819,11 +888,18 @@ pub fn entry_point() {
                             if let Some(stream) = &mut stream_context {
                                 stream.set_refresh_rate(refresh_rate);
                             } else if let Some(config) = &mut pending_stream_config {
-                                config.negotiated_config.refresh_rate_hint = refresh_rate;
+                                match config.as_mut() {
+                                    ClientStreamConfig::Vr(config) => {
+                                        config.negotiated_config.refresh_rate_hint = refresh_rate
+                                    }
+                                    ClientStreamConfig::Desktop(config) => {
+                                        config.negotiated_config.refresh_rate_hint = refresh_rate
+                                    }
+                                }
                             }
                         }
                         ClientCoreEvent::RealTimeConfig(config) => {
-                            if let Some(stream) = &mut stream_context {
+                            if let Some(ActiveStream::Vr(stream)) = &mut stream_context {
                                 stream.update_real_time_config(&config);
                             }
                             if session_running {
@@ -857,9 +933,24 @@ pub fn entry_point() {
                                 }
                             }
                         }
-                        ClientCoreEvent::DesktopSources(sources) => {
-                            if let Some(stream) = &mut stream_context {
-                                stream.set_desktop_sources(sources);
+                        ClientCoreEvent::DesktopStreams(streams) => {
+                            if let Some(ActiveStream::Desktop(desktop)) = &mut stream_context {
+                                desktop.set_streams(streams);
+                            } else {
+                                pending_desktop_streams = Some(streams);
+                            }
+                        }
+                        ClientCoreEvent::DesktopDecoderConfig {
+                            stream,
+                            codec,
+                            config_nal,
+                        } => {
+                            if let Some(ActiveStream::Desktop(desktop)) = &mut stream_context {
+                                desktop.maybe_initialize_decoder(stream, codec, config_nal);
+                            } else {
+                                pending_desktop_decoder_configs
+                                    .retain(|(pending, _, _)| *pending != stream);
+                                pending_desktop_decoder_configs.push((stream, codec, config_nal));
                             }
                         }
                     }
@@ -884,17 +975,29 @@ pub fn entry_point() {
                             config,
                             &mut stream_context,
                             &mut passthrough_layer,
+                            platform,
                             headset_is_worn,
+                            default_view_resolution,
                             max_view_resolution,
                         );
                     }
                 }
-                if stream_context.is_some()
-                    && let Some((codec, config_nal)) = pending_decoder_config.take()
-                {
-                    if let Some(stream) = &mut stream_context {
-                        stream.maybe_initialize_decoder(codec, config_nal);
+                match &mut stream_context {
+                    Some(ActiveStream::Vr(stream)) => {
+                        if let Some((codec, config_nal)) = pending_decoder_config.take() {
+                            stream.maybe_initialize_decoder(codec, config_nal);
+                        }
                     }
+                    Some(ActiveStream::Desktop(desktop)) => {
+                        if let Some(streams) = pending_desktop_streams.take() {
+                            desktop.set_streams(streams);
+                        }
+                        for (stream, codec, config_nal) in pending_desktop_decoder_configs.drain(..)
+                        {
+                            desktop.maybe_initialize_decoder(stream, codec, config_nal);
+                        }
+                    }
+                    None => (),
                 }
 
                 if !session_running {
@@ -957,27 +1060,49 @@ pub fn entry_point() {
                 }
 
                 // todo: allow rendering lobby and stream layers at the same time and add cross fade
-                let rendered = if let Some(stream) = &mut stream_context {
-                    stream.render(frame_interval, vsync_time)
-                } else {
-                    lobby.render(vsync_time).map(|layer| (layer, vsync_time))
+                let rendered = match &mut stream_context {
+                    Some(ActiveStream::Vr(stream)) => stream
+                        .render(frame_interval, vsync_time)
+                        .map(|(layer, display_time)| (FrameLayers::Projection(layer), display_time)),
+                    Some(ActiveStream::Desktop(desktop)) => desktop
+                        .render(vsync_time)
+                        .map(|frame| (FrameLayers::Desktop(frame), vsync_time)),
+                    None => lobby
+                        .render(vsync_time)
+                        .map(|layer| (FrameLayers::Projection(layer), vsync_time)),
                 };
 
                 graphics_context.make_current();
                 let allow_empty_retry = !platform.is_vive();
                 match rendered {
-                    Ok((layer, display_time)) => {
-                        let layers: &[&xr::CompositionLayerBase<_>] =
-                            if let Some(passthrough_layer) = &passthrough_layer {
-                                &[passthrough_layer, &layer.build()]
-                            } else {
-                                &[&layer.build()]
-                            };
+                    Ok((frame_layers, display_time)) => {
+                        // Passthrough, then the stream: desktop quads far to near, then the
+                        // menu and ray overlay.
+                        let mut layers = Vec::<&xr::CompositionLayerBase<xr::OpenGlEs>>::new();
+                        if let Some(passthrough_layer) = &passthrough_layer {
+                            layers.push(passthrough_layer);
+                        }
+                        let projection;
+                        match &frame_layers {
+                            FrameLayers::Projection(builder) => {
+                                projection = builder.build();
+                                layers.push(&projection);
+                            }
+                            FrameLayers::Desktop(frame) => {
+                                for quad in &frame.quads {
+                                    layers.push(quad);
+                                }
+                                if let Some(overlay) = &frame.overlay {
+                                    projection = overlay.build();
+                                    layers.push(&projection);
+                                }
+                            }
+                        }
                         submit_frame(
                             &mut xr_frame_stream,
                             composition_time(display_time, frame_state.predicted_display_time),
                             frame_state.predicted_display_time,
-                            layers,
+                            &layers,
                             allow_empty_retry,
                         );
                     }
@@ -1056,25 +1181,25 @@ fn apply_capture_actions<'a>(
     core_context: &ClientCoreContext,
     xr_session: &'a xr::Session<xr::OpenGlEs>,
     platform: Platform,
-    stream_context: &mut Option<StreamContext>,
+    stream_context: &mut Option<ActiveStream>,
     passthrough_layer: &mut Option<PassthroughLayer<'a>>,
     session_running: bool,
 ) {
     for action in capture_button::drain() {
-        let Some(stream) = stream_context.as_mut() else {
+        let Some(active) = stream_context.as_mut() else {
             info!("Capture button ignored; stream is not running");
             continue;
         };
-        match action {
-            capture_button::CaptureGesture::Recenter => {
-                if stream.on_capture_tap() {
-                    info!("Capture button: panel menu");
-                } else {
-                    info!("Capture button: recenter");
-                    core_context.request_recenter();
-                }
+        match (action, active) {
+            (capture_button::CaptureGesture::Recenter, ActiveStream::Vr(_)) => {
+                info!("Capture button: recenter");
+                core_context.request_recenter();
             }
-            capture_button::CaptureGesture::ToggleFlashlight => {
+            (capture_button::CaptureGesture::Recenter, ActiveStream::Desktop(desktop)) => {
+                desktop.on_capture_tap();
+                info!("Capture button: panel menu");
+            }
+            (capture_button::CaptureGesture::ToggleFlashlight, ActiveStream::Vr(stream)) => {
                 let enable = stream.toggle_flashlight();
                 if !session_running {
                     stream.set_flashlight(false);
@@ -1089,6 +1214,9 @@ fn apply_capture_actions<'a>(
                     enable,
                     "hand flashlight",
                 );
+            }
+            (capture_button::CaptureGesture::ToggleFlashlight, ActiveStream::Desktop(_)) => {
+                info!("Capture button: no hand flashlight on a desktop session, the room shows");
             }
         }
     }

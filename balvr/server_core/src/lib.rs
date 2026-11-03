@@ -1,6 +1,7 @@
 mod bitrate;
 mod c_api;
 mod connection;
+mod desktop;
 mod device_status;
 mod hand_gestures;
 mod haptics;
@@ -16,6 +17,7 @@ pub use connection::{
     align_foveation_center_shift, compute_bitstream_contract_hash, compute_frame_pipeline_hash,
     compute_stream_settings_hash,
 };
+pub use desktop::{compute_desktop_contract_hash, compute_desktop_stream_settings_hash};
 pub use logging_backend::init_logging;
 pub use tracking::HandType;
 
@@ -33,14 +35,16 @@ use balvr_events::{EventType, HapticsEvent};
 use balvr_filesystem as afs;
 use balvr_packets::{
     BatteryInfo, ButtonEntry, ClientConnectionsAction, DecoderInitializationConfig, DesktopCursor,
-    DesktopPointer, DesktopScroll, FOVEAL_INSET_INDEX, Haptics, VideoPacketHeader,
+    DesktopPointer, DesktopScroll, DesktopStreams, FOVEAL_INSET_INDEX, Haptics, VideoPacketHeader,
 };
 use balvr_server_io::ServerSessionManager;
 use balvr_session::{
-    CodecType, ColorCorrectionConfig, H264Profile, OpenvrProperty, Settings, SteamvrHmdInitConfig,
+    AppSettings, BitrateConfig, CodecType, ColorCorrectionConfig, DesktopSettings, H264Profile,
+    OpenvrProperty, Settings, SteamvrHmdInitConfig,
 };
 use balvr_sockets::StreamSender;
 use bitrate::{BitrateManager, DynamicEncoderParams};
+use desktop::{DesktopControl, DesktopVideo};
 use statistics::StatisticsManager;
 use std::{
     collections::HashSet,
@@ -50,7 +54,7 @@ use std::{
     io::Write,
     sync::{
         Arc, LazyLock, OnceLock,
-        atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
         mpsc::{self, SyncSender, TrySendError},
     },
     thread::{self, JoinHandle},
@@ -79,7 +83,7 @@ pub fn initialize_environment(layout: afs::Layout) {
 }
 
 /// What the client's hardware video decoder accepts for one codec. Every limit is per stream:
-/// with per-eye streams each eye has its own decoder.
+/// with per-eye streams each eye has its own decoder, and so does each desktop stream.
 #[derive(Clone, Copy, Debug)]
 pub struct DecoderLimits {
     /// Highest level, times ten as written in the codec's spec (61 is level 6.1).
@@ -128,12 +132,28 @@ pub struct ServerNegotiatedStreamingConfig {
     pub decoder_limits: Option<DecoderLimits>,
 }
 
+/// What the desktop streams were negotiated with. Each stream picks its own size; these hold for
+/// all of them.
+#[derive(Clone, Debug)]
+pub struct DesktopServerConfig {
+    pub refresh_rate: f32,
+    pub codec: CodecType,
+    pub h264_profile: H264Profile,
+    pub use_10bit_encoder: bool,
+    pub encoding_gamma: f32,
+    pub enable_hdr: bool,
+    /// The client's decoder limits for `codec`, per stream. None when not known or not applicable.
+    pub decoder_limits: Option<DecoderLimits>,
+}
+
 pub enum ServerCoreEvent {
     SetOpenvrProperty {
         device_id: u64,
         prop: OpenvrProperty,
     },
     ClientConnected(ServerNegotiatedStreamingConfig),
+    /// A headset connected to the desktop streamer.
+    DesktopClientConnected(DesktopServerConfig),
     ClientDisconnected,
     Battery(BatteryInfo),
     PlayspaceSync(Vec2),
@@ -142,6 +162,7 @@ pub enum ServerCoreEvent {
         poll_timestamp: Duration,
     },
     Buttons(Vec<ButtonEntry>), // Note: this is after mapping
+    /// The client lost video and needs an IDR. For a desktop session: from every stream.
     RequestIDR,
     GameRenderLatencyFeedback(Duration), // only used for SteamVR
     ShutdownPending,
@@ -177,11 +198,21 @@ pub struct ConnectionContext {
     video_channel_sender: Mutex<Option<SyncSender<VideoPacket>>>,
     haptics_sender: Mutex<Option<StreamSender<Haptics>>>,
     dashboard_status: Mutex<device_status::DashboardStatus>,
-    /// Latest desktop and window list, with a generation so the connection sends it once.
-    desktop_sources: Mutex<(u64, Option<balvr_packets::DesktopSources>)>,
+    /// The desktop streams and their decoder configs, sent to the headset as they change.
+    desktop_control: Mutex<DesktopControl>,
+    desktop_video: Mutex<DesktopVideo>,
+    /// Last bitrate the bitrate manager asked for.
+    encoder_bitrate_bps: AtomicU64,
 }
 
+/// Records the VR video stream to a file. Not offered for desktop sessions: their streams are
+/// separate pictures that no single elementary stream file can hold.
 pub fn create_recording_file(connection_context: &ConnectionContext, settings: &Settings) {
+    if streamer_kind() == StreamerKind::Desktop {
+        warn!("Video recording is not available for desktop streams");
+        return;
+    }
+
     let codec = settings.video.preferred_codec;
     let ext = match codec {
         CodecType::H264 => "h264",
@@ -254,24 +285,47 @@ pub fn streamer_kind() -> StreamerKind {
     }
 }
 
-/// Width divided by height of the desktop being captured. Zero bits means it is not known yet.
-static DESKTOP_ASPECT_BITS: AtomicU32 = AtomicU32::new(0);
-
-pub fn set_desktop_frame_size(width: u32, height: u32) {
-    if width == 0 || height == 0 {
-        return;
-    }
-    DESKTOP_ASPECT_BITS.store((width as f32 / height as f32).to_bits(), Ordering::Relaxed);
-}
-
-pub fn desktop_aspect() -> Option<f32> {
-    let bits = DESKTOP_ASPECT_BITS.load(Ordering::Relaxed);
-    (bits != 0).then(|| f32::from_bits(bits))
-}
-
+/// VR settings. The desktop streamer reads `desktop_settings()` and `app_settings()` instead.
 pub fn settings() -> Settings {
-    let session_manager = SESSION_MANAGER.read();
-    session_manager.streaming_settings(streamer_kind() == StreamerKind::Desktop)
+    SESSION_MANAGER.read().settings().clone()
+}
+
+/// Settings of a desktop session: picture, codec, layout, decoder, and audio.
+pub fn desktop_settings() -> DesktopSettings {
+    SESSION_MANAGER.read().desktop_settings().clone()
+}
+
+/// Settings every streamer shares: transport and logging.
+pub fn app_settings() -> AppSettings {
+    SESSION_MANAGER.read().settings().app()
+}
+
+/// The bitrate settings of the running streamer.
+fn bitrate_config(session_manager: &ServerSessionManager) -> &BitrateConfig {
+    match streamer_kind() {
+        StreamerKind::SteamVr => &session_manager.settings().video.bitrate,
+        StreamerKind::Desktop => &session_manager.desktop_settings().picture.bitrate,
+    }
+}
+
+/// The running streamer's encoder-knob hash and picture-format hash.
+fn stream_hashes(session_manager: &ServerSessionManager) -> (u64, u64) {
+    match streamer_kind() {
+        StreamerKind::SteamVr => {
+            let settings = session_manager.settings();
+            (
+                connection::compute_stream_settings_hash(settings),
+                connection::compute_bitstream_contract_hash(settings),
+            )
+        }
+        StreamerKind::Desktop => {
+            let desktop = session_manager.desktop_settings();
+            (
+                desktop::compute_desktop_stream_settings_hash(desktop),
+                desktop::compute_desktop_contract_hash(desktop),
+            )
+        }
+    }
 }
 
 fn disconnect_streaming_clients() {
@@ -299,19 +353,20 @@ fn disconnect_streaming_clients() {
 
 /// After a session write: rebuild the encoder in place when only encoder knobs changed, or drop
 /// the headset connection when the picture format changed. SteamVR is left running. A SteamVR-hash
-/// change is still applied on the next connection, which restarts the driver.
+/// change is still applied on the next connection, which restarts the driver. The desktop streamer
+/// compares its own desktop-settings hashes.
 pub fn apply_changed_stream_settings(ctx: &ConnectionContext) {
-    let settings = settings();
-    let stream_hash = connection::compute_stream_settings_hash(&settings);
-    let contract_hash = connection::picture_contract_hash(&settings);
-    let (old_stream, old_contract, streaming) = {
+    let (stream_hash, contract_hash, old_stream, old_contract, streaming) = {
         let session_manager = SESSION_MANAGER.read();
+        let (stream_hash, contract_hash) = stream_hashes(&session_manager);
         let streaming = session_manager
             .client_list()
             .values()
             .any(|info| info.connection_state == ConnectionState::Streaming);
         let session = session_manager.session();
         (
+            stream_hash,
+            contract_hash,
             session.stream_settings_hash,
             session.bitstream_contract_hash,
             streaming,
@@ -343,9 +398,8 @@ pub fn apply_changed_stream_settings(ctx: &ConnectionContext) {
     }
 }
 
-/// Stores `fps` as the preferred FPS (`video.preferred_fps`), the way the dashboard does. The
-/// next connection negotiates the closest rate the client supports; a running stream keeps the
-/// rate it was negotiated with.
+/// Stores `fps` as the VR preferred FPS (`video.preferred_fps`), the way the dashboard does, for
+/// SteamVR's refresh rate picker. A running stream moves to the closest rate the client supports.
 pub fn set_preferred_fps(fps: f32) {
     if !fps.is_finite() || fps <= 0.0 {
         warn!("Ignoring invalid preferred FPS {fps}");
@@ -368,10 +422,23 @@ pub fn set_preferred_fps(fps: f32) {
     }
 }
 
-/// Color-correction sliders, copied without cloning the rest of the session.
-/// `None` when the correction pass is switched off.
+/// Color-correction sliders of the running streamer, copied without cloning the rest of the
+/// session. `None` when the correction pass is switched off.
 pub fn color_correction_config() -> Option<ColorCorrectionConfig> {
-    settings().video.color_correction.into_option()
+    let session_manager = SESSION_MANAGER.read();
+    match streamer_kind() {
+        StreamerKind::SteamVr => session_manager
+            .settings()
+            .video
+            .color_correction
+            .as_option(),
+        StreamerKind::Desktop => session_manager
+            .desktop_settings()
+            .picture
+            .color_correction
+            .as_option(),
+    }
+    .cloned()
 }
 
 pub fn steamvr_hmd_init_config() -> SteamvrHmdInitConfig {
@@ -448,10 +515,9 @@ impl ServerCoreContext {
         let stats = StatisticsManager::new(
             initial_settings.connection.statistics_history_size,
             Duration::from_secs_f32(1.0 / 90.0),
-            if let Switch::Enabled(config) = &initial_settings.headset.controllers {
-                config.steamvr_pipeline_frames
-            } else {
-                0.0
+            match (streamer_kind(), &initial_settings.headset.controllers) {
+                (StreamerKind::SteamVr, Switch::Enabled(config)) => config.steamvr_pipeline_frames,
+                _ => 0.0,
             },
         );
 
@@ -470,7 +536,9 @@ impl ServerCoreContext {
             video_channel_sender: Mutex::new(None),
             haptics_sender: Mutex::new(None),
             dashboard_status: Mutex::new(device_status::DashboardStatus::default()),
-            desktop_sources: Mutex::new((0, None)),
+            desktop_control: Mutex::new(DesktopControl::default()),
+            desktop_video: Mutex::new(DesktopVideo::default()),
+            encoder_bitrate_bps: AtomicU64::new(0),
         });
 
         let webserver_runtime = Runtime::new().unwrap();
@@ -583,11 +651,107 @@ impl ServerCoreContext {
             .unwrap_or_default()
     }
 
-    /// Replace the list of desktops and windows the headset can show. The connection sends it on.
-    pub fn publish_desktop_sources(&self, sources: balvr_packets::DesktopSources) {
-        let mut slot = self.connection_context.desktop_sources.lock();
-        slot.0 = slot.0.wrapping_add(1);
-        slot.1 = Some(sources);
+    /// Replaces what the PC can capture and the desktop streams it encodes. A streaming headset
+    /// gets it now, a connecting one when it starts streaming.
+    pub fn publish_desktop_streams(&self, streams: DesktopStreams) {
+        dbg_server_core!("publish_desktop_streams");
+
+        self.connection_context
+            .desktop_control
+            .lock()
+            .publish_streams(streams);
+    }
+
+    /// Stores the decoder setup (parameter sets or sequence header) of one desktop stream and
+    /// sends it to a streaming headset. It is sent again on every IDR request.
+    pub fn set_desktop_decoder_config(&self, stream: u8, codec: CodecType, config_nal: Vec<u8>) {
+        dbg_server_core!("set_desktop_decoder_config");
+
+        self.connection_context
+            .desktop_control
+            .lock()
+            .set_decoder_config(
+                stream,
+                DecoderInitializationConfig {
+                    codec,
+                    config_buffer: config_nal,
+                    ext_str: String::new(),
+                },
+            );
+    }
+
+    /// Sends one packet of a desktop stream. Every stream's picture of one capture carries the
+    /// same timestamp; statistics and the bitrate manager count them as one frame.
+    pub fn send_desktop_video(
+        &self,
+        stream: u8,
+        timestamp: Duration,
+        is_idr: bool,
+        is_frame_complete: bool,
+        nal: Vec<u8>,
+    ) {
+        dbg_server_core!("send_desktop_video");
+
+        let ctx = &self.connection_context;
+        let avoid_video_glitching = SESSION_MANAGER
+            .read()
+            .settings()
+            .connection
+            .avoid_video_glitching;
+        let Some(outcome) = ctx.desktop_video.lock().send(
+            stream,
+            timestamp,
+            is_idr,
+            is_frame_complete,
+            nal,
+            avoid_video_glitching,
+        ) else {
+            return;
+        };
+
+        if outcome.request_idr {
+            ctx.events_sender.send(ServerCoreEvent::RequestIDR).ok();
+        }
+
+        // Read before taking the statistics locks, which other threads take after the session.
+        let adapt_to_framerate = outcome.frame_started.then(|| {
+            SESSION_MANAGER
+                .read()
+                .desktop_settings()
+                .picture
+                .bitrate
+                .adapt_to_framerate
+                .clone()
+        });
+        if let Some(stats) = &mut *ctx.statistics_manager.write() {
+            let mut bitrate_manager = ctx.bitrate_manager.lock();
+            if let Some(adapt_to_framerate) = &adapt_to_framerate {
+                stats.report_desktop_frame_started(timestamp);
+                bitrate_manager.report_frame_present(adapt_to_framerate);
+            }
+            match outcome.picture_complete {
+                Some((bytes, true)) => {
+                    let encoder_latency = stats.report_frame_encoded(timestamp, bytes);
+                    bitrate_manager.report_frame_encoded(timestamp, encoder_latency, bytes);
+                }
+                Some((bytes, false)) => {
+                    stats.add_frame_bytes(timestamp, bytes);
+                    bitrate_manager.add_frame_bytes(timestamp, bytes);
+                }
+                None => (),
+            }
+        }
+    }
+
+    /// Bitrate for all desktop streams together, from the desktop `picture.bitrate` settings
+    /// through the bitrate manager. Zero until the first update after a connection.
+    pub fn desktop_bitrate_bps(&self) -> u64 {
+        dbg_server_core!("desktop_bitrate_bps");
+
+        self.update_encoder_params();
+        self.connection_context
+            .encoder_bitrate_bps
+            .load(Ordering::Relaxed)
     }
 
     pub fn send_haptics(&self, haptics: Haptics) {
@@ -821,20 +985,27 @@ impl ServerCoreContext {
     pub fn get_dynamic_encoder_params(&self) -> Option<DynamicEncoderParams> {
         dbg_server_core!("get_dynamic_encoder_params");
 
-        let pair = {
+        self.update_encoder_params()
+    }
+
+    /// Asks the bitrate manager for new encoder parameters from the running streamer's bitrate
+    /// settings. Some when they changed.
+    fn update_encoder_params(&self) -> Option<DynamicEncoderParams> {
+        let update = {
             let session_manager_lock = SESSION_MANAGER.read();
-            let bitrate_settings = session_manager_lock
-                .streaming_settings(streamer_kind() == StreamerKind::Desktop);
             self.connection_context
                 .bitrate_manager
                 .lock()
-                .get_encoder_params(&bitrate_settings.video.bitrate)
+                .get_encoder_params(bitrate_config(&session_manager_lock))
         };
 
-        pair.map(|(params, stats)| {
+        update.map(|(params, stats)| {
             if let Some(stats_manager) = &mut *self.connection_context.statistics_manager.write() {
                 stats_manager.report_throughput_stats(stats);
             }
+            self.connection_context
+                .encoder_bitrate_bps
+                .store(params.bitrate_bps as u64, Ordering::Relaxed);
             params
         })
     }
@@ -855,12 +1026,10 @@ impl ServerCoreContext {
         }
 
         let session_manager_lock = SESSION_MANAGER.read();
-        let settings = session_manager_lock
-            .streaming_settings(streamer_kind() == StreamerKind::Desktop);
         self.connection_context
             .bitrate_manager
             .lock()
-            .report_frame_present(&settings.video.bitrate.adapt_to_framerate);
+            .report_frame_present(&bitrate_config(&session_manager_lock).adapt_to_framerate);
     }
 
     pub fn duration_until_next_vsync(&self) -> Option<Duration> {
@@ -911,22 +1080,23 @@ impl Drop for ServerCoreContext {
         }
 
         // apply openvr config for the next launch
-        dbg_server_core!("Setting restart settings cache");
-        {
+        if streamer_kind() == StreamerKind::SteamVr {
+            dbg_server_core!("Setting restart settings cache");
             let mut session_manager_lock = SESSION_MANAGER.write();
             let new_steamvr_hmd_init_config = session_manager_lock
                 .session()
                 .steamvr_hmd_init_config
                 .clone();
-            let settings = session_manager_lock
-                .streaming_settings(streamer_kind() == StreamerKind::Desktop);
+            let settings = session_manager_lock.settings();
             let new_hash =
-                connection::compute_restart_settings_hash(&new_steamvr_hmd_init_config, &settings);
+                connection::compute_restart_settings_hash(&new_steamvr_hmd_init_config, settings);
+            let stream_hash = connection::compute_stream_settings_hash(settings);
+            let contract_hash = connection::compute_bitstream_contract_hash(settings);
             let mut session = session_manager_lock.session_mut();
             session.steamvr_hmd_init_config = new_steamvr_hmd_init_config;
             session.restart_settings_hash = new_hash;
-            session.stream_settings_hash = connection::compute_stream_settings_hash(&settings);
-            session.bitstream_contract_hash = connection::picture_contract_hash(&settings);
+            session.stream_settings_hash = stream_hash;
+            session.bitstream_contract_hash = contract_hash;
         }
 
         // todo: check if this is still needed
@@ -969,13 +1139,28 @@ mod tests {
     }
 
     #[test]
-    fn preferred_fps_is_stored_in_the_session() {
-        set_preferred_fps(90.0);
-        assert_eq!(SESSION_MANAGER.read().settings().video.preferred_fps, 90.0);
+    fn preferred_fps_is_stored_in_the_vr_settings_only() {
+        let desktop_fps = SESSION_MANAGER
+            .read()
+            .desktop_settings()
+            .picture
+            .preferred_fps;
+
+        set_preferred_fps(72.0);
+        assert_eq!(SESSION_MANAGER.read().settings().video.preferred_fps, 72.0);
+        // The desktop streamer has its own preferred FPS.
+        assert_eq!(
+            SESSION_MANAGER
+                .read()
+                .desktop_settings()
+                .picture
+                .preferred_fps,
+            desktop_fps
+        );
 
         // Values that cannot be a refresh rate leave the setting alone.
         set_preferred_fps(f32::NAN);
         set_preferred_fps(-1.0);
-        assert_eq!(SESSION_MANAGER.read().settings().video.preferred_fps, 90.0);
+        assert_eq!(SESSION_MANAGER.read().settings().video.preferred_fps, 72.0);
     }
 }

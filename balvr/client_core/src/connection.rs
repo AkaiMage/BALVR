@@ -14,15 +14,15 @@ use balvr_common::{
     warn,
 };
 use balvr_packets::{
-    AUDIO, ClientConnectionResult, ClientControlPacket, ClientStatistics, ConnectionAcceptedInfo,
-    FOVEAL_INSET_INDEX, HAPTICS, Haptics, STATISTICS, ServerControlPacket, StreamConfigPacket,
-    TRACKING, TrackingData, VIDEO, VideoPacketHeader, VideoStreamingCapabilities,
-    VideoStreamingCapabilitiesExt,
+    AUDIO, ClientConnectionResult, ClientControlPacket, ClientStatistics, ClientStreamConfig,
+    ConnectionAcceptedInfo, DESKTOP_VIDEO, DesktopVideoPacketHeader, FOVEAL_INSET_INDEX, HAPTICS,
+    Haptics, STATISTICS, ServerControlPacket, StreamConfigPacket, TRACKING, TrackingData, VIDEO,
+    VideoPacketHeader, VideoStreamingCapabilities, VideoStreamingCapabilitiesExt,
 };
 use balvr_session::{SocketProtocol, settings_schema::Switch};
 use balvr_sockets::{
     ControlSocketSender, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, PeerType, ProtoControlSocket,
-    StreamSender, StreamSocketBuilder,
+    StreamReceiver, StreamSender, StreamSocketBuilder,
 };
 use std::{
     collections::VecDeque,
@@ -63,6 +63,8 @@ const FOVEAL_INSET_HISTORY_SIZE: usize = 32;
 /// `eye_index` is 0 for the left eye and for a side-by-side frame, 1 for the right eye, and
 /// `FOVEAL_INSET_INDEX` for the foveal inset.
 pub type DecoderCallback = dyn FnMut(Duration, u8, &[u8]) -> bool + Send;
+/// Desktop sessions: (stream, timestamp, whole frame).
+pub type DesktopDecoderCallback = dyn FnMut(u8, Duration, &[u8]) -> bool + Send;
 
 #[derive(Clone, Copy)]
 pub struct ReceivedFovealInset {
@@ -79,6 +81,7 @@ pub struct ConnectionContext {
     pub statistics_sender: Mutex<Option<StreamSender<ClientStatistics>>>,
     pub statistics_manager: Mutex<Option<StatisticsManager>>,
     pub decoder_callback: Mutex<Option<Box<DecoderCallback>>>,
+    pub desktop_decoder_callback: Mutex<Option<Box<DesktopDecoderCallback>>>,
     pub video_frame_metadata_queue: Mutex<VecDeque<(Duration, VideoFrameMetadata)>>,
     pub foveal_inset_queue: Mutex<VecDeque<(Duration, ReceivedFovealInset)>>,
     pub max_prediction: RwLock<Duration>,
@@ -107,6 +110,317 @@ fn is_streaming(ctx: &ConnectionContext) -> bool {
 fn request_disconnect(ctx: &ConnectionContext, notif: &Condvar) {
     ctx.disconnect_requested.store(true, Ordering::Release);
     notif.notify_one();
+}
+
+fn request_idr(ctx: &ConnectionContext) {
+    if let Some(sender) = &mut *ctx.control_sender.lock() {
+        sender.send(&ClientControlPacket::RequestIdr).ok();
+    }
+}
+
+/// Joins the slices of one desktop stream into whole frames and tracks whether the stream
+/// can be decoded or must wait for an IDR.
+struct SliceAssembler {
+    timestamp: Option<Duration>,
+    buffer: Vec<u8>,
+    corrupted: bool,
+}
+
+#[derive(Debug, PartialEq)]
+struct SliceOutcome {
+    /// The whole frame, once its last slice arrived.
+    frame: Option<Vec<u8>>,
+    /// The stream lost data and needs an IDR.
+    request_idr: bool,
+}
+
+impl SliceAssembler {
+    fn new() -> Self {
+        Self {
+            timestamp: None,
+            buffer: Vec::new(),
+            corrupted: true,
+        }
+    }
+
+    /// Drops the partial frame; the stream is unusable until the next IDR.
+    fn mark_corrupted(&mut self) {
+        self.corrupted = true;
+        self.buffer.clear();
+        self.timestamp = None;
+    }
+
+    fn push(
+        &mut self,
+        timestamp: Duration,
+        is_idr: bool,
+        is_frame_complete: bool,
+        slice: &[u8],
+        avoid_video_glitching: bool,
+    ) -> SliceOutcome {
+        let mut request_idr = false;
+
+        if let Some(pending) = self.timestamp
+            && pending != timestamp
+            && !self.buffer.is_empty()
+        {
+            self.mark_corrupted();
+            request_idr = true;
+            warn!("Dropped incomplete sliced desktop frame");
+        }
+
+        if is_idr {
+            self.corrupted = false;
+        }
+
+        if self.corrupted && avoid_video_glitching && !is_idr {
+            return SliceOutcome {
+                frame: None,
+                request_idr: true,
+            };
+        }
+
+        if self.timestamp != Some(timestamp) {
+            self.timestamp = Some(timestamp);
+            self.buffer.clear();
+        }
+        self.buffer.extend_from_slice(slice);
+
+        let frame = if is_frame_complete {
+            self.timestamp = None;
+            Some(std::mem::take(&mut self.buffer))
+        } else {
+            None
+        };
+
+        SliceOutcome { frame, request_idr }
+    }
+}
+
+fn vr_video_receive_loop(
+    ctx: Arc<ConnectionContext>,
+    disconnect_notif: Arc<Condvar>,
+    mut video_receiver: StreamReceiver<VideoPacketHeader>,
+    avoid_video_glitching: bool,
+) {
+    #[cfg(target_os = "android")]
+    crate::raise_thread_priority();
+    let mut stream_corrupted = true;
+    let mut assembly_timestamp = [None; 2];
+    let mut assembly: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
+    while is_streaming(&ctx) {
+        let data = match video_receiver.recv(STREAMING_RECV_TIMEOUT) {
+            Ok(data) => data,
+            Err(ConnectionError::TryAgain(_)) => continue,
+            Err(ConnectionError::Other(_)) => {
+                // A dead video socket used to leave the pipeline in
+                // Streaming until some other thread timed out.
+                request_disconnect(&ctx, &disconnect_notif);
+                return;
+            }
+        };
+        let Ok((header, nal)) = data.get() else {
+            request_disconnect(&ctx, &disconnect_notif);
+            return;
+        };
+
+        if header.eye_index == FOVEAL_INSET_INDEX {
+            // A gap in the shared video stream may have been an H.264 packet. This
+            // inset packet itself arrived whole and is still decoded.
+            if data.had_packet_loss() {
+                stream_corrupted = true;
+                request_idr(&ctx);
+                warn!("Network dropped video packet");
+            }
+            // The inset is optional and intra-only: it never takes part in IDR
+            // recovery, frame metadata or statistics. One packet is one whole inset.
+            let Some(origins) = header.foveal_inset_origins else {
+                continue;
+            };
+            if !header.is_frame_complete {
+                continue;
+            }
+            {
+                // Origins must be available before the decoder can return this inset.
+                let queue_mut = &mut *ctx.foveal_inset_queue.lock();
+                queue_mut.push_back((
+                    header.timestamp,
+                    ReceivedFovealInset {
+                        origins,
+                        received: Instant::now(),
+                    },
+                ));
+                while queue_mut.len() > FOVEAL_INSET_HISTORY_SIZE {
+                    queue_mut.pop_front();
+                }
+            }
+            // A saturated inset decoder only costs this frame's inset.
+            if let Some(callback) = &mut *ctx.decoder_callback.lock() {
+                callback(header.timestamp, header.eye_index, nal);
+            }
+            continue;
+        }
+
+        let eye = usize::from(header.eye_index.min(1));
+
+        if let Some(pending) = assembly_timestamp[eye]
+            && pending != header.timestamp
+            && !assembly[eye].is_empty()
+        {
+            assembly[eye].clear();
+            assembly_timestamp[eye] = None;
+            stream_corrupted = true;
+            request_idr(&ctx);
+            warn!("Dropped incomplete sliced frame");
+        }
+
+        if data.had_packet_loss() {
+            stream_corrupted = true;
+            assembly[eye].clear();
+            assembly_timestamp[eye] = None;
+            request_idr(&ctx);
+            warn!("Network dropped video packet");
+            continue;
+        }
+
+        if header.is_idr {
+            stream_corrupted = false;
+        }
+
+        if stream_corrupted && avoid_video_glitching && !header.is_idr {
+            request_idr(&ctx);
+            warn!("Dropped video packet. Reason: Waiting for IDR frame");
+            continue;
+        }
+
+        if assembly_timestamp[eye] != Some(header.timestamp) {
+            assembly_timestamp[eye] = Some(header.timestamp);
+            assembly[eye].clear();
+        }
+        assembly[eye].extend_from_slice(nal);
+        if !header.is_frame_complete {
+            continue;
+        }
+
+        if let Some(stats) = &mut *ctx.statistics_manager.lock() {
+            stats.report_eye_frame_received(header.timestamp, eye, assembly[eye].len());
+        }
+
+        // Both eyes carry the same pose. Recording it twice would consume the
+        // metadata entry before the compositor reads it.
+        if header.eye_index == 0 {
+            if let Some(stats) = &mut *ctx.statistics_manager.lock() {
+                stats.report_video_packet_received(header.timestamp);
+            }
+
+            // Metadata must be available before the decoder can return this frame.
+            let queue_mut = &mut *ctx.video_frame_metadata_queue.lock();
+            queue_mut.push_back((
+                header.timestamp,
+                VideoFrameMetadata {
+                    view_params: header.global_view_params,
+                    foveation_center_shifts: header.foveation_center_shifts,
+                },
+            ));
+
+            while queue_mut.len() > VIDEO_FRAME_METADATA_HISTORY_SIZE {
+                queue_mut.pop_front();
+            }
+        }
+
+        let frame = std::mem::take(&mut assembly[eye]);
+        assembly_timestamp[eye] = None;
+        let submitted = ctx
+            .decoder_callback
+            .lock()
+            .as_mut()
+            .is_some_and(|callback| callback(header.timestamp, header.eye_index, &frame));
+
+        if !submitted {
+            stream_corrupted = true;
+            request_idr(&ctx);
+            warn!("Dropped video packet. Reason: Decoder saturation")
+        }
+    }
+}
+
+fn desktop_video_receive_loop(
+    ctx: Arc<ConnectionContext>,
+    disconnect_notif: Arc<Condvar>,
+    mut video_receiver: StreamReceiver<DesktopVideoPacketHeader>,
+    avoid_video_glitching: bool,
+) {
+    #[cfg(target_os = "android")]
+    crate::raise_thread_priority();
+    let mut assemblers: Vec<SliceAssembler> = Vec::new();
+    let mut last_reported_timestamp = None;
+    while is_streaming(&ctx) {
+        let data = match video_receiver.recv(STREAMING_RECV_TIMEOUT) {
+            Ok(data) => data,
+            Err(ConnectionError::TryAgain(_)) => continue,
+            Err(ConnectionError::Other(_)) => {
+                request_disconnect(&ctx, &disconnect_notif);
+                return;
+            }
+        };
+        let Ok((header, nal)) = data.get() else {
+            request_disconnect(&ctx, &disconnect_notif);
+            return;
+        };
+
+        let index = usize::from(header.stream);
+        if assemblers.len() <= index {
+            assemblers.resize_with(index + 1, SliceAssembler::new);
+        }
+
+        if data.had_packet_loss() {
+            // All streams share one socket stream: the lost packet may have been any of them.
+            for assembler in &mut assemblers {
+                assembler.mark_corrupted();
+            }
+            request_idr(&ctx);
+            warn!("Network dropped desktop video packet");
+            continue;
+        }
+
+        let assembler = &mut assemblers[index];
+        let outcome = assembler.push(
+            header.timestamp,
+            header.is_idr,
+            header.is_frame_complete,
+            nal,
+            avoid_video_glitching,
+        );
+        if outcome.request_idr {
+            request_idr(&ctx);
+        }
+        let Some(frame) = outcome.frame else {
+            continue;
+        };
+
+        // Streams of one timestamp are one desktop frame.
+        if last_reported_timestamp != Some(header.timestamp) {
+            last_reported_timestamp = Some(header.timestamp);
+            if let Some(stats) = &mut *ctx.statistics_manager.lock() {
+                stats.report_video_packet_received(header.timestamp);
+            }
+        }
+
+        let submitted = ctx
+            .desktop_decoder_callback
+            .lock()
+            .as_mut()
+            .is_some_and(|callback| callback(header.stream, header.timestamp, &frame));
+
+        if !submitted {
+            assembler.mark_corrupted();
+            request_idr(&ctx);
+            warn!(
+                "Dropped desktop video packet of stream {}. Reason: Decoder saturation",
+                header.stream
+            );
+        }
+    }
 }
 
 pub fn connection_lifecycle_loop(
@@ -219,13 +533,32 @@ fn connection_pipeline(
 
     let streaming_start_event = ClientCoreEvent::StreamingStarted(Box::new(stream_config.clone()));
 
-    let settings = stream_config.settings;
-    let negotiated_config = stream_config.negotiated_config;
-
-    *ctx.max_prediction.write() = Duration::from_millis(settings.headset.max_prediction_ms);
+    let app = stream_config.app();
+    let (is_vr, audio_config, game_audio_sample_rate, wired) = match stream_config {
+        ClientStreamConfig::Vr(config) => {
+            *ctx.max_prediction.write() =
+                Duration::from_millis(config.settings.headset.max_prediction_ms);
+            (
+                true,
+                config.settings.audio,
+                config.negotiated_config.game_audio_sample_rate,
+                config.negotiated_config.wired,
+            )
+        }
+        ClientStreamConfig::Desktop(config) => {
+            // Desktop frames carry no head pose to predict for.
+            *ctx.max_prediction.write() = Duration::ZERO;
+            (
+                false,
+                config.settings.audio,
+                config.negotiated_config.game_audio_sample_rate,
+                config.negotiated_config.wired,
+            )
+        }
+    };
 
     *ctx.statistics_manager.lock() = Some(StatisticsManager::new(
-        settings.connection.statistics_history_size,
+        app.connection.statistics_history_size,
     ));
 
     let (mut control_sender, mut control_receiver) = proto_control_socket
@@ -254,19 +587,19 @@ fn connection_pipeline(
         }
     }
 
-    let stream_protocol = if negotiated_config.wired {
+    let stream_protocol = if wired {
         SocketProtocol::Tcp
     } else {
-        settings.connection.stream_protocol
+        app.connection.stream_protocol
     };
 
     dbg_connection!("connection_pipeline: create StreamSocket");
     let stream_socket_builder = StreamSocketBuilder::listen_for_server(
         Duration::from_secs(1),
-        settings.connection.stream_port,
+        app.connection.stream_port,
         stream_protocol,
-        settings.connection.dscp,
-        settings.connection.client_buffer_config,
+        app.connection.dscp,
+        app.connection.client_buffer_config,
     )
     .to_con()?;
 
@@ -280,183 +613,52 @@ fn connection_pipeline(
     dbg_connection!("connection_pipeline: accept connection");
     let mut stream_socket = stream_socket_builder.accept_from_server(
         server_ip,
-        settings.connection.stream_port,
-        settings.connection.packet_size as _,
+        app.connection.stream_port,
+        app.connection.packet_size as _,
         HANDSHAKE_ACTION_TIMEOUT,
     )?;
 
     info!("Connected to server");
 
+    let avoid_video_glitching = app.connection.avoid_video_glitching;
+    ctx.video_frame_metadata_queue.lock().clear();
+    ctx.foveal_inset_queue.lock().clear();
+
     // A sliced frame is several packets. The socket recycles a buffer only after the
     // receive thread drops it, so the pool has to cover a few frames of slices.
-    let mut video_receiver =
-        stream_socket.subscribe_to_stream::<VideoPacketHeader>(VIDEO, MAX_UNREAD_PACKETS * 8);
+    let video_receive_thread = if is_vr {
+        let video_receiver =
+            stream_socket.subscribe_to_stream::<VideoPacketHeader>(VIDEO, MAX_UNREAD_PACKETS * 8);
+        thread::spawn({
+            let ctx = Arc::clone(&ctx);
+            let disconnect_notif = Arc::clone(&disconnect_notif);
+            move || {
+                vr_video_receive_loop(ctx, disconnect_notif, video_receiver, avoid_video_glitching)
+            }
+        })
+    } else {
+        let video_receiver = stream_socket
+            .subscribe_to_stream::<DesktopVideoPacketHeader>(DESKTOP_VIDEO, MAX_UNREAD_PACKETS * 8);
+        thread::spawn({
+            let ctx = Arc::clone(&ctx);
+            let disconnect_notif = Arc::clone(&disconnect_notif);
+            move || {
+                desktop_video_receive_loop(
+                    ctx,
+                    disconnect_notif,
+                    video_receiver,
+                    avoid_video_glitching,
+                )
+            }
+        })
+    };
     let mut game_audio_receiver = stream_socket.subscribe_to_stream(AUDIO, MAX_UNREAD_PACKETS);
     let tracking_sender = stream_socket.request_stream(TRACKING);
     let mut haptics_receiver =
         stream_socket.subscribe_to_stream::<Haptics>(HAPTICS, MAX_UNREAD_PACKETS);
     let statistics_sender = stream_socket.request_stream(STATISTICS);
 
-    ctx.video_frame_metadata_queue.lock().clear();
-    ctx.foveal_inset_queue.lock().clear();
-
-    let video_receive_thread = thread::spawn({
-        let ctx = Arc::clone(&ctx);
-        let disconnect_notif = Arc::clone(&disconnect_notif);
-        move || {
-            #[cfg(target_os = "android")]
-            crate::raise_thread_priority();
-            let mut stream_corrupted = true;
-            let mut assembly_timestamp = [None; 2];
-            let mut assembly: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
-            while is_streaming(&ctx) {
-                let data = match video_receiver.recv(STREAMING_RECV_TIMEOUT) {
-                    Ok(data) => data,
-                    Err(ConnectionError::TryAgain(_)) => continue,
-                    Err(ConnectionError::Other(_)) => {
-                        // A dead video socket used to leave the pipeline in
-                        // Streaming until some other thread timed out.
-                        request_disconnect(&ctx, &disconnect_notif);
-                        return;
-                    }
-                };
-                let Ok((header, nal)) = data.get() else {
-                    request_disconnect(&ctx, &disconnect_notif);
-                    return;
-                };
-
-                if header.eye_index == FOVEAL_INSET_INDEX {
-                    // A gap in the shared video stream may have been an H.264 packet. This
-                    // inset packet itself arrived whole and is still decoded.
-                    if data.had_packet_loss() {
-                        stream_corrupted = true;
-                        if let Some(sender) = &mut *ctx.control_sender.lock() {
-                            sender.send(&ClientControlPacket::RequestIdr).ok();
-                        }
-                        warn!("Network dropped video packet");
-                    }
-                    // The inset is optional and intra-only: it never takes part in IDR
-                    // recovery, frame metadata or statistics. One packet is one whole inset.
-                    let Some(origins) = header.foveal_inset_origins else {
-                        continue;
-                    };
-                    if !header.is_frame_complete {
-                        continue;
-                    }
-                    {
-                        // Origins must be available before the decoder can return this inset.
-                        let queue_mut = &mut *ctx.foveal_inset_queue.lock();
-                        queue_mut.push_back((
-                            header.timestamp,
-                            ReceivedFovealInset {
-                                origins,
-                                received: Instant::now(),
-                            },
-                        ));
-                        while queue_mut.len() > FOVEAL_INSET_HISTORY_SIZE {
-                            queue_mut.pop_front();
-                        }
-                    }
-                    // A saturated inset decoder only costs this frame's inset.
-                    if let Some(callback) = &mut *ctx.decoder_callback.lock() {
-                        callback(header.timestamp, header.eye_index, nal);
-                    }
-                    continue;
-                }
-
-                let eye = usize::from(header.eye_index.min(1));
-
-                if let Some(pending) = assembly_timestamp[eye]
-                    && pending != header.timestamp
-                    && !assembly[eye].is_empty()
-                {
-                    assembly[eye].clear();
-                    assembly_timestamp[eye] = None;
-                    stream_corrupted = true;
-                    if let Some(sender) = &mut *ctx.control_sender.lock() {
-                        sender.send(&ClientControlPacket::RequestIdr).ok();
-                    }
-                    warn!("Dropped incomplete sliced frame");
-                }
-
-                if data.had_packet_loss() {
-                    stream_corrupted = true;
-                    assembly[eye].clear();
-                    assembly_timestamp[eye] = None;
-                    if let Some(sender) = &mut *ctx.control_sender.lock() {
-                        sender.send(&ClientControlPacket::RequestIdr).ok();
-                    }
-                    warn!("Network dropped video packet");
-                    continue;
-                }
-
-                if header.is_idr {
-                    stream_corrupted = false;
-                }
-
-                if stream_corrupted && settings.connection.avoid_video_glitching && !header.is_idr {
-                    if let Some(sender) = &mut *ctx.control_sender.lock() {
-                        sender.send(&ClientControlPacket::RequestIdr).ok();
-                    }
-                    warn!("Dropped video packet. Reason: Waiting for IDR frame");
-                    continue;
-                }
-
-                if assembly_timestamp[eye] != Some(header.timestamp) {
-                    assembly_timestamp[eye] = Some(header.timestamp);
-                    assembly[eye].clear();
-                }
-                assembly[eye].extend_from_slice(nal);
-                if !header.is_frame_complete {
-                    continue;
-                }
-
-                if let Some(stats) = &mut *ctx.statistics_manager.lock() {
-                    stats.report_eye_frame_received(header.timestamp, eye, assembly[eye].len());
-                }
-
-                // Both eyes carry the same pose. Recording it twice would consume the
-                // metadata entry before the compositor reads it.
-                if header.eye_index == 0 {
-                    if let Some(stats) = &mut *ctx.statistics_manager.lock() {
-                        stats.report_video_packet_received(header.timestamp);
-                    }
-
-                    // Metadata must be available before the decoder can return this frame.
-                    let queue_mut = &mut *ctx.video_frame_metadata_queue.lock();
-                    queue_mut.push_back((
-                        header.timestamp,
-                        VideoFrameMetadata {
-                            view_params: header.global_view_params,
-                            foveation_center_shifts: header.foveation_center_shifts,
-                        },
-                    ));
-
-                    while queue_mut.len() > VIDEO_FRAME_METADATA_HISTORY_SIZE {
-                        queue_mut.pop_front();
-                    }
-                }
-
-                let frame = std::mem::take(&mut assembly[eye]);
-                assembly_timestamp[eye] = None;
-                let submitted = ctx
-                    .decoder_callback
-                    .lock()
-                    .as_mut()
-                    .is_some_and(|callback| callback(header.timestamp, header.eye_index, &frame));
-
-                if !submitted {
-                    stream_corrupted = true;
-                    if let Some(sender) = &mut *ctx.control_sender.lock() {
-                        sender.send(&ClientControlPacket::RequestIdr).ok();
-                    }
-                    warn!("Dropped video packet. Reason: Decoder saturation")
-                }
-            }
-        }
-    });
-
-    let game_audio_thread = if let Switch::Enabled(config) = settings.audio.game_audio {
+    let game_audio_thread = if let Switch::Enabled(config) = audio_config.game_audio {
         let device = balvr_audio::new_output(None).to_con()?;
         thread::spawn({
             let ctx = Arc::clone(&ctx);
@@ -466,7 +668,7 @@ fn connection_pipeline(
                         || is_streaming(&ctx),
                         &device,
                         2,
-                        negotiated_config.game_audio_sample_rate,
+                        game_audio_sample_rate,
                         config.buffering.clone(),
                         &mut game_audio_receiver,
                     ));
@@ -477,7 +679,7 @@ fn connection_pipeline(
         thread::spawn(|| ())
     };
 
-    let microphone_thread = if matches!(settings.audio.microphone, Switch::Enabled(_)) {
+    let microphone_thread = if matches!(audio_config.microphone, Switch::Enabled(_)) {
         let device = balvr_audio::new_input(None).to_con()?;
 
         let microphone_sender = stream_socket.request_stream(AUDIO);
@@ -622,10 +824,19 @@ fn connection_pipeline(
                         error!("Unexpected StartStream paceket");
                     }
                     Ok(ServerControlPacket::KeepAlive) => (),
-                    Ok(ServerControlPacket::DesktopSources(sources)) => {
+                    Ok(ServerControlPacket::DesktopStreams(streams)) => {
                         event_queue
                             .lock()
-                            .push_back(ClientCoreEvent::DesktopSources(sources));
+                            .push_back(ClientCoreEvent::DesktopStreams(streams));
+                    }
+                    Ok(ServerControlPacket::DesktopDecoderConfig { stream, config }) => {
+                        event_queue
+                            .lock()
+                            .push_back(ClientCoreEvent::DesktopDecoderConfig {
+                                stream,
+                                codec: config.codec,
+                                config_nal: config.config_buffer,
+                            });
                     }
                     Ok(
                         ServerControlPacket::Reserved(_) | ServerControlPacket::ReservedBuffer(_),
@@ -673,11 +884,11 @@ fn connection_pipeline(
     *ctx.control_sender.lock() = Some(control_sender);
     *ctx.tracking_sender.lock() = Some(tracking_sender);
     *ctx.statistics_sender.lock() = Some(statistics_sender);
-    if let Switch::Enabled(filter_level) = settings.extra.logging.client_log_report_level {
+    if let Switch::Enabled(filter_level) = app.extra.logging.client_log_report_level {
         *LOG_CHANNEL_SENDER.lock() = Some(LogMirrorData {
             sender: log_channel_sender,
             filter_level,
-            debug_groups_config: settings.extra.logging.debug_groups,
+            debug_groups_config: app.extra.logging.debug_groups,
         });
     }
     event_queue.lock().push_back(streaming_start_event);
@@ -717,8 +928,8 @@ fn connection_pipeline(
 
     dbg_connection!("connection_pipeline: Destroying streams");
 
-    // The video thread holds decoder_callback while it submits a packet. Join
-    // it before dropping the callback. The callback owns the decoder sink, so
+    // The video thread holds the decoder callbacks while it submits a packet. Join
+    // it before dropping them. A callback owns the decoder sink, so
     // this joins the decode thread on the connection thread. The next stream's
     // render thread must not be the one waiting on a stuck GPU queue.
     balvr_common::join_or_detach(
@@ -730,6 +941,14 @@ fn connection_pipeline(
         *callback = None;
     } else {
         error!("Decoder callback is still in use; leaving the decode thread running");
+    }
+    if let Some(mut callback) = ctx
+        .desktop_decoder_callback
+        .try_lock_for(Duration::from_secs(2))
+    {
+        *callback = None;
+    } else {
+        error!("Desktop decoder callback is still in use; leaving the decode threads running");
     }
 
     event_queue
@@ -746,4 +965,50 @@ fn connection_pipeline(
     dbg_connection!("connection_pipeline: End");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const T0: Duration = Duration::from_millis(10);
+    const T1: Duration = Duration::from_millis(20);
+
+    #[test]
+    fn joins_slices_after_idr() {
+        let mut assembler = SliceAssembler::new();
+        let first = assembler.push(T0, true, false, &[1, 2], true);
+        assert_eq!(first, SliceOutcome { frame: None, request_idr: false });
+        let last = assembler.push(T0, true, true, &[3], true);
+        assert_eq!(last.frame, Some(vec![1, 2, 3]));
+        assert!(!last.request_idr);
+    }
+
+    #[test]
+    fn waits_for_idr_when_avoiding_glitches() {
+        let mut assembler = SliceAssembler::new();
+        let outcome = assembler.push(T0, false, true, &[1], true);
+        assert_eq!(outcome, SliceOutcome { frame: None, request_idr: true });
+
+        let mut assembler = SliceAssembler::new();
+        assert_eq!(assembler.push(T0, false, true, &[1], false).frame, Some(vec![1]));
+    }
+
+    #[test]
+    fn incomplete_frame_requests_idr() {
+        let mut assembler = SliceAssembler::new();
+        assembler.push(T0, true, false, &[1], true);
+        let outcome = assembler.push(T1, false, true, &[2], true);
+        assert_eq!(outcome, SliceOutcome { frame: None, request_idr: true });
+        assert_eq!(assembler.push(T1, true, true, &[3], true).frame, Some(vec![3]));
+    }
+
+    #[test]
+    fn corruption_drops_partial_frame() {
+        let mut assembler = SliceAssembler::new();
+        assembler.push(T0, true, false, &[1], true);
+        assembler.mark_corrupted();
+        assert!(assembler.push(T0, false, true, &[2], true).request_idr);
+        assert_eq!(assembler.push(T1, true, true, &[4], true).frame, Some(vec![4]));
+    }
 }

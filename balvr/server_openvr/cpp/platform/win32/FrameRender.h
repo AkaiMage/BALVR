@@ -63,6 +63,9 @@ public:
         const std::string& message,
         const std::string& debugText
     );
+    // Draws one texture over the whole target, then runs the same color, foveation, and HDR
+    // passes as RenderFrame.
+    bool RenderPicture(ID3D11Texture2D* texture, uint64_t targetTimestampNs);
     void GetEncodingResolution(uint32_t* width, uint32_t* height);
     // Foveation center shifts [eye][axis] used to render targetTimestampNs. False without
     // foveated encoding or when the last rendered frame has another timestamp.
@@ -71,6 +74,11 @@ public:
     ComPtr<ID3D11Texture2D> GetTexture();
 
 private:
+    // Shader flags that bring a texture of `format` into the composition's color space.
+    uint32_t InputColorAdjust(DXGI_FORMAT format) const;
+    // Color correction, foveation, and HDR conversion of the composed target.
+    void RunPostPasses(uint64_t targetTimestampNs);
+
     std::shared_ptr<CD3DRender> m_pD3DRender;
     ComPtr<ID3D11Texture2D> m_pStagingTexture;
 

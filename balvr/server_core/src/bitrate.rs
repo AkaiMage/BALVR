@@ -103,7 +103,7 @@ impl BitrateManager {
         self.packet_bytes_history.push_back((timestamp, size_bytes));
     }
 
-    /// The second eye's picture of an already reported per-eye frame.
+    /// Another picture of an already reported frame: the second eye, or another desktop stream.
     pub fn add_frame_bytes(&mut self, timestamp: Duration, size_bytes: usize) {
         if let Some((_, bytes)) = self
             .packet_bytes_history
