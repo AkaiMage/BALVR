@@ -83,6 +83,8 @@ pub struct MenuQuad {
     pub right: Vec3,
     /// Center to the top edge.
     pub up: Vec3,
+    /// Rounded fill corner radius in meters. Ignored for labels.
+    pub corner_radius: f32,
     /// Straight alpha. Drawing premultiplies it.
     pub color: [f32; 4],
     /// Draw text from the label atlas in this color instead of a flat fill.
@@ -683,18 +685,13 @@ impl StreamRenderer {
     }
 }
 
-const LABEL_WIDTH: u32 = 512;
-const LABEL_HEIGHT: u32 = 96;
-const LABEL_FONT_PX: f32 = 40.0;
-
-const LABEL_ROW_HEIGHT: u32 = 64;
+const LABEL_WIDTH: u32 = 640;
+const LABEL_ROW_HEIGHT: u32 = 80;
+const LABEL_FONT_PX: f32 = 28.0;
+const LABEL_INSET: f32 = 24.0;
 
 fn menu_label_atlas(lines: &[String]) -> (Vec<u8>, u32, u32) {
-    use glyph_brush_layout::{
-        FontId, GlyphPositioner, HorizontalAlign, Layout, SectionGeometry, SectionText,
-        VerticalAlign,
-        ab_glyph::{Font, FontRef, ScaleFont},
-    };
+    use glyph_brush_layout::ab_glyph::{Font, FontRef, Glyph, ScaleFont, point};
 
     let width = LABEL_WIDTH;
     let height = LABEL_ROW_HEIGHT * lines.len().max(1) as u32;
@@ -702,34 +699,62 @@ fn menu_label_atlas(lines: &[String]) -> (Vec<u8>, u32, u32) {
         FontRef::try_from_slice(include_bytes!("../resources/Ubuntu-Medium.ttf")).unwrap();
     let mut buffer = vec![0u8; (width * height * 4) as usize];
     let scaled = font.as_scaled(LABEL_FONT_PX);
+    let available_width = width as f32 - LABEL_INSET * 2.0;
+    let ellipsis = scaled.glyph_id('…');
     for (index, line) in lines.iter().enumerate() {
-        let glyphs = Layout::default()
-            .h_align(HorizontalAlign::Center)
-            .v_align(VerticalAlign::Center)
-            .calculate_glyphs(
-                &[&font],
-                &SectionGeometry {
-                    screen_position: (
-                        width as f32 * 0.5,
-                        index as f32 * LABEL_ROW_HEIGHT as f32 + LABEL_ROW_HEIGHT as f32 * 0.5,
-                    ),
-                    ..Default::default()
-                },
-                &[SectionText {
-                    text: line,
-                    scale: LABEL_FONT_PX.into(),
-                    font_id: FontId(0),
-                }],
-            );
-        for glyph in glyphs {
-            let Some(outlined) = scaled.outline_glyph(glyph.glyph) else {
+        // Menu labels are single-line, including titles supplied by desktop applications.
+        let mut text: String = line
+            .chars()
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .collect();
+        let mut advance = 0.0;
+        let mut previous = None;
+        let mut ellipsis_end = 0;
+        for (offset, ch) in text.char_indices() {
+            let id = scaled.glyph_id(ch);
+            advance += previous.map_or(0.0, |prev| scaled.kern(prev, id));
+            advance += scaled.h_advance(id);
+            if advance + scaled.kern(id, ellipsis) + scaled.h_advance(ellipsis)
+                <= available_width
+            {
+                ellipsis_end = offset + ch.len_utf8();
+            }
+            previous = Some(id);
+        }
+        if advance > available_width {
+            text.truncate(ellipsis_end);
+            text.push('…');
+        }
+
+        let row_top = index as u32 * LABEL_ROW_HEIGHT;
+        let row_bottom = row_top + LABEL_ROW_HEIGHT;
+        let baseline = row_top as f32
+            + (LABEL_ROW_HEIGHT as f32 - scaled.height()) * 0.5
+            + scaled.ascent();
+        let mut x = LABEL_INSET;
+        let mut previous = None;
+        for ch in text.chars() {
+            let id = scaled.glyph_id(ch);
+            x += previous.map_or(0.0, |prev| scaled.kern(prev, id));
+            let glyph = Glyph {
+                id,
+                scale: LABEL_FONT_PX.into(),
+                position: point(x, baseline),
+            };
+            x += scaled.h_advance(id);
+            previous = Some(id);
+            let Some(outlined) = scaled.outline_glyph(glyph) else {
                 continue;
             };
             let bounds = outlined.px_bounds();
             outlined.draw(|x, y, alpha| {
                 let x = x as i32 + bounds.min.x as i32;
                 let y = y as i32 + bounds.min.y as i32;
-                if x < 0 || y < 0 || x >= width as i32 || y >= height as i32 {
+                if x < LABEL_INSET as i32
+                    || x >= width as i32 - LABEL_INSET as i32
+                    || y < row_top as i32
+                    || y >= row_bottom as i32
+                {
                     return;
                 }
                 let coord = ((y as u32 * width + x as u32) * 4) as usize;
@@ -744,54 +769,6 @@ fn menu_label_atlas(lines: &[String]) -> (Vec<u8>, u32, u32) {
     (buffer, width, height)
 }
 
-fn raster_duplicate_label() -> Vec<u8> {
-    use glyph_brush_layout::{
-        FontId, GlyphPositioner, HorizontalAlign, Layout, SectionGeometry, SectionText,
-        VerticalAlign,
-        ab_glyph::{Font, FontRef, ScaleFont},
-    };
-
-    let font =
-        FontRef::try_from_slice(include_bytes!("../resources/Ubuntu-Medium.ttf")).unwrap();
-    let glyphs = Layout::default()
-        .h_align(HorizontalAlign::Center)
-        .v_align(VerticalAlign::Center)
-        .calculate_glyphs(
-            &[&font],
-            &SectionGeometry {
-                screen_position: (LABEL_WIDTH as f32 * 0.5, LABEL_HEIGHT as f32 * 0.5),
-                ..Default::default()
-            },
-            &[SectionText {
-                text: "Duplicate Panel",
-                scale: LABEL_FONT_PX.into(),
-                font_id: FontId(0),
-            }],
-        );
-    let scaled = font.as_scaled(LABEL_FONT_PX);
-    let mut buffer = vec![0u8; (LABEL_WIDTH * LABEL_HEIGHT * 4) as usize];
-    for glyph in glyphs {
-        let Some(outlined) = scaled.outline_glyph(glyph.glyph) else {
-            continue;
-        };
-        let bounds = outlined.px_bounds();
-        outlined.draw(|x, y, alpha| {
-            let x = x as i32 + bounds.min.x as i32;
-            let y = y as i32 + bounds.min.y as i32;
-            if x < 0 || y < 0 || x >= LABEL_WIDTH as i32 || y >= LABEL_HEIGHT as i32 {
-                return;
-            }
-            let coord = ((y as u32 * LABEL_WIDTH + x as u32) * 4) as usize;
-            let value = (alpha * 255.0) as u8;
-            buffer[coord] = 255;
-            buffer[coord + 1] = 255;
-            buffer[coord + 2] = 255;
-            buffer[coord + 3] = buffer[coord + 3].max(value);
-        });
-    }
-    buffer
-}
-
 fn label_resources(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -802,11 +779,12 @@ fn label_resources(
     BindGroup,
     wgpu::Texture,
 ) {
+    let (pixels, width, height) = menu_label_atlas(&["Duplicate Panel".to_owned()]);
     let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("duplicate panel label"),
+        label: Some("desktop menu labels"),
         size: wgpu::Extent3d {
-            width: LABEL_WIDTH,
-            height: LABEL_HEIGHT,
+            width,
+            height,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
@@ -823,27 +801,27 @@ fn label_resources(
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
         },
-        &raster_duplicate_label(),
+        &pixels,
         wgpu::TexelCopyBufferLayout {
             offset: 0,
-            bytes_per_row: Some(LABEL_WIDTH * 4),
-            rows_per_image: Some(LABEL_HEIGHT),
+            bytes_per_row: Some(width * 4),
+            rows_per_image: Some(height),
         },
         wgpu::Extent3d {
-            width: LABEL_WIDTH,
-            height: LABEL_HEIGHT,
+            width,
+            height,
             depth_or_array_layers: 1,
         },
     );
     let view = texture.create_view(&Default::default());
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-        label: Some("duplicate panel label"),
+        label: Some("desktop menu labels"),
         mag_filter: wgpu::FilterMode::Linear,
         min_filter: wgpu::FilterMode::Linear,
         ..Default::default()
     });
     let layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-        label: Some("duplicate panel label"),
+        label: Some("desktop menu labels"),
         entries: &[
             BindGroupLayoutEntry {
                 binding: 0,
@@ -864,7 +842,7 @@ fn label_resources(
         ],
     });
     let bind_group = device.create_bind_group(&BindGroupDescriptor {
-        label: Some("duplicate panel label"),
+        label: Some("desktop menu labels"),
         layout: &layout,
         entries: &[
             BindGroupEntry {
@@ -958,30 +936,16 @@ fn menu_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat) -> RenderPi
 fn draw_menu(pass: &mut RenderPass, eye: &ViewParams, quad: &MenuQuad) {
     let view = Mat4::from_rotation_translation(eye.pose.orientation, eye.pose.position).inverse();
     let view_proj = super::projection_from_fov(eye.fov) * view;
-    let mut bytes = Vec::with_capacity(128);
-    bytes.extend(
-        view_proj
-            .to_cols_array()
-            .iter()
-            .flat_map(|value| value.to_le_bytes()),
-    );
-    for value in [quad.center.x, quad.center.y, quad.center.z, quad.label_span[0]] {
-        bytes.extend(value.to_le_bytes());
-    }
-    for value in [quad.right.x, quad.right.y, quad.right.z, quad.label_span[1]] {
-        bytes.extend(value.to_le_bytes());
-    }
-    for value in [quad.up.x, quad.up.y, quad.up.z, 0.0] {
-        bytes.extend(value.to_le_bytes());
-    }
+    let mut bytes = [0u8; 128];
     let alpha = quad.color[3];
-    for value in [
-        quad.color[0] * alpha,
-        quad.color[1] * alpha,
-        quad.color[2] * alpha,
-        alpha,
-    ] {
-        bytes.extend(value.to_le_bytes());
+    let values = view_proj.to_cols_array().into_iter().chain([
+        quad.center.x, quad.center.y, quad.center.z, quad.label_span[0],
+        quad.right.x, quad.right.y, quad.right.z, quad.label_span[1],
+        quad.up.x, quad.up.y, quad.up.z, quad.corner_radius,
+        quad.color[0] * alpha, quad.color[1] * alpha, quad.color[2] * alpha, alpha,
+    ]);
+    for (dest, value) in bytes.chunks_exact_mut(4).zip(values) {
+        dest.copy_from_slice(&value.to_le_bytes());
     }
     pass.set_push_constants(ShaderStages::VERTEX_FRAGMENT, 0, &bytes);
     pass.draw(0..6, 0..1);
@@ -1409,12 +1373,6 @@ mod tests {
         let _menu = menu_pipeline(&device, wgpu::TextureFormat::Rgba8Unorm);
         let (_label, _layout, _group, _texture) =
             label_resources(&device, &_queue, wgpu::TextureFormat::Rgba8Unorm);
-    }
-
-    #[test]
-    fn duplicate_label_has_ink() {
-        let pixels = raster_duplicate_label();
-        assert!(pixels.chunks(4).any(|pixel| pixel[3] > 200));
     }
 
     #[test]

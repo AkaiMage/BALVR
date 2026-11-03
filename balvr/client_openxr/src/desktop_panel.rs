@@ -48,22 +48,20 @@ const PANEL_ID: u64 = 0;
 const DUPLICATE_BUTTON: usize = 0;
 /// Opens the list of desktops and windows this panel can show.
 const SOURCE_BUTTON: usize = 1;
-const MENU_BUTTONS: usize = 4;
+const MENU_BUTTONS: usize = 2;
 /// How many source rows the open dropdown draws at once.
 const DROPDOWN_ROWS: usize = 8;
 /// Space left between a panel and the copy placed to its right.
 const DUPLICATE_GAP_M: f32 = 0.08;
 /// How far each copy is drawn toward the viewer, per copy, so overlapping pictures do not flicker.
 const SURFACE_BIAS_M: f32 = 0.002;
-const BUTTON_W_M: f32 = 0.34;
-const BUTTON_H_M: f32 = 0.064;
-const BUTTON_GAP_M: f32 = 0.018;
-const BUTTON_COLOR: [[f32; 4]; MENU_BUTTONS] = [
-    [0.93, 0.94, 0.96, 0.94],
-    [0.78, 0.86, 0.98, 0.94],
-    [0.98, 0.86, 0.72, 0.94],
-    [0.74, 0.9, 0.82, 0.94],
-];
+const BUTTON_W_M: f32 = 0.448;
+const BUTTON_H_M: f32 = 0.056;
+// Linear RGB: the headset swapchain applies the sRGB transfer function.
+const MENU_TEXT: [f32; 4] = [0.80, 0.85, 0.94, 1.0];
+const MENU_MUTED: [f32; 4] = [0.25, 0.32, 0.44, 1.0];
+const MENU_ACCENT: [f32; 4] = [0.12, 0.38, 1.0, 1.0];
+const SOURCE_LABEL_START: usize = 5;
 
 pub struct DesktopPanel {
     pose: Pose,
@@ -94,8 +92,9 @@ pub struct DesktopPanel {
     gaze: Option<Pose>,
     /// Which picture the menu is covering. `None` when it is closed.
     menu_panel: Option<u64>,
-    /// Placeholder control under a ray, while the menu is open.
+    /// Control under a ray, while the menu is open.
     hovered_button: Option<usize>,
+    hovered_source: Option<usize>,
     /// Extra pictures of the same desktop. Each one moves on its own.
     copies: Vec<CopyPanel>,
     next_id: u64,
@@ -194,6 +193,7 @@ impl DesktopPanel {
             gaze: None,
             menu_panel: None,
             hovered_button: None,
+            hovered_source: None,
             copies: Vec::new(),
             next_id: PANEL_ID + 1,
             grab_panel: PANEL_ID,
@@ -422,79 +422,110 @@ impl DesktopPanel {
         let Some((pose, width, height)) = self.menu_geom() else {
             return Vec::new();
         };
-        let mut quads = Vec::with_capacity(1 + MENU_BUTTONS + 1);
-        quads.push(self.quad(
-            pose,
-            0.0,
-            0.0,
-            width * 0.5,
-            height * 0.5,
-            0.008,
-            [0.0, 0.0, 0.0, 0.58],
-            false,
-            [0.0, 1.0],
-        ));
-        let (button_width, button_height) = self.button_size();
+        let (bw, bh) = self.button_size();
+        let card_height = self.menu_height_rows() * bh;
+        let top = card_height * 0.5;
+        let mut quads = Vec::with_capacity(18 + self.visible_sources().len() * 3);
+        let mut dim = self.quad(
+            pose, 0.0, 0.0, width * 0.5, height * 0.5, 0.008,
+            [0.0, 0.0, 0.0, 0.42], false, [0.0, 1.0],
+        );
+        dim.corner_radius = 0.0;
+        quads.push(dim);
+        // A quiet border and a solid surface keep text readable over any desktop.
+        for (padding, depth, color) in [
+            (0.10, 0.010, [0.0, 0.0, 0.0, 0.20]),
+            (0.018, 0.012, [0.055, 0.075, 0.11, 1.0]),
+            (0.0, 0.014, [0.008, 0.011, 0.019, 1.0]),
+        ] {
+            let mut card = self.quad(
+                pose, 0.0, 0.0, bw * 0.5 + bh * (0.25 + padding),
+                top + bh * padding, depth, color, false, [0.0, 1.0],
+            );
+            card.corner_radius = bh * (0.24 + padding);
+            quads.push(card);
+        }
+        quads.push(self.labeled(pose, 0.0, top - bh * 0.65,
+            bw * 0.5, bh * 0.5, 0.020, 2));
+        for (line, y, scale) in [
+            (3, top - bh * 2.65, 0.65),
+            (4, -top + bh * 0.55, 0.70),
+        ] {
+            let mut label = self.labeled(
+                pose, -bw * (1.0 - scale) * 0.5, y,
+                bw * scale * 0.5, bh * scale * 0.5, 0.020, line,
+            );
+            label.color = MENU_MUTED;
+            quads.push(label);
+        }
         for index in 0..MENU_BUTTONS {
-            let mut color = BUTTON_COLOR[index];
-            if self.hovered_button == Some(index) {
-                color[0] = (color[0] + 0.35).min(1.0);
-                color[1] = (color[1] + 0.35).min(1.0);
-                color[2] = (color[2] + 0.35).min(1.0);
-            }
-            let center_y = self.button_center_y(index);
-            quads.push(self.quad(
-                pose,
-                0.0,
-                center_y,
-                button_width * 0.5,
-                button_height * 0.5,
-                0.016,
-                color,
-                false,
-                [0.0, 1.0],
+            let active = self.hovered_button == Some(index)
+                || (index == SOURCE_BUTTON && self.dropdown_open);
+            let color = if active {
+                [0.032, 0.065, 0.125, 1.0]
+            } else {
+                [0.018, 0.026, 0.040, 1.0]
+            };
+            let y = self.button_center_y(index);
+            quads.push(self.quad(pose, 0.0, y, bw * 0.5, bh * 0.5,
+                0.016, color, false, [0.0, 1.0]));
+            // Leave the right-hand end free for the source disclosure chevron.
+            let label_scale = if index == SOURCE_BUTTON { 0.90 } else { 1.0 };
+            quads.push(self.labeled(
+                pose, -bw * (1.0 - label_scale) * 0.5, y,
+                bw * label_scale * 0.5, bh * label_scale * 0.5, 0.020, index,
             ));
-            if index == DUPLICATE_BUTTON || index == SOURCE_BUTTON {
-                let line = if index == DUPLICATE_BUTTON { 0 } else { 1 };
-                quads.push(self.labeled(
-                    pose,
-                    0.0,
-                    center_y,
-                    button_width * 0.5,
-                    button_height * 0.5,
-                    0.02,
-                    line,
-                ));
-            }
+        }
+        let direction = if self.dropdown_open { -1.0 } else { 1.0 };
+        for side in [-1.0, 1.0] {
+            let mut stroke = self.quad(
+                pose, bw * 0.5 - bh * 0.38 + side * bh * 0.055,
+                self.button_center_y(SOURCE_BUTTON), bh * 0.08, bh * 0.014,
+                0.021, MENU_MUTED, false, [0.0, 1.0],
+            );
+            let rotation = pose.orientation
+                * Quat::from_rotation_z(side * direction * std::f32::consts::FRAC_PI_4);
+            stroke.right = rotation * Vec3::X * bh * 0.08;
+            stroke.up = rotation * Vec3::Y * bh * 0.014;
+            stroke.corner_radius = bh * 0.014;
+            quads.push(stroke);
         }
         if self.dropdown_open {
-            let visible = self.visible_sources();
-            for (row, source) in visible.iter().enumerate() {
-                let center_y = self.dropdown_row_y(row);
+            for (row, source) in self.visible_sources().iter().enumerate() {
+                let y = self.dropdown_row_y(row);
                 let selected = self.menu_panel.is_some_and(|id| self.panel_source(id) == source.id);
-                let mut color = [0.95, 0.96, 0.98, 0.96];
+                let hovered = self.hovered_source == Some(row);
+                let color = match (selected, hovered) {
+                    (_, true) => [0.032, 0.065, 0.125, 1.0],
+                    (true, false) => [0.020, 0.050, 0.105, 1.0],
+                    _ => [0.011, 0.016, 0.026, 1.0],
+                };
+                quads.push(self.quad(pose, 0.0, y, bw * 0.5, bh * 0.5,
+                    0.016, color, false, [0.0, 1.0]));
                 if selected {
-                    color = [0.62, 0.78, 0.98, 0.98];
+                    quads.push(self.quad(
+                        pose, -bw * 0.5 + bh * 0.045, y, bh * 0.018, bh * 0.22,
+                        0.019, MENU_ACCENT, false, [0.0, 1.0],
+                    ));
                 }
+                let mut label = self.labeled(pose, 0.0, y, bw * 0.5, bh * 0.5,
+                    0.020, SOURCE_LABEL_START + row);
+                if selected {
+                    label.color = MENU_ACCENT;
+                }
+                quads.push(label);
+            }
+            if self.sources.len() > DROPDOWN_ROWS {
+                let rows = self.visible_sources().len() as f32;
+                let track_height = (rows * 1.1 - 0.1) * bh;
+                let track_top = self.dropdown_row_y(0) + bh * 0.5;
+                let thumb_height = track_height * rows / self.sources.len() as f32;
+                let progress = self.dropdown_scroll as f32
+                    / (self.sources.len() - DROPDOWN_ROWS) as f32;
                 quads.push(self.quad(
-                    pose,
-                    0.0,
-                    center_y,
-                    button_width * 0.5,
-                    button_height * 0.5,
-                    0.024,
-                    color,
-                    false,
-                    [0.0, 1.0],
-                ));
-                quads.push(self.labeled(
-                    pose,
-                    0.0,
-                    center_y,
-                    button_width * 0.5,
-                    button_height * 0.5,
-                    0.028,
-                    2 + row,
+                    pose, bw * 0.5 + bh * 0.12,
+                    track_top - thumb_height * 0.5 - progress * (track_height - thumb_height),
+                    bh * 0.025, thumb_height * 0.5, 0.020, MENU_MUTED, false, [0.0, 1.0],
                 ));
             }
         }
@@ -502,14 +533,26 @@ impl DesktopPanel {
     }
 
     pub fn menu_labels(&self) -> Vec<String> {
-        let mut labels = vec![
-            "Duplicate Panel".to_string(),
-            menu_label(&self.menu_source_name()),
-        ];
+        if !self.menu_open() {
+            return Vec::new();
+        }
+        let mut labels = Vec::with_capacity(SOURCE_LABEL_START + self.visible_sources().len());
+        labels.extend([
+            "Duplicate panel".to_string(),
+            self.menu_source_name(),
+            "Panel options".to_string(),
+            "SOURCE".to_string(),
+            if self.dropdown_open && self.sources.len() > DROPDOWN_ROWS {
+                format!("{}–{} of {}  ·  Thumbstick to scroll",
+                    self.dropdown_scroll + 1,
+                    self.dropdown_scroll + self.visible_sources().len(),
+                    self.sources.len())
+            } else {
+                "Capture button to close".to_string()
+            },
+        ]);
         if self.dropdown_open {
-            for source in self.visible_sources() {
-                labels.push(menu_label(&source.name));
-            }
+            labels.extend(self.visible_sources().iter().map(|source| source.name.clone()));
         }
         labels
     }
@@ -539,22 +582,28 @@ impl DesktopPanel {
     fn close_menu(&mut self) {
         self.menu_panel = None;
         self.hovered_button = None;
+        self.hovered_source = None;
         self.dropdown_open = false;
+    }
+
+    fn menu_height_rows(&self) -> f32 {
+        4.8 + if self.dropdown_open { self.visible_sources().len() as f32 * 1.1 } else { 0.0 }
     }
 
     fn button_size(&self) -> (f32, f32) {
         let (_, width, height) = self.menu_geom().unwrap_or((self.pose, self.width, self.height));
-        (
-            BUTTON_W_M.min(width * 0.72),
-            BUTTON_H_M.min(height * 0.16),
-        )
+        // Keep the complete picker on the picture, including the last source's hit target.
+        // Uniform scaling preserves the atlas's text proportions on narrow/short panels.
+        let scale = 1.0_f32
+            .min(width * 0.9 / (BUTTON_W_M + BUTTON_H_M * 0.5))
+            .min(height * 0.9 / (self.menu_height_rows() * BUTTON_H_M));
+        (BUTTON_W_M * scale, BUTTON_H_M * scale)
     }
 
     fn button_center_y(&self, index: usize) -> f32 {
         let (_, height) = self.button_size();
-        let total = MENU_BUTTONS as f32 * height + (MENU_BUTTONS - 1) as f32 * BUTTON_GAP_M;
-        let top = total * 0.5 - height * 0.5;
-        top - index as f32 * (height + BUTTON_GAP_M)
+        let top = self.menu_height_rows() * height * 0.5;
+        top - height * if index == DUPLICATE_BUTTON { 1.85 } else { 3.35 }
     }
 
     fn button_index(&self, u: f32, v: f32) -> Option<usize> {
@@ -589,6 +638,7 @@ impl DesktopPanel {
             color,
             label,
             label_span,
+            corner_radius: half_height.min(half_width) * 0.20,
         }
     }
 
@@ -602,7 +652,8 @@ impl DesktopPanel {
         toward_viewer: f32,
         line: usize,
     ) -> MenuQuad {
-        let count = self.menu_labels().len().max(1) as f32;
+        let count = (SOURCE_LABEL_START
+            + if self.dropdown_open { self.visible_sources().len() } else { 0 }) as f32;
         let span = [line as f32 / count, (line as f32 + 1.0) / count];
         self.quad(
             pose,
@@ -611,7 +662,7 @@ impl DesktopPanel {
             half_width,
             half_height,
             toward_viewer,
-            [0.08, 0.09, 0.12, 1.0],
+            MENU_TEXT,
             true,
             span,
         )
@@ -712,20 +763,14 @@ impl DesktopPanel {
         }
     }
 
-    fn visible_sources(&self) -> Vec<&DesktopSourceInfo> {
-        let max_scroll = self.sources.len().saturating_sub(DROPDOWN_ROWS);
-        let start = self.dropdown_scroll.min(max_scroll);
-        self.sources
-            .iter()
-            .skip(start)
-            .take(DROPDOWN_ROWS)
-            .collect()
+    fn visible_sources(&self) -> &[DesktopSourceInfo] {
+        let start = self.dropdown_scroll.min(self.sources.len().saturating_sub(DROPDOWN_ROWS));
+        &self.sources[start..(start + DROPDOWN_ROWS).min(self.sources.len())]
     }
 
     fn dropdown_row_y(&self, row: usize) -> f32 {
         let (_, height) = self.button_size();
-        let origin = self.button_center_y(SOURCE_BUTTON) - height - BUTTON_GAP_M;
-        origin - row as f32 * (height + BUTTON_GAP_M * 0.5)
+        self.button_center_y(SOURCE_BUTTON) - (row + 1) as f32 * height * 1.1
     }
 
     fn dropdown_row(&self, u: f32, v: f32) -> Option<usize> {
@@ -766,6 +811,7 @@ impl DesktopPanel {
         let menu_open = self.menu_panel.is_some();
         if menu_open {
             self.hovered_button = None;
+            self.hovered_source = None;
         }
         for hand in 0..2 {
             let down = trigger[hand];
@@ -813,9 +859,9 @@ impl DesktopPanel {
                 if self.menu_panel.is_some()
                     && let Some(cast) = cast.as_ref()
                     && Some(cast.panel) == self.menu_panel
-                    && let Some(index) = self.button_index(cast.u, cast.v)
                 {
-                    self.hovered_button = Some(index);
+                    self.hovered_button = self.button_index(cast.u, cast.v);
+                    self.hovered_source = self.dropdown_row(cast.u, cast.v);
                 }
             } else if rising {
                 if let Some(cast) = cast {
@@ -1359,16 +1405,6 @@ fn drawn_pose(pose: Pose, closer_m: f32) -> Pose {
     }
 }
 
-fn menu_label(name: &str) -> String {
-    const MAX: usize = 28;
-    let mut chars = name.chars();
-    let short: String = chars.by_ref().take(MAX).collect();
-    if chars.next().is_some() {
-        format!("{short}…")
-    } else {
-        short
-    }
-}
 
 fn stick_past_deadzone(stick: Vec2) -> Vec2 {
     if !stick.is_finite() {
@@ -1846,11 +1882,6 @@ mod tests {
         assert!(panel.menu_quads().is_empty());
         panel.toggle_menu();
         assert!(panel.menu_open());
-        assert_eq!(panel.menu_quads().len(), 1 + MENU_BUTTONS + 2);
-        assert_eq!(
-            panel.menu_quads().iter().filter(|quad| quad.label).count(),
-            2
-        );
         panel.toggle_menu();
         assert!(!panel.menu_open());
         assert!(panel.menu_quads().is_empty());
@@ -1961,19 +1992,47 @@ mod tests {
     }
 
     #[test]
-    fn a_placeholder_does_not_add_a_panel() {
-        let mut panel = placed_panel();
-        panel.toggle_menu();
-        let y = panel.button_center_y(1);
-        let point = panel.pose.position + panel.pose.orientation * Vec3::Y * y;
-        let aim = aim_through(panel.head.position, point);
-        assert!(
-            panel
-                .poll_pointer([Some(aim), None], [true, false], [false, false])
-                .is_empty()
-        );
-        assert!(panel.copies.is_empty());
-        assert!(panel.menu_open());
+    fn source_picker_keeps_every_row_reachable_on_resized_panels() {
+        for width in [MIN_WIDTH_M, 1.28, MAX_WIDTH_M] {
+            for aspect in [0.25, 16.0 / 9.0, 4.0] {
+                let mut panel = placed_panel();
+                panel.sources = (0..14).map(|id| DesktopSourceInfo {
+                    id: StreamSourceId::Monitor(id),
+                    name: format!("Display {id}"),
+                    width: 1920,
+                    height: 1080,
+                }).collect();
+                panel.width = width;
+                panel.height = width / aspect;
+                panel.menu_panel = Some(PANEL_ID);
+                panel.dropdown_open = true;
+                let (bw, bh) = panel.button_size();
+                assert!(bw < panel.width);
+                for row in 0..DROPDOWN_ROWS {
+                    let y = panel.dropdown_row_y(row);
+                    assert!(y.abs() + bh * 0.5 < panel.height * 0.5);
+                    let aim = aim_through(panel.head.position,
+                        panel.pose.position + panel.pose.orientation * Vec3::Y * y);
+                    assert!(panel.poll_pointer([Some(aim), None],
+                        [false, false], [false, false]).is_empty());
+                    assert_eq!(panel.hovered_source, Some(row));
+                    assert_eq!(panel.hovered_button, None);
+                }
+                for _ in 0..20 {
+                    assert!(panel.poll_scroll([None, None],
+                        [Vec2::NEG_Y, Vec2::ZERO], 0.1).is_none());
+                }
+                let last = panel.dropdown_row_y(DROPDOWN_ROWS - 1);
+                let aim = aim_through(panel.head.position,
+                    panel.pose.position + panel.pose.orientation * Vec3::Y * last);
+                assert!(panel.poll_pointer([Some(aim), None],
+                    [true, false], [false, false]).is_empty());
+                assert_eq!(panel.source, StreamSourceId::Monitor(13));
+                assert!(!panel.dropdown_open);
+                assert!(panel.take_selections().iter()
+                    .any(|selection| selection.source == StreamSourceId::Monitor(13)));
+            }
+        }
     }
 
     #[test]
@@ -2044,10 +2103,6 @@ mod tests {
         );
         panel.poll_pointer([Some(aim), None], [true, false], [false, false]);
         assert!(panel.dropdown_open);
-        let labels = panel.menu_labels();
-        assert_eq!(labels[2], "Desktop");
-        assert_eq!(labels[3], "Alpha");
-        assert_eq!(labels[4], "Zed");
         panel.poll_pointer([Some(aim), None], [false, false], [false, false]);
         let row_y = panel.dropdown_row_y(1);
         let row_aim = aim_through(
@@ -2064,6 +2119,147 @@ mod tests {
                 .iter()
                 .any(|select| select.panel == PANEL_ID && select.source == StreamSourceId::Window(4))
         );
+    }
+
+    fn switching_catalog() -> DesktopSources {
+        DesktopSources {
+            encode_width: 2560,
+            encode_height: 2560,
+            sources: vec![
+                DesktopSourceInfo {
+                    id: StreamSourceId::Monitor(0),
+                    name: "Desktop".into(),
+                    width: 1920,
+                    height: 1080,
+                },
+                DesktopSourceInfo {
+                    id: StreamSourceId::Window(4),
+                    name: "Discord".into(),
+                    width: 800,
+                    height: 1000,
+                },
+            ],
+        }
+    }
+
+    fn click_menu_y(panel: &mut DesktopPanel, y: f32) {
+        let (pose, _, _) = panel.menu_geom().unwrap();
+        let aim = aim_through(
+            panel.head.position,
+            pose.position + pose.orientation * Vec3::Y * y,
+        );
+        assert!(
+            panel.poll_pointer([Some(aim), None], [true, false], [false, false]).is_empty()
+        );
+        assert!(
+            panel.poll_pointer([Some(aim), None], [false, false], [false, false]).is_empty()
+        );
+    }
+
+    fn select_from_menu(panel: &mut DesktopPanel, id: u64, source: StreamSourceId) {
+        panel.poll_pointer([None, None], [false, false], [false, false]);
+        if panel.menu_open() {
+            panel.toggle_menu();
+        }
+        let pose = if id == PANEL_ID {
+            panel.pose
+        } else {
+            panel.copies.iter().find(|copy| copy.id == id).unwrap().pose
+        };
+        panel.set_gaze(Some(aim_through(panel.head.position, pose.position)));
+        panel.toggle_menu();
+        assert_eq!(panel.menu_panel, Some(id));
+        let y = panel.button_center_y(SOURCE_BUTTON);
+        click_menu_y(panel, y);
+        assert!(panel.dropdown_open);
+        let row = panel.visible_sources().iter().position(|info| info.id == source).unwrap();
+        let y = panel.dropdown_row_y(row);
+        click_menu_y(panel, y);
+        assert!(!panel.dropdown_open);
+        assert_eq!(panel.take_selections(), vec![DesktopSelect { panel: id, source }]);
+    }
+
+    fn assert_picture_sources(panel: &DesktopPanel, sources: &[(StreamSourceId, f32)]) {
+        let mut unique = Vec::new();
+        for &(source, aspect) in sources {
+            if !unique.iter().any(|&(id, _)| id == source) {
+                unique.push((source, aspect));
+            }
+        }
+        let layout = layout_stream_sources(
+            &unique,
+            panel.encode_width as f32 / panel.encode_height as f32,
+        );
+        let pictures = panel.panel_pictures();
+        assert_eq!(pictures.len(), sources.len());
+        for (picture, &(source, _)) in pictures.iter().zip(sources) {
+            let expected = layout.iter().find(|(id, _)| *id == source).unwrap().1;
+            assert_eq!(picture.uv, expected);
+        }
+        if unique.len() > 1 {
+            assert_ne!(pictures[0].uv, pictures[1].uv);
+            assert!(pictures[0].uv[2] <= pictures[1].uv[0]);
+        }
+    }
+
+    #[test]
+    fn selecting_a_window_on_primary_and_duplicating_preserves_its_source() {
+        let mut panel = placed_panel();
+        let window = StreamSourceId::Window(4);
+        panel.set_sources(switching_catalog());
+        panel.take_selections();
+
+        select_from_menu(&mut panel, PANEL_ID, window);
+        assert_eq!(panel.source, window);
+        assert_picture_sources(&panel, &[(window, 0.8)]);
+
+        // Duplicate the selected window, not the catalog's default desktop.
+        panel.toggle_menu();
+        duplicate(&mut panel);
+        panel.poll_pointer([None, None], [false, false], [false, false]);
+        let copy = panel.copies[0].id;
+        assert_eq!(panel.take_selections(), vec![DesktopSelect { panel: copy, source: window }]);
+        assert_eq!(panel.source, window);
+        assert_eq!(panel.copies[0].source, window);
+        assert_picture_sources(&panel, &[(window, 0.8), (window, 0.8)]);
+    }
+
+    #[test]
+    fn switching_a_desktop_copy_keeps_sources_independent_through_refresh_and_merge() {
+        let mut panel = placed_panel();
+        let desktop = StreamSourceId::Monitor(0);
+        let window = StreamSourceId::Window(4);
+        panel.set_sources(switching_catalog());
+        panel.take_selections();
+        duplicate(&mut panel);
+        panel.poll_pointer([None, None], [false, false], [false, false]);
+        let copy = panel.copies[0].id;
+        assert_eq!(panel.take_selections(), vec![DesktopSelect { panel: copy, source: desktop }]);
+        assert_picture_sources(&panel, &[(desktop, 16.0 / 9.0), (desktop, 16.0 / 9.0)]);
+
+        select_from_menu(&mut panel, copy, window);
+        assert_eq!(panel.source, desktop);
+        assert_eq!(panel.copies[0].source, window);
+        assert_picture_sources(&panel, &[(desktop, 16.0 / 9.0), (window, 0.8)]);
+
+        // Catalog ordering and titles may change without changing either selection.
+        let mut refreshed = switching_catalog();
+        refreshed.sources.reverse();
+        refreshed.sources[0].name = "Discord - another channel".into();
+        refreshed.sources[0].width = 1200;
+        panel.set_sources(refreshed);
+        let selections = panel.take_selections();
+        assert_eq!(selections.len(), 2);
+        assert!(selections.contains(&DesktopSelect { panel: PANEL_ID, source: desktop }));
+        assert!(selections.contains(&DesktopSelect { panel: copy, source: window }));
+        assert_eq!(panel.source, desktop);
+        assert_eq!(panel.copies[0].source, window);
+        assert_picture_sources(&panel, &[(desktop, 16.0 / 9.0), (window, 1.2)]);
+
+        select_from_menu(&mut panel, copy, desktop);
+        assert_eq!(panel.source, desktop);
+        assert_eq!(panel.copies[0].source, desktop);
+        assert_picture_sources(&panel, &[(desktop, 16.0 / 9.0), (desktop, 16.0 / 9.0)]);
     }
 
     #[test]

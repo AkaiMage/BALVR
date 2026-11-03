@@ -104,16 +104,27 @@ void log_once(uint64_t hwnd, const char* what, int32_t hr) {
 }
 
 void ensure_apartment() {
-    static bool ready = false;
-    if (ready) {
-        return;
-    }
-    try {
-        winrt::init_apartment(winrt::apartment_type::multi_threaded);
-    } catch (winrt::hresult_error const& error) {
-        log_once(0, "WinRT apartment", static_cast<int32_t>(error.code()));
-    }
-    ready = true;
+    struct Apartment {
+        bool initialized = false;
+
+        Apartment() {
+            try {
+                winrt::init_apartment(winrt::apartment_type::multi_threaded);
+                initialized = true;
+            } catch (winrt::hresult_error const& error) {
+                log_once(0, "WinRT apartment", static_cast<int32_t>(error.code()));
+            }
+        }
+
+        ~Apartment() {
+            if (initialized) {
+                winrt::uninit_apartment();
+            }
+        }
+    };
+    // Capture restarts run on new threads; WinRT initialization belongs to each
+    // thread, not to the process or D3D device.
+    thread_local Apartment apartment;
 }
 
 WinrtDevice winrt_device(ID3D11Device* device) {

@@ -19,6 +19,8 @@
 * Fix overlapping Advanced settings labels and dropdowns. Keep editors and reset buttons together, wrap crowded controls and toolbars, and move settings navigation above the form in narrow windows.
 * The Pico capture button is a session control while BALVR is open. A tap recenters. Hold it and pull the right trigger to toggle a user-facing passthrough circle on that hand. Buttons pressed during that hold, including the trigger, are not forwarded to SteamVR. The press is not forwarded as a game button. While the activity is resumed it sets `pvr.app.data.disable_camera_key`, which is what makes Pico skip the screenshot; that write needs `WRITE_SECURE_SETTINGS`, granted over adb at install.
 * Widen the dashboard sidebar so the full "Launch BALVR OpenXR" button label fits.
+* Restyle the desktop-streamer panel menu with a rounded dark surface, left-aligned text, clear hover and selected-source states, and a scroll indicator. Remove unused placeholder controls, fit the source picker within resized panels, and ellipsize long window titles by rendered width.
+* Fix desktop source switching freezing on the previous picture: release the encoder frame slot while a window capture is warming up or capture preparation fails. Reset capture GPU resources and initialize WinRT on each capture thread when restarting the encoder.
 
 ## v20.11.0
 

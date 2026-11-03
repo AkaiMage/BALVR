@@ -14,6 +14,7 @@
 #include <memory>
 #include <stdio.h>
 #include <string>
+#include <wrl/client.h>
 
 static Settings g_settings{};
 static std::shared_ptr<CD3DRender> g_d3d;
@@ -479,10 +480,23 @@ static bool ensure_duplication() {
     return ok;
 }
 
+// TryWaitForEncode consumes an auto-reset event. Until a frame is handed to the
+// encoder thread, every exit must return that event, including capture warm-up.
+struct EncodeFrameGuard {
+    CEncoder* encoder;
+
+    ~EncodeFrameGuard() {
+        if (encoder) {
+            encoder->SignalEncodeFinished();
+        }
+    }
+};
+
 static bool present_desktop_texture(
     ID3D11Texture2D* texture,
     uint64_t presentation_time,
-    uint64_t target_timestamp_ns
+    uint64_t target_timestamp_ns,
+    EncodeFrameGuard& frame
 ) {
     // Same full-frame stretch the OpenXR path uses, so each eye is the desktop picture.
     FfiFov full_fov{ -1.f, 1.f, 1.f, -1.f };
@@ -507,6 +521,7 @@ static bool present_desktop_texture(
         );
         if (ok) {
             g_encoder->NewFrameReady();
+            frame.encoder = nullptr;
         }
     } catch (const std::exception& error) {
         fprintf(stderr, "BALVR desktop: submit threw: %s\n", error.what());
@@ -514,9 +529,6 @@ static bool present_desktop_texture(
     } catch (...) {
         fprintf(stderr, "BALVR desktop: submit threw\n");
         ok = false;
-    }
-    if (!ok) {
-        g_encoder->SignalEncodeFinished();
     }
     return ok;
 }
@@ -560,7 +572,19 @@ static ID3D11RenderTargetView* g_crop_view = nullptr;
 static uint32_t g_crop_width = 0;
 static uint32_t g_crop_height = 0;
 
+struct DesktopBlit {
+    Microsoft::WRL::ComPtr<ID3D11VertexShader> vs;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> ps;
+    Microsoft::WRL::ComPtr<ID3D11SamplerState> sampler;
+    Microsoft::WRL::ComPtr<ID3D11RasterizerState> raster;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> crop_cb;
+    bool failed = false;
+};
+
+static DesktopBlit g_desktop_blit;
+
 static void release_desktop_sources() {
+    g_desktop_blit = {};
     window_capture_shutdown();
     for (auto& entry : g_monitors) {
         if (entry.second.copy) {
@@ -826,12 +850,12 @@ static bool blit_region(
     float s1,
     float t1
 ) {
-    static ID3D11VertexShader* vs = nullptr;
-    static ID3D11PixelShader* ps = nullptr;
-    static ID3D11SamplerState* sampler = nullptr;
-    static ID3D11RasterizerState* raster = nullptr;
-    static ID3D11Buffer* crop_cb = nullptr;
-    static bool failed = false;
+    auto& vs = g_desktop_blit.vs;
+    auto& ps = g_desktop_blit.ps;
+    auto& sampler = g_desktop_blit.sampler;
+    auto& raster = g_desktop_blit.raster;
+    auto& crop_cb = g_desktop_blit.crop_cb;
+    auto& failed = g_desktop_blit.failed;
     if (failed || !source || !target || width < 1.f || height < 1.f) {
         return false;
     }
@@ -894,11 +918,11 @@ static bool blit_region(
     }
     float crop[4] = { s0, t0, s1, t1 };
     D3D11_MAPPED_SUBRESOURCE mapped{};
-    if (FAILED(context->Map(crop_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+    if (FAILED(context->Map(crop_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
         return false;
     }
     memcpy(mapped.pData, crop, sizeof(crop));
-    context->Unmap(crop_cb, 0);
+    context->Unmap(crop_cb.Get(), 0);
     D3D11_TEXTURE2D_DESC desc{};
     source->GetDesc(&desc);
     auto srv_format = desc.Format;
@@ -927,12 +951,12 @@ static bool blit_region(
     viewport.MaxDepth = 1.f;
     context->OMSetRenderTargets(1, &target, nullptr);
     context->RSSetViewports(1, &viewport);
-    context->RSSetState(raster);
-    context->VSSetShader(vs, nullptr, 0);
-    context->PSSetShader(ps, nullptr, 0);
+    context->RSSetState(raster.Get());
+    context->VSSetShader(vs.Get(), nullptr, 0);
+    context->PSSetShader(ps.Get(), nullptr, 0);
     context->PSSetShaderResources(0, 1, &srv);
-    context->PSSetSamplers(0, 1, &sampler);
-    context->PSSetConstantBuffers(0, 1, &crop_cb);
+    context->PSSetSamplers(0, 1, sampler.GetAddressOf());
+    context->PSSetConstantBuffers(0, 1, crop_cb.GetAddressOf());
     context->IASetInputLayout(nullptr);
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     context->Draw(3, 0);
@@ -991,6 +1015,7 @@ extern "C" bool balvr_desktop_submit_slots(
     if (!g_encoder->TryWaitForEncode()) {
         return true;
     }
+    EncodeFrameGuard frame{ g_encoder.get() };
     window_capture_begin_frame();
     if (count == 1) {
         ID3D11Texture2D* texture = texture_for_slot(slots[0]);
@@ -1005,7 +1030,7 @@ extern "C" bool balvr_desktop_submit_slots(
                 return false;
             }
         }
-        return present_desktop_texture(texture, presentation_time, target_timestamp_ns);
+        return present_desktop_texture(texture, presentation_time, target_timestamp_ns, frame);
     }
     // One eye's picture. FrameRender stretches this into each eye, so the atlas matches that
     // eye rather than the side-by-side composition.
@@ -1037,7 +1062,7 @@ extern "C" bool balvr_desktop_submit_slots(
     ID3D11RenderTargetView* unbound = nullptr;
     g_d3d->GetContext()->OMSetRenderTargets(1, &unbound, nullptr);
     window_capture_end_frame();
-    return present_desktop_texture(g_atlas, presentation_time, target_timestamp_ns);
+    return present_desktop_texture(g_atlas, presentation_time, target_timestamp_ns, frame);
 }
 
 static bool submit_desktop_texture(
@@ -1048,7 +1073,8 @@ static bool submit_desktop_texture(
     if (!g_encoder->TryWaitForEncode()) {
         return true;
     }
-    return present_desktop_texture(texture, presentation_time, target_timestamp_ns);
+    EncodeFrameGuard frame{ g_encoder.get() };
+    return present_desktop_texture(texture, presentation_time, target_timestamp_ns, frame);
 }
 
 extern "C" bool balvr_desktop_submit_frame(
