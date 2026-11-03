@@ -21,6 +21,7 @@
 * Widen the dashboard sidebar so the full "Launch BALVR OpenXR" button label fits.
 * Restyle the desktop-streamer panel menu with a rounded dark surface, left-aligned text, clear hover and selected-source states, and a scroll indicator. Remove unused placeholder controls, fit the source picker within resized panels, and ellipsize long window titles by rendered width.
 * Fix desktop source switching freezing on the previous picture: release the encoder frame slot while a window capture is warming up or capture preparation fails. Reset capture GPU resources and initialize WinRT on each capture thread when restarting the encoder.
+* Held desktop-streamer panels move like XSOverlay's: the picture eases after the hand and turns to face you with its top edge level, so a wrist twist no longer tilts or skews it. Check "Allow rotation" on a panel's menu to make it copy the controller's angle instead; unchecking it levels the panel again. Duplicates keep the setting.
 
 ## v20.11.0
 

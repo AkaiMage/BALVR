@@ -1,20 +1,24 @@
 //! The desktop picture, as a rectangle in the room.
 //!
-//! Squeeze grabs it and turning the controller turns the panel. Thumbstick up and down on that
-//! hand move the picture farther and closer, and left and right make it smaller and bigger.
-//! Otherwise the thumbstick scrolls the desktop at the ray hit. Squeezing both hands
-//! scales it by how far apart they are and rotates it to follow the line between them. The trigger
-//! clicks where that controller's aim ray meets the picture. The cursor stays there until the
-//! ray moves, so a wobble does not drag. Otherwise the cursor follows the ray that clicked last,
-//! or the ray that entered the picture last. A thumb on the face buttons is a right click. A thumb
-//! lifted off them is a left click. The capture button opens a menu on the panel the eyes are
-//! looking at. Clicks stay on that menu, and a click on a different panel closes it.
-//! Duplicate Panel copies the open panel, including the desktop or window it is showing.
-//! The next control chooses that picture from the desktops and the open windows.
+//! Squeeze grabs it, and the picture eases after the hand while turning to face the head with its
+//! top edge level, so a wrist twist does not tilt it. Allow Rotation on its menu makes it copy the
+//! controller's angle instead. Thumbstick up and down on that hand move the picture farther and
+//! closer, and left and right make it smaller and bigger. Otherwise the thumbstick scrolls the
+//! desktop at the ray hit. Squeezing both hands scales it by how far apart they are and swings
+//! it around their midpoint as the line between them turns. The trigger clicks where that
+//! controller's aim ray meets the picture.
+//! The cursor stays there until the ray moves, so a wobble does not drag. Otherwise the cursor
+//! follows the ray that clicked last, or the ray that entered the picture last. A thumb on the
+//! face buttons is a right click. A thumb lifted off them is a left click. The capture button
+//! opens a menu on the panel the eyes are looking at. Clicks stay on that menu, and a click on a
+//! different panel closes it.
+//! Duplicate Panel copies the open panel, including the desktop or window it is showing and
+//! whether it may roll. The last control chooses that picture from the desktops and the open
+//! windows.
 
 use balvr_common::{
     Pose, ViewParams,
-    glam::{Quat, Vec2, Vec3},
+    glam::{Mat3, Quat, Vec2, Vec3},
     info,
 };
 use balvr_graphics::{MenuQuad, PointerRay, StreamPanel, view_params_for_panel};
@@ -39,6 +43,10 @@ const MAX_DISTANCE_M: f32 = 8.0;
 const SCROLL_NOTCHES_PER_SEC: f32 = 16.0;
 const WHEEL_NOTCH: f32 = 120.0;
 const MIN_HAND_SPAN_M: f32 = 0.05;
+/// Easing for a held picture. Each frame it closes `1 - exp(-rate * dt)` of the gap to where the
+/// hand puts it, so `1 / rate` seconds is the lag. It smooths tracking jitter without a trail.
+const HELD_POSITION_RATE: f32 = 20.0;
+const HELD_ROTATION_RATE: f32 = 14.0;
 /// Hand shake while the trigger is down. The cursor stays on the press until the ray moves
 /// this far across the picture, so a click does not turn into a drag.
 const DRAG_SLOP_M: f32 = 0.02;
@@ -46,9 +54,11 @@ const DRAG_SLOP_M: f32 = 0.02;
 const PANEL_ID: u64 = 0;
 /// The first menu control. It copies the panel the menu is open on.
 const DUPLICATE_BUTTON: usize = 0;
+/// Checkbox that lets grabs roll the panel. Unchecked, the panel's top edge stays level.
+const ROTATION_BUTTON: usize = 1;
 /// Opens the list of desktops and windows this panel can show.
-const SOURCE_BUTTON: usize = 1;
-const MENU_BUTTONS: usize = 2;
+const SOURCE_BUTTON: usize = 2;
+const MENU_BUTTONS: usize = 3;
 /// How many source rows the open dropdown draws at once.
 const DROPDOWN_ROWS: usize = 8;
 /// Space left between a panel and the copy placed to its right.
@@ -61,13 +71,15 @@ const BUTTON_H_M: f32 = 0.056;
 const MENU_TEXT: [f32; 4] = [0.80, 0.85, 0.94, 1.0];
 const MENU_MUTED: [f32; 4] = [0.25, 0.32, 0.44, 1.0];
 const MENU_ACCENT: [f32; 4] = [0.12, 0.38, 1.0, 1.0];
-const SOURCE_LABEL_START: usize = 5;
+const SOURCE_LABEL_START: usize = 6;
 
 pub struct DesktopPanel {
     pose: Pose,
     width: f32,
     height: f32,
     placed: bool,
+    /// Grabs may roll the first picture. Otherwise its top edge stays level.
+    allow_rotation: bool,
     grab: Option<Grab>,
     /// Trigger was down last poll, per hand, so a click starts on the press.
     trigger_was_down: [bool; 2],
@@ -121,6 +133,7 @@ struct CopyPanel {
     width: f32,
     height: f32,
     source: StreamSourceId,
+    allow_rotation: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -176,6 +189,7 @@ impl DesktopPanel {
             width,
             height: width / aspect,
             placed: false,
+            allow_rotation: false,
             grab: None,
             trigger_was_down: [false; 2],
             click: [None; 2],
@@ -337,7 +351,7 @@ impl DesktopPanel {
                 let Some(hand_pose) = hands[hand] else {
                     return;
                 };
-                self.set_panel_pose(self.grab_panel, hand_pose * offset);
+                let mut target = hand_pose * offset;
                 let stick = stick[hand];
                 if stick.x.abs() > STICK_DEADZONE {
                     let (width, _) = self.panel_size(self.grab_panel);
@@ -347,13 +361,14 @@ impl DesktopPanel {
                     );
                 }
                 if stick.y.abs() > STICK_DEADZONE {
-                    self.push_panel(self.grab_panel, stick.y * STICK_PUSH_PER_SEC * dt);
-                    let pose = self.panel_pose(self.grab_panel);
+                    target.position =
+                        self.pushed(target.position, stick.y * STICK_PUSH_PER_SEC * dt);
                     self.grab = Some(Grab::One {
                         hand,
-                        offset: hand_pose.inverse() * pose,
+                        offset: hand_pose.inverse() * target,
                     });
                 }
+                self.follow(self.grab_panel, target, dt);
             }
             Some(Grab::Two {
                 initial_left,
@@ -365,7 +380,7 @@ impl DesktopPanel {
                 let (Some(left), Some(right)) = (hands[0], hands[1]) else {
                     return;
                 };
-                self.apply_two_hands(
+                if let Some((target, width, height)) = two_hand_target(
                     left.position,
                     right.position,
                     initial_left,
@@ -373,7 +388,10 @@ impl DesktopPanel {
                     initial_pose,
                     initial_width,
                     initial_height,
-                );
+                ) {
+                    self.set_panel_size(self.grab_panel, width, height);
+                    self.follow(self.grab_panel, target, dt);
+                }
             }
             None => {}
         }
@@ -425,7 +443,7 @@ impl DesktopPanel {
         let (bw, bh) = self.button_size();
         let card_height = self.menu_height_rows() * bh;
         let top = card_height * 0.5;
-        let mut quads = Vec::with_capacity(18 + self.visible_sources().len() * 3);
+        let mut quads = Vec::with_capacity(24 + self.visible_sources().len() * 3);
         let mut dim = self.quad(
             pose, 0.0, 0.0, width * 0.5, height * 0.5, 0.008,
             [0.0, 0.0, 0.0, 0.42], false, [0.0, 1.0],
@@ -446,10 +464,10 @@ impl DesktopPanel {
             quads.push(card);
         }
         quads.push(self.labeled(pose, 0.0, top - bh * 0.65,
-            bw * 0.5, bh * 0.5, 0.020, 2));
+            bw * 0.5, bh * 0.5, 0.020, 3));
         for (line, y, scale) in [
-            (3, top - bh * 2.65, 0.65),
-            (4, -top + bh * 0.55, 0.70),
+            (4, top - bh * 3.75, 0.65),
+            (5, -top + bh * 0.55, 0.70),
         ] {
             let mut label = self.labeled(
                 pose, -bw * (1.0 - scale) * 0.5, y,
@@ -469,26 +487,48 @@ impl DesktopPanel {
             let y = self.button_center_y(index);
             quads.push(self.quad(pose, 0.0, y, bw * 0.5, bh * 0.5,
                 0.016, color, false, [0.0, 1.0]));
-            // Leave the right-hand end free for the source disclosure chevron.
-            let label_scale = if index == SOURCE_BUTTON { 0.90 } else { 1.0 };
+            // Leave the right-hand end free for the source chevron and the checkbox.
+            let label_scale = if index == DUPLICATE_BUTTON { 1.0 } else { 0.90 };
             quads.push(self.labeled(
                 pose, -bw * (1.0 - label_scale) * 0.5, y,
                 bw * label_scale * 0.5, bh * label_scale * 0.5, 0.020, index,
             ));
+            if index == ROTATION_BUTTON {
+                let x = bw * 0.5 - bh * 0.38;
+                let half = bh * 0.16;
+                let checked = self.menu_panel.is_some_and(|id| self.panel_allows_rotation(id));
+                let mut outer = self.quad(pose, x, y, half, half, 0.021,
+                    if checked { MENU_ACCENT } else { MENU_MUTED }, false, [0.0, 1.0]);
+                outer.corner_radius = half * 0.3;
+                quads.push(outer);
+                if checked {
+                    let a = Vec2::new(x - half * 0.55, y);
+                    let b = Vec2::new(x - half * 0.15, y - half * 0.4);
+                    let c = Vec2::new(x + half * 0.6, y + half * 0.45);
+                    for (from, to) in [(a, b), (b, c)] {
+                        let mid = (from + to) * 0.5;
+                        let span = to - from;
+                        // Longer by the thickness so the two rounded ends overlap at the joint.
+                        quads.push(self.stroke(pose, mid.x, mid.y,
+                            span.length() * 0.5 + bh * 0.014, bh * 0.014,
+                            span.y.atan2(span.x), 0.022, MENU_TEXT));
+                    }
+                } else {
+                    let inner_half = half - bh * 0.022;
+                    let mut inner = self.quad(pose, x, y, inner_half, inner_half, 0.022,
+                        color, false, [0.0, 1.0]);
+                    inner.corner_radius = inner_half * 0.3;
+                    quads.push(inner);
+                }
+            }
         }
         let direction = if self.dropdown_open { -1.0 } else { 1.0 };
         for side in [-1.0, 1.0] {
-            let mut stroke = self.quad(
+            quads.push(self.stroke(
                 pose, bw * 0.5 - bh * 0.38 + side * bh * 0.055,
                 self.button_center_y(SOURCE_BUTTON), bh * 0.08, bh * 0.014,
-                0.021, MENU_MUTED, false, [0.0, 1.0],
-            );
-            let rotation = pose.orientation
-                * Quat::from_rotation_z(side * direction * std::f32::consts::FRAC_PI_4);
-            stroke.right = rotation * Vec3::X * bh * 0.08;
-            stroke.up = rotation * Vec3::Y * bh * 0.014;
-            stroke.corner_radius = bh * 0.014;
-            quads.push(stroke);
+                side * direction * std::f32::consts::FRAC_PI_4, 0.021, MENU_MUTED,
+            ));
         }
         if self.dropdown_open {
             for (row, source) in self.visible_sources().iter().enumerate() {
@@ -539,6 +579,7 @@ impl DesktopPanel {
         let mut labels = Vec::with_capacity(SOURCE_LABEL_START + self.visible_sources().len());
         labels.extend([
             "Duplicate panel".to_string(),
+            "Allow rotation".to_string(),
             self.menu_source_name(),
             "Panel options".to_string(),
             "SOURCE".to_string(),
@@ -563,7 +604,9 @@ impl DesktopPanel {
         };
         let id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
-        let source = self.panel_source(self.menu_panel.unwrap_or(PANEL_ID));
+        let menu_id = self.menu_panel.unwrap_or(PANEL_ID);
+        let source = self.panel_source(menu_id);
+        let allow_rotation = self.panel_allows_rotation(menu_id);
         self.copies.push(CopyPanel {
             id,
             pose: Pose {
@@ -573,6 +616,7 @@ impl DesktopPanel {
             width,
             height,
             source,
+            allow_rotation,
         });
         self.note_source(id);
         self.close_menu();
@@ -586,8 +630,34 @@ impl DesktopPanel {
         self.dropdown_open = false;
     }
 
+    /// The checkbox on the open menu. Unchecking it levels the panel at once.
+    fn toggle_rotation(&mut self) {
+        let Some(id) = self.menu_panel else {
+            return;
+        };
+        let allow = !self.panel_allows_rotation(id);
+        if id == PANEL_ID {
+            self.allow_rotation = allow;
+        } else if let Some(copy) = self.copies.iter_mut().find(|copy| copy.id == id) {
+            copy.allow_rotation = allow;
+        }
+        self.set_panel_pose(id, self.panel_pose(id));
+        info!("Desktop panel rotation {}", if allow { "allowed" } else { "locked level" });
+    }
+
+    fn panel_allows_rotation(&self, id: u64) -> bool {
+        if id == PANEL_ID {
+            self.allow_rotation
+        } else {
+            self.copies
+                .iter()
+                .find(|copy| copy.id == id)
+                .is_some_and(|copy| copy.allow_rotation)
+        }
+    }
+
     fn menu_height_rows(&self) -> f32 {
-        4.8 + if self.dropdown_open { self.visible_sources().len() as f32 * 1.1 } else { 0.0 }
+        5.9 + if self.dropdown_open { self.visible_sources().len() as f32 * 1.1 } else { 0.0 }
     }
 
     fn button_size(&self) -> (f32, f32) {
@@ -603,7 +673,11 @@ impl DesktopPanel {
     fn button_center_y(&self, index: usize) -> f32 {
         let (_, height) = self.button_size();
         let top = self.menu_height_rows() * height * 0.5;
-        top - height * if index == DUPLICATE_BUTTON { 1.85 } else { 3.35 }
+        top - height * match index {
+            DUPLICATE_BUTTON => 1.85,
+            ROTATION_BUTTON => 2.95,
+            _ => 4.45,
+        }
     }
 
     fn button_index(&self, u: f32, v: f32) -> Option<usize> {
@@ -640,6 +714,27 @@ impl DesktopPanel {
             label_span,
             corner_radius: half_height.min(half_width) * 0.20,
         }
+    }
+
+    /// A thin bar centered at (`local_x`, `local_y`), turned `angle` radians counterclockwise.
+    fn stroke(
+        &self,
+        pose: Pose,
+        local_x: f32,
+        local_y: f32,
+        half_length: f32,
+        half_thickness: f32,
+        angle: f32,
+        toward_viewer: f32,
+        color: [f32; 4],
+    ) -> MenuQuad {
+        let mut stroke = self.quad(pose, local_x, local_y, half_length, half_thickness,
+            toward_viewer, color, false, [0.0, 1.0]);
+        let rotation = pose.orientation * Quat::from_rotation_z(angle);
+        stroke.right = rotation * Vec3::X * half_length;
+        stroke.up = rotation * Vec3::Y * half_thickness;
+        stroke.corner_radius = half_thickness;
+        stroke
     }
 
     fn labeled(
@@ -845,6 +940,8 @@ impl DesktopPanel {
                         .and_then(|cast| self.dropdown_row(cast.u, cast.v));
                     if button == Some(DUPLICATE_BUTTON) {
                         self.duplicate_open_panel();
+                    } else if button == Some(ROTATION_BUTTON) {
+                        self.toggle_rotation();
                     } else if button == Some(SOURCE_BUTTON) {
                         self.dropdown_open = !self.dropdown_open;
                         if !self.dropdown_open {
@@ -1252,8 +1349,14 @@ impl DesktopPanel {
 
     fn set_panel_pose(&mut self, id: u64, pose: Pose) {
         // Grabs fold the runtime's not-quite-unit hand rotation into the pose every frame.
+        let orientation = pose.orientation.normalize();
+        let orientation = if self.panel_allows_rotation(id) {
+            orientation
+        } else {
+            without_roll(orientation)
+        };
         let pose = Pose {
-            orientation: pose.orientation.normalize(),
+            orientation,
             position: pose.position,
         };
         if id == PANEL_ID {
@@ -1324,49 +1427,38 @@ impl DesktopPanel {
         }
     }
 
-    fn apply_two_hands(
-        &mut self,
-        left: Vec3,
-        right: Vec3,
-        initial_left: Vec3,
-        initial_right: Vec3,
-        initial_pose: Pose,
-        initial_width: f32,
-        initial_height: f32,
-    ) {
-        let initial_span = initial_right - initial_left;
-        let span = right - left;
-        let initial_len = initial_span.length();
-        let len = span.length();
-        if initial_len < MIN_HAND_SPAN_M || len < MIN_HAND_SPAN_M {
-            return;
-        }
-        let rot = if initial_span.dot(span) < -0.999 * initial_len * len {
-            Quat::from_rotation_y(std::f32::consts::PI)
+    /// Eases a held picture toward `target`. Unless it may roll, it faces the head, level, instead
+    /// of copying the hand's angle, so a wrist twist does not tilt it.
+    fn follow(&mut self, id: u64, target: Pose, dt: f32) {
+        let orientation = if self.panel_allows_rotation(id) {
+            target.orientation
         } else {
-            Quat::from_rotation_arc(initial_span / initial_len, span / len)
+            level_facing(self.head.position - target.position, target.orientation)
         };
-        let scale =
-            (len / initial_len).clamp(MIN_WIDTH_M / initial_width, MAX_WIDTH_M / initial_width);
-        let initial_mid = (initial_left + initial_right) * 0.5;
-        let mid = (left + right) * 0.5;
+        let ease = |rate: f32| {
+            if dt.is_finite() {
+                1.0 - (-rate * dt.max(0.0)).exp()
+            } else {
+                1.0
+            }
+        };
+        let current = self.panel_pose(id);
         self.set_panel_pose(
-            self.grab_panel,
+            id,
             Pose {
-                orientation: rot * initial_pose.orientation,
-                position: mid + rot * (initial_pose.position - initial_mid) * scale,
+                orientation: current.orientation.slerp(orientation, ease(HELD_ROTATION_RATE)),
+                position: current.position.lerp(target.position, ease(HELD_POSITION_RATE)),
             },
         );
-        self.set_panel_size(self.grab_panel, initial_width * scale, initial_height * scale);
     }
 
-    /// Positive `amount` moves the picture farther from the head, along the line between them.
-    fn push_panel(&mut self, id: u64, amount: f32) {
+    /// `position` moved farther from the head by `amount` of its distance, along the line between
+    /// them. Negative `amount` brings it closer.
+    fn pushed(&self, position: Vec3, amount: f32) -> Vec3 {
         if !amount.is_finite() {
-            return;
+            return position;
         }
-        let mut pose = self.panel_pose(id);
-        let away = pose.position - self.head.position;
+        let away = position - self.head.position;
         let distance = away.length();
         let dir = if distance > 1e-4 {
             away / distance
@@ -1380,8 +1472,7 @@ impl DesktopPanel {
         };
         let distance = if distance > 1e-4 { distance } else { DISTANCE_M };
         let next = (distance * (1.0 + amount)).clamp(MIN_DISTANCE_M, MAX_DISTANCE_M);
-        pose.position = self.head.position + dir * next;
-        self.set_panel_pose(id, pose);
+        self.head.position + dir * next
     }
 
     fn scale_panel(&mut self, id: u64, width: f32) {
@@ -1405,6 +1496,59 @@ fn drawn_pose(pose: Pose, closer_m: f32) -> Pose {
     }
 }
 
+/// Where both hands put the picture and how big, or `None` when they are too close together.
+fn two_hand_target(
+    left: Vec3,
+    right: Vec3,
+    initial_left: Vec3,
+    initial_right: Vec3,
+    initial_pose: Pose,
+    initial_width: f32,
+    initial_height: f32,
+) -> Option<(Pose, f32, f32)> {
+    let initial_span = initial_right - initial_left;
+    let span = right - left;
+    let initial_len = initial_span.length();
+    let len = span.length();
+    if initial_len < MIN_HAND_SPAN_M || len < MIN_HAND_SPAN_M {
+        return None;
+    }
+    let rot = if initial_span.dot(span) < -0.999 * initial_len * len {
+        Quat::from_rotation_y(std::f32::consts::PI)
+    } else {
+        Quat::from_rotation_arc(initial_span / initial_len, span / len)
+    };
+    let scale =
+        (len / initial_len).clamp(MIN_WIDTH_M / initial_width, MAX_WIDTH_M / initial_width);
+    let initial_mid = (initial_left + initial_right) * 0.5;
+    let mid = (left + right) * 0.5;
+    let pose = Pose {
+        orientation: rot * initial_pose.orientation,
+        position: mid + rot * (initial_pose.position - initial_mid) * scale,
+    };
+    Some((pose, initial_width * scale, initial_height * scale))
+}
+
+/// The same facing direction with the top edge level, so only pitch and yaw remain.
+fn without_roll(orientation: Quat) -> Quat {
+    level_facing(orientation * Vec3::Z, orientation)
+}
+
+/// A level picture whose front faces along `back`. Facing straight up or down, or with no
+/// direction at all, it keeps `orientation`'s left-right edge, flattened.
+fn level_facing(back: Vec3, orientation: Quat) -> Quat {
+    let back = back.try_normalize().unwrap_or(orientation * Vec3::Z);
+    let level_right = Vec3::Y.cross(back);
+    let right = if level_right.length_squared() > 1e-8 {
+        level_right.normalize()
+    } else {
+        let flat = orientation * Vec3::X;
+        Vec3::new(flat.x, 0.0, flat.z).try_normalize().unwrap_or(Vec3::X)
+    };
+    let back = right.cross(back.cross(right)).normalize();
+    let up = back.cross(right);
+    Quat::from_mat3(&Mat3::from_cols(right, up, back)).normalize()
+}
 
 fn stick_past_deadzone(stick: Vec2) -> Vec2 {
     if !stick.is_finite() {
@@ -1616,19 +1760,26 @@ mod tests {
     }
 
     #[test]
-    fn one_hand_grab_follows_the_controller() {
+    fn one_hand_grab_eases_after_the_controller() {
         let mut panel = DesktopPanel::new(1.0);
         let head = head_looking_forward();
-        panel.update(head, [None, None], [false, false], [Vec2::ZERO, Vec2::ZERO], 0.01);
-        let start = panel.pose;
-        let hand = start;
-        panel.update(head, [None, Some(hand)], [false, true], [Vec2::ZERO, Vec2::ZERO], 0.01);
+        let idle = [Vec2::ZERO, Vec2::ZERO];
+        panel.update(head, [None, None], [false, false], idle, 0.01);
+        let hand = panel.pose;
+        panel.update(head, [None, Some(hand)], [false, true], idle, 0.01);
         let moved = Pose {
             position: hand.position + Vec3::new(0.3, 0.1, 0.0),
             ..hand
         };
-        panel.update(head, [None, Some(moved)], [false, true], [Vec2::ZERO, Vec2::ZERO], 0.01);
-        assert!((panel.pose.position - moved.position).length() < 1e-4);
+        let gap = |panel: &DesktopPanel| (panel.pose.position - moved.position).length();
+        let start = gap(&panel);
+        panel.update(head, [None, Some(moved)], [false, true], idle, 1.0 / 72.0);
+        let after_frame = gap(&panel);
+        assert!(after_frame > 0.5 * start && after_frame < 0.9 * start, "{after_frame}");
+        for _ in 0..72 {
+            panel.update(head, [None, Some(moved)], [false, true], idle, 1.0 / 72.0);
+        }
+        assert!(gap(&panel) < 1e-4, "{}", gap(&panel));
     }
 
     #[test]
@@ -1991,6 +2142,76 @@ mod tests {
         assert!((panel.copies[0].height - panel.height).abs() < 1e-4);
     }
 
+    /// Grab where the panel is, then turn the hand by `turn` and move it by `shift`, and wait
+    /// for the easing to settle.
+    fn grab_and_move(panel: &mut DesktopPanel, turn: Quat, shift: Vec3) {
+        let head = panel.head;
+        let hand = panel.pose;
+        let idle = [Vec2::ZERO, Vec2::ZERO];
+        panel.update(head, [None, None], [false, false], idle, 0.01);
+        panel.update(head, [None, Some(hand)], [false, true], idle, 0.01);
+        let moved = Pose {
+            orientation: turn * hand.orientation,
+            position: hand.position + shift,
+        };
+        panel.update(head, [None, Some(moved)], [false, true], idle, 1.0);
+        panel.update(head, [None, None], [false, false], idle, 0.01);
+    }
+
+    fn click_rotation_checkbox(panel: &mut DesktopPanel) {
+        panel.toggle_menu();
+        assert!(panel.menu_open());
+        let y = panel.button_center_y(ROTATION_BUTTON);
+        click_menu_y(panel, y);
+        assert!(panel.menu_open());
+        panel.toggle_menu();
+    }
+
+    #[test]
+    fn held_panels_face_the_head_until_rotation_is_allowed() {
+        use balvr_common::glam::EulerRot;
+        let (yaw, pitch, roll) = (0.4, 0.3, 0.5);
+        let turn = Quat::from_euler(EulerRot::YXZ, yaw, pitch, roll);
+        let level = Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0);
+
+        // The wrist turn is ignored. Moved up and to the side, the picture tilts and turns to face
+        // the head, and its top edge stays level.
+        let mut panel = placed_panel();
+        assert!(!panel.allow_rotation);
+        let start = panel.pose;
+        grab_and_move(&mut panel, turn, Vec3::new(0.6, 0.5, 0.0));
+        let toward_head = (panel.head.position - panel.pose.position).normalize();
+        let facing = panel.pose.orientation * Vec3::Z;
+        assert!((facing - toward_head).length() < 1e-3, "{facing} vs {toward_head}");
+        assert!((panel.pose.orientation * Vec3::X).y.abs() < 1e-4);
+
+        panel.pose = start;
+        click_rotation_checkbox(&mut panel);
+        assert!(panel.allow_rotation);
+        grab_and_move(&mut panel, turn, Vec3::ZERO);
+        let angle = panel.pose.orientation.angle_between(turn);
+        assert!(angle < 1e-3, "allowed rotation copies the hand: {angle}");
+
+        duplicate(&mut panel);
+        assert!(panel.copies[0].allow_rotation);
+        panel.poll_pointer([None, None], [false, false], [false, false]);
+
+        panel.set_gaze(Some(aim_through(panel.head.position, panel.pose.position)));
+        click_rotation_checkbox(&mut panel);
+        assert!(!panel.allow_rotation);
+        let angle = panel.pose.orientation.angle_between(level);
+        assert!(angle < 1e-3, "unchecking levels the panel at once: {angle}");
+        assert!(panel.copies[0].allow_rotation);
+    }
+
+    #[test]
+    fn a_panel_facing_straight_up_keeps_its_heading_when_leveled() {
+        let facing_up = Quat::from_rotation_y(0.7) * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+        let leveled = without_roll(facing_up);
+        assert!(leveled.angle_between(facing_up) < 1e-3);
+        assert!(((leveled * Vec3::X).y).abs() < 1e-4);
+    }
+
     #[test]
     fn source_picker_keeps_every_row_reachable_on_resized_panels() {
         for width in [MIN_WIDTH_M, 1.28, MAX_WIDTH_M] {
@@ -2298,7 +2519,7 @@ mod tests {
             [None, Some(moved)],
             [false, true],
             [Vec2::ZERO, Vec2::ZERO],
-            0.01,
+            1.0,
         );
         assert!((panel.pose.position - primary).length() < 1e-4);
         assert!(
