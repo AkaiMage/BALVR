@@ -183,6 +183,8 @@ pub enum ServerCoreEvent {
     DesktopCursor(DesktopCursor),
     /// A panel chose a different desktop or window.
     DesktopSelect(balvr_packets::DesktopSelect),
+    /// The source the viewer is looking at, or none. The desktop streamer leans its bitrate there.
+    DesktopLook(Option<balvr_packets::StreamSourceId>),
 }
 
 pub struct ConnectionContext {
@@ -293,6 +295,18 @@ pub fn settings() -> Settings {
 /// Settings of a desktop session: picture, codec, layout, decoder, and audio.
 pub fn desktop_settings() -> DesktopSettings {
     SESSION_MANAGER.read().desktop_settings().clone()
+}
+
+/// The desktop focus bitrate settings, or `None` when it is off. Read live; a change needs no
+/// encoder rebuild.
+pub fn desktop_focus_bitrate() -> Option<balvr_session::DesktopFocusBitrateConfig> {
+    SESSION_MANAGER
+        .read()
+        .desktop_settings()
+        .picture
+        .focus_bitrate
+        .as_option()
+        .copied()
 }
 
 /// Settings every streamer shares: transport and logging.

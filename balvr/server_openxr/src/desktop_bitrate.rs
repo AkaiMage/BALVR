@@ -1,0 +1,400 @@
+//! How the desktop bitrate is shared between streams. The source looked at most recently gets
+//! the most per pixel, and each source looked at before it gets `falloff` times the one after.
+//! A picture that is not being looked at and uses little of its share lends the rest.
+
+use balvr_common::parking_lot::Mutex;
+use balvr_packets::StreamSourceId;
+use balvr_session::DesktopFocusBitrateConfig;
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
+
+/// Sources remembered in look order. A source further back ranks with the never-seen ones.
+const REMEMBERED: usize = 16;
+
+/// A picture lending its share keeps this many times what it uses, so a small change on it still
+/// fits.
+const LEND_HEADROOM: f64 = 2.0;
+
+/// A lending picture that uses this much of what it keeps gets its whole share back.
+const LEND_RECALL: f64 = 0.7;
+
+/// Weight of the newest measurement in the usage average.
+const USAGE_SMOOTHING: f64 = 0.5;
+
+/// Sources by how recently they were looked at, newest first. A look counts once it has rested
+/// on a source for the look time. A click or scroll counts at once.
+#[derive(Default)]
+pub struct Attention {
+    order: Vec<StreamSourceId>,
+    /// Source under the gaze now, and when the gaze arrived on it.
+    resting: Option<(StreamSourceId, Instant)>,
+}
+
+impl Attention {
+    /// The headset reports what is under the gaze. A repeat of the same source keeps its start.
+    pub fn look(&mut self, source: Option<StreamSourceId>, now: Instant) {
+        self.resting = match (source, self.resting) {
+            (Some(source), Some((resting, since))) if resting == source => Some((source, since)),
+            (Some(source), _) => Some((source, now)),
+            (None, _) => None,
+        };
+    }
+
+    /// A click or scroll on `source`. It moves first without waiting for the look time.
+    pub fn touch(&mut self, source: StreamSourceId) {
+        self.promote(source);
+    }
+
+    /// Moves the source under the gaze first once the gaze has rested there for `look_time`.
+    /// True when the order changed.
+    pub fn settle(&mut self, now: Instant, look_time: Duration) -> bool {
+        match self.resting {
+            Some((source, since)) if now.saturating_duration_since(since) >= look_time => {
+                self.promote(source)
+            }
+            _ => false,
+        }
+    }
+
+    /// Position in look order. Every source never looked at shares the position after the last.
+    pub fn position(&self, source: StreamSourceId) -> usize {
+        self.order
+            .iter()
+            .position(|looked| *looked == source)
+            .unwrap_or(self.order.len())
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn promote(&mut self, source: StreamSourceId) -> bool {
+        if self.order.first() == Some(&source) {
+            return false;
+        }
+        self.order.retain(|looked| *looked != source);
+        self.order.insert(0, source);
+        self.order.truncate(REMEMBERED);
+        true
+    }
+}
+
+/// What one stream's share is computed from.
+#[derive(Clone, Copy, Debug)]
+pub struct StreamDemand {
+    /// Encoded pixels per second.
+    pub pixel_rate: f64,
+    /// `Attention::position` of the stream's source. Only the order between streams matters.
+    pub look: usize,
+    /// Bits per second the stream sent lately. `None` until measured.
+    pub used_bps: Option<f64>,
+    /// What the stream was given last time. `None` for a new stream.
+    pub granted_bps: Option<u64>,
+}
+
+/// Splits `total_bps` into `out`, one entry per demand. Without `focus` the split follows pixel
+/// rate alone. With it, every picture first gets the minimum, and the rest goes by pixel rate
+/// times `falloff` to the power of how many shown sources were looked at more recently.
+pub fn split_bitrate(
+    total_bps: u64,
+    demands: &[StreamDemand],
+    focus: Option<&DesktopFocusBitrateConfig>,
+    out: &mut Vec<u64>,
+) {
+    out.clear();
+    if demands.is_empty() {
+        return;
+    }
+    let total = total_bps as f64;
+    let count = demands.len() as f64;
+    let falloff = focus.map_or(1.0, |focus| f64::from(focus.falloff.clamp(0.01, 1.0)));
+    let floor = focus
+        .map_or(0.0, |focus| focus.min_bitrate_mbps as f64 * 1e6)
+        .min(total / count);
+    let lend = focus.is_some_and(|focus| focus.lend_unused);
+
+    let rank = |index: usize| {
+        let look = demands[index].look;
+        // Distinct positions of other streams that come before this one.
+        (0..demands.len())
+            .filter(|&other| {
+                let earlier = demands[other].look;
+                earlier < look && demands[..other].iter().all(|seen| seen.look != earlier)
+            })
+            .count()
+    };
+    let weight = |index: usize| {
+        demands[index].pixel_rate.max(1.0) * falloff.powi(rank(index).min(i32::MAX as usize) as i32)
+    };
+    let weight_sum: f64 = (0..demands.len()).map(weight).sum();
+    let spare = total - floor * count;
+    let share = |index: usize| floor + spare * weight(index) / weight_sum;
+
+    // What a lending picture keeps. The picture looked at most recently never lends.
+    let kept = |index: usize| -> Option<f64> {
+        if !lend || rank(index) == 0 {
+            return None;
+        }
+        let demand = &demands[index];
+        let used = demand.used_bps?;
+        if demand
+            .granted_bps
+            .is_some_and(|granted| used >= granted as f64 * LEND_RECALL)
+        {
+            return None;
+        }
+        let keep = (used * LEND_HEADROOM).max(floor);
+        (keep < share(index)).then_some(keep)
+    };
+    let mut lent = 0.0;
+    let mut borrower_weight = 0.0;
+    for index in 0..demands.len() {
+        match kept(index) {
+            Some(keep) => lent += share(index) - keep,
+            None => borrower_weight += weight(index),
+        }
+    }
+    out.extend((0..demands.len()).map(|index| {
+        let bps = kept(index)
+            .unwrap_or_else(|| share(index) + lent * weight(index) / borrower_weight.max(1e-9));
+        bps as u64
+    }));
+}
+
+/// Bytes each stream has sent since the last sample. The video sink adds to it.
+#[derive(Default)]
+pub struct StreamBytes(Mutex<BTreeMap<u8, u64>>);
+
+impl StreamBytes {
+    pub fn add(&self, stream: u8, bytes: usize) {
+        *self.0.lock().entry(stream).or_default() += bytes as u64;
+    }
+}
+
+/// Bits per second each stream sent lately, from `StreamBytes` samples.
+pub struct UsageMeter {
+    since: Instant,
+    bps: BTreeMap<u8, f64>,
+}
+
+impl UsageMeter {
+    pub fn new(now: Instant) -> Self {
+        Self {
+            since: now,
+            bps: BTreeMap::new(),
+        }
+    }
+
+    /// Folds in what was sent since the last sample. A stream that sent nothing is at zero.
+    pub fn sample(&mut self, bytes: &StreamBytes, now: Instant) {
+        let seconds = now.saturating_duration_since(self.since).as_secs_f64();
+        self.since = now;
+        let mut sent = bytes.0.lock();
+        if seconds <= 0.0 {
+            return;
+        }
+        for bps in self.bps.values_mut() {
+            *bps *= 1.0 - USAGE_SMOOTHING;
+        }
+        for (&stream, bytes) in sent.iter_mut() {
+            let now_bps = *bytes as f64 * 8.0 / seconds;
+            *bytes = 0;
+            self.bps
+                .entry(stream)
+                .and_modify(|bps| *bps += now_bps * USAGE_SMOOTHING)
+                .or_insert(now_bps);
+        }
+    }
+
+    /// Forgets every stream, so none lends until it has been measured again. An IDR or a new
+    /// encoder is sized by the whole share, not by a static picture's trickle.
+    pub fn forget(&mut self, bytes: &StreamBytes, now: Instant) {
+        self.since = now;
+        self.bps.clear();
+        bytes.0.lock().clear();
+    }
+
+    pub fn used_bps(&self, stream: u8) -> Option<f64> {
+        self.bps.get(&stream).copied()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MBPS: u64 = 1_000_000;
+
+    fn focus(falloff: f32, min_bitrate_mbps: u64, lend_unused: bool) -> DesktopFocusBitrateConfig {
+        DesktopFocusBitrateConfig {
+            falloff,
+            look_time_ms: 300,
+            min_bitrate_mbps,
+            lend_unused,
+        }
+    }
+
+    fn demand(pixel_rate: f64, look: usize) -> StreamDemand {
+        StreamDemand {
+            pixel_rate,
+            look,
+            used_bps: None,
+            granted_bps: None,
+        }
+    }
+
+    fn split(
+        total: u64,
+        demands: &[StreamDemand],
+        focus: Option<&DesktopFocusBitrateConfig>,
+    ) -> Vec<u64> {
+        let mut out = Vec::new();
+        split_bitrate(total, demands, focus, &mut out);
+        out
+    }
+
+    /// Shares match `expected_mbps` to a few bits per second of float rounding.
+    fn assert_shares(shares: &[u64], expected_mbps: &[f64]) {
+        assert_eq!(shares.len(), expected_mbps.len(), "{shares:?}");
+        for (share, expected) in shares.iter().zip(expected_mbps) {
+            assert!(
+                (*share as f64 - expected * 1e6).abs() <= 2.0,
+                "{shares:?} {expected_mbps:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn without_focus_the_split_follows_pixel_rate() {
+        let full = 1920.0 * 1080.0 * 60.0;
+        // Look order is ignored when focus is off.
+        let demands = [
+            demand(full, 2),
+            demand(full / 2.0, 0),
+            demand(full / 4.0, 1),
+        ];
+        assert_shares(
+            &split(100 * MBPS, &demands, None),
+            &[400.0 / 7.0, 200.0 / 7.0, 100.0 / 7.0],
+        );
+        assert!(split(100 * MBPS, &[], None).is_empty());
+    }
+
+    #[test]
+    fn each_source_looked_at_earlier_gets_falloff_times_the_next() {
+        let rate = 2560.0 * 1440.0 * 90.0;
+        // Positions 0, 3, 7: sources between them are no longer shown and do not count.
+        let demands = [demand(rate, 3), demand(rate, 0), demand(rate, 7)];
+        let shares = split(700 * MBPS, &demands, Some(&focus(0.5, 0, false)));
+        assert_shares(&shares, &[200.0, 400.0, 100.0]);
+
+        // Two sources never looked at share a rank.
+        let unseen = [demand(rate, 0), demand(rate, 1), demand(rate, 1)];
+        let shares = split(400 * MBPS, &unseen, Some(&focus(0.5, 0, false)));
+        assert_shares(&shares, &[200.0, 100.0, 100.0]);
+    }
+
+    #[test]
+    fn the_minimum_comes_first_and_never_exceeds_an_even_split() {
+        let rate = 1.0;
+        let demands = [demand(rate, 0), demand(rate, 1), demand(rate, 2)];
+        let shares = split(370 * MBPS, &demands, Some(&focus(0.5, 10, false)));
+        // 30 Mbps of minimums, then 340 split 4:2:1.
+        assert_shares(
+            &shares,
+            &[
+                10.0 + 340.0 * 4.0 / 7.0,
+                10.0 + 340.0 * 2.0 / 7.0,
+                10.0 + 340.0 / 7.0,
+            ],
+        );
+
+        let starved = split(20 * MBPS, &demands, Some(&focus(0.5, 10, false)));
+        assert_shares(&starved, &[20.0 / 3.0; 3]);
+    }
+
+    #[test]
+    fn an_idle_background_picture_lends_to_the_one_looked_at() {
+        let rate = 1.0;
+        let config = focus(0.5, 10, true);
+        let mut background = demand(rate, 1);
+        background.used_bps = Some(4.0 * MBPS as f64);
+        background.granted_bps = Some(300 * MBPS);
+        let looked = StreamDemand {
+            used_bps: Some(1.0),
+            granted_bps: Some(600 * MBPS),
+            ..demand(rate, 0)
+        };
+        let shares = split(900 * MBPS, &[looked, background], Some(&config));
+        // Keeps twice its use, but not under the minimum. The looked-at picture lends nothing,
+        // even though it is idle too.
+        assert_shares(&shares, &[890.0, 10.0]);
+
+        // Using most of what it kept, it gets its whole share back.
+        background.used_bps = Some(8.0 * MBPS as f64);
+        background.granted_bps = Some(10 * MBPS);
+        let shares = split(900 * MBPS, &[looked, background], Some(&config));
+        let full_shares = [10.0 + 880.0 * 2.0 / 3.0, 10.0 + 880.0 / 3.0];
+        assert_shares(&shares, &full_shares);
+
+        // Lending off, use does not matter.
+        background.granted_bps = Some(300 * MBPS);
+        background.used_bps = Some(0.0);
+        let shares = split(
+            900 * MBPS,
+            &[looked, background],
+            Some(&focus(0.5, 10, false)),
+        );
+        assert_shares(&shares, &full_shares);
+    }
+
+    #[test]
+    fn a_look_counts_after_the_look_time_and_a_click_at_once() {
+        let monitor = StreamSourceId::Monitor(0);
+        let window = StreamSourceId::Window(7);
+        let start = Instant::now();
+        let look_time = Duration::from_millis(300);
+        let mut attention = Attention::default();
+        assert_eq!(attention.position(monitor), 0);
+
+        attention.look(Some(window), start);
+        assert!(!attention.settle(start + Duration::from_millis(200), look_time));
+        // The same source again keeps the time the gaze arrived.
+        attention.look(Some(window), start + Duration::from_millis(250));
+        assert!(attention.settle(start + Duration::from_millis(300), look_time));
+        assert_eq!(attention.position(window), 0);
+        assert_eq!(attention.position(monitor), 1);
+
+        // A glance that leaves before the look time does not count.
+        attention.look(Some(monitor), start + Duration::from_millis(400));
+        attention.look(None, start + Duration::from_millis(500));
+        assert!(!attention.settle(start + Duration::from_secs(2), look_time));
+        assert_eq!(attention.position(window), 0);
+
+        attention.touch(monitor);
+        assert_eq!(attention.position(monitor), 0);
+        assert_eq!(attention.position(window), 1);
+    }
+
+    #[test]
+    fn usage_is_averaged_per_stream_and_forgotten_on_request() {
+        let start = Instant::now();
+        let bytes = StreamBytes::default();
+        let mut meter = UsageMeter::new(start);
+        bytes.add(2, 125_000);
+        meter.sample(&bytes, start + Duration::from_millis(250));
+        assert_eq!(meter.used_bps(2), Some(4_000_000.0));
+        // A quiet stream decays toward zero.
+        meter.sample(&bytes, start + Duration::from_millis(500));
+        assert_eq!(meter.used_bps(2), Some(2_000_000.0));
+        assert_eq!(meter.used_bps(3), None);
+
+        bytes.add(2, 1);
+        meter.forget(&bytes, start + Duration::from_millis(600));
+        assert_eq!(meter.used_bps(2), None);
+        meter.sample(&bytes, start + Duration::from_millis(850));
+        assert_eq!(meter.used_bps(2), None);
+    }
+}

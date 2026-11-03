@@ -450,6 +450,16 @@ impl DesktopPanel {
         }
     }
 
+    /// The source of the nearest picture under the eye gaze, or under the head direction before
+    /// eye tracking has produced a sample.
+    pub fn looked_source(&self) -> Option<StreamSourceId> {
+        if !self.placed {
+            return None;
+        }
+        self.raycast(self.gaze.unwrap_or(self.head))
+            .map(|hit| self.panel_source(hit.panel))
+    }
+
     pub fn menu_open(&self) -> bool {
         self.menu_panel.is_some()
     }

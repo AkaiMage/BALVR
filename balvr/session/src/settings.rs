@@ -2434,6 +2434,40 @@ pub enum DesktopStreamLayout {
     },
 }
 
+/// How the desktop bitrate leans toward the panel being looked at.
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+pub struct DesktopFocusBitrateConfig {
+    #[schema(strings(
+        help = "Each source looked at less recently gets this much of the bitrate per pixel of the one before it. At 0.5 the source being looked at gets about half the bitrate, the one before it a quarter, and so on. 1 splits the bitrate by picture size alone."
+    ))]
+    #[schema(flag = "real-time")]
+    #[schema(gui(slider(min = 0.05, max = 1.0, step = 0.05)))]
+    pub falloff: f32,
+
+    #[schema(strings(
+        display_name = "Look time",
+        help = "How long the eyes, or the head without eye tracking, stay on a panel before it gets the most bitrate. A click or scroll on a panel moves it first right away. Shorter follows glances; longer keeps a glance from taking the bitrate."
+    ))]
+    #[schema(flag = "real-time")]
+    #[schema(gui(slider(min = 0, max = 2000, step = 50)), suffix = "ms")]
+    pub look_time_ms: u64,
+
+    #[schema(strings(
+        display_name = "Minimum per picture",
+        help = "Every picture keeps at least this much, however long ago it was looked at."
+    ))]
+    #[schema(flag = "real-time")]
+    #[schema(gui(slider(min = 0, max = 100)), suffix = "Mbps")]
+    pub min_bitrate_mbps: u64,
+
+    #[schema(strings(
+        display_name = "Lend unused bitrate",
+        help = "A picture that is not the one looked at and uses well under its share, because little on it moves, keeps twice what it uses. The rest goes to the source being looked at and to pictures using their whole share. It gets its share back once it uses most of what it keeps."
+    ))]
+    #[schema(flag = "real-time")]
+    pub lend_unused: bool,
+}
+
 /// Picture, codec, and decoder choices for the desktop streams.
 #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
 pub struct DesktopPictureConfig {
@@ -2454,6 +2488,12 @@ pub struct DesktopPictureConfig {
     pub preferred_fps: f32,
 
     pub bitrate: BitrateConfig,
+
+    #[schema(strings(
+        display_name = "Focus bitrate",
+        help = "With more than one picture, the source being looked at gets the most bitrate, and sources looked at less recently get less. Off splits the bitrate by picture size."
+    ))]
+    pub focus_bitrate: Switch<DesktopFocusBitrateConfig>,
 
     #[schema(flag = "stream-restart")]
     pub encoder_config: EncoderConfig,
@@ -3357,6 +3397,15 @@ pub fn desktop_settings_default() -> DesktopSettingsDefault {
             },
             preferred_fps: 90.,
             bitrate: bitrate_config_default(),
+            focus_bitrate: SwitchDefault {
+                enabled: true,
+                content: DesktopFocusBitrateConfigDefault {
+                    falloff: 0.5,
+                    look_time_ms: 300,
+                    min_bitrate_mbps: 10,
+                    lend_unused: true,
+                },
+            },
             encoder_config: encoder_config_default(),
             color_correction: color_correction_default(),
             antialiasing: true,

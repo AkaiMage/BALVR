@@ -301,6 +301,14 @@ impl ClientCoreContext {
         }
     }
 
+    pub fn send_desktop_look(&self, source: Option<balvr_packets::StreamSourceId>) {
+        dbg_client_core!("send_desktop_look");
+
+        if let Some(sender) = &mut *self.connection_context.control_sender.lock() {
+            sender.send(&ClientControlPacket::DesktopLook(source)).ok();
+        }
+    }
+
     pub fn send_buttons(&self, entries: Vec<ButtonEntry>) {
         dbg_client_core!("send_buttons");
 

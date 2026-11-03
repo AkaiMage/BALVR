@@ -3,6 +3,7 @@
 //! encoded into numbered desktop video streams, laid out by `DesktopSettings.picture.layout`.
 
 use crate::{
+    desktop_bitrate::{self, Attention, StreamBytes, StreamDemand, UsageMeter},
     encoder_ffi::{self, DesktopEncoder, DesktopRegion},
     settings_bridge::{self, DesktopPicture},
 };
@@ -56,11 +57,16 @@ const IDLE_WAIT: Duration = Duration::from_millis(50);
 /// so an aligned picture is never padded and cropped.
 const PICTURE_ALIGN: u32 = 16;
 
+/// How often each stream's bitrate is measured and the split worked out again. A look that
+/// settles on another source splits again at once.
+const REBALANCE_INTERVAL: Duration = Duration::from_millis(250);
+
 /// Capture timestamps count from here, so every picture's timestamp is later than the last.
 static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 struct DesktopVideo {
     context: Arc<ServerCoreContext>,
+    bytes: Arc<StreamBytes>,
 }
 
 impl encoder_ffi::DesktopSink for DesktopVideo {
@@ -72,6 +78,7 @@ impl encoder_ffi::DesktopSink for DesktopVideo {
         is_frame_complete: bool,
         nal: Vec<u8>,
     ) {
+        self.bytes.add(stream, nal.len());
         self.context
             .send_desktop_video(stream, timestamp, is_idr, is_frame_complete, nal);
     }
@@ -88,6 +95,7 @@ struct LiveSources {
     selected: BTreeMap<u64, StreamSourceId>,
     monitors: Vec<(StreamSourceId, RECT, u32, u32)>,
     windows: Vec<DesktopSourceInfo>,
+    attention: Attention,
 }
 
 impl LiveSources {
@@ -323,23 +331,6 @@ fn plan_streams(
     }
 }
 
-/// Splits `total_bps` across the streams by their share of encoded pixels per second.
-fn split_bitrate<'a>(
-    total_bps: u64,
-    streams: impl Iterator<Item = &'a PlannedStream> + Clone,
-) -> impl Iterator<Item = (&'a PlannedStream, u64)> {
-    fn pixel_rate(plan: &PlannedStream) -> f64 {
-        f64::from(plan.info.width) * f64::from(plan.info.height) * f64::from(plan.fps.max(1.0))
-    }
-    let total_rate: f64 = streams.clone().map(pixel_rate).sum();
-    streams
-        .filter(move |_| total_rate > 0.0)
-        .map(move |plan| {
-            let share = pixel_rate(plan) / total_rate;
-            (plan, (total_bps as f64 * share) as u64)
-        })
-}
-
 /// What the capture thread encodes for. A change bumps `generation`, and every encoder is
 /// rebuilt from it.
 #[derive(Clone)]
@@ -365,6 +356,7 @@ impl Capture {
     fn start(
         context: Arc<ServerCoreContext>,
         sources: Arc<Mutex<LiveSources>>,
+        bytes: Arc<StreamBytes>,
         config: EncodeConfig,
     ) -> Self {
         let shared = Arc::new(CaptureShared {
@@ -375,7 +367,7 @@ impl Capture {
         });
         let thread = thread::spawn({
             let shared = Arc::clone(&shared);
-            move || capture_thread(&context, &sources, &shared)
+            move || capture_thread(&context, &sources, &bytes, &shared)
         });
         Self { shared, thread }
     }
@@ -418,8 +410,10 @@ pub fn run() {
 
     let (context, events) = ServerCoreContext::new();
     let context = Arc::new(context);
+    let bytes = Arc::new(StreamBytes::default());
     encoder_ffi::set_desktop_sink(Some(Arc::new(DesktopVideo {
         context: Arc::clone(&context),
+        bytes: Arc::clone(&bytes),
     })));
     context.start_connection();
     info!("Desktop streamer listening");
@@ -447,6 +441,7 @@ pub fn run() {
                 capture = Some(Capture::start(
                     Arc::clone(&context),
                     Arc::clone(&sources),
+                    Arc::clone(&bytes),
                     EncodeConfig {
                         server,
                         settings: balvr_server_core::desktop_settings(),
@@ -459,7 +454,9 @@ pub fn run() {
                 if let Some(capture) = capture.take() {
                     capture.stop();
                 }
-                sources.lock().selected.clear();
+                let mut sources = sources.lock();
+                sources.selected.clear();
+                sources.attention.clear();
             }
             ServerCoreEvent::RequestIDR => {
                 if let Some(capture) = &capture {
@@ -479,9 +476,20 @@ pub fn run() {
                     });
                 }
             }
-            ServerCoreEvent::DesktopPointer(pointer) => mouse.apply(&sources.lock(), pointer),
+            ServerCoreEvent::DesktopPointer(pointer) => {
+                let mut sources = sources.lock();
+                if pointer.pressed {
+                    sources.attention.touch(pointer.source);
+                }
+                mouse.apply(&sources, pointer)
+            }
             ServerCoreEvent::DesktopScroll(scroll) => {
-                wheel.apply(&sources.lock(), &mut mouse, scroll)
+                let mut sources = sources.lock();
+                sources.attention.touch(scroll.source);
+                wheel.apply(&sources, &mut mouse, scroll)
+            }
+            ServerCoreEvent::DesktopLook(source) => {
+                sources.lock().attention.look(source, Instant::now());
             }
             ServerCoreEvent::DesktopCursor(cursor) => mouse.track(&sources.lock(), cursor),
             ServerCoreEvent::DesktopSelect(select) => {
@@ -522,12 +530,15 @@ struct LiveStream {
     plan: PlannedStream,
     encoder: DesktopEncoder,
     next_due: Instant,
+    /// Bitrate this stream's encoder was last given.
+    granted_bps: Option<u64>,
 }
 
 /// Owns the capture device and every stream's encoder, so all D3D11 work stays on this thread.
 fn capture_thread(
     context: &ServerCoreContext,
     sources: &Mutex<LiveSources>,
+    bytes: &StreamBytes,
     shared: &CaptureShared,
 ) {
     let adapter_index = shared.config.lock().settings.picture.adapter_index;
@@ -535,11 +546,16 @@ fn capture_thread(
         error!("Desktop capture device did not start");
         return;
     }
-    capture_loop(context, sources, shared);
+    capture_loop(context, sources, bytes, shared);
     encoder_ffi::shutdown_desktop();
 }
 
-fn capture_loop(context: &ServerCoreContext, sources: &Mutex<LiveSources>, shared: &CaptureShared) {
+fn capture_loop(
+    context: &ServerCoreContext,
+    sources: &Mutex<LiveSources>,
+    bytes: &StreamBytes,
+    shared: &CaptureShared,
+) {
     let mut config = shared.config.lock().clone();
     let mut generation = shared.generation.load(Ordering::Acquire);
     // Last plan applied. A stream whose encoder did not start stays planned, so it is not
@@ -553,6 +569,11 @@ fn capture_loop(context: &ServerCoreContext, sources: &Mutex<LiveSources>, share
     let mut logged_failure = false;
     let mut due: Vec<usize> = Vec::new();
     let mut regions: Vec<DesktopRegion> = Vec::new();
+    let mut focus = balvr_server_core::desktop_focus_bitrate();
+    let mut usage = UsageMeter::new(Instant::now());
+    let mut next_rebalance = Instant::now();
+    let mut demands: Vec<StreamDemand> = Vec::new();
+    let mut shares: Vec<u64> = Vec::new();
 
     while shared.running.load(Ordering::Acquire) {
         let now_generation = shared.generation.load(Ordering::Acquire);
@@ -564,14 +585,16 @@ fn capture_loop(context: &ServerCoreContext, sources: &Mutex<LiveSources>, share
             applied.clear();
         }
 
-        let shown = {
+        let (shown, look_moved) = {
             let mut sources = sources.lock();
             if last_catalog.is_none_or(|at| at.elapsed() >= CATALOG_INTERVAL) {
                 refresh_sources(&mut sources);
                 catalog = sources.catalog();
                 last_catalog = Some(Instant::now());
             }
-            sources.shown_sources()
+            let look_time = Duration::from_millis(focus.map_or(0, |focus| focus.look_time_ms));
+            let look_moved = sources.attention.settle(Instant::now(), look_time);
+            (sources.shown_sources(), look_moved)
         };
 
         let plan = plan_streams(
@@ -580,7 +603,8 @@ fn capture_loop(context: &ServerCoreContext, sources: &Mutex<LiveSources>, share
             config.server.refresh_rate,
             &applied,
         );
-        if plan != applied {
+        let plan_changed = plan != applied;
+        if plan_changed {
             // The headset learns each stream's picture from this, and the server drops decoder
             // configs of unpublished streams. A new encoder can send its config while starting.
             publish_streams(
@@ -600,16 +624,64 @@ fn capture_loop(context: &ServerCoreContext, sources: &Mutex<LiveSources>, share
             streams.iter().map(|stream| &stream.plan.info),
         );
 
-        if shared.idr.swap(false, Ordering::AcqRel) {
+        let idr = shared.idr.swap(false, Ordering::AcqRel);
+        if idr {
             for stream in &streams {
                 stream.encoder.request_idr();
             }
         }
+        if idr || plan_changed {
+            // An IDR or a new encoder needs its whole share, not what a still picture used.
+            usage.forget(bytes, Instant::now());
+        }
 
         let total_bps = context.desktop_bitrate_bps();
-        if total_bps > 0 {
-            for (plan, bitrate_bps) in split_bitrate(total_bps, streams.iter().map(|s| &s.plan)) {
-                encoder_ffi::set_desktop_stream_rate(plan.info.stream, bitrate_bps, plan.fps);
+        let now = Instant::now();
+        let tick = now >= next_rebalance;
+        if tick {
+            usage.sample(bytes, now);
+            focus = balvr_server_core::desktop_focus_bitrate();
+            next_rebalance = now + REBALANCE_INTERVAL;
+        }
+        if total_bps > 0 && (tick || look_moved || plan_changed || idr) {
+            {
+                let sources = sources.lock();
+                demands.clear();
+                demands.extend(streams.iter().map(|stream| {
+                    let info = &stream.plan.info;
+                    StreamDemand {
+                        pixel_rate: f64::from(info.width)
+                            * f64::from(info.height)
+                            * f64::from(stream.plan.fps.max(1.0)),
+                        look: info
+                            .regions
+                            .iter()
+                            .map(|(source, _)| sources.attention.position(*source))
+                            .min()
+                            .unwrap_or(usize::MAX),
+                        used_bps: usage.used_bps(info.stream),
+                        granted_bps: stream.granted_bps,
+                    }
+                }));
+            }
+            desktop_bitrate::split_bitrate(total_bps, &demands, focus.as_ref(), &mut shares);
+            for (stream, &bitrate_bps) in streams.iter_mut().zip(&shares) {
+                stream.granted_bps = Some(bitrate_bps);
+                encoder_ffi::set_desktop_stream_rate(
+                    stream.plan.info.stream,
+                    bitrate_bps,
+                    stream.plan.fps,
+                );
+            }
+            if look_moved && streams.len() > 1 {
+                let split: Vec<String> = streams
+                    .iter()
+                    .zip(&shares)
+                    .map(|(stream, bps)| {
+                        format!("{} {} Mbps", stream.plan.info.stream, bps / 1_000_000)
+                    })
+                    .collect();
+                info!("Desktop bitrate follows the look: {}", split.join(", "));
             }
         }
 
@@ -709,6 +781,7 @@ fn apply_plan(streams: &mut Vec<LiveStream>, plan: &[PlannedStream], config: &En
                 plan: planned.clone(),
                 encoder,
                 next_due: Instant::now(),
+                granted_bps: None,
             }),
             None => error!(
                 "Desktop stream {} ({}x{}) has no encoder",
@@ -1262,34 +1335,5 @@ mod tests {
         ] {
             assert!(plan_streams(layout, &[], 90.0, &[]).is_empty());
         }
-    }
-
-    #[test]
-    fn bitrate_is_split_by_pixel_rate() {
-        let plan = |stream: u8, width: u32, height: u32, fps: f32| PlannedStream {
-            info: DesktopStreamInfo {
-                stream,
-                width,
-                height,
-                regions: Vec::new(),
-            },
-            fps,
-        };
-        let plans = [
-            plan(0, 1920, 1080, 60.0),
-            plan(3, 960, 1080, 60.0),
-            plan(5, 960, 1080, 30.0),
-        ];
-        let split: Vec<(u8, u64)> = split_bitrate(100_000_000, plans.iter())
-            .map(|(plan, bitrate)| (plan.info.stream, bitrate))
-            .collect();
-        assert_eq!(
-            split,
-            vec![(0, 57_142_857), (3, 28_571_428), (5, 14_285_714)]
-        );
-        assert_eq!(
-            split_bitrate(100_000_000, std::iter::empty::<&PlannedStream>()).count(),
-            0
-        );
     }
 }

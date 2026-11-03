@@ -25,7 +25,7 @@ use balvr_graphics::{
     DesktopOverlayRenderer, DesktopOverlayView, DesktopPictureBlitter, DesktopPictureTarget,
     GraphicsContext, MenuQuad, PanelGeometry, PanelSurface, view_params_for_panel,
 };
-use balvr_packets::{DesktopStreamConfig, DesktopStreams};
+use balvr_packets::{DesktopStreamConfig, DesktopStreams, StreamSourceId};
 use balvr_session::{CodecType, MediacodecProperty};
 use balvr_system_info::Platform;
 use openxr as xr;
@@ -57,6 +57,8 @@ const MENU_MAX_EDGE: u32 = 4096;
 const MENU_MIN_EDGE: u32 = 64;
 /// Keeps the menu quad in front of the picture it covers.
 const MENU_LAYER_OFFSET_M: f32 = 0.02;
+/// The looked-at source is sent again this often while it stays the same.
+const LOOK_RESEND: Duration = Duration::from_secs(1);
 
 struct MenuLayer {
     size: UVec2,
@@ -785,6 +787,8 @@ fn desktop_input_loop(
     let mut last_palm_poses = [Pose::IDENTITY; 2];
     let mut head = Pose::IDENTITY;
 
+    // Repeated so a streamer that reconnected, or dropped a packet, still learns it.
+    let mut sent_look: Option<(Option<StreamSourceId>, Instant)> = None;
     let mut deadline = Instant::now();
     while running.value() {
         let frame_interval =
@@ -879,6 +883,11 @@ fn desktop_input_loop(
             }
             for select in panel.take_selections() {
                 core_ctx.send_desktop_select(select);
+            }
+            let look = panel.looked_source();
+            if sent_look.is_none_or(|(sent, at)| sent != look || at.elapsed() >= LOOK_RESEND) {
+                core_ctx.send_desktop_look(look);
+                sent_look = Some((look, Instant::now()));
             }
         }
 

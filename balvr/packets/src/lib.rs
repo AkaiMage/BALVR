@@ -265,6 +265,9 @@ pub enum ClientControlPacket {
     DesktopCursor(DesktopCursor),
     /// The panel should show this desktop or window from now on.
     DesktopSelect(DesktopSelect),
+    /// The desktop or window under the eye gaze, or the head direction without eye tracking.
+    /// `None` when no panel is there. Sent when it changes and again every second.
+    DesktopLook(Option<StreamSourceId>),
 }
 
 /// Where a controller ray hits the desktop picture, and which mouse button the trigger applies.

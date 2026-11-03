@@ -13,6 +13,8 @@ fn main() {
 #[cfg(windows)]
 mod desktop;
 #[cfg(windows)]
+mod desktop_bitrate;
+#[cfg(windows)]
 mod encoder_ffi;
 #[cfg(windows)]
 mod session_link;

@@ -2418,6 +2418,13 @@ fn connection_pipeline(
                                 .ok();
                         }
                     }
+                    ClientControlPacket::DesktopLook(source) => {
+                        if desktop_session {
+                            ctx.events_sender
+                                .send(ServerCoreEvent::DesktopLook(source))
+                                .ok();
+                        }
+                    }
                 }
 
                 disconnection_deadline = Instant::now() + KEEPALIVE_TIMEOUT;
