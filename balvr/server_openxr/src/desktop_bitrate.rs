@@ -97,22 +97,32 @@ pub struct StreamDemand {
 /// Splits `total_bps` into `out`, one entry per demand. Without `focus` the split follows pixel
 /// rate alone. With it, every picture first gets the minimum, and the rest goes by pixel rate
 /// times `falloff` to the power of how many shown sources were looked at more recently.
+/// `max_bps` is the most one stream's decoder takes. A picture that would get more holds that,
+/// and the others split what is left the same way, so the excess moves down the look order.
 pub fn split_bitrate(
     total_bps: u64,
+    max_bps: Option<u64>,
     demands: &[StreamDemand],
     focus: Option<&DesktopFocusBitrateConfig>,
     out: &mut Vec<u64>,
 ) {
+    /// Marks a stream whose bitrate is not settled yet.
+    const FREE: u64 = u64::MAX;
+
     out.clear();
     if demands.is_empty() {
         return;
     }
     let total = total_bps as f64;
     let count = demands.len() as f64;
+    let cap = max_bps
+        .filter(|max| *max > 0)
+        .map_or(f64::INFINITY, |max| max as f64);
     let falloff = focus.map_or(1.0, |focus| f64::from(focus.falloff.clamp(0.01, 1.0)));
     let floor = focus
         .map_or(0.0, |focus| focus.min_bitrate_mbps as f64 * 1e6)
-        .min(total / count);
+        .min(total / count)
+        .min(cap);
     let lend = focus.is_some_and(|focus| focus.lend_unused);
 
     let rank = |index: usize| {
@@ -129,8 +139,7 @@ pub fn split_bitrate(
         demands[index].pixel_rate.max(1.0) * falloff.powi(rank(index).min(i32::MAX as usize) as i32)
     };
     let weight_sum: f64 = (0..demands.len()).map(weight).sum();
-    let spare = total - floor * count;
-    let share = |index: usize| floor + spare * weight(index) / weight_sum;
+    let share = |index: usize| (floor + (total - floor * count) * weight(index) / weight_sum).min(cap);
 
     // What a lending picture keeps. The picture looked at most recently never lends.
     let kept = |index: usize| -> Option<f64> {
@@ -148,19 +157,41 @@ pub fn split_bitrate(
         let keep = (used * LEND_HEADROOM).max(floor);
         (keep < share(index)).then_some(keep)
     };
-    let mut lent = 0.0;
-    let mut borrower_weight = 0.0;
-    for index in 0..demands.len() {
-        match kept(index) {
-            Some(keep) => lent += share(index) - keep,
-            None => borrower_weight += weight(index),
+
+    // Lending pictures hold what they keep. The rest split what is left by weight; any that
+    // would pass the decoder limit hold the limit, and the others split again.
+    out.extend((0..demands.len()).map(|index| kept(index).map_or(FREE, |keep| keep as u64)));
+    loop {
+        let (mut settled, mut free_count, mut free_weight) = (0.0, 0.0, 0.0);
+        for (index, &bps) in out.iter().enumerate() {
+            if bps == FREE {
+                free_count += 1.0;
+                free_weight += weight(index);
+            } else {
+                settled += bps as f64;
+            }
+        }
+        if free_count == 0.0 {
+            return;
+        }
+        let spare = (total - settled - floor * free_count).max(0.0);
+        let portion = |index: usize| floor + spare * weight(index) / free_weight;
+        let mut limited = false;
+        for (index, bps) in out.iter_mut().enumerate() {
+            if *bps == FREE && portion(index) > cap {
+                *bps = cap as u64;
+                limited = true;
+            }
+        }
+        if !limited {
+            for (index, bps) in out.iter_mut().enumerate() {
+                if *bps == FREE {
+                    *bps = portion(index) as u64;
+                }
+            }
+            return;
         }
     }
-    out.extend((0..demands.len()).map(|index| {
-        let bps = kept(index)
-            .unwrap_or_else(|| share(index) + lent * weight(index) / borrower_weight.max(1e-9));
-        bps as u64
-    }));
 }
 
 /// Bytes each stream has sent since the last sample. The video sink adds to it.
@@ -250,8 +281,17 @@ mod tests {
         demands: &[StreamDemand],
         focus: Option<&DesktopFocusBitrateConfig>,
     ) -> Vec<u64> {
+        split_limited(total, None, demands, focus)
+    }
+
+    fn split_limited(
+        total: u64,
+        max_bps: Option<u64>,
+        demands: &[StreamDemand],
+        focus: Option<&DesktopFocusBitrateConfig>,
+    ) -> Vec<u64> {
         let mut out = Vec::new();
-        split_bitrate(total, demands, focus, &mut out);
+        split_bitrate(total, max_bps, demands, focus, &mut out);
         out
     }
 
@@ -294,6 +334,19 @@ mod tests {
         let unseen = [demand(rate, 0), demand(rate, 1), demand(rate, 1)];
         let shares = split(400 * MBPS, &unseen, Some(&focus(0.5, 0, false)));
         assert_shares(&shares, &[200.0, 100.0, 100.0]);
+    }
+
+    #[test]
+    fn bitrate_past_the_decoder_limit_moves_down_the_look_order() {
+        let demands = [demand(1.0, 0), demand(1.0, 1), demand(1.0, 2), demand(1.0, 3)];
+        let config = focus(0.5, 0, false);
+        // 320 for the first is past 220. The other three split the remaining 380 at 4:2:1.
+        let shares = split_limited(600 * MBPS, Some(220 * MBPS), &demands, Some(&config));
+        assert_shares(&shares, &[220.0, 380.0 * 4.0 / 7.0, 380.0 * 2.0 / 7.0, 380.0 / 7.0]);
+
+        // Every picture at the limit leaves the rest unused rather than overfeed a decoder.
+        let shares = split_limited(900 * MBPS, Some(220 * MBPS), &demands[..3], Some(&config));
+        assert_shares(&shares, &[220.0, 220.0, 220.0]);
     }
 
     #[test]

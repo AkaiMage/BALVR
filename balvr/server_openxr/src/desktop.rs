@@ -38,9 +38,10 @@ use windows::{
             },
             WindowsAndMessaging::{
                 BringWindowToTop, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetForegroundWindow,
-                GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
-                IsIconic, IsWindowVisible, SW_RESTORE, SetCursorPos, SetForegroundWindow,
-                ShowWindow, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+                GetWindow, GetWindowLongW, GetWindowPlacement, GetWindowRect, GetWindowTextW,
+                GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE, SetCursorPos,
+                SetForegroundWindow, ShowWindow, WINDOWPLACEMENT, WS_EX_APPWINDOW,
+                WS_EX_TOOLWINDOW,
             },
         },
     },
@@ -664,7 +665,16 @@ fn capture_loop(
                     }
                 }));
             }
-            desktop_bitrate::split_bitrate(total_bps, &demands, focus.as_ref(), &mut shares);
+            // Each stream is its own decoder on the headset. Past its limit the bitrate would be
+            // clamped by the encoder, or not decoded in time, so it goes to the next stream.
+            let decoder_max_bps = config.server.decoder_limits.map(|limits| limits.max_bitrate_bps);
+            desktop_bitrate::split_bitrate(
+                total_bps,
+                decoder_max_bps,
+                &demands,
+                focus.as_ref(),
+                &mut shares,
+            );
             for (stream, &bitrate_bps) in streams.iter_mut().zip(&shares) {
                 stream.granted_bps = Some(bitrate_bps);
                 encoder_ffi::set_desktop_stream_rate(
@@ -1155,6 +1165,17 @@ unsafe extern "system" fn enum_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let mut rect = RECT::default();
     if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
         return BOOL(1);
+    }
+    // A minimized window, such as a fullscreen game after alt-tab, is a title-bar stub off
+    // screen. List it at the size it comes back at, so its panel keeps the last picture.
+    if unsafe { IsIconic(hwnd).as_bool() } {
+        let mut placement = WINDOWPLACEMENT {
+            length: mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetWindowPlacement(hwnd, &mut placement) }.is_ok() {
+            rect = placement.rcNormalPosition;
+        }
     }
     let width = rect.right.saturating_sub(rect.left) as u32;
     let height = rect.bottom.saturating_sub(rect.top) as u32;

@@ -330,6 +330,11 @@ ID3D11Texture2D* capture_window(ID3D11Device* device, ID3D11DeviceContext* conte
         g_windows.erase(found);
         return nullptr;
     }
+    // A minimized window draws nothing. Keep its last picture rather than restart the session
+    // every time it stays silent or copy the title-bar stub. Focus coming back restarts it.
+    if (IsIconic(hwnd)) {
+        return capture.copy;
+    }
     bool restart = false;
     {
         std::lock_guard<std::mutex> lock(capture.mu);
