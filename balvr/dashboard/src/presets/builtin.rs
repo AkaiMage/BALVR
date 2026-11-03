@@ -108,9 +108,9 @@ pub fn desktop_layout_schema() -> HigherOrderChoiceSchema {
         name: "Layout".into(),
         strings: [(
             "help".into(),
-            "A fixed size packs every shown source into one picture of that size. One per source \
-             encodes each source as its own picture, 2560 pixels on its long side, at the \
-             source's own shape."
+            "A fixed size fills one picture when a single source is shown. Each further source \
+             gets its own picture at that long side. One per source always encodes each source \
+             as its own picture, 2560 pixels on its long side, at the source's own shape."
                 .into(),
         )]
         .into_iter()

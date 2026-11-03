@@ -255,6 +255,19 @@ fn plan_streams(
     }
     match layout {
         DesktopStreamLayout::Shared { width, height } => {
+            // One source fills the configured picture. Further sources used to share that
+            // picture, so a third 16:9 window was about 850x480. Each gets its own picture
+            // at the long side instead.
+            if shown.len() > 1 {
+                return plan_streams(
+                    DesktopStreamLayout::PerSource {
+                        long_side: width.max(height),
+                    },
+                    shown,
+                    fps,
+                    previous,
+                );
+            }
             let (width, height) = (align_picture(width), align_picture(height));
             let sources: Vec<(StreamSourceId, f32)> = shown
                 .iter()
@@ -1146,28 +1159,36 @@ mod tests {
     }
 
     #[test]
-    fn shared_layout_packs_sources_in_the_real_picture_aspect() {
+    fn extra_sources_each_get_the_long_side() {
         let monitor = StreamSourceId::Monitor(0);
         let window = StreamSourceId::Window(7);
+        let third = StreamSourceId::Window(9);
+        let layout = DesktopStreamLayout::Shared {
+            width: 2560,
+            height: 1440,
+        };
+        let one = plan_streams(layout, &[shown(monitor, 2560, 1440)], 90.0, &[]);
+        assert_eq!(one.len(), 1);
+        assert_eq!((one[0].info.width, one[0].info.height), (2560, 1440));
+
         let plan = plan_streams(
-            DesktopStreamLayout::Shared {
-                width: 2560,
-                height: 1440,
-            },
-            &[shown(monitor, 2560, 1440), shown(window, 800, 600)],
+            layout,
+            &[
+                shown(monitor, 2560, 1440),
+                shown(window, 800, 600),
+                shown(third, 1080, 1920),
+            ],
             90.0,
             &[],
         );
-        assert_eq!(plan.len(), 1);
-        let info = &plan[0].info;
-        assert_eq!((info.stream, info.width, info.height), (0, 2560, 1440));
-        assert_eq!(plan[0].fps, 90.0);
-        assert_eq!(info.regions.len(), 2);
-        for ((id, rect), aspect) in info.regions.iter().zip([16.0 / 9.0, 4.0 / 3.0]) {
-            let cell_width = (rect[2] - rect[0]) * info.width as f32;
-            let cell_height = (rect[3] - rect[1]) * info.height as f32;
-            assert!((cell_width / cell_height - aspect).abs() < 1e-3, "{id:?} {rect:?}");
-        }
+        assert_eq!(plan.len(), 3);
+        let pictures: Vec<(u32, u32)> = plan
+            .iter()
+            .map(|planned| (planned.info.width, planned.info.height))
+            .collect();
+        assert_eq!(pictures, vec![(2560, 1440), (2560, 1920), (1440, 2560)]);
+        assert!(plan.iter().all(|planned| planned.info.regions.len() == 1));
+        assert!(plan.iter().all(|planned| planned.fps == 90.0));
     }
 
     #[test]

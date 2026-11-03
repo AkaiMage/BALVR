@@ -2438,7 +2438,7 @@ pub enum DesktopStreamLayout {
 #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
 pub struct DesktopPictureConfig {
     #[schema(strings(
-        help = "Shared packs every shown source into one picture of this size. Per source gives each source its own picture at the source's aspect, with this long side. Changing this reconnects the headset."
+        help = "One shown source fills this picture. Each further source gets its own picture at this long side, so a third window is not squeezed into a slice. Per source always gives each source its own picture at the long side. Changing this reconnects the headset."
     ))]
     #[schema(flag = "stream-restart")]
     pub layout: DesktopStreamLayout,
