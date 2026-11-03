@@ -13,8 +13,9 @@
 //! opens a menu on the panel the eyes are looking at. Clicks stay on that menu, and a click on a
 //! different panel closes it.
 //! Duplicate Panel copies the open panel, including the desktop or window it is showing and
-//! whether it may roll. The last control chooses that picture from the desktops and the open
-//! windows.
+//! whether it may roll. The copy appears a little smaller and slightly in front of it, so both
+//! stay in about the same place and the original's edge shows around the copy. The last control
+//! chooses that picture from the desktops and the open windows.
 
 use balvr_common::{
     Pose, ViewParams,
@@ -61,8 +62,11 @@ const SOURCE_BUTTON: usize = 2;
 const MENU_BUTTONS: usize = 3;
 /// How many source rows the open dropdown draws at once.
 const DROPDOWN_ROWS: usize = 8;
-/// Space left between a panel and the copy placed to its right.
-const DUPLICATE_GAP_M: f32 = 0.08;
+/// A copy is this fraction of the original's size, so the original's edge shows around it.
+const DUPLICATE_SCALE: f32 = 0.85;
+/// A copy sits this fraction of the original's distance from the head in front of it. Scaling
+/// the step with distance keeps the copy looking smaller than the original even up close.
+const DUPLICATE_FORWARD_FRACTION: f32 = 0.04;
 /// How far each copy is drawn toward the viewer, per copy, so overlapping pictures do not flicker.
 const SURFACE_BIAS_M: f32 = 0.002;
 const BUTTON_W_M: f32 = 0.448;
@@ -607,14 +611,13 @@ impl DesktopPanel {
         let menu_id = self.menu_panel.unwrap_or(PANEL_ID);
         let source = self.panel_source(menu_id);
         let allow_rotation = self.panel_allows_rotation(menu_id);
+        let copy_width = (width * DUPLICATE_SCALE).max(MIN_WIDTH_M.min(width));
+        let forward = (self.head.position - pose.position).length() * DUPLICATE_FORWARD_FRACTION;
         self.copies.push(CopyPanel {
             id,
-            pose: Pose {
-                orientation: pose.orientation,
-                position: pose.position + pose.orientation * Vec3::X * (width + DUPLICATE_GAP_M),
-            },
-            width,
-            height,
+            pose: drawn_pose(pose, forward),
+            width: copy_width,
+            height: height * copy_width / width,
             source,
             allow_rotation,
         });
@@ -2129,17 +2132,28 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_panel_copies_the_picture_beside_it() {
+    fn duplicate_panel_puts_a_smaller_copy_just_in_front_of_it() {
         let mut panel = placed_panel();
         duplicate(&mut panel);
         assert!(!panel.menu_open());
         assert_eq!(panel.copies.len(), 1);
         assert_eq!(panel.panel_views().len(), 2);
-        let expected =
-            panel.pose.position + panel.pose.orientation * Vec3::X * (panel.width + DUPLICATE_GAP_M);
-        assert!((panel.copies[0].pose.position - expected).length() < 1e-3);
-        assert!((panel.copies[0].width - panel.width).abs() < 1e-4);
-        assert!((panel.copies[0].height - panel.height).abs() < 1e-4);
+        let copy = &panel.copies[0];
+        let normal = panel.pose.orientation * Vec3::Z;
+        let offset = copy.pose.position - panel.pose.position;
+        let forward = offset.dot(normal);
+        assert!(forward > 0.02 && forward < 0.1, "{forward}");
+        assert!((offset - normal * forward).length() < 1e-4, "stays centered on the original");
+        assert!(copy.pose.orientation.angle_between(panel.pose.orientation) < 1e-4);
+        assert!((copy.width - panel.width * DUPLICATE_SCALE).abs() < 1e-4);
+        assert!((copy.width / copy.height - panel.width / panel.height).abs() < 1e-4);
+
+        // The center now picks the copy, and the original's rim still shows around it.
+        let head = panel.head.position;
+        let center = aim_through(head, panel.pose.position);
+        assert_eq!(panel.raycast(center).unwrap().panel, copy.id);
+        let rim = panel.pose.position + panel.pose.orientation * Vec3::X * panel.width * 0.48;
+        assert_eq!(panel.raycast(aim_through(head, rim)).unwrap().panel, PANEL_ID);
     }
 
     /// Grab where the panel is, then turn the hand by `turn` and move it by `shift`, and wait
@@ -2195,6 +2209,8 @@ mod tests {
         duplicate(&mut panel);
         assert!(panel.copies[0].allow_rotation);
         panel.poll_pointer([None, None], [false, false], [false, false]);
+        // Move the copy off the original so the original's checkbox is not behind it.
+        panel.copies[0].pose.position += panel.pose.orientation * Vec3::X * panel.width * 1.2;
 
         panel.set_gaze(Some(aim_through(panel.head.position, panel.pose.position)));
         click_rotation_checkbox(&mut panel);
@@ -2261,6 +2277,9 @@ mod tests {
         let mut panel = placed_panel();
         duplicate(&mut panel);
         panel.poll_pointer([None, None], [false, false], [false, false]);
+        // The copy covers the original's middle, so look at the original's edge.
+        let rim = panel.pose.position + panel.pose.orientation * Vec3::X * panel.width * 0.48;
+        panel.set_gaze(Some(aim_through(panel.head.position, rim)));
         panel.toggle_menu();
         assert_eq!(panel.menu_panel, Some(PANEL_ID));
         let aim = aim_through(panel.head.position, panel.copies[0].pose.position);
