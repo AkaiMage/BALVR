@@ -6,6 +6,7 @@
 
 #include <d3d11.h>
 #include <dxgi.h>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -43,6 +44,10 @@ struct WindowCapture {
     bool dead = false;
     int32_t pool_width = 0;
     int32_t pool_height = 0;
+    uint64_t opened_ms = 0;
+    uint64_t last_frame_ms = 0;
+    uint64_t fast_interval_ms = 0;
+    uint32_t frame_count = 0;
     std::mutex mu;
 
     ~WindowCapture() {
@@ -83,6 +88,8 @@ struct WindowCapture {
 
 std::map<uint64_t, std::unique_ptr<WindowCapture>> g_windows;
 uint64_t g_epoch = 1;
+HWND g_foreground = nullptr;
+HWND g_previous_foreground = nullptr;
 WinrtDevice g_winrt_device{ nullptr };
 ID3D11Device* g_device_raw = nullptr;
 
@@ -219,12 +226,22 @@ void open_capture(WindowCapture& capture, ID3D11Device* device, HWND hwnd, uint6
     capture.pool_width = size.Width;
     capture.pool_height = size.Height;
     capture.dead = false;
+    capture.opened_ms = GetTickCount64();
     WindowCapture* self = &capture;
     capture.arrived = pool.FrameArrived([self](auto&& sender, auto&&) {
         try {
             auto frame = sender.TryGetNextFrame();
             std::lock_guard<std::mutex> lock(self->mu);
             if (!self->dead) {
+                uint64_t now = GetTickCount64();
+                if (self->last_frame_ms != 0) {
+                    uint64_t gap = now - self->last_frame_ms;
+                    if (gap > 0 && gap < 200) {
+                        self->fast_interval_ms = gap;
+                    }
+                }
+                self->last_frame_ms = now;
+                self->frame_count += 1;
                 self->frame = frame;
             }
         } catch (...) {
@@ -252,6 +269,8 @@ void window_capture_shutdown() {
 
 void window_capture_begin_frame() {
     g_epoch++;
+    g_previous_foreground = g_foreground;
+    g_foreground = GetForegroundWindow();
 }
 
 void window_capture_end_frame() {
@@ -294,6 +313,41 @@ ID3D11Texture2D* capture_window(ID3D11Device* device, ID3D11DeviceContext* conte
         g_windows.erase(found);
         return nullptr;
     }
+    bool restart = false;
+    {
+        std::lock_guard<std::mutex> lock(capture.mu);
+        uint64_t now = GetTickCount64();
+        static std::map<uint64_t, uint8_t> was_video;
+        if (capture.fast_interval_ms > 0 && capture.fast_interval_ms < 200) {
+            was_video[hwnd_value] = 1;
+        }
+        bool video = was_video[hwnd_value] != 0;
+        bool gained = g_foreground == hwnd && g_previous_foreground != hwnd;
+        // Focusing another window stops frames from a fullscreen video, and the old
+        // session does not resume when that window is focused again.
+        bool stalled = video && capture.last_frame_ms != 0 && now - capture.last_frame_ms > 350;
+        bool focus_returned = video && gained
+            && (capture.frame_count == 0 || now - capture.last_frame_ms > 200);
+        bool focused_and_silent = video && g_foreground == hwnd && capture.opened_ms != 0
+            && now - capture.opened_ms > 400
+            && (capture.last_frame_ms == 0 || now - capture.last_frame_ms > 400);
+        restart = stalled || focus_returned || focused_and_silent;
+    }
+    if (restart) {
+        static std::map<uint64_t, uint64_t> restarted_at;
+        uint64_t now = GetTickCount64();
+        auto at = restarted_at.find(hwnd_value);
+        if (at == restarted_at.end() || now - at->second > 800) {
+            restarted_at[hwnd_value] = now;
+            g_windows.erase(hwnd_value);
+            fprintf(
+                stderr,
+                "BALVR desktop: window %llu capture stalled, restarting\n",
+                static_cast<unsigned long long>(hwnd_value)
+            );
+            return capture_window(device, context, hwnd_value);
+        }
+    }
 
     CaptureFrame frame{ nullptr };
     bool dead = false;
@@ -314,13 +368,24 @@ ID3D11Texture2D* capture_window(ID3D11Device* device, ID3D11DeviceContext* conte
             return capture.copy;
         }
         auto size = frame.ContentSize();
-        if (size.Width > 0 && size.Height > 0
-            && (size.Width != capture.pool_width || size.Height != capture.pool_height)) {
-            capture.pool.Recreate(
-                winrt_device(device), PixelFormat::B8G8R8A8UIntNormalized, 2, size
-            );
-            capture.pool_width = size.Width;
-            capture.pool_height = size.Height;
+        // Recreate leaves FrameArrived silent on some drivers, so a fullscreen video
+        // freezes on the last windowed frame. A new session picks up the new size.
+        if (size.Width > 16 && size.Height > 16
+            && (std::abs(size.Width - capture.pool_width) > 16
+                || std::abs(size.Height - capture.pool_height) > 16)) {
+            static std::map<uint64_t, uint64_t> restarted_at;
+            uint64_t now = GetTickCount64();
+            auto at = restarted_at.find(hwnd_value);
+            if (at == restarted_at.end() || now - at->second > 1000) {
+                restarted_at[hwnd_value] = now;
+                g_windows.erase(hwnd_value);
+                fprintf(
+                    stderr,
+                    "BALVR desktop: window %llu capture size changed, restarting\n",
+                    static_cast<unsigned long long>(hwnd_value)
+                );
+                return capture_window(device, context, hwnd_value);
+            }
         }
     } catch (winrt::hresult_error const& error) {
         log_once(hwnd_value, "frame copy failed", static_cast<int32_t>(error.code()));

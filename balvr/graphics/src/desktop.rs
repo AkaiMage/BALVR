@@ -542,11 +542,11 @@ impl PanelGeometry {
             gl.disable(gl::SCISSOR_TEST);
             gl.disable(gl::BLEND);
             gl.disable(gl::CULL_FACE);
+            gl.color_mask(true, true, true, true);
             gl.enable(gl::DEPTH_TEST);
             gl.depth_func(gl::LESS);
             gl.depth_mask(true);
             gl.clear_color(0.0, 0.0, 0.0, 0.0);
-            gl.clear_depth_f32(1.0);
             gl.clear(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT);
             if panels.is_empty() {
                 gl.bind_framebuffer(gl::FRAMEBUFFER, None);

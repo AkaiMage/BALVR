@@ -472,9 +472,18 @@ pub fn run() {
             }
             ServerCoreEvent::DesktopCursor(cursor) => mouse.track(&sources.lock(), cursor),
             ServerCoreEvent::DesktopSelect(select) => {
-                sources.lock().selected.insert(select.panel, select.source);
-                if let StreamSourceId::Window(hwnd) = select.source {
-                    focus_window(hwnd);
+                let changed = {
+                    let mut sources = sources.lock();
+                    let changed = sources.selected.get(&select.panel) != Some(&select.source);
+                    sources.selected.insert(select.panel, select.source);
+                    changed
+                };
+                // A catalog refresh repeats the same choice. Focusing then makes the real
+                // windows fight for the foreground.
+                if changed {
+                    if let StreamSourceId::Window(hwnd) = select.source {
+                        focus_window(hwnd);
+                    }
                 }
             }
             ServerCoreEvent::ShutdownPending => {

@@ -1,9 +1,8 @@
-//! A desktop session: panels drawn as geometry into an eye buffer, so a cross shows the nearer
+//! A desktop session: panels drawn as geometry into the eye view, so a cross shows the nearer
 //! surface, and a transparent projection layer on top with the panel menus and controller rays.
 //!
-//! The Pico compositor samples an OpenXR quad in the distortion pass, one `texture()` of the
-//! stream image at the final display pixel. This pass samples the same way, at source-texel
-//! scale, before that distortion filter runs.
+//! The eye view is the same pose and field the ray overlay uses. A tighter frustum is an opaque
+//! card on Pico, which hides passthrough. Empty pixels stay alpha 0.
 
 use crate::{
     desktop_panel::{DesktopPanel, MenuFrame, PanelPicture},
@@ -24,14 +23,10 @@ use balvr_common::{
 };
 use balvr_graphics::{
     DesktopOverlayRenderer, DesktopOverlayView, DesktopPictureBlitter, DesktopPictureTarget,
-    GraphicsContext, MenuQuad, PanelGeometry, PanelLayerFrame, PanelSurface, panel_layer_frame,
-    view_params_for_panel,
+    GraphicsContext, MenuQuad, PanelGeometry, PanelSurface, view_params_for_panel,
 };
 use balvr_packets::{DesktopStreamConfig, DesktopStreams};
-use balvr_session::{
-    ClientsidePostProcessingConfig, ClientsidePostProcessingSharpeningMode,
-    ClientsidePostProcessingSuperSamplingMode, CodecType, MediacodecProperty,
-};
+use balvr_session::{CodecType, MediacodecProperty};
 use balvr_system_info::Platform;
 use openxr as xr;
 use std::{
@@ -544,26 +539,24 @@ impl DesktopStreamContext {
         let panels = if surfaces.is_empty() {
             None
         } else {
-            let frames = self.draw_panel_eyes(&views, &surfaces)?;
+            self.draw_panel_eyes(&views, &surfaces)?;
+            // Same pose, field, and flags as the ray overlay. A tighter field, or a composition
+            // settings chain, is an opaque card on Pico and hides passthrough.
             Some(ProjectionLayerBuilder::new(
                 &self.stage_reference_space,
                 [0, 1].map(|eye| {
-                    let frame = &frames[eye];
                     xr::CompositionLayerProjectionView::new()
-                        .pose(crate::to_xr_pose(frame.view.pose))
-                        .fov(crate::to_xr_fov(frame.view.fov))
+                        .pose(views[eye].pose)
+                        .fov(views[eye].fov)
                         .sub_image(
                             xr::SwapchainSubImage::new()
                                 .swapchain(&self.panel_swapchains[eye])
                                 .image_array_index(0)
                                 .image_rect(xr::Rect2Di {
-                                    offset: xr::Offset2Di {
-                                        x: frame.origin.x as _,
-                                        y: frame.origin.y as _,
-                                    },
+                                    offset: xr::Offset2Di { x: 0, y: 0 },
                                     extent: xr::Extent2Di {
-                                        width: frame.size.x as _,
-                                        height: frame.size.y as _,
+                                        width: self.panel_resolution.x as _,
+                                        height: self.panel_resolution.y as _,
                                     },
                                 }),
                         )
@@ -571,14 +564,7 @@ impl DesktopStreamContext {
                 Some(ProjectionLayerAlphaConfig {
                     premultiplied: false,
                 }),
-                self.xr_session
-                    .instance()
-                    .exts()
-                    .fb_composition_layer_settings
-                    .map(|_| ClientsidePostProcessingConfig {
-                        super_sampling: ClientsidePostProcessingSuperSamplingMode::Quality,
-                        sharpening: ClientsidePostProcessingSharpeningMode::Quality,
-                    }),
+                None,
             ))
         };
         let quads = if let Some(placement) = menu_placement {
@@ -622,12 +608,8 @@ impl DesktopStreamContext {
         })
     }
 
-    /// Draws the panels into both eye buffers. The caller submits those images as a projection.
-    fn draw_panel_eyes(
-        &mut self,
-        views: &[xr::View],
-        surfaces: &[PanelSurface],
-    ) -> xr::Result<[PanelLayerFrame; 2]> {
+    /// Draws the panels into both eye buffers at the located view. Empty pixels stay alpha 0.
+    fn draw_panel_eyes(&mut self, views: &[xr::View], surfaces: &[PanelSurface]) -> xr::Result<()> {
         let left = graphics::acquire_swapchain_image(&mut self.panel_swapchains[0])?;
         let right = match graphics::acquire_swapchain_image(&mut self.panel_swapchains[1]) {
             Ok(index) => index,
@@ -636,30 +618,22 @@ impl DesktopStreamContext {
                 return Err(error);
             }
         };
-        let mut frames = std::array::from_fn(|eye| {
+        for (eye, index) in [left, right].into_iter().enumerate() {
             let eye_view = ViewParams {
                 pose: crate::from_xr_pose(views[eye].pose),
                 fov: crate::from_xr_fov(views[eye].fov),
             };
-            panel_layer_frame(&eye_view, surfaces, self.panel_resolution).unwrap_or(PanelLayerFrame {
-                view: eye_view,
-                origin: UVec2::ZERO,
-                size: self.panel_resolution,
-            })
-        });
-        for (eye, index) in [left, right].into_iter().enumerate() {
-            let frame = &mut frames[eye];
             self.panel_geometry.draw(
                 self.panel_images[eye][index as usize],
                 self.panel_resolution,
-                frame.size,
-                &frame.view,
+                self.panel_resolution,
+                &eye_view,
                 surfaces,
             );
         }
         self.panel_swapchains[0].release_image()?;
         self.panel_swapchains[1].release_image()?;
-        Ok(frames)
+        Ok(())
     }
 
     fn paint_menu(&mut self, menu: &[MenuQuad], frame: &MenuFrame) -> Option<MenuPlacement> {

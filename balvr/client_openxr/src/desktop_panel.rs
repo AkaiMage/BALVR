@@ -284,12 +284,17 @@ impl DesktopPanel {
             .collect()
     }
 
-    /// What the PC can capture and which streams carry which sources. A changed catalog sends
-    /// every panel's choice again and moves panels off sources that are gone.
+    /// What the PC can capture and which streams carry which sources. The first catalog tells
+    /// the streamer each panel's choice. A later catalog only updates names and sizes, and
+    /// sends a choice again when that source is gone. Re-sending every refresh was focusing
+    /// each streamed window in turn on the real monitor.
     pub fn set_streams(&mut self, streams: DesktopStreams) {
         self.streams = streams.streams;
-        if streams.sources.is_empty() || (self.catalog_received && streams.sources == self.sources)
-        {
+        if streams.sources.is_empty() {
+            return;
+        }
+        let first = !self.catalog_received;
+        if self.catalog_received && streams.sources == self.sources {
             return;
         }
         self.catalog_received = true;
@@ -298,6 +303,8 @@ impl DesktopPanel {
         let fallback = self.sources[0].id;
         if !known.contains(&self.source) {
             self.source = fallback;
+            self.note_source(PANEL_ID);
+        } else if first {
             self.note_source(PANEL_ID);
         }
         let copy_ids: Vec<(u64, StreamSourceId)> = self
@@ -309,16 +316,16 @@ impl DesktopPanel {
             if !known.contains(&source) {
                 self.set_panel_source(id, fallback);
                 self.note_source(id);
+            } else if first {
+                self.note_source(id);
             }
         }
         let max_scroll = self.sources.len().saturating_sub(DROPDOWN_ROWS);
         self.dropdown_scroll = self.dropdown_scroll.min(max_scroll);
         self.apply_source_aspect(PANEL_ID);
-        self.note_source(PANEL_ID);
         let ids: Vec<u64> = self.copies.iter().map(|copy| copy.id).collect();
         for id in ids {
             self.apply_source_aspect(id);
-            self.note_source(id);
         }
     }
 
@@ -2588,16 +2595,13 @@ mod tests {
         assert_eq!(panel.copies[0].source, window);
         assert_picture_sources(&mut panel, &[(desktop, 16.0 / 9.0), (window, 0.8)]);
 
-        // Catalog ordering and titles may change without changing either selection.
+        // A title, size, or order change must not re-select. That echo was focusing each window.
         let mut refreshed = switching_catalog();
         refreshed.sources.reverse();
         refreshed.sources[0].name = "Discord - another channel".into();
         refreshed.sources[0].width = 1200;
         panel.set_streams(refreshed);
-        let selections = panel.take_selections();
-        assert_eq!(selections.len(), 2);
-        assert!(selections.contains(&DesktopSelect { panel: PANEL_ID, source: desktop }));
-        assert!(selections.contains(&DesktopSelect { panel: copy, source: window }));
+        assert!(panel.take_selections().is_empty());
         assert_eq!(panel.source, desktop);
         assert_eq!(panel.copies[0].source, window);
         assert_picture_sources(&mut panel, &[(desktop, 16.0 / 9.0), (window, 1.2)]);
