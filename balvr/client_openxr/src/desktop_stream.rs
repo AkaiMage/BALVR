@@ -41,14 +41,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// One desktop stream's swapchain, at the stream's picture size.
+/// One desktop stream's picture, at the stream's picture size.
 struct StreamPicture {
     size: UVec2,
-    swapchain: xr::Swapchain<xr::OpenGlEs>,
     target: DesktopPictureTarget,
-    /// An image holding a picture has been released, so the eye pass can sample it.
+    /// A decoded picture has been copied in, so the eye pass can sample it.
     ready: bool,
-    last_image: Option<usize>,
 }
 
 
@@ -392,51 +390,30 @@ impl DesktopStreamContext {
             if self.pictures.contains_key(&stream) || size.x == 0 || size.y == 0 {
                 continue;
             }
-            match self.create_picture(size) {
-                Ok(picture) => {
-                    info!("Desktop stream {stream} is {}x{}", size.x, size.y);
-                    self.pictures.insert(stream, picture);
-                }
-                Err(error) => {
-                    error!("Failed to create the swapchain of desktop stream {stream}: {error}")
-                }
-            }
+            info!("Desktop stream {stream} is {}x{}", size.x, size.y);
+            let picture = self.create_picture(size);
+            self.pictures.insert(stream, picture);
         }
 
         self.panel.lock().set_streams(streams);
     }
 
-    fn create_picture(&self, size: UVec2) -> Result<StreamPicture> {
+    fn create_picture(&self, size: UVec2) -> StreamPicture {
         let mip_count = if self.antialiasing {
             size.max_element().ilog2() + 1
         } else {
             1
         };
-        let swapchain = graphics::create_quad_swapchain(
-            &self.xr_session,
-            &self.gfx_context,
+        StreamPicture {
             size,
-            self.format,
-            mip_count,
-        )
-        .map_err(|error| anyhow!("{error:?}"))?;
-        let images = swapchain
-            .enumerate_images()
-            .map_err(|error| anyhow!("{error:?}"))?;
-        let target = DesktopPictureTarget::new(
-            Rc::clone(&self.gfx_context),
-            &images,
-            size,
-            mip_count > 1,
-        );
-
-        Ok(StreamPicture {
-            size,
-            swapchain,
-            target,
+            target: DesktopPictureTarget::new(
+                Rc::clone(&self.gfx_context),
+                size,
+                self.format,
+                mip_count,
+            ),
             ready: false,
-            last_image: None,
-        })
+        }
     }
 
     /// Starts a decoder for `stream`, unless one with the same parameters is running.
@@ -481,14 +458,11 @@ impl DesktopStreamContext {
             let Some((_, buffer)) = source.get_frame() else {
                 continue;
             };
-            let index = graphics::acquire_swapchain_image(&mut picture.swapchain)?;
             // Safety: `buffer` is the decoder's AHardwareBuffer, valid until its next frame, and
-            // the stream's picture is the swapchain's size.
+            // the stream's picture is the texture's size.
             self.gpu_timer.begin(TIMED_COPY_PASS);
-            unsafe { self.blitter.blit(buffer, &picture.target, index as usize) };
+            unsafe { self.blitter.blit(buffer, &picture.target) };
             self.gpu_timer.end(TIMED_COPY_PASS);
-            picture.swapchain.release_image()?;
-            picture.last_image = Some(index as usize);
             picture.ready = true;
         }
 
@@ -504,7 +478,7 @@ impl DesktopStreamContext {
         };
 
 
-        let (pictures, menu, pointers, labels, menu_frame) = {
+        let (pictures, menu, pointers, labels, menu_frame, gaze) = {
             let panel = self.panel.lock();
             (
                 panel.panel_pictures(),
@@ -512,6 +486,7 @@ impl DesktopStreamContext {
                 panel.aim_markers().into_iter().flatten().collect::<Vec<_>>(),
                 panel.menu_labels(),
                 panel.menu_frame(),
+                panel.gaze_target(),
             )
         };
 
@@ -566,7 +541,7 @@ impl DesktopStreamContext {
         };
 
         self.gpu_timer.end_frame();
-        let surfaces = pictures
+        let mut surfaces = pictures
             .iter()
             .filter_map(|picture| {
                 self.pictures
@@ -574,14 +549,19 @@ impl DesktopStreamContext {
                     .and_then(|stream| panel_surface(picture, stream))
             })
             .collect::<Vec<_>>();
-        // Pico rejects a frame whose only layer is passthrough ("passthrough layer count is
-        // illegal") and shows black. With nothing else to submit, the panel layer goes out
-        // cleared, even with no panel or ray in it.
-        let other_layer = overlay.is_some() || menu_placement.is_some();
-        let panels = if surfaces.is_empty() && panel_pointers.is_empty() && other_layer {
+        // Nearest first, so a panel behind one already drawn fails the depth test before its
+        // fragment shader runs. Copies stack in front of their original and come later in the
+        // list; drawn in list order, every layer of the stack was shaded and sharpened.
+        let head = (crate::from_xr_pose(views[0].pose).position
+            + crate::from_xr_pose(views[1].pose).position)
+            / 2.0;
+        surfaces.sort_by(|a, b| {
+            a.center.distance_squared(head).total_cmp(&b.center.distance_squared(head))
+        });
+        let panels = if surfaces.is_empty() && panel_pointers.is_empty() {
             None
         } else {
-            self.draw_panel_eyes(&views, &surfaces, panel_pointers)?;
+            self.draw_panel_eyes(&views, gaze, &surfaces, panel_pointers)?;
             // Same pose, field, and flags as the ray overlay. A tighter field, or a composition
             // settings chain, is an opaque card on Pico and hides passthrough.
             Some(ProjectionLayerBuilder::new(
@@ -651,10 +631,11 @@ impl DesktopStreamContext {
     }
 
     /// Draws the panels, and `pointers` over them, into both eye buffers at the located view.
-    /// Empty pixels stay alpha 0.
+    /// Empty pixels stay alpha 0. Sharpening applies around `gaze`.
     fn draw_panel_eyes(
         &mut self,
         views: &[xr::View],
+        gaze: Vec3,
         surfaces: &[PanelSurface],
         pointers: &[PointerRay],
     ) -> xr::Result<()> {
@@ -678,6 +659,7 @@ impl DesktopStreamContext {
                 self.panel_resolution,
                 self.panel_resolution,
                 &eye_view,
+                gaze,
                 surfaces,
                 pointers,
             );
@@ -747,6 +729,10 @@ impl DesktopStreamContext {
         let textures = images.iter().map(|image| *image as u32).collect::<Vec<_>>();
         self.overlay.set_menu_swapchain(&textures, size);
         info!("Desktop menu is {}x{}", size.x, size.y);
+        // Destroying a swapchain deletes its GL textures in whatever context is current, and
+        // acquiring an image leaves the runtime's own context current. Without ours current, every
+        // menu swapchain replaced here stayed allocated: about 1.5 GB after two dozen menu sizes.
+        self.gfx_context.make_current();
         self.menu_layer = Some(MenuLayer { size, swapchain });
         Ok(())
     }
@@ -787,6 +773,9 @@ impl Drop for DesktopStreamContext {
     fn drop(&mut self) {
         self.stop_input_thread();
         self.sinks.lock().clear();
+        // The swapchains drop after this, and their GL textures go with whichever context is
+        // current (see ensure_menu_layer).
+        self.gfx_context.make_current();
     }
 }
 
@@ -809,15 +798,18 @@ fn menu_texture_size(width_m: f32, height_m: f32, button_h: f32) -> UVec2 {
 
 /// A panel rectangle the eye pass draws from the stream texture last copied into `stream`.
 fn panel_surface(picture: &PanelPicture, stream: &StreamPicture) -> Option<PanelSurface> {
-    let index = stream.last_image?;
+    if !stream.ready {
+        return None;
+    }
     let orientation = picture.pose.orientation.normalize();
     Some(PanelSurface {
-        texture: stream.target.gl_texture(index),
+        texture: stream.target.gl_texture(),
         uv: picture.uv,
         center: picture.pose.position,
         right: orientation * Vec3::X * (picture.width_m * 0.5),
         up: orientation * Vec3::Y * (picture.height_m * 0.5),
         mipmapped: stream.target.mipmapped(),
+        color: picture.color,
     })
 }
 

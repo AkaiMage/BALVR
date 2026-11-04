@@ -44,9 +44,16 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use stream::StreamContext;
+
+/// How long a stream that wants passthrough waits before asking again after a failed creation.
+const PASSTHROUGH_RETRY: Duration = Duration::from_secs(1);
+/// A gap this long between frames can make Pico tear its passthrough down.
+const PASSTHROUGH_STALL: Duration = Duration::from_millis(500);
+/// Frames to wait after a stall before creating the passthrough layer again.
+const PASSTHROUGH_RECREATE_FRAMES: u32 = 3;
 
 fn from_xr_vec3(v: xr::Vector3f) -> Vec3 {
     Vec3::new(v.x, v.y, v.z)
@@ -413,7 +420,6 @@ pub fn entry_point() {
     selected_exts.fb_foveation_configuration = true;
     selected_exts.fb_passthrough = true;
     selected_exts.fb_swapchain_update_state = true;
-    selected_exts.fb_swapchain_update_state_opengl_es = true;
     selected_exts.htc_facial_tracking = true;
     selected_exts.htc_passthrough = true;
     selected_exts.htc_vive_focus3_controller_interaction = true;
@@ -667,6 +673,9 @@ pub fn entry_point() {
             let mut session_running = false;
             let mut stream_context = None::<ActiveStream>;
             let mut passthrough_layer = None;
+            let mut passthrough_retry_at = None::<Instant>;
+            let mut last_frame_began = None::<Instant>;
+            let mut passthrough_recreate_in = None::<u32>;
             // Applied once the session is running. Creating swapchains while the
             // session is stopped fails, and a config that arrives before the stream
             // exists used to be dropped, leaving the stream cleared to black.
@@ -730,7 +739,7 @@ pub fn entry_point() {
                                     Ok(_) => {
                                         core_context.resume();
                                         passthrough_layer =
-                                            PassthroughLayer::new(&xr_session, platform).ok();
+                                            create_passthrough_layer(&xr_session, platform);
                                         session_running = true;
                                     }
                                     Err(error) => {
@@ -797,9 +806,22 @@ pub fn entry_point() {
                                 event.sub_domain(),
                             );
                         }
-                        xr::Event::InteractionProfileChanged(_)
-                        | xr::Event::PassthroughStateChangedFB(_) => {
+                        xr::Event::InteractionProfileChanged(_) => {
                             // todo
+                        }
+                        xr::Event::PassthroughStateChangedFB(event) => {
+                            let flags = event.flags();
+                            warn!("Passthrough state changed: {flags:?}");
+                            // The runtime tore its passthrough down, so the layer kept here would
+                            // be submitted dead and Pico shows black around the panels.
+                            if flags.contains(xr::PassthroughStateChangedFlagsFB::REINIT_REQUIRED)
+                                || flags.contains(xr::PassthroughStateChangedFlagsFB::RESTORED_ERROR)
+                            {
+                                if passthrough_layer.take().is_some() {
+                                    passthrough_layer =
+                                        create_passthrough_layer(&xr_session, platform);
+                                }
+                            }
                         }
                         xr::Event::UserPresenceChangedEXT(event) => {
                             debug!("user present: {:?}", event.is_user_present());
@@ -843,7 +865,7 @@ pub fn entry_point() {
                             pending_desktop_decoder_configs.clear();
                             if passthrough_layer.is_none() {
                                 passthrough_layer =
-                                    PassthroughLayer::new(&xr_session, platform).ok();
+                                    create_passthrough_layer(&xr_session, platform);
                             }
 
                             interaction_context
@@ -1009,6 +1031,17 @@ pub fn entry_point() {
                     continue;
                 }
 
+                // A stream that wants passthrough and has none asks again: the runtime can refuse
+                // a new one right after it tore the last one down.
+                if passthrough_layer.is_none()
+                    && PassthroughLayer::supported(&xr_session)
+                    && stream_context.as_ref().is_some_and(ActiveStream::wants_passthrough_layer)
+                    && passthrough_retry_at.is_none_or(|at| Instant::now() >= at)
+                {
+                    passthrough_retry_at = Some(Instant::now() + PASSTHROUGH_RETRY);
+                    passthrough_layer = create_passthrough_layer(&xr_session, platform);
+                }
+
                 let frame_state = match xr_frame_waiter.wait() {
                     Ok(state) => state,
                     Err(error) => {
@@ -1048,11 +1081,42 @@ pub fn entry_point() {
                     continue;
                 }
 
+                // Pico tears its passthrough down when no frame reaches it for about a second, as
+                // can happen while a stream starts. It sends no event, and the layer kept here is
+                // then submitted dead, black around the panels. A few frames after such a stall,
+                // once the runtime is done, the layer is created again.
+                let frame_began = Instant::now();
+                if let Some(last) = last_frame_began
+                    && frame_began - last > PASSTHROUGH_STALL
+                    && passthrough_layer.is_some()
+                {
+                    warn!(
+                        "No frame for {} ms; recreating the passthrough layer",
+                        (frame_began - last).as_millis()
+                    );
+                    passthrough_recreate_in = Some(PASSTHROUGH_RECREATE_FRAMES);
+                }
+                last_frame_began = Some(frame_began);
+                match passthrough_recreate_in {
+                    Some(0) => {
+                        passthrough_recreate_in = None;
+                        // The old one goes first: the runtime keeps one passthrough at a time.
+                        drop(passthrough_layer.take());
+                        passthrough_layer = create_passthrough_layer(&xr_session, platform);
+                    }
+                    Some(frames) => passthrough_recreate_in = Some(frames - 1),
+                    None => {}
+                }
+
+                // Even a frame that renders nothing carries the passthrough layer, so no frame
+                // reaches Pico without it.
+                let passthrough_only: Vec<&xr::CompositionLayerBase<xr::OpenGlEs>> =
+                    passthrough_layer.iter().map(|layer| &**layer).collect();
                 if !frame_state.should_render {
                     if let Err(error) = xr_frame_stream.end(
                         frame_state.predicted_display_time,
                         xr::EnvironmentBlendMode::OPAQUE,
-                        &[],
+                        &passthrough_only,
                     ) {
                         error!("End frame failed while the runtime is not rendering: {error}");
                     }
@@ -1119,7 +1183,7 @@ pub fn entry_point() {
                         if let Err(error) = xr_frame_stream.end(
                             frame_state.predicted_display_time,
                             xr::EnvironmentBlendMode::OPAQUE,
-                            &[],
+                            &passthrough_only,
                         ) {
                             error!("End frame failed after a render error: {error}");
                         }
@@ -1179,10 +1243,19 @@ fn sync_passthrough_layer<'a>(
     passthrough_layer: &mut Option<PassthroughLayer<'a>>,
 ) {
     if want_layer && passthrough_layer.is_none() {
-        *passthrough_layer = PassthroughLayer::new(xr_session, platform).ok();
+        *passthrough_layer = create_passthrough_layer(xr_session, platform);
     } else if !want_layer {
         *passthrough_layer = None;
     }
+}
+
+fn create_passthrough_layer<'a>(
+    xr_session: &'a xr::Session<xr::OpenGlEs>,
+    platform: Platform,
+) -> Option<PassthroughLayer<'a>> {
+    PassthroughLayer::new(xr_session, platform)
+        .inspect_err(|error| error!("Passthrough layer could not be created: {error:#}"))
+        .ok()
 }
 
 fn apply_capture_actions<'a>(

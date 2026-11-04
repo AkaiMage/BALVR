@@ -202,59 +202,58 @@ impl Drop for GpuPassTimer {
     }
 }
 
-/// The GL textures of one stream's swapchain, each with a framebuffer to copy pictures into.
+/// One stream's picture: a texture the panel pass samples, with a framebuffer to copy decoded
+/// pictures into. Only this client reads it, so it is one texture rather than an OpenXR
+/// swapchain of several. GL orders the copy after the last frame's reads.
 pub struct DesktopPictureTarget {
     context: Rc<GraphicsContext>,
-    textures: Vec<gl::Texture>,
-    framebuffers: Vec<gl::Framebuffer>,
+    texture: gl::Texture,
+    framebuffer: gl::Framebuffer,
     size: UVec2,
-    /// The textures have a full mip chain, rebuilt after every copy.
+    /// The texture has a full mip chain, rebuilt after every copy.
     mipmapped: bool,
 }
 
 impl DesktopPictureTarget {
-    /// `textures` are the swapchain's GL images, `size` pixels with level 0 the picture.
-    pub fn new(
-        context: Rc<GraphicsContext>,
-        textures: &[u32],
-        size: UVec2,
-        mipmapped: bool,
-    ) -> Self {
+    /// A `size` texture of GL internal `format`, with `mip_levels` levels.
+    pub fn new(context: Rc<GraphicsContext>, size: UVec2, format: u32, mip_levels: u32) -> Self {
         let gl = &context.gl_context;
         context.make_current();
 
-        let textures = textures
-            .iter()
-            .map(|&texture| gl::NativeTexture(NonZeroU32::new(texture).unwrap()))
-            .collect::<Vec<_>>();
-        let framebuffers = textures
-            .iter()
-            .map(|&texture| unsafe {
-                let framebuffer = ck!(gl.create_framebuffer().unwrap());
-                ck!(gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, Some(framebuffer)));
-                ck!(gl.framebuffer_texture_2d(
-                    gl::DRAW_FRAMEBUFFER,
-                    gl::COLOR_ATTACHMENT0,
-                    gl::TEXTURE_2D,
-                    Some(texture),
-                    0,
-                ));
-                framebuffer
-            })
-            .collect();
-        unsafe { ck!(gl.bind_framebuffer(gl::FRAMEBUFFER, None)) };
+        unsafe {
+            let texture = ck!(gl.create_texture().unwrap());
+            ck!(gl.bind_texture(gl::TEXTURE_2D, Some(texture)));
+            ck!(gl.tex_storage_2d(
+                gl::TEXTURE_2D,
+                mip_levels.max(1) as i32,
+                format,
+                size.x as i32,
+                size.y as i32,
+            ));
+            ck!(gl.bind_texture(gl::TEXTURE_2D, None));
+            let framebuffer = ck!(gl.create_framebuffer().unwrap());
+            ck!(gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, Some(framebuffer)));
+            ck!(gl.framebuffer_texture_2d(
+                gl::DRAW_FRAMEBUFFER,
+                gl::COLOR_ATTACHMENT0,
+                gl::TEXTURE_2D,
+                Some(texture),
+                0,
+            ));
+            ck!(gl.bind_framebuffer(gl::FRAMEBUFFER, None));
 
-        Self {
-            context,
-            textures,
-            framebuffers,
-            size,
-            mipmapped,
+            Self {
+                context,
+                texture,
+                framebuffer,
+                size,
+                mipmapped: mip_levels > 1,
+            }
         }
     }
 
-    pub fn gl_texture(&self, index: usize) -> u32 {
-        self.textures[index].0.get()
+    pub fn gl_texture(&self) -> u32 {
+        self.texture.0.get()
     }
 
     pub fn mipmapped(&self) -> bool {
@@ -268,15 +267,14 @@ impl Drop for DesktopPictureTarget {
         self.context.make_current();
 
         unsafe {
-            for framebuffer in &self.framebuffers {
-                ck!(gl.delete_framebuffer(*framebuffer));
-            }
+            ck!(gl.delete_framebuffer(self.framebuffer));
+            ck!(gl.delete_texture(self.texture));
         }
     }
 }
 
-/// Copies decoded desktop pictures into swapchain images, upright for OpenXR, converted like the
-/// VR stream's staging and stream passes so the colors match.
+/// Copies decoded desktop pictures into stream textures, upright, converted like the VR stream's
+/// staging and stream passes so the colors match.
 pub struct DesktopPictureBlitter {
     context: Rc<GraphicsContext>,
     program: gl::Program,
@@ -326,11 +324,11 @@ impl DesktopPictureBlitter {
         }
     }
 
-    /// Copies `buffer` into image `index` of `target` and rebuilds that image's mip chain.
+    /// Copies `buffer` into `target` and rebuilds its mip chain.
     ///
     /// # Safety
     /// `buffer` must be a decoded AHardwareBuffer holding a picture of `target`'s size.
-    pub unsafe fn blit(&self, buffer: *mut c_void, target: &DesktopPictureTarget, index: usize) {
+    pub unsafe fn blit(&self, buffer: *mut c_void, target: &DesktopPictureTarget) {
         let gl = &self.context.gl_context;
         self.context.make_current();
 
@@ -343,7 +341,7 @@ impl DesktopPictureBlitter {
                     ck!(gl.use_program(Some(self.program)));
                     ck!(gl.bind_framebuffer(
                         gl::DRAW_FRAMEBUFFER,
-                        Some(target.framebuffers[index])
+                        Some(target.framebuffer)
                     ));
                     ck!(gl.viewport(0, 0, size.x, size.y));
                     ck!(gl.disable(gl::SCISSOR_TEST));
@@ -363,7 +361,7 @@ impl DesktopPictureBlitter {
 
             if target.mipmapped {
                 ck!(gl.active_texture(gl::TEXTURE0));
-                ck!(gl.bind_texture(gl::TEXTURE_2D, Some(target.textures[index])));
+                ck!(gl.bind_texture(gl::TEXTURE_2D, Some(target.texture)));
                 ck!(gl.generate_mipmap(gl::TEXTURE_2D));
                 ck!(gl.bind_texture(gl::TEXTURE_2D, None));
             }
@@ -544,6 +542,58 @@ pub fn eye_view_projection(eye: &ViewParams) -> Mat4 {
     proj * view
 }
 
+/// Sharpening runs at full strength within this angle of the gaze and fades out by
+/// `SHARPEN_OUTER_DEG`. Outside it a sharpened panel costs no extra texture reads.
+const SHARPEN_INNER_DEG: f32 = 8.0;
+const SHARPEN_OUTER_DEG: f32 = 12.0;
+
+/// Where sharpening applies in an eye buffer of `viewport` pixels: the gaze `target` in window
+/// coordinates (`gl_FragCoord`), then the full-strength and the zero radius in pixels. All zero
+/// when the target is behind the eye, which turns sharpening off.
+pub fn sharpen_fovea(eye: &ViewParams, target: Vec3, viewport: UVec2) -> [f32; 4] {
+    let clip = eye_view_projection(eye) * target.extend(1.0);
+    if clip.w <= 1e-4 {
+        return [0.0; 4];
+    }
+    let ndc = clip.truncate() / clip.w;
+    let size = viewport.as_vec2();
+    // Pixels per unit of tangent across the view, the same scale the projection uses.
+    let focal = size.x / (eye.fov.right.tan() - eye.fov.left.tan());
+    [
+        (ndc.x * 0.5 + 0.5) * size.x,
+        (ndc.y * 0.5 + 0.5) * size.y,
+        SHARPEN_INNER_DEG.to_radians().tan() * focal,
+        SHARPEN_OUTER_DEG.to_radians().tan() * focal,
+    ]
+}
+
+/// Per-panel picture correction. `PanelColor::default()` leaves the picture as decoded.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PanelColor {
+    /// Added to every channel in display (sRGB) space. 0 leaves it.
+    pub brightness: f32,
+    /// Scales the distance from mid-grey in display space. 1 leaves it.
+    pub contrast: f32,
+    /// 0 is greyscale, 1 leaves it, above 1 is stronger color.
+    pub saturation: f32,
+    /// Above 1 brightens the mid-tones, below 1 darkens them. Black and white stay.
+    pub gamma: f32,
+    /// Unsharp-mask strength over one display pixel. 0 is off and skips its texture reads.
+    pub sharpening: f32,
+}
+
+impl Default for PanelColor {
+    fn default() -> Self {
+        Self {
+            brightness: 0.0,
+            contrast: 1.0,
+            saturation: 1.0,
+            gamma: 1.0,
+            sharpening: 0.0,
+        }
+    }
+}
+
 /// One panel rectangle sampled from a stream texture.
 pub struct PanelSurface {
     pub texture: u32,
@@ -552,6 +602,7 @@ pub struct PanelSurface {
     pub right: Vec3,
     pub up: Vec3,
     pub mipmapped: bool,
+    pub color: PanelColor,
 }
 
 /// Draws panel rectangles into an eye swapchain with a depth buffer, so a diagonal cross shows
@@ -565,6 +616,11 @@ pub struct PanelGeometry {
     right_edge: gl::UniformLocation,
     up_edge: gl::UniformLocation,
     uv_rect: gl::UniformLocation,
+    /// Brightness, contrast, saturation, gamma: `PanelColor` without sharpening.
+    tone: gl::UniformLocation,
+    sharpening: gl::UniformLocation,
+    /// `sharpen_fovea` for the eye being drawn.
+    fovea: gl::UniformLocation,
     pointer: PointerProgram,
     fbo: gl::Framebuffer,
     depth: gl::Renderbuffer,
@@ -600,6 +656,9 @@ impl PanelGeometry {
             let right_edge = ck!(gl.get_uniform_location(program, "right_edge")).unwrap();
             let up_edge = ck!(gl.get_uniform_location(program, "up_edge")).unwrap();
             let uv_rect = ck!(gl.get_uniform_location(program, "uv_rect")).unwrap();
+            let tone = ck!(gl.get_uniform_location(program, "tone")).unwrap();
+            let sharpening = ck!(gl.get_uniform_location(program, "sharpening")).unwrap();
+            let fovea = ck!(gl.get_uniform_location(program, "fovea")).unwrap();
             ck!(gl.use_program(Some(program)));
             if let Some(picture) = gl.get_uniform_location(program, "picture") {
                 gl.uniform_1_i32(Some(&picture), 0);
@@ -640,6 +699,9 @@ impl PanelGeometry {
                 right_edge,
                 up_edge,
                 uv_rect,
+                tone,
+                sharpening,
+                fovea,
                 pointer,
                 fbo,
                 depth,
@@ -651,13 +713,14 @@ impl PanelGeometry {
     }
 
     /// Clears `color`, then draws `panels` and `pointers` over them from `eye`. `color` is a
-    /// swapchain image of `size`.
+    /// swapchain image of `size`. Sharpening applies around `gaze`, the point the eyes look at.
     pub fn draw(
         &self,
         color: u32,
         swapchain: UVec2,
         viewport: UVec2,
         eye: &ViewParams,
+        gaze: Vec3,
         panels: &[PanelSurface],
         pointers: &[PointerRay],
     ) {
@@ -728,7 +791,7 @@ impl PanelGeometry {
             gl.clear_color(0.0, 0.0, 0.0, 0.0);
             gl.clear(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT);
             if !panels.is_empty() {
-                self.draw_panels(eye, panels);
+                self.draw_panels(eye, sharpen_fovea(eye, gaze, viewport), panels);
             }
             if !pointers.is_empty() {
                 self.draw_pointers(eye, pointers);
@@ -739,7 +802,7 @@ impl PanelGeometry {
     }
 
     /// Draws into the bound framebuffer with depth testing and writing on.
-    unsafe fn draw_panels(&self, eye: &ViewParams, panels: &[PanelSurface]) {
+    unsafe fn draw_panels(&self, eye: &ViewParams, fovea: [f32; 4], panels: &[PanelSurface]) {
         let gl = &self.context.gl_context;
         unsafe {
             gl.use_program(Some(self.program));
@@ -748,6 +811,7 @@ impl PanelGeometry {
                 false,
                 &eye_view_projection(eye).to_cols_array(),
             );
+            gl.uniform_4_f32_slice(Some(&self.fovea), &fovea);
             gl.active_texture(gl::TEXTURE0);
             // The menu pass leaves a sampler object bound. While it is bound, the texture's own
             // filter is ignored and the picture is a plain bilinear tap.
@@ -786,6 +850,15 @@ impl PanelGeometry {
                     panel.uv[2],
                     panel.uv[3],
                 );
+                let color = &panel.color;
+                gl.uniform_4_f32(
+                    Some(&self.tone),
+                    color.brightness,
+                    color.contrast,
+                    color.saturation,
+                    color.gamma,
+                );
+                gl.uniform_1_f32(Some(&self.sharpening), color.sharpening);
                 gl.draw_arrays(gl::TRIANGLES, 0, 6);
             }
             gl.bind_texture(gl::TEXTURE_2D, None);
@@ -1564,6 +1637,37 @@ mod tests {
     }
 
     #[test]
+    fn the_sharpening_circle_sits_on_the_gaze_and_covers_its_angle() {
+        let eye = ViewParams {
+            pose: Pose {
+                orientation: balvr_common::glam::Quat::IDENTITY,
+                position: Vec3::ZERO,
+            },
+            fov: Fov {
+                left: -0.9,
+                right: 0.9,
+                up: 0.9,
+                down: -0.9,
+            },
+        };
+        let viewport = UVec2::new(2000, 2000);
+        let ahead = sharpen_fovea(&eye, Vec3::new(0.0, 0.0, -1.35), viewport);
+        assert!((ahead[0] - 1000.0).abs() < 0.5 && (ahead[1] - 1000.0).abs() < 0.5);
+
+        // A point at the outer angle to the right lands on the circle's edge.
+        let edge_x = SHARPEN_OUTER_DEG.to_radians().tan() * 1.35;
+        let edge = sharpen_fovea(&eye, Vec3::new(edge_x, 0.0, -1.35), viewport);
+        assert!((edge[0] - ahead[0] - ahead[3]).abs() < 1.0, "{ahead:?} {edge:?}");
+        assert!(ahead[2] < ahead[3]);
+
+        // Up in the room is up in window pixels, as gl_FragCoord counts.
+        let above = sharpen_fovea(&eye, Vec3::new(0.0, 0.3, -1.35), viewport);
+        assert!(above[1] > ahead[1]);
+
+        assert_eq!(sharpen_fovea(&eye, Vec3::new(0.0, 0.0, 1.0), viewport), [0.0; 4]);
+    }
+
+    #[test]
     fn a_panel_in_front_gets_a_tighter_layer_than_the_eye() {
         let eye = ViewParams {
             pose: Pose {
@@ -1584,6 +1688,7 @@ mod tests {
             right: Vec3::X * 0.4,
             up: Vec3::Y * 0.25,
             mipmapped: false,
+            color: PanelColor::default(),
         };
         let frame = panel_layer_frame(&eye, &[panel], UVec2::new(2560, 2560)).unwrap();
         assert!(frame.view.fov.right < 0.5, "{}", frame.view.fov.right);
@@ -1618,6 +1723,7 @@ mod tests {
             right: Vec3::new(0.5, 0.0, 0.5),
             up: Vec3::Y * 0.2,
             mipmapped: false,
+            color: PanelColor::default(),
         };
         let frame = panel_layer_frame(&eye, &[panel], UVec2::new(2560, 2560)).unwrap();
         assert!(

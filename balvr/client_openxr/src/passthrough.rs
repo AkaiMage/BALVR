@@ -30,6 +30,12 @@ impl PassthroughLayer<'_> {
             _marker: PhantomData,
         })
     }
+
+    /// The runtime has a passthrough extension this layer can use.
+    pub fn supported(session: &xr::Session<xr::OpenGlEs>) -> bool {
+        let exts = session.instance().exts();
+        exts.fb_passthrough.is_some() || exts.htc_passthrough.is_some()
+    }
 }
 
 impl<'a> Deref for PassthroughLayer<'a> {
