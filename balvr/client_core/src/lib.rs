@@ -291,6 +291,16 @@ impl ClientCoreContext {
         }
     }
 
+    pub fn send_desktop_close_panel(&self, panel: u64) {
+        dbg_client_core!("send_desktop_close_panel");
+
+        if let Some(sender) = &mut *self.connection_context.control_sender.lock() {
+            sender
+                .send(&ClientControlPacket::DesktopClosePanel(panel))
+                .ok();
+        }
+    }
+
     pub fn send_desktop_cursor(&self, cursor: balvr_packets::DesktopCursor) {
         dbg_client_core!("send_desktop_cursor");
 

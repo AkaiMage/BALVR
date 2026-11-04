@@ -2432,6 +2432,13 @@ fn connection_pipeline(
                                 .ok();
                         }
                     }
+                    ClientControlPacket::DesktopClosePanel(panel) => {
+                        if desktop_session {
+                            ctx.events_sender
+                                .send(ServerCoreEvent::DesktopClosePanel(panel))
+                                .ok();
+                        }
+                    }
                 }
 
                 disconnection_deadline = Instant::now() + KEEPALIVE_TIMEOUT;

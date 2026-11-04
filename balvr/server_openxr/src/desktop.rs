@@ -39,9 +39,9 @@ use windows::{
             WindowsAndMessaging::{
                 EnumWindows, GW_OWNER, GWL_EXSTYLE, GetForegroundWindow, GetWindow,
                 GetWindowLongW, GetWindowPlacement, GetWindowRect, GetWindowTextW,
-                GetWindowThreadProcessId, HWND_TOP, IsHungAppWindow, IsIconic, IsWindowVisible,
-                SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOMOVE, SWP_NOSIZE, SetCursorPos,
-                SetForegroundWindow, SetWindowPos, ShowWindowAsync, WINDOWPLACEMENT,
+                GetWindowThreadProcessId, HWND_TOP, IsHungAppWindow, IsIconic, IsWindow,
+                IsWindowVisible, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOMOVE, SWP_NOSIZE,
+                SetCursorPos, SetForegroundWindow, SetWindowPos, ShowWindowAsync, WINDOWPLACEMENT,
                 WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
             },
         },
@@ -102,8 +102,12 @@ impl encoder_ffi::DesktopSink for DesktopVideo {
 #[derive(Default)]
 struct LiveSources {
     selected: BTreeMap<u64, StreamSourceId>,
+    /// A panel has picked a source since the headset connected.
+    chosen: bool,
     monitors: Vec<(StreamSourceId, RECT, u32, u32)>,
     windows: Vec<DesktopSourceInfo>,
+    /// Shown windows kept in `windows` although the last refresh did not list them.
+    held_windows: Vec<StreamSourceId>,
     attention: Attention,
 }
 
@@ -143,10 +147,11 @@ impl LiveSources {
     }
 
     /// Each source a panel shows, once, in panel order. Before any panel picked a source this
-    /// is the first monitor. A source that is gone, such as a closed window, is left out.
+    /// is the first monitor. With every panel deleted it is none. A source that is gone, such as
+    /// a closed window, is left out.
     fn shown_sources(&self) -> Vec<ShownSource> {
         let mut ids: Vec<StreamSourceId> = self.selected.values().copied().collect();
-        if ids.is_empty() {
+        if ids.is_empty() && !self.chosen {
             ids.extend(self.monitors.first().map(|(id, ..)| *id));
         }
         let mut shown: Vec<ShownSource> = Vec::with_capacity(ids.len());
@@ -475,6 +480,7 @@ pub fn run() {
                 }
                 let mut sources = sources.lock();
                 sources.selected.clear();
+                sources.chosen = false;
                 sources.attention.clear();
             }
             ServerCoreEvent::RequestIDR => {
@@ -521,6 +527,7 @@ pub fn run() {
                     let mut sources = sources.lock();
                     let changed = sources.selected.get(&select.panel) != Some(&select.source);
                     sources.selected.insert(select.panel, select.source);
+                    sources.chosen = true;
                     changed
                 };
                 // A catalog refresh repeats the same choice. Focusing then makes the real
@@ -530,6 +537,9 @@ pub fn run() {
                         focus_window(hwnd);
                     }
                 }
+            }
+            ServerCoreEvent::DesktopClosePanel(panel) => {
+                sources.lock().selected.remove(&panel);
             }
             ServerCoreEvent::ShutdownPending => {
                 mouse.release(&sources.lock());
@@ -1319,7 +1329,51 @@ fn refresh_sources(sources: &mut LiveSources) {
             (rect.bottom - rect.top) as u32,
         ));
     }
-    sources.windows = enumerate_windows();
+    let previous = mem::take(&mut sources.windows);
+    let mut windows = enumerate_windows();
+    let is_open = |hwnd: u64| unsafe { IsWindow(Some(HWND(hwnd as *mut _))).as_bool() };
+    let held = hold_shown_windows(&mut windows, &previous, sources.selected.values(), is_open);
+    for window in windows.iter().filter(|window| held.contains(&window.id)) {
+        if !sources.held_windows.contains(&window.id) {
+            info!(
+                "Desktop window {:?} ({}) left the window list; still shown",
+                window.id, window.name
+            );
+        }
+    }
+    sources.windows = windows;
+    sources.held_windows = held;
+}
+
+/// Puts back into `windows` each window in `shown` that `windows` lacks but `previous` had, while
+/// `exists` says the window is still open. Returns the windows put back.
+///
+/// A window can fail the list's checks for a moment, hidden, cloaked, or untitled, while it still
+/// exists. A panel whose window leaves the list falls back to another source and stays there, so
+/// a window a panel shows stays listed until it is closed.
+fn hold_shown_windows<'a>(
+    windows: &mut Vec<DesktopSourceInfo>,
+    previous: &[DesktopSourceInfo],
+    shown: impl IntoIterator<Item = &'a StreamSourceId>,
+    exists: impl Fn(u64) -> bool,
+) -> Vec<StreamSourceId> {
+    let mut held = Vec::new();
+    for source in shown {
+        let StreamSourceId::Window(hwnd) = *source else {
+            continue;
+        };
+        if windows.iter().any(|window| window.id == *source) || !exists(hwnd) {
+            continue;
+        }
+        if let Some(window) = previous.iter().find(|window| window.id == *source) {
+            windows.push(window.clone());
+            held.push(*source);
+        }
+    }
+    if !held.is_empty() {
+        sort_windows(windows);
+    }
+    held
 }
 
 struct EnumCtx {
@@ -1400,9 +1454,12 @@ fn enumerate_windows() -> Vec<DesktopSourceInfo> {
     unsafe {
         EnumWindows(Some(enum_window), LPARAM(&mut ctx as *mut EnumCtx as isize)).ok();
     }
+    sort_windows(&mut ctx.windows);
     ctx.windows
-        .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    ctx.windows
+}
+
+fn sort_windows(windows: &mut [DesktopSourceInfo]) {
+    windows.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
 }
 
 fn single_instance() -> bool {
@@ -1424,6 +1481,41 @@ fn single_instance() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn listed(hwnd: u64, name: &str) -> DesktopSourceInfo {
+        DesktopSourceInfo {
+            id: StreamSourceId::Window(hwnd),
+            name: name.to_string(),
+            width: 1280,
+            height: 720,
+        }
+    }
+
+    #[test]
+    fn a_shown_window_missing_from_one_refresh_stays_listed_until_closed() {
+        let previous = vec![listed(7, "b video"), listed(9, "a video"), listed(11, "c idle")];
+        let shown = [
+            StreamSourceId::Monitor(0),
+            StreamSourceId::Window(7),
+            StreamSourceId::Window(9),
+            // A copy panel showing the same window.
+            StreamSourceId::Window(7),
+            StreamSourceId::Window(11),
+        ];
+
+        // 7 failed the list's checks this refresh but still exists; 11 was closed; 9 is listed.
+        let mut windows = vec![listed(9, "a video")];
+        let held = hold_shown_windows(&mut windows, &previous, &shown, |hwnd| hwnd != 11);
+        assert_eq!(held, vec![StreamSourceId::Window(7)]);
+        assert_eq!(windows, vec![listed(9, "a video"), listed(7, "b video")]);
+
+        // Closed for good: the next refresh drops it, so its panel can fall back.
+        let previous = windows;
+        let mut windows = vec![listed(9, "a video")];
+        let held = hold_shown_windows(&mut windows, &previous, &shown, |hwnd| hwnd == 9);
+        assert!(held.is_empty());
+        assert_eq!(windows, vec![listed(9, "a video")]);
+    }
 
     fn shown(id: StreamSourceId, width: u32, height: u32) -> ShownSource {
         ShownSource { id, width, height }
@@ -1545,6 +1637,22 @@ mod tests {
         // The window that stayed keeps stream 1 and its picture; the new one takes the free 0.
         assert_eq!(streams, vec![(1, 1920, 1440), (0, 1440, 1920)]);
         assert_eq!(second[0], first[1]);
+    }
+
+    #[test]
+    fn the_first_monitor_shows_only_before_any_panel_chose() {
+        let monitor = StreamSourceId::Monitor(0);
+        let mut sources = LiveSources {
+            monitors: vec![(monitor, RECT::default(), 1920, 1080)],
+            ..Default::default()
+        };
+        assert_eq!(sources.shown_sources(), vec![shown(monitor, 1920, 1080)]);
+
+        // Every panel deleted: nothing is shown, so nothing is encoded.
+        sources.selected.insert(3, monitor);
+        sources.chosen = true;
+        sources.selected.remove(&3);
+        assert!(sources.shown_sources().is_empty());
     }
 
     #[test]

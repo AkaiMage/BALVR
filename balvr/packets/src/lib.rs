@@ -271,6 +271,8 @@ pub enum ClientControlPacket {
     /// The headset started a new decoder for this desktop stream. Only a key frame of that
     /// stream gives it a picture to build on.
     DesktopRequestIdr(u8),
+    /// The panel with this id was deleted. Its source is no longer shown by it.
+    DesktopClosePanel(u64),
 }
 
 /// Where a controller ray hits the desktop picture, and which mouse button the trigger applies.

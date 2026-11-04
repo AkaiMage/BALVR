@@ -574,7 +574,11 @@ impl DesktopStreamContext {
                     .and_then(|stream| panel_surface(picture, stream))
             })
             .collect::<Vec<_>>();
-        let panels = if surfaces.is_empty() && panel_pointers.is_empty() {
+        // Pico rejects a frame whose only layer is passthrough ("passthrough layer count is
+        // illegal") and shows black. With nothing else to submit, the panel layer goes out
+        // cleared, even with no panel or ray in it.
+        let other_layer = overlay.is_some() || menu_placement.is_some();
+        let panels = if surfaces.is_empty() && panel_pointers.is_empty() && other_layer {
             None
         } else {
             self.draw_panel_eyes(&views, &surfaces, panel_pointers)?;
@@ -929,6 +933,9 @@ fn desktop_input_loop(
             }
             for select in panel.take_selections() {
                 core_ctx.send_desktop_select(select);
+            }
+            for closed in panel.take_closed_panels() {
+                core_ctx.send_desktop_close_panel(closed);
             }
             let look = panel.looked_source();
             if sent_look.is_none_or(|(sent, at)| sent != look || at.elapsed() >= LOOK_RESEND) {

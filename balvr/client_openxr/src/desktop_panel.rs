@@ -14,8 +14,9 @@
 //! different panel closes it.
 //! Duplicate Panel copies the open panel, including the desktop or window it is showing and
 //! whether it may roll. The copy appears a little smaller and slightly in front of it, so both
-//! stay in about the same place and the original's edge shows around the copy. The last control
-//! chooses that picture from the desktops and the open windows.
+//! stay in about the same place and the original's edge shows around the copy. Delete Panel
+//! removes the open panel. With none left, the capture button places a new one in front of the
+//! head. The last control chooses that picture from the desktops and the open windows.
 
 use balvr_common::{
     Pose,
@@ -55,11 +56,13 @@ const DRAG_SLOP_M: f32 = 0.02;
 const PANEL_ID: u64 = 0;
 /// The first menu control. It copies the panel the menu is open on.
 const DUPLICATE_BUTTON: usize = 0;
+/// Removes the panel the menu is open on.
+const DELETE_BUTTON: usize = 1;
 /// Checkbox that lets grabs roll the panel. Unchecked, the panel's top edge stays level.
-const ROTATION_BUTTON: usize = 1;
+const ROTATION_BUTTON: usize = 2;
 /// Opens the list of desktops and windows this panel can show.
-const SOURCE_BUTTON: usize = 2;
-const MENU_BUTTONS: usize = 3;
+const SOURCE_BUTTON: usize = 3;
+const MENU_BUTTONS: usize = 4;
 /// How many source rows the open dropdown draws at once.
 const DROPDOWN_ROWS: usize = 8;
 /// A copy is this fraction of the original's size, so the original's edge shows around it.
@@ -75,7 +78,10 @@ const BUTTON_H_M: f32 = 0.056;
 const MENU_TEXT: [f32; 4] = [0.80, 0.85, 0.94, 1.0];
 const MENU_MUTED: [f32; 4] = [0.25, 0.32, 0.44, 1.0];
 const MENU_ACCENT: [f32; 4] = [0.12, 0.38, 1.0, 1.0];
-const SOURCE_LABEL_START: usize = 6;
+const MENU_DANGER: [f32; 4] = [0.20, 0.018, 0.022, 1.0];
+const MENU_DANGER_HOVER: [f32; 4] = [0.34, 0.030, 0.036, 1.0];
+const MENU_DANGER_TEXT: [f32; 4] = [1.0, 0.80, 0.80, 1.0];
+const SOURCE_LABEL_START: usize = 7;
 
 pub struct DesktopPanel {
     pose: Pose,
@@ -113,6 +119,9 @@ pub struct DesktopPanel {
     hovered_source: Option<usize>,
     /// Extra pictures of the same desktop. Each one moves on its own.
     copies: Vec<CopyPanel>,
+    /// Every panel was deleted. The first picture is hidden until the capture button places it
+    /// again.
+    emptied: bool,
     next_id: u64,
     /// Which picture `grab` is holding.
     grab_panel: u64,
@@ -131,6 +140,8 @@ pub struct DesktopPanel {
     dropdown_scroll: usize,
     dropdown_scroll_accum: f32,
     pending_selects: Vec<DesktopSelect>,
+    /// Deleted panels the PC has not been told about.
+    pending_closes: Vec<u64>,
 }
 
 /// One picture in the room: a rectangle showing part of a desktop stream.
@@ -236,6 +247,7 @@ impl DesktopPanel {
             hovered_button: None,
             hovered_source: None,
             copies: Vec::new(),
+            emptied: false,
             next_id: PANEL_ID + 1,
             grab_panel: PANEL_ID,
             aims: [None, None],
@@ -252,6 +264,7 @@ impl DesktopPanel {
             dropdown_scroll: 0,
             dropdown_scroll_accum: 0.0,
             pending_selects: Vec::new(),
+            pending_closes: Vec::new(),
         }
     }
 
@@ -259,7 +272,9 @@ impl DesktopPanel {
     /// surface the rays hit.
     pub fn panel_pictures(&self) -> Vec<PanelPicture> {
         let mut panels = Vec::with_capacity(1 + self.copies.len());
-        panels.push((self.source, self.pose, self.width, self.height));
+        if !self.emptied {
+            panels.push((self.source, self.pose, self.width, self.height));
+        }
         for (order, copy) in self.copies.iter().enumerate() {
             // The same shift the ray uses, so the picture and the cursor stay on one surface.
             let pose = drawn_pose(copy.pose, (order + 1) as f32 * SURFACE_BIAS_M);
@@ -301,10 +316,14 @@ impl DesktopPanel {
         self.sources = streams.sources;
         let known: Vec<StreamSourceId> = self.sources.iter().map(|source| source.id).collect();
         let fallback = self.sources[0].id;
+        // A deleted first picture keeps no choice on the PC until it is placed again.
         if !known.contains(&self.source) {
+            info!("Desktop panel source {:?} is gone; showing {fallback:?}", self.source);
             self.source = fallback;
-            self.note_source(PANEL_ID);
-        } else if first {
+            if !self.emptied {
+                self.note_source(PANEL_ID);
+            }
+        } else if first && !self.emptied {
             self.note_source(PANEL_ID);
         }
         let copy_ids: Vec<(u64, StreamSourceId)> = self
@@ -314,6 +333,7 @@ impl DesktopPanel {
             .collect();
         for (id, source) in copy_ids {
             if !known.contains(&source) {
+                info!("Desktop panel {id} source {source:?} is gone; showing {fallback:?}");
                 self.set_panel_source(id, fallback);
                 self.note_source(id);
             } else if first {
@@ -331,6 +351,11 @@ impl DesktopPanel {
 
     pub fn take_selections(&mut self) -> Vec<DesktopSelect> {
         std::mem::take(&mut self.pending_selects)
+    }
+
+    /// Ids of panels deleted since the last call.
+    pub fn take_closed_panels(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.pending_closes)
     }
 
     /// Aim rays for this input tick, left then right. A squeeze grabs the picture a ray is on.
@@ -437,10 +462,16 @@ impl DesktopPanel {
     }
 
     /// The capture button. An open menu closes. Otherwise the menu opens on the picture the
-    /// eyes are looking at.
+    /// eyes are looking at. With every panel deleted, it places a new one in front of the head.
     pub fn toggle_menu(&mut self) {
         if self.menu_panel.is_some() {
             self.close_menu();
+            return;
+        }
+        if self.emptied {
+            self.emptied = false;
+            self.placed = false;
+            self.note_source(PANEL_ID);
             return;
         }
         if self.placed
@@ -516,10 +547,10 @@ impl DesktopPanel {
             quads.push(card);
         }
         quads.push(self.labeled(pose, 0.0, top - bh * 0.65,
-            bw * 0.5, bh * 0.5, 0.020, 3));
+            bw * 0.5, bh * 0.5, 0.020, 4));
         for (line, y, scale) in [
-            (4, top - bh * 3.75, 0.65),
-            (5, -top + bh * 0.55, 0.70),
+            (5, top - bh * 4.85, 0.65),
+            (6, -top + bh * 0.55, 0.70),
         ] {
             let mut label = self.labeled(
                 pose, -bw * (1.0 - scale) * 0.5, y,
@@ -531,20 +562,29 @@ impl DesktopPanel {
         for index in 0..MENU_BUTTONS {
             let active = self.hovered_button == Some(index)
                 || (index == SOURCE_BUTTON && self.dropdown_open);
-            let color = if active {
-                [0.032, 0.065, 0.125, 1.0]
-            } else {
-                [0.018, 0.026, 0.040, 1.0]
+            let color = match (index == DELETE_BUTTON, active) {
+                (true, true) => MENU_DANGER_HOVER,
+                (true, false) => MENU_DANGER,
+                (false, true) => [0.032, 0.065, 0.125, 1.0],
+                (false, false) => [0.018, 0.026, 0.040, 1.0],
             };
             let y = self.button_center_y(index);
             quads.push(self.quad(pose, 0.0, y, bw * 0.5, bh * 0.5,
                 0.016, color, false, [0.0, 1.0]));
             // Leave the right-hand end free for the source chevron and the checkbox.
-            let label_scale = if index == DUPLICATE_BUTTON { 1.0 } else { 0.90 };
-            quads.push(self.labeled(
+            let label_scale = if index == DUPLICATE_BUTTON || index == DELETE_BUTTON {
+                1.0
+            } else {
+                0.90
+            };
+            let mut label = self.labeled(
                 pose, -bw * (1.0 - label_scale) * 0.5, y,
                 bw * label_scale * 0.5, bh * label_scale * 0.5, 0.020, index,
-            ));
+            );
+            if index == DELETE_BUTTON {
+                label.color = MENU_DANGER_TEXT;
+            }
+            quads.push(label);
             if index == ROTATION_BUTTON {
                 let x = bw * 0.5 - bh * 0.38;
                 let half = bh * 0.16;
@@ -631,6 +671,7 @@ impl DesktopPanel {
         let mut labels = Vec::with_capacity(SOURCE_LABEL_START + self.visible_sources().len());
         labels.extend([
             "Duplicate panel".to_string(),
+            "Delete panel".to_string(),
             "Allow rotation".to_string(),
             self.menu_source_name(),
             "Panel options".to_string(),
@@ -674,6 +715,37 @@ impl DesktopPanel {
         info!("Desktop panel duplicated");
     }
 
+    /// Removes the panel the menu is open on. When the first picture goes, the first copy takes
+    /// its place. Deleting the last panel leaves the room empty until the capture button places
+    /// one again.
+    fn delete_open_panel(&mut self) {
+        let Some(id) = self.menu_panel else {
+            return;
+        };
+        self.close_menu();
+        // A grab on another panel picks itself up again on the next update.
+        self.grab = None;
+        self.pending_selects.retain(|select| select.panel != id);
+        if id != PANEL_ID {
+            self.copies.retain(|copy| copy.id != id);
+            self.pending_closes.push(id);
+        } else if self.copies.is_empty() {
+            self.emptied = true;
+            self.pending_closes.push(PANEL_ID);
+        } else {
+            let copy = self.copies.remove(0);
+            self.pose = copy.pose;
+            self.width = copy.width;
+            self.height = copy.height;
+            self.source = copy.source;
+            self.allow_rotation = copy.allow_rotation;
+            self.pending_selects.retain(|select| select.panel != copy.id);
+            self.pending_closes.push(copy.id);
+            self.note_source(PANEL_ID);
+        }
+        info!("Desktop panel deleted");
+    }
+
     fn close_menu(&mut self) {
         self.menu_panel = None;
         self.hovered_button = None;
@@ -708,7 +780,7 @@ impl DesktopPanel {
     }
 
     fn menu_height_rows(&self) -> f32 {
-        5.9 + if self.dropdown_open { self.visible_sources().len() as f32 * 1.1 } else { 0.0 }
+        7.0 + if self.dropdown_open { self.visible_sources().len() as f32 * 1.1 } else { 0.0 }
     }
 
     fn button_size(&self) -> (f32, f32) {
@@ -726,8 +798,9 @@ impl DesktopPanel {
         let top = self.menu_height_rows() * height * 0.5;
         top - height * match index {
             DUPLICATE_BUTTON => 1.85,
-            ROTATION_BUTTON => 2.95,
-            _ => 4.45,
+            DELETE_BUTTON => 2.95,
+            ROTATION_BUTTON => 4.05,
+            _ => 5.55,
         }
     }
 
@@ -939,7 +1012,7 @@ impl DesktopPanel {
             let down = trigger[hand];
             let rising = down && !self.trigger_was_down[hand];
             self.trigger_was_down[hand] = down;
-            let cast = aims[hand].and_then(|aim| self.raycast(aim));
+            let cast = aims[hand].and_then(|aim| self.raycast_input(aim));
             let hit = cast.as_ref().map(|cast| (cast.u, cast.v));
             let live_point = cast.as_ref().map(|cast| cast.point);
             let live_panel = cast.as_ref().map(|cast| cast.panel);
@@ -967,6 +1040,8 @@ impl DesktopPanel {
                         .and_then(|cast| self.dropdown_row(cast.u, cast.v));
                     if button == Some(DUPLICATE_BUTTON) {
                         self.duplicate_open_panel();
+                    } else if button == Some(DELETE_BUTTON) {
+                        self.delete_open_panel();
                     } else if button == Some(ROTATION_BUTTON) {
                         self.toggle_rotation();
                     } else if button == Some(SOURCE_BUTTON) {
@@ -1243,6 +1318,19 @@ impl DesktopPanel {
         self.raycast_from_face(aim).or(aimed)
     }
 
+    /// `raycast`, except that the open menu's panel comes first. The menu is drawn over every
+    /// panel, so a copy in front of the menu's panel must not take its clicks.
+    fn raycast_input(&self, aim: Pose) -> Option<RayHit> {
+        if let Some(id) = self.menu_panel
+            && let Some((pose, width, height)) = self.panel_geom(id)
+            && let Some(hit) =
+                self.raycast_rect(id, self.surface_pose(id, pose), width, height, aim)
+        {
+            return Some(hit);
+        }
+        self.raycast(aim)
+    }
+
     /// Closest picture a forward aim ray meets. `t` is distance along the ray.
     fn raycast_aim(&self, aim: Pose) -> Option<RayHit> {
         let mut best: Option<RayHit> = None;
@@ -1251,7 +1339,9 @@ impl DesktopPanel {
                 best = Some(hit);
             }
         };
-        if let Some(hit) = self.raycast_rect(PANEL_ID, self.pose, self.width, self.height, aim) {
+        if !self.emptied
+            && let Some(hit) = self.raycast_rect(PANEL_ID, self.pose, self.width, self.height, aim)
+        {
             consider(hit);
         }
         for (order, copy) in self.copies.iter().enumerate() {
@@ -1329,7 +1419,7 @@ impl DesktopPanel {
 
     fn panel_geom(&self, id: u64) -> Option<(Pose, f32, f32)> {
         if id == PANEL_ID {
-            Some((self.pose, self.width, self.height))
+            (!self.emptied).then_some((self.pose, self.width, self.height))
         } else {
             self.copies
                 .iter()
@@ -1422,7 +1512,7 @@ impl DesktopPanel {
             (Some(_), Some(_)) => None,
             (Some(_), None) if holding == [true, true] && !self.copies.is_empty() => None,
             (Some(only), None) => Some(*only),
-            (None, _) if self.copies.is_empty() => Some(PANEL_ID),
+            (None, _) if self.copies.is_empty() && !self.emptied => Some(PANEL_ID),
             _ => None,
         }
     }
@@ -2306,13 +2396,12 @@ mod tests {
     }
 
     #[test]
-    fn clicking_the_copy_closes_the_menu() {
+    fn clicking_another_panel_beside_the_menu_closes_it() {
         let mut panel = placed_panel();
         duplicate(&mut panel);
         panel.poll_pointer([None, None], [false, false], [false, false]);
-        // The copy covers the original's middle, so look at the original's edge.
-        let rim = panel.pose.position + panel.pose.orientation * Vec3::X * panel.width * 0.48;
-        panel.set_gaze(Some(aim_through(panel.head.position, rim)));
+        panel.copies[0].pose.position.x += 2.0;
+        panel.set_gaze(Some(aim_through(panel.head.position, panel.pose.position)));
         panel.toggle_menu();
         assert_eq!(panel.menu_panel, Some(PANEL_ID));
         let aim = aim_through(panel.head.position, panel.copies[0].pose.position);
@@ -2427,19 +2516,20 @@ mod tests {
         );
     }
 
-    fn select_from_menu(panel: &mut DesktopPanel, id: u64, source: StreamSourceId) {
+    /// Looks at panel `id` and opens the menu on it.
+    fn open_menu_on(panel: &mut DesktopPanel, id: u64) {
         panel.poll_pointer([None, None], [false, false], [false, false]);
         if panel.menu_open() {
             panel.toggle_menu();
         }
-        let pose = if id == PANEL_ID {
-            panel.pose
-        } else {
-            panel.copies.iter().find(|copy| copy.id == id).unwrap().pose
-        };
+        let (pose, _, _) = panel.panel_geom(id).unwrap();
         panel.set_gaze(Some(aim_through(panel.head.position, pose.position)));
         panel.toggle_menu();
         assert_eq!(panel.menu_panel, Some(id));
+    }
+
+    fn select_from_menu(panel: &mut DesktopPanel, id: u64, source: StreamSourceId) {
+        open_menu_on(panel, id);
         let y = panel.button_center_y(SOURCE_BUTTON);
         click_menu_y(panel, y);
         assert!(panel.dropdown_open);
@@ -2448,6 +2538,117 @@ mod tests {
         click_menu_y(panel, y);
         assert!(!panel.dropdown_open);
         assert_eq!(panel.take_selections(), vec![DesktopSelect { panel: id, source }]);
+    }
+
+    fn delete_from_menu(panel: &mut DesktopPanel, id: u64) {
+        open_menu_on(panel, id);
+        let y = panel.button_center_y(DELETE_BUTTON);
+        click_menu_y(panel, y);
+        assert!(!panel.menu_open());
+    }
+
+    /// Duplicates the first panel and moves the copy aside, so each one can be looked at.
+    fn panel_with_copy_aside() -> (DesktopPanel, u64) {
+        let mut panel = placed_panel();
+        panel.set_streams(switching_catalog());
+        duplicate(&mut panel);
+        panel.poll_pointer([None, None], [false, false], [false, false]);
+        let copy = panel.copies[0].id;
+        panel.copies[0].pose.position.x += 2.0;
+        panel.take_selections();
+        (panel, copy)
+    }
+
+    #[test]
+    fn deleting_a_copy_removes_only_that_panel() {
+        let (mut panel, copy) = panel_with_copy_aside();
+        delete_from_menu(&mut panel, copy);
+        assert!(panel.copies.is_empty());
+        assert_eq!(panel.take_closed_panels(), vec![copy]);
+        assert!(panel.take_selections().is_empty());
+        assert!(panel.panel_geom(PANEL_ID).is_some());
+    }
+
+    #[test]
+    fn a_copy_in_front_does_not_take_clicks_from_the_menu_behind_it() {
+        let mut panel = placed_panel();
+        panel.set_streams(switching_catalog());
+        duplicate(&mut panel);
+        panel.poll_pointer([None, None], [false, false], [false, false]);
+        let copy = panel.copies[0].id;
+        panel.take_selections();
+        // Only the original's edge shows around the copy.
+        let edge = panel.pose.position + panel.pose.orientation * Vec3::X * (panel.width * 0.47);
+        panel.set_gaze(Some(aim_through(panel.head.position, edge)));
+        panel.toggle_menu();
+        assert_eq!(panel.menu_panel, Some(PANEL_ID));
+
+        let y = panel.button_center_y(DELETE_BUTTON);
+        click_menu_y(&mut panel, y);
+        assert!(panel.copies.is_empty());
+        assert_eq!(panel.take_closed_panels(), vec![copy]);
+    }
+
+    #[test]
+    fn deleting_the_first_panel_hands_its_place_to_the_first_copy() {
+        let (mut panel, copy) = panel_with_copy_aside();
+        let window = StreamSourceId::Window(4);
+        select_from_menu(&mut panel, copy, window);
+        let (pose, width, height) = panel.panel_geom(copy).unwrap();
+
+        delete_from_menu(&mut panel, PANEL_ID);
+        assert!(panel.copies.is_empty());
+        let (kept, kept_width, kept_height) = panel.panel_geom(PANEL_ID).unwrap();
+        assert_eq!((kept.position, kept.orientation), (pose.position, pose.orientation));
+        assert_eq!((kept_width, kept_height), (width, height));
+        assert_eq!(panel.source, window);
+        // The PC drops the copy's id and moves its source to the first picture's.
+        assert_eq!(panel.take_closed_panels(), vec![copy]);
+        assert_eq!(
+            panel.take_selections(),
+            vec![DesktopSelect { panel: PANEL_ID, source: window }]
+        );
+    }
+
+    #[test]
+    fn deleting_the_last_panel_leaves_none_until_the_capture_button() {
+        let mut panel = placed_panel();
+        panel.set_streams(switching_catalog());
+        panel.take_selections();
+        delete_from_menu(&mut panel, PANEL_ID);
+        assert_eq!(panel.take_closed_panels(), vec![PANEL_ID]);
+
+        panel.set_streams(DesktopStreams {
+            sources: switching_catalog().sources,
+            streams: vec![DesktopStreamInfo {
+                stream: 0,
+                width: 1920,
+                height: 1080,
+                regions: vec![(StreamSourceId::Monitor(0), [0.0, 0.0, 1.0, 1.0])],
+            }],
+        });
+        assert!(panel.panel_pictures().is_empty());
+        assert_eq!(panel.looked_source(), None);
+        // A catalog refresh does not bring the deleted panel's choice back to the PC.
+        let mut renamed = switching_catalog();
+        renamed.sources[1].name = "Discord - call".into();
+        panel.set_streams(renamed);
+        assert!(panel.take_selections().is_empty());
+
+        panel.toggle_menu();
+        assert!(!panel.menu_open());
+        assert_eq!(
+            panel.take_selections(),
+            vec![DesktopSelect { panel: PANEL_ID, source: StreamSourceId::Monitor(0) }]
+        );
+        panel.update(
+            head_looking_forward(),
+            [None, None],
+            [false, false],
+            [Vec2::ZERO, Vec2::ZERO],
+            0.01,
+        );
+        assert_eq!(panel.looked_source(), Some(StreamSourceId::Monitor(0)));
     }
 
     /// Sends what the PC would encode for the panel's choices, every chosen source side by side in

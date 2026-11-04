@@ -187,6 +187,8 @@ pub enum ServerCoreEvent {
     DesktopLook(Option<balvr_packets::StreamSourceId>),
     /// The headset needs a key frame of this desktop stream only.
     DesktopRequestIdr(u8),
+    /// The headset deleted this panel.
+    DesktopClosePanel(u64),
 }
 
 pub struct ConnectionContext {
