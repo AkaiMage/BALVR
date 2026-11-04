@@ -2466,6 +2466,14 @@ pub struct DesktopFocusBitrateConfig {
     ))]
     #[schema(flag = "real-time")]
     pub lend_unused: bool,
+
+    #[schema(strings(
+        display_name = "Background frame rate",
+        help = "Most frames per second for every source but the one looked at most recently, which runs at the headset's rate. The encoder works through every picture in turn, so this leaves more of it for the source you are looking at. Any source is encoded only when it changed."
+    ))]
+    #[schema(flag = "real-time")]
+    #[schema(gui(slider(min = 5.0, max = 120.0, step = 5.0)), suffix = " fps")]
+    pub background_fps: f32,
 }
 
 /// Picture, codec, and decoder choices for the desktop streams.
@@ -2491,7 +2499,7 @@ pub struct DesktopPictureConfig {
 
     #[schema(strings(
         display_name = "Focus bitrate",
-        help = "With more than one picture, the source being looked at gets the most bitrate, and sources looked at less recently get less. Off splits the bitrate by picture size."
+        help = "With more than one picture, the source being looked at gets the most bitrate and the full frame rate, and sources looked at less recently get less. Off splits the bitrate by picture size and runs every source at the headset's rate."
     ))]
     pub focus_bitrate: Switch<DesktopFocusBitrateConfig>,
 
@@ -3404,6 +3412,7 @@ pub fn desktop_settings_default() -> DesktopSettingsDefault {
                     look_time_ms: 300,
                     min_bitrate_mbps: 10,
                     lend_unused: true,
+                    background_fps: 30.,
                 },
             },
             encoder_config: encoder_config_default(),

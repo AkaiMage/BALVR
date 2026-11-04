@@ -66,6 +66,10 @@ const REBALANCE_INTERVAL: Duration = Duration::from_millis(250);
 /// A stream's encoder is given a new bitrate only when its share moved by this fraction.
 const RATE_STEP: f64 = 0.25;
 
+/// A background stream that has waited this long past its frame is encoded even when it does not
+/// fit before the looked-at stream's next frame, so no panel freezes.
+const BACKGROUND_STARVE: Duration = Duration::from_millis(250);
+
 /// Capture timestamps count from here, so every picture's timestamp is later than the last.
 static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 
@@ -83,7 +87,7 @@ impl encoder_ffi::DesktopSink for DesktopVideo {
         is_frame_complete: bool,
         nal: Vec<u8>,
     ) {
-        self.bytes.add(stream, nal.len());
+        self.bytes.add(stream, nal.len(), is_frame_complete);
         self.context
             .send_desktop_video(stream, timestamp, is_idr, is_frame_complete, nal);
     }
@@ -552,6 +556,16 @@ struct LiveStream {
     next_due: Instant,
     /// Bitrate this stream's encoder was last given.
     granted_bps: Option<u64>,
+    /// Frame rate the encoder was last told to spread that bitrate over.
+    granted_fps: Option<f32>,
+    /// Most frames per second this stream is encoded at. The source looked at most recently
+    /// runs at the plan's rate; the others are held to the background frame rate.
+    frame_cap: f32,
+    /// The source looked at most recently. It is encoded first and on time; the others fill the
+    /// encoder's time around it.
+    focused: bool,
+    /// When this stream last handed a picture to its encoder.
+    last_encoded: Option<Instant>,
 }
 
 /// Owns the capture device and every stream's encoder, so all D3D11 work stays on this thread.
@@ -594,6 +608,12 @@ fn capture_loop(
     let mut next_rebalance = Instant::now();
     let mut demands: Vec<StreamDemand> = Vec::new();
     let mut shares: Vec<u64> = Vec::new();
+    // What one background encode takes, so it is started only when it ends before the looked-at
+    // stream's next frame.
+    let mut background_cost = Duration::from_millis(5);
+    // The window whose frames wake this loop, and whether one arrived during the last wait.
+    let mut watched_window = 0u64;
+    let mut focused_frame = false;
 
     while shared.running.load(Ordering::Acquire) {
         let now_generation = shared.generation.load(Ordering::Acquire);
@@ -702,30 +722,49 @@ fn capture_loop(
                 focus.as_ref(),
                 &mut shares,
             );
-            for (stream, &bitrate_bps) in streams.iter_mut().zip(&shares) {
+            // The one source looked at most recently. While nothing has been looked at, several
+            // tie and none comes first.
+            let leaders = (0..demands.len())
+                .filter(|&index| desktop_bitrate::look_rank(&demands, index) == 0)
+                .count();
+            for (index, stream) in streams.iter_mut().enumerate() {
+                let bitrate_bps = shares[index];
+                let background = desktop_bitrate::look_rank(&demands, index) > 0;
+                stream.focused = focus.is_some() && !background && leaders == 1;
+                stream.frame_cap = match &focus {
+                    Some(focus) if background => {
+                        focus.background_fps.clamp(1.0, stream.plan.fps.max(1.0))
+                    }
+                    _ => stream.plan.fps,
+                };
+                let fps = desktop_bitrate::budget_fps(
+                    usage.used_fps(stream.plan.info.stream),
+                    stream.frame_cap,
+                );
                 // Each change reconfigures the encoder, and with "Image corruption fix" on, costs
                 // a key frame. A small move from lending is not worth either.
-                if stream
+                let bitrate_moved = stream
                     .granted_bps
-                    .is_some_and(|granted| !rate_moved(granted, bitrate_bps))
-                {
+                    .is_none_or(|granted| rate_moved(granted, bitrate_bps));
+                let fps_moved = stream
+                    .granted_fps
+                    .is_none_or(|granted| (fps - granted).abs() >= granted * RATE_STEP as f32);
+                if !bitrate_moved && !fps_moved {
                     continue;
                 }
                 stream.granted_bps = Some(bitrate_bps);
-                encoder_ffi::set_desktop_stream_rate(
-                    stream.plan.info.stream,
-                    bitrate_bps,
-                    stream.plan.fps,
-                );
+                stream.granted_fps = Some(fps);
+                encoder_ffi::set_desktop_stream_rate(stream.plan.info.stream, bitrate_bps, fps);
             }
             if look_moved && streams.len() > 1 {
                 let split: Vec<String> = streams
                     .iter()
                     .map(|stream| {
                         format!(
-                            "{} {} Mbps",
+                            "{} {} Mbps / {} fps",
                             stream.plan.info.stream,
-                            stream.granted_bps.unwrap_or(0) / 1_000_000
+                            stream.granted_bps.unwrap_or(0) / 1_000_000,
+                            stream.frame_cap.round()
                         )
                     })
                     .collect();
@@ -734,44 +773,139 @@ fn capture_loop(
         }
 
         let now = Instant::now();
-        due.clear();
-        due.extend((0..streams.len()).filter(|&index| streams[index].next_due <= now));
-        if !due.is_empty() {
-            let mut timestamp_ns = u64::try_from(EPOCH.elapsed().as_nanos()).unwrap_or(u64::MAX);
-            if timestamp_ns <= last_timestamp_ns {
-                timestamp_ns = last_timestamp_ns + 1;
+        let focused = streams.iter().position(|stream| stream.focused);
+        match focused {
+            None => {
+                due.clear();
+                due.extend((0..streams.len()).filter(|&index| streams[index].next_due <= now));
+                if !due.is_empty() {
+                    encode_streams(
+                        &mut streams,
+                        &due,
+                        &mut regions,
+                        &mut last_timestamp_ns,
+                        &mut logged_failure,
+                    );
+                }
             }
-            last_timestamp_ns = timestamp_ns;
-
-            let encoders: Vec<&DesktopEncoder> =
-                due.iter().map(|&index| &streams[index].encoder).collect();
-            regions.clear();
-            for (slot, &index) in due.iter().enumerate() {
-                regions.extend(stream_regions(slot as u32, &streams[index].plan.info));
-            }
-            if encoder_ffi::encode_desktop_frame(&encoders, &regions, timestamp_ns) {
-                logged_failure = false;
-            } else if !logged_failure {
-                error!("Desktop capture did not produce every picture");
-                logged_failure = true;
-            }
-            for &index in &due {
-                let stream = &mut streams[index];
-                let period = Duration::from_secs_f32(1.0 / stream.plan.fps.max(1.0));
-                stream.next_due = (stream.next_due + period).max(now);
+            Some(focused) => {
+                // The looked-at stream is encoded on its own and on time. The others use the
+                // encoder only in the gap before its next frame, the longest waiting first.
+                // Its window drawing a frame encodes it at once, so the picture does not wait
+                // for the next tick, but never faster than its frame rate.
+                let stream = &streams[focused];
+                let period = Duration::from_secs_f32(1.0 / stream.frame_cap.max(1.0));
+                let frame_ready = focused_frame
+                    && stream
+                        .last_encoded
+                        .is_none_or(|at| now.saturating_duration_since(at) >= period.mul_f32(0.8));
+                if stream.next_due <= now || frame_ready {
+                    let encoded = encode_streams(
+                        &mut streams,
+                        &[focused],
+                        &mut regions,
+                        &mut last_timestamp_ns,
+                        &mut logged_failure,
+                    );
+                    if encoded > 0 {
+                        streams[focused].last_encoded = Some(now);
+                    }
+                }
+                loop {
+                    let now = Instant::now();
+                    let Some(next) = (0..streams.len())
+                        .filter(|&index| index != focused && streams[index].next_due <= now)
+                        .min_by_key(|&index| streams[index].next_due)
+                    else {
+                        break;
+                    };
+                    let gap = streams[focused].next_due.saturating_duration_since(now);
+                    let starving =
+                        now.saturating_duration_since(streams[next].next_due) >= BACKGROUND_STARVE;
+                    if gap < background_cost && !starving {
+                        break;
+                    }
+                    let started = Instant::now();
+                    encode_streams(
+                        &mut streams,
+                        &[next],
+                        &mut regions,
+                        &mut last_timestamp_ns,
+                        &mut logged_failure,
+                    );
+                    let took = started.elapsed();
+                    // A picture that did not change costs only its capture. Only real encodes
+                    // tell what one costs.
+                    if took >= Duration::from_millis(1) {
+                        background_cost = background_cost.mul_f32(0.8) + took.mul_f32(0.2);
+                    }
+                }
             }
         }
 
+        // A background stream that is due but waiting for a gap wakes with the looked-at one.
+        let now = Instant::now();
         let wake = streams
             .iter()
-            .map(|stream| stream.next_due)
+            .enumerate()
+            .filter(|(index, stream)| {
+                focused.is_none_or(|focused| *index == focused) || stream.next_due > now
+            })
+            .map(|(_, stream)| stream.next_due)
             .min()
             .unwrap_or_else(|| Instant::now() + IDLE_WAIT);
         let sleep = wake.saturating_duration_since(Instant::now()).min(IDLE_WAIT);
-        if !sleep.is_zero() {
-            thread::sleep(sleep);
+        // The looked-at window's frames end the wait early. Other sources keep the tick.
+        let watched = focused
+            .and_then(|focused| match streams[focused].plan.info.regions.as_slice() {
+                [(StreamSourceId::Window(hwnd), _)] => Some(*hwnd),
+                _ => None,
+            })
+            .unwrap_or(0);
+        if watched != watched_window {
+            encoder_ffi::watch_desktop_window(watched);
+            watched_window = watched;
         }
+        focused_frame = !sleep.is_zero() && encoder_ffi::wait_desktop_frame(sleep);
     }
+}
+
+/// Encodes `indices` from one capture of their sources and moves each one's next frame on by its
+/// period. Returns how many were handed to their encoder; a stream whose sources did not change
+/// is skipped.
+fn encode_streams(
+    streams: &mut [LiveStream],
+    indices: &[usize],
+    regions: &mut Vec<DesktopRegion>,
+    last_timestamp_ns: &mut u64,
+    logged_failure: &mut bool,
+) -> u32 {
+    let now = Instant::now();
+    let mut timestamp_ns = u64::try_from(EPOCH.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    if timestamp_ns <= *last_timestamp_ns {
+        timestamp_ns = *last_timestamp_ns + 1;
+    }
+    *last_timestamp_ns = timestamp_ns;
+
+    let encoders: Vec<&DesktopEncoder> =
+        indices.iter().map(|&index| &streams[index].encoder).collect();
+    regions.clear();
+    for (slot, &index) in indices.iter().enumerate() {
+        regions.extend(stream_regions(slot as u32, &streams[index].plan.info));
+    }
+    let outcome = encoder_ffi::encode_desktop_frame(&encoders, regions, timestamp_ns);
+    if outcome.every_stream {
+        *logged_failure = false;
+    } else if !*logged_failure {
+        error!("Desktop capture did not produce every picture");
+        *logged_failure = true;
+    }
+    for &index in indices {
+        let stream = &mut streams[index];
+        let period = Duration::from_secs_f32(1.0 / stream.frame_cap.max(1.0));
+        stream.next_due = (stream.next_due + period).max(now);
+    }
+    outcome.encoded
 }
 
 /// Publishes the catalog and `streams` when they differ from what the headset has.
@@ -830,6 +964,10 @@ fn apply_plan(streams: &mut Vec<LiveStream>, plan: &[PlannedStream], config: &En
                 encoder,
                 next_due: Instant::now(),
                 granted_bps: None,
+                granted_fps: None,
+                frame_cap: planned.fps,
+                focused: false,
+                last_encoded: None,
             }),
             None => error!(
                 "Desktop stream {} ({}x{}) has no encoder",

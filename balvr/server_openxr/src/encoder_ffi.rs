@@ -195,7 +195,10 @@ unsafe extern "C" {
         regions: *const DesktopRegion,
         region_count: u32,
         timestamp_ns: u64,
+        encoded: *mut u32,
     ) -> bool;
+    fn balvr_desktop_watch_window(hwnd: u64);
+    fn balvr_desktop_wait_frame(timeout_us: u32) -> bool;
 }
 
 /// C++ `DesktopEncodeSession`: one desktop stream's composition pass and encoder.
@@ -287,27 +290,55 @@ pub fn set_desktop_stream_rate(stream: u8, bitrate_bps: u64, framerate: f32) {
     DESKTOP_RATES.lock().entry(stream).or_default().target = (bitrate_bps, framerate);
 }
 
+/// What one desktop encode call did.
+pub struct DesktopEncodeOutcome {
+    /// Every stream had a picture.
+    pub every_stream: bool,
+    /// Streams handed to their encoder. One whose sources did not change is skipped.
+    pub encoded: u32,
+}
+
 /// Captures the sources once, then composes and encodes every encoder's picture. Output reaches
-/// the desktop sink before this returns. False when a stream had no picture this frame.
+/// the desktop sink before this returns.
 pub fn encode_desktop_frame(
     encoders: &[&DesktopEncoder],
     regions: &[DesktopRegion],
     timestamp_ns: u64,
-) -> bool {
+) -> DesktopEncodeOutcome {
     if encoders.is_empty() {
-        return false;
+        return DesktopEncodeOutcome {
+            every_stream: false,
+            encoded: 0,
+        };
     }
     let sessions: Vec<*mut DesktopEncodeSession> =
         encoders.iter().map(|encoder| encoder.session).collect();
-    unsafe {
+    let mut encoded = 0;
+    let every_stream = unsafe {
         balvr_desktop_encode(
             sessions.as_ptr(),
             sessions.len() as u32,
             regions.as_ptr(),
             regions.len() as u32,
             timestamp_ns,
+            &mut encoded,
         )
+    };
+    DesktopEncodeOutcome {
+        every_stream,
+        encoded,
     }
+}
+
+/// The window whose new frames end `wait_desktop_frame`. 0 watches none.
+pub fn watch_desktop_window(hwnd: u64) {
+    unsafe { balvr_desktop_watch_window(hwnd) };
+}
+
+/// Waits until the watched window delivers a frame, at most `timeout`. True when one arrived.
+pub fn wait_desktop_frame(timeout: Duration) -> bool {
+    let timeout_us = u32::try_from(timeout.as_micros()).unwrap_or(u32::MAX);
+    unsafe { balvr_desktop_wait_frame(timeout_us) }
 }
 
 fn settings_layout_matches() -> bool {

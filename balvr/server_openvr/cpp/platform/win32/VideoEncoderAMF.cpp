@@ -1005,6 +1005,8 @@ void VideoEncoderAMF::UpdateMaxBitrate(const amf::AMFComponentPtr& encoder, int 
         }
     }
     m_maxBitrate = maxBitrate;
+    m_encoderMaxBitrate = encoderBps;
+    m_bitrateLimit = maxBitrate;
 
     if (codec == BALVR_CODEC_H264 || codec == BALVR_CODEC_HEVC) {
         description += ": level " + FormatMbps(levelBps) + ", ";
@@ -1024,10 +1026,10 @@ void VideoEncoderAMF::SetBitrate(
     bool startup
 ) {
     amf_int64 peak = AmfPeakBitrate(bitRate);
-    if (m_maxBitrate > 0) {
-        bitRate = (std::min)(bitRate, (amf_int64)m_maxBitrate);
+    if (m_bitrateLimit > 0) {
+        bitRate = (std::min)(bitRate, (amf_int64)m_bitrateLimit);
         // The peak percentage can push the peak past the limit even when the target fits.
-        peak = (std::min)(AmfPeakBitrate(bitRate), (amf_int64)m_maxBitrate);
+        peak = (std::min)(AmfPeakBitrate(bitRate), (amf_int64)m_bitrateLimit);
     }
     encoder->SetProperty(
         AmfProp(
@@ -1883,12 +1885,24 @@ void VideoEncoderAMF::Submit(
             }
         }
 
-        if (m_maxBitrate > 0 && bitRateIn > m_maxBitrate + m_maxBitrate / 100) {
+        // The limits are per second, and the target is spread over m_refreshRate frames. A stream
+        // encoding fewer frames gets a larger target, so its limit grows by the same factor, up to
+        // what the GPU accepts.
+        m_bitrateLimit = m_maxBitrate;
+        if (m_maxBitrate > 0 && params.framerate > 0.f && params.framerate < m_refreshRate) {
+            m_bitrateLimit = static_cast<amf_int64>(
+                static_cast<double>(m_maxBitrate) * m_refreshRate / params.framerate
+            );
+            if (m_encoderMaxBitrate > 0) {
+                m_bitrateLimit = (std::min)(m_bitrateLimit, m_encoderMaxBitrate);
+            }
+        }
+        if (m_bitrateLimit > 0 && bitRateIn > m_bitrateLimit + m_bitrateLimit / 100) {
             // Within 1% is rounding of a request at the limit, clamp without warning.
             Warn(
                 "Requested %lld Mbps exceeds this stream's %lld Mbps limit; clamping\n",
                 (long long)(bitRateIn / 1'000'000),
-                (long long)(m_maxBitrate / 1'000'000)
+                (long long)(m_bitrateLimit / 1'000'000)
             );
         }
         SetBitrate(m_amfComponents.back(), m_codec, bitRateIn, m_refreshRate, false);

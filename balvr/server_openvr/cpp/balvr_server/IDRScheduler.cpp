@@ -31,3 +31,8 @@ bool IDRScheduler::CheckIDRInsertion() {
     }
     return false;
 }
+
+bool IDRScheduler::IsScheduled() {
+    std::unique_lock lock(m_mutex);
+    return m_scheduled;
+}

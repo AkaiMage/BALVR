@@ -147,6 +147,11 @@ private:
     // Highest bitrate this stream may use, in bits per second. 0 when no limit is known. Each eye
     // is its own encoder and decoder, so this holds per stream.
     amf_int64 m_maxBitrate;
+    // Highest target the GPU accepts. 0 when unknown.
+    amf_int64 m_encoderMaxBitrate = 0;
+    // The target SetBitrate holds to: m_maxBitrate, raised when fewer than m_refreshRate frames
+    // a second are encoded, because the target is spread over m_refreshRate frames.
+    amf_int64 m_bitrateLimit = 0;
 
     bool m_hasQueryTimeout;
     bool m_hasPreAnalysis;

@@ -42,6 +42,8 @@ struct DesktopRegion {
 struct MonitorCapture {
     IDXGIOutputDuplication* duplication = nullptr;
     ID3D11Texture2D* copy = nullptr;
+    // Content serial of the picture in `copy`.
+    uint64_t serial = 0;
 };
 
 static std::map<uint32_t, MonitorCapture> g_monitors;
@@ -121,9 +123,10 @@ static bool open_monitor(uint32_t index, MonitorCapture& slot) {
 }
 
 // The monitor's latest picture. Without a new one it is the previous copy, or null before the
-// first frame arrived.
-static ID3D11Texture2D* capture_monitor(uint32_t index) {
+// first frame arrived. `serial` points at a stamp that changes only when the desktop image did.
+static ID3D11Texture2D* capture_monitor(uint32_t index, const uint64_t** serial) {
     MonitorCapture& slot = g_monitors[index];
+    *serial = &slot.serial;
     if (!open_monitor(index, slot)) {
         return slot.copy;
     }
@@ -131,6 +134,12 @@ static ID3D11Texture2D* capture_monitor(uint32_t index) {
     IDXGIResource* resource = nullptr;
     HRESULT hr = slot.duplication->AcquireNextFrame(0, &info, &resource);
     if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+        return slot.copy;
+    }
+    // Only the pointer moved. The duplicated image has no pointer, so it is the same picture.
+    if (SUCCEEDED(hr) && info.LastPresentTime.QuadPart == 0 && slot.copy) {
+        resource->Release();
+        slot.duplication->ReleaseFrame();
         return slot.copy;
     }
     if (FAILED(hr)) {
@@ -176,14 +185,15 @@ static ID3D11Texture2D* capture_monitor(uint32_t index) {
     g_device->GetContext()->CopySubresourceRegion(slot.copy, 0, 0, 0, 0, src, 0, nullptr);
     src->Release();
     slot.duplication->ReleaseFrame();
+    slot.serial = next_content_serial();
     return slot.copy;
 }
 
-static ID3D11Texture2D* capture_source(const DesktopRegion& region) {
+static ID3D11Texture2D* capture_source(const DesktopRegion& region, const uint64_t** serial) {
     if (region.kind == 1) {
-        return capture_window(g_device->GetDevice(), g_device->GetContext(), region.id);
+        return capture_window(g_device->GetDevice(), g_device->GetContext(), region.id, serial);
     }
-    return capture_monitor(static_cast<uint32_t>(region.id));
+    return capture_monitor(static_cast<uint32_t>(region.id), serial);
 }
 
 // Draws all of `source` into the viewport on `target`.
@@ -304,7 +314,13 @@ static bool covers_picture(const DesktopRegion& region) {
 struct DesktopLayer {
     ID3D11Texture2D* texture;
     const DesktopRegion* region;
+    // Content serial of `texture`.
+    uint64_t serial;
 };
+
+// Frames still encoded after a stream's sources stop changing, so the encoder can sharpen the
+// still picture with the bitrate the moving one was using.
+static constexpr int SETTLE_FRAMES = 4;
 
 // One desktop video stream: its own settings with the picture size and rate, its composition
 // pass, and its encoder. Everything that can reach the encoder runs inside a SessionScope, so
@@ -325,6 +341,11 @@ public:
     const Settings& GetSettings() const { return m_settings; }
 
     void InsertIDR() { m_scheduler.InsertIDR(); }
+
+    // Whether this frame is worth encoding: a source changed since the last one, a key frame is
+    // owed, or the picture is still settling. A still picture is not encoded again, so the
+    // encoder's time goes to the streams that move.
+    bool WantsFrame(const std::vector<DesktopLayer>& layers);
 
     // Draws this frame's sources into the picture and runs the color passes. False when
     // there is nothing to encode.
@@ -347,6 +368,18 @@ private:
     ComPtr<ID3D11Texture2D> m_atlas;
     ComPtr<ID3D11RenderTargetView> m_atlasView;
     bool m_composed = false;
+    // Serial each source had when this stream last encoded it.
+    std::map<std::pair<uint32_t, uint64_t>, uint64_t> m_seen;
+    int m_settleFrames = 0;
+    // Why frames were encoded or skipped, printed every few seconds.
+    struct WantReport {
+        uint64_t startMs = 0;
+        uint32_t changed = 0;
+        uint32_t keyFrame = 0;
+        uint32_t settling = 0;
+        uint32_t skipped = 0;
+    } m_wantReport;
+    void CountWant(uint32_t WantReport::*counter);
 };
 
 static thread_local DesktopEncodeSession* t_session = nullptr;
@@ -411,6 +444,56 @@ void DesktopEncodeSession::Start() {
         height,
         m_settings.m_refreshRate
     );
+}
+
+void DesktopEncodeSession::CountWant(uint32_t WantReport::*counter) {
+    auto& report = m_wantReport;
+    const uint64_t now = GetTickCount64();
+    if (report.startMs == 0) {
+        report.startMs = now;
+    }
+    ++(report.*counter);
+    if (now - report.startMs >= 5000) {
+        fprintf(
+            stderr,
+            "BALVR desktop: stream %u over %.1f s: %u changed, %u key frame, %u settling, %u "
+            "skipped\n",
+            m_stream,
+            (now - report.startMs) / 1000.0,
+            report.changed,
+            report.keyFrame,
+            report.settling,
+            report.skipped
+        );
+        report = WantReport{ now };
+    }
+}
+
+bool DesktopEncodeSession::WantsFrame(const std::vector<DesktopLayer>& layers) {
+    bool changed = false;
+    for (const auto& layer : layers) {
+        uint64_t& seen = m_seen[std::make_pair(layer.region->kind, layer.region->id)];
+        if (seen != layer.serial) {
+            seen = layer.serial;
+            changed = true;
+        }
+    }
+    if (changed) {
+        m_settleFrames = SETTLE_FRAMES;
+        CountWant(&WantReport::changed);
+        return true;
+    }
+    if (m_scheduler.IsScheduled()) {
+        CountWant(&WantReport::keyFrame);
+        return true;
+    }
+    if (m_settleFrames > 0) {
+        --m_settleFrames;
+        CountWant(&WantReport::settling);
+        return true;
+    }
+    CountWant(&WantReport::skipped);
+    return false;
 }
 
 bool DesktopEncodeSession::Compose(const std::vector<DesktopLayer>& layers, uint64_t timestampNs) {
@@ -558,33 +641,56 @@ extern "C" void balvr_desktop_current_insert_idr() {
     }
 }
 
-// Captures every source once, composes each stream's picture, and encodes it. The output
-// callbacks run on this thread before this returns. False when a stream had no picture.
+// New frames of this window wake balvr_desktop_wait_frame. 0 watches none.
+extern "C" void balvr_desktop_watch_window(uint64_t hwnd) {
+    window_capture_watch(hwnd);
+}
+
+// Waits for a new frame of the watched window, at most `timeout_us`. True when one arrived.
+extern "C" bool balvr_desktop_wait_frame(uint32_t timeout_us) {
+    return window_capture_wait_frame(timeout_us);
+}
+
+// Captures every source once, composes each stream's picture, and encodes it. A stream whose
+// sources drew nothing new is skipped (see WantsFrame). The output callbacks run on this thread
+// before this returns. `encoded` is how many streams were handed to their encoder. False when a
+// stream had no picture.
 extern "C" bool balvr_desktop_encode(
     DesktopEncodeSession* const* sessions,
     uint32_t session_count,
     const DesktopRegion* regions,
     uint32_t region_count,
-    uint64_t timestamp_ns
+    uint64_t timestamp_ns,
+    uint32_t* encoded
 ) {
+    *encoded = 0;
     if (!g_device || !sessions || session_count == 0 || (!regions && region_count > 0)) {
         return false;
     }
     window_capture_begin_frame();
-    std::map<std::pair<uint32_t, uint64_t>, ID3D11Texture2D*> captured;
+    struct Captured {
+        ID3D11Texture2D* texture;
+        const uint64_t* serial;
+    };
+    std::map<std::pair<uint32_t, uint64_t>, Captured> captured;
+    for (uint32_t index = 0; index < region_count; ++index) {
+        const DesktopRegion& region = regions[index];
+        const auto key = std::make_pair(region.kind, region.id);
+        if (region.session >= session_count || captured.count(key) != 0) {
+            continue;
+        }
+        const uint64_t* serial = nullptr;
+        ID3D11Texture2D* texture = capture_source(region, &serial);
+        captured.emplace(key, Captured{ texture, serial });
+    }
+    // Window serials only change once their frames have been compared with the last ones.
+    window_capture_resolve(g_device->GetContext());
     std::vector<std::vector<DesktopLayer>> layers(session_count);
     for (uint32_t index = 0; index < region_count; ++index) {
         const DesktopRegion& region = regions[index];
-        if (region.session >= session_count) {
-            continue;
-        }
-        const auto key = std::make_pair(region.kind, region.id);
-        auto found = captured.find(key);
-        if (found == captured.end()) {
-            found = captured.emplace(key, capture_source(region)).first;
-        }
-        if (found->second) {
-            layers[region.session].push_back({ found->second, &region });
+        auto found = captured.find(std::make_pair(region.kind, region.id));
+        if (found != captured.end() && found->second.texture) {
+            layers[region.session].push_back({ found->second.texture, &region, *found->second.serial });
         }
     }
 
@@ -593,11 +699,15 @@ extern "C" bool balvr_desktop_encode(
         DesktopEncodeSession* session = sessions[index];
         SessionScope scope(session);
         try {
+            if (!session->WantsFrame(layers[index])) {
+                continue;
+            }
             if (!session->Compose(layers[index], timestamp_ns)) {
                 every_stream = false;
                 continue;
             }
             session->Submit(timestamp_ns);
+            ++*encoded;
         } catch (const std::exception& error) {
             fprintf(stderr, "BALVR desktop: stream %u submit threw: %s\n", session->Stream(), error.what());
             every_stream = false;

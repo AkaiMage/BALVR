@@ -5,7 +5,10 @@
 #endif
 
 #include <d3d11.h>
+#include <d3dcompiler.h>
 #include <dxgi.h>
+#include <cstring>
+#include <atomic>
 #include <cstdlib>
 #include <map>
 #include <memory>
@@ -40,7 +43,13 @@ struct WindowCapture {
     bool have_arrived = false;
     bool have_closed = false;
     ID3D11Texture2D* copy = nullptr;
-    uint64_t seen = 0;
+    // When this window was last asked for. A capture not asked for in a while is closed.
+    uint64_t seen_ms = 0;
+    // The window was in the foreground the last time it was captured.
+    bool was_foreground = false;
+    // Comparison of the frame just copied with the one before it, waiting for
+    // window_capture_resolve. -1 when none is pending.
+    int diff_slot = -1;
     bool dead = false;
     int32_t pool_width = 0;
     int32_t pool_height = 0;
@@ -48,6 +57,10 @@ struct WindowCapture {
     uint64_t last_frame_ms = 0;
     uint64_t fast_interval_ms = 0;
     uint32_t frame_count = 0;
+    // frame_count when `copy` was last filled, so the same frame is not copied again.
+    uint32_t copied_count = 0;
+    // Content serial of the picture in `copy`.
+    uint64_t serial = 0;
     std::mutex mu;
 
     ~WindowCapture() {
@@ -87,11 +100,21 @@ struct WindowCapture {
 };
 
 std::map<uint64_t, std::unique_ptr<WindowCapture>> g_windows;
-uint64_t g_epoch = 1;
+// Streams below the headset's rate are not captured every frame, so a window is closed only
+// after it has not been asked for this long. Reopening a capture costs a new session.
+constexpr uint64_t CAPTURE_IDLE_MS = 2000;
+uint64_t g_frame_ms = 0;
 HWND g_foreground = nullptr;
-HWND g_previous_foreground = nullptr;
 WinrtDevice g_winrt_device{ nullptr };
 ID3D11Device* g_device_raw = nullptr;
+// The looked-at window. Its new frames wake the capture thread, so its picture is encoded when
+// Windows draws it instead of on the next tick.
+std::atomic<uint64_t> g_watched{ 0 };
+
+HANDLE frame_event() {
+    static HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    return event;
+}
 
 void log_once(uint64_t hwnd, const char* what, int32_t hr) {
     static uint64_t last_hwnd = 0;
@@ -159,12 +182,133 @@ CaptureItem item_for_window(HWND hwnd) {
     return item;
 }
 
+// WGC hands out a frame whenever DWM composes the window, which is every desktop refresh while
+// anything on screen moves. A compute pass compares each new frame with the picture already held,
+// so only a real change counts as new content. Every comparison of one encode call is read back
+// at once.
+constexpr uint32_t DIFF_SLOTS = 64;
+
+struct FrameDiff {
+    ID3D11Device* device = nullptr;
+    winrt::com_ptr<ID3D11ComputeShader> shader;
+    winrt::com_ptr<ID3D11Buffer> constants;
+    winrt::com_ptr<ID3D11Buffer> results;
+    winrt::com_ptr<ID3D11UnorderedAccessView> resultsView;
+    winrt::com_ptr<ID3D11Buffer> staging;
+    bool failed = false;
+    uint32_t queued = 0;
+};
+FrameDiff g_diff;
+
+const char* const DIFF_SHADER = R"(
+Texture2D<float4> next : register(t0);
+Texture2D<float4> held : register(t1);
+RWByteAddressBuffer changed : register(u0);
+cbuffer Region : register(b0) { uint width; uint height; uint slot; uint unused; };
+[numthreads(16, 16, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= width || id.y >= height) {
+        return;
+    }
+    if (any(next.Load(int3(id.xy, 0)) != held.Load(int3(id.xy, 0)))) {
+        changed.Store(slot * 4, 1);
+    }
+}
+)";
+
+bool diff_ready(ID3D11Device* device) {
+    if (g_diff.failed) {
+        return false;
+    }
+    if (g_diff.device == device && g_diff.shader) {
+        return true;
+    }
+    g_diff = FrameDiff{};
+    g_diff.device = device;
+    winrt::com_ptr<ID3DBlob> blob;
+    winrt::com_ptr<ID3DBlob> errors;
+    D3D11_BUFFER_DESC constants{ 16, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0 };
+    D3D11_BUFFER_DESC results{
+        DIFF_SLOTS * 4, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0,
+        D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, 0
+    };
+    D3D11_BUFFER_DESC staging{ DIFF_SLOTS * 4, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0, 0 };
+    D3D11_UNORDERED_ACCESS_VIEW_DESC view{};
+    view.Format = DXGI_FORMAT_R32_TYPELESS;
+    view.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+    view.Buffer.NumElements = DIFF_SLOTS;
+    view.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
+    if (FAILED(D3DCompile(
+            DIFF_SHADER, strlen(DIFF_SHADER), nullptr, nullptr, nullptr, "main", "cs_5_0", 0, 0,
+            blob.put(), errors.put()
+        ))
+        || FAILED(device->CreateComputeShader(
+            blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, g_diff.shader.put()
+        ))
+        || FAILED(device->CreateBuffer(&constants, nullptr, g_diff.constants.put()))
+        || FAILED(device->CreateBuffer(&results, nullptr, g_diff.results.put()))
+        || FAILED(device->CreateUnorderedAccessView(
+            g_diff.results.get(), &view, g_diff.resultsView.put()
+        ))
+        || FAILED(device->CreateBuffer(&staging, nullptr, g_diff.staging.put()))) {
+        fprintf(stderr, "BALVR desktop: frame comparison unavailable; every window frame counts as new\n");
+        g_diff = FrameDiff{};
+        g_diff.failed = true;
+        return false;
+    }
+    return true;
+}
+
+// Queues a comparison of the top-left width x height of `next` with `held`. Returns its slot, or
+// -1 when it cannot be compared and has to count as changed.
+int queue_diff(
+    ID3D11Device* device,
+    ID3D11DeviceContext* context,
+    ID3D11Texture2D* next,
+    const D3D11_TEXTURE2D_DESC& nextDesc,
+    ID3D11Texture2D* held,
+    UINT width,
+    UINT height
+) {
+    if (!(nextDesc.BindFlags & D3D11_BIND_SHADER_RESOURCE) || !diff_ready(device)
+        || g_diff.queued >= DIFF_SLOTS) {
+        return -1;
+    }
+    winrt::com_ptr<ID3D11ShaderResourceView> views[2];
+    if (FAILED(device->CreateShaderResourceView(next, nullptr, views[0].put()))
+        || FAILED(device->CreateShaderResourceView(held, nullptr, views[1].put()))) {
+        return -1;
+    }
+    if (g_diff.queued == 0) {
+        const UINT zero[4] = {};
+        context->ClearUnorderedAccessViewUint(g_diff.resultsView.get(), zero);
+    }
+    const uint32_t slot = g_diff.queued++;
+    const uint32_t region[4] = { width, height, slot, 0 };
+    context->UpdateSubresource(g_diff.constants.get(), 0, nullptr, region, 0, 0);
+    ID3D11ShaderResourceView* bound[2] = { views[0].get(), views[1].get() };
+    ID3D11UnorderedAccessView* target = g_diff.resultsView.get();
+    ID3D11Buffer* constantBuffer = g_diff.constants.get();
+    context->CSSetShader(g_diff.shader.get(), nullptr, 0);
+    context->CSSetConstantBuffers(0, 1, &constantBuffer);
+    context->CSSetShaderResources(0, 2, bound);
+    context->CSSetUnorderedAccessViews(0, 1, &target, nullptr);
+    context->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
+    ID3D11ShaderResourceView* noViews[2] = {};
+    ID3D11UnorderedAccessView* noTarget = nullptr;
+    context->CSSetShaderResources(0, 2, noViews);
+    context->CSSetUnorderedAccessViews(0, 1, &noTarget, nullptr);
+    context->CSSetShader(nullptr, nullptr, 0);
+    return static_cast<int>(slot);
+}
+
 bool copy_surface(
     ID3D11Device* device,
     ID3D11DeviceContext* context,
     const CaptureFrame& frame,
     WindowCapture& capture
 ) {
+    capture.diff_slot = -1;
     auto access = frame.Surface().as<SurfaceAccess>();
     winrt::com_ptr<ID3D11Texture2D> src;
     HRESULT hr = access->GetInterface(__uuidof(ID3D11Texture2D), src.put_void());
@@ -214,6 +358,11 @@ bool copy_surface(
     box.right = width;
     box.bottom = height;
     box.back = 1;
+    // The held picture is compared before the copy replaces it. A new texture has nothing to
+    // compare with.
+    capture.diff_slot = recreate
+        ? -1
+        : queue_diff(device, context, src.get(), desc, capture.copy, width, height);
     context->CopySubresourceRegion(capture.copy, 0, 0, 0, 0, src.get(), 0, &box);
     return capture.copy != nullptr;
 }
@@ -245,7 +394,7 @@ void open_capture(WindowCapture& capture, ID3D11Device* device, HWND hwnd, uint6
     capture.dead = false;
     capture.opened_ms = GetTickCount64();
     WindowCapture* self = &capture;
-    capture.arrived = pool.FrameArrived([self](auto&& sender, auto&&) {
+    capture.arrived = pool.FrameArrived([self, hwnd_value](auto&& sender, auto&&) {
         try {
             auto frame = sender.TryGetNextFrame();
             std::lock_guard<std::mutex> lock(self->mu);
@@ -260,6 +409,9 @@ void open_capture(WindowCapture& capture, ID3D11Device* device, HWND hwnd, uint6
                 self->last_frame_ms = now;
                 self->frame_count += 1;
                 self->frame = frame;
+                if (g_watched.load(std::memory_order_relaxed) == hwnd_value) {
+                    SetEvent(frame_event());
+                }
             }
         } catch (...) {
         }
@@ -280,20 +432,77 @@ void open_capture(WindowCapture& capture, ID3D11Device* device, HWND hwnd, uint6
 
 void window_capture_shutdown() {
     g_windows.clear();
+    g_diff = FrameDiff{};
     g_winrt_device = nullptr;
     g_device_raw = nullptr;
 }
 
+void window_capture_watch(uint64_t hwnd) {
+    g_watched.store(hwnd, std::memory_order_relaxed);
+}
+
+bool window_capture_wait_frame(uint32_t timeout_us) {
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+    // A plain wait timeout runs on the coarse system timer, which can be 15 ms. A
+    // high-resolution timer keeps the fallback tick on time.
+    static HANDLE timer = CreateWaitableTimerExW(
+        nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS
+    );
+    HANDLE event = frame_event();
+    const DWORD timeout_ms = (timeout_us + 999) / 1000;
+    if (!event) {
+        Sleep(timeout_ms);
+        return false;
+    }
+    LARGE_INTEGER due{};
+    due.QuadPart = -static_cast<LONGLONG>(timeout_us) * 10;
+    if (!timer || !SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
+        return WaitForSingleObject(event, timeout_ms) == WAIT_OBJECT_0;
+    }
+    HANDLE handles[2] = { event, timer };
+    const DWORD woke = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+    CancelWaitableTimer(timer);
+    return woke == WAIT_OBJECT_0;
+}
+
 void window_capture_begin_frame() {
-    g_epoch++;
-    g_previous_foreground = g_foreground;
+    g_frame_ms = GetTickCount64();
     g_foreground = GetForegroundWindow();
+}
+
+void window_capture_resolve(ID3D11DeviceContext* context) {
+    if (g_diff.queued == 0) {
+        return;
+    }
+    uint32_t changed[DIFF_SLOTS] = {};
+    const uint32_t queued = g_diff.queued;
+    g_diff.queued = 0;
+    context->CopyResource(g_diff.staging.get(), g_diff.results.get());
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    const bool read = SUCCEEDED(context->Map(g_diff.staging.get(), 0, D3D11_MAP_READ, 0, &mapped));
+    if (read) {
+        memcpy(changed, mapped.pData, queued * sizeof(uint32_t));
+        context->Unmap(g_diff.staging.get(), 0);
+    }
+    for (auto& entry : g_windows) {
+        WindowCapture& capture = *entry.second;
+        if (capture.diff_slot < 0) {
+            continue;
+        }
+        // An unreadable result counts as a change: a missed one would freeze the panel.
+        if (!read || changed[capture.diff_slot] != 0) {
+            capture.serial = next_content_serial();
+        }
+        capture.diff_slot = -1;
+    }
 }
 
 void window_capture_end_frame() {
     std::vector<uint64_t> drop;
     for (auto& entry : g_windows) {
-        if (entry.second->seen != g_epoch) {
+        if (g_frame_ms - entry.second->seen_ms > CAPTURE_IDLE_MS) {
             drop.push_back(entry.first);
         }
     }
@@ -302,7 +511,14 @@ void window_capture_end_frame() {
     }
 }
 
-ID3D11Texture2D* capture_window(ID3D11Device* device, ID3D11DeviceContext* context, uint64_t hwnd_value) {
+uint64_t next_content_serial() {
+    static uint64_t serial = 0;
+    return ++serial;
+}
+
+static ID3D11Texture2D* capture_window_picture(
+    ID3D11Device* device, ID3D11DeviceContext* context, uint64_t hwnd_value
+) {
     if (!device || !context || hwnd_value == 0) {
         return nullptr;
     }
@@ -322,10 +538,12 @@ ID3D11Texture2D* capture_window(ID3D11Device* device, ID3D11DeviceContext* conte
             g_windows.erase(placed);
             return nullptr;
         }
+        // Already in front is not focus coming back.
+        placed->second->was_foreground = g_foreground == hwnd;
         found = g_windows.find(hwnd_value);
     }
     WindowCapture& capture = *found->second;
-    capture.seen = g_epoch;
+    capture.seen_ms = g_frame_ms;
     if (!IsWindow(hwnd)) {
         g_windows.erase(found);
         return nullptr;
@@ -344,13 +562,15 @@ ID3D11Texture2D* capture_window(ID3D11Device* device, ID3D11DeviceContext* conte
             was_video[hwnd_value] = 1;
         }
         bool video = was_video[hwnd_value] != 0;
-        bool gained = g_foreground == hwnd && g_previous_foreground != hwnd;
+        bool foreground = g_foreground == hwnd;
+        bool gained = foreground && !capture.was_foreground;
+        capture.was_foreground = foreground;
         // Focusing another window stops frames from a fullscreen video, and the old
         // session does not resume when that window is focused again.
         bool stalled = video && capture.last_frame_ms != 0 && now - capture.last_frame_ms > 350;
         bool focus_returned = video && gained
             && (capture.frame_count == 0 || now - capture.last_frame_ms > 200);
-        bool focused_and_silent = video && g_foreground == hwnd && capture.opened_ms != 0
+        bool focused_and_silent = video && foreground && capture.opened_ms != 0
             && now - capture.opened_ms > 400
             && (capture.last_frame_ms == 0 || now - capture.last_frame_ms > 400);
         restart = stalled || focus_returned || focused_and_silent;
@@ -367,27 +587,35 @@ ID3D11Texture2D* capture_window(ID3D11Device* device, ID3D11DeviceContext* conte
                 "BALVR desktop: window %llu capture stalled, restarting\n",
                 static_cast<unsigned long long>(hwnd_value)
             );
-            return capture_window(device, context, hwnd_value);
+            return capture_window_picture(device, context, hwnd_value);
         }
     }
 
     CaptureFrame frame{ nullptr };
+    uint32_t frame_count = 0;
     bool dead = false;
     {
         std::lock_guard<std::mutex> lock(capture.mu);
         frame = capture.frame;
+        frame_count = capture.frame_count;
         dead = capture.dead;
     }
     if (dead) {
         g_windows.erase(hwnd_value);
         return nullptr;
     }
-    if (!frame) {
+    // No frame since the last copy: the window drew nothing new.
+    if (!frame || (capture.copy && frame_count == capture.copied_count)) {
         return capture.copy;
     }
     try {
         if (!copy_surface(device, context, frame, capture)) {
             return capture.copy;
+        }
+        capture.copied_count = frame_count;
+        // A frame that could not be compared counts as new. The rest wait for the comparison.
+        if (capture.diff_slot < 0) {
+            capture.serial = next_content_serial();
         }
         auto size = frame.ContentSize();
         // Recreate leaves FrameArrived silent on some drivers, so a fullscreen video
@@ -406,11 +634,24 @@ ID3D11Texture2D* capture_window(ID3D11Device* device, ID3D11DeviceContext* conte
                     "BALVR desktop: window %llu capture size changed, restarting\n",
                     static_cast<unsigned long long>(hwnd_value)
                 );
-                return capture_window(device, context, hwnd_value);
+                return capture_window_picture(device, context, hwnd_value);
             }
         }
     } catch (winrt::hresult_error const& error) {
         log_once(hwnd_value, "frame copy failed", static_cast<int32_t>(error.code()));
     }
     return capture.copy;
+}
+
+ID3D11Texture2D* capture_window(
+    ID3D11Device* device,
+    ID3D11DeviceContext* context,
+    uint64_t hwnd_value,
+    const uint64_t** serial
+) {
+    static const uint64_t no_serial = 0;
+    ID3D11Texture2D* picture = capture_window_picture(device, context, hwnd_value);
+    auto found = g_windows.find(hwnd_value);
+    *serial = found != g_windows.end() ? &found->second->serial : &no_serial;
+    return picture;
 }

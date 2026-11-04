@@ -14,6 +14,9 @@ public:
 
     bool CheckIDRInsertion();
 
+    // A key frame is owed and not yet handed out by CheckIDRInsertion.
+    bool IsScheduled();
+
 private:
     static const int MIN_IDR_FRAME_INTERVAL = 100 * 1000; // 100-milliseconds
     uint64_t m_insertIDRTime = 0;

@@ -125,16 +125,7 @@ pub fn split_bitrate(
         .min(cap);
     let lend = focus.is_some_and(|focus| focus.lend_unused);
 
-    let rank = |index: usize| {
-        let look = demands[index].look;
-        // Distinct positions of other streams that come before this one.
-        (0..demands.len())
-            .filter(|&other| {
-                let earlier = demands[other].look;
-                earlier < look && demands[..other].iter().all(|seen| seen.look != earlier)
-            })
-            .count()
-    };
+    let rank = |index: usize| look_rank(demands, index);
     let weight = |index: usize| {
         demands[index].pixel_rate.max(1.0) * falloff.powi(rank(index).min(i32::MAX as usize) as i32)
     };
@@ -194,20 +185,52 @@ pub fn split_bitrate(
     }
 }
 
-/// Bytes each stream has sent since the last sample. The video sink adds to it.
+/// How many shown sources were looked at more recently than stream `index`'s. Streams that
+/// share a look position share a rank, so 0 is every stream tied for most recent.
+pub fn look_rank(demands: &[StreamDemand], index: usize) -> usize {
+    let look = demands[index].look;
+    (0..demands.len())
+        .filter(|&other| {
+            let earlier = demands[other].look;
+            earlier < look && demands[..other].iter().all(|seen| seen.look != earlier)
+        })
+        .count()
+}
+
+/// The frame rate an encoder should spread its bitrate over. An encoder budgets each frame as its
+/// bitrate divided by this, so a stream that encodes fewer frames than `cap` gets bigger ones. Not
+/// under half of `cap`, so a still picture that starts moving overshoots by at most twice its
+/// bitrate until the next measurement. `cap` before the stream has been measured.
+pub fn budget_fps(measured_fps: Option<f64>, cap: f32) -> f32 {
+    let cap = cap.max(1.0);
+    measured_fps.map_or(cap, |fps| (fps as f32).clamp(cap * 0.5, cap))
+}
+
+/// What each stream has sent since the last sample. The video sink adds to it.
 #[derive(Default)]
-pub struct StreamBytes(Mutex<BTreeMap<u8, u64>>);
+pub struct StreamBytes(Mutex<BTreeMap<u8, Sent>>);
+
+#[derive(Default)]
+struct Sent {
+    bytes: u64,
+    frames: u32,
+}
 
 impl StreamBytes {
-    pub fn add(&self, stream: u8, bytes: usize) {
-        *self.0.lock().entry(stream).or_default() += bytes as u64;
+    /// `frame_complete` is the last packet of one encoded picture.
+    pub fn add(&self, stream: u8, bytes: usize, frame_complete: bool) {
+        let mut sent = self.0.lock();
+        let sent = sent.entry(stream).or_default();
+        sent.bytes += bytes as u64;
+        sent.frames += u32::from(frame_complete);
     }
 }
 
-/// Bits per second each stream sent lately, from `StreamBytes` samples.
+/// Bits and frames per second each stream sent lately, from `StreamBytes` samples.
 pub struct UsageMeter {
     since: Instant,
     bps: BTreeMap<u8, f64>,
+    fps: BTreeMap<u8, f64>,
 }
 
 impl UsageMeter {
@@ -215,10 +238,13 @@ impl UsageMeter {
         Self {
             since: now,
             bps: BTreeMap::new(),
+            fps: BTreeMap::new(),
         }
     }
 
-    /// Folds in what was sent since the last sample. A stream that sent nothing is at zero.
+    /// Folds in what was sent since the last sample. A stream that sent nothing is at zero. A
+    /// frame rate that rose is taken at once, so a picture that starts moving gets a frame-sized
+    /// budget on the next split; one that fell is averaged.
     pub fn sample(&mut self, bytes: &StreamBytes, now: Instant) {
         let seconds = now.saturating_duration_since(self.since).as_secs_f64();
         self.since = now;
@@ -229,13 +255,21 @@ impl UsageMeter {
         for bps in self.bps.values_mut() {
             *bps *= 1.0 - USAGE_SMOOTHING;
         }
-        for (&stream, bytes) in sent.iter_mut() {
-            let now_bps = *bytes as f64 * 8.0 / seconds;
-            *bytes = 0;
+        for fps in self.fps.values_mut() {
+            *fps *= 1.0 - USAGE_SMOOTHING;
+        }
+        for (&stream, sent) in sent.iter_mut() {
+            let now_bps = sent.bytes as f64 * 8.0 / seconds;
+            let now_fps = f64::from(sent.frames) / seconds;
+            *sent = Sent::default();
             self.bps
                 .entry(stream)
                 .and_modify(|bps| *bps += now_bps * USAGE_SMOOTHING)
                 .or_insert(now_bps);
+            self.fps
+                .entry(stream)
+                .and_modify(|fps| *fps = (*fps + now_fps * USAGE_SMOOTHING).max(now_fps))
+                .or_insert(now_fps);
         }
     }
 
@@ -244,11 +278,16 @@ impl UsageMeter {
     pub fn forget(&mut self, bytes: &StreamBytes, now: Instant) {
         self.since = now;
         self.bps.clear();
+        self.fps.clear();
         bytes.0.lock().clear();
     }
 
     pub fn used_bps(&self, stream: u8) -> Option<f64> {
         self.bps.get(&stream).copied()
+    }
+
+    pub fn used_fps(&self, stream: u8) -> Option<f64> {
+        self.fps.get(&stream).copied()
     }
 }
 
@@ -264,6 +303,7 @@ mod tests {
             look_time_ms: 300,
             min_bitrate_mbps,
             lend_unused,
+            background_fps: 30.0,
         }
     }
 
@@ -436,18 +476,39 @@ mod tests {
         let start = Instant::now();
         let bytes = StreamBytes::default();
         let mut meter = UsageMeter::new(start);
-        bytes.add(2, 125_000);
+        for _ in 0..5 {
+            bytes.add(2, 25_000, true);
+        }
         meter.sample(&bytes, start + Duration::from_millis(250));
         assert_eq!(meter.used_bps(2), Some(4_000_000.0));
+        assert_eq!(meter.used_fps(2), Some(20.0));
         // A quiet stream decays toward zero.
         meter.sample(&bytes, start + Duration::from_millis(500));
         assert_eq!(meter.used_bps(2), Some(2_000_000.0));
+        assert_eq!(meter.used_fps(2), Some(10.0));
         assert_eq!(meter.used_bps(3), None);
+        // A frame rate that rose is taken at once. Only a frame's last packet counts as a frame.
+        for _ in 0..10 {
+            bytes.add(2, 1, false);
+            bytes.add(2, 1, true);
+        }
+        meter.sample(&bytes, start + Duration::from_millis(750));
+        assert_eq!(meter.used_fps(2), Some(40.0));
 
-        bytes.add(2, 1);
-        meter.forget(&bytes, start + Duration::from_millis(600));
+        bytes.add(2, 1, true);
+        meter.forget(&bytes, start + Duration::from_millis(800));
         assert_eq!(meter.used_bps(2), None);
-        meter.sample(&bytes, start + Duration::from_millis(850));
+        assert_eq!(meter.used_fps(2), None);
+        meter.sample(&bytes, start + Duration::from_millis(1050));
         assert_eq!(meter.used_bps(2), None);
+    }
+
+    #[test]
+    fn the_budget_rate_follows_what_was_encoded_within_half_the_cap() {
+        assert_eq!(budget_fps(None, 90.0), 90.0);
+        assert_eq!(budget_fps(Some(70.0), 90.0), 70.0);
+        // A still picture is budgeted as if half the cap, so motion cannot overshoot far.
+        assert_eq!(budget_fps(Some(2.0), 90.0), 45.0);
+        assert_eq!(budget_fps(Some(200.0), 30.0), 30.0);
     }
 }
