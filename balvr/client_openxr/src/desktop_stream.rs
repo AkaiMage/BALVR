@@ -23,7 +23,8 @@ use balvr_common::{
 };
 use balvr_graphics::{
     DesktopOverlayRenderer, DesktopOverlayView, DesktopPictureBlitter, DesktopPictureTarget,
-    GraphicsContext, MenuQuad, PanelGeometry, PanelSurface, view_params_for_panel,
+    GpuPassTimer, GraphicsContext, MenuQuad, PanelGeometry, PanelSurface, PointerRay,
+    view_params_for_panel,
 };
 use balvr_packets::{DesktopStreamConfig, DesktopStreams, StreamSourceId};
 use balvr_session::{CodecType, MediacodecProperty};
@@ -59,6 +60,15 @@ const MENU_MIN_EDGE: u32 = 64;
 const MENU_LAYER_OFFSET_M: f32 = 0.02;
 /// The looked-at source is sent again this often while it stays the same.
 const LOOK_RESEND: Duration = Duration::from_secs(1);
+/// Timed GPU passes, by index into the timer.
+const TIMED_COPY: &str = "picture copy + mipmaps";
+const TIMED_PANELS: &str = "panel eyes";
+const TIMED_OVERLAY: &str = "ray overlay";
+const TIMED_MENU: &str = "menu";
+const TIMED_COPY_PASS: usize = 0;
+const TIMED_PANELS_PASS: usize = 1;
+const TIMED_OVERLAY_PASS: usize = 2;
+const TIMED_MENU_PASS: usize = 3;
 
 struct MenuLayer {
     size: UVec2,
@@ -111,6 +121,8 @@ pub struct DesktopStreamContext {
     panel_images: [Vec<u32>; 2],
     panel_resolution: UVec2,
     panel_geometry: PanelGeometry,
+    /// GPU time of the picture copies and the panel eye passes, logged every few seconds.
+    gpu_timer: GpuPassTimer,
     panel: Arc<Mutex<DesktopPanel>>,
     menu_layer: Option<MenuLayer>,
     input_thread: Option<JoinHandle<()>>,
@@ -194,6 +206,10 @@ impl DesktopStreamContext {
             overlay_images(&panel_swapchains[1])?,
         ];
         let panel_geometry = PanelGeometry::new(Rc::clone(&gfx_ctx));
+        let gpu_timer = GpuPassTimer::new(
+            Rc::clone(&gfx_ctx),
+            &[TIMED_COPY, TIMED_PANELS, TIMED_OVERLAY, TIMED_MENU],
+        );
         let overlay = DesktopOverlayRenderer::new(
             Rc::clone(&gfx_ctx),
             overlay_resolution,
@@ -258,6 +274,7 @@ impl DesktopStreamContext {
             panel_images,
             panel_resolution,
             panel_geometry,
+            gpu_timer,
             panel: Arc::new(Mutex::new(DesktopPanel::new(16.0 / 9.0))),
             menu_layer: None,
             input_thread: None,
@@ -467,7 +484,9 @@ impl DesktopStreamContext {
             let index = graphics::acquire_swapchain_image(&mut picture.swapchain)?;
             // Safety: `buffer` is the decoder's AHardwareBuffer, valid until its next frame, and
             // the stream's picture is the swapchain's size.
+            self.gpu_timer.begin(TIMED_COPY_PASS);
             unsafe { self.blitter.blit(buffer, &picture.target, index as usize) };
+            self.gpu_timer.end(TIMED_COPY_PASS);
             picture.swapchain.release_image()?;
             picture.last_image = Some(index as usize);
             picture.ready = true;
@@ -496,7 +515,24 @@ impl DesktopStreamContext {
             )
         };
 
-        let overlay = if pointers.is_empty() {
+        self.overlay.set_menu_labels(&labels);
+        let menu_placement = if menu.is_empty() {
+            None
+        } else {
+            self.gpu_timer.begin(TIMED_MENU_PASS);
+            let placement = menu_frame.and_then(|frame| self.paint_menu(&menu, &frame));
+            self.gpu_timer.end(TIMED_MENU_PASS);
+            placement
+        };
+        // The rays go into the panel layer, which saves the compositor a full-view layer, unless
+        // the menu is open: its quad layer sits above the panels, and the rays must reach it.
+        let panel_pointers: &[PointerRay] = if menu_placement.is_none() {
+            &pointers
+        } else {
+            &[]
+        };
+
+        let overlay = if pointers.is_empty() || menu_placement.is_none() {
             None
         } else {
             let left = graphics::acquire_swapchain_image(&mut self.overlay_swapchains[0])?;
@@ -507,6 +543,7 @@ impl DesktopStreamContext {
                     return Err(error);
                 }
             };
+            self.gpu_timer.begin(TIMED_OVERLAY_PASS);
             self.overlay.render(
                 [(left, &views[0]), (right, &views[1])].map(|(swapchain_index, view)| {
                     DesktopOverlayView {
@@ -520,6 +557,7 @@ impl DesktopStreamContext {
                 &[],
                 &pointers,
             );
+            self.gpu_timer.end(TIMED_OVERLAY_PASS);
             let left_release = self.overlay_swapchains[0].release_image();
             let right_release = self.overlay_swapchains[1].release_image();
             left_release?;
@@ -527,13 +565,7 @@ impl DesktopStreamContext {
             Some(())
         };
 
-        self.overlay.set_menu_labels(&labels);
-        let menu_placement = if menu.is_empty() {
-            None
-        } else {
-            menu_frame.and_then(|frame| self.paint_menu(&menu, &frame))
-        };
-
+        self.gpu_timer.end_frame();
         let surfaces = pictures
             .iter()
             .filter_map(|picture| {
@@ -542,10 +574,10 @@ impl DesktopStreamContext {
                     .and_then(|stream| panel_surface(picture, stream))
             })
             .collect::<Vec<_>>();
-        let panels = if surfaces.is_empty() {
+        let panels = if surfaces.is_empty() && panel_pointers.is_empty() {
             None
         } else {
-            self.draw_panel_eyes(&views, &surfaces)?;
+            self.draw_panel_eyes(&views, &surfaces, panel_pointers)?;
             // Same pose, field, and flags as the ray overlay. A tighter field, or a composition
             // settings chain, is an opaque card on Pico and hides passthrough.
             Some(ProjectionLayerBuilder::new(
@@ -614,8 +646,14 @@ impl DesktopStreamContext {
         })
     }
 
-    /// Draws the panels into both eye buffers at the located view. Empty pixels stay alpha 0.
-    fn draw_panel_eyes(&mut self, views: &[xr::View], surfaces: &[PanelSurface]) -> xr::Result<()> {
+    /// Draws the panels, and `pointers` over them, into both eye buffers at the located view.
+    /// Empty pixels stay alpha 0.
+    fn draw_panel_eyes(
+        &mut self,
+        views: &[xr::View],
+        surfaces: &[PanelSurface],
+        pointers: &[PointerRay],
+    ) -> xr::Result<()> {
         let left = graphics::acquire_swapchain_image(&mut self.panel_swapchains[0])?;
         let right = match graphics::acquire_swapchain_image(&mut self.panel_swapchains[1]) {
             Ok(index) => index,
@@ -624,6 +662,8 @@ impl DesktopStreamContext {
                 return Err(error);
             }
         };
+        // Timed after the acquires: acquiring can make the runtime's own GL context current.
+        self.gpu_timer.begin(TIMED_PANELS_PASS);
         for (eye, index) in [left, right].into_iter().enumerate() {
             let eye_view = ViewParams {
                 pose: crate::from_xr_pose(views[eye].pose),
@@ -635,8 +675,10 @@ impl DesktopStreamContext {
                 self.panel_resolution,
                 &eye_view,
                 surfaces,
+                pointers,
             );
         }
+        self.gpu_timer.end(TIMED_PANELS_PASS);
         self.panel_swapchains[0].release_image()?;
         self.panel_swapchains[1].release_image()?;
         Ok(())

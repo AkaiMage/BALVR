@@ -56,6 +56,152 @@ pub struct PointerRay {
     pub right: bool,
 }
 
+const GL_TIME_ELAPSED_EXT: u32 = 0x88BF;
+const GL_GPU_DISJOINT_EXT: u32 = 0x8FBB;
+/// Queries in flight per pass. Results are read several runs late, so reading never stalls, and a
+/// pass can run several times in one frame.
+const TIMER_DEPTH: usize = 16;
+
+/// GPU time of named passes, averaged per frame and logged every few seconds. Does nothing
+/// without `GL_EXT_disjoint_timer_query`.
+pub struct GpuPassTimer {
+    context: Rc<GraphicsContext>,
+    passes: Vec<TimedPass>,
+    frames: u32,
+    since: std::time::Instant,
+}
+
+struct TimedPass {
+    name: &'static str,
+    queries: [gl::Query; TIMER_DEPTH],
+    in_flight: [bool; TIMER_DEPTH],
+    next: usize,
+    total_ns: u64,
+    /// Times this pass ran since the last log.
+    runs: u32,
+    /// `begin` started a query that `end` has not closed.
+    active: bool,
+}
+
+impl GpuPassTimer {
+    pub fn new(context: Rc<GraphicsContext>, names: &[&'static str]) -> Self {
+        let gl = &context.gl_context;
+        context.make_current();
+        let supported = gl.supported_extensions().contains("GL_EXT_disjoint_timer_query");
+        let passes = if supported {
+            names
+                .iter()
+                .filter_map(|&name| {
+                    let mut queries = Vec::with_capacity(TIMER_DEPTH);
+                    for _ in 0..TIMER_DEPTH {
+                        queries.push(unsafe { gl.create_query() }.ok()?);
+                    }
+                    Some(TimedPass {
+                        name,
+                        queries: queries.try_into().ok()?,
+                        in_flight: [false; TIMER_DEPTH],
+                        next: 0,
+                        total_ns: 0,
+                        runs: 0,
+                        active: false,
+                    })
+                })
+                .collect()
+        } else {
+            balvr_common::info!("Desktop GPU timing unavailable: no GL_EXT_disjoint_timer_query");
+            Vec::new()
+        };
+        Self {
+            context,
+            passes,
+            frames: 0,
+            since: std::time::Instant::now(),
+        }
+    }
+
+    /// Starts timing pass `index`. Passes must not overlap. Makes this context current first: the
+    /// query belongs to whichever context is current.
+    pub fn begin(&mut self, index: usize) {
+        let gl = &self.context.gl_context;
+        let Some(pass) = self.passes.get_mut(index) else {
+            return;
+        };
+        self.context.make_current();
+        let slot = pass.next;
+        if pass.in_flight[slot] {
+            // Still unfinished after TIMER_DEPTH frames: skip this run rather than wait.
+            let ready = unsafe {
+                gl.get_query_parameter_u32(pass.queries[slot], gl::QUERY_RESULT_AVAILABLE)
+            } != 0;
+            if !ready {
+                return;
+            }
+            let disjoint = unsafe { gl.get_parameter_i32(GL_GPU_DISJOINT_EXT) } != 0;
+            let ns = unsafe { gl.get_query_parameter_u32(pass.queries[slot], gl::QUERY_RESULT) };
+            if !disjoint {
+                pass.total_ns += u64::from(ns);
+                pass.runs += 1;
+            }
+            pass.in_flight[slot] = false;
+        }
+        unsafe { gl.begin_query(GL_TIME_ELAPSED_EXT, pass.queries[slot]) };
+        pass.in_flight[slot] = true;
+        pass.active = true;
+        pass.next = (slot + 1) % TIMER_DEPTH;
+    }
+
+    pub fn end(&mut self, index: usize) {
+        let Some(pass) = self.passes.get_mut(index) else {
+            return;
+        };
+        if pass.active {
+            self.context.make_current();
+            unsafe { self.context.gl_context.end_query(GL_TIME_ELAPSED_EXT) };
+            pass.active = false;
+        }
+    }
+
+    /// Counts a frame and logs the averages every five seconds.
+    pub fn end_frame(&mut self) {
+        self.frames += 1;
+        if self.passes.is_empty() || self.since.elapsed().as_secs() < 5 {
+            return;
+        }
+        let report = self
+            .passes
+            .iter()
+            .map(|pass| {
+                let per_run = pass.total_ns as f64 / f64::from(pass.runs.max(1)) / 1e6;
+                let per_frame = pass.total_ns as f64 / f64::from(self.frames.max(1)) / 1e6;
+                format!(
+                    "{} {per_run:.2} ms x {} runs ({per_frame:.2} ms per frame)",
+                    pass.name, pass.runs
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        balvr_common::info!("Desktop GPU over {} frames: {report}", self.frames);
+        for pass in &mut self.passes {
+            pass.total_ns = 0;
+            pass.runs = 0;
+        }
+        self.frames = 0;
+        self.since = std::time::Instant::now();
+    }
+}
+
+impl Drop for GpuPassTimer {
+    fn drop(&mut self) {
+        let gl = &self.context.gl_context;
+        self.context.make_current();
+        for pass in &self.passes {
+            for query in pass.queries {
+                unsafe { gl.delete_query(query) };
+            }
+        }
+    }
+}
+
 /// The GL textures of one stream's swapchain, each with a framebuffer to copy pictures into.
 pub struct DesktopPictureTarget {
     context: Rc<GraphicsContext>,
@@ -409,7 +555,8 @@ pub struct PanelSurface {
 }
 
 /// Draws panel rectangles into an eye swapchain with a depth buffer, so a diagonal cross shows
-/// the nearer surface per pixel instead of one card covering the other.
+/// the nearer surface per pixel instead of one card covering the other. Draws controller rays
+/// over them, so the rays need no layer of their own.
 pub struct PanelGeometry {
     context: Rc<GraphicsContext>,
     program: gl::Program,
@@ -418,12 +565,24 @@ pub struct PanelGeometry {
     right_edge: gl::UniformLocation,
     up_edge: gl::UniformLocation,
     uv_rect: gl::UniformLocation,
+    pointer: PointerProgram,
     fbo: gl::Framebuffer,
     depth: gl::Renderbuffer,
     depth_size: Cell<UVec2>,
     logged_incomplete: Cell<bool>,
     /// `GL_EXT_texture_filter_anisotropic` limit, or 1 when the extension is absent.
     anisotropy: f32,
+}
+
+/// `pointer_geometry.glsl`, the GL port of `pointer.wgsl`.
+struct PointerProgram {
+    program: gl::Program,
+    view_proj: gl::UniformLocation,
+    start: gl::UniformLocation,
+    end: gl::UniformLocation,
+    eye: gl::UniformLocation,
+    color: gl::UniformLocation,
+    straight_output: gl::UniformLocation,
 }
 
 impl PanelGeometry {
@@ -445,6 +604,23 @@ impl PanelGeometry {
             if let Some(picture) = gl.get_uniform_location(program, "picture") {
                 gl.uniform_1_i32(Some(&picture), 0);
             }
+            let pointer_program = super::staging::create_program(
+                gl,
+                include_str!("../resources/pointer_geometry.glsl"),
+                include_str!("../resources/pointer_geometry_fragment.glsl"),
+            );
+            let pointer_uniform = |name: &str| {
+                ck!(gl.get_uniform_location(pointer_program, name)).unwrap()
+            };
+            let pointer = PointerProgram {
+                program: pointer_program,
+                view_proj: pointer_uniform("view_proj"),
+                start: pointer_uniform("ray_start"),
+                end: pointer_uniform("ray_end"),
+                eye: pointer_uniform("eye"),
+                color: pointer_uniform("color"),
+                straight_output: pointer_uniform("straight_output"),
+            };
             let fbo = ck!(gl.create_framebuffer().unwrap());
             let depth = ck!(gl.create_renderbuffer().unwrap());
             let anisotropy = if gl
@@ -464,6 +640,7 @@ impl PanelGeometry {
                 right_edge,
                 up_edge,
                 uv_rect,
+                pointer,
                 fbo,
                 depth,
                 depth_size: Cell::new(UVec2::ZERO),
@@ -473,7 +650,8 @@ impl PanelGeometry {
         }
     }
 
-    /// Clears `color` and draws `panels` from `eye`. `color` is a swapchain image of `size`.
+    /// Clears `color`, then draws `panels` and `pointers` over them from `eye`. `color` is a
+    /// swapchain image of `size`.
     pub fn draw(
         &self,
         color: u32,
@@ -481,6 +659,7 @@ impl PanelGeometry {
         viewport: UVec2,
         eye: &ViewParams,
         panels: &[PanelSurface],
+        pointers: &[PointerRay],
     ) {
         if swapchain.x == 0 || swapchain.y == 0 || viewport.x == 0 || viewport.y == 0 {
             return;
@@ -548,11 +727,21 @@ impl PanelGeometry {
             gl.depth_mask(true);
             gl.clear_color(0.0, 0.0, 0.0, 0.0);
             gl.clear(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT);
-            if panels.is_empty() {
-                gl.bind_framebuffer(gl::FRAMEBUFFER, None);
-                gl.disable(gl::DEPTH_TEST);
-                return;
+            if !panels.is_empty() {
+                self.draw_panels(eye, panels);
             }
+            if !pointers.is_empty() {
+                self.draw_pointers(eye, pointers);
+            }
+            gl.bind_framebuffer(gl::FRAMEBUFFER, None);
+            gl.disable(gl::DEPTH_TEST);
+        }
+    }
+
+    /// Draws into the bound framebuffer with depth testing and writing on.
+    unsafe fn draw_panels(&self, eye: &ViewParams, panels: &[PanelSurface]) {
+        let gl = &self.context.gl_context;
+        unsafe {
             gl.use_program(Some(self.program));
             gl.uniform_matrix_4_f32_slice(
                 Some(&self.view_proj),
@@ -600,8 +789,46 @@ impl PanelGeometry {
                 gl.draw_arrays(gl::TRIANGLES, 0, 6);
             }
             gl.bind_texture(gl::TEXTURE_2D, None);
-            gl.bind_framebuffer(gl::FRAMEBUFFER, None);
-            gl.disable(gl::DEPTH_TEST);
+        }
+    }
+
+    /// Draws the rays on top of everything in the bound framebuffer, whose pixels are panels
+    /// (alpha 1, depth below 1) or empty (alpha 0, the cleared depth 1). The ray fragments sit at
+    /// depth 1, so GREATER picks the panels, where premultiplied blending is exact, and EQUAL the
+    /// empty pixels, which take the ray's straight color as the overlay's resolve pass did. MAX
+    /// there keeps the stronger of overlapping ray pieces, such as a ring over the ribbon's end.
+    unsafe fn draw_pointers(&self, eye: &ViewParams, pointers: &[PointerRay]) {
+        let gl = &self.context.gl_context;
+        let pointer = &self.pointer;
+        unsafe {
+            gl.use_program(Some(pointer.program));
+            gl.uniform_matrix_4_f32_slice(
+                Some(&pointer.view_proj),
+                false,
+                &eye_view_projection(eye).to_cols_array(),
+            );
+            gl.depth_mask(false);
+            gl.enable(gl::BLEND);
+            for (depth_func, equation, straight) in
+                [(gl::GREATER, gl::FUNC_ADD, false), (gl::EQUAL, gl::MAX, true)]
+            {
+                gl.depth_func(depth_func);
+                gl.blend_equation(equation);
+                gl.blend_func(gl::ONE, gl::ONE_MINUS_SRC_ALPHA);
+                gl.uniform_1_i32(Some(&pointer.straight_output), i32::from(straight));
+                for ray in pointers {
+                    let (_, [start, end, eye_pos, color]) = pointer_params(eye, ray);
+                    gl.uniform_4_f32_slice(Some(&pointer.start), &start);
+                    gl.uniform_4_f32_slice(Some(&pointer.end), &end);
+                    gl.uniform_4_f32_slice(Some(&pointer.eye), &eye_pos);
+                    gl.uniform_4_f32_slice(Some(&pointer.color), &color);
+                    gl.draw_arrays(gl::TRIANGLES, 0, pointer_vertex_count(ray) as i32);
+                }
+            }
+            gl.blend_equation(gl::FUNC_ADD);
+            gl.disable(gl::BLEND);
+            gl.depth_func(gl::LESS);
+            gl.depth_mask(true);
         }
     }
 }
@@ -612,6 +839,7 @@ impl Drop for PanelGeometry {
         self.context.make_current();
         unsafe {
             gl.delete_program(self.program);
+            gl.delete_program(self.pointer.program);
             gl.delete_framebuffer(self.fbo);
             gl.delete_renderbuffer(self.depth);
         }
@@ -623,9 +851,10 @@ pub struct DesktopOverlayView {
     pub view_params: ViewParams,
 }
 
-/// Draws controller rays into a transparent projection layer, and the panel menu into its own
-/// swapchain. The swapchains get straight alpha: Pico composites a premultiplied layer as if it
-/// were straight.
+/// Draws controller rays into a transparent projection layer while the menu is open (otherwise
+/// `PanelGeometry` draws them into the panel layer), and the panel menu into its own swapchain.
+/// The swapchains get straight alpha: Pico composites a premultiplied layer as if it were
+/// straight.
 pub struct DesktopOverlayRenderer {
     context: Rc<GraphicsContext>,
     format: TextureFormat,
@@ -1214,7 +1443,9 @@ fn draw_menu(pass: &mut RenderPass, eye: &ViewParams, quad: &MenuQuad) {
 const POINTER_RIBBON: u32 = 6;
 const POINTER_RING: u32 = 6;
 
-fn draw_pointer(pass: &mut RenderPass, eye: &ViewParams, ray: &PointerRay) {
+/// `ray`'s shader inputs from `eye`: view-projection, then start with the core half-width, end,
+/// eye position, and the premultiplied color.
+fn pointer_params(eye: &ViewParams, ray: &PointerRay) -> (Mat4, [[f32; 4]; 4]) {
     // Core half-width. The shader adds a soft fringe and a dark edge past this.
     let half_width = if ray.pressed { 0.0045 } else { 0.0032 };
     let eye_pos = eye.pose.position;
@@ -1225,23 +1456,37 @@ fn draw_pointer(pass: &mut RenderPass, eye: &ViewParams, ray: &PointerRay) {
     } else {
         [1.0, 1.0, 1.0, 0.92]
     };
+    (
+        view_projection(eye),
+        [
+            [ray.origin.x, ray.origin.y, ray.origin.z, half_width],
+            [ray.end.x, ray.end.y, ray.end.z, 0.0],
+            [eye_pos.x, eye_pos.y, eye_pos.z, 1.0],
+            [color[0] * color[3], color[1] * color[3], color[2] * color[3], color[3]],
+        ],
+    )
+}
+
+fn pointer_vertex_count(ray: &PointerRay) -> u32 {
+    if ray.hit {
+        POINTER_RIBBON + POINTER_RING
+    } else {
+        POINTER_RIBBON
+    }
+}
+
+fn draw_pointer(pass: &mut RenderPass, eye: &ViewParams, ray: &PointerRay) {
+    let (view_proj, vectors) = pointer_params(eye, ray);
     let mut bytes = [0u8; 128];
-    let values = view_projection(eye).to_cols_array().into_iter().chain([
-        ray.origin.x, ray.origin.y, ray.origin.z, half_width,
-        ray.end.x, ray.end.y, ray.end.z, 0.0,
-        eye_pos.x, eye_pos.y, eye_pos.z, 1.0,
-        color[0] * color[3], color[1] * color[3], color[2] * color[3], color[3],
-    ]);
+    let values = view_proj
+        .to_cols_array()
+        .into_iter()
+        .chain(vectors.into_iter().flatten());
     for (dest, value) in bytes.chunks_exact_mut(4).zip(values) {
         dest.copy_from_slice(&value.to_le_bytes());
     }
     pass.set_push_constants(ShaderStages::VERTEX_FRAGMENT, 0, &bytes);
-    let count = if ray.hit {
-        POINTER_RIBBON + POINTER_RING
-    } else {
-        POINTER_RIBBON
-    };
-    pass.draw(0..count, 0..1);
+    pass.draw(0..pointer_vertex_count(ray), 0..1);
 }
 
 #[cfg(test)]
