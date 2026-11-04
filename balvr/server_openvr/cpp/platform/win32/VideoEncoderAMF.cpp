@@ -1972,7 +1972,8 @@ void VideoEncoderAMF::ReportOutputTiming() {
     Info(
         "AMF output eye %d over %.1f s: %u submissions, %u input-full, %u input-errors; "
         "%u completed, %u older, %u newer, %u missing timestamp; "
-        "%u Finish calls without current output. Input-to-output %.2f ms avg / %.2f ms max "
+        "%u Finish calls without current output; %u closed early, slice types %s. "
+        "Input-to-output %.2f ms avg / %.2f ms max "
         "(%u samples). Last mismatched input/output timestamp %llu/%llu ns.\n",
         EyeIndex(),
         elapsedS,
@@ -1984,6 +1985,8 @@ void VideoEncoderAMF::ReportOutputTiming() {
         report.newer,
         report.missingTimestamp,
         report.finishesWithoutCurrent,
+        report.closedEarly,
+        !m_sliceOutput ? "off" : (m_sawBufferType ? "reported" : "missing"),
         report.latencySamples ? report.latencySumMs / report.latencySamples : 0.0,
         report.latencyMaxMs,
         report.latencySamples,
@@ -2125,6 +2128,10 @@ void VideoEncoderAMF::DrainEncoder() {
             m_frameComplete = true;
             m_slicesSeen = 0;
             m_buffersThisFrame = 0;
+            ++m_outputReport.closedEarly;
+            // The headset gets this picture without its missing slices and fills them from the
+            // last one. Nothing on the way notices, so only a key frame repairs it.
+            RequestIDR();
             return;
         }
         amf_sleep(1);

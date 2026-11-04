@@ -309,6 +309,17 @@ impl ClientCoreContext {
         }
     }
 
+    /// Asks for a key frame of one desktop stream, such as after its decoder was replaced.
+    pub fn request_desktop_idr(&self, stream: u8) {
+        dbg_client_core!("request_desktop_idr");
+
+        if let Some(sender) = &mut *self.connection_context.control_sender.lock() {
+            sender
+                .send(&ClientControlPacket::DesktopRequestIdr(stream))
+                .ok();
+        }
+    }
+
     pub fn send_buttons(&self, entries: Vec<ButtonEntry>) {
         dbg_client_core!("send_buttons");
 

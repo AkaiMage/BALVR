@@ -2425,6 +2425,13 @@ fn connection_pipeline(
                                 .ok();
                         }
                     }
+                    ClientControlPacket::DesktopRequestIdr(stream) => {
+                        if desktop_session {
+                            ctx.events_sender
+                                .send(ServerCoreEvent::DesktopRequestIdr(stream))
+                                .ok();
+                        }
+                    }
                 }
 
                 disconnection_deadline = Instant::now() + KEEPALIVE_TIMEOUT;

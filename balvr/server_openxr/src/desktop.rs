@@ -37,11 +37,12 @@ use windows::{
                 MOUSEINPUT, SendInput,
             },
             WindowsAndMessaging::{
-                BringWindowToTop, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetForegroundWindow,
-                GetWindow, GetWindowLongW, GetWindowPlacement, GetWindowRect, GetWindowTextW,
-                GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE, SetCursorPos,
-                SetForegroundWindow, ShowWindow, WINDOWPLACEMENT, WS_EX_APPWINDOW,
-                WS_EX_TOOLWINDOW,
+                EnumWindows, GW_OWNER, GWL_EXSTYLE, GetForegroundWindow, GetWindow,
+                GetWindowLongW, GetWindowPlacement, GetWindowRect, GetWindowTextW,
+                GetWindowThreadProcessId, HWND_TOP, IsHungAppWindow, IsIconic, IsWindowVisible,
+                SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOMOVE, SWP_NOSIZE, SetCursorPos,
+                SetForegroundWindow, SetWindowPos, ShowWindowAsync, WINDOWPLACEMENT,
+                WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
             },
         },
     },
@@ -61,6 +62,9 @@ const PICTURE_ALIGN: u32 = 16;
 /// How often each stream's bitrate is measured and the split worked out again. A look that
 /// settles on another source splits again at once.
 const REBALANCE_INTERVAL: Duration = Duration::from_millis(250);
+
+/// A stream's encoder is given a new bitrate only when its share moved by this fraction.
+const RATE_STEP: f64 = 0.25;
 
 /// Capture timestamps count from here, so every picture's timestamp is later than the last.
 static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
@@ -346,6 +350,8 @@ struct CaptureShared {
     config: Mutex<EncodeConfig>,
     generation: AtomicU64,
     idr: AtomicBool,
+    /// Streams that need a key frame of their own.
+    stream_idrs: Mutex<Vec<u8>>,
 }
 
 struct Capture {
@@ -365,6 +371,7 @@ impl Capture {
             config: Mutex::new(config),
             generation: AtomicU64::new(0),
             idr: AtomicBool::new(false),
+            stream_idrs: Mutex::new(Vec::new()),
         });
         let thread = thread::spawn({
             let shared = Arc::clone(&shared);
@@ -380,6 +387,13 @@ impl Capture {
 
     fn request_idr(&self) {
         self.shared.idr.store(true, Ordering::Release);
+    }
+
+    fn request_stream_idr(&self, stream: u8) {
+        let mut pending = self.shared.stream_idrs.lock();
+        if !pending.contains(&stream) {
+            pending.push(stream);
+        }
     }
 
     fn stop(self) {
@@ -462,6 +476,11 @@ pub fn run() {
             ServerCoreEvent::RequestIDR => {
                 if let Some(capture) = &capture {
                     capture.request_idr();
+                }
+            }
+            ServerCoreEvent::DesktopRequestIdr(stream) => {
+                if let Some(capture) = &capture {
+                    capture.request_stream_idr(stream);
                 }
             }
             ServerCoreEvent::RefreshRateChanged(refresh_hz) => {
@@ -631,6 +650,14 @@ fn capture_loop(
                 stream.encoder.request_idr();
             }
         }
+        for requested in mem::take(&mut *shared.stream_idrs.lock()) {
+            if let Some(stream) = streams
+                .iter()
+                .find(|stream| stream.plan.info.stream == requested)
+            {
+                stream.encoder.request_idr();
+            }
+        }
         if idr || plan_changed {
             // An IDR or a new encoder needs its whole share, not what a still picture used.
             usage.forget(bytes, Instant::now());
@@ -676,6 +703,14 @@ fn capture_loop(
                 &mut shares,
             );
             for (stream, &bitrate_bps) in streams.iter_mut().zip(&shares) {
+                // Each change reconfigures the encoder, and with "Image corruption fix" on, costs
+                // a key frame. A small move from lending is not worth either.
+                if stream
+                    .granted_bps
+                    .is_some_and(|granted| !rate_moved(granted, bitrate_bps))
+                {
+                    continue;
+                }
                 stream.granted_bps = Some(bitrate_bps);
                 encoder_ffi::set_desktop_stream_rate(
                     stream.plan.info.stream,
@@ -686,9 +721,12 @@ fn capture_loop(
             if look_moved && streams.len() > 1 {
                 let split: Vec<String> = streams
                     .iter()
-                    .zip(&shares)
-                    .map(|(stream, bps)| {
-                        format!("{} {} Mbps", stream.plan.info.stream, bps / 1_000_000)
+                    .map(|stream| {
+                        format!(
+                            "{} {} Mbps",
+                            stream.plan.info.stream,
+                            stream.granted_bps.unwrap_or(0) / 1_000_000
+                        )
                     })
                     .collect();
                 info!("Desktop bitrate follows the look: {}", split.join(", "));
@@ -1047,18 +1085,28 @@ fn source_capture(source: StreamSourceId) -> (u32, u64) {
     }
 }
 
+/// Raises a window without waiting on it. A hung window never answers `BringWindowToTop` or
+/// `ShowWindow`, and waiting here stalls every later desktop event.
 fn focus_window(hwnd_value: u64) {
     let hwnd = HWND(hwnd_value as *mut _);
     unsafe {
+        if IsHungAppWindow(hwnd).as_bool() {
+            return;
+        }
         if IsIconic(hwnd).as_bool() {
-            ShowWindow(hwnd, SW_RESTORE);
+            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
         }
         let foreground = GetForegroundWindow();
         if foreground == hwnd {
             return;
         }
         let current = GetCurrentThreadId();
-        let foreground_thread = GetWindowThreadProcessId(foreground, None);
+        // Sharing input with a hung thread can stall this one too.
+        let foreground_thread = if IsHungAppWindow(foreground).as_bool() {
+            0
+        } else {
+            GetWindowThreadProcessId(foreground, None)
+        };
         let target_thread = GetWindowThreadProcessId(hwnd, None);
         let attached_foreground = foreground_thread != 0
             && foreground_thread != current
@@ -1067,15 +1115,31 @@ fn focus_window(hwnd_value: u64) {
             && target_thread != current
             && target_thread != foreground_thread
             && AttachThreadInput(target_thread, current, true.into()).as_bool();
-        SetForegroundWindow(hwnd).ok();
-        BringWindowToTop(hwnd).ok();
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOP),
+            0,
+            0,
+            0,
+            0,
+            SWP_ASYNCWINDOWPOS | SWP_NOMOVE | SWP_NOSIZE,
+        );
         if attached_target {
-            AttachThreadInput(target_thread, current, false.into());
+            let _ = AttachThreadInput(target_thread, current, false.into());
         }
         if attached_foreground {
-            AttachThreadInput(foreground_thread, current, false.into());
+            let _ = AttachThreadInput(foreground_thread, current, false.into());
         }
     }
+}
+
+/// The share moved far enough from what the encoder has to be worth reconfiguring it.
+fn rate_moved(granted_bps: u64, bitrate_bps: u64) -> bool {
+    if granted_bps == 0 {
+        return bitrate_bps != 0;
+    }
+    (bitrate_bps as f64 - granted_bps as f64).abs() >= granted_bps as f64 * RATE_STEP
 }
 
 fn window_rect(hwnd: u64) -> Option<RECT> {

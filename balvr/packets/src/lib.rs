@@ -268,6 +268,9 @@ pub enum ClientControlPacket {
     /// The desktop or window under the eye gaze, or the head direction without eye tracking.
     /// `None` when no panel is there. Sent when it changes and again every second.
     DesktopLook(Option<StreamSourceId>),
+    /// The headset started a new decoder for this desktop stream. Only a key frame of that
+    /// stream gives it a picture to build on.
+    DesktopRequestIdr(u8),
 }
 
 /// Where a controller ray hits the desktop picture, and which mouse button the trigger applies.

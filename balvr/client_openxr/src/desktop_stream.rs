@@ -450,6 +450,10 @@ impl DesktopStreamContext {
         });
         self.sinks.lock().insert(stream, sink);
         self.decoders.insert(stream, (config, source));
+        // The stream's key frame may have reached the decoder this one replaces: its config
+        // comes over the control channel and the video does not wait for it. Without a key frame
+        // of its own, this decoder builds every picture on one it never had.
+        self.core_context.request_desktop_idr(stream);
     }
 
     pub fn render(&mut self, vsync_time: Duration) -> xr::Result<DesktopFrame<'_>> {

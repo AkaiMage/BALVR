@@ -175,6 +175,8 @@ private:
         uint32_t older = 0;
         uint32_t newer = 0;
         uint32_t missingTimestamp = 0;
+        // Frames closed after slice output went quiet, before every slice arrived.
+        uint32_t closedEarly = 0;
         uint32_t latencySamples = 0;
         double latencySumMs = 0;
         double latencyMaxMs = 0;

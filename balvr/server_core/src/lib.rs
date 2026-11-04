@@ -185,6 +185,8 @@ pub enum ServerCoreEvent {
     DesktopSelect(balvr_packets::DesktopSelect),
     /// The source the viewer is looking at, or none. The desktop streamer leans its bitrate there.
     DesktopLook(Option<balvr_packets::StreamSourceId>),
+    /// The headset needs a key frame of this desktop stream only.
+    DesktopRequestIdr(u8),
 }
 
 pub struct ConnectionContext {
