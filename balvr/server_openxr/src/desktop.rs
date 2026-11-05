@@ -500,6 +500,8 @@ pub fn run() {
                 sources.selected.clear();
                 sources.chosen = false;
                 sources.attention.clear();
+                // The next headset's panels are not this one's.
+                sources.detail.clear();
             }
             ServerCoreEvent::RequestIDR => {
                 if let Some(capture) = &capture {

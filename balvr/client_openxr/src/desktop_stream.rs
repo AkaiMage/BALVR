@@ -32,6 +32,8 @@ use balvr_system_info::Platform;
 use openxr as xr;
 use std::{
     collections::HashMap,
+    mem::ManuallyDrop,
+    ops::{Deref, DerefMut},
     rc::Rc,
     sync::{
         Arc,
@@ -261,7 +263,54 @@ const TIMED_MENU_PASS: usize = 3;
 
 struct MenuLayer {
     size: UVec2,
-    swapchain: xr::Swapchain<xr::OpenGlEs>,
+    swapchain: AppSwapchain,
+}
+
+/// A swapchain whose GL textures are deleted in the app's context. Destroying a swapchain deletes
+/// them in whatever context is current, and acquiring an image, or destroying another swapchain,
+/// can leave the runtime's own one current. Deleted there, they stayed allocated: about 1.5 GB
+/// after two dozen menu sizes, and 150 MB of eye buffers each time a stream restarted.
+struct AppSwapchain {
+    swapchain: ManuallyDrop<xr::Swapchain<xr::OpenGlEs>>,
+    gfx_context: Rc<GraphicsContext>,
+}
+
+impl AppSwapchain {
+    fn create(
+        xr_session: &xr::Session<xr::OpenGlEs>,
+        gfx_context: &Rc<GraphicsContext>,
+        size: UVec2,
+        format: u32,
+    ) -> Result<Self> {
+        let swapchain = graphics::create_swapchain(xr_session, gfx_context, size, format, None)
+            .map_err(|error| anyhow!("{error:?}"))?;
+        Ok(Self {
+            swapchain: ManuallyDrop::new(swapchain),
+            gfx_context: Rc::clone(gfx_context),
+        })
+    }
+}
+
+impl Deref for AppSwapchain {
+    type Target = xr::Swapchain<xr::OpenGlEs>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.swapchain
+    }
+}
+
+impl DerefMut for AppSwapchain {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.swapchain
+    }
+}
+
+impl Drop for AppSwapchain {
+    fn drop(&mut self) {
+        self.gfx_context.make_current();
+        // Safety: dropped once, here, and never used after.
+        unsafe { ManuallyDrop::drop(&mut self.swapchain) };
+    }
 }
 
 struct MenuPlacement {
@@ -310,11 +359,11 @@ pub struct DesktopStreamContext {
     /// A stream's picture at its new size, waiting for its first frame while the old one shows.
     pending_pictures: HashMap<u8, StreamPicture>,
     blitter: DesktopPictureBlitter,
-    overlay_swapchains: [xr::Swapchain<xr::OpenGlEs>; 2],
+    overlay_swapchains: [AppSwapchain; 2],
     overlay_resolution: UVec2,
     overlay: DesktopOverlayRenderer,
     /// Eye buffers the panels are drawn into, at the runtime's maximum view size.
-    panel_swapchains: [xr::Swapchain<xr::OpenGlEs>; 2],
+    panel_swapchains: [AppSwapchain; 2],
     panel_images: [Vec<u32>; 2],
     panel_resolution: UVec2,
     panel_geometry: PanelGeometry,
@@ -379,11 +428,10 @@ impl DesktopStreamContext {
         } else {
             overlay_resolution
         };
-        let create_overlay_swapchain = || {
-            graphics::create_swapchain(&xr_session, &gfx_ctx, overlay_resolution, format, None)
-                .map_err(|error| anyhow!("{error:?}"))
-        };
-        let overlay_swapchains = [create_overlay_swapchain()?, create_overlay_swapchain()?];
+        let overlay_swapchains = [
+            AppSwapchain::create(&xr_session, &gfx_ctx, overlay_resolution, format)?,
+            AppSwapchain::create(&xr_session, &gfx_ctx, overlay_resolution, format)?,
+        ];
         let overlay_images = |swapchain: &xr::Swapchain<xr::OpenGlEs>| -> Result<Vec<u32>> {
             Ok(swapchain
                 .enumerate_images()
@@ -393,10 +441,8 @@ impl DesktopStreamContext {
                 .collect())
         };
         let panel_swapchains = [
-            graphics::create_swapchain(&xr_session, &gfx_ctx, panel_resolution, format, None)
-                .map_err(|error| anyhow!("{error:?}"))?,
-            graphics::create_swapchain(&xr_session, &gfx_ctx, panel_resolution, format, None)
-                .map_err(|error| anyhow!("{error:?}"))?,
+            AppSwapchain::create(&xr_session, &gfx_ctx, panel_resolution, format)?,
+            AppSwapchain::create(&xr_session, &gfx_ctx, panel_resolution, format)?,
         ];
         let panel_images = [
             overlay_images(&panel_swapchains[0])?,
@@ -979,24 +1025,18 @@ impl DesktopStreamContext {
         {
             return Ok(());
         }
-        let swapchain = graphics::create_swapchain(
+        let swapchain = AppSwapchain::create(
             &self.xr_session,
             &self.gfx_context,
             size,
             self.format,
-            None,
-        )
-        .map_err(|error| anyhow!("{error:?}"))?;
+        )?;
         let images = swapchain
             .enumerate_images()
             .map_err(|error| anyhow!("{error:?}"))?;
         let textures = images.iter().map(|image| *image as u32).collect::<Vec<_>>();
         self.overlay.set_menu_swapchain(&textures, size);
         info!("Desktop menu is {}x{}", size.x, size.y);
-        // Destroying a swapchain deletes its GL textures in whatever context is current, and
-        // acquiring an image leaves the runtime's own context current. Without ours current, every
-        // menu swapchain replaced here stayed allocated: about 1.5 GB after two dozen menu sizes.
-        self.gfx_context.make_current();
         self.menu_layer = Some(MenuLayer { size, swapchain });
         Ok(())
     }
@@ -1037,9 +1077,6 @@ impl Drop for DesktopStreamContext {
     fn drop(&mut self) {
         self.stop_input_thread();
         self.sinks.lock().clear();
-        // The swapchains drop after this, and their GL textures go with whichever context is
-        // current (see ensure_menu_layer).
-        self.gfx_context.make_current();
     }
 }
 
