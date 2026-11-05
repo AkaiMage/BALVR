@@ -179,7 +179,9 @@ fn holds_pending(buffer: Option<UVec2>, shown: UVec2, pending: UVec2) -> bool {
 
 
 /// One button row is drawn this many pixels tall, so menu text is not a handful of eye-buffer pixels.
-const MENU_ROW_PX: f32 = 128.0;
+/// A row spans about 25 to 45 display pixels at the starting distance. The compositor reads the whole
+/// menu texture every frame without mipmaps, so a denser one costs frames while the menu is open.
+const MENU_ROW_PX: f32 = 64.0;
 const MENU_MAX_EDGE: u32 = 4096;
 const MENU_MIN_EDGE: u32 = 64;
 /// Keeps the menu quad in front of the picture it covers.
@@ -264,6 +266,9 @@ const TIMED_MENU_PASS: usize = 3;
 struct MenuLayer {
     size: UVec2,
     swapchain: AppSwapchain,
+    /// What the last released image shows. The quad layer keeps showing that image, so an
+    /// unchanged menu is not drawn again.
+    painted: Option<(Vec<MenuQuad>, Vec<String>)>,
 }
 
 /// A swapchain whose GL textures are deleted in the app's context. Destroying a swapchain deletes
@@ -804,10 +809,7 @@ impl DesktopStreamContext {
         let menu_placement = if menu.is_empty() {
             None
         } else {
-            self.gpu_timer.begin(TIMED_MENU_PASS);
-            let placement = menu_frame.and_then(|frame| self.paint_menu(&menu, &frame));
-            self.gpu_timer.end(TIMED_MENU_PASS);
-            placement
+            menu_frame.and_then(|frame| self.paint_menu(&menu, &labels, &frame))
         };
         // The rays go into the panel layer, which saves the compositor a full-view layer, unless
         // the menu is open: its quad layer sits above the panels, and the rays must reach it.
@@ -980,31 +982,47 @@ impl DesktopStreamContext {
         Ok(())
     }
 
-    fn paint_menu(&mut self, menu: &[MenuQuad], frame: &MenuFrame) -> Option<MenuPlacement> {
+    fn paint_menu(
+        &mut self,
+        menu: &[MenuQuad],
+        labels: &[String],
+        frame: &MenuFrame,
+    ) -> Option<MenuPlacement> {
         let size = menu_texture_size(frame.width_m, frame.height_m, frame.button_height_m);
         if let Err(error) = self.ensure_menu_layer(size) {
             error!("Desktop menu layer failed: {error}");
             return None;
         }
-        let index = {
-            let layer = self.menu_layer.as_mut()?;
-            match graphics::acquire_swapchain_image(&mut layer.swapchain) {
-                Ok(index) => index,
-                Err(error) => {
-                    error!("Desktop menu swapchain acquire failed: {error:?}");
-                    return None;
-                }
-            }
-        };
-        self.overlay.render_menu(
-            index,
-            &view_params_for_panel(frame.pose, frame.width_m, frame.height_m),
-            menu,
+        // The quads are in the room, placed from the same frame, so a moved or resized menu
+        // differs in them too.
+        let unchanged = self.menu_layer.as_ref()?.painted.as_ref().is_some_and(
+            |(quads, painted_labels)| quads.as_slice() == menu && painted_labels == labels,
         );
-        let layer = self.menu_layer.as_mut()?;
-        if let Err(error) = layer.swapchain.release_image() {
-            error!("Desktop menu swapchain release failed: {error:?}");
-            return None;
+        if !unchanged {
+            let index = {
+                let layer = self.menu_layer.as_mut()?;
+                layer.painted = None;
+                match graphics::acquire_swapchain_image(&mut layer.swapchain) {
+                    Ok(index) => index,
+                    Err(error) => {
+                        error!("Desktop menu swapchain acquire failed: {error:?}");
+                        return None;
+                    }
+                }
+            };
+            self.gpu_timer.begin(TIMED_MENU_PASS);
+            self.overlay.render_menu(
+                index,
+                &view_params_for_panel(frame.pose, frame.width_m, frame.height_m),
+                menu,
+            );
+            self.gpu_timer.end(TIMED_MENU_PASS);
+            let layer = self.menu_layer.as_mut()?;
+            if let Err(error) = layer.swapchain.release_image() {
+                error!("Desktop menu swapchain release failed: {error:?}");
+                return None;
+            }
+            layer.painted = Some((menu.to_vec(), labels.to_vec()));
         }
         Some(MenuPlacement {
             pose: Pose {
@@ -1037,7 +1055,11 @@ impl DesktopStreamContext {
         let textures = images.iter().map(|image| *image as u32).collect::<Vec<_>>();
         self.overlay.set_menu_swapchain(&textures, size);
         info!("Desktop menu is {}x{}", size.x, size.y);
-        self.menu_layer = Some(MenuLayer { size, swapchain });
+        self.menu_layer = Some(MenuLayer {
+            size,
+            swapchain,
+            painted: None,
+        });
         Ok(())
     }
 
@@ -1111,6 +1133,7 @@ fn panel_surface(picture: &PanelPicture, stream: &StreamPicture) -> Option<Panel
         up: orientation * Vec3::Y * (picture.height_m * 0.5),
         mipmapped: stream.target.mipmapped(),
         color: picture.color,
+        effect: picture.effect,
     })
 }
 

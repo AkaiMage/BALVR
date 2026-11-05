@@ -12,20 +12,21 @@
 //! face buttons is a right click. A thumb lifted off them is a left click. The capture button
 //! opens a menu on the panel the eyes are looking at. Clicks stay on that menu, and a click on a
 //! different panel closes it.
-//! Duplicate Panel copies the open panel, including the desktop or window it is showing and
-//! whether it may roll. The copy appears a little smaller and slightly in front of it, so both
-//! stay in about the same place and the original's edge shows around the copy. Delete Panel
-//! removes the open panel. With none left, the capture button places a new one in front of the
-//! head. Color opens the panel's brightness, contrast, saturation, gamma, and sharpening, each
-//! with − and + keys, or the thumbstick while the ray is on its row. The last control chooses
-//! that picture from the desktops and the open windows.
+//! Duplicate Panel copies the open panel, including the desktop or window it is showing, whether
+//! it may roll, and its picture settings and effect. The copy appears a little smaller and
+//! slightly in front of it, so both stay in about the same place and the original's edge shows
+//! around the copy. Delete Panel removes the open panel. With none left, the capture button places
+//! a new one in front of the head. Picture opens the panel's brightness, contrast, saturation,
+//! gamma, sharpening and frame rate, and Effect its effect and the effect's settings. Each row
+//! has − and + keys, or the thumbstick steps it while the ray is on the row. The last control
+//! chooses that picture from the desktops and the open windows.
 
 use balvr_common::{
     Pose,
     glam::{Mat3, Quat, Vec2, Vec3},
     info,
 };
-use balvr_graphics::{MenuQuad, PanelColor, PointerRay};
+use balvr_graphics::{CrtEffect, MenuQuad, PanelColor, PanelEffect, PointerRay};
 use balvr_packets::{
     DesktopCursor, DesktopPointer, DesktopScroll, DesktopSelect, DesktopSourceInfo,
     DesktopStreamInfo, DesktopStreams, StreamSourceId,
@@ -64,34 +65,71 @@ const DELETE_BUTTON: usize = 1;
 const ROTATION_BUTTON: usize = 2;
 /// Opens the panel's picture settings: color, sharpening and frame rate.
 const COLOR_BUTTON: usize = 3;
+/// Opens the panel's effect and its settings.
+const EFFECT_BUTTON: usize = 4;
 /// Opens the list of desktops and windows this panel can show.
-const SOURCE_BUTTON: usize = 4;
-const MENU_BUTTONS: usize = 5;
-/// One row of the color section: its name and the values its − and + step through.
-struct ColorSetting {
+const SOURCE_BUTTON: usize = 5;
+const MENU_BUTTONS: usize = 6;
+/// Label lines after the buttons': the menu's title, the source header, then the hint at the
+/// bottom. The open section's rows, settings or sources, follow.
+const TITLE_LABEL: usize = MENU_BUTTONS;
+const SOURCE_HEADER_LABEL: usize = MENU_BUTTONS + 1;
+const HINT_LABEL: usize = MENU_BUTTONS + 2;
+const ROW_LABEL_START: usize = MENU_BUTTONS + 3;
+/// One setting row: its name and the values its − and + step through.
+struct StepSetting {
     name: &'static str,
     min: f32,
     max: f32,
     step: f32,
+    /// Digits shown after the decimal point.
+    decimals: usize,
     signed: bool,
 }
+
+impl StepSetting {
+    /// `value` moved `steps` steps, on the step grid so − and + land on the values the label
+    /// shows, and within the range.
+    fn stepped(&self, value: f32, steps: i32) -> f32 {
+        (((value / self.step).round() + steps as f32) * self.step).clamp(self.min, self.max)
+    }
+
+    fn label(&self, value: f32) -> String {
+        let decimals = self.decimals;
+        if self.signed {
+            format!("{}  {value:+.decimals$}", self.name)
+        } else {
+            format!("{}  {value:.decimals$}", self.name)
+        }
+    }
+}
+
 /// In `PanelColor` field order: brightness, contrast, saturation, gamma, sharpening.
-const COLOR_SETTINGS: [ColorSetting; 5] = [
-    ColorSetting { name: "Brightness", min: -0.5, max: 0.5, step: 0.05, signed: true },
-    ColorSetting { name: "Contrast", min: 0.5, max: 2.0, step: 0.05, signed: false },
-    ColorSetting { name: "Saturation", min: 0.0, max: 2.0, step: 0.05, signed: false },
-    ColorSetting { name: "Gamma", min: 0.5, max: 2.0, step: 0.05, signed: false },
-    ColorSetting { name: "Sharpening", min: 0.0, max: 2.0, step: 0.1, signed: false },
+const COLOR_SETTINGS: [StepSetting; 5] = [
+    StepSetting { name: "Brightness", min: -0.5, max: 0.5, step: 0.05, decimals: 2, signed: true },
+    StepSetting { name: "Contrast", min: 0.5, max: 2.0, step: 0.05, decimals: 2, signed: false },
+    StepSetting { name: "Saturation", min: 0.0, max: 2.0, step: 0.05, decimals: 2, signed: false },
+    StepSetting { name: "Gamma", min: 0.5, max: 2.0, step: 0.05, decimals: 2, signed: false },
+    StepSetting { name: "Sharpening", min: 0.0, max: 2.0, step: 0.1, decimals: 2, signed: false },
 ];
 /// Frame rates a panel can be limited to, slowest first. Past the last one the panel takes every
 /// frame the PC encodes, at up to the headset's refresh rate.
 const FRAME_LIMITS: [u16; 7] = [5, 10, 15, 20, 30, 45, 60];
 /// The picture section's rows: the color settings, the frame rate, then Reset.
 const FRAME_RATE_ROW: usize = COLOR_SETTINGS.len();
-const RESET_ROW: usize = FRAME_RATE_ROW + 1;
-const COLOR_ROWS: usize = RESET_ROW + 1;
-/// Full thumbstick tilt on a picture row moves its value this many steps each second.
-const COLOR_SWEEP_STEPS_PER_SEC: f32 = 8.0;
+/// In `CrtEffect` field order: lines, scanlines, mask, curvature, glow, vignette.
+const CRT_SETTINGS: [StepSetting; 6] = [
+    StepSetting { name: "Lines", min: 120.0, max: 1080.0, step: 30.0, decimals: 0, signed: false },
+    StepSetting { name: "Scanlines", min: 0.0, max: 1.0, step: 0.05, decimals: 2, signed: false },
+    StepSetting { name: "Mask", min: 0.0, max: 1.0, step: 0.05, decimals: 2, signed: false },
+    StepSetting { name: "Curvature", min: 0.0, max: 1.0, step: 0.05, decimals: 2, signed: false },
+    StepSetting { name: "Glow", min: 0.0, max: 1.0, step: 0.05, decimals: 2, signed: false },
+    StepSetting { name: "Vignette", min: 0.0, max: 1.0, step: 0.05, decimals: 2, signed: false },
+];
+/// The effect section's first row picks the effect. The chosen effect's settings follow it.
+const EFFECT_KIND_ROW: usize = 0;
+/// Full thumbstick tilt on a setting row moves its value this many steps each second.
+const SWEEP_STEPS_PER_SEC: f32 = 8.0;
 /// How many source rows the open dropdown draws at once.
 const DROPDOWN_ROWS: usize = 8;
 /// A copy is this fraction of the original's size, so the original's edge shows around it.
@@ -110,15 +148,57 @@ const MENU_ACCENT: [f32; 4] = [0.12, 0.38, 1.0, 1.0];
 const MENU_DANGER: [f32; 4] = [0.20, 0.018, 0.022, 1.0];
 const MENU_DANGER_HOVER: [f32; 4] = [0.34, 0.030, 0.036, 1.0];
 const MENU_DANGER_TEXT: [f32; 4] = [1.0, 0.80, 0.80, 1.0];
-/// Label lines of the open section's rows, color settings or sources, start here.
-const ROW_LABEL_START: usize = 8;
 
-/// `PanelColor`'s field for color setting `setting`, in `COLOR_SETTINGS` order.
-fn color_value(color: &PanelColor, setting: usize) -> f32 {
-    let mut color = *color;
-    *color_value_mut(&mut color, setting)
+/// A menu section of setting rows, each stepped with − and +, ending in a Reset row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Section {
+    /// Color, sharpening and frame rate.
+    Picture,
+    /// The effect and its settings.
+    Effect,
 }
 
+/// Which effect a panel draws, in the order the effect row steps through them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum EffectKind {
+    #[default]
+    None,
+    Crt,
+}
+
+const EFFECT_KINDS: [EffectKind; 2] = [EffectKind::None, EffectKind::Crt];
+
+impl EffectKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Crt => "CRT",
+        }
+    }
+}
+
+/// How one picture looks: its color correction, how often it updates, and its effect.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct PanelLook {
+    color: PanelColor,
+    /// Most frames per second the picture asks for. `None` takes every frame.
+    frame_limit: Option<u16>,
+    effect: EffectKind,
+    /// The CRT's settings. They stay while another effect is chosen, so choosing the CRT again
+    /// brings them back.
+    crt: CrtEffect,
+}
+
+impl PanelLook {
+    fn effect(&self) -> PanelEffect {
+        match self.effect {
+            EffectKind::None => PanelEffect::None,
+            EffectKind::Crt => PanelEffect::Crt(self.crt),
+        }
+    }
+}
+
+/// `PanelColor`'s field for color setting `setting`, in `COLOR_SETTINGS` order.
 fn color_value_mut(color: &mut PanelColor, setting: usize) -> &mut f32 {
     match setting {
         0 => &mut color.brightness,
@@ -126,6 +206,39 @@ fn color_value_mut(color: &mut PanelColor, setting: usize) -> &mut f32 {
         2 => &mut color.saturation,
         3 => &mut color.gamma,
         _ => &mut color.sharpening,
+    }
+}
+
+/// `CrtEffect`'s field for CRT setting `setting`, in `CRT_SETTINGS` order.
+fn crt_value_mut(crt: &mut CrtEffect, setting: usize) -> &mut f32 {
+    match setting {
+        0 => &mut crt.lines,
+        1 => &mut crt.scanlines,
+        2 => &mut crt.mask,
+        3 => &mut crt.curvature,
+        4 => &mut crt.glow,
+        _ => &mut crt.vignette,
+    }
+}
+
+/// The stepped value behind setting row `row` of `section`, with its range. `None` for the frame
+/// rate, effect and Reset rows, and for an effect's rows while it is off.
+fn setting_value_mut(
+    look: &mut PanelLook,
+    section: Section,
+    row: usize,
+) -> Option<(&'static StepSetting, &mut f32)> {
+    match section {
+        Section::Picture => {
+            let setting = COLOR_SETTINGS.get(row)?;
+            Some((setting, color_value_mut(&mut look.color, row)))
+        }
+        Section::Effect if look.effect == EffectKind::Crt => {
+            let index = row.checked_sub(EFFECT_KIND_ROW + 1)?;
+            let setting = CRT_SETTINGS.get(index)?;
+            Some((setting, crt_value_mut(&mut look.crt, index)))
+        }
+        Section::Effect => None,
     }
 }
 
@@ -172,7 +285,7 @@ pub struct DesktopPanel {
     /// Control under a ray, while the menu is open.
     hovered_button: Option<usize>,
     hovered_source: Option<usize>,
-    hovered_color: Option<(usize, ColorPart)>,
+    hovered_row: Option<(usize, RowPart)>,
     /// Extra pictures of the same desktop. Each one moves on its own.
     copies: Vec<CopyPanel>,
     /// Every panel was deleted. The first picture is hidden until the capture button places it
@@ -185,10 +298,8 @@ pub struct DesktopPanel {
     aims: [Option<Pose>; 2],
     /// What the first picture is showing.
     source: StreamSourceId,
-    /// How the first picture is corrected.
-    color: PanelColor,
-    /// Most frames per second the first picture asks for. `None` takes every frame.
-    frame_limit: Option<u16>,
+    /// How the first picture looks.
+    look: PanelLook,
     /// Desktops first, then windows by title.
     sources: Vec<DesktopSourceInfo>,
     /// What each desktop stream holds, from the PC.
@@ -199,9 +310,9 @@ pub struct DesktopPanel {
     dropdown_open: bool,
     dropdown_scroll: usize,
     dropdown_scroll_accum: f32,
-    /// The color settings are open on the menu. The source list closes when they open.
-    color_open: bool,
-    color_sweep_accum: f32,
+    /// The settings section open on the menu. The source list closes when one opens.
+    section: Option<Section>,
+    sweep_accum: f32,
     pending_selects: Vec<DesktopSelect>,
     /// Deleted panels the PC has not been told about.
     pending_closes: Vec<u64>,
@@ -218,6 +329,7 @@ pub struct PanelPicture {
     /// The part of the stream's picture shown: [u0, v0, u1, v1], origin top left.
     pub uv: [f32; 4],
     pub color: PanelColor,
+    pub effect: PanelEffect,
 }
 
 /// What one shown source needs from its stream, over every panel showing it.
@@ -248,13 +360,12 @@ struct CopyPanel {
     height: f32,
     source: StreamSourceId,
     allow_rotation: bool,
-    color: PanelColor,
-    frame_limit: Option<u16>,
+    look: PanelLook,
 }
 
-/// What a ray is on in a color row.
+/// What a ray is on in a setting row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ColorPart {
+enum RowPart {
     Row,
     Minus,
     Plus,
@@ -332,15 +443,14 @@ impl DesktopPanel {
             menu_panel: None,
             hovered_button: None,
             hovered_source: None,
-            hovered_color: None,
+            hovered_row: None,
             copies: Vec::new(),
             emptied: false,
             next_id: PANEL_ID + 1,
             grab_panel: PANEL_ID,
             aims: [None, None],
             source: StreamSourceId::Monitor(0),
-            color: PanelColor::default(),
-            frame_limit: None,
+            look: PanelLook::default(),
             sources: vec![DesktopSourceInfo {
                 id: StreamSourceId::Monitor(0),
                 name: "Desktop".to_string(),
@@ -352,8 +462,8 @@ impl DesktopPanel {
             dropdown_open: false,
             dropdown_scroll: 0,
             dropdown_scroll_accum: 0.0,
-            color_open: false,
-            color_sweep_accum: 0.0,
+            section: None,
+            sweep_accum: 0.0,
             pending_selects: Vec::new(),
             pending_closes: Vec::new(),
         }
@@ -364,16 +474,16 @@ impl DesktopPanel {
     pub fn panel_pictures(&self) -> Vec<PanelPicture> {
         let mut panels = Vec::with_capacity(1 + self.copies.len());
         if !self.emptied {
-            panels.push((self.source, self.pose, self.width, self.height, self.color));
+            panels.push((self.source, self.pose, self.width, self.height, self.look));
         }
         for (order, copy) in self.copies.iter().enumerate() {
             // The same shift the ray uses, so the picture and the cursor stay on one surface.
             let pose = drawn_pose(copy.pose, (order + 1) as f32 * SURFACE_BIAS_M);
-            panels.push((copy.source, pose, copy.width, copy.height, copy.color));
+            panels.push((copy.source, pose, copy.width, copy.height, copy.look));
         }
         panels
             .into_iter()
-            .filter_map(|(source, pose, width_m, height_m, color)| {
+            .filter_map(|(source, pose, width_m, height_m, look)| {
                 let (stream, uv) = self.stream_region(source)?;
                 Some(PanelPicture {
                     // OpenXR rejects a layer pose whose rotation is not unit length.
@@ -385,7 +495,8 @@ impl DesktopPanel {
                     height_m,
                     stream,
                     uv,
-                    color,
+                    color: look.color,
+                    effect: look.effect(),
                 })
             })
             .collect()
@@ -591,9 +702,9 @@ impl DesktopPanel {
             return needs;
         }
         let first = (!self.emptied)
-            .then_some((self.source, self.pose, self.width, self.height, self.frame_limit));
+            .then_some((self.source, self.pose, self.width, self.height, self.look.frame_limit));
         let copies = self.copies.iter().map(|copy| {
-            (copy.source, copy.pose, copy.width, copy.height, copy.frame_limit)
+            (copy.source, copy.pose, copy.width, copy.height, copy.look.frame_limit)
         });
         for (source, pose, width, height, frame_limit) in first.into_iter().chain(copies) {
             let span = long_edge_span(self.head.position, pose, width, height);
@@ -674,10 +785,10 @@ impl DesktopPanel {
             quads.push(card);
         }
         quads.push(self.labeled(pose, 0.0, top - bh * 0.65,
-            bw * 0.5, bh * 0.5, 0.020, 5));
+            bw * 0.5, bh * 0.5, 0.020, TITLE_LABEL));
         for (line, y, scale) in [
-            (6, top - bh * (5.95 + self.color_rows_height()), 0.65),
-            (7, -top + bh * 0.55, 0.70),
+            (SOURCE_HEADER_LABEL, top - bh * (7.05 + self.section_height()), 0.65),
+            (HINT_LABEL, -top + bh * 0.55, 0.70),
         ] {
             let mut label = self.labeled(
                 pose, -bw * (1.0 - scale) * 0.5, y,
@@ -689,7 +800,8 @@ impl DesktopPanel {
         for index in 0..MENU_BUTTONS {
             let active = self.hovered_button == Some(index)
                 || (index == SOURCE_BUTTON && self.dropdown_open)
-                || (index == COLOR_BUTTON && self.color_open);
+                || (index == COLOR_BUTTON && self.section == Some(Section::Picture))
+                || (index == EFFECT_BUTTON && self.section == Some(Section::Effect));
             let color = match (index == DELETE_BUTTON, active) {
                 (true, true) => MENU_DANGER_HOVER,
                 (true, false) => MENU_DANGER,
@@ -742,7 +854,11 @@ impl DesktopPanel {
                 }
             }
         }
-        let expanders = [(SOURCE_BUTTON, self.dropdown_open), (COLOR_BUTTON, self.color_open)];
+        let expanders = [
+            (SOURCE_BUTTON, self.dropdown_open),
+            (COLOR_BUTTON, self.section == Some(Section::Picture)),
+            (EFFECT_BUTTON, self.section == Some(Section::Effect)),
+        ];
         for (button, open) in expanders {
             let direction = if open { -1.0 } else { 1.0 };
             for side in [-1.0, 1.0] {
@@ -792,13 +908,11 @@ impl DesktopPanel {
                 ));
             }
         }
-        if self.color_open {
-            let color = self.menu_panel.map(|id| self.panel_color(id)).unwrap_or_default();
-            let limited = self.menu_panel.is_some_and(|id| self.panel_frame_limit(id).is_some());
-            let neutral = PanelColor::default();
-            for row in 0..COLOR_ROWS {
-                let y = self.color_row_y(row);
-                let hovered = self.hovered_color.is_some_and(|(hovered, _)| hovered == row);
+        if let Some(section) = self.section {
+            let rows = self.section_rows(section);
+            for row in 0..rows {
+                let y = self.row_y(row);
+                let hovered = self.hovered_row.is_some_and(|(hovered, _)| hovered == row);
                 let fill = if hovered {
                     [0.032, 0.065, 0.125, 1.0]
                 } else {
@@ -808,25 +922,20 @@ impl DesktopPanel {
                     0.016, fill, false, [0.0, 1.0]));
                 let mut label = self.labeled(pose, 0.0, y, bw * 0.5, bh * 0.5,
                     0.020, ROW_LABEL_START + row);
-                if row == RESET_ROW {
+                if row + 1 == rows {
                     quads.push(label);
                     continue;
                 }
                 // A value off its default reads in the accent color.
-                let changed = if row == FRAME_RATE_ROW {
-                    limited
-                } else {
-                    color_value(&color, row) != color_value(&neutral, row)
-                };
-                if changed {
+                if self.row_changed(section, row) {
                     label.color = MENU_ACCENT;
                 }
                 quads.push(label);
                 // The text is left-aligned, so the keys sit over the free right-hand end.
-                for part in [ColorPart::Minus, ColorPart::Plus] {
-                    let x = self.color_key_x(part);
+                for part in [RowPart::Minus, RowPart::Plus] {
+                    let x = self.key_x(part);
                     let half = bh * 0.34;
-                    let hot = self.hovered_color == Some((row, part));
+                    let hot = self.hovered_row == Some((row, part));
                     let key_fill = if hot {
                         [0.060, 0.110, 0.200, 1.0]
                     } else {
@@ -838,7 +947,7 @@ impl DesktopPanel {
                     quads.push(key);
                     quads.push(self.stroke(pose, x, y, bh * 0.13, bh * 0.016, 0.0, 0.022,
                         MENU_TEXT));
-                    if part == ColorPart::Plus {
+                    if part == RowPart::Plus {
                         quads.push(self.stroke(pose, x, y, bh * 0.13, bh * 0.016,
                             std::f32::consts::FRAC_PI_2, 0.022, MENU_TEXT));
                     }
@@ -858,6 +967,7 @@ impl DesktopPanel {
             "Delete panel".to_string(),
             "Allow rotation".to_string(),
             "Picture".to_string(),
+            "Effect".to_string(),
             self.menu_source_name(),
             "Panel options".to_string(),
             "SOURCE".to_string(),
@@ -866,28 +976,15 @@ impl DesktopPanel {
                     self.dropdown_scroll + 1,
                     self.dropdown_scroll + self.visible_sources().len(),
                     self.sources.len())
-            } else if self.color_open {
+            } else if self.section.is_some() {
                 "Thumbstick on a row to sweep it".to_string()
             } else {
                 "Capture button to close".to_string()
             },
         ]);
-        if self.color_open {
-            let color = self.menu_panel.map(|id| self.panel_color(id)).unwrap_or_default();
-            labels.extend(COLOR_SETTINGS.iter().enumerate().map(|(index, setting)| {
-                let value = color_value(&color, index);
-                if setting.signed {
-                    format!("{}  {value:+.2}", setting.name)
-                } else {
-                    format!("{}  {value:.2}", setting.name)
-                }
-            }));
-            let frame_limit = self.menu_panel.and_then(|id| self.panel_frame_limit(id));
-            labels.push(match frame_limit {
-                Some(limit) => format!("Frame rate  {limit} fps"),
-                None => "Frame rate  Full".to_string(),
-            });
-            labels.push("Reset picture".to_string());
+        if let Some(section) = self.section {
+            let rows = self.section_rows(section);
+            labels.extend((0..rows).map(|row| self.row_label(section, row)));
         } else if self.dropdown_open {
             labels.extend(self.visible_sources().iter().map(|source| source.name.clone()));
         }
@@ -903,8 +1000,7 @@ impl DesktopPanel {
         let menu_id = self.menu_panel.unwrap_or(PANEL_ID);
         let source = self.panel_source(menu_id);
         let allow_rotation = self.panel_allows_rotation(menu_id);
-        let color = self.panel_color(menu_id);
-        let frame_limit = self.panel_frame_limit(menu_id);
+        let look = self.panel_look(menu_id);
         let copy_width = (width * DUPLICATE_SCALE).max(MIN_WIDTH_M.min(width));
         let forward = (self.head.position - pose.position).length() * DUPLICATE_FORWARD_FRACTION;
         self.copies.push(CopyPanel {
@@ -914,8 +1010,7 @@ impl DesktopPanel {
             height: height * copy_width / width,
             source,
             allow_rotation,
-            color,
-            frame_limit,
+            look,
         });
         self.note_source(id);
         self.close_menu();
@@ -946,8 +1041,7 @@ impl DesktopPanel {
             self.height = copy.height;
             self.source = copy.source;
             self.allow_rotation = copy.allow_rotation;
-            self.color = copy.color;
-            self.frame_limit = copy.frame_limit;
+            self.look = copy.look;
             self.pending_selects.retain(|select| select.panel != copy.id);
             self.pending_closes.push(copy.id);
             self.note_source(PANEL_ID);
@@ -959,9 +1053,9 @@ impl DesktopPanel {
         self.menu_panel = None;
         self.hovered_button = None;
         self.hovered_source = None;
-        self.hovered_color = None;
+        self.hovered_row = None;
         self.dropdown_open = false;
-        self.color_open = false;
+        self.section = None;
     }
 
     /// The checkbox on the open menu. Unchecking it levels the panel at once.
@@ -990,85 +1084,151 @@ impl DesktopPanel {
         }
     }
 
-    fn panel_color(&self, id: u64) -> PanelColor {
+    fn panel_look(&self, id: u64) -> PanelLook {
         if id == PANEL_ID {
-            self.color
+            self.look
         } else {
             self.copies
                 .iter()
                 .find(|copy| copy.id == id)
-                .map(|copy| copy.color)
+                .map(|copy| copy.look)
                 .unwrap_or_default()
         }
     }
 
-    fn set_panel_color(&mut self, id: u64, color: PanelColor) {
+    fn panel_look_mut(&mut self, id: u64) -> Option<&mut PanelLook> {
         if id == PANEL_ID {
-            self.color = color;
-        } else if let Some(copy) = self.copies.iter_mut().find(|copy| copy.id == id) {
-            copy.color = color;
-        }
-    }
-
-    fn panel_frame_limit(&self, id: u64) -> Option<u16> {
-        if id == PANEL_ID {
-            self.frame_limit
+            Some(&mut self.look)
         } else {
             self.copies
-                .iter()
+                .iter_mut()
                 .find(|copy| copy.id == id)
-                .and_then(|copy| copy.frame_limit)
+                .map(|copy| &mut copy.look)
         }
     }
 
-    fn set_panel_frame_limit(&mut self, id: u64, frame_limit: Option<u16>) {
-        if id == PANEL_ID {
-            self.frame_limit = frame_limit;
-        } else if let Some(copy) = self.copies.iter_mut().find(|copy| copy.id == id) {
-            copy.frame_limit = frame_limit;
+    /// The look of the panel the menu is open on.
+    fn menu_look(&self) -> PanelLook {
+        self.menu_panel.map(|id| self.panel_look(id)).unwrap_or_default()
+    }
+
+    /// Rows of `section`, Reset last. The effect section lists the chosen effect's settings.
+    fn section_rows(&self, section: Section) -> usize {
+        match section {
+            Section::Picture => COLOR_SETTINGS.len() + 2,
+            Section::Effect => match self.menu_look().effect {
+                EffectKind::None => 2,
+                EffectKind::Crt => CRT_SETTINGS.len() + 2,
+            },
         }
     }
 
-    /// Moves picture row `row` of the menu's panel `steps` steps, within its range: a color
-    /// setting, or the frame rate.
-    fn step_row(&mut self, row: usize, steps: i32) {
-        let Some(id) = self.menu_panel else {
+    fn row_label(&self, section: Section, row: usize) -> String {
+        let mut look = self.menu_look();
+        if row + 1 == self.section_rows(section) {
+            return match section {
+                Section::Picture => "Reset picture".to_string(),
+                Section::Effect => "Reset effect".to_string(),
+            };
+        }
+        match (section, row) {
+            (Section::Picture, FRAME_RATE_ROW) => match look.frame_limit {
+                Some(limit) => format!("Frame rate  {limit} fps"),
+                None => "Frame rate  Full".to_string(),
+            },
+            (Section::Effect, EFFECT_KIND_ROW) => format!("Effect  {}", look.effect.name()),
+            _ => setting_value_mut(&mut look, section, row)
+                .map(|(setting, value)| setting.label(*value))
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Setting row `row` of `section` is off its default.
+    fn row_changed(&self, section: Section, row: usize) -> bool {
+        let mut look = self.menu_look();
+        match (section, row) {
+            (Section::Picture, FRAME_RATE_ROW) => look.frame_limit.is_some(),
+            (Section::Effect, EFFECT_KIND_ROW) => look.effect != EffectKind::None,
+            _ => {
+                let mut neutral = PanelLook {
+                    effect: look.effect,
+                    ..PanelLook::default()
+                };
+                let value = |look: &mut PanelLook| {
+                    setting_value_mut(look, section, row).map(|(_, value)| *value)
+                };
+                value(&mut look) != value(&mut neutral)
+            }
+        }
+    }
+
+    /// Moves setting row `row` of `section` of the menu's panel `steps` steps, within its range.
+    fn step_row(&mut self, section: Section, row: usize, steps: i32) {
+        let Some(look) = self.menu_panel.and_then(|id| self.panel_look_mut(id)) else {
             return;
         };
-        if row == FRAME_RATE_ROW {
-            let limit = step_frame_limit(self.panel_frame_limit(id), steps);
-            self.set_panel_frame_limit(id, limit);
-            return;
-        }
-        let Some(range) = COLOR_SETTINGS.get(row) else {
-            return;
-        };
-        let mut color = self.panel_color(id);
-        let value = color_value_mut(&mut color, row);
-        // On the step grid, so − and + land on the values the label shows.
-        let stepped = ((*value / range.step).round() + steps as f32) * range.step;
-        *value = stepped.clamp(range.min, range.max);
-        self.set_panel_color(id, color);
-    }
-
-    fn press_color(&mut self, row: usize, part: ColorPart) {
-        match part {
-            ColorPart::Minus => self.step_row(row, -1),
-            ColorPart::Plus => self.step_row(row, 1),
-            ColorPart::Row if row == RESET_ROW => {
-                if let Some(id) = self.menu_panel {
-                    self.set_panel_color(id, PanelColor::default());
-                    self.set_panel_frame_limit(id, None);
+        match (section, row) {
+            (Section::Picture, FRAME_RATE_ROW) => {
+                look.frame_limit = step_frame_limit(look.frame_limit, steps);
+            }
+            (Section::Effect, EFFECT_KIND_ROW) => {
+                let index = EFFECT_KINDS.iter().position(|&kind| kind == look.effect).unwrap_or(0);
+                let last = EFFECT_KINDS.len() as i32 - 1;
+                look.effect = EFFECT_KINDS[(index as i32 + steps).clamp(0, last) as usize];
+            }
+            _ => {
+                if let Some((setting, value)) = setting_value_mut(look, section, row) {
+                    *value = setting.stepped(*value, steps);
                 }
             }
-            ColorPart::Row => {}
+        }
+    }
+
+    /// Back to the look of a new panel, for this section's settings only.
+    fn reset_section(&mut self, section: Section) {
+        let Some(look) = self.menu_panel.and_then(|id| self.panel_look_mut(id)) else {
+            return;
+        };
+        let new = PanelLook::default();
+        match section {
+            Section::Picture => {
+                look.color = new.color;
+                look.frame_limit = new.frame_limit;
+            }
+            Section::Effect => {
+                look.effect = new.effect;
+                look.crt = new.crt;
+            }
+        }
+    }
+
+    fn press_row(&mut self, row: usize, part: RowPart) {
+        let Some(section) = self.section else {
+            return;
+        };
+        match part {
+            RowPart::Minus => self.step_row(section, row, -1),
+            RowPart::Plus => self.step_row(section, row, 1),
+            RowPart::Row if row + 1 == self.section_rows(section) => self.reset_section(section),
+            RowPart::Row => {}
+        }
+    }
+
+    /// Opens `section`, or closes it when it is open. Opening it closes the source list.
+    fn toggle_section(&mut self, section: Section) {
+        if self.section == Some(section) {
+            self.section = None;
+        } else {
+            self.section = Some(section);
+            self.dropdown_open = false;
+            self.dropdown_scroll = 0;
         }
     }
 
     /// Rows the open section adds under its button.
     fn open_rows(&self) -> usize {
-        if self.color_open {
-            COLOR_ROWS
+        if let Some(section) = self.section {
+            self.section_rows(section)
         } else if self.dropdown_open {
             self.visible_sources().len()
         } else {
@@ -1076,45 +1236,49 @@ impl DesktopPanel {
         }
     }
 
-    /// Height of the open color section, in button rows.
-    fn color_rows_height(&self) -> f32 {
-        if self.color_open { COLOR_ROWS as f32 * 1.1 } else { 0.0 }
+    /// Height of the open settings section, in button rows.
+    fn section_height(&self) -> f32 {
+        self.section
+            .map_or(0.0, |section| self.section_rows(section) as f32 * 1.1)
     }
 
-    fn color_row_y(&self, row: usize) -> f32 {
+    /// Center of row `row` of the open settings section, under its button.
+    fn row_y(&self, row: usize) -> f32 {
         let (_, height) = self.button_size();
-        self.button_center_y(COLOR_BUTTON) - (row + 1) as f32 * height * 1.1
+        let button = match self.section {
+            Some(Section::Effect) => EFFECT_BUTTON,
+            _ => COLOR_BUTTON,
+        };
+        self.button_center_y(button) - (row + 1) as f32 * height * 1.1
     }
 
-    fn color_key_x(&self, part: ColorPart) -> f32 {
+    fn key_x(&self, part: RowPart) -> f32 {
         let (width, height) = self.button_size();
         match part {
-            ColorPart::Minus => width * 0.5 - height * 1.25,
+            RowPart::Minus => width * 0.5 - height * 1.25,
             _ => width * 0.5 - height * 0.45,
         }
     }
 
-    fn color_hit(&self, u: f32, v: f32) -> Option<(usize, ColorPart)> {
-        if !self.color_open {
-            return None;
-        }
+    fn row_hit(&self, u: f32, v: f32) -> Option<(usize, RowPart)> {
+        let rows = self.section_rows(self.section?);
         let (_, width, height) = self.menu_geom().unwrap_or((self.pose, self.width, self.height));
         let x = (u - 0.5) * width;
         let y = (0.5 - v) * height;
         let (button_width, button_height) = self.button_size();
-        (0..COLOR_ROWS).find_map(|row| {
-            let center_y = self.color_row_y(row);
+        (0..rows).find_map(|row| {
+            let center_y = self.row_y(row);
             if x.abs() > button_width * 0.5 || (y - center_y).abs() > button_height * 0.5 {
                 return None;
             }
-            let key = [ColorPart::Minus, ColorPart::Plus]
+            let key = [RowPart::Minus, RowPart::Plus]
                 .into_iter()
-                .filter(|_| row < RESET_ROW)
+                .filter(|_| row + 1 < rows)
                 .find(|&part| {
-                    (x - self.color_key_x(part)).abs() <= button_height * 0.34
+                    (x - self.key_x(part)).abs() <= button_height * 0.34
                         && (y - center_y).abs() <= button_height * 0.34
                 });
-            Some((row, key.unwrap_or(ColorPart::Row)))
+            Some((row, key.unwrap_or(RowPart::Row)))
         })
     }
 
@@ -1124,7 +1288,7 @@ impl DesktopPanel {
         } else {
             0.0
         };
-        8.1 + self.color_rows_height() + dropdown
+        9.2 + self.section_height() + dropdown
     }
 
     fn button_size(&self) -> (f32, f32) {
@@ -1145,7 +1309,11 @@ impl DesktopPanel {
             DELETE_BUTTON => 2.95,
             ROTATION_BUTTON => 4.05,
             COLOR_BUTTON => 5.15,
-            _ => 6.65 + self.color_rows_height(),
+            EFFECT_BUTTON => match self.section {
+                Some(Section::Picture) => 6.25 + self.section_height(),
+                _ => 6.25,
+            },
+            _ => 7.75 + self.section_height(),
         }
     }
 
@@ -1382,10 +1550,10 @@ impl DesktopPanel {
                         .as_ref()
                         .filter(|_| on_menu)
                         .and_then(|cast| self.dropdown_row(cast.u, cast.v));
-                    let color_hit = cast
+                    let row_hit = cast
                         .as_ref()
                         .filter(|_| on_menu)
-                        .and_then(|cast| self.color_hit(cast.u, cast.v));
+                        .and_then(|cast| self.row_hit(cast.u, cast.v));
                     if button == Some(DUPLICATE_BUTTON) {
                         self.duplicate_open_panel();
                     } else if button == Some(DELETE_BUTTON) {
@@ -1393,20 +1561,18 @@ impl DesktopPanel {
                     } else if button == Some(ROTATION_BUTTON) {
                         self.toggle_rotation();
                     } else if button == Some(COLOR_BUTTON) {
-                        self.color_open = !self.color_open;
-                        if self.color_open {
-                            self.dropdown_open = false;
-                            self.dropdown_scroll = 0;
-                        }
+                        self.toggle_section(Section::Picture);
+                    } else if button == Some(EFFECT_BUTTON) {
+                        self.toggle_section(Section::Effect);
                     } else if button == Some(SOURCE_BUTTON) {
                         self.dropdown_open = !self.dropdown_open;
                         if self.dropdown_open {
-                            self.color_open = false;
+                            self.section = None;
                         } else {
                             self.dropdown_scroll = 0;
                         }
-                    } else if let Some((row, part)) = color_hit {
-                        self.press_color(row, part);
+                    } else if let Some((row, part)) = row_hit {
+                        self.press_row(row, part);
                     } else if let Some(row) = row {
                         self.choose_source(row);
                     } else {
@@ -1419,7 +1585,7 @@ impl DesktopPanel {
                 {
                     self.hovered_button = self.button_index(cast.u, cast.v);
                     self.hovered_source = self.dropdown_row(cast.u, cast.v);
-                    self.hovered_color = self.color_hit(cast.u, cast.v);
+                    self.hovered_row = self.row_hit(cast.u, cast.v);
                 }
             } else if rising {
                 if let Some(cast) = cast {
@@ -1592,19 +1758,19 @@ impl DesktopPanel {
         stick: [Vec2; 2],
         dt: f32,
     ) -> Option<DesktopScroll> {
-        if self.color_open {
+        if let Some(section) = self.section {
             let dt = if dt.is_finite() { dt.clamp(0.0, 0.1) } else { 0.0 };
             let tilt = stick_past_deadzone(stick[0]).x + stick_past_deadzone(stick[1]).x;
-            match self.hovered_color {
-                Some((row, _)) if row < RESET_ROW && tilt != 0.0 => {
-                    self.color_sweep_accum += tilt * dt * COLOR_SWEEP_STEPS_PER_SEC;
-                    let steps = self.color_sweep_accum.trunc() as i32;
-                    self.color_sweep_accum -= steps as f32;
+            match self.hovered_row {
+                Some((row, _)) if row + 1 < self.section_rows(section) && tilt != 0.0 => {
+                    self.sweep_accum += tilt * dt * SWEEP_STEPS_PER_SEC;
+                    let steps = self.sweep_accum.trunc() as i32;
+                    self.sweep_accum -= steps as f32;
                     if steps != 0 {
-                        self.step_row(row, steps);
+                        self.step_row(section, row, steps);
                     }
                 }
-                _ => self.color_sweep_accum = 0.0,
+                _ => self.sweep_accum = 0.0,
             }
             return None;
         }
@@ -2937,30 +3103,40 @@ mod tests {
         );
     }
 
-    /// Opens the color section on panel `id`.
-    fn open_color_on(panel: &mut DesktopPanel, id: u64) {
+    /// Opens settings section `section` on panel `id`.
+    fn open_section_on(panel: &mut DesktopPanel, id: u64, section: Section) {
         open_menu_on(panel, id);
-        let y = panel.button_center_y(COLOR_BUTTON);
+        let button = match section {
+            Section::Picture => COLOR_BUTTON,
+            Section::Effect => EFFECT_BUTTON,
+        };
+        let y = panel.button_center_y(button);
         click_menu_y(panel, y);
-        assert!(panel.color_open);
+        assert_eq!(panel.section, Some(section));
     }
 
-    fn press_color_key(panel: &mut DesktopPanel, setting: usize, part: ColorPart) {
-        let (x, y) = (panel.color_key_x(part), panel.color_row_y(setting));
+    fn press_key(panel: &mut DesktopPanel, row: usize, part: RowPart) {
+        let (x, y) = (panel.key_x(part), panel.row_y(row));
         click_menu_at(panel, x, y);
+    }
+
+    fn press_reset(panel: &mut DesktopPanel) {
+        let reset = panel.section_rows(panel.section.unwrap()) - 1;
+        let y = panel.row_y(reset);
+        click_menu_y(panel, y);
     }
 
     #[test]
     fn color_keys_step_only_the_menus_panel_and_a_duplicate_keeps_them() {
         let (mut panel, copy) = panel_with_copy_aside();
-        open_color_on(&mut panel, PANEL_ID);
-        press_color_key(&mut panel, 0, ColorPart::Plus);
-        press_color_key(&mut panel, 0, ColorPart::Plus);
-        press_color_key(&mut panel, 1, ColorPart::Minus);
-        let changed = panel.panel_color(PANEL_ID);
+        open_section_on(&mut panel, PANEL_ID, Section::Picture);
+        press_key(&mut panel, 0, RowPart::Plus);
+        press_key(&mut panel, 0, RowPart::Plus);
+        press_key(&mut panel, 1, RowPart::Minus);
+        let changed = panel.panel_look(PANEL_ID).color;
         assert!((changed.brightness - 0.10).abs() < 1e-6);
         assert!((changed.contrast - 0.95).abs() < 1e-6);
-        assert_eq!(panel.panel_color(copy), PanelColor::default());
+        assert_eq!(panel.panel_look(copy).color, PanelColor::default());
         assert!(panel.menu_open());
         let labels = panel.menu_labels();
         assert_eq!(labels[ROW_LABEL_START], "Brightness  +0.10");
@@ -2968,23 +3144,22 @@ mod tests {
 
         // The keys stop at the ends of the range.
         for _ in 0..30 {
-            press_color_key(&mut panel, 0, ColorPart::Minus);
+            press_key(&mut panel, 0, RowPart::Minus);
         }
-        assert!((panel.panel_color(PANEL_ID).brightness + 0.5).abs() < 1e-6);
+        assert!((panel.panel_look(PANEL_ID).color.brightness + 0.5).abs() < 1e-6);
 
         // A duplicate starts with the panel's color, then each one changes alone.
         panel.toggle_menu();
         duplicate(&mut panel);
         panel.poll_pointer([None, None], [false, false], [false, false]);
         let second = panel.copies.last().unwrap().id;
-        assert_eq!(panel.panel_color(second), panel.panel_color(PANEL_ID));
+        assert_eq!(panel.panel_look(second), panel.panel_look(PANEL_ID));
         panel.copies.last_mut().unwrap().pose.position.x -= 2.0;
 
-        open_color_on(&mut panel, PANEL_ID);
-        let reset = panel.color_row_y(RESET_ROW);
-        click_menu_y(&mut panel, reset);
-        assert_eq!(panel.panel_color(PANEL_ID), PanelColor::default());
-        assert_ne!(panel.panel_color(second), PanelColor::default());
+        open_section_on(&mut panel, PANEL_ID, Section::Picture);
+        press_reset(&mut panel);
+        assert_eq!(panel.panel_look(PANEL_ID).color, PanelColor::default());
+        assert_ne!(panel.panel_look(second).color, PanelColor::default());
     }
 
     #[test]
@@ -2994,78 +3169,123 @@ mod tests {
         let max_fps = |panel: &DesktopPanel| panel.source_needs()[0].max_fps;
         assert_eq!(max_fps(&panel), None);
 
-        open_color_on(&mut panel, PANEL_ID);
-        press_color_key(&mut panel, FRAME_RATE_ROW, ColorPart::Minus);
-        press_color_key(&mut panel, FRAME_RATE_ROW, ColorPart::Minus);
-        assert_eq!(panel.panel_frame_limit(PANEL_ID), Some(45));
+        open_section_on(&mut panel, PANEL_ID, Section::Picture);
+        press_key(&mut panel, FRAME_RATE_ROW, RowPart::Minus);
+        press_key(&mut panel, FRAME_RATE_ROW, RowPart::Minus);
+        assert_eq!(panel.panel_look(PANEL_ID).frame_limit, Some(45));
         assert_eq!(panel.menu_labels()[ROW_LABEL_START + FRAME_RATE_ROW], "Frame rate  45 fps");
         // The copy still takes every frame, so the source does too.
         assert_eq!(max_fps(&panel), None);
 
         panel.toggle_menu();
-        open_color_on(&mut panel, copy);
+        open_section_on(&mut panel, copy, Section::Picture);
         for _ in 0..20 {
-            press_color_key(&mut panel, FRAME_RATE_ROW, ColorPart::Minus);
+            press_key(&mut panel, FRAME_RATE_ROW, RowPart::Minus);
         }
-        assert_eq!(panel.panel_frame_limit(copy), Some(FRAME_LIMITS[0]));
+        assert_eq!(panel.panel_look(copy).frame_limit, Some(FRAME_LIMITS[0]));
         assert_eq!(max_fps(&panel), Some(45));
 
         // Past the fastest limit is no limit, and + stops there.
         for _ in 0..20 {
-            press_color_key(&mut panel, FRAME_RATE_ROW, ColorPart::Plus);
+            press_key(&mut panel, FRAME_RATE_ROW, RowPart::Plus);
         }
-        assert_eq!(panel.panel_frame_limit(copy), None);
+        assert_eq!(panel.panel_look(copy).frame_limit, None);
         assert_eq!(panel.menu_labels()[ROW_LABEL_START + FRAME_RATE_ROW], "Frame rate  Full");
         assert_eq!(max_fps(&panel), None);
 
         // Reset lifts the limit with the color.
         panel.toggle_menu();
-        open_color_on(&mut panel, PANEL_ID);
-        let reset = panel.color_row_y(RESET_ROW);
-        click_menu_y(&mut panel, reset);
-        assert_eq!(panel.panel_frame_limit(PANEL_ID), None);
+        open_section_on(&mut panel, PANEL_ID, Section::Picture);
+        press_reset(&mut panel);
+        assert_eq!(panel.panel_look(PANEL_ID).frame_limit, None);
+    }
+
+    #[test]
+    fn the_effect_row_shows_the_chosen_effects_settings_and_keeps_them() {
+        let (mut panel, copy) = panel_with_copy_aside();
+        open_section_on(&mut panel, PANEL_ID, Section::Effect);
+        // Off, the section is the effect row and Reset.
+        assert_eq!(panel.section_rows(Section::Effect), 2);
+        assert_eq!(panel.menu_labels()[ROW_LABEL_START], "Effect  None");
+        press_key(&mut panel, EFFECT_KIND_ROW, RowPart::Minus);
+        assert_eq!(panel.panel_look(PANEL_ID).effect, EffectKind::None);
+
+        press_key(&mut panel, EFFECT_KIND_ROW, RowPart::Plus);
+        assert_eq!(panel.section_rows(Section::Effect), CRT_SETTINGS.len() + 2);
+        let labels = panel.menu_labels();
+        assert_eq!(labels[ROW_LABEL_START], "Effect  CRT");
+        assert_eq!(labels[ROW_LABEL_START + 1], "Lines  240");
+        assert_eq!(labels.last().unwrap(), "Reset effect");
+
+        // The CRT's rows step its settings, within their ranges.
+        press_key(&mut panel, 1, RowPart::Plus);
+        for _ in 0..30 {
+            press_key(&mut panel, 2, RowPart::Minus);
+        }
+        let crt = CrtEffect {
+            lines: 270.0,
+            scanlines: 0.0,
+            ..CrtEffect::default()
+        };
+        assert_eq!(panel.panel_look(PANEL_ID).crt, crt);
+        assert_eq!(panel.menu_labels()[ROW_LABEL_START + 1], "Lines  270");
+        assert_eq!(panel.panel_look(PANEL_ID).effect(), PanelEffect::Crt(crt));
+        assert_eq!(panel.panel_look(copy).effect(), PanelEffect::None);
+
+        // Turning the effect off and on again brings its settings back.
+        press_key(&mut panel, EFFECT_KIND_ROW, RowPart::Minus);
+        assert_eq!(panel.panel_look(PANEL_ID).effect(), PanelEffect::None);
+        press_key(&mut panel, EFFECT_KIND_ROW, RowPart::Plus);
+        assert_eq!(panel.panel_look(PANEL_ID).effect(), PanelEffect::Crt(crt));
+
+        // Reset turns it off and forgets them.
+        press_reset(&mut panel);
+        assert_eq!(panel.panel_look(PANEL_ID), PanelLook::default());
     }
 
     #[test]
     fn the_thumbstick_sweeps_the_color_row_under_the_ray() {
         let mut panel = placed_panel();
-        open_color_on(&mut panel, PANEL_ID);
+        open_section_on(&mut panel, PANEL_ID, Section::Picture);
         let saturation = 2;
-        let row = panel.color_row_y(saturation);
+        let row = panel.row_y(saturation);
         let aim = menu_aim(&panel, 0.0, row);
         panel.poll_pointer([Some(aim), None], [false, false], [false, false]);
-        assert_eq!(panel.hovered_color, Some((saturation, ColorPart::Row)));
+        assert_eq!(panel.hovered_row, Some((saturation, RowPart::Row)));
 
         // A resting stick drifts a little. That must not creep the value.
         for _ in 0..50 {
             assert!(panel.poll_scroll([Some(aim), None], [Vec2::new(0.1, 0.0), Vec2::ZERO], 0.1)
                 .is_none());
         }
-        assert_eq!(panel.panel_color(PANEL_ID).saturation, 1.0);
+        assert_eq!(panel.panel_look(PANEL_ID).color.saturation, 1.0);
 
         // Full tilt for half a second: four steps of 0.05.
         for _ in 0..5 {
             panel.poll_scroll([Some(aim), None], [Vec2::new(1.0, 0.0), Vec2::ZERO], 0.1);
         }
-        assert!((panel.panel_color(PANEL_ID).saturation - 1.20).abs() < 1e-6);
+        assert!((panel.panel_look(PANEL_ID).color.saturation - 1.20).abs() < 1e-6);
         for _ in 0..100 {
             panel.poll_scroll([Some(aim), None], [Vec2::new(1.0, 0.0), Vec2::ZERO], 0.1);
         }
-        assert!((panel.panel_color(PANEL_ID).saturation - 2.0).abs() < 1e-6);
+        assert!((panel.panel_look(PANEL_ID).color.saturation - 2.0).abs() < 1e-6);
     }
 
     #[test]
-    fn color_and_source_sections_close_each_other() {
+    fn settings_and_source_sections_close_each_other() {
         let mut panel = placed_panel();
-        open_color_on(&mut panel, PANEL_ID);
+        open_section_on(&mut panel, PANEL_ID, Section::Picture);
         let y = panel.button_center_y(SOURCE_BUTTON);
         click_menu_y(&mut panel, y);
         assert!(panel.dropdown_open);
-        assert!(!panel.color_open);
+        assert_eq!(panel.section, None);
+        let y = panel.button_center_y(EFFECT_BUTTON);
+        click_menu_y(&mut panel, y);
+        assert_eq!(panel.section, Some(Section::Effect));
+        assert!(!panel.dropdown_open);
         let y = panel.button_center_y(COLOR_BUTTON);
         click_menu_y(&mut panel, y);
-        assert!(panel.color_open);
-        assert!(!panel.dropdown_open);
+        assert_eq!(panel.section, Some(Section::Picture));
     }
 
     /// Looks at panel `id` and opens the menu on it.

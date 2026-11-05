@@ -29,7 +29,7 @@ use wgpu::{
 };
 
 /// A flat rectangle in the room, such as a dimmed desktop or a menu control.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MenuQuad {
     pub center: Vec3,
     /// Center to the right edge.
@@ -594,6 +594,47 @@ impl Default for PanelColor {
     }
 }
 
+/// A look drawn over a panel's picture. `None` draws the picture as it is.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum PanelEffect {
+    #[default]
+    None,
+    Crt(CrtEffect),
+}
+
+/// A cathode ray tube: the picture drawn as scanlines through a phosphor mask, on a curved tube.
+/// Every strength runs from 0, off, to 1. Outside the tube the panel is transparent.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CrtEffect {
+    /// Scanlines from top to bottom. The picture is resampled to this many lines, so fewer lines
+    /// look like an older, lower resolution set. The lines show only where each one is a few
+    /// display pixels tall: more lines need a bigger or closer panel.
+    pub lines: f32,
+    /// How dark the gaps between scanlines are. Bright lines widen and fill their gap.
+    pub scanlines: f32,
+    /// Red, green and blue stripes of an aperture grille, one triad per two picture columns.
+    pub mask: f32,
+    /// How far the tube bulges. The picture's edges curve away and its corners round off.
+    pub curvature: f32,
+    /// Light bleeding from bright areas into their surroundings.
+    pub glow: f32,
+    /// Darkening toward the tube's edges.
+    pub vignette: f32,
+}
+
+impl Default for CrtEffect {
+    fn default() -> Self {
+        Self {
+            lines: 240.0,
+            scanlines: 0.6,
+            mask: 0.3,
+            curvature: 0.3,
+            glow: 0.2,
+            vignette: 0.3,
+        }
+    }
+}
+
 /// One panel rectangle sampled from a stream texture.
 pub struct PanelSurface {
     pub texture: u32,
@@ -603,6 +644,7 @@ pub struct PanelSurface {
     pub up: Vec3,
     pub mipmapped: bool,
     pub color: PanelColor,
+    pub effect: PanelEffect,
 }
 
 /// Draws panel rectangles into an eye swapchain with a depth buffer, so a diagonal cross shows
@@ -621,6 +663,12 @@ pub struct PanelGeometry {
     sharpening: gl::UniformLocation,
     /// `sharpen_fovea` for the eye being drawn.
     fovea: gl::UniformLocation,
+    /// `PanelEffect`: 0 none, 1 CRT.
+    effect: gl::UniformLocation,
+    /// `CrtEffect` lines, scanlines, mask, curvature.
+    crt_beam: gl::UniformLocation,
+    /// `CrtEffect` glow, vignette, then the panel's width over its height.
+    crt_tube: gl::UniformLocation,
     pointer: PointerProgram,
     fbo: gl::Framebuffer,
     depth: gl::Renderbuffer,
@@ -659,6 +707,9 @@ impl PanelGeometry {
             let tone = ck!(gl.get_uniform_location(program, "tone")).unwrap();
             let sharpening = ck!(gl.get_uniform_location(program, "sharpening")).unwrap();
             let fovea = ck!(gl.get_uniform_location(program, "fovea")).unwrap();
+            let effect = ck!(gl.get_uniform_location(program, "effect")).unwrap();
+            let crt_beam = ck!(gl.get_uniform_location(program, "crt_beam")).unwrap();
+            let crt_tube = ck!(gl.get_uniform_location(program, "crt_tube")).unwrap();
             ck!(gl.use_program(Some(program)));
             if let Some(picture) = gl.get_uniform_location(program, "picture") {
                 gl.uniform_1_i32(Some(&picture), 0);
@@ -702,6 +753,9 @@ impl PanelGeometry {
                 tone,
                 sharpening,
                 fovea,
+                effect,
+                crt_beam,
+                crt_tube,
                 pointer,
                 fbo,
                 depth,
@@ -859,6 +913,21 @@ impl PanelGeometry {
                     color.gamma,
                 );
                 gl.uniform_1_f32(Some(&self.sharpening), color.sharpening);
+                match &panel.effect {
+                    PanelEffect::None => gl.uniform_1_i32(Some(&self.effect), 0),
+                    PanelEffect::Crt(crt) => {
+                        gl.uniform_1_i32(Some(&self.effect), 1);
+                        gl.uniform_4_f32(
+                            Some(&self.crt_beam),
+                            crt.lines,
+                            crt.scanlines,
+                            crt.mask,
+                            crt.curvature,
+                        );
+                        let aspect = panel.right.length() / panel.up.length().max(1e-6);
+                        gl.uniform_3_f32(Some(&self.crt_tube), crt.glow, crt.vignette, aspect);
+                    }
+                }
                 gl.draw_arrays(gl::TRIANGLES, 0, 6);
             }
             gl.bind_texture(gl::TEXTURE_2D, None);
@@ -1689,6 +1758,7 @@ mod tests {
             up: Vec3::Y * 0.25,
             mipmapped: false,
             color: PanelColor::default(),
+            effect: PanelEffect::None,
         };
         let frame = panel_layer_frame(&eye, &[panel], UVec2::new(2560, 2560)).unwrap();
         assert!(frame.view.fov.right < 0.5, "{}", frame.view.fov.right);
@@ -1724,6 +1794,7 @@ mod tests {
             up: Vec3::Y * 0.2,
             mipmapped: false,
             color: PanelColor::default(),
+            effect: PanelEffect::None,
         };
         let frame = panel_layer_frame(&eye, &[panel], UVec2::new(2560, 2560)).unwrap();
         assert!(

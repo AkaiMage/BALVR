@@ -11,6 +11,8 @@ uniform vec3 up_edge;
 uniform vec4 uv_rect;
 
 out highp vec2 uv;
+// 0..1 across the panel, from its top left.
+out highp vec2 local;
 
 void main() {
     int corner = gl_VertexID;
@@ -20,8 +22,9 @@ void main() {
     vec2 xy = vec2(float(corner & 1), float(corner >> 1)) * 2.0 - 1.0;
     vec3 pos = center + right_edge * xy.x + up_edge * xy.y;
     gl_Position = view_proj * vec4(pos, 1.0);
-    float u = mix(uv_rect.x, uv_rect.z, xy.x * 0.5 + 0.5);
+    local = vec2(xy.x * 0.5 + 0.5, 0.5 - xy.y * 0.5);
+    float u = mix(uv_rect.x, uv_rect.z, local.x);
     // Panel +Y is the top of the picture. The stream texture stores that row at GL v = 1.
-    float v = 1.0 - mix(uv_rect.y, uv_rect.w, 0.5 - xy.y * 0.5);
+    float v = 1.0 - mix(uv_rect.y, uv_rect.w, local.y);
     uv = vec2(u, v);
 }
