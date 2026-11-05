@@ -189,8 +189,9 @@ pub enum ServerCoreEvent {
     DesktopRequestIdr(u8),
     /// The headset deleted this panel.
     DesktopClosePanel(u64),
-    /// Most pixels each shown source needs along its long side, from the headset's panels.
-    DesktopDetail(Vec<(balvr_packets::StreamSourceId, u32)>),
+    /// What the headset's panels need from each shown source: pixels along its long side and the
+    /// most frames per second.
+    DesktopDetail(Vec<balvr_packets::DesktopSourceDetail>),
 }
 
 pub struct ConnectionContext {

@@ -26,7 +26,7 @@ use balvr_graphics::{
     GpuPassTimer, GraphicsContext, MenuQuad, PanelGeometry, PanelSurface, PointerRay,
     view_params_for_panel,
 };
-use balvr_packets::{DesktopStreamConfig, DesktopStreams, StreamSourceId};
+use balvr_packets::{DesktopSourceDetail, DesktopStreamConfig, DesktopStreams, StreamSourceId};
 use balvr_session::{CodecType, MediacodecProperty};
 use balvr_system_info::Platform;
 use openxr as xr;
@@ -1134,6 +1134,7 @@ fn desktop_input_loop(
     let mut sent_look: Option<(Option<StreamSourceId>, Instant)> = None;
     let mut detail = DetailSteps::default();
     let mut sent_detail: Option<Instant> = None;
+    let mut sent_limits: Vec<(StreamSourceId, u16)> = Vec::new();
     let mut deadline = Instant::now();
     while running.value() {
         let frame_interval =
@@ -1237,18 +1238,39 @@ fn desktop_input_loop(
                 core_ctx.send_desktop_look(look);
                 sent_look = Some((look, Instant::now()));
             }
-            let needed: Vec<(StreamSourceId, f32)> = panel
-                .source_spans()
-                .into_iter()
-                .map(|(source, span)| (source, span.to_degrees() * DETAIL_PX_PER_DEGREE))
+            let needs = panel.source_needs();
+            let needed: Vec<(StreamSourceId, f32)> = needs
+                .iter()
+                .map(|need| (need.source, need.span.to_degrees() * DETAIL_PX_PER_DEGREE))
                 .collect();
             let checked = Instant::now();
-            let changed = detail.update(&needed, checked);
+            let mut changed = detail.update(&needed, checked);
             if changed {
                 info!("Desktop panels need long sides {:?}", detail.list());
             }
+            let limits: Vec<(StreamSourceId, u16)> = needs
+                .iter()
+                .filter_map(|need| Some((need.source, need.max_fps?)))
+                .collect();
+            if limits != sent_limits {
+                info!("Desktop panels limit frame rates {limits:?}");
+                sent_limits = limits;
+                changed = true;
+            }
             if changed || sent_detail.is_some_and(|at| at.elapsed() >= LOOK_RESEND) {
-                core_ctx.send_desktop_detail(detail.list());
+                let details = detail
+                    .list()
+                    .into_iter()
+                    .map(|(source, long_side)| DesktopSourceDetail {
+                        source,
+                        long_side,
+                        max_fps: needs
+                            .iter()
+                            .find(|need| need.source == source)
+                            .and_then(|need| need.max_fps),
+                    })
+                    .collect();
+                core_ctx.send_desktop_detail(details);
                 sent_detail = Some(checked);
             }
         }

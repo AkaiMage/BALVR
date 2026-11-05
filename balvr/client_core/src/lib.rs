@@ -319,7 +319,7 @@ impl ClientCoreContext {
         }
     }
 
-    pub fn send_desktop_detail(&self, detail: Vec<(balvr_packets::StreamSourceId, u32)>) {
+    pub fn send_desktop_detail(&self, detail: Vec<balvr_packets::DesktopSourceDetail>) {
         dbg_client_core!("send_desktop_detail");
 
         if let Some(sender) = &mut *self.connection_context.control_sender.lock() {

@@ -9,7 +9,9 @@ use crate::{
 };
 use balvr_common::{error, info, parking_lot::Mutex};
 use balvr_filesystem as afs;
-use balvr_packets::{DesktopSourceInfo, DesktopStreamInfo, DesktopStreams, StreamSourceId};
+use balvr_packets::{
+    DesktopSourceDetail, DesktopSourceInfo, DesktopStreamInfo, DesktopStreams, StreamSourceId,
+};
 use balvr_server_core::{DesktopServerConfig, ServerCoreContext, ServerCoreEvent, StreamerKind};
 use balvr_session::{AppSettings, CodecType, DesktopSettings, DesktopStreamLayout};
 use std::{
@@ -109,8 +111,9 @@ struct LiveSources {
     /// Shown windows kept in `windows` although the last refresh did not list them.
     held_windows: Vec<StreamSourceId>,
     attention: Attention,
-    /// Most pixels the headset's panels need along each source's long side.
-    detail: HashMap<StreamSourceId, u32>,
+    /// What the headset's panels need from each source: pixels along its long side and the most
+    /// frames per second.
+    detail: HashMap<StreamSourceId, DesktopSourceDetail>,
 }
 
 impl LiveSources {
@@ -148,6 +151,18 @@ impl LiveSources {
         }
     }
 
+    /// Most frames per second the headset's panels take from a stream of `info`'s sources: the
+    /// fastest of their limits. `None` when one of them has none.
+    fn frame_limit(&self, info: &DesktopStreamInfo) -> Option<f32> {
+        if info.regions.is_empty() {
+            return None;
+        }
+        info.regions.iter().try_fold(0.0_f32, |fastest, (source, _)| {
+            let limit = self.detail.get(source)?.max_fps?;
+            Some(fastest.max(f32::from(limit)))
+        })
+    }
+
     /// Each source a panel shows, once, in panel order. Before any panel picked a source this
     /// is the first monitor. With every panel deleted it is none. A source that is gone, such as
     /// a closed window, is left out.
@@ -166,7 +181,7 @@ impl LiveSources {
                     id,
                     width,
                     height,
-                    long_side_cap: self.detail.get(&id).copied(),
+                    long_side_cap: self.detail.get(&id).map(|detail| detail.long_side),
                 });
             }
         }
@@ -562,7 +577,8 @@ pub fn run() {
                 sources.lock().selected.remove(&panel);
             }
             ServerCoreEvent::DesktopDetail(detail) => {
-                sources.lock().detail = detail.into_iter().collect();
+                sources.lock().detail =
+                    detail.into_iter().map(|detail| (detail.source, detail)).collect();
             }
             ServerCoreEvent::ShutdownPending => {
                 mouse.release(&sources.lock());
@@ -591,8 +607,9 @@ struct LiveStream {
     granted_bps: Option<u64>,
     /// Frame rate the encoder was last told to spread that bitrate over.
     granted_fps: Option<f32>,
-    /// Most frames per second this stream is encoded at. The source looked at most recently
-    /// runs at the plan's rate; the others are held to the background frame rate.
+    /// Most frames per second this stream is encoded at: the plan's rate, or slower where the
+    /// headset's panels limit it. The source looked at most recently keeps that rate; the others
+    /// are held to the background frame rate.
     frame_cap: f32,
     /// The source looked at most recently. It is encoded first and on time; the others fill the
     /// encoder's time around it.
@@ -640,6 +657,8 @@ fn capture_loop(
     let mut usage = UsageMeter::new(Instant::now());
     let mut next_rebalance = Instant::now();
     let mut demands: Vec<StreamDemand> = Vec::new();
+    // Each stream's frame rate, its plan's or the headset's panels' limit, in `streams` order.
+    let mut rates: Vec<f32> = Vec::new();
     let mut shares: Vec<u64> = Vec::new();
     // What one background encode takes, so it is started only when it ends before the looked-at
     // stream's next frame.
@@ -728,12 +747,17 @@ fn capture_loop(
             {
                 let sources = sources.lock();
                 demands.clear();
-                demands.extend(streams.iter().map(|stream| {
+                rates.clear();
+                rates.extend(streams.iter().map(|stream| {
+                    let limit = sources.frame_limit(&stream.plan.info);
+                    limit.map_or(stream.plan.fps, |limit| limit.min(stream.plan.fps))
+                }));
+                demands.extend(streams.iter().zip(&rates).map(|(stream, &fps)| {
                     let info = &stream.plan.info;
                     StreamDemand {
                         pixel_rate: f64::from(info.width)
                             * f64::from(info.height)
-                            * f64::from(stream.plan.fps.max(1.0)),
+                            * f64::from(fps.max(1.0)),
                         look: info
                             .regions
                             .iter()
@@ -766,9 +790,9 @@ fn capture_loop(
                 stream.focused = focus.is_some() && !background && leaders == 1;
                 stream.frame_cap = match &focus {
                     Some(focus) if background => {
-                        focus.background_fps.clamp(1.0, stream.plan.fps.max(1.0))
+                        focus.background_fps.clamp(1.0, rates[index].max(1.0))
                     }
-                    _ => stream.plan.fps,
+                    _ => rates[index],
                 };
                 let fps = desktop_bitrate::budget_fps(
                     usage.used_fps(stream.plan.info.stream),
@@ -1714,6 +1738,38 @@ mod tests {
         sources.chosen = true;
         sources.selected.remove(&3);
         assert!(sources.shown_sources().is_empty());
+    }
+
+    #[test]
+    fn a_stream_runs_at_its_fastest_sources_limit() {
+        let monitor = StreamSourceId::Monitor(0);
+        let window = StreamSourceId::Window(7);
+        let detail = |source, max_fps| DesktopSourceDetail {
+            source,
+            long_side: 1920,
+            max_fps,
+        };
+        let stream = |sources: &[StreamSourceId]| DesktopStreamInfo {
+            stream: 0,
+            width: 1920,
+            height: 1080,
+            regions: sources.iter().map(|&source| (source, [0.0, 0.0, 1.0, 1.0])).collect(),
+        };
+        let mut sources = LiveSources::default();
+        // Before the headset says anything, nothing is limited.
+        assert_eq!(sources.frame_limit(&stream(&[monitor])), None);
+
+        sources.detail = [(monitor, detail(monitor, Some(10))), (window, detail(window, Some(30)))]
+            .into_iter()
+            .collect();
+        assert_eq!(sources.frame_limit(&stream(&[monitor])), Some(10.0));
+        // A stream shared by both runs at the faster one's rate.
+        assert_eq!(sources.frame_limit(&stream(&[monitor, window])), Some(30.0));
+
+        // A source a panel takes every frame of lifts the shared stream's limit.
+        sources.detail.insert(window, detail(window, None));
+        assert_eq!(sources.frame_limit(&stream(&[monitor, window])), None);
+        assert_eq!(sources.frame_limit(&stream(&[])), None);
     }
 
     #[test]

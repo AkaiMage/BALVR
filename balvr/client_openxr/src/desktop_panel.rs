@@ -62,7 +62,7 @@ const DUPLICATE_BUTTON: usize = 0;
 const DELETE_BUTTON: usize = 1;
 /// Checkbox that lets grabs roll the panel. Unchecked, the panel's top edge stays level.
 const ROTATION_BUTTON: usize = 2;
-/// Opens the panel's color settings.
+/// Opens the panel's picture settings: color, sharpening and frame rate.
 const COLOR_BUTTON: usize = 3;
 /// Opens the list of desktops and windows this panel can show.
 const SOURCE_BUTTON: usize = 4;
@@ -83,9 +83,14 @@ const COLOR_SETTINGS: [ColorSetting; 5] = [
     ColorSetting { name: "Gamma", min: 0.5, max: 2.0, step: 0.05, signed: false },
     ColorSetting { name: "Sharpening", min: 0.0, max: 2.0, step: 0.1, signed: false },
 ];
-/// The settings, then Reset.
-const COLOR_ROWS: usize = COLOR_SETTINGS.len() + 1;
-/// Full thumbstick tilt on a color row moves its value this many steps each second.
+/// Frame rates a panel can be limited to, slowest first. Past the last one the panel takes every
+/// frame the PC encodes, at up to the headset's refresh rate.
+const FRAME_LIMITS: [u16; 7] = [5, 10, 15, 20, 30, 45, 60];
+/// The picture section's rows: the color settings, the frame rate, then Reset.
+const FRAME_RATE_ROW: usize = COLOR_SETTINGS.len();
+const RESET_ROW: usize = FRAME_RATE_ROW + 1;
+const COLOR_ROWS: usize = RESET_ROW + 1;
+/// Full thumbstick tilt on a picture row moves its value this many steps each second.
 const COLOR_SWEEP_STEPS_PER_SEC: f32 = 8.0;
 /// How many source rows the open dropdown draws at once.
 const DROPDOWN_ROWS: usize = 8;
@@ -122,6 +127,15 @@ fn color_value_mut(color: &mut PanelColor, setting: usize) -> &mut f32 {
         3 => &mut color.gamma,
         _ => &mut color.sharpening,
     }
+}
+
+/// `limit` moved `steps` along `FRAME_LIMITS`, where `None` is the step past the last one.
+fn step_frame_limit(limit: Option<u16>, steps: i32) -> Option<u16> {
+    let top = FRAME_LIMITS.len() as i32;
+    let index = limit.map_or(top, |limit| {
+        FRAME_LIMITS.iter().position(|&step| step >= limit).unwrap_or(FRAME_LIMITS.len()) as i32
+    });
+    FRAME_LIMITS.get((index + steps).clamp(0, top) as usize).copied()
 }
 
 pub struct DesktopPanel {
@@ -173,6 +187,8 @@ pub struct DesktopPanel {
     source: StreamSourceId,
     /// How the first picture is corrected.
     color: PanelColor,
+    /// Most frames per second the first picture asks for. `None` takes every frame.
+    frame_limit: Option<u16>,
     /// Desktops first, then windows by title.
     sources: Vec<DesktopSourceInfo>,
     /// What each desktop stream holds, from the PC.
@@ -204,6 +220,18 @@ pub struct PanelPicture {
     pub color: PanelColor,
 }
 
+/// What one shown source needs from its stream, over every panel showing it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SourceNeed {
+    pub source: StreamSourceId,
+    /// How wide the source looks from the head: the largest angle, in radians, that the long
+    /// edge of one of its panels spans. Panels keep their source's aspect, so that edge carries
+    /// the source's long side.
+    pub span: f32,
+    /// Most frames per second a panel showing it asks for. `None` when one takes every frame.
+    pub max_fps: Option<u16>,
+}
+
 /// The open menu's panel rectangle, and how tall one button row is.
 #[derive(Clone, Copy, Debug)]
 pub struct MenuFrame {
@@ -221,6 +249,7 @@ struct CopyPanel {
     source: StreamSourceId,
     allow_rotation: bool,
     color: PanelColor,
+    frame_limit: Option<u16>,
 }
 
 /// What a ray is on in a color row.
@@ -311,6 +340,7 @@ impl DesktopPanel {
             aims: [None, None],
             source: StreamSourceId::Monitor(0),
             color: PanelColor::default(),
+            frame_limit: None,
             sources: vec![DesktopSourceInfo {
                 id: StreamSourceId::Monitor(0),
                 name: "Desktop".to_string(),
@@ -553,27 +583,30 @@ impl DesktopPanel {
             .map(|hit| self.panel_source(hit.panel))
     }
 
-    /// How wide each shown source looks from the head: the largest angle, in radians, that the
-    /// long edge of one of its panels spans. Panels keep their source's aspect, so that edge
-    /// carries the source's long side. Empty before the first panel is placed.
-    pub fn source_spans(&self) -> Vec<(StreamSourceId, f32)> {
-        let mut spans: Vec<(StreamSourceId, f32)> = Vec::new();
+    /// What each shown source needs from its stream, over every panel showing it. Empty before
+    /// the first panel is placed.
+    pub fn source_needs(&self) -> Vec<SourceNeed> {
+        let mut needs: Vec<SourceNeed> = Vec::new();
         if !self.placed {
-            return spans;
+            return needs;
         }
-        let first = (!self.emptied).then_some((self.source, self.pose, self.width, self.height));
-        let copies = self
-            .copies
-            .iter()
-            .map(|copy| (copy.source, copy.pose, copy.width, copy.height));
-        for (source, pose, width, height) in first.into_iter().chain(copies) {
+        let first = (!self.emptied)
+            .then_some((self.source, self.pose, self.width, self.height, self.frame_limit));
+        let copies = self.copies.iter().map(|copy| {
+            (copy.source, copy.pose, copy.width, copy.height, copy.frame_limit)
+        });
+        for (source, pose, width, height, frame_limit) in first.into_iter().chain(copies) {
             let span = long_edge_span(self.head.position, pose, width, height);
-            match spans.iter_mut().find(|(shown, _)| *shown == source) {
-                Some((_, widest)) => *widest = widest.max(span),
-                None => spans.push((source, span)),
+            match needs.iter_mut().find(|need| need.source == source) {
+                Some(need) => {
+                    need.span = need.span.max(span);
+                    // The fastest panel sets the rate. One without a limit lifts it.
+                    need.max_fps = need.max_fps.zip(frame_limit).map(|(a, b)| a.max(b));
+                }
+                None => needs.push(SourceNeed { source, span, max_fps: frame_limit }),
             }
         }
-        spans
+        needs
     }
 
     /// Where the eyes are looking: the nearest picture point under the gaze, or a point in front
@@ -761,6 +794,7 @@ impl DesktopPanel {
         }
         if self.color_open {
             let color = self.menu_panel.map(|id| self.panel_color(id)).unwrap_or_default();
+            let limited = self.menu_panel.is_some_and(|id| self.panel_frame_limit(id).is_some());
             let neutral = PanelColor::default();
             for row in 0..COLOR_ROWS {
                 let y = self.color_row_y(row);
@@ -774,12 +808,17 @@ impl DesktopPanel {
                     0.016, fill, false, [0.0, 1.0]));
                 let mut label = self.labeled(pose, 0.0, y, bw * 0.5, bh * 0.5,
                     0.020, ROW_LABEL_START + row);
-                if row == COLOR_SETTINGS.len() {
+                if row == RESET_ROW {
                     quads.push(label);
                     continue;
                 }
                 // A value off its default reads in the accent color.
-                if color_value(&color, row) != color_value(&neutral, row) {
+                let changed = if row == FRAME_RATE_ROW {
+                    limited
+                } else {
+                    color_value(&color, row) != color_value(&neutral, row)
+                };
+                if changed {
                     label.color = MENU_ACCENT;
                 }
                 quads.push(label);
@@ -818,7 +857,7 @@ impl DesktopPanel {
             "Duplicate panel".to_string(),
             "Delete panel".to_string(),
             "Allow rotation".to_string(),
-            "Color".to_string(),
+            "Picture".to_string(),
             self.menu_source_name(),
             "Panel options".to_string(),
             "SOURCE".to_string(),
@@ -843,7 +882,12 @@ impl DesktopPanel {
                     format!("{}  {value:.2}", setting.name)
                 }
             }));
-            labels.push("Reset color".to_string());
+            let frame_limit = self.menu_panel.and_then(|id| self.panel_frame_limit(id));
+            labels.push(match frame_limit {
+                Some(limit) => format!("Frame rate  {limit} fps"),
+                None => "Frame rate  Full".to_string(),
+            });
+            labels.push("Reset picture".to_string());
         } else if self.dropdown_open {
             labels.extend(self.visible_sources().iter().map(|source| source.name.clone()));
         }
@@ -860,6 +904,7 @@ impl DesktopPanel {
         let source = self.panel_source(menu_id);
         let allow_rotation = self.panel_allows_rotation(menu_id);
         let color = self.panel_color(menu_id);
+        let frame_limit = self.panel_frame_limit(menu_id);
         let copy_width = (width * DUPLICATE_SCALE).max(MIN_WIDTH_M.min(width));
         let forward = (self.head.position - pose.position).length() * DUPLICATE_FORWARD_FRACTION;
         self.copies.push(CopyPanel {
@@ -870,6 +915,7 @@ impl DesktopPanel {
             source,
             allow_rotation,
             color,
+            frame_limit,
         });
         self.note_source(id);
         self.close_menu();
@@ -901,6 +947,7 @@ impl DesktopPanel {
             self.source = copy.source;
             self.allow_rotation = copy.allow_rotation;
             self.color = copy.color;
+            self.frame_limit = copy.frame_limit;
             self.pending_selects.retain(|select| select.panel != copy.id);
             self.pending_closes.push(copy.id);
             self.note_source(PANEL_ID);
@@ -963,13 +1010,41 @@ impl DesktopPanel {
         }
     }
 
-    /// Moves color setting `setting` of the menu's panel `steps` steps, within its range.
-    fn step_color(&mut self, setting: usize, steps: i32) {
-        let (Some(id), Some(range)) = (self.menu_panel, COLOR_SETTINGS.get(setting)) else {
+    fn panel_frame_limit(&self, id: u64) -> Option<u16> {
+        if id == PANEL_ID {
+            self.frame_limit
+        } else {
+            self.copies
+                .iter()
+                .find(|copy| copy.id == id)
+                .and_then(|copy| copy.frame_limit)
+        }
+    }
+
+    fn set_panel_frame_limit(&mut self, id: u64, frame_limit: Option<u16>) {
+        if id == PANEL_ID {
+            self.frame_limit = frame_limit;
+        } else if let Some(copy) = self.copies.iter_mut().find(|copy| copy.id == id) {
+            copy.frame_limit = frame_limit;
+        }
+    }
+
+    /// Moves picture row `row` of the menu's panel `steps` steps, within its range: a color
+    /// setting, or the frame rate.
+    fn step_row(&mut self, row: usize, steps: i32) {
+        let Some(id) = self.menu_panel else {
+            return;
+        };
+        if row == FRAME_RATE_ROW {
+            let limit = step_frame_limit(self.panel_frame_limit(id), steps);
+            self.set_panel_frame_limit(id, limit);
+            return;
+        }
+        let Some(range) = COLOR_SETTINGS.get(row) else {
             return;
         };
         let mut color = self.panel_color(id);
-        let value = color_value_mut(&mut color, setting);
+        let value = color_value_mut(&mut color, row);
         // On the step grid, so − and + land on the values the label shows.
         let stepped = ((*value / range.step).round() + steps as f32) * range.step;
         *value = stepped.clamp(range.min, range.max);
@@ -978,11 +1053,12 @@ impl DesktopPanel {
 
     fn press_color(&mut self, row: usize, part: ColorPart) {
         match part {
-            ColorPart::Minus => self.step_color(row, -1),
-            ColorPart::Plus => self.step_color(row, 1),
-            ColorPart::Row if row == COLOR_SETTINGS.len() => {
+            ColorPart::Minus => self.step_row(row, -1),
+            ColorPart::Plus => self.step_row(row, 1),
+            ColorPart::Row if row == RESET_ROW => {
                 if let Some(id) = self.menu_panel {
                     self.set_panel_color(id, PanelColor::default());
+                    self.set_panel_frame_limit(id, None);
                 }
             }
             ColorPart::Row => {}
@@ -1033,7 +1109,7 @@ impl DesktopPanel {
             }
             let key = [ColorPart::Minus, ColorPart::Plus]
                 .into_iter()
-                .filter(|_| row < COLOR_SETTINGS.len())
+                .filter(|_| row < RESET_ROW)
                 .find(|&part| {
                     (x - self.color_key_x(part)).abs() <= button_height * 0.34
                         && (y - center_y).abs() <= button_height * 0.34
@@ -1520,12 +1596,12 @@ impl DesktopPanel {
             let dt = if dt.is_finite() { dt.clamp(0.0, 0.1) } else { 0.0 };
             let tilt = stick_past_deadzone(stick[0]).x + stick_past_deadzone(stick[1]).x;
             match self.hovered_color {
-                Some((row, _)) if row < COLOR_SETTINGS.len() && tilt != 0.0 => {
+                Some((row, _)) if row < RESET_ROW && tilt != 0.0 => {
                     self.color_sweep_accum += tilt * dt * COLOR_SWEEP_STEPS_PER_SEC;
                     let steps = self.color_sweep_accum.trunc() as i32;
                     self.color_sweep_accum -= steps as f32;
                     if steps != 0 {
-                        self.step_color(row, steps);
+                        self.step_row(row, steps);
                     }
                 }
                 _ => self.color_sweep_accum = 0.0,
@@ -2601,10 +2677,10 @@ mod tests {
         let distance = (panel.pose.position - panel.head.position).length();
         let facing = 2.0 * (panel.width * 0.5 / distance).atan();
         // The copy is smaller and only a little closer, so the original sets the span.
-        let spans = panel.source_spans();
-        assert_eq!(spans.len(), 1);
-        assert_eq!(spans[0].0, StreamSourceId::Monitor(0));
-        assert!((spans[0].1 - facing).abs() < 1e-4, "{} {facing}", spans[0].1);
+        let needs = panel.source_needs();
+        assert_eq!(needs.len(), 1);
+        assert_eq!(needs[0].source, StreamSourceId::Monitor(0));
+        assert!((needs[0].span - facing).abs() < 1e-4, "{} {facing}", needs[0].span);
 
         // Turned 60° away, the same panel spans much less.
         let turned = Pose {
@@ -2905,10 +2981,49 @@ mod tests {
         panel.copies.last_mut().unwrap().pose.position.x -= 2.0;
 
         open_color_on(&mut panel, PANEL_ID);
-        let reset = panel.color_row_y(COLOR_SETTINGS.len());
+        let reset = panel.color_row_y(RESET_ROW);
         click_menu_y(&mut panel, reset);
         assert_eq!(panel.panel_color(PANEL_ID), PanelColor::default());
         assert_ne!(panel.panel_color(second), PanelColor::default());
+    }
+
+    #[test]
+    fn the_fastest_panel_sets_its_sources_frame_rate() {
+        let (mut panel, copy) = panel_with_copy_aside();
+        assert_eq!(panel.panel_source(copy), panel.panel_source(PANEL_ID));
+        let max_fps = |panel: &DesktopPanel| panel.source_needs()[0].max_fps;
+        assert_eq!(max_fps(&panel), None);
+
+        open_color_on(&mut panel, PANEL_ID);
+        press_color_key(&mut panel, FRAME_RATE_ROW, ColorPart::Minus);
+        press_color_key(&mut panel, FRAME_RATE_ROW, ColorPart::Minus);
+        assert_eq!(panel.panel_frame_limit(PANEL_ID), Some(45));
+        assert_eq!(panel.menu_labels()[ROW_LABEL_START + FRAME_RATE_ROW], "Frame rate  45 fps");
+        // The copy still takes every frame, so the source does too.
+        assert_eq!(max_fps(&panel), None);
+
+        panel.toggle_menu();
+        open_color_on(&mut panel, copy);
+        for _ in 0..20 {
+            press_color_key(&mut panel, FRAME_RATE_ROW, ColorPart::Minus);
+        }
+        assert_eq!(panel.panel_frame_limit(copy), Some(FRAME_LIMITS[0]));
+        assert_eq!(max_fps(&panel), Some(45));
+
+        // Past the fastest limit is no limit, and + stops there.
+        for _ in 0..20 {
+            press_color_key(&mut panel, FRAME_RATE_ROW, ColorPart::Plus);
+        }
+        assert_eq!(panel.panel_frame_limit(copy), None);
+        assert_eq!(panel.menu_labels()[ROW_LABEL_START + FRAME_RATE_ROW], "Frame rate  Full");
+        assert_eq!(max_fps(&panel), None);
+
+        // Reset lifts the limit with the color.
+        panel.toggle_menu();
+        open_color_on(&mut panel, PANEL_ID);
+        let reset = panel.color_row_y(RESET_ROW);
+        click_menu_y(&mut panel, reset);
+        assert_eq!(panel.panel_frame_limit(PANEL_ID), None);
     }
 
     #[test]
