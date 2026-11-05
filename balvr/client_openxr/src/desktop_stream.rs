@@ -130,8 +130,7 @@ enum Feed {
     /// Nothing until a key frame. The decoder is new, and frames before its first key frame
     /// refer to pictures it never had.
     AwaitingKeyFrame,
-    /// Nothing: the stream is getting a new encoder, and a decoder for it is on its way. Fed to
-    /// the old decoder, the new encoder's frames showed as rows of broken blocks.
+    /// Nothing: the stream's encoder changed codec, and a decoder for it is on its way.
     Parked,
 }
 
@@ -622,11 +621,6 @@ impl DesktopStreamContext {
             info!("Desktop stream {stream} is {}x{}", size.x, size.y);
             let picture = self.create_picture(size);
             if self.pictures.contains_key(&stream) {
-                // The PC announces the size before its new encoder sends a frame. The old
-                // decoder gets none of them.
-                if let Some((_, feed)) = self.sinks.lock().get_mut(&stream) {
-                    *feed = Feed::Parked;
-                }
                 self.pending_pictures.insert(stream, picture);
             } else {
                 self.pictures.insert(stream, picture);
@@ -654,9 +648,19 @@ impl DesktopStreamContext {
         }
     }
 
-    /// Has a decoder built for `stream`, unless one with the same parameters runs or is on its
-    /// way. It takes over once built, in `install_built_decoders`.
+    /// Has a decoder built for `stream`, unless one for this codec runs or is on its way. It
+    /// takes over once built, in `install_built_decoders`. A new encoder of the same codec, as
+    /// when the stream changes size, keeps the running decoder: its key frames carry their
+    /// parameter sets, and the decoder follows them as it follows a stream's first one.
     pub fn maybe_initialize_decoder(&mut self, stream: u8, codec: CodecType, config_nal: Vec<u8>) {
+        // The decoder settings are fixed for the session, so the codec is all that can differ.
+        if self
+            .wanted_decoders
+            .get(&stream)
+            .is_some_and(|wanted| wanted.codec == codec)
+        {
+            return;
+        }
         let config = VideoDecoderConfig {
             codec,
             force_software_decoder: self.decoder_settings.force_software_decoder,
@@ -665,11 +669,7 @@ impl DesktopStreamContext {
             options: self.decoder_settings.options.clone(),
             config_buffer: config_nal,
         };
-        if self.wanted_decoders.get(&stream) == Some(&config) {
-            return;
-        }
-        // These parameters come from a new encoder, whose frames the running decoder must not
-        // be given.
+        // A decoder of another codec must not be given the new encoder's frames.
         if let Some((_, feed)) = self.sinks.lock().get_mut(&stream) {
             *feed = Feed::Parked;
         }

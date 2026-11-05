@@ -68,6 +68,12 @@ static DESKTOP_RATES: LazyLock<
     balvr_common::parking_lot::Mutex<BTreeMap<u8, DesktopStreamRate>>,
 > = LazyLock::new(|| balvr_common::parking_lot::Mutex::new(BTreeMap::new()));
 
+/// Parameter sets (SPS and PPS, with VPS for HEVC) taken off the front of a desktop stream's
+/// frame, put back by `VideoSend` for that frame. A key frame that carries its own lets the
+/// headset's decoder follow a size change in place, as it follows the stream's first one.
+static DESKTOP_PARAMETER_SETS: LazyLock<balvr_common::parking_lot::Mutex<BTreeMap<u8, Vec<u8>>>> =
+    LazyLock::new(|| balvr_common::parking_lot::Mutex::new(BTreeMap::new()));
+
 /// The desktop stream whose encoder is running on this thread.
 fn current_desktop_stream() -> Option<u8> {
     u8::try_from(unsafe { balvr_desktop_current_stream() }).ok()
@@ -471,6 +477,9 @@ extern "C" fn SetVideoConfigNals(buffer_ptr: *const u8, len: i32, codec: i32) {
         CodecType::AV1 => 2,
     };
     if let Some(stream) = current_desktop_stream() {
+        DESKTOP_PARAMETER_SETS
+            .lock()
+            .insert(stream, buffer.to_vec());
         if let Some(sink) = desktop_sink() {
             sink.decoder_config(stream, codec, buffer.to_vec());
         }
@@ -498,12 +507,20 @@ extern "C" fn VideoSend(
     };
     if let Some(stream) = current_desktop_stream() {
         if let Some(sink) = desktop_sink() {
+            // The frame that followed its parameter sets gets them back in front.
+            let nal = match DESKTOP_PARAMETER_SETS.lock().remove(&stream) {
+                Some(mut parameter_sets) => {
+                    parameter_sets.extend_from_slice(buffer);
+                    parameter_sets
+                }
+                None => buffer.to_vec(),
+            };
             sink.video(
                 stream,
                 Duration::from_nanos(timestamp_ns),
                 is_idr,
                 is_frame_complete,
-                buffer.to_vec(),
+                nal,
             );
         }
         return;
