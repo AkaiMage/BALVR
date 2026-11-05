@@ -36,10 +36,92 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering},
+        mpsc,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+
+/// Builds and drops desktop decoders on a thread of its own. Each takes 40 to 90 ms on the Pico
+/// 4, and on the render thread a stream's size change froze the panels for about 120 ms.
+struct DecoderWorker {
+    jobs: Option<mpsc::Sender<DecoderJob>>,
+    built: mpsc::Receiver<BuiltDecoder>,
+    thread: Option<JoinHandle<()>>,
+}
+
+enum DecoderJob {
+    Build { stream: u8, config: VideoDecoderConfig },
+    Retire(VideoDecoderSource),
+}
+
+struct BuiltDecoder {
+    stream: u8,
+    config: VideoDecoderConfig,
+    sink: VideoDecoderSink,
+    source: VideoDecoderSource,
+}
+
+impl DecoderWorker {
+    fn new(core_context: Arc<ClientCoreContext>) -> Self {
+        let (jobs, queue) = mpsc::channel::<DecoderJob>();
+        let (built_sender, built) = mpsc::channel();
+        let thread = thread::spawn(move || {
+            for job in queue {
+                match job {
+                    DecoderJob::Build { stream, config } => {
+                        let ctx = Arc::clone(&core_context);
+                        let (sink, source) = video_decoder::create_decoder(
+                            config.clone(),
+                            move |result: Result<Duration>| {
+                                if let Err(error) = result {
+                                    ctx.report_fatal_decoder_error(&error.to_string());
+                                }
+                            },
+                        );
+                        // With the stream context gone, the decoder drops here.
+                        let _ = built_sender.send(BuiltDecoder {
+                            stream,
+                            config,
+                            sink,
+                            source,
+                        });
+                    }
+                    DecoderJob::Retire(source) => drop(source),
+                }
+            }
+        });
+        Self {
+            jobs: Some(jobs),
+            built,
+            thread: Some(thread),
+        }
+    }
+
+    fn build(&self, stream: u8, config: VideoDecoderConfig) {
+        if let Some(jobs) = &self.jobs {
+            let _ = jobs.send(DecoderJob::Build { stream, config });
+        }
+    }
+
+    /// Drops `source` on the worker, or here if the worker is gone.
+    fn retire(&self, source: VideoDecoderSource) {
+        if let Some(jobs) = &self.jobs {
+            let _ = jobs.send(DecoderJob::Retire(source));
+        }
+    }
+}
+
+impl Drop for DecoderWorker {
+    fn drop(&mut self) {
+        // Closing the queue ends the thread after what is queued. Waiting for it means every
+        // decoder of this context is gone before a new stream starts building its own.
+        drop(self.jobs.take());
+        if let Some(thread) = self.thread.take() {
+            balvr_common::join_or_detach(thread, Duration::from_secs(2), "desktop decoders");
+        }
+    }
+}
 
 /// One desktop stream's picture, at the stream's picture size.
 struct StreamPicture {
@@ -106,9 +188,14 @@ pub struct DesktopStreamContext {
     format: u32,
     antialiasing: bool,
     decoder_settings: DecoderSettings,
+    /// Declared before `decoder_worker`, so these drop first, then the worker finishes the
+    /// drops queued on it before the context is gone.
     decoders: HashMap<u8, (VideoDecoderConfig, VideoDecoderSource)>,
+    /// The config each stream's decoder has or is being built with.
+    wanted_decoders: HashMap<u8, VideoDecoderConfig>,
     /// Shared with the receive callback, which feeds each stream's NALs to its decoder.
     sinks: Arc<Mutex<HashMap<u8, VideoDecoderSink>>>,
+    decoder_worker: DecoderWorker,
     pictures: HashMap<u8, StreamPicture>,
     blitter: DesktopPictureBlitter,
     overlay_swapchains: [xr::Swapchain<xr::OpenGlEs>; 2],
@@ -245,6 +332,7 @@ impl DesktopStreamContext {
             interaction::get_reference_space(&xr_session, xr::ReferenceSpaceType::VIEW)
                 .map_err(|error| anyhow!("{error:?}"))?,
         );
+        let decoder_worker = DecoderWorker::new(Arc::clone(&core_ctx));
 
         let mut this = Self {
             core_context: core_ctx,
@@ -262,7 +350,9 @@ impl DesktopStreamContext {
                 options: picture.mediacodec_extra_options.clone(),
             },
             decoders: HashMap::new(),
+            wanted_decoders: HashMap::new(),
             sinks,
+            decoder_worker,
             pictures: HashMap::new(),
             blitter,
             overlay_swapchains,
@@ -381,7 +471,19 @@ impl DesktopStreamContext {
 
         self.pictures
             .retain(|stream, picture| sizes.get(stream) == Some(&picture.size));
-        self.decoders.retain(|stream, _| sizes.contains_key(stream));
+        self.wanted_decoders
+            .retain(|stream, _| sizes.contains_key(stream));
+        let gone = self
+            .decoders
+            .keys()
+            .filter(|stream| !sizes.contains_key(stream))
+            .copied()
+            .collect::<Vec<_>>();
+        for stream in gone {
+            if let Some((_, source)) = self.decoders.remove(&stream) {
+                self.decoder_worker.retire(source);
+            }
+        }
         self.sinks
             .lock()
             .retain(|stream, _| sizes.contains_key(stream));
@@ -416,7 +518,8 @@ impl DesktopStreamContext {
         }
     }
 
-    /// Starts a decoder for `stream`, unless one with the same parameters is running.
+    /// Has a decoder built for `stream`, unless one with the same parameters runs or is on its
+    /// way. It takes over once built, in `install_built_decoders`.
     pub fn maybe_initialize_decoder(&mut self, stream: u8, codec: CodecType, config_nal: Vec<u8>) {
         let config = VideoDecoderConfig {
             codec,
@@ -426,31 +529,37 @@ impl DesktopStreamContext {
             options: self.decoder_settings.options.clone(),
             config_buffer: config_nal,
         };
-        if self
-            .decoders
-            .get(&stream)
-            .is_some_and(|(current, _)| *current == config)
-        {
+        if self.wanted_decoders.get(&stream) == Some(&config) {
             return;
         }
+        self.wanted_decoders.insert(stream, config.clone());
+        self.decoder_worker.build(stream, config);
+    }
 
-        let (sink, source) = video_decoder::create_decoder(config.clone(), {
-            let ctx = Arc::clone(&self.core_context);
-            move |result: Result<Duration>| {
-                if let Err(error) = result {
-                    ctx.report_fatal_decoder_error(&error.to_string());
-                }
+    /// Puts the decoders the worker has finished in place. One whose stream is gone, or whose
+    /// config a newer one replaced while it was built, goes back to be dropped.
+    fn install_built_decoders(&mut self) {
+        while let Ok(built) = self.decoder_worker.built.try_recv() {
+            if self.wanted_decoders.get(&built.stream) != Some(&built.config) {
+                self.decoder_worker.retire(built.source);
+                continue;
             }
-        });
-        self.sinks.lock().insert(stream, sink);
-        self.decoders.insert(stream, (config, source));
-        // The stream's key frame may have reached the decoder this one replaces: its config
-        // comes over the control channel and the video does not wait for it. Without a key frame
-        // of its own, this decoder builds every picture on one it never had.
-        self.core_context.request_desktop_idr(stream);
+            self.sinks.lock().insert(built.stream, built.sink);
+            if let Some((_, replaced)) = self
+                .decoders
+                .insert(built.stream, (built.config, built.source))
+            {
+                self.decoder_worker.retire(replaced);
+            }
+            // The stream's key frame may have reached the decoder this one replaces: its config
+            // comes over the control channel and the video does not wait for it. Without a key
+            // frame of its own, this decoder builds every picture on one it never had.
+            self.core_context.request_desktop_idr(built.stream);
+        }
     }
 
     pub fn render(&mut self, vsync_time: Duration) -> xr::Result<DesktopFrame<'_>> {
+        self.install_built_decoders();
         for (stream, (_, source)) in &mut self.decoders {
             let Some(picture) = self.pictures.get_mut(stream) else {
                 continue;
