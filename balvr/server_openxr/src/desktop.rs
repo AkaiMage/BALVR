@@ -13,7 +13,7 @@ use balvr_packets::{DesktopSourceInfo, DesktopStreamInfo, DesktopStreams, Stream
 use balvr_server_core::{DesktopServerConfig, ServerCoreContext, ServerCoreEvent, StreamerKind};
 use balvr_session::{AppSettings, CodecType, DesktopSettings, DesktopStreamLayout};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     mem,
     sync::{
         Arc, LazyLock, OnceLock,
@@ -109,6 +109,8 @@ struct LiveSources {
     /// Shown windows kept in `windows` although the last refresh did not list them.
     held_windows: Vec<StreamSourceId>,
     attention: Attention,
+    /// Most pixels the headset's panels need along each source's long side.
+    detail: HashMap<StreamSourceId, u32>,
 }
 
 impl LiveSources {
@@ -160,7 +162,12 @@ impl LiveSources {
                 continue;
             }
             if let Some((width, height)) = self.source_size(id) {
-                shown.push(ShownSource { id, width, height });
+                shown.push(ShownSource {
+                    id,
+                    width,
+                    height,
+                    long_side_cap: self.detail.get(&id).copied(),
+                });
             }
         }
         shown
@@ -173,6 +180,8 @@ struct ShownSource {
     id: StreamSourceId,
     width: u32,
     height: u32,
+    /// The headset's panels need no more pixels than this along the source's long side.
+    long_side_cap: Option<u32>,
 }
 
 /// One desktop stream: what it shows, its picture, and how often it is encoded. Size and rate
@@ -290,7 +299,15 @@ fn plan_streams(
                     previous,
                 );
             }
-            let (width, height) = (align_picture(width), align_picture(height));
+            let (width, height) = match shown[0].long_side_cap {
+                // The layout's picture, scaled down to what the panels need.
+                Some(cap) if cap < width.max(height) => {
+                    let scale = f64::from(cap) / f64::from(width.max(height));
+                    let scaled = |edge: u32| (f64::from(edge) * scale).round() as u32;
+                    (align_picture(scaled(width)), align_picture(scaled(height)))
+                }
+                _ => (align_picture(width), align_picture(height)),
+            };
             let sources: Vec<(StreamSourceId, f32)> = shown
                 .iter()
                 .map(|source| (source.id, source.width as f32 / source.height.max(1) as f32))
@@ -329,7 +346,8 @@ fn plan_streams(
                             free
                         }
                     };
-                    let (width, height) = per_source_size(long_side, source.width, source.height);
+                    let long = source.long_side_cap.map_or(long_side, |cap| cap.min(long_side));
+                    let (width, height) = per_source_size(long, source.width, source.height);
                     Some(PlannedStream {
                         info: DesktopStreamInfo {
                             stream,
@@ -540,6 +558,9 @@ pub fn run() {
             }
             ServerCoreEvent::DesktopClosePanel(panel) => {
                 sources.lock().selected.remove(&panel);
+            }
+            ServerCoreEvent::DesktopDetail(detail) => {
+                sources.lock().detail = detail.into_iter().collect();
             }
             ServerCoreEvent::ShutdownPending => {
                 mouse.release(&sources.lock());
@@ -1518,7 +1539,12 @@ mod tests {
     }
 
     fn shown(id: StreamSourceId, width: u32, height: u32) -> ShownSource {
-        ShownSource { id, width, height }
+        ShownSource {
+            id,
+            width,
+            height,
+            long_side_cap: None,
+        }
     }
 
     #[test]
@@ -1577,6 +1603,39 @@ mod tests {
         assert_eq!(pictures, vec![(2560, 1440), (2560, 1920), (1440, 2560)]);
         assert!(plan.iter().all(|planned| planned.info.regions.len() == 1));
         assert!(plan.iter().all(|planned| planned.fps == 90.0));
+    }
+
+    #[test]
+    fn a_source_is_encoded_no_larger_than_its_panels_need() {
+        let monitor = StreamSourceId::Monitor(0);
+        let window = StreamSourceId::Window(7);
+        let capped = |source: ShownSource, cap| ShownSource {
+            long_side_cap: Some(cap),
+            ..source
+        };
+        let shared = DesktopStreamLayout::Shared {
+            width: 2560,
+            height: 1440,
+        };
+        let alone = plan_streams(shared, &[capped(shown(monitor, 2560, 1440), 1280)], 90.0, &[]);
+        assert_eq!((alone[0].info.width, alone[0].info.height), (1280, 720));
+
+        // Each source on its own: the cap shrinks one, and a cap above the layout's long side
+        // does not enlarge the other.
+        let plan = plan_streams(
+            shared,
+            &[
+                capped(shown(monitor, 2560, 1440), 960),
+                capped(shown(window, 1080, 1920), 3840),
+            ],
+            90.0,
+            &[],
+        );
+        let pictures: Vec<(u32, u32)> = plan
+            .iter()
+            .map(|planned| (planned.info.width, planned.info.height))
+            .collect();
+        assert_eq!(pictures, vec![(960, 544), (1440, 2560)]);
     }
 
     #[test]

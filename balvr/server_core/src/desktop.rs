@@ -139,10 +139,21 @@ pub struct DesktopControl {
 }
 
 impl DesktopControl {
-    /// Replaces the stream set. Decoder configs of streams that are gone are dropped.
+    /// Replaces the stream set. Decoder configs of streams that are gone, or whose picture
+    /// changed size, are dropped: that stream gets a new encoder, and an IDR request resending
+    /// the old config would have the headset build a decoder for an encoder that no longer runs.
     pub fn publish_streams(&mut self, streams: DesktopStreams) {
-        self.decoder_configs
-            .retain(|stream, _| streams.streams.iter().any(|info| info.stream == *stream));
+        let size = |set: &DesktopStreams, stream: u8| {
+            set.streams
+                .iter()
+                .find(|info| info.stream == stream)
+                .map(|info| (info.width, info.height))
+        };
+        let previous = self.streams.as_ref();
+        self.decoder_configs.retain(|&stream, _| {
+            let now = size(&streams, stream);
+            now.is_some() && previous.is_none_or(|previous| size(previous, stream) == now)
+        });
         if let Some(sender) = &self.sender {
             sender
                 .lock()
@@ -482,5 +493,38 @@ mod tests {
         video.send(0, t * 3, true, true, vec![5], true);
         assert_eq!(receiver.try_recv().unwrap().payload, [5]);
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_stream_that_changes_size_forgets_its_decoder_config() {
+        use super::DesktopControl;
+        use balvr_packets::{DecoderInitializationConfig, DesktopStreamInfo, DesktopStreams};
+
+        let streams = |sizes: &[(u8, u32, u32)]| DesktopStreams {
+            sources: Vec::new(),
+            streams: sizes
+                .iter()
+                .map(|&(stream, width, height)| DesktopStreamInfo {
+                    stream,
+                    width,
+                    height,
+                    regions: Vec::new(),
+                })
+                .collect(),
+        };
+        let config = || DecoderInitializationConfig {
+            codec: CodecType::H264,
+            config_buffer: Vec::new(),
+            ext_str: String::new(),
+        };
+        let mut control = DesktopControl::default();
+        control.publish_streams(streams(&[(0, 2560, 1440), (1, 1920, 1088), (2, 960, 544)]));
+        for stream in 0..3 {
+            control.set_decoder_config(stream, config());
+        }
+        // Stream 1 shrinks and stream 2 is gone; only stream 0's encoder still runs.
+        control.publish_streams(streams(&[(0, 2560, 1440), (1, 1280, 720)]));
+        let kept: Vec<u8> = control.decoder_configs.keys().copied().collect();
+        assert_eq!(kept, vec![0]);
     }
 }

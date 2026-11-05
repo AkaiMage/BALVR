@@ -334,7 +334,8 @@ pub unsafe extern "C" fn balvr_poll_event(out_event: *mut BalvrEvent, timeout_ns
             | ServerCoreEvent::DesktopSelect(_)
             | ServerCoreEvent::DesktopLook(_)
             | ServerCoreEvent::DesktopRequestIdr(_)
-            | ServerCoreEvent::DesktopClosePanel(_) => {} // implementation not needed
+            | ServerCoreEvent::DesktopClosePanel(_)
+            | ServerCoreEvent::DesktopDetail(_) => {} // implementation not needed
             ServerCoreEvent::ProximityState(headset_is_worn) => unsafe {
                 *out_event = BalvrEvent::ProximityState(headset_is_worn);
             },

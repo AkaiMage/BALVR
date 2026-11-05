@@ -63,8 +63,8 @@ const FOVEAL_INSET_HISTORY_SIZE: usize = 32;
 /// `eye_index` is 0 for the left eye and for a side-by-side frame, 1 for the right eye, and
 /// `FOVEAL_INSET_INDEX` for the foveal inset.
 pub type DecoderCallback = dyn FnMut(Duration, u8, &[u8]) -> bool + Send;
-/// Desktop sessions: (stream, timestamp, whole frame).
-pub type DesktopDecoderCallback = dyn FnMut(u8, Duration, &[u8]) -> bool + Send;
+/// Desktop sessions: (stream, timestamp, whole frame, whether the frame holds a key frame).
+pub type DesktopDecoderCallback = dyn FnMut(u8, Duration, &[u8], bool) -> bool + Send;
 
 #[derive(Clone, Copy)]
 pub struct ReceivedFovealInset {
@@ -123,6 +123,8 @@ fn request_idr(ctx: &ConnectionContext) {
 struct SliceAssembler {
     timestamp: Option<Duration>,
     buffer: Vec<u8>,
+    /// A slice of the frame being joined belongs to an IDR.
+    key_frame: bool,
     corrupted: bool,
 }
 
@@ -130,6 +132,8 @@ struct SliceAssembler {
 struct SliceOutcome {
     /// The whole frame, once its last slice arrived.
     frame: Option<Vec<u8>>,
+    /// `frame` holds an IDR, which a decoder can start on.
+    key_frame: bool,
     /// The stream lost data and needs an IDR.
     request_idr: bool,
 }
@@ -139,6 +143,7 @@ impl SliceAssembler {
         Self {
             timestamp: None,
             buffer: Vec::new(),
+            key_frame: false,
             corrupted: true,
         }
     }
@@ -176,6 +181,7 @@ impl SliceAssembler {
         if self.corrupted && avoid_video_glitching && !is_idr {
             return SliceOutcome {
                 frame: None,
+                key_frame: false,
                 request_idr: true,
             };
         }
@@ -183,8 +189,10 @@ impl SliceAssembler {
         if self.timestamp != Some(timestamp) {
             self.timestamp = Some(timestamp);
             self.buffer.clear();
+            self.key_frame = false;
         }
         self.buffer.extend_from_slice(slice);
+        self.key_frame |= is_idr;
 
         let frame = if is_frame_complete {
             self.timestamp = None;
@@ -193,7 +201,11 @@ impl SliceAssembler {
             None
         };
 
-        SliceOutcome { frame, request_idr }
+        SliceOutcome {
+            key_frame: frame.is_some() && self.key_frame,
+            frame,
+            request_idr,
+        }
     }
 }
 
@@ -410,7 +422,9 @@ fn desktop_video_receive_loop(
             .desktop_decoder_callback
             .lock()
             .as_mut()
-            .is_some_and(|callback| callback(header.stream, header.timestamp, &frame));
+            .is_some_and(|callback| {
+                callback(header.stream, header.timestamp, &frame, outcome.key_frame)
+            });
 
         if !submitted {
             assembler.mark_corrupted();
@@ -978,9 +992,17 @@ mod tests {
     fn joins_slices_after_idr() {
         let mut assembler = SliceAssembler::new();
         let first = assembler.push(T0, true, false, &[1, 2], true);
-        assert_eq!(first, SliceOutcome { frame: None, request_idr: false });
+        assert_eq!(
+            first,
+            SliceOutcome {
+                frame: None,
+                key_frame: false,
+                request_idr: false
+            }
+        );
         let last = assembler.push(T0, true, true, &[3], true);
         assert_eq!(last.frame, Some(vec![1, 2, 3]));
+        assert!(last.key_frame);
         assert!(!last.request_idr);
     }
 
@@ -988,10 +1010,19 @@ mod tests {
     fn waits_for_idr_when_avoiding_glitches() {
         let mut assembler = SliceAssembler::new();
         let outcome = assembler.push(T0, false, true, &[1], true);
-        assert_eq!(outcome, SliceOutcome { frame: None, request_idr: true });
+        assert_eq!(
+            outcome,
+            SliceOutcome {
+                frame: None,
+                key_frame: false,
+                request_idr: true
+            }
+        );
 
         let mut assembler = SliceAssembler::new();
-        assert_eq!(assembler.push(T0, false, true, &[1], false).frame, Some(vec![1]));
+        let frame = assembler.push(T0, false, true, &[1], false);
+        assert_eq!(frame.frame, Some(vec![1]));
+        assert!(!frame.key_frame, "a frame of predicted slices is no key frame");
     }
 
     #[test]
@@ -999,7 +1030,14 @@ mod tests {
         let mut assembler = SliceAssembler::new();
         assembler.push(T0, true, false, &[1], true);
         let outcome = assembler.push(T1, false, true, &[2], true);
-        assert_eq!(outcome, SliceOutcome { frame: None, request_idr: true });
+        assert_eq!(
+            outcome,
+            SliceOutcome {
+                frame: None,
+                key_frame: false,
+                request_idr: true
+            }
+        );
         assert_eq!(assembler.push(T1, true, true, &[3], true).frame, Some(vec![3]));
     }
 

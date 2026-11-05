@@ -123,6 +123,32 @@ impl Drop for DecoderWorker {
     }
 }
 
+/// Which of the frames arriving for a stream its decoder is given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Feed {
+    Feeding,
+    /// Nothing until a key frame. The decoder is new, and frames before its first key frame
+    /// refer to pictures it never had.
+    AwaitingKeyFrame,
+    /// Nothing: the stream is getting a new encoder, and a decoder for it is on its way. Fed to
+    /// the old decoder, the new encoder's frames showed as rows of broken blocks.
+    Parked,
+}
+
+impl Feed {
+    /// Whether a frame goes to the decoder. A key frame starts a decoder waiting for one.
+    fn admit(&mut self, key_frame: bool) -> bool {
+        match self {
+            Feed::Feeding => true,
+            Feed::AwaitingKeyFrame if key_frame => {
+                *self = Feed::Feeding;
+                true
+            }
+            Feed::AwaitingKeyFrame | Feed::Parked => false,
+        }
+    }
+}
+
 /// One desktop stream's picture, at the stream's picture size.
 struct StreamPicture {
     size: UVec2,
@@ -159,6 +185,71 @@ const MENU_MIN_EDGE: u32 = 64;
 const MENU_LAYER_OFFSET_M: f32 = 0.02;
 /// The looked-at source is sent again this often while it stays the same.
 const LOOK_RESEND: Duration = Duration::from_secs(1);
+/// Long sides a source's stream is asked for. Steps of about 1.5× keep a stream within two thirds
+/// of what its panel can show, with few encoder rebuilds as the panel moves.
+const DETAIL_STEPS: [u32; 5] = [960, 1280, 1920, 2560, 3840];
+/// Stream pixels a panel gets per degree its long edge spans. The starting panel, 51° wide, keeps
+/// the 2560 it was always streamed at, where desktop text looked right. One stream pixel per
+/// display pixel left that panel at 960, and text was too blurry to read.
+const DETAIL_PX_PER_DEGREE: f32 = 50.0;
+/// A step down waits until the panel needs this fraction of the lower step or less, for
+/// `DETAIL_DROP_DELAY`, so walking past a panel does not rebuild its stream twice.
+const DETAIL_DROP_FRACTION: f32 = 0.8;
+const DETAIL_DROP_DELAY: Duration = Duration::from_secs(2);
+
+/// The smallest step that holds `pixels`, or the largest.
+fn detail_step(pixels: f32) -> u32 {
+    DETAIL_STEPS
+        .into_iter()
+        .find(|&step| step as f32 >= pixels)
+        .unwrap_or(DETAIL_STEPS[DETAIL_STEPS.len() - 1])
+}
+
+/// Each shown source's step, with when it first could have dropped one.
+#[derive(Default)]
+struct DetailSteps {
+    steps: HashMap<StreamSourceId, (u32, Option<Instant>)>,
+}
+
+impl DetailSteps {
+    /// Moves each source toward what its panels need, `pixels` along its long side: up at once,
+    /// down only after `DETAIL_DROP_DELAY` well below the lower step. True when a step changed
+    /// or a source came or went.
+    fn update(&mut self, needed: &[(StreamSourceId, f32)], now: Instant) -> bool {
+        let mut changed = self.steps.len() != needed.len()
+            || needed.iter().any(|(source, _)| !self.steps.contains_key(source));
+        self.steps
+            .retain(|source, _| needed.iter().any(|(shown, _)| shown == source));
+        for &(source, pixels) in needed {
+            let wanted = detail_step(pixels);
+            let Some((step, lower_since)) = self.steps.get_mut(&source) else {
+                self.steps.insert(source, (wanted, None));
+                continue;
+            };
+            if wanted > *step {
+                (*step, *lower_since) = (wanted, None);
+                changed = true;
+                continue;
+            }
+            let lower = detail_step(pixels / DETAIL_DROP_FRACTION);
+            if lower >= *step {
+                *lower_since = None;
+            } else if now - *lower_since.get_or_insert(now) >= DETAIL_DROP_DELAY {
+                (*step, *lower_since) = (lower, None);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn list(&self) -> Vec<(StreamSourceId, u32)> {
+        self.steps
+            .iter()
+            .map(|(&source, &(step, _))| (source, step))
+            .collect()
+    }
+}
+
 /// Timed GPU passes, by index into the timer.
 const TIMED_COPY: &str = "picture copy + mipmaps";
 const TIMED_PANELS: &str = "panel eyes";
@@ -212,8 +303,9 @@ pub struct DesktopStreamContext {
     decoders: HashMap<u8, (VideoDecoderConfig, VideoDecoderSource)>,
     /// The config each stream's decoder has or is being built with.
     wanted_decoders: HashMap<u8, VideoDecoderConfig>,
-    /// Shared with the receive callback, which feeds each stream's NALs to its decoder.
-    sinks: Arc<Mutex<HashMap<u8, VideoDecoderSink>>>,
+    /// Shared with the receive callback, which feeds each stream's NALs to its decoder as far as
+    /// the stream's `Feed` lets it.
+    sinks: Arc<Mutex<HashMap<u8, (VideoDecoderSink, Feed)>>>,
     decoder_worker: DecoderWorker,
     pictures: HashMap<u8, StreamPicture>,
     /// A stream's picture at its new size, waiting for its first frame while the old one shows.
@@ -334,14 +426,20 @@ impl DesktopStreamContext {
             panel_resolution.x, panel_resolution.y
         );
 
-        let sinks = Arc::new(Mutex::new(HashMap::<u8, VideoDecoderSink>::new()));
+        let sinks = Arc::new(Mutex::new(HashMap::<u8, (VideoDecoderSink, Feed)>::new()));
         core_ctx.set_desktop_decoder_input_callback(Box::new({
             let sinks = Arc::clone(&sinks);
-            move |stream, timestamp, nal| {
-                sinks
-                    .lock()
-                    .get_mut(&stream)
-                    .is_some_and(|sink| sink.push_nal(timestamp, nal))
+            move |stream, timestamp, nal, key_frame| {
+                let mut sinks = sinks.lock();
+                let Some((sink, feed)) = sinks.get_mut(&stream) else {
+                    return false;
+                };
+                // A skipped frame counts as taken: a decoder that needs a key frame asked for
+                // one when it took over.
+                if !feed.admit(key_frame) {
+                    return true;
+                }
+                sink.push_nal(timestamp, nal)
             }
         }));
 
@@ -524,6 +622,11 @@ impl DesktopStreamContext {
             info!("Desktop stream {stream} is {}x{}", size.x, size.y);
             let picture = self.create_picture(size);
             if self.pictures.contains_key(&stream) {
+                // The PC announces the size before its new encoder sends a frame. The old
+                // decoder gets none of them.
+                if let Some((_, feed)) = self.sinks.lock().get_mut(&stream) {
+                    *feed = Feed::Parked;
+                }
                 self.pending_pictures.insert(stream, picture);
             } else {
                 self.pictures.insert(stream, picture);
@@ -565,6 +668,11 @@ impl DesktopStreamContext {
         if self.wanted_decoders.get(&stream) == Some(&config) {
             return;
         }
+        // These parameters come from a new encoder, whose frames the running decoder must not
+        // be given.
+        if let Some((_, feed)) = self.sinks.lock().get_mut(&stream) {
+            *feed = Feed::Parked;
+        }
         self.wanted_decoders.insert(stream, config.clone());
         self.decoder_worker.build(stream, config);
     }
@@ -577,7 +685,9 @@ impl DesktopStreamContext {
                 self.decoder_worker.retire(built.source);
                 continue;
             }
-            self.sinks.lock().insert(built.stream, built.sink);
+            self.sinks
+                .lock()
+                .insert(built.stream, (built.sink, Feed::AwaitingKeyFrame));
             if let Some((_, replaced)) = self
                 .decoders
                 .insert(built.stream, (built.config, built.source))
@@ -985,6 +1095,8 @@ fn desktop_input_loop(
 
     // Repeated so a streamer that reconnected, or dropped a packet, still learns it.
     let mut sent_look: Option<(Option<StreamSourceId>, Instant)> = None;
+    let mut detail = DetailSteps::default();
+    let mut sent_detail: Option<Instant> = None;
     let mut deadline = Instant::now();
     while running.value() {
         let frame_interval =
@@ -1088,6 +1200,20 @@ fn desktop_input_loop(
                 core_ctx.send_desktop_look(look);
                 sent_look = Some((look, Instant::now()));
             }
+            let needed: Vec<(StreamSourceId, f32)> = panel
+                .source_spans()
+                .into_iter()
+                .map(|(source, span)| (source, span.to_degrees() * DETAIL_PX_PER_DEGREE))
+                .collect();
+            let checked = Instant::now();
+            let changed = detail.update(&needed, checked);
+            if changed {
+                info!("Desktop panels need long sides {:?}", detail.list());
+            }
+            if changed || sent_detail.is_some_and(|at| at.elapsed() >= LOOK_RESEND) {
+                core_ctx.send_desktop_detail(detail.list());
+                sent_detail = Some(checked);
+            }
         }
 
         deadline += frame_interval / 3;
@@ -1126,5 +1252,35 @@ mod tests {
         assert!(holds_pending(Some(UVec2::new(2560, 2560)), shown, narrow));
         // Unknown size: the stream has moved on, so the new picture takes it.
         assert!(holds_pending(None, shown, pending));
+    }
+
+    #[test]
+    fn a_detail_step_rises_at_once_and_falls_only_after_a_steady_drop() {
+        let source = StreamSourceId::Monitor(0);
+        let start = Instant::now();
+        let mut detail = DetailSteps::default();
+        // 1500 stream pixels: the 1920 step.
+        assert!(detail.update(&[(source, 1500.0)], start));
+        assert_eq!(detail.list(), vec![(source, 1920)]);
+
+        // Leaning in needs 2560 at once.
+        assert!(detail.update(&[(source, 2200.0)], start));
+        assert_eq!(detail.list(), vec![(source, 2560)]);
+
+        // 1900 fits 1920, but not with the drop's headroom: no drop.
+        assert!(!detail.update(&[(source, 1900.0)], start + DETAIL_DROP_DELAY * 2));
+        assert_eq!(detail.list(), vec![(source, 2560)]);
+
+        // Well below, the step drops only once the delay has passed, to the step that still
+        // holds the need with the drop's headroom: 900 / 0.8 = 1125, so 1280.
+        let far = start + Duration::from_secs(10);
+        assert!(!detail.update(&[(source, 900.0)], far));
+        assert!(!detail.update(&[(source, 900.0)], far + DETAIL_DROP_DELAY / 2));
+        assert!(detail.update(&[(source, 900.0)], far + DETAIL_DROP_DELAY));
+        assert_eq!(detail.list(), vec![(source, 1280)]);
+
+        // A source no panel shows any more is a change.
+        assert!(detail.update(&[], far + DETAIL_DROP_DELAY));
+        assert!(detail.list().is_empty());
     }
 }

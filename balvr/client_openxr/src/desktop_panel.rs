@@ -553,6 +553,29 @@ impl DesktopPanel {
             .map(|hit| self.panel_source(hit.panel))
     }
 
+    /// How wide each shown source looks from the head: the largest angle, in radians, that the
+    /// long edge of one of its panels spans. Panels keep their source's aspect, so that edge
+    /// carries the source's long side. Empty before the first panel is placed.
+    pub fn source_spans(&self) -> Vec<(StreamSourceId, f32)> {
+        let mut spans: Vec<(StreamSourceId, f32)> = Vec::new();
+        if !self.placed {
+            return spans;
+        }
+        let first = (!self.emptied).then_some((self.source, self.pose, self.width, self.height));
+        let copies = self
+            .copies
+            .iter()
+            .map(|copy| (copy.source, copy.pose, copy.width, copy.height));
+        for (source, pose, width, height) in first.into_iter().chain(copies) {
+            let span = long_edge_span(self.head.position, pose, width, height);
+            match spans.iter_mut().find(|(shown, _)| *shown == source) {
+                Some((_, widest)) => *widest = widest.max(span),
+                None => spans.push((source, span)),
+            }
+        }
+        spans
+    }
+
     /// Where the eyes are looking: the nearest picture point under the gaze, or a point in front
     /// along it. The head direction stands in before eye tracking has produced a sample.
     pub fn gaze_target(&self) -> Vec3 {
@@ -1889,6 +1912,22 @@ fn drawn_pose(pose: Pose, closer_m: f32) -> Pose {
     }
 }
 
+/// Angle in radians between the ends of a panel's long edge, through its center, as seen from
+/// `eye`. A panel seen at a slant spans less than one facing the eye at the same distance.
+fn long_edge_span(eye: Vec3, pose: Pose, width: f32, height: f32) -> f32 {
+    let (axis, half) = if width >= height {
+        (Vec3::X, width * 0.5)
+    } else {
+        (Vec3::Y, height * 0.5)
+    };
+    let offset = pose.orientation * axis * half;
+    let (to_start, to_end) = (pose.position - offset - eye, pose.position + offset - eye);
+    if to_start.length_squared() < 1e-8 || to_end.length_squared() < 1e-8 {
+        return std::f32::consts::PI;
+    }
+    to_start.angle_between(to_end)
+}
+
 /// Where both hands put the picture and how big, or `None` when they are too close together.
 fn two_hand_target(
     left: Vec3,
@@ -2553,6 +2592,27 @@ mod tests {
         assert_eq!(panel.raycast(center).unwrap().panel, copy.id);
         let rim = panel.pose.position + panel.pose.orientation * Vec3::X * panel.width * 0.48;
         assert_eq!(panel.raycast(aim_through(head, rim)).unwrap().panel, PANEL_ID);
+    }
+
+    #[test]
+    fn a_source_spans_the_angle_of_its_widest_panel() {
+        let mut panel = placed_panel();
+        duplicate(&mut panel);
+        let distance = (panel.pose.position - panel.head.position).length();
+        let facing = 2.0 * (panel.width * 0.5 / distance).atan();
+        // The copy is smaller and only a little closer, so the original sets the span.
+        let spans = panel.source_spans();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].0, StreamSourceId::Monitor(0));
+        assert!((spans[0].1 - facing).abs() < 1e-4, "{} {facing}", spans[0].1);
+
+        // Turned 60° away, the same panel spans much less.
+        let turned = Pose {
+            orientation: Quat::from_rotation_y(60f32.to_radians()),
+            position: panel.pose.position,
+        };
+        let slanted = long_edge_span(panel.head.position, turned, panel.width, panel.height);
+        assert!(slanted < facing * 0.6, "{slanted} {facing}");
     }
 
     /// Grab where the panel is, then turn the hand by `turn` and move it by `shift`, and wait

@@ -273,6 +273,10 @@ pub enum ClientControlPacket {
     DesktopRequestIdr(u8),
     /// The panel with this id was deleted. Its source is no longer shown by it.
     DesktopClosePanel(u64),
+    /// How many pixels each shown desktop or window needs along its long side: what its largest
+    /// panel spans on the headset's display, in steps. The PC encodes no larger than that. A
+    /// source left out has no limit. Sent when a step changes.
+    DesktopDetail(Vec<(StreamSourceId, u32)>),
 }
 
 /// Where a controller ray hits the desktop picture, and which mouse button the trigger applies.
