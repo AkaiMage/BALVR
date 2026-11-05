@@ -22,9 +22,9 @@ use balvr_common::{
     parking_lot::{Mutex, RwLock},
 };
 use balvr_graphics::{
-    DesktopOverlayRenderer, DesktopOverlayView, DesktopPictureBlitter, DesktopPictureTarget,
-    GpuPassTimer, GraphicsContext, MenuQuad, PanelGeometry, PanelSurface, PointerRay,
-    view_params_for_panel,
+    CrtBaker, CrtEffect, CrtTarget, DesktopOverlayRenderer, DesktopOverlayView,
+    DesktopPictureBlitter, DesktopPictureTarget, GpuPassTimer, GraphicsContext, MenuQuad,
+    PanelColor, PanelEffect, PanelGeometry, PanelSurface, PointerRay, view_params_for_panel,
 };
 use balvr_packets::{DesktopSourceDetail, DesktopStreamConfig, DesktopStreams, StreamSourceId};
 use balvr_session::{CodecType, MediacodecProperty};
@@ -156,6 +156,24 @@ struct StreamPicture {
     target: DesktopPictureTarget,
     /// A decoded picture has been copied in, so the eye pass can sample it.
     ready: bool,
+    /// How many pictures have been copied in, so a CRT drawn from an older one is drawn again.
+    copies: u64,
+}
+
+/// A panel's CRT, drawn from its stream's picture, and what it was drawn from.
+struct CrtBake {
+    target: CrtTarget,
+    drawn: Option<CrtInput>,
+}
+
+/// Everything a CRT is drawn from. The same input draws the same CRT again.
+#[derive(PartialEq)]
+struct CrtInput {
+    picture: u32,
+    copies: u64,
+    uv: [f32; 4],
+    color: PanelColor,
+    crt: CrtEffect,
 }
 
 /// Whether a decoded buffer of `buffer` pixels holds a frame of the `pending` picture rather than
@@ -258,10 +276,12 @@ const TIMED_COPY: &str = "picture copy + mipmaps";
 const TIMED_PANELS: &str = "panel eyes";
 const TIMED_OVERLAY: &str = "ray overlay";
 const TIMED_MENU: &str = "menu";
+const TIMED_CRT: &str = "crt bake";
 const TIMED_COPY_PASS: usize = 0;
 const TIMED_PANELS_PASS: usize = 1;
 const TIMED_OVERLAY_PASS: usize = 2;
 const TIMED_MENU_PASS: usize = 3;
+const TIMED_CRT_PASS: usize = 4;
 
 struct MenuLayer {
     size: UVec2,
@@ -364,6 +384,9 @@ pub struct DesktopStreamContext {
     /// A stream's picture at its new size, waiting for its first frame while the old one shows.
     pending_pictures: HashMap<u8, StreamPicture>,
     blitter: DesktopPictureBlitter,
+    crt_baker: CrtBaker,
+    /// Each CRT panel's picture, by panel id.
+    crt_bakes: HashMap<u64, CrtBake>,
     overlay_swapchains: [AppSwapchain; 2],
     overlay_resolution: UVec2,
     overlay: DesktopOverlayRenderer,
@@ -454,9 +477,10 @@ impl DesktopStreamContext {
             overlay_images(&panel_swapchains[1])?,
         ];
         let panel_geometry = PanelGeometry::new(Rc::clone(&gfx_ctx));
+        let crt_baker = CrtBaker::new(Rc::clone(&gfx_ctx));
         let gpu_timer = GpuPassTimer::new(
             Rc::clone(&gfx_ctx),
-            &[TIMED_COPY, TIMED_PANELS, TIMED_OVERLAY, TIMED_MENU],
+            &[TIMED_COPY, TIMED_PANELS, TIMED_OVERLAY, TIMED_MENU, TIMED_CRT],
         );
         let overlay = DesktopOverlayRenderer::new(
             Rc::clone(&gfx_ctx),
@@ -525,6 +549,8 @@ impl DesktopStreamContext {
             pictures: HashMap::new(),
             pending_pictures: HashMap::new(),
             blitter,
+            crt_baker,
+            crt_bakes: HashMap::new(),
             overlay_swapchains,
             overlay_resolution,
             overlay,
@@ -696,6 +722,7 @@ impl DesktopStreamContext {
                 mip_count,
             ),
             ready: false,
+            copies: 0,
         }
     }
 
@@ -779,6 +806,7 @@ impl DesktopStreamContext {
             unsafe { self.blitter.blit(buffer, &picture.target) };
             self.gpu_timer.end(TIMED_COPY_PASS);
             picture.ready = true;
+            picture.copies += 1;
         }
 
         let (flags, views) = self.xr_session.locate_views(
@@ -853,22 +881,27 @@ impl DesktopStreamContext {
         };
 
         self.gpu_timer.end_frame();
+        self.bake_crts(&pictures);
         let mut surfaces = pictures
             .iter()
             .filter_map(|picture| {
-                self.pictures
-                    .get(&picture.stream)
-                    .and_then(|stream| panel_surface(picture, stream))
+                let stream = self.pictures.get(&picture.stream)?;
+                panel_surface(picture, stream, self.crt_bakes.get(&picture.id))
             })
             .collect::<Vec<_>>();
         // Nearest first, so a panel behind one already drawn fails the depth test before its
         // fragment shader runs. Copies stack in front of their original and come later in the
-        // list; drawn in list order, every layer of the stack was shaded and sharpened.
+        // list; drawn in list order, every layer of the stack was shaded and sharpened. Cutout
+        // panels come after every plain one: a program that can discard may lose that early
+        // test, so a plain panel behind a cutout one would be shaded where it is hidden. Which
+        // panel is seen does not depend on the order, only what is shaded for nothing.
         let head = (crate::from_xr_pose(views[0].pose).position
             + crate::from_xr_pose(views[1].pose).position)
             / 2.0;
         surfaces.sort_by(|a, b| {
-            a.center.distance_squared(head).total_cmp(&b.center.distance_squared(head))
+            a.cutout.cmp(&b.cutout).then_with(|| {
+                a.center.distance_squared(head).total_cmp(&b.center.distance_squared(head))
+            })
         });
         let panels = if surfaces.is_empty() && panel_pointers.is_empty() {
             None
@@ -980,6 +1013,55 @@ impl DesktopStreamContext {
         self.panel_swapchains[0].release_image()?;
         self.panel_swapchains[1].release_image()?;
         Ok(())
+    }
+
+    /// Brings each CRT panel's picture up to date. It is drawn again only when its stream has a
+    /// new picture or its settings change, never for a frame alone. A panel that stops showing a
+    /// CRT gives its picture up.
+    fn bake_crts(&mut self, pictures: &[PanelPicture]) {
+        self.crt_bakes.retain(|id, _| {
+            pictures
+                .iter()
+                .any(|picture| picture.id == *id && matches!(picture.effect, PanelEffect::Crt(_)))
+        });
+        for picture in pictures {
+            let PanelEffect::Crt(crt) = picture.effect else {
+                continue;
+            };
+            let Some(stream) = self.pictures.get(&picture.stream).filter(|stream| stream.ready)
+            else {
+                continue;
+            };
+            let size = CrtTarget::size_for(&crt, picture.width_m / picture.height_m.max(1e-6));
+            if self
+                .crt_bakes
+                .get(&picture.id)
+                .is_none_or(|bake| bake.target.size() != size)
+            {
+                info!("Desktop panel {} CRT is drawn at {}x{}", picture.id, size.x, size.y);
+                let target = CrtTarget::new(Rc::clone(&self.gfx_context), size, self.format);
+                self.crt_bakes
+                    .insert(picture.id, CrtBake { target, drawn: None });
+            }
+            let Some(bake) = self.crt_bakes.get_mut(&picture.id) else {
+                continue;
+            };
+            let input = CrtInput {
+                picture: stream.target.gl_texture(),
+                copies: stream.copies,
+                uv: picture.uv,
+                color: picture.color,
+                crt,
+            };
+            if bake.drawn.as_ref() == Some(&input) {
+                continue;
+            }
+            self.gpu_timer.begin(TIMED_CRT_PASS);
+            self.crt_baker
+                .bake(&bake.target, &stream.target, picture.uv, &picture.color, &crt);
+            self.gpu_timer.end(TIMED_CRT_PASS);
+            bake.drawn = Some(input);
+        }
     }
 
     fn paint_menu(
@@ -1119,21 +1201,40 @@ fn menu_texture_size(width_m: f32, height_m: f32, button_h: f32) -> UVec2 {
     UVec2::new(width.max(2) & !1, height.max(2) & !1)
 }
 
-/// A panel rectangle the eye pass draws from the stream texture last copied into `stream`.
-fn panel_surface(picture: &PanelPicture, stream: &StreamPicture) -> Option<PanelSurface> {
+/// A panel rectangle the eye pass draws from the stream texture last copied into `stream`, or for
+/// a CRT panel, from its CRT drawn from that texture.
+fn panel_surface(
+    picture: &PanelPicture,
+    stream: &StreamPicture,
+    crt: Option<&CrtBake>,
+) -> Option<PanelSurface> {
     if !stream.ready {
         return None;
     }
+    let (texture, uv, mipmapped, color, cutout) = match picture.effect {
+        PanelEffect::None => (
+            stream.target.gl_texture(),
+            picture.uv,
+            stream.target.mipmapped(),
+            picture.color,
+            false,
+        ),
+        // The whole CRT picture, with the panel's color correction already drawn into it.
+        PanelEffect::Crt(_) => {
+            let crt = crt.filter(|crt| crt.drawn.is_some())?;
+            (crt.target.gl_texture(), [0.0, 0.0, 1.0, 1.0], true, PanelColor::default(), true)
+        }
+    };
     let orientation = picture.pose.orientation.normalize();
     Some(PanelSurface {
-        texture: stream.target.gl_texture(),
-        uv: picture.uv,
+        texture,
+        uv,
         center: picture.pose.position,
         right: orientation * Vec3::X * (picture.width_m * 0.5),
         up: orientation * Vec3::Y * (picture.height_m * 0.5),
-        mipmapped: stream.target.mipmapped(),
-        color: picture.color,
-        effect: picture.effect,
+        mipmapped,
+        color,
+        cutout,
     })
 }
 

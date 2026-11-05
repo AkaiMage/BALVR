@@ -644,7 +644,9 @@ pub struct PanelSurface {
     pub up: Vec3,
     pub mipmapped: bool,
     pub color: PanelColor,
-    pub effect: PanelEffect,
+    /// The texture has premultiplied alpha, as a `CrtTarget` does. Its transparent pixels are
+    /// left out, so whatever is behind the panel shows there.
+    pub cutout: bool,
 }
 
 /// Draws panel rectangles into an eye swapchain with a depth buffer, so a diagonal cross shows
@@ -652,6 +654,34 @@ pub struct PanelSurface {
 /// over them, so the rays need no layer of their own.
 pub struct PanelGeometry {
     context: Rc<GraphicsContext>,
+    plain: PanelProgram,
+    /// Panels whose `PanelSurface::cutout` is set.
+    cutout: PanelProgram,
+    pointer: PointerProgram,
+    fbo: gl::Framebuffer,
+    depth: gl::Renderbuffer,
+    depth_size: Cell<UVec2>,
+    logged_incomplete: Cell<bool>,
+    /// `GL_EXT_texture_filter_anisotropic` limit, or 1 when the extension is absent.
+    anisotropy: f32,
+}
+
+/// `panel_geometry_fragment.glsl`, built with `define` set.
+fn panel_fragment(define: Option<&str>) -> String {
+    let source = include_str!("../resources/panel_geometry_fragment.glsl");
+    match define {
+        // The define has to follow the `#version` line.
+        Some(define) => {
+            let (version, rest) = source.split_once('\n').unwrap();
+            format!("{version}\n#define {define}\n{rest}")
+        }
+        None => source.to_string(),
+    }
+}
+
+/// One build of `panel_geometry_fragment.glsl` for the panel pass. Only the cutout build can
+/// discard, so plain panels keep the GPU's early depth test.
+struct PanelProgram {
     program: gl::Program,
     view_proj: gl::UniformLocation,
     center: gl::UniformLocation,
@@ -660,22 +690,221 @@ pub struct PanelGeometry {
     uv_rect: gl::UniformLocation,
     /// Brightness, contrast, saturation, gamma: `PanelColor` without sharpening.
     tone: gl::UniformLocation,
-    sharpening: gl::UniformLocation,
-    /// `sharpen_fovea` for the eye being drawn.
-    fovea: gl::UniformLocation,
-    /// `PanelEffect`: 0 none, 1 CRT.
-    effect: gl::UniformLocation,
-    /// `CrtEffect` lines, scanlines, mask, curvature.
+    /// Plain build: sharpening strength, and `sharpen_fovea` for the eye being drawn.
+    sharpening: Option<gl::UniformLocation>,
+    fovea: Option<gl::UniformLocation>,
+}
+
+impl PanelProgram {
+    unsafe fn new(gl: &gl::Context, cutout: bool) -> Self {
+        let program = super::staging::create_program(
+            gl,
+            include_str!("../resources/panel_geometry.glsl"),
+            &panel_fragment(cutout.then_some("CUTOUT")),
+        );
+        unsafe {
+            let required = |name: &str| ck!(gl.get_uniform_location(program, name)).unwrap();
+            let this = Self {
+                program,
+                view_proj: required("view_proj"),
+                center: required("center"),
+                right_edge: required("right_edge"),
+                up_edge: required("up_edge"),
+                uv_rect: required("uv_rect"),
+                tone: required("tone"),
+                sharpening: (!cutout).then(|| required("sharpening")),
+                fovea: (!cutout).then(|| required("fovea")),
+            };
+            ck!(gl.use_program(Some(program)));
+            if let Some(picture) = gl.get_uniform_location(program, "picture") {
+                gl.uniform_1_i32(Some(&picture), 0);
+            }
+            this
+        }
+    }
+}
+
+/// A panel's CRT, drawn by `CrtBaker` when its picture or settings change rather than for each
+/// eye pixel every frame. The panel pass samples it like a picture: mipmaps filter the scanlines
+/// and the mask away where the panel is too small to show them, and its premultiplied alpha cuts
+/// the tube out of the panel.
+pub struct CrtTarget {
+    context: Rc<GraphicsContext>,
+    texture: gl::Texture,
+    framebuffer: gl::Framebuffer,
+    size: UVec2,
+}
+
+impl CrtTarget {
+    /// The size `crt` is drawn at for a panel `aspect` times as wide as it is tall: three pixels
+    /// a line, enough for a beam's profile, and no more than 1440 lines of pixels in all.
+    pub fn size_for(crt: &CrtEffect, aspect: f32) -> UVec2 {
+        let height = (crt.lines * 3.0).clamp(256.0, 1440.0);
+        let width = (height * aspect).clamp(64.0, 2560.0);
+        UVec2::new(width.round() as u32 & !1, height.round() as u32 & !1)
+    }
+
+    /// A `size` texture of GL internal `format`, with a full mip chain.
+    pub fn new(context: Rc<GraphicsContext>, size: UVec2, format: u32) -> Self {
+        let gl = &context.gl_context;
+        context.make_current();
+        unsafe {
+            let texture = ck!(gl.create_texture().unwrap());
+            ck!(gl.bind_texture(gl::TEXTURE_2D, Some(texture)));
+            ck!(gl.tex_storage_2d(
+                gl::TEXTURE_2D,
+                (size.max_element().max(1).ilog2() + 1) as i32,
+                format,
+                size.x as i32,
+                size.y as i32,
+            ));
+            ck!(gl.bind_texture(gl::TEXTURE_2D, None));
+            let framebuffer = ck!(gl.create_framebuffer().unwrap());
+            ck!(gl.bind_framebuffer(gl::FRAMEBUFFER, Some(framebuffer)));
+            ck!(gl.framebuffer_texture_2d(
+                gl::FRAMEBUFFER,
+                gl::COLOR_ATTACHMENT0,
+                gl::TEXTURE_2D,
+                Some(texture),
+                0,
+            ));
+            ck!(gl.bind_framebuffer(gl::FRAMEBUFFER, None));
+            Self {
+                context,
+                texture,
+                framebuffer,
+                size,
+            }
+        }
+    }
+
+    pub fn gl_texture(&self) -> u32 {
+        self.texture.0.get()
+    }
+
+    pub fn size(&self) -> UVec2 {
+        self.size
+    }
+}
+
+impl Drop for CrtTarget {
+    fn drop(&mut self) {
+        let gl = &self.context.gl_context;
+        self.context.make_current();
+        unsafe {
+            ck!(gl.delete_framebuffer(self.framebuffer));
+            ck!(gl.delete_texture(self.texture));
+        }
+    }
+}
+
+/// Draws `CrtEffect`s into `CrtTarget`s.
+pub struct CrtBaker {
+    context: Rc<GraphicsContext>,
+    program: gl::Program,
+    uv_rect: gl::UniformLocation,
+    tone: gl::UniformLocation,
     crt_beam: gl::UniformLocation,
-    /// `CrtEffect` glow, vignette, then the panel's width over its height.
     crt_tube: gl::UniformLocation,
-    pointer: PointerProgram,
-    fbo: gl::Framebuffer,
-    depth: gl::Renderbuffer,
-    depth_size: Cell<UVec2>,
-    logged_incomplete: Cell<bool>,
-    /// `GL_EXT_texture_filter_anisotropic` limit, or 1 when the extension is absent.
-    anisotropy: f32,
+}
+
+impl CrtBaker {
+    pub fn new(context: Rc<GraphicsContext>) -> Self {
+        let gl = &context.gl_context;
+        context.make_current();
+        let program = super::staging::create_program(
+            gl,
+            include_str!("../resources/crt_bake.glsl"),
+            &panel_fragment(Some("CRT")),
+        );
+        unsafe {
+            let required = |name: &str| ck!(gl.get_uniform_location(program, name)).unwrap();
+            let this = Self {
+                uv_rect: required("uv_rect"),
+                tone: required("tone"),
+                crt_beam: required("crt_beam"),
+                crt_tube: required("crt_tube"),
+                context: Rc::clone(&context),
+                program,
+            };
+            ck!(gl.use_program(Some(program)));
+            if let Some(picture) = gl.get_uniform_location(program, "picture") {
+                gl.uniform_1_i32(Some(&picture), 0);
+            }
+            this
+        }
+    }
+
+    /// Draws `crt` over the `uv` part of `picture` into `target`, the picture corrected by `color`
+    /// first, then rebuilds the target's mipmaps.
+    pub fn bake(
+        &self,
+        target: &CrtTarget,
+        picture: &DesktopPictureTarget,
+        uv: [f32; 4],
+        color: &PanelColor,
+        crt: &CrtEffect,
+    ) {
+        let gl = &self.context.gl_context;
+        self.context.make_current();
+        let size = target.size.as_ivec2();
+        unsafe {
+            ck!(gl.use_program(Some(self.program)));
+            ck!(gl.bind_framebuffer(gl::FRAMEBUFFER, Some(target.framebuffer)));
+            ck!(gl.viewport(0, 0, size.x, size.y));
+            ck!(gl.disable(gl::SCISSOR_TEST));
+            ck!(gl.disable(gl::STENCIL_TEST));
+            ck!(gl.disable(gl::DEPTH_TEST));
+            ck!(gl.disable(gl::BLEND));
+            ck!(gl.color_mask(true, true, true, true));
+            ck!(gl.active_texture(gl::TEXTURE0));
+            ck!(gl.bind_sampler(0, None));
+            ck!(gl.bind_texture(gl::TEXTURE_2D, Some(picture.texture)));
+            // The panel pass sets these per panel, so they can be anything here.
+            let min = if picture.mipmapped {
+                gl::LINEAR_MIPMAP_LINEAR
+            } else {
+                gl::LINEAR
+            };
+            ck!(gl.tex_parameter_i32(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, min as i32));
+            ck!(gl.tex_parameter_i32(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, gl::LINEAR as i32));
+            ck!(gl.tex_parameter_i32(gl::TEXTURE_2D, gl::TEXTURE_WRAP_S, gl::CLAMP_TO_EDGE as i32));
+            ck!(gl.tex_parameter_i32(gl::TEXTURE_2D, gl::TEXTURE_WRAP_T, gl::CLAMP_TO_EDGE as i32));
+            let [u0, v0, u1, v1] = uv;
+            ck!(gl.uniform_4_f32(Some(&self.uv_rect), u0, v0, u1, v1));
+            ck!(gl.uniform_4_f32(
+                Some(&self.tone),
+                color.brightness,
+                color.contrast,
+                color.saturation,
+                color.gamma,
+            ));
+            ck!(gl.uniform_4_f32(
+                Some(&self.crt_beam),
+                crt.lines,
+                crt.scanlines,
+                crt.mask,
+                crt.curvature,
+            ));
+            let aspect = target.size.x as f32 / target.size.y.max(1) as f32;
+            ck!(gl.uniform_3_f32(Some(&self.crt_tube), crt.glow, crt.vignette, aspect));
+            ck!(gl.draw_arrays(gl::TRIANGLES, 0, 3));
+            ck!(gl.bind_texture(gl::TEXTURE_2D, Some(target.texture)));
+            ck!(gl.generate_mipmap(gl::TEXTURE_2D));
+            ck!(gl.bind_texture(gl::TEXTURE_2D, None));
+            ck!(gl.bind_framebuffer(gl::FRAMEBUFFER, None));
+        }
+    }
+}
+
+impl Drop for CrtBaker {
+    fn drop(&mut self) {
+        let gl = &self.context.gl_context;
+        self.context.make_current();
+        unsafe {
+            ck!(gl.delete_program(self.program));
+        }
+    }
 }
 
 /// `pointer_geometry.glsl`, the GL port of `pointer.wgsl`.
@@ -693,27 +922,9 @@ impl PanelGeometry {
     pub fn new(context: Rc<GraphicsContext>) -> Self {
         let gl = &context.gl_context;
         context.make_current();
-        let program = super::staging::create_program(
-            gl,
-            include_str!("../resources/panel_geometry.glsl"),
-            include_str!("../resources/panel_geometry_fragment.glsl"),
-        );
         unsafe {
-            let view_proj = ck!(gl.get_uniform_location(program, "view_proj")).unwrap();
-            let center = ck!(gl.get_uniform_location(program, "center")).unwrap();
-            let right_edge = ck!(gl.get_uniform_location(program, "right_edge")).unwrap();
-            let up_edge = ck!(gl.get_uniform_location(program, "up_edge")).unwrap();
-            let uv_rect = ck!(gl.get_uniform_location(program, "uv_rect")).unwrap();
-            let tone = ck!(gl.get_uniform_location(program, "tone")).unwrap();
-            let sharpening = ck!(gl.get_uniform_location(program, "sharpening")).unwrap();
-            let fovea = ck!(gl.get_uniform_location(program, "fovea")).unwrap();
-            let effect = ck!(gl.get_uniform_location(program, "effect")).unwrap();
-            let crt_beam = ck!(gl.get_uniform_location(program, "crt_beam")).unwrap();
-            let crt_tube = ck!(gl.get_uniform_location(program, "crt_tube")).unwrap();
-            ck!(gl.use_program(Some(program)));
-            if let Some(picture) = gl.get_uniform_location(program, "picture") {
-                gl.uniform_1_i32(Some(&picture), 0);
-            }
+            let plain = PanelProgram::new(gl, false);
+            let cutout = PanelProgram::new(gl, true);
             let pointer_program = super::staging::create_program(
                 gl,
                 include_str!("../resources/pointer_geometry.glsl"),
@@ -744,18 +955,8 @@ impl PanelGeometry {
             };
             Self {
                 context,
-                program,
-                view_proj,
-                center,
-                right_edge,
-                up_edge,
-                uv_rect,
-                tone,
-                sharpening,
-                fovea,
-                effect,
-                crt_beam,
-                crt_tube,
+                plain,
+                cutout,
                 pointer,
                 fbo,
                 depth,
@@ -859,18 +1060,21 @@ impl PanelGeometry {
     unsafe fn draw_panels(&self, eye: &ViewParams, fovea: [f32; 4], panels: &[PanelSurface]) {
         let gl = &self.context.gl_context;
         unsafe {
-            gl.use_program(Some(self.program));
-            gl.uniform_matrix_4_f32_slice(
-                Some(&self.view_proj),
-                false,
-                &eye_view_projection(eye).to_cols_array(),
-            );
-            gl.uniform_4_f32_slice(Some(&self.fovea), &fovea);
+            let view_proj = eye_view_projection(eye).to_cols_array();
             gl.active_texture(gl::TEXTURE0);
             // The menu pass leaves a sampler object bound. While it is bound, the texture's own
             // filter is ignored and the picture is a plain bilinear tap.
             gl.bind_sampler(0, None);
+            // Panels stay nearest first, so the program changes only where the build does.
+            let mut bound: Option<bool> = None;
             for panel in panels {
+                let program = if panel.cutout { &self.cutout } else { &self.plain };
+                if bound != Some(panel.cutout) {
+                    gl.use_program(Some(program.program));
+                    gl.uniform_matrix_4_f32_slice(Some(&program.view_proj), false, &view_proj);
+                    gl.uniform_4_f32_slice(program.fovea.as_ref(), &fovea);
+                    bound = Some(panel.cutout);
+                }
                 let texture = gl::NativeTexture(NonZeroU32::new(panel.texture).unwrap());
                 gl.bind_texture(gl::TEXTURE_2D, Some(texture));
                 let min = if panel.mipmapped {
@@ -889,45 +1093,21 @@ impl PanelGeometry {
                         self.anisotropy,
                     );
                 }
-                gl.uniform_3_f32(Some(&self.center), panel.center.x, panel.center.y, panel.center.z);
-                gl.uniform_3_f32(
-                    Some(&self.right_edge),
-                    panel.right.x,
-                    panel.right.y,
-                    panel.right.z,
-                );
-                gl.uniform_3_f32(Some(&self.up_edge), panel.up.x, panel.up.y, panel.up.z);
-                gl.uniform_4_f32(
-                    Some(&self.uv_rect),
-                    panel.uv[0],
-                    panel.uv[1],
-                    panel.uv[2],
-                    panel.uv[3],
-                );
+                let (center, right, up) = (panel.center, panel.right, panel.up);
+                gl.uniform_3_f32(Some(&program.center), center.x, center.y, center.z);
+                gl.uniform_3_f32(Some(&program.right_edge), right.x, right.y, right.z);
+                gl.uniform_3_f32(Some(&program.up_edge), up.x, up.y, up.z);
+                let [u0, v0, u1, v1] = panel.uv;
+                gl.uniform_4_f32(Some(&program.uv_rect), u0, v0, u1, v1);
                 let color = &panel.color;
                 gl.uniform_4_f32(
-                    Some(&self.tone),
+                    Some(&program.tone),
                     color.brightness,
                     color.contrast,
                     color.saturation,
                     color.gamma,
                 );
-                gl.uniform_1_f32(Some(&self.sharpening), color.sharpening);
-                match &panel.effect {
-                    PanelEffect::None => gl.uniform_1_i32(Some(&self.effect), 0),
-                    PanelEffect::Crt(crt) => {
-                        gl.uniform_1_i32(Some(&self.effect), 1);
-                        gl.uniform_4_f32(
-                            Some(&self.crt_beam),
-                            crt.lines,
-                            crt.scanlines,
-                            crt.mask,
-                            crt.curvature,
-                        );
-                        let aspect = panel.right.length() / panel.up.length().max(1e-6);
-                        gl.uniform_3_f32(Some(&self.crt_tube), crt.glow, crt.vignette, aspect);
-                    }
-                }
+                gl.uniform_1_f32(program.sharpening.as_ref(), color.sharpening);
                 gl.draw_arrays(gl::TRIANGLES, 0, 6);
             }
             gl.bind_texture(gl::TEXTURE_2D, None);
@@ -980,7 +1160,8 @@ impl Drop for PanelGeometry {
         let gl = &self.context.gl_context;
         self.context.make_current();
         unsafe {
-            gl.delete_program(self.program);
+            gl.delete_program(self.plain.program);
+            gl.delete_program(self.cutout.program);
             gl.delete_program(self.pointer.program);
             gl.delete_framebuffer(self.fbo);
             gl.delete_renderbuffer(self.depth);
@@ -1758,7 +1939,7 @@ mod tests {
             up: Vec3::Y * 0.25,
             mipmapped: false,
             color: PanelColor::default(),
-            effect: PanelEffect::None,
+            cutout: false,
         };
         let frame = panel_layer_frame(&eye, &[panel], UVec2::new(2560, 2560)).unwrap();
         assert!(frame.view.fov.right < 0.5, "{}", frame.view.fov.right);
@@ -1794,7 +1975,7 @@ mod tests {
             up: Vec3::Y * 0.2,
             mipmapped: false,
             color: PanelColor::default(),
-            effect: PanelEffect::None,
+            cutout: false,
         };
         let frame = panel_layer_frame(&eye, &[panel], UVec2::new(2560, 2560)).unwrap();
         assert!(

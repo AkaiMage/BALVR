@@ -321,6 +321,8 @@ pub struct DesktopPanel {
 /// One picture in the room: a rectangle showing part of a desktop stream.
 #[derive(Clone, Copy, Debug)]
 pub struct PanelPicture {
+    /// The panel's id, the same while it exists.
+    pub id: u64,
     /// Center of the rectangle. A viewer in front looks along its -Z.
     pub pose: Pose,
     pub width_m: f32,
@@ -474,18 +476,19 @@ impl DesktopPanel {
     pub fn panel_pictures(&self) -> Vec<PanelPicture> {
         let mut panels = Vec::with_capacity(1 + self.copies.len());
         if !self.emptied {
-            panels.push((self.source, self.pose, self.width, self.height, self.look));
+            panels.push((PANEL_ID, self.source, self.pose, self.width, self.height, self.look));
         }
         for (order, copy) in self.copies.iter().enumerate() {
             // The same shift the ray uses, so the picture and the cursor stay on one surface.
             let pose = drawn_pose(copy.pose, (order + 1) as f32 * SURFACE_BIAS_M);
-            panels.push((copy.source, pose, copy.width, copy.height, copy.look));
+            panels.push((copy.id, copy.source, pose, copy.width, copy.height, copy.look));
         }
         panels
             .into_iter()
-            .filter_map(|(source, pose, width_m, height_m, look)| {
+            .filter_map(|(id, source, pose, width_m, height_m, look)| {
                 let (stream, uv) = self.stream_region(source)?;
                 Some(PanelPicture {
+                    id,
                     // OpenXR rejects a layer pose whose rotation is not unit length.
                     pose: Pose {
                         orientation: pose.orientation.normalize(),
@@ -1182,6 +1185,19 @@ impl DesktopPanel {
                 }
             }
         }
+        self.log_effect_change(section);
+    }
+
+    /// Logs the menu's panel's effect after its section changed, so the GPU timings logged
+    /// beside it can be matched to the effect's settings.
+    fn log_effect_change(&self, section: Section) {
+        let Some(id) = self.menu_panel.filter(|_| section == Section::Effect) else {
+            return;
+        };
+        match self.panel_look(id).effect() {
+            PanelEffect::None => info!("Desktop panel {id} effect: none"),
+            PanelEffect::Crt(crt) => info!("Desktop panel {id} effect: {crt:?}"),
+        }
     }
 
     /// Back to the look of a new panel, for this section's settings only.
@@ -1200,6 +1216,7 @@ impl DesktopPanel {
                 look.crt = new.crt;
             }
         }
+        self.log_effect_change(section);
     }
 
     fn press_row(&mut self, row: usize, part: RowPart) {
