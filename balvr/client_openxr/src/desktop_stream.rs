@@ -131,6 +131,25 @@ struct StreamPicture {
     ready: bool,
 }
 
+/// Whether a decoded buffer of `buffer` pixels holds a frame of the `pending` picture rather than
+/// of the `shown` one. Decoders may pad the buffer beyond the picture on the right and bottom, so
+/// it belongs to the picture it covers with the least padding. A buffer of unknown size, or one
+/// that covers neither, goes to the pending picture, which the stream has moved to.
+fn holds_pending(buffer: Option<UVec2>, shown: UVec2, pending: UVec2) -> bool {
+    let Some(buffer) = buffer else {
+        return true;
+    };
+    let padding = |picture: UVec2| {
+        (buffer.x >= picture.x && buffer.y >= picture.y)
+            .then(|| (buffer.x - picture.x) + (buffer.y - picture.y))
+    };
+    match (padding(pending), padding(shown)) {
+        (Some(pending), Some(shown)) => pending <= shown,
+        (None, Some(_)) => false,
+        _ => true,
+    }
+}
+
 
 /// One button row is drawn this many pixels tall, so menu text is not a handful of eye-buffer pixels.
 const MENU_ROW_PX: f32 = 128.0;
@@ -197,6 +216,8 @@ pub struct DesktopStreamContext {
     sinks: Arc<Mutex<HashMap<u8, VideoDecoderSink>>>,
     decoder_worker: DecoderWorker,
     pictures: HashMap<u8, StreamPicture>,
+    /// A stream's picture at its new size, waiting for its first frame while the old one shows.
+    pending_pictures: HashMap<u8, StreamPicture>,
     blitter: DesktopPictureBlitter,
     overlay_swapchains: [xr::Swapchain<xr::OpenGlEs>; 2],
     overlay_resolution: UVec2,
@@ -354,6 +375,7 @@ impl DesktopStreamContext {
             sinks,
             decoder_worker,
             pictures: HashMap::new(),
+            pending_pictures: HashMap::new(),
             blitter,
             overlay_swapchains,
             overlay_resolution,
@@ -460,16 +482,19 @@ impl DesktopStreamContext {
         }
     }
 
-    /// Follows the PC's stream set: a swapchain per stream at its picture size, and no decoders
-    /// for streams that are gone.
+    /// Follows the PC's stream set: a picture per stream at its picture size, and no decoders
+    /// for streams that are gone. A stream that changes size keeps showing its old picture until
+    /// a frame of the new size arrives, so the panel neither blanks nor shows a stretched frame.
     pub fn set_streams(&mut self, streams: DesktopStreams) {
         let sizes = streams
             .streams
             .iter()
+            .filter(|info| info.width > 0 && info.height > 0)
             .map(|info| (info.stream, UVec2::new(info.width, info.height)))
             .collect::<HashMap<_, _>>();
 
-        self.pictures
+        self.pictures.retain(|stream, _| sizes.contains_key(stream));
+        self.pending_pictures
             .retain(|stream, picture| sizes.get(stream) == Some(&picture.size));
         self.wanted_decoders
             .retain(|stream, _| sizes.contains_key(stream));
@@ -489,12 +514,20 @@ impl DesktopStreamContext {
             .retain(|stream, _| sizes.contains_key(stream));
 
         for (&stream, &size) in &sizes {
-            if self.pictures.contains_key(&stream) || size.x == 0 || size.y == 0 {
+            if self.pictures.get(&stream).is_some_and(|shown| shown.size == size) {
+                self.pending_pictures.remove(&stream);
+                continue;
+            }
+            if self.pending_pictures.contains_key(&stream) {
                 continue;
             }
             info!("Desktop stream {stream} is {}x{}", size.x, size.y);
             let picture = self.create_picture(size);
-            self.pictures.insert(stream, picture);
+            if self.pictures.contains_key(&stream) {
+                self.pending_pictures.insert(stream, picture);
+            } else {
+                self.pictures.insert(stream, picture);
+            }
         }
 
         self.panel.lock().set_streams(streams);
@@ -561,14 +594,26 @@ impl DesktopStreamContext {
     pub fn render(&mut self, vsync_time: Duration) -> xr::Result<DesktopFrame<'_>> {
         self.install_built_decoders();
         for (stream, (_, source)) in &mut self.decoders {
-            let Some(picture) = self.pictures.get_mut(stream) else {
-                continue;
-            };
             let Some((_, buffer)) = source.get_frame() else {
                 continue;
             };
+            let shown = self.pictures.get(stream).map(|picture| picture.size);
+            let takes_pending = self.pending_pictures.get(stream).is_some_and(|pending| {
+                shown.is_none_or(|shown| {
+                    // Safety: `buffer` is the decoder's AHardwareBuffer, valid until its next
+                    // frame.
+                    let size = unsafe { balvr_graphics::hardware_buffer_size(buffer) };
+                    holds_pending(size, shown, pending.size)
+                })
+            });
+            if takes_pending && let Some(pending) = self.pending_pictures.remove(stream) {
+                self.pictures.insert(*stream, pending);
+            }
+            let Some(picture) = self.pictures.get_mut(stream) else {
+                continue;
+            };
             // Safety: `buffer` is the decoder's AHardwareBuffer, valid until its next frame, and
-            // the stream's picture is the texture's size.
+            // its size matches the picture's as far as `holds_pending` can tell.
             self.gpu_timer.begin(TIMED_COPY_PASS);
             unsafe { self.blitter.blit(buffer, &picture.target) };
             self.gpu_timer.end(TIMED_COPY_PASS);
@@ -1062,5 +1107,24 @@ mod tests {
 
         let capped = menu_texture_size(12.0, 6.75, 0.056);
         assert_eq!(capped.x.max(capped.y), MENU_MAX_EDGE & !1);
+    }
+
+    #[test]
+    fn a_decoded_frame_goes_to_the_picture_its_buffer_fits() {
+        let shown = UVec2::new(2560, 1440);
+        let pending = UVec2::new(2560, 1392);
+        // An old frame still in the decoder fits only the shown picture.
+        assert!(!holds_pending(Some(shown), shown, pending));
+        // A new frame, exact or padded to a 32-row alignment, is the pending picture's.
+        assert!(holds_pending(Some(pending), shown, pending));
+        assert!(holds_pending(Some(UVec2::new(2560, 1408)), shown, pending));
+        // Growing: a padded new frame covers the old picture too but with more padding.
+        assert!(holds_pending(Some(UVec2::new(2560, 1472)), pending, shown));
+        assert!(!holds_pending(Some(UVec2::new(2560, 1408)), pending, shown));
+        // A narrower picture with the decoder's width padding is still told apart by size.
+        let narrow = UVec2::new(2464, 2560);
+        assert!(holds_pending(Some(UVec2::new(2560, 2560)), shown, narrow));
+        // Unknown size: the stream has moved on, so the new picture takes it.
+        assert!(holds_pending(None, shown, pending));
     }
 }
