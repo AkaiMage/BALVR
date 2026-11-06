@@ -115,8 +115,10 @@ const COLOR_SETTINGS: [StepSetting; 5] = [
 /// Frame rates a panel can be limited to, slowest first. Past the last one the panel takes every
 /// frame the PC encodes, at up to the headset's refresh rate.
 const FRAME_LIMITS: [u16; 7] = [5, 10, 15, 20, 30, 45, 60];
-/// The picture section's rows: the color settings, the frame rate, then Reset.
+/// The picture section's rows: the color settings, the frame rate, the 3D mode, then Reset.
 const FRAME_RATE_ROW: usize = COLOR_SETTINGS.len();
+/// Picks how the panel splits its source into the two eyes' views.
+const STEREO_ROW: usize = FRAME_RATE_ROW + 1;
 /// In `CrtEffect` field order: lines, scanlines, mask, curvature, glow, vignette.
 const CRT_SETTINGS: [StepSetting; 6] = [
     StepSetting { name: "Lines", min: 120.0, max: 1080.0, step: 30.0, decimals: 0, signed: false },
@@ -180,6 +182,84 @@ impl EffectKind {
     }
 }
 
+/// How a panel shows its source: whole to both eyes, or split into a left/top view for the left
+/// eye and a right/bottom view for the right eye. "Half" layouts squeeze each view into half the
+/// picture, so the panel keeps the source's aspect. The others keep each view's own aspect.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StereoMode {
+    #[default]
+    Flat,
+    HalfSideBySide,
+    FullSideBySide,
+    HalfTopBottom,
+    FullTopBottom,
+}
+
+const STEREO_MODES: [StereoMode; 5] = [
+    StereoMode::Flat,
+    StereoMode::HalfSideBySide,
+    StereoMode::FullSideBySide,
+    StereoMode::HalfTopBottom,
+    StereoMode::FullTopBottom,
+];
+
+impl StereoMode {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Flat => "Flat",
+            Self::HalfSideBySide => "Half side by side",
+            Self::FullSideBySide => "Side by side",
+            Self::HalfTopBottom => "Half top and bottom",
+            Self::FullTopBottom => "Top and bottom",
+        }
+    }
+
+    /// Views across and down the source's picture.
+    pub fn views(self) -> [u8; 2] {
+        match self {
+            Self::Flat => [1, 1],
+            Self::HalfSideBySide | Self::FullSideBySide => [2, 1],
+            Self::HalfTopBottom | Self::FullTopBottom => [1, 2],
+        }
+    }
+
+    /// The panel's aspect for a source of aspect `source`.
+    fn panel_aspect(self, source: f32) -> f32 {
+        match self {
+            Self::FullSideBySide => source / 2.0,
+            Self::FullTopBottom => source * 2.0,
+            _ => source,
+        }
+    }
+
+    /// Panel point (u, v) as a fraction of the whole source picture. The left/top view is the
+    /// one the pointer works in.
+    fn to_source(self, u: f32, v: f32) -> (f32, f32) {
+        let [cols, rows] = self.views();
+        (u / cols as f32, v / rows as f32)
+    }
+
+    /// Each eye's part of `region` ([u0, v0, u1, v1]), left eye first.
+    fn eye_regions(self, region: [f32; 4]) -> [[f32; 4]; 2] {
+        let [u0, v0, u1, v1] = region;
+        let (um, vm) = ((u0 + u1) * 0.5, (v0 + v1) * 0.5);
+        match self.views() {
+            [2, _] => [[u0, v0, um, v1], [um, v0, u1, v1]],
+            [_, 2] => [[u0, v0, u1, vm], [u0, vm, u1, v1]],
+            _ => [region, region],
+        }
+    }
+
+    /// Source long side over the source pixels along the panel's long edge, for a
+    /// `width`x`height` px source on a panel wider than tall when `landscape`. 1 for flat
+    /// panels, whose long edge carries the source's long side.
+    fn long_side_scale(self, width: f32, height: f32, landscape: bool) -> f32 {
+        let [cols, rows] = self.views();
+        let along = if landscape { width / cols as f32 } else { height / rows as f32 };
+        (width.max(height) / along.max(1e-6)).max(1.0)
+    }
+}
+
 /// How one picture looks: its color correction, how often it updates, and its effect.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct PanelLook {
@@ -190,6 +270,8 @@ struct PanelLook {
     /// The CRT's settings. They stay while another effect is chosen, so choosing the CRT again
     /// brings them back.
     crt: CrtEffect,
+    /// Changing it changes the panel's aspect, see `StereoMode::panel_aspect`.
+    stereo: StereoMode,
 }
 
 impl PanelLook {
@@ -333,8 +415,9 @@ pub struct PanelPicture {
     pub width_m: f32,
     pub height_m: f32,
     pub stream: u8,
-    /// The part of the stream's picture shown: [u0, v0, u1, v1], origin top left.
-    pub uv: [f32; 4],
+    /// The part of the stream's picture each eye sees, left eye first: [u0, v0, u1, v1], origin
+    /// top left. Flat panels show both eyes the same part.
+    pub uv: [[f32; 4]; 2],
     pub color: PanelColor,
     pub effect: PanelEffect,
 }
@@ -343,10 +426,14 @@ pub struct PanelPicture {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SourceNeed {
     pub source: StreamSourceId,
-    /// How wide the source looks from the head: the largest angle, in radians, that the long
-    /// edge of one of its panels spans. Panels keep their source's aspect, so that edge carries
-    /// the source's long side.
+    /// How wide the source looks from the head, in radians, scaled to the source's long side:
+    /// the largest angle the long edge of one of its panels spans, times the source's long side
+    /// over the source pixels along that edge. Flat panels keep their source's aspect, so that
+    /// edge carries the long side. On a 3D panel it carries one view's, so one view gets the
+    /// pixels the panel shows.
     pub span: f32,
+    /// How the first 3D panel showing it splits it into views, across and down. [1, 1] if none.
+    pub views: [u8; 2],
     /// Most frames per second a panel showing it asks for. `None` when one takes every frame.
     pub max_fps: Option<u16>,
     /// Least angle, in radians, from where the eyes look to one of its panels. 0 when the eyes
@@ -509,7 +596,7 @@ impl DesktopPanel {
                     width_m,
                     height_m,
                     stream,
-                    uv,
+                    uv: look.stereo.eye_regions(uv),
                     color: look.color,
                     effect: look.effect(),
                 })
@@ -725,11 +812,16 @@ impl DesktopPanel {
         let hit = self.raycast(gaze)?;
         let (pose, width, height) = self.panel_geom(hit.panel)?;
         let span = long_edge_span(gaze.position, pose, width, height);
+        let stereo = self.panel_look(hit.panel).stereo;
+        let source = self.panel_source(hit.panel);
+        // The fovea as a fraction of the panel's long edge, then of the source's long side.
+        let scale = self.long_side_scale(source, stereo, width, height);
+        let (x, y) = stereo.to_source(hit.u, hit.v);
         Some(DesktopGaze {
-            source: self.panel_source(hit.panel),
-            x: hit.u,
-            y: hit.v,
-            radius: (FOVEA_DEG.to_radians() / span.max(1e-3)).min(1.0),
+            source,
+            x,
+            y,
+            radius: (FOVEA_DEG.to_radians() / span.max(1e-3) / scale).min(1.0),
         })
     }
 
@@ -742,12 +834,16 @@ impl DesktopPanel {
         }
         let gaze = self.gaze.unwrap_or(self.head);
         let first = (!self.emptied)
-            .then_some((self.source, self.pose, self.width, self.height, self.look.frame_limit));
-        let copies = self.copies.iter().map(|copy| {
-            (copy.source, copy.pose, copy.width, copy.height, copy.look.frame_limit)
-        });
-        for (source, pose, width, height, frame_limit) in first.into_iter().chain(copies) {
-            let span = long_edge_span(self.head.position, pose, width, height);
+            .then_some((self.source, self.pose, self.width, self.height, self.look));
+        let copies = self
+            .copies
+            .iter()
+            .map(|copy| (copy.source, copy.pose, copy.width, copy.height, copy.look));
+        for (source, pose, width, height, look) in first.into_iter().chain(copies) {
+            let frame_limit = look.frame_limit;
+            let views = look.stereo.views();
+            let span = long_edge_span(self.head.position, pose, width, height)
+                * self.long_side_scale(source, look.stereo, width, height);
             let gaze_angle = gaze_angle(gaze, pose, width, height);
             let in_view = self
                 .view_fov
@@ -755,6 +851,9 @@ impl DesktopPanel {
             match needs.iter_mut().find(|need| need.source == source) {
                 Some(need) => {
                     need.span = need.span.max(span);
+                    if need.views == [1, 1] {
+                        need.views = views;
+                    }
                     // The fastest panel sets the rate. One without a limit lifts it.
                     need.max_fps = need.max_fps.zip(frame_limit).map(|(a, b)| a.max(b));
                     need.gaze_angle = need.gaze_angle.min(gaze_angle);
@@ -763,6 +862,7 @@ impl DesktopPanel {
                 None => needs.push(SourceNeed {
                     source,
                     span,
+                    views,
                     max_fps: frame_limit,
                     gaze_angle,
                     in_view,
@@ -1167,7 +1267,7 @@ impl DesktopPanel {
     /// Rows of `section`, Reset last. The effect section lists the chosen effect's settings.
     fn section_rows(&self, section: Section) -> usize {
         match section {
-            Section::Picture => COLOR_SETTINGS.len() + 2,
+            Section::Picture => COLOR_SETTINGS.len() + 3,
             Section::Effect => match self.menu_look().effect {
                 EffectKind::None => 2,
                 EffectKind::Crt => CRT_SETTINGS.len() + 2,
@@ -1188,6 +1288,7 @@ impl DesktopPanel {
                 Some(limit) => format!("Frame rate  {limit} fps"),
                 None => "Frame rate  Full".to_string(),
             },
+            (Section::Picture, STEREO_ROW) => format!("3D  {}", look.stereo.name()),
             (Section::Effect, EFFECT_KIND_ROW) => format!("Effect  {}", look.effect.name()),
             _ => setting_value_mut(&mut look, section, row)
                 .map(|(setting, value)| setting.label(*value))
@@ -1200,6 +1301,7 @@ impl DesktopPanel {
         let mut look = self.menu_look();
         match (section, row) {
             (Section::Picture, FRAME_RATE_ROW) => look.frame_limit.is_some(),
+            (Section::Picture, STEREO_ROW) => look.stereo != StereoMode::Flat,
             (Section::Effect, EFFECT_KIND_ROW) => look.effect != EffectKind::None,
             _ => {
                 let mut neutral = PanelLook {
@@ -1223,6 +1325,11 @@ impl DesktopPanel {
             (Section::Picture, FRAME_RATE_ROW) => {
                 look.frame_limit = step_frame_limit(look.frame_limit, steps);
             }
+            (Section::Picture, STEREO_ROW) => {
+                let index = STEREO_MODES.iter().position(|&mode| mode == look.stereo).unwrap_or(0);
+                let last = STEREO_MODES.len() as i32 - 1;
+                look.stereo = STEREO_MODES[(index as i32 + steps).clamp(0, last) as usize];
+            }
             (Section::Effect, EFFECT_KIND_ROW) => {
                 let index = EFFECT_KINDS.iter().position(|&kind| kind == look.effect).unwrap_or(0);
                 let last = EFFECT_KINDS.len() as i32 - 1;
@@ -1235,6 +1342,14 @@ impl DesktopPanel {
             }
         }
         self.log_effect_change(section);
+        self.apply_menu_aspect(section);
+    }
+
+    /// The menu's panel takes the aspect of its 3D mode after its picture section changed.
+    fn apply_menu_aspect(&mut self, section: Section) {
+        if let Some(id) = self.menu_panel.filter(|_| section == Section::Picture) {
+            self.apply_source_aspect(id);
+        }
     }
 
     /// Logs the menu's panel's effect after its section changed, so the GPU timings logged
@@ -1259,6 +1374,7 @@ impl DesktopPanel {
             Section::Picture => {
                 look.color = new.color;
                 look.frame_limit = new.frame_limit;
+                look.stereo = new.stereo;
             }
             Section::Effect => {
                 look.effect = new.effect;
@@ -1266,6 +1382,7 @@ impl DesktopPanel {
             }
         }
         self.log_effect_change(section);
+        self.apply_menu_aspect(section);
     }
 
     fn press_row(&mut self, row: usize, part: RowPart) {
@@ -1476,12 +1593,39 @@ impl DesktopPanel {
     }
 
     fn source_aspect(&self, source: StreamSourceId) -> f32 {
+        self.known_source_aspect(source)
+            .unwrap_or(self.width / self.height.max(0.05))
+    }
+
+    /// `source`'s aspect, once the PC has said its size.
+    fn known_source_aspect(&self, source: StreamSourceId) -> Option<f32> {
         self.sources
             .iter()
             .find(|info| info.id == source)
             .map(|info| info.width as f32 / info.height.max(1) as f32)
             .filter(|aspect| aspect.is_finite() && *aspect > 0.05)
-            .unwrap_or(self.width / self.height.max(0.05))
+    }
+
+    /// Source long side over the source pixels along the long edge of a `width`x`height` m
+    /// panel showing `source` in `stereo`. 1 for flat panels.
+    fn long_side_scale(
+        &self,
+        source: StreamSourceId,
+        stereo: StereoMode,
+        width: f32,
+        height: f32,
+    ) -> f32 {
+        if stereo == StereoMode::Flat {
+            return 1.0;
+        }
+        let (px_width, px_height) = self
+            .sources
+            .iter()
+            .find(|info| info.id == source)
+            .filter(|info| info.width > 0 && info.height > 0)
+            .map(|info| (info.width as f32, info.height as f32))
+            .unwrap_or((self.source_aspect(source), 1.0));
+        stereo.long_side_scale(px_width, px_height, width >= height)
     }
 
     fn source_name(&self, source: StreamSourceId) -> String {
@@ -1527,8 +1671,20 @@ impl DesktopPanel {
         self.pending_selects.push(DesktopSelect { panel, source });
     }
 
+    /// Panel `id`'s point (u, v) as a fraction of its whole source picture. On a 3D panel the
+    /// left/top view is the interactive one. Held clicks, drag slop and the marker stay in panel
+    /// space; only what leaves for the PC is mapped.
+    fn source_point(&self, id: u64, u: f32, v: f32) -> (f32, f32) {
+        self.panel_look(id).stereo.to_source(u, v)
+    }
+
+    /// The panel takes the aspect of one view of its source in its 3D mode. Until the source's
+    /// size is known it keeps its shape, which a 3D mode's aspect must not be applied to again.
     fn apply_source_aspect(&mut self, id: u64) {
-        let aspect = self.source_aspect(self.panel_source(id));
+        let Some(source_aspect) = self.known_source_aspect(self.panel_source(id)) else {
+            return;
+        };
+        let aspect = self.panel_look(id).stereo.panel_aspect(source_aspect);
         let (width, height) = self.panel_size(id);
         let next = width / aspect;
         if (next - height).abs() > 0.001 {
@@ -1664,9 +1820,10 @@ impl DesktopPanel {
                         panel: cast.panel,
                     });
                     self.click_started[hand] = true;
+                    let press = self.source_point(cast.panel, cast.u, cast.v);
                     events.push(DesktopPointer {
-                        x: cast.u,
-                        y: cast.v,
+                        x: press.0,
+                        y: press.1,
                         right_button: right,
                         pressed: true,
                         source: self.panel_source(cast.panel),
@@ -1681,9 +1838,10 @@ impl DesktopPanel {
                     } else {
                         (held.x, held.y)
                     };
+                    let release = self.source_point(held.panel, x, y);
                     events.push(DesktopPointer {
-                        x,
-                        y,
+                        x: release.0,
+                        y: release.1,
                         right_button: held.right,
                         pressed: false,
                         source: self.panel_source(held.panel),
@@ -1700,9 +1858,10 @@ impl DesktopPanel {
                                 dragging: true,
                                 panel: cast.panel,
                             });
+                            let drag = self.source_point(cast.panel, x, y);
                             events.push(DesktopPointer {
-                                x,
-                                y,
+                                x: drag.0,
+                                y: drag.1,
                                 right_button: held.right,
                                 pressed: true,
                                 source: self.panel_source(cast.panel),
@@ -1765,7 +1924,10 @@ impl DesktopPanel {
             }
             hits[hand] = aims[hand].and_then(|aim| {
                 self.raycast(aim)
-                    .map(|hit| (hit.u, hit.v, self.panel_source(hit.panel)))
+                    .map(|hit| {
+                        let (x, y) = self.source_point(hit.panel, hit.u, hit.v);
+                        (x, y, self.panel_source(hit.panel))
+                    })
             });
             let on = hits[hand].is_some();
             if on && !self.was_on[hand] {
@@ -1872,7 +2034,8 @@ impl DesktopPanel {
                 continue;
             };
             wheel += deflected * SCROLL_NOTCHES_PER_SEC * WHEEL_NOTCH * dt;
-            cursor = Some((hit.u, hit.v, self.panel_source(hit.panel)));
+            let (x, y) = self.source_point(hit.panel, hit.u, hit.v);
+            cursor = Some((x, y, self.panel_source(hit.panel)));
         }
         let (x, y, source) = cursor?;
         Some(DesktopScroll {
@@ -2941,6 +3104,7 @@ mod tests {
                 height: 1440,
                 regions: vec![(StreamSourceId::Monitor(0), [0.0, 0.0, 1.0, 1.0])],
                 foveation: None,
+                views: [1, 1],
             }],
         });
         assert_eq!(panel.panel_pictures().len(), 2);
@@ -3570,6 +3734,7 @@ mod tests {
                 height: 1080,
                 regions: vec![(StreamSourceId::Monitor(0), [0.0, 0.0, 1.0, 1.0])],
                 foveation: None,
+                views: [1, 1],
             }],
         });
         assert!(panel.panel_pictures().is_empty());
@@ -3619,6 +3784,7 @@ mod tests {
                 height: 1440,
                 regions: regions.clone(),
                 foveation: None,
+                views: [1, 1],
             }],
         });
         assert!(panel.take_selections().is_empty());
@@ -3628,7 +3794,7 @@ mod tests {
         for (picture, &(source, aspect)) in pictures.iter().zip(sources) {
             let expected = regions.iter().find(|(id, _)| *id == source).unwrap().1;
             assert_eq!(picture.stream, 0);
-            assert_eq!(picture.uv, expected);
+            assert_eq!(picture.uv, [expected, expected]);
             assert!((picture.width_m / picture.height_m - aspect).abs() < 1e-3);
         }
         assert_eq!(pictures[0].width_m, panel.width);
@@ -3664,6 +3830,7 @@ mod tests {
                     height: 1440,
                     regions: vec![(desktop, whole)],
                     foveation: None,
+                    views: [1, 1],
                 },
                 DesktopStreamInfo {
                     stream: 1,
@@ -3671,13 +3838,14 @@ mod tests {
                     height: 2560,
                     regions: vec![(window, whole)],
                     foveation: None,
+                    views: [1, 1],
                 },
             ],
         });
         let pictures = panel.panel_pictures();
         assert_eq!(pictures.len(), 2);
-        assert_eq!((pictures[0].stream, pictures[0].uv), (0, whole));
-        assert_eq!((pictures[1].stream, pictures[1].uv), (1, whole));
+        assert_eq!((pictures[0].stream, pictures[0].uv), (0, [whole, whole]));
+        assert_eq!((pictures[1].stream, pictures[1].uv), (1, [whole, whole]));
         // The copy is drawn where its rays hit, a little in front of where it was put.
         let copy_pose = panel.copies[0].pose;
         assert_same_pose(pictures[1].pose, drawn_pose(copy_pose, SURFACE_BIAS_M));
@@ -3701,6 +3869,7 @@ mod tests {
                 height: 1440,
                 regions: vec![(StreamSourceId::Monitor(0), [0.0, 0.0, 1.0, 1.0])],
                 foveation: None,
+                views: [1, 1],
             }],
         });
         assert!(panel.panel_pictures().is_empty());
@@ -3843,6 +4012,87 @@ mod tests {
         );
         assert!((panel.pose.position - primary).length() < 1e-4);
         assert!((panel.copies[0].pose.position - copy).length() < 1e-4);
+    }
+
+    #[test]
+    fn a_3d_panel_splits_its_source_into_two_views() {
+        let mut panel = placed_panel();
+        let desktop = StreamSourceId::Monitor(0);
+        let region = [0.0, 0.0, 0.5, 1.0];
+        panel.set_streams(DesktopStreams {
+            sources: vec![DesktopSourceInfo {
+                id: desktop,
+                name: "Desktop".into(),
+                width: 3840,
+                height: 1080,
+            }],
+            streams: vec![DesktopStreamInfo {
+                stream: 0,
+                width: 7680,
+                height: 1080,
+                regions: vec![(desktop, region)],
+                foveation: None,
+                views: [1, 1],
+            }],
+        });
+        let flat_span = panel.source_needs()[0].span;
+        assert_eq!(panel.source_needs()[0].views, [1, 1]);
+
+        // The 3D row steps through every mode, Flat first.
+        open_section_on(&mut panel, PANEL_ID, Section::Picture);
+        assert_eq!(panel.menu_labels()[ROW_LABEL_START + STEREO_ROW], "3D  Flat");
+        press_key(&mut panel, STEREO_ROW, RowPart::Plus);
+        assert_eq!(panel.panel_look(PANEL_ID).stereo, StereoMode::HalfSideBySide);
+        press_key(&mut panel, STEREO_ROW, RowPart::Plus);
+        assert_eq!(panel.panel_look(PANEL_ID).stereo, StereoMode::FullSideBySide);
+        assert_eq!(panel.menu_labels()[ROW_LABEL_START + STEREO_ROW], "3D  Side by side");
+
+        // Full side by side: each eye half the region, a 1920x1080 view, pointer in the left.
+        assert!((panel.width / panel.height - 3840.0 / 1080.0 / 2.0).abs() < 1e-3);
+        let picture = panel.panel_pictures()[0];
+        assert_eq!(picture.uv, [[0.0, 0.0, 0.25, 1.0], [0.25, 0.0, 0.5, 1.0]]);
+        assert_eq!(panel.source_point(PANEL_ID, 0.5, 0.4), (0.25, 0.4));
+        let need = panel.source_needs()[0];
+        assert_eq!(need.views, [2, 1]);
+        // The panel is narrower but its long edge carries only half the source's width.
+        let span = long_edge_span(panel.head.position, panel.pose, panel.width, panel.height);
+        assert!((need.span - span * 2.0).abs() < 1e-4, "{} {span}", need.span);
+        assert!(need.span > flat_span * 0.9);
+
+        // Half top and bottom: the source's aspect, each eye half the region's height.
+        press_key(&mut panel, STEREO_ROW, RowPart::Plus);
+        assert_eq!(panel.panel_look(PANEL_ID).stereo, StereoMode::HalfTopBottom);
+        assert!((panel.width / panel.height - 3840.0 / 1080.0).abs() < 1e-3);
+        let picture = panel.panel_pictures()[0];
+        assert_eq!(picture.uv, [[0.0, 0.0, 0.5, 0.5], [0.0, 0.5, 0.5, 1.0]]);
+        assert_eq!(panel.source_point(PANEL_ID, 0.5, 0.4), (0.5, 0.2));
+        let need = panel.source_needs()[0];
+        assert_eq!(need.views, [1, 2]);
+        // A landscape panel's long edge still carries the whole width.
+        assert!((need.span - flat_span).abs() < 1e-4, "{} {flat_span}", need.span);
+
+        // Full top and bottom doubles the aspect; the row stops at the last mode.
+        press_key(&mut panel, STEREO_ROW, RowPart::Plus);
+        press_key(&mut panel, STEREO_ROW, RowPart::Plus);
+        assert_eq!(panel.panel_look(PANEL_ID).stereo, StereoMode::FullTopBottom);
+        assert!((panel.width / panel.height - 3840.0 / 1080.0 * 2.0).abs() < 1e-3);
+
+        // Reset goes back to a flat panel at the source's aspect.
+        let reset = panel.section_rows(Section::Picture) - 1;
+        press_key(&mut panel, reset, RowPart::Row);
+        assert_eq!(panel.panel_look(PANEL_ID).stereo, StereoMode::Flat);
+        assert!((panel.width / panel.height - 3840.0 / 1080.0).abs() < 1e-3);
+        assert_eq!(panel.panel_pictures()[0].uv, [region, region]);
+        assert_eq!(panel.source_point(PANEL_ID, 0.5, 0.4), (0.5, 0.4));
+    }
+
+    #[test]
+    fn a_3d_long_side_scale_compares_one_view_to_the_source() {
+        // A portrait panel of a top-and-bottom 1080x3840 source: its long edge carries half.
+        assert_eq!(StereoMode::FullTopBottom.long_side_scale(1080.0, 3840.0, false), 2.0);
+        assert_eq!(StereoMode::FullSideBySide.long_side_scale(3840.0, 1080.0, true), 2.0);
+        assert_eq!(StereoMode::HalfTopBottom.long_side_scale(3840.0, 1080.0, true), 1.0);
+        assert_eq!(StereoMode::Flat.long_side_scale(3840.0, 1080.0, true), 1.0);
     }
 
     fn placed_panel() -> DesktopPanel {

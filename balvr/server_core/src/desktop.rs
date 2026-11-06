@@ -512,6 +512,7 @@ mod tests {
                     height,
                     regions: Vec::new(),
                     foveation: None,
+                    views: [1, 1],
                 })
                 .collect(),
         };

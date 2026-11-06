@@ -4,7 +4,7 @@
 
 use crate::{
     desktop_bitrate::{self, Attention, StreamBytes, StreamDemand, StreamSight, UsageMeter},
-    desktop_foveation::{region_move, stream_foveation},
+    desktop_foveation::{region_move, view_focus, views_foveation},
     encoder_ffi::{self, DesktopEncoder, DesktopRegion},
     settings_bridge::{self, DesktopPicture},
 };
@@ -209,6 +209,7 @@ impl LiveSources {
                     width,
                     height,
                     long_side_cap: self.detail.get(&id).map(|detail| detail.long_side),
+                    views: self.detail.get(&id).map_or([1, 1], |detail| detail.views),
                 });
             }
         }
@@ -235,6 +236,20 @@ struct ShownSource {
     height: u32,
     /// The headset's panels need no more pixels than this along the source's long side.
     long_side_cap: Option<u32>,
+    /// The views a 3D panel shows it in, across and down, [1, 1] when flat.
+    views: [u8; 2],
+}
+
+/// The views a stream's picture holds: those of its one source when that source fills the whole
+/// picture, so the views tile it exactly, else one.
+fn filling_views(info: &DesktopStreamInfo, shown: &[ShownSource]) -> [u8; 2] {
+    match info.regions.as_slice() {
+        [(source, region)] if *region == [0.0, 0.0, 1.0, 1.0] => shown
+            .iter()
+            .find(|shown| shown.id == *source)
+            .map_or([1, 1], |shown| shown.views),
+        _ => [1, 1],
+    }
 }
 
 /// One desktop stream: what it shows, its picture, and how often it is encoded. Size and rate
@@ -372,6 +387,7 @@ fn plan_streams(
                     height,
                     regions: layout_stream_sources(&sources, width as f32 / height as f32),
                     foveation: None,
+                    views: [1, 1],
                 },
                 fps,
             }]
@@ -409,6 +425,7 @@ fn plan_streams(
                             height,
                             regions: vec![(source.id, [0.0, 0.0, 1.0, 1.0])],
                             foveation: None,
+                            views: [1, 1],
                         },
                         fps,
                     })
@@ -743,12 +760,14 @@ fn capture_loop(
             config.server.refresh_rate,
             &applied,
         );
-        // Each picture is squeezed around where the eyes rest. Filled in before comparing, as
-        // the applied plan holds it too.
+        // Each picture is squeezed around where the eyes rest, each view of a 3D source alike.
+        // Filled in before comparing, as the applied plan holds it too.
         if let Some(foveation) = config.settings.picture.foveation.as_option() {
             for planned in &mut plan {
-                planned.info.foveation =
-                    stream_foveation(planned.info.width, planned.info.height, foveation);
+                let info = &mut planned.info;
+                let views = filling_views(info, &shown);
+                (info.foveation, info.views) =
+                    views_foveation(info.width, info.height, views, foveation);
             }
         }
         let plan_changed = plan != applied;
@@ -803,7 +822,9 @@ fn capture_loop(
                 let info = &stream.plan.info;
                 let moved = info.foveation.as_ref().and_then(|params| {
                     let focus = stream_focus(info, sources.gaze.as_ref()?)?;
-                    let size = [info.width, info.height];
+                    let views = info.views.map(|count| u32::from(count.max(1)));
+                    let size = [info.width / views[0], info.height / views[1]];
+                    let focus = view_focus(focus, info.views);
                     region_move(params, size, stream.foveation_center, focus)
                 });
                 if let Some(center) = moved {
@@ -1108,6 +1129,8 @@ fn apply_plan(streams: &mut Vec<LiveStream>, plan: &[PlannedStream], config: &En
             plan.iter().any(|planned| {
                 planned.info.stream == stream.plan.info.stream
                     && planned.picture() == stream.plan.picture()
+                    && planned.info.foveation == stream.plan.info.foveation
+                    && planned.info.views == stream.plan.info.views
             })
         })
         .collect();
@@ -1128,7 +1151,7 @@ fn apply_plan(streams: &mut Vec<LiveStream>, plan: &[PlannedStream], config: &En
             planned.picture(),
         );
         let foveation = planned.info.foveation.as_ref();
-        match DesktopEncoder::new(&settings, planned.info.stream, foveation) {
+        match DesktopEncoder::new(&settings, planned.info.stream, foveation, planned.info.views) {
             Some(encoder) => streams.push(LiveStream {
                 plan: planned.clone(),
                 encoder,
@@ -1685,6 +1708,7 @@ mod tests {
             width,
             height,
             long_side_cap: None,
+            views: [1, 1],
         }
     }
 
@@ -1866,6 +1890,7 @@ mod tests {
             height: 1000,
             regions: vec![(monitor, [0.0, 0.0, 0.5, 1.0]), (window, [0.5, 0.0, 1.0, 0.5])],
             foveation: None,
+            views: [1, 1],
         };
         let gaze = DesktopGaze {
             source: window,
@@ -1895,6 +1920,7 @@ mod tests {
             max_fps,
             gaze_deg: 0,
             in_view: true,
+            views: [1, 1],
         };
         let stream = |sources: &[StreamSourceId]| DesktopStreamInfo {
             stream: 0,
@@ -1902,6 +1928,7 @@ mod tests {
             height: 1080,
             regions: sources.iter().map(|&source| (source, [0.0, 0.0, 1.0, 1.0])).collect(),
             foveation: None,
+            views: [1, 1],
         };
         let mut sources = LiveSources::default();
         // Before the headset says anything, nothing is limited.

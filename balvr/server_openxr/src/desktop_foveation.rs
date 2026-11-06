@@ -76,6 +76,43 @@ pub fn region_move(
     (leaves && moved != shift).then_some(moved)
 }
 
+/// How a `width`×`height` picture holding `views` alike, across and down, is squeezed: one view's
+/// foveation, and the views it is laid out in. A picture the views do not divide evenly stays one
+/// view.
+pub fn views_foveation(
+    width: u32,
+    height: u32,
+    views: [u8; 2],
+    config: &DesktopFoveationConfig,
+) -> (Option<BalvrFoveatedEncodingParams>, [u8; 2]) {
+    let views = views.map(|count| count.max(1));
+    let (across, down) = (u32::from(views[0]), u32::from(views[1]));
+    let views = if width % across == 0 && height % down == 0 {
+        views
+    } else {
+        [1, 1]
+    };
+    let (across, down) = (u32::from(views[0]), u32::from(views[1]));
+    (stream_foveation(width / across, height / down, config), views)
+}
+
+/// `focus`, `[x, y, radius across, radius down]` in fractions of a picture holding `views`, as the
+/// same in fractions of the view it falls in. Every view is squeezed around the same center, so
+/// the eyes' point in the left or top view places the region in each.
+pub fn view_focus(focus: [f32; 4], views: [u8; 2]) -> [f32; 4] {
+    let views = views.map(|count| f32::from(count.max(1)));
+    let local = |at: f32, count: f32| {
+        let tile = (at * count).floor().clamp(0.0, count - 1.0);
+        at * count - tile
+    };
+    [
+        local(focus[0], views[0]),
+        local(focus[1], views[1]),
+        focus[2] * views[0],
+        focus[3] * views[1],
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,5 +151,21 @@ mod tests {
         // At the picture's edge the region cannot go farther, so it stays.
         let edge = region_move(&params, size, middle, [0.99, 0.5, 0.1, 0.18]).unwrap();
         assert_eq!(region_move(&params, size, edge, [0.995, 0.5, 0.1, 0.18]), None);
+    }
+
+    #[test]
+    fn a_side_by_side_picture_is_squeezed_per_view() {
+        let config = config([0.4, 0.5], [3.0, 3.0]);
+        // Full side by side: two 1920x1080 views in a 3840x1080 picture.
+        let (params, views) = views_foveation(3840, 1080, [2, 1], &config);
+        assert_eq!(views, [2, 1]);
+        assert_eq!(params, stream_foveation(1920, 1080, &config));
+        // Views that do not divide the picture evenly make it one view.
+        assert_eq!(views_foveation(3841, 1080, [2, 1], &config).1, [1, 1]);
+
+        // The eyes a third across the left view: a third across each view, radius doubled across.
+        let [x, y, across, down] = view_focus([1.0 / 6.0, 0.5, 0.05, 0.1], [2, 1]);
+        assert!((x - 1.0 / 3.0).abs() < 1e-6 && (y - 0.5).abs() < 1e-6, "{x} {y}");
+        assert!((across - 0.1).abs() < 1e-6 && (down - 0.1).abs() < 1e-6, "{across} {down}");
     }
 }

@@ -33,7 +33,8 @@ struct DesktopOutputDesc {
 // view. The picture keeps full resolution in a center region and shrinks the edges by edgeRatio.
 // Mirrored by the Rust side, field for field.
 struct DesktopFoveation {
-    // The encoder's picture size. The squeezed picture fills viewRatio of it from the top left.
+    // The encoder's picture size: views[0] x views[1] tiles of one view's encoded size. Each
+    // view's squeezed picture fills viewRatio of its tile from the tile's top left.
     uint32_t encodedWidth;
     uint32_t encodedHeight;
     float viewRatio[2];
@@ -41,6 +42,9 @@ struct DesktopFoveation {
     float edgeRatio[2];
     // The starting center, an aligned shift per axis in -1..1.
     float centerShift[2];
+    // Views the picture holds, across and down; {1,1} flat. Every view is squeezed alike around
+    // the same center.
+    uint32_t views[2];
 };
 
 // One source drawn into one stream's picture.
@@ -344,6 +348,9 @@ struct DesktopWarpConstants {
     float centerSize[2];
     float edgeRatio[2];
     float centerShift[2];
+    // Views across and down, as floats for the shader.
+    float views[2];
+    float padding[2];
 };
 static_assert(sizeof(DesktopWarpConstants) % 16 == 0, "constant buffers are whole registers");
 
@@ -373,9 +380,9 @@ static bool warp_shaders_ready() {
     if (warp.vs && warp.ps && warp.sampler && warp.raster) {
         return true;
     }
-    // VR's CompressAxisAlignedPixelShader over a single view: the same forward map and the same
-    // box filter over each output pixel's footprint, without the eye split or the right eye's
-    // mirror. Output uv past viewRatio is padding and stays black.
+    // VR's CompressAxisAlignedPixelShader per view: the same forward map and the same box filter
+    // over each output pixel's footprint, without the right eye's mirror. Every view tile is
+    // squeezed alike around the same center. Tile uv past viewRatio is padding and stays black.
     const char* ps_src = R"(
         cbuffer Warp : register(b0) {
             float2 sourceSize;
@@ -384,6 +391,8 @@ static bool warp_shaders_ready() {
             float2 centerSize;
             float2 edgeRatio;
             float2 centerShift;
+            float2 views;
+            float2 padding;
         };
         Texture2D picture : register(t0);
         SamplerState samp : register(s0);
@@ -422,28 +431,36 @@ static bool warp_shaders_ready() {
         }
 
         float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
-            float2 viewUV = uv / viewRatio;
+            float2 tile = min(floor(uv * views), views - 1.);
+            float2 viewUV = (uv * views - tile) / viewRatio;
             if (viewUV.x > 1. || viewUV.y > 1.) {
                 return float4(0., 0., 0., 1.);
             }
             // Box-filter the source area this output pixel covers: one bilinear tap reads only
             // 2x2 texels of a peripheral pixel's several, which aliases text as it moves. The
-            // map is separable, so the per-axis extent comes from the pixel's corners.
-            float2 halfPixel = .5 / (outputSize * viewRatio);
-            float2 center = SourceUV(viewUV);
-            float2 footprint = SourceUV(viewUV + halfPixel) - SourceUV(viewUV - halfPixel);
+            // map is separable, so the per-axis extent comes from the pixel's corners. The map
+            // works in one view's units; the taps in the whole picture's.
+            float2 halfPixel = .5 / (outputSize / views * viewRatio);
+            float2 center = (tile + SourceUV(viewUV)) / views;
+            float2 footprint =
+                (SourceUV(viewUV + halfPixel) - SourceUV(viewUV - halfPixel)) / views;
             int2 taps = clamp(
                 int2(ceil(abs(footprint) * sourceSize - FOOTPRINT_TOLERANCE)),
                 1,
                 MAX_TAPS_PER_AXIS
             );
-            // The sampler clamps, so taps past an edge repeat the edge texels.
+            // Taps stay half a texel inside this view's rectangle, so they repeat its edge
+            // texels instead of reading a neighbor view (for one view: what the sampler's clamp
+            // does anyway).
+            float2 lo = tile / views + .5 / sourceSize;
+            float2 hi = (tile + 1.) / views - .5 / sourceSize;
             float4 sum = 0.;
             [loop] for (int y = 0; y < taps.y; y++) {
                 [loop] for (int x = 0; x < taps.x; x++) {
                     // Zero offset for a single tap, so the 1:1 center samples exactly.
                     float2 offset = (float2(x, y) + .5) / float2(taps) - .5;
-                    sum += picture.SampleLevel(samp, center + footprint * offset, 0.);
+                    float2 at = clamp(center + footprint * offset, lo, hi);
+                    sum += picture.SampleLevel(samp, at, 0.);
                 }
             }
             return sum / float(taps.x * taps.y);
@@ -578,6 +595,10 @@ public:
             m_foveation = *foveation;
             m_centerShift[0] = foveation->centerShift[0];
             m_centerShift[1] = foveation->centerShift[1];
+            // Zero views means an older or careless caller: a flat picture.
+            for (uint32_t& views : m_foveation->views) {
+                views = views ? views : 1;
+            }
         }
     }
 
@@ -708,15 +729,29 @@ void DesktopEncodeSession::Start() {
     m_amf = dynamic_cast<VideoEncoderAMF*>(m_encoder.get());
     if (m_foveation) {
         m_warpFailed = !StartWarp();
-        fprintf(
-            stderr,
-            "BALVR desktop: stream %u squeezes %ux%u into %ux%u\n",
-            m_stream,
-            m_settings.m_renderWidth,
-            m_settings.m_renderHeight,
-            width,
-            height
-        );
+        if (m_foveation->views[0] == 1 && m_foveation->views[1] == 1) {
+            fprintf(
+                stderr,
+                "BALVR desktop: stream %u squeezes %ux%u into %ux%u\n",
+                m_stream,
+                m_settings.m_renderWidth,
+                m_settings.m_renderHeight,
+                width,
+                height
+            );
+        } else {
+            fprintf(
+                stderr,
+                "BALVR desktop: stream %u squeezes %ux%u into %ux%u in %ux%u views\n",
+                m_stream,
+                m_settings.m_renderWidth,
+                m_settings.m_renderHeight,
+                width,
+                height,
+                m_foveation->views[0],
+                m_foveation->views[1]
+            );
+        }
     }
 
     D3D11_TEXTURE2D_DESC desc{};
@@ -926,6 +961,9 @@ bool DesktopEncodeSession::Submit(uint64_t timestampNs) {
                 { foveation.centerSize[0], foveation.centerSize[1] },
                 { foveation.edgeRatio[0], foveation.edgeRatio[1] },
                 { m_centerShift[0], m_centerShift[1] },
+                { static_cast<float>(foveation.views[0]),
+                  static_cast<float>(foveation.views[1]) },
+                { 0.f, 0.f },
             };
             g_device->GetContext()->UpdateSubresource(
                 m_warpConstants.Get(), 0, nullptr, &constants, 0, 0

@@ -291,9 +291,21 @@ struct FoveatedBlit {
     picture_scale_uloc: gl::UniformLocation,
     foveation_uloc: gl::UniformLocation,
     foveated_picture_scale_uloc: gl::UniformLocation,
-    /// The params and center `foveation_uloc` holds. GL keeps a program's uniforms, so they are
-    /// written again only when a frame was squeezed differently from the last one copied.
-    uploaded: Cell<Option<(BalvrFoveatedEncodingParams, Vec2)>>,
+    views_uloc: gl::UniformLocation,
+    view_inset_uloc: gl::UniformLocation,
+    /// The params, views and center the uniforms hold. GL keeps a program's uniforms, so they
+    /// are written again only when a frame was squeezed differently from the last one copied.
+    uploaded: Cell<Option<(BalvrFoveatedEncodingParams, UVec2, Vec2)>>,
+}
+
+/// How a foveated desktop picture was squeezed: `params` describe one view, `views` (across,
+/// down) are tiled in the buffer like the views of the picture, and every view was squeezed
+/// around `center`, an aligned center shift.
+#[derive(Clone, Copy)]
+pub struct FoveatedFrame<'a> {
+    pub params: &'a BalvrFoveatedEncodingParams,
+    pub views: UVec2,
+    pub center: Vec2,
 }
 
 impl DesktopPictureBlitter {
@@ -342,6 +354,9 @@ impl DesktopPictureBlitter {
                     gl.get_uniform_location(foveated_program, "foveated_picture_scale")
                 )
                 .unwrap(),
+                views_uloc: ck!(gl.get_uniform_location(foveated_program, "views")).unwrap(),
+                view_inset_uloc: ck!(gl.get_uniform_location(foveated_program, "view_inset"))
+                    .unwrap(),
                 uploaded: Cell::new(None),
             };
 
@@ -357,30 +372,31 @@ impl DesktopPictureBlitter {
     }
 
     /// Copies `buffer` into `target` and rebuilds its mip chain. With `foveation`, the buffer
-    /// holds the picture squeezed by those params around that aligned center shift, and is
+    /// holds the picture's views, each squeezed by those params around that center, and is
     /// un-squeezed to `target`'s size.
     ///
     /// # Safety
     /// `buffer` must be a decoded AHardwareBuffer holding a picture of `target`'s size, or of
-    /// `encoded_view_resolution` with `foveation`.
+    /// `views` × `encoded_view_resolution` with `foveation`.
     pub unsafe fn blit(
         &self,
         buffer: *mut c_void,
         target: &DesktopPictureTarget,
-        foveation: Option<(&BalvrFoveatedEncodingParams, Vec2)>,
+        foveation: Option<FoveatedFrame<'_>>,
     ) {
         let gl = &self.context.gl_context;
         self.context.make_current();
 
         let size = target.size.as_ivec2();
-        let decoded = foveation.map_or(target.size, |(params, _)| {
-            UVec2::from_array(params.encoded_view_resolution)
+        // The whole decoded picture, every view's tile, so the padding crop is the buffer's.
+        let decoded = foveation.map_or(target.size, |foveation| {
+            foveation.views * UVec2::from_array(foveation.params.encoded_view_resolution)
         });
         let picture_scale = unsafe { picture_scale(buffer, decoded, &self.logged_padded_buffer) };
         unsafe {
             self.context
                 .render_ahardwarebuffer_using_texture(buffer, self.surface_texture, || {
-                    if let Some((params, center)) = foveation {
+                    if let Some(FoveatedFrame { params, views, center }) = foveation {
                         let foveated = &self.foveated;
                         ck!(gl.use_program(Some(foveated.program)));
                         // The vertex uv stays the full picture's; the fragment squeezes it, then
@@ -391,15 +407,38 @@ impl DesktopPictureBlitter {
                             picture_scale.x,
                             picture_scale.y
                         ));
-                        if foveated.uploaded.get() != Some((*params, center)) {
-                            foveated.uploaded.set(Some((*params, center)));
-                            // One view: eye 0's uniforms, after the common vec4.
+                        if foveated.uploaded.get() != Some((*params, views, center)) {
+                            foveated.uploaded.set(Some((*params, views, center)));
+                            // One view: eye 0's uniforms, after the common vec4. Every view was
+                            // squeezed alike around the same center.
                             let uniforms = foveated_encoding_data(params, [center, center]);
                             let values = uniforms[..1 + FOVEATION_EYE_UNIFORM_VEC4_COUNT]
                                 .iter()
                                 .flat_map(|value| value.to_array())
                                 .collect::<Vec<_>>();
                             ck!(gl.uniform_4_f32_slice(Some(&foveated.foveation_uloc), &values));
+                            let views = views.max(UVec2::ONE);
+                            ck!(gl.uniform_2_f32(
+                                Some(&foveated.views_uloc),
+                                views.x as f32,
+                                views.y as f32
+                            ));
+                            // Half an encoded texel of a view's tile, on the axes with a
+                            // neighbour tile to bleed from. A single view samples as it always
+                            // did.
+                            let view = UVec2::from_array(params.encoded_view_resolution)
+                                .max(UVec2::ONE)
+                                .as_vec2();
+                            let inset = Vec2::select(
+                                views.cmpgt(UVec2::ONE),
+                                0.5 / view,
+                                Vec2::ZERO,
+                            );
+                            ck!(gl.uniform_2_f32(
+                                Some(&foveated.view_inset_uloc),
+                                inset.x,
+                                inset.y
+                            ));
                         }
                     } else {
                         ck!(gl.use_program(Some(self.program)));
@@ -703,8 +742,12 @@ impl Default for CrtEffect {
 
 /// One panel rectangle sampled from a stream texture.
 pub struct PanelSurface {
-    pub texture: u32,
-    pub uv: [f32; 4],
+    /// Per eye (0 left, 1 right): what that eye samples. A flat panel names the same texture
+    /// twice; a 3D CRT panel has a CRT drawn from each eye's view.
+    pub texture: [u32; 2],
+    /// Per eye, [u0, v0, u1, v1] of `texture[eye]` from its top left. Where the two differ,
+    /// each eye's sampling stays inside its own rect, so a view never shows its neighbour's edge.
+    pub uv: [[f32; 4]; 2],
     pub center: Vec3,
     pub right: Vec3,
     pub up: Vec3,
@@ -754,6 +797,8 @@ struct PanelProgram {
     right_edge: gl::UniformLocation,
     up_edge: gl::UniformLocation,
     uv_rect: gl::UniformLocation,
+    /// The eye's rect in GL texture coordinates, min then max, that sampling stays inside.
+    uv_clamp: gl::UniformLocation,
     /// Brightness, contrast, saturation, gamma: `PanelColor` without sharpening.
     tone: gl::UniformLocation,
     /// Plain build: sharpening strength, and `sharpen_fovea` for the eye being drawn.
@@ -777,6 +822,7 @@ impl PanelProgram {
                 right_edge: required("right_edge"),
                 up_edge: required("up_edge"),
                 uv_rect: required("uv_rect"),
+                uv_clamp: required("uv_clamp"),
                 tone: required("tone"),
                 sharpening: (!cutout).then(|| required("sharpening")),
                 fovea: (!cutout).then(|| required("fovea")),
@@ -1033,14 +1079,17 @@ impl PanelGeometry {
         }
     }
 
-    /// Clears `color`, then draws `panels` and `pointers` over them from `eye`. `color` is a
-    /// swapchain image of `size`. Sharpening applies around `gaze`, the point the eyes look at.
+    /// Clears `color`, then draws `panels` and `pointers` over them from `eye`, which is eye
+    /// `eye_index` (0 left, 1 right) of each panel's per-eye picture. `color` is a swapchain image
+    /// of `size`. Sharpening applies around `gaze`, the point the eyes look at.
+    #[expect(clippy::too_many_arguments)]
     pub fn draw(
         &self,
         color: u32,
         swapchain: UVec2,
         viewport: UVec2,
         eye: &ViewParams,
+        eye_index: usize,
         gaze: Vec3,
         panels: &[PanelSurface],
         pointers: &[PointerRay],
@@ -1112,7 +1161,7 @@ impl PanelGeometry {
             gl.clear_color(0.0, 0.0, 0.0, 0.0);
             gl.clear(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT);
             if !panels.is_empty() {
-                self.draw_panels(eye, sharpen_fovea(eye, gaze, viewport), panels);
+                self.draw_panels(eye, eye_index, sharpen_fovea(eye, gaze, viewport), panels);
             }
             if !pointers.is_empty() {
                 self.draw_pointers(eye, pointers);
@@ -1122,8 +1171,15 @@ impl PanelGeometry {
         }
     }
 
-    /// Draws into the bound framebuffer with depth testing and writing on.
-    unsafe fn draw_panels(&self, eye: &ViewParams, fovea: [f32; 4], panels: &[PanelSurface]) {
+    /// Draws into the bound framebuffer with depth testing and writing on, each panel's
+    /// `eye_index` picture.
+    unsafe fn draw_panels(
+        &self,
+        eye: &ViewParams,
+        eye_index: usize,
+        fovea: [f32; 4],
+        panels: &[PanelSurface],
+    ) {
         let gl = &self.context.gl_context;
         unsafe {
             let view_proj = eye_view_projection(eye).to_cols_array();
@@ -1141,7 +1197,8 @@ impl PanelGeometry {
                     gl.uniform_4_f32_slice(program.fovea.as_ref(), &fovea);
                     bound = Some(panel.cutout);
                 }
-                let texture = gl::NativeTexture(NonZeroU32::new(panel.texture).unwrap());
+                let texture = NonZeroU32::new(panel.texture[eye_index]).unwrap();
+                let texture = gl::NativeTexture(texture);
                 gl.bind_texture(gl::TEXTURE_2D, Some(texture));
                 let min = if panel.mipmapped {
                     gl::LINEAR_MIPMAP_LINEAR
@@ -1163,8 +1220,18 @@ impl PanelGeometry {
                 gl.uniform_3_f32(Some(&program.center), center.x, center.y, center.z);
                 gl.uniform_3_f32(Some(&program.right_edge), right.x, right.y, right.z);
                 gl.uniform_3_f32(Some(&program.up_edge), up.x, up.y, up.z);
-                let [u0, v0, u1, v1] = panel.uv;
+                let [u0, v0, u1, v1] = panel.uv[eye_index];
                 gl.uniform_4_f32(Some(&program.uv_rect), u0, v0, u1, v1);
+                // A panel showing both eyes the same picture samples as it always did. The eyes
+                // of a 3D one each stay in their own view, in GL coordinates, where the picture's
+                // top row is at v = 1. The shader insets it by half a texel.
+                let [min_u, min_v, max_u, max_v] =
+                    if panel.texture[0] == panel.texture[1] && panel.uv[0] == panel.uv[1] {
+                        [-1.0, -1.0, 2.0, 2.0]
+                    } else {
+                        [u0.min(u1), 1.0 - v0.max(v1), u0.max(u1), 1.0 - v0.min(v1)]
+                    };
+                gl.uniform_4_f32(Some(&program.uv_clamp), min_u, min_v, max_u, max_v);
                 let color = &panel.color;
                 gl.uniform_4_f32(
                     Some(&program.tone),
@@ -1998,8 +2065,8 @@ mod tests {
             },
         };
         let panel = PanelSurface {
-            texture: 1,
-            uv: [0.0, 0.0, 1.0, 1.0],
+            texture: [1; 2],
+            uv: [[0.0, 0.0, 1.0, 1.0]; 2],
             center: Vec3::new(0.0, 0.0, -1.5),
             right: Vec3::X * 0.4,
             up: Vec3::Y * 0.25,
@@ -2034,8 +2101,8 @@ mod tests {
         };
         // The far corner is behind the eye. Skipping it used to shrink the frustum and clip the edge.
         let panel = PanelSurface {
-            texture: 1,
-            uv: [0.0, 0.0, 1.0, 1.0],
+            texture: [1; 2],
+            uv: [[0.0, 0.0, 1.0, 1.0]; 2],
             center: Vec3::new(0.2, 0.0, -0.3),
             right: Vec3::new(0.5, 0.0, 0.5),
             up: Vec3::Y * 0.2,

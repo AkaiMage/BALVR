@@ -273,12 +273,14 @@ pub fn shutdown_desktop() {
 /// C++ `DesktopFoveation`: how a session squeezes its picture before encoding.
 #[repr(C)]
 struct DesktopFoveation {
+    /// The whole encoded picture: the views laid out, each one view's encoded size.
     encoded_width: u32,
     encoded_height: u32,
     view_ratio: [f32; 2],
     center_size: [f32; 2],
     edge_ratio: [f32; 2],
     center_shift: [f32; 2],
+    views: [u32; 2],
 }
 
 /// One desktop stream's encoder, at the picture size and rate in the settings it was built with.
@@ -289,22 +291,26 @@ pub struct DesktopEncoder {
 
 impl DesktopEncoder {
     /// `settings` holds this stream's picture: `m_renderWidth`×`m_renderHeight` at `m_refreshRate`.
-    /// With `foveation` the picture is squeezed to its encoded size before encoding.
+    /// With `foveation`, one view's squeeze, the picture's `views` are each squeezed alike and
+    /// laid out the same way in the encoded picture.
     pub fn new(
         settings: &bindings::Settings,
         stream: u8,
         foveation: Option<&BalvrFoveatedEncodingParams>,
+        views: [u8; 2],
     ) -> Option<Self> {
         if !settings_layout_matches() {
             return None;
         }
+        let views = views.map(|count| u32::from(count.max(1)));
         let foveation = foveation.map(|params| DesktopFoveation {
-            encoded_width: params.encoded_view_resolution[0],
-            encoded_height: params.encoded_view_resolution[1],
+            encoded_width: params.encoded_view_resolution[0] * views[0],
+            encoded_height: params.encoded_view_resolution[1] * views[1],
             view_ratio: params.view_ratio,
             center_size: params.center_size,
             edge_ratio: params.edge_ratio,
             center_shift: params.center_shifts[0],
+            views,
         });
         // A new encoder starts at its default bitrate until it is given one.
         DESKTOP_RATES.lock().entry(stream).or_default().sent = None;

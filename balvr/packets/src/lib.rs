@@ -288,7 +288,8 @@ pub enum ClientControlPacket {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 pub struct DesktopGaze {
     pub source: StreamSourceId,
-    /// 0..1 across the source's picture, origin at the top left, like `DesktopPointer`.
+    /// 0..1 across the source's picture, origin at the top left, like `DesktopPointer`. On a 3D
+    /// panel, the point in its left or top view.
     pub x: f32,
     pub y: f32,
     /// The radius seen sharply, as a fraction of the source picture's long side.
@@ -309,6 +310,9 @@ pub struct DesktopSourceDetail {
     pub gaze_deg: u8,
     /// One of its panels is in the headset's view, or close enough to its edge to enter it soon.
     pub in_view: bool,
+    /// How a panel showing it in 3D splits it into the eyes' views, across and down: [2, 1] side
+    /// by side, [1, 2] top and bottom, [1, 1] flat. Its stream is foveated alike in each view.
+    pub views: [u8; 2],
 }
 
 /// Where a controller ray hits the desktop picture, and which mouse button the trigger applies.
@@ -390,6 +394,11 @@ pub struct DesktopStreamInfo {
     /// moves with the eyes, the rest reduced by the edge ratio. One view: both entries of
     /// `center_shifts` hold the starting center, and each frame's center comes with it.
     pub foveation: Option<BalvrFoveatedEncodingParams>,
+    /// The views the picture holds, across and down, [1, 1] for a flat one. With foveation each
+    /// is squeezed alike, around the same center: `foveation` describes one view, its
+    /// `encoded_view_resolution` one view's encoded size, and the encoded picture lays the views
+    /// out the same way.
+    pub views: [u8; 2],
 }
 
 /// What the PC can capture (menu order) and what it is encoding right now.

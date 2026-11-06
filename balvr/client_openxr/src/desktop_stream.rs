@@ -23,8 +23,9 @@ use balvr_common::{
 };
 use balvr_graphics::{
     CrtBaker, CrtEffect, CrtTarget, DesktopOverlayRenderer, DesktopOverlayView,
-    DesktopPictureBlitter, DesktopPictureTarget, GpuPassTimer, GraphicsContext, MenuQuad,
-    PanelColor, PanelEffect, PanelGeometry, PanelSurface, PointerRay, view_params_for_panel,
+    DesktopPictureBlitter, DesktopPictureTarget, FoveatedFrame, GpuPassTimer, GraphicsContext,
+    MenuQuad, PanelColor, PanelEffect, PanelGeometry, PanelSurface, PointerRay,
+    view_params_for_panel,
 };
 use balvr_packets::{
     DesktopGaze, DesktopSourceDetail, DesktopStreamConfig, DesktopStreams, StreamSourceId,
@@ -155,8 +156,12 @@ impl Feed {
 /// One desktop stream's picture, at the stream's picture size.
 struct StreamPicture {
     size: UVec2,
-    /// How the stream squeezes its frames; the target stays at `size`, the copy un-squeezes.
+    /// How the stream squeezes each of its views; the target stays at `size`, the copy
+    /// un-squeezes.
     foveation: Option<BalvrFoveatedEncodingParams>,
+    /// Views across and down the foveated stream's frames hold, each squeezed alike. [1, 1]
+    /// without foveation, whose frames are the picture as it is.
+    views: UVec2,
     target: DesktopPictureTarget,
     /// A decoded picture has been copied in, so the eye pass can sample it.
     ready: bool,
@@ -168,7 +173,7 @@ impl StreamPicture {
     /// The size of the pictures the decoder outputs for this one, before decoder padding.
     fn decoded_size(&self) -> UVec2 {
         self.foveation.map_or(self.size, |params| {
-            UVec2::from_array(params.encoded_view_resolution)
+            self.views * UVec2::from_array(params.encoded_view_resolution)
         })
     }
 }
@@ -210,7 +215,8 @@ impl FrameCenters {
     }
 }
 
-/// A panel's CRT, drawn from its stream's picture, and what it was drawn from.
+/// A panel's CRT for one eye, drawn from that eye's part of its stream's picture, and what it
+/// was drawn from.
 struct CrtBake {
     target: CrtTarget,
     drawn: Option<CrtInput>,
@@ -445,8 +451,9 @@ pub struct DesktopStreamContext {
     pending_pictures: HashMap<u8, StreamPicture>,
     blitter: DesktopPictureBlitter,
     crt_baker: CrtBaker,
-    /// Each CRT panel's picture, by panel id.
-    crt_bakes: HashMap<u64, CrtBake>,
+    /// Each CRT panel's picture, by panel id and eye. A panel showing both eyes the same part of
+    /// its stream has only eye 0's, which both eyes show.
+    crt_bakes: HashMap<(u64, usize), CrtBake>,
     overlay_swapchains: [AppSwapchain; 2],
     overlay_resolution: UVec2,
     overlay: DesktopOverlayRenderer,
@@ -728,9 +735,9 @@ impl DesktopStreamContext {
     }
 
     /// Follows the PC's stream set: a picture per stream at its picture size, and no decoders
-    /// for streams that are gone. A stream that changes size or foveation keeps showing its old
-    /// picture until a frame of the new layout arrives, so the panel neither blanks nor shows a
-    /// stretched frame.
+    /// for streams that are gone. A stream that changes size, foveation or the views its frames
+    /// hold keeps showing its old picture until a frame of the new layout arrives, so the panel
+    /// neither blanks nor shows a stretched frame.
     pub fn set_streams(&mut self, streams: DesktopStreams) {
         let sizes = streams
             .streams
@@ -738,12 +745,19 @@ impl DesktopStreamContext {
             .filter(|info| info.width > 0 && info.height > 0)
             .map(|info| {
                 let size = UVec2::new(info.width, info.height);
-                (info.stream, (size, info.foveation))
+                // Views only change how foveated frames are tiled; an unsqueezed frame is the
+                // picture whatever its views.
+                let views = if info.foveation.is_some() {
+                    UVec2::new(info.views[0].into(), info.views[1].into()).max(UVec2::ONE)
+                } else {
+                    UVec2::ONE
+                };
+                (info.stream, (size, info.foveation, views))
             })
             .collect::<HashMap<_, _>>();
-        let is_layout = |picture: &StreamPicture,
-                         &(size, foveation): &(UVec2, Option<BalvrFoveatedEncodingParams>)| {
-            picture.size == size && picture.foveation == foveation
+        type Layout = (UVec2, Option<BalvrFoveatedEncodingParams>, UVec2);
+        let is_layout = |picture: &StreamPicture, &(size, foveation, views): &Layout| {
+            picture.size == size && picture.foveation == foveation && picture.views == views
         };
 
         self.pictures.retain(|stream, _| sizes.contains_key(stream));
@@ -784,18 +798,20 @@ impl DesktopStreamContext {
             if self.pending_pictures.contains_key(&stream) {
                 continue;
             }
-            let &(size, foveation) = layout;
+            let &(size, foveation, views) = layout;
             match foveation {
                 Some(params) => info!(
-                    "Desktop stream {stream} is {}x{}, foveated to {}x{}",
+                    "Desktop stream {stream} is {}x{}, {}x{} views each foveated to {}x{}",
                     size.x,
                     size.y,
+                    views.x,
+                    views.y,
                     params.encoded_view_resolution[0],
                     params.encoded_view_resolution[1]
                 ),
                 None => info!("Desktop stream {stream} is {}x{}", size.x, size.y),
             }
-            let picture = self.create_picture(size, foveation);
+            let picture = self.create_picture(size, foveation, views);
             if self.pictures.contains_key(&stream) {
                 self.pending_pictures.insert(stream, picture);
             } else {
@@ -811,6 +827,7 @@ impl DesktopStreamContext {
         &self,
         size: UVec2,
         foveation: Option<BalvrFoveatedEncodingParams>,
+        views: UVec2,
     ) -> StreamPicture {
         let mip_count = if self.antialiasing {
             size.max_element().ilog2() + 1
@@ -820,6 +837,7 @@ impl DesktopStreamContext {
         StreamPicture {
             size,
             foveation,
+            views,
             target: DesktopPictureTarget::new(
                 Rc::clone(&self.gfx_context),
                 size,
@@ -912,10 +930,11 @@ impl DesktopStreamContext {
                 continue;
             };
             // A frame whose center never arrived, as one decoded before the first recorded,
-            // takes the stream's starting center.
-            let foveation = picture.foveation.as_ref().map(|params| {
-                let center = center.unwrap_or(Vec2::from_array(params.center_shifts[0]));
-                (params, center)
+            // takes the stream's starting center. Every view of it was squeezed around it.
+            let foveation = picture.foveation.as_ref().map(|params| FoveatedFrame {
+                params,
+                views: picture.views,
+                center: center.unwrap_or(Vec2::from_array(params.center_shifts[0])),
             });
             // Safety: `buffer` is the decoder's AHardwareBuffer, valid until its next frame, and
             // its size matches the picture's decoded size as far as `holds_pending` can tell.
@@ -1013,7 +1032,10 @@ impl DesktopStreamContext {
             .iter()
             .filter_map(|picture| {
                 let stream = self.pictures.get(&picture.stream)?;
-                panel_surface(picture, stream, self.crt_bakes.get(&picture.id))
+                // Eye 1 has its own CRT only where it shows another part of the stream.
+                let crt = [0, 1]
+                    .map(|eye| self.crt_bakes.get(&(picture.id, crt_eye(picture, eye))));
+                panel_surface(picture, stream, crt)
             })
             .collect::<Vec<_>>();
         // Nearest first, so a panel behind one already drawn fails the depth test before its
@@ -1131,6 +1153,7 @@ impl DesktopStreamContext {
                 self.panel_resolution,
                 self.panel_resolution,
                 &eye_view,
+                eye,
                 gaze,
                 surfaces,
                 pointers,
@@ -1144,12 +1167,14 @@ impl DesktopStreamContext {
 
     /// Brings each CRT panel's picture up to date. It is drawn again only when its stream has a
     /// new picture or its settings change, never for a frame alone. A panel that stops showing a
-    /// CRT gives its picture up.
+    /// CRT gives its picture up. A 3D panel has one per eye, each drawn from that eye's view.
     fn bake_crts(&mut self, pictures: &[PanelPicture]) {
-        self.crt_bakes.retain(|id, _| {
-            pictures
-                .iter()
-                .any(|picture| picture.id == *id && matches!(picture.effect, PanelEffect::Crt(_)))
+        self.crt_bakes.retain(|&(id, eye), _| {
+            pictures.iter().any(|picture| {
+                picture.id == id
+                    && matches!(picture.effect, PanelEffect::Crt(_))
+                    && crt_eye(picture, eye) == eye
+            })
         });
         for picture in pictures {
             let PanelEffect::Crt(crt) = picture.effect else {
@@ -1159,35 +1184,45 @@ impl DesktopStreamContext {
             else {
                 continue;
             };
+            // Each eye's view fills the whole panel, so both are drawn at the panel's aspect.
             let size = CrtTarget::size_for(&crt, picture.width_m / picture.height_m.max(1e-6));
-            if self
-                .crt_bakes
-                .get(&picture.id)
-                .is_none_or(|bake| bake.target.size() != size)
-            {
-                info!("Desktop panel {} CRT is drawn at {}x{}", picture.id, size.x, size.y);
-                let target = CrtTarget::new(Rc::clone(&self.gfx_context), size, self.format);
-                self.crt_bakes
-                    .insert(picture.id, CrtBake { target, drawn: None });
+            for eye in [0, 1] {
+                if crt_eye(picture, eye) != eye {
+                    continue;
+                }
+                let key = (picture.id, eye);
+                if self
+                    .crt_bakes
+                    .get(&key)
+                    .is_none_or(|bake| bake.target.size() != size)
+                {
+                    info!(
+                        "Desktop panel {} eye {eye} CRT is drawn at {}x{}",
+                        picture.id, size.x, size.y
+                    );
+                    let target = CrtTarget::new(Rc::clone(&self.gfx_context), size, self.format);
+                    self.crt_bakes.insert(key, CrtBake { target, drawn: None });
+                }
+                let Some(bake) = self.crt_bakes.get_mut(&key) else {
+                    continue;
+                };
+                let uv = picture.uv[eye];
+                let input = CrtInput {
+                    picture: stream.target.gl_texture(),
+                    copies: stream.copies,
+                    uv,
+                    color: picture.color,
+                    crt,
+                };
+                if bake.drawn.as_ref() == Some(&input) {
+                    continue;
+                }
+                self.gpu_timer.begin(TIMED_CRT_PASS);
+                self.crt_baker
+                    .bake(&bake.target, &stream.target, uv, &picture.color, &crt);
+                self.gpu_timer.end(TIMED_CRT_PASS);
+                bake.drawn = Some(input);
             }
-            let Some(bake) = self.crt_bakes.get_mut(&picture.id) else {
-                continue;
-            };
-            let input = CrtInput {
-                picture: stream.target.gl_texture(),
-                copies: stream.copies,
-                uv: picture.uv,
-                color: picture.color,
-                crt,
-            };
-            if bake.drawn.as_ref() == Some(&input) {
-                continue;
-            }
-            self.gpu_timer.begin(TIMED_CRT_PASS);
-            self.crt_baker
-                .bake(&bake.target, &stream.target, picture.uv, &picture.color, &crt);
-            self.gpu_timer.end(TIMED_CRT_PASS);
-            bake.drawn = Some(input);
         }
     }
 
@@ -1329,18 +1364,18 @@ fn menu_texture_size(width_m: f32, height_m: f32, button_h: f32) -> UVec2 {
 }
 
 /// A panel rectangle the eye pass draws from the stream texture last copied into `stream`, or for
-/// a CRT panel, from its CRT drawn from that texture.
+/// a CRT panel, from its CRT drawn from that texture: `crt[eye]` is the one eye `eye` shows.
 fn panel_surface(
     picture: &PanelPicture,
     stream: &StreamPicture,
-    crt: Option<&CrtBake>,
+    crt: [Option<&CrtBake>; 2],
 ) -> Option<PanelSurface> {
     if !stream.ready {
         return None;
     }
     let (texture, uv, mipmapped, color, cutout) = match picture.effect {
         PanelEffect::None => (
-            stream.target.gl_texture(),
+            [stream.target.gl_texture(); 2],
             picture.uv,
             stream.target.mipmapped(),
             picture.color,
@@ -1348,8 +1383,9 @@ fn panel_surface(
         ),
         // The whole CRT picture, with the panel's color correction already drawn into it.
         PanelEffect::Crt(_) => {
-            let crt = crt.filter(|crt| crt.drawn.is_some())?;
-            (crt.target.gl_texture(), [0.0, 0.0, 1.0, 1.0], true, PanelColor::default(), true)
+            let [left, right] = crt.map(|crt| crt.filter(|crt| crt.drawn.is_some()));
+            let texture = [left?.target.gl_texture(), right?.target.gl_texture()];
+            (texture, [[0.0, 0.0, 1.0, 1.0]; 2], true, PanelColor::default(), true)
         }
     };
     let orientation = picture.pose.orientation.normalize();
@@ -1363,6 +1399,12 @@ fn panel_surface(
         color,
         cutout,
     })
+}
+
+/// The eye whose CRT eye `eye` of `picture` shows: its own where the eyes see different parts of
+/// the stream, else eye 0's, drawn once for both.
+fn crt_eye(picture: &PanelPicture, eye: usize) -> usize {
+    if picture.uv[0] == picture.uv[1] { 0 } else { eye }
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -1385,8 +1427,10 @@ fn desktop_input_loop(
     let mut sent_look: Option<(Option<StreamSourceId>, Instant)> = None;
     let mut detail = DetailSteps::default();
     let mut sent_detail: Option<Instant> = None;
-    // What was last sent of each source besides its long side: frame limit, gaze step, in view.
-    let mut sent_sight: Vec<(StreamSourceId, Option<u16>, u8, bool)> = Vec::new();
+    // What was last sent of each source besides its long side: frame limit, gaze step, in view,
+    // and the views its 3D panel splits it into.
+    type Sight = (StreamSourceId, Option<u16>, u8, bool, [u8; 2]);
+    let mut sent_sight: Vec<Sight> = Vec::new();
     let mut gaze_follow = GazeFollow::default();
     let mut deadline = Instant::now();
     while running.value() {
@@ -1504,24 +1548,32 @@ fn desktop_input_loop(
             if changed {
                 info!("Desktop panels need long sides {:?}", detail.list());
             }
-            let sight: Vec<(StreamSourceId, Option<u16>, u8, bool)> = needs
+            let sight: Vec<Sight> = needs
                 .iter()
                 .map(|need| {
-                    (need.source, need.max_fps, gaze_step(need.gaze_angle), need.in_view)
+                    let gaze = gaze_step(need.gaze_angle);
+                    (need.source, need.max_fps, gaze, need.in_view, need.views)
                 })
                 .collect();
             if sight != sent_sight {
-                let limits = |sight: &[(StreamSourceId, Option<u16>, u8, bool)]| {
+                let limits = |sight: &[Sight]| {
                     sight
                         .iter()
                         .filter_map(|&(source, max_fps, ..)| Some((source, max_fps?)))
                         .collect::<Vec<_>>()
                 };
-                let hidden = |sight: &[(StreamSourceId, Option<u16>, u8, bool)]| {
+                let hidden = |sight: &[Sight]| {
                     sight
                         .iter()
-                        .filter(|&&(.., in_view)| !in_view)
+                        .filter(|&&(.., in_view, _)| !in_view)
                         .map(|&(source, ..)| source)
+                        .collect::<Vec<_>>()
+                };
+                let stereo = |sight: &[Sight]| {
+                    sight
+                        .iter()
+                        .filter(|&&(.., views)| views != [1, 1])
+                        .map(|&(source, .., views)| (source, views))
                         .collect::<Vec<_>>()
                 };
                 if limits(&sight) != limits(&sent_sight) {
@@ -1529,6 +1581,9 @@ fn desktop_input_loop(
                 }
                 if hidden(&sight) != hidden(&sent_sight) {
                     info!("Desktop sources out of view {:?}", hidden(&sight));
+                }
+                if stereo(&sight) != stereo(&sent_sight) {
+                    info!("Desktop sources shown in 3D {:?}", stereo(&sight));
                 }
                 sent_sight = sight;
                 changed = true;
@@ -1545,6 +1600,7 @@ fn desktop_input_loop(
                             max_fps: need.max_fps,
                             gaze_deg: gaze_step(need.gaze_angle),
                             in_view: need.in_view,
+                            views: need.views,
                         })
                     })
                     .collect();

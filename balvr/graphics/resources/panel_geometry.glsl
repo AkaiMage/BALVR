@@ -2,7 +2,8 @@
 precision highp float;
 
 // One panel rectangle in the room. +Y of the corner is the panel's up edge.
-// `uv_rect` is [u0, v0, u1, v1] from the top left of the stream picture.
+// `uv_rect` is [u0, v0, u1, v1] from the top left of the stream picture, for the eye being drawn:
+// a 3D panel shows each eye its own view of the picture.
 
 uniform mat4 view_proj;
 uniform vec3 center;

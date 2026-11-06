@@ -23,6 +23,9 @@ uniform vec3 crt_tube;
 in highp vec2 local;
 #else
 in highp vec2 uv;
+// The eye's view in GL texture coordinates, min then max, before a half texel inset. A 3D
+// panel's eye never samples past it, so it never shows the other view's edge.
+uniform vec4 uv_clamp;
 #ifndef CUTOUT
 // Unsharp-mask strength. 0 skips its texture reads.
 uniform float sharpening;
@@ -168,7 +171,11 @@ void main() {
 #elif defined(CUTOUT)
 
 void main() {
-    mediump vec4 sampled = texture(picture, uv);
+    vec2 half_texel = 0.5 / vec2(textureSize(picture, 0));
+    // A view under a texel across clamps to its middle.
+    vec2 lo = min(uv_clamp.xy + half_texel, (uv_clamp.xy + uv_clamp.zw) * 0.5);
+    vec2 hi = max(uv_clamp.zw - half_texel, lo);
+    mediump vec4 sampled = texture(picture, clamp(uv, lo, hi));
     if (sampled.a <= 1.0 / 255.0) {
         discard;
     }
@@ -183,10 +190,14 @@ void main() {
 #else
 
 void main() {
+    vec2 texels = vec2(textureSize(picture, 0));
+    // A view under a texel across clamps to its middle.
+    vec2 lo = min(uv_clamp.xy + 0.5 / texels, (uv_clamp.xy + uv_clamp.zw) * 0.5);
+    vec2 hi = max(uv_clamp.zw - 0.5 / texels, lo);
     // The compositor's quad warp is one texture() at the final display pixel.
     // This buffer is a tight frustum, so that same tap already has a source texel
     // per display pixel before the distortion pass resamples it.
-    mediump vec3 sampled = texture(picture, uv).rgb;
+    mediump vec3 sampled = texture(picture, clamp(uv, lo, hi)).rgb;
     if (sharpening > 0.0) {
         // One display pixel to each side, so the strength looks the same at any panel size.
         // The derivatives come first: they need every pixel of the quad, and the branch below
@@ -201,12 +212,12 @@ void main() {
             // The neighbours only estimate the local blur, so they skip the 16x anisotropic
             // filtering the center tap gets. This is the level plain trilinear filtering picks
             // for the same footprint.
-            vec2 texels = vec2(textureSize(picture, 0));
             float footprint = max(dot(dx * texels, dx * texels), dot(dy * texels, dy * texels));
             float lod = max(0.5 * log2(footprint), 0.0);
-            mediump vec3 around = textureLod(picture, uv + dx, lod).rgb
-                + textureLod(picture, uv - dx, lod).rgb + textureLod(picture, uv + dy, lod).rgb
-                + textureLod(picture, uv - dy, lod).rgb;
+            mediump vec3 around = textureLod(picture, clamp(uv + dx, lo, hi), lod).rgb
+                + textureLod(picture, clamp(uv - dx, lo, hi), lod).rgb
+                + textureLod(picture, clamp(uv + dy, lo, hi), lod).rgb
+                + textureLod(picture, clamp(uv - dy, lo, hi), lod).rgb;
             sampled = max(sampled + sharpening * fade * (sampled - around * 0.25), 0.0);
         }
     }
