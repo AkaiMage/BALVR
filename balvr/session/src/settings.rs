@@ -2568,9 +2568,9 @@ pub struct DesktopPictureConfig {
     #[schema(
         strings(
             display_name = "Maximum buffering",
-            help = "Increasing this value will help reduce stutter but it will increase latency"
+            help = "Increasing this value will help reduce stutter but it will increase latency. At 0 the newest decoded picture is always shown."
         ),
-        gui(slider(min = 1.0, max = 10.0, step = 0.1, logarithmic)),
+        gui(slider(min = 0.0, max = 10.0, step = 0.1, logarithmic)),
         suffix = " frames"
     )]
     pub max_buffering_frames: f32,
@@ -3443,11 +3443,19 @@ pub fn desktop_settings_default() -> DesktopSettingsDefault {
                 variant: CodecTypeDefaultVariant::H264,
             },
             preferred_fps: 90.,
-            bitrate: bitrate_config_default(),
+            // A desktop picture needs far less than a VR view, and the headset decoder's limit
+            // per stream is lower still.
+            bitrate: BitrateConfigDefault {
+                mode: BitrateModeDefault {
+                    ConstantMbps: 300,
+                    ..bitrate_config_default().mode
+                },
+                ..bitrate_config_default()
+            },
             focus_bitrate: SwitchDefault {
                 enabled: true,
                 content: DesktopFocusBitrateConfigDefault {
-                    falloff: 0.5,
+                    falloff: 0.4,
                     look_time_ms: 300,
                     min_bitrate_mbps: 10,
                     lend_unused: true,
@@ -3457,7 +3465,7 @@ pub fn desktop_settings_default() -> DesktopSettingsDefault {
                 },
             },
             foveation: SwitchDefault {
-                enabled: false,
+                enabled: true,
                 content: DesktopFoveationConfigDefault {
                     gui_collapsed: true,
                     center_size: ArrayDefault {
@@ -3474,7 +3482,7 @@ pub fn desktop_settings_default() -> DesktopSettingsDefault {
             color_correction: color_correction_default(),
             antialiasing: true,
             adapter_index: 0,
-            max_buffering_frames: 2.0,
+            max_buffering_frames: 0.0,
             buffering_history_weight: 0.90,
             force_software_decoder: false,
             mediacodec_extra_options: mediacodec_extra_options_default(),
