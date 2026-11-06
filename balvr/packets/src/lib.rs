@@ -274,8 +274,9 @@ pub enum ClientControlPacket {
     /// The panel with this id was deleted. Its source is no longer shown by it.
     DesktopClosePanel(u64),
     /// What the headset's panels need from each shown desktop or window: pixels along its long
-    /// side and the most frames per second. The PC encodes no larger and no faster than that. A
-    /// source left out has no limit. Sent when a need changes and again every second.
+    /// side, the most frames per second, and how it is seen. The PC encodes no larger and no
+    /// faster than that. A source left out has no limit and counts as looked at. Sent when a need
+    /// changes and again every second.
     DesktopDetail(Vec<DesktopSourceDetail>),
 }
 
@@ -288,6 +289,11 @@ pub struct DesktopSourceDetail {
     /// The fastest frame rate a panel showing it is limited to. `None` when a panel takes every
     /// frame.
     pub max_fps: Option<u16>,
+    /// Degrees from where the eyes look to the nearest of its panels, in steps of 5. 0 when the
+    /// eyes are on one.
+    pub gaze_deg: u8,
+    /// One of its panels is in the headset's view, or close enough to its edge to enter it soon.
+    pub in_view: bool,
 }
 
 /// Where a controller ray hits the desktop picture, and which mouse button the trigger applies.

@@ -92,11 +92,67 @@ pub struct StreamDemand {
     pub used_bps: Option<f64>,
     /// What the stream was given last time. `None` for a new stream.
     pub granted_bps: Option<u64>,
+    /// Scales the stream's weight by how near its panels are to the gaze, from `gaze_weight`.
+    pub gaze: f64,
+    /// The stream is not being encoded, so it takes no bitrate.
+    pub paused: bool,
+}
+
+/// How much of its weight a stream keeps when its nearest panel is `gaze_deg` from where the
+/// eyes look: half at `halving_deg`, a third at twice that, and so on.
+pub fn gaze_weight(gaze_deg: f32, halving_deg: f32) -> f64 {
+    1.0 / (1.0 + f64::from(gaze_deg.max(0.0)) / f64::from(halving_deg.max(1.0)))
+}
+
+/// How long a stream stays out of view before it pauses, and how long its gaze angle stays
+/// larger before the stream's bitrate follows. Coming into view and nearing the gaze count at
+/// once, so a glance or the edge of a turn does not move the bitrate back and forth.
+const SIGHT_HOLD: Duration = Duration::from_secs(1);
+
+/// How the headset sees a stream's panels, held so brief changes do not move its bitrate.
+pub struct StreamSight {
+    /// No panel of the stream is in view, and has not been for `SIGHT_HOLD`.
+    pub paused: bool,
+    out_since: Option<Instant>,
+    /// Degrees from the gaze to the stream's nearest panel, at least as near as reported in the
+    /// last `SIGHT_HOLD`.
+    pub gaze_deg: f32,
+    held_since: Instant,
+}
+
+impl StreamSight {
+    pub fn new(now: Instant) -> Self {
+        Self {
+            paused: false,
+            out_since: None,
+            gaze_deg: 0.0,
+            held_since: now,
+        }
+    }
+
+    /// Takes what the headset reports. `pause` allows pausing at all. True when `paused`
+    /// changed.
+    pub fn update(&mut self, in_view: bool, gaze_deg: f32, pause: bool, now: Instant) -> bool {
+        let paused = if in_view || !pause {
+            self.out_since = None;
+            false
+        } else {
+            now - *self.out_since.get_or_insert(now) >= SIGHT_HOLD
+        };
+        if gaze_deg <= self.gaze_deg || now - self.held_since >= SIGHT_HOLD {
+            self.gaze_deg = gaze_deg;
+            self.held_since = now;
+        }
+        let changed = paused != self.paused;
+        self.paused = paused;
+        changed
+    }
 }
 
 /// Splits `total_bps` into `out`, one entry per demand. Without `focus` the split follows pixel
 /// rate alone. With it, every picture first gets the minimum, and the rest goes by pixel rate
-/// times `falloff` to the power of how many shown sources were looked at more recently.
+/// times `falloff` to the power of how many shown sources were looked at more recently, times
+/// its gaze weight. A paused stream gets nothing and leaves its share to the others.
 /// `max_bps` is the most one stream's decoder takes. A picture that would get more holds that,
 /// and the others split what is left the same way, so the excess moves down the look order.
 pub fn split_bitrate(
@@ -110,11 +166,13 @@ pub fn split_bitrate(
     const FREE: u64 = u64::MAX;
 
     out.clear();
-    if demands.is_empty() {
+    let active = demands.iter().filter(|demand| !demand.paused).count();
+    if active == 0 {
+        out.resize(demands.len(), 0);
         return;
     }
     let total = total_bps as f64;
-    let count = demands.len() as f64;
+    let count = active as f64;
     let cap = max_bps
         .filter(|max| *max > 0)
         .map_or(f64::INFINITY, |max| max as f64);
@@ -127,7 +185,13 @@ pub fn split_bitrate(
 
     let rank = |index: usize| look_rank(demands, index);
     let weight = |index: usize| {
-        demands[index].pixel_rate.max(1.0) * falloff.powi(rank(index).min(i32::MAX as usize) as i32)
+        let demand = &demands[index];
+        if demand.paused {
+            return 0.0;
+        }
+        demand.pixel_rate.max(1.0)
+            * falloff.powi(rank(index).min(i32::MAX as usize) as i32)
+            * demand.gaze.clamp(1e-3, 1.0)
     };
     let weight_sum: f64 = (0..demands.len()).map(weight).sum();
     let share = |index: usize| (floor + (total - floor * count) * weight(index) / weight_sum).min(cap);
@@ -149,9 +213,16 @@ pub fn split_bitrate(
         (keep < share(index)).then_some(keep)
     };
 
-    // Lending pictures hold what they keep. The rest split what is left by weight; any that
-    // would pass the decoder limit hold the limit, and the others split again.
-    out.extend((0..demands.len()).map(|index| kept(index).map_or(FREE, |keep| keep as u64)));
+    // Paused pictures take nothing and lending ones hold what they keep. The rest split what is
+    // left by weight; any that would pass the decoder limit hold the limit, and the others split
+    // again.
+    out.extend((0..demands.len()).map(|index| {
+        if demands[index].paused {
+            0
+        } else {
+            kept(index).map_or(FREE, |keep| keep as u64)
+        }
+    }));
     loop {
         let (mut settled, mut free_count, mut free_weight) = (0.0, 0.0, 0.0);
         for (index, &bps) in out.iter().enumerate() {
@@ -304,6 +375,8 @@ mod tests {
             min_bitrate_mbps,
             lend_unused,
             background_fps: 30.0,
+            pause_out_of_view: true,
+            gaze_halving_deg: 20.0,
         }
     }
 
@@ -313,7 +386,72 @@ mod tests {
             look,
             used_bps: None,
             granted_bps: None,
+            gaze: 1.0,
+            paused: false,
         }
+    }
+
+    #[test]
+    fn a_stream_pauses_only_after_staying_out_of_view_and_resumes_at_once() {
+        let start = Instant::now();
+        let mut sight = StreamSight::new(start);
+        assert!(!sight.update(false, 90.0, true, start));
+        assert!(!sight.update(false, 90.0, true, start + SIGHT_HOLD / 2));
+        assert!(sight.update(false, 90.0, true, start + SIGHT_HOLD));
+        assert!(sight.paused);
+        // Back in view, even for a moment, it runs again.
+        assert!(sight.update(true, 60.0, true, start + SIGHT_HOLD * 2));
+        assert!(!sight.paused);
+        // Never paused when pausing is off.
+        let mut kept = StreamSight::new(start);
+        assert!(!kept.update(false, 90.0, false, start + SIGHT_HOLD * 3));
+        assert!(!kept.paused);
+    }
+
+    #[test]
+    fn the_gaze_angle_follows_a_nearer_gaze_at_once_and_a_farther_one_after_a_hold() {
+        let start = Instant::now();
+        let mut sight = StreamSight::new(start);
+        sight.update(true, 40.0, true, start + SIGHT_HOLD);
+        assert_eq!(sight.gaze_deg, 40.0);
+        sight.update(true, 10.0, true, start + SIGHT_HOLD * 2);
+        assert_eq!(sight.gaze_deg, 10.0);
+        // A glance away keeps the nearer angle until it lasts.
+        let away = start + SIGHT_HOLD * 2;
+        sight.update(true, 50.0, true, away + SIGHT_HOLD / 2);
+        assert_eq!(sight.gaze_deg, 10.0);
+        sight.update(true, 50.0, true, away + SIGHT_HOLD);
+        assert_eq!(sight.gaze_deg, 50.0);
+    }
+
+    #[test]
+    fn a_paused_stream_takes_nothing_and_leaves_its_share() {
+        let config = focus(1.0, 10, false);
+        let paused = StreamDemand {
+            paused: true,
+            ..demand(1.0, 0)
+        };
+        // Without the paused one's floor, the two visible ones split the whole budget.
+        let shares = split(100 * MBPS, &[demand(1.0, 1), paused, demand(1.0, 2)], Some(&config));
+        assert_eq!(shares[1], 0);
+        assert_eq!(shares[0] + shares[2], 100 * MBPS);
+        assert_eq!(shares[0], shares[2]);
+        // Nothing to give when every stream is paused.
+        assert_eq!(split(100 * MBPS, &[paused, paused], Some(&config)), vec![0, 0]);
+    }
+
+    #[test]
+    fn a_stream_far_from_the_gaze_gets_less_per_pixel() {
+        let config = focus(1.0, 0, false);
+        assert!((gaze_weight(20.0, 20.0) - 0.5).abs() < 1e-9);
+        assert!((gaze_weight(40.0, 20.0) - 1.0 / 3.0).abs() < 1e-9);
+        let beside = StreamDemand {
+            gaze: gaze_weight(20.0, 20.0),
+            ..demand(1.0, 0)
+        };
+        // Same picture size and look order: the stream 20° away gets half the looked-at one's.
+        let shares = split(90 * MBPS, &[demand(1.0, 0), beside], Some(&config));
+        assert_eq!(shares, vec![60 * MBPS, 30 * MBPS]);
     }
 
     fn split(

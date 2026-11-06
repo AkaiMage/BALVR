@@ -14,7 +14,7 @@ use balvr_client_core::{
     video_decoder::{self, VideoDecoderConfig, VideoDecoderSink, VideoDecoderSource},
 };
 use balvr_common::{
-    Pose, RelaxedAtomic, ViewParams,
+    Fov, Pose, RelaxedAtomic, ViewParams,
     anyhow::{Result, anyhow},
     error,
     glam::{UVec2, Vec3},
@@ -819,7 +819,17 @@ impl DesktopStreamContext {
         } else {
             vec![crate::default_view(), crate::default_view()]
         };
-
+        if flags.contains(xr::ViewStateFlags::ORIENTATION_VALID) {
+            // Both eyes' fields together, about the head.
+            let [left, right] = [0, 1].map(|eye| crate::from_xr_fov(views[eye].fov));
+            let fov = Fov {
+                left: left.left.min(right.left),
+                right: left.right.max(right.right),
+                up: left.up.max(right.up),
+                down: left.down.min(right.down),
+            };
+            self.panel.lock().set_view_fov(fov);
+        }
 
         let (pictures, menu, pointers, labels, menu_frame, gaze) = {
             let panel = self.panel.lock();
@@ -1258,7 +1268,8 @@ fn desktop_input_loop(
     let mut sent_look: Option<(Option<StreamSourceId>, Instant)> = None;
     let mut detail = DetailSteps::default();
     let mut sent_detail: Option<Instant> = None;
-    let mut sent_limits: Vec<(StreamSourceId, u16)> = Vec::new();
+    // What was last sent of each source besides its long side: frame limit, gaze step, in view.
+    let mut sent_sight: Vec<(StreamSourceId, Option<u16>, u8, bool)> = Vec::new();
     let mut deadline = Instant::now();
     while running.value() {
         let frame_interval =
@@ -1372,26 +1383,48 @@ fn desktop_input_loop(
             if changed {
                 info!("Desktop panels need long sides {:?}", detail.list());
             }
-            let limits: Vec<(StreamSourceId, u16)> = needs
+            let sight: Vec<(StreamSourceId, Option<u16>, u8, bool)> = needs
                 .iter()
-                .filter_map(|need| Some((need.source, need.max_fps?)))
+                .map(|need| {
+                    (need.source, need.max_fps, gaze_step(need.gaze_angle), need.in_view)
+                })
                 .collect();
-            if limits != sent_limits {
-                info!("Desktop panels limit frame rates {limits:?}");
-                sent_limits = limits;
+            if sight != sent_sight {
+                let limits = |sight: &[(StreamSourceId, Option<u16>, u8, bool)]| {
+                    sight
+                        .iter()
+                        .filter_map(|&(source, max_fps, ..)| Some((source, max_fps?)))
+                        .collect::<Vec<_>>()
+                };
+                let hidden = |sight: &[(StreamSourceId, Option<u16>, u8, bool)]| {
+                    sight
+                        .iter()
+                        .filter(|&&(.., in_view)| !in_view)
+                        .map(|&(source, ..)| source)
+                        .collect::<Vec<_>>()
+                };
+                if limits(&sight) != limits(&sent_sight) {
+                    info!("Desktop panels limit frame rates {:?}", limits(&sight));
+                }
+                if hidden(&sight) != hidden(&sent_sight) {
+                    info!("Desktop sources out of view {:?}", hidden(&sight));
+                }
+                sent_sight = sight;
                 changed = true;
             }
             if changed || sent_detail.is_some_and(|at| at.elapsed() >= LOOK_RESEND) {
                 let details = detail
                     .list()
                     .into_iter()
-                    .map(|(source, long_side)| DesktopSourceDetail {
-                        source,
-                        long_side,
-                        max_fps: needs
-                            .iter()
-                            .find(|need| need.source == source)
-                            .and_then(|need| need.max_fps),
+                    .filter_map(|(source, long_side)| {
+                        let need = needs.iter().find(|need| need.source == source)?;
+                        Some(DesktopSourceDetail {
+                            source,
+                            long_side,
+                            max_fps: need.max_fps,
+                            gaze_deg: gaze_step(need.gaze_angle),
+                            in_view: need.in_view,
+                        })
                     })
                     .collect();
                 core_ctx.send_desktop_detail(details);
@@ -1402,6 +1435,12 @@ fn desktop_input_loop(
         deadline += frame_interval / 3;
         thread::sleep(deadline.saturating_duration_since(Instant::now()));
     }
+}
+
+/// `angle`, in radians, as whole degrees in steps of 5, so the gaze's small movements do not
+/// change what is sent.
+fn gaze_step(angle: f32) -> u8 {
+    ((angle.to_degrees() / 5.0).round() * 5.0).clamp(0.0, 180.0) as u8
 }
 
 #[cfg(test)]

@@ -2474,6 +2474,21 @@ pub struct DesktopFocusBitrateConfig {
     #[schema(flag = "real-time")]
     #[schema(gui(slider(min = 5.0, max = 120.0, step = 5.0)), suffix = " fps")]
     pub background_fps: f32,
+
+    #[schema(strings(
+        display_name = "Pause out of view",
+        help = "A source with no panel in the headset's view is not encoded and takes no bitrate. It is encoded again as one of its panels comes within 20° of the view's edge, so it is up to date when it comes into sight."
+    ))]
+    #[schema(flag = "real-time")]
+    pub pause_out_of_view: bool,
+
+    #[schema(strings(
+        display_name = "Gaze falloff",
+        help = "A source whose nearest panel is this far from where the eyes look gets half the bitrate per pixel, on top of the look order. Twice as far gets a third, and so on. The head direction stands in without eye tracking."
+    ))]
+    #[schema(flag = "real-time")]
+    #[schema(gui(slider(min = 5.0, max = 90.0, step = 5.0)), suffix = "°")]
+    pub gaze_halving_deg: f32,
 }
 
 /// Picture, codec, and decoder choices for the desktop streams.
@@ -3413,6 +3428,8 @@ pub fn desktop_settings_default() -> DesktopSettingsDefault {
                     min_bitrate_mbps: 10,
                     lend_unused: true,
                     background_fps: 30.,
+                    pause_out_of_view: true,
+                    gaze_halving_deg: 20.,
                 },
             },
             encoder_config: encoder_config_default(),

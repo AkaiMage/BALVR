@@ -3,7 +3,7 @@
 //! encoded into numbered desktop video streams, laid out by `DesktopSettings.picture.layout`.
 
 use crate::{
-    desktop_bitrate::{self, Attention, StreamBytes, StreamDemand, UsageMeter},
+    desktop_bitrate::{self, Attention, StreamBytes, StreamDemand, StreamSight, UsageMeter},
     encoder_ffi::{self, DesktopEncoder, DesktopRegion},
     settings_bridge::{self, DesktopPicture},
 };
@@ -161,6 +161,22 @@ impl LiveSources {
             let limit = self.detail.get(source)?.max_fps?;
             Some(fastest.max(f32::from(limit)))
         })
+    }
+
+    /// Whether a panel of one of `info`'s sources is in the headset's view, and the fewest
+    /// degrees from the gaze to one of them. A source the headset has not described counts as in
+    /// view and looked at.
+    fn stream_sight(&self, info: &DesktopStreamInfo) -> (bool, f32) {
+        info.regions
+            .iter()
+            .map(|(source, _)| {
+                self.detail
+                    .get(source)
+                    .map_or((true, 0.0), |detail| (detail.in_view, f32::from(detail.gaze_deg)))
+            })
+            .fold((info.regions.is_empty(), f32::MAX), |(seen, nearest), (in_view, gaze)| {
+                (seen || in_view, nearest.min(gaze))
+            })
     }
 
     /// Each source a panel shows, once, in panel order. Before any panel picked a source this
@@ -616,6 +632,8 @@ struct LiveStream {
     focused: bool,
     /// When this stream last handed a picture to its encoder.
     last_encoded: Option<Instant>,
+    /// How the headset sees the stream's panels. A paused stream is not encoded.
+    sight: StreamSight,
 }
 
 /// Owns the capture device and every stream's encoder, so all D3D11 work stays on this thread.
@@ -735,6 +753,30 @@ fn capture_loop(
             usage.forget(bytes, Instant::now());
         }
 
+        // A stream whose panels left the view stops encoding; one coming back is due at once,
+        // and its first encode brings it up to date.
+        let now = Instant::now();
+        let pause = focus.is_some_and(|focus| focus.pause_out_of_view);
+        let mut sight_changed = false;
+        {
+            let sources = sources.lock();
+            for stream in &mut streams {
+                let (in_view, gaze_deg) = sources.stream_sight(&stream.plan.info);
+                if !stream.sight.update(in_view, gaze_deg, pause, now) {
+                    continue;
+                }
+                sight_changed = true;
+                let number = stream.plan.info.stream;
+                if stream.sight.paused {
+                    stream.focused = false;
+                    info!("Desktop stream {number} paused: none of its panels is in view");
+                } else {
+                    stream.next_due = now;
+                    info!("Desktop stream {number} resumed: a panel is coming into view");
+                }
+            }
+        }
+
         let total_bps = context.desktop_bitrate_bps();
         let now = Instant::now();
         let tick = now >= next_rebalance;
@@ -743,7 +785,7 @@ fn capture_loop(
             focus = balvr_server_core::desktop_focus_bitrate();
             next_rebalance = now + REBALANCE_INTERVAL;
         }
-        if total_bps > 0 && (tick || look_moved || plan_changed || idr) {
+        if total_bps > 0 && (tick || look_moved || plan_changed || idr || sight_changed) {
             {
                 let sources = sources.lock();
                 demands.clear();
@@ -766,6 +808,13 @@ fn capture_loop(
                             .unwrap_or(usize::MAX),
                         used_bps: usage.used_bps(info.stream),
                         granted_bps: stream.granted_bps,
+                        gaze: focus.map_or(1.0, |focus| {
+                            desktop_bitrate::gaze_weight(
+                                stream.sight.gaze_deg,
+                                focus.gaze_halving_deg,
+                            )
+                        }),
+                        paused: stream.sight.paused,
                     }
                 }));
             }
@@ -787,7 +836,8 @@ fn capture_loop(
             for (index, stream) in streams.iter_mut().enumerate() {
                 let bitrate_bps = shares[index];
                 let background = desktop_bitrate::look_rank(&demands, index) > 0;
-                stream.focused = focus.is_some() && !background && leaders == 1;
+                stream.focused =
+                    focus.is_some() && !background && leaders == 1 && !stream.sight.paused;
                 stream.frame_cap = match &focus {
                     Some(focus) if background => {
                         focus.background_fps.clamp(1.0, rates[index].max(1.0))
@@ -806,17 +856,21 @@ fn capture_loop(
                 let fps_moved = stream
                     .granted_fps
                     .is_none_or(|granted| (fps - granted).abs() >= granted * RATE_STEP as f32);
-                if !bitrate_moved && !fps_moved {
+                // A paused stream encodes nothing; it gets its share when it resumes.
+                if stream.sight.paused || (!bitrate_moved && !fps_moved) {
                     continue;
                 }
                 stream.granted_bps = Some(bitrate_bps);
                 stream.granted_fps = Some(fps);
                 encoder_ffi::set_desktop_stream_rate(stream.plan.info.stream, bitrate_bps, fps);
             }
-            if look_moved && streams.len() > 1 {
+            if (look_moved || sight_changed) && streams.len() > 1 {
                 let split: Vec<String> = streams
                     .iter()
                     .map(|stream| {
+                        if stream.sight.paused {
+                            return format!("{} paused", stream.plan.info.stream);
+                        }
                         format!(
                             "{} {} Mbps / {} fps",
                             stream.plan.info.stream,
@@ -825,16 +879,20 @@ fn capture_loop(
                         )
                     })
                     .collect();
-                info!("Desktop bitrate follows the look: {}", split.join(", "));
+                info!("Desktop bitrate follows the look and view: {}", split.join(", "));
             }
         }
 
         let now = Instant::now();
-        let focused = streams.iter().position(|stream| stream.focused);
+        let focused = streams
+            .iter()
+            .position(|stream| stream.focused && !stream.sight.paused);
         match focused {
             None => {
                 due.clear();
-                due.extend((0..streams.len()).filter(|&index| streams[index].next_due <= now));
+                due.extend((0..streams.len()).filter(|&index| {
+                    streams[index].next_due <= now && !streams[index].sight.paused
+                }));
                 if !due.is_empty() {
                     encode_streams(
                         &mut streams,
@@ -871,7 +929,11 @@ fn capture_loop(
                 loop {
                     let now = Instant::now();
                     let Some(next) = (0..streams.len())
-                        .filter(|&index| index != focused && streams[index].next_due <= now)
+                        .filter(|&index| {
+                            index != focused
+                                && streams[index].next_due <= now
+                                && !streams[index].sight.paused
+                        })
                         .min_by_key(|&index| streams[index].next_due)
                     else {
                         break;
@@ -906,7 +968,8 @@ fn capture_loop(
             .iter()
             .enumerate()
             .filter(|(index, stream)| {
-                focused.is_none_or(|focused| *index == focused) || stream.next_due > now
+                !stream.sight.paused
+                    && (focused.is_none_or(|focused| *index == focused) || stream.next_due > now)
             })
             .map(|(_, stream)| stream.next_due)
             .min()
@@ -1025,6 +1088,7 @@ fn apply_plan(streams: &mut Vec<LiveStream>, plan: &[PlannedStream], config: &En
                 frame_cap: planned.fps,
                 focused: false,
                 last_encoded: None,
+                sight: StreamSight::new(Instant::now()),
             }),
             None => error!(
                 "Desktop stream {} ({}x{}) has no encoder",
@@ -1748,6 +1812,8 @@ mod tests {
             source,
             long_side: 1920,
             max_fps,
+            gaze_deg: 0,
+            in_view: true,
         };
         let stream = |sources: &[StreamSourceId]| DesktopStreamInfo {
             stream: 0,

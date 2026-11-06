@@ -22,7 +22,7 @@
 //! chooses that picture from the desktops and the open windows.
 
 use balvr_common::{
-    Pose,
+    Fov, Pose,
     glam::{Mat3, Quat, Vec2, Vec3},
     info,
 };
@@ -280,6 +280,8 @@ pub struct DesktopPanel {
     head: Pose,
     /// Combined eye gaze in stage space. This chooses the panel the menu opens on.
     gaze: Option<Pose>,
+    /// The eyes' combined field of view, about the head. `None` until the first frame is drawn.
+    view_fov: Option<Fov>,
     /// Which picture the menu is covering. `None` when it is closed.
     menu_panel: Option<u64>,
     /// Control under a ray, while the menu is open.
@@ -344,6 +346,12 @@ pub struct SourceNeed {
     pub span: f32,
     /// Most frames per second a panel showing it asks for. `None` when one takes every frame.
     pub max_fps: Option<u16>,
+    /// Least angle, in radians, from where the eyes look to one of its panels. 0 when the eyes
+    /// are on one.
+    pub gaze_angle: f32,
+    /// One of its panels is within the view, widened by `VIEW_MARGIN_DEG`. True before the
+    /// view is known.
+    pub in_view: bool,
 }
 
 /// The open menu's panel rectangle, and how tall one button row is.
@@ -442,6 +450,7 @@ impl DesktopPanel {
                 position: Vec3::ZERO,
             },
             gaze: None,
+            view_fov: None,
             menu_panel: None,
             hovered_button: None,
             hovered_source: None,
@@ -667,6 +676,11 @@ impl DesktopPanel {
         }
     }
 
+    /// The eyes' combined field of view, about the head pose `update` gets.
+    pub fn set_view_fov(&mut self, fov: Fov) {
+        self.view_fov = Some(fov);
+    }
+
     /// The capture button. An open menu closes. Otherwise the menu opens on the picture the
     /// eyes are looking at. With every panel deleted, it places a new one in front of the head.
     pub fn toggle_menu(&mut self) {
@@ -704,6 +718,7 @@ impl DesktopPanel {
         if !self.placed {
             return needs;
         }
+        let gaze = self.gaze.unwrap_or(self.head);
         let first = (!self.emptied)
             .then_some((self.source, self.pose, self.width, self.height, self.look.frame_limit));
         let copies = self.copies.iter().map(|copy| {
@@ -711,13 +726,25 @@ impl DesktopPanel {
         });
         for (source, pose, width, height, frame_limit) in first.into_iter().chain(copies) {
             let span = long_edge_span(self.head.position, pose, width, height);
+            let gaze_angle = gaze_angle(gaze, pose, width, height);
+            let in_view = self
+                .view_fov
+                .is_none_or(|fov| in_view(self.head, fov, pose, width, height));
             match needs.iter_mut().find(|need| need.source == source) {
                 Some(need) => {
                     need.span = need.span.max(span);
                     // The fastest panel sets the rate. One without a limit lifts it.
                     need.max_fps = need.max_fps.zip(frame_limit).map(|(a, b)| a.max(b));
+                    need.gaze_angle = need.gaze_angle.min(gaze_angle);
+                    need.in_view |= in_view;
                 }
-                None => needs.push(SourceNeed { source, span, max_fps: frame_limit }),
+                None => needs.push(SourceNeed {
+                    source,
+                    span,
+                    max_fps: frame_limit,
+                    gaze_angle,
+                    in_view,
+                }),
             }
         }
         needs
@@ -2187,6 +2214,65 @@ fn long_edge_span(eye: Vec3, pose: Pose, width: f32, height: f32) -> f32 {
     to_start.angle_between(to_end)
 }
 
+/// Angle in radians from `gaze`'s direction to the nearest point of a panel, 0 when the gaze ray
+/// passes through it. The nearest point is taken where the ray meets the panel's plane, or where
+/// it passes at the panel's distance when it misses the plane, held inside the panel.
+fn gaze_angle(gaze: Pose, pose: Pose, width: f32, height: f32) -> f32 {
+    let direction = gaze.orientation * Vec3::NEG_Z;
+    let normal = pose.orientation * Vec3::Z;
+    let to_center = pose.position - gaze.position;
+    let across = direction.dot(normal);
+    let along = if across.abs() > 1e-4 {
+        to_center.dot(normal) / across
+    } else {
+        -1.0
+    };
+    let target = if along > 0.0 {
+        gaze.position + direction * along
+    } else {
+        gaze.position + direction * to_center.length()
+    };
+    let local = pose.orientation.inverse() * (target - pose.position);
+    let held = Vec3::new(
+        local.x.clamp(-width * 0.5, width * 0.5),
+        local.y.clamp(-height * 0.5, height * 0.5),
+        0.0,
+    );
+    let nearest = pose.position + pose.orientation * held - gaze.position;
+    if nearest.length_squared() < 1e-8 {
+        return 0.0;
+    }
+    direction.angle_between(nearest)
+}
+
+/// How far beyond the view's edges a panel still counts as in view, so its stream is running
+/// again before a turning head brings it into sight.
+const VIEW_MARGIN_DEG: f32 = 20.0;
+
+/// Whether a panel is inside `fov` about `head`, widened by `VIEW_MARGIN_DEG`. A panel counts as
+/// out only when all four corners are beyond the same edge, so this never misses a visible one.
+fn in_view(head: Pose, fov: Fov, pose: Pose, width: f32, height: f32) -> bool {
+    let margin = VIEW_MARGIN_DEG.to_radians();
+    let to_head = head.orientation.inverse();
+    let right = pose.orientation * Vec3::X * (width * 0.5);
+    let up = pose.orientation * Vec3::Y * (height * 0.5);
+    let corners = [right + up, right - up, -right + up, -right - up]
+        .map(|corner| to_head * (pose.position + corner - head.position));
+    // Each edge's plane through the eye, with its normal pointing into the view. The head looks
+    // along -Z, x right and y up.
+    let (left, right_edge) = (fov.left - margin, fov.right + margin);
+    let (down, up_edge) = (fov.down - margin, fov.up + margin);
+    let inward = [
+        Vec3::new(left.cos(), 0.0, left.sin()),
+        Vec3::new(-right_edge.cos(), 0.0, -right_edge.sin()),
+        Vec3::new(0.0, down.cos(), down.sin()),
+        Vec3::new(0.0, -up_edge.cos(), -up_edge.sin()),
+    ];
+    inward
+        .iter()
+        .all(|normal| corners.iter().any(|corner| normal.dot(*corner) >= 0.0))
+}
+
 /// Where both hands put the picture and how big, or `None` when they are too close together.
 fn two_hand_target(
     left: Vec3,
@@ -2851,6 +2937,52 @@ mod tests {
         assert_eq!(panel.raycast(center).unwrap().panel, copy.id);
         let rim = panel.pose.position + panel.pose.orientation * Vec3::X * panel.width * 0.48;
         assert_eq!(panel.raycast(aim_through(head, rim)).unwrap().panel, PANEL_ID);
+    }
+
+    /// A 1 m wide panel 2 m from the origin, `yaw_deg` to the left of straight ahead, facing it.
+    fn panel_at_yaw(yaw_deg: f32) -> Pose {
+        let orientation = Quat::from_rotation_y(yaw_deg.to_radians());
+        Pose {
+            orientation,
+            position: orientation * Vec3::NEG_Z * 2.0,
+        }
+    }
+
+    #[test]
+    fn a_panel_stays_in_view_until_it_is_past_the_margin() {
+        let head = Pose::IDENTITY;
+        let fov = Fov {
+            left: -50f32.to_radians(),
+            right: 50f32.to_radians(),
+            up: 45f32.to_radians(),
+            down: -45f32.to_radians(),
+        };
+        let seen = |yaw_deg: f32| in_view(head, fov, panel_at_yaw(yaw_deg), 1.0, 0.6);
+        assert!(seen(0.0));
+        // Its center past the view's edge, but within the margin.
+        assert!(seen(65.0));
+        assert!(seen(-65.0));
+        // Its near edge, about 14° from its center, past the margin too.
+        assert!(!seen(90.0));
+        assert!(!seen(-90.0));
+        assert!(!seen(180.0));
+    }
+
+    #[test]
+    fn the_gaze_angle_is_to_the_nearest_point_of_the_panel() {
+        let panel = panel_at_yaw(0.0);
+        let gaze_at = |yaw_deg: f32| Pose {
+            orientation: Quat::from_rotation_y(yaw_deg.to_radians()),
+            position: Vec3::ZERO,
+        };
+        assert_eq!(gaze_angle(gaze_at(10.0), panel, 1.0, 0.6), 0.0);
+        // 30° to the side, minus the half panel's 14° from its center.
+        let beside = gaze_angle(gaze_at(30.0), panel, 1.0, 0.6).to_degrees();
+        let edge = (0.5f32 / 2.0).atan().to_degrees();
+        assert!((beside - (30.0 - edge)).abs() < 0.5, "{beside}");
+        // Looking away from it, it is as far from the gaze as a panel gets.
+        let behind = gaze_angle(gaze_at(180.0), panel, 1.0, 0.6).to_degrees();
+        assert!(behind > 160.0, "{behind}");
     }
 
     #[test]
