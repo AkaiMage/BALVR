@@ -78,6 +78,10 @@ pub enum ClientCoreEvent {
         codec: CodecType,
         config_nal: Vec<u8>,
     },
+    /// Show this source on a new panel: a video just opened on the PC.
+    DesktopShowSource(balvr_packets::DesktopShowSource),
+    /// Playback of every open video, for their panels' controls.
+    DesktopPlayerStates(Vec<balvr_packets::DesktopPlayerState>),
 }
 
 // Note: this struct may change without breaking network protocol changes
@@ -298,6 +302,14 @@ impl ClientCoreContext {
             sender
                 .send(&ClientControlPacket::DesktopClosePanel(panel))
                 .ok();
+        }
+    }
+
+    pub fn send_desktop_player(&self, control: balvr_packets::DesktopPlayerControl) {
+        dbg_client_core!("send_desktop_player");
+
+        if let Some(sender) = &mut *self.connection_context.control_sender.lock() {
+            sender.send(&ClientControlPacket::DesktopPlayer(control)).ok();
         }
     }
 

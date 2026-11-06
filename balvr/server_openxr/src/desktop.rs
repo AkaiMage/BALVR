@@ -5,20 +5,22 @@
 use crate::{
     desktop_bitrate::{self, Attention, StreamBytes, StreamDemand, StreamSight, UsageMeter},
     desktop_foveation::{region_move, view_focus, views_foveation},
+    desktop_video::stereo_layout,
     encoder_ffi::{self, DesktopEncoder, DesktopRegion},
     settings_bridge::{self, DesktopPicture},
 };
-use balvr_common::{error, info, parking_lot::Mutex};
+use balvr_common::{error, info, parking_lot::Mutex, warn};
 use balvr_filesystem as afs;
 use balvr_packets::{
-    DesktopGaze, DesktopSourceDetail, DesktopSourceInfo, DesktopStreamInfo, DesktopStreams,
-    StreamSourceId,
+    DesktopGaze, DesktopPlayerCommand, DesktopPlayerState, DesktopShowSource,
+    DesktopSourceDetail, DesktopSourceInfo, DesktopStreamInfo, DesktopStreams, StreamSourceId,
 };
 use balvr_server_core::{DesktopServerConfig, ServerCoreContext, ServerCoreEvent, StreamerKind};
 use balvr_session::{AppSettings, CodecType, DesktopSettings, DesktopStreamLayout};
 use std::{
     collections::{BTreeMap, HashMap},
     mem,
+    path::PathBuf,
     sync::{
         Arc, LazyLock, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -56,6 +58,9 @@ use windows::{
 /// How often the list of desktops and windows is read again.
 const CATALOG_INTERVAL: Duration = Duration::from_millis(500);
 
+/// How often the headset hears where every open video's playback is, while one is open.
+const PLAYER_STATE_INTERVAL: Duration = Duration::from_millis(250);
+
 /// Longest the capture thread sleeps, so it notices a stop or a first panel soon.
 const IDLE_WAIT: Duration = Duration::from_millis(50);
 
@@ -70,9 +75,19 @@ const REBALANCE_INTERVAL: Duration = Duration::from_millis(250);
 /// A stream's encoder is given a new bitrate only when its share moved by this fraction.
 const RATE_STEP: f64 = 0.25;
 
-/// A background stream that has waited this long past its frame is encoded even when it does not
-/// fit before the looked-at stream's next frame, so no panel freezes.
-const BACKGROUND_STARVE: Duration = Duration::from_millis(250);
+/// Whether a due background stream is encoded now.
+///
+/// It encodes when its recent encodes fit in the gap before the looked-at stream's next frame.
+/// A picture that never fits, such as a video whose every frame changes, still encodes once it
+/// has waited its own frame period, so it runs at its cap instead of a freeze floor.
+fn background_encode_now(
+    gap: Duration,
+    cost: Duration,
+    overdue: Duration,
+    period: Duration,
+) -> bool {
+    gap >= cost || overdue >= period
+}
 
 /// Capture timestamps count from here, so every picture's timestamp is later than the last.
 static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
@@ -109,7 +124,21 @@ impl encoder_ffi::DesktopSink for DesktopVideo {
     }
 }
 
-/// Desktops and windows the headset can show, plus which panel is showing which one.
+/// A video file the streamer plays, shown like a window.
+struct OpenVideo {
+    /// The player's id, `StreamSourceId::Video`'s too.
+    id: u32,
+    path: PathBuf,
+    /// The file name, the source's name in the catalog.
+    name: String,
+    /// Native picture size, 0 x 0 until the player knows it. Only a sized video is a source.
+    width: u32,
+    height: u32,
+    /// The headset was told to open a panel for it. Told once, whichever headset gets it.
+    announced: bool,
+}
+
+/// Desktops, windows, and videos the headset can show, plus which panel is showing which one.
 #[derive(Default)]
 struct LiveSources {
     selected: BTreeMap<u64, StreamSourceId>,
@@ -119,6 +148,9 @@ struct LiveSources {
     windows: Vec<DesktopSourceInfo>,
     /// Shown windows kept in `windows` although the last refresh did not list them.
     held_windows: Vec<StreamSourceId>,
+    /// Open videos, in the order they were opened. Kept across catalog refreshes and headset
+    /// connections until closed.
+    videos: Vec<OpenVideo>,
     attention: Attention,
     /// What the headset's panels need from each source: pixels along its long side and the most
     /// frames per second.
@@ -129,7 +161,8 @@ struct LiveSources {
 
 impl LiveSources {
     fn catalog(&self) -> Vec<DesktopSourceInfo> {
-        let mut sources = Vec::with_capacity(self.monitors.len() + self.windows.len());
+        let mut sources =
+            Vec::with_capacity(self.monitors.len() + self.windows.len() + self.videos.len());
         for (index, (id, _, width, height)) in self.monitors.iter().enumerate() {
             let name = if self.monitors.len() == 1 {
                 "Desktop".to_string()
@@ -144,6 +177,14 @@ impl LiveSources {
             });
         }
         sources.extend(self.windows.iter().cloned());
+        sources.extend(self.videos.iter().filter(|video| video.width > 0).map(|video| {
+            DesktopSourceInfo {
+                id: StreamSourceId::Video(video.id),
+                name: video.name.clone(),
+                width: video.width,
+                height: video.height,
+            }
+        }));
         sources
     }
 
@@ -159,7 +200,21 @@ impl LiveSources {
                 .iter()
                 .find(|window| window.id == id)
                 .map(|window| (window.width, window.height)),
+            StreamSourceId::Video(video) => self
+                .videos
+                .iter()
+                .find(|open| open.id == video && open.width > 0)
+                .map(|open| (open.width, open.height)),
         }
+    }
+
+    /// Drops the video `id` and the panels' choices of it, as a closed window's. The player
+    /// itself is closed by the caller, outside this lock.
+    fn forget_video(&mut self, id: u32) -> Option<OpenVideo> {
+        let index = self.videos.iter().position(|video| video.id == id)?;
+        let source = StreamSourceId::Video(id);
+        self.selected.retain(|_, selected| *selected != source);
+        Some(self.videos.remove(index))
     }
 
     /// Most frames per second the headset's panels take from a stream of `info`'s sources: the
@@ -536,13 +591,19 @@ pub fn run() {
     let mut wheel = Wheel::default();
     let sources = Arc::new(Mutex::new(LiveSources::default()));
     let mut capture: Option<Capture> = None;
+    let mut next_player_report = Instant::now();
 
     loop {
         let event = match events.recv_timeout(Duration::from_millis(50)) {
             Ok(event) => event,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                report_players(&context, &sources, &mut next_player_report, false);
+                continue;
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         };
+        // A player command or a new video is reported at once, not at the next interval.
+        let mut players_changed = false;
         match event {
             ServerCoreEvent::DesktopClientConnected(server) => {
                 info!(
@@ -604,17 +665,29 @@ pub fn run() {
                 if pointer.pressed {
                     sources.attention.touch(pointer.source);
                 }
-                mouse.apply(&sources, pointer)
+                // A video panel's pointer drives its own controls on the headset, never the
+                // PC's mouse. Only a drag begun on another panel ends.
+                if matches!(pointer.source, StreamSourceId::Video(_)) {
+                    mouse.release(&sources);
+                } else {
+                    mouse.apply(&sources, pointer)
+                }
             }
             ServerCoreEvent::DesktopScroll(scroll) => {
                 let mut sources = sources.lock();
                 sources.attention.touch(scroll.source);
-                wheel.apply(&sources, &mut mouse, scroll)
+                if !matches!(scroll.source, StreamSourceId::Video(_)) {
+                    wheel.apply(&sources, &mut mouse, scroll)
+                }
             }
             ServerCoreEvent::DesktopLook(source) => {
                 sources.lock().attention.look(source, Instant::now());
             }
-            ServerCoreEvent::DesktopCursor(cursor) => mouse.track(&sources.lock(), cursor),
+            ServerCoreEvent::DesktopCursor(cursor) => {
+                if !matches!(cursor.source, StreamSourceId::Video(_)) {
+                    mouse.track(&sources.lock(), cursor)
+                }
+            }
             ServerCoreEvent::DesktopSelect(select) => {
                 let changed = {
                     let mut sources = sources.lock();
@@ -641,6 +714,35 @@ pub fn run() {
             ServerCoreEvent::DesktopGaze(gaze) => {
                 sources.lock().gaze = gaze;
             }
+            ServerCoreEvent::DesktopOpenVideo(path) => {
+                let adapter_index = balvr_server_core::desktop_settings().picture.adapter_index;
+                match encoder_ffi::open_desktop_video(&path, adapter_index) {
+                    Some(id) => {
+                        info!("Desktop video {id} opened: {}", path.display());
+                        let name = path.file_name().map_or_else(
+                            || path.to_string_lossy().into_owned(),
+                            |name| name.to_string_lossy().into_owned(),
+                        );
+                        // Listed and shown once the player knows its size.
+                        sources.lock().videos.push(OpenVideo {
+                            id,
+                            path,
+                            name,
+                            width: 0,
+                            height: 0,
+                            announced: false,
+                        });
+                        players_changed = true;
+                    }
+                    None => warn!("Desktop video could not be opened: {}", path.display()),
+                }
+            }
+            ServerCoreEvent::DesktopPlayer(control) => {
+                if let StreamSourceId::Video(id) = control.source {
+                    control_video(&sources, id, control.command);
+                    players_changed = true;
+                }
+            }
             ServerCoreEvent::ShutdownPending => {
                 mouse.release(&sources.lock());
                 break;
@@ -650,13 +752,133 @@ pub fn run() {
             ServerCoreEvent::RestartPending => {}
             _ => {}
         }
+        report_players(&context, &sources, &mut next_player_report, players_changed);
     }
 
     if let Some(capture) = capture.take() {
         capture.stop();
     }
+    // The device outlives a capture while a video is open on it, so with the videos closed it
+    // is dropped here.
+    let videos = mem::take(&mut sources.lock().videos);
+    for video in videos {
+        encoder_ffi::close_desktop_video(video.id);
+    }
+    encoder_ffi::shutdown_desktop();
     encoder_ffi::set_desktop_sink(None);
     info!("Desktop streamer stopped");
+}
+
+/// Runs a headset's command on the open video `id`. Close also drops it from the sources.
+fn control_video(sources: &Mutex<LiveSources>, id: u32, command: DesktopPlayerCommand) {
+    // The player is called outside the lock, so the capture thread is not held up by it.
+    if command == DesktopPlayerCommand::Close {
+        if let Some(video) = sources.lock().forget_video(id) {
+            info!("Desktop video {id} closed: {}", video.path.display());
+            encoder_ffi::close_desktop_video(id);
+        }
+        return;
+    }
+    if !sources.lock().videos.iter().any(|video| video.id == id) {
+        return;
+    }
+    let done = match command {
+        DesktopPlayerCommand::Play => encoder_ffi::play_desktop_video(id),
+        DesktopPlayerCommand::Pause => encoder_ffi::pause_desktop_video(id),
+        DesktopPlayerCommand::Seek(seconds) => encoder_ffi::seek_desktop_video(id, seconds),
+        DesktopPlayerCommand::Volume(volume) => encoder_ffi::set_desktop_video_volume(id, volume),
+        DesktopPlayerCommand::Close => true,
+    };
+    if !done {
+        warn!("Desktop video {id} refused {command:?}");
+    }
+}
+
+/// Tells the headset where every open video's playback is, every `PLAYER_STATE_INTERVAL` while
+/// one is open, or at once with `now`. Learns each video's size along the way, and closes a
+/// video whose file turned out unplayable.
+fn report_players(
+    context: &ServerCoreContext,
+    sources: &Mutex<LiveSources>,
+    next_report: &mut Instant,
+    now: bool,
+) {
+    let mut sources = sources.lock();
+    let loading = sources.videos.iter().any(|video| video.width == 0);
+    if !now && !loading && (sources.videos.is_empty() || Instant::now() < *next_report) {
+        return;
+    }
+    *next_report = Instant::now() + PLAYER_STATE_INTERVAL;
+    let mut states = Vec::with_capacity(sources.videos.len());
+    let mut failed = Vec::new();
+    for video in &mut sources.videos {
+        let status = encoder_ffi::desktop_video_status(video.id);
+        let Some(status) = status.filter(|status| status.error == 0) else {
+            let code = status.map_or(0, |status| status.error as u32);
+            let reason = if code == 0xc00d_5212 {
+                "no Windows codec for its video or audio format"
+            } else {
+                "Media Foundation error"
+            };
+            warn!(
+                "Desktop video cannot be played ({reason}, {code:#010x}): {}",
+                video.path.display()
+            );
+            failed.push(video.id);
+            continue;
+        };
+        if status.width > 0 && status.height > 0 {
+            if video.width == 0 {
+                info!(
+                    "Desktop video {} is {}x{}: {}",
+                    video.id,
+                    status.width,
+                    status.height,
+                    video.path.display()
+                );
+            }
+            video.width = status.width;
+            video.height = status.height;
+        }
+        states.push(DesktopPlayerState {
+            source: StreamSourceId::Video(video.id),
+            duration: status.duration,
+            position: status.position,
+            playing: status.playing != 0,
+            volume: status.volume,
+            ended: status.ended != 0,
+        });
+    }
+    for id in failed {
+        sources.forget_video(id);
+        encoder_ffi::close_desktop_video(id);
+    }
+    drop(sources);
+    context.send_desktop_player_states(states);
+}
+
+/// Has the headset open a panel for each video the published catalog lists that it was not told
+/// about yet, in the layout its name or size suggests. After the catalog, so the headset knows
+/// the source when it opens the panel.
+fn announce_videos(
+    context: &ServerCoreContext,
+    sources: &Mutex<LiveSources>,
+    published: Option<&DesktopStreams>,
+) {
+    let Some(published) = published else {
+        return;
+    };
+    let mut sources = sources.lock();
+    for video in sources.videos.iter_mut().filter(|video| !video.announced) {
+        let source = StreamSourceId::Video(video.id);
+        if !published.sources.iter().any(|listed| listed.id == source) {
+            continue;
+        }
+        let layout = stereo_layout(&video.name, video.width, video.height);
+        info!("Desktop video {} shown as {layout:?}", video.id);
+        context.show_desktop_source(DesktopShowSource { source, layout });
+        video.announced = true;
+    }
 }
 
 /// A desktop stream being encoded.
@@ -675,8 +897,10 @@ struct LiveStream {
     /// The source looked at most recently. It is encoded first and on time; the others fill the
     /// encoder's time around it.
     focused: bool,
-    /// When this stream last handed a picture to its encoder.
     last_encoded: Option<Instant>,
+    /// What this stream's recent encodes took. A cheap capture still uses a short gap; a video
+    /// whose every frame changes stays expensive and waits out its frame period instead.
+    encode_cost: Duration,
     /// How the headset sees the stream's panels. A paused stream is not encoded.
     sight: StreamSight,
     /// Where a foveated stream's full-resolution region sits: the aligned center shift per axis.
@@ -725,9 +949,6 @@ fn capture_loop(
     // Each stream's frame rate, its plan's or the headset's panels' limit, in `streams` order.
     let mut rates: Vec<f32> = Vec::new();
     let mut shares: Vec<u64> = Vec::new();
-    // What one background encode takes, so it is started only when it ends before the looked-at
-    // stream's next frame.
-    let mut background_cost = Duration::from_millis(5);
     // The window whose frames wake this loop, and whether one arrived during the last wait.
     let mut watched_window = 0u64;
     let mut focused_frame = false;
@@ -744,10 +965,21 @@ fn capture_loop(
 
         let (shown, look_moved) = {
             let mut sources = sources.lock();
+            let videos_changed = sources
+                .videos
+                .iter()
+                .filter(|video| video.width > 0)
+                .map(|video| StreamSourceId::Video(video.id))
+                .ne(catalog
+                    .iter()
+                    .map(|info| info.id)
+                    .filter(|id| matches!(id, StreamSourceId::Video(_))));
             if last_catalog.is_none_or(|at| at.elapsed() >= CATALOG_INTERVAL) {
                 refresh_sources(&mut sources);
                 catalog = sources.catalog();
                 last_catalog = Some(Instant::now());
+            } else if videos_changed {
+                catalog = sources.catalog();
             }
             let look_time = Duration::from_millis(focus.map_or(0, |focus| focus.look_time_ms));
             let look_moved = sources.attention.settle(Instant::now(), look_time);
@@ -790,6 +1022,7 @@ fn capture_loop(
             &catalog,
             streams.iter().map(|stream| &stream.plan.info),
         );
+        announce_videos(context, sources, published.as_ref());
 
         let idr = shared.idr.swap(false, Ordering::AcqRel);
         if idr {
@@ -975,7 +1208,8 @@ fn capture_loop(
             }
             Some(focused) => {
                 // The looked-at stream is encoded on its own and on time. The others use the
-                // encoder only in the gap before its next frame, the longest waiting first.
+                // encoder in the gap before its next frame, the longest waiting first. One that
+                // never fits, such as a video, still encodes once it has waited its frame period.
                 // Its window drawing a frame encodes it at once, so the picture does not wait
                 // for the next tick, but never faster than its frame rate.
                 let stream = &streams[focused];
@@ -998,22 +1232,25 @@ fn capture_loop(
                 }
                 loop {
                     let now = Instant::now();
+                    let gap = streams[focused].next_due.saturating_duration_since(now);
                     let Some(next) = (0..streams.len())
                         .filter(|&index| {
-                            index != focused
-                                && streams[index].next_due <= now
-                                && !streams[index].sight.paused
+                            if index == focused
+                                || streams[index].sight.paused
+                                || streams[index].next_due > now
+                            {
+                                return false;
+                            }
+                            let stream = &streams[index];
+                            let period =
+                                Duration::from_secs_f32(1.0 / stream.frame_cap.max(1.0));
+                            let overdue = now.saturating_duration_since(stream.next_due);
+                            background_encode_now(gap, stream.encode_cost, overdue, period)
                         })
                         .min_by_key(|&index| streams[index].next_due)
                     else {
                         break;
                     };
-                    let gap = streams[focused].next_due.saturating_duration_since(now);
-                    let starving =
-                        now.saturating_duration_since(streams[next].next_due) >= BACKGROUND_STARVE;
-                    if gap < background_cost && !starving {
-                        break;
-                    }
                     let started = Instant::now();
                     encode_streams(
                         &mut streams,
@@ -1023,25 +1260,27 @@ fn capture_loop(
                         &mut logged_failure,
                     );
                     let took = started.elapsed();
-                    // A picture that did not change costs only its capture. Only real encodes
-                    // tell what one costs.
-                    if took >= Duration::from_millis(1) {
-                        background_cost = background_cost.mul_f32(0.8) + took.mul_f32(0.2);
-                    }
+                    let cost = &mut streams[next].encode_cost;
+                    *cost = cost.mul_f32(0.8) + took.mul_f32(0.2);
                 }
             }
         }
 
-        // A background stream that is due but waiting for a gap wakes with the looked-at one.
+        // A background stream that is due but waiting out its frame period wakes then, so a
+        // slow looked-at stream does not hold it there.
         let now = Instant::now();
         let wake = streams
             .iter()
             .enumerate()
-            .filter(|(index, stream)| {
-                !stream.sight.paused
-                    && (focused.is_none_or(|focused| *index == focused) || stream.next_due > now)
+            .filter(|(_, stream)| !stream.sight.paused)
+            .map(|(index, stream)| {
+                if focused.is_none_or(|focused| index == focused) || stream.next_due > now {
+                    stream.next_due
+                } else {
+                    let period = Duration::from_secs_f32(1.0 / stream.frame_cap.max(1.0));
+                    stream.next_due + period
+                }
             })
-            .map(|(_, stream)| stream.next_due)
             .min()
             .unwrap_or_else(|| Instant::now() + IDLE_WAIT);
         let sleep = wake.saturating_duration_since(Instant::now()).min(IDLE_WAIT);
@@ -1161,6 +1400,7 @@ fn apply_plan(streams: &mut Vec<LiveStream>, plan: &[PlannedStream], config: &En
                 frame_cap: planned.fps,
                 focused: false,
                 last_encoded: None,
+                encode_cost: Duration::from_millis(5),
                 sight: StreamSight::new(Instant::now()),
                 foveation_center: foveation.map_or([0.0; 2], |params| params.center_shifts[0]),
             }),
@@ -1406,6 +1646,7 @@ fn screen_rect(sources: &LiveSources, source: StreamSourceId) -> Option<RECT> {
                 }
             }),
         StreamSourceId::Window(hwnd) => window_rect(hwnd),
+        StreamSourceId::Video(_) => None,
     }
 }
 
@@ -1415,6 +1656,7 @@ fn source_capture(source: StreamSourceId) -> (u32, u64) {
     match source {
         StreamSourceId::Monitor(index) => (encoder_ffi::DESKTOP_MONITOR, u64::from(index)),
         StreamSourceId::Window(hwnd) => (encoder_ffi::DESKTOP_WINDOW, hwnd),
+        StreamSourceId::Video(id) => (encoder_ffi::DESKTOP_VIDEO, u64::from(id)),
     }
 }
 
@@ -1733,7 +1975,7 @@ mod tests {
     fn id_aspect(id: StreamSourceId) -> f32 {
         match id {
             StreamSourceId::Monitor(_) => 2.0,
-            StreamSourceId::Window(_) => 1.0,
+            StreamSourceId::Window(_) | StreamSourceId::Video(_) => 1.0,
         }
     }
 
@@ -1958,5 +2200,32 @@ mod tests {
         ] {
             assert!(plan_streams(layout, &[], 90.0, &[]).is_empty());
         }
+    }
+
+    #[test]
+    fn a_background_video_encodes_at_its_cap_when_it_never_fits() {
+        let period = Duration::from_millis(33);
+        let cost = Duration::from_millis(15);
+        let gap = Duration::from_millis(2);
+        assert!(!background_encode_now(
+            gap,
+            cost,
+            Duration::ZERO,
+            period
+        ));
+        assert!(!background_encode_now(
+            gap,
+            cost,
+            Duration::from_millis(32),
+            period
+        ));
+        assert!(background_encode_now(gap, cost, period, period));
+        // A cheap capture still uses the gap, so a still panel is not held to the late slot.
+        assert!(background_encode_now(
+            gap,
+            Duration::from_millis(1),
+            Duration::ZERO,
+            period
+        ));
     }
 }

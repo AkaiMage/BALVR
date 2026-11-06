@@ -860,6 +860,16 @@ fn connection_pipeline(
                                 config_nal: config.config_buffer,
                             });
                     }
+                    Ok(ServerControlPacket::DesktopShowSource(show)) => {
+                        event_queue
+                            .lock()
+                            .push_back(ClientCoreEvent::DesktopShowSource(show));
+                    }
+                    Ok(ServerControlPacket::DesktopPlayerStates(states)) => {
+                        event_queue
+                            .lock()
+                            .push_back(ClientCoreEvent::DesktopPlayerStates(states));
+                    }
                     Ok(
                         ServerControlPacket::Reserved(_) | ServerControlPacket::ReservedBuffer(_),
                     ) => {}

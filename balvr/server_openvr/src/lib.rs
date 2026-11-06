@@ -731,7 +731,9 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                 | ServerCoreEvent::DesktopRequestIdr(_)
                 | ServerCoreEvent::DesktopClosePanel(_)
                 | ServerCoreEvent::DesktopDetail(_)
-                | ServerCoreEvent::DesktopGaze(_) => {}
+                | ServerCoreEvent::DesktopGaze(_)
+                | ServerCoreEvent::DesktopOpenVideo(_)
+                | ServerCoreEvent::DesktopPlayer(_) => {}
             }
         }
 

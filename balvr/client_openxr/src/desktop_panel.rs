@@ -20,6 +20,11 @@
 //! gamma, sharpening and frame rate, and Effect its effect and the effect's settings. Each row
 //! has − and + keys, or the thumbstick steps it while the ray is on the row. The last control
 //! chooses that picture from the desktops and the open windows.
+//! A video dropped on the PC's dashboard opens on a new panel in front of the head, in the 3D
+//! mode the PC guessed. While a ray is on a video's panel, for a few seconds after, and always
+//! while it is paused or over, a bar along the panel's bottom edge plays and pauses it, seeks
+//! along it, steps its volume and closes it. The trigger elsewhere on the picture plays or
+//! pauses it, and the thumbstick left and right seeks back and ahead. A video sees no mouse.
 
 use balvr_common::{
     Fov, Pose,
@@ -28,9 +33,11 @@ use balvr_common::{
 };
 use balvr_graphics::{CrtEffect, MenuQuad, PanelColor, PanelEffect, PointerRay};
 use balvr_packets::{
-    DesktopCursor, DesktopGaze, DesktopPointer, DesktopScroll, DesktopSelect, DesktopSourceInfo,
-    DesktopStreamInfo, DesktopStreams, StreamSourceId,
+    DesktopCursor, DesktopGaze, DesktopPlayerCommand, DesktopPlayerControl, DesktopPlayerState,
+    DesktopPointer, DesktopScroll, DesktopSelect, DesktopShowSource, DesktopSourceInfo,
+    DesktopStereoLayout, DesktopStreamInfo, DesktopStreams, StreamSourceId,
 };
+use std::time::{Duration, Instant};
 
 const DISTANCE_M: f32 = 1.35;
 const HEIGHT_M: f32 = 0.72;
@@ -153,6 +160,28 @@ const MENU_DANGER_TEXT: [f32; 4] = [1.0, 0.80, 0.80, 1.0];
 /// Degrees around the gaze its source's encoder keeps sharpest. The panel's own sharpening
 /// covers the same circle.
 const FOVEA_DEG: f32 = 8.0;
+/// A video's control bar stays this long after the last ray leaves its panel.
+const BAR_LINGER: Duration = Duration::from_secs(3);
+/// The control bar is this fraction of its panel's width tall, so its controls keep their
+/// shape on any panel, and at most `BAR_MAX_HEIGHT` of the panel's height.
+const BAR_HEIGHT_PER_WIDTH: f32 = 0.05;
+const BAR_MAX_HEIGHT: f32 = 0.2;
+/// The label atlas draws a line 8 times as wide as tall, its text starting this many line
+/// heights in from the left (24 of 80 px) at 0.35 of the line's height (28 of 80 px).
+const LABEL_ASPECT: f32 = 8.0;
+const LABEL_INSET: f32 = 0.3;
+/// Bar label lines: the elapsed and whole times, then the volume.
+const BAR_TIME_LABEL: usize = 0;
+const BAR_VOLUME_LABEL: usize = 1;
+const BAR_LABELS: usize = 2;
+/// While the trigger drags along the scrub bar, seeks go out at most this often, so the PC is
+/// not seeking all the time. The last position goes out on release.
+const SCRUB_SEND_INTERVAL: Duration = Duration::from_millis(125);
+const VOLUME_STEP: f32 = 0.1;
+/// One thumbstick seek on a video panel, in seconds.
+const STICK_SEEK_S: f64 = 10.0;
+/// Full thumbstick tilt repeats its seek this many times each second.
+const STICK_SEEKS_PER_SEC: f32 = 3.0;
 
 /// A menu section of setting rows, each stepped with − and +, ending in a Reset row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -257,6 +286,156 @@ impl StereoMode {
         let [cols, rows] = self.views();
         let along = if landscape { width / cols as f32 } else { height / rows as f32 };
         (width.max(height) / along.max(1e-6)).max(1.0)
+    }
+}
+
+/// The PC names the same five layouts.
+impl From<DesktopStereoLayout> for StereoMode {
+    fn from(layout: DesktopStereoLayout) -> Self {
+        match layout {
+            DesktopStereoLayout::Flat => Self::Flat,
+            DesktopStereoLayout::HalfSideBySide => Self::HalfSideBySide,
+            DesktopStereoLayout::FullSideBySide => Self::FullSideBySide,
+            DesktopStereoLayout::HalfTopBottom => Self::HalfTopBottom,
+            DesktopStereoLayout::FullTopBottom => Self::FullTopBottom,
+        }
+    }
+}
+
+/// What a ray is on in a video's control bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BarPart {
+    Play,
+    Scrub,
+    VolumeDown,
+    VolumeUp,
+    Close,
+    /// The bar between its controls. A press there does nothing, so it does not pause.
+    Bar,
+}
+
+/// Where a video's control bar and its controls sit, in meters from the panel's center, x right
+/// and y up. Everything scales with the bar's height `h`, which scales with the panel's width,
+/// so the bar keeps its shape and the scrub bar gets what is left over.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BarLayout {
+    h: f32,
+    /// Center line of the bar.
+    y: f32,
+    /// Ends of the bar.
+    left: f32,
+    right: f32,
+    /// Centers of the keys.
+    play_x: f32,
+    volume_down_x: f32,
+    volume_up_x: f32,
+    close_x: f32,
+    /// Where the time text and the volume text start.
+    time_x: f32,
+    volume_x: f32,
+    /// Ends of the scrub track: the start and the end of the video.
+    scrub_left: f32,
+    scrub_right: f32,
+}
+
+impl BarLayout {
+    /// The bar along the bottom of a `width` x `height` m panel. `hours` leaves room for
+    /// h:mm:ss times.
+    fn new(width: f32, height: f32, hours: bool) -> Self {
+        let h = (width * BAR_HEIGHT_PER_WIDTH).min(height * BAR_MAX_HEIGHT);
+        let margin = h * 0.25;
+        let (left, right) = (-width * 0.5 + margin, width * 0.5 - margin);
+        let play_x = left + h * 0.6;
+        let time_x = play_x + h * 0.6;
+        // "59:59 / 59:59" and "9:59:59 / 9:59:59" at the atlas's text size.
+        let time_width = if hours { 2.8 } else { 2.2 } * h;
+        let close_x = right - h * 0.6;
+        let volume_up_x = close_x - h * 1.05;
+        // "100%" is about 0.9 h wide.
+        let volume_x = volume_up_x - h * 1.5;
+        let volume_down_x = volume_x - h * 0.55;
+        Self {
+            h,
+            y: -height * 0.5 + margin + h * 0.5,
+            left,
+            right,
+            play_x,
+            volume_down_x,
+            volume_up_x,
+            close_x,
+            time_x,
+            volume_x,
+            scrub_left: time_x + time_width + h * 0.3,
+            scrub_right: volume_down_x - h * 0.75,
+        }
+    }
+
+    /// The control at panel point (`x`, `y`), `None` off the bar.
+    fn part_at(&self, x: f32, y: f32) -> Option<BarPart> {
+        if (y - self.y).abs() > self.h * 0.5 || x < self.left || x > self.right {
+            return None;
+        }
+        let key = |center: f32| (x - center).abs() <= self.h * 0.45;
+        let part = if key(self.play_x) {
+            BarPart::Play
+        } else if key(self.volume_down_x) {
+            BarPart::VolumeDown
+        } else if key(self.volume_up_x) {
+            BarPart::VolumeUp
+        } else if key(self.close_x) {
+            BarPart::Close
+        } else if x >= self.scrub_left - self.h * 0.25 && x <= self.scrub_right + self.h * 0.25 {
+            BarPart::Scrub
+        } else {
+            BarPart::Bar
+        };
+        Some(part)
+    }
+
+    /// How far along the video panel x `x` is on the scrub track, 0 to 1. Past its ends it holds
+    /// at the start or the end, so a drag can run off the track.
+    fn scrub_fraction(&self, x: f32) -> f32 {
+        let span = (self.scrub_right - self.scrub_left).max(1e-6);
+        ((x - self.scrub_left) / span).clamp(0.0, 1.0)
+    }
+
+    fn scrub_x(&self, fraction: f32) -> f32 {
+        self.scrub_left + (self.scrub_right - self.scrub_left) * fraction.clamp(0.0, 1.0)
+    }
+}
+
+/// The trigger held on a scrub bar.
+#[derive(Clone, Copy, Debug)]
+struct Scrub {
+    panel: u64,
+    source: StreamSourceId,
+    /// Where the hand has dragged to, 0 to 1 along the video. The bar shows it until release.
+    fraction: f32,
+    /// The last fraction sent as a seek, and when.
+    sent: Option<(f32, Instant)>,
+}
+
+/// `seconds` as m:ss, or as h:mm:ss when `hours`. Partial seconds are dropped, so the text
+/// changes once a second.
+fn format_time(seconds: f64, hours: bool) -> String {
+    let total = if seconds.is_finite() { seconds.max(0.0) as u64 } else { 0 };
+    let (minutes, secs) = (total / 60, total % 60);
+    if hours {
+        format!("{}:{:02}:{secs:02}", minutes / 60, minutes % 60)
+    } else {
+        format!("{minutes}:{secs:02}")
+    }
+}
+
+/// What the bar shows before the PC has said: a video plays from its start when it opens.
+fn unknown_player(source: StreamSourceId) -> DesktopPlayerState {
+    DesktopPlayerState {
+        source,
+        duration: 0.0,
+        position: 0.0,
+        playing: true,
+        volume: 1.0,
+        ended: false,
     }
 }
 
@@ -403,6 +582,26 @@ pub struct DesktopPanel {
     pending_selects: Vec<DesktopSelect>,
     /// Deleted panels the PC has not been told about.
     pending_closes: Vec<u64>,
+    /// Playback of every open video, from the PC.
+    players: Vec<DesktopPlayerState>,
+    /// Videos the PC asked to show that wait for the catalog to list them, or for the first
+    /// panel to be placed.
+    pending_shows: Vec<DesktopShowSource>,
+    /// Video controls the PC has not been sent.
+    pending_players: Vec<DesktopPlayerControl>,
+    /// When the latest input poll ran. Control bars linger by it.
+    clock: Instant,
+    /// The video panel each ray is on, from the latest pointer poll.
+    bar_rays: [Option<u64>; 2],
+    /// The last video panel a ray was on, and when.
+    bar_seen: Option<(u64, Instant)>,
+    /// Control under a ray on the shown bar.
+    bar_hover: Option<BarPart>,
+    /// Each hand's trigger held on a scrub bar.
+    scrub: [Option<Scrub>; 2],
+    /// Seeks owed to a thumbstick held sideways on a video panel, as `sweep_accum`. `None`
+    /// while it is not, so the next tilt seeks at once.
+    seek_accum: Option<f32>,
 }
 
 /// One picture in the room: a rectangle showing part of a desktop stream.
@@ -567,6 +766,15 @@ impl DesktopPanel {
             sweep_accum: 0.0,
             pending_selects: Vec::new(),
             pending_closes: Vec::new(),
+            players: Vec::new(),
+            pending_shows: Vec::new(),
+            pending_players: Vec::new(),
+            clock: Instant::now(),
+            bar_rays: [None; 2],
+            bar_seen: None,
+            bar_hover: None,
+            scrub: [None; 2],
+            seek_accum: None,
         }
     }
 
@@ -652,6 +860,7 @@ impl DesktopPanel {
         for id in ids {
             self.apply_source_aspect(id);
         }
+        self.apply_pending_shows();
     }
 
     pub fn take_selections(&mut self) -> Vec<DesktopSelect> {
@@ -661,6 +870,29 @@ impl DesktopPanel {
     /// Ids of panels deleted since the last call.
     pub fn take_closed_panels(&mut self) -> Vec<u64> {
         std::mem::take(&mut self.pending_closes)
+    }
+
+    /// Controls pressed on video panels since the last call, in order.
+    pub fn take_player_controls(&mut self) -> Vec<DesktopPlayerControl> {
+        std::mem::take(&mut self.pending_players)
+    }
+
+    /// The PC opened `show.source` for a new panel to show in `show.layout`. It opens once the
+    /// catalog lists the source, since its size sets the panel's shape.
+    pub fn show_source(&mut self, show: DesktopShowSource) {
+        self.pending_shows.retain(|pending| pending.source != show.source);
+        self.pending_shows.push(show);
+        self.apply_pending_shows();
+    }
+
+    /// Playback of every open video. It replaces what controls pressed since assumed.
+    pub fn set_player_states(&mut self, states: Vec<DesktopPlayerState>) {
+        self.players = states;
+    }
+
+    /// The time of this input poll. Control bars hide by it.
+    pub fn set_clock(&mut self, now: Instant) {
+        self.clock = now;
     }
 
     /// Aim rays for this input tick, left then right. A squeeze grabs the picture a ray is on.
@@ -684,6 +916,9 @@ impl DesktopPanel {
             info!(
                 "Desktop panel ready. Squeeze to grab and turn it, thumbstick to move and size it, both hands to scale"
             );
+        }
+        if !self.pending_shows.is_empty() {
+            self.apply_pending_shows();
         }
 
         let holding = [
@@ -892,17 +1127,28 @@ impl DesktopPanel {
     }
 
 
-    /// The panel the menu is drawn on, when it is open.
+    /// The panel the menu or a video's control bar is drawn on.
     pub fn menu_frame(&self) -> Option<MenuFrame> {
-        let (pose, width_m, height_m) = self.menu_geom()?;
-        let (_, button_height_m) = self.button_size();
-        (button_height_m > 0.0).then_some(MenuFrame {
-            pose,
+        if let Some((pose, width_m, height_m)) = self.menu_geom() {
+            let (_, button_height_m) = self.button_size();
+            return (button_height_m > 0.0).then_some(MenuFrame {
+                pose,
+                width_m,
+                height_m,
+                button_height_m,
+            });
+        }
+        let id = self.shown_bar_panel()?;
+        let (pose, width_m, height_m) = self.panel_geom(id)?;
+        let bar = BarLayout::new(width_m, height_m, false);
+        (bar.h > 0.0).then_some(MenuFrame {
+            pose: self.surface_pose(id, pose),
             width_m,
             height_m,
-            button_height_m,
+            button_height_m: bar.h,
         })
     }
+
     /// A trigger press while the menu is open. The desktop does not see it. A press on a
     /// different picture closes the menu.
     pub fn note_panel_click(&mut self, panel: Option<u64>) -> bool {
@@ -917,7 +1163,9 @@ impl DesktopPanel {
 
     pub fn menu_quads(&self) -> Vec<MenuQuad> {
         let Some((pose, width, height)) = self.menu_geom() else {
-            return Vec::new();
+            return self
+                .shown_bar_panel()
+                .map_or_else(Vec::new, |id| self.bar_quads(id));
         };
         let (bw, bh) = self.button_size();
         let card_height = self.menu_height_rows() * bh;
@@ -1117,7 +1365,9 @@ impl DesktopPanel {
 
     pub fn menu_labels(&self) -> Vec<String> {
         if !self.menu_open() {
-            return Vec::new();
+            return self
+                .shown_bar_panel()
+                .map_or_else(Vec::new, |id| self.bar_labels(id));
         }
         let mut labels = Vec::with_capacity(ROW_LABEL_START + self.open_rows());
         labels.extend([
@@ -1183,9 +1433,17 @@ impl DesktopPanel {
             return;
         };
         self.close_menu();
+        self.delete_panel(id);
+        info!("Desktop panel deleted");
+    }
+
+    fn delete_panel(&mut self, id: u64) {
         // A grab on another panel picks itself up again on the next update.
         self.grab = None;
         self.pending_selects.retain(|select| select.panel != id);
+        if self.bar_seen.is_some_and(|(seen, _)| seen == id) {
+            self.bar_seen = None;
+        }
         if id != PANEL_ID {
             self.copies.retain(|copy| copy.id != id);
             self.pending_closes.push(id);
@@ -1204,7 +1462,567 @@ impl DesktopPanel {
             self.pending_closes.push(copy.id);
             self.note_source(PANEL_ID);
         }
-        info!("Desktop panel deleted");
+    }
+
+    /// Opens a panel for every video in `pending_shows` that the catalog now lists, once the
+    /// first panel is placed so `head` is in the room.
+    fn apply_pending_shows(&mut self) {
+        if !self.placed || !self.catalog_received || self.pending_shows.is_empty() {
+            return;
+        }
+        let mut ready = Vec::new();
+        let mut waiting = Vec::new();
+        for show in std::mem::take(&mut self.pending_shows) {
+            if self.sources.iter().any(|info| info.id == show.source) {
+                ready.push(show);
+            } else {
+                waiting.push(show);
+            }
+        }
+        self.pending_shows = waiting;
+        for show in ready {
+            let stereo = StereoMode::from(show.layout);
+            let look = PanelLook {
+                stereo,
+                ..PanelLook::default()
+            };
+            let source_aspect = self.known_source_aspect(show.source).unwrap_or(16.0 / 9.0);
+            let aspect = stereo.panel_aspect(source_aspect);
+            let width = (HEIGHT_M * aspect).clamp(MIN_WIDTH_M, MAX_WIDTH_M);
+            let height = width / aspect;
+            let base = upright_in_front(self.head, DISTANCE_M);
+            if self.emptied {
+                self.emptied = false;
+                self.pose = base;
+                self.width = width;
+                self.height = height;
+                self.source = show.source;
+                self.allow_rotation = false;
+                self.look = look;
+                self.note_source(PANEL_ID);
+            } else {
+                let id = self.next_id;
+                self.next_id = self.next_id.saturating_add(1);
+                let step =
+                    (self.copies.len() + 1) as f32 * DISTANCE_M * DUPLICATE_FORWARD_FRACTION;
+                let pose = drawn_pose(base, step.min(DISTANCE_M - MIN_DISTANCE_M));
+                self.copies.push(CopyPanel {
+                    id,
+                    pose,
+                    width,
+                    height,
+                    source: show.source,
+                    allow_rotation: false,
+                    look,
+                });
+                self.note_source(id);
+            }
+            info!("Desktop video panel opened for {:?} ({:?})", show.source, stereo);
+        }
+    }
+
+    fn is_video_panel(&self, id: u64) -> bool {
+        self.panel_geom(id).is_some() && matches!(self.panel_source(id), StreamSourceId::Video(_))
+    }
+
+    fn player_state(&self, source: StreamSourceId) -> DesktopPlayerState {
+        self.players
+            .iter()
+            .find(|state| state.source == source)
+            .copied()
+            .unwrap_or_else(|| unknown_player(source))
+    }
+
+    fn player_state_mut(&mut self, source: StreamSourceId) -> &mut DesktopPlayerState {
+        if let Some(index) = self.players.iter().position(|state| state.source == source) {
+            return &mut self.players[index];
+        }
+        self.players.push(unknown_player(source));
+        self.players.last_mut().unwrap()
+    }
+
+    fn send_player(&mut self, source: StreamSourceId, command: DesktopPlayerCommand) {
+        self.pending_players.push(DesktopPlayerControl { source, command });
+    }
+
+    /// Which video panel's control bar is shown when the menu is closed: a scrubbed one, else one
+    /// under a ray, else one a ray just left, else one that is paused or ended.
+    fn shown_bar_panel(&self) -> Option<u64> {
+        if self.menu_open() || !self.placed {
+            return None;
+        }
+        if let Some(id) = self
+            .scrub
+            .iter()
+            .flatten()
+            .map(|scrub| scrub.panel)
+            .find(|id| self.is_video_panel(*id))
+        {
+            return Some(id);
+        }
+        let rays = match self.bar_rays.map(|ray| ray.filter(|id| self.is_video_panel(*id))) {
+            [Some(left), Some(right)] => {
+                Some(if self.prefer_right_hand() { right } else { left })
+            }
+            [Some(id), None] | [None, Some(id)] => Some(id),
+            [None, None] => None,
+        };
+        if rays.is_some() {
+            return rays;
+        }
+        if let Some((id, since)) = self.bar_seen
+            && self.is_video_panel(id)
+            && self.clock.saturating_duration_since(since) < BAR_LINGER
+        {
+            return Some(id);
+        }
+        std::iter::once(PANEL_ID)
+            .chain(self.copies.iter().map(|copy| copy.id))
+            .find(|id| {
+                if !self.is_video_panel(*id) {
+                    return false;
+                }
+                let state = self.player_state(self.panel_source(*id));
+                !state.playing || state.ended
+            })
+    }
+
+    fn bar_display_state(&self, id: u64) -> (DesktopPlayerState, f64, bool) {
+        let state = self.player_state(self.panel_source(id));
+        let shown = self
+            .scrub
+            .iter()
+            .flatten()
+            .find(|scrub| scrub.panel == id)
+            .filter(|_| state.duration > 0.0)
+            .map_or(state.position, |scrub| f64::from(scrub.fraction) * state.duration);
+        let hours = state.duration >= 3600.0 || shown >= 3600.0;
+        (state, shown, hours)
+    }
+
+    fn bar_labels(&self, id: u64) -> Vec<String> {
+        let (state, shown, hours) = self.bar_display_state(id);
+        let time = if state.duration > 0.0 {
+            format!(
+                "{} / {}",
+                format_time(shown, hours),
+                format_time(state.duration, hours)
+            )
+        } else {
+            format_time(shown, hours)
+        };
+        let volume = format!("{}%", (state.volume.clamp(0.0, 1.0) * 100.0).round() as u32);
+        let mut labels = Vec::with_capacity(BAR_LABELS);
+        labels.push(time);
+        labels.push(volume);
+        labels
+    }
+
+    fn bar_label_quad(
+        &self,
+        pose: Pose,
+        start_x: f32,
+        y: f32,
+        line_height: f32,
+        line: usize,
+        color: [f32; 4],
+    ) -> MenuQuad {
+        let count = BAR_LABELS as f32;
+        let span = [line as f32 / count, (line as f32 + 1.0) / count];
+        let center_x = start_x + line_height * (LABEL_ASPECT * 0.5 - LABEL_INSET);
+        self.quad(
+            pose,
+            center_x,
+            y,
+            line_height * LABEL_ASPECT * 0.5,
+            line_height * 0.5,
+            0.020,
+            color,
+            true,
+            span,
+        )
+    }
+
+    fn bar_quads(&self, id: u64) -> Vec<MenuQuad> {
+        let Some((panel_pose, width, height)) = self.panel_geom(id) else {
+            return Vec::new();
+        };
+        let pose = self.surface_pose(id, panel_pose);
+        let (state, shown, hours) = self.bar_display_state(id);
+        let bar = BarLayout::new(width, height, hours);
+        let (h, y) = (bar.h, bar.y);
+        let bar_cx = (bar.left + bar.right) * 0.5;
+        let bar_hw = (bar.right - bar.left) * 0.5;
+        let mut quads = Vec::with_capacity(28);
+
+        for (pad, depth, color) in [
+            (h * 0.03, 0.012, [0.055, 0.075, 0.11, 0.96]),
+            (0.0, 0.014, [0.008, 0.011, 0.019, 0.92]),
+        ] {
+            let mut pill = self.quad(
+                pose,
+                bar_cx,
+                y,
+                bar_hw + pad,
+                h * 0.5 + pad,
+                depth,
+                color,
+                false,
+                [0.0, 1.0],
+            );
+            pill.corner_radius = h * 0.28 + pad;
+            quads.push(pill);
+        }
+
+        let key_half = h * 0.38;
+        for (part, cx, danger) in [
+            (BarPart::Play, bar.play_x, false),
+            (BarPart::VolumeDown, bar.volume_down_x, false),
+            (BarPart::VolumeUp, bar.volume_up_x, false),
+            (BarPart::Close, bar.close_x, true),
+        ] {
+            let hovered = self.bar_hover == Some(part);
+            let fill = match (danger, hovered) {
+                (true, true) => MENU_DANGER_HOVER,
+                (true, false) => MENU_DANGER,
+                (false, true) => [0.032, 0.065, 0.125, 1.0],
+                (false, false) => [0.018, 0.026, 0.040, 1.0],
+            };
+            quads.push(self.quad(pose, cx, y, key_half, key_half, 0.016, fill, false, [0.0, 1.0]));
+        }
+
+        // Play, pause, or replay glyph on the first key.
+        let stroke_w = h * 0.024;
+        if state.ended {
+            let r = h * 0.16;
+            let pts = [
+                Vec2::new(bar.play_x - r, y + r * 0.5),
+                Vec2::new(bar.play_x + r, y + r * 0.5),
+                Vec2::new(bar.play_x + r, y - r * 0.7),
+                Vec2::new(bar.play_x - r, y - r * 0.7),
+            ];
+            for (from, to) in [(pts[0], pts[1]), (pts[1], pts[2]), (pts[2], pts[3])] {
+                let mid = (from + to) * 0.5;
+                let span = to - from;
+                quads.push(self.stroke(
+                    pose,
+                    mid.x,
+                    mid.y,
+                    span.length() * 0.5 + stroke_w,
+                    stroke_w,
+                    span.y.atan2(span.x),
+                    0.020,
+                    MENU_ACCENT,
+                ));
+            }
+            for side in [-1.0f32, 1.0] {
+                quads.push(self.stroke(
+                    pose,
+                    pts[0].x + h * 0.05,
+                    pts[0].y + side * h * 0.045,
+                    h * 0.075,
+                    stroke_w,
+                    -side * std::f32::consts::FRAC_PI_4,
+                    0.021,
+                    MENU_ACCENT,
+                ));
+            }
+        } else if state.playing {
+            for side in [-1.0f32, 1.0] {
+                quads.push(self.quad(
+                    pose,
+                    bar.play_x + side * h * 0.085,
+                    y,
+                    h * 0.036,
+                    h * 0.16,
+                    0.020,
+                    MENU_TEXT,
+                    false,
+                    [0.0, 1.0],
+                ));
+            }
+        } else {
+            let a = Vec2::new(bar.play_x - h * 0.10, y + h * 0.16);
+            let b = Vec2::new(bar.play_x - h * 0.10, y - h * 0.16);
+            let c = Vec2::new(bar.play_x + h * 0.15, y);
+            for (from, to) in [(a, b), (b, c), (c, a)] {
+                let mid = (from + to) * 0.5;
+                let span = to - from;
+                quads.push(self.stroke(
+                    pose,
+                    mid.x,
+                    mid.y,
+                    span.length() * 0.5 + stroke_w,
+                    stroke_w,
+                    span.y.atan2(span.x),
+                    0.020,
+                    MENU_TEXT,
+                ));
+            }
+        }
+
+        // Volume − / + and close ×.
+        quads.push(self.stroke(
+            pose,
+            bar.volume_down_x,
+            y,
+            h * 0.13,
+            stroke_w,
+            0.0,
+            0.020,
+            MENU_TEXT,
+        ));
+        for angle in [0.0, std::f32::consts::FRAC_PI_2] {
+            quads.push(self.stroke(
+                pose,
+                bar.volume_up_x,
+                y,
+                h * 0.13,
+                stroke_w,
+                angle,
+                0.020,
+                MENU_TEXT,
+            ));
+        }
+        for side in [-1.0f32, 1.0] {
+            quads.push(self.stroke(
+                pose,
+                bar.close_x,
+                y,
+                h * 0.15,
+                stroke_w,
+                side * std::f32::consts::FRAC_PI_4,
+                0.020,
+                MENU_DANGER_TEXT,
+            ));
+        }
+
+        let line_h = h * 0.62;
+        quads.push(self.bar_label_quad(
+            pose,
+            bar.time_x,
+            y,
+            line_h,
+            BAR_TIME_LABEL,
+            MENU_TEXT,
+        ));
+        quads.push(self.bar_label_quad(
+            pose,
+            bar.volume_x,
+            y,
+            line_h,
+            BAR_VOLUME_LABEL,
+            MENU_MUTED,
+        ));
+
+        if bar.scrub_right > bar.scrub_left + h * 0.2 {
+            let active = self.bar_hover == Some(BarPart::Scrub)
+                || self.scrub.iter().flatten().any(|scrub| scrub.panel == id);
+            let track_hh = if active { h * 0.075 } else { h * 0.05 };
+            let track_cx = (bar.scrub_left + bar.scrub_right) * 0.5;
+            let track_hw = (bar.scrub_right - bar.scrub_left) * 0.5;
+            let mut track = self.quad(
+                pose,
+                track_cx,
+                y,
+                track_hw,
+                track_hh,
+                0.016,
+                [0.04, 0.06, 0.10, 1.0],
+                false,
+                [0.0, 1.0],
+            );
+            track.corner_radius = track_hh;
+            quads.push(track);
+
+            let fraction = self
+                .scrub
+                .iter()
+                .flatten()
+                .find(|scrub| scrub.panel == id)
+                .map(|scrub| scrub.fraction)
+                .unwrap_or_else(|| {
+                    if state.duration > 0.0 {
+                        (shown / state.duration).clamp(0.0, 1.0) as f32
+                    } else {
+                        0.0
+                    }
+                });
+            let knob_x = bar.scrub_x(fraction);
+            if knob_x > bar.scrub_left + 0.001 {
+                let fill_hw = (knob_x - bar.scrub_left) * 0.5;
+                let mut fill = self.quad(
+                    pose,
+                    bar.scrub_left + fill_hw,
+                    y,
+                    fill_hw,
+                    track_hh,
+                    0.018,
+                    MENU_ACCENT,
+                    false,
+                    [0.0, 1.0],
+                );
+                fill.corner_radius = track_hh;
+                quads.push(fill);
+            }
+            let knob_r = if active { h * 0.15 } else { h * 0.11 };
+            let mut knob = self.quad(
+                pose,
+                knob_x,
+                y,
+                knob_r,
+                knob_r,
+                0.020,
+                MENU_TEXT,
+                false,
+                [0.0, 1.0],
+            );
+            knob.corner_radius = knob_r;
+            quads.push(knob);
+        }
+
+        quads
+    }
+
+    /// Where `aim` meets panel `id`'s plane horizontally, even past the panel's edges, so a scrub
+    /// drag that runs off the bar still reaches the ends of the track.
+    fn panel_plane_x(&self, id: u64, aim: Pose) -> Option<f32> {
+        let (pose, _, _) = self.panel_geom(id)?;
+        let pose = self.surface_pose(id, pose);
+        let normal = pose.orientation * Vec3::Z;
+        let direction = aim.orientation * Vec3::NEG_Z;
+        let denom = direction.dot(normal);
+        if denom.abs() <= 1e-4 {
+            return None;
+        }
+        let t = (pose.position - aim.position).dot(normal) / denom;
+        (t > 0.0).then(|| {
+            (aim.position + direction * t - pose.position).dot(pose.orientation * Vec3::X)
+        })
+    }
+
+    fn handle_video_pointer(
+        &mut self,
+        hand: usize,
+        aim: Option<Pose>,
+        cast: Option<&RayHit>,
+        down: bool,
+        rising: bool,
+    ) {
+        if let Some(mut scrub) = self.scrub[hand] {
+            if !self.is_video_panel(scrub.panel) {
+                self.scrub[hand] = None;
+                return;
+            }
+            let (width, height) = self.panel_size(scrub.panel);
+            let (_, _, hours) = self.bar_display_state(scrub.panel);
+            let bar = BarLayout::new(width, height, hours);
+            if let Some(x) = aim.and_then(|aim| self.panel_plane_x(scrub.panel, aim)) {
+                scrub.fraction = bar.scrub_fraction(x);
+            }
+            let duration = self.player_state(scrub.source).duration;
+            if !down {
+                self.scrub[hand] = None;
+                if duration > 0.0 {
+                    let target = f64::from(scrub.fraction) * duration;
+                    self.send_player(scrub.source, DesktopPlayerCommand::Seek(target));
+                    let stored = self.player_state_mut(scrub.source);
+                    stored.position = target;
+                    stored.ended = false;
+                }
+                return;
+            }
+            self.bar_seen = Some((scrub.panel, self.clock));
+            self.bar_hover = Some(BarPart::Scrub);
+            let due = scrub.sent.is_none_or(|(last, at)| {
+                (scrub.fraction - last).abs() > 0.002
+                    && self.clock.saturating_duration_since(at) >= SCRUB_SEND_INTERVAL
+            });
+            if duration > 0.0 && due {
+                let target = f64::from(scrub.fraction) * duration;
+                self.send_player(scrub.source, DesktopPlayerCommand::Seek(target));
+                let stored = self.player_state_mut(scrub.source);
+                stored.position = target;
+                stored.ended = false;
+                scrub.sent = Some((scrub.fraction, self.clock));
+            }
+            self.scrub[hand] = Some(scrub);
+            return;
+        }
+
+        let Some(cast) = cast else {
+            return;
+        };
+        let id = cast.panel;
+        let (width, height) = self.panel_size(id);
+        let (_, _, hours) = self.bar_display_state(id);
+        let bar = BarLayout::new(width, height, hours);
+        let x = (cast.u - 0.5) * width;
+        let y = (0.5 - cast.v) * height;
+        let part = (self.shown_bar_panel() == Some(id))
+            .then(|| bar.part_at(x, y))
+            .flatten();
+        if let Some(part) = part {
+            self.bar_hover = Some(part);
+        }
+        if !rising {
+            return;
+        }
+        let source = self.panel_source(id);
+        match part {
+            Some(BarPart::Play) | None => {
+                let state = self.player_state(source);
+                if state.ended {
+                    self.send_player(source, DesktopPlayerCommand::Seek(0.0));
+                    self.send_player(source, DesktopPlayerCommand::Play);
+                    let stored = self.player_state_mut(source);
+                    stored.position = 0.0;
+                    stored.ended = false;
+                    stored.playing = true;
+                } else if state.playing {
+                    self.send_player(source, DesktopPlayerCommand::Pause);
+                    self.player_state_mut(source).playing = false;
+                } else {
+                    self.send_player(source, DesktopPlayerCommand::Play);
+                    self.player_state_mut(source).playing = true;
+                }
+            }
+            Some(BarPart::Scrub) => {
+                let fraction = bar.scrub_fraction(x);
+                let duration = self.player_state(source).duration;
+                let sent = (duration > 0.0).then(|| {
+                    let target = f64::from(fraction) * duration;
+                    self.send_player(source, DesktopPlayerCommand::Seek(target));
+                    let stored = self.player_state_mut(source);
+                    stored.position = target;
+                    stored.ended = false;
+                    (fraction, self.clock)
+                });
+                self.scrub[hand] = Some(Scrub {
+                    panel: id,
+                    source,
+                    fraction,
+                    sent,
+                });
+            }
+            Some(BarPart::VolumeDown | BarPart::VolumeUp) => {
+                let delta = if part == Some(BarPart::VolumeUp) {
+                    VOLUME_STEP
+                } else {
+                    -VOLUME_STEP
+                };
+                let current = self.player_state(source).volume;
+                let next = ((current + delta) * 10.0).round().clamp(0.0, 10.0) / 10.0;
+                self.send_player(source, DesktopPlayerCommand::Volume(next));
+                self.player_state_mut(source).volume = next;
+            }
+            Some(BarPart::Close) => {
+                self.send_player(source, DesktopPlayerCommand::Close);
+                self.players.retain(|player| player.source != source);
+                self.delete_panel(id);
+            }
+            Some(BarPart::Bar) => {}
+        }
     }
 
     fn close_menu(&mut self) {
@@ -1747,6 +2565,11 @@ impl DesktopPanel {
         if menu_open {
             self.hovered_button = None;
             self.hovered_source = None;
+            self.bar_rays = [None; 2];
+            self.bar_hover = None;
+            self.scrub = [None; 2];
+        } else {
+            self.bar_hover = None;
         }
         for hand in 0..2 {
             let down = trigger[hand];
@@ -1757,15 +2580,26 @@ impl DesktopPanel {
             let live_point = cast.as_ref().map(|cast| cast.point);
             let live_panel = cast.as_ref().map(|cast| cast.panel);
 
+            self.bar_rays[hand] = cast
+                .as_ref()
+                .filter(|cast| !menu_open && self.is_video_panel(cast.panel))
+                .map(|cast| cast.panel);
+            if let Some(id) = self.bar_rays[hand] {
+                self.bar_seen = Some((id, self.clock));
+            }
+
             if menu_open {
                 if let Some(held) = self.click[hand].take() {
-                    events.push(DesktopPointer {
-                        x: held.x,
-                        y: held.y,
-                        right_button: held.right,
-                        pressed: false,
-                        source: self.panel_source(held.panel),
-                    });
+                    let source = self.panel_source(held.panel);
+                    if !matches!(source, StreamSourceId::Video(_)) {
+                        events.push(DesktopPointer {
+                            x: held.x,
+                            y: held.y,
+                            right_button: held.right,
+                            pressed: false,
+                            source,
+                        });
+                    }
                 } else if rising {
                     let on_menu = cast.as_ref().is_some_and(|cast| {
                         Some(cast.panel) == self.menu_panel
@@ -1815,6 +2649,10 @@ impl DesktopPanel {
                     self.hovered_source = self.dropdown_row(cast.u, cast.v);
                     self.hovered_row = self.row_hit(cast.u, cast.v);
                 }
+            } else if self.scrub[hand].is_some()
+                || cast.as_ref().is_some_and(|cast| self.is_video_panel(cast.panel))
+            {
+                self.handle_video_pointer(hand, aims[hand], cast.as_ref(), down, rising);
             } else if rising {
                 if let Some(cast) = cast {
                     let right = thumb_on_buttons[hand];
@@ -1902,7 +2740,7 @@ impl DesktopPanel {
                         // depth, so it no longer sits on the cursor.
                         end,
                         hit: point.is_some(),
-                        pressed: self.click[hand].is_some(),
+                        pressed: self.click[hand].is_some() || self.scrub[hand].is_some(),
                         right: self
                             .click[hand]
                             .map(|held| held.right)
@@ -1929,11 +2767,13 @@ impl DesktopPanel {
                 self.click_started[hand] = false;
             }
             hits[hand] = aims[hand].and_then(|aim| {
-                self.raycast(aim)
-                    .map(|hit| {
+                self.raycast(aim).and_then(|hit| {
+                    let source = self.panel_source(hit.panel);
+                    (!matches!(source, StreamSourceId::Video(_))).then(|| {
                         let (x, y) = self.source_point(hit.panel, hit.u, hit.v);
-                        (x, y, self.panel_source(hit.panel))
+                        (x, y, source)
                     })
+                })
             });
             let on = hits[hand].is_some();
             if on && !self.was_on[hand] {
@@ -2028,6 +2868,8 @@ impl DesktopPanel {
         let dt = if dt.is_finite() { dt.clamp(0.0, 0.1) } else { 0.0 };
         let mut wheel = Vec2::ZERO;
         let mut cursor = None;
+        let mut seek_tilt = 0.0f32;
+        let mut seek_source = None;
         for hand in 0..2 {
             if resizing == Some(hand) {
                 continue;
@@ -2039,9 +2881,35 @@ impl DesktopPanel {
             let Some(hit) = aims[hand].and_then(|aim| self.raycast(aim)) else {
                 continue;
             };
+            let source = self.panel_source(hit.panel);
+            if matches!(source, StreamSourceId::Video(_)) {
+                if deflected.x != 0.0 {
+                    seek_tilt += deflected.x;
+                    seek_source = Some((hit.panel, source));
+                }
+                continue;
+            }
             wheel += deflected * SCROLL_NOTCHES_PER_SEC * WHEEL_NOTCH * dt;
             let (x, y) = self.source_point(hit.panel, hit.u, hit.v);
-            cursor = Some((x, y, self.panel_source(hit.panel)));
+            cursor = Some((x, y, source));
+        }
+        if let Some((panel, source)) = seek_source {
+            self.bar_seen = Some((panel, self.clock));
+            let accum = self.seek_accum.get_or_insert_with(|| seek_tilt.signum());
+            *accum += seek_tilt * dt * STICK_SEEKS_PER_SEC;
+            let steps = accum.trunc() as i32;
+            *accum -= steps as f32;
+            if steps != 0 {
+                let state = self.player_state(source);
+                let max = if state.duration > 0.0 { state.duration } else { f64::MAX };
+                let target = (state.position + f64::from(steps) * STICK_SEEK_S).clamp(0.0, max);
+                self.send_player(source, DesktopPlayerCommand::Seek(target));
+                let stored = self.player_state_mut(source);
+                stored.position = target;
+                stored.ended = false;
+            }
+        } else {
+            self.seek_accum = None;
         }
         let (x, y, source) = cursor?;
         Some(DesktopScroll {
@@ -4157,5 +5025,125 @@ mod tests {
                 .poll_pointer([Some(aim), None], [true, false], [false, false])
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn bar_times_and_scrub_positions_stay_in_bounds() {
+        assert_eq!(format_time(0.0, false), "0:00");
+        assert_eq!(format_time(65.9, false), "1:05");
+        assert_eq!(format_time(3723.0, true), "1:02:03");
+
+        let bar = BarLayout::new(1.6, 0.9, false);
+        assert_eq!(bar.part_at(bar.play_x, bar.y), Some(BarPart::Play));
+        assert_eq!(bar.part_at(bar.close_x, bar.y), Some(BarPart::Close));
+        let mid = (bar.scrub_left + bar.scrub_right) * 0.5;
+        assert_eq!(bar.part_at(mid, bar.y), Some(BarPart::Scrub));
+        assert!((bar.scrub_fraction(mid) - 0.5).abs() < 1e-5);
+        assert_eq!(bar.scrub_fraction(bar.left - 1.0), 0.0);
+        assert_eq!(bar.scrub_fraction(bar.right + 1.0), 1.0);
+        assert_eq!(bar.part_at(0.0, 0.0), None);
+    }
+
+    #[test]
+    fn a_shown_video_opens_a_panel_in_its_layout_and_controls_playback() {
+        let mut panel = DesktopPanel::new(16.0 / 9.0);
+        let video = StreamSourceId::Video(3);
+        panel.show_source(DesktopShowSource {
+            source: video,
+            layout: DesktopStereoLayout::FullSideBySide,
+        });
+        // Waits for placement and the catalog.
+        assert!(panel.copies.is_empty());
+        panel.update(Pose::IDENTITY, [None, None], [false, false], [Vec2::ZERO; 2], 0.01);
+        panel.set_streams(DesktopStreams {
+            sources: vec![
+                DesktopSourceInfo {
+                    id: StreamSourceId::Monitor(0),
+                    name: "Desktop".to_string(),
+                    width: 2560,
+                    height: 1440,
+                },
+                DesktopSourceInfo {
+                    id: video,
+                    name: "clip.mp4".to_string(),
+                    width: 3840,
+                    height: 1080,
+                },
+            ],
+            streams: Vec::new(),
+        });
+        assert_eq!(panel.copies.len(), 1);
+        let CopyPanel {
+            id: copy_id,
+            pose: copy_pose,
+            width: copy_w,
+            height: copy_h,
+            source: copy_src,
+            look: copy_look,
+            ..
+        } = panel.copies[0];
+        assert_eq!(copy_src, video);
+        assert_eq!(copy_look.stereo, StereoMode::FullSideBySide);
+        // 3840x1080 in FullSideBySide has one 1920x1080 view per eye.
+        assert!((copy_w / copy_h - 16.0 / 9.0).abs() < 1e-3);
+        assert!(
+            panel
+                .take_selections()
+                .iter()
+                .any(|sel| sel.panel == copy_id && sel.source == video)
+        );
+
+        panel.set_player_states(vec![DesktopPlayerState {
+            source: video,
+            duration: 100.0,
+            position: 20.0,
+            playing: true,
+            volume: 1.0,
+            ended: false,
+        }]);
+        let video_pose = panel.surface_pose(copy_id, copy_pose);
+        let center = aim_through(Vec3::ZERO, video_pose.position);
+        // Clicking the picture pauses without sending a mouse click, cursor or scroll.
+        assert!(
+            panel
+                .poll_pointer([None, Some(center)], [false, true], [false, false])
+                .is_empty()
+        );
+        let _ = panel.poll_pointer([None, Some(center)], [false, false], [false, false]);
+        assert!(panel.poll_cursor([None, Some(center)]).is_none());
+        assert_eq!(
+            panel.take_player_controls(),
+            vec![DesktopPlayerControl {
+                source: video,
+                command: DesktopPlayerCommand::Pause,
+            }]
+        );
+        assert_eq!(panel.menu_labels(), vec!["0:20 / 1:40", "100%"]);
+
+        // Scrubbing halfway seeks to 50 s; closing stops the video and removes its panel.
+        let bar = BarLayout::new(copy_w, copy_h, false);
+        let mid = (bar.scrub_left + bar.scrub_right) * 0.5;
+        let scrub_pt = video_pose.position + video_pose.orientation * Vec3::new(mid, bar.y, 0.0);
+        let scrub_aim = aim_through(Vec3::ZERO, scrub_pt);
+        panel.poll_pointer([None, Some(scrub_aim)], [false, true], [false, false]);
+        panel.poll_pointer([None, Some(scrub_aim)], [false, false], [false, false]);
+        let controls = panel.take_player_controls();
+        assert!(controls.iter().any(|c| match c.command {
+            DesktopPlayerCommand::Seek(t) => (t - 50.0).abs() < 0.5,
+            _ => false,
+        }));
+
+        let close_pt =
+            video_pose.position + video_pose.orientation * Vec3::new(bar.close_x, bar.y, 0.0);
+        let close_aim = aim_through(Vec3::ZERO, close_pt);
+        panel.poll_pointer([None, Some(close_aim)], [false, true], [false, false]);
+        assert_eq!(
+            panel.take_player_controls(),
+            vec![DesktopPlayerControl {
+                source: video,
+                command: DesktopPlayerCommand::Close,
+            }]
+        );
+        assert!(panel.copies.is_empty());
     }
 }

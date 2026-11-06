@@ -217,6 +217,13 @@ unsafe extern "C" {
     ) -> bool;
     fn balvr_desktop_watch_window(hwnd: u64);
     fn balvr_desktop_wait_frame(timeout_us: u32) -> bool;
+    fn balvr_desktop_video_open(path: *const u16, adapter_index: u32) -> u32;
+    fn balvr_desktop_video_close(id: u32);
+    fn balvr_desktop_video_play(id: u32) -> bool;
+    fn balvr_desktop_video_pause(id: u32) -> bool;
+    fn balvr_desktop_video_seek(id: u32, seconds: f64) -> bool;
+    fn balvr_desktop_video_volume(id: u32, volume: f32) -> bool;
+    fn balvr_desktop_video_status(id: u32, out: *mut DesktopVideoStatus) -> bool;
 }
 
 /// C++ `DesktopEncodeSession`: one desktop stream's composition pass and encoder.
@@ -241,8 +248,9 @@ pub struct DesktopOutputDesc {
 pub struct DesktopRegion {
     /// Index of the stream's encoder in the encoders passed to `encode_desktop_frame`.
     pub encoder: u32,
-    /// `DESKTOP_MONITOR` with `id` the output index, or `DESKTOP_WINDOW` with `id` the HWND. A
-    /// window is its own capture, so one covered by another window still shows its contents.
+    /// `DESKTOP_MONITOR` with `id` the output index, `DESKTOP_WINDOW` with `id` the HWND, or
+    /// `DESKTOP_VIDEO` with `id` an open video. A window is its own capture, so one covered by
+    /// another window still shows its contents.
     pub kind: u32,
     pub id: u64,
     /// Where the source sits in the stream's picture: [u0, v0, u1, v1], origin top left.
@@ -251,6 +259,7 @@ pub struct DesktopRegion {
 
 pub const DESKTOP_MONITOR: u32 = 0;
 pub const DESKTOP_WINDOW: u32 = 1;
+pub const DESKTOP_VIDEO: u32 = 2;
 
 pub fn desktop_outputs() -> Vec<DesktopOutputDesc> {
     let mut outputs = vec![DesktopOutputDesc::default(); 16];
@@ -268,6 +277,64 @@ pub fn init_desktop_device(adapter_index: u32) -> bool {
 pub fn shutdown_desktop() {
     DESKTOP_RATES.lock().clear();
     unsafe { balvr_desktop_shutdown() };
+}
+
+/// C++ `DesktopVideoStatus`: where one open video's playback is.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DesktopVideoStatus {
+    /// Seconds; 0 while unknown or for an endless stream.
+    pub duration: f64,
+    pub position: f64,
+    /// 0..1.
+    pub volume: f32,
+    /// Native picture size, 0 x 0 until the player knows it.
+    pub width: u32,
+    pub height: u32,
+    pub playing: u32,
+    pub ended: u32,
+    /// 0, or why the file cannot play: an HRESULT, else a media engine error code.
+    pub error: i32,
+}
+
+/// Starts playing `path` on the desktop device, opening that device on `adapter_index` when no
+/// capture runs. Its audio plays on the PC's default output device. The id of the new video, or
+/// `None` when no player could be made.
+pub fn open_desktop_video(path: &std::path::Path, adapter_index: u32) -> Option<u32> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let id = unsafe { balvr_desktop_video_open(wide.as_ptr(), adapter_index) };
+    (id != 0).then_some(id)
+}
+
+/// Stops and forgets an open video. Its frames stay valid for a capture already using them.
+pub fn close_desktop_video(id: u32) {
+    unsafe { balvr_desktop_video_close(id) };
+}
+
+/// False for a video that is not open or refused the call.
+pub fn play_desktop_video(id: u32) -> bool {
+    unsafe { balvr_desktop_video_play(id) }
+}
+
+pub fn pause_desktop_video(id: u32) -> bool {
+    unsafe { balvr_desktop_video_pause(id) }
+}
+
+/// To `seconds` from the start.
+pub fn seek_desktop_video(id: u32, seconds: f64) -> bool {
+    unsafe { balvr_desktop_video_seek(id, seconds) }
+}
+
+/// 0..1.
+pub fn set_desktop_video_volume(id: u32, volume: f32) -> bool {
+    unsafe { balvr_desktop_video_volume(id, volume) }
+}
+
+/// `None` for a video that is not open.
+pub fn desktop_video_status(id: u32) -> Option<DesktopVideoStatus> {
+    let mut status = DesktopVideoStatus::default();
+    unsafe { balvr_desktop_video_status(id, &mut status) }.then_some(status)
 }
 
 /// C++ `DesktopFoveation`: how a session squeezes its picture before encoding.

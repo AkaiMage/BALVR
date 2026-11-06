@@ -332,7 +332,10 @@ pub extern "C" fn balvr_poll_event(out_event: *mut BalvrEvent) -> bool {
             ClientCoreEvent::RefreshRateChanged(refresh_rate) => {
                 BalvrEvent::RefreshRateChanged { refresh_rate }
             }
-            ClientCoreEvent::DesktopStreams(_) | ClientCoreEvent::DesktopDecoderConfig { .. } => {
+            ClientCoreEvent::DesktopStreams(_)
+            | ClientCoreEvent::DesktopDecoderConfig { .. }
+            | ClientCoreEvent::DesktopShowSource(_)
+            | ClientCoreEvent::DesktopPlayerStates(_) => {
                 return false;
             }
         };

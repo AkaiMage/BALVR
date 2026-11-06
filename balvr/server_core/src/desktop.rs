@@ -193,6 +193,13 @@ impl DesktopControl {
         self.sender = None;
     }
 
+    /// Sends a one-off packet to a streaming headset. Nothing is kept for a later one.
+    pub fn send(&self, packet: &ServerControlPacket) {
+        if let Some(sender) = &self.sender {
+            sender.lock().send(packet).ok();
+        }
+    }
+
     pub fn send_decoder_configs(&self) {
         let Some(sender) = &self.sender else {
             return;

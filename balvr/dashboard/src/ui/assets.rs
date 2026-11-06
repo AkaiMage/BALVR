@@ -16,6 +16,7 @@ icon_assets!(
         Download,
         ExternalLink,
         Eye,
+        Film,
         FolderOpen,
         Footprints,
         Gamepad2,

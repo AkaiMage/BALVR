@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     io::ErrorKind,
     net::{SocketAddr, TcpStream},
-    path::PathBuf,
+    path::{Path, PathBuf},
     str::FromStr,
     sync::{Arc, mpsc},
     thread::{self, JoinHandle},
@@ -43,6 +43,8 @@ pub enum ServerRequest {
     UnregisterDriver(PathBuf),
     RestartSteamvr,
     ShutdownSteamvr,
+    /// Plays a video file as a new desktop source; only the desktop streamer accepts it.
+    OpenVideo(PathBuf),
 }
 
 /// Called from the data source threads whenever a new event is queued, so the UI can drain them.
@@ -108,6 +110,41 @@ fn report_session_local(
         sender,
         EventType::Session(Box::new(session_manager.session().clone())),
     )
+}
+
+fn file_label(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Asks the running streamer to play `path` and reports the outcome as a notification.
+fn post_open_video(rq: &ureq::Agent, base_uri: &str, path: &Path) {
+    let name = file_label(path);
+    // Opening a video may take the streamer longer than the local timeout used for the other
+    // requests, and a timeout here would be misreported as the streamer being down.
+    let result = rq
+        .post(format!("{base_uri}/api/desktop/open-video"))
+        .header("X-BALVR", "true")
+        .config()
+        .timeout_global(Some(REMOTE_REQUEST_TIMEOUT))
+        .build()
+        .send_json(path);
+    match result {
+        Ok(_) => info!("Playing {name} on the desktop streamer"),
+        Err(ureq::Error::StatusCode(400)) => warn!("Can't open {name}: not a file"),
+        Err(ureq::Error::StatusCode(409)) => {
+            warn!(
+                "Can't open {name}: the running streamer is not the desktop streamer. Start the \
+                 desktop streamer first."
+            )
+        }
+        Err(ureq::Error::StatusCode(code)) => {
+            error!("Can't open {name}: the streamer answered HTTP {code}")
+        }
+        Err(err) => error!("Can't open {name}: the streamer is not reachable ({err})"),
+    }
 }
 
 pub struct PolledEvent {
@@ -316,6 +353,16 @@ impl DataSources {
                                 ServerRequest::RestartSteamvr | ServerRequest::ShutdownSteamvr => {
                                     warn!("Streamer not launched, can't signal SteamVR shutdown")
                                 }
+                                ServerRequest::OpenVideo(path) => {
+                                    warn!(
+                                        "Can't open {}: the streamer is not running. Start the \
+                                         desktop streamer first.",
+                                        file_label(&path)
+                                    );
+                                    // Dashboard logs reach the notification bar only when the
+                                    // UI drains events, and nothing else may wake it now
+                                    waker();
+                                }
                             }
                         } else {
                             let get = |path: &str| {
@@ -373,6 +420,10 @@ impl DataSources {
                                 ServerRequest::StopRecording => post("recording/stop"),
                                 ServerRequest::RestartSteamvr => post("steamvr/restart"),
                                 ServerRequest::ShutdownSteamvr => post("steamvr/shutdown"),
+                                ServerRequest::OpenVideo(path) => {
+                                    post_open_video(&rq, &base_uri, &path);
+                                    waker();
+                                }
                             }
                         }
                     }

@@ -1,6 +1,7 @@
 #include "desktop_encode.h"
 
 #include "CEncoder.h"
+#include "video_player.h"
 #include "window_capture.h"
 
 #include <cstdint>
@@ -13,13 +14,18 @@
 #include <dxgi1_2.h>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <vector>
 #include <wrl/client.h>
 
 // The desktop streamer's D3D11 device. Capture, composition, and every stream's encoder use it
-// from the capture thread only, so its immediate context has one user.
+// from the capture thread only. Open videos decode on it too, from Media Foundation's threads,
+// which is why video_player_open makes its immediate context thread safe.
 static std::shared_ptr<CD3DRender> g_device;
+// Held to create or drop g_device. The capture thread reads it unlocked: it is only replaced
+// while no capture thread runs, and kept while a video is open, as its frames live on it.
+static std::mutex g_device_lock;
 
 struct DesktopOutputDesc {
     uint32_t index;
@@ -52,7 +58,8 @@ struct DesktopRegion {
     // Index of the stream's session in the sessions passed with this region.
     uint32_t session;
     // 0 is a monitor duplication with `id` the output index. 1 is the window `id`'s own capture,
-    // so a window covered by another window on the desktop still shows its own contents.
+    // so a window covered by another window on the desktop still shows its own contents. 2 is
+    // the open video `id`'s latest frame.
     uint32_t kind;
     uint64_t id;
     // Where the source sits in the stream's picture: u0, v0, u1, v1, origin top left.
@@ -236,6 +243,11 @@ static ID3D11Texture2D* capture_monitor(uint32_t index, const uint64_t** serial)
 static ID3D11Texture2D* capture_source(const DesktopRegion& region, const uint64_t** serial) {
     if (region.kind == 1) {
         return capture_window(g_device->GetDevice(), g_device->GetContext(), region.id, serial);
+    }
+    if (region.kind == 2) {
+        return video_player_capture(
+            g_device->GetDevice(), static_cast<uint32_t>(region.id), serial
+        );
     }
     return capture_monitor(static_cast<uint32_t>(region.id), serial);
 }
@@ -1005,7 +1017,7 @@ void DesktopEncodeSession::Finish() {
     m_composed = false;
 }
 
-extern "C" bool balvr_desktop_device_init(uint32_t adapter_index) {
+static bool init_device(uint32_t adapter_index) {
     if (g_device) {
         return true;
     }
@@ -1018,10 +1030,29 @@ extern "C" bool balvr_desktop_device_init(uint32_t adapter_index) {
     return true;
 }
 
-// Every session must be destroyed first.
+extern "C" bool balvr_desktop_device_init(uint32_t adapter_index) {
+    std::lock_guard<std::mutex> guard(g_device_lock);
+    return init_device(adapter_index);
+}
+
+// Every session must be destroyed first. The device stays while a video is open, as the video
+// decodes on it and the next capture thread must capture its frames on the same device.
 extern "C" void balvr_desktop_shutdown() {
+    std::lock_guard<std::mutex> guard(g_device_lock);
     release_desktop_sources();
-    g_device.reset();
+    if (video_player_count() == 0) {
+        g_device.reset();
+    }
+}
+
+// Starts playing the file at the null-terminated UTF-16 `path`, on the streamer's device, which
+// is opened on `adapter_index` when no capture runs. 0 when no player could be made.
+extern "C" uint32_t balvr_desktop_video_open(const wchar_t* path, uint32_t adapter_index) {
+    std::lock_guard<std::mutex> guard(g_device_lock);
+    if (!init_device(adapter_index)) {
+        return 0;
+    }
+    return video_player_open(g_device->GetDevice(), path);
 }
 
 extern "C" uint32_t balvr_desktop_outputs(DesktopOutputDesc* out, uint32_t capacity) {
@@ -1201,5 +1232,6 @@ extern "C" bool balvr_desktop_encode(
         }
     }
     window_capture_end_frame();
+    video_player_end_frame();
     return every_stream;
 }

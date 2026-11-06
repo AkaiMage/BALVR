@@ -194,6 +194,10 @@ pub enum ServerCoreEvent {
     DesktopDetail(Vec<balvr_packets::DesktopSourceDetail>),
     /// Where on a shown source the eyes rest. `None` when they are on no panel.
     DesktopGaze(Option<balvr_packets::DesktopGaze>),
+    /// The dashboard opened a video file for the desktop streamer to play on a new panel.
+    DesktopOpenVideo(std::path::PathBuf),
+    /// A control on a video panel.
+    DesktopPlayer(balvr_packets::DesktopPlayerControl),
 }
 
 pub struct ConnectionContext {
@@ -683,6 +687,24 @@ impl ServerCoreContext {
             .desktop_control
             .lock()
             .publish_streams(streams);
+    }
+
+    /// Has a streaming headset show `show.source` on a new panel, in its 3D layout.
+    pub fn show_desktop_source(&self, show: balvr_packets::DesktopShowSource) {
+        dbg_server_core!("show_desktop_source");
+
+        self.connection_context
+            .desktop_control
+            .lock()
+            .send(&balvr_packets::ServerControlPacket::DesktopShowSource(show));
+    }
+
+    /// Playback of every open video, for a streaming headset's panel controls.
+    pub fn send_desktop_player_states(&self, states: Vec<balvr_packets::DesktopPlayerState>) {
+        self.connection_context
+            .desktop_control
+            .lock()
+            .send(&balvr_packets::ServerControlPacket::DesktopPlayerStates(states));
     }
 
     /// Stores the decoder setup (parameter sets or sequence header) of one desktop stream and

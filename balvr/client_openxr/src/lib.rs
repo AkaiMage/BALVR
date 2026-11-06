@@ -24,7 +24,7 @@ use balvr_common::{
     warn,
 };
 use balvr_graphics::GraphicsContext;
-use balvr_packets::{ClientStreamConfig, DesktopStreams};
+use balvr_packets::{ClientStreamConfig, DesktopPlayerState, DesktopShowSource, DesktopStreams};
 use balvr_session::{BodyTrackingBDConfig, BodyTrackingSourcesConfig, CodecType, PerformanceLevel};
 use balvr_system_info::Platform;
 use extra_extensions::{
@@ -683,6 +683,9 @@ pub fn entry_point() {
             let mut pending_decoder_config = None::<(CodecType, Vec<u8>)>;
             let mut pending_desktop_streams = None::<DesktopStreams>;
             let mut pending_desktop_decoder_configs = Vec::<(u8, CodecType, Vec<u8>)>::new();
+            // Videos the PC opened before the desktop stream existed, applied after its catalog.
+            let mut pending_desktop_shows = Vec::<DesktopShowSource>::new();
+            let mut pending_player_states = None::<Vec<DesktopPlayerState>>;
 
             let mut event_storage = xr::EventDataBuffer::new();
             let mut headset_is_worn = true;
@@ -863,6 +866,8 @@ pub fn entry_point() {
                             pending_decoder_config = None;
                             pending_desktop_streams = None;
                             pending_desktop_decoder_configs.clear();
+                            pending_desktop_shows.clear();
+                            pending_player_states = None;
                             if passthrough_layer.is_none() {
                                 passthrough_layer =
                                     create_passthrough_layer(&xr_session, platform);
@@ -963,6 +968,20 @@ pub fn entry_point() {
                                 pending_desktop_streams = Some(streams);
                             }
                         }
+                        ClientCoreEvent::DesktopShowSource(show) => {
+                            if let Some(ActiveStream::Desktop(desktop)) = &mut stream_context {
+                                desktop.show_source(show);
+                            } else {
+                                pending_desktop_shows.push(show);
+                            }
+                        }
+                        ClientCoreEvent::DesktopPlayerStates(states) => {
+                            if let Some(ActiveStream::Desktop(desktop)) = &mut stream_context {
+                                desktop.set_player_states(states);
+                            } else {
+                                pending_player_states = Some(states);
+                            }
+                        }
                         ClientCoreEvent::DesktopDecoderConfig {
                             stream,
                             codec,
@@ -1014,6 +1033,12 @@ pub fn entry_point() {
                     Some(ActiveStream::Desktop(desktop)) => {
                         if let Some(streams) = pending_desktop_streams.take() {
                             desktop.set_streams(streams);
+                        }
+                        for show in pending_desktop_shows.drain(..) {
+                            desktop.show_source(show);
+                        }
+                        if let Some(states) = pending_player_states.take() {
+                            desktop.set_player_states(states);
                         }
                         for (stream, codec, config_nal) in pending_desktop_decoder_configs.drain(..)
                         {

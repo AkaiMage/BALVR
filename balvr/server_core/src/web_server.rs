@@ -92,6 +92,7 @@ pub async fn web_server(connection_context: Arc<ConnectionContext>) -> Result<()
                 )
                 .route("/buttons", routing::post(set_buttons))
                 .route("/insert-idr", routing::post(insert_idr))
+                .route("/desktop/open-video", routing::post(open_desktop_video))
                 .nest(
                     "/recording",
                     Router::new()
@@ -247,6 +248,21 @@ async fn update_client_connections(
 
 async fn insert_idr(State(ctx): State<Arc<ConnectionContext>>) {
     ctx.events_sender.send(ServerCoreEvent::RequestIDR).ok();
+}
+
+/// Body: the video file's path, as a JSON string. The desktop streamer plays it on a new panel.
+async fn open_desktop_video(
+    State(ctx): State<Arc<ConnectionContext>>,
+    Json(path): Json<PathBuf>,
+) -> StatusCode {
+    if !matches!(crate::streamer_kind(), crate::StreamerKind::Desktop) {
+        return StatusCode::CONFLICT;
+    }
+    if !path.is_file() {
+        return StatusCode::BAD_REQUEST;
+    }
+    ctx.events_sender.send(ServerCoreEvent::DesktopOpenVideo(path)).ok();
+    StatusCode::OK
 }
 
 async fn start_recording(State(ctx): State<Arc<ConnectionContext>>) {

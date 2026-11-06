@@ -13,13 +13,14 @@ mod setup_wizard;
 mod widgets;
 
 use crate::data_sources::{DataSources, PolledEvent, ServerRequest, Waker};
-use balvr_common::BALVR_GIT_COMMIT;
+use balvr_common::{BALVR_GIT_COMMIT, error, warn};
 use balvr_packets::PathValuePair;
 use futures::{StreamExt, channel::mpsc as async_mpsc};
 use gpui_kit::{
-    Action, AnyView, App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, actions,
+    Action, AnyView, App, AppContext, Context, Entity, ExternalPaths, FontWeight,
+    InteractiveElement, IntoElement, ParentElement, PathPromptOptions, Render, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, TitlebarOptions, Window, WindowBounds,
+    WindowOptions, actions,
     component::{
         ActiveTheme, Icon, Sizable, Theme, ThemeMode,
         button::{Button, ButtonVariants},
@@ -30,7 +31,10 @@ use gpui_kit::{
     px, size,
 };
 use models::{Backend, Models, OpenSetupWizardRequested};
-use std::sync::{Arc, mpsc};
+use std::{
+    path::PathBuf,
+    sync::{Arc, mpsc},
+};
 
 actions!(dashboard, [OpenSetupWizard]);
 
@@ -316,37 +320,51 @@ impl Shell {
                         "Streamer stopped"
                     }),
             )
-            .child(if desktop {
-                Button::new("stop-desktop")
-                    .label("Stop Desktop")
-                    .small()
-                    .w_full()
-                    .on_click(|_, _, cx| {
-                        models::request(cx, ServerRequest::ShutdownSteamvr);
-                    })
-            } else if connected {
-                Button::new("restart-steamvr")
-                    .label("Restart SteamVR")
-                    .small()
-                    .w_full()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.models
-                            .session
-                            .update(cx, |session, cx| session.restart_steamvr(cx))
-                    }))
-            } else {
-                Button::new("launch-steamvr")
-                    .label("Launch SteamVR")
-                    .primary()
-                    .small()
-                    .w_full()
-                    .on_click(|_, _, cx| {
-                        cx.background_executor()
-                            .spawn(async {
-                                crate::steamvr_launcher::LAUNCHER.lock().launch_steamvr()
-                            })
-                            .detach()
-                    })
+            .when(desktop, |this| {
+                this.child(
+                    Button::new("stop-desktop")
+                        .label("Stop Desktop")
+                        .small()
+                        .w_full()
+                        .on_click(|_, _, cx| {
+                            models::request(cx, ServerRequest::ShutdownSteamvr);
+                        }),
+                )
+                .child(
+                    Button::new("open-video")
+                        .label("Open video")
+                        .icon(gpui_kit::assets::IconName::Film)
+                        .outline()
+                        .small()
+                        .w_full()
+                        .on_click(cx.listener(|this, _, _, cx| this.pick_videos(cx))),
+                )
+            })
+            .when(!desktop, |this| {
+                this.child(if connected {
+                    Button::new("restart-steamvr")
+                        .label("Restart SteamVR")
+                        .small()
+                        .w_full()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.models
+                                .session
+                                .update(cx, |session, cx| session.restart_steamvr(cx))
+                        }))
+                } else {
+                    Button::new("launch-steamvr")
+                        .label("Launch SteamVR")
+                        .primary()
+                        .small()
+                        .w_full()
+                        .on_click(|_, _, cx| {
+                            cx.background_executor()
+                                .spawn(async {
+                                    crate::steamvr_launcher::LAUNCHER.lock().launch_steamvr()
+                                })
+                                .detach()
+                        })
+                })
             })
             .when(!connected && cfg!(windows), |this| {
                 this.child(
@@ -378,6 +396,74 @@ impl Shell {
                 )
             })
     }
+
+    /// Sends the video files among `paths` to the desktop streamer and reports the rest.
+    fn open_videos(&self, paths: &[PathBuf], cx: &mut App) {
+        for path in paths {
+            if crate::desktop::is_video_file(path) {
+                models::request(cx, ServerRequest::OpenVideo(path.clone()));
+            } else {
+                warn!(
+                    "{} is not a video. Supported: {}",
+                    path.file_name().unwrap_or(path.as_os_str()).to_string_lossy(),
+                    crate::desktop::VIDEO_EXTENSIONS.join(", ")
+                );
+            }
+        }
+        // Dashboard logs reach the notification bar only when queued events are drained
+        self.models.pump(cx);
+    }
+
+    fn pick_videos(&mut self, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Open video".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let paths = match picked.await {
+                // `None` means the picker was cancelled
+                Ok(Ok(paths)) => paths.unwrap_or_default(),
+                Ok(Err(err)) => {
+                    error!("Failed to open the file picker: {err}");
+                    vec![]
+                }
+                Err(_) => vec![],
+            };
+            this.update(cx, |this, cx| this.open_videos(&paths, cx)).ok();
+        })
+        .detach();
+    }
+
+    /// Covers the window while files are dragged over it. It stays hidden otherwise, but keeps
+    /// its hitbox so the drag-over style and the drop reach it wherever the cursor is.
+    fn render_drop_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+
+        v_flex()
+            .absolute()
+            .inset_0()
+            .invisible()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .bg(theme.background.opacity(0.9))
+            .border_2()
+            .border_color(theme.primary)
+            .child(Icon::new(gpui_kit::assets::IconName::Film).large())
+            .child(div().text_xl().child("Drop a video to play it in the headset"))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(crate::desktop::VIDEO_EXTENSIONS.join(", ")),
+            )
+            .drag_over::<ExternalPaths>(|style, _, _, _| style.visible())
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.open_videos(paths.paths(), cx)
+            }))
+    }
 }
 
 /// Asks the streamer to stop SteamVR and waits for it, killing it after a grace period.
@@ -393,6 +479,7 @@ impl Render for Shell {
         let theme = cx.theme();
         let root = div()
             .size_full()
+            .relative()
             .bg(theme.background)
             .text_color(theme.foreground)
             .on_action(cx.listener(|this, _: &OpenSetupWizard, window, cx| {
@@ -404,19 +491,21 @@ impl Render for Shell {
             }));
 
         if self.models.session.read(cx).steamvr_restarting {
-            return root.child(
-                v_flex()
-                    .size_full()
-                    .items_center()
-                    .justify_center()
-                    .gap_3()
-                    .child(Icon::new(gpui_kit::assets::IconName::RotateCw).large())
-                    .child(div().text_xl().child("SteamVR is restarting")),
-            );
+            return root
+                .child(
+                    v_flex()
+                        .size_full()
+                        .items_center()
+                        .justify_center()
+                        .gap_3()
+                        .child(Icon::new(gpui_kit::assets::IconName::RotateCw).large())
+                        .child(div().text_xl().child("SteamVR is restarting")),
+                )
+                .child(self.render_drop_overlay(cx));
         }
 
         if let Some(wizard) = &self.setup_wizard {
-            return root.child(wizard.clone());
+            return root.child(wizard.clone()).child(self.render_drop_overlay(cx));
         }
 
         let page = self.page_view(self.page, window, cx);
@@ -471,5 +560,6 @@ impl Render for Shell {
                         .child(self.notification_bar.clone()),
                 ),
         )
+        .child(self.render_drop_overlay(cx))
     }
 }

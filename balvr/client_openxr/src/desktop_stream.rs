@@ -28,7 +28,8 @@ use balvr_graphics::{
     view_params_for_panel,
 };
 use balvr_packets::{
-    DesktopGaze, DesktopSourceDetail, DesktopStreamConfig, DesktopStreams, StreamSourceId,
+    DesktopGaze, DesktopPlayerState, DesktopShowSource, DesktopSourceDetail, DesktopStreamConfig,
+    DesktopStreams, StreamSourceId,
 };
 use balvr_session::{CodecType, MediacodecProperty};
 use balvr_system_info::Platform;
@@ -926,6 +927,16 @@ impl DesktopStreamContext {
         self.panel.lock().set_streams(streams);
     }
 
+    /// A video the PC opened: a new panel shows it, once the catalog lists it.
+    pub fn show_source(&self, show: DesktopShowSource) {
+        self.panel.lock().show_source(show);
+    }
+
+    /// Playback of every open video, for the control bars of the panels showing them.
+    pub fn set_player_states(&self, states: Vec<DesktopPlayerState>) {
+        self.panel.lock().set_player_states(states);
+    }
+
     /// The target is `size` either way: a foveated stream's frames are un-squeezed into it.
     fn create_picture(
         &self,
@@ -1137,7 +1148,8 @@ impl DesktopStreamContext {
             menu_frame.and_then(|frame| self.paint_menu(&menu, &labels, &frame))
         };
         // The rays go into the panel layer, which saves the compositor a full-view layer, unless
-        // the menu is open: its quad layer sits above the panels, and the rays must reach it.
+        // the menu or a video's control bar is shown: its quad layer sits above the panels, and
+        // the rays must reach it.
         let panel_pointers: &[PointerRay] = if menu_placement.is_none() {
             &pointers
         } else {
@@ -1719,6 +1731,7 @@ fn desktop_input_loop(
 
         {
             let mut panel = panel.lock();
+            panel.set_clock(Instant::now());
             panel.set_gaze(gaze);
             panel.set_aims(aims);
             panel.update(head, grips, squeeze, stick, frame_interval.as_secs_f32());
@@ -1736,6 +1749,9 @@ fn desktop_input_loop(
             }
             for closed in panel.take_closed_panels() {
                 core_ctx.send_desktop_close_panel(closed);
+            }
+            for control in panel.take_player_controls() {
+                core_ctx.send_desktop_player(control);
             }
             let look = panel.looked_source();
             if sent_look.is_none_or(|(sent, at)| sent != look || at.elapsed() >= LOOK_RESEND) {

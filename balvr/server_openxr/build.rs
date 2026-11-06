@@ -14,12 +14,15 @@ fn main() {
     println!("cargo:rerun-if-changed=cpp/desktop_encode.h");
     println!("cargo:rerun-if-changed=cpp/window_capture.cpp");
     println!("cargo:rerun-if-changed=cpp/window_capture.h");
+    println!("cargo:rerun-if-changed=cpp/video_player.cpp");
+    println!("cargo:rerun-if-changed=cpp/video_player.h");
     println!("cargo:rerun-if-changed=cpp/steamvr_pause.cpp");
 
     let mut sources = vec![
         PathBuf::from("cpp/encode_host.cpp"),
         PathBuf::from("cpp/desktop_encode.cpp"),
         PathBuf::from("cpp/window_capture.cpp"),
+        PathBuf::from("cpp/video_player.cpp"),
         PathBuf::from("cpp/steamvr_pause.cpp"),
     ];
     for entry in walkdir::WalkDir::new(&openvr_cpp)
@@ -101,6 +104,10 @@ fn main() {
     println!("cargo:rustc-link-lib=user32");
     println!("cargo:rustc-link-lib=gdi32");
     println!("cargo:rustc-link-lib=windowsapp");
+    // Desktop video playback: IMFMediaEngine, its attribute GUIDs, and the BSTR it takes.
+    println!("cargo:rustc-link-lib=mfplat");
+    println!("cargo:rustc-link-lib=mfuuid");
+    println!("cargo:rustc-link-lib=oleaut32");
 
     bindgen::builder()
         .clang_arg("-xc++")

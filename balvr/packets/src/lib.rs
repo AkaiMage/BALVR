@@ -213,6 +213,11 @@ pub enum ServerControlPacket {
         stream: u8,
         config: DecoderInitializationConfig,
     },
+    /// Show this source on a new panel: a video just opened on the PC.
+    DesktopShowSource(DesktopShowSource),
+    /// Playback of every open video, for their panels' controls. Sent several times a second
+    /// while a video is open.
+    DesktopPlayerStates(Vec<DesktopPlayerState>),
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -282,6 +287,8 @@ pub enum ClientControlPacket {
     /// when the eyes are on no panel. Sent when it moves by a quarter of its radius, and again
     /// every second.
     DesktopGaze(Option<DesktopGaze>),
+    /// A control on a video panel: play, pause, seek, volume, or close the video.
+    DesktopPlayer(DesktopPlayerControl),
 }
 
 /// The eyes' resting point on one shown desktop or window.
@@ -352,6 +359,60 @@ pub struct DesktopCursor {
 pub enum StreamSourceId {
     Monitor(u32),
     Window(u64),
+    /// A video file the PC plays, opened from the dashboard.
+    Video(u32),
+}
+
+/// How a picture holds a 3D image: one view for each eye, side by side or top and bottom.
+/// "Half" squeezes each view to half the picture, so it is shown at the picture's aspect.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum DesktopStereoLayout {
+    #[default]
+    Flat,
+    HalfSideBySide,
+    FullSideBySide,
+    HalfTopBottom,
+    FullTopBottom,
+}
+
+/// The PC opened a source for the headset to show on a new panel, as a video dropped on the
+/// dashboard, with the 3D layout its name or size suggests.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct DesktopShowSource {
+    pub source: StreamSourceId,
+    pub layout: DesktopStereoLayout,
+}
+
+/// Where one video's playback is, for its panels' controls.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct DesktopPlayerState {
+    pub source: StreamSourceId,
+    /// Seconds. 0 while unknown.
+    pub duration: f64,
+    pub position: f64,
+    pub playing: bool,
+    /// 0 to 1.
+    pub volume: f32,
+    /// It played to its end and stopped there.
+    pub ended: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub enum DesktopPlayerCommand {
+    Play,
+    Pause,
+    /// To this many seconds from the start.
+    Seek(f64),
+    /// 0 to 1.
+    Volume(f32),
+    /// Stops the video and drops it from the sources.
+    Close,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct DesktopPlayerControl {
+    pub source: StreamSourceId,
+    pub command: DesktopPlayerCommand,
 }
 
 impl Default for StreamSourceId {
