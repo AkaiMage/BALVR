@@ -278,6 +278,7 @@ impl DesktopVideo {
         timestamp: Duration,
         is_idr: bool,
         is_frame_complete: bool,
+        foveation_center: Option<[f32; 2]>,
         payload: Vec<u8>,
         avoid_video_glitching: bool,
     ) -> Option<DesktopSendOutcome> {
@@ -340,6 +341,7 @@ impl DesktopVideo {
                     timestamp,
                     is_idr,
                     is_frame_complete,
+                    foveation_center,
                 },
                 payload,
             });
@@ -419,13 +421,13 @@ mod tests {
         let mut video = DesktopVideo::default();
         assert!(
             video
-                .send(0, Duration::ZERO, true, true, vec![0; 4], true)
+                .send(0, Duration::ZERO, true, true, None, vec![0; 4], true)
                 .is_none()
         );
         video.connect(sender);
 
         let t = Duration::from_millis(10);
-        let first = video.send(0, t, true, false, vec![0; 3], true).unwrap();
+        let first = video.send(0, t, true, false, None, vec![0; 3], true).unwrap();
         assert_eq!(
             first,
             DesktopSendOutcome {
@@ -433,15 +435,15 @@ mod tests {
                 ..Default::default()
             }
         );
-        let first_done = video.send(0, t, true, true, vec![0; 2], true).unwrap();
+        let first_done = video.send(0, t, true, true, None, vec![0; 2], true).unwrap();
         assert_eq!(first_done.picture_complete, Some((5, true)));
         assert!(!first_done.frame_started);
         // The second stream's picture of the same capture adds to the frame.
-        let second = video.send(1, t, true, true, vec![0; 7], true).unwrap();
+        let second = video.send(1, t, true, true, None, vec![0; 7], true).unwrap();
         assert_eq!(second.picture_complete, Some((7, false)));
         assert!(!second.frame_started);
 
-        let next = video.send(1, t * 2, false, true, vec![0; 1], true).unwrap();
+        let next = video.send(1, t * 2, false, true, None, vec![0; 1], true).unwrap();
         assert!(next.frame_started);
         assert_eq!(next.picture_complete, Some((1, true)));
         assert_eq!(receiver.try_iter().count(), 4);
@@ -454,11 +456,11 @@ mod tests {
         video.connect(sender);
 
         let t = Duration::from_millis(10);
-        video.send(0, t, true, true, vec![1], true);
+        video.send(0, t, true, true, None, vec![1], true);
         // Stream 1 has not had an IDR yet: its picture is dropped, stream 0's is not.
-        video.send(1, t, false, true, vec![2], true);
-        video.send(0, t * 2, false, true, vec![3], true);
-        video.send(1, t * 3, true, true, vec![4], true);
+        video.send(1, t, false, true, None, vec![2], true);
+        video.send(0, t * 2, false, true, None, vec![3], true);
+        video.send(1, t * 3, true, true, None, vec![4], true);
 
         let sent = receiver
             .try_iter()
@@ -476,21 +478,21 @@ mod tests {
         let t = Duration::from_millis(10);
         assert!(
             !video
-                .send(0, t, true, false, vec![1], true)
+                .send(0, t, true, false, None, vec![1], true)
                 .unwrap()
                 .request_idr
         );
         assert!(
             video
-                .send(0, t, true, false, vec![2], true)
+                .send(0, t, true, false, None, vec![2], true)
                 .unwrap()
                 .request_idr
         );
         receiver.try_recv().unwrap();
         // The rest of the broken picture, then a P-frame, stay off the wire until the next IDR.
-        video.send(0, t, true, true, vec![3], true);
-        video.send(0, t * 2, false, true, vec![4], true);
-        video.send(0, t * 3, true, true, vec![5], true);
+        video.send(0, t, true, true, None, vec![3], true);
+        video.send(0, t * 2, false, true, None, vec![4], true);
+        video.send(0, t * 3, true, true, None, vec![5], true);
         assert_eq!(receiver.try_recv().unwrap().payload, [5]);
         assert!(receiver.try_recv().is_err());
     }
@@ -509,6 +511,7 @@ mod tests {
                     width,
                     height,
                     regions: Vec::new(),
+                    foveation: None,
                 })
                 .collect(),
         };

@@ -4,11 +4,12 @@
 use super::{
     GraphicsContext, ck,
     staging::{create_program, picture_fragment_shader, picture_scale},
+    stream::{FOVEATION_EYE_UNIFORM_VEC4_COUNT, foveated_encoding_data},
 };
 use crate::GL_TEXTURE_EXTERNAL_OES;
 use balvr_common::{
-    Fov, Pose, ViewParams,
-    glam::{Mat4, UVec2, Vec3, Vec4},
+    BalvrFoveatedEncodingParams, Fov, Pose, ViewParams,
+    glam::{Mat4, UVec2, Vec2, Vec3, Vec4},
 };
 use glow::{self as gl, HasContext};
 use std::{
@@ -279,8 +280,20 @@ pub struct DesktopPictureBlitter {
     context: Rc<GraphicsContext>,
     program: gl::Program,
     picture_scale_uloc: gl::UniformLocation,
+    foveated: FoveatedBlit,
     surface_texture: gl::Texture,
     logged_padded_buffer: Cell<Option<UVec2>>,
+}
+
+/// The copy that un-squeezes a foveated picture into its full-size target.
+struct FoveatedBlit {
+    program: gl::Program,
+    picture_scale_uloc: gl::UniformLocation,
+    foveation_uloc: gl::UniformLocation,
+    foveated_picture_scale_uloc: gl::UniformLocation,
+    /// The params and center `foveation_uloc` holds. GL keeps a program's uniforms, so they are
+    /// written again only when a frame was squeezed differently from the last one copied.
+    uploaded: Cell<Option<(BalvrFoveatedEncodingParams, Vec2)>>,
 }
 
 impl DesktopPictureBlitter {
@@ -307,38 +320,95 @@ impl DesktopPictureBlitter {
             include_str!("../resources/desktop_blit_vertex.glsl"),
             &picture_fragment_shader(gl, "The desktop copy", fix_limited_range, &defines),
         );
+        defines.push("DESKTOP_FOVEATION".to_owned());
+        let foveated_program = create_program(
+            gl,
+            include_str!("../resources/desktop_blit_vertex.glsl"),
+            &picture_fragment_shader(gl, "The foveated desktop copy", fix_limited_range, &defines),
+        );
 
         unsafe {
             // This is an external surface and storage should not be initialized
             let surface_texture = ck!(gl.create_texture().unwrap());
             let picture_scale_uloc =
                 ck!(gl.get_uniform_location(program, "picture_scale")).unwrap();
+            let foveated = FoveatedBlit {
+                program: foveated_program,
+                picture_scale_uloc: ck!(gl.get_uniform_location(foveated_program, "picture_scale"))
+                    .unwrap(),
+                foveation_uloc: ck!(gl.get_uniform_location(foveated_program, "foveation"))
+                    .unwrap(),
+                foveated_picture_scale_uloc: ck!(
+                    gl.get_uniform_location(foveated_program, "foveated_picture_scale")
+                )
+                .unwrap(),
+                uploaded: Cell::new(None),
+            };
 
             Self {
                 context,
                 program,
                 picture_scale_uloc,
+                foveated,
                 surface_texture,
                 logged_padded_buffer: Cell::new(None),
             }
         }
     }
 
-    /// Copies `buffer` into `target` and rebuilds its mip chain.
+    /// Copies `buffer` into `target` and rebuilds its mip chain. With `foveation`, the buffer
+    /// holds the picture squeezed by those params around that aligned center shift, and is
+    /// un-squeezed to `target`'s size.
     ///
     /// # Safety
-    /// `buffer` must be a decoded AHardwareBuffer holding a picture of `target`'s size.
-    pub unsafe fn blit(&self, buffer: *mut c_void, target: &DesktopPictureTarget) {
+    /// `buffer` must be a decoded AHardwareBuffer holding a picture of `target`'s size, or of
+    /// `encoded_view_resolution` with `foveation`.
+    pub unsafe fn blit(
+        &self,
+        buffer: *mut c_void,
+        target: &DesktopPictureTarget,
+        foveation: Option<(&BalvrFoveatedEncodingParams, Vec2)>,
+    ) {
         let gl = &self.context.gl_context;
         self.context.make_current();
 
         let size = target.size.as_ivec2();
-        let picture_scale =
-            unsafe { picture_scale(buffer, target.size, &self.logged_padded_buffer) };
+        let decoded = foveation.map_or(target.size, |(params, _)| {
+            UVec2::from_array(params.encoded_view_resolution)
+        });
+        let picture_scale = unsafe { picture_scale(buffer, decoded, &self.logged_padded_buffer) };
         unsafe {
             self.context
                 .render_ahardwarebuffer_using_texture(buffer, self.surface_texture, || {
-                    ck!(gl.use_program(Some(self.program)));
+                    if let Some((params, center)) = foveation {
+                        let foveated = &self.foveated;
+                        ck!(gl.use_program(Some(foveated.program)));
+                        // The vertex uv stays the full picture's; the fragment squeezes it, then
+                        // crops the decoder padding.
+                        ck!(gl.uniform_2_f32(Some(&foveated.picture_scale_uloc), 1.0, 1.0));
+                        ck!(gl.uniform_2_f32(
+                            Some(&foveated.foveated_picture_scale_uloc),
+                            picture_scale.x,
+                            picture_scale.y
+                        ));
+                        if foveated.uploaded.get() != Some((*params, center)) {
+                            foveated.uploaded.set(Some((*params, center)));
+                            // One view: eye 0's uniforms, after the common vec4.
+                            let uniforms = foveated_encoding_data(params, [center, center]);
+                            let values = uniforms[..1 + FOVEATION_EYE_UNIFORM_VEC4_COUNT]
+                                .iter()
+                                .flat_map(|value| value.to_array())
+                                .collect::<Vec<_>>();
+                            ck!(gl.uniform_4_f32_slice(Some(&foveated.foveation_uloc), &values));
+                        }
+                    } else {
+                        ck!(gl.use_program(Some(self.program)));
+                        ck!(gl.uniform_2_f32(
+                            Some(&self.picture_scale_uloc),
+                            picture_scale.x,
+                            picture_scale.y
+                        ));
+                    }
                     ck!(gl.bind_framebuffer(
                         gl::DRAW_FRAMEBUFFER,
                         Some(target.framebuffer)
@@ -351,11 +421,6 @@ impl DesktopPictureBlitter {
                     ck!(gl.active_texture(gl::TEXTURE0));
                     ck!(gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(self.surface_texture)));
                     ck!(gl.bind_sampler(0, None));
-                    ck!(gl.uniform_2_f32(
-                        Some(&self.picture_scale_uloc),
-                        picture_scale.x,
-                        picture_scale.y
-                    ));
                     ck!(gl.draw_arrays(gl::TRIANGLE_STRIP, 0, 4));
                 });
 
@@ -377,6 +442,7 @@ impl Drop for DesktopPictureBlitter {
 
         unsafe {
             ck!(gl.delete_program(self.program));
+            ck!(gl.delete_program(self.foveated.program));
             ck!(gl.delete_texture(self.surface_texture));
         }
     }

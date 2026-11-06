@@ -28,7 +28,7 @@ use balvr_common::{
 };
 use balvr_graphics::{CrtEffect, MenuQuad, PanelColor, PanelEffect, PointerRay};
 use balvr_packets::{
-    DesktopCursor, DesktopPointer, DesktopScroll, DesktopSelect, DesktopSourceInfo,
+    DesktopCursor, DesktopGaze, DesktopPointer, DesktopScroll, DesktopSelect, DesktopSourceInfo,
     DesktopStreamInfo, DesktopStreams, StreamSourceId,
 };
 
@@ -148,6 +148,9 @@ const MENU_ACCENT: [f32; 4] = [0.12, 0.38, 1.0, 1.0];
 const MENU_DANGER: [f32; 4] = [0.20, 0.018, 0.022, 1.0];
 const MENU_DANGER_HOVER: [f32; 4] = [0.34, 0.030, 0.036, 1.0];
 const MENU_DANGER_TEXT: [f32; 4] = [1.0, 0.80, 0.80, 1.0];
+/// Degrees around the gaze its source's encoder keeps sharpest. The panel's own sharpening
+/// covers the same circle.
+const FOVEA_DEG: f32 = 8.0;
 
 /// A menu section of setting rows, each stepped with − and +, ending in a Reset row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -709,6 +712,25 @@ impl DesktopPanel {
         }
         self.raycast(self.gaze.unwrap_or(self.head))
             .map(|hit| self.panel_source(hit.panel))
+    }
+
+    /// Where the eyes rest on a panel's source, with the radius they see sharply, for its
+    /// encoder. `None` when they are on no panel, and without eye tracking: the head direction
+    /// says little about where within a panel the eyes are.
+    pub fn gaze_focus(&self) -> Option<DesktopGaze> {
+        if !self.placed {
+            return None;
+        }
+        let gaze = self.gaze?;
+        let hit = self.raycast(gaze)?;
+        let (pose, width, height) = self.panel_geom(hit.panel)?;
+        let span = long_edge_span(gaze.position, pose, width, height);
+        Some(DesktopGaze {
+            source: self.panel_source(hit.panel),
+            x: hit.u,
+            y: hit.v,
+            radius: (FOVEA_DEG.to_radians() / span.max(1e-3)).min(1.0),
+        })
     }
 
     /// What each shown source needs from its stream, over every panel showing it. Empty before
@@ -2918,6 +2940,7 @@ mod tests {
                 width: 2560,
                 height: 1440,
                 regions: vec![(StreamSourceId::Monitor(0), [0.0, 0.0, 1.0, 1.0])],
+                foveation: None,
             }],
         });
         assert_eq!(panel.panel_pictures().len(), 2);
@@ -3546,6 +3569,7 @@ mod tests {
                 width: 1920,
                 height: 1080,
                 regions: vec![(StreamSourceId::Monitor(0), [0.0, 0.0, 1.0, 1.0])],
+                foveation: None,
             }],
         });
         assert!(panel.panel_pictures().is_empty());
@@ -3594,6 +3618,7 @@ mod tests {
                 width: 2560,
                 height: 1440,
                 regions: regions.clone(),
+                foveation: None,
             }],
         });
         assert!(panel.take_selections().is_empty());
@@ -3638,12 +3663,14 @@ mod tests {
                     width: 2560,
                     height: 1440,
                     regions: vec![(desktop, whole)],
+                    foveation: None,
                 },
                 DesktopStreamInfo {
                     stream: 1,
                     width: 2048,
                     height: 2560,
                     regions: vec![(window, whole)],
+                    foveation: None,
                 },
             ],
         });
@@ -3673,6 +3700,7 @@ mod tests {
                 width: 2560,
                 height: 1440,
                 regions: vec![(StreamSourceId::Monitor(0), [0.0, 0.0, 1.0, 1.0])],
+                foveation: None,
             }],
         });
         assert!(panel.panel_pictures().is_empty());

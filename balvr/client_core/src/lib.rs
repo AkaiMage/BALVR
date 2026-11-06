@@ -327,6 +327,14 @@ impl ClientCoreContext {
         }
     }
 
+    pub fn send_desktop_gaze(&self, gaze: Option<balvr_packets::DesktopGaze>) {
+        dbg_client_core!("send_desktop_gaze");
+
+        if let Some(sender) = &mut *self.connection_context.control_sender.lock() {
+            sender.send(&ClientControlPacket::DesktopGaze(gaze)).ok();
+        }
+    }
+
     /// Asks for a key frame of one desktop stream, such as after its decoder was replaced.
     pub fn request_desktop_idr(&self, stream: u8) {
         dbg_client_core!("request_desktop_idr");

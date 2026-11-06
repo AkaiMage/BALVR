@@ -15,6 +15,8 @@ mod desktop;
 #[cfg(windows)]
 mod desktop_bitrate;
 #[cfg(windows)]
+mod desktop_foveation;
+#[cfg(windows)]
 mod encoder_ffi;
 #[cfg(windows)]
 mod session_link;

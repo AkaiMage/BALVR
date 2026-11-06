@@ -2491,6 +2491,23 @@ pub struct DesktopFocusBitrateConfig {
     pub gaze_halving_deg: f32,
 }
 
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, Copy, PartialEq)]
+#[schema(collapsible)]
+pub struct DesktopFoveationConfig {
+    #[schema(strings(
+        display_name = "Center region size",
+        help = "Width and height of the full-resolution region, as fractions of each picture, in X/Y order. It moves to where the eyes rest."
+    ))]
+    #[schema(gui(slider(min = 0.1, max = 0.9, step = 0.05)))]
+    pub center_size: [f32; 2],
+
+    #[schema(strings(
+        help = "How many times fewer pixels the picture keeps outside the center region, across and down, in X/Y order"
+    ))]
+    #[schema(gui(slider(min = 1.0, max = 6.0, step = 0.5)))]
+    pub edge_ratio: [f32; 2],
+}
+
 /// Picture, codec, and decoder choices for the desktop streams.
 #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
 pub struct DesktopPictureConfig {
@@ -2517,6 +2534,13 @@ pub struct DesktopPictureConfig {
         help = "With more than one picture, the source being looked at gets the most bitrate and the full frame rate, and sources looked at less recently get less. Off splits the bitrate by picture size and runs every source at the headset's rate."
     ))]
     pub focus_bitrate: Switch<DesktopFocusBitrateConfig>,
+
+    #[schema(strings(
+        display_name = "Foveated encoding",
+        help = "Needs eye tracking. Each picture keeps full resolution in a region around where the eyes rest on it and fewer pixels farther out, and the headset restores its size, so far fewer pixels are encoded, sent and decoded. The region moves only when the eyes near its edge; each move encodes the whole picture again. Without eye tracking the region stays in the middle. Changing this reconnects the headset."
+    ))]
+    #[schema(flag = "stream-restart")]
+    pub foveation: Switch<DesktopFoveationConfig>,
 
     #[schema(flag = "stream-restart")]
     pub encoder_config: EncoderConfig,
@@ -3430,6 +3454,20 @@ pub fn desktop_settings_default() -> DesktopSettingsDefault {
                     background_fps: 30.,
                     pause_out_of_view: true,
                     gaze_halving_deg: 20.,
+                },
+            },
+            foveation: SwitchDefault {
+                enabled: false,
+                content: DesktopFoveationConfigDefault {
+                    gui_collapsed: true,
+                    center_size: ArrayDefault {
+                        gui_collapsed: false,
+                        content: [0.4, 0.5],
+                    },
+                    edge_ratio: ArrayDefault {
+                        gui_collapsed: false,
+                        content: [3., 3.],
+                    },
                 },
             },
             encoder_config: encoder_config_default(),

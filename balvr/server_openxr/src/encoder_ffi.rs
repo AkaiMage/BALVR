@@ -1,7 +1,7 @@
 #![cfg(windows)]
 
 use crate::settings_bridge::bindings;
-use balvr_common::{Pose, ViewParams};
+use balvr_common::{BalvrFoveatedEncodingParams, Pose, ViewParams};
 use balvr_session::CodecType;
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -40,6 +40,7 @@ pub trait DesktopSink: Send + Sync {
         timestamp: Duration,
         is_idr: bool,
         is_frame_complete: bool,
+        foveation_center: Option<[f32; 2]>,
         nal: Vec<u8>,
     );
     fn decoder_config(&self, stream: u8, codec: CodecType, config_nal: Vec<u8>);
@@ -190,9 +191,20 @@ unsafe extern "C" {
     fn balvr_desktop_session_create(
         settings: *const bindings::Settings,
         stream: u8,
+        foveation: *const DesktopFoveation,
     ) -> *mut DesktopEncodeSession;
     fn balvr_desktop_session_destroy(session: *mut DesktopEncodeSession);
     fn balvr_desktop_session_insert_idr(session: *mut DesktopEncodeSession);
+    fn balvr_desktop_session_set_foveation_center(
+        session: *mut DesktopEncodeSession,
+        shift_x: f32,
+        shift_y: f32,
+    );
+    fn balvr_desktop_frame_foveation_center(
+        timestamp_ns: u64,
+        shift_x: *mut f32,
+        shift_y: *mut f32,
+    ) -> bool;
     fn balvr_desktop_current_stream() -> i32;
     fn balvr_desktop_current_insert_idr();
     fn balvr_desktop_encode(
@@ -258,6 +270,17 @@ pub fn shutdown_desktop() {
     unsafe { balvr_desktop_shutdown() };
 }
 
+/// C++ `DesktopFoveation`: how a session squeezes its picture before encoding.
+#[repr(C)]
+struct DesktopFoveation {
+    encoded_width: u32,
+    encoded_height: u32,
+    view_ratio: [f32; 2],
+    center_size: [f32; 2],
+    edge_ratio: [f32; 2],
+    center_shift: [f32; 2],
+}
+
 /// One desktop stream's encoder, at the picture size and rate in the settings it was built with.
 pub struct DesktopEncoder {
     session: *mut DesktopEncodeSession,
@@ -266,13 +289,32 @@ pub struct DesktopEncoder {
 
 impl DesktopEncoder {
     /// `settings` holds this stream's picture: `m_renderWidth`×`m_renderHeight` at `m_refreshRate`.
-    pub fn new(settings: &bindings::Settings, stream: u8) -> Option<Self> {
+    /// With `foveation` the picture is squeezed to its encoded size before encoding.
+    pub fn new(
+        settings: &bindings::Settings,
+        stream: u8,
+        foveation: Option<&BalvrFoveatedEncodingParams>,
+    ) -> Option<Self> {
         if !settings_layout_matches() {
             return None;
         }
+        let foveation = foveation.map(|params| DesktopFoveation {
+            encoded_width: params.encoded_view_resolution[0],
+            encoded_height: params.encoded_view_resolution[1],
+            view_ratio: params.view_ratio,
+            center_size: params.center_size,
+            edge_ratio: params.edge_ratio,
+            center_shift: params.center_shifts[0],
+        });
         // A new encoder starts at its default bitrate until it is given one.
         DESKTOP_RATES.lock().entry(stream).or_default().sent = None;
-        let session = unsafe { balvr_desktop_session_create(settings, stream) };
+        let session = unsafe {
+            balvr_desktop_session_create(
+                settings,
+                stream,
+                foveation.as_ref().map_or(std::ptr::null(), |foveation| foveation),
+            )
+        };
         (!session.is_null()).then_some(Self { session, stream })
     }
 
@@ -282,6 +324,12 @@ impl DesktopEncoder {
 
     pub fn request_idr(&self) {
         unsafe { balvr_desktop_session_insert_idr(self.session) };
+    }
+
+    /// Moves the full-resolution region of a foveated stream: the aligned center shift per axis.
+    /// The next frames are encoded with it, even of a still picture.
+    pub fn set_foveation_center(&self, shift: [f32; 2]) {
+        unsafe { balvr_desktop_session_set_foveation_center(self.session, shift[0], shift[1]) };
     }
 }
 
@@ -515,11 +563,18 @@ extern "C" fn VideoSend(
                 }
                 None => buffer.to_vec(),
             };
+            // The center this frame was squeezed around, for the headset to undo it.
+            let mut center = [0.0f32; 2];
+            let foveation_center = unsafe {
+                balvr_desktop_frame_foveation_center(timestamp_ns, &mut center[0], &mut center[1])
+            }
+            .then_some(center);
             sink.video(
                 stream,
                 Duration::from_nanos(timestamp_ns),
                 is_idr,
                 is_frame_complete,
+                foveation_center,
                 nal,
             );
         }

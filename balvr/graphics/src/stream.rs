@@ -33,8 +33,8 @@ const CK_CHANNEL0_CONST_OFFSET: u32 = FLASHLIGHT_FLAG_OFFSET + U32_SIZE;
 const CK_CHANNEL1_CONST_OFFSET: u32 = CK_CHANNEL0_CONST_OFFSET + VEC4_SIZE;
 const CK_CHANNEL2_CONST_OFFSET: u32 = CK_CHANNEL1_CONST_OFFSET + VEC4_SIZE;
 const PUSH_CONSTANTS_SIZE: u32 = CK_CHANNEL2_CONST_OFFSET + VEC4_SIZE;
-const FOVEATION_EYE_UNIFORM_VEC4_COUNT: usize = 5;
-const FOVEATION_UNIFORM_VEC4_COUNT: usize = 1 + FOVEATION_EYE_UNIFORM_VEC4_COUNT * 2;
+pub(crate) const FOVEATION_EYE_UNIFORM_VEC4_COUNT: usize = 5;
+pub(crate) const FOVEATION_UNIFORM_VEC4_COUNT: usize = 1 + FOVEATION_EYE_UNIFORM_VEC4_COUNT * 2;
 const FOVEATION_UNIFORM_SIZE: usize = FOVEATION_UNIFORM_VEC4_COUNT * mem::size_of::<Vec4>();
 const _: () = assert!(
     PUSH_CONSTANTS_SIZE <= MAX_PUSH_CONSTANTS_SIZE,
@@ -637,7 +637,7 @@ fn set_passthrough_push_constants(render_pass: &mut RenderPass, config: Option<&
     }
 }
 
-fn foveated_encoding_data(
+pub(crate) fn foveated_encoding_data(
     config: &BalvrFoveatedEncodingParams,
     center_shifts: [Vec2; 2],
 ) -> [Vec4; FOVEATION_UNIFORM_VEC4_COUNT] {

@@ -1,0 +1,118 @@
+//! Foveated encoding for desktop pictures: each picture keeps full resolution in a region around
+//! where the eyes rest and fewer pixels farther out. The squeeze is VR's axis-aligned one with a
+//! single view, so the headset reverses it with the same inverse.
+
+use balvr_common::BalvrFoveatedEncodingParams;
+use balvr_server_core::align_foveation_center_shift;
+use balvr_session::DesktopFoveationConfig;
+
+/// How a `width`×`height` picture is squeezed, with its full-resolution region in the middle.
+/// `None` when nothing would be squeezed.
+pub fn stream_foveation(
+    width: u32,
+    height: u32,
+    config: &DesktopFoveationConfig,
+) -> Option<BalvrFoveatedEncodingParams> {
+    let mut params = BalvrFoveatedEncodingParams {
+        edge_ratio: config.edge_ratio,
+        ..Default::default()
+    };
+    for (axis, resolution) in [width, height].into_iter().enumerate() {
+        let resolution = resolution as f64;
+        let edge_ratio = config.edge_ratio[axis] as f64;
+        let edge_size = resolution - (config.center_size[axis] as f64).clamp(0.0, 1.0) * resolution;
+        // As VR: the edges hold a whole number of 2 × edge ratio pixels, so the squeezed size
+        // is a whole number of pixels, rounded here so float error cannot add a block row.
+        let edge_size = (edge_size / (edge_ratio * 2.0)).ceil() * (edge_ratio * 2.0);
+        let center_size = 1.0 - edge_size / resolution;
+        let optimized = (resolution - edge_size + edge_size / edge_ratio).round();
+        let encoded = (optimized / 32.0).ceil() as u32 * 32;
+        params.encoded_view_resolution[axis] = encoded;
+        params.view_ratio[axis] = (optimized / encoded as f64) as f32;
+        params.center_size[axis] = center_size as f32;
+    }
+    let squeezed = params.encoded_view_resolution[0] < width
+        || params.encoded_view_resolution[1] < height;
+    (squeezed && params.center_size.iter().all(|size| (0.0..1.0).contains(size)))
+        .then_some(params)
+}
+
+/// The aligned center shift that puts the full-resolution region's middle at `point`, fractions
+/// of the picture from its top left.
+pub fn center_shift(
+    params: &BalvrFoveatedEncodingParams,
+    size: [u32; 2],
+    point: [f32; 2],
+) -> [f32; 2] {
+    std::array::from_fn(|axis| {
+        let center_size = params.center_size[axis];
+        let resolution = size[axis] as f32;
+        let shift = (point[axis] - 0.5) * 2.0 / (1.0 - center_size);
+        align_foveation_center_shift(
+            shift.clamp(-1.0, 1.0),
+            resolution - center_size * resolution,
+            params.edge_ratio[axis],
+        )
+    })
+}
+
+/// Where the full-resolution region should move for `focus`, if anywhere: the eyes' point and
+/// the radius they see sharply, as `[x, y, radius across, radius down]` in fractions of the
+/// picture. It moves once half that radius around the point leaves the region, and then centers
+/// on the point, so a reading eye moves it seldom.
+pub fn region_move(
+    params: &BalvrFoveatedEncodingParams,
+    size: [u32; 2],
+    shift: [f32; 2],
+    focus: [f32; 4],
+) -> Option<[f32; 2]> {
+    let leaves = (0..2).any(|axis| {
+        let center_size = params.center_size[axis];
+        let low = (1.0 - center_size) * 0.5 * (shift[axis] + 1.0);
+        let margin = focus[axis + 2] * 0.5;
+        focus[axis] - margin < low || focus[axis] + margin > low + center_size
+    });
+    let moved = center_shift(params, size, [focus[0], focus[1]]);
+    (leaves && moved != shift).then_some(moved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(center_size: [f32; 2], edge_ratio: [f32; 2]) -> DesktopFoveationConfig {
+        DesktopFoveationConfig {
+            center_size,
+            edge_ratio,
+        }
+    }
+
+    #[test]
+    fn a_picture_keeps_its_center_whole_and_squeezes_its_edges() {
+        let params = stream_foveation(2560, 1440, &config([0.4, 0.5], [3.0, 3.0])).unwrap();
+        // 1024 center pixels plus 1536 edge pixels at a third: 1536 across.
+        assert_eq!(params.encoded_view_resolution, [1536, 960]);
+        assert_eq!(params.view_ratio, [1.0, 1.0]);
+        assert!((params.center_size[0] - 0.4).abs() < 1e-6, "{:?}", params.center_size);
+
+        // No squeeze, no foveation.
+        assert_eq!(stream_foveation(2560, 1440, &config([0.4, 0.5], [1.0, 1.0])), None);
+    }
+
+    #[test]
+    fn the_region_moves_only_when_the_sharp_circle_nears_its_edge() {
+        let size = [2560, 1440];
+        let params = stream_foveation(size[0], size[1], &config([0.4, 0.5], [3.0, 3.0])).unwrap();
+        let middle = [0.0, 0.0];
+        // The region spans 0.3 to 0.7 across. Half a 0.1 radius from 0.62 stays inside it.
+        assert_eq!(region_move(&params, size, middle, [0.62, 0.5, 0.1, 0.18]), None);
+        // From 0.68 it reaches past 0.7, so the region centers on the eyes.
+        let moved = region_move(&params, size, middle, [0.68, 0.5, 0.1, 0.18]).unwrap();
+        let low = 0.3 * (moved[0] + 1.0);
+        assert!((low + 0.2 - 0.68).abs() < 0.01, "{moved:?}");
+        assert_eq!(moved[1], 0.0);
+        // At the picture's edge the region cannot go farther, so it stays.
+        let edge = region_move(&params, size, middle, [0.99, 0.5, 0.1, 0.18]).unwrap();
+        assert_eq!(region_move(&params, size, edge, [0.995, 0.5, 0.1, 0.18]), None);
+    }
+}

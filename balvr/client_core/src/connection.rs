@@ -63,8 +63,10 @@ const FOVEAL_INSET_HISTORY_SIZE: usize = 32;
 /// `eye_index` is 0 for the left eye and for a side-by-side frame, 1 for the right eye, and
 /// `FOVEAL_INSET_INDEX` for the foveal inset.
 pub type DecoderCallback = dyn FnMut(Duration, u8, &[u8]) -> bool + Send;
-/// Desktop sessions: (stream, timestamp, whole frame, whether the frame holds a key frame).
-pub type DesktopDecoderCallback = dyn FnMut(u8, Duration, &[u8], bool) -> bool + Send;
+/// Desktop sessions: (stream, timestamp, whole frame, whether the frame holds a key frame, aligned
+/// foveation center shift the frame was encoded with, `None` for unfoveated streams).
+pub type DesktopDecoderCallback =
+    dyn FnMut(u8, Duration, &[u8], bool, Option<[f32; 2]>) -> bool + Send;
 
 #[derive(Clone, Copy)]
 pub struct ReceivedFovealInset {
@@ -423,7 +425,13 @@ fn desktop_video_receive_loop(
             .lock()
             .as_mut()
             .is_some_and(|callback| {
-                callback(header.stream, header.timestamp, &frame, outcome.key_frame)
+                callback(
+                    header.stream,
+                    header.timestamp,
+                    &frame,
+                    outcome.key_frame,
+                    header.foveation_center,
+                )
             });
 
         if !submitted {

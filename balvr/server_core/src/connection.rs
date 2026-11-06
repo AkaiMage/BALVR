@@ -2446,6 +2446,13 @@ fn connection_pipeline(
                                 .ok();
                         }
                     }
+                    ClientControlPacket::DesktopGaze(gaze) => {
+                        if desktop_session {
+                            ctx.events_sender
+                                .send(ServerCoreEvent::DesktopGaze(gaze))
+                                .ok();
+                        }
+                    }
                 }
 
                 disconnection_deadline = Instant::now() + KEEPALIVE_TIMEOUT;

@@ -278,6 +278,21 @@ pub enum ClientControlPacket {
     /// faster than that. A source left out has no limit and counts as looked at. Sent when a need
     /// changes and again every second.
     DesktopDetail(Vec<DesktopSourceDetail>),
+    /// Where on a desktop or window the eyes rest, so its encoder spends its bits there. `None`
+    /// when the eyes are on no panel. Sent when it moves by a quarter of its radius, and again
+    /// every second.
+    DesktopGaze(Option<DesktopGaze>),
+}
+
+/// The eyes' resting point on one shown desktop or window.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct DesktopGaze {
+    pub source: StreamSourceId,
+    /// 0..1 across the source's picture, origin at the top left, like `DesktopPointer`.
+    pub x: f32,
+    pub y: f32,
+    /// The radius seen sharply, as a fraction of the source picture's long side.
+    pub radius: f32,
 }
 
 /// What the headset's panels need from one shown desktop or window's stream.
@@ -357,15 +372,24 @@ pub struct DesktopVideoPacketHeader {
     pub is_idr: bool,
     /// False while more slices of this timestamp are still coming.
     pub is_frame_complete: bool,
+    /// Where the stream's full-resolution center sat in this frame: the aligned center shift
+    /// per axis, -1 to 1, as `BalvrFoveatedEncodingParams::center_shifts` holds it. `None` for a
+    /// stream encoded without foveation.
+    pub foveation_center: Option<[f32; 2]>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct DesktopStreamInfo {
     pub stream: u8,
+    /// The picture's size before foveation, which the headset un-squeezes it back to.
     pub width: u32,
     pub height: u32,
     /// Where each source sits in this stream's picture: [u0, v0, u1, v1], origin top left.
     pub regions: Vec<(StreamSourceId, [f32; 4])>,
+    /// How the picture is squeezed before encoding: full resolution in a center region that
+    /// moves with the eyes, the rest reduced by the edge ratio. One view: both entries of
+    /// `center_shifts` hold the starting center, and each frame's center comes with it.
+    pub foveation: Option<BalvrFoveatedEncodingParams>,
 }
 
 /// What the PC can capture (menu order) and what it is encoding right now.

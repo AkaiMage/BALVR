@@ -4,13 +4,15 @@
 
 use crate::{
     desktop_bitrate::{self, Attention, StreamBytes, StreamDemand, StreamSight, UsageMeter},
+    desktop_foveation::{region_move, stream_foveation},
     encoder_ffi::{self, DesktopEncoder, DesktopRegion},
     settings_bridge::{self, DesktopPicture},
 };
 use balvr_common::{error, info, parking_lot::Mutex};
 use balvr_filesystem as afs;
 use balvr_packets::{
-    DesktopSourceDetail, DesktopSourceInfo, DesktopStreamInfo, DesktopStreams, StreamSourceId,
+    DesktopGaze, DesktopSourceDetail, DesktopSourceInfo, DesktopStreamInfo, DesktopStreams,
+    StreamSourceId,
 };
 use balvr_server_core::{DesktopServerConfig, ServerCoreContext, ServerCoreEvent, StreamerKind};
 use balvr_session::{AppSettings, CodecType, DesktopSettings, DesktopStreamLayout};
@@ -87,11 +89,18 @@ impl encoder_ffi::DesktopSink for DesktopVideo {
         timestamp: Duration,
         is_idr: bool,
         is_frame_complete: bool,
+        foveation_center: Option<[f32; 2]>,
         nal: Vec<u8>,
     ) {
         self.bytes.add(stream, nal.len(), is_frame_complete);
-        self.context
-            .send_desktop_video(stream, timestamp, is_idr, is_frame_complete, nal);
+        self.context.send_desktop_video(
+            stream,
+            timestamp,
+            is_idr,
+            is_frame_complete,
+            foveation_center,
+            nal,
+        );
     }
 
     fn decoder_config(&self, stream: u8, codec: CodecType, config_nal: Vec<u8>) {
@@ -114,6 +123,8 @@ struct LiveSources {
     /// What the headset's panels need from each source: pixels along its long side and the most
     /// frames per second.
     detail: HashMap<StreamSourceId, DesktopSourceDetail>,
+    /// Where the eyes rest on a shown source, from the headset's eye tracking.
+    gaze: Option<DesktopGaze>,
 }
 
 impl LiveSources {
@@ -203,6 +214,17 @@ impl LiveSources {
         }
         shown
     }
+}
+
+/// Where `gaze` falls in a stream's picture: center x and y, then the radius across and down, as
+/// fractions of the picture. `None` when the stream does not show the source the eyes are on.
+fn stream_focus(info: &DesktopStreamInfo, gaze: &DesktopGaze) -> Option<[f32; 4]> {
+    let (_, [u0, v0, u1, v1]) = info.regions.iter().find(|(source, _)| *source == gaze.source)?;
+    let (width, height) = (info.width.max(1) as f32, info.height.max(1) as f32);
+    let (across, down) = (u1 - u0, v1 - v0);
+    // The radius is a fraction of the source's long side, wherever the source sits in the picture.
+    let radius = gaze.radius * (across * width).max(down * height);
+    Some([u0 + gaze.x * across, v0 + gaze.y * down, radius / width, radius / height])
 }
 
 /// A source a panel shows, with the size it is captured at.
@@ -349,6 +371,7 @@ fn plan_streams(
                     width,
                     height,
                     regions: layout_stream_sources(&sources, width as f32 / height as f32),
+                    foveation: None,
                 },
                 fps,
             }]
@@ -385,6 +408,7 @@ fn plan_streams(
                             width,
                             height,
                             regions: vec![(source.id, [0.0, 0.0, 1.0, 1.0])],
+                            foveation: None,
                         },
                         fps,
                     })
@@ -533,6 +557,7 @@ pub fn run() {
                 sources.attention.clear();
                 // The next headset's panels are not this one's.
                 sources.detail.clear();
+                sources.gaze = None;
             }
             ServerCoreEvent::RequestIDR => {
                 if let Some(capture) = &capture {
@@ -596,6 +621,9 @@ pub fn run() {
                 sources.lock().detail =
                     detail.into_iter().map(|detail| (detail.source, detail)).collect();
             }
+            ServerCoreEvent::DesktopGaze(gaze) => {
+                sources.lock().gaze = gaze;
+            }
             ServerCoreEvent::ShutdownPending => {
                 mouse.release(&sources.lock());
                 break;
@@ -634,6 +662,8 @@ struct LiveStream {
     last_encoded: Option<Instant>,
     /// How the headset sees the stream's panels. A paused stream is not encoded.
     sight: StreamSight,
+    /// Where a foveated stream's full-resolution region sits: the aligned center shift per axis.
+    foveation_center: [f32; 2],
 }
 
 /// Owns the capture device and every stream's encoder, so all D3D11 work stays on this thread.
@@ -707,12 +737,20 @@ fn capture_loop(
             (sources.shown_sources(), look_moved)
         };
 
-        let plan = plan_streams(
+        let mut plan = plan_streams(
             config.settings.picture.layout,
             &shown,
             config.server.refresh_rate,
             &applied,
         );
+        // Each picture is squeezed around where the eyes rest. Filled in before comparing, as
+        // the applied plan holds it too.
+        if let Some(foveation) = config.settings.picture.foveation.as_option() {
+            for planned in &mut plan {
+                planned.info.foveation =
+                    stream_foveation(planned.info.width, planned.info.height, foveation);
+            }
+        }
         let plan_changed = plan != applied;
         if plan_changed {
             // The headset learns each stream's picture from this, and the server drops decoder
@@ -761,6 +799,17 @@ fn capture_loop(
         {
             let sources = sources.lock();
             for stream in &mut streams {
+                // A foveated stream's full-resolution region follows the eyes on its picture.
+                let info = &stream.plan.info;
+                let moved = info.foveation.as_ref().and_then(|params| {
+                    let focus = stream_focus(info, sources.gaze.as_ref()?)?;
+                    let size = [info.width, info.height];
+                    region_move(params, size, stream.foveation_center, focus)
+                });
+                if let Some(center) = moved {
+                    stream.encoder.set_foveation_center(center);
+                    stream.foveation_center = center;
+                }
                 let (in_view, gaze_deg) = sources.stream_sight(&stream.plan.info);
                 if !stream.sight.update(in_view, gaze_deg, pause, now) {
                     continue;
@@ -1078,7 +1127,8 @@ fn apply_plan(streams: &mut Vec<LiveStream>, plan: &[PlannedStream], config: &En
             &config.server,
             planned.picture(),
         );
-        match DesktopEncoder::new(&settings, planned.info.stream) {
+        let foveation = planned.info.foveation.as_ref();
+        match DesktopEncoder::new(&settings, planned.info.stream, foveation) {
             Some(encoder) => streams.push(LiveStream {
                 plan: planned.clone(),
                 encoder,
@@ -1089,6 +1139,7 @@ fn apply_plan(streams: &mut Vec<LiveStream>, plan: &[PlannedStream], config: &En
                 focused: false,
                 last_encoded: None,
                 sight: StreamSight::new(Instant::now()),
+                foveation_center: foveation.map_or([0.0; 2], |params| params.center_shifts[0]),
             }),
             None => error!(
                 "Desktop stream {} ({}x{}) has no encoder",
@@ -1805,6 +1856,36 @@ mod tests {
     }
 
     #[test]
+    fn the_gaze_lands_in_its_sources_part_of_a_shared_picture() {
+        let monitor = StreamSourceId::Monitor(0);
+        let window = StreamSourceId::Window(7);
+        // A 2000x1000 picture: the monitor on the left half, the window in the right half's top.
+        let info = DesktopStreamInfo {
+            stream: 0,
+            width: 2000,
+            height: 1000,
+            regions: vec![(monitor, [0.0, 0.0, 0.5, 1.0]), (window, [0.5, 0.0, 1.0, 0.5])],
+            foveation: None,
+        };
+        let gaze = DesktopGaze {
+            source: window,
+            x: 0.5,
+            y: 0.5,
+            radius: 0.1,
+        };
+        // The window is 1000x500 here, so a tenth of its long side is 100 pixels.
+        let [x, y, across, down] = stream_focus(&info, &gaze).unwrap();
+        assert!((x - 0.75).abs() < 1e-6 && (y - 0.25).abs() < 1e-6, "{x} {y}");
+        assert!((across - 0.05).abs() < 1e-6 && (down - 0.1).abs() < 1e-6, "{across} {down}");
+        // A stream without the gazed source has no focus.
+        let other = DesktopGaze {
+            source: StreamSourceId::Window(9),
+            ..gaze
+        };
+        assert_eq!(stream_focus(&info, &other), None);
+    }
+
+    #[test]
     fn a_stream_runs_at_its_fastest_sources_limit() {
         let monitor = StreamSourceId::Monitor(0);
         let window = StreamSourceId::Window(7);
@@ -1820,6 +1901,7 @@ mod tests {
             width: 1920,
             height: 1080,
             regions: sources.iter().map(|&source| (source, [0.0, 0.0, 1.0, 1.0])).collect(),
+            foveation: None,
         };
         let mut sources = LiveSources::default();
         // Before the headset says anything, nothing is limited.

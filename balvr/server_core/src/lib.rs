@@ -192,6 +192,8 @@ pub enum ServerCoreEvent {
     /// What the headset's panels need from each shown source: pixels along its long side and the
     /// most frames per second.
     DesktopDetail(Vec<balvr_packets::DesktopSourceDetail>),
+    /// Where on a shown source the eyes rest. `None` when they are on no panel.
+    DesktopGaze(Option<balvr_packets::DesktopGaze>),
 }
 
 pub struct ConnectionContext {
@@ -709,6 +711,7 @@ impl ServerCoreContext {
         timestamp: Duration,
         is_idr: bool,
         is_frame_complete: bool,
+        foveation_center: Option<[f32; 2]>,
         nal: Vec<u8>,
     ) {
         dbg_server_core!("send_desktop_video");
@@ -724,6 +727,7 @@ impl ServerCoreContext {
             timestamp,
             is_idr,
             is_frame_complete,
+            foveation_center,
             nal,
             avoid_video_glitching,
         ) else {

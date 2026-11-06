@@ -14,10 +14,10 @@ use balvr_client_core::{
     video_decoder::{self, VideoDecoderConfig, VideoDecoderSink, VideoDecoderSource},
 };
 use balvr_common::{
-    Fov, Pose, RelaxedAtomic, ViewParams,
+    BalvrFoveatedEncodingParams, Fov, Pose, RelaxedAtomic, ViewParams,
     anyhow::{Result, anyhow},
     error,
-    glam::{UVec2, Vec3},
+    glam::{UVec2, Vec2, Vec3},
     info,
     parking_lot::{Mutex, RwLock},
 };
@@ -26,12 +26,14 @@ use balvr_graphics::{
     DesktopPictureBlitter, DesktopPictureTarget, GpuPassTimer, GraphicsContext, MenuQuad,
     PanelColor, PanelEffect, PanelGeometry, PanelSurface, PointerRay, view_params_for_panel,
 };
-use balvr_packets::{DesktopSourceDetail, DesktopStreamConfig, DesktopStreams, StreamSourceId};
+use balvr_packets::{
+    DesktopGaze, DesktopSourceDetail, DesktopStreamConfig, DesktopStreams, StreamSourceId,
+};
 use balvr_session::{CodecType, MediacodecProperty};
 use balvr_system_info::Platform;
 use openxr as xr;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     mem::ManuallyDrop,
     ops::{Deref, DerefMut},
     rc::Rc,
@@ -153,11 +155,59 @@ impl Feed {
 /// One desktop stream's picture, at the stream's picture size.
 struct StreamPicture {
     size: UVec2,
+    /// How the stream squeezes its frames; the target stays at `size`, the copy un-squeezes.
+    foveation: Option<BalvrFoveatedEncodingParams>,
     target: DesktopPictureTarget,
     /// A decoded picture has been copied in, so the eye pass can sample it.
     ready: bool,
     /// How many pictures have been copied in, so a CRT drawn from an older one is drawn again.
     copies: u64,
+}
+
+impl StreamPicture {
+    /// The size of the pictures the decoder outputs for this one, before decoder padding.
+    fn decoded_size(&self) -> UVec2 {
+        self.foveation.map_or(self.size, |params| {
+            UVec2::from_array(params.encoded_view_resolution)
+        })
+    }
+}
+
+/// Frames a stream's decoder may still hold. Older centers are dropped, so a decoder that skips
+/// frames does not grow the queue.
+const MAX_PENDING_CENTERS: usize = 64;
+
+/// The center each frame given to a foveated stream's decoder was squeezed around, in
+/// timestamp order, and the center of the last frame copied out.
+#[derive(Default)]
+struct FrameCenters {
+    pending: VecDeque<(Duration, Vec2)>,
+    last: Option<Vec2>,
+}
+
+impl FrameCenters {
+    fn push(&mut self, timestamp: Duration, center: Vec2) {
+        if self.pending.len() >= MAX_PENDING_CENTERS {
+            self.pending.pop_front();
+        }
+        self.pending.push_back((timestamp, center));
+    }
+
+    /// The center of the decoded frame of `timestamp`, or the last one known. Decoders output in
+    /// timestamp order, so earlier entries are frames they dropped.
+    fn take(&mut self, timestamp: Duration) -> Option<Vec2> {
+        while let Some(&(pushed, center)) = self.pending.front() {
+            if pushed > timestamp {
+                break;
+            }
+            self.pending.pop_front();
+            if pushed == timestamp {
+                self.last = Some(center);
+                break;
+            }
+        }
+        self.last
+    }
 }
 
 /// A panel's CRT, drawn from its stream's picture, and what it was drawn from.
@@ -206,6 +256,10 @@ const MENU_MIN_EDGE: u32 = 64;
 const MENU_LAYER_OFFSET_M: f32 = 0.02;
 /// The looked-at source is sent again this often while it stays the same.
 const LOOK_RESEND: Duration = Duration::from_secs(1);
+/// How long the eyes rest near a new point before it is sent as where they rest, so the path
+/// of a saccade, which lasts 20 to 40 ms, is not sent, only where it lands. Kept short: until the
+/// foveated region follows, the eyes see the squeezed periphery.
+const GAZE_DWELL: Duration = Duration::from_millis(50);
 /// Long sides a source's stream is asked for. Steps of about 1.5× keep a stream within two thirds
 /// of what its panel can show, with few encoder rebuilds as the panel moves.
 const DETAIL_STEPS: [u32; 5] = [960, 1280, 1920, 2560, 3840];
@@ -379,6 +433,9 @@ pub struct DesktopStreamContext {
     /// Shared with the receive callback, which feeds each stream's NALs to its decoder as far as
     /// the stream's `Feed` lets it.
     sinks: Arc<Mutex<HashMap<u8, (VideoDecoderSink, Feed)>>>,
+    /// Shared with the receive callback, which records the center of each foveated frame it
+    /// gives a decoder, for the copy of that frame to un-squeeze it.
+    frame_centers: Arc<Mutex<HashMap<u8, FrameCenters>>>,
     decoder_worker: DecoderWorker,
     pictures: HashMap<u8, StreamPicture>,
     /// A stream's picture at its new size, waiting for its first frame while the old one shows.
@@ -501,9 +558,11 @@ impl DesktopStreamContext {
         );
 
         let sinks = Arc::new(Mutex::new(HashMap::<u8, (VideoDecoderSink, Feed)>::new()));
+        let frame_centers = Arc::new(Mutex::new(HashMap::<u8, FrameCenters>::new()));
         core_ctx.set_desktop_decoder_input_callback(Box::new({
             let sinks = Arc::clone(&sinks);
-            move |stream, timestamp, nal, key_frame| {
+            let frame_centers = Arc::clone(&frame_centers);
+            move |stream, timestamp, nal, key_frame, foveation_center| {
                 let mut sinks = sinks.lock();
                 let Some((sink, feed)) = sinks.get_mut(&stream) else {
                     return false;
@@ -513,7 +572,15 @@ impl DesktopStreamContext {
                 if !feed.admit(key_frame) {
                     return true;
                 }
-                sink.push_nal(timestamp, nal)
+                let submitted = sink.push_nal(timestamp, nal);
+                if submitted && let Some(center) = foveation_center {
+                    frame_centers
+                        .lock()
+                        .entry(stream)
+                        .or_default()
+                        .push(timestamp, Vec2::from_array(center));
+                }
+                submitted
             }
         }));
 
@@ -545,6 +612,7 @@ impl DesktopStreamContext {
             decoders: HashMap::new(),
             wanted_decoders: HashMap::new(),
             sinks,
+            frame_centers,
             decoder_worker,
             pictures: HashMap::new(),
             pending_pictures: HashMap::new(),
@@ -657,19 +725,30 @@ impl DesktopStreamContext {
     }
 
     /// Follows the PC's stream set: a picture per stream at its picture size, and no decoders
-    /// for streams that are gone. A stream that changes size keeps showing its old picture until
-    /// a frame of the new size arrives, so the panel neither blanks nor shows a stretched frame.
+    /// for streams that are gone. A stream that changes size or foveation keeps showing its old
+    /// picture until a frame of the new layout arrives, so the panel neither blanks nor shows a
+    /// stretched frame.
     pub fn set_streams(&mut self, streams: DesktopStreams) {
         let sizes = streams
             .streams
             .iter()
             .filter(|info| info.width > 0 && info.height > 0)
-            .map(|info| (info.stream, UVec2::new(info.width, info.height)))
+            .map(|info| {
+                let size = UVec2::new(info.width, info.height);
+                (info.stream, (size, info.foveation))
+            })
             .collect::<HashMap<_, _>>();
+        let is_layout = |picture: &StreamPicture,
+                         &(size, foveation): &(UVec2, Option<BalvrFoveatedEncodingParams>)| {
+            picture.size == size && picture.foveation == foveation
+        };
 
         self.pictures.retain(|stream, _| sizes.contains_key(stream));
-        self.pending_pictures
-            .retain(|stream, picture| sizes.get(stream) == Some(&picture.size));
+        self.pending_pictures.retain(|stream, picture| {
+            sizes
+                .get(stream)
+                .is_some_and(|layout| is_layout(picture, layout))
+        });
         self.wanted_decoders
             .retain(|stream, _| sizes.contains_key(stream));
         let gone = self
@@ -686,17 +765,34 @@ impl DesktopStreamContext {
         self.sinks
             .lock()
             .retain(|stream, _| sizes.contains_key(stream));
+        self.frame_centers
+            .lock()
+            .retain(|stream, _| sizes.contains_key(stream));
 
-        for (&stream, &size) in &sizes {
-            if self.pictures.get(&stream).is_some_and(|shown| shown.size == size) {
+        for (&stream, layout) in &sizes {
+            if self
+                .pictures
+                .get(&stream)
+                .is_some_and(|shown| is_layout(shown, layout))
+            {
                 self.pending_pictures.remove(&stream);
                 continue;
             }
             if self.pending_pictures.contains_key(&stream) {
                 continue;
             }
-            info!("Desktop stream {stream} is {}x{}", size.x, size.y);
-            let picture = self.create_picture(size);
+            let &(size, foveation) = layout;
+            match foveation {
+                Some(params) => info!(
+                    "Desktop stream {stream} is {}x{}, foveated to {}x{}",
+                    size.x,
+                    size.y,
+                    params.encoded_view_resolution[0],
+                    params.encoded_view_resolution[1]
+                ),
+                None => info!("Desktop stream {stream} is {}x{}", size.x, size.y),
+            }
+            let picture = self.create_picture(size, foveation);
             if self.pictures.contains_key(&stream) {
                 self.pending_pictures.insert(stream, picture);
             } else {
@@ -707,7 +803,12 @@ impl DesktopStreamContext {
         self.panel.lock().set_streams(streams);
     }
 
-    fn create_picture(&self, size: UVec2) -> StreamPicture {
+    /// The target is `size` either way: a foveated stream's frames are un-squeezed into it.
+    fn create_picture(
+        &self,
+        size: UVec2,
+        foveation: Option<BalvrFoveatedEncodingParams>,
+    ) -> StreamPicture {
         let mip_count = if self.antialiasing {
             size.max_element().ilog2() + 1
         } else {
@@ -715,6 +816,7 @@ impl DesktopStreamContext {
         };
         StreamPicture {
             size,
+            foveation,
             target: DesktopPictureTarget::new(
                 Rc::clone(&self.gfx_context),
                 size,
@@ -782,16 +884,22 @@ impl DesktopStreamContext {
     pub fn render(&mut self, vsync_time: Duration) -> xr::Result<DesktopFrame<'_>> {
         self.install_built_decoders();
         for (stream, (_, source)) in &mut self.decoders {
-            let Some((_, buffer)) = source.get_frame() else {
+            let Some((timestamp, buffer)) = source.get_frame() else {
                 continue;
             };
-            let shown = self.pictures.get(stream).map(|picture| picture.size);
+            let center = self
+                .frame_centers
+                .lock()
+                .get_mut(stream)
+                .and_then(|centers| centers.take(timestamp));
+            // Decoded sizes: a foveated stream's buffers hold its encoded resolution.
+            let shown = self.pictures.get(stream).map(StreamPicture::decoded_size);
             let takes_pending = self.pending_pictures.get(stream).is_some_and(|pending| {
                 shown.is_none_or(|shown| {
                     // Safety: `buffer` is the decoder's AHardwareBuffer, valid until its next
                     // frame.
                     let size = unsafe { balvr_graphics::hardware_buffer_size(buffer) };
-                    holds_pending(size, shown, pending.size)
+                    holds_pending(size, shown, pending.decoded_size())
                 })
             });
             if takes_pending && let Some(pending) = self.pending_pictures.remove(stream) {
@@ -800,10 +908,16 @@ impl DesktopStreamContext {
             let Some(picture) = self.pictures.get_mut(stream) else {
                 continue;
             };
+            // A frame whose center never arrived, as one decoded before the first recorded,
+            // takes the stream's starting center.
+            let foveation = picture.foveation.as_ref().map(|params| {
+                let center = center.unwrap_or(Vec2::from_array(params.center_shifts[0]));
+                (params, center)
+            });
             // Safety: `buffer` is the decoder's AHardwareBuffer, valid until its next frame, and
-            // its size matches the picture's as far as `holds_pending` can tell.
+            // its size matches the picture's decoded size as far as `holds_pending` can tell.
             self.gpu_timer.begin(TIMED_COPY_PASS);
-            unsafe { self.blitter.blit(buffer, &picture.target) };
+            unsafe { self.blitter.blit(buffer, &picture.target, foveation) };
             self.gpu_timer.end(TIMED_COPY_PASS);
             picture.ready = true;
             picture.copies += 1;
@@ -1270,6 +1384,7 @@ fn desktop_input_loop(
     let mut sent_detail: Option<Instant> = None;
     // What was last sent of each source besides its long side: frame limit, gaze step, in view.
     let mut sent_sight: Vec<(StreamSourceId, Option<u16>, u8, bool)> = Vec::new();
+    let mut gaze_follow = GazeFollow::default();
     let mut deadline = Instant::now();
     while running.value() {
         let frame_interval =
@@ -1373,6 +1488,9 @@ fn desktop_input_loop(
                 core_ctx.send_desktop_look(look);
                 sent_look = Some((look, Instant::now()));
             }
+            if let Some(gaze) = gaze_follow.update(panel.gaze_focus(), Instant::now()) {
+                core_ctx.send_desktop_gaze(gaze);
+            }
             let needs = panel.source_needs();
             let needed: Vec<(StreamSourceId, f32)> = needs
                 .iter()
@@ -1443,6 +1561,61 @@ fn gaze_step(angle: f32) -> u8 {
     ((angle.to_degrees() / 5.0).round() * 5.0).clamp(0.0, 180.0) as u8
 }
 
+/// Whether `gaze` is away from `from`: onto or off a panel, on another source, or more than
+/// `fraction` of the sharp radius from it.
+fn gaze_moved(from: Option<DesktopGaze>, gaze: Option<DesktopGaze>, fraction: f32) -> bool {
+    match (from, gaze) {
+        (Some(from), Some(gaze)) => {
+            let limit = from.radius * fraction;
+            from.source != gaze.source
+                || (from.x - gaze.x).abs().max((from.y - gaze.y).abs()) > limit
+                || (from.radius - gaze.radius).abs() > limit
+        }
+        (from, gaze) => from.is_some() != gaze.is_some(),
+    }
+}
+
+/// When the streamer learns where the eyes rest. A point is sent once the eyes rest half the sharp
+/// radius from the last one sent; the streamer moves a foveated picture's full-resolution region
+/// only when that point nears the region's edge, as each move encodes the whole picture again.
+#[derive(Default)]
+struct GazeFollow {
+    /// The focus last sent, and when.
+    sent: Option<(Option<DesktopGaze>, Instant)>,
+    /// Where the eyes rest away from the sent focus, and since when.
+    resting: Option<(Option<DesktopGaze>, Instant)>,
+}
+
+impl GazeFollow {
+    /// The focus to send now, if any. The sent one is repeated every `LOOK_RESEND`, so a
+    /// streamer that reconnected or dropped a packet still learns it.
+    fn update(&mut self, gaze: Option<DesktopGaze>, now: Instant) -> Option<Option<DesktopGaze>> {
+        let Some((sent, sent_at)) = self.sent else {
+            self.sent = Some((gaze, now));
+            return Some(gaze);
+        };
+        if !gaze_moved(sent, gaze, 0.5) {
+            self.resting = None;
+        } else {
+            match self.resting {
+                Some((resting, since)) if !gaze_moved(resting, gaze, 0.25) => {
+                    if now.duration_since(since) >= GAZE_DWELL {
+                        self.sent = Some((gaze, now));
+                        self.resting = None;
+                        return Some(gaze);
+                    }
+                }
+                _ => self.resting = Some((gaze, now)),
+            }
+        }
+        if now.duration_since(sent_at) >= LOOK_RESEND {
+            self.sent = Some((sent, now));
+            return Some(sent);
+        }
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1504,5 +1677,35 @@ mod tests {
         // A source no panel shows any more is a change.
         assert!(detail.update(&[], far + DETAIL_DROP_DELAY));
         assert!(detail.list().is_empty());
+    }
+
+    #[test]
+    fn the_encoders_focus_follows_where_the_eyes_rest_not_their_path() {
+        let at = |x: f32| {
+            Some(DesktopGaze {
+                source: StreamSourceId::Monitor(0),
+                x,
+                y: 0.5,
+                radius: 0.2,
+            })
+        };
+        let start = Instant::now();
+        let ms = |ms: u64| start + Duration::from_millis(ms);
+        let mut follow = GazeFollow::default();
+        assert_eq!(follow.update(at(0.2), ms(0)), Some(at(0.2)));
+        // Tremor within half the radius is never sent.
+        assert_eq!(follow.update(at(0.27), ms(50)), None);
+        // A saccade sweeping across is not sent while it moves...
+        for (step, x) in [0.35, 0.45, 0.55, 0.62].into_iter().enumerate() {
+            assert_eq!(follow.update(at(x), ms(100 + 20 * step as u64)), None);
+        }
+        // ...and where it lands is, once the eyes rested there long enough.
+        assert_eq!(follow.update(at(0.63), ms(190)), None);
+        assert_eq!(follow.update(at(0.61), ms(200)), None);
+        // It landed at 160 ms; 50 ms later it is sent.
+        assert_eq!(follow.update(at(0.62), ms(210)), Some(at(0.62)));
+        assert_eq!(follow.update(at(0.62), ms(300)), None);
+        // The sent focus is repeated each second.
+        assert_eq!(follow.update(at(0.64), ms(1210)), Some(at(0.62)));
     }
 }

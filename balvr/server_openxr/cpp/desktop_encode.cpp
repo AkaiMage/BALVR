@@ -6,12 +6,14 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <dxgi.h>
 #include <dxgi1_2.h>
 #include <map>
 #include <memory>
+#include <optional>
 #include <vector>
 #include <wrl/client.h>
 
@@ -25,6 +27,20 @@ struct DesktopOutputDesc {
     int32_t top;
     int32_t right;
     int32_t bottom;
+};
+
+// How a foveated stream squeezes its picture before encoding: VR's axis-aligned warp over one
+// view. The picture keeps full resolution in a center region and shrinks the edges by edgeRatio.
+// Mirrored by the Rust side, field for field.
+struct DesktopFoveation {
+    // The encoder's picture size. The squeezed picture fills viewRatio of it from the top left.
+    uint32_t encodedWidth;
+    uint32_t encodedHeight;
+    float viewRatio[2];
+    float centerSize[2];
+    float edgeRatio[2];
+    // The starting center, an aligned shift per axis in -1..1.
+    float centerShift[2];
 };
 
 // One source drawn into one stream's picture.
@@ -58,8 +74,32 @@ struct DesktopBlit {
 
 static DesktopBlit g_desktop_blit;
 
+// The foveation squeeze pass, shared by every foveated stream.
+struct DesktopWarp {
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
+    ComPtr<ID3D11SamplerState> sampler;
+    ComPtr<ID3D11RasterizerState> raster;
+    bool failed = false;
+};
+
+static DesktopWarp g_desktop_warp;
+
+// A triangle covering the viewport, uv 0..1 over it, origin top left.
+static const char* FULLSCREEN_VS = R"(
+    struct Out { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+    Out main(uint id : SV_VertexID) {
+        Out o;
+        float2 corner = float2((id << 1) & 2, id & 2);
+        o.uv = corner;
+        o.pos = float4(corner.x * 2.0 - 1.0, 1.0 - corner.y * 2.0, 0.0, 1.0);
+        return o;
+    }
+)";
+
 static void release_desktop_sources() {
     g_desktop_blit = {};
+    g_desktop_warp = {};
     window_capture_shutdown();
     for (auto& entry : g_monitors) {
         if (entry.second.copy) {
@@ -216,16 +256,7 @@ static bool blit_region(
     ID3D11Device* device = g_device->GetDevice();
     ID3D11DeviceContext* context = g_device->GetContext();
     if (!vs || !ps || !sampler || !raster) {
-        const char* vs_src = R"(
-            struct Out { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
-            Out main(uint id : SV_VertexID) {
-                Out o;
-                float2 corner = float2((id << 1) & 2, id & 2);
-                o.uv = corner;
-                o.pos = float4(corner.x * 2.0 - 1.0, 1.0 - corner.y * 2.0, 0.0, 1.0);
-                return o;
-            }
-        )";
+        const char* vs_src = FULLSCREEN_VS;
         const char* ps_src = R"(
             Texture2D tex : register(t0);
             SamplerState samp : register(s0);
@@ -305,6 +336,212 @@ static bool blit_region(
     return true;
 }
 
+// The squeeze pass's constants, laid out as its cbuffer. Sizes are in pixels.
+struct DesktopWarpConstants {
+    float sourceSize[2];
+    float outputSize[2];
+    float viewRatio[2];
+    float centerSize[2];
+    float edgeRatio[2];
+    float centerShift[2];
+};
+static_assert(sizeof(DesktopWarpConstants) % 16 == 0, "constant buffers are whole registers");
+
+// The squeeze reads the composed picture as color, so it has to be an RGB format. An HDR picture
+// leaves the composition already converted to planar YUV.
+static bool warp_format_supported(DXGI_FORMAT format) {
+    switch (format) {
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8X8_UNORM:
+    case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool warp_shaders_ready() {
+    auto& warp = g_desktop_warp;
+    if (warp.failed) {
+        return false;
+    }
+    if (warp.vs && warp.ps && warp.sampler && warp.raster) {
+        return true;
+    }
+    // VR's CompressAxisAlignedPixelShader over a single view: the same forward map and the same
+    // box filter over each output pixel's footprint, without the eye split or the right eye's
+    // mirror. Output uv past viewRatio is padding and stays black.
+    const char* ps_src = R"(
+        cbuffer Warp : register(b0) {
+            float2 sourceSize;
+            float2 outputSize;
+            float2 viewRatio;
+            float2 centerSize;
+            float2 edgeRatio;
+            float2 centerShift;
+        };
+        Texture2D picture : register(t0);
+        SamplerState samp : register(s0);
+
+        // The outermost encoded pixels cover about twice edgeRatio source texels per axis.
+        static const int MAX_TAPS_PER_AXIS = 16;
+        // A footprint up to a quarter texel past a whole count keeps that tap count, so the
+        // 1:1 center stays at one tap despite float error.
+        static const float FOOTPRINT_TOLERANCE = .25;
+
+        float CompressAxis(float u, float cs, float sh, float er) {
+            float c0 = (1. - cs) / 2.;
+            float c1 = (er - 1.) * c0 * (sh + 1.) / er;
+            float c2 = (er - 1.) * cs + 1.;
+            float loBound = c0 * (sh + 1.) / c2;
+            float hiBound = c0 * (sh - 1.) / c2 + 1.;
+            float center = u * c2 / er + c1;
+            // Only the selected piece is evaluated: a zero-width edge at an endpoint would
+            // otherwise turn the whole picture into NaN.
+            if (u < loBound) {
+                float g1 = u / max(loBound, 1e-6);
+                return g1 * center + (1. - g1) * (u * c2);
+            }
+            if (u > hiBound) {
+                float g2 = (1. - u) / max(1. - hiBound, 1e-6);
+                return g2 * center + (1. - g2) * ((u - 1.) * c2 + 1.);
+            }
+            return center;
+        }
+
+        float2 SourceUV(float2 u) {
+            return float2(
+                CompressAxis(u.x, centerSize.x, centerShift.x, edgeRatio.x),
+                CompressAxis(u.y, centerSize.y, centerShift.y, edgeRatio.y)
+            );
+        }
+
+        float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+            float2 viewUV = uv / viewRatio;
+            if (viewUV.x > 1. || viewUV.y > 1.) {
+                return float4(0., 0., 0., 1.);
+            }
+            // Box-filter the source area this output pixel covers: one bilinear tap reads only
+            // 2x2 texels of a peripheral pixel's several, which aliases text as it moves. The
+            // map is separable, so the per-axis extent comes from the pixel's corners.
+            float2 halfPixel = .5 / (outputSize * viewRatio);
+            float2 center = SourceUV(viewUV);
+            float2 footprint = SourceUV(viewUV + halfPixel) - SourceUV(viewUV - halfPixel);
+            int2 taps = clamp(
+                int2(ceil(abs(footprint) * sourceSize - FOOTPRINT_TOLERANCE)),
+                1,
+                MAX_TAPS_PER_AXIS
+            );
+            // The sampler clamps, so taps past an edge repeat the edge texels.
+            float4 sum = 0.;
+            [loop] for (int y = 0; y < taps.y; y++) {
+                [loop] for (int x = 0; x < taps.x; x++) {
+                    // Zero offset for a single tap, so the 1:1 center samples exactly.
+                    float2 offset = (float2(x, y) + .5) / float2(taps) - .5;
+                    sum += picture.SampleLevel(samp, center + footprint * offset, 0.);
+                }
+            }
+            return sum / float(taps.x * taps.y);
+        }
+    )";
+    ID3D11Device* device = g_device->GetDevice();
+    ComPtr<ID3DBlob> vs_blob;
+    ComPtr<ID3DBlob> ps_blob;
+    ComPtr<ID3DBlob> errors;
+    HRESULT hr = D3DCompile(
+        FULLSCREEN_VS,
+        strlen(FULLSCREEN_VS),
+        nullptr,
+        nullptr,
+        nullptr,
+        "main",
+        "vs_4_0",
+        0,
+        0,
+        &vs_blob,
+        &errors
+    );
+    if (SUCCEEDED(hr)) {
+        errors.Reset();
+        hr = D3DCompile(
+            ps_src, strlen(ps_src), nullptr, nullptr, nullptr, "main", "ps_4_0", 0, 0, &ps_blob,
+            &errors
+        );
+    }
+    if (FAILED(hr)) {
+        warp.failed = true;
+        fprintf(
+            stderr,
+            "BALVR desktop: the foveation shader did not compile: %s\n",
+            errors ? static_cast<const char*>(errors->GetBufferPointer()) : "no message"
+        );
+        return false;
+    }
+    D3D11_SAMPLER_DESC sampler_desc{};
+    sampler_desc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    sampler_desc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampler_desc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampler_desc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    sampler_desc.MaxLOD = D3D11_FLOAT32_MAX;
+    D3D11_RASTERIZER_DESC raster_desc{};
+    raster_desc.FillMode = D3D11_FILL_SOLID;
+    raster_desc.CullMode = D3D11_CULL_NONE;
+    if (FAILED(device->CreateVertexShader(
+            vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), nullptr, &warp.vs
+        ))
+        || FAILED(device->CreatePixelShader(
+            ps_blob->GetBufferPointer(), ps_blob->GetBufferSize(), nullptr, &warp.ps
+        ))
+        || FAILED(device->CreateSamplerState(&sampler_desc, &warp.sampler))
+        || FAILED(device->CreateRasterizerState(&raster_desc, &warp.raster))) {
+        warp.failed = true;
+        fprintf(stderr, "BALVR desktop: the foveation pass could not be created\n");
+        return false;
+    }
+    return true;
+}
+
+// Squeezes `source` into all of `target`, a width x height picture, with `constants`.
+static bool warp_picture(
+    ID3D11ShaderResourceView* source,
+    ID3D11RenderTargetView* target,
+    ID3D11Buffer* constants,
+    UINT width,
+    UINT height
+) {
+    if (!warp_shaders_ready()) {
+        return false;
+    }
+    auto& warp = g_desktop_warp;
+    ID3D11DeviceContext* context = g_device->GetContext();
+    D3D11_VIEWPORT viewport{};
+    viewport.Width = static_cast<float>(width);
+    viewport.Height = static_cast<float>(height);
+    viewport.MaxDepth = 1.f;
+    context->OMSetRenderTargets(1, &target, nullptr);
+    context->RSSetViewports(1, &viewport);
+    context->RSSetState(warp.raster.Get());
+    context->VSSetShader(warp.vs.Get(), nullptr, 0);
+    context->PSSetShader(warp.ps.Get(), nullptr, 0);
+    context->PSSetConstantBuffers(0, 1, &constants);
+    context->PSSetShaderResources(0, 1, &source);
+    context->PSSetSamplers(0, 1, warp.sampler.GetAddressOf());
+    context->IASetInputLayout(nullptr);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context->Draw(3, 0);
+    // The encoder reads the target next, and the composition writes the source next frame.
+    ID3D11ShaderResourceView* unbound_source = nullptr;
+    ID3D11RenderTargetView* unbound_target = nullptr;
+    context->PSSetShaderResources(0, 1, &unbound_source);
+    context->OMSetRenderTargets(1, &unbound_target, nullptr);
+    return true;
+}
+
 static bool covers_picture(const DesktopRegion& region) {
     return region.picture[0] <= 0.001f && region.picture[1] <= 0.001f
         && region.picture[2] >= 0.999f && region.picture[3] >= 0.999f;
@@ -322,14 +559,27 @@ struct DesktopLayer {
 // still picture with the bitrate the moving one was using.
 static constexpr int SETTLE_FRAMES = 4;
 
+// Submitted frames whose center shift a foveated stream remembers. The encoders hold only a few
+// frames, so their packets ask long before this many newer frames were submitted.
+static constexpr size_t MAX_FRAME_CENTERS = 32;
+
 // One desktop video stream: its own settings with the picture size and rate, its composition
 // pass, and its encoder. Everything that can reach the encoder runs inside a SessionScope, so
 // Settings_Instance() and the encoder's output callbacks see this stream.
 class DesktopEncodeSession {
 public:
-    DesktopEncodeSession(const Settings& settings, uint8_t stream)
+    // Without `foveation` the picture is encoded as composed.
+    DesktopEncodeSession(
+        const Settings& settings, uint8_t stream, const DesktopFoveation* foveation
+    )
         : m_settings(settings)
-        , m_stream(stream) { }
+        , m_stream(stream) {
+        if (foveation) {
+            m_foveation = *foveation;
+            m_centerShift[0] = foveation->centerShift[0];
+            m_centerShift[1] = foveation->centerShift[1];
+        }
+    }
 
     ~DesktopEncodeSession();
 
@@ -342,6 +592,15 @@ public:
 
     void InsertIDR() { m_scheduler.InsertIDR(); }
 
+    // The aligned center shift the squeeze uses from the next frame on. A new center is encoded
+    // again over the settling frames, so a still picture sharpens where the eyes moved to.
+    // Ignored without foveation.
+    void SetFoveationCenter(float shiftX, float shiftY);
+
+    // The center shift the frame submitted with `timestampNs` was squeezed with. False without
+    // foveation or for a frame no longer remembered.
+    bool FrameFoveationCenter(uint64_t timestampNs, float* shiftX, float* shiftY) const;
+
     // Whether this frame is worth encoding: a source changed since the last one, a key frame is
     // owed, or the picture is still settling. A still picture is not encoded again, so the
     // encoder's time goes to the streams that move.
@@ -351,9 +610,10 @@ public:
     // there is nothing to encode.
     bool Compose(const std::vector<DesktopLayer>& layers, uint64_t timestampNs);
 
-    // Hands the composed picture to the encoder. AMF finishes it in Finish, so every stream's
-    // picture is on the GPU before any of them is waited for.
-    void Submit(uint64_t timestampNs);
+    // Hands the composed picture, squeezed when foveated, to the encoder. AMF finishes it in
+    // Finish, so every stream's picture is on the GPU before any of them is waited for. False
+    // when nothing was handed over.
+    bool Submit(uint64_t timestampNs);
     void Finish();
 
 private:
@@ -371,15 +631,35 @@ private:
     // Serial each source had when this stream last encoded it.
     std::map<std::pair<uint32_t, uint64_t>, uint64_t> m_seen;
     int m_settleFrames = 0;
-    // Why frames were encoded or skipped, printed every few seconds.
+    std::optional<DesktopFoveation> m_foveation;
+    // The center shift the next frame is squeezed with.
+    float m_centerShift[2] = { 0.f, 0.f };
+    // Encoder-sized squeezed picture, read from the composed one through m_pictureView.
+    ComPtr<ID3D11Texture2D> m_warped;
+    ComPtr<ID3D11RenderTargetView> m_warpedView;
+    ComPtr<ID3D11ShaderResourceView> m_pictureView;
+    ComPtr<ID3D11Buffer> m_warpConstants;
+    // The squeeze cannot run. The encoder only takes squeezed pictures, so nothing is submitted.
+    bool m_warpFailed = false;
+    struct FrameCenter {
+        uint64_t timestampNs;
+        float shift[2];
+    };
+    // Center shift of each recently submitted frame, oldest first, for its video packet.
+    std::deque<FrameCenter> m_frameCenters;
+    // Why frames were encoded or skipped, and how often the foveation region moved, printed
+    // every few seconds.
     struct WantReport {
         uint64_t startMs = 0;
         uint32_t changed = 0;
         uint32_t keyFrame = 0;
         uint32_t settling = 0;
         uint32_t skipped = 0;
+        uint32_t regionMoves = 0;
     } m_wantReport;
     void CountWant(uint32_t WantReport::*counter);
+    // Creates the squeezed picture and its pass's resources. False when the squeeze cannot run.
+    bool StartWarp();
 };
 
 static thread_local DesktopEncodeSession* t_session = nullptr;
@@ -416,9 +696,28 @@ void DesktopEncodeSession::Start() {
     }
     uint32_t width = 0;
     uint32_t height = 0;
-    m_render->GetEncodingResolution(&width, &height);
+    if (m_foveation) {
+        // The composition stays at the full picture size; only the squeezed copy reaches the
+        // encoder.
+        width = m_foveation->encodedWidth;
+        height = m_foveation->encodedHeight;
+    } else {
+        m_render->GetEncodingResolution(&width, &height);
+    }
     m_encoder = CreatePictureEncoder(g_device, width, height, EncodedPicture::Flat);
     m_amf = dynamic_cast<VideoEncoderAMF*>(m_encoder.get());
+    if (m_foveation) {
+        m_warpFailed = !StartWarp();
+        fprintf(
+            stderr,
+            "BALVR desktop: stream %u squeezes %ux%u into %ux%u\n",
+            m_stream,
+            m_settings.m_renderWidth,
+            m_settings.m_renderHeight,
+            width,
+            height
+        );
+    }
 
     D3D11_TEXTURE2D_DESC desc{};
     desc.Width = static_cast<UINT>(m_settings.m_renderWidth);
@@ -446,6 +745,56 @@ void DesktopEncodeSession::Start() {
     );
 }
 
+bool DesktopEncodeSession::StartWarp() {
+    const DesktopFoveation& foveation = *m_foveation;
+    ID3D11Device* device = g_device->GetDevice();
+    ID3D11Texture2D* picture = m_render->GetTexture().Get();
+    D3D11_TEXTURE2D_DESC desc{};
+    picture->GetDesc(&desc);
+    if (!warp_format_supported(desc.Format)) {
+        fprintf(
+            stderr,
+            "BALVR desktop: stream %u cannot squeeze its picture of format %d, nothing will be "
+            "encoded\n",
+            m_stream,
+            static_cast<int>(desc.Format)
+        );
+        return false;
+    }
+    if (foveation.encodedWidth == 0 || foveation.encodedHeight == 0) {
+        fprintf(stderr, "BALVR desktop: stream %u has an empty squeezed picture\n", m_stream);
+        return false;
+    }
+    D3D11_TEXTURE2D_DESC warped_desc{};
+    warped_desc.Width = foveation.encodedWidth;
+    warped_desc.Height = foveation.encodedHeight;
+    warped_desc.MipLevels = 1;
+    warped_desc.ArraySize = 1;
+    warped_desc.Format = desc.Format;
+    warped_desc.SampleDesc.Count = 1;
+    warped_desc.Usage = D3D11_USAGE_DEFAULT;
+    warped_desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    D3D11_BUFFER_DESC constants_desc{};
+    constants_desc.ByteWidth = sizeof(DesktopWarpConstants);
+    constants_desc.Usage = D3D11_USAGE_DEFAULT;
+    constants_desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    if (FAILED(device->CreateTexture2D(&warped_desc, nullptr, &m_warped))
+        || FAILED(device->CreateRenderTargetView(m_warped.Get(), nullptr, &m_warpedView))
+        || FAILED(device->CreateShaderResourceView(picture, nullptr, &m_pictureView))
+        || FAILED(device->CreateBuffer(&constants_desc, nullptr, &m_warpConstants))) {
+        fprintf(
+            stderr,
+            "BALVR desktop: stream %u could not create its %ux%u squeezed picture\n",
+            m_stream,
+            warped_desc.Width,
+            warped_desc.Height
+        );
+        return false;
+    }
+    // Compiled now, so a stream that cannot squeeze says so when it starts.
+    return warp_shaders_ready();
+}
+
 void DesktopEncodeSession::CountWant(uint32_t WantReport::*counter) {
     auto& report = m_wantReport;
     const uint64_t now = GetTickCount64();
@@ -457,16 +806,41 @@ void DesktopEncodeSession::CountWant(uint32_t WantReport::*counter) {
         fprintf(
             stderr,
             "BALVR desktop: stream %u over %.1f s: %u changed, %u key frame, %u settling, %u "
-            "skipped\n",
+            "skipped, %u region moves\n",
             m_stream,
             (now - report.startMs) / 1000.0,
             report.changed,
             report.keyFrame,
             report.settling,
-            report.skipped
+            report.skipped,
+            report.regionMoves
         );
         report = WantReport{ now };
     }
+}
+
+void DesktopEncodeSession::SetFoveationCenter(float shiftX, float shiftY) {
+    if (!m_foveation || (shiftX == m_centerShift[0] && shiftY == m_centerShift[1])) {
+        return;
+    }
+    m_centerShift[0] = shiftX;
+    m_centerShift[1] = shiftY;
+    ++m_wantReport.regionMoves;
+    m_settleFrames = SETTLE_FRAMES;
+}
+
+bool DesktopEncodeSession::FrameFoveationCenter(
+    uint64_t timestampNs, float* shiftX, float* shiftY
+) const {
+    // Newest first: the frame asked about is almost always the one just submitted.
+    for (auto frame = m_frameCenters.rbegin(); frame != m_frameCenters.rend(); ++frame) {
+        if (frame->timestampNs == timestampNs) {
+            *shiftX = frame->shift[0];
+            *shiftY = frame->shift[1];
+            return true;
+        }
+    }
+    return false;
 }
 
 bool DesktopEncodeSession::WantsFrame(const std::vector<DesktopLayer>& layers) {
@@ -532,12 +906,50 @@ bool DesktopEncodeSession::Compose(const std::vector<DesktopLayer>& layers, uint
     return m_composed;
 }
 
-void DesktopEncodeSession::Submit(uint64_t timestampNs) {
+bool DesktopEncodeSession::Submit(uint64_t timestampNs) {
     if (!m_composed || !m_encoder) {
         m_composed = false;
-        return;
+        return false;
     }
     ID3D11Texture2D* picture = m_render->GetTexture().Get();
+    if (m_foveation) {
+        // The encoder was made at the squeezed size, so an unsqueezed picture cannot stand in.
+        // Why the squeeze cannot run was logged when it first failed.
+        if (!m_warpFailed) {
+            const DesktopFoveation& foveation = *m_foveation;
+            const DesktopWarpConstants constants = {
+                { static_cast<float>(m_settings.m_renderWidth),
+                  static_cast<float>(m_settings.m_renderHeight) },
+                { static_cast<float>(foveation.encodedWidth),
+                  static_cast<float>(foveation.encodedHeight) },
+                { foveation.viewRatio[0], foveation.viewRatio[1] },
+                { foveation.centerSize[0], foveation.centerSize[1] },
+                { foveation.edgeRatio[0], foveation.edgeRatio[1] },
+                { m_centerShift[0], m_centerShift[1] },
+            };
+            g_device->GetContext()->UpdateSubresource(
+                m_warpConstants.Get(), 0, nullptr, &constants, 0, 0
+            );
+            m_warpFailed = !warp_picture(
+                m_pictureView.Get(),
+                m_warpedView.Get(),
+                m_warpConstants.Get(),
+                foveation.encodedWidth,
+                foveation.encodedHeight
+            );
+        }
+        if (m_warpFailed) {
+            m_composed = false;
+            return false;
+        }
+        picture = m_warped.Get();
+        // Recorded before the encoder sees the frame: a synchronous encoder sends its packet
+        // from inside Transmit.
+        m_frameCenters.push_back({ timestampNs, { m_centerShift[0], m_centerShift[1] } });
+        while (m_frameCenters.size() > MAX_FRAME_CENTERS) {
+            m_frameCenters.pop_front();
+        }
+    }
     const bool insertIdr = m_scheduler.CheckIDRInsertion();
     if (m_amf) {
         m_amf->Submit(picture, timestampNs, timestampNs, insertIdr);
@@ -545,6 +957,7 @@ void DesktopEncodeSession::Submit(uint64_t timestampNs) {
         m_composed = false;
         m_encoder->Transmit(picture, timestampNs, timestampNs, insertIdr);
     }
+    return true;
 }
 
 void DesktopEncodeSession::Finish() {
@@ -606,11 +1019,14 @@ extern "C" uint32_t balvr_desktop_outputs(DesktopOutputDesc* out, uint32_t capac
 }
 
 // `settings` describes this stream's picture: m_renderWidth x m_renderHeight at m_refreshRate.
-extern "C" DesktopEncodeSession* balvr_desktop_session_create(const Settings* settings, uint8_t stream) {
+// With `foveation` that picture is squeezed into foveation's encoded size before encoding.
+extern "C" DesktopEncodeSession* balvr_desktop_session_create(
+    const Settings* settings, uint8_t stream, const DesktopFoveation* foveation
+) {
     if (!settings || !g_device) {
         return nullptr;
     }
-    auto session = std::make_unique<DesktopEncodeSession>(*settings, stream);
+    auto session = std::make_unique<DesktopEncodeSession>(*settings, stream, foveation);
     try {
         session->Start();
     } catch (const std::exception& error) {
@@ -626,6 +1042,26 @@ extern "C" void balvr_desktop_session_insert_idr(DesktopEncodeSession* session) 
     if (session) {
         session->InsertIDR();
     }
+}
+
+// New region center, an aligned shift per axis. Ignored for an unfoveated session.
+extern "C" void balvr_desktop_session_set_foveation_center(
+    DesktopEncodeSession* session, float shiftX, float shiftY
+) {
+    if (session) {
+        session->SetFoveationCenter(shiftX, shiftY);
+    }
+}
+
+// For the encoder output callbacks on this thread: the center shift the current stream squeezed
+// the frame submitted with `timestampNs` with. False when it is unfoveated or the frame unknown.
+extern "C" bool balvr_desktop_frame_foveation_center(
+    uint64_t timestampNs, float* shiftX, float* shiftY
+) {
+    if (!t_session || !shiftX || !shiftY) {
+        return false;
+    }
+    return t_session->FrameFoveationCenter(timestampNs, shiftX, shiftY);
 }
 
 // The stream whose encoder is running on this thread, or -1. The encoder's output callbacks use
@@ -706,7 +1142,10 @@ extern "C" bool balvr_desktop_encode(
                 every_stream = false;
                 continue;
             }
-            session->Submit(timestamp_ns);
+            if (!session->Submit(timestamp_ns)) {
+                every_stream = false;
+                continue;
+            }
             ++*encoded;
         } catch (const std::exception& error) {
             fprintf(stderr, "BALVR desktop: stream %u submit threw: %s\n", session->Stream(), error.what());
