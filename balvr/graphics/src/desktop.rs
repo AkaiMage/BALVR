@@ -748,6 +748,11 @@ pub struct PanelSurface {
     /// Per eye, [u0, v0, u1, v1] of `texture[eye]` from its top left. Where the two differ,
     /// each eye's sampling stays inside its own rect, so a view never shows its neighbour's edge.
     pub uv: [[f32; 4]; 2],
+    /// Per eye: the picture `texture[eye]` replaced, laid out alike, which a stream arriving
+    /// slower than the display fades from. Read only while `blend` is under 1.
+    pub previous: [u32; 2],
+    /// Weight of `texture` against `previous`: 1 shows `texture` alone, at one texture read.
+    pub blend: f32,
     pub center: Vec3,
     pub right: Vec3,
     pub up: Vec3,
@@ -804,6 +809,7 @@ struct PanelProgram {
     /// Plain build: sharpening strength, and `sharpen_fovea` for the eye being drawn.
     sharpening: Option<gl::UniformLocation>,
     fovea: Option<gl::UniformLocation>,
+    blend: gl::UniformLocation,
 }
 
 impl PanelProgram {
@@ -826,10 +832,14 @@ impl PanelProgram {
                 tone: required("tone"),
                 sharpening: (!cutout).then(|| required("sharpening")),
                 fovea: (!cutout).then(|| required("fovea")),
+                blend: required("blend"),
             };
             ck!(gl.use_program(Some(program)));
             if let Some(picture) = gl.get_uniform_location(program, "picture") {
                 gl.uniform_1_i32(Some(&picture), 0);
+            }
+            if let Some(previous) = gl.get_uniform_location(program, "previous") {
+                gl.uniform_1_i32(Some(&previous), 1);
             }
             this
         }
@@ -1187,6 +1197,7 @@ impl PanelGeometry {
             // The menu pass leaves a sampler object bound. While it is bound, the texture's own
             // filter is ignored and the picture is a plain bilinear tap.
             gl.bind_sampler(0, None);
+            gl.bind_sampler(1, None);
             // Panels stay nearest first, so the program changes only where the build does.
             let mut bound: Option<bool> = None;
             for panel in panels {
@@ -1197,25 +1208,44 @@ impl PanelGeometry {
                     gl.uniform_4_f32_slice(program.fovea.as_ref(), &fovea);
                     bound = Some(panel.cutout);
                 }
-                let texture = NonZeroU32::new(panel.texture[eye_index]).unwrap();
-                let texture = gl::NativeTexture(texture);
-                gl.bind_texture(gl::TEXTURE_2D, Some(texture));
                 let min = if panel.mipmapped {
                     gl::LINEAR_MIPMAP_LINEAR
                 } else {
                     gl::LINEAR
                 };
-                gl.tex_parameter_i32(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, min as i32);
-                gl.tex_parameter_i32(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, gl::LINEAR as i32);
-                gl.tex_parameter_i32(gl::TEXTURE_2D, gl::TEXTURE_WRAP_S, gl::CLAMP_TO_EDGE as i32);
-                gl.tex_parameter_i32(gl::TEXTURE_2D, gl::TEXTURE_WRAP_T, gl::CLAMP_TO_EDGE as i32);
-                if self.anisotropy > 1.0 {
-                    gl.tex_parameter_f32(
+                // A faded panel's previous picture goes to unit 1, filtered like the current
+                // one, so the fade never changes how sharp it looks. Unit 0 is bound last; a
+                // panel that does not fade binds only that one.
+                let blended = panel.blend < 1.0;
+                let units = [
+                    (gl::TEXTURE1, panel.previous[eye_index]),
+                    (gl::TEXTURE0, panel.texture[eye_index]),
+                ];
+                for &(unit, texture) in &units[usize::from(!blended)..] {
+                    let texture = gl::NativeTexture(NonZeroU32::new(texture).unwrap());
+                    gl.active_texture(unit);
+                    gl.bind_texture(gl::TEXTURE_2D, Some(texture));
+                    gl.tex_parameter_i32(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, min as i32);
+                    gl.tex_parameter_i32(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, gl::LINEAR as i32);
+                    gl.tex_parameter_i32(
                         gl::TEXTURE_2D,
-                        GL_TEXTURE_MAX_ANISOTROPY_EXT,
-                        self.anisotropy,
+                        gl::TEXTURE_WRAP_S,
+                        gl::CLAMP_TO_EDGE as i32,
                     );
+                    gl.tex_parameter_i32(
+                        gl::TEXTURE_2D,
+                        gl::TEXTURE_WRAP_T,
+                        gl::CLAMP_TO_EDGE as i32,
+                    );
+                    if self.anisotropy > 1.0 {
+                        gl.tex_parameter_f32(
+                            gl::TEXTURE_2D,
+                            GL_TEXTURE_MAX_ANISOTROPY_EXT,
+                            self.anisotropy,
+                        );
+                    }
                 }
+                gl.uniform_1_f32(Some(&program.blend), if blended { panel.blend } else { 1.0 });
                 let (center, right, up) = (panel.center, panel.right, panel.up);
                 gl.uniform_3_f32(Some(&program.center), center.x, center.y, center.z);
                 gl.uniform_3_f32(Some(&program.right_edge), right.x, right.y, right.z);
@@ -1243,6 +1273,9 @@ impl PanelGeometry {
                 gl.uniform_1_f32(program.sharpening.as_ref(), color.sharpening);
                 gl.draw_arrays(gl::TRIANGLES, 0, 6);
             }
+            gl.active_texture(gl::TEXTURE1);
+            gl.bind_texture(gl::TEXTURE_2D, None);
+            gl.active_texture(gl::TEXTURE0);
             gl.bind_texture(gl::TEXTURE_2D, None);
         }
     }
@@ -2067,6 +2100,8 @@ mod tests {
         let panel = PanelSurface {
             texture: [1; 2],
             uv: [[0.0, 0.0, 1.0, 1.0]; 2],
+            previous: [1; 2],
+            blend: 1.0,
             center: Vec3::new(0.0, 0.0, -1.5),
             right: Vec3::X * 0.4,
             up: Vec3::Y * 0.25,
@@ -2103,6 +2138,8 @@ mod tests {
         let panel = PanelSurface {
             texture: [1; 2],
             uv: [[0.0, 0.0, 1.0, 1.0]; 2],
+            previous: [1; 2],
+            blend: 1.0,
             center: Vec3::new(0.2, 0.0, -0.3),
             right: Vec3::new(0.5, 0.0, 0.5),
             up: Vec3::Y * 0.2,

@@ -57,6 +57,7 @@ pub fn compute_desktop_contract_hash(desktop: &DesktopSettings) -> u64 {
     enc.encoding_gamma.map(f32::to_bits).hash(&mut h);
     enc.hdr.enable.hash(&mut h);
     picture.antialiasing.hash(&mut h);
+    picture.frame_blending.hash(&mut h);
     picture.adapter_index.hash(&mut h);
     h.finish()
 }

@@ -801,6 +801,12 @@ impl DesktopPanel {
             .map(|hit| self.panel_source(hit.panel))
     }
 
+    /// The stream holding the source under the gaze. A picture being watched is never blended,
+    /// so a slow video looked at shows each frame as it arrives.
+    pub fn looked_stream(&self) -> Option<u8> {
+        self.stream_region(self.looked_source()?).map(|(stream, _)| stream)
+    }
+
     /// Where the eyes rest on a panel's source, with the radius they see sharply, for its
     /// encoder. `None` when they are on no panel, and without eye tracking: the head direction
     /// says little about where within a panel the eyes are.

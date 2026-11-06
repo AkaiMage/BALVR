@@ -26,6 +26,10 @@ in highp vec2 uv;
 // The eye's view in GL texture coordinates, min then max, before a half texel inset. A 3D
 // panel's eye never samples past it, so it never shows the other view's edge.
 uniform vec4 uv_clamp;
+// The picture `picture` replaced, which a stream arriving slower than the display fades from,
+// and the weight of `picture` against it. At 1 it is never read.
+uniform sampler2D previous;
+uniform mediump float blend;
 #ifndef CUTOUT
 // Unsharp-mask strength. 0 skips its texture reads.
 uniform float sharpening;
@@ -49,6 +53,26 @@ mediump vec3 apply_tone(mediump vec3 linear) {
     display = pow(clamp(display, 0.0, 1.0), vec3(1.0 / tone.w));
     return pow(display, vec3(2.2));
 }
+
+#ifndef CRT
+// The panel's picture at `p`. `blend` is the same for the whole panel, so the branch is uniform
+// and a panel that does not fade reads one texture, as it would without fading.
+mediump vec4 picture_at(vec2 p) {
+    mediump vec4 current = texture(picture, p);
+    if (blend < 1.0) {
+        current = mix(texture(previous, p), current, blend);
+    }
+    return current;
+}
+
+mediump vec4 picture_lod(vec2 p, float lod) {
+    mediump vec4 current = textureLod(picture, p, lod);
+    if (blend < 1.0) {
+        current = mix(textureLod(previous, p, lod), current, blend);
+    }
+    return current;
+}
+#endif
 
 #ifdef CRT
 
@@ -175,7 +199,8 @@ void main() {
     // A view under a texel across clamps to its middle.
     vec2 lo = min(uv_clamp.xy + half_texel, (uv_clamp.xy + uv_clamp.zw) * 0.5);
     vec2 hi = max(uv_clamp.zw - half_texel, lo);
-    mediump vec4 sampled = texture(picture, clamp(uv, lo, hi));
+    // Premultiplied, so the faded pictures mix as the tube's edge does in the mipmaps.
+    mediump vec4 sampled = picture_at(clamp(uv, lo, hi));
     if (sampled.a <= 1.0 / 255.0) {
         discard;
     }
@@ -197,7 +222,7 @@ void main() {
     // The compositor's quad warp is one texture() at the final display pixel.
     // This buffer is a tight frustum, so that same tap already has a source texel
     // per display pixel before the distortion pass resamples it.
-    mediump vec3 sampled = texture(picture, clamp(uv, lo, hi)).rgb;
+    mediump vec3 sampled = picture_at(clamp(uv, lo, hi)).rgb;
     if (sharpening > 0.0) {
         // One display pixel to each side, so the strength looks the same at any panel size.
         // The derivatives come first: they need every pixel of the quad, and the branch below
@@ -214,10 +239,10 @@ void main() {
             // for the same footprint.
             float footprint = max(dot(dx * texels, dx * texels), dot(dy * texels, dy * texels));
             float lod = max(0.5 * log2(footprint), 0.0);
-            mediump vec3 around = textureLod(picture, clamp(uv + dx, lo, hi), lod).rgb
-                + textureLod(picture, clamp(uv - dx, lo, hi), lod).rgb
-                + textureLod(picture, clamp(uv + dy, lo, hi), lod).rgb
-                + textureLod(picture, clamp(uv - dy, lo, hi), lod).rgb;
+            mediump vec3 around = picture_lod(clamp(uv + dx, lo, hi), lod).rgb
+                + picture_lod(clamp(uv - dx, lo, hi), lod).rgb
+                + picture_lod(clamp(uv + dy, lo, hi), lod).rgb
+                + picture_lod(clamp(uv - dy, lo, hi), lod).rgb;
             sampled = max(sampled + sharpening * fade * (sampled - around * 0.25), 0.0);
         }
     }

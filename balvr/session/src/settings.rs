@@ -2557,6 +2557,13 @@ pub struct DesktopPictureConfig {
     #[schema(flag = "stream-restart")]
     pub antialiasing: bool,
 
+    #[schema(strings(
+        display_name = "Frame blending",
+        help = "A panel whose picture arrives much slower than the headset's rate, such as one not looked at, held to the background frame rate, fades from its previous picture to each new one over the time between them, so its motion reads smoother in the corner of the eye. It shows each picture about one of its frames late, and keeps a second copy of the picture. Changing this reconnects the headset."
+    ))]
+    #[schema(flag = "stream-restart")]
+    pub frame_blending: bool,
+
     #[cfg_attr(not(target_os = "windows"), schema(flag = "hidden"))]
     #[schema(strings(
         display_name = "Graphics adapter",
@@ -3481,6 +3488,7 @@ pub fn desktop_settings_default() -> DesktopSettingsDefault {
             encoder_config: encoder_config_default(),
             color_correction: color_correction_default(),
             antialiasing: true,
+            frame_blending: true,
             adapter_index: 0,
             max_buffering_frames: 0.0,
             buffering_history_weight: 0.90,

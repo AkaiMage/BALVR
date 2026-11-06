@@ -35,7 +35,7 @@ use balvr_system_info::Platform;
 use openxr as xr;
 use std::{
     collections::{HashMap, VecDeque},
-    mem::ManuallyDrop,
+    mem::{self, ManuallyDrop},
     ops::{Deref, DerefMut},
     rc::Rc,
     sync::{
@@ -163,10 +163,16 @@ struct StreamPicture {
     /// without foveation, whose frames are the picture as it is.
     views: UVec2,
     target: DesktopPictureTarget,
+    /// With frame blending, the picture `target` replaced, once the stream first blends. Copies
+    /// then alternate between the two: each goes into the older one, which becomes `target`, so
+    /// fading from the last picture costs no copy of its own.
+    previous: Option<DesktopPictureTarget>,
+    mip_levels: u32,
     /// A decoded picture has been copied in, so the eye pass can sample it.
     ready: bool,
     /// How many pictures have been copied in, so a CRT drawn from an older one is drawn again.
     copies: u64,
+    blend: FrameBlend,
 }
 
 impl StreamPicture {
@@ -175,6 +181,90 @@ impl StreamPicture {
         self.foveation.map_or(self.size, |params| {
             self.views * UVec2::from_array(params.encoded_view_resolution)
         })
+    }
+}
+
+/// Shortest frame interval a stream's rate is measured in.
+const BLEND_MIN_INTERVAL: f32 = 0.005;
+/// A longer gap between pictures is a pause, as a desktop that does not change sends none, and
+/// not a frame rate. The picture after it shows at once.
+const BLEND_MAX_INTERVAL: f32 = 0.25;
+/// A stream starts blending once its frames come more than this many display frames apart, on
+/// average: below 45 fps on a 90 Hz display. 60 fps content, whose frames land alternately one
+/// and two display frames apart, averages 1.5 and so never starts.
+const BLEND_START_DISPLAY_FRAMES: f32 = 2.0;
+/// A blending stream stops once its frames come less than this many display frames apart, on
+/// average. Pictures are taken once a display frame, so a stream at 30 fps sometimes shows two
+/// in a row; the gap between the limits keeps that from stopping and restarting it.
+const BLEND_STOP_DISPLAY_FRAMES: f32 = 1.5;
+/// Weight of each new interval in the smoothed one.
+const BLEND_SMOOTHING: f32 = 0.25;
+/// How often the streams that blend are logged, when they changed. A stream whose content
+/// changes in bursts, a picture and its settling frames, starts and stops several times a second.
+const BLEND_REPORT_INTERVAL: Duration = Duration::from_secs(5);
+
+/// When a stream's pictures arrive, and whether the one shown fades in from the one before. A
+/// stream streamed slower than the display, such as a panel not looked at, steps in peripheral
+/// vision; fading over the measured interval hides that, a source frame late.
+#[derive(Default)]
+struct FrameBlend {
+    arrived: Option<Instant>,
+    /// Seconds between the last two pictures, 0 after a pause or before there are two.
+    last: f32,
+    /// `last` smoothed over several pictures, 0 until measured.
+    smoothed: f32,
+    /// The stream arrives slow enough to blend, with hysteresis.
+    slow: bool,
+    /// The latest picture fades in from the one before it.
+    fading: bool,
+}
+
+impl FrameBlend {
+    fn arrive(&mut self, now: Instant) {
+        if let Some(arrived) = self.arrived {
+            let interval = now.saturating_duration_since(arrived).as_secs_f32();
+            if interval > BLEND_MAX_INTERVAL {
+                self.last = 0.0;
+            } else {
+                self.last = interval.max(BLEND_MIN_INTERVAL);
+                self.smoothed = if self.smoothed > 0.0 {
+                    self.smoothed + (self.last - self.smoothed) * BLEND_SMOOTHING
+                } else {
+                    self.last
+                };
+            }
+        }
+        self.arrived = Some(now);
+    }
+
+    /// Whether the stream arrives slower than the display, a frame every `display_interval`
+    /// seconds, judged on the smoothed interval: it starts above `BLEND_START_DISPLAY_FRAMES`
+    /// and stops below `BLEND_STOP_DISPLAY_FRAMES`.
+    fn blending(&mut self, display_interval: f32) -> bool {
+        let frames = if self.slow {
+            BLEND_STOP_DISPLAY_FRAMES
+        } else {
+            BLEND_START_DISPLAY_FRAMES
+        };
+        self.slow = self.smoothed > display_interval * frames;
+        self.slow
+    }
+
+    /// Whether the latest picture has one before it to fade from: not after a pause.
+    fn follows(&self) -> bool {
+        self.last > 0.0
+    }
+
+    /// The weight of the latest picture against the one before at `now`: 0 as it arrives, 1
+    /// one smoothed interval later, when the next is due. 1 when it does not fade.
+    fn weight(&self, now: Instant) -> f32 {
+        match self.arrived {
+            Some(arrived) if self.fading && self.smoothed > 0.0 => {
+                let age = now.saturating_duration_since(arrived).as_secs_f32();
+                (age / self.smoothed).clamp(0.0, 1.0)
+            }
+            _ => 1.0,
+        }
     }
 }
 
@@ -219,7 +309,12 @@ impl FrameCenters {
 /// was drawn from.
 struct CrtBake {
     target: CrtTarget,
+    /// The CRT drawn from the stream's previous picture, with the same input otherwise, while
+    /// `fades`. Swapped with `target` when the next picture is drawn, as the pictures are.
+    previous: Option<CrtTarget>,
     drawn: Option<CrtInput>,
+    /// `previous` holds the stream's previous picture, and the panel fades from it.
+    fades: bool,
 }
 
 /// Everything a CRT is drawn from. The same input draws the same CRT again.
@@ -433,6 +528,10 @@ pub struct DesktopStreamContext {
     view_reference_space: Arc<xr::Space>,
     format: u32,
     antialiasing: bool,
+    /// A stream arriving slower than the display fades between its last two pictures.
+    frame_blending: bool,
+    /// When the streams that blend were last logged, and which they were.
+    blend_report: (Instant, Vec<u8>),
     decoder_settings: DecoderSettings,
     /// Declared before `decoder_worker`, so these drop first, then the worker finishes the
     /// drops queued on it before the context is gone.
@@ -562,6 +661,9 @@ impl DesktopStreamContext {
         if picture.antialiasing {
             info!("Desktop antialiasing: mipmapped panels");
         }
+        if picture.frame_blending {
+            info!("Desktop frame blending: slow streams fade between pictures");
+        }
         info!(
             "Desktop panels draw at {}x{}",
             panel_resolution.x, panel_resolution.y
@@ -613,6 +715,8 @@ impl DesktopStreamContext {
             view_reference_space,
             format,
             antialiasing: picture.antialiasing,
+            frame_blending: picture.frame_blending,
+            blend_report: (Instant::now(), Vec::new()),
             decoder_settings: DecoderSettings {
                 force_software_decoder: picture.force_software_decoder,
                 max_buffering_frames: picture.max_buffering_frames,
@@ -844,8 +948,11 @@ impl DesktopStreamContext {
                 self.format,
                 mip_count,
             ),
+            previous: None,
+            mip_levels: mip_count,
             ready: false,
             copies: 0,
+            blend: FrameBlend::default(),
         }
     }
 
@@ -904,6 +1011,11 @@ impl DesktopStreamContext {
 
     pub fn render(&mut self, vsync_time: Duration) -> xr::Result<DesktopFrame<'_>> {
         self.install_built_decoders();
+        // The display's frame interval, which a stream must be well slower than to blend.
+        let display_interval =
+            1.0 / f32::from_bits(self.refresh_rate.load(Ordering::Relaxed)).max(1.0);
+        // The picture being watched shows each frame as it arrives, however slow its content.
+        let looked = self.panel.lock().looked_stream();
         for (stream, (_, source)) in &mut self.decoders {
             let Some((timestamp, buffer)) = source.get_frame() else {
                 continue;
@@ -923,12 +1035,38 @@ impl DesktopStreamContext {
                     holds_pending(size, shown, pending.decoded_size())
                 })
             });
-            if takes_pending && let Some(pending) = self.pending_pictures.remove(stream) {
+            if takes_pending && let Some(mut pending) = self.pending_pictures.remove(stream) {
+                // The stream's rate carries over. The new picture has nothing to fade from
+                // until its first frame is in, so that one shows at once.
+                if let Some(shown) = self.pictures.get_mut(stream) {
+                    pending.blend = mem::take(&mut shown.blend);
+                }
                 self.pictures.insert(*stream, pending);
             }
             let Some(picture) = self.pictures.get_mut(stream) else {
                 continue;
             };
+            if self.frame_blending {
+                picture.blend.arrive(Instant::now());
+                // Judged on every picture, so the hysteresis sees the whole rate.
+                let slow = picture.blend.blending(display_interval);
+                let blends = picture.ready && Some(*stream) != looked && slow;
+                let fades = blends && picture.blend.follows();
+                if fades {
+                    // Same size, format and mips, so either one is the picture.
+                    let (size, mip_levels) = (picture.size, picture.mip_levels);
+                    let previous = picture.previous.get_or_insert_with(|| {
+                        DesktopPictureTarget::new(
+                            Rc::clone(&self.gfx_context),
+                            size,
+                            self.format,
+                            mip_levels,
+                        )
+                    });
+                    mem::swap(&mut picture.target, previous);
+                }
+                picture.blend.fading = fades;
+            }
             // A frame whose center never arrived, as one decoded before the first recorded,
             // takes the stream's starting center. Every view of it was squeezed around it.
             let foveation = picture.foveation.as_ref().map(|params| FoveatedFrame {
@@ -943,6 +1081,19 @@ impl DesktopStreamContext {
             self.gpu_timer.end(TIMED_COPY_PASS);
             picture.ready = true;
             picture.copies += 1;
+        }
+        if self.frame_blending && self.blend_report.0.elapsed() >= BLEND_REPORT_INTERVAL {
+            let mut blending: Vec<u8> = self
+                .pictures
+                .iter()
+                .filter(|(_, picture)| picture.blend.slow)
+                .map(|(stream, _)| *stream)
+                .collect();
+            blending.sort_unstable();
+            if blending != self.blend_report.1 {
+                info!("Desktop streams blending their frames: {blending:?}");
+            }
+            self.blend_report = (Instant::now(), blending);
         }
 
         let (flags, views) = self.xr_session.locate_views(
@@ -1028,6 +1179,7 @@ impl DesktopStreamContext {
 
         self.gpu_timer.end_frame();
         self.bake_crts(&pictures);
+        let now = Instant::now();
         let mut surfaces = pictures
             .iter()
             .filter_map(|picture| {
@@ -1035,7 +1187,7 @@ impl DesktopStreamContext {
                 // Eye 1 has its own CRT only where it shows another part of the stream.
                 let crt = [0, 1]
                     .map(|eye| self.crt_bakes.get(&(picture.id, crt_eye(picture, eye))));
-                panel_surface(picture, stream, crt)
+                panel_surface(picture, stream, crt, now)
             })
             .collect::<Vec<_>>();
         // Nearest first, so a panel behind one already drawn fails the depth test before its
@@ -1201,7 +1353,15 @@ impl DesktopStreamContext {
                         picture.id, size.x, size.y
                     );
                     let target = CrtTarget::new(Rc::clone(&self.gfx_context), size, self.format);
-                    self.crt_bakes.insert(key, CrtBake { target, drawn: None });
+                    self.crt_bakes.insert(
+                        key,
+                        CrtBake {
+                            target,
+                            previous: None,
+                            drawn: None,
+                            fades: false,
+                        },
+                    );
                 }
                 let Some(bake) = self.crt_bakes.get_mut(&key) else {
                     continue;
@@ -1218,6 +1378,29 @@ impl DesktopStreamContext {
                     continue;
                 }
                 self.gpu_timer.begin(TIMED_CRT_PASS);
+                // A fading stream's panel fades between CRTs of its two pictures. The one
+                // drawn last is the previous picture's when only the picture moved on.
+                let previous_picture = stream.previous.as_ref().filter(|_| stream.blend.fading);
+                bake.fades = if let Some(previous_picture) = previous_picture {
+                    let follows = bake.drawn.as_ref().is_some_and(|drawn| {
+                        drawn.copies + 1 == input.copies
+                            && drawn.uv == input.uv
+                            && drawn.color == input.color
+                            && drawn.crt == input.crt
+                    });
+                    let previous = bake.previous.get_or_insert_with(|| {
+                        CrtTarget::new(Rc::clone(&self.gfx_context), size, self.format)
+                    });
+                    if follows {
+                        mem::swap(&mut bake.target, previous);
+                    } else {
+                        self.crt_baker
+                            .bake(previous, previous_picture, uv, &picture.color, &crt);
+                    }
+                    true
+                } else {
+                    false
+                };
                 self.crt_baker
                     .bake(&bake.target, &stream.target, uv, &picture.color, &crt);
                 self.gpu_timer.end(TIMED_CRT_PASS);
@@ -1364,34 +1547,58 @@ fn menu_texture_size(width_m: f32, height_m: f32, button_h: f32) -> UVec2 {
 }
 
 /// A panel rectangle the eye pass draws from the stream texture last copied into `stream`, or for
-/// a CRT panel, from its CRT drawn from that texture: `crt[eye]` is the one eye `eye` shows.
+/// a CRT panel, from its CRT drawn from that texture: `crt[eye]` is the one eye `eye` shows. A
+/// fading stream's panel is shown at `now` partway from its previous picture.
 fn panel_surface(
     picture: &PanelPicture,
     stream: &StreamPicture,
     crt: [Option<&CrtBake>; 2],
+    now: Instant,
 ) -> Option<PanelSurface> {
     if !stream.ready {
         return None;
     }
-    let (texture, uv, mipmapped, color, cutout) = match picture.effect {
-        PanelEffect::None => (
-            [stream.target.gl_texture(); 2],
-            picture.uv,
-            stream.target.mipmapped(),
-            picture.color,
-            false,
-        ),
+    let weight = stream.blend.weight(now);
+    let (texture, previous, blend, uv, mipmapped, color, cutout) = match picture.effect {
+        PanelEffect::None => {
+            let current = stream.target.gl_texture();
+            // Fading implies a previous picture; without one the current is never read twice.
+            let (previous, blend) = match &stream.previous {
+                Some(previous) => (previous.gl_texture(), weight),
+                None => (current, 1.0),
+            };
+            (
+                [current; 2],
+                [previous; 2],
+                blend,
+                picture.uv,
+                stream.target.mipmapped(),
+                picture.color,
+                false,
+            )
+        }
         // The whole CRT picture, with the panel's color correction already drawn into it.
         PanelEffect::Crt(_) => {
             let [left, right] = crt.map(|crt| crt.filter(|crt| crt.drawn.is_some()));
-            let texture = [left?.target.gl_texture(), right?.target.gl_texture()];
-            (texture, [[0.0, 0.0, 1.0, 1.0]; 2], true, PanelColor::default(), true)
+            let (left, right) = (left?, right?);
+            let texture = [left.target.gl_texture(), right.target.gl_texture()];
+            let faded_from = |bake: &CrtBake| {
+                bake.previous.as_ref().filter(|_| bake.fades).map(CrtTarget::gl_texture)
+            };
+            let (previous, blend) = match (faded_from(left), faded_from(right)) {
+                (Some(left), Some(right)) => ([left, right], weight),
+                _ => (texture, 1.0),
+            };
+            let uv = [[0.0, 0.0, 1.0, 1.0]; 2];
+            (texture, previous, blend, uv, true, PanelColor::default(), true)
         }
     };
     let orientation = picture.pose.orientation.normalize();
     Some(PanelSurface {
         texture,
         uv,
+        previous,
+        blend,
         center: picture.pose.position,
         right: orientation * Vec3::X * (picture.width_m * 0.5),
         up: orientation * Vec3::Y * (picture.height_m * 0.5),
@@ -1804,5 +2011,60 @@ mod tests {
         assert_eq!(sent, [120, 180]);
         // Once it rests where it was last sent, nothing more.
         assert_eq!(follow.update(at(0.56), ms(240)), None);
+    }
+
+    #[test]
+    fn a_slow_stream_fades_over_its_frame_interval() {
+        let display = 1.0 / 90.0;
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut blend = FrameBlend::default();
+        // Nothing to measure from the first picture.
+        blend.arrive(at(0));
+        assert!(!blend.blending(display));
+        assert_eq!(blend.weight(at(10)), 1.0);
+
+        // 30 fps on a 90 Hz display.
+        for ms in [33, 66, 100, 133] {
+            blend.arrive(at(ms));
+        }
+        assert!(blend.blending(display));
+        blend.fading = true;
+        assert_eq!(blend.weight(at(133)), 0.0);
+        let half = blend.weight(at(150));
+        assert!((half - 0.5).abs() < 0.05, "{half}");
+        assert_eq!(blend.weight(at(200)), 1.0);
+
+        // Two pictures one display frame apart, as pictures are taken once a frame, do not stop
+        // a stream at 30 fps.
+        blend.arrive(at(144));
+        assert!(blend.blending(display) && blend.follows());
+        // The picture after a pause has nothing to fade from, but the stream still blends.
+        blend.arrive(at(2000));
+        assert!(blend.blending(display) && !blend.follows());
+        // Back at the display rate for a while, it stops.
+        for frame in 1..=3 {
+            blend.arrive(at(2000 + frame * 11));
+        }
+        assert!(blend.blending(display));
+        for frame in 4..=10 {
+            blend.arrive(at(2000 + frame * 11));
+        }
+        assert!(!blend.blending(display));
+        // A stream at the display rate never blends.
+        let mut fast = FrameBlend::default();
+        for frame in 0..20 {
+            fast.arrive(at(frame * 11));
+        }
+        assert!(!fast.blending(display));
+        // 60 fps content on a 90 Hz display lands one and two display frames apart, averaging
+        // 1.5: it never starts.
+        let mut sixty = FrameBlend::default();
+        let mut ms = 0;
+        for frame in 0..40 {
+            ms += if frame % 2 == 0 { 22 } else { 11 };
+            sixty.arrive(at(ms));
+            assert!(!sixty.blending(display), "frame {frame}");
+        }
     }
 }
