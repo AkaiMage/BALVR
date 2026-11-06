@@ -260,6 +260,9 @@ const LOOK_RESEND: Duration = Duration::from_secs(1);
 /// of a saccade, which lasts 20 to 40 ms, is not sent, only where it lands. Kept short: until the
 /// foveated region follows, the eyes see the squeezed periphery.
 const GAZE_DWELL: Duration = Duration::from_millis(50);
+/// Longest a saccade carries the eyes before they land. A point still moving after this is carried
+/// by a head turn or by the eyes following something.
+const SACCADE_TIME: Duration = Duration::from_millis(80);
 /// Long sides a source's stream is asked for. Steps of about 1.5× keep a stream within two thirds
 /// of what its panel can show, with few encoder rebuilds as the panel moves.
 const DETAIL_STEPS: [u32; 5] = [960, 1280, 1920, 2560, 3840];
@@ -1575,38 +1578,51 @@ fn gaze_moved(from: Option<DesktopGaze>, gaze: Option<DesktopGaze>, fraction: f3
     }
 }
 
-/// When the streamer learns where the eyes rest. A point is sent once the eyes rest half the sharp
-/// radius from the last one sent; the streamer moves a foveated picture's full-resolution region
-/// only when that point nears the region's edge, as each move encodes the whole picture again.
+/// When the streamer learns where the eyes are. A fixation is sent once the eyes rest half the
+/// sharp radius from the last point sent. A point that keeps moving past a saccade, carried by a
+/// head turn or by the eyes following something, is sent as it goes, every `GAZE_DWELL`. The
+/// streamer moves a foveated picture's full-resolution region only when the point nears the
+/// region's edge, as each move encodes the whole picture again.
 #[derive(Default)]
 struct GazeFollow {
-    /// The focus last sent, and when.
+    /// The point last sent, and when.
     sent: Option<(Option<DesktopGaze>, Instant)>,
-    /// Where the eyes rest away from the sent focus, and since when.
+    /// Where the eyes have stayed, within a quarter of the sharp radius, and since when.
     resting: Option<(Option<DesktopGaze>, Instant)>,
+    /// Since when the eyes have not rested, while they move.
+    moving: Option<Instant>,
 }
 
 impl GazeFollow {
-    /// The focus to send now, if any. The sent one is repeated every `LOOK_RESEND`, so a
+    /// The point to send now, if any. The sent one is repeated every `LOOK_RESEND`, so a
     /// streamer that reconnected or dropped a packet still learns it.
     fn update(&mut self, gaze: Option<DesktopGaze>, now: Instant) -> Option<Option<DesktopGaze>> {
         let Some((sent, sent_at)) = self.sent else {
             self.sent = Some((gaze, now));
+            self.resting = Some((gaze, now));
             return Some(gaze);
         };
-        if !gaze_moved(sent, gaze, 0.5) {
-            self.resting = None;
-        } else {
-            match self.resting {
-                Some((resting, since)) if !gaze_moved(resting, gaze, 0.25) => {
-                    if now.duration_since(since) >= GAZE_DWELL {
-                        self.sent = Some((gaze, now));
-                        self.resting = None;
-                        return Some(gaze);
-                    }
-                }
-                _ => self.resting = Some((gaze, now)),
+        let (rested, left) = match self.resting {
+            Some((resting, since)) if !gaze_moved(resting, gaze, 0.25) => {
+                (now.duration_since(since) >= GAZE_DWELL, false)
             }
+            _ => {
+                self.resting = Some((gaze, now));
+                self.moving.get_or_insert(now);
+                (false, true)
+            }
+        };
+        if rested {
+            self.moving = None;
+        }
+        // Still leaving where it was, longer than a saccade takes to land.
+        let sweeping = left
+            && self.moving.is_some_and(|since| now.duration_since(since) >= SACCADE_TIME)
+            && now.duration_since(sent_at) >= GAZE_DWELL
+            && gaze_moved(sent, gaze, 0.25);
+        if sweeping || rested && gaze_moved(sent, gaze, 0.5) {
+            self.sent = Some((gaze, now));
+            return Some(gaze);
         }
         if now.duration_since(sent_at) >= LOOK_RESEND {
             self.sent = Some((sent, now));
@@ -1693,8 +1709,8 @@ mod tests {
         let ms = |ms: u64| start + Duration::from_millis(ms);
         let mut follow = GazeFollow::default();
         assert_eq!(follow.update(at(0.2), ms(0)), Some(at(0.2)));
-        // Tremor within half the radius is never sent.
-        assert_eq!(follow.update(at(0.27), ms(50)), None);
+        // Tremor within a quarter of the radius is never sent.
+        assert_eq!(follow.update(at(0.23), ms(50)), None);
         // A saccade sweeping across is not sent while it moves...
         for (step, x) in [0.35, 0.45, 0.55, 0.62].into_iter().enumerate() {
             assert_eq!(follow.update(at(x), ms(100 + 20 * step as u64)), None);
@@ -1707,5 +1723,30 @@ mod tests {
         assert_eq!(follow.update(at(0.62), ms(300)), None);
         // The sent focus is repeated each second.
         assert_eq!(follow.update(at(0.64), ms(1210)), Some(at(0.62)));
+    }
+
+    #[test]
+    fn a_point_a_head_turn_carries_is_sent_as_it_goes() {
+        let at = |x: f32| {
+            Some(DesktopGaze {
+                source: StreamSourceId::Monitor(0),
+                x,
+                y: 0.5,
+                radius: 0.2,
+            })
+        };
+        let start = Instant::now();
+        let ms = |ms: u64| start + Duration::from_millis(ms);
+        let mut follow = GazeFollow::default();
+        follow.update(at(0.2), ms(0));
+        // The head sweeps the point across at 2 hundredths every 10 ms and stops at 0.56.
+        let sent: Vec<u64> = (1..=18u64)
+            .filter(|step| follow.update(at(0.2 + 0.02 * *step as f32), ms(10 * step)).is_some())
+            .map(|step| 10 * step)
+            .collect();
+        // Nothing before a saccade would have landed, then the point as it goes.
+        assert_eq!(sent, [120, 180]);
+        // Once it rests where it was last sent, nothing more.
+        assert_eq!(follow.update(at(0.56), ms(240)), None);
     }
 }
