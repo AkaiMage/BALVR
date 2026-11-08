@@ -66,6 +66,14 @@ impl Attention {
             .unwrap_or(self.order.len())
     }
 
+    /// The source the eyes are on now, or the one looked at most recently when they are off
+    /// every panel.
+    pub fn watched(&self) -> Option<StreamSourceId> {
+        self.resting
+            .map(|(source, _)| source)
+            .or_else(|| self.order.first().copied())
+    }
+
     pub fn clear(&mut self) {
         *self = Self::default();
     }
@@ -603,6 +611,14 @@ mod tests {
         attention.look(None, start + Duration::from_millis(500));
         assert!(!attention.settle(start + Duration::from_secs(2), look_time));
         assert_eq!(attention.position(window), 0);
+
+        // While the eyes rest on a source, `watched` is that source before the look order
+        // settles; once they leave every panel, it stays the one looked at most recently.
+        attention.look(Some(monitor), start + Duration::from_millis(600));
+        assert_eq!(attention.watched(), Some(monitor));
+        assert_eq!(attention.position(window), 0);
+        attention.look(None, start + Duration::from_millis(700));
+        assert_eq!(attention.watched(), Some(window));
 
         attention.touch(monitor);
         assert_eq!(attention.position(monitor), 0);

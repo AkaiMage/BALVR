@@ -32,6 +32,72 @@ pub fn swapchain_format(
     ))
 }
 
+/// Creates a foveation profile whose full-resolution region follows the runtime's eye tracker.
+/// Returns `None` without `XR_META_foveation_eye_tracked` or on a system whose eye tracker cannot
+/// drive swapchain foveation, so desktop panels never fall back to fixed center-locked blur.
+pub fn create_eye_tracked_foveation_profile(
+    session: &xr::Session<xr::OpenGlEs>,
+    level: xr::FoveationLevelFB,
+) -> Option<xr::FoveationProfileFB> {
+    let instance = session.instance();
+    let exts = instance.exts();
+    let fp = exts.fb_foveation.as_ref()?;
+    if exts.fb_foveation_configuration.is_none()
+        || exts.fb_swapchain_update_state.is_none()
+        || exts.meta_foveation_eye_tracked.is_none()
+    {
+        return None;
+    }
+
+    let system = instance.system(xr::FormFactor::HEAD_MOUNTED_DISPLAY).ok()?;
+    let mut eye_tracked_props = xr::sys::SystemFoveationEyeTrackedPropertiesMETA {
+        ty: xr::sys::SystemFoveationEyeTrackedPropertiesMETA::TYPE,
+        next: ptr::null_mut(),
+        supports_foveation_eye_tracked: xr::sys::FALSE,
+    };
+    let mut system_props = xr::sys::SystemProperties::out((&raw mut eye_tracked_props).cast());
+    let code = unsafe {
+        (instance.fp().get_system_properties)(
+            instance.as_raw(),
+            system,
+            system_props.as_mut_ptr(),
+        )
+    };
+    if xr_ok(code).is_err() || eye_tracked_props.supports_foveation_eye_tracked == xr::sys::FALSE {
+        return None;
+    }
+
+    let eye_tracked = xr::sys::FoveationEyeTrackedProfileCreateInfoMETA {
+        ty: xr::sys::FoveationEyeTrackedProfileCreateInfoMETA::TYPE,
+        next: ptr::null(),
+        flags: xr::sys::FoveationEyeTrackedProfileCreateFlagsMETA::EMPTY,
+    };
+    for dynamic in [
+        xr::FoveationDynamicFB::DISABLED,
+        xr::FoveationDynamicFB::LEVEL_ENABLED,
+    ] {
+        let mut level_profile = xr::sys::FoveationLevelProfileCreateInfoFB {
+            ty: xr::sys::FoveationLevelProfileCreateInfoFB::TYPE,
+            next: (&raw const eye_tracked).cast_mut().cast(),
+            level,
+            vertical_offset: 0.0,
+            dynamic,
+        };
+        let mut create_info = xr::sys::FoveationProfileCreateInfoFB {
+            ty: xr::sys::FoveationProfileCreateInfoFB::TYPE,
+            next: (&raw mut level_profile).cast(),
+        };
+        let mut handle = xr::sys::FoveationProfileFB::NULL;
+        let code = unsafe {
+            (fp.create_foveation_profile)(session.as_raw(), &mut create_info, &mut handle)
+        };
+        if xr_ok(code).is_ok() {
+            return Some(unsafe { xr::FoveationProfileFB::from_raw(instance.clone(), handle) });
+        }
+    }
+    None
+}
+
 pub fn create_swapchain(
     session: &xr::Session<xr::OpenGlEs>,
     gfx_ctx: &GraphicsContext,
@@ -39,6 +105,17 @@ pub fn create_swapchain(
     format: u32,
     foveation: Option<&xr::FoveationProfileFB>,
 ) -> xr::Result<xr::Swapchain<xr::OpenGlEs>> {
+    create_swapchain_foveated(session, gfx_ctx, resolution, format, foveation)
+        .map(|(swapchain, _)| swapchain)
+}
+
+pub fn create_swapchain_foveated(
+    session: &xr::Session<xr::OpenGlEs>,
+    gfx_ctx: &GraphicsContext,
+    resolution: UVec2,
+    format: u32,
+    foveation: Option<&xr::FoveationProfileFB>,
+) -> xr::Result<(xr::Swapchain<xr::OpenGlEs>, bool)> {
     gfx_ctx.make_current();
 
     // The runtime only shades the sampled region when the swapchain is created with foveation
@@ -61,9 +138,12 @@ pub fn create_swapchain(
             )
         };
         if xr_ok(code).is_ok() {
-            return Ok(swapchain);
+            return Ok((swapchain, true));
         }
         balvr_common::error!("Failed to apply the foveation profile ({code:?})");
+        gfx_ctx.make_current();
+        drop(swapchain);
+        gfx_ctx.make_current();
     }
 
     let swapchain_info = xr::SwapchainCreateInfo {
@@ -78,7 +158,9 @@ pub fn create_swapchain(
         mip_count: 1,
     };
 
-    session.create_swapchain(&swapchain_info)
+    session
+        .create_swapchain(&swapchain_info)
+        .map(|swapchain| (swapchain, false))
 }
 
 fn xr_ok(result: xr::sys::Result) -> xr::Result<()> {

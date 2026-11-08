@@ -92,8 +92,18 @@ public:
     void Finish();
     void Receive(AMFDataPtr data);
 
+    // Rewrites the center ROI map for the full-resolution region in each of `views` (across,
+    // down), shifted by `centerShift` in -1..1 and filling `viewRatio` of its tile from the top
+    // left. Does nothing when the encoder has no center ROI map.
+    void UpdateCenterRoi(
+        const float viewRatio[2], const float centerShift[2], const uint32_t views[2]
+    );
+
 private:
     void PrepareCenterRoi(amf::AMFComponentPtr encoder);
+    bool WriteCenterRoi(
+        const float viewRatio[2], const float centerShift[2], const uint32_t views[2]
+    );
     void AttachCenterRoi(amf::AMFData* data);
     static const wchar_t* START_TIME_PROPERTY;
     static const wchar_t* FRAME_INDEX_PROPERTY;

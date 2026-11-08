@@ -320,6 +320,11 @@ pub struct DesktopSourceDetail {
     /// How a panel showing it in 3D splits it into the eyes' views, across and down: [2, 1] side
     /// by side, [1, 2] top and bottom, [1, 1] flat. Its stream is foveated alike in each view.
     pub views: [u8; 2],
+    /// With eye tracking, the radius the eyes see sharply on its smallest-looking panel, in
+    /// thousandths of the source's long side, in steps. The PC sizes the full-resolution region
+    /// of its foveated stream from it. `None` without eye tracking: the PC keeps the configured
+    /// region.
+    pub fovea: Option<u16>,
 }
 
 /// Where a controller ray hits the desktop picture, and which mouse button the trigger applies.

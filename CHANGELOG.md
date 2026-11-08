@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+* On headsets supporting `XR_META_foveation_eye_tracked`, the desktop panel eye buffers use eye-tracked swapchain foveation, shading fewer peripheral pixels outside the gaze while leaving headsets without eye-tracked foveation unfoveated so wide panels stay sharp off-axis.
+* Fix a watched desktop window drawing faster than the headset's refresh rate encoding up to 25% past its frame cap, overflowing the headset's decode queue, and drifting its next due time seconds into the future so it froze briefly after looking away.
+* A desktop source the eyes land on runs at the headset's frame rate and is encoded first right away, instead of staying held to the background frame rate until "Look time" (300 ms by default) passes. The look order for bitrate still waits out the look time so a glance does not move the bitrate split.
+* AMF "Center bitrate priority" applies to foveated desktop streams too, and its map follows the full-resolution region in each view as the gaze moves it.
+* With eye tracking, a desktop panel the eyes are away from is streamed at fewer pixels. Its pixel density falls toward 60% as the gaze moves away, at most one detail step below a panel under the eyes, and a drop caused only by looking away waits 5 s (2 s when the panel itself looks smaller). It rises at once when the eyes come back, which rebuilds that stream's encoder. Without eye tracking the head direction stands in for the gaze, so nothing drops.
+* With eye tracking, a foveated desktop stream's full-resolution region is no larger than about 24° of its panel, three times the 8° radius the eyes see sharply. It shrinks on a panel wider than about 60° and encodes fewer pixels. "Center region size" is now the largest it gets, so a smaller panel costs no more than before. The headset reports the radius per source in steps of 1.25×, so the encoder is rebuilt only when a step changes.
+* The desktop gaze point is sent once the eyes have rested 20 ms instead of 50, so the full-resolution region follows a saccade's landing sooner. A point that keeps moving is still sent every 50 ms.
 * An unfocused desktop video keeps its background frame rate. Its encode does not fit in the gap before the looked-at stream's next frame, and it had been held to a 250 ms freeze floor, about 4 fps while that rate was 30.
 * Replace the egui dashboard with a GPUI one. Home, Devices, Settings and Performance cover everyday use. The full settings tree, logs, installation tools and debug actions are under Advanced.
 * Drop egui. The launcher and mock client use GPUI, and `alvr_gui_common` is removed.

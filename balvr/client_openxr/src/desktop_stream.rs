@@ -358,16 +358,23 @@ const MENU_MIN_EDGE: u32 = 64;
 const MENU_LAYER_OFFSET_M: f32 = 0.02;
 /// The looked-at source is sent again this often while it stays the same.
 const LOOK_RESEND: Duration = Duration::from_secs(1);
-/// How long the eyes rest near a new point before it is sent as where they rest, so the path
-/// of a saccade, which lasts 20 to 40 ms, is not sent, only where it lands. Kept short: until the
-/// foveated region follows, the eyes see the squeezed periphery.
-const GAZE_DWELL: Duration = Duration::from_millis(50);
+/// How long the eyes rest near a new point before it is sent as where they rest, so the path of a
+/// saccade is not sent, only where it lands. A saccade's samples are several degrees apart, far
+/// more than counts as resting, so this holds back only the landing: about two samples of a 90 Hz
+/// tracker. Until the foveated region follows, the eyes see the squeezed periphery.
+const GAZE_DWELL: Duration = Duration::from_millis(20);
+/// How often a point that keeps moving past a saccade is sent as it goes.
+const SWEEP_INTERVAL: Duration = Duration::from_millis(50);
 /// Longest a saccade carries the eyes before they land. A point still moving after this is carried
 /// by a head turn or by the eyes following something.
 const SACCADE_TIME: Duration = Duration::from_millis(80);
 /// Long sides a source's stream is asked for. Steps of about 1.5× keep a stream within two thirds
 /// of what its panel can show, with few encoder rebuilds as the panel moves.
 const DETAIL_STEPS: [u32; 5] = [960, 1280, 1920, 2560, 3840];
+/// Radii the eyes see sharply, in thousandths of a source's long side, a source's stream is
+/// told. Steps of 1.25× keep the region the PC keeps at full resolution within a fifth of what
+/// the panel needs, with few encoder rebuilds as the panel moves.
+const FOVEA_STEPS: [u32; 13] = [25, 31, 39, 49, 61, 76, 95, 119, 149, 186, 233, 291, 364];
 /// Stream pixels a panel gets per degree its long edge spans. The starting panel, 51° wide, keeps
 /// the 2560 it was always streamed at, where desktop text looked right. One stream pixel per
 /// display pixel left that panel at 960, and text was too blurry to read.
@@ -376,32 +383,44 @@ const DETAIL_PX_PER_DEGREE: f32 = 50.0;
 /// `DETAIL_DROP_DELAY`, so walking past a panel does not rebuild its stream twice.
 const DETAIL_DROP_FRACTION: f32 = 0.8;
 const DETAIL_DROP_DELAY: Duration = Duration::from_secs(2);
+/// A step down that comes only from looking away waits longer than one from the panel's span, so
+/// looking between panels does not keep rebuilding their streams.
+const GAZE_DETAIL_DROP_DELAY: Duration = Duration::from_secs(5);
 
-/// The smallest step that holds `pixels`, or the largest.
-fn detail_step(pixels: f32) -> u32 {
-    DETAIL_STEPS
-        .into_iter()
-        .find(|&step| step as f32 >= pixels)
-        .unwrap_or(DETAIL_STEPS[DETAIL_STEPS.len() - 1])
+/// The smallest step of `ladder` that holds `value`, or the largest.
+fn ladder_step(ladder: &[u32], value: f32) -> u32 {
+    ladder
+        .iter()
+        .copied()
+        .find(|&step| step as f32 >= value)
+        .unwrap_or(ladder[ladder.len() - 1])
 }
 
-/// Each shown source's step, with when it first could have dropped one.
-#[derive(Default)]
+/// Each shown source's step on a ladder, with when it first could have dropped one.
 struct DetailSteps {
+    ladder: &'static [u32],
     steps: HashMap<StreamSourceId, (u32, Option<Instant>)>,
 }
 
 impl DetailSteps {
-    /// Moves each source toward what its panels need, `pixels` along its long side: up at once,
-    /// down only after `DETAIL_DROP_DELAY` well below the lower step. True when a step changed
-    /// or a source came or went.
-    fn update(&mut self, needed: &[(StreamSourceId, f32)], now: Instant) -> bool {
+    fn new(ladder: &'static [u32]) -> Self {
+        Self {
+            ladder,
+            steps: HashMap::new(),
+        }
+    }
+
+    /// Moves each source toward what its panels need, in the ladder's unit: up at once, down only
+    /// after the drop delay well below the lower step. Each entry is `(source, value, full)`,
+    /// where `full` is what the source would need with the eyes on it; a drop that `full` would
+    /// not take waits `GAZE_DETAIL_DROP_DELAY`. True when a step changed or a source came or went.
+    fn update(&mut self, needed: &[(StreamSourceId, f32, f32)], now: Instant) -> bool {
         let mut changed = self.steps.len() != needed.len()
-            || needed.iter().any(|(source, _)| !self.steps.contains_key(source));
+            || needed.iter().any(|(source, ..)| !self.steps.contains_key(source));
         self.steps
-            .retain(|source, _| needed.iter().any(|(shown, _)| shown == source));
-        for &(source, pixels) in needed {
-            let wanted = detail_step(pixels);
+            .retain(|source, _| needed.iter().any(|(shown, ..)| shown == source));
+        for &(source, pixels, full) in needed {
+            let wanted = ladder_step(self.ladder, pixels);
             let Some((step, lower_since)) = self.steps.get_mut(&source) else {
                 self.steps.insert(source, (wanted, None));
                 continue;
@@ -411,10 +430,18 @@ impl DetailSteps {
                 changed = true;
                 continue;
             }
-            let lower = detail_step(pixels / DETAIL_DROP_FRACTION);
+            let lower = ladder_step(self.ladder, pixels / DETAIL_DROP_FRACTION);
             if lower >= *step {
                 *lower_since = None;
-            } else if now - *lower_since.get_or_insert(now) >= DETAIL_DROP_DELAY {
+                continue;
+            }
+            let span_lower = ladder_step(self.ladder, full.max(pixels) / DETAIL_DROP_FRACTION);
+            let delay = if span_lower < *step {
+                DETAIL_DROP_DELAY
+            } else {
+                GAZE_DETAIL_DROP_DELAY
+            };
+            if now - *lower_since.get_or_insert(now) >= delay {
                 (*step, *lower_since) = (lower, None);
                 changed = true;
             }
@@ -427,6 +454,10 @@ impl DetailSteps {
             .iter()
             .map(|(&source, &(step, _))| (source, step))
             .collect()
+    }
+
+    fn step(&self, source: StreamSourceId) -> Option<u32> {
+        self.steps.get(&source).map(|&(step, _)| step)
     }
 }
 
@@ -466,12 +497,27 @@ impl AppSwapchain {
         size: UVec2,
         format: u32,
     ) -> Result<Self> {
-        let swapchain = graphics::create_swapchain(xr_session, gfx_context, size, format, None)
-            .map_err(|error| anyhow!("{error:?}"))?;
-        Ok(Self {
-            swapchain: ManuallyDrop::new(swapchain),
-            gfx_context: Rc::clone(gfx_context),
-        })
+        Self::create_foveated(xr_session, gfx_context, size, format, None)
+            .map(|(swapchain, _)| swapchain)
+    }
+
+    fn create_foveated(
+        xr_session: &xr::Session<xr::OpenGlEs>,
+        gfx_context: &Rc<GraphicsContext>,
+        size: UVec2,
+        format: u32,
+        foveation: Option<&xr::FoveationProfileFB>,
+    ) -> Result<(Self, bool)> {
+        let (swapchain, foveated) =
+            graphics::create_swapchain_foveated(xr_session, gfx_context, size, format, foveation)
+                .map_err(|error| anyhow!("{error:?}"))?;
+        Ok((
+            Self {
+                swapchain: ManuallyDrop::new(swapchain),
+                gfx_context: Rc::clone(gfx_context),
+            },
+            foveated,
+        ))
     }
 }
 
@@ -635,10 +681,24 @@ impl DesktopStreamContext {
                 .map(|image| *image as _)
                 .collect())
         };
-        let panel_swapchains = [
-            AppSwapchain::create(&xr_session, &gfx_ctx, panel_resolution, format)?,
-            AppSwapchain::create(&xr_session, &gfx_ctx, panel_resolution, format)?,
-        ];
+        let panel_foveation =
+            graphics::create_eye_tracked_foveation_profile(&xr_session, xr::FoveationLevelFB::HIGH);
+        let (left_panels, left_foveated) = AppSwapchain::create_foveated(
+            &xr_session,
+            &gfx_ctx,
+            panel_resolution,
+            format,
+            panel_foveation.as_ref(),
+        )?;
+        let (right_panels, right_foveated) = AppSwapchain::create_foveated(
+            &xr_session,
+            &gfx_ctx,
+            panel_resolution,
+            format,
+            panel_foveation.as_ref(),
+        )?;
+        let panel_swapchains = [left_panels, right_panels];
+        let panels_foveated = left_foveated && right_foveated;
         let panel_images = [
             overlay_images(&panel_swapchains[0])?,
             overlay_images(&panel_swapchains[1])?,
@@ -665,10 +725,17 @@ impl DesktopStreamContext {
         if picture.frame_blending {
             info!("Desktop frame blending: slow streams fade between pictures");
         }
-        info!(
-            "Desktop panels draw at {}x{}",
-            panel_resolution.x, panel_resolution.y
-        );
+        if panels_foveated {
+            info!(
+                "Desktop panels draw at {}x{} with eye-tracked foveation",
+                panel_resolution.x, panel_resolution.y
+            );
+        } else {
+            info!(
+                "Desktop panels draw at {}x{}",
+                panel_resolution.x, panel_resolution.y
+            );
+        }
 
         let sinks = Arc::new(Mutex::new(HashMap::<u8, (VideoDecoderSink, Feed)>::new()));
         let frame_centers = Arc::new(Mutex::new(HashMap::<u8, FrameCenters>::new()));
@@ -1644,7 +1711,8 @@ fn desktop_input_loop(
 
     // Repeated so a streamer that reconnected, or dropped a packet, still learns it.
     let mut sent_look: Option<(Option<StreamSourceId>, Instant)> = None;
-    let mut detail = DetailSteps::default();
+    let mut detail = DetailSteps::new(&DETAIL_STEPS);
+    let mut fovea_steps = DetailSteps::new(&FOVEA_STEPS);
     let mut sent_detail: Option<Instant> = None;
     // What was last sent of each source besides its long side: frame limit, gaze step, in view,
     // and the views its 3D panel splits it into.
@@ -1762,15 +1830,34 @@ fn desktop_input_loop(
                 core_ctx.send_desktop_gaze(gaze);
             }
             let needs = panel.source_needs();
-            let needed: Vec<(StreamSourceId, f32)> = needs
+            // With eye tracking, a panel the eyes are away from needs fewer pixels.
+            let needed: Vec<(StreamSourceId, f32, f32)> = needs
                 .iter()
-                .map(|need| (need.source, need.span.to_degrees() * DETAIL_PX_PER_DEGREE))
+                .map(|need| {
+                    let full = need.span.to_degrees() * DETAIL_PX_PER_DEGREE;
+                    (need.source, full * need.density, full)
+                })
+                .collect();
+            let foveas: Vec<(StreamSourceId, f32, f32)> = needs
+                .iter()
+                .filter_map(|need| {
+                    let fovea = need.fovea? * 1000.0;
+                    Some((need.source, fovea, fovea))
+                })
                 .collect();
             let checked = Instant::now();
-            let mut changed = detail.update(&needed, checked);
-            if changed {
+            let detail_moved = detail.update(&needed, checked);
+            if detail_moved {
                 info!("Desktop panels need long sides {:?}", detail.list());
             }
+            let fovea_moved = fovea_steps.update(&foveas, checked);
+            if fovea_moved {
+                info!(
+                    "Desktop eyes see sharply, in thousandths of a long side {:?}",
+                    fovea_steps.list()
+                );
+            }
+            let mut changed = detail_moved || fovea_moved;
             let sight: Vec<Sight> = needs
                 .iter()
                 .map(|need| {
@@ -1824,6 +1911,7 @@ fn desktop_input_loop(
                             gaze_deg: gaze_step(need.gaze_angle),
                             in_view: need.in_view,
                             views: need.views,
+                            fovea: fovea_steps.step(source).map(|step| step as u16),
                         })
                     })
                     .collect();
@@ -1859,7 +1947,7 @@ fn gaze_moved(from: Option<DesktopGaze>, gaze: Option<DesktopGaze>, fraction: f3
 
 /// When the streamer learns where the eyes are. A fixation is sent once the eyes rest half the
 /// sharp radius from the last point sent. A point that keeps moving past a saccade, carried by a
-/// head turn or by the eyes following something, is sent as it goes, every `GAZE_DWELL`. The
+/// head turn or by the eyes following something, is sent as it goes, every `SWEEP_INTERVAL`. The
 /// streamer moves a foveated picture's full-resolution region only when the point nears the
 /// region's edge, as each move encodes the whole picture again.
 #[derive(Default)]
@@ -1897,7 +1985,7 @@ impl GazeFollow {
         // Still leaving where it was, longer than a saccade takes to land.
         let sweeping = left
             && self.moving.is_some_and(|since| now.duration_since(since) >= SACCADE_TIME)
-            && now.duration_since(sent_at) >= GAZE_DWELL
+            && now.duration_since(sent_at) >= SWEEP_INTERVAL
             && gaze_moved(sent, gaze, 0.25);
         if sweeping || rested && gaze_moved(sent, gaze, 0.5) {
             self.sent = Some((gaze, now));
@@ -1948,30 +2036,61 @@ mod tests {
     fn a_detail_step_rises_at_once_and_falls_only_after_a_steady_drop() {
         let source = StreamSourceId::Monitor(0);
         let start = Instant::now();
-        let mut detail = DetailSteps::default();
+        let mut detail = DetailSteps::new(&DETAIL_STEPS);
         // 1500 stream pixels: the 1920 step.
-        assert!(detail.update(&[(source, 1500.0)], start));
+        assert!(detail.update(&[(source, 1500.0, 1500.0)], start));
         assert_eq!(detail.list(), vec![(source, 1920)]);
 
         // Leaning in needs 2560 at once.
-        assert!(detail.update(&[(source, 2200.0)], start));
+        assert!(detail.update(&[(source, 2200.0, 2200.0)], start));
         assert_eq!(detail.list(), vec![(source, 2560)]);
 
         // 1900 fits 1920, but not with the drop's headroom: no drop.
-        assert!(!detail.update(&[(source, 1900.0)], start + DETAIL_DROP_DELAY * 2));
+        assert!(!detail.update(&[(source, 1900.0, 1900.0)], start + DETAIL_DROP_DELAY * 2));
         assert_eq!(detail.list(), vec![(source, 2560)]);
 
-        // Well below, the step drops only once the delay has passed, to the step that still
-        // holds the need with the drop's headroom: 900 / 0.8 = 1125, so 1280.
+        // Well below from the panel's span, the step drops once `DETAIL_DROP_DELAY` has passed, to
+        // the step that holds the need with the drop's headroom: 900 / 0.8 = 1125, so 1280.
         let far = start + Duration::from_secs(10);
-        assert!(!detail.update(&[(source, 900.0)], far));
-        assert!(!detail.update(&[(source, 900.0)], far + DETAIL_DROP_DELAY / 2));
-        assert!(detail.update(&[(source, 900.0)], far + DETAIL_DROP_DELAY));
+        assert!(!detail.update(&[(source, 900.0, 900.0)], far));
+        assert!(!detail.update(&[(source, 900.0, 900.0)], far + DETAIL_DROP_DELAY / 2));
+        assert!(detail.update(&[(source, 900.0, 900.0)], far + DETAIL_DROP_DELAY));
         assert_eq!(detail.list(), vec![(source, 1280)]);
 
+        // Looking back raises it at once; looking away again, while the panel's span still needs
+        // 2560, waits the longer gaze hold before dropping a step.
+        let back = far + Duration::from_secs(10);
+        assert!(detail.update(&[(source, 2200.0, 2200.0)], back));
+        assert_eq!(detail.list(), vec![(source, 2560)]);
+        assert!(!detail.update(&[(source, 1320.0, 2200.0)], back));
+        assert!(!detail.update(&[(source, 1320.0, 2200.0)], back + DETAIL_DROP_DELAY));
+        assert!(detail.update(&[(source, 1320.0, 2200.0)], back + GAZE_DETAIL_DROP_DELAY));
+        assert_eq!(detail.list(), vec![(source, 1920)]);
+
         // A source no panel shows any more is a change.
-        assert!(detail.update(&[], far + DETAIL_DROP_DELAY));
+        assert!(detail.update(&[], back + GAZE_DETAIL_DROP_DELAY));
         assert!(detail.list().is_empty());
+    }
+
+    #[test]
+    fn the_sharp_radius_steps_up_at_once_and_down_after_a_hold() {
+        let source = StreamSourceId::Monitor(0);
+        let start = Instant::now();
+        let mut fovea = DetailSteps::new(&FOVEA_STEPS);
+        // A 51° panel: 8° is 157 thousandths of its long side, so the 186 step.
+        assert!(fovea.update(&[(source, 157.0, 157.0)], start));
+        assert_eq!(fovea.list(), vec![(source, 186)]);
+
+        // A closer panel needs more of its picture sharp, at once.
+        assert!(fovea.update(&[(source, 250.0, 250.0)], start));
+        assert_eq!(fovea.list(), vec![(source, 291)]);
+
+        // Backing off to 120 fits 149, but 120 / 0.8 needs 186: that is where it drops to, and
+        // only once the hold has passed.
+        let later = start + Duration::from_secs(10);
+        assert!(!fovea.update(&[(source, 120.0, 120.0)], later));
+        assert!(fovea.update(&[(source, 120.0, 120.0)], later + DETAIL_DROP_DELAY));
+        assert_eq!(fovea.list(), vec![(source, 186)]);
     }
 
     #[test]
@@ -1994,14 +2113,15 @@ mod tests {
         for (step, x) in [0.35, 0.45, 0.55, 0.62].into_iter().enumerate() {
             assert_eq!(follow.update(at(x), ms(100 + 20 * step as u64)), None);
         }
-        // ...and where it lands is, once the eyes rested there long enough.
-        assert_eq!(follow.update(at(0.63), ms(190)), None);
+        // ...and where it lands is, once the eyes rested there long enough: 160 ms is where it
+        // landed, 20 ms later it is sent.
+        assert_eq!(follow.update(at(0.63), ms(190)), Some(at(0.63)));
+        // Settling within a quarter of the radius sends nothing more.
         assert_eq!(follow.update(at(0.61), ms(200)), None);
-        // It landed at 160 ms; 50 ms later it is sent.
-        assert_eq!(follow.update(at(0.62), ms(210)), Some(at(0.62)));
+        assert_eq!(follow.update(at(0.62), ms(210)), None);
         assert_eq!(follow.update(at(0.62), ms(300)), None);
         // The sent focus is repeated each second.
-        assert_eq!(follow.update(at(0.64), ms(1210)), Some(at(0.62)));
+        assert_eq!(follow.update(at(0.64), ms(1210)), Some(at(0.63)));
     }
 
     #[test]
@@ -2018,15 +2138,16 @@ mod tests {
         let ms = |ms: u64| start + Duration::from_millis(ms);
         let mut follow = GazeFollow::default();
         follow.update(at(0.2), ms(0));
-        // The head sweeps the point across at 2 hundredths every 10 ms and stops at 0.56.
+        // The head sweeps the point across at 3 hundredths every 10 ms, more than a quarter of the
+        // radius in a dwell, and stops at 0.74.
         let sent: Vec<u64> = (1..=18u64)
-            .filter(|step| follow.update(at(0.2 + 0.02 * *step as f32), ms(10 * step)).is_some())
+            .filter(|step| follow.update(at(0.2 + 0.03 * *step as f32), ms(10 * step)).is_some())
             .map(|step| 10 * step)
             .collect();
         // Nothing before a saccade would have landed, then the point as it goes.
-        assert_eq!(sent, [120, 180]);
-        // Once it rests where it was last sent, nothing more.
-        assert_eq!(follow.update(at(0.56), ms(240)), None);
+        assert_eq!(sent, [100, 160]);
+        // Once it rests near where it was last sent, nothing more.
+        assert_eq!(follow.update(at(0.74), ms(200)), None);
     }
 
     #[test]

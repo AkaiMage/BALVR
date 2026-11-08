@@ -734,12 +734,22 @@ void DesktopEncodeSession::Start() {
         // encoder.
         width = m_foveation->encodedWidth;
         height = m_foveation->encodedHeight;
+        m_settings.m_enableFoveatedEncoding = true;
+        m_settings.m_foveatedEncoding.centerSize[0] = m_foveation->centerSize[0];
+        m_settings.m_foveatedEncoding.centerSize[1] = m_foveation->centerSize[1];
+        m_settings.m_foveatedEncoding.edgeRatio[0] = m_foveation->edgeRatio[0];
+        m_settings.m_foveatedEncoding.edgeRatio[1] = m_foveation->edgeRatio[1];
     } else {
         m_render->GetEncodingResolution(&width, &height);
     }
     m_encoder = CreatePictureEncoder(g_device, width, height, EncodedPicture::Flat);
     m_amf = dynamic_cast<VideoEncoderAMF*>(m_encoder.get());
     if (m_foveation) {
+        if (m_amf) {
+            m_amf->UpdateCenterRoi(
+                m_foveation->viewRatio, m_centerShift, m_foveation->views
+            );
+        }
         m_warpFailed = !StartWarp();
         if (m_foveation->views[0] == 1 && m_foveation->views[1] == 1) {
             fprintf(
@@ -870,8 +880,14 @@ void DesktopEncodeSession::SetFoveationCenter(float shiftX, float shiftY) {
     if (!m_foveation || (shiftX == m_centerShift[0] && shiftY == m_centerShift[1])) {
         return;
     }
+    SessionScope scope(this);
     m_centerShift[0] = shiftX;
     m_centerShift[1] = shiftY;
+    if (m_amf) {
+        m_amf->UpdateCenterRoi(
+            m_foveation->viewRatio, m_centerShift, m_foveation->views
+        );
+    }
     ++m_wantReport.regionMoves;
     m_settleFrames = SETTLE_FRAMES;
 }

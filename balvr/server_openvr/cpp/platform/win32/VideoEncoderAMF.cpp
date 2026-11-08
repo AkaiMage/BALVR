@@ -1749,10 +1749,28 @@ static float CenterFraction(float center, float edge) {
     return fraction;
 }
 
+// Center of the post-warp 1:1 region along one axis, as a fraction of the squeezed view (before
+// `viewRatio` tile padding), for `centerShift` in -1..1.
+static float WarpedCenterMid(float center, float edge, float shift) {
+    if (center <= 0.0f || center >= 1.0f) {
+        return 0.5f;
+    }
+    if (edge < 1.01f) {
+        return 0.5f + 0.5f * (1.0f - center) * shift;
+    }
+    float c0 = (1.0f - center) * 0.5f;
+    float c2 = (edge - 1.0f) * center + 1.0f;
+    float lo = c0 * (shift + 1.0f) / c2;
+    float hi = c0 * (shift - 1.0f) / c2 + 1.0f;
+    return (lo + hi) * 0.5f;
+}
+
 void VideoEncoderAMF::PrepareCenterRoi(amf::AMFComponentPtr encoder) {
     m_roiSurface = nullptr;
     m_hasCenterRoi = false;
-    if (!Settings_Instance()->m_amf.centerBitratePriority || Picture() == EncodedPicture::Flat) {
+    const bool foveated = Settings_Instance()->m_enableFoveatedEncoding;
+    if (!Settings_Instance()->m_amf.centerBitratePriority
+        || (Picture() == EncodedPicture::Flat && !foveated)) {
         return;
     }
     if (m_codec != BALVR_CODEC_H264 && m_codec != BALVR_CODEC_HEVC) {
@@ -1772,70 +1790,100 @@ void VideoEncoderAMF::PrepareCenterRoi(amf::AMFComponentPtr encoder) {
         return;
     }
 
+    const uint32_t views[2]
+        = { Picture() == EncodedPicture::BothEyes && m_renderWidth >= 2 ? 2u : 1u, 1u };
+    const float viewRatio[2] = { 1.0f, 1.0f };
+    const float centerShift[2] = { 0.0f, 0.0f };
+    if (!WriteCenterRoi(viewRatio, centerShift, views)) {
+        return;
+    }
+    m_hasCenterRoi = true;
     const int block = m_codec == BALVR_CODEC_H264 ? 16 : 64;
     const int cols = (m_renderWidth + block - 1) / block;
     const int rows = (m_renderHeight + block - 1) / block;
-    AMF_RESULT allocRes = m_amfContext->AllocSurface(
-        amf::AMF_MEMORY_HOST, amf::AMF_SURFACE_GRAY32, cols, rows, &m_roiSurface
-    );
-    if (allocRes != AMF_OK || !m_roiSurface) {
-        Warn("AMF center bitrate map allocation failed (%d).\n", (int)allocRes);
-        m_roiSurface = nullptr;
-        return;
-    }
-
-    amf::AMFPlane* plane = m_roiSurface->GetPlaneAt(0);
-    auto* bytes = static_cast<unsigned char*>(plane->GetNative());
-    const int pitch = plane->GetHPitch();
-    if (!bytes || pitch < cols * (int)sizeof(uint32_t)) {
-        Warn("AMF center bitrate map surface is not writable.\n");
-        m_roiSurface = nullptr;
-        return;
-    }
-
-    const bool foveated = Settings_Instance()->m_enableFoveatedEncoding;
-    const auto& fov = Settings_Instance()->m_foveatedEncoding;
-    const float fracX = foveated ? CenterFraction(fov.centerSize[0], fov.edgeRatio[0])
-                                 : CenterFraction(fov.centerSize[0], 1.0f);
-    const float fracY = foveated ? CenterFraction(fov.centerSize[1], fov.edgeRatio[1])
-                                 : CenterFraction(fov.centerSize[1], 1.0f);
-    const bool sideBySide = Picture() == EncodedPicture::BothEyes && m_renderWidth >= 2;
-    const int midX = m_renderWidth / 2;
-
-    for (int y = 0; y < rows; ++y) {
-        auto* row = reinterpret_cast<uint32_t*>(bytes + y * pitch);
-        const float blockCenterY = (y * block) + (block * 0.5f);
-        const float ny = std::fabs((blockCenterY / (float)m_renderHeight) - 0.5f) * 2.0f;
-        const float ry = ny / fracY;
-        for (int x = 0; x < cols; ++x) {
-            const float blockCenterX = (x * block) + (block * 0.5f);
-            int origin = 0;
-            int eyeWidth = m_renderWidth;
-            if (sideBySide) {
-                origin = blockCenterX >= midX ? midX : 0;
-                eyeWidth = blockCenterX >= midX ? (m_renderWidth - midX) : midX;
-            }
-            const float nx = std::fabs(((blockCenterX - origin) / (float)eyeWidth) - 0.5f) * 2.0f;
-            const float rx = nx / fracX;
-            const float radius = std::sqrt((rx * rx) + (ry * ry));
-            uint32_t importance = 0;
-            if (radius <= 1.0f) {
-                importance = 10;
-            } else if (radius < 2.0f) {
-                importance = (uint32_t)(10.0f * (2.0f - radius));
-            }
-            row[x] = importance;
-        }
-    }
-
-    m_hasCenterRoi = true;
     Info(
         "AMF center bitrate map on (%s, %dx%d blocks, %s).\n",
         m_codec == BALVR_CODEC_HEVC ? "H.265+" : "H.264+",
         cols,
         rows,
-        sideBySide ? "both eyes" : "one eye"
+        views[0] > 1 ? "both eyes" : "one eye"
     );
+}
+
+bool VideoEncoderAMF::WriteCenterRoi(
+    const float viewRatio[2], const float centerShift[2], const uint32_t views[2]
+) {
+    if (!m_amfContext) {
+        return false;
+    }
+    const int block = m_codec == BALVR_CODEC_HEVC ? 64 : 16;
+    const int cols = (m_renderWidth + block - 1) / block;
+    const int rows = (m_renderHeight + block - 1) / block;
+    // Allocate a fresh host surface on every map update: once a frame submits `m_roiSurface` to
+    // AMF, AMF converts that surface in place to GPU memory (`GetNative()` becomes the D3D11
+    // texture rather than a host byte pointer) and may still be reading the previous surface.
+    amf::AMFSurfacePtr roiSurface;
+    AMF_RESULT allocRes = m_amfContext->AllocSurface(
+        amf::AMF_MEMORY_HOST, amf::AMF_SURFACE_GRAY32, cols, rows, &roiSurface
+    );
+    if (allocRes != AMF_OK || !roiSurface || roiSurface->GetMemoryType() != amf::AMF_MEMORY_HOST) {
+        Warn("AMF center bitrate map allocation failed (%d).\n", (int)allocRes);
+        return false;
+    }
+    amf::AMFPlane* plane = roiSurface->GetPlaneAt(0);
+    auto* bytes = plane ? static_cast<unsigned char*>(plane->GetNative()) : nullptr;
+    const int pitch = plane ? plane->GetHPitch() : 0;
+    if (!bytes || pitch < cols * (int)sizeof(uint32_t)) {
+        Warn("AMF center bitrate map surface is not writable.\n");
+        return false;
+    }
+    const bool foveated = Settings_Instance()->m_enableFoveatedEncoding;
+    const auto& fov = Settings_Instance()->m_foveatedEncoding;
+    const float edgeX = foveated ? fov.edgeRatio[0] : 1.0f;
+    const float edgeY = foveated ? fov.edgeRatio[1] : 1.0f;
+    const float ratioX = viewRatio[0] > 0.05f ? viewRatio[0] : 1.0f;
+    const float ratioY = viewRatio[1] > 0.05f ? viewRatio[1] : 1.0f;
+    const float fracX = CenterFraction(fov.centerSize[0], edgeX);
+    const float fracY = CenterFraction(fov.centerSize[1], edgeY);
+    const float midX = WarpedCenterMid(fov.centerSize[0], edgeX, centerShift[0]);
+    const float midY = WarpedCenterMid(fov.centerSize[1], edgeY, centerShift[1]);
+    const float viewsX = static_cast<float>(views[0] ? views[0] : 1u);
+    const float viewsY = static_cast<float>(views[1] ? views[1] : 1u);
+
+    for (int y = 0; y < rows; ++y) {
+        auto* row = reinterpret_cast<uint32_t*>(bytes + y * pitch);
+        const float uY = ((y * block) + (block * 0.5f)) / (float)m_renderHeight * viewsY;
+        const float tileY = (std::min)(std::floor(uY), viewsY - 1.0f);
+        const float viewY = (uY - tileY) / ratioY;
+        const float ry = std::fabs(viewY - midY) * 2.0f / fracY;
+        for (int x = 0; x < cols; ++x) {
+            const float uX = ((x * block) + (block * 0.5f)) / (float)m_renderWidth * viewsX;
+            const float tileX = (std::min)(std::floor(uX), viewsX - 1.0f);
+            const float viewX = (uX - tileX) / ratioX;
+            uint32_t importance = 0;
+            if (viewX <= 1.0f && viewY <= 1.0f) {
+                const float rx = std::fabs(viewX - midX) * 2.0f / fracX;
+                const float radius = std::sqrt((rx * rx) + (ry * ry));
+                if (radius <= 1.0f) {
+                    importance = 10;
+                } else if (radius < 2.0f) {
+                    importance = (uint32_t)(10.0f * (2.0f - radius));
+                }
+            }
+            row[x] = importance;
+        }
+    }
+    m_roiSurface = roiSurface;
+    return true;
+}
+
+void VideoEncoderAMF::UpdateCenterRoi(
+    const float viewRatio[2], const float centerShift[2], const uint32_t views[2]
+) {
+    if (!m_hasCenterRoi) {
+        return;
+    }
+    WriteCenterRoi(viewRatio, centerShift, views);
 }
 
 void VideoEncoderAMF::AttachCenterRoi(amf::AMFData* data) {

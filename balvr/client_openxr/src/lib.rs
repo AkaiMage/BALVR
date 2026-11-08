@@ -420,6 +420,7 @@ pub fn entry_point() {
     selected_exts.fb_foveation_configuration = true;
     selected_exts.fb_passthrough = true;
     selected_exts.fb_swapchain_update_state = true;
+    selected_exts.meta_foveation_eye_tracked = true;
     selected_exts.htc_facial_tracking = true;
     selected_exts.htc_passthrough = true;
     selected_exts.htc_vive_focus3_controller_interaction = true;

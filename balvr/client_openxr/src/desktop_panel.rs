@@ -160,6 +160,14 @@ const MENU_DANGER_TEXT: [f32; 4] = [1.0, 0.80, 0.80, 1.0];
 /// Degrees around the gaze its source's encoder keeps sharpest. The panel's own sharpening
 /// covers the same circle.
 const FOVEA_DEG: f32 = 8.0;
+/// With eye tracking, a panel this many degrees from the gaze needs half the pixel density of one
+/// the eyes are on, and a third at twice that, down to `PERIPHERAL_MIN_DENSITY`. The picture within
+/// a panel is already squeezed away from the gaze by its encoder; this is for whole panels the
+/// eyes are not on.
+const PERIPHERAL_HALVING_DEG: f32 = 30.0;
+/// Least pixel density a panel needs, however far the eyes are from it: at most one detail step
+/// below what a panel under the eyes takes, so looking back does not jump several steps at once.
+const PERIPHERAL_MIN_DENSITY: f32 = 0.6;
 /// A video's control bar stays this long after the last ray leaves its panel.
 const BAR_LINGER: Duration = Duration::from_secs(3);
 /// The control bar is this fraction of its panel's width tall, so its controls keep their
@@ -641,6 +649,13 @@ pub struct SourceNeed {
     /// One of its panels is within the view, widened by `VIEW_MARGIN_DEG`. True before the
     /// view is known.
     pub in_view: bool,
+    /// With eye tracking, the radius the eyes see sharply on its smallest-looking panel, as a
+    /// fraction of the source's long side. `None` without eye tracking: the head direction says
+    /// little about where the eyes are.
+    pub fovea: Option<f32>,
+    /// The pixel density its nearest panel needs, as a fraction of what a panel under the gaze
+    /// needs. 1 without eye tracking.
+    pub density: f32,
 }
 
 /// The open menu's panel rectangle, and how tall one button row is.
@@ -1089,6 +1104,10 @@ impl DesktopPanel {
             let in_view = self
                 .view_fov
                 .is_none_or(|fov| in_view(self.head, fov, pose, width, height));
+            // The panel that looks smallest needs the largest share of its picture sharp.
+            let fovea = self
+                .gaze
+                .map(|_| (FOVEA_DEG.to_radians() / span.max(1e-3)).min(1.0));
             match needs.iter_mut().find(|need| need.source == source) {
                 Some(need) => {
                     need.span = need.span.max(span);
@@ -1099,6 +1118,7 @@ impl DesktopPanel {
                     need.max_fps = need.max_fps.zip(frame_limit).map(|(a, b)| a.max(b));
                     need.gaze_angle = need.gaze_angle.min(gaze_angle);
                     need.in_view |= in_view;
+                    need.fovea = need.fovea.zip(fovea).map(|(a, b)| a.max(b));
                 }
                 None => needs.push(SourceNeed {
                     source,
@@ -1107,7 +1127,14 @@ impl DesktopPanel {
                     max_fps: frame_limit,
                     gaze_angle,
                     in_view,
+                    fovea,
+                    density: 1.0,
                 }),
+            }
+        }
+        if self.gaze.is_some() {
+            for need in &mut needs {
+                need.density = peripheral_density(need.gaze_angle);
             }
         }
         needs
@@ -3257,6 +3284,11 @@ fn drawn_pose(pose: Pose, closer_m: f32) -> Pose {
     }
 }
 
+/// The pixel density a panel `angle` radians from the eyes needs, as a fraction of one under them.
+fn peripheral_density(angle: f32) -> f32 {
+    (1.0 / (1.0 + angle.to_degrees() / PERIPHERAL_HALVING_DEG)).max(PERIPHERAL_MIN_DENSITY)
+}
+
 /// Angle in radians between the ends of a panel's long edge, through its center, as seen from
 /// `eye`. A panel seen at a slant spans less than one facing the eye at the same distance.
 fn long_edge_span(eye: Vec3, pose: Pose, width: f32, height: f32) -> f32 {
@@ -4065,6 +4097,39 @@ mod tests {
         };
         let slanted = long_edge_span(panel.head.position, turned, panel.width, panel.height);
         assert!(slanted < facing * 0.6, "{slanted} {facing}");
+    }
+
+    #[test]
+    fn eye_tracking_sizes_the_sharp_area_and_thins_panels_the_eyes_are_away_from() {
+        let mut panel = placed_panel();
+        // The head direction says little about the eyes: nothing is claimed without them.
+        let need = panel.source_needs()[0];
+        assert_eq!((need.fovea, need.density), (None, 1.0));
+
+        // Eyes on the panel: the sharp radius over what the panel spans, at full density.
+        panel.set_gaze(Some(panel.head));
+        let need = panel.source_needs()[0];
+        let radius = FOVEA_DEG.to_radians() / need.span;
+        assert!((need.fovea.unwrap() - radius).abs() < 1e-6, "{:?} {radius}", need.fovea);
+        assert!(need.density > 0.9, "{}", need.density);
+
+        // Eyes far to the side: the panel needs less, by its nearest point's angle.
+        panel.set_gaze(Some(Pose {
+            orientation: panel.head.orientation * Quat::from_rotation_y(90f32.to_radians()),
+            position: panel.head.position,
+        }));
+        let need = panel.source_needs()[0];
+        assert!(need.gaze_angle.to_degrees() > 30.0, "{}", need.gaze_angle);
+        assert_eq!(need.density, peripheral_density(need.gaze_angle));
+        assert!(need.density < 0.7, "{}", need.density);
+    }
+
+    #[test]
+    fn a_panel_away_from_the_eyes_needs_less_but_never_less_than_the_floor() {
+        assert_eq!(peripheral_density(0.0), 1.0);
+        assert!((peripheral_density(15f32.to_radians()) - 1.0 / 1.5).abs() < 1e-6);
+        assert_eq!(peripheral_density(30f32.to_radians()), PERIPHERAL_MIN_DENSITY);
+        assert_eq!(peripheral_density(180f32.to_radians()), PERIPHERAL_MIN_DENSITY);
     }
 
     /// Grab where the panel is, then turn the hand by `turn` and move it by `shift`, and wait

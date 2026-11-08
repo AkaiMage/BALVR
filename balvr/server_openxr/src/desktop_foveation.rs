@@ -113,6 +113,34 @@ pub fn view_focus(focus: [f32; 4], views: [u8; 2]) -> [f32; 4] {
     ]
 }
 
+/// How many radii of the eyes' sharp area the full-resolution region spans. The region moves once
+/// half a radius around the eyes' point leaves it, so the point may drift a radius from its middle
+/// before it moves, and the sharp area then reaches half a radius past the region's edge.
+const REGION_RADII: f32 = 3.0;
+/// Smallest full-resolution region, as a fraction of a view: the setting's lowest.
+const MIN_REGION: f32 = 0.1;
+
+/// `config` with its full-resolution region no larger than the eyes need. `radius` is the radius
+/// they see sharply, as `[across, down]` fractions of one view, from what the headset reports for
+/// the stream's sources. The configured region stays the largest, so a small panel is no costlier
+/// than before and a large one is cheaper. `None`, without eye tracking, leaves `config` as it is.
+pub fn sized_to_fovea(
+    config: &DesktopFoveationConfig,
+    radius: Option<[f32; 2]>,
+) -> DesktopFoveationConfig {
+    let Some(radius) = radius else {
+        return *config;
+    };
+    DesktopFoveationConfig {
+        center_size: std::array::from_fn(|axis| {
+            (REGION_RADII * radius[axis])
+                .max(MIN_REGION)
+                .min(config.center_size[axis])
+        }),
+        ..*config
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,6 +162,29 @@ mod tests {
 
         // No squeeze, no foveation.
         assert_eq!(stream_foveation(2560, 1440, &config([0.4, 0.5], [1.0, 1.0])), None);
+    }
+
+    #[test]
+    fn the_center_region_shrinks_to_what_the_eyes_need_but_never_passes_the_setting() {
+        let setting = config([0.4, 0.5], [3.0, 3.0]);
+        // Without eye tracking the setting stands.
+        assert!(sized_to_fovea(&setting, None) == setting);
+
+        // A large panel: the sharp radius is a twentieth of a view across and 9 hundredths down.
+        let large = sized_to_fovea(&setting, Some([0.05, 0.09]));
+        assert!((large.center_size[0] - 0.15).abs() < 1e-6, "{:?}", large.center_size);
+        assert!((large.center_size[1] - 0.27).abs() < 1e-6, "{:?}", large.center_size);
+        assert_eq!(large.edge_ratio, [3.0, 3.0]);
+        // It encodes fewer pixels than the setting would.
+        let sized = stream_foveation(2560, 1440, &large).unwrap();
+        let set = stream_foveation(2560, 1440, &setting).unwrap();
+        assert!(sized.encoded_view_resolution[0] < set.encoded_view_resolution[0]);
+        assert!(sized.encoded_view_resolution[1] < set.encoded_view_resolution[1]);
+
+        // A small panel, where the sharp area fills the view, keeps the setting and no more.
+        assert_eq!(sized_to_fovea(&setting, Some([0.3, 0.5])).center_size, [0.4, 0.5]);
+        // A huge one stops at the setting's lowest.
+        assert_eq!(sized_to_fovea(&setting, Some([0.01, 0.01])).center_size, [0.1, 0.1]);
     }
 
     #[test]

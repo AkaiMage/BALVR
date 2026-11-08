@@ -2496,7 +2496,7 @@ pub struct DesktopFocusBitrateConfig {
 pub struct DesktopFoveationConfig {
     #[schema(strings(
         display_name = "Center region size",
-        help = "Width and height of the full-resolution region, as fractions of each picture, in X/Y order. It moves to where the eyes rest."
+        help = "Largest width and height of the full-resolution region, as fractions of each picture, in X/Y order. It moves to where the eyes rest. With eye tracking it is also no larger than about 24° of the panel, so it shrinks on a large panel."
     ))]
     #[schema(gui(slider(min = 0.1, max = 0.9, step = 0.05)))]
     pub center_size: [f32; 2],

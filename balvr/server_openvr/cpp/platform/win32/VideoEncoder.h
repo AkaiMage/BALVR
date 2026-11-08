@@ -11,7 +11,8 @@ enum class EncodedPicture {
     OneEye,
     // Both eyes side by side: the whole frame bitrate, a lens center in each half.
     BothEyes,
-    // A flat picture with no lens, such as a desktop stream: the whole bitrate, no center map.
+    // A flat picture with no lens, such as a desktop stream: the whole bitrate, its center map
+    // only when foveated.
     Flat,
 };
 
