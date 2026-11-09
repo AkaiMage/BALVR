@@ -98,12 +98,12 @@ The encoder is the usual bottleneck, so gap 1 and gap 2 matter more. Compose cos
 
 ## Headset side
 
-Not the streamer binary, but it spends the pixels the streamer just paid for (about 1.8–2.6 ms/frame in `panel eyes` and 1.1–1.4 ms/frame in `picture copy + mipmaps` on Pico 4).
+Not the streamer binary, but it spends the pixels the streamer just paid for (about 1.1 ms/frame in `panel eyes` after eye-tracked swapchain foveation, 1.25–1.69 ms/frame in `picture copy + mipmaps`, and 5.66–8.25 ms/frame in stereo `crt bake` on Pico 4).
 
-- Panel swapchains were created with foveation profile `None` (`AppSwapchain::create`), shading full resolution in the periphery even where foveated encoding only carries 1/9th the texels. Status: done via `XR_META_foveation_eye_tracked` (`graphics::create_eye_tracked_foveation_profile` at `HIGH` with `SCALED_BIN` on `panel_swapchains`). If eye-tracked swapchain foveation is unsupported, `panel_swapchains` stay unfoveated so wide desktop panels never get head-locked peripheral blur.
+- Panel swapchains were created with foveation profile `None` (`AppSwapchain::create`), shading full resolution in the periphery even where foveated encoding only carries 1/9th the texels. Status: done via `XR_META_foveation_eye_tracked` (`graphics::create_eye_tracked_foveation_profile` at `HIGH` with `SCALED_BIN` on `panel_swapchains`), cutting `panel eyes` from ~1.8–2.6 ms/frame down to ~1.1 ms/frame on Pico 4. If eye-tracked swapchain foveation is unsupported, `panel_swapchains` stay unfoveated so wide desktop panels never get head-locked peripheral blur.
 - `panel_layer_frame` computes a tight FOV around the visible panels and is only called from tests. Intentional: submitting a tighter projection frustum rendered as an opaque card over passthrough on Pico.
-- With antialiasing on, every decoded frame rebuilds a full mip chain (`size.max_element().ilog2() + 1`, ~12 levels down to 1×1) and `panel_geometry` samples at up to 16× anisotropy and runs tone mapping over the whole FOV, while sharpening cuts off past 8–12°. Capping `mip_levels` to ~4–5 and gating peripheral taps outside ~15° are still open (below 4 mip levels risks shimmer on thumbnail-sized panels).
-
+- With antialiasing on, every decoded frame rebuilt a full mip chain (`size.max_element().ilog2() + 1`, ~12 levels down to 1×1), even on out-of-view streams, and neither the copy/CRT FBOs nor the transient eye depth buffer invalidated attachments for tile GPUs. Status: mip chains are now capped (`MAX_PICTURE_MIP_LEVELS = 6` down to `1/32×`, preserving CRT glow `lod + 4.0`, and `MAX_CRT_MIP_LEVELS = 5` down to `1/16×`), stream mipmaps build lazily only when an `in_view` panel reads the stream, and copy/CRT color writes plus panel eye depth end with `glInvalidateFramebuffer`. Peripheral anisotropic / tone-map gating in `panel_geometry` remains open.
+- Stereo CRT panels baked up to `2560×1440` × 2 eyes with 12-level mipmaps on every new frame regardless of panel span, gaze distance, or visibility (`5.66–8.25 ms/frame`). Status: done. Out-of-view CRT panels skip baking while keeping their target allocated; with eye tracking, CRT target density halves at 15° from gaze down to 35% after the 5 s hold (`GAZE_DETAIL_DROP_DELAY`, rising at once on glance-back), stepping straight past the `1.5..2.5 px/line` beat band to `<= 1.5 px/line` where scanlines fade out cleanly and the CRT shader uses a single-tap path.
 ## What not to change per frame
 
 Encoded resolution, `center_size`, and `edge_ratio` rebuild the encoder. Bitrate is already hysteretic: a new rate is sent only when the share moves by 25% or more. Region moves already force four extra encodes. A gaze-sized center and a gaze-dropped detail step should update when a look settles or a held angle crosses a step, the same way detail steps already drop.
@@ -119,12 +119,14 @@ Done:
 5. AMF center bitrate priority attaches to foveated desktop streams and follows `centerShift` across view tiles.
 6. Watched-window frame pacing banks up to `0.2 * period` of jitter slack without exceeding `frame_cap` or drifting `next_due` into the future.
 7. Headset `panel_swapchains` attach an `XR_META_foveation_eye_tracked` (`HIGH`, `SCALED_BIN`) profile when supported by the runtime and eye tracker.
+8. Stream and CRT mip chains are capped (6 and 5 levels), stream mips build lazily only for `in_view` panels, and copy/CRT/depth passes invalidate transient tile attachments.
+9. CRT baking skips out-of-view panels, thins target size away from the gaze after a 5 s hold (rising at once on return), and uses a single-tap shader path once scanlines fade out.
 
 Remaining options:
 
-1. Cap panel mip chain depth (~4–5 levels) and gate peripheral anisotropic / tone-map shading on the headset.
+1. Per-eye social gaze per view tile for 3D stereo panels.
 2. Velocity-gated saccade landing (~10 ms faster catch-up vs noise-triggered `SETTLE_FRAMES`).
-3. Per-eye social gaze per view tile for 3D stereo panels.
+3. Gate peripheral anisotropic / tone-map shading in `panel_geometry`.
 4. NVENC gaze-following QP delta map on desktop streams.
 
 Skipped: gaze packet timestamp (no consumer, see gap 5), collapsing an unwatched stream's `center_size` (forces encoder + decoder rebuilds on glance-back), and tight projection frustums via `panel_layer_frame` (opaque over Pico passthrough).

@@ -150,23 +150,27 @@ void main() {
         color = vec4(0.0);
         return;
     }
-    mediump vec3 upper =
-        textureLod(picture, picture_uv(vec2(p.x, (first + 0.5) / lines)), lod).rgb;
-    mediump vec3 lower =
-        textureLod(picture, picture_uv(vec2(p.x, (first + 1.5) / lines)), lod).rgb;
-    if (tone != NEUTRAL_TONE) {
-        upper = apply_tone(upper);
-        lower = apply_tone(lower);
-    }
-
-    mediump vec3 light = mix(upper, lower, f);
     mediump float scan = strength * scan_fade;
+    mediump vec3 light;
     if (scan > 0.0) {
+        mediump vec3 upper =
+            textureLod(picture, picture_uv(vec2(p.x, (first + 0.5) / lines)), lod).rgb;
+        mediump vec3 lower =
+            textureLod(picture, picture_uv(vec2(p.x, (first + 1.5) / lines)), lod).rgb;
+        if (tone != NEUTRAL_TONE) {
+            upper = apply_tone(upper);
+            lower = apply_tone(lower);
+        }
         // A beam thinner than about half a pixel would alias.
         mediump float narrowest = 0.6 / pitch;
         mediump vec3 scanned = beam(upper, f, strength, narrowest)
             + beam(lower, 1.0 - f, strength, narrowest);
-        light = mix(light, scanned, scan);
+        light = mix(mix(upper, lower, f), scanned, scan);
+    } else {
+        light = textureLod(picture, picture_uv(p), lod).rgb;
+        if (tone != NEUTRAL_TONE) {
+            light = apply_tone(light);
+        }
     }
     // The stripes average to 1, so the mask tints without dimming. The phase is wrapped at full
     // precision, so the half precision cosine only sees one cycle.

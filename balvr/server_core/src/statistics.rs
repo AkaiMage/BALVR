@@ -17,6 +17,7 @@ pub struct HistoryFrame {
     frame_encoded: Instant,
     video_packet_bytes: usize,
     total_pipeline_latency: Duration,
+    is_desktop: bool,
 }
 
 impl Default for HistoryFrame {
@@ -30,6 +31,7 @@ impl Default for HistoryFrame {
             frame_encoded: now,
             video_packet_bytes: 0,
             total_pipeline_latency: Duration::ZERO,
+            is_desktop: false,
         }
     }
 }
@@ -183,6 +185,13 @@ impl StatisticsManager {
         self.report_tracking_received(target_timestamp);
         self.report_frame_present(target_timestamp, Duration::ZERO);
         self.report_frame_composed(target_timestamp, Duration::ZERO);
+        if let Some(frame) = self
+            .history_buffer
+            .iter_mut()
+            .find(|frame| frame.target_timestamp == target_timestamp)
+        {
+            frame.is_desktop = true;
+        }
     }
 
     pub fn report_throughput_stats(&mut self, stats: BitrateDirectives) {
@@ -192,16 +201,13 @@ impl StatisticsManager {
     // Called every frame. Some statistics are reported once every frame
     // Returns (network latency, game time latency)
     pub fn report_statistics(&mut self, client_stats: ClientStatistics) -> (Duration, Duration) {
-        self.motion_to_photon_latency_average
-            .submit_sample(client_stats.total_pipeline_latency);
+        let now = Instant::now();
 
         if let Some(frame) = self
             .history_buffer
             .iter_mut()
             .find(|frame| frame.target_timestamp == client_stats.target_timestamp)
         {
-            frame.total_pipeline_latency = client_stats.total_pipeline_latency;
-
             let game_time_latency = frame
                 .frame_present
                 .saturating_duration_since(frame.tracking_received);
@@ -214,22 +220,38 @@ impl StatisticsManager {
                 .frame_encoded
                 .saturating_duration_since(frame.frame_composed);
 
-            // The network latency cannot be estiamed directly. It is what's left of the total
-            // latency after subtracting all other latency intervals. In particular it contains the
-            // transport latency of the tracking packet and the interval between the first video
-            // packet is sent and the last video packet is received for a specific frame.
-            // For safety, use saturating_sub to avoid a crash if for some reason the network
-            // latency is miscalculated as negative.
-            let network_latency = frame.total_pipeline_latency.saturating_sub(
-                game_time_latency
-                    + server_compositor_latency
-                    + encoder_latency
-                    + client_stats.video_decode
-                    + client_stats.video_decoder_queue
-                    + client_stats.rendering
-                    + client_stats.vsync_queue,
-            );
+            let (network_latency, total_pipeline_latency) = if frame.is_desktop {
+                // Desktop frames originate on the PC clock with no client tracking poll: subtract
+                // client dwell (receive -> submit) from PC round-trip (first slice sent -> stats
+                // received) so clock offset between PC and headset cancels identically.
+                let client_dwell = client_stats
+                    .total_pipeline_latency
+                    .saturating_sub(client_stats.vsync_queue);
+                let round_trip = now.saturating_duration_since(frame.frame_composed);
+                let net = round_trip.saturating_sub(client_dwell);
+                (
+                    net,
+                    encoder_latency + net + client_stats.total_pipeline_latency,
+                )
+            } else {
+                // The network latency cannot be estimated directly. It is what's left of the total
+                // latency after subtracting all other latency intervals.
+                let total = client_stats.total_pipeline_latency;
+                let net = total.saturating_sub(
+                    game_time_latency
+                        + server_compositor_latency
+                        + encoder_latency
+                        + client_stats.video_decode
+                        + client_stats.video_decoder_queue
+                        + client_stats.rendering
+                        + client_stats.vsync_queue,
+                );
+                (net, total)
+            };
 
+            frame.total_pipeline_latency = total_pipeline_latency;
+            self.motion_to_photon_latency_average
+                .submit_sample(total_pipeline_latency);
             let client_fps =
                 1.0 / Duration::max(client_stats.frame_interval, EPS_INTERVAL).as_secs_f32();
             let server_fps =
@@ -248,7 +270,7 @@ impl StatisticsManager {
                     video_mbits_per_sec: self.video_bytes_partial_sum as f32 * 8.
                         / 1e6
                         / interval_secs,
-                    total_latency_ms: client_stats.total_pipeline_latency.as_secs_f32() * 1000.,
+                    total_latency_ms: total_pipeline_latency.as_secs_f32() * 1000.,
                     network_latency_ms: network_latency.as_secs_f32() * 1000.,
                     encode_latency_ms: encoder_latency.as_secs_f32() * 1000.,
                     decode_latency_ms: client_stats.video_decode.as_secs_f32() * 1000.,
@@ -269,7 +291,7 @@ impl StatisticsManager {
             // todo: use target timestamp in nanoseconds. the dashboard needs to use the first
             // timestamp as the graph time origin.
             balvr_events::send_event(EventType::GraphStatistics(GraphStatistics {
-                total_pipeline_latency_s: client_stats.total_pipeline_latency.as_secs_f32(),
+                total_pipeline_latency_s: total_pipeline_latency.as_secs_f32(),
                 game_time_s: game_time_latency.as_secs_f32(),
                 server_compositor_s: server_compositor_latency.as_secs_f32(),
                 encoder_s: encoder_latency.as_secs_f32(),
@@ -287,6 +309,8 @@ impl StatisticsManager {
 
             (network_latency, game_time_latency)
         } else {
+            self.motion_to_photon_latency_average
+                .submit_sample(client_stats.total_pipeline_latency);
             (Duration::ZERO, Duration::ZERO)
         }
     }
@@ -310,5 +334,35 @@ impl StatisticsManager {
         }
 
         (self.last_vsync_time + self.frame_interval).saturating_duration_since(now)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_statistics_subtracts_client_dwell_from_pc_round_trip() {
+        let mut stats = StatisticsManager::new(16, Duration::from_millis(11), 0.0);
+        let ts = Duration::from_millis(100);
+
+        stats.report_desktop_frame_started(ts);
+        stats.report_frame_encoded(ts, 120_000);
+        std::thread::sleep(Duration::from_millis(15));
+
+        // Simulate 5 ms client dwell (3 ms decode + 1 ms queue + 1 ms render) + 4 ms vsync queue.
+        let (net, _game) = stats.report_statistics(ClientStatistics {
+            target_timestamp: ts,
+            frame_interval: Duration::from_millis(11),
+            video_decode: Duration::from_millis(3),
+            video_decoder_queue: Duration::from_millis(1),
+            rendering: Duration::from_millis(1),
+            vsync_queue: Duration::from_millis(4),
+            total_pipeline_latency: Duration::from_millis(9),
+        });
+        assert!(
+            net >= Duration::from_millis(8),
+            "expected round-trip minus 5 ms client dwell >= 8 ms, got {net:?}"
+        );
     }
 }

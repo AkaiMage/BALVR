@@ -79,10 +79,9 @@ impl DecoderWorker {
                         let ctx = Arc::clone(&core_context);
                         let (sink, source) = video_decoder::create_decoder(
                             config.clone(),
-                            move |result: Result<Duration>| {
-                                if let Err(error) = result {
-                                    ctx.report_fatal_decoder_error(&error.to_string());
-                                }
+                            move |result: Result<Duration>| match result {
+                                Ok(timestamp) => ctx.report_frame_decoded(timestamp),
+                                Err(error) => ctx.report_fatal_decoder_error(&error.to_string()),
                             },
                         );
                         // With the stream context gone, the decoder drops here.
@@ -386,6 +385,12 @@ const DETAIL_DROP_DELAY: Duration = Duration::from_secs(2);
 /// A step down that comes only from looking away waits longer than one from the panel's span, so
 /// looking between panels does not keep rebuilding their streams.
 const GAZE_DETAIL_DROP_DELAY: Duration = Duration::from_secs(5);
+/// Deepest mip chains built for stream pictures and baked CRTs. `1/32` covers shrunk panels and
+/// CRT glow (`lod + 4.0`) while skipping the tiny `1/64..1x1` passes on tile GPUs.
+const MAX_PICTURE_MIP_LEVELS: u32 = 6;
+const MAX_CRT_MIP_LEVELS: u32 = 5;
+/// Long-side caps a CRT panel's baked texture steps between as the panel or gaze moves.
+const CRT_STEPS: [u32; 5] = [640, 960, 1280, 1920, 2560];
 
 /// The smallest step of `ladder` that holds `value`, or the largest.
 fn ladder_step(ladder: &[u32], value: f32) -> u32 {
@@ -396,13 +401,13 @@ fn ladder_step(ladder: &[u32], value: f32) -> u32 {
         .unwrap_or(ladder[ladder.len() - 1])
 }
 
-/// Each shown source's step on a ladder, with when it first could have dropped one.
-struct DetailSteps {
+/// Each item's step on a ladder, with when it first could have dropped one.
+struct DetailSteps<K = StreamSourceId> {
     ladder: &'static [u32],
-    steps: HashMap<StreamSourceId, (u32, Option<Instant>)>,
+    steps: HashMap<K, (u32, Option<Instant>)>,
 }
 
-impl DetailSteps {
+impl<K: Copy + Eq + std::hash::Hash> DetailSteps<K> {
     fn new(ladder: &'static [u32]) -> Self {
         Self {
             ladder,
@@ -410,19 +415,19 @@ impl DetailSteps {
         }
     }
 
-    /// Moves each source toward what its panels need, in the ladder's unit: up at once, down only
-    /// after the drop delay well below the lower step. Each entry is `(source, value, full)`,
-    /// where `full` is what the source would need with the eyes on it; a drop that `full` would
-    /// not take waits `GAZE_DETAIL_DROP_DELAY`. True when a step changed or a source came or went.
-    fn update(&mut self, needed: &[(StreamSourceId, f32, f32)], now: Instant) -> bool {
+    /// Moves each item toward what it needs, in the ladder's unit: up at once, down only after the
+    /// drop delay well below the lower step. Each entry is `(key, value, full)`, where `full` is
+    /// what it would need with the eyes on it; a drop that `full` would not take waits
+    /// `GAZE_DETAIL_DROP_DELAY`. True when a step changed or an item came or went.
+    fn update(&mut self, needed: &[(K, f32, f32)], now: Instant) -> bool {
         let mut changed = self.steps.len() != needed.len()
-            || needed.iter().any(|(source, ..)| !self.steps.contains_key(source));
+            || needed.iter().any(|(key, ..)| !self.steps.contains_key(key));
         self.steps
-            .retain(|source, _| needed.iter().any(|(shown, ..)| shown == source));
-        for &(source, pixels, full) in needed {
+            .retain(|key, _| needed.iter().any(|(shown, ..)| shown == key));
+        for &(key, pixels, full) in needed {
             let wanted = ladder_step(self.ladder, pixels);
-            let Some((step, lower_since)) = self.steps.get_mut(&source) else {
-                self.steps.insert(source, (wanted, None));
+            let Some((step, lower_since)) = self.steps.get_mut(&key) else {
+                self.steps.insert(key, (wanted, None));
                 continue;
             };
             if wanted > *step {
@@ -449,15 +454,15 @@ impl DetailSteps {
         changed
     }
 
-    fn list(&self) -> Vec<(StreamSourceId, u32)> {
+    fn list(&self) -> Vec<(K, u32)> {
         self.steps
             .iter()
-            .map(|(&source, &(step, _))| (source, step))
+            .map(|(&key, &(step, _))| (key, step))
             .collect()
     }
 
-    fn step(&self, source: StreamSourceId) -> Option<u32> {
-        self.steps.get(&source).map(|&(step, _)| step)
+    fn step(&self, key: K) -> Option<u32> {
+        self.steps.get(&key).map(|&(step, _)| step)
     }
 }
 
@@ -600,6 +605,7 @@ pub struct DesktopStreamContext {
     /// Each CRT panel's picture, by panel id and eye. A panel showing both eyes the same part of
     /// its stream has only eye 0's, which both eyes show.
     crt_bakes: HashMap<(u64, usize), CrtBake>,
+    crt_steps: DetailSteps<u64>,
     overlay_swapchains: [AppSwapchain; 2],
     overlay_resolution: UVec2,
     overlay: DesktopOverlayRenderer,
@@ -801,6 +807,7 @@ impl DesktopStreamContext {
             blitter,
             crt_baker,
             crt_bakes: HashMap::new(),
+            crt_steps: DetailSteps::new(&CRT_STEPS),
             overlay_swapchains,
             overlay_resolution,
             overlay,
@@ -1012,7 +1019,7 @@ impl DesktopStreamContext {
         views: UVec2,
     ) -> StreamPicture {
         let mip_count = if self.antialiasing {
-            size.max_element().ilog2() + 1
+            (size.max_element().max(1).ilog2() + 1).min(MAX_PICTURE_MIP_LEVELS)
         } else {
             1
         };
@@ -1092,12 +1099,50 @@ impl DesktopStreamContext {
         // The display's frame interval, which a stream must be well slower than to blend.
         let display_interval =
             1.0 / f32::from_bits(self.refresh_rate.load(Ordering::Relaxed)).max(1.0);
+        let (flags, views) = self.xr_session.locate_views(
+            xr::ViewConfigurationType::PRIMARY_STEREO,
+            crate::to_xr_time(vsync_time),
+            &self.stage_reference_space,
+        )?;
+        let views = if flags.contains(xr::ViewStateFlags::ORIENTATION_VALID) {
+            views
+        } else {
+            vec![crate::default_view(), crate::default_view()]
+        };
+        let (looked, pictures, menu, pointers, labels, menu_frame, gaze) = {
+            let mut panel = self.panel.lock();
+            if flags.contains(xr::ViewStateFlags::ORIENTATION_VALID) {
+                // Both eyes' fields together, about the head.
+                let [left, right] = [0, 1].map(|eye| crate::from_xr_fov(views[eye].fov));
+                panel.set_view_fov(Fov {
+                    left: left.left.min(right.left),
+                    right: left.right.max(right.right),
+                    up: left.up.max(right.up),
+                    down: left.down.min(right.down),
+                });
+            }
+            (
+                panel.looked_stream(),
+                panel.panel_pictures(),
+                panel.menu_quads(),
+                panel.aim_markers().into_iter().flatten().collect::<Vec<_>>(),
+                panel.menu_labels(),
+                panel.menu_frame(),
+                panel.gaze_target(),
+            )
+        };
+
+        let stream_in_view =
+            |id: u8| pictures.iter().any(|picture| picture.in_view && picture.stream == id);
         // The picture being watched shows each frame as it arrives, however slow its content.
-        let looked = self.panel.lock().looked_stream();
+        let mut reported_timestamps: Vec<Duration> = Vec::new();
         for (stream, (_, source)) in &mut self.decoders {
             let Some((timestamp, buffer)) = source.get_frame() else {
                 continue;
             };
+            if !reported_timestamps.contains(&timestamp) {
+                reported_timestamps.push(timestamp);
+            }
             let center = self
                 .frame_centers
                 .lock()
@@ -1152,13 +1197,40 @@ impl DesktopStreamContext {
                 views: picture.views,
                 center: center.unwrap_or(Vec2::from_array(params.center_shifts[0])),
             });
+            let visible = stream_in_view(*stream);
             // Safety: `buffer` is the decoder's AHardwareBuffer, valid until its next frame, and
             // its size matches the picture's decoded size as far as `holds_pending` can tell.
             self.gpu_timer.begin(TIMED_COPY_PASS);
             unsafe { self.blitter.blit(buffer, &picture.target, foveation) };
+            if visible {
+                picture.target.ensure_mipmaps();
+            }
             self.gpu_timer.end(TIMED_COPY_PASS);
             picture.ready = true;
             picture.copies += 1;
+        }
+        for &timestamp in &reported_timestamps {
+            self.core_context.report_compositor_start(timestamp);
+        }
+        // A stream whose last frame arrived while all its panels were out of view builds its mips
+        // when a panel comes back into view, even if the desktop is still and sends no new frame.
+        for (&stream, picture) in &self.pictures {
+            if !stream_in_view(stream) {
+                continue;
+            }
+            let prev_dirty = picture
+                .previous
+                .as_ref()
+                .filter(|_| picture.blend.fading)
+                .is_some_and(DesktopPictureTarget::has_dirty_mipmaps);
+            if picture.target.has_dirty_mipmaps() || prev_dirty {
+                self.gpu_timer.begin(TIMED_COPY_PASS);
+                picture.target.ensure_mipmaps();
+                if prev_dirty && let Some(previous) = &picture.previous {
+                    previous.ensure_mipmaps();
+                }
+                self.gpu_timer.end(TIMED_COPY_PASS);
+            }
         }
         if self.frame_blending && self.blend_report.0.elapsed() >= BLEND_REPORT_INTERVAL {
             let mut blending: Vec<u8> = self
@@ -1173,41 +1245,6 @@ impl DesktopStreamContext {
             }
             self.blend_report = (Instant::now(), blending);
         }
-
-        let (flags, views) = self.xr_session.locate_views(
-            xr::ViewConfigurationType::PRIMARY_STEREO,
-            crate::to_xr_time(vsync_time),
-            &self.stage_reference_space,
-        )?;
-        let views = if flags.contains(xr::ViewStateFlags::ORIENTATION_VALID) {
-            views
-        } else {
-            vec![crate::default_view(), crate::default_view()]
-        };
-        if flags.contains(xr::ViewStateFlags::ORIENTATION_VALID) {
-            // Both eyes' fields together, about the head.
-            let [left, right] = [0, 1].map(|eye| crate::from_xr_fov(views[eye].fov));
-            let fov = Fov {
-                left: left.left.min(right.left),
-                right: left.right.max(right.right),
-                up: left.up.max(right.up),
-                down: left.down.min(right.down),
-            };
-            self.panel.lock().set_view_fov(fov);
-        }
-
-        let (pictures, menu, pointers, labels, menu_frame, gaze) = {
-            let panel = self.panel.lock();
-            (
-                panel.panel_pictures(),
-                panel.menu_quads(),
-                panel.aim_markers().into_iter().flatten().collect::<Vec<_>>(),
-                panel.menu_labels(),
-                panel.menu_frame(),
-                panel.gaze_target(),
-            )
-        };
-
         self.overlay.set_menu_labels(&labels);
         let menu_placement = if menu.is_empty() {
             None
@@ -1257,10 +1294,11 @@ impl DesktopStreamContext {
         };
 
         self.gpu_timer.end_frame();
-        self.bake_crts(&pictures);
         let now = Instant::now();
+        self.bake_crts(&pictures, now);
         let mut surfaces = pictures
             .iter()
+            .filter(|picture| picture.in_view)
             .filter_map(|picture| {
                 let stream = self.pictures.get(&picture.stream)?;
                 // Eye 1 has its own CRT only where it shows another part of the stream.
@@ -1348,6 +1386,16 @@ impl DesktopStreamContext {
             )
         });
 
+        if !reported_timestamps.is_empty()
+            && let Some(xr_now) = crate::xr_runtime_now(self.xr_session.instance())
+        {
+            let vsync_queue =
+                vsync_time.saturating_sub(Duration::from_nanos(xr_now.as_nanos() as u64));
+            for timestamp in reported_timestamps {
+                self.core_context.report_submit(timestamp, vsync_queue);
+            }
+        }
+
         Ok(DesktopFrame {
             panels,
             quads,
@@ -1399,7 +1447,7 @@ impl DesktopStreamContext {
     /// Brings each CRT panel's picture up to date. It is drawn again only when its stream has a
     /// new picture or its settings change, never for a frame alone. A panel that stops showing a
     /// CRT gives its picture up. A 3D panel has one per eye, each drawn from that eye's view.
-    fn bake_crts(&mut self, pictures: &[PanelPicture]) {
+    fn bake_crts(&mut self, pictures: &[PanelPicture], now: Instant) {
         self.crt_bakes.retain(|&(id, eye), _| {
             pictures.iter().any(|picture| {
                 picture.id == id
@@ -1407,7 +1455,32 @@ impl DesktopStreamContext {
                     && crt_eye(picture, eye) == eye
             })
         });
+        let crt_needed: Vec<(u64, f32, f32)> = pictures
+            .iter()
+            .filter_map(|picture| {
+                let PanelEffect::Crt(crt) = picture.effect else {
+                    return None;
+                };
+                let aspect = picture.width_m / picture.height_m.max(1e-6);
+                let full_long = CrtTarget::size_for(&crt, aspect).max_element() as f32;
+                let full_px = (picture.span.to_degrees() * DETAIL_PX_PER_DEGREE).min(full_long);
+                let density = picture
+                    .gaze_angle
+                    .map_or(1.0, crate::desktop_panel::crt_peripheral_density);
+                Some((picture.id, full_px * density, full_px))
+            })
+            .collect();
+        self.crt_steps.update(&crt_needed, now);
+
+        let crt_mips = if self.antialiasing {
+            MAX_CRT_MIP_LEVELS
+        } else {
+            1
+        };
         for picture in pictures {
+            if !picture.in_view {
+                continue;
+            }
             let PanelEffect::Crt(crt) = picture.effect else {
                 continue;
             };
@@ -1416,7 +1489,12 @@ impl DesktopStreamContext {
                 continue;
             };
             // Each eye's view fills the whole panel, so both are drawn at the panel's aspect.
-            let size = CrtTarget::size_for(&crt, picture.width_m / picture.height_m.max(1e-6));
+            let aspect = picture.width_m / picture.height_m.max(1e-6);
+            let max_long = self
+                .crt_steps
+                .step(picture.id)
+                .unwrap_or(CRT_STEPS[CRT_STEPS.len() - 1]);
+            let size = CrtTarget::size_for_capped(&crt, aspect, max_long);
             for eye in [0, 1] {
                 if crt_eye(picture, eye) != eye {
                     continue;
@@ -1431,7 +1509,8 @@ impl DesktopStreamContext {
                         "Desktop panel {} eye {eye} CRT is drawn at {}x{}",
                         picture.id, size.x, size.y
                     );
-                    let target = CrtTarget::new(Rc::clone(&self.gfx_context), size, self.format);
+                    let target =
+                        CrtTarget::new(Rc::clone(&self.gfx_context), size, self.format, crt_mips);
                     self.crt_bakes.insert(
                         key,
                         CrtBake {
@@ -1468,7 +1547,7 @@ impl DesktopStreamContext {
                             && drawn.crt == input.crt
                     });
                     let previous = bake.previous.get_or_insert_with(|| {
-                        CrtTarget::new(Rc::clone(&self.gfx_context), size, self.format)
+                        CrtTarget::new(Rc::clone(&self.gfx_context), size, self.format, crt_mips)
                     });
                     if follows {
                         mem::swap(&mut bake.target, previous);
@@ -1669,7 +1748,7 @@ fn panel_surface(
                 _ => (texture, 1.0),
             };
             let uv = [[0.0, 0.0, 1.0, 1.0]; 2];
-            (texture, previous, blend, uv, true, PanelColor::default(), true)
+            (texture, previous, blend, uv, left.target.mipmapped(), PanelColor::default(), true)
         }
     };
     let orientation = picture.pose.orientation.normalize();
@@ -2203,5 +2282,60 @@ mod tests {
             sixty.arrive(at(ms));
             assert!(!sixty.blending(display), "frame {frame}");
         }
+    }
+
+    #[test]
+    fn a_crt_target_holds_full_pitch_on_glances_and_thins_after_looking_away() {
+        let crt = balvr_graphics::CrtEffect {
+            lines: 390.0,
+            scanlines: 0.6,
+            mask: 0.3,
+            curvature: 0.3,
+            glow: 0.2,
+            vignette: 0.3,
+        };
+        let aspect = 16.0 / 9.0;
+        let full_long = CrtTarget::size_for(&crt, aspect).max_element() as f32;
+        let full_px = (51.0 * DETAIL_PX_PER_DEGREE).min(full_long);
+        let start = Instant::now();
+        let mut steps = DetailSteps::new(&CRT_STEPS);
+
+        steps.update(&[(5u64, full_px, full_px)], start);
+        assert_eq!(
+            CrtTarget::size_for_capped(&crt, aspect, steps.step(5).unwrap()),
+            UVec2::new(2080, 1170)
+        );
+
+        // Looking 30° away cuts CRT density to a third (~693 px), well below 960, but holds for
+        // `GAZE_DETAIL_DROP_DELAY` so a brief glance does not reallocate the CRT target.
+        let away_px = full_px * crate::desktop_panel::crt_peripheral_density(30f32.to_radians());
+        steps.update(&[(5, away_px, full_px)], start + Duration::from_millis(100));
+        steps.update(
+            &[(5, away_px, full_px)],
+            start + Duration::from_millis(100) + DETAIL_DROP_DELAY,
+        );
+        assert_eq!(
+            CrtTarget::size_for_capped(&crt, aspect, steps.step(5).unwrap()),
+            UVec2::new(2080, 1170)
+        );
+
+        steps.update(
+            &[(5, away_px, full_px)],
+            start + Duration::from_millis(100) + GAZE_DETAIL_DROP_DELAY,
+        );
+        assert_eq!(
+            CrtTarget::size_for_capped(&crt, aspect, steps.step(5).unwrap()),
+            UVec2::new(960, 540)
+        );
+
+        // Looking back restores full scanline resolution on that very frame.
+        steps.update(
+            &[(5, full_px, full_px)],
+            start + Duration::from_secs(6),
+        );
+        assert_eq!(
+            CrtTarget::size_for_capped(&crt, aspect, steps.step(5).unwrap()),
+            UVec2::new(2080, 1170)
+        );
     }
 }

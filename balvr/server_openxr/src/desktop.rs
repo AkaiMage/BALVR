@@ -2471,4 +2471,69 @@ mod tests {
         }
         encoder_ffi::shutdown_desktop();
     }
+
+    #[test]
+    #[ignore = "exercises hardware D3D11 + WinRT GraphicsCapture across thread restarts"]
+    fn window_capture_survives_capture_thread_restarts() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../build/balvr_streamer_windows");
+        encoder_ffi::prepare_native(
+            &root.join("session.json").to_string_lossy(),
+            &root.to_string_lossy(),
+        );
+        balvr_server_core::initialize_environment(afs::Layout::new(&root));
+        let window = enumerate_windows()
+            .into_iter()
+            .find(|w| w.width >= 64 && w.height >= 64)
+            .expect("at least one capturable desktop window");
+        let (kind, id) = source_capture(window.id);
+
+        for session in 0..3u64 {
+            std::thread::spawn(move || {
+                assert!(encoder_ffi::init_desktop_device(0));
+                let app = balvr_server_core::app_settings();
+                let desktop = balvr_server_core::desktop_settings();
+                let server = DesktopServerConfig {
+                    refresh_rate: 90.0,
+                    codec: CodecType::H264,
+                    h264_profile: balvr_session::H264Profile::High,
+                    use_10bit_encoder: false,
+                    encoding_gamma: 1.0,
+                    enable_hdr: false,
+                    decoder_limits: None,
+                };
+                let settings = settings_bridge::make_desktop_settings(
+                    &desktop,
+                    &app,
+                    &server,
+                    DesktopPicture {
+                        width: 1280,
+                        height: 720,
+                        fps: 60.0,
+                    },
+                );
+                let enc = DesktopEncoder::new(&settings, 0, None, [1, 1])
+                    .expect("AMF stream 0 should start");
+                encoder_ffi::set_desktop_stream_rate(0, 20_000_000, 60.0);
+                let regions = [DesktopRegion {
+                    encoder: 0,
+                    kind,
+                    id,
+                    picture: [0.0, 0.0, 1.0, 1.0],
+                }];
+                for frame in 0..5u64 {
+                    let _ = encoder_ffi::encode_desktop_frame(
+                        &[&enc],
+                        &regions,
+                        (session * 10 + frame + 1) * 16_666_667,
+                    );
+                    std::thread::sleep(Duration::from_millis(16));
+                }
+                drop(enc);
+                encoder_ffi::shutdown_desktop();
+            })
+            .join()
+            .expect("capture session thread should not crash or panic");
+        }
+    }
 }

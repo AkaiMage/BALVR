@@ -21,7 +21,6 @@ use balvr_common::{
     ConnectionState, LifecycleState, ViewParams, dbg_client_core, error,
     glam::{UVec2, Vec2},
     parking_lot::{Mutex, RwLock},
-    warn,
 };
 use balvr_packets::{
     BatteryInfo, ButtonEntry, ClientControlPacket, ClientStreamConfig, RealTimeConfig, TrackingData,
@@ -527,16 +526,12 @@ impl ClientCoreContext {
     pub fn report_submit(&self, timestamp: Duration, vsync_queue: Duration) {
         dbg_client_core!("report_submit");
 
-        if let Some(stats) = &mut *self.connection_context.statistics_manager.lock() {
-            stats.report_submit(timestamp, vsync_queue);
-
-            if let Some(sender) = &mut *self.connection_context.statistics_sender.lock() {
-                if let Some(stats) = stats.summary(timestamp) {
-                    sender.send_header(&stats).ok();
-                } else {
-                    warn!("Statistics summary not ready!");
-                }
-            }
+        if let Some(stats) = &mut *self.connection_context.statistics_manager.lock()
+            && stats.report_submit(timestamp, vsync_queue)
+            && let Some(sender) = &mut *self.connection_context.statistics_sender.lock()
+            && let Some(stats) = stats.summary(timestamp)
+        {
+            sender.send_header(&stats).ok();
         }
     }
 

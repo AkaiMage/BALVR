@@ -7,6 +7,7 @@
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <dxgi.h>
+#include <combaseapi.h>
 #include <cstring>
 #include <atomic>
 #include <cstdlib>
@@ -134,6 +135,14 @@ void log_once(uint64_t hwnd, const char* what, int32_t hr) {
 }
 
 void ensure_apartment() {
+    // C++/WinRT caches activation factories process-wide. Pin the process MTA once so
+    // a capture thread exiting never tears down the apartment and unloads
+    // GraphicsCapture.dll under the cached factories.
+    static const bool mta_pinned = []() {
+        CO_MTA_USAGE_COOKIE cookie = nullptr;
+        return SUCCEEDED(CoIncrementMTAUsage(&cookie));
+    }();
+
     struct Apartment {
         bool initialized = false;
 
@@ -148,6 +157,9 @@ void ensure_apartment() {
 
         ~Apartment() {
             if (initialized) {
+                if (!mta_pinned) {
+                    winrt::clear_factory_cache();
+                }
                 winrt::uninit_apartment();
             }
         }
@@ -435,6 +447,7 @@ void window_capture_shutdown() {
     g_diff = FrameDiff{};
     g_winrt_device = nullptr;
     g_device_raw = nullptr;
+    winrt::clear_factory_cache();
 }
 
 void window_capture_watch(uint64_t hwnd) {

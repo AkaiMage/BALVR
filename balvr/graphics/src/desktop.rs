@@ -211,8 +211,9 @@ pub struct DesktopPictureTarget {
     texture: gl::Texture,
     framebuffer: gl::Framebuffer,
     size: UVec2,
-    /// The texture has a full mip chain, rebuilt after every copy.
+    /// The texture has a mip chain, marked dirty on copy and rebuilt before a visible panel reads it.
     mipmapped: bool,
+    mips_dirty: Cell<bool>,
 }
 
 impl DesktopPictureTarget {
@@ -224,9 +225,11 @@ impl DesktopPictureTarget {
         unsafe {
             let texture = ck!(gl.create_texture().unwrap());
             ck!(gl.bind_texture(gl::TEXTURE_2D, Some(texture)));
+            let max_levels = size.max_element().max(1).ilog2() + 1;
+            let levels = mip_levels.clamp(1, max_levels);
             ck!(gl.tex_storage_2d(
                 gl::TEXTURE_2D,
-                mip_levels.max(1) as i32,
+                levels as i32,
                 format,
                 size.x as i32,
                 size.y as i32,
@@ -248,7 +251,8 @@ impl DesktopPictureTarget {
                 texture,
                 framebuffer,
                 size,
-                mipmapped: mip_levels > 1,
+                mipmapped: levels > 1,
+                mips_dirty: Cell::new(false),
             }
         }
     }
@@ -259,6 +263,25 @@ impl DesktopPictureTarget {
 
     pub fn mipmapped(&self) -> bool {
         self.mipmapped
+    }
+
+    pub fn has_dirty_mipmaps(&self) -> bool {
+        self.mipmapped && self.mips_dirty.get()
+    }
+
+    /// Rebuilds the mip chain when level 0 has been written since the last build.
+    pub fn ensure_mipmaps(&self) {
+        if !self.mipmapped || !self.mips_dirty.replace(false) {
+            return;
+        }
+        let gl = &self.context.gl_context;
+        self.context.make_current();
+        unsafe {
+            ck!(gl.active_texture(gl::TEXTURE0));
+            ck!(gl.bind_texture(gl::TEXTURE_2D, Some(self.texture)));
+            ck!(gl.generate_mipmap(gl::TEXTURE_2D));
+            ck!(gl.bind_texture(gl::TEXTURE_2D, None));
+        }
     }
 }
 
@@ -452,6 +475,10 @@ impl DesktopPictureBlitter {
                         gl::DRAW_FRAMEBUFFER,
                         Some(target.framebuffer)
                     ));
+                    ck!(gl.invalidate_framebuffer(
+                        gl::DRAW_FRAMEBUFFER,
+                        &[gl::COLOR_ATTACHMENT0]
+                    ));
                     ck!(gl.viewport(0, 0, size.x, size.y));
                     ck!(gl.disable(gl::SCISSOR_TEST));
                     ck!(gl.disable(gl::STENCIL_TEST));
@@ -464,10 +491,7 @@ impl DesktopPictureBlitter {
                 });
 
             if target.mipmapped {
-                ck!(gl.active_texture(gl::TEXTURE0));
-                ck!(gl.bind_texture(gl::TEXTURE_2D, Some(target.texture)));
-                ck!(gl.generate_mipmap(gl::TEXTURE_2D));
-                ck!(gl.bind_texture(gl::TEXTURE_2D, None));
+                target.mips_dirty.set(true);
             }
             ck!(gl.bind_framebuffer(gl::FRAMEBUFFER, None));
         }
@@ -855,6 +879,7 @@ pub struct CrtTarget {
     texture: gl::Texture,
     framebuffer: gl::Framebuffer,
     size: UVec2,
+    mipmapped: bool,
 }
 
 impl CrtTarget {
@@ -866,16 +891,38 @@ impl CrtTarget {
         UVec2::new(width.round() as u32 & !1, height.round() as u32 & !1)
     }
 
-    /// A `size` texture of GL internal `format`, with a full mip chain.
-    pub fn new(context: Rc<GraphicsContext>, size: UVec2, format: u32) -> Self {
+    /// `size_for` held to at most `max_long_side` on its longer edge. Once capped below 2.5 pixels
+    /// per scanline, where partial `scan_fade` would beat against non-integer line pitch, height
+    /// steps straight to `1.5 * lines` so scanlines fade cleanly out and the bake takes one tap.
+    pub fn size_for_capped(crt: &CrtEffect, aspect: f32, max_long_side: u32) -> UVec2 {
+        let full = Self::size_for(crt, aspect);
+        let full_long = full.max_element();
+        if max_long_side >= full_long || full_long == 0 {
+            return full;
+        }
+        let scale = max_long_side as f32 / full_long as f32;
+        let mut height = full.y as f32 * scale;
+        let unaliased = crt.lines * 1.5;
+        if height < crt.lines * 2.5 && height > unaliased {
+            height = unaliased;
+        }
+        height = height.clamp(64.0, 1440.0);
+        let width = (height * aspect).clamp(64.0, 2560.0);
+        UVec2::new(width.round() as u32 & !1, height.round() as u32 & !1)
+    }
+
+    /// A `size` texture of GL internal `format`, with up to `mip_levels` levels.
+    pub fn new(context: Rc<GraphicsContext>, size: UVec2, format: u32, mip_levels: u32) -> Self {
         let gl = &context.gl_context;
         context.make_current();
+        let max_levels = size.max_element().max(1).ilog2() + 1;
+        let levels = mip_levels.clamp(1, max_levels);
         unsafe {
             let texture = ck!(gl.create_texture().unwrap());
             ck!(gl.bind_texture(gl::TEXTURE_2D, Some(texture)));
             ck!(gl.tex_storage_2d(
                 gl::TEXTURE_2D,
-                (size.max_element().max(1).ilog2() + 1) as i32,
+                levels as i32,
                 format,
                 size.x as i32,
                 size.y as i32,
@@ -896,8 +943,13 @@ impl CrtTarget {
                 texture,
                 framebuffer,
                 size,
+                mipmapped: levels > 1,
             }
         }
+    }
+
+    pub fn mipmapped(&self) -> bool {
+        self.mipmapped
     }
 
     pub fn gl_texture(&self) -> u32 {
@@ -971,8 +1023,10 @@ impl CrtBaker {
         self.context.make_current();
         let size = target.size.as_ivec2();
         unsafe {
+            picture.ensure_mipmaps();
             ck!(gl.use_program(Some(self.program)));
             ck!(gl.bind_framebuffer(gl::FRAMEBUFFER, Some(target.framebuffer)));
+            ck!(gl.invalidate_framebuffer(gl::FRAMEBUFFER, &[gl::COLOR_ATTACHMENT0]));
             ck!(gl.viewport(0, 0, size.x, size.y));
             ck!(gl.disable(gl::SCISSOR_TEST));
             ck!(gl.disable(gl::STENCIL_TEST));
@@ -1011,9 +1065,11 @@ impl CrtBaker {
             let aspect = target.size.x as f32 / target.size.y.max(1) as f32;
             ck!(gl.uniform_3_f32(Some(&self.crt_tube), crt.glow, crt.vignette, aspect));
             ck!(gl.draw_arrays(gl::TRIANGLES, 0, 3));
-            ck!(gl.bind_texture(gl::TEXTURE_2D, Some(target.texture)));
-            ck!(gl.generate_mipmap(gl::TEXTURE_2D));
-            ck!(gl.bind_texture(gl::TEXTURE_2D, None));
+            if target.mipmapped {
+                ck!(gl.bind_texture(gl::TEXTURE_2D, Some(target.texture)));
+                ck!(gl.generate_mipmap(gl::TEXTURE_2D));
+                ck!(gl.bind_texture(gl::TEXTURE_2D, None));
+            }
             ck!(gl.bind_framebuffer(gl::FRAMEBUFFER, None));
         }
     }
@@ -1176,6 +1232,7 @@ impl PanelGeometry {
             if !pointers.is_empty() {
                 self.draw_pointers(eye, pointers);
             }
+            gl.invalidate_framebuffer(gl::FRAMEBUFFER, &[gl::DEPTH_ATTACHMENT]);
             gl.bind_framebuffer(gl::FRAMEBUFFER, None);
             gl.disable(gl::DEPTH_TEST);
         }
@@ -2152,6 +2209,33 @@ mod tests {
             frame.view.fov.right > 0.7,
             "visible edge was clipped: {}",
             frame.view.fov.right
+        );
+    }
+
+    #[test]
+    fn a_capped_crt_target_keeps_full_pitch_until_scaled_and_skips_the_scanline_beat_band() {
+        let crt = CrtEffect {
+            lines: 390.0,
+            scanlines: 0.6,
+            mask: 0.3,
+            curvature: 0.3,
+            glow: 0.2,
+            vignette: 0.3,
+        };
+        let aspect = 16.0 / 9.0;
+        assert_eq!(CrtTarget::size_for(&crt, aspect), UVec2::new(2080, 1170));
+        assert_eq!(
+            CrtTarget::size_for_capped(&crt, aspect, 2560),
+            UVec2::new(2080, 1170)
+        );
+        // Capping at 1280 would put height at 720 (~1.85 px/line, inside 1.5..2.5); it steps
+        // straight down to <= 1.5 * 390 = 585 so scanlines fade cleanly without beating.
+        let mid = CrtTarget::size_for_capped(&crt, aspect, 1280);
+        assert_eq!(mid, UVec2::new(1040, 584));
+        assert!(mid.y as f32 <= crt.lines * 1.5);
+        assert_eq!(
+            CrtTarget::size_for_capped(&crt, aspect, 960),
+            UVec2::new(960, 540)
         );
     }
 }

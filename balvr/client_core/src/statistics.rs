@@ -14,6 +14,7 @@ struct HistoryFrame {
     eye_decoded: [Option<Instant>; 2],
     eye_bytes: [usize; 2],
     client_stats: ClientStatistics,
+    submitted: bool,
 }
 
 /// How much later the right eye's picture got through each stage than the left eye's, in
@@ -62,6 +63,7 @@ impl StatisticsManager {
                     target_timestamp,
                     ..Default::default()
                 },
+                submitted: false,
             });
         }
 
@@ -71,12 +73,32 @@ impl StatisticsManager {
     }
 
     pub fn report_video_packet_received(&mut self, target_timestamp: Duration) {
+        let now = Instant::now();
         if let Some(frame) = self
             .history_buffer
             .iter_mut()
             .find(|frame| frame.client_stats.target_timestamp == target_timestamp)
         {
-            frame.video_packet_received = Instant::now();
+            frame.video_packet_received = now;
+        } else {
+            // Desktop frames carry a server capture timestamp with no client tracking poll.
+            // Recording arrival here measures client dwell (decode + queue + render) and lets
+            // the server subtract it from round-trip time to get exact network latency.
+            self.history_buffer.push_front(HistoryFrame {
+                input_acquired: now,
+                video_packet_received: now,
+                eye_received: [None; 2],
+                eye_decoded: [None; 2],
+                eye_bytes: [0; 2],
+                client_stats: ClientStatistics {
+                    target_timestamp,
+                    ..Default::default()
+                },
+                submitted: false,
+            });
+            if self.history_buffer.len() > self.max_history_size {
+                self.history_buffer.pop_back();
+            }
         }
     }
 
@@ -86,8 +108,8 @@ impl StatisticsManager {
             .iter_mut()
             .find(|frame| frame.client_stats.target_timestamp == target_timestamp)
         {
-            frame.client_stats.video_decode =
-                Instant::now().saturating_duration_since(frame.video_packet_received);
+            let decode = Instant::now().saturating_duration_since(frame.video_packet_received);
+            frame.client_stats.video_decode = frame.client_stats.video_decode.max(decode);
         }
     }
 
@@ -150,29 +172,35 @@ impl StatisticsManager {
 
     // vsync_queue is the latency between this call and the vsync. it cannot be measured by BALVR and
     // should be reported by the VR runtime
-    pub fn report_submit(&mut self, target_timestamp: Duration, vsync_queue: Duration) {
+    pub fn report_submit(&mut self, target_timestamp: Duration, vsync_queue: Duration) -> bool {
         let now = Instant::now();
 
-        if let Some(frame) = self
+        let Some(frame) = self
             .history_buffer
             .iter_mut()
             .find(|frame| frame.client_stats.target_timestamp == target_timestamp)
-        {
-            frame.client_stats.rendering = now.saturating_duration_since(
-                frame.video_packet_received
-                    + frame.client_stats.video_decode
-                    + frame.client_stats.video_decoder_queue,
-            );
-            frame.client_stats.vsync_queue = vsync_queue;
-            frame.client_stats.total_pipeline_latency =
-                now.saturating_duration_since(frame.input_acquired) + vsync_queue;
-            self.total_pipeline_latency_average
-                .submit_sample(frame.client_stats.total_pipeline_latency);
-
-            let vsync = now + vsync_queue;
-            frame.client_stats.frame_interval = vsync.saturating_duration_since(self.prev_vsync);
-            self.prev_vsync = vsync;
+        else {
+            return false;
+        };
+        if frame.submitted {
+            return false;
         }
+        frame.submitted = true;
+        frame.client_stats.rendering = now.saturating_duration_since(
+            frame.video_packet_received
+                + frame.client_stats.video_decode
+                + frame.client_stats.video_decoder_queue,
+        );
+        frame.client_stats.vsync_queue = vsync_queue;
+        frame.client_stats.total_pipeline_latency =
+            now.saturating_duration_since(frame.input_acquired) + vsync_queue;
+        self.total_pipeline_latency_average
+            .submit_sample(frame.client_stats.total_pipeline_latency);
+
+        let vsync = now + vsync_queue;
+        frame.client_stats.frame_interval = vsync.saturating_duration_since(self.prev_vsync);
+        self.prev_vsync = vsync;
+        true
     }
 
     pub fn summary(&self, target_timestamp: Duration) -> Option<ClientStatistics> {
@@ -185,5 +213,28 @@ impl StatisticsManager {
     // latency used for head prediction
     pub fn average_total_pipeline_latency(&self) -> Duration {
         self.total_pipeline_latency_average.get_average()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_frame_without_input_acquired_records_decode_and_submits_once() {
+        let mut stats = StatisticsManager::new(16);
+        let ts = Duration::from_millis(42);
+
+        stats.report_video_packet_received(ts);
+        std::thread::sleep(Duration::from_millis(2));
+        stats.report_frame_decoded(ts);
+        stats.report_compositor_start(ts);
+        assert!(stats.report_submit(ts, Duration::from_millis(3)));
+
+        let summary = stats.summary(ts).expect("summary should be recorded");
+        assert!(summary.video_decode >= Duration::from_millis(1));
+        assert!(summary.total_pipeline_latency >= summary.video_decode + Duration::from_millis(3));
+        // Re-submitting the same timestamp returns false so duplicate packets are not sent.
+        assert!(!stats.report_submit(ts, Duration::from_millis(3)));
     }
 }

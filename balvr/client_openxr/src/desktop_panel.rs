@@ -168,6 +168,11 @@ const PERIPHERAL_HALVING_DEG: f32 = 30.0;
 /// Least pixel density a panel needs, however far the eyes are from it: at most one detail step
 /// below what a panel under the eyes takes, so looking back does not jump several steps at once.
 const PERIPHERAL_MIN_DENSITY: f32 = 0.6;
+/// Pixel density a CRT's baked texture needs away from the gaze: half at 15°, down to 35%.
+/// Resizing a CRT target is local to the headset (no encoder or decoder rebuild), and scanlines
+/// and phosphor stripes are finer than peripheral acuity past ~15°.
+const CRT_HALVING_DEG: f32 = 15.0;
+const CRT_MIN_DENSITY: f32 = 0.35;
 /// A video's control bar stays this long after the last ray leaves its panel.
 const BAR_LINGER: Duration = Duration::from_secs(3);
 /// The control bar is this fraction of its panel's width tall, so its controls keep their
@@ -627,6 +632,13 @@ pub struct PanelPicture {
     pub uv: [[f32; 4]; 2],
     pub color: PanelColor,
     pub effect: PanelEffect,
+    /// Angle in radians the panel's long edge spans from the head.
+    pub span: f32,
+    /// Angle in radians from the eye gaze to the panel's nearest point, when eye tracking has
+    /// produced a sample.
+    pub gaze_angle: Option<f32>,
+    /// Inside the combined eye field widened by `VIEW_MARGIN_DEG`, or before the field is known.
+    pub in_view: bool,
 }
 
 /// What one shown source needs from its stream, over every panel showing it.
@@ -809,19 +821,27 @@ impl DesktopPanel {
             .into_iter()
             .filter_map(|(id, source, pose, width_m, height_m, look)| {
                 let (stream, uv) = self.stream_region(source)?;
+                let pose = Pose {
+                    // OpenXR rejects a layer pose whose rotation is not unit length.
+                    orientation: pose.orientation.normalize(),
+                    position: pose.position,
+                };
                 Some(PanelPicture {
                     id,
-                    // OpenXR rejects a layer pose whose rotation is not unit length.
-                    pose: Pose {
-                        orientation: pose.orientation.normalize(),
-                        position: pose.position,
-                    },
+                    pose,
                     width_m,
                     height_m,
                     stream,
                     uv: look.stereo.eye_regions(uv),
                     color: look.color,
                     effect: look.effect(),
+                    span: long_edge_span(self.head.position, pose, width_m, height_m),
+                    gaze_angle: self
+                        .gaze
+                        .map(|gaze| gaze_angle(gaze, pose, width_m, height_m)),
+                    in_view: self
+                        .view_fov
+                        .is_none_or(|fov| in_view(self.head, fov, pose, width_m, height_m)),
                 })
             })
             .collect()
@@ -3287,6 +3307,11 @@ fn drawn_pose(pose: Pose, closer_m: f32) -> Pose {
 /// The pixel density a panel `angle` radians from the eyes needs, as a fraction of one under them.
 fn peripheral_density(angle: f32) -> f32 {
     (1.0 / (1.0 + angle.to_degrees() / PERIPHERAL_HALVING_DEG)).max(PERIPHERAL_MIN_DENSITY)
+}
+
+/// Pixel density a CRT panel `angle` radians from the eyes needs, as a fraction of one under them.
+pub(crate) fn crt_peripheral_density(angle: f32) -> f32 {
+    (1.0 / (1.0 + angle.to_degrees().max(0.0) / CRT_HALVING_DEG)).max(CRT_MIN_DENSITY)
 }
 
 /// Angle in radians between the ends of a panel's long edge, through its center, as seen from

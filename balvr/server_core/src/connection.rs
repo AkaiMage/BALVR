@@ -1791,23 +1791,29 @@ fn connection_pipeline(
 
     let disconnect_notif = Arc::new(Condvar::new());
 
-    let (steamvr_pipeline_frames, bitrate_history_size) = match &negotiated {
-        Negotiated::Vr { settings, .. } => (
+    let (steamvr_pipeline_frames, bitrate_history_size, decoder_max_bps) = match &negotiated {
+        Negotiated::Vr { settings, config } => (
             if let Switch::Enabled(config) = &settings.headset.controllers {
                 config.steamvr_pipeline_frames
             } else {
                 0.0
             },
             settings.video.bitrate.history_size,
+            config.decoder_limits.map(|limits| limits.max_bitrate_bps),
         ),
-        Negotiated::Desktop { settings, .. } => (0.0, settings.picture.bitrate.history_size),
+        Negotiated::Desktop { settings, config } => (
+            0.0,
+            settings.picture.bitrate.history_size,
+            config.decoder_limits.map(|limits| limits.max_bitrate_bps),
+        ),
     };
     *ctx.statistics_manager.write() = Some(StatisticsManager::new(
         app.connection.statistics_history_size,
         Duration::from_secs_f32(1.0 / fps),
         steamvr_pipeline_frames,
     ));
-    *ctx.bitrate_manager.lock() = BitrateManager::new(bitrate_history_size, fps);
+    *ctx.bitrate_manager.lock() =
+        BitrateManager::new(bitrate_history_size, fps).with_decoder_limit(decoder_max_bps);
 
     let control_sender = Arc::new(Mutex::new(socket.request_reliable_stream()?));
     let game_audio_sender: balvr_sockets::StreamSender<()> =

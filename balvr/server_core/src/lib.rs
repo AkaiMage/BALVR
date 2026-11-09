@@ -757,7 +757,9 @@ impl ServerCoreContext {
         };
 
         if outcome.request_idr {
-            ctx.events_sender.send(ServerCoreEvent::RequestIDR).ok();
+            ctx.events_sender
+                .send(ServerCoreEvent::DesktopRequestIdr(stream))
+                .ok();
         }
 
         // Read before taking the statistics locks, which other threads take after the session.

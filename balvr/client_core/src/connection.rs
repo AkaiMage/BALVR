@@ -120,6 +120,45 @@ fn request_idr(ctx: &ConnectionContext) {
     }
 }
 
+fn request_desktop_idr(ctx: &ConnectionContext, stream: u8) {
+    if let Some(sender) = &mut *ctx.control_sender.lock() {
+        sender
+            .send(&ClientControlPacket::DesktopRequestIdr(stream))
+            .ok();
+    }
+}
+
+/// Minimum gap between repeated IDR requests for the same desktop stream while an IDR is already
+/// in flight or the decoder's input queue is draining, so saturation does not trigger an IDR storm.
+const DESKTOP_IDR_COOLDOWN: Duration = Duration::from_millis(250);
+
+#[derive(Default)]
+struct DesktopIdrGate {
+    last_requested: Vec<Option<Instant>>,
+}
+
+impl DesktopIdrGate {
+    fn request(&mut self, stream: u8, now: Instant) -> bool {
+        let index = usize::from(stream);
+        if self.last_requested.len() <= index {
+            self.last_requested.resize(index + 1, None);
+        }
+        if self.last_requested[index]
+            .is_some_and(|last| now.saturating_duration_since(last) < DESKTOP_IDR_COOLDOWN)
+        {
+            return false;
+        }
+        self.last_requested[index] = Some(now);
+        true
+    }
+
+    fn rearm(&mut self, stream: u8) {
+        if let Some(slot) = self.last_requested.get_mut(usize::from(stream)) {
+            *slot = None;
+        }
+    }
+}
+
 /// Joins the slices of one desktop stream into whole frames and tracks whether the stream
 /// can be decoded or must wait for an IDR.
 struct SliceAssembler {
@@ -367,7 +406,7 @@ fn desktop_video_receive_loop(
     #[cfg(target_os = "android")]
     crate::raise_thread_priority();
     let mut assemblers: Vec<SliceAssembler> = Vec::new();
-    let mut last_reported_timestamp = None;
+    let mut idr_gate = DesktopIdrGate::default();
     while is_streaming(&ctx) {
         let data = match video_receiver.recv(STREAMING_RECV_TIMEOUT) {
             Ok(data) => data,
@@ -389,10 +428,13 @@ fn desktop_video_receive_loop(
 
         if data.had_packet_loss() {
             // All streams share one socket stream: the lost packet may have been any of them.
-            for assembler in &mut assemblers {
+            let now = Instant::now();
+            for (stream, assembler) in assemblers.iter_mut().enumerate() {
                 assembler.mark_corrupted();
+                if idr_gate.request(stream as u8, now) {
+                    request_desktop_idr(&ctx, stream as u8);
+                }
             }
-            request_idr(&ctx);
             warn!("Network dropped desktop video packet");
             continue;
         }
@@ -405,19 +447,15 @@ fn desktop_video_receive_loop(
             nal,
             avoid_video_glitching,
         );
-        if outcome.request_idr {
-            request_idr(&ctx);
+        if outcome.request_idr && idr_gate.request(header.stream, Instant::now()) {
+            request_desktop_idr(&ctx, header.stream);
         }
         let Some(frame) = outcome.frame else {
             continue;
         };
 
-        // Streams of one timestamp are one desktop frame.
-        if last_reported_timestamp != Some(header.timestamp) {
-            last_reported_timestamp = Some(header.timestamp);
-            if let Some(stats) = &mut *ctx.statistics_manager.lock() {
-                stats.report_video_packet_received(header.timestamp);
-            }
+        if let Some(stats) = &mut *ctx.statistics_manager.lock() {
+            stats.report_video_packet_received(header.timestamp);
         }
 
         let submitted = ctx
@@ -434,9 +472,15 @@ fn desktop_video_receive_loop(
                 )
             });
 
-        if !submitted {
+        if submitted {
+            if outcome.key_frame {
+                idr_gate.rearm(header.stream);
+            }
+        } else {
             assembler.mark_corrupted();
-            request_idr(&ctx);
+            if idr_gate.request(header.stream, Instant::now()) {
+                request_desktop_idr(&ctx, header.stream);
+            }
             warn!(
                 "Dropped desktop video packet of stream {}. Reason: Decoder saturation",
                 header.stream
@@ -1066,5 +1110,23 @@ mod tests {
         assembler.mark_corrupted();
         assert!(assembler.push(T0, false, true, &[2], true).request_idr);
         assert_eq!(assembler.push(T1, true, true, &[4], true).frame, Some(vec![4]));
+    }
+
+    #[test]
+    fn desktop_idr_gate_isolates_streams_coalesces_bursts_and_rearms_on_key_frame() {
+        let mut gate = DesktopIdrGate::default();
+        let start = Instant::now();
+
+        assert!(gate.request(1, start));
+        // Burst of saturation drops on stream 1 within the cooldown does not spam IDRs.
+        assert!(!gate.request(1, start + Duration::from_millis(11)));
+        assert!(!gate.request(1, start + Duration::from_millis(240)));
+        // Stream 0 is independent of stream 1's cooldown.
+        assert!(gate.request(0, start + Duration::from_millis(20)));
+        // Sustained saturation retries once the cooldown passes.
+        assert!(gate.request(1, start + DESKTOP_IDR_COOLDOWN));
+        // Once a key frame is accepted by the decoder, a later drop requests immediately.
+        gate.rearm(1);
+        assert!(gate.request(1, start + DESKTOP_IDR_COOLDOWN + Duration::from_millis(10)));
     }
 }
