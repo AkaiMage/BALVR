@@ -357,6 +357,8 @@ extern "C" unsigned long long PathStringToHash(const char* path);
 extern "C" void ReportPresent(unsigned long long timestamp_ns, unsigned long long offset_ns);
 extern "C" void ReportComposed(unsigned long long timestamp_ns, unsigned long long offset_ns);
 extern "C" FfiDynamicEncoderParams GetDynamicEncoderParams();
+// The foveal inset's bitrate when Adaptive bitrate sets it, 0 to keep m_fovealInsetBitrateMbps.
+extern "C" unsigned long long GetFovealInsetBitrateBps();
 extern "C" FfiColorCorrection GetColorCorrection();
 extern "C" FfiFoveationCenters GetEyeTrackedFoveationCenters(unsigned long long targetTimestampNs);
 extern "C" void ReportEncoderFoveationCenters(

@@ -155,7 +155,8 @@ impl StatisticsManager {
         {
             frame.frame_encoded = Instant::now();
 
-            frame.video_packet_bytes = bytes_count;
+            // The foveal inset of this frame may already have been counted.
+            frame.video_packet_bytes += bytes_count;
 
             frame
                 .frame_encoded

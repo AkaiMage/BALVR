@@ -1018,6 +1018,16 @@ extern "C" fn get_dynamic_encoder_params() -> FfiDynamicEncoderParams {
     }
 }
 
+/// The foveal inset's bitrate when Adaptive bitrate sets it, 0 to keep the inset's setting.
+#[unsafe(export_name = "GetFovealInsetBitrateBps")]
+extern "C" fn get_foveal_inset_bitrate_bps() -> u64 {
+    SERVER_CORE_CONTEXT
+        .read()
+        .as_ref()
+        .and_then(|context| context.foveal_inset_bitrate_bps())
+        .unwrap_or(0)
+}
+
 #[unsafe(export_name = "ReportComposed")]
 extern "C" fn report_composed(timestamp_ns: u64, offset_ns: u64) {
     if let Some(context) = &*SERVER_CORE_CONTEXT.read() {

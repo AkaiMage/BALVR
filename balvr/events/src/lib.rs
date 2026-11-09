@@ -27,6 +27,8 @@ pub struct BitrateDirectives {
     pub encoder_latency_limiter_bps: Option<f32>,
     pub manual_max_throughput_bps: Option<f32>,
     pub manual_min_throughput_bps: Option<f32>,
+    /// The foveal inset's bitrate: its target when it follows Adaptive bitrate, else measured.
+    pub foveal_inset_bps: Option<f32>,
     pub requested_bitrate_bps: f32,
 }
 

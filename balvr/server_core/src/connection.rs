@@ -1,7 +1,7 @@
 use crate::{
     ConnectionContext, DesktopServerConfig, FILESYSTEM_LAYOUT, SESSION_MANAGER, ServerCoreEvent,
     ServerNegotiatedStreamingConfig, StreamerKind,
-    bitrate::BitrateManager,
+    bitrate::{BitrateManager, FovealInsetBudget},
     desktop,
     input_mapping::ButtonMappingManager,
     sockets::WelcomeSocket,
@@ -43,6 +43,7 @@ use std::{
     process::Command,
     sync::{
         Arc,
+        atomic::Ordering,
         mpsc::{RecvTimeoutError, TryRecvError},
     },
     thread,
@@ -1791,29 +1792,40 @@ fn connection_pipeline(
 
     let disconnect_notif = Arc::new(Condvar::new());
 
-    let (steamvr_pipeline_frames, bitrate_history_size, decoder_max_bps) = match &negotiated {
-        Negotiated::Vr { settings, config } => (
-            if let Switch::Enabled(config) = &settings.headset.controllers {
-                config.steamvr_pipeline_frames
-            } else {
-                0.0
-            },
-            settings.video.bitrate.history_size,
-            config.decoder_limits.map(|limits| limits.max_bitrate_bps),
-        ),
-        Negotiated::Desktop { settings, config } => (
-            0.0,
-            settings.picture.bitrate.history_size,
-            config.decoder_limits.map(|limits| limits.max_bitrate_bps),
-        ),
-    };
+    let (steamvr_pipeline_frames, bitrate_history_size, decoder_max_bps, foveal_inset) =
+        match &negotiated {
+            Negotiated::Vr { settings, config } => (
+                if let Switch::Enabled(config) = &settings.headset.controllers {
+                    config.steamvr_pipeline_frames
+                } else {
+                    0.0
+                },
+                settings.video.bitrate.history_size,
+                config.decoder_limits.map(|limits| limits.max_bitrate_bps),
+                config
+                    .foveal_inset_size
+                    .and(settings.video.foveal_chroma_inset.as_option())
+                    .map(|inset| FovealInsetBudget {
+                        max_bps: inset.bitrate_mbps as f32 * 1e6,
+                        follows_adaptive: inset.follow_adaptive_bitrate,
+                    }),
+            ),
+            Negotiated::Desktop { settings, config } => (
+                0.0,
+                settings.picture.bitrate.history_size,
+                config.decoder_limits.map(|limits| limits.max_bitrate_bps),
+                None,
+            ),
+        };
     *ctx.statistics_manager.write() = Some(StatisticsManager::new(
         app.connection.statistics_history_size,
         Duration::from_secs_f32(1.0 / fps),
         steamvr_pipeline_frames,
     ));
-    *ctx.bitrate_manager.lock() =
-        BitrateManager::new(bitrate_history_size, fps).with_decoder_limit(decoder_max_bps);
+    *ctx.bitrate_manager.lock() = BitrateManager::new(bitrate_history_size, fps)
+        .with_decoder_limit(decoder_max_bps)
+        .with_foveal_inset(foveal_inset);
+    ctx.foveal_inset_bitrate_bps.store(0, Ordering::Relaxed);
 
     let control_sender = Arc::new(Mutex::new(socket.request_reliable_stream()?));
     let game_audio_sender: balvr_sockets::StreamSender<()> =

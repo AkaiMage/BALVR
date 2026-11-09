@@ -24,6 +24,14 @@ void check_pyrowave(pyrowave_result result, const char* what) {
     }
 }
 
+// Bytes per inset picture for `bitrateBps` at `refreshRate`. A small square needs far less than a
+// whole frame, so the floor is well below the whole-frame 64 KiB.
+size_t InsetTargetBytes(uint64_t bitrateBps, int refreshRate) {
+    const double rate = refreshRate > 0 ? (double)refreshRate : 90.0;
+    const double bytes = (double)bitrateBps / (8.0 * rate);
+    return (size_t)(std::min)((std::max)(bytes, 8.0 * 1024), 8.0 * 1024 * 1024);
+}
+
 // BT.709 full-range, matching Granite's SDR scaler (chroma midpoint 128/255).
 // The client inverts the same matrix.
 
@@ -209,12 +217,8 @@ void VideoEncoderPyrowave::Initialize() {
         );
         m_configSent = true;
     } else {
-        const double refreshRate = m_refreshRate > 0 ? (double)m_refreshRate : 90.0;
-        const double bytes
-            = (double)Settings_Instance()->m_fovealInsetBitrateMbps * 1e6 / (8.0 * refreshRate);
-        // A small square needs far less than a whole frame, so the floor is well below the
-        // whole-frame 64 KiB.
-        m_insetTargetBytes = (size_t)(std::min)((std::max)(bytes, 8.0 * 1024), 8.0 * 1024 * 1024);
+        m_insetBitrateBps = (uint64_t)Settings_Instance()->m_fovealInsetBitrateMbps * 1'000'000ULL;
+        m_insetTargetBytes = InsetTargetBytes(m_insetBitrateBps, m_refreshRate);
     }
 
     const char* priority = "medium";
@@ -318,6 +322,12 @@ void VideoEncoderPyrowave::TransmitInset(
         return;
     }
 
+    const uint64_t adaptiveBps = GetFovealInsetBitrateBps();
+    if (adaptiveBps != 0 && adaptiveBps != m_insetBitrateBps) {
+        m_insetBitrateBps = adaptiveBps;
+        m_insetTargetBytes = InsetTargetBytes(m_insetBitrateBps, m_refreshRate);
+    }
+
     const auto start = std::chrono::steady_clock::now();
     const size_t size = Encode(packedTexture, boxes, m_insetTargetBytes);
     if (size == 0) {
@@ -330,12 +340,12 @@ void VideoEncoderPyrowave::TransmitInset(
     if (!m_insetFirstLogged) {
         m_insetFirstLogged = true;
         Info(
-            "Foveal inset: S=%d, target %zu bytes (%u Mbps at %d Hz), first rects left (%u, %u) "
+            "Foveal inset: S=%d, target %zu bytes (%.0f Mbps at %d Hz), first rects left (%u, %u) "
             "right (%u, %u) eye-local, packed left box x %u-%u y %u-%u, right box x %u-%u y "
             "%u-%u\n",
             m_height,
             m_insetTargetBytes,
-            Settings_Instance()->m_fovealInsetBitrateMbps,
+            (double)m_insetBitrateBps / 1e6,
             m_refreshRate,
             origins[0][0],
             origins[0][1],

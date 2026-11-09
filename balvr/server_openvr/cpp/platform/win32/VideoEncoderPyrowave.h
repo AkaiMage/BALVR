@@ -17,8 +17,9 @@ public:
     ~VideoEncoderPyrowave();
 
     // Foveal inset encoder: a (2*size) x size 4:4:4 picture holding one size x size square per
-    // eye, at the fixed m_fovealInsetBitrateMbps. It sends no stream config and is never told to
-    // release the context early, so it only touches the context inside TransmitInset.
+    // eye, at m_fovealInsetBitrateMbps or the bitrate Adaptive bitrate sets for it. It sends no
+    // stream config and is never told to release the context early, so it only touches the
+    // context inside TransmitInset.
     static std::shared_ptr<VideoEncoderPyrowave>
     CreateInset(std::shared_ptr<CD3DRender> d3dRender, int size);
 
@@ -54,6 +55,8 @@ private:
     int m_refreshRate;
     bool m_inset = false;
     size_t m_insetTargetBytes = 0;
+    // The inset's bitrate, from its setting or from Adaptive bitrate when that sets it.
+    uint64_t m_insetBitrateBps = 0;
 
     // Opaque PyroWave handles. Held as void* so this header does not include vulkan.h.
     void* m_device = nullptr;

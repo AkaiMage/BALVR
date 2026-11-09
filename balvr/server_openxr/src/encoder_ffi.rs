@@ -709,6 +709,12 @@ extern "C" fn InsetVideoSend(
 }
 
 #[unsafe(no_mangle)]
+extern "C" fn GetFovealInsetBitrateBps() -> u64 {
+    // No inset in this runtime, so it keeps its setting.
+    0
+}
+
+#[unsafe(no_mangle)]
 extern "C" fn HapticsSend(_path: u64, _duration_s: f32, _frequency: f32, _amplitude: f32) {}
 
 #[unsafe(no_mangle)]

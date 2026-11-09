@@ -1,4 +1,4 @@
-use balvr_common::SlidingWindowAverage;
+use balvr_common::{SlidingWindowAverage, info};
 use balvr_events::BitrateDirectives;
 use balvr_session::{
     BitrateAdaptiveFramerateConfig, BitrateConfig, BitrateMode, settings_schema::Switch,
@@ -16,34 +16,109 @@ const MAX_STEP_UP_FACTOR: f32 = 1.25;
 const MAX_STEP_UP_ADD_BPS: f32 = 5_000_000.0;
 const DECODER_RECOVERY_FACTOR: f32 = 1.03;
 const IDLE_UTILIZATION_RATIO: f32 = 0.65;
+/// The latency of the link without the stream's own queue is a low percentile of the samples
+/// over this window. A latency the bitrate cannot lower, such as a Wi-Fi route or another sender
+/// on the link, joins the floor once it has lasted most of the window, so only time above the
+/// floor counts as the stream's queue. The window outlasts the queue a backoff drains.
+const LATENCY_FLOOR_WINDOW: Duration = Duration::from_secs(5);
+const LATENCY_FLOOR_PERCENTILE: usize = 10;
+const MAX_LATENCY_SAMPLES: usize = 1024;
+/// Shortest time a frame is credited with on the wire, so a frame at the floor latency does not
+/// read as an endless link.
+const MIN_TRANSMISSION: Duration = Duration::from_millis(1);
+/// On congestion everything sent drops to this fraction of what the link carried.
+const CONGESTION_BACKOFF: f32 = 0.85;
+/// After a backoff the next one waits while the queue drains: at least this long, and after it
+/// as long as the queue is below what it was at the backoff. A queue growing past
+/// `CONGESTION_GROWTH` times that backs off again at once.
+const CONGESTION_HOLD: Duration = Duration::from_secs(1);
+const CONGESTION_GROWTH: f32 = 1.5;
+/// From this fraction of what the link carried when it last congested, the climb slows to
+/// `SLOW_STEP_UP_FACTOR` per update.
+const SLOW_CLIMB_FROM: f32 = 0.8;
+const SLOW_STEP_UP_FACTOR: f32 = 1.04;
+/// Least share of the link a foveal inset that follows Adaptive bitrate keeps while the picture
+/// is below its own ceiling.
+const INSET_MIN_SHARE: f32 = 0.25;
+/// Inset pictures go out before their frame's H.264 pictures. This many wait to join their frame.
+const PENDING_INSETS: usize = 8;
+/// Adaptive bitrate logs what held the picture down this often.
+const REPORT_INTERVAL: Duration = Duration::from_secs(5);
+
+/// What Adaptive bitrate did since the last log line.
+#[derive(Default)]
+struct AdaptiveReport {
+    since: Option<Instant>,
+    updates: u32,
+    picture_lowest_bps: f32,
+    picture_sum_bps: f32,
+    inset_sum_bps: f32,
+    link_sum_bps: f32,
+    queueing_sum: Duration,
+    backoffs: u32,
+    holds: u32,
+    decoder_caps: u32,
+    encoder_caps: u32,
+    encoder_saturation_sum: f32,
+    frame_sum: Duration,
+}
 
 pub struct DynamicEncoderParams {
     pub bitrate_bps: f32,
     pub framerate: f32,
+    /// The foveal inset's bitrate when Adaptive bitrate sets it. None keeps the inset's setting.
+    pub foveal_inset_bitrate_bps: Option<f32>,
+}
+
+/// The foveal inset sent beside the H.264 picture over the same link.
+#[derive(Clone, Copy)]
+pub struct FovealInsetBudget {
+    /// The inset's set bitrate, which is also the most it gets when it follows Adaptive bitrate.
+    pub max_bps: f32,
+    /// Adaptive bitrate splits the link between the inset and the picture.
+    pub follows_adaptive: bool,
 }
 
 pub struct BitrateManager {
     max_history_size: usize,
     nominal_frame_interval: Duration,
     frame_interval_average: SlidingWindowAverage<Duration>,
+    /// Time between presented frames, measured whether or not the encoder follows the frame rate.
+    present_interval_average: SlidingWindowAverage<Duration>,
+    /// Bytes each frame put on the wire: its H.264 pictures and its foveal inset.
     packet_bytes_history: VecDeque<(Duration, usize)>,
     // Capacity probes exclude tiny idle skip-frames on an unloaded link, so static desktop
     // windows do not poison the bandwidth estimate or collapse bitrate before a scroll.
     probe_bytes_average: SlidingWindowAverage<f32>,
     probe_latency_average: SlidingWindowAverage<Duration>,
     network_latency_average: SlidingWindowAverage<Duration>,
+    latency_samples: VecDeque<(Instant, Duration)>,
+    latency_scratch: Vec<Duration>,
+    latency_floor: Option<Duration>,
+    /// When the last congestion backoff happened, and the queueing delay that caused it.
+    last_backoff: Option<(Instant, Duration)>,
+    /// Everything sent when the link last congested.
+    congested_total_bps: Option<f32>,
     encoder_latency_average: SlidingWindowAverage<Duration>,
     decoder_latency_average: SlidingWindowAverage<Duration>,
     decoder_latency_overstep_count: usize,
     last_frame_instant: Instant,
     last_update_instant: Instant,
+    /// H.264 bytes only: the decoder limiter and the idle check are about the picture.
     sent_bytes_since_update: usize,
     dynamic_decoder_max_bps: f32,
     decoder_max_bitrate_bps: Option<f32>,
     last_requested_bps: f32,
+    foveal_inset: Option<FovealInsetBudget>,
+    pending_inset_bytes: VecDeque<(Duration, usize)>,
+    inset_bytes_since_update: usize,
+    inset_bps_average: Option<f32>,
+    /// The inset's last target when it follows Adaptive bitrate, else what it was measured at.
+    last_inset_bps: f32,
     has_probe_samples: bool,
     previous_config: Option<BitrateConfig>,
     update_needed: bool,
+    report: AdaptiveReport,
 }
 
 impl BitrateManager {
@@ -63,6 +138,10 @@ impl BitrateManager {
                 Duration::from_secs_f32(1.0 / initial_framerate.max(1.0)),
                 history,
             ),
+            present_interval_average: SlidingWindowAverage::new(
+                Duration::from_secs_f32(1.0 / initial_framerate.max(1.0)),
+                fast_window,
+            ),
             packet_bytes_history: VecDeque::new(),
             probe_bytes_average: SlidingWindowAverage::new(50_000.0, probe_window),
             probe_latency_average: SlidingWindowAverage::new(
@@ -73,6 +152,11 @@ impl BitrateManager {
                 Duration::from_millis(5),
                 fast_window,
             ),
+            latency_samples: VecDeque::new(),
+            latency_scratch: Vec::new(),
+            latency_floor: None,
+            congested_total_bps: None,
+            last_backoff: None,
             encoder_latency_average: SlidingWindowAverage::new(Duration::from_millis(5), history),
             decoder_latency_average: SlidingWindowAverage::new(
                 Duration::from_millis(5),
@@ -85,16 +169,69 @@ impl BitrateManager {
             dynamic_decoder_max_bps: f32::MAX,
             decoder_max_bitrate_bps: None,
             last_requested_bps: 0.0,
+            foveal_inset: None,
+            pending_inset_bytes: VecDeque::new(),
+            inset_bytes_since_update: 0,
+            inset_bps_average: None,
+            last_inset_bps: 0.0,
             has_probe_samples: false,
             previous_config: None,
             update_needed: true,
+            report: AdaptiveReport::default(),
         }
+    }
+
+    /// Adds one Adaptive update to the report and logs it every `REPORT_INTERVAL`.
+    fn note_report(&mut self, now: Instant, picture_bps: f32, inset_bps: f32) {
+        let report = &mut self.report;
+        let since = *report.since.get_or_insert(now);
+        report.picture_lowest_bps = if report.updates == 0 {
+            picture_bps
+        } else {
+            report.picture_lowest_bps.min(picture_bps)
+        };
+        report.updates += 1;
+        report.picture_sum_bps += picture_bps;
+        report.inset_sum_bps += inset_bps;
+
+        let elapsed = now.saturating_duration_since(since);
+        if elapsed < REPORT_INTERVAL {
+            return;
+        }
+        let updates = report.updates as f32;
+        info!(
+            "Adaptive bitrate over {:.0} s: picture {:.0} Mbps average ({:.0} lowest), foveal \
+             inset {:.0} Mbps, link estimate {:.0} Mbps; latency floor {:.1} ms, queueing \
+             {:.1} ms average; {} congestion backoffs, {} updates held; decoder latency capped \
+             {} updates; encoder latency capped {} updates (encode takes {:.2} of a {:.1} ms \
+             frame)",
+            elapsed.as_secs_f32(),
+            report.picture_sum_bps / updates / 1e6,
+            report.picture_lowest_bps / 1e6,
+            report.inset_sum_bps / updates / 1e6,
+            report.link_sum_bps / updates / 1e6,
+            self.latency_floor.unwrap_or_default().as_secs_f32() * 1e3,
+            report.queueing_sum.as_secs_f32() * 1e3 / updates,
+            report.backoffs,
+            report.holds,
+            report.decoder_caps,
+            report.encoder_caps,
+            report.encoder_saturation_sum / updates,
+            report.frame_sum.as_secs_f32() * 1e3 / updates,
+        );
+        *report = AdaptiveReport::default();
     }
 
     /// Caps adaptive bitrate at the client's hardware decoder rating when the user has not set a
     /// manual maximum bitrate, so fast links (USB / Wi-Fi 6E) do not overdrive the decoder.
     pub fn with_decoder_limit(mut self, max_bitrate_bps: Option<u64>) -> Self {
         self.decoder_max_bitrate_bps = max_bitrate_bps.map(|bps| bps as f32);
+        self
+    }
+
+    /// The stream carries a foveal inset beside the picture.
+    pub fn with_foveal_inset(mut self, inset: Option<FovealInsetBudget>) -> Self {
+        self.foveal_inset = inset;
         self
     }
 
@@ -108,10 +245,18 @@ impl BitrateManager {
     // Note: This is used to calculate the framerate/frame interval. The frame present is the most
     // accurate event for this use.
     pub fn report_frame_present(&mut self, config: &Switch<BitrateAdaptiveFramerateConfig>) {
-        let now = Instant::now();
+        self.report_frame_present_at(Instant::now(), config);
+    }
 
+    fn report_frame_present_at(
+        &mut self,
+        now: Instant,
+        config: &Switch<BitrateAdaptiveFramerateConfig>,
+    ) {
         let interval = now.saturating_duration_since(self.last_frame_instant);
         self.last_frame_instant = now;
+        self.present_interval_average
+            .submit_sample(interval.min(Duration::from_secs(1)));
 
         if let Some(config) = config.as_option() {
             let avg_s = self.frame_interval_average.get_average().as_secs_f32();
@@ -138,7 +283,14 @@ impl BitrateManager {
     ) {
         self.encoder_latency_average.submit_sample(encoder_latency);
         self.sent_bytes_since_update = self.sent_bytes_since_update.saturating_add(size_bytes);
-        self.packet_bytes_history.push_back((timestamp, size_bytes));
+        let inset_bytes = self
+            .pending_inset_bytes
+            .iter()
+            .position(|&(inset_timestamp, _)| inset_timestamp == timestamp)
+            .and_then(|index| self.pending_inset_bytes.remove(index))
+            .map_or(0, |(_, bytes)| bytes);
+        self.packet_bytes_history
+            .push_back((timestamp, size_bytes + inset_bytes));
         while self.packet_bytes_history.len() > self.max_history_size {
             self.packet_bytes_history.pop_front();
         }
@@ -157,6 +309,62 @@ impl BitrateManager {
         }
     }
 
+    /// A foveal inset picture went out. It shares the link with the picture, so its bytes count
+    /// toward its frame's size, which is what that frame's network latency carried.
+    pub fn report_foveal_inset_sent(&mut self, timestamp: Duration, size_bytes: usize) {
+        self.inset_bytes_since_update = self.inset_bytes_since_update.saturating_add(size_bytes);
+        if let Some((_, bytes)) = self
+            .packet_bytes_history
+            .iter_mut()
+            .rev()
+            .find(|(history_timestamp, _)| *history_timestamp == timestamp)
+        {
+            *bytes += size_bytes;
+            return;
+        }
+        self.pending_inset_bytes.push_back((timestamp, size_bytes));
+        while self.pending_inset_bytes.len() > PENDING_INSETS {
+            self.pending_inset_bytes.pop_front();
+        }
+    }
+
+    fn prune_latency_samples(&mut self, now: Instant) {
+        while let Some(&(at, _)) = self.latency_samples.front() {
+            if self.latency_samples.len() > MAX_LATENCY_SAMPLES
+                || now.saturating_duration_since(at) > LATENCY_FLOOR_WINDOW
+            {
+                self.latency_samples.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn note_latency(&mut self, now: Instant, latency: Duration) {
+        self.latency_samples.push_back((now, latency));
+        self.prune_latency_samples(now);
+        self.latency_floor = Some(self.latency_floor.map_or(latency, |floor| floor.min(latency)));
+    }
+
+    /// Moves the floor to the window's low percentile, which lets it rise to a lasting latency.
+    fn refresh_latency_floor(&mut self, now: Instant) {
+        self.prune_latency_samples(now);
+        if self.latency_samples.is_empty() {
+            return;
+        }
+        self.latency_scratch.clear();
+        self.latency_scratch
+            .extend(self.latency_samples.iter().map(|&(_, latency)| latency));
+        let index = self.latency_scratch.len() * LATENCY_FLOOR_PERCENTILE / 100;
+        let (_, floor, _) = self.latency_scratch.select_nth_unstable(index);
+        self.latency_floor = Some(*floor);
+    }
+
+    /// How much of `latency` is the stream's own queue rather than the link's floor.
+    fn queueing_delay(&self, latency: Duration) -> Duration {
+        latency.saturating_sub(self.latency_floor.unwrap_or(latency))
+    }
+
     fn is_network_congested(&self, config: &BitrateMode, latency: Duration) -> bool {
         if let BitrateMode::Adaptive {
             max_network_latency_ms: Switch::Enabled(max_ms),
@@ -165,9 +373,10 @@ impl BitrateManager {
         {
             return latency > Duration::from_millis(*max_ms);
         }
-        latency > self.nominal_frame_interval.max(Duration::from_millis(12))
+        self.queueing_delay(latency) > self.nominal_frame_interval.max(Duration::from_millis(12))
     }
 
+    /// What the picture is sending, for the decoder limiter. The inset has its own decoder.
     fn estimated_active_bps(&self, now: Instant) -> f32 {
         let elapsed = now.saturating_duration_since(self.last_update_instant);
         let sent_bps = if elapsed >= Duration::from_millis(50) && self.sent_bytes_since_update > 0 {
@@ -175,21 +384,14 @@ impl BitrateManager {
         } else {
             0.0
         };
-        let probe_bps = if self.has_probe_samples {
-            self.probe_bytes_average.get_average() * 8.0
-                / self.nominal_frame_interval.as_secs_f32().max(1e-4)
-        } else {
-            0.0
-        };
-        let measured = sent_bps.max(probe_bps);
         if self.last_requested_bps > 0.0 {
-            if measured > 0.0 {
-                measured.clamp(self.last_requested_bps * 0.5, self.last_requested_bps * 1.25)
+            if sent_bps > 0.0 {
+                sent_bps.clamp(self.last_requested_bps * 0.5, self.last_requested_bps * 1.25)
             } else {
                 self.last_requested_bps
             }
-        } else if measured > 0.0 {
-            measured
+        } else if sent_bps > 0.0 {
+            sent_bps
         } else {
             DEFAULT_INITIAL_BITRATE_BPS
         }
@@ -238,18 +440,20 @@ impl BitrateManager {
 
         self.network_latency_average.submit_sample(network_latency);
         self.decoder_latency_average.submit_sample(decoder_latency);
+        self.note_latency(now, network_latency);
 
         let nominal_s = self.nominal_frame_interval.as_secs_f32().max(1e-4);
         let frame_rate_bps = size_bytes as f32 * 8.0 / nominal_s;
         let inst_throughput_bps =
             size_bytes as f32 * 8.0 / network_latency.as_secs_f32().max(1e-5);
         let congested = self.is_network_congested(config, network_latency);
+        let last_total_bps = self.last_requested_bps + self.last_inset_bps;
 
         if !self.has_probe_samples
             || congested
             || self.last_requested_bps <= 0.0
-            || frame_rate_bps >= self.last_requested_bps * IDLE_UTILIZATION_RATIO
-            || inst_throughput_bps >= self.last_requested_bps
+            || frame_rate_bps >= last_total_bps * IDLE_UTILIZATION_RATIO
+            || inst_throughput_bps >= last_total_bps
         {
             if !self.has_probe_samples {
                 let window = self.max_history_size.clamp(8, 48);
@@ -291,6 +495,16 @@ impl BitrateManager {
         }
     }
 
+    /// Splits `total_bps` of link between the picture and an inset that follows Adaptive bitrate.
+    /// The inset gets what is left once the picture reaches `picture_ceiling_bps`, at least
+    /// `INSET_MIN_SHARE` of the link and at most its set bitrate.
+    fn inset_share(total_bps: f32, picture_ceiling_bps: f32, inset: FovealInsetBudget) -> f32 {
+        let least = (total_bps * INSET_MIN_SHARE)
+            .max(MIN_ADAPTIVE_BITRATE_BPS)
+            .min(inset.max_bps);
+        (total_bps - picture_ceiling_bps).clamp(least, inset.max_bps)
+    }
+
     pub fn get_encoder_params(
         &mut self,
         config: &BitrateConfig,
@@ -313,13 +527,24 @@ impl BitrateManager {
         }
 
         let elapsed = now.saturating_duration_since(self.last_update_instant);
-        let actual_sent_bps = if elapsed >= Duration::from_millis(20) {
-            self.sent_bytes_since_update as f32 * 8.0 / elapsed.as_secs_f32()
+        let (actual_sent_bps, inset_sent_bps) = if elapsed >= Duration::from_millis(20) {
+            let elapsed_s = elapsed.as_secs_f32();
+            (
+                self.sent_bytes_since_update as f32 * 8.0 / elapsed_s,
+                self.inset_bytes_since_update as f32 * 8.0 / elapsed_s,
+            )
         } else {
-            0.0
+            (0.0, 0.0)
         };
+        if self.foveal_inset.is_some() && elapsed >= Duration::from_millis(20) {
+            self.inset_bps_average = Some(
+                self.inset_bps_average
+                    .map_or(inset_sent_bps, |average| 0.5 * average + 0.5 * inset_sent_bps),
+            );
+        }
         self.last_update_instant = now;
         self.sent_bytes_since_update = 0;
+        self.inset_bytes_since_update = 0;
         self.update_needed = false;
 
         let frame_interval = if config.adapt_to_framerate.enabled() {
@@ -329,11 +554,17 @@ impl BitrateManager {
         };
 
         let mut bitrate_directives = BitrateDirectives::default();
+        // What a fixed inset is sending: its measurement once there is one, else its setting.
+        let fixed_inset_bps = self
+            .foveal_inset
+            .map_or(0.0, |inset| self.inset_bps_average.unwrap_or(inset.max_bps));
+        let mut inset_target_bps = None;
 
         let bitrate_bps = match &config.mode {
             BitrateMode::ConstantMbps(bitrate_mbps) => {
                 let bps = *bitrate_mbps as f32 * 1e6;
                 self.last_requested_bps = bps;
+                self.last_inset_bps = fixed_inset_bps;
                 bps
             }
             BitrateMode::Adaptive {
@@ -363,35 +594,113 @@ impl BitrateManager {
                 } else {
                     initial_bps
                 };
+                let following_inset = self.foveal_inset.filter(|inset| inset.follows_adaptive);
+                let prev_inset_bps = following_inset.map(|inset| {
+                    if self.last_inset_bps > 0.0 {
+                        self.last_inset_bps
+                    } else {
+                        inset.max_bps.min(prev_bps * 0.5)
+                    }
+                });
+                let picture_ceiling_bps = ceiling_bps.min(self.dynamic_decoder_max_bps);
+                // The link's total split into (picture, following inset target).
+                let split = |total_bps: f32| match following_inset {
+                    Some(inset) => {
+                        let inset_bps = Self::inset_share(total_bps, picture_ceiling_bps, inset);
+                        (total_bps - inset_bps, Some(inset_bps))
+                    }
+                    None => (total_bps - fixed_inset_bps, None),
+                };
+                self.refresh_latency_floor(now);
 
+                // What the link carries for the picture, for limiters that scale it.
+                let mut link_picture_bps = None;
                 let mut throughput_bps = if !self.has_probe_samples {
+                    inset_target_bps = prev_inset_bps;
                     prev_bps
                 } else {
-                    let probe_bytes = self.probe_bytes_average.get_average();
-                    let probe_latency_s =
-                        self.probe_latency_average.get_average().as_secs_f32().max(1e-4);
-                    let raw_throughput_bps =
-                        probe_bytes * 8.0 * saturation_multiplier / probe_latency_s;
-                    bitrate_directives.scaled_calculated_throughput_bps = Some(raw_throughput_bps);
+                    let floor = self.latency_floor.unwrap_or_default();
+                    let transmission = self
+                        .probe_latency_average
+                        .get_average()
+                        .saturating_sub(floor)
+                        .max(MIN_TRANSMISSION);
+                    let link_bps = self.probe_bytes_average.get_average()
+                        * 8.0
+                        * saturation_multiplier
+                        / transmission.as_secs_f32();
+                    bitrate_directives.scaled_calculated_throughput_bps = Some(link_bps);
+                    link_picture_bps = Some(split(link_bps).0.max(MIN_ADAPTIVE_BITRATE_BPS));
 
                     let net_avg = self.network_latency_average.get_average();
+                    let queueing = self.queueing_delay(net_avg);
                     let congested = self.is_network_congested(&config.mode, net_avg);
-                    let under_utilized = elapsed >= Duration::from_millis(50)
-                        && actual_sent_bps < prev_bps * IDLE_UTILIZATION_RATIO;
+                    self.report.queueing_sum += queueing;
+                    self.report.link_sum_bps += link_bps;
 
-                    let target_bps = if !congested && under_utilized {
-                        // Static / quiet content did not fill the encoder's budget while the
-                        // network stayed healthy: hold headroom ready for sudden motion.
-                        if actual_sent_bps >= prev_bps * 0.5 {
-                            raw_throughput_bps.max(prev_bps)
-                        } else {
+                    if congested && !max_network_latency_ms.enabled() {
+                        let held = self.last_backoff.is_some_and(|(at, at_queueing)| {
+                            let draining = now.saturating_duration_since(at) < CONGESTION_HOLD
+                                || queueing < at_queueing;
+                            draining
+                                && queueing.as_secs_f32()
+                                    <= at_queueing.as_secs_f32() * CONGESTION_GROWTH
+                        });
+                        if held {
+                            // The last backoff is still draining the queue.
+                            self.report.holds += 1;
+                            inset_target_bps = prev_inset_bps;
                             prev_bps
+                        } else {
+                            // Back off from what the link carried, not from the last request, and
+                            // only once per hold: a latency the bitrate cannot lower is not cut
+                            // again every update, and joins the floor instead.
+                            self.last_backoff = Some((now, queueing));
+                            self.report.backoffs += 1;
+                            let carried_bps = actual_sent_bps + inset_sent_bps;
+                            let carried_bps = if carried_bps > 0.0 {
+                                carried_bps
+                            } else {
+                                prev_bps + prev_inset_bps.unwrap_or(fixed_inset_bps)
+                            };
+                            let total_bps = carried_bps * CONGESTION_BACKOFF;
+                            self.congested_total_bps = Some(carried_bps);
+                            bitrate_directives.network_latency_limiter_bps = Some(total_bps);
+                            let (picture_bps, inset_bps) = split(total_bps);
+                            inset_target_bps = inset_bps;
+                            picture_bps
                         }
                     } else {
-                        raw_throughput_bps
-                    };
-                    let max_step_up = prev_bps * MAX_STEP_UP_FACTOR + MAX_STEP_UP_ADD_BPS;
-                    target_bps.min(max_step_up)
+                        if !congested {
+                            self.last_backoff = None;
+                        }
+                        // Without congestion nothing comes down: the estimate only leads the
+                        // climb. A still picture's small frames or latency samples left from a
+                        // drained queue would otherwise pull it under what the link carries.
+                        let prev_total_bps =
+                            prev_bps + prev_inset_bps.unwrap_or(fixed_inset_bps);
+                        let total_bps = if congested {
+                            link_bps
+                        } else {
+                            link_bps.max(prev_total_bps)
+                        };
+                        // Near where the link last congested the climb probes gently, so it does
+                        // not overshoot into a queue of its own; far below it climbs quickly.
+                        let (step_factor, step_add_bps) = if self
+                            .congested_total_bps
+                            .is_some_and(|level| prev_total_bps >= level * SLOW_CLIMB_FROM)
+                        {
+                            (SLOW_STEP_UP_FACTOR, 0.0)
+                        } else {
+                            (MAX_STEP_UP_FACTOR, MAX_STEP_UP_ADD_BPS)
+                        };
+                        let (picture_bps, inset_bps) = split(total_bps);
+                        inset_target_bps = inset_bps.map(|inset_bps| {
+                            let prev = prev_inset_bps.unwrap_or(inset_bps);
+                            inset_bps.min(prev * step_factor + step_add_bps)
+                        });
+                        picture_bps.min(prev_bps * step_factor + step_add_bps)
+                    }
                 };
 
                 if let Switch::Enabled(limiter) = decoder_latency_limiter {
@@ -406,6 +715,9 @@ impl BitrateManager {
                             (self.dynamic_decoder_max_bps * DECODER_RECOVERY_FACTOR)
                                 .min(ceiling_bps);
                     }
+                    if self.dynamic_decoder_max_bps < throughput_bps {
+                        self.report.decoder_caps += 1;
+                    }
                     throughput_bps = f32::min(throughput_bps, self.dynamic_decoder_max_bps);
                     if self.dynamic_decoder_max_bps < f32::MAX {
                         bitrate_directives.decoder_latency_limiter_bps =
@@ -413,34 +725,46 @@ impl BitrateManager {
                     }
                 }
 
-                if self.has_probe_samples {
-                    let net_avg = self.network_latency_average.get_average();
-                    let net_s = net_avg.as_secs_f32().max(1e-4);
-                    if let Switch::Enabled(max_ms) = max_network_latency_ms {
-                        let max_s = *max_ms as f32 / 1000.0;
-                        let max_bps = prev_bps * (max_s / net_s);
-                        bitrate_directives.network_latency_limiter_bps = Some(max_bps);
-                        if net_s > max_s {
-                            throughput_bps = f32::min(throughput_bps, max_bps);
-                        }
-                    } else if self.is_network_congested(&config.mode, net_avg) {
-                        let budget_s = self
-                            .nominal_frame_interval
-                            .max(Duration::from_millis(12))
-                            .as_secs_f32();
-                        throughput_bps = f32::min(throughput_bps, prev_bps * (budget_s / net_s));
+                if self.has_probe_samples
+                    && let Switch::Enabled(max_ms) = max_network_latency_ms
+                {
+                    let net_s = self
+                        .network_latency_average
+                        .get_average()
+                        .as_secs_f32()
+                        .max(1e-4);
+                    let max_s = *max_ms as f32 / 1000.0;
+                    let max_bps = prev_bps * (max_s / net_s);
+                    bitrate_directives.network_latency_limiter_bps = Some(max_bps);
+                    if net_s > max_s {
+                        throughput_bps = f32::min(throughput_bps, max_bps);
                     }
                 }
 
                 if let Switch::Enabled(limiter) = encoder_latency_limiter {
-                    let saturation = self.encoder_latency_average.get_average().as_secs_f32()
-                        / self.nominal_frame_interval.as_secs_f32().max(1e-4);
+                    // The encoder keeps up while it finishes a frame before the next arrives, so
+                    // its latency is weighed against the frames the game actually presents. The
+                    // cap scales what the link carries, not this update's target: a latency fewer
+                    // bits cannot shorten, like a GPU busy with the game, caps once instead of
+                    // cutting again every update.
+                    let frame_s = self
+                        .nominal_frame_interval
+                        .max(self.present_interval_average.get_average())
+                        .as_secs_f32()
+                        .max(1e-4);
+                    let saturation =
+                        self.encoder_latency_average.get_average().as_secs_f32() / frame_s;
+                    self.report.encoder_saturation_sum += saturation;
+                    self.report.frame_sum += Duration::from_secs_f32(frame_s);
                     if saturation > 0.0 {
-                        let max_bps =
-                            throughput_bps * limiter.max_saturation_multiplier / saturation;
+                        let max_bps = link_picture_bps.unwrap_or(throughput_bps)
+                            * limiter.max_saturation_multiplier
+                            / saturation;
                         bitrate_directives.encoder_latency_limiter_bps = Some(max_bps);
-                        if saturation > limiter.max_saturation_multiplier {
-                            throughput_bps = f32::min(throughput_bps, max_bps);
+                        if saturation > limiter.max_saturation_multiplier && max_bps < throughput_bps
+                        {
+                            self.report.encoder_caps += 1;
+                            throughput_bps = max_bps;
                         }
                     }
                 }
@@ -458,20 +782,27 @@ impl BitrateManager {
                     throughput_bps = f32::max(throughput_bps, min_bps);
                     bitrate_directives.manual_min_throughput_bps = Some(min_bps);
                 } else {
-                    throughput_bps = f32::max(throughput_bps, MIN_ADAPTIVE_BITRATE_BPS.min(ceiling_bps));
+                    throughput_bps =
+                        f32::max(throughput_bps, MIN_ADAPTIVE_BITRATE_BPS.min(ceiling_bps));
                 }
 
                 self.last_requested_bps = throughput_bps;
+                self.last_inset_bps = inset_target_bps.unwrap_or(fixed_inset_bps);
+                self.note_report(now, throughput_bps, self.last_inset_bps);
                 throughput_bps
             }
         };
 
         bitrate_directives.requested_bitrate_bps = bitrate_bps;
+        if self.foveal_inset.is_some() {
+            bitrate_directives.foveal_inset_bps = Some(self.last_inset_bps);
+        }
 
         Some((
             DynamicEncoderParams {
                 bitrate_bps,
                 framerate: 1.0 / f32::min(frame_interval.as_secs_f32().max(1e-4), 1.0),
+                foveal_inset_bitrate_bps: inset_target_bps,
             },
             bitrate_directives,
         ))
@@ -625,41 +956,241 @@ mod tests {
         );
     }
 
-    #[test]
-    fn network_congestion_cuts_bitrate_even_when_frames_are_small_and_out_of_order() {
-        let mut now = Instant::now();
-        let cfg = adaptive_config(Switch::Enabled(200));
-        let mut mgr = BitrateManager::new_at(now, 32, 90.0);
-        let (init, _) = mgr.get_encoder_params_at(now, &cfg).unwrap();
-        assert!((init.bitrate_bps - 100e6).abs() < 1e3);
+    /// A link that sends one frame per 90 Hz interval: each frame waits behind the backlog, then
+    /// takes its size over the link rate, on top of a latency the bitrate cannot change.
+    struct Link {
+        bps: f32,
+        base: Duration,
+        backlog_s: f32,
+    }
 
-        // Encode two frames and report latencies out of order (T2 before T1) with 30 ms Wi-Fi stall.
-        let t1 = Duration::from_millis(10);
-        let t2 = Duration::from_millis(21);
-        mgr.report_frame_encoded(t1, Duration::from_millis(2), 15_000);
-        mgr.report_frame_encoded(t2, Duration::from_millis(2), 15_000);
-        now += Duration::from_millis(30);
-        mgr.report_frame_latencies_at(
-            now,
-            &cfg.mode,
-            t2,
-            Duration::from_millis(30),
-            Duration::from_millis(4),
-        );
-        // T1 must still be in packet_bytes_history even though T2 arrived first.
-        mgr.report_frame_latencies_at(
-            now,
-            &cfg.mode,
-            t1,
-            Duration::from_millis(30),
-            Duration::from_millis(4),
-        );
-        now += UPDATE_INTERVAL;
-        let (backed_off, _) = mgr.get_encoder_params_at(now, &cfg).unwrap();
+    /// Runs `seconds` of 90 Hz frames through `mgr`, sending what it last asked for. A fixed
+    /// inset sends `fixed_inset_bps`; a following one sends its target. Returns each update's
+    /// (picture, inset) bitrates.
+    fn simulate(
+        mgr: &mut BitrateManager,
+        cfg: &BitrateConfig,
+        now: &mut Instant,
+        ts: &mut Duration,
+        link: &mut Link,
+        seconds: f32,
+        fixed_inset_bps: Option<f32>,
+    ) -> Vec<(f32, f32)> {
+        let game = Game {
+            frame_interval: Duration::from_micros(11_111),
+            encoder_latency: Duration::from_millis(2),
+        };
+        simulate_game(mgr, cfg, now, ts, link, &game, seconds, fixed_inset_bps)
+    }
+
+    /// How often the game hands the streamer a frame, and how long encoding one takes.
+    struct Game {
+        frame_interval: Duration,
+        encoder_latency: Duration,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn simulate_game(
+        mgr: &mut BitrateManager,
+        cfg: &BitrateConfig,
+        now: &mut Instant,
+        ts: &mut Duration,
+        link: &mut Link,
+        game: &Game,
+        seconds: f32,
+        fixed_inset_bps: Option<f32>,
+    ) -> Vec<(f32, f32)> {
+        let interval = game.frame_interval;
+        let mut updates = Vec::new();
+        let (mut picture_bps, mut inset_bps) = (mgr.last_requested_bps, mgr.last_inset_bps);
+        for _ in 0..(seconds / interval.as_secs_f32()) as usize {
+            *now += interval;
+            *ts += interval;
+            mgr.report_frame_present_at(*now, &cfg.adapt_to_framerate);
+            if let Some((params, _)) = mgr.get_encoder_params_at(*now, cfg) {
+                picture_bps = params.bitrate_bps;
+                inset_bps = params
+                    .foveal_inset_bitrate_bps
+                    .or(fixed_inset_bps)
+                    .unwrap_or(0.0);
+                updates.push((picture_bps, inset_bps));
+            }
+            // The encoders are set for 90 frames a second, so each frame gets a ninetieth.
+            let picture_bytes = (picture_bps / 8.0 / 90.0) as usize;
+            let inset_bytes = (inset_bps / 8.0 / 90.0) as usize;
+            if inset_bytes > 0 {
+                mgr.report_foveal_inset_sent(*ts, inset_bytes);
+            }
+            mgr.report_frame_encoded(*ts, game.encoder_latency, picture_bytes);
+
+            let transmission_s = (picture_bytes + inset_bytes) as f32 * 8.0 / link.bps;
+            let latency = link.base + Duration::from_secs_f32(link.backlog_s + transmission_s);
+            link.backlog_s =
+                (link.backlog_s + transmission_s - interval.as_secs_f32()).max(0.0);
+            mgr.report_frame_latencies_at(*now, &cfg.mode, *ts, latency, Duration::from_millis(5));
+        }
+        updates
+    }
+
+    #[test]
+    fn a_game_that_slows_the_gpu_keeps_the_bitrate_the_link_carries() {
+        let mut now = Instant::now();
+        let mut ts = Duration::ZERO;
+        let cfg = adaptive_config(Switch::Disabled);
+        let mut mgr = BitrateManager::new_at(now, 256, 90.0).with_decoder_limit(Some(220_000_000));
+        let mut usb = Link {
+            bps: 2000e6,
+            base: Duration::from_millis(2),
+            backlog_s: 0.0,
+        };
+        simulate(&mut mgr, &cfg, &mut now, &mut ts, &mut usb, 5.0, None);
+        // A heavy world: 30 frames a second, and the busy GPU takes 35 ms to encode each one.
+        // Fewer bits would not encode it any sooner.
+        let laggy = Game {
+            frame_interval: Duration::from_micros(33_333),
+            encoder_latency: Duration::from_millis(35),
+        };
+        let updates = simulate_game(&mut mgr, &cfg, &mut now, &mut ts, &mut usb, &laggy, 20.0, None);
+        let lowest = updates.iter().map(|&(picture, _)| picture).fold(f32::MAX, f32::min);
+        assert!(lowest >= 150e6, "a busy GPU drained the bitrate to {lowest}");
+    }
+
+    fn average(values: impl Iterator<Item = f32>) -> f32 {
+        let (sum, count) = values.fold((0.0, 0), |(sum, count), value| (sum + value, count + 1));
+        sum / count.max(1) as f32
+    }
+
+    #[test]
+    fn a_lasting_wifi_latency_does_not_drain_the_bitrate() {
+        let mut now = Instant::now();
+        let mut ts = Duration::ZERO;
+        let cfg = adaptive_config(Switch::Disabled);
+        let mut mgr = BitrateManager::new_at(now, 256, 90.0).with_decoder_limit(Some(220_000_000));
+        // 20 ms the bitrate cannot lower, on a link with room for the decoder's whole rating.
+        let mut link = Link {
+            bps: 600e6,
+            base: Duration::from_millis(20),
+            backlog_s: 0.0,
+        };
+        let updates = simulate(&mut mgr, &cfg, &mut now, &mut ts, &mut link, 10.0, None);
+        let lowest = updates.iter().map(|&(picture, _)| picture).fold(f32::MAX, f32::min);
+        let last = updates.last().unwrap().0;
+        assert!(lowest >= 100e6, "the bitrate drained to {lowest}");
+        assert!(last >= 200e6, "expected the decoder's 220 Mbps, got {last}");
+
+        // The route gets 25 ms slower mid-stream and stays that way.
+        link.base += Duration::from_millis(25);
+        let updates = simulate(&mut mgr, &cfg, &mut now, &mut ts, &mut link, 15.0, None);
+        let lowest = updates.iter().map(|&(picture, _)| picture).fold(f32::MAX, f32::min);
+        let last = updates.last().unwrap().0;
+        assert!(lowest >= 60e6, "a lasting slower route drained the bitrate to {lowest}");
+        assert!(last >= 200e6, "expected a return to 220 Mbps, got {last}");
+    }
+
+    #[test]
+    fn a_saturated_link_backs_off_from_what_it_carried_without_draining() {
+        let mut now = Instant::now();
+        let mut ts = Duration::ZERO;
+        let cfg = adaptive_config(Switch::Disabled);
+        let mut mgr = BitrateManager::new_at(now, 256, 90.0).with_decoder_limit(Some(220_000_000));
+        let mut link = Link {
+            bps: 100e6,
+            base: Duration::from_millis(5),
+            backlog_s: 0.0,
+        };
+        simulate(&mut mgr, &cfg, &mut now, &mut ts, &mut link, 5.0, None);
+        let settled = simulate(&mut mgr, &cfg, &mut now, &mut ts, &mut link, 10.0, None);
+        let lowest = settled.iter().map(|&(picture, _)| picture).fold(f32::MAX, f32::min);
+        let mean = average(settled.iter().map(|&(picture, _)| picture));
+        assert!(lowest >= 40e6, "the bitrate drained to {lowest}");
         assert!(
-            backed_off.bitrate_bps < 50e6,
-            "expected congestion backoff < 50 Mbps, got {}",
-            backed_off.bitrate_bps
+            (50e6..=110e6).contains(&mean),
+            "expected the bitrate to settle around the 100 Mbps link, got {mean}"
         );
+        assert!(
+            link.backlog_s < 0.1,
+            "the queue kept growing to {} s",
+            link.backlog_s
+        );
+    }
+
+    #[test]
+    fn a_fixed_inset_leaves_the_picture_what_it_does_not_use() {
+        let mut now = Instant::now();
+        let mut ts = Duration::ZERO;
+        let cfg = adaptive_config(Switch::Disabled);
+        let mut mgr = BitrateManager::new_at(now, 256, 90.0)
+            .with_decoder_limit(Some(220_000_000))
+            .with_foveal_inset(Some(FovealInsetBudget {
+                max_bps: 150e6,
+                follows_adaptive: false,
+            }));
+        let mut link = Link {
+            bps: 250e6,
+            base: Duration::from_millis(8),
+            backlog_s: 0.0,
+        };
+        simulate(&mut mgr, &cfg, &mut now, &mut ts, &mut link, 5.0, Some(150e6));
+        let settled = simulate(&mut mgr, &cfg, &mut now, &mut ts, &mut link, 10.0, Some(150e6));
+        let picture = average(settled.iter().map(|&(picture, _)| picture));
+        assert!(
+            (20e6..=130e6).contains(&picture),
+            "expected the picture near the 100 Mbps the inset leaves, got {picture}"
+        );
+        assert!(link.backlog_s < 0.1, "the queue kept growing");
+        let measured = mgr.inset_bps_average.unwrap();
+        assert!(
+            (measured - 150e6).abs() < 10e6,
+            "the inset should be measured near 150 Mbps, got {measured}"
+        );
+    }
+
+    #[test]
+    fn a_following_inset_takes_the_rest_of_a_fast_link_and_a_share_of_a_slow_one() {
+        let inset = Some(FovealInsetBudget {
+            max_bps: 600e6,
+            follows_adaptive: true,
+        });
+        let cfg = adaptive_config(Switch::Disabled);
+
+        // USB: the picture reaches the decoder's rating and the inset its setting.
+        let mut now = Instant::now();
+        let mut ts = Duration::ZERO;
+        let mut mgr = BitrateManager::new_at(now, 256, 90.0)
+            .with_decoder_limit(Some(220_000_000))
+            .with_foveal_inset(inset);
+        let mut usb = Link {
+            bps: 2000e6,
+            base: Duration::from_millis(2),
+            backlog_s: 0.0,
+        };
+        let updates = simulate(&mut mgr, &cfg, &mut now, &mut ts, &mut usb, 10.0, None);
+        let (picture, inset_bps) = *updates.last().unwrap();
+        assert!((picture - 220e6).abs() < 1e6, "picture {picture}");
+        assert!((inset_bps - 600e6).abs() < 1e6, "inset {inset_bps}");
+
+        // Wi-Fi: both fit the link, the picture first, the inset keeping its share.
+        let mut now = Instant::now();
+        let mut ts = Duration::ZERO;
+        let mut mgr = BitrateManager::new_at(now, 256, 90.0)
+            .with_decoder_limit(Some(220_000_000))
+            .with_foveal_inset(inset);
+        let mut wifi = Link {
+            bps: 300e6,
+            base: Duration::from_millis(8),
+            backlog_s: 0.0,
+        };
+        simulate(&mut mgr, &cfg, &mut now, &mut ts, &mut wifi, 5.0, None);
+        let settled = simulate(&mut mgr, &cfg, &mut now, &mut ts, &mut wifi, 10.0, None);
+        let picture = average(settled.iter().map(|&(picture, _)| picture));
+        let inset_bps = average(settled.iter().map(|&(_, inset)| inset));
+        assert!(picture >= 120e6, "picture {picture}");
+        assert!((40e6..=150e6).contains(&inset_bps), "inset {inset_bps}");
+        assert!(
+            picture + inset_bps <= 300e6 * 1.1,
+            "together {} past the 300 Mbps link",
+            picture + inset_bps
+        );
+        assert!(wifi.backlog_s < 0.1, "the queue kept growing");
     }
 }

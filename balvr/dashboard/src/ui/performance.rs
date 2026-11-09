@@ -146,7 +146,7 @@ struct BitrateSeries {
 }
 
 /// Bitrate lines in paint order, the recorded bitrate on top.
-const BITRATE_SERIES: [BitrateSeries; 9] = [
+const BITRATE_SERIES: [BitrateSeries; 10] = [
     BitrateSeries {
         label: "Initial calculated throughput",
         bps: |s| s.bitrate_directives.scaled_calculated_throughput_bps,
@@ -187,6 +187,12 @@ const BITRATE_SERIES: [BitrateSeries; 9] = [
         label: "Requested bitrate",
         bps: |s| Some(s.bitrate_directives.requested_bitrate_bps),
         color: |p| p.requested,
+        only_when_limiting: false,
+    },
+    BitrateSeries {
+        label: "Foveal inset bitrate",
+        bps: |s| s.bitrate_directives.foveal_inset_bps,
+        color: |p| p.server_fps,
         only_when_limiting: false,
     },
     BitrateSeries {
@@ -592,6 +598,7 @@ impl PerformancePage {
                     ("Recorded bitrate", palette.bitrate),
                     ("Recorded throughput", palette.throughput),
                     ("Requested bitrate", palette.requested),
+                    ("Foveal inset bitrate", palette.server_fps),
                     ("Initial calculated throughput", palette.calculated),
                     ("Encoder/decoder latency limiter", palette.transcode),
                     ("Network latency limiter", palette.network),
@@ -601,7 +608,7 @@ impl PerformancePage {
             ))
             .child(plot)
             .child(caption(
-                "Throughput is the peak bitrate: packet size divided by network latency.",
+                "Throughput is the peak bitrate: packet size divided by network latency. Recorded bitrate and throughput include the foveal inset; requested bitrate is the H.264 picture alone.",
                 cx,
             ))
             .when_some(

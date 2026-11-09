@@ -218,6 +218,8 @@ pub struct ConnectionContext {
     desktop_video: Mutex<DesktopVideo>,
     /// Last bitrate the bitrate manager asked for.
     encoder_bitrate_bps: AtomicU64,
+    /// The foveal inset's bitrate when Adaptive bitrate sets it, zero to keep its setting.
+    foveal_inset_bitrate_bps: AtomicU64,
 }
 
 /// Records the VR video stream to a file. Not offered for desktop sessions: their streams are
@@ -566,6 +568,7 @@ impl ServerCoreContext {
             desktop_control: Mutex::new(DesktopControl::default()),
             desktop_video: Mutex::new(DesktopVideo::default()),
             encoder_bitrate_bps: AtomicU64::new(0),
+            foveal_inset_bitrate_bps: AtomicU64::new(0),
         });
 
         let webserver_runtime = Runtime::new().unwrap();
@@ -998,9 +1001,10 @@ impl ServerCoreContext {
     }
 
     /// Sends one foveal 4:4:4 inset picture. The inset is optional on the client, so it stays out
-    /// of the H.264 IDR and corruption bookkeeping, the statistics and the recording: a packet
-    /// that does not fit in the queue is dropped. It is not marked IDR either, so the send
-    /// thread never treats it as a newer intra frame that replaces queued H.264 data.
+    /// of the H.264 IDR and corruption bookkeeping and the recording: a packet that does not fit
+    /// in the queue is dropped. It is not marked IDR either, so the send thread never treats it as
+    /// a newer intra frame that replaces queued H.264 data. Its bytes count in the statistics and
+    /// the bitrate manager, since it shares the link with the picture.
     pub fn send_foveal_inset(
         &self,
         timestamp: Duration,
@@ -1012,6 +1016,7 @@ impl ServerCoreContext {
         dbg_server_core!("send_foveal_inset");
 
         if let Some(sender) = &*self.connection_context.video_channel_sender.lock() {
+            let size_bytes = buffer.len();
             let result = sender.try_send(VideoPacket {
                 header: VideoPacketHeader {
                     timestamp,
@@ -1027,8 +1032,26 @@ impl ServerCoreContext {
             });
             if matches!(result, Err(TrySendError::Full(_))) {
                 debug!("Dropping foveal inset. Reason: Can't push to network");
+                return;
             }
+            if let Some(stats) = &mut *self.connection_context.statistics_manager.write() {
+                stats.add_frame_bytes(timestamp, size_bytes);
+            }
+            self.connection_context
+                .bitrate_manager
+                .lock()
+                .report_foveal_inset_sent(timestamp, size_bytes);
         }
+    }
+
+    /// The foveal inset's bitrate when Adaptive bitrate sets it. None keeps its own setting.
+    pub fn foveal_inset_bitrate_bps(&self) -> Option<u64> {
+        Some(
+            self.connection_context
+                .foveal_inset_bitrate_bps
+                .load(Ordering::Relaxed),
+        )
+        .filter(|&bps| bps > 0)
     }
 
     pub fn get_dynamic_encoder_params(&self) -> Option<DynamicEncoderParams> {
@@ -1055,6 +1078,10 @@ impl ServerCoreContext {
             self.connection_context
                 .encoder_bitrate_bps
                 .store(params.bitrate_bps as u64, Ordering::Relaxed);
+            self.connection_context.foveal_inset_bitrate_bps.store(
+                params.foveal_inset_bitrate_bps.map_or(0, |bps| bps as u64),
+                Ordering::Relaxed,
+            );
             params
         })
     }

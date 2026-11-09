@@ -1534,9 +1534,19 @@ pub struct FovealChromaInsetConfig {
     #[schema(flag = "stream-restart")]
     pub size: u32,
 
+    #[schema(strings(
+        help = "The inset's bitrate. With Adaptive bitrate and \"Follow Adaptive bitrate\" on, this is the most it uses."
+    ))]
     #[schema(gui(slider(min = 20, max = 600, step = 10)), suffix = "Mbps")]
     #[schema(flag = "stream-restart")]
     pub bitrate_mbps: u32,
+
+    #[schema(strings(
+        display_name = "Follow Adaptive bitrate",
+        help = "With Adaptive bitrate, the inset shares the measured link with the H.264 picture: it takes what is left once the picture reaches its maximum, at least a quarter of the link and at most the bitrate above. Off keeps the inset at its bitrate, and Adaptive gives the picture what the inset leaves."
+    ))]
+    #[schema(flag = "stream-restart")]
+    pub follow_adaptive_bitrate: bool,
 
     #[schema(strings(
         help = "Fades the inset into the H.264 picture instead of drawing a hard-edged square. 0 draws the whole square; above 0 the inset is a disc that starts fading at this fraction of its radius from the edge, so 0.5 keeps the inner half of the radius at full strength. Applies from the next connection."
@@ -2695,6 +2705,7 @@ pub fn session_settings_default() -> SettingsDefault {
                     gui_collapsed: false,
                     size: 400,
                     bitrate_mbps: 600,
+                    follow_adaptive_bitrate: true,
                     edge_fade: 0.5,
                 },
             },
