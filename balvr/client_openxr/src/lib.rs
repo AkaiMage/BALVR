@@ -1,5 +1,6 @@
 mod c_api;
 mod capture_button;
+mod desktop_keyboard;
 mod desktop_panel;
 mod desktop_stream;
 mod extra_extensions;
@@ -1322,8 +1323,9 @@ fn apply_capture_actions<'a>(
                     "hand flashlight",
                 );
             }
-            (capture_button::CaptureGesture::ToggleFlashlight, ActiveStream::Desktop(_)) => {
-                info!("Capture button: no hand flashlight on a desktop session, the room shows");
+            (capture_button::CaptureGesture::ToggleFlashlight, ActiveStream::Desktop(desktop)) => {
+                desktop.on_capture_trigger();
+                info!("Capture button and trigger: virtual keyboard");
             }
         }
     }

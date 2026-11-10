@@ -323,6 +323,14 @@ impl ClientCoreContext {
         }
     }
 
+    pub fn send_desktop_key(&self, key: balvr_packets::DesktopKey) {
+        dbg_client_core!("send_desktop_key");
+
+        if let Some(sender) = &mut *self.connection_context.control_sender.lock() {
+            sender.send(&ClientControlPacket::DesktopKey(key)).ok();
+        }
+    }
+
     pub fn send_desktop_cursor(&self, cursor: balvr_packets::DesktopCursor) {
         dbg_client_core!("send_desktop_cursor");
 

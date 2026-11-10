@@ -25,7 +25,11 @@
 //! while it is paused or over, a bar along the panel's bottom edge plays and pauses it, seeks
 //! along it, steps its volume and closes it. The trigger elsewhere on the picture plays or
 //! pauses it, and the thumbstick left and right seeks back and ahead. A video sees no mouse.
+//! The capture button held with the right trigger, or Keyboard on the menu, shows the virtual
+//! keyboard (`desktop_keyboard`). It is grabbed and sized like a panel, and a ray or tip on it
+//! types instead of reaching the panels behind it.
 
+use crate::desktop_keyboard::{self, VirtualKeyboard};
 use balvr_common::{
     Fov, Pose,
     glam::{Mat3, Quat, Vec2, Vec3},
@@ -33,9 +37,9 @@ use balvr_common::{
 };
 use balvr_graphics::{CrtEffect, MenuQuad, PanelColor, PanelEffect, PointerRay};
 use balvr_packets::{
-    DesktopCursor, DesktopGaze, DesktopPlayerCommand, DesktopPlayerControl, DesktopPlayerState,
-    DesktopPointer, DesktopScroll, DesktopSelect, DesktopShowSource, DesktopSourceInfo,
-    DesktopStereoLayout, DesktopStreamInfo, DesktopStreams, StreamSourceId,
+    DesktopCursor, DesktopGaze, DesktopKey, DesktopPlayerCommand, DesktopPlayerControl,
+    DesktopPlayerState, DesktopPointer, DesktopScroll, DesktopSelect, DesktopShowSource,
+    DesktopSourceInfo, DesktopStereoLayout, DesktopStreamInfo, DesktopStreams, StreamSourceId,
 };
 use std::time::{Duration, Instant};
 
@@ -64,6 +68,8 @@ const HELD_ROTATION_RATE: f32 = 14.0;
 const DRAG_SLOP_M: f32 = 0.02;
 /// The first picture. Copies use the ids after this one. A click on any other id closes the menu.
 const PANEL_ID: u64 = 0;
+/// The virtual keyboard, where grabs and sizing treat it like a panel.
+const KEYBOARD_ID: u64 = u64::MAX;
 /// The first menu control. It copies the panel the menu is open on.
 const DUPLICATE_BUTTON: usize = 0;
 /// Removes the panel the menu is open on.
@@ -76,7 +82,9 @@ const COLOR_BUTTON: usize = 3;
 const EFFECT_BUTTON: usize = 4;
 /// Opens the list of desktops and windows this panel can show.
 const SOURCE_BUTTON: usize = 5;
-const MENU_BUTTONS: usize = 6;
+/// Checkbox that shows the virtual keyboard. It sits under the rotation checkbox.
+const KEYBOARD_BUTTON: usize = 6;
+const MENU_BUTTONS: usize = 7;
 /// Label lines after the buttons': the menu's title, the source header, then the hint at the
 /// bottom. The open section's rows, settings or sources, follow.
 const TITLE_LABEL: usize = MENU_BUTTONS;
@@ -615,6 +623,18 @@ pub struct DesktopPanel {
     /// Seeks owed to a thumbstick held sideways on a video panel, as `sweep_accum`. `None`
     /// while it is not, so the next tilt seeks at once.
     seek_accum: Option<f32>,
+    keyboard: VirtualKeyboard,
+    /// This tick, the keyboard has this hand's ray or tip: no cursor, click or scroll from it.
+    keyboard_hands: [bool; 2],
+}
+
+/// The virtual keyboard, drawn as a panel surface: where it is in the room, and its look in its
+/// own frame, `desktop_keyboard::canvas_size()` meters, so moving it draws nothing.
+pub struct KeyboardView {
+    pub pose: Pose,
+    pub width_m: f32,
+    pub height_m: f32,
+    pub quads: Vec<MenuQuad>,
 }
 
 /// One picture in the room: a rectangle showing part of a desktop stream.
@@ -802,7 +822,37 @@ impl DesktopPanel {
             bar_hover: None,
             scrub: [None; 2],
             seek_accum: None,
+            keyboard: VirtualKeyboard::new(),
+            keyboard_hands: [false; 2],
         }
+    }
+
+    /// Shows the keyboard in front of the head, below the eyes, or hides it.
+    pub fn toggle_keyboard(&mut self) {
+        self.keyboard.toggle(self.head);
+    }
+
+    pub fn keyboard_view(&self) -> Option<KeyboardView> {
+        if !self.keyboard.shown() {
+            return None;
+        }
+        let (width_m, height_m) = self.keyboard.size();
+        Some(KeyboardView {
+            pose: self.keyboard.pose(),
+            width_m,
+            height_m,
+            quads: self.keyboard.quads(),
+        })
+    }
+
+    /// Keys pressed and released on the keyboard since the last call, in order.
+    pub fn take_key_events(&mut self) -> Vec<DesktopKey> {
+        self.keyboard.take_events()
+    }
+
+    /// Hands that pressed a key since the last call.
+    pub fn take_key_haptics(&mut self) -> Vec<usize> {
+        self.keyboard.take_haptics()
     }
 
     /// Every picture whose source a desktop stream carries, the original first, each on the
@@ -1240,7 +1290,7 @@ impl DesktopPanel {
         quads.push(self.labeled(pose, 0.0, top - bh * 0.65,
             bw * 0.5, bh * 0.5, 0.020, TITLE_LABEL));
         for (line, y, scale) in [
-            (SOURCE_HEADER_LABEL, top - bh * (7.05 + self.section_height()), 0.65),
+            (SOURCE_HEADER_LABEL, top - bh * (8.15 + self.section_height()), 0.65),
             (HINT_LABEL, -top + bh * 0.55, 0.70),
         ] {
             let mut label = self.labeled(
@@ -1278,10 +1328,14 @@ impl DesktopPanel {
                 label.color = MENU_DANGER_TEXT;
             }
             quads.push(label);
-            if index == ROTATION_BUTTON {
+            if index == ROTATION_BUTTON || index == KEYBOARD_BUTTON {
                 let x = bw * 0.5 - bh * 0.38;
                 let half = bh * 0.16;
-                let checked = self.menu_panel.is_some_and(|id| self.panel_allows_rotation(id));
+                let checked = if index == KEYBOARD_BUTTON {
+                    self.keyboard.shown()
+                } else {
+                    self.menu_panel.is_some_and(|id| self.panel_allows_rotation(id))
+                };
                 let mut outer = self.quad(pose, x, y, half, half, 0.021,
                     if checked { MENU_ACCENT } else { MENU_MUTED }, false, [0.0, 1.0]);
                 outer.corner_radius = half * 0.3;
@@ -1424,6 +1478,7 @@ impl DesktopPanel {
             "Picture".to_string(),
             "Effect".to_string(),
             self.menu_source_name(),
+            "Keyboard".to_string(),
             "Panel options".to_string(),
             "SOURCE".to_string(),
             if self.dropdown_open && self.sources.len() > DROPDOWN_ROWS {
@@ -2342,7 +2397,7 @@ impl DesktopPanel {
         } else {
             0.0
         };
-        9.2 + self.section_height() + dropdown
+        10.3 + self.section_height() + dropdown
     }
 
     fn button_size(&self) -> (f32, f32) {
@@ -2362,12 +2417,13 @@ impl DesktopPanel {
             DUPLICATE_BUTTON => 1.85,
             DELETE_BUTTON => 2.95,
             ROTATION_BUTTON => 4.05,
-            COLOR_BUTTON => 5.15,
+            KEYBOARD_BUTTON => 5.15,
+            COLOR_BUTTON => 6.25,
             EFFECT_BUTTON => match self.section {
-                Some(Section::Picture) => 6.25 + self.section_height(),
-                _ => 6.25,
+                Some(Section::Picture) => 7.35 + self.section_height(),
+                _ => 7.35,
             },
-            _ => 7.75 + self.section_height(),
+            _ => 8.85 + self.section_height(),
         }
     }
 
@@ -2618,11 +2674,57 @@ impl DesktopPanel {
         } else {
             self.bar_hover = None;
         }
+        let near_keys = self.keyboard.poll_touch(aims, self.clock);
+        self.keyboard.tick(self.clock);
         for hand in 0..2 {
             let down = trigger[hand];
             let rising = down && !self.trigger_was_down[hand];
             self.trigger_was_down[hand] = down;
             let cast = aims[hand].and_then(|aim| self.raycast_input(aim));
+
+            // The keyboard takes the hand when its tip is over the keys, when its ray meets the
+            // keys before any panel, or while its trigger holds a key. A mouse button or scrub
+            // already held on a panel keeps the hand until it lets go.
+            let keyboard_hit = aims[hand]
+                .and_then(|aim| self.keyboard.ray_hit(aim))
+                .filter(|keys| cast.as_ref().is_none_or(|cast| keys.t < cast.t));
+            let mouse_busy = self.click[hand].is_some() || self.scrub[hand].is_some();
+            self.keyboard_hands[hand] = !mouse_busy
+                && (near_keys[hand]
+                    || keyboard_hit.is_some()
+                    || self.keyboard.laser_holding(hand));
+            if self.keyboard_hands[hand] {
+                self.bar_rays[hand] = None;
+                let ray_hit = keyboard_hit.filter(|_| !near_keys[hand]);
+                self.keyboard
+                    .laser(hand, ray_hit.map(|hit| (hit.u, hit.v)), down, rising, self.clock);
+                let holding = self.keyboard.laser_holding(hand);
+                self.markers[hand] = match (self.keyboard.tips()[hand], aims[hand]) {
+                    // A short stick from the tip down to the key it is over.
+                    (Some(tip), _) => Some(PointerRay {
+                        origin: tip.tip,
+                        end: tip.surface,
+                        hit: true,
+                        pressed: tip.pressed,
+                        right: false,
+                    }),
+                    (None, Some(aim)) => {
+                        let direction = aim.orientation * Vec3::NEG_Z;
+                        Some(PointerRay {
+                            origin: aim.position + direction * 0.05,
+                            end: ray_hit
+                                .map(|hit| hit.point)
+                                .unwrap_or(aim.position + direction * 1.2),
+                            hit: ray_hit.is_some(),
+                            pressed: holding,
+                            right: false,
+                        })
+                    }
+                    (None, None) => None,
+                };
+                continue;
+            }
+
             let hit = cast.as_ref().map(|cast| (cast.u, cast.v));
             let live_point = cast.as_ref().map(|cast| cast.point);
             let live_panel = cast.as_ref().map(|cast| cast.panel);
@@ -2669,6 +2771,12 @@ impl DesktopPanel {
                         self.delete_open_panel();
                     } else if button == Some(ROTATION_BUTTON) {
                         self.toggle_rotation();
+                    } else if button == Some(KEYBOARD_BUTTON) {
+                        // A shown keyboard is what the menu was opened for: get it out of the way.
+                        self.toggle_keyboard();
+                        if self.keyboard.shown() {
+                            self.close_menu();
+                        }
                     } else if button == Some(COLOR_BUTTON) {
                         self.toggle_section(Section::Picture);
                     } else if button == Some(EFFECT_BUTTON) {
@@ -2813,7 +2921,8 @@ impl DesktopPanel {
                 self.clicked_frame[hand] = Some(self.frame);
                 self.click_started[hand] = false;
             }
-            hits[hand] = aims[hand].and_then(|aim| {
+            // A hand on the keyboard leaves the cursor where it is.
+            hits[hand] = aims[hand].filter(|_| !self.keyboard_hands[hand]).and_then(|aim| {
                 self.raycast(aim).and_then(|hit| {
                     let source = self.panel_source(hit.panel);
                     (!matches!(source, StreamSourceId::Video(_))).then(|| {
@@ -2918,7 +3027,7 @@ impl DesktopPanel {
         let mut seek_tilt = 0.0f32;
         let mut seek_source = None;
         for hand in 0..2 {
-            if resizing == Some(hand) {
+            if resizing == Some(hand) || self.keyboard_hands[hand] {
                 continue;
             }
             let deflected = stick_past_deadzone(stick[hand]);
@@ -3109,7 +3218,12 @@ impl DesktopPanel {
     }
 
     fn panel_geom(&self, id: u64) -> Option<(Pose, f32, f32)> {
-        if id == PANEL_ID {
+        if id == KEYBOARD_ID {
+            let (width, height) = self.keyboard.size();
+            self.keyboard
+                .shown()
+                .then_some((self.keyboard.pose(), width, height))
+        } else if id == PANEL_ID {
             (!self.emptied).then_some((self.pose, self.width, self.height))
         } else {
             self.copies
@@ -3132,7 +3246,7 @@ impl DesktopPanel {
     /// The pose the picture is drawn at. Copies step forward so two overlapping pictures keep a
     /// stable order, and the ray hits that drawn surface.
     fn surface_pose(&self, id: u64, pose: Pose) -> Pose {
-        if id == PANEL_ID {
+        if id == PANEL_ID || id == KEYBOARD_ID {
             return pose;
         }
         let order = self
@@ -3156,6 +3270,10 @@ impl DesktopPanel {
     }
 
     fn set_panel_pose(&mut self, id: u64, pose: Pose) {
+        if id == KEYBOARD_ID {
+            self.keyboard.set_pose(pose);
+            return;
+        }
         // Grabs fold the runtime's not-quite-unit hand rotation into the pose every frame.
         let orientation = pose.orientation.normalize();
         let orientation = if self.panel_allows_rotation(id) {
@@ -3175,7 +3293,9 @@ impl DesktopPanel {
     }
 
     fn set_panel_size(&mut self, id: u64, width: f32, height: f32) {
-        if id == PANEL_ID {
+        if id == KEYBOARD_ID {
+            self.keyboard.set_width(width);
+        } else if id == PANEL_ID {
             self.width = width;
             self.height = height;
         } else if let Some(copy) = self.copies.iter_mut().find(|copy| copy.id == id) {
@@ -3192,11 +3312,7 @@ impl DesktopPanel {
         let pointed = [0usize, 1]
             .into_iter()
             .filter(|&hand| holding[hand])
-            .filter_map(|hand| {
-                self.aims[hand]
-                    .and_then(|aim| self.raycast(aim))
-                    .map(|hit| hit.panel)
-            })
+            .filter_map(|hand| self.aims[hand].and_then(|aim| self.grab_hit(aim)))
             .collect::<Vec<_>>();
         match (pointed.first(), pointed.get(1)) {
             (Some(first), Some(second)) if first == second => Some(*first),
@@ -3205,6 +3321,17 @@ impl DesktopPanel {
             (Some(only), None) => Some(*only),
             (None, _) if self.copies.is_empty() && !self.emptied => Some(PANEL_ID),
             _ => None,
+        }
+    }
+
+    /// What a squeeze with this aim takes: the keyboard when the ray meets it before any panel.
+    fn grab_hit(&self, aim: Pose) -> Option<u64> {
+        let panel = self.raycast(aim);
+        match self.keyboard.ray_hit(aim) {
+            Some(keyboard) if panel.as_ref().is_none_or(|panel| keyboard.t < panel.t) => {
+                Some(KEYBOARD_ID)
+            }
+            _ => panel.map(|hit| hit.panel),
         }
     }
 
@@ -3238,7 +3365,9 @@ impl DesktopPanel {
     /// Eases a held picture toward `target`. Unless it may roll, it faces the head, level, instead
     /// of copying the hand's angle, so a wrist twist does not tilt it.
     fn follow(&mut self, id: u64, target: Pose, dt: f32) {
-        let orientation = if self.panel_allows_rotation(id) {
+        let orientation = if id == KEYBOARD_ID {
+            desktop_keyboard::facing(self.head.position, target.position)
+        } else if self.panel_allows_rotation(id) {
             target.orientation
         } else {
             level_facing(self.head.position - target.position, target.orientation)
@@ -3288,7 +3417,11 @@ impl DesktopPanel {
         if current_width <= f32::EPSILON {
             return;
         }
-        let width = width.clamp(MIN_WIDTH_M, MAX_WIDTH_M);
+        let width = if id == KEYBOARD_ID {
+            width.clamp(desktop_keyboard::MIN_WIDTH_M, desktop_keyboard::MAX_WIDTH_M)
+        } else {
+            width.clamp(MIN_WIDTH_M, MAX_WIDTH_M)
+        };
         let aspect = current_height / current_width;
         self.set_panel_size(id, width, width * aspect);
     }
@@ -3981,7 +4114,10 @@ mod tests {
     fn a_click_on_the_open_menu_does_not_reach_the_desktop() {
         let mut panel = placed_panel();
         panel.toggle_menu();
-        let aim = aim_through(Vec3::new(0.0, 1.6, 0.0), panel.pose.position);
+        // The title, where no control is.
+        let (_, bh) = panel.button_size();
+        let top = panel.menu_height_rows() * bh * 0.5;
+        let aim = menu_aim(&panel, 0.0, top - bh * 0.65);
         assert!(
             panel
                 .poll_pointer([Some(aim), None], [true, false], [false, false])
@@ -5069,6 +5205,81 @@ mod tests {
             0.01,
         );
         panel
+    }
+
+    #[test]
+    fn the_menus_keyboard_checkbox_shows_the_keyboard_and_closes_the_menu() {
+        let mut panel = placed_panel();
+        panel.toggle_menu();
+        let y = panel.button_center_y(KEYBOARD_BUTTON);
+        click_menu_y(&mut panel, y);
+        assert!(panel.keyboard_view().is_some());
+        assert!(!panel.menu_open());
+    }
+
+    /// A controller low and in front, aimed up through the keyboard's center at the panel behind.
+    fn aim_through_keyboard(panel: &DesktopPanel) -> Pose {
+        aim_through(Vec3::new(0.0, 0.9, 0.1), panel.keyboard.pose().position)
+    }
+
+    #[test]
+    fn a_ray_on_the_keyboard_types_instead_of_clicking_the_panel_behind_it() {
+        let mut panel = placed_panel();
+        panel.toggle_keyboard();
+        let aim = aim_through_keyboard(&panel);
+        // The ray would reach the panel too: the keyboard is in front of it.
+        assert!(panel.raycast(aim).is_some());
+
+        let pressed = panel.poll_pointer([None, Some(aim)], [false, true], [false, false]);
+        assert!(pressed.is_empty());
+        assert!(panel.poll_cursor([None, Some(aim)]).is_none());
+        let events = panel.take_key_events();
+        assert_eq!(events.len(), 1);
+        assert!(events[0].down);
+        assert_eq!(panel.take_key_haptics(), vec![1]);
+
+        let released = panel.poll_pointer([None, Some(aim)], [false, false], [false, false]);
+        assert!(released.is_empty());
+        assert_eq!(
+            panel.take_key_events(),
+            vec![DesktopKey {
+                vk: events[0].vk,
+                down: false
+            }]
+        );
+    }
+
+    #[test]
+    fn a_squeezed_keyboard_follows_the_hand_leaned_back_toward_the_eyes() {
+        let mut panel = placed_panel();
+        let panel_pose = panel.pose;
+        panel.toggle_keyboard();
+        let start = panel.keyboard.pose();
+        let aim = aim_through_keyboard(&panel);
+        panel.set_aims([None, Some(aim)]);
+        let hand = Pose {
+            orientation: Quat::IDENTITY,
+            position: Vec3::new(0.0, 1.0, -0.2),
+        };
+        let squeeze = [false, true];
+        let sticks = [Vec2::ZERO, Vec2::ZERO];
+        let head = head_looking_forward();
+        panel.update(head, [None, Some(hand)], squeeze, sticks, 0.01);
+        // The hand moves and twists. The keyboard goes where the hand carries it, but keeps
+        // facing the eyes at its lean instead of taking the hand's angle.
+        let moved = Pose {
+            orientation: Quat::from_rotation_z(0.6) * Quat::from_rotation_x(0.4),
+            position: hand.position + Vec3::new(0.3, 0.1, 0.0),
+        };
+        for _ in 0..200 {
+            panel.update(head, [None, Some(moved)], squeeze, sticks, 0.02);
+        }
+        let pose = panel.keyboard.pose();
+        let expected = (moved * (hand.inverse() * start)).position;
+        assert!(pose.position.distance(expected) < 0.05, "{:?}", pose.position);
+        let facing = desktop_keyboard::facing(head.position, pose.position);
+        assert!(pose.orientation.angle_between(facing) < 1e-3);
+        assert_eq!(panel.pose.position, panel_pose.position);
     }
 
     #[test]

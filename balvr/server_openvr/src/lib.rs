@@ -733,7 +733,8 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                 | ServerCoreEvent::DesktopDetail(_)
                 | ServerCoreEvent::DesktopGaze(_)
                 | ServerCoreEvent::DesktopOpenVideo(_)
-                | ServerCoreEvent::DesktopPlayer(_) => {}
+                | ServerCoreEvent::DesktopPlayer(_)
+                | ServerCoreEvent::DesktopKey(_) => {}
             }
         }
 

@@ -426,6 +426,16 @@ impl GraphicsContext {
         };
     }
 
+    /// Makes this context current and flushes its GL commands. wgpu draws on this context; a
+    /// later read of the same texture has to follow them.
+    pub fn flush_gl(&self) {
+        self.make_current();
+        #[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
+        unsafe {
+            self.gl_context.flush();
+        }
+    }
+
     /// # Safety
     /// `buffer` must be a valid AHardwareBuffer.
     /// `texture` must be a valid GL texture.

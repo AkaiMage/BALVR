@@ -56,7 +56,8 @@ impl CaptureButton {
         }
     }
 
-    /// While the capture button is held, the right trigger toggles the hand flashlight.
+    /// While the capture button is held, the right trigger toggles the hand flashlight, or the
+    /// virtual keyboard in a desktop session.
     pub fn poll(&mut self, now: Instant, trigger_down: bool) -> Option<CaptureGesture> {
         let _ = now;
         if self.down_at.is_none() {

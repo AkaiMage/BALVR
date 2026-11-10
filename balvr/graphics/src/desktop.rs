@@ -785,6 +785,11 @@ pub struct PanelSurface {
     /// The texture has premultiplied alpha, as a `CrtTarget` does. Its transparent pixels are
     /// left out, so whatever is behind the panel shows there.
     pub cutout: bool,
+    /// Drawn after the other panels and blended over them where this surface is nearer, so a
+    /// partial-alpha texel (the keyboard's shadow) darkens a panel instead of replacing it.
+    /// `cutout` must be set: the shader writes straight alpha, which is what the blend uses.
+    /// Needs a stencil buffer; without one the surface is drawn like any other cutout.
+    pub blend_over: bool,
 }
 
 /// Draws panel rectangles into an eye swapchain with a depth buffer, so a diagonal cross shows
@@ -799,6 +804,9 @@ pub struct PanelGeometry {
     fbo: gl::Framebuffer,
     depth: gl::Renderbuffer,
     depth_size: Cell<UVec2>,
+    /// The depth buffer is `DEPTH24_STENCIL8`, so a `blend_over` surface can tell panel pixels
+    /// from empty ones.
+    depth_stencil: Cell<bool>,
     logged_incomplete: Cell<bool>,
     /// `GL_EXT_texture_filter_anisotropic` limit, or 1 when the extension is absent.
     anisotropy: f32,
@@ -1139,6 +1147,7 @@ impl PanelGeometry {
                 fbo,
                 depth,
                 depth_size: Cell::new(UVec2::ZERO),
+                depth_stencil: Cell::new(false),
                 logged_incomplete: Cell::new(false),
                 anisotropy,
             }
@@ -1168,13 +1177,16 @@ impl PanelGeometry {
         unsafe {
             if self.depth_size.get() != swapchain {
                 gl.bind_renderbuffer(gl::RENDERBUFFER, Some(self.depth));
+                // Stencil marks panel pixels so a blended surface can darken them and still
+                // write straight alpha where the eye buffer is empty.
                 gl.renderbuffer_storage(
                     gl::RENDERBUFFER,
-                    gl::DEPTH_COMPONENT24,
+                    gl::DEPTH24_STENCIL8,
                     swapchain.x as i32,
                     swapchain.y as i32,
                 );
                 self.depth_size.set(swapchain);
+                self.depth_stencil.set(true);
             }
             let color = gl::NativeTexture(NonZeroU32::new(color).unwrap());
             gl.bind_framebuffer(gl::FRAMEBUFFER, Some(self.fbo));
@@ -1185,28 +1197,35 @@ impl PanelGeometry {
                 Some(color),
                 0,
             );
-            gl.framebuffer_renderbuffer(
-                gl::FRAMEBUFFER,
-                gl::DEPTH_ATTACHMENT,
-                gl::RENDERBUFFER,
-                Some(self.depth),
-            );
-            let status = gl.check_framebuffer_status(gl::FRAMEBUFFER);
+            self.attach_depth(gl);
+            let mut status = gl.check_framebuffer_status(gl::FRAMEBUFFER);
+            if status != gl::FRAMEBUFFER_COMPLETE && self.depth_stencil.get() {
+                while gl.get_error() != gl::NO_ERROR {}
+                self.depth_stencil.set(false);
+                gl.bind_renderbuffer(gl::RENDERBUFFER, Some(self.depth));
+                gl.renderbuffer_storage(
+                    gl::RENDERBUFFER,
+                    gl::DEPTH_COMPONENT24,
+                    swapchain.x as i32,
+                    swapchain.y as i32,
+                );
+                self.attach_depth(gl);
+                status = gl.check_framebuffer_status(gl::FRAMEBUFFER);
+            }
             if status != gl::FRAMEBUFFER_COMPLETE {
+                while gl.get_error() != gl::NO_ERROR {}
+                self.depth_stencil.set(false);
+                gl.bind_renderbuffer(gl::RENDERBUFFER, Some(self.depth));
                 gl.renderbuffer_storage(
                     gl::RENDERBUFFER,
                     gl::DEPTH_COMPONENT16,
                     swapchain.x as i32,
                     swapchain.y as i32,
                 );
-                gl.framebuffer_renderbuffer(
-                    gl::FRAMEBUFFER,
-                    gl::DEPTH_ATTACHMENT,
-                    gl::RENDERBUFFER,
-                    Some(self.depth),
-                );
+                self.attach_depth(gl);
                 let retry = gl.check_framebuffer_status(gl::FRAMEBUFFER);
                 if retry != gl::FRAMEBUFFER_COMPLETE {
+                    while gl.get_error() != gl::NO_ERROR {}
                     if !self.logged_incomplete.replace(true) {
                         balvr_common::error!(
                             "Panel eye framebuffer incomplete: {status:#x} then {retry:#x}"
@@ -1220,26 +1239,67 @@ impl PanelGeometry {
             gl.disable(gl::SCISSOR_TEST);
             gl.disable(gl::BLEND);
             gl.disable(gl::CULL_FACE);
+            gl.disable(gl::STENCIL_TEST);
             gl.color_mask(true, true, true, true);
             gl.enable(gl::DEPTH_TEST);
             gl.depth_func(gl::LESS);
             gl.depth_mask(true);
             gl.clear_color(0.0, 0.0, 0.0, 0.0);
-            gl.clear(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT);
+            let mut clear = gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT;
+            if self.depth_stencil.get() {
+                gl.clear_stencil(0);
+                clear |= gl::STENCIL_BUFFER_BIT;
+            }
+            gl.clear(clear);
             if !panels.is_empty() {
                 self.draw_panels(eye, eye_index, sharpen_fovea(eye, gaze, viewport), panels);
             }
             if !pointers.is_empty() {
                 self.draw_pointers(eye, pointers);
             }
-            gl.invalidate_framebuffer(gl::FRAMEBUFFER, &[gl::DEPTH_ATTACHMENT]);
+            let depth_attachment = if self.depth_stencil.get() {
+                gl::DEPTH_STENCIL_ATTACHMENT
+            } else {
+                gl::DEPTH_ATTACHMENT
+            };
+            gl.invalidate_framebuffer(gl::FRAMEBUFFER, &[depth_attachment]);
             gl.bind_framebuffer(gl::FRAMEBUFFER, None);
             gl.disable(gl::DEPTH_TEST);
         }
     }
 
+    /// Binds the depth renderbuffer on the attachment its format uses.
+    unsafe fn attach_depth(&self, gl: &gl::Context) {
+        unsafe {
+            gl.framebuffer_renderbuffer(
+                gl::FRAMEBUFFER,
+                gl::DEPTH_ATTACHMENT,
+                gl::RENDERBUFFER,
+                None,
+            );
+            gl.framebuffer_renderbuffer(
+                gl::FRAMEBUFFER,
+                gl::DEPTH_STENCIL_ATTACHMENT,
+                gl::RENDERBUFFER,
+                None,
+            );
+            let attachment = if self.depth_stencil.get() {
+                gl::DEPTH_STENCIL_ATTACHMENT
+            } else {
+                gl::DEPTH_ATTACHMENT
+            };
+            gl.framebuffer_renderbuffer(
+                gl::FRAMEBUFFER,
+                attachment,
+                gl::RENDERBUFFER,
+                Some(self.depth),
+            );
+        }
+    }
+
     /// Draws into the bound framebuffer with depth testing and writing on, each panel's
-    /// `eye_index` picture.
+    /// `eye_index` picture. A `blend_over` surface is drawn after the others: where it is nearer
+    /// it blends, and stencil keeps that blend off the empty pixels, which take its straight color.
     unsafe fn draw_panels(
         &self,
         eye: &ViewParams,
@@ -1255,85 +1315,134 @@ impl PanelGeometry {
             // filter is ignored and the picture is a plain bilinear tap.
             gl.bind_sampler(0, None);
             gl.bind_sampler(1, None);
-            // Panels stay nearest first, so the program changes only where the build does.
-            let mut bound: Option<bool> = None;
-            for panel in panels {
-                let program = if panel.cutout { &self.cutout } else { &self.plain };
-                if bound != Some(panel.cutout) {
-                    gl.use_program(Some(program.program));
-                    gl.uniform_matrix_4_f32_slice(Some(&program.view_proj), false, &view_proj);
-                    gl.uniform_4_f32_slice(program.fovea.as_ref(), &fovea);
-                    bound = Some(panel.cutout);
-                }
-                let min = if panel.mipmapped {
-                    gl::LINEAR_MIPMAP_LINEAR
+            let mut bound = None;
+            let stencil = panels.iter().any(|panel| panel.blend_over) && self.depth_stencil.get();
+            if stencil {
+                gl.enable(gl::STENCIL_TEST);
+                gl.stencil_mask(0xFF);
+                gl.stencil_func(gl::ALWAYS, 1, 0xFF);
+                gl.stencil_op(gl::KEEP, gl::KEEP, gl::REPLACE);
+            }
+            for panel in panels.iter().filter(|panel| !panel.blend_over) {
+                self.draw_panel_quad(gl, &view_proj, &fovea, eye_index, panel, &mut bound);
+            }
+            if panels.iter().any(|panel| panel.blend_over) {
+                if stencil {
+                    // Empty pixels: straight color, so the compositor does not darken it again.
+                    gl.stencil_mask(0x00);
+                    gl.stencil_op(gl::KEEP, gl::KEEP, gl::KEEP);
+                    gl.stencil_func(gl::EQUAL, 0, 0xFF);
+                    for panel in panels.iter().filter(|panel| panel.blend_over) {
+                        self.draw_panel_quad(gl, &view_proj, &fovea, eye_index, panel, &mut bound);
+                    }
+                    // Panel pixels: darken what is already there, and keep its alpha.
+                    gl.enable(gl::BLEND);
+                    gl.blend_func_separate(
+                        gl::SRC_ALPHA,
+                        gl::ONE_MINUS_SRC_ALPHA,
+                        gl::ZERO,
+                        gl::ONE,
+                    );
+                    gl.stencil_func(gl::EQUAL, 1, 0xFF);
+                    for panel in panels.iter().filter(|panel| panel.blend_over) {
+                        self.draw_panel_quad(gl, &view_proj, &fovea, eye_index, panel, &mut bound);
+                    }
+                    gl.disable(gl::BLEND);
+                    gl.disable(gl::STENCIL_TEST);
                 } else {
-                    gl::LINEAR
-                };
-                // A faded panel's previous picture goes to unit 1, filtered like the current
-                // one, so the fade never changes how sharp it looks. Unit 0 is bound last; a
-                // panel that does not fade binds only that one.
-                let blended = panel.blend < 1.0;
-                let units = [
-                    (gl::TEXTURE1, panel.previous[eye_index]),
-                    (gl::TEXTURE0, panel.texture[eye_index]),
-                ];
-                for &(unit, texture) in &units[usize::from(!blended)..] {
-                    let texture = gl::NativeTexture(NonZeroU32::new(texture).unwrap());
-                    gl.active_texture(unit);
-                    gl.bind_texture(gl::TEXTURE_2D, Some(texture));
-                    gl.tex_parameter_i32(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, min as i32);
-                    gl.tex_parameter_i32(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, gl::LINEAR as i32);
-                    gl.tex_parameter_i32(
-                        gl::TEXTURE_2D,
-                        gl::TEXTURE_WRAP_S,
-                        gl::CLAMP_TO_EDGE as i32,
-                    );
-                    gl.tex_parameter_i32(
-                        gl::TEXTURE_2D,
-                        gl::TEXTURE_WRAP_T,
-                        gl::CLAMP_TO_EDGE as i32,
-                    );
-                    if self.anisotropy > 1.0 {
-                        gl.tex_parameter_f32(
-                            gl::TEXTURE_2D,
-                            GL_TEXTURE_MAX_ANISOTROPY_EXT,
-                            self.anisotropy,
-                        );
+                    for panel in panels.iter().filter(|panel| panel.blend_over) {
+                        self.draw_panel_quad(gl, &view_proj, &fovea, eye_index, panel, &mut bound);
                     }
                 }
-                gl.uniform_1_f32(Some(&program.blend), if blended { panel.blend } else { 1.0 });
-                let (center, right, up) = (panel.center, panel.right, panel.up);
-                gl.uniform_3_f32(Some(&program.center), center.x, center.y, center.z);
-                gl.uniform_3_f32(Some(&program.right_edge), right.x, right.y, right.z);
-                gl.uniform_3_f32(Some(&program.up_edge), up.x, up.y, up.z);
-                let [u0, v0, u1, v1] = panel.uv[eye_index];
-                gl.uniform_4_f32(Some(&program.uv_rect), u0, v0, u1, v1);
-                // A panel showing both eyes the same picture samples as it always did. The eyes
-                // of a 3D one each stay in their own view, in GL coordinates, where the picture's
-                // top row is at v = 1. The shader insets it by half a texel.
-                let [min_u, min_v, max_u, max_v] =
-                    if panel.texture[0] == panel.texture[1] && panel.uv[0] == panel.uv[1] {
-                        [-1.0, -1.0, 2.0, 2.0]
-                    } else {
-                        [u0.min(u1), 1.0 - v0.max(v1), u0.max(u1), 1.0 - v0.min(v1)]
-                    };
-                gl.uniform_4_f32(Some(&program.uv_clamp), min_u, min_v, max_u, max_v);
-                let color = &panel.color;
-                gl.uniform_4_f32(
-                    Some(&program.tone),
-                    color.brightness,
-                    color.contrast,
-                    color.saturation,
-                    color.gamma,
-                );
-                gl.uniform_1_f32(program.sharpening.as_ref(), color.sharpening);
-                gl.draw_arrays(gl::TRIANGLES, 0, 6);
             }
             gl.active_texture(gl::TEXTURE1);
             gl.bind_texture(gl::TEXTURE_2D, None);
             gl.active_texture(gl::TEXTURE0);
             gl.bind_texture(gl::TEXTURE_2D, None);
+        }
+    }
+
+    unsafe fn draw_panel_quad(
+        &self,
+        gl: &gl::Context,
+        view_proj: &[f32],
+        fovea: &[f32],
+        eye_index: usize,
+        panel: &PanelSurface,
+        bound: &mut Option<bool>,
+    ) {
+        unsafe {
+            let program = if panel.cutout { &self.cutout } else { &self.plain };
+            if *bound != Some(panel.cutout) {
+                gl.use_program(Some(program.program));
+                gl.uniform_matrix_4_f32_slice(Some(&program.view_proj), false, view_proj);
+                gl.uniform_4_f32_slice(program.fovea.as_ref(), fovea);
+                *bound = Some(panel.cutout);
+            }
+            let min = if panel.mipmapped {
+                gl::LINEAR_MIPMAP_LINEAR
+            } else {
+                gl::LINEAR
+            };
+            // A faded panel's previous picture goes to unit 1, filtered like the current
+            // one, so the fade never changes how sharp it looks. Unit 0 is bound last; a
+            // panel that does not fade binds only that one.
+            let blended = panel.blend < 1.0;
+            let units = [
+                (gl::TEXTURE1, panel.previous[eye_index]),
+                (gl::TEXTURE0, panel.texture[eye_index]),
+            ];
+            for &(unit, texture) in &units[usize::from(!blended)..] {
+                let texture = gl::NativeTexture(NonZeroU32::new(texture).unwrap());
+                gl.active_texture(unit);
+                gl.bind_texture(gl::TEXTURE_2D, Some(texture));
+                gl.tex_parameter_i32(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, min as i32);
+                gl.tex_parameter_i32(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, gl::LINEAR as i32);
+                gl.tex_parameter_i32(
+                    gl::TEXTURE_2D,
+                    gl::TEXTURE_WRAP_S,
+                    gl::CLAMP_TO_EDGE as i32,
+                );
+                gl.tex_parameter_i32(
+                    gl::TEXTURE_2D,
+                    gl::TEXTURE_WRAP_T,
+                    gl::CLAMP_TO_EDGE as i32,
+                );
+                if self.anisotropy > 1.0 {
+                    gl.tex_parameter_f32(
+                        gl::TEXTURE_2D,
+                        GL_TEXTURE_MAX_ANISOTROPY_EXT,
+                        self.anisotropy,
+                    );
+                }
+            }
+            gl.uniform_1_f32(Some(&program.blend), if blended { panel.blend } else { 1.0 });
+            let (center, right, up) = (panel.center, panel.right, panel.up);
+            gl.uniform_3_f32(Some(&program.center), center.x, center.y, center.z);
+            gl.uniform_3_f32(Some(&program.right_edge), right.x, right.y, right.z);
+            gl.uniform_3_f32(Some(&program.up_edge), up.x, up.y, up.z);
+            let [u0, v0, u1, v1] = panel.uv[eye_index];
+            gl.uniform_4_f32(Some(&program.uv_rect), u0, v0, u1, v1);
+            // A panel showing both eyes the same picture samples as it always did. The eyes
+            // of a 3D one each stay in their own view, in GL coordinates, where the picture's
+            // top row is at v = 1. The shader insets it by half a texel.
+            let [min_u, min_v, max_u, max_v] =
+                if panel.texture[0] == panel.texture[1] && panel.uv[0] == panel.uv[1] {
+                    [-1.0, -1.0, 2.0, 2.0]
+                } else {
+                    [u0.min(u1), 1.0 - v0.max(v1), u0.max(u1), 1.0 - v0.min(v1)]
+                };
+            gl.uniform_4_f32(Some(&program.uv_clamp), min_u, min_v, max_u, max_v);
+            let color = &panel.color;
+            gl.uniform_4_f32(
+                Some(&program.tone),
+                color.brightness,
+                color.contrast,
+                color.saturation,
+                color.gamma,
+            );
+            gl.uniform_1_f32(program.sharpening.as_ref(), color.sharpening);
+            gl.draw_arrays(gl::TRIANGLES, 0, 6);
         }
     }
 
@@ -1399,8 +1508,9 @@ pub struct DesktopOverlayView {
 
 /// Draws controller rays into a transparent projection layer while the menu is open (otherwise
 /// `PanelGeometry` draws them into the panel layer), and the panel menu into its own swapchain.
-/// The swapchains get straight alpha: Pico composites a premultiplied layer as if it were
-/// straight.
+/// The virtual keyboard is drawn premultiplied into a texture the panel pass samples, so it
+/// shares the panels' depth. Quad-layer swapchains get straight alpha: Pico composites a
+/// premultiplied layer as if it were straight.
 pub struct DesktopOverlayRenderer {
     context: Rc<GraphicsContext>,
     format: TextureFormat,
@@ -1414,16 +1524,36 @@ pub struct DesktopOverlayRenderer {
     menu_pipeline: RenderPipeline,
     label_pipeline: RenderPipeline,
     label_layout: BindGroupLayout,
+    /// Indexed by `OverlaySurface`.
+    surfaces: [SurfaceState; 2],
+}
+
+/// A flat overlay drawn from `MenuQuad`s. `Menu` is a quad layer; `Keyboard` is a texture the
+/// panel pass draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlaySurface {
+    /// A panel's menu, or a video's control bar.
+    Menu = 0,
+    Keyboard = 1,
+}
+
+/// One surface's text and the images it is drawn into.
+struct SurfaceState {
+    style: LabelStyle,
+    /// Drawn premultiplied straight into its target, for the panel pass's cutout program,
+    /// instead of resolved to straight alpha for a quad layer.
+    premultiplied: bool,
     label_bind_group: RefCell<BindGroup>,
     label_lines: RefCell<Vec<String>>,
-    /// Menu texture views, recreated when the panel's pixel size changes.
-    menu_views: RefCell<Option<MenuViews>>,
+    /// Texture views, recreated when the surface's pixel size changes.
+    views: RefCell<Option<MenuViews>>,
 }
 
 struct MenuViews {
     targets: Vec<TextureView>,
-    paint_view: TextureView,
-    bind_group: BindGroup,
+    /// The premultiplied texture drawn first and its resolve bind group, for a straight-alpha
+    /// target. `None` for a surface drawn premultiplied straight into its target.
+    paint: Option<(TextureView, BindGroup)>,
 }
 
 impl DesktopOverlayRenderer {
@@ -1466,8 +1596,22 @@ impl DesktopOverlayRenderer {
         });
 
         let label_layout = label_layout(device);
-        let label_lines = vec!["Duplicate Panel".to_owned()];
-        let label_bind_group = label_bind_group(device, &context.queue, &label_layout, &label_lines);
+        let surfaces = [(MENU_LABELS, false), (KEY_LABELS, true)].map(|(style, premultiplied)| {
+            let lines = vec![" ".to_owned()];
+            SurfaceState {
+                style,
+                premultiplied,
+                label_bind_group: RefCell::new(label_bind_group(
+                    device,
+                    &context.queue,
+                    &label_layout,
+                    &lines,
+                    style,
+                )),
+                label_lines: RefCell::new(lines),
+                views: RefCell::new(None),
+            }
+        });
 
         let pointer_pipeline = pointer_pipeline(device, target_format);
         let menu_pipeline = menu_pipeline(device, target_format);
@@ -1484,73 +1628,83 @@ impl DesktopOverlayRenderer {
             menu_pipeline,
             label_pipeline,
             label_layout,
-            label_bind_group: RefCell::new(label_bind_group),
-            label_lines: RefCell::new(label_lines),
-            menu_views: RefCell::new(None),
+            surfaces,
         }
     }
 
-    /// Replace the menu text. Each line is one row, top to bottom, matching `MenuQuad::label_span`.
-    pub fn set_menu_labels(&self, lines: &[String]) {
-        if lines.is_empty() || *self.label_lines.borrow() == lines {
+    /// Replace `surface`'s text. Each line is one row, top to bottom, matching
+    /// `MenuQuad::label_span`.
+    pub fn set_labels(&self, surface: OverlaySurface, lines: &[String]) {
+        let state = &self.surfaces[surface as usize];
+        if lines.is_empty() || *state.label_lines.borrow() == lines {
             return;
         }
-        *self.label_bind_group.borrow_mut() = label_bind_group(
+        *state.label_bind_group.borrow_mut() = label_bind_group(
             &self.context.device,
             &self.context.queue,
             &self.label_layout,
             lines,
+            state.style,
         );
-        *self.label_lines.borrow_mut() = lines.to_vec();
+        *state.label_lines.borrow_mut() = lines.to_vec();
     }
 
-    /// Points menu rendering at `gl_textures`, each `resolution` pixels.
-    pub fn set_menu_swapchain(&self, gl_textures: &[u32], resolution: UVec2) {
+    /// Points `surface`'s rendering at `gl_textures`, each `resolution` pixels: a quad layer's
+    /// swapchain images, or for the keyboard the one texture the panel pass reads.
+    pub fn set_targets(&self, surface: OverlaySurface, gl_textures: &[u32], resolution: UVec2) {
         if resolution.x == 0 || resolution.y == 0 || gl_textures.is_empty() {
             return;
         }
         let device = &self.context.device;
+        let state = &self.surfaces[surface as usize];
         let targets = super::create_gl_swapchain(device, gl_textures, resolution, self.format);
-        let paint = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("desktop menu"),
-            size: wgpu::Extent3d {
-                width: resolution.x,
-                height: resolution.y,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: self.format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
+        let paint = (!state.premultiplied).then(|| {
+            let paint = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("desktop menu"),
+                size: wgpu::Extent3d {
+                    width: resolution.x,
+                    height: resolution.y,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let paint_view = paint.create_view(&Default::default());
+            let bind_group = device.create_bind_group(&BindGroupDescriptor {
+                label: Some("desktop menu resolve"),
+                layout: &self.resolve_layout,
+                entries: &[BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::TextureView(&paint_view),
+                }],
+            });
+            (paint_view, bind_group)
         });
-        let paint_view = paint.create_view(&Default::default());
-        let bind_group = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("desktop menu resolve"),
-            layout: &self.resolve_layout,
-            entries: &[BindGroupEntry {
-                binding: 0,
-                resource: BindingResource::TextureView(&paint_view),
-            }],
-        });
-        *self.menu_views.borrow_mut() = Some(MenuViews {
-            targets,
-            paint_view,
-            bind_group,
-        });
+        *state.views.borrow_mut() = Some(MenuViews { targets, paint });
     }
 
-    /// Draws `menu` so `view` fills swapchain image `image_index`.
-    pub fn render_menu(&self, image_index: u32, view: &ViewParams, menu: &[MenuQuad]) {
-        let framed = self.menu_views.borrow();
+    /// Draws `quads` on `surface` so `view` fills target image `image_index`.
+    pub fn render_surface(
+        &self,
+        surface: OverlaySurface,
+        image_index: u32,
+        view: &ViewParams,
+        quads: &[MenuQuad],
+    ) {
+        let state = &self.surfaces[surface as usize];
+        let framed = state.views.borrow();
         let Some(framed) = framed.as_ref() else {
             return;
         };
         let Some(target) = framed.targets.get(image_index as usize) else {
             return;
         };
-        if menu.is_empty() {
+        if quads.is_empty() {
             return;
         }
 
@@ -1562,7 +1716,7 @@ impl DesktopOverlayRenderer {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 label: Some("desktop menu"),
                 color_attachments: &[Some(RenderPassColorAttachment {
-                    view: &framed.paint_view,
+                    view: framed.paint.as_ref().map_or(target, |(paint, _)| paint),
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: LoadOp::Clear(Color::TRANSPARENT),
@@ -1571,8 +1725,8 @@ impl DesktopOverlayRenderer {
                 })],
                 ..Default::default()
             });
-            let label_bind_group = self.label_bind_group.borrow();
-            for quad in menu {
+            let label_bind_group = state.label_bind_group.borrow();
+            for quad in quads {
                 if quad.label {
                     pass.set_pipeline(&self.label_pipeline);
                     pass.set_bind_group(0, &*label_bind_group, &[]);
@@ -1582,7 +1736,7 @@ impl DesktopOverlayRenderer {
                 draw_menu(&mut pass, view, quad);
             }
         }
-        {
+        if let Some((_, resolve)) = &framed.paint {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 label: Some("desktop menu resolve"),
                 color_attachments: &[Some(RenderPassColorAttachment {
@@ -1596,7 +1750,7 @@ impl DesktopOverlayRenderer {
                 ..Default::default()
             });
             pass.set_pipeline(&self.resolve_pipeline);
-            pass.set_bind_group(0, &framed.bind_group, &[]);
+            pass.set_bind_group(0, resolve, &[]);
             pass.draw(0..3, 0..1);
         }
         self.context.queue.submit(iter::once(encoder.finish()));
@@ -1629,7 +1783,9 @@ impl DesktopOverlayRenderer {
                     ..Default::default()
                 });
                 if !menu.is_empty() {
-                    let label_bind_group = self.label_bind_group.borrow();
+                    let label_bind_group = self.surfaces[OverlaySurface::Menu as usize]
+                        .label_bind_group
+                        .borrow();
                     for quad in menu {
                         if quad.label {
                             pass.set_pipeline(&self.label_pipeline);
@@ -1669,22 +1825,57 @@ impl DesktopOverlayRenderer {
     }
 }
 
-const LABEL_WIDTH: u32 = 640;
-const LABEL_ROW_HEIGHT: u32 = 80;
-const LABEL_FONT_PX: f32 = 28.0;
-const LABEL_INSET: f32 = 24.0;
+/// The shape of a surface's text atlas: one row per line.
+#[derive(Clone, Copy, Debug)]
+struct LabelStyle {
+    width: u32,
+    row_height: u32,
+    font_px: f32,
+    inset: f32,
+    /// Centered in the row, rather than starting at the inset.
+    centered: bool,
+}
 
-fn menu_label_atlas(lines: &[String]) -> (Vec<u8>, u32, u32) {
+const MENU_LABELS: LabelStyle = LabelStyle {
+    width: 640,
+    row_height: 80,
+    font_px: 28.0,
+    inset: 24.0,
+    centered: false,
+};
+const KEY_LABELS: LabelStyle = LabelStyle {
+    width: 256,
+    row_height: 64,
+    font_px: 34.0,
+    inset: 8.0,
+    centered: true,
+};
+/// Width over height of one line of the keyboard's legends. A legend quad with this aspect shows
+/// its text undistorted, centered on the quad.
+pub const KEY_LABEL_ASPECT: f32 = KEY_LABELS.width as f32 / KEY_LABELS.row_height as f32;
+
+fn label_atlas(lines: &[String], style: LabelStyle) -> (Vec<u8>, u32, u32) {
     use glyph_brush_layout::ab_glyph::{Font, FontRef, Glyph, ScaleFont, point};
 
-    let width = LABEL_WIDTH;
-    let height = LABEL_ROW_HEIGHT * lines.len().max(1) as u32;
+    let width = style.width;
+    let height = style.row_height * lines.len().max(1) as u32;
     let font =
         FontRef::try_from_slice(include_bytes!("../resources/Ubuntu-Medium.ttf")).unwrap();
     let mut buffer = vec![0u8; (width * height * 4) as usize];
-    let scaled = font.as_scaled(LABEL_FONT_PX);
-    let available_width = width as f32 - LABEL_INSET * 2.0;
+    let scaled = font.as_scaled(style.font_px);
+    let available_width = width as f32 - style.inset * 2.0;
     let ellipsis = scaled.glyph_id('…');
+    let text_width = |text: &str| {
+        let mut advance = 0.0;
+        let mut previous = None;
+        for ch in text.chars() {
+            let id = scaled.glyph_id(ch);
+            advance += previous.map_or(0.0, |prev| scaled.kern(prev, id));
+            advance += scaled.h_advance(id);
+            previous = Some(id);
+        }
+        advance
+    };
     for (index, line) in lines.iter().enumerate() {
         // Menu labels are single-line, including titles supplied by desktop applications.
         let mut text: String = line
@@ -1710,19 +1901,23 @@ fn menu_label_atlas(lines: &[String]) -> (Vec<u8>, u32, u32) {
             text.push('…');
         }
 
-        let row_top = index as u32 * LABEL_ROW_HEIGHT;
-        let row_bottom = row_top + LABEL_ROW_HEIGHT;
+        let row_top = index as u32 * style.row_height;
+        let row_bottom = row_top + style.row_height;
         let baseline = row_top as f32
-            + (LABEL_ROW_HEIGHT as f32 - scaled.height()) * 0.5
+            + (style.row_height as f32 - scaled.height()) * 0.5
             + scaled.ascent();
-        let mut x = LABEL_INSET;
+        let mut x = if style.centered {
+            (width as f32 - text_width(&text)) * 0.5
+        } else {
+            style.inset
+        };
         let mut previous = None;
         for ch in text.chars() {
             let id = scaled.glyph_id(ch);
             x += previous.map_or(0.0, |prev| scaled.kern(prev, id));
             let glyph = Glyph {
                 id,
-                scale: LABEL_FONT_PX.into(),
+                scale: style.font_px.into(),
                 position: point(x, baseline),
             };
             x += scaled.h_advance(id);
@@ -1734,8 +1929,8 @@ fn menu_label_atlas(lines: &[String]) -> (Vec<u8>, u32, u32) {
             outlined.draw(|x, y, alpha| {
                 let x = x as i32 + bounds.min.x as i32;
                 let y = y as i32 + bounds.min.y as i32;
-                if x < LABEL_INSET as i32
-                    || x >= width as i32 - LABEL_INSET as i32
+                if x < style.inset as i32
+                    || x >= width as i32 - style.inset as i32
                     || y < row_top as i32
                     || y >= row_bottom as i32
                 {
@@ -1783,8 +1978,9 @@ fn label_bind_group(
     queue: &Queue,
     layout: &BindGroupLayout,
     lines: &[String],
+    style: LabelStyle,
 ) -> BindGroup {
-    let (pixels, width, height) = menu_label_atlas(lines);
+    let (pixels, width, height) = label_atlas(lines, style);
     let size = wgpu::Extent3d {
         width,
         height,
@@ -2067,7 +2263,10 @@ mod tests {
         let _menu = menu_pipeline(&device, format);
         let layout = label_layout(&device);
         let _label = label_pipeline(&device, &layout, format);
-        let _labels = label_bind_group(&device, &queue, &layout, &["Duplicate Panel".to_owned()]);
+        for style in [MENU_LABELS, KEY_LABELS] {
+            let _labels =
+                label_bind_group(&device, &queue, &layout, &["Duplicate Panel".to_owned()], style);
+        }
         let _resolve = resolve_pipeline(&device, format);
     }
 
@@ -2165,6 +2364,7 @@ mod tests {
             mipmapped: false,
             color: PanelColor::default(),
             cutout: false,
+            blend_over: false,
         };
         let frame = panel_layer_frame(&eye, &[panel], UVec2::new(2560, 2560)).unwrap();
         assert!(frame.view.fov.right < 0.5, "{}", frame.view.fov.right);
@@ -2203,6 +2403,7 @@ mod tests {
             mipmapped: false,
             color: PanelColor::default(),
             cutout: false,
+            blend_over: false,
         };
         let frame = panel_layer_frame(&eye, &[panel], UVec2::new(2560, 2560)).unwrap();
         assert!(

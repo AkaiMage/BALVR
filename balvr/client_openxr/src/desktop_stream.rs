@@ -1,11 +1,14 @@
 //! A desktop session: panels drawn as geometry into the eye view, so a cross shows the nearer
-//! surface, and a transparent projection layer on top with the panel menus and controller rays.
+//! surface, and a transparent projection layer on top with the panel menu and controller rays.
+//! The virtual keyboard is one of those surfaces, so a panel in front of it covers it and one
+//! behind it does not.
 //!
 //! The eye view is the same pose and field the ray overlay uses. A tighter frustum is an opaque
 //! card on Pico, which hides passthrough. Empty pixels stay alpha 0.
 
 use crate::{
-    desktop_panel::{DesktopPanel, MenuFrame, PanelPicture},
+    desktop_keyboard,
+    desktop_panel::{DesktopPanel, KeyboardView, MenuFrame, PanelPicture},
     graphics::{self, ProjectionLayerAlphaConfig, ProjectionLayerBuilder},
     interaction::{self, InteractionContext, InteractionSourcesConfig},
 };
@@ -24,7 +27,7 @@ use balvr_common::{
 use balvr_graphics::{
     CrtBaker, CrtEffect, CrtTarget, DesktopOverlayRenderer, DesktopOverlayView,
     DesktopPictureBlitter, DesktopPictureTarget, FoveatedFrame, GpuPassTimer, GraphicsContext,
-    MenuQuad, PanelColor, PanelEffect, PanelGeometry, PanelSurface, PointerRay,
+    MenuQuad, OverlaySurface, PanelColor, PanelEffect, PanelGeometry, PanelSurface, PointerRay,
     view_params_for_panel,
 };
 use balvr_packets::{
@@ -355,6 +358,9 @@ const MENU_MAX_EDGE: u32 = 4096;
 const MENU_MIN_EDGE: u32 = 64;
 /// Keeps the menu quad in front of the picture it covers.
 const MENU_LAYER_OFFSET_M: f32 = 0.02;
+/// The tick in the controller when a key of the virtual keyboard goes down.
+const KEY_CLICK: Duration = Duration::from_millis(12);
+const KEY_CLICK_AMPLITUDE: f32 = 0.35;
 /// The looked-at source is sent again this often while it stays the same.
 const LOOK_RESEND: Duration = Duration::from_secs(1);
 /// How long the eyes rest near a new point before it is sent as where they rest, so the path of a
@@ -484,6 +490,13 @@ struct MenuLayer {
     /// What the last released image shows. The quad layer keeps showing that image, so an
     /// unchanged menu is not drawn again.
     painted: Option<(Vec<MenuQuad>, Vec<String>)>,
+}
+
+/// The keyboard's picture. Moving or resizing it does not redraw: the quads are in canvas meters.
+struct KeyboardPicture {
+    target: DesktopPictureTarget,
+    size: UVec2,
+    painted: Option<Vec<MenuQuad>>,
 }
 
 /// A swapchain whose GL textures are deleted in the app's context. Destroying a swapchain deletes
@@ -617,7 +630,10 @@ pub struct DesktopStreamContext {
     /// GPU time of the picture copies and the panel eye passes, logged every few seconds.
     gpu_timer: GpuPassTimer,
     panel: Arc<Mutex<DesktopPanel>>,
-    menu_layer: Option<MenuLayer>,
+    /// The menu's quad layer, then an unused slot. Indexed by `OverlaySurface`. The keyboard is
+    /// not a layer: it is drawn into the panel pass.
+    layers: [Option<MenuLayer>; 2],
+    keyboard_picture: Option<KeyboardPicture>,
     input_thread: Option<JoinHandle<()>>,
     input_thread_running: Arc<RelaxedAtomic>,
     /// The refresh rate the input thread paces itself by, as `f32` bits.
@@ -724,6 +740,8 @@ impl DesktopStreamContext {
             ],
             format,
         );
+        // The keyboard's legends never change.
+        overlay.set_labels(OverlaySurface::Keyboard, &desktop_keyboard::labels());
 
         if picture.antialiasing {
             info!("Desktop antialiasing: mipmapped panels");
@@ -817,7 +835,8 @@ impl DesktopStreamContext {
             panel_geometry,
             gpu_timer,
             panel: Arc::new(Mutex::new(DesktopPanel::new(16.0 / 9.0))),
-            menu_layer: None,
+            layers: [None, None],
+            keyboard_picture: None,
             input_thread: None,
             input_thread_running: Arc::new(RelaxedAtomic::new(false)),
             refresh_rate: Arc::new(AtomicU32::new(negotiated.refresh_rate_hint.to_bits())),
@@ -831,6 +850,11 @@ impl DesktopStreamContext {
     /// The capture-button tap opens or closes the menu of the panel being looked at.
     pub fn on_capture_tap(&self) {
         self.panel.lock().toggle_menu();
+    }
+
+    /// Capture button held with the right trigger: shows or hides the virtual keyboard.
+    pub fn on_capture_trigger(&self) {
+        self.panel.lock().toggle_keyboard();
     }
 
     pub fn update_reference_space(&mut self) {
@@ -1109,7 +1133,7 @@ impl DesktopStreamContext {
         } else {
             vec![crate::default_view(), crate::default_view()]
         };
-        let (looked, pictures, menu, pointers, labels, menu_frame, gaze) = {
+        let (looked, pictures, menu, pointers, labels, menu_frame, gaze, keyboard) = {
             let mut panel = self.panel.lock();
             if flags.contains(xr::ViewStateFlags::ORIENTATION_VALID) {
                 // Both eyes' fields together, about the head.
@@ -1129,6 +1153,7 @@ impl DesktopStreamContext {
                 panel.menu_labels(),
                 panel.menu_frame(),
                 panel.gaze_target(),
+                panel.keyboard_view(),
             )
         };
 
@@ -1245,19 +1270,22 @@ impl DesktopStreamContext {
             }
             self.blend_report = (Instant::now(), blending);
         }
-        self.overlay.set_menu_labels(&labels);
+        self.overlay.set_labels(OverlaySurface::Menu, &labels);
         let menu_placement = if menu.is_empty() {
             None
         } else {
             menu_frame.and_then(|frame| self.paint_menu(&menu, &labels, &frame))
         };
+        let keyboard_surface = keyboard
+            .as_ref()
+            .and_then(|keyboard| self.paint_keyboard(keyboard));
         // The rays go into the panel layer, which saves the compositor a full-view layer, unless
-        // the menu or a video's control bar is shown: its quad layer sits above the panels, and
-        // the rays must reach it.
-        let panel_pointers: &[PointerRay] = if menu_placement.is_none() {
-            &pointers
-        } else {
+        // the menu or a video's control bar is shown: that quad layer sits above the panels, and
+        // the rays must reach it. The keyboard is a panel surface, so those rays already cover it.
+        let panel_pointers: &[PointerRay] = if menu_placement.is_some() {
             &[]
+        } else {
+            &pointers
         };
 
         let overlay = if pointers.is_empty() || menu_placement.is_none() {
@@ -1307,6 +1335,9 @@ impl DesktopStreamContext {
                 panel_surface(picture, stream, crt, now)
             })
             .collect::<Vec<_>>();
+        if let Some(keyboard_surface) = keyboard_surface {
+            surfaces.push(keyboard_surface);
+        }
         // Nearest first, so a panel behind one already drawn fails the depth test before its
         // fragment shader runs. Copies stack in front of their original and come later in the
         // list; drawn in list order, every layer of the stack was shaded and sharpened. Cutout
@@ -1352,11 +1383,11 @@ impl DesktopStreamContext {
                 None,
             ))
         };
-        let quads = if let Some(placement) = menu_placement {
-            vec![self.menu_quad(&placement)]
-        } else {
-            Vec::new()
-        };
+        let mut quads = Vec::new();
+        if let Some(placement) = menu_placement {
+            quads.push(self.layer_quad(OverlaySurface::Menu, &placement));
+        }
+
 
         let overlay = overlay.map(|()| {
             let rect = xr::Rect2Di {
@@ -1574,41 +1605,10 @@ impl DesktopStreamContext {
         frame: &MenuFrame,
     ) -> Option<MenuPlacement> {
         let size = menu_texture_size(frame.width_m, frame.height_m, frame.button_height_m);
-        if let Err(error) = self.ensure_menu_layer(size) {
-            error!("Desktop menu layer failed: {error}");
-            return None;
-        }
         // The quads are in the room, placed from the same frame, so a moved or resized menu
         // differs in them too.
-        let unchanged = self.menu_layer.as_ref()?.painted.as_ref().is_some_and(
-            |(quads, painted_labels)| quads.as_slice() == menu && painted_labels == labels,
-        );
-        if !unchanged {
-            let index = {
-                let layer = self.menu_layer.as_mut()?;
-                layer.painted = None;
-                match graphics::acquire_swapchain_image(&mut layer.swapchain) {
-                    Ok(index) => index,
-                    Err(error) => {
-                        error!("Desktop menu swapchain acquire failed: {error:?}");
-                        return None;
-                    }
-                }
-            };
-            self.gpu_timer.begin(TIMED_MENU_PASS);
-            self.overlay.render_menu(
-                index,
-                &view_params_for_panel(frame.pose, frame.width_m, frame.height_m),
-                menu,
-            );
-            self.gpu_timer.end(TIMED_MENU_PASS);
-            let layer = self.menu_layer.as_mut()?;
-            if let Err(error) = layer.swapchain.release_image() {
-                error!("Desktop menu swapchain release failed: {error:?}");
-                return None;
-            }
-            layer.painted = Some((menu.to_vec(), labels.to_vec()));
-        }
+        let view = view_params_for_panel(frame.pose, frame.width_m, frame.height_m);
+        self.paint_layer(OverlaySurface::Menu, size, &view, menu, labels)?;
         Some(MenuPlacement {
             pose: Pose {
                 orientation: frame.pose.orientation,
@@ -1620,9 +1620,110 @@ impl DesktopStreamContext {
         })
     }
 
-    fn ensure_menu_layer(&mut self, size: UVec2) -> Result<()> {
+    /// The keyboard's quads are in its own frame, so moving or resizing it paints nothing.
+    /// `None` when the picture cannot be drawn.
+    fn paint_keyboard(&mut self, keyboard: &KeyboardView) -> Option<PanelSurface> {
+        let (texture_w, texture_h) = desktop_keyboard::texture_size();
+        let size = UVec2::new(texture_w, texture_h);
         if self
-            .menu_layer
+            .keyboard_picture
+            .as_ref()
+            .is_none_or(|picture| picture.size != size)
+        {
+            // One level. wgpu imports the texture as a single mip, and a chain it did not
+            // allocate samples black.
+            let target =
+                DesktopPictureTarget::new(Rc::clone(&self.gfx_context), size, self.format, 1);
+            self.overlay
+                .set_targets(OverlaySurface::Keyboard, &[target.gl_texture()], size);
+            info!("Desktop keyboard is {texture_w}x{texture_h}");
+            self.keyboard_picture = Some(KeyboardPicture {
+                target,
+                size,
+                painted: None,
+            });
+        }
+        let unchanged = self
+            .keyboard_picture
+            .as_ref()
+            .is_some_and(|picture| picture.painted.as_ref() == Some(&keyboard.quads));
+        if !unchanged {
+            let (canvas_w, canvas_h) = desktop_keyboard::canvas_size();
+            let view = view_params_for_panel(Pose::IDENTITY, canvas_w, canvas_h);
+            self.gpu_timer.begin(TIMED_MENU_PASS);
+            self.overlay
+                .render_surface(OverlaySurface::Keyboard, 0, &view, &keyboard.quads);
+            self.gpu_timer.end(TIMED_MENU_PASS);
+            self.gfx_context.flush_gl();
+            self.keyboard_picture.as_mut()?.painted = Some(keyboard.quads.clone());
+        }
+        let picture = self.keyboard_picture.as_ref()?;
+        let texture = picture.target.gl_texture();
+        let orientation = keyboard.pose.orientation.normalize();
+        Some(PanelSurface {
+            texture: [texture; 2],
+            uv: [[0.0, 0.0, 1.0, 1.0]; 2],
+            previous: [texture; 2],
+            blend: 1.0,
+            center: keyboard.pose.position,
+            right: orientation * Vec3::X * (keyboard.width_m * 0.5),
+            up: orientation * Vec3::Y * (keyboard.height_m * 0.5),
+            mipmapped: picture.target.mipmapped(),
+            color: PanelColor::default(),
+            cutout: true,
+            blend_over: true,
+        })
+    }
+
+    /// Draws `quads` into `surface`'s layer unless it already shows them. `None` when the layer
+    /// cannot be drawn.
+    fn paint_layer(
+        &mut self,
+        surface: OverlaySurface,
+        size: UVec2,
+        view: &ViewParams,
+        quads: &[MenuQuad],
+        labels: &[String],
+    ) -> Option<()> {
+        if let Err(error) = self.ensure_layer(surface, size) {
+            error!("Desktop {surface:?} layer failed: {error}");
+            return None;
+        }
+        let unchanged = self.layers[surface as usize]
+            .as_ref()?
+            .painted
+            .as_ref()
+            .is_some_and(|(painted, painted_labels)| {
+                painted.as_slice() == quads && painted_labels == labels
+            });
+        if unchanged {
+            return Some(());
+        }
+        let index = {
+            let layer = self.layers[surface as usize].as_mut()?;
+            layer.painted = None;
+            match graphics::acquire_swapchain_image(&mut layer.swapchain) {
+                Ok(index) => index,
+                Err(error) => {
+                    error!("Desktop {surface:?} swapchain acquire failed: {error:?}");
+                    return None;
+                }
+            }
+        };
+        self.gpu_timer.begin(TIMED_MENU_PASS);
+        self.overlay.render_surface(surface, index, view, quads);
+        self.gpu_timer.end(TIMED_MENU_PASS);
+        let layer = self.layers[surface as usize].as_mut()?;
+        if let Err(error) = layer.swapchain.release_image() {
+            error!("Desktop {surface:?} swapchain release failed: {error:?}");
+            return None;
+        }
+        layer.painted = Some((quads.to_vec(), labels.to_vec()));
+        Some(())
+    }
+
+    fn ensure_layer(&mut self, surface: OverlaySurface, size: UVec2) -> Result<()> {
+        if self.layers[surface as usize]
             .as_ref()
             .is_some_and(|layer| layer.size == size)
         {
@@ -1638,9 +1739,9 @@ impl DesktopStreamContext {
             .enumerate_images()
             .map_err(|error| anyhow!("{error:?}"))?;
         let textures = images.iter().map(|image| *image as u32).collect::<Vec<_>>();
-        self.overlay.set_menu_swapchain(&textures, size);
-        info!("Desktop menu is {}x{}", size.x, size.y);
-        self.menu_layer = Some(MenuLayer {
+        self.overlay.set_targets(surface, &textures, size);
+        info!("Desktop {surface:?} is {}x{}", size.x, size.y);
+        self.layers[surface as usize] = Some(MenuLayer {
             size,
             swapchain,
             painted: None,
@@ -1648,11 +1749,14 @@ impl DesktopStreamContext {
         Ok(())
     }
 
-    fn menu_quad<'a>(&'a self, placement: &MenuPlacement) -> xr::CompositionLayerQuad<'a, xr::OpenGlEs> {
-        let layer = self
-            .menu_layer
+    fn layer_quad<'a>(
+        &'a self,
+        surface: OverlaySurface,
+        placement: &MenuPlacement,
+    ) -> xr::CompositionLayerQuad<'a, xr::OpenGlEs> {
+        let layer = self.layers[surface as usize]
             .as_ref()
-            .expect("menu layer exists after it is painted");
+            .expect("a layer exists after it is painted");
         xr::CompositionLayerQuad::new()
             .layer_flags(
                 xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA
@@ -1763,6 +1867,7 @@ fn panel_surface(
         mipmapped,
         color,
         cutout,
+        blend_over: false,
     })
 }
 
@@ -1899,6 +2004,28 @@ fn desktop_input_loop(
             }
             for control in panel.take_player_controls() {
                 core_ctx.send_desktop_player(control);
+            }
+            for key in panel.take_key_events() {
+                core_ctx.send_desktop_key(key);
+            }
+            let clicks = panel.take_key_haptics();
+            if !clicks.is_empty() {
+                let int_ctx = interaction_ctx.read();
+                for hand in clicks {
+                    int_ctx.hands_interaction[hand]
+                        .vibration_action
+                        .apply_feedback(
+                            &xr_session,
+                            xr::Path::NULL,
+                            &xr::HapticVibration::new()
+                                .amplitude(KEY_CLICK_AMPLITUDE)
+                                .frequency(xr::FREQUENCY_UNSPECIFIED)
+                                .duration(xr::Duration::from_nanos(
+                                    KEY_CLICK.as_nanos() as i64,
+                                )),
+                        )
+                        .ok();
+                }
             }
             let look = panel.looked_source();
             if sent_look.is_none_or(|(sent, at)| sent != look || at.elapsed() >= LOOK_RESEND) {

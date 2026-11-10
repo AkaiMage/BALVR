@@ -12,7 +12,7 @@ use crate::{
 use balvr_common::{error, info, parking_lot::Mutex, warn};
 use balvr_filesystem as afs;
 use balvr_packets::{
-    DesktopGaze, DesktopPlayerCommand, DesktopPlayerState, DesktopShowSource,
+    DesktopGaze, DesktopKey, DesktopPlayerCommand, DesktopPlayerState, DesktopShowSource,
     DesktopSourceDetail, DesktopSourceInfo, DesktopStreamInfo, DesktopStreams, StreamSourceId,
 };
 use balvr_server_core::{DesktopServerConfig, ServerCoreContext, ServerCoreEvent, StreamerKind};
@@ -38,9 +38,13 @@ use windows::{
         System::Threading::{AttachThreadInput, CreateMutexW, GetCurrentThreadId},
         UI::{
             Input::KeyboardAndMouse::{
-                INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
-                MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL,
-                MOUSEINPUT, SendInput,
+                INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+                KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC_EX, MOUSEEVENTF_HWHEEL,
+                MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN,
+                MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, MapVirtualKeyW, SendInput,
+                VIRTUAL_KEY, VK_APPS, VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_HOME, VK_INSERT,
+                VK_LEFT, VK_LWIN, VK_NEXT, VK_NUMLOCK, VK_PRIOR, VK_RCONTROL, VK_RIGHT,
+                VK_RMENU, VK_RWIN, VK_SNAPSHOT, VK_UP,
             },
             WindowsAndMessaging::{
                 EnumWindows, GW_OWNER, GWL_EXSTYLE, GetForegroundWindow, GetWindow,
@@ -630,6 +634,7 @@ pub fn run() {
 
     let mut mouse = MouseHold::default();
     let mut wheel = Wheel::default();
+    let mut keyboard = KeyboardHold::default();
     let sources = Arc::new(Mutex::new(LiveSources::default()));
     let mut capture: Option<Capture> = None;
     let mut next_player_report = Instant::now();
@@ -667,6 +672,7 @@ pub fn run() {
             }
             ServerCoreEvent::ClientDisconnected => {
                 mouse.release(&sources.lock());
+                keyboard.release();
                 if let Some(capture) = capture.take() {
                     capture.stop();
                 }
@@ -784,8 +790,15 @@ pub fn run() {
                     players_changed = true;
                 }
             }
+            ServerCoreEvent::DesktopKey(key) => {
+                // The key goes to whichever window has the focus; it is not moved.
+                if keyboard.record(key) {
+                    send_key(key.vk, key.down);
+                }
+            }
             ServerCoreEvent::ShutdownPending => {
                 mouse.release(&sources.lock());
+                keyboard.release();
                 break;
             }
             // Picture changes are applied in place. This event is how the SteamVR driver is
@@ -1682,6 +1695,97 @@ fn mouse_button(
     }
 }
 
+/// Keys the headset's keyboard holds down on the PC, in press order, so a headset that leaves
+/// mid-press does not leave them stuck.
+#[derive(Default)]
+struct KeyboardHold {
+    held: Vec<u16>,
+}
+
+impl KeyboardHold {
+    /// Notes a key going down or up. False for a code that is no virtual key, which is not sent.
+    fn record(&mut self, key: DesktopKey) -> bool {
+        if key.vk == 0 || key.vk > 0xFE {
+            return false;
+        }
+        if key.down {
+            // Auto-repeat sends more downs of a held key.
+            if !self.held.contains(&key.vk) {
+                self.held.push(key.vk);
+            }
+        } else {
+            self.held.retain(|&vk| vk != key.vk);
+        }
+        true
+    }
+
+    /// The held keys, last pressed first, now counted as up.
+    fn take_held(&mut self) -> impl Iterator<Item = u16> {
+        mem::take(&mut self.held).into_iter().rev()
+    }
+
+    fn release(&mut self) {
+        for vk in self.take_held() {
+            send_key(vk, false);
+        }
+    }
+}
+
+/// Whether `vk` is sent as an extended key. `scan` is its `MAPVK_VK_TO_VSC_EX` scan code,
+/// whose high byte is 0xE0 or 0xE1 for an extended one. Some extended keys map without it.
+fn is_extended_key(vk: u16, scan: u32) -> bool {
+    matches!((scan >> 8) & 0xFF, 0xE0 | 0xE1)
+        || [
+            VK_LEFT,
+            VK_UP,
+            VK_RIGHT,
+            VK_DOWN,
+            VK_INSERT,
+            VK_DELETE,
+            VK_HOME,
+            VK_END,
+            VK_PRIOR,
+            VK_NEXT,
+            VK_RCONTROL,
+            VK_RMENU,
+            VK_LWIN,
+            VK_RWIN,
+            VK_APPS,
+            VK_NUMLOCK,
+            VK_DIVIDE,
+            VK_SNAPSHOT,
+        ]
+        .contains(&VIRTUAL_KEY(vk))
+}
+
+/// Presses or releases `vk` in the foreground window. The scan code goes along for games that
+/// read scan codes rather than virtual keys.
+fn send_key(vk: u16, down: bool) {
+    let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC_EX) };
+    let mut flags = KEYBD_EVENT_FLAGS(0);
+    if is_extended_key(vk, scan) {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if !down {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    let input = [INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk),
+                wScan: (scan & 0xFF) as u16,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }];
+    unsafe {
+        SendInput(&input, mem::size_of::<INPUT>() as i32);
+    }
+}
+
 /// `x` and `y` are 0..1 across the chosen desktop or window, origin at the top left.
 fn desktop_pixel(
     sources: &LiveSources,
@@ -1974,6 +2078,50 @@ fn single_instance() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn key(vk: u16, down: bool) -> DesktopKey {
+        DesktopKey { vk, down }
+    }
+
+    #[test]
+    fn extended_keys_by_scan_prefix_or_vk() {
+        // Right Ctrl maps to 0xE01D; an arrow can map without its prefix.
+        assert!(is_extended_key(VK_RCONTROL.0, 0xE01D));
+        assert!(is_extended_key(VK_LEFT.0, 0x4B));
+        assert!(is_extended_key(0x13, 0xE11D)); // Pause
+        assert!(is_extended_key(VK_DIVIDE.0, 0x35));
+        assert!(!is_extended_key(0x41, 0x1E)); // A
+        assert!(!is_extended_key(0xA2, 0x1D)); // Left Ctrl
+        assert!(!is_extended_key(0x0D, 0x1C)); // Enter
+    }
+
+    #[test]
+    fn keyboard_hold_releases_held_keys_last_first_once() {
+        let mut hold = KeyboardHold::default();
+        for event in [
+            key(0x10, true),
+            key(0x11, true),
+            key(0x41, true),
+            key(0x41, true), // auto-repeat
+            key(0x42, true),
+            key(0x11, false),
+            key(0x41, true),
+        ] {
+            assert!(hold.record(event));
+        }
+        assert_eq!(hold.take_held().collect::<Vec<_>>(), [0x42, 0x41, 0x10]);
+        assert_eq!(hold.take_held().count(), 0);
+    }
+
+    #[test]
+    fn keyboard_hold_ignores_codes_that_are_no_key() {
+        let mut hold = KeyboardHold::default();
+        assert!(!hold.record(key(0, true)));
+        assert!(!hold.record(key(0xFF, true)));
+        assert!(!hold.record(key(0x1234, true)));
+        assert!(hold.record(key(0xFE, true)));
+        assert_eq!(hold.take_held().collect::<Vec<_>>(), [0xFE]);
+    }
 
     fn listed(hwnd: u64, name: &str) -> DesktopSourceInfo {
         DesktopSourceInfo {

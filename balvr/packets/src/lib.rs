@@ -289,6 +289,8 @@ pub enum ClientControlPacket {
     DesktopGaze(Option<DesktopGaze>),
     /// A control on a video panel: play, pause, seek, volume, or close the video.
     DesktopPlayer(DesktopPlayerControl),
+    /// A key of the headset's virtual keyboard went down or up.
+    DesktopKey(DesktopKey),
 }
 
 /// The eyes' resting point on one shown desktop or window.
@@ -418,6 +420,13 @@ pub enum DesktopPlayerCommand {
 pub struct DesktopPlayerControl {
     pub source: StreamSourceId,
     pub command: DesktopPlayerCommand,
+}
+
+/// A key of the headset's virtual keyboard went down or up. `vk` is a Windows virtual-key code.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DesktopKey {
+    pub vk: u16,
+    pub down: bool,
 }
 
 impl Default for StreamSourceId {

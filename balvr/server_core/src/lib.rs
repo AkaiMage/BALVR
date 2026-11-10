@@ -198,6 +198,8 @@ pub enum ServerCoreEvent {
     DesktopOpenVideo(std::path::PathBuf),
     /// A control on a video panel.
     DesktopPlayer(balvr_packets::DesktopPlayerControl),
+    /// A key of the headset's virtual keyboard went down or up.
+    DesktopKey(balvr_packets::DesktopKey),
 }
 
 pub struct ConnectionContext {

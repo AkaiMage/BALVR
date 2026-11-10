@@ -2479,6 +2479,11 @@ fn connection_pipeline(
                                 .ok();
                         }
                     }
+                    ClientControlPacket::DesktopKey(key) => {
+                        if desktop_session {
+                            ctx.events_sender.send(ServerCoreEvent::DesktopKey(key)).ok();
+                        }
+                    }
                 }
 
                 disconnection_deadline = Instant::now() + KEEPALIVE_TIMEOUT;
