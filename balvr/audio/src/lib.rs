@@ -20,7 +20,12 @@ use cpal::{
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
 use rodio::{OutputStreamBuilder, Source};
-use std::{collections::VecDeque, sync::Arc, thread, time::Duration};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, mpsc},
+    thread,
+    time::Duration,
+};
 
 pub use cpal::Device;
 
@@ -245,6 +250,10 @@ fn downmix_audio(data: Vec<u8>, in_channels: u16, out_channels: u16) -> Vec<u8> 
     }
 }
 
+/// Captured batches waiting for the send thread: about a third of a second at 10 ms each. Past
+/// that the send thread is stuck and new batches are dropped.
+const AUDIO_SEND_QUEUE: usize = 32;
+
 #[allow(unused_variables)]
 pub fn record_audio_blocking(
     is_running: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -278,66 +287,81 @@ pub fn record_audio_blocking(
 
     let state = Arc::new(Mutex::new(AudioRecordState::Recording));
 
-    let stream = device.build_input_stream_raw(
-        &stream_config,
-        config.sample_format(),
-        {
-            let state = Arc::clone(&state);
-            let is_running = Arc::clone(&is_running);
-            move |data, _| {
-                let data = if config.sample_format() == SampleFormat::F32 {
-                    data.bytes()
-                        .chunks_exact(4)
-                        .flat_map(|b| {
-                            f32::from_ne_bytes([b[0], b[1], b[2], b[3]])
-                                .to_sample::<i16>()
-                                .to_ne_bytes()
-                                .to_vec()
-                        })
-                        .collect()
-                } else {
-                    data.bytes().to_vec()
-                };
+    // The capture callback only queues each batch. A dedicated thread sends it, so a socket busy
+    // with video never stalls capture and loses samples at the source.
+    let (batches, batch_receiver) = mpsc::sync_channel::<Vec<u8>>(AUDIO_SEND_QUEUE);
 
-                let data = downmix_audio(data, config.channels(), channels_count);
-
-                if is_running() {
-                    sender.send_header_with_payload(&(), &data).ok();
-                } else {
-                    *state.lock() = AudioRecordState::ShouldStop;
-                }
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            #[cfg(windows)]
+            let _priority = crate::windows::raise_audio_thread_priority();
+            // Ends when the capture stream, which holds the other end, is dropped.
+            while let Ok(data) = batch_receiver.recv() {
+                sender.send_header_with_payload(&(), &data).ok();
             }
-        },
-        {
-            let state = Arc::clone(&state);
-            move |e| *state.lock() = AudioRecordState::Err(Some(e.into()))
-        },
-        None,
-    )?;
+        });
 
-    #[cfg(windows)]
-    if mute && device.supports_output() {
-        crate::windows::set_mute_windows_device(device, true).ok();
-    }
+        let stream = device.build_input_stream_raw(
+            &stream_config,
+            config.sample_format(),
+            {
+                let state = Arc::clone(&state);
+                let is_running = Arc::clone(&is_running);
+                move |data, _| {
+                    let data = if config.sample_format() == SampleFormat::F32 {
+                        data.bytes()
+                            .chunks_exact(4)
+                            .flat_map(|b| {
+                                f32::from_ne_bytes([b[0], b[1], b[2], b[3]])
+                                    .to_sample::<i16>()
+                                    .to_ne_bytes()
+                                    .to_vec()
+                            })
+                            .collect()
+                    } else {
+                        data.bytes().to_vec()
+                    };
 
-    let mut res = stream.play().to_any();
+                    let data = downmix_audio(data, config.channels(), channels_count);
 
-    if res.is_ok() {
-        while matches!(*state.lock(), AudioRecordState::Recording) && is_running() {
-            thread::sleep(Duration::from_millis(500))
+                    if is_running() {
+                        batches.try_send(data).ok();
+                    } else {
+                        *state.lock() = AudioRecordState::ShouldStop;
+                    }
+                }
+            },
+            {
+                let state = Arc::clone(&state);
+                move |e| *state.lock() = AudioRecordState::Err(Some(e.into()))
+            },
+            None,
+        )?;
+
+        #[cfg(windows)]
+        if mute && device.supports_output() {
+            crate::windows::set_mute_windows_device(device, true).ok();
         }
 
-        if let AudioRecordState::Err(e) = &mut *state.lock() {
-            res = Err(e.take().unwrap());
+        let mut res = stream.play().to_any();
+
+        if res.is_ok() {
+            while matches!(*state.lock(), AudioRecordState::Recording) && is_running() {
+                thread::sleep(Duration::from_millis(500))
+            }
+
+            if let AudioRecordState::Err(e) = &mut *state.lock() {
+                res = Err(e.take().unwrap());
+            }
         }
-    }
 
-    #[cfg(windows)]
-    if mute && device.supports_output() {
-        set_mute_windows_device(device, false).ok();
-    }
+        #[cfg(windows)]
+        if mute && device.supports_output() {
+            set_mute_windows_device(device, false).ok();
+        }
 
-    res
+        res
+    })
 }
 
 // Audio callback. This is designed to be as less complex as possible. Still, when needed, this

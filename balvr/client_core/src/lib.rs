@@ -50,6 +50,17 @@ pub(crate) fn raise_thread_priority() {
     }
 }
 
+/// Ask the scheduler to run this thread ahead of video too. Audio gaps are more jarring than a
+/// late frame.
+#[cfg(target_os = "android")]
+pub(crate) fn raise_audio_thread_priority() {
+    unsafe {
+        let tid = libc::gettid();
+        // Android THREAD_PRIORITY_URGENT_AUDIO.
+        let _ = libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, -19);
+    }
+}
+
 pub enum ClientCoreEvent {
     UpdateHudMessage(String),
     StreamingStarted(Box<ClientStreamConfig>),

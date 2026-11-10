@@ -4,14 +4,42 @@ use rodio::DeviceTrait;
 use windows::{
     Win32::{
         Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
+        Foundation::HANDLE,
         Media::Audio::{
             DEVICE_STATE_ACTIVE, Endpoints::IAudioEndpointVolume, IMMDevice, IMMDeviceEnumerator,
             MMDeviceEnumerator, eCapture, eRender,
         },
-        System::Com::{self, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ},
+        System::{
+            Com::{self, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ},
+            Threading::{
+                AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, GetCurrentThread,
+                SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+            },
+        },
     },
-    core::GUID,
+    core::{GUID, w},
 };
+
+/// The calling thread's place in the "Pro Audio" scheduling class, held until this drops.
+pub struct AudioThreadPriority(Option<HANDLE>);
+
+impl Drop for AudioThreadPriority {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0 {
+            unsafe { AvRevertMmThreadCharacteristics(handle).ok() };
+        }
+    }
+}
+
+/// Runs the calling thread at time-critical priority in the multimedia scheduler's "Pro Audio"
+/// class, ahead of the game's threads, while the returned guard lives.
+pub fn raise_audio_thread_priority() -> AudioThreadPriority {
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL).ok();
+        let mut task_index = 0;
+        AudioThreadPriority(AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task_index).ok())
+    }
+}
 
 fn get_windows_device(device: &Device) -> Result<IMMDevice> {
     let device_name = device.name()?;

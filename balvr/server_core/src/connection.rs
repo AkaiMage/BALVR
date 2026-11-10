@@ -1828,8 +1828,9 @@ fn connection_pipeline(
     ctx.foveal_inset_bitrate_bps.store(0, Ordering::Relaxed);
 
     let control_sender = Arc::new(Mutex::new(socket.request_reliable_stream()?));
+    // Audio and haptics are a few KB each and go ahead of video shards waiting for the socket.
     let game_audio_sender: balvr_sockets::StreamSender<()> =
-        socket.request_unreliable_stream(AUDIO);
+        socket.request_priority_stream(AUDIO);
 
     let mut control_receiver = socket.subscribe_to_reliable_stream()?;
     let mut microphone_receiver: balvr_sockets::StreamReceiver<()> =
@@ -1861,7 +1862,7 @@ fn connection_pipeline(
         })
     } else {
         let mut video_sender = socket.request_unreliable_stream(VIDEO);
-        let haptics_sender = socket.request_unreliable_stream(HAPTICS);
+        let haptics_sender = socket.request_priority_stream(HAPTICS);
         let (video_channel_sender, video_channel_receiver) =
             std::sync::mpsc::sync_channel(app.connection.max_queued_server_video_frames);
         *ctx.video_channel_sender.lock() = Some(video_channel_sender);

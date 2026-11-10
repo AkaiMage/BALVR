@@ -729,6 +729,8 @@ fn connection_pipeline(
         thread::spawn({
             let ctx = Arc::clone(&ctx);
             move || {
+                #[cfg(target_os = "android")]
+                crate::raise_audio_thread_priority();
                 while is_streaming(&ctx) {
                     balvr_common::show_err(audio::play_audio_loop(
                         || is_streaming(&ctx),
@@ -748,7 +750,7 @@ fn connection_pipeline(
     let microphone_thread = if matches!(audio_config.microphone, Switch::Enabled(_)) {
         let device = balvr_audio::new_input(None).to_con()?;
 
-        let microphone_sender = stream_socket.request_stream(AUDIO);
+        let microphone_sender = stream_socket.request_priority_stream(AUDIO);
 
         thread::spawn({
             let ctx = Arc::clone(&ctx);
@@ -943,6 +945,9 @@ fn connection_pipeline(
         let event_queue = Arc::clone(&event_queue);
         let disconnect_notif = Arc::clone(&disconnect_notif);
         move || {
+            // Every stream's packets, audio's too, come through this one thread.
+            #[cfg(target_os = "android")]
+            crate::raise_audio_thread_priority();
             while is_streaming(&ctx) {
                 match stream_socket.recv() {
                     Ok(()) => (),

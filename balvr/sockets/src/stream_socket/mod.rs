@@ -6,13 +6,10 @@
 
 // Performance analysis:
 // We want to minimize the transmission time for various sizes of packets.
-// The current code locks the write socket *per shard* and not *per packet*. This leds to the best
-// performance outcome given that the possible packets can be either very small (one shard) or very
-// large (hundreds/thousands of shards, for video). if we don't allow interleaving shards, a very
-// small packet will need to wait a long time before getting received if there was an ongoing
-// transmission of a big packet before. If we allow interleaving shards, small packets can be
-// transmitted quicker, with only minimal latency increase for the ongoing transmission of the big
-// packet.
+// The write socket is locked *per shard*, not *per packet*, so a small packet waits at most one
+// shard of a big one (hundreds or thousands of shards, for video) instead of all of it. Streams
+// requested with `request_priority_stream` (audio, haptics) go further: while one of their
+// packets waits for the socket, bulk senders stop between shards and let it through first.
 // Note: We can't clone the underlying socket for each StreamSender and the mutex around the socket
 // cannot be removed. This is because we need to make sure at least shards are written whole.
 
@@ -30,17 +27,66 @@ use std::{
     collections::HashMap,
     marker::PhantomData,
     mem,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering as AtomicOrdering},
+        mpsc,
+    },
+    thread,
+    time::Duration,
     net::{IpAddr, TcpListener, UdpSocket},
     ops::{Deref, DerefMut},
-    sync::{Arc, mpsc},
-    time::Duration,
 };
 
 trait MultiplexedSocketWriter {
     // Note: consts are not trait-safe, we require a method
     fn payload_offset(&self) -> usize;
 
-    fn send(&mut self, stream_id: u16, packet_index: u32, buffer: &mut Vec<u8>) -> Result<()>;
+    /// Most payload bytes one shard carries.
+    fn max_shard_payload(&self) -> usize;
+
+    /// Sends shard `shard_index` of the `shards_count` shards of the packet in `buffer`, whose
+    /// payload starts at `payload_offset()`. Shards go in order: each one's prefix is written over
+    /// the end of the shard before it.
+    fn send_shard(
+        &mut self,
+        stream_id: u16,
+        packet_index: u32,
+        buffer: &mut [u8],
+        shard_index: usize,
+        shards_count: usize,
+    ) -> Result<()>;
+}
+
+/// The writer all streams of a socket share.
+struct SharedWriter {
+    writer: Mutex<Box<dyn MultiplexedSocketWriter + Send>>,
+    /// Priority senders holding or waiting for `writer`. Bulk senders wait between shards while
+    /// this is not zero.
+    priority_senders: AtomicUsize,
+}
+
+impl SharedWriter {
+    fn new(writer: Box<dyn MultiplexedSocketWriter + Send>) -> Arc<Self> {
+        Arc::new(Self {
+            writer: Mutex::new(writer),
+            priority_senders: AtomicUsize::new(0),
+        })
+    }
+
+    /// Waits while a priority packet wants the socket. Those are a few shards at most.
+    fn yield_to_priority(&self) {
+        let mut spins = 0;
+        while self.priority_senders.load(AtomicOrdering::Acquire) != 0 {
+            if spins < 64 {
+                thread::yield_now();
+            } else {
+                // The priority sender is blocked in the OS write; stop burning a core on it.
+                thread::sleep(Duration::from_micros(200));
+            }
+            spins += 1;
+        }
+    }
 }
 
 struct ReconstructedPacket {
@@ -84,9 +130,12 @@ impl<H> DerefMut for Buffer<H> {
 
 #[derive(Clone)]
 pub struct StreamSender<H> {
-    inner: Arc<Mutex<Box<dyn MultiplexedSocketWriter + Send>>>,
+    inner: Arc<SharedWriter>,
     stream_id: u16,
+    /// Its packets go ahead of bulk shards waiting for the socket.
+    priority: bool,
     payload_offset: usize,
+    max_shard_payload: usize,
     next_packet_index: u32,
     used_buffers: Vec<Vec<u8>>,
     _phantom: PhantomData<H>,
@@ -96,9 +145,42 @@ impl<H> StreamSender<H> {
     /// Shard and send a buffer with zero copies and zero allocations.
     /// The prefix of each shard is written over the previously sent shard to avoid reallocations.
     pub fn send(&mut self, mut buffer: Buffer<H>) -> Result<()> {
-        self.inner
-            .lock()
-            .send(self.stream_id, self.next_packet_index, &mut buffer.inner)?;
+        let payload_size = buffer.inner.len() - self.payload_offset;
+        let shards_count = payload_size.div_ceil(self.max_shard_payload).max(1);
+        let packet_index = self.next_packet_index;
+
+        if self.priority {
+            self.inner
+                .priority_senders
+                .fetch_add(1, AtomicOrdering::AcqRel);
+            let result = {
+                let mut writer = self.inner.writer.lock();
+                (0..shards_count).try_for_each(|shard_index| {
+                    writer.send_shard(
+                        self.stream_id,
+                        packet_index,
+                        &mut buffer.inner,
+                        shard_index,
+                        shards_count,
+                    )
+                })
+            };
+            self.inner
+                .priority_senders
+                .fetch_sub(1, AtomicOrdering::AcqRel);
+            result?;
+        } else {
+            for shard_index in 0..shards_count {
+                self.inner.yield_to_priority();
+                self.inner.writer.lock().send_shard(
+                    self.stream_id,
+                    packet_index,
+                    &mut buffer.inner,
+                    shard_index,
+                    shards_count,
+                )?;
+            }
+        }
 
         self.used_buffers.push(buffer.inner);
 
@@ -280,12 +362,12 @@ impl StreamSocketBuilder {
             }
             StreamSocketBuilder::Tcp(listener) => {
                 let socket = tcp::accept_from_server(&listener, Some(server_ip), timeout)?;
-                tcp::split_multiplexed(socket, timeout).to_con()?
+                tcp::split_multiplexed(socket).to_con()?
             }
         };
 
         Ok(StreamSocket {
-            send_socket: Arc::new(Mutex::new(send_socket)),
+            send_socket: SharedWriter::new(send_socket),
             receive_socket,
             queues: HashMap::new(),
         })
@@ -309,12 +391,12 @@ impl StreamSocketBuilder {
             }
             SocketProtocol::Tcp => {
                 let socket = tcp::connect_to_client(timeout, &[client_ip], port, buffer_config)?;
-                tcp::split_multiplexed(socket, timeout).to_con()?
+                tcp::split_multiplexed(socket).to_con()?
             }
         };
 
         Ok(StreamSocket {
-            send_socket: Arc::new(Mutex::new(send_socket)),
+            send_socket: SharedWriter::new(send_socket),
             receive_socket,
             queues: HashMap::new(),
         })
@@ -322,17 +404,30 @@ impl StreamSocketBuilder {
 }
 
 pub struct StreamSocket {
-    send_socket: Arc<Mutex<Box<dyn MultiplexedSocketWriter + Send>>>,
+    send_socket: Arc<SharedWriter>,
     receive_socket: Box<dyn MultiplexedSocketReader + Send>,
     queues: HashMap<u16, StreamRecvQueues>,
 }
 
 impl StreamSocket {
+    /// A stream whose packets wait their turn with the others, one shard at a time.
     pub fn request_stream<T>(&self, stream_id: u16) -> StreamSender<T> {
+        self.new_sender(stream_id, false)
+    }
+
+    /// A stream of small packets, like audio, that bulk streams stop for between their shards.
+    pub fn request_priority_stream<T>(&self, stream_id: u16) -> StreamSender<T> {
+        self.new_sender(stream_id, true)
+    }
+
+    fn new_sender<T>(&self, stream_id: u16, priority: bool) -> StreamSender<T> {
+        let writer = self.send_socket.writer.lock();
         StreamSender {
             inner: Arc::clone(&self.send_socket),
             stream_id,
-            payload_offset: self.send_socket.lock().payload_offset(),
+            priority,
+            payload_offset: writer.payload_offset(),
+            max_shard_payload: writer.max_shard_payload(),
             next_packet_index: 0,
             used_buffers: vec![],
             _phantom: PhantomData,
@@ -374,5 +469,126 @@ impl StreamSocket {
 
     pub fn recv(&mut self) -> ConResult {
         self.receive_socket.recv(&self.queues)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use balvr_common::ConnectionError;
+    use std::{
+        net::TcpStream,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    const BULK: u16 = 3;
+    const PRIORITY: u16 = 2;
+
+    /// A TCP stream socket pair on loopback: (sending side, receiving side).
+    fn tcp_pair() -> (StreamSocket, StreamSocket) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let sending = TcpStream::connect(address).unwrap();
+        let (receiving, _) = listener.accept().unwrap();
+        receiving
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+
+        let socket = |stream: TcpStream| {
+            let (writer, reader) = tcp::split_multiplexed(stream).unwrap();
+            StreamSocket {
+                send_socket: SharedWriter::new(writer),
+                receive_socket: reader,
+                queues: HashMap::new(),
+            }
+        };
+        (socket(sending), socket(receiving))
+    }
+
+    fn pattern(len: usize, seed: u8) -> Vec<u8> {
+        (0..len).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect()
+    }
+
+    /// Reads the socket until `done` says to stop, or for 10 seconds.
+    fn pump(socket: &mut StreamSocket, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() && Instant::now() < deadline {
+            match socket.recv() {
+                Ok(()) | Err(ConnectionError::TryAgain(_)) => (),
+                Err(e) => panic!("{e}"),
+            }
+        }
+    }
+
+    #[test]
+    fn tcp_shards_of_interleaved_streams_rebuild_whole_packets() {
+        let (sending, mut receiving) = tcp_pair();
+        let mut bulk_receiver = receiving.subscribe_to_stream::<u32>(BULK, 2);
+        let mut priority_receiver = receiving.subscribe_to_stream::<u32>(PRIORITY, 2);
+
+        let big = pattern(5 * tcp::MAX_SHARD_PAYLOAD + 123, 7);
+        let small = pattern(100, 9);
+        let mut bulk_sender = sending.request_stream::<u32>(BULK);
+        let mut priority_sender = sending.request_priority_stream::<u32>(PRIORITY);
+        let bulk = thread::spawn(move || bulk_sender.send_header_with_payload(&1, &big));
+        priority_sender.send_header_with_payload(&2, &small).unwrap();
+        priority_sender.send_header(&3).unwrap();
+        bulk.join().unwrap().unwrap();
+
+        let mut received = Vec::new();
+        pump(&mut receiving, || {
+            while let Ok(data) = priority_receiver.recv(Duration::ZERO) {
+                let (header, payload) = data.get().unwrap();
+                received.push((header, payload.to_vec()));
+            }
+            while let Ok(data) = bulk_receiver.recv(Duration::ZERO) {
+                let (header, payload) = data.get().unwrap();
+                received.push((header, payload.to_vec()));
+            }
+            received.len() == 3
+        });
+
+        received.sort_by_key(|(header, _)| *header);
+        assert_eq!(
+            received,
+            vec![
+                (1, pattern(5 * tcp::MAX_SHARD_PAYLOAD + 123, 7)),
+                (2, pattern(100, 9)),
+                (3, vec![]),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_priority_packet_overtakes_a_big_packet_already_being_sent() {
+        let (sending, mut receiving) = tcp_pair();
+        let mut bulk_receiver = receiving.subscribe_to_stream::<()>(BULK, 1);
+        let mut priority_receiver = receiving.subscribe_to_stream::<()>(PRIORITY, 1);
+
+        // Far more than the OS send buffers hold, so the bulk sender is mid-packet, blocked on
+        // the socket, when the priority packet is sent.
+        let mut bulk_sender = sending.request_stream::<()>(BULK);
+        let bulk = thread::spawn(move || {
+            bulk_sender.send_header_with_payload(&(), &vec![1; 32 * 1024 * 1024])
+        });
+        thread::sleep(Duration::from_millis(100));
+        let mut priority_sender = sending.request_priority_stream::<()>(PRIORITY);
+        let priority = thread::spawn(move || priority_sender.send_header_with_payload(&(), &[2; 64]));
+
+        let mut order = Vec::new();
+        pump(&mut receiving, || {
+            if priority_receiver.recv(Duration::ZERO).is_ok() {
+                order.push(PRIORITY);
+            }
+            if bulk_receiver.recv(Duration::ZERO).is_ok() {
+                order.push(BULK);
+            }
+            order.len() == 2
+        });
+        bulk.join().unwrap().unwrap();
+        priority.join().unwrap().unwrap();
+
+        assert_eq!(order, vec![PRIORITY, BULK]);
     }
 }

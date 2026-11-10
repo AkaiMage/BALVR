@@ -253,6 +253,11 @@ impl SocketConnection {
         self.stream_socket.request_stream(stream_id)
     }
 
+    /// A stream of small packets, like audio, that sends ahead of video between its shards.
+    pub fn request_priority_stream<T>(&self, stream_id: u16) -> StreamSender<T> {
+        self.stream_socket.request_priority_stream(stream_id)
+    }
+
     pub fn subscribe_to_unreliable_stream<T>(
         &mut self,
         stream_id: u16,
