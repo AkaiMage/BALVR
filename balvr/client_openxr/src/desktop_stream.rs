@@ -1672,6 +1672,8 @@ impl DesktopStreamContext {
             color: PanelColor::default(),
             cutout: true,
             blend_over: true,
+            curve: 0.0,
+            shade: 1.0,
         })
     }
 
@@ -1868,6 +1870,8 @@ fn panel_surface(
         color,
         cutout,
         blend_over: false,
+        curve: picture.curve,
+        shade: picture.shade,
     })
 }
 

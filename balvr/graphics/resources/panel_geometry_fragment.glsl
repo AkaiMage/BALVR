@@ -30,6 +30,9 @@ uniform vec4 uv_clamp;
 // and the weight of `picture` against it. At 1 it is never read.
 uniform sampler2D previous;
 uniform mediump float blend;
+// 1 leaves the picture. Below 1 darkens it, used when this panel's menu is open so the
+// darkening follows a curve instead of a flat quad.
+uniform mediump float shade;
 #ifndef CUTOUT
 // Unsharp-mask strength. 0 skips its texture reads.
 uniform float sharpening;
@@ -213,7 +216,7 @@ void main() {
     if (tone != NEUTRAL_TONE) {
         straight = apply_tone(straight);
     }
-    color = vec4(straight, sampled.a);
+    color = vec4(straight * shade, sampled.a);
 }
 
 #else
@@ -253,7 +256,7 @@ void main() {
     if (tone != NEUTRAL_TONE) {
         sampled = apply_tone(sampled);
     }
-    color = vec4(sampled, 1.0);
+    color = vec4(sampled * shade, 1.0);
 }
 
 #endif

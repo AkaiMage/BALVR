@@ -790,6 +790,12 @@ pub struct PanelSurface {
     /// `cutout` must be set: the shader writes straight alpha, which is what the blend uses.
     /// Needs a stencil buffer; without one the surface is drawn like any other cutout.
     pub blend_over: bool,
+    /// Arc from the center to each side edge, in radians. 0 is flat. The width stays the arc
+    /// length and the edges come toward the viewer. Matches `surface_offset` in the client and
+    /// `curve` in `panel_geometry.glsl`.
+    pub curve: f32,
+    /// Multiplies the picture. 1 leaves it. Below 1 darkens a curved panel whose menu is open.
+    pub shade: f32,
 }
 
 /// Draws panel rectangles into an eye swapchain with a depth buffer, so a diagonal cross shows
@@ -842,6 +848,9 @@ struct PanelProgram {
     sharpening: Option<gl::UniformLocation>,
     fovea: Option<gl::UniformLocation>,
     blend: gl::UniformLocation,
+    /// Half-angle of the panel's arc. 0 draws the rectangle.
+    curve: gl::UniformLocation,
+    shade: gl::UniformLocation,
 }
 
 impl PanelProgram {
@@ -865,6 +874,8 @@ impl PanelProgram {
                 sharpening: (!cutout).then(|| required("sharpening")),
                 fovea: (!cutout).then(|| required("fovea")),
                 blend: required("blend"),
+                curve: required("curve"),
+                shade: required("shade"),
             };
             ck!(gl.use_program(Some(program)));
             if let Some(picture) = gl.get_uniform_location(program, "picture") {
@@ -1442,7 +1453,9 @@ impl PanelGeometry {
                 color.gamma,
             );
             gl.uniform_1_f32(program.sharpening.as_ref(), color.sharpening);
-            gl.draw_arrays(gl::TRIANGLES, 0, 6);
+            gl.uniform_1_f32(Some(&program.curve), panel.curve);
+            gl.uniform_1_f32(Some(&program.shade), panel.shade);
+            gl.draw_arrays(gl::TRIANGLES, 0, 32 * 6);
         }
     }
 
@@ -2365,6 +2378,8 @@ mod tests {
             color: PanelColor::default(),
             cutout: false,
             blend_over: false,
+            curve: 0.0,
+            shade: 1.0,
         };
         let frame = panel_layer_frame(&eye, &[panel], UVec2::new(2560, 2560)).unwrap();
         assert!(frame.view.fov.right < 0.5, "{}", frame.view.fov.right);
@@ -2404,6 +2419,8 @@ mod tests {
             color: PanelColor::default(),
             cutout: false,
             blend_over: false,
+            curve: 0.0,
+            shade: 1.0,
         };
         let frame = panel_layer_frame(&eye, &[panel], UVec2::new(2560, 2560)).unwrap();
         assert!(

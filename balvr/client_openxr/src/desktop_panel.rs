@@ -17,7 +17,9 @@
 //! slightly in front of it, so both stay in about the same place and the original's edge shows
 //! around the copy. Delete Panel removes the open panel. With none left, the capture button places
 //! a new one in front of the head. Picture opens the panel's brightness, contrast, saturation,
-//! gamma, sharpening and frame rate, and Effect its effect and the effect's settings. Each row
+//! gamma, sharpening and frame rate, and Effect its effect and the effect's settings. Curve, under
+//! Keyboard, bends the panel around its vertical axis: 0° is flat, and up to 90° wraps the edges
+//! toward the viewer while the width stays the length of the arc. Each row
 //! has − and + keys, or the thumbstick steps it while the ray is on the row. The last control
 //! chooses that picture from the desktops and the open windows.
 //! A video dropped on the PC's dashboard opens on a new panel in front of the head, in the 3D
@@ -90,7 +92,13 @@ const MENU_BUTTONS: usize = 7;
 const TITLE_LABEL: usize = MENU_BUTTONS;
 const SOURCE_HEADER_LABEL: usize = MENU_BUTTONS + 1;
 const HINT_LABEL: usize = MENU_BUTTONS + 2;
-const ROW_LABEL_START: usize = MENU_BUTTONS + 3;
+/// The Curve row, under Keyboard. Not a section row: it is on the menu of every panel.
+const CURVE_LABEL: usize = MENU_BUTTONS + 3;
+const ROW_LABEL_START: usize = MENU_BUTTONS + 4;
+/// Total arc of a panel at the top of the Curve row, in degrees. Each edge turns half of this
+/// toward the viewer. 0 is flat.
+const CURVE_MAX_DEG: f32 = 90.0;
+const CURVE_STEP_DEG: f32 = 5.0;
 /// One setting row: its name and the values its − and + step through.
 struct StepSetting {
     name: &'static str,
@@ -472,6 +480,9 @@ struct PanelLook {
     crt: CrtEffect,
     /// Changing it changes the panel's aspect, see `StereoMode::panel_aspect`.
     stereo: StereoMode,
+    /// Total arc of the panel, in degrees. 0 is flat. The width is the arc length, and the edges
+    /// come toward the viewer.
+    curve_deg: f32,
 }
 
 impl PanelLook {
@@ -573,6 +584,8 @@ pub struct DesktopPanel {
     hovered_button: Option<usize>,
     hovered_source: Option<usize>,
     hovered_row: Option<(usize, RowPart)>,
+    /// The Curve row's key under a ray, while the menu is open.
+    hovered_curve: Option<RowPart>,
     /// Extra pictures of the same desktop. Each one moves on its own.
     copies: Vec<CopyPanel>,
     /// Every panel was deleted. The first picture is hidden until the capture button places it
@@ -659,6 +672,10 @@ pub struct PanelPicture {
     pub gaze_angle: Option<f32>,
     /// Inside the combined eye field widened by `VIEW_MARGIN_DEG`, or before the field is known.
     pub in_view: bool,
+    /// Half the arc from the center to each side edge, in radians. 0 is flat.
+    pub curve: f32,
+    /// 1 leaves the picture. Below 1 darkens it because this panel's menu is open.
+    pub shade: f32,
 }
 
 /// What one shown source needs from its stream, over every panel showing it.
@@ -791,6 +808,7 @@ impl DesktopPanel {
             hovered_button: None,
             hovered_source: None,
             hovered_row: None,
+            hovered_curve: None,
             copies: Vec::new(),
             emptied: false,
             next_id: PANEL_ID + 1,
@@ -885,13 +903,24 @@ impl DesktopPanel {
                     uv: look.stereo.eye_regions(uv),
                     color: look.color,
                     effect: look.effect(),
-                    span: long_edge_span(self.head.position, pose, width_m, height_m),
-                    gaze_angle: self
-                        .gaze
-                        .map(|gaze| gaze_angle(gaze, pose, width_m, height_m)),
-                    in_view: self
-                        .view_fov
-                        .is_none_or(|fov| in_view(self.head, fov, pose, width_m, height_m)),
+                    span: long_edge_span(
+                        self.head.position, pose, width_m, height_m, curve_half_angle(look.curve_deg),
+                    ),
+                    gaze_angle: self.gaze.map(|gaze| {
+                        gaze_angle(gaze, pose, width_m, height_m, curve_half_angle(look.curve_deg))
+                    }),
+                    in_view: self.view_fov.is_none_or(|fov| {
+                        in_view(
+                            self.head, fov, pose, width_m, height_m,
+                            curve_half_angle(look.curve_deg),
+                        )
+                    }),
+                    curve: curve_half_angle(look.curve_deg),
+                    shade: if self.menu_panel == Some(id) && look.curve_deg > 0.0 {
+                        0.58
+                    } else {
+                        1.0
+                    },
                 })
             })
             .collect()
@@ -1137,7 +1166,9 @@ impl DesktopPanel {
         let gaze = self.gaze?;
         let hit = self.raycast(gaze)?;
         let (pose, width, height) = self.panel_geom(hit.panel)?;
-        let span = long_edge_span(gaze.position, pose, width, height);
+        let span = long_edge_span(
+            gaze.position, pose, width, height, self.panel_half_angle(hit.panel),
+        );
         let stereo = self.panel_look(hit.panel).stereo;
         let source = self.panel_source(hit.panel);
         // The fovea as a fraction of the panel's long edge, then of the source's long side.
@@ -1168,12 +1199,13 @@ impl DesktopPanel {
         for (source, pose, width, height, look) in first.into_iter().chain(copies) {
             let frame_limit = look.frame_limit;
             let views = look.stereo.views();
-            let span = long_edge_span(self.head.position, pose, width, height)
+            let half = curve_half_angle(look.curve_deg);
+            let span = long_edge_span(self.head.position, pose, width, height, half)
                 * self.long_side_scale(source, look.stereo, width, height);
-            let gaze_angle = gaze_angle(gaze, pose, width, height);
+            let gaze_angle = gaze_angle(gaze, pose, width, height, half);
             let in_view = self
                 .view_fov
-                .is_none_or(|fov| in_view(self.head, fov, pose, width, height));
+                .is_none_or(|fov| in_view(self.head, fov, pose, width, height, half));
             // The panel that looks smallest needs the largest share of its picture sharp.
             let fovea = self
                 .gaze
@@ -1268,12 +1300,16 @@ impl DesktopPanel {
         let card_height = self.menu_height_rows() * bh;
         let top = card_height * 0.5;
         let mut quads = Vec::with_capacity(24 + self.visible_sources().len() * 3);
-        let mut dim = self.quad(
-            pose, 0.0, 0.0, width * 0.5, height * 0.5, 0.008,
-            [0.0, 0.0, 0.0, 0.42], false, [0.0, 1.0],
-        );
-        dim.corner_radius = 0.0;
-        quads.push(dim);
+        // A curved panel is darkened in the panel pass, so the dim follows the arc. A flat
+        // one keeps this quad.
+        if self.menu_panel.is_none_or(|id| self.panel_look(id).curve_deg <= 0.0) {
+            let mut dim = self.quad(
+                pose, 0.0, 0.0, width * 0.5, height * 0.5, 0.008,
+                [0.0, 0.0, 0.0, 0.42], false, [0.0, 1.0],
+            );
+            dim.corner_radius = 0.0;
+            quads.push(dim);
+        }
         // A quiet border and a solid surface keep text readable over any desktop.
         for (padding, depth, color) in [
             (0.10, 0.010, [0.0, 0.0, 0.0, 0.20]),
@@ -1290,7 +1326,7 @@ impl DesktopPanel {
         quads.push(self.labeled(pose, 0.0, top - bh * 0.65,
             bw * 0.5, bh * 0.5, 0.020, TITLE_LABEL));
         for (line, y, scale) in [
-            (SOURCE_HEADER_LABEL, top - bh * (8.15 + self.section_height()), 0.65),
+            (SOURCE_HEADER_LABEL, top - bh * (9.25 + self.section_height()), 0.65),
             (HINT_LABEL, -top + bh * 0.55, 0.70),
         ] {
             let mut label = self.labeled(
@@ -1361,6 +1397,7 @@ impl DesktopPanel {
                 }
             }
         }
+        self.push_curve_row(&mut quads, pose, bw, bh);
         let expanders = [
             (SOURCE_BUTTON, self.dropdown_open),
             (COLOR_BUTTON, self.section == Some(Section::Picture)),
@@ -1492,6 +1529,7 @@ impl DesktopPanel {
                 "Capture button to close".to_string()
             },
         ]);
+        labels.push(self.curve_label());
         if let Some(section) = self.section {
             let rows = self.section_rows(section);
             labels.extend((0..rows).map(|row| self.row_label(section, row)));
@@ -2132,6 +2170,7 @@ impl DesktopPanel {
         self.hovered_button = None;
         self.hovered_source = None;
         self.hovered_row = None;
+        self.hovered_curve = None;
         self.dropdown_open = false;
         self.section = None;
     }
@@ -2397,7 +2436,7 @@ impl DesktopPanel {
         } else {
             0.0
         };
-        10.3 + self.section_height() + dropdown
+        11.4 + self.section_height() + dropdown
     }
 
     fn button_size(&self) -> (f32, f32) {
@@ -2418,12 +2457,12 @@ impl DesktopPanel {
             DELETE_BUTTON => 2.95,
             ROTATION_BUTTON => 4.05,
             KEYBOARD_BUTTON => 5.15,
-            COLOR_BUTTON => 6.25,
+            COLOR_BUTTON => 7.35,
             EFFECT_BUTTON => match self.section {
-                Some(Section::Picture) => 7.35 + self.section_height(),
-                _ => 7.35,
+                Some(Section::Picture) => 8.45 + self.section_height(),
+                _ => 8.45,
             },
-            _ => 8.85 + self.section_height(),
+            _ => 9.95 + self.section_height(),
         }
     }
 
@@ -2438,6 +2477,83 @@ impl DesktopPanel {
         })
     }
 
+    fn curve_row_y(&self) -> f32 {
+        let (_, height) = self.button_size();
+        let top = self.menu_height_rows() * height * 0.5;
+        top - height * 6.25
+    }
+
+    fn curve_label(&self) -> String {
+        format!("Curve  {:.0}°", self.menu_look().curve_deg)
+    }
+
+    fn curve_hit(&self, u: f32, v: f32) -> Option<RowPart> {
+        let (_, width, height) = self.menu_geom().unwrap_or((self.pose, self.width, self.height));
+        let x = (u - 0.5) * width;
+        let y = (0.5 - v) * height;
+        let (button_width, button_height) = self.button_size();
+        let center_y = self.curve_row_y();
+        if x.abs() > button_width * 0.5 || (y - center_y).abs() > button_height * 0.5 {
+            return None;
+        }
+        let key = [RowPart::Minus, RowPart::Plus].into_iter().find(|&part| {
+            (x - self.key_x(part)).abs() <= button_height * 0.34
+                && (y - center_y).abs() <= button_height * 0.34
+        });
+        Some(key.unwrap_or(RowPart::Row))
+    }
+
+    fn step_curve(&mut self, steps: i32) {
+        let Some(id) = self.menu_panel else {
+            return;
+        };
+        let Some(look) = self.panel_look_mut(id) else {
+            return;
+        };
+        let now = (look.curve_deg / CURVE_STEP_DEG).round();
+        let next = ((now + steps as f32) * CURVE_STEP_DEG).clamp(0.0, CURVE_MAX_DEG);
+        if next == look.curve_deg {
+            return;
+        }
+        look.curve_deg = next;
+        info!("Desktop panel {id} curve {next:.0}°");
+    }
+
+    fn push_curve_row(&self, quads: &mut Vec<MenuQuad>, pose: Pose, bw: f32, bh: f32) {
+        let y = self.curve_row_y();
+        let hovered = self.hovered_curve.is_some();
+        let fill = if hovered {
+            [0.032, 0.065, 0.125, 1.0]
+        } else {
+            [0.011, 0.016, 0.026, 1.0]
+        };
+        quads.push(self.quad(pose, 0.0, y, bw * 0.5, bh * 0.5, 0.016, fill, false, [0.0, 1.0]));
+        let mut label = self.labeled(pose, 0.0, y, bw * 0.5, bh * 0.5, 0.020, CURVE_LABEL);
+        if self.menu_look().curve_deg > 0.0 {
+            label.color = MENU_ACCENT;
+        }
+        quads.push(label);
+        for part in [RowPart::Minus, RowPart::Plus] {
+            let x = self.key_x(part);
+            let half = bh * 0.34;
+            let hot = self.hovered_curve == Some(part);
+            let key_fill = if hot {
+                [0.060, 0.110, 0.200, 1.0]
+            } else {
+                [0.030, 0.045, 0.070, 1.0]
+            };
+            let mut key = self.quad(pose, x, y, half, half, 0.021, key_fill, false, [0.0, 1.0]);
+            key.corner_radius = half * 0.3;
+            quads.push(key);
+            quads.push(self.stroke(pose, x, y, bh * 0.13, bh * 0.016, 0.0, 0.022, MENU_TEXT));
+            if part == RowPart::Plus {
+                quads.push(self.stroke(
+                    pose, x, y, bh * 0.13, bh * 0.016,
+                    std::f32::consts::FRAC_PI_2, 0.022, MENU_TEXT,
+                ));
+            }
+        }
+    }
     fn quad(
         &self,
         pose: Pose,
@@ -2788,6 +2904,13 @@ impl DesktopPanel {
                         } else {
                             self.dropdown_scroll = 0;
                         }
+                    } else if let Some(part) = cast
+                        .as_ref()
+                        .filter(|_| on_menu)
+                        .and_then(|cast| self.curve_hit(cast.u, cast.v))
+                        .filter(|part| *part != RowPart::Row)
+                    {
+                        self.step_curve(if part == RowPart::Plus { 1 } else { -1 });
                     } else if let Some((row, part)) = row_hit {
                         self.press_row(row, part);
                     } else if let Some(row) = row {
@@ -2803,6 +2926,7 @@ impl DesktopPanel {
                     self.hovered_button = self.button_index(cast.u, cast.v);
                     self.hovered_source = self.dropdown_row(cast.u, cast.v);
                     self.hovered_row = self.row_hit(cast.u, cast.v);
+                    self.hovered_curve = self.curve_hit(cast.u, cast.v);
                 }
             } else if self.scrub[hand].is_some()
                 || cast.as_ref().is_some_and(|cast| self.is_video_panel(cast.panel))
@@ -2988,9 +3112,22 @@ impl DesktopPanel {
         stick: [Vec2; 2],
         dt: f32,
     ) -> Option<DesktopScroll> {
+        let dt = if dt.is_finite() { dt.clamp(0.0, 0.1) } else { 0.0 };
+        let tilt = stick_past_deadzone(stick[0]).x + stick_past_deadzone(stick[1]).x;
+        if self.hovered_curve.is_some() {
+            if tilt != 0.0 {
+                self.sweep_accum += tilt * dt * SWEEP_STEPS_PER_SEC;
+                let steps = self.sweep_accum.trunc() as i32;
+                self.sweep_accum -= steps as f32;
+                if steps != 0 {
+                    self.step_curve(steps);
+                }
+            } else {
+                self.sweep_accum = 0.0;
+            }
+            return None;
+        }
         if let Some(section) = self.section {
-            let dt = if dt.is_finite() { dt.clamp(0.0, 0.1) } else { 0.0 };
-            let tilt = stick_past_deadzone(stick[0]).x + stick_past_deadzone(stick[1]).x;
             match self.hovered_row {
                 Some((row, _)) if row + 1 < self.section_rows(section) && tilt != 0.0 => {
                     self.sweep_accum += tilt * dt * SWEEP_STEPS_PER_SEC;
@@ -3093,9 +3230,14 @@ impl DesktopPanel {
             .panel_geom(panel)
             .unwrap_or((self.pose, self.width, self.height));
         let pose = self.surface_pose(panel, pose);
-        let local_x = (u - 0.5) * width;
-        let local_y = (0.5 - v) * height;
-        pose.position + pose.orientation * Vec3::new(local_x, local_y, 0.0)
+        surface_point(
+            pose,
+            width,
+            height,
+            self.panel_half_angle(panel),
+            (u - 0.5) * 2.0,
+            (0.5 - v) * 2.0,
+        )
     }
 
     /// Picture coordinates where `aim` meets the panel. Origin is the top left. `None` when the
@@ -3124,7 +3266,7 @@ impl DesktopPanel {
         if let Some(id) = self.menu_panel
             && let Some((pose, width, height)) = self.panel_geom(id)
             && let Some(hit) =
-                self.raycast_rect(id, self.surface_pose(id, pose), width, height, aim)
+                self.raycast_rect(id, self.surface_pose(id, pose), width, height, 0.0, aim)
         {
             return Some(hit);
         }
@@ -3140,13 +3282,17 @@ impl DesktopPanel {
             }
         };
         if !self.emptied
-            && let Some(hit) = self.raycast_rect(PANEL_ID, self.pose, self.width, self.height, aim)
+            && let Some(hit) = self.raycast_rect(
+                PANEL_ID, self.pose, self.width, self.height, self.panel_half_angle(PANEL_ID), aim,
+            )
         {
             consider(hit);
         }
         for (order, copy) in self.copies.iter().enumerate() {
             let pose = drawn_pose(copy.pose, (order + 1) as f32 * SURFACE_BIAS_M);
-            if let Some(hit) = self.raycast_rect(copy.id, pose, copy.width, copy.height, aim) {
+            if let Some(hit) = self.raycast_rect(
+                copy.id, pose, copy.width, copy.height, self.panel_half_angle(copy.id), aim,
+            ) {
                 consider(hit);
             }
         }
@@ -3172,12 +3318,17 @@ impl DesktopPanel {
         Some(hit)
     }
 
+    fn panel_half_angle(&self, id: u64) -> f32 {
+        curve_half_angle(self.panel_look(id).curve_deg)
+    }
+
     fn raycast_rect(
         &self,
         panel: u64,
         pose: Pose,
         width: f32,
         height: f32,
+        half_angle: f32,
         aim: Pose,
     ) -> Option<RayHit> {
         let right = pose.orientation * Vec3::X;
@@ -3186,8 +3337,14 @@ impl DesktopPanel {
         // starts on the back and is aimed at the picture still counts while the head is there.
         let normal = pose.orientation * Vec3::Z;
         let direction = aim.orientation * Vec3::NEG_Z;
-        let denom = direction.dot(normal);
         let head_on_front = (self.head.position - pose.position).dot(normal) > 0.0;
+        if half_angle >= 1e-4 {
+            return self.raycast_curve(
+                panel, pose, width, height, half_angle, aim, right, up, normal, direction,
+                head_on_front,
+            );
+        }
+        let denom = direction.dot(normal);
         let from_front = denom < -1e-4;
         let from_behind = denom > 1e-4 && head_on_front;
         if !from_front && !from_behind {
@@ -3211,6 +3368,69 @@ impl DesktopPanel {
             panel,
             t,
         })
+    }
+
+    /// The panel is a cylinder whose arc length is `width`. The axis is the panel's up, and the
+    /// center of the cylinder is in front of the picture, so the edges come toward the viewer.
+    fn raycast_curve(
+        &self,
+        panel: u64,
+        pose: Pose,
+        width: f32,
+        height: f32,
+        half_angle: f32,
+        aim: Pose,
+        right: Vec3,
+        up: Vec3,
+        normal: Vec3,
+        direction: Vec3,
+        head_on_front: bool,
+    ) -> Option<RayHit> {
+        let rel = aim.position - pose.position;
+        let origin = Vec3::new(rel.dot(right), rel.dot(up), rel.dot(normal));
+        let delta = Vec3::new(direction.dot(right), direction.dot(up), direction.dot(normal));
+        let radius = width * 0.5 / half_angle;
+        // x^2 + (z - radius)^2 = radius^2.
+        let a = delta.x * delta.x + delta.z * delta.z;
+        if a < 1e-8 {
+            return None;
+        }
+        let b = 2.0 * (origin.x * delta.x + origin.z * delta.z - radius * delta.z);
+        let c = origin.x * origin.x + origin.z * origin.z - 2.0 * radius * origin.z;
+        let disc = b * b - 4.0 * a * c;
+        if disc < 0.0 {
+            return None;
+        }
+        let root = disc.sqrt();
+        let mut best: Option<RayHit> = None;
+        for t in [(-b - root) / (2.0 * a), (-b + root) / (2.0 * a)] {
+            if t <= 1e-4 {
+                continue;
+            }
+            let x = origin.x + t * delta.x;
+            let y = origin.y + t * delta.y;
+            let z = origin.z + t * delta.z;
+            let angle = x.atan2(radius - z);
+            if angle.abs() > half_angle + 1e-3 || y.abs() > height * 0.5 + 0.001 {
+                continue;
+            }
+            // Viewer-facing normal points from the cylinder center back to the surface.
+            let from_front = delta.x * -x + delta.z * (radius - z) < 0.0;
+            if !from_front && !head_on_front {
+                continue;
+            }
+            let hit = RayHit {
+                u: (angle / half_angle * 0.5 + 0.5).clamp(0.0, 1.0),
+                v: (0.5 - y / height).clamp(0.0, 1.0),
+                point: aim.position + direction * t,
+                panel,
+                t,
+            };
+            if best.as_ref().is_none_or(|current| t < current.t) {
+                best = Some(hit);
+            }
+        }
+        best
     }
 
     fn menu_geom(&self) -> Option<(Pose, f32, f32)> {
@@ -3427,6 +3647,28 @@ impl DesktopPanel {
     }
 }
 
+/// Half the arc, in radians, of a panel whose Curve row shows `degrees`. 0 is flat.
+fn curve_half_angle(degrees: f32) -> f32 {
+    degrees.clamp(0.0, CURVE_MAX_DEG).to_radians() * 0.5
+}
+
+/// Offset from the panel center. `x` and `y` run from -1 to 1. `half_angle` is the arc from the
+/// center to a side edge. Matches `curve` in `panel_geometry.glsl`: the width stays the arc
+/// length, and +Z comes toward the viewer.
+fn surface_offset(width: f32, height: f32, half_angle: f32, x: f32, y: f32) -> Vec3 {
+    let y_m = y * height * 0.5;
+    if half_angle < 1e-4 {
+        return Vec3::new(x * width * 0.5, y_m, 0.0);
+    }
+    let angle = x * half_angle;
+    let radius = width * 0.5 / half_angle;
+    Vec3::new(radius * angle.sin(), y_m, radius * (1.0 - angle.cos()))
+}
+
+fn surface_point(pose: Pose, width: f32, height: f32, half_angle: f32, x: f32, y: f32) -> Vec3 {
+    pose.position + pose.orientation * surface_offset(width, height, half_angle, x, y)
+}
+
 fn drawn_pose(pose: Pose, closer_m: f32) -> Pose {
     if closer_m == 0.0 {
         return pose;
@@ -3436,7 +3678,6 @@ fn drawn_pose(pose: Pose, closer_m: f32) -> Pose {
         position: pose.position + pose.orientation * Vec3::Z * closer_m,
     }
 }
-
 /// The pixel density a panel `angle` radians from the eyes needs, as a fraction of one under them.
 fn peripheral_density(angle: f32) -> f32 {
     (1.0 / (1.0 + angle.to_degrees() / PERIPHERAL_HALVING_DEG)).max(PERIPHERAL_MIN_DENSITY)
@@ -3449,14 +3690,19 @@ pub(crate) fn crt_peripheral_density(angle: f32) -> f32 {
 
 /// Angle in radians between the ends of a panel's long edge, through its center, as seen from
 /// `eye`. A panel seen at a slant spans less than one facing the eye at the same distance.
-fn long_edge_span(eye: Vec3, pose: Pose, width: f32, height: f32) -> f32 {
-    let (axis, half) = if width >= height {
-        (Vec3::X, width * 0.5)
+fn long_edge_span(eye: Vec3, pose: Pose, width: f32, height: f32, half_angle: f32) -> f32 {
+    let (start, end) = if width >= height {
+        (
+            surface_point(pose, width, height, half_angle, -1.0, 0.0),
+            surface_point(pose, width, height, half_angle, 1.0, 0.0),
+        )
     } else {
-        (Vec3::Y, height * 0.5)
+        (
+            surface_point(pose, width, height, half_angle, 0.0, -1.0),
+            surface_point(pose, width, height, half_angle, 0.0, 1.0),
+        )
     };
-    let offset = pose.orientation * axis * half;
-    let (to_start, to_end) = (pose.position - offset - eye, pose.position + offset - eye);
+    let (to_start, to_end) = (start - eye, end - eye);
     if to_start.length_squared() < 1e-8 || to_end.length_squared() < 1e-8 {
         return std::f32::consts::PI;
     }
@@ -3466,7 +3712,7 @@ fn long_edge_span(eye: Vec3, pose: Pose, width: f32, height: f32) -> f32 {
 /// Angle in radians from `gaze`'s direction to the nearest point of a panel, 0 when the gaze ray
 /// passes through it. The nearest point is taken where the ray meets the panel's plane, or where
 /// it passes at the panel's distance when it misses the plane, held inside the panel.
-fn gaze_angle(gaze: Pose, pose: Pose, width: f32, height: f32) -> f32 {
+fn gaze_angle(gaze: Pose, pose: Pose, width: f32, height: f32, half_angle: f32) -> f32 {
     let direction = gaze.orientation * Vec3::NEG_Z;
     let normal = pose.orientation * Vec3::Z;
     let to_center = pose.position - gaze.position;
@@ -3482,12 +3728,14 @@ fn gaze_angle(gaze: Pose, pose: Pose, width: f32, height: f32) -> f32 {
         gaze.position + direction * to_center.length()
     };
     let local = pose.orientation.inverse() * (target - pose.position);
-    let held = Vec3::new(
-        local.x.clamp(-width * 0.5, width * 0.5),
-        local.y.clamp(-height * 0.5, height * 0.5),
-        0.0,
-    );
-    let nearest = pose.position + pose.orientation * held - gaze.position;
+    let nearest = surface_point(
+        pose,
+        width,
+        height,
+        half_angle,
+        (local.x / width.max(1e-6)).clamp(-0.5, 0.5) * 2.0,
+        (local.y / height.max(1e-6)).clamp(-0.5, 0.5) * 2.0,
+    ) - gaze.position;
     if nearest.length_squared() < 1e-8 {
         return 0.0;
     }
@@ -3500,13 +3748,12 @@ const VIEW_MARGIN_DEG: f32 = 20.0;
 
 /// Whether a panel is inside `fov` about `head`, widened by `VIEW_MARGIN_DEG`. A panel counts as
 /// out only when all four corners are beyond the same edge, so this never misses a visible one.
-fn in_view(head: Pose, fov: Fov, pose: Pose, width: f32, height: f32) -> bool {
+fn in_view(head: Pose, fov: Fov, pose: Pose, width: f32, height: f32, half_angle: f32) -> bool {
     let margin = VIEW_MARGIN_DEG.to_radians();
     let to_head = head.orientation.inverse();
-    let right = pose.orientation * Vec3::X * (width * 0.5);
-    let up = pose.orientation * Vec3::Y * (height * 0.5);
-    let corners = [right + up, right - up, -right + up, -right - up]
-        .map(|corner| to_head * (pose.position + corner - head.position));
+    let corners = [(-1.0, 1.0), (1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)].map(|(x, y)| {
+        to_head * (surface_point(pose, width, height, half_angle, x, y) - head.position)
+    });
     // Each edge's plane through the eye, with its normal pointing into the view. The head looks
     // along -Z, x right and y up.
     let (left, right_edge) = (fov.left - margin, fov.right + margin);
@@ -3885,6 +4132,37 @@ mod tests {
     }
 
     #[test]
+    fn a_curved_panel_is_hit_on_the_arc_not_the_flat_edge() {
+        let mut panel = placed_panel();
+        panel.look.curve_deg = 90.0;
+        let half = curve_half_angle(90.0);
+        let origin = panel.pose.position + panel.pose.orientation * Vec3::Z * 1.5;
+        let center = surface_point(panel.pose, panel.width, panel.height, half, 0.0, 0.0);
+        let edge = surface_point(panel.pose, panel.width, panel.height, half, 1.0, 0.0);
+        let flat_edge = surface_point(panel.pose, panel.width, panel.height, 0.0, 1.0, 0.0);
+        let (u, v) = panel.hit(aim_through(origin, center)).unwrap();
+        assert!((u - 0.5).abs() < 1e-3 && (v - 0.5).abs() < 1e-3, "{u} {v}");
+        let (u, _) = panel.hit(aim_through(origin, edge)).unwrap();
+        assert!(u > 0.98, "{u}");
+        let held = panel.point_on_panel(PANEL_ID, u, 0.5);
+        let forward = panel.pose.orientation * Vec3::Z;
+        assert!(
+            (held - panel.pose.position).dot(forward) > 0.05,
+            "a held click on the edge sat on the flat plane"
+        );
+        assert!(panel.hit(aim_through(origin, flat_edge)).is_none());
+
+        panel.toggle_menu();
+        let minus = panel.key_x(RowPart::Minus);
+        let plus = panel.key_x(RowPart::Plus);
+        let y = panel.curve_row_y();
+        click_menu_at(&mut panel, minus, y);
+        assert_eq!(panel.look.curve_deg, 85.0);
+        click_menu_at(&mut panel, plus, y);
+        assert_eq!(panel.look.curve_deg, 90.0);
+        assert!((panel.panel_half_angle(PANEL_ID) - half).abs() < 1e-5);
+    }
+    #[test]
     fn aim_past_the_edge_does_not_hit() {
         let panel = DesktopPanel::new(1.0);
         let beside = panel.pose.position + Vec3::new(panel.width, 0.0, 0.0);
@@ -4211,7 +4489,7 @@ mod tests {
             up: 45f32.to_radians(),
             down: -45f32.to_radians(),
         };
-        let seen = |yaw_deg: f32| in_view(head, fov, panel_at_yaw(yaw_deg), 1.0, 0.6);
+        let seen = |yaw_deg: f32| in_view(head, fov, panel_at_yaw(yaw_deg), 1.0, 0.6, 0.0);
         assert!(seen(0.0));
         // Its center past the view's edge, but within the margin.
         assert!(seen(65.0));
@@ -4229,13 +4507,13 @@ mod tests {
             orientation: Quat::from_rotation_y(yaw_deg.to_radians()),
             position: Vec3::ZERO,
         };
-        assert_eq!(gaze_angle(gaze_at(10.0), panel, 1.0, 0.6), 0.0);
+        assert_eq!(gaze_angle(gaze_at(10.0), panel, 1.0, 0.6, 0.0), 0.0);
         // 30° to the side, minus the half panel's 14° from its center.
-        let beside = gaze_angle(gaze_at(30.0), panel, 1.0, 0.6).to_degrees();
+        let beside = gaze_angle(gaze_at(30.0), panel, 1.0, 0.6, 0.0).to_degrees();
         let edge = (0.5f32 / 2.0).atan().to_degrees();
         assert!((beside - (30.0 - edge)).abs() < 0.5, "{beside}");
         // Looking away from it, it is as far from the gaze as a panel gets.
-        let behind = gaze_angle(gaze_at(180.0), panel, 1.0, 0.6).to_degrees();
+        let behind = gaze_angle(gaze_at(180.0), panel, 1.0, 0.6, 0.0).to_degrees();
         assert!(behind > 160.0, "{behind}");
     }
 
@@ -4256,7 +4534,7 @@ mod tests {
             orientation: Quat::from_rotation_y(60f32.to_radians()),
             position: panel.pose.position,
         };
-        let slanted = long_edge_span(panel.head.position, turned, panel.width, panel.height);
+        let slanted = long_edge_span(panel.head.position, turned, panel.width, panel.height, 0.0);
         assert!(slanted < facing * 0.6, "{slanted} {facing}");
     }
 
@@ -5155,7 +5433,7 @@ mod tests {
         let need = panel.source_needs()[0];
         assert_eq!(need.views, [2, 1]);
         // The panel is narrower but its long edge carries only half the source's width.
-        let span = long_edge_span(panel.head.position, panel.pose, panel.width, panel.height);
+        let span = long_edge_span(panel.head.position, panel.pose, panel.width, panel.height, 0.0);
         assert!((need.span - span * 2.0).abs() < 1e-4, "{} {span}", need.span);
         assert!(need.span > flat_span * 0.9);
 
