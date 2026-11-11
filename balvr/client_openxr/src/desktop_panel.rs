@@ -6,7 +6,12 @@
 //! closer, and left and right make it smaller and bigger. Otherwise the thumbstick scrolls the
 //! desktop at the ray hit. Squeezing both hands scales it by how far apart they are and swings
 //! it around their midpoint as the line between them turns. The trigger clicks where that
-//! controller's aim ray meets the picture.
+//! controller's aim ray meets the picture. A tracked hand does the same when that side has no
+//! controller: the ray comes off the index knuckle along the bone in the hand, and holds that
+//! direction once the pinch starts, so the click does not sway it. A thumb-index pinch is
+//! the trigger, and a fist is the squeeze. The index tip pokes the keyboard. A thumb-middle pinch
+//! taps a right click or drags to scroll, and a thumb-ring pinch opens the menu on the panel the
+//! eyes are looking at.
 //! The cursor stays there until the ray moves, so a wobble does not drag. Otherwise the cursor
 //! follows the ray that clicked last, or the ray that entered the picture last. A thumb on the
 //! face buttons is a right click. A thumb lifted off them is a left click. The capture button
@@ -1012,6 +1017,11 @@ impl DesktopPanel {
     /// Aim rays for this input tick, left then right. A squeeze grabs the picture a ray is on.
     pub fn set_aims(&mut self, aims: [Option<Pose>; 2]) {
         self.aims = aims;
+    }
+
+    /// Index tips for this tick. A missing tip keeps that hand's aim pose.
+    pub fn set_hand_tips(&mut self, tips: [Option<Vec3>; 2]) {
+        self.keyboard.set_poke_tips(tips);
     }
 
     /// `hands`, `squeeze`, and `stick` are left then right. Stick x is right and y is up.

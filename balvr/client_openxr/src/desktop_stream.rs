@@ -651,7 +651,7 @@ impl DesktopStreamContext {
         overlay_resolution: UVec2,
         panel_resolution: UVec2,
     ) -> Result<Self> {
-        // The panels need controllers and eye gaze, which are always on. Nothing else is tracked.
+        // The panels need an aim, from a controller or a hand, and eye gaze. Nothing else is tracked.
         interaction_ctx
             .write()
             .select_sources(&InteractionSourcesConfig {
@@ -1881,6 +1881,10 @@ fn crt_eye(picture: &PanelPicture, eye: usize) -> usize {
     if picture.uv[0] == picture.uv[1] { 0 } else { eye }
 }
 
+fn side_name(hand: usize) -> &'static str {
+    if hand == 0 { "left" } else { "right" }
+}
+
 #[expect(clippy::too_many_arguments)]
 fn desktop_input_loop(
     core_ctx: &ClientCoreContext,
@@ -1895,6 +1899,8 @@ fn desktop_input_loop(
     let platform = core_ctx.platform();
     let mut last_controller_poses = [Pose::IDENTITY; 2];
     let mut last_palm_poses = [Pose::IDENTITY; 2];
+    let mut gestures = [crate::desktop_hands::HandGestures::default(); 2];
+    let mut hand_announced = [false; 2];
     let mut head = Pose::IDENTITY;
 
     // Repeated so a streamer that reconnected, or dropped a packet, still learns it.
@@ -1937,7 +1943,16 @@ fn desktop_input_loop(
         }
 
         let mut grips = [None; 2];
-        for (hand, grip) in grips.iter_mut().enumerate() {
+        let mut aims = [None; 2];
+        let mut grab_aims = [None; 2];
+        let mut tips = [None; 2];
+        let mut trigger = [false; 2];
+        let mut squeeze = [false; 2];
+        let mut stick = [Vec2::ZERO; 2];
+        let mut thumb = [false; 2];
+        let mut menu = false;
+        let dt = frame_interval.as_secs_f32();
+        for hand in 0..2 {
             let data = interaction::get_hand_data(
                 &xr_session,
                 platform,
@@ -1948,7 +1963,53 @@ fn desktop_input_loop(
                 &mut last_controller_poses[hand],
                 &mut last_palm_poses[hand],
             );
-            *grip = data.grip_motion.map(|_| last_controller_poses[hand]);
+            let controller_aim = interaction::aim_pose(
+                &xr_session,
+                &int_ctx.hands_interaction[hand],
+                stage_reference_space,
+                now,
+            );
+            let right = hand == 1;
+            let gesture = if controller_aim.is_some() {
+                gestures[hand].lost();
+                if hand_announced[hand] {
+                    info!("Desktop hand {} is holding a controller", side_name(hand));
+                    hand_announced[hand] = false;
+                }
+                None
+            } else if let Some(joints) = data.skeleton_joints {
+                if !hand_announced[hand] {
+                    info!("Desktop hand {} is tracking", side_name(hand));
+                    hand_announced[hand] = true;
+                }
+                gestures[hand].update(&joints, head, dt)
+            } else {
+                if hand_announced[hand] {
+                    info!("Desktop hand {} lost", side_name(hand));
+                    hand_announced[hand] = false;
+                }
+                gestures[hand].lost();
+                None
+            };
+            let side = crate::desktop_hands::side_input(
+                controller_aim,
+                data.grip_motion.map(|_| last_controller_poses[hand]),
+                interaction::trigger_pulled(&xr_session, &int_ctx.button_actions, right)
+                    && !(right && crate::capture_button::is_held()),
+                interaction::squeeze_held(&xr_session, &int_ctx.button_actions, right),
+                interaction::thumbstick(&xr_session, &int_ctx.button_actions, right),
+                interaction::thumb_on_buttons(&xr_session, &int_ctx.button_actions, right),
+                gesture,
+            );
+            grips[hand] = side.grip;
+            aims[hand] = side.aim;
+            grab_aims[hand] = side.grab_aim;
+            tips[hand] = side.tip;
+            trigger[hand] = side.trigger;
+            squeeze[hand] = side.squeeze;
+            stick[hand] = side.stick;
+            thumb[hand] = side.thumb;
+            menu |= side.menu;
         }
         let gaze = interaction::eye_gaze_pose(
             &xr_session,
@@ -1959,26 +2020,6 @@ fn desktop_input_loop(
             head,
             now,
         );
-        let squeeze = [false, true]
-            .map(|right| interaction::squeeze_held(&xr_session, &int_ctx.button_actions, right));
-        let stick = [false, true]
-            .map(|right| interaction::thumbstick(&xr_session, &int_ctx.button_actions, right));
-        let aims = [0, 1].map(|hand| {
-            interaction::aim_pose(
-                &xr_session,
-                &int_ctx.hands_interaction[hand],
-                stage_reference_space,
-                now,
-            )
-        });
-        // The capture button borrows the right trigger for its own gestures.
-        let trigger = [
-            interaction::trigger_pulled(&xr_session, &int_ctx.button_actions, false),
-            interaction::trigger_pulled(&xr_session, &int_ctx.button_actions, true)
-                && !crate::capture_button::is_held(),
-        ];
-        let thumb = [false, true]
-            .map(|right| interaction::thumb_on_buttons(&xr_session, &int_ctx.button_actions, right));
         crate::capture_button::set_right_trigger_down(interaction::right_trigger_pulled(
             &xr_session,
             &int_ctx.button_actions,
@@ -1989,8 +2030,14 @@ fn desktop_input_loop(
             let mut panel = panel.lock();
             panel.set_clock(Instant::now());
             panel.set_gaze(gaze);
-            panel.set_aims(aims);
+            // A fist has no click ray, but the grab still needs the ray it closed on.
+            panel.set_aims(grab_aims);
+            panel.set_hand_tips(tips);
             panel.update(head, grips, squeeze, stick, frame_interval.as_secs_f32());
+            if menu {
+                panel.toggle_menu();
+                info!("Thumb-ring pinch: panel menu");
+            }
             for pointer in panel.poll_pointer(aims, trigger, thumb) {
                 core_ctx.send_desktop_pointer(pointer);
             }

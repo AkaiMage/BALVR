@@ -1,6 +1,7 @@
 mod c_api;
 mod capture_button;
 mod desktop_keyboard;
+mod desktop_hands;
 mod desktop_panel;
 mod desktop_stream;
 mod extra_extensions;

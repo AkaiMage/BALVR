@@ -891,30 +891,40 @@ pub fn get_hand_data(
             .ok()
             .flatten()
     {
-        if joint_locations[0]
-            .location_flags
-            .contains(xr::SpaceLocationFlags::ORIENTATION_VALID)
-        {
-            last_palm_pose.orientation = crate::from_xr_quat(joint_locations[0].pose.orientation);
-        }
-
-        if joint_locations[0]
-            .location_flags
-            .contains(xr::SpaceLocationFlags::POSITION_VALID)
-        {
-            last_palm_pose.position = crate::from_xr_vec3(joint_locations[0].pose.position);
-        }
-
-        let mut joints: [_; 26] = joint_locations
+        // A hand standing in for a controller needs these joints. A partial skeleton is not one.
+        let tracked = [0, 1, 5, 6, 7, 10, 11, 12, 15, 16, 17, 20, 21, 22, 25]
             .iter()
-            .map(|j| crate::from_xr_pose(j.pose))
-            .collect::<Vec<_>>()
-            .try_into()
-            .unwrap();
-
-        joints[0] = *last_palm_pose;
-
-        Some(joints)
+            .all(|&index| {
+                joint_locations.get(index).is_some_and(|joint| {
+                    joint
+                        .location_flags
+                        .contains(xr::SpaceLocationFlags::POSITION_VALID)
+                })
+            });
+        if !tracked {
+            None
+        } else {
+            if joint_locations[0]
+                .location_flags
+                .contains(xr::SpaceLocationFlags::ORIENTATION_VALID)
+            {
+                last_palm_pose.orientation = crate::from_xr_quat(joint_locations[0].pose.orientation);
+            }
+            if joint_locations[0]
+                .location_flags
+                .contains(xr::SpaceLocationFlags::POSITION_VALID)
+            {
+                last_palm_pose.position = crate::from_xr_vec3(joint_locations[0].pose.position);
+            }
+            let mut joints: [_; 26] = joint_locations
+                .iter()
+                .map(|j| crate::from_xr_pose(j.pose))
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            joints[0] = *last_palm_pose;
+            Some(joints)
+        }
     } else {
         None
     };

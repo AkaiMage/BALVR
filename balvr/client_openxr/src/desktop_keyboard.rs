@@ -1,9 +1,10 @@
 //! The virtual keyboard: a full-size US layout floating below the eyes, leaned back toward them.
 //!
 //! It types on whatever window has focus on the PC. A ray and its trigger press a key, or a
-//! controller's tip pokes it: the tip has to come down onto the key from above, and lifting it a
-//! centimeter lets the key go. A held key repeats after half a second. Shift, Ctrl, Alt, and Win
-//! hold for the next key when tapped, lock when tapped twice quickly, and stay down while held.
+//! fingertip pokes it: a controller tip, or the index tip when that hand is tracked. The tip has to
+//! come down onto the key from above, and lifting it a centimeter lets the key go. A held key
+//! repeats after half a second. Shift, Ctrl, Alt, and Win hold for the next key when tapped, lock
+//! when tapped twice quickly, and stay down while held.
 //! Squeeze grabs it like a panel; held, it keeps facing the eyes at the same lean.
 
 use balvr_common::{
@@ -449,6 +450,8 @@ pub struct VirtualKeyboard {
     hovered: [Option<usize>; 2],
     touch: [Touch; 2],
     tips: [Option<TipMark>; 2],
+    /// Index tips, when a tracked hand is poking. None keeps the controller aim's tip.
+    poke_tips: [Option<Vec3>; 2],
     events: Vec<DesktopKey>,
     /// Hands owed a click in the controller.
     haptics: Vec<usize>,
@@ -477,6 +480,7 @@ impl VirtualKeyboard {
             hovered: [None; 2],
             touch: [Touch::Away; 2],
             tips: [None; 2],
+            poke_tips: [None; 2],
             events: Vec::new(),
             haptics: Vec::new(),
         }
@@ -551,6 +555,11 @@ impl VirtualKeyboard {
     /// Hands that pressed a key since the last call, for a click in the controller.
     pub fn take_haptics(&mut self) -> Vec<usize> {
         std::mem::take(&mut self.haptics)
+    }
+
+    /// Where each tracked hand's index tip is. A missing tip keeps the aim pose's own.
+    pub fn set_poke_tips(&mut self, tips: [Option<Vec3>; 2]) {
+        self.poke_tips = tips;
     }
 
     /// The tip of each hand near the keys, for the ring drawn under it.
@@ -634,9 +643,10 @@ impl VirtualKeyboard {
         let mut near = [false; 2];
         for hand in 0..2 {
             let presser = Presser::Touch(hand);
-            let tip = aims[hand]
-                .filter(|_| self.shown)
-                .map(|aim| aim.position + aim.orientation * Vec3::NEG_Z * TIP_FORWARD_M);
+            let tip = self.poke_tips[hand].or_else(|| {
+                aims[hand].map(|aim| aim.position + aim.orientation * Vec3::NEG_Z * TIP_FORWARD_M)
+            });
+            let tip = tip.filter(|_| self.shown);
             let local = tip.map(|tip| self.pose.orientation.inverse() * (tip - self.pose.position));
             let (width, height) = self.size();
             let over = local.filter(|local| {
@@ -1254,6 +1264,20 @@ mod tests {
         assert!(keyboard.take_events().is_empty());
         keyboard.poll_touch([None, Some(lifted)], now);
         assert_eq!(keyboard.take_events(), vec![up('J' as u16)]);
+    }
+
+    #[test]
+    fn an_index_tip_pokes_a_key_without_an_aim_ray() {
+        let mut keyboard = shown_keyboard();
+        let now = Instant::now();
+        let hover = over_key(&keyboard, 'J' as u16, 0.03);
+        let touching = over_key(&keyboard, 'J' as u16, 0.002);
+        keyboard.set_poke_tips([None, Some(hover)]);
+        assert_eq!(keyboard.poll_touch([None, None], now), [false, true]);
+        assert!(keyboard.take_events().is_empty());
+        keyboard.set_poke_tips([None, Some(touching)]);
+        keyboard.poll_touch([None, None], now);
+        assert_eq!(keyboard.take_events(), vec![down('J' as u16)]);
     }
 
     #[test]
