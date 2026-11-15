@@ -376,7 +376,9 @@ fn client_thread(
                 ClientCoreEvent::Haptics { .. }
                 | ClientCoreEvent::RealTimeConfig(_)
                 | ClientCoreEvent::DesktopStreams(_)
-                | ClientCoreEvent::DesktopDecoderConfig { .. } => (),
+                | ClientCoreEvent::DesktopDecoderConfig { .. }
+                | ClientCoreEvent::DesktopShowSource(_)
+                | ClientCoreEvent::DesktopPlayerStates(_) => (),
             }
 
             output_sender.send(window_output.clone()).ok();
