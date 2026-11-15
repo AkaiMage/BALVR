@@ -786,6 +786,7 @@ dependencies = [
  "balvr_filesystem",
  "balvr_session",
  "balvr_system_info",
+ "sha2 0.10.9",
  "ureq",
  "zip",
 ]

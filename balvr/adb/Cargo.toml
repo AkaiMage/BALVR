@@ -12,5 +12,6 @@ balvr_system_info.workspace = true
 balvr_session.workspace = true
 
 anyhow = "1"
+sha2 = "0.10"
 ureq = "3"
 zip = "8"

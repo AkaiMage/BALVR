@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+* The streamer ships the headset app: `balvr_client_android.apk` sits next to the streamer executables. With the USB connection enabled, plugging in a Pico 4 Enterprise without the client, or with a different build of it, installs that APK over adb. Each plug-in checks once, grants the client the microphone, eye tracking, face tracking, and capture-button permissions, and turns on eye and face tracking in the Pico settings, so the headset does not ask for any of them. The session log warns when Pico eye tracking has not been calibrated. A client signed with another key is uninstalled first, which clears its saved data.
 * Hands drive a desktop session when that side has no controller. The ray comes off the index knuckle along the bone in the hand, and holds that direction once a pinch starts, so the click does not sway it. A thumb-index pinch clicks and drags, a fist grabs, and two fists scale. A thumb-middle pinch taps a right click or drags to scroll, and a thumb-ring pinch opens the menu on the panel the eyes are on. The index tip pokes the keyboard. Hand tracking has to be on in the headset settings.
 * Each desktop panel has a Curve row on its menu. 0° is flat, and up to 90° wraps the edges toward the viewer while the width stays the length of the arc. Clicks land on that curve.
 * The virtual keyboard is drawn with the panels, so a panel in front of it covers it and one behind it does not. It no longer sits on its own layer, which both covered every panel and cut through the ones in front.

@@ -253,7 +253,9 @@ Next up is the proper build of the app. Run the following:
 cargo xtask build-client --release
 ```
 
-The built APK will be in `build/balvr_client_quest`. You can then use adb or SideQuest to install it to your headset.
+The built APK will be in `build/balvr_client_android`. You can then use adb or SideQuest to install it to your headset.
+
+The client and streamer builds also copy the APK next to the streamer executables, as `build/balvr_streamer_<os>/balvr_client_android.apk`, whichever runs last. With the USB connection enabled, the streamer installs it on a plugged-in Pico 4 Enterprise that has no client, or whose client is a different build (the installed APK's SHA-256 differs). It also grants the client the microphone, eye tracking, face tracking, and `WRITE_SECURE_SETTINGS` permissions over adb, and turns on the Pico eye and face tracking switches (`settings put system key_et_enable 1` and `key_ft_enable 1`).
 
 To build and run:
 

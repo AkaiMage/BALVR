@@ -8,6 +8,25 @@ use std::{
 };
 use xshell::{Shell, cmd};
 
+const CLIENT_ARTIFACT_NAME: &str = "balvr_client_android";
+
+fn client_apk_build_path() -> PathBuf {
+    afs::build_dir()
+        .join(CLIENT_ARTIFACT_NAME)
+        .join(format!("{CLIENT_ARTIFACT_NAME}.apk"))
+}
+
+/// Copies the client APK next to the streamer executables, where the streamer installs it on a
+/// USB-connected Pico 4 Enterprise. Both the streamer and the client build call this, so the
+/// bundled APK is the newest one whichever runs last.
+fn bundle_client_apk(sh: &Shell) {
+    let apk = client_apk_build_path();
+    let streamer_layout = Layout::new(&afs::streamer_build_dir());
+    if apk.exists() && streamer_layout.executables_dir.exists() {
+        sh.copy_file(apk, streamer_layout.client_apk()).unwrap();
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum Profile {
     Debug,
@@ -134,8 +153,8 @@ pub fn build_streamer(
             vec![]
         };
 
-
         let _push_guard = sh.push_dir(afs::crate_dir("server_openvr"));
+
         cmd!(
             sh,
             "cargo build {common_flags_ref...} {gpl_flag...}"
@@ -303,6 +322,8 @@ pub fn build_streamer(
         )
         .unwrap();
     }
+
+    bundle_client_apk(&sh);
 }
 
 pub fn build_launcher(profile: Profile, reproducible: bool) {
@@ -397,10 +418,8 @@ pub fn build_android_client(profile: Profile) {
     }
     let flags_ref = &flags;
 
-    const ARTIFACT_NAME: &str = "balvr_client_android";
-
     let target_dir = afs::target_dir();
-    let build_dir = afs::build_dir().join(ARTIFACT_NAME);
+    let build_dir = afs::build_dir().join(CLIENT_ARTIFACT_NAME);
     sh.create_dir(&build_dir).unwrap();
 
     // Create debug keystore (signing will be overwritten by CI)
@@ -454,7 +473,9 @@ pub fn build_android_client(profile: Profile) {
         afs::target_dir()
             .join(profile.to_string())
             .join("apk/balvr_client_openxr.apk"),
-        build_dir.join(format!("{ARTIFACT_NAME}.apk")),
+        client_apk_build_path(),
     )
     .unwrap();
+
+    bundle_client_apk(&sh);
 }

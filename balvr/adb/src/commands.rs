@@ -231,12 +231,65 @@ pub fn list_devices(adb_path: &str) -> Result<Vec<Device>> {
 ///////////
 // Packages
 
+/// Installs or replaces `apk_path`. `-d` lets a build with a lower version code replace the
+/// installed one.
 pub fn install_package(adb_path: &str, device_serial: &str, apk_path: &str) -> Result<()> {
-    get_command(adb_path, &["-s", device_serial, "install", "-r", apk_path])
-        .output()
-        .context(format!("Failed to install {apk_path}"))?;
+    let output = get_command(
+        adb_path,
+        &["-s", device_serial, "install", "-r", "-d", apk_path],
+    )
+    .output()
+    .with_context(|| format!("Failed to install {apk_path}"))?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "adb install {apk_path} failed: {} {}",
+            String::from_utf8_lossy(&output.stdout).trim(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
 
     Ok(())
+}
+
+/// Path of the installed base APK, `None` when the package is not installed.
+pub fn installed_apk_path(
+    adb_path: &str,
+    device_serial: &str,
+    application_id: &str,
+) -> Result<Option<String>> {
+    let output = get_command(
+        adb_path,
+        &["-s", device_serial, "shell", "pm", "path", application_id],
+    )
+    .output()
+    .with_context(|| format!("Failed to find the APK of {application_id}"))?;
+    // `pm path` exits with 1 and prints nothing when the package is missing.
+    let text = String::from_utf8_lossy(&output.stdout);
+
+    Ok(text
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("package:"))
+        .find(|path| path.ends_with("/base.apk"))
+        .map(str::to_owned))
+}
+
+/// Lowercase hex SHA-256 of a file on the device.
+pub fn file_sha256(adb_path: &str, device_serial: &str, path: &str) -> Result<String> {
+    let output = get_command(adb_path, &["-s", device_serial, "shell", "sha256sum", path])
+        .output()
+        .with_context(|| format!("Failed to hash {path} on the headset"))?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "sha256sum {path} failed on the headset: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+
+    text.split_ascii_whitespace()
+        .next()
+        .map(str::to_ascii_lowercase)
+        .with_context(|| format!("sha256sum printed nothing for {path}"))
 }
 
 pub fn is_package_installed(
@@ -268,7 +321,67 @@ pub fn device_property(adb_path: &str, device_serial: &str, name: &str) -> Resul
     let output = get_command(adb_path, &["-s", device_serial, "shell", "getprop", name])
         .output()
         .with_context(|| format!("Failed to read {name}"))?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "getprop {name} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// Value of an Android setting. `namespace` is `system`, `secure` or `global`. A missing key reads
+/// as `null`.
+pub fn get_setting(
+    adb_path: &str,
+    device_serial: &str,
+    namespace: &str,
+    key: &str,
+) -> Result<String> {
+    let output = get_command(
+        adb_path,
+        &["-s", device_serial, "shell", "settings", "get", namespace, key],
+    )
+    .output()
+    .with_context(|| format!("Failed to read setting {namespace}/{key}"))?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "settings get {namespace} {key} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+pub fn put_setting(
+    adb_path: &str,
+    device_serial: &str,
+    namespace: &str,
+    key: &str,
+    value: &str,
+) -> Result<()> {
+    let output = get_command(
+        adb_path,
+        &[
+            "-s",
+            device_serial,
+            "shell",
+            "settings",
+            "put",
+            namespace,
+            key,
+            value,
+        ],
+    )
+    .output()
+    .with_context(|| format!("Failed to write setting {namespace}/{key}"))?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "settings put {namespace} {key} {value} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
 }
 
 pub fn grant_permission(
@@ -297,6 +410,26 @@ pub fn grant_permission(
         return Err(anyhow!("pm grant {permission} failed: {stdout} {stderr}"));
     }
     Ok(())
+}
+
+/// The Pico capture button only skips its screenshot when the client can write
+/// `pvr.app.data.disable_camera_key`, which needs `WRITE_SECURE_SETTINGS`. Other headsets are
+/// left alone.
+pub fn grant_pico_capture_permission(
+    adb_path: &str,
+    device_serial: &str,
+    application_id: &str,
+) -> Result<()> {
+    let manufacturer = device_property(adb_path, device_serial, "ro.product.manufacturer")?;
+    if !manufacturer.eq_ignore_ascii_case("pico") {
+        return Ok(());
+    }
+    grant_permission(
+        adb_path,
+        device_serial,
+        application_id,
+        "android.permission.WRITE_SECURE_SETTINGS",
+    )
 }
 
 pub fn list_installed_packages(adb_path: &str, device_serial: &str) -> Result<HashSet<String>> {

@@ -180,6 +180,12 @@ impl Layout {
             .join(exec_fname("adb"))
     }
 
+    /// Headset app APK shipped next to the streamer executables. The streamer installs it on
+    /// a USB-connected Pico 4 Enterprise.
+    pub fn client_apk(&self) -> PathBuf {
+        self.executables_dir.join("balvr_client_android.apk")
+    }
+
     pub fn resources_dir(&self) -> PathBuf {
         self.openvr_driver_root_dir.join("resources")
     }
