@@ -4,6 +4,7 @@
 
 use super::models::{self, Models, SessionModel};
 use crate::presets::{Preset, PresetId};
+use balvr_session::StreamLink;
 use gpui_kit::{
     AnyElement, App, AppContext, ClickEvent, Context, Entity, EventEmitter, FontWeight,
     InteractiveElement, IntoElement, ParentElement, Render, SharedString,
@@ -54,6 +55,8 @@ type Dropdown = SelectState<Vec<SharedString>>;
 
 pub struct PresetControl {
     preset: Preset,
+    /// The link whose values the options write, for presets for which `PresetId::per_link` holds
+    link: StreamLink,
     key: SharedString,
     /// None when the session matches no option
     selected: Option<usize>,
@@ -67,8 +70,14 @@ pub struct PresetControl {
 impl EventEmitter<PresetApplied> for PresetControl {}
 
 impl PresetControl {
-    pub fn new(id: PresetId, models: &Models, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let preset = Preset::new(id);
+    pub fn new(
+        id: PresetId,
+        link: StreamLink,
+        models: &Models,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let preset = Preset::new(id, link);
         let key = SharedString::from(format!("preset-{id:?}"));
 
         let session = models.session.read(cx);
@@ -129,6 +138,7 @@ impl PresetControl {
 
         Self {
             preset,
+            link,
             key,
             selected,
             enabled,
@@ -163,6 +173,22 @@ impl PresetControl {
             });
         }
         cx.notify();
+    }
+
+    /// Points a per-link preset at the values of `link`. Other presets ignore it.
+    pub fn set_link(
+        &mut self,
+        link: StreamLink,
+        session: &Entity<SessionModel>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.preset.id.per_link() || self.link == link {
+            return;
+        }
+        self.link = link;
+        self.preset = Preset::new(self.preset.id, link);
+        self.sync(session, window, cx);
     }
 
     fn apply(&mut self, index: usize, cx: &mut Context<Self>) {

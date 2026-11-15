@@ -3,10 +3,14 @@
 
 use super::format;
 use balvr_packets::PathSegment;
+use balvr_session::StreamLink;
 use gpui_kit::{SharedString, component::select::SelectItem};
 use serde_json as json;
 use settings_schema::{ChoiceControlType, NumberType, NumericGuiType, SchemaEntry, SchemaNode};
 use std::collections::{HashMap, HashSet};
+
+/// Hidden section holding the Wi-Fi values of the entries of the same name beside it
+const WIRELESS: &str = "wireless";
 
 pub struct Node {
     /// Full session path, starting with `session_settings`
@@ -106,6 +110,10 @@ pub struct Entry {
     /// Lowercase display name, path, help and choice variants, matched by the search box
     pub haystack: String,
     pub node: Node,
+    /// The entry has separate USB and Wi-Fi values. This entry holds the USB ones.
+    pub per_link: bool,
+    /// The same entry over Wi-Fi: this entry's names and flags, the `wireless` copy's node
+    pub wifi: Option<Box<Entry>>,
 }
 
 pub fn path_key(path: &[PathSegment]) -> SharedString {
@@ -170,10 +178,7 @@ impl Node {
                 entries,
                 gui_collapsible,
             } => NodeKind::Section {
-                entries: entries
-                    .into_iter()
-                    .map(|entry| Entry::build(&path, entry))
-                    .collect(),
+                entries: build_entries(&path, entries),
                 collapsible: gui_collapsible,
             },
             SchemaNode::Choice {
@@ -307,7 +312,58 @@ impl Node {
     }
 }
 
+/// Entries of a section. An entry with a namesake in the section's hidden `wireless` section
+/// gets a Wi-Fi variant that edits the namesake.
+fn build_entries(path: &[PathSegment], entries: Vec<SchemaEntry<SchemaNode>>) -> Vec<Entry> {
+    let wireless = entries
+        .iter()
+        .find_map(|entry| match &entry.content {
+            SchemaNode::Section { entries, .. }
+                if entry.name == WIRELESS && entry.flags.contains("hidden") =>
+            {
+                Some(entries.clone())
+            }
+            _ => None,
+        })
+        .unwrap_or_default();
+    let wireless_path = child_path(path, &[WIRELESS.into()]);
+
+    entries
+        .into_iter()
+        .map(|entry| {
+            let wifi = wireless
+                .iter()
+                .find(|wifi| wifi.name == entry.name)
+                .map(|wifi| {
+                    let mut wifi = Entry::build(
+                        &wireless_path,
+                        SchemaEntry {
+                            name: entry.name.clone(),
+                            strings: entry.strings.clone(),
+                            flags: entry.flags.clone(),
+                            content: wifi.content.clone(),
+                        },
+                    );
+                    wifi.per_link = true;
+                    Box::new(wifi)
+                });
+            let mut entry = Entry::build(path, entry);
+            entry.per_link = wifi.is_some();
+            entry.wifi = wifi;
+            entry
+        })
+        .collect()
+}
+
 impl Entry {
+    /// The entry as shown while `link` is selected
+    pub fn for_link(&self, link: StreamLink) -> &Entry {
+        match (link, &self.wifi) {
+            (StreamLink::Wifi, Some(wifi)) => wifi,
+            _ => self,
+        }
+    }
+
     fn build(parent_path: &[PathSegment], entry: SchemaEntry<SchemaNode>) -> Self {
         let display = entry_display_name(&entry.name, &entry.strings);
         let help = entry.strings.get("help").cloned();
@@ -353,6 +409,8 @@ impl Entry {
             real_time: entry.flags.contains("real-time"),
             haystack: haystack.to_lowercase(),
             node,
+            per_link: false,
+            wifi: None,
         }
     }
 }
@@ -368,7 +426,7 @@ pub struct SearchResults {
 }
 
 impl SearchResults {
-    pub fn new(top_level: &[Entry], query: &str) -> Self {
+    pub fn new(top_level: &[Entry], link: StreamLink, query: &str) -> Self {
         let mut results = Self {
             visible: HashSet::new(),
             matched: HashSet::new(),
@@ -376,7 +434,7 @@ impl SearchResults {
         };
         for entry in top_level {
             let mut count = 0;
-            results.search_entry(entry, query, &mut count);
+            results.search_entry(entry.for_link(link), link, query, &mut count);
             results.counts.push(count);
         }
 
@@ -387,7 +445,13 @@ impl SearchResults {
         self.counts.iter().sum()
     }
 
-    fn search_entry(&mut self, entry: &Entry, query: &str, count: &mut usize) -> bool {
+    fn search_entry(
+        &mut self,
+        entry: &Entry,
+        link: StreamLink,
+        query: &str,
+        count: &mut usize,
+    ) -> bool {
         if entry.hidden {
             return false;
         }
@@ -396,10 +460,10 @@ impl SearchResults {
             self.matched.insert(entry.node.key.clone());
             *count += 1;
             // Descendants still count, for the per-section totals
-            self.search_node(&entry.node, query, count);
+            self.search_node(&entry.node, link, query, count);
             true
         } else {
-            self.search_node(&entry.node, query, count)
+            self.search_node(&entry.node, link, query, count)
         };
         if found {
             self.visible.insert(entry.node.key.clone());
@@ -408,30 +472,110 @@ impl SearchResults {
         found
     }
 
-    fn search_node(&mut self, node: &Node, query: &str, count: &mut usize) -> bool {
+    fn search_node(
+        &mut self,
+        node: &Node,
+        link: StreamLink,
+        query: &str,
+        count: &mut usize,
+    ) -> bool {
         let mut found = false;
         match &node.kind {
             NodeKind::Section { entries, .. } => {
                 for entry in entries {
-                    found |= self.search_entry(entry, query, count);
+                    found |= self.search_entry(entry.for_link(link), link, query, count);
                 }
             }
             NodeKind::Choice { variants, .. } => {
                 for content in variants.iter().filter_map(|v| v.content.as_ref()) {
-                    found |= self.search_node(content, query, count);
+                    found |= self.search_node(content, link, query, count);
                 }
             }
             NodeKind::Optional { content, .. } | NodeKind::Switch { content, .. } => {
-                found |= self.search_node(content, query, count);
+                found |= self.search_node(content, link, query, count);
             }
             NodeKind::Array(elements) => {
                 for element in elements {
-                    found |= self.search_node(element, query, count);
+                    found |= self.search_node(element, link, query, count);
                 }
             }
             _ => (),
         }
 
         found
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::SettingsRoot;
+    use super::*;
+
+    fn entries(node: &Node) -> &[Entry] {
+        match &node.kind {
+            NodeKind::Section { entries, .. } => entries,
+            _ => panic!("{} is not a section", node.key),
+        }
+    }
+
+    fn entry<'a>(entries: &'a [Entry], id: &str) -> &'a Entry {
+        entries
+            .iter()
+            .find(|entry| entry.id == id)
+            .unwrap_or_else(|| panic!("no entry {id}"))
+    }
+
+    // Exactly the namesakes of the hidden `wireless` entries get a Wi-Fi variant, which edits the
+    // `wireless` copy and starts from its defaults.
+    #[test]
+    fn wireless_namesakes_get_wifi_variants() {
+        for (root, section) in [(SettingsRoot::Vr, "video"), (SettingsRoot::Desktop, "picture")] {
+            let tree = Node::build(vec![root.path_root().into()], root.schema());
+            let section = entry(entries(&tree), section);
+            let section_entries = entries(&section.node);
+
+            let wireless = entry(section_entries, WIRELESS);
+            assert!(wireless.hidden && !wireless.per_link);
+            let wireless_entries = entries(&wireless.node);
+
+            for usb in section_entries {
+                let namesake = wireless_entries.iter().any(|wifi| wifi.id == usb.id);
+                assert_eq!(usb.per_link, namesake, "{}", usb.node.key);
+                match &usb.wifi {
+                    Some(wifi) => {
+                        assert!(wifi.per_link);
+                        assert_eq!(
+                            wifi.node.key,
+                            format!("{}.{WIRELESS}.{}", section.node.key, usb.id)
+                        );
+                    }
+                    None => assert!(!namesake),
+                }
+            }
+
+            // The Wi-Fi bitrate starts Constant lower than USB does.
+            let bitrate = entry(section_entries, "bitrate");
+            let constant_default = |bitrate: &Entry| {
+                let NodeKind::Choice { variants, .. } =
+                    &entry(entries(&bitrate.node), "mode").node.kind
+                else {
+                    panic!("bitrate mode is not a choice");
+                };
+                let constant = variants
+                    .iter()
+                    .find(|variant| variant.item.value == "ConstantMbps")
+                    .and_then(|variant| variant.content.as_ref())
+                    .expect("bitrate mode has no Constant value");
+                match &constant.kind {
+                    NodeKind::Number(spec) => spec.default,
+                    _ => panic!("Constant bitrate is not a number"),
+                }
+            };
+            assert!(
+                constant_default(bitrate.wifi.as_ref().unwrap()) < constant_default(bitrate),
+                "{}",
+                section.node.key
+            );
+        }
     }
 }

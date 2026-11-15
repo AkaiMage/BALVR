@@ -671,4 +671,46 @@ mod tests {
         assert_eq!(desktop.picture.preferred_fps, 72.0);
         assert!(desktop.picture.antialiasing);
     }
+
+    #[test]
+    fn session_without_wifi_values_keeps_usb_values_and_gets_wifi_defaults() {
+        // A session saved before the Wi-Fi section existed: its values stay the USB ones.
+        let input_json_string = r#"{
+            "session_settings": {
+              "video": {
+                "preferred_fps": 72.0,
+                "bitrate": { "mode": { "ConstantMbps": 800, "variant": "ConstantMbps" } }
+              }
+            },
+            "desktop_settings": {
+              "picture": { "preferred_fps": 60.0 }
+            }
+          }"#;
+
+        let mut session = SessionConfig::default();
+        session
+            .merge_from_json(&json::from_str(input_json_string).unwrap())
+            .unwrap();
+
+        let usb = session.to_settings().for_link(StreamLink::Usb);
+        assert_eq!(usb.video.preferred_fps, 72.0);
+        assert!(matches!(
+            usb.video.bitrate.mode,
+            BitrateMode::ConstantMbps(800)
+        ));
+        assert!(usb.video.foveal_chroma_inset.enabled());
+
+        let wifi = session.to_settings().for_link(StreamLink::Wifi);
+        assert_eq!(wifi.video.preferred_fps, 90.0);
+        assert!(matches!(
+            wifi.video.bitrate.mode,
+            BitrateMode::Adaptive { .. }
+        ));
+        assert!(!wifi.video.foveal_chroma_inset.enabled());
+
+        let desktop_usb = session.to_desktop_settings().for_link(StreamLink::Usb);
+        let desktop_wifi = session.to_desktop_settings().for_link(StreamLink::Wifi);
+        assert_eq!(desktop_usb.picture.preferred_fps, 60.0);
+        assert_eq!(desktop_wifi.picture.preferred_fps, 90.0);
+    }
 }

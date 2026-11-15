@@ -2,11 +2,12 @@
 
 use super::{
     OpenPage, Page,
-    models::{Models, SessionModel},
+    models::{LinkModel, Models, SessionModel},
     preset_control::{PresetApplied, PresetControl, steamvr_restart_callout},
     widgets::{caption, card, page, section_title},
 };
 use crate::presets::PresetId;
+use balvr_session::StreamLink;
 use gpui_kit::{
     AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled, Subscription, Window,
     assets::IconName,
@@ -47,6 +48,16 @@ impl SettingsTarget {
     }
 }
 
+/// Order of the USB / Wi-Fi selectors
+pub const LINKS: [StreamLink; 2] = [StreamLink::Usb, StreamLink::Wifi];
+
+pub fn link_label(link: StreamLink) -> &'static str {
+    match link {
+        StreamLink::Usb => "USB",
+        StreamLink::Wifi => "Wi-Fi",
+    }
+}
+
 /// Narrowest a column gets before the groups stack into one column
 const COLUMN_MIN_WIDTH: f32 = 360.;
 
@@ -62,6 +73,10 @@ pub struct SettingsPage {
     target: SettingsTarget,
     /// The user picked VR or Desktop. Until then the page follows whichever streamer is running.
     target_pinned: bool,
+    /// Shared with the Advanced page
+    link_model: Entity<LinkModel>,
+    /// `link_model`'s link, which the bandwidth presets edit
+    link: StreamLink,
     video: PresetGroup,
     audio: PresetGroup,
     input: PresetGroup,
@@ -74,16 +89,23 @@ pub struct SettingsPage {
 
 impl SettingsPage {
     pub fn new(models: &Models, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut subscriptions = vec![cx.observe(&models.session, |this, session, cx| {
-            let session = session.read(cx);
-            if session.steamvr_restarting {
-                this.restart_pending = false;
-            }
-            if !this.target_pinned {
-                this.target = SettingsTarget::from_streamer(session.desktop_streamer);
-            }
-            cx.notify();
-        })];
+        let mut subscriptions = vec![
+            cx.observe(&models.session, |this, session, cx| {
+                let session = session.read(cx);
+                if session.steamvr_restarting {
+                    this.restart_pending = false;
+                }
+                if !this.target_pinned {
+                    this.target = SettingsTarget::from_streamer(session.desktop_streamer);
+                }
+                cx.notify();
+            }),
+            cx.observe_in(&models.link, window, |this, link, window, cx| {
+                let link = link.read(cx).link;
+                this.set_link(link, window, cx);
+            }),
+        ];
+        let link = models.link.read(cx).link;
 
         let mut group = |title, description, icon, ids: &[PresetId]| PresetGroup {
             title,
@@ -92,7 +114,7 @@ impl SettingsPage {
             controls: ids
                 .iter()
                 .map(|&id| {
-                    let control = cx.new(|cx| PresetControl::new(id, models, window, cx));
+                    let control = cx.new(|cx| PresetControl::new(id, link, models, window, cx));
                     subscriptions.push(cx.subscribe(
                         &control,
                         |this: &mut Self, _, event: &PresetApplied, cx| {
@@ -156,6 +178,8 @@ impl SettingsPage {
             session: models.session.clone(),
             target: SettingsTarget::from_streamer(models.session.read(cx).desktop_streamer),
             target_pinned: false,
+            link_model: models.link.clone(),
+            link,
             video,
             audio,
             input,
@@ -172,6 +196,31 @@ impl SettingsPage {
             return;
         }
         self.target = target;
+        cx.notify();
+    }
+
+    fn select_link(&mut self, link: StreamLink, cx: &mut Context<Self>) {
+        self.link_model
+            .update(cx, |link_model, cx| link_model.select(link, cx));
+    }
+
+    fn set_link(&mut self, link: StreamLink, window: &mut Window, cx: &mut Context<Self>) {
+        if self.link == link {
+            return;
+        }
+        self.link = link;
+        let groups = [
+            &self.video,
+            &self.audio,
+            &self.input,
+            &self.desktop_picture,
+            &self.desktop_audio,
+        ];
+        for control in groups.into_iter().flat_map(|group| &group.controls) {
+            control.update(cx, |control, cx| {
+                control.set_link(link, &self.session, window, cx)
+            });
+        }
         cx.notify();
     }
 }
@@ -203,6 +252,10 @@ impl Render for SettingsPage {
             .iter()
             .position(|target| *target == self.target)
             .unwrap_or(0);
+        let selected_link = LINKS
+            .iter()
+            .position(|link| *link == self.link)
+            .unwrap_or(0);
 
         page(
             "settings-page",
@@ -211,13 +264,45 @@ impl Render for SettingsPage {
             cx,
         )
         .child(
-            TabBar::new("settings-target")
-                .segmented()
-                .selected_index(selected)
-                .children(SettingsTarget::ALL.map(|target| Tab::new().label(target.label())))
-                .on_click(cx.listener(|this, index: &usize, _, cx| {
-                    this.select_target(SettingsTarget::ALL[*index], cx)
-                })),
+            v_flex()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .gap_3()
+                        .flex_wrap()
+                        .child(
+                            TabBar::new("settings-target")
+                                .segmented()
+                                .selected_index(selected)
+                                .children(
+                                    SettingsTarget::ALL
+                                        .map(|target| Tab::new().label(target.label())),
+                                )
+                                .on_click(cx.listener(|this, index: &usize, _, cx| {
+                                    this.select_target(SettingsTarget::ALL[*index], cx)
+                                })),
+                        )
+                        .child(
+                            TabBar::new("settings-link")
+                                .segmented()
+                                .selected_index(selected_link)
+                                .children(LINKS.map(|link| Tab::new().label(link_label(link))))
+                                .on_click(cx.listener(|this, index: &usize, _, cx| {
+                                    this.select_link(LINKS[*index], cx)
+                                })),
+                        ),
+                )
+                .child(caption(
+                    match self.link {
+                        StreamLink::Usb => {
+                            "Bandwidth presets below apply while streaming over USB."
+                        }
+                        StreamLink::Wifi => {
+                            "Bandwidth presets below apply while streaming over Wi-Fi."
+                        }
+                    },
+                    cx,
+                )),
         )
         .when(show_restart, |this| {
             this.child(steamvr_restart_callout(

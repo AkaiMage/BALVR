@@ -1522,6 +1522,15 @@ For eye-tracked foveation, enable Headset > Face tracking > Sink > Eye-tracked f
     ))]
     #[schema(flag = "stream-restart")]
     pub foveal_chroma_inset: Switch<FovealChromaInsetConfig>,
+
+    /// Wi-Fi values of the bandwidth settings above. The dashboard shows them in place of those
+    /// settings when its USB / Wi-Fi selector is on Wi-Fi, so the section itself is hidden.
+    #[schema(flag = "hidden")]
+    #[schema(strings(
+        display_name = "Wi-Fi",
+        help = "Used instead of the settings of the same name while the headset streams over Wi-Fi, including the Wi-Fi fallback after the cable is unplugged."
+    ))]
+    pub wireless: VideoLinkConfig,
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
@@ -1553,6 +1562,48 @@ pub struct FovealChromaInsetConfig {
     ))]
     #[schema(gui(slider(min = 0.0, max = 1.0, step = 0.05)))]
     pub edge_fade: f32,
+}
+
+/// How the headset reaches the streamer. Each link has its own bandwidth settings.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StreamLink {
+    /// USB, through adb port forwarding.
+    Usb,
+    Wifi,
+}
+
+impl StreamLink {
+    pub fn from_wired(wired: bool) -> Self {
+        if wired { Self::Usb } else { Self::Wifi }
+    }
+}
+
+/// The Wi-Fi values of the VR settings that set how much the stream sends. Over Wi-Fi each field
+/// replaces the `VideoConfig` field of the same name.
+#[derive(SettingsSchema, Serialize, Deserialize, Clone)]
+#[schema(collapsible)]
+pub struct VideoLinkConfig {
+    #[schema(strings(display_name = "Preferred FPS"))]
+    #[schema(gui(slider(min = 60.0, max = 240.0)), suffix = "Hz")]
+    pub preferred_fps: f32,
+
+    pub bitrate: BitrateConfig,
+
+    #[schema(strings(
+        help = "HEVC may provide better visual fidelity at the cost of increased encoder latency"
+    ))]
+    #[schema(flag = "stream-restart")]
+    pub preferred_codec: CodecType,
+
+    #[schema(flag = "stream-restart")]
+    pub foveated_encoding: Switch<FoveatedEncodingConfig>,
+
+    #[schema(flag = "stream-restart")]
+    pub encoder_config: EncoderConfig,
+
+    #[schema(strings(display_name = "Foveal 4:4:4 inset"))]
+    #[schema(flag = "stream-restart")]
+    pub foveal_chroma_inset: Switch<FovealChromaInsetConfig>,
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
@@ -2421,6 +2472,21 @@ impl Settings {
             extra: self.extra.clone(),
         }
     }
+
+    /// The settings a stream over `link` uses. Over Wi-Fi, `video.wireless` replaces the video
+    /// fields of the same name.
+    pub fn for_link(mut self, link: StreamLink) -> Self {
+        if link == StreamLink::Wifi {
+            let wireless = self.video.wireless.clone();
+            self.video.preferred_fps = wireless.preferred_fps;
+            self.video.bitrate = wireless.bitrate;
+            self.video.preferred_codec = wireless.preferred_codec;
+            self.video.foveated_encoding = wireless.foveated_encoding;
+            self.video.encoder_config = wireless.encoder_config;
+            self.video.foveal_chroma_inset = wireless.foveal_chroma_inset;
+        }
+        self
+    }
 }
 
 /// How the sources the headset shows become encoded pictures.
@@ -2601,6 +2667,43 @@ pub struct DesktopPictureConfig {
     pub force_software_decoder: bool,
 
     pub mediacodec_extra_options: Vec<(String, MediacodecProperty)>,
+
+    /// Wi-Fi values of the bandwidth settings above. The dashboard shows them in place of those
+    /// settings when its USB / Wi-Fi selector is on Wi-Fi, so the section itself is hidden.
+    #[schema(flag = "hidden")]
+    #[schema(strings(
+        display_name = "Wi-Fi",
+        help = "Used instead of the settings of the same name while the headset streams over Wi-Fi, including the Wi-Fi fallback after the cable is unplugged."
+    ))]
+    pub wireless: DesktopPictureLinkConfig,
+}
+
+/// The Wi-Fi values of the desktop settings that set how much the streams send. Over Wi-Fi each
+/// field replaces the `DesktopPictureConfig` field of the same name.
+#[derive(SettingsSchema, Serialize, Deserialize, Clone)]
+#[schema(collapsible)]
+pub struct DesktopPictureLinkConfig {
+    #[schema(strings(
+        help = "HEVC may provide better visual fidelity at the cost of increased encoder latency."
+    ))]
+    #[schema(flag = "stream-restart")]
+    pub codec: CodecType,
+
+    #[schema(strings(display_name = "Preferred FPS"))]
+    #[schema(gui(slider(min = 60.0, max = 240.0)), suffix = "Hz")]
+    pub preferred_fps: f32,
+
+    pub bitrate: BitrateConfig,
+
+    #[schema(strings(display_name = "Focus bitrate"))]
+    pub focus_bitrate: Switch<DesktopFocusBitrateConfig>,
+
+    #[schema(strings(display_name = "Foveated encoding"))]
+    #[schema(flag = "stream-restart")]
+    pub foveation: Switch<DesktopFoveationConfig>,
+
+    #[schema(flag = "stream-restart")]
+    pub encoder_config: EncoderConfig,
 }
 
 /// Settings for a desktop session. VR uses `Settings`; neither reads the other.
@@ -2610,6 +2713,23 @@ pub struct DesktopSettings {
     pub picture: DesktopPictureConfig,
 
     pub audio: AudioConfig,
+}
+
+impl DesktopSettings {
+    /// The settings a desktop stream over `link` uses. Over Wi-Fi, `picture.wireless` replaces
+    /// the picture fields of the same name.
+    pub fn for_link(mut self, link: StreamLink) -> Self {
+        if link == StreamLink::Wifi {
+            let wireless = self.picture.wireless.clone();
+            self.picture.codec = wireless.codec;
+            self.picture.preferred_fps = wireless.preferred_fps;
+            self.picture.bitrate = wireless.bitrate;
+            self.picture.focus_bitrate = wireless.focus_bitrate;
+            self.picture.foveation = wireless.foveation;
+            self.picture.encoder_config = wireless.encoder_config;
+        }
+        self
+    }
 }
 
 pub fn session_settings_default() -> SettingsDefault {
@@ -2701,13 +2821,7 @@ pub fn session_settings_default() -> SettingsDefault {
             chroma_420_preview: false,
             foveal_chroma_inset: SwitchDefault {
                 enabled: true,
-                content: FovealChromaInsetConfigDefault {
-                    gui_collapsed: false,
-                    size: 400,
-                    bitrate_mbps: 600,
-                    follow_adaptive_bitrate: true,
-                    edge_fade: 0.5,
-                },
+                content: foveal_chroma_inset_default(),
             },
             adapter_index: 0,
             transcoding_view_resolution: view_resolution.clone(),
@@ -2722,25 +2836,8 @@ pub fn session_settings_default() -> SettingsDefault {
             },
             encoder_config: encoder_config_default(),
             mediacodec_extra_options: mediacodec_extra_options_default(),
-            foveated_encoding: SwitchDefault {
-                enabled: true,
-                content: FoveatedEncodingConfigDefault {
-                    gui_collapsed: false,
-                    force_enable: false,
-                    center_size: ArrayDefault {
-                        gui_collapsed: false,
-                        content: [0.25, 0.25],
-                    },
-                    center_shift: ArrayDefault {
-                        gui_collapsed: false,
-                        content: [0.4, 0.1],
-                    },
-                    edge_ratio: ArrayDefault {
-                        gui_collapsed: false,
-                        content: [4., 5.],
-                    },
-                },
-            },
+            foveated_encoding: foveated_encoding_default(),
+            wireless: wireless_video_default(),
             clientside_foveation: SwitchDefault {
                 enabled: false,
                 content: ClientsideFoveationConfigDefault {
@@ -3126,7 +3223,7 @@ pub fn bitrate_config_default() -> BitrateConfigDefault {
                     },
                 },
             },
-            variant: BitrateModeDefaultVariant::ConstantMbps,
+            variant: BitrateModeDefaultVariant::Adaptive,
         },
         adapt_to_framerate: SwitchDefault {
             enabled: false,
@@ -3446,6 +3543,101 @@ pub fn audio_config_default() -> AudioConfigDefault {
     }
 }
 
+fn foveal_chroma_inset_default() -> FovealChromaInsetConfigDefault {
+    FovealChromaInsetConfigDefault {
+        gui_collapsed: false,
+        size: 400,
+        bitrate_mbps: 600,
+        follow_adaptive_bitrate: true,
+        edge_fade: 0.5,
+    }
+}
+
+fn foveated_encoding_default() -> SwitchDefault<FoveatedEncodingConfigDefault> {
+    SwitchDefault {
+        enabled: true,
+        content: FoveatedEncodingConfigDefault {
+            gui_collapsed: false,
+            force_enable: false,
+            center_size: ArrayDefault {
+                gui_collapsed: false,
+                content: [0.25, 0.25],
+            },
+            center_shift: ArrayDefault {
+                gui_collapsed: false,
+                content: [0.4, 0.1],
+            },
+            edge_ratio: ArrayDefault {
+                gui_collapsed: false,
+                content: [4., 5.],
+            },
+        },
+    }
+}
+
+/// Bitrate over Wi-Fi. `constant_mbps` is the value Constant starts at when picked: a Wi-Fi link
+/// carries far less than USB.
+fn wireless_bitrate_default(constant_mbps: u64) -> BitrateConfigDefault {
+    BitrateConfigDefault {
+        mode: BitrateModeDefault {
+            ConstantMbps: constant_mbps,
+            ..bitrate_config_default().mode
+        },
+        ..bitrate_config_default()
+    }
+}
+
+/// VR over Wi-Fi: Adaptive bitrate and no foveal inset, whose second stream would take bandwidth
+/// the picture needs. Everything else starts as it does over USB.
+fn wireless_video_default() -> VideoLinkConfigDefault {
+    VideoLinkConfigDefault {
+        gui_collapsed: true,
+        preferred_fps: 90.,
+        bitrate: wireless_bitrate_default(200),
+        preferred_codec: CodecTypeDefault {
+            variant: CodecTypeDefaultVariant::H264,
+        },
+        foveated_encoding: foveated_encoding_default(),
+        encoder_config: encoder_config_default(),
+        foveal_chroma_inset: SwitchDefault {
+            enabled: false,
+            content: foveal_chroma_inset_default(),
+        },
+    }
+}
+
+fn desktop_focus_bitrate_default() -> SwitchDefault<DesktopFocusBitrateConfigDefault> {
+    SwitchDefault {
+        enabled: true,
+        content: DesktopFocusBitrateConfigDefault {
+            falloff: 0.4,
+            look_time_ms: 300,
+            min_bitrate_mbps: 10,
+            lend_unused: true,
+            background_fps: 30.,
+            pause_out_of_view: true,
+            gaze_halving_deg: 20.,
+        },
+    }
+}
+
+fn desktop_foveation_default() -> SwitchDefault<DesktopFoveationConfigDefault> {
+    SwitchDefault {
+        enabled: true,
+        content: DesktopFoveationConfigDefault {
+            gui_collapsed: true,
+            center_size: ArrayDefault {
+                gui_collapsed: false,
+                content: [0.4, 0.5],
+            },
+            edge_ratio: ArrayDefault {
+                gui_collapsed: false,
+                content: [3., 3.],
+            },
+        },
+    }
+}
+
 pub fn desktop_settings_default() -> DesktopSettingsDefault {
     DesktopSettingsDefault {
         picture: DesktopPictureConfigDefault {
@@ -3470,32 +3662,8 @@ pub fn desktop_settings_default() -> DesktopSettingsDefault {
                 },
                 ..bitrate_config_default()
             },
-            focus_bitrate: SwitchDefault {
-                enabled: true,
-                content: DesktopFocusBitrateConfigDefault {
-                    falloff: 0.4,
-                    look_time_ms: 300,
-                    min_bitrate_mbps: 10,
-                    lend_unused: true,
-                    background_fps: 30.,
-                    pause_out_of_view: true,
-                    gaze_halving_deg: 20.,
-                },
-            },
-            foveation: SwitchDefault {
-                enabled: true,
-                content: DesktopFoveationConfigDefault {
-                    gui_collapsed: true,
-                    center_size: ArrayDefault {
-                        gui_collapsed: false,
-                        content: [0.4, 0.5],
-                    },
-                    edge_ratio: ArrayDefault {
-                        gui_collapsed: false,
-                        content: [3., 3.],
-                    },
-                },
-            },
+            focus_bitrate: desktop_focus_bitrate_default(),
+            foveation: desktop_foveation_default(),
             encoder_config: encoder_config_default(),
             color_correction: color_correction_default(),
             antialiasing: true,
@@ -3505,6 +3673,17 @@ pub fn desktop_settings_default() -> DesktopSettingsDefault {
             buffering_history_weight: 0.90,
             force_software_decoder: false,
             mediacodec_extra_options: mediacodec_extra_options_default(),
+            wireless: DesktopPictureLinkConfigDefault {
+                gui_collapsed: true,
+                codec: CodecTypeDefault {
+                    variant: CodecTypeDefaultVariant::H264,
+                },
+                preferred_fps: 90.,
+                bitrate: wireless_bitrate_default(100),
+                focus_bitrate: desktop_focus_bitrate_default(),
+                foveation: desktop_foveation_default(),
+                encoder_config: encoder_config_default(),
+            },
         },
         audio: audio_config_default(),
     }

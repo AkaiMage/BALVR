@@ -8,7 +8,7 @@ use balvr_common::{
 };
 use balvr_session::{
     AppSettings, ClientsidePostProcessingConfig, CodecType, DesktopSettings, PassthroughMode,
-    PerformanceLevel, SessionConfig, Settings,
+    PerformanceLevel, SessionConfig, Settings, StreamLink,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -163,6 +163,7 @@ impl StreamConfigPacket {
         })
     }
 
+    /// Decodes the session the server sent, resolved for the link the stream uses.
     pub fn to_stream_config(self) -> Result<ClientStreamConfig> {
         let mut session_config = SessionConfig::default();
         session_config.merge_from_json(&json::from_str(&self.session)?)?;
@@ -171,13 +172,15 @@ impl StreamConfigPacket {
         Ok(match self.negotiated {
             NegotiatedStream::Vr(negotiated_config) => ClientStreamConfig::Vr(VrStreamConfig {
                 server_version: session_config.server_version,
-                settings,
+                settings: settings.for_link(StreamLink::from_wired(negotiated_config.wired)),
                 negotiated_config,
             }),
             NegotiatedStream::Desktop(negotiated_config) => {
                 ClientStreamConfig::Desktop(DesktopStreamConfig {
                     app: settings.app(),
-                    settings: session_config.to_desktop_settings(),
+                    settings: session_config
+                        .to_desktop_settings()
+                        .for_link(StreamLink::from_wired(negotiated_config.wired)),
                     server_version: session_config.server_version,
                     negotiated_config,
                 })

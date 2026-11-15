@@ -8,7 +8,7 @@ use balvr_events::{
     DeviceStatus, Event, EventType, GraphStatistics, StatisticsSummary, StreamInfo,
 };
 use balvr_packets::PathValuePair;
-use balvr_session::{RawEventsConfig, SessionConfig, Settings};
+use balvr_session::{RawEventsConfig, SessionConfig, Settings, StreamLink};
 use gpui_kit::{App, AppContext, Context, Entity, EventEmitter, Global};
 use serde_json as json;
 use settings_schema::Switch;
@@ -39,6 +39,7 @@ pub struct Models {
     pub session: Entity<SessionModel>,
     pub live: Entity<LiveModel>,
     pub logs: Entity<LogModel>,
+    pub link: Entity<LinkModel>,
 }
 
 pub struct SessionModel {
@@ -113,6 +114,33 @@ pub struct LiveModel {
     pub stream_info: Option<StreamInfo>,
 }
 
+impl LiveModel {
+    /// Link of the running stream; USB while not streaming.
+    pub fn stream_link(&self) -> StreamLink {
+        self.stream_info
+            .as_ref()
+            .map_or(StreamLink::Usb, |info| StreamLink::from_wired(info.wired))
+    }
+}
+
+/// The stream link whose bandwidth settings the Settings and Advanced pages edit.
+pub struct LinkModel {
+    pub link: StreamLink,
+    /// The user picked USB or Wi-Fi. Until then `link` follows the running stream.
+    pub pinned: bool,
+}
+
+impl LinkModel {
+    /// The user's pick, kept from then on.
+    pub fn select(&mut self, link: StreamLink, cx: &mut Context<Self>) {
+        self.pinned = true;
+        if self.link != link {
+            self.link = link;
+            cx.notify();
+        }
+    }
+}
+
 pub struct LogRecord {
     pub event: Event,
     /// Logged by the dashboard itself rather than received from the server
@@ -142,6 +170,29 @@ impl EventEmitter<OpenSetupWizardRequested> for SessionModel {}
 
 impl Models {
     pub fn new(cx: &mut App) -> Self {
+        let live = cx.new(|_| LiveModel {
+            summary: None,
+            history: VecDeque::with_capacity(GRAPH_HISTORY_LEN),
+            device_status: DeviceStatus::default(),
+            stream_info: None,
+        });
+        let link = cx.new(|cx| {
+            // Live data arrives every frame; only the stream link matters here
+            cx.observe(&live, |this: &mut LinkModel, live, cx| {
+                let link = live.read(cx).stream_link();
+                if !this.pinned && link != this.link {
+                    this.link = link;
+                    cx.notify();
+                }
+            })
+            .detach();
+
+            LinkModel {
+                link: StreamLink::Usb,
+                pinned: false,
+            }
+        });
+
         Self {
             session: cx.new(|_| SessionModel {
                 server_connected: false,
@@ -155,16 +206,12 @@ impl Models {
                 steamvr_restarting: false,
                 new_version: None,
             }),
-            live: cx.new(|_| LiveModel {
-                summary: None,
-                history: VecDeque::with_capacity(GRAPH_HISTORY_LEN),
-                device_status: DeviceStatus::default(),
-                stream_info: None,
-            }),
+            live,
             logs: cx.new(|_| LogModel {
                 records: VecDeque::with_capacity(LOG_HISTORY_LEN),
                 total_pushed: 0,
             }),
+            link,
         }
     }
 

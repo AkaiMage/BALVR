@@ -40,7 +40,7 @@ use balvr_packets::{
 use balvr_server_io::ServerSessionManager;
 use balvr_session::{
     AppSettings, BitrateConfig, CodecType, ColorCorrectionConfig, DesktopSettings, H264Profile,
-    OpenvrProperty, Settings, SteamvrHmdInitConfig,
+    OpenvrProperty, Settings, SteamvrHmdInitConfig, StreamLink,
 };
 use balvr_sockets::StreamSender;
 use bitrate::{BitrateManager, DynamicEncoderParams};
@@ -429,8 +429,9 @@ pub fn apply_changed_stream_settings(ctx: &ConnectionContext) {
     }
 }
 
-/// Stores `fps` as the VR preferred FPS (`video.preferred_fps`), the way the dashboard does, for
-/// SteamVR's refresh rate picker. A running stream moves to the closest rate the client supports.
+/// Stores `fps` as the VR preferred FPS of the current link (`video.preferred_fps` over USB,
+/// `video.wireless.preferred_fps` over Wi-Fi), the way the dashboard does, for SteamVR's refresh
+/// rate picker. A running stream moves to the closest rate the client supports.
 pub fn set_preferred_fps(fps: f32) {
     if !fps.is_finite() || fps <= 0.0 {
         warn!("Ignoring invalid preferred FPS {fps}");
@@ -442,10 +443,15 @@ pub fn set_preferred_fps(fps: f32) {
         return;
     }
 
+    let path: &[&str] = match session_manager.link() {
+        StreamLink::Usb => &["session_settings", "video", "preferred_fps"],
+        StreamLink::Wifi => &["session_settings", "video", "wireless", "preferred_fps"],
+    };
     let change = balvr_packets::PathValuePair {
-        path: ["session_settings", "video", "preferred_fps"]
-            .map(|name| balvr_packets::PathSegment::Name(name.into()))
-            .to_vec(),
+        path: path
+            .iter()
+            .map(|name| balvr_packets::PathSegment::Name((*name).into()))
+            .collect(),
         value: serde_json::json!(fps),
     };
     if let Err(e) = session_manager.set_session_values(vec![change]) {

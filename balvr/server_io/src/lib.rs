@@ -13,7 +13,7 @@ use balvr_common::{
 };
 use balvr_events::EventType;
 use balvr_packets::{ClientConnectionsAction, PathSegment, PathValuePair};
-use balvr_session::{ClientConnectionConfig, DesktopSettings, SessionConfig, Settings};
+use balvr_session::{ClientConnectionConfig, DesktopSettings, SessionConfig, Settings, StreamLink};
 use serde_json as json;
 use std::{
     collections::{HashMap, hash_map::Entry},
@@ -29,12 +29,21 @@ fn save_session(session: &SessionConfig, path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The VR and desktop settings a stream over `link` uses.
+fn link_settings(session: &SessionConfig, link: StreamLink) -> (Settings, DesktopSettings) {
+    (
+        session.to_settings().for_link(link),
+        session.to_desktop_settings().for_link(link),
+    )
+}
+
 // SessionConfig wrapper that saves session.json on destruction.
 pub struct SessionLock<'a> {
     session_desc: &'a mut SessionConfig,
     session_path: Option<&'a Path>,
     settings: &'a mut Settings,
     desktop_settings: &'a mut DesktopSettings,
+    link: StreamLink,
 }
 
 impl Deref for SessionLock<'_> {
@@ -56,8 +65,7 @@ impl Drop for SessionLock<'_> {
             save_session(self.session_desc, session_path).ok();
         }
 
-        *self.settings = self.session_desc.to_settings();
-        *self.desktop_settings = self.session_desc.to_desktop_settings();
+        (*self.settings, *self.desktop_settings) = link_settings(self.session_desc, self.link);
         balvr_events::send_event(EventType::Session(Box::new(self.session_desc.clone())));
     }
 }
@@ -69,6 +77,8 @@ impl Drop for SessionLock<'_> {
 // write need to happen on separate threads, a critical region should be implemented.
 pub struct ServerSessionManager {
     session_config: SessionConfig,
+    /// Link of the stream the settings below are for. USB until a connection says otherwise.
+    link: StreamLink,
     settings: Settings,
     desktop_settings: DesktopSettings,
     session_path: Option<PathBuf>,
@@ -84,10 +94,13 @@ impl ServerSessionManager {
             SessionConfig::default()
         };
 
+        let link = StreamLink::Usb;
+        let (settings, desktop_settings) = link_settings(&session_config, link);
         Self {
-            session_config: session_config.clone(),
-            settings: session_config.to_settings(),
-            desktop_settings: session_config.to_desktop_settings(),
+            session_config,
+            link,
+            settings,
+            desktop_settings,
             session_path,
         }
     }
@@ -152,13 +165,30 @@ impl ServerSessionManager {
             session_path: self.session_path.as_deref(),
             settings: &mut self.settings,
             desktop_settings: &mut self.desktop_settings,
+            link: self.link,
         }
     }
 
+    /// The link the settings are resolved for.
+    pub fn link(&self) -> StreamLink {
+        self.link
+    }
+
+    /// Resolves `settings()` and `desktop_settings()` for `link`. A connection calls this before
+    /// it negotiates, so the stream uses that link's bandwidth settings.
+    pub fn set_link(&mut self, link: StreamLink) {
+        if self.link != link {
+            self.link = link;
+            (self.settings, self.desktop_settings) = link_settings(&self.session_config, link);
+        }
+    }
+
+    /// VR settings for the current link.
     pub fn settings(&self) -> &Settings {
         &self.settings
     }
 
+    /// Desktop settings for the current link.
     pub fn desktop_settings(&self) -> &DesktopSettings {
         &self.desktop_settings
     }
@@ -187,8 +217,7 @@ impl ServerSessionManager {
 
         // session_json has been updated
         self.session_config = serde_json::from_value(session_json)?;
-        self.settings = self.session_config.to_settings();
-        self.desktop_settings = self.session_config.to_desktop_settings();
+        (self.settings, self.desktop_settings) = link_settings(&self.session_config, self.link);
 
         if let Some(session_path) = &self.session_path {
             save_session(&self.session_config, session_path)?;

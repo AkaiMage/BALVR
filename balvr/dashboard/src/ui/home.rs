@@ -12,7 +12,7 @@ use balvr_common::ConnectionState;
 use balvr_events::{
     BatteryState, BodyTrackerRole, DeviceStatus, FaceTrackingSource, HandInput, StreamInfo,
 };
-use balvr_session::{ClientConnectionConfig, CodecType, SessionConfig};
+use balvr_session::{ClientConnectionConfig, CodecType, SessionConfig, StreamLink};
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Div, Entity, FontWeight, Hsla, IntoElement,
     ParentElement, PathBuilder, Render, SharedString, Styled, Subscription, Task, Window,
@@ -109,6 +109,8 @@ pub struct HomePage {
     device_status: DeviceStatus,
     /// Last seen `StreamInfo::wired`
     wired: Option<bool>,
+    /// The link whose values the quick presets edit: the running stream's, USB while not streaming
+    link: StreamLink,
     live_card: Entity<LiveCard>,
     quick_presets: Vec<Entity<PresetControl>>,
     /// A setting that applies on SteamVR restart changed while the streamer runs
@@ -125,22 +127,33 @@ impl HomePage {
                 }
                 cx.notify();
             }),
-            // Live data arrives every frame; only the device presence matters here
-            cx.observe(&models.live, |this, live, cx| {
+            // Live data arrives every frame; only the device presence and stream link matter here
+            cx.observe_in(&models.live, window, |this, live, window, cx| {
                 let live = live.read(cx);
                 let wired = live.stream_info.as_ref().map(|info| info.wired);
+                let link = live.stream_link();
                 if live.device_status != this.device_status || wired != this.wired {
                     this.device_status = live.device_status.clone();
                     this.wired = wired;
                     cx.notify();
                 }
+                if link != this.link {
+                    this.link = link;
+                    for control in &this.quick_presets {
+                        control.update(cx, |control, cx| {
+                            control.set_link(link, &this.session, window, cx)
+                        });
+                    }
+                    cx.notify();
+                }
             }),
         ];
+        let link = models.live.read(cx).stream_link();
 
         let quick_presets = QUICK_PRESETS
             .iter()
             .map(|&id| {
-                let control = cx.new(|cx| PresetControl::new(id, models, window, cx));
+                let control = cx.new(|cx| PresetControl::new(id, link, models, window, cx));
                 subscriptions.push(
                     cx.subscribe(&control, |this, _, event: &PresetApplied, cx| {
                         if event.requires_steamvr_restart && this.session.read(cx).server_connected
@@ -163,6 +176,7 @@ impl HomePage {
             session: models.session.clone(),
             device_status,
             wired,
+            link,
             live_card: cx.new(|cx| LiveCard::new(models, cx)),
             quick_presets,
             restart_pending: false,
@@ -381,7 +395,16 @@ impl HomePage {
                             .min_w_0()
                             .gap_1()
                             .child(section_title("Quick settings"))
-                            .child(caption("Saved as soon as you pick them.", cx)),
+                            .child(caption(
+                                match self.link {
+                                    StreamLink::Usb => "Saved as soon as you pick them.",
+                                    StreamLink::Wifi => {
+                                        "Saved as soon as you pick them. Framerate, codec and \
+                                         foveation edit the Wi-Fi values, which this stream uses."
+                                    }
+                                },
+                                cx,
+                            )),
                     )
                     .child(
                         Button::new("home-more-settings")

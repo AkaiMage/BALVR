@@ -4,10 +4,12 @@
 use super::{
     DropdownKind, SettingsTree, child_path, format,
     graphics_adapters::graphics_adapters,
+    lookup,
     schema::{ChoiceItem, Entry, Node, NodeKind, NumberSpec, Variant, display_path},
 };
-use crate::ui::widgets;
+use crate::ui::{settings::link_label, widgets};
 use balvr_packets::PathSegment;
+use balvr_session::StreamLink;
 use gpui_kit::{
     AnyElement, AnyView, App, Context, ElementId, FontWeight, InteractiveElement, IntoElement,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
@@ -47,6 +49,7 @@ const REMOVE: u64 = 9;
 const MOVE_UP: u64 = 10;
 const MOVE_DOWN: u64 = 11;
 const ADD: u64 = 12;
+const LINK: u64 = 13;
 const VARIANTS: u64 = 100;
 
 const STEAMVR_RESTART_HELP: &str =
@@ -54,6 +57,12 @@ const STEAMVR_RESTART_HELP: &str =
 const STREAM_RESTART_HELP: &str = "SteamVR stays open. The encoder is rebuilt, and the headset \
     reconnects if the picture format changes.";
 const REAL_TIME_HELP: &str = "This setting can be changed in real-time during streaming!";
+const USB_HELP: &str = "Used while streaming over USB. Wi-Fi has its own value: pick Wi-Fi at the \
+    top to edit it.";
+const WIFI_HELP: &str = "Used while streaming over Wi-Fi, including the fallback after the cable \
+    is unplugged. USB has its own value: pick USB at the top to edit it.";
+
+static NULL: json::Value = json::Value::Null;
 
 fn id(key: &SharedString, tag: u64) -> ElementId {
     ElementId::NamedInteger(key.clone(), tag)
@@ -194,11 +203,19 @@ impl SettingsTree {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        let json = self.json.clone();
         let mut rows = vec![];
         for entry in entries {
             if entry.hidden {
                 continue;
             }
+            // The Wi-Fi variant sits under the hidden `wireless` section, not beside the entry
+            let (entry, value) = match (self.link, entry.wifi.as_deref()) {
+                (StreamLink::Wifi, Some(wifi)) => {
+                    (wifi, lookup(&json, &wifi.node.path).unwrap_or(&NULL))
+                }
+                _ => (entry, &value[entry.id.as_str()]),
+            };
 
             let (visible, filter_content) = match &self.search {
                 Some(search) if filter => (
@@ -208,13 +225,7 @@ impl SettingsTree {
                 _ => (true, false),
             };
             if visible {
-                rows.push(self.render_entry(
-                    entry,
-                    &value[entry.id.as_str()],
-                    filter_content,
-                    window,
-                    cx,
-                ));
+                rows.push(self.render_entry(entry, value, filter_content, window, cx));
             }
         }
 
@@ -264,6 +275,19 @@ impl SettingsTree {
                         .text_color(muted)
                         .child(Icon::new(IconName::CircleQuestionMark).small())
                         .tooltip(tooltip(help)),
+                )
+            })
+            .when(entry.per_link, |this| {
+                let link = self.link;
+                this.child(
+                    div()
+                        .id(id(key, LINK))
+                        .flex_none()
+                        .child(Tag::secondary().xsmall().child(link_label(link)))
+                        .tooltip(tooltip(match link {
+                            StreamLink::Usb => USB_HELP,
+                            StreamLink::Wifi => WIFI_HELP,
+                        })),
                 )
             })
             .when(entry.steamvr_restart, |this| {

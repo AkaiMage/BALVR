@@ -30,7 +30,7 @@ use balvr_server_io::ServerSessionManager;
 use balvr_session::{
     AudioConfig, BodyTrackingSinkConfig, ClientConnectionConfig, CodecType,
     ControllersEmulationMode, DesktopSettings, DesktopStreamLayout, EncoderConfig, FrameSize,
-    H264Profile, Settings, SocketProtocol, SteamvrHmdInitConfig,
+    H264Profile, Settings, SocketProtocol, SteamvrHmdInitConfig, StreamLink,
 };
 use balvr_sockets::{
     CONTROL_PORT, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, ProtoControlSocket, SocketConnection,
@@ -1713,6 +1713,9 @@ fn connection_pipeline(
 
     let kind = crate::streamer_kind();
     let wired = client_ip.is_loopback();
+    // Everything from here on, including the encoder settings the streamer builds from
+    // `settings()`, uses this link's bandwidth settings.
+    session_manager_lock.set_link(StreamLink::from_wired(wired));
     let app = session_manager_lock.settings().app();
     let audio = match kind {
         StreamerKind::SteamVr => session_manager_lock.settings().audio.clone(),

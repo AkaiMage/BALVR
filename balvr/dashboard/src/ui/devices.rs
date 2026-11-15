@@ -309,7 +309,7 @@ fn wired_section(
             .child(caption(
                 if wired_enabled {
                     "Unplug the cable to stream over Wi-Fi. Plug it back in to use USB again. \
-                     Picture settings stay the same."
+                     Over Wi-Fi the stream uses the Wi-Fi framerate, bitrate, codec and foveation."
                 } else {
                     "Saved from the last time the cable was connected."
                 },

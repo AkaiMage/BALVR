@@ -6,12 +6,16 @@ mod installation;
 mod logs;
 mod settings_tree;
 
-use super::{models::Models, settings::SettingsTarget};
+use super::{
+    models::Models,
+    settings::{LINKS, SettingsTarget, link_label},
+    widgets::caption,
+};
 use gpui_kit::{
     AnyElement, AppContext, Context, Entity, FontWeight, IntoElement, ParentElement, Render,
-    Styled, Window,
+    Styled, Subscription, Window,
     component::{
-        ActiveTheme, Sizable,
+        ActiveTheme, Sizable, h_flex,
         tab::{Tab, TabBar},
         v_flex,
     },
@@ -56,11 +60,13 @@ pub struct AdvancedPage {
     logs: Option<Entity<logs::LogsTab>>,
     installation: Option<Entity<installation::InstallationTab>>,
     debug: Option<Entity<debug::DebugTab>>,
+    _subscription: Subscription,
 }
 
 impl AdvancedPage {
     pub fn new(models: &Models, _: &mut Window, cx: &mut Context<Self>) -> Self {
         let desktop = models.session.read(cx).desktop_streamer;
+        let subscription = cx.observe(&models.link, |_, _, cx| cx.notify());
         Self {
             models: models.clone(),
             tab: AdvancedTab::Settings,
@@ -71,6 +77,7 @@ impl AdvancedPage {
             logs: None,
             installation: None,
             debug: None,
+            _subscription: subscription,
         }
     }
 
@@ -97,6 +104,8 @@ impl AdvancedPage {
             .iter()
             .position(|target| *target == self.settings_target)
             .unwrap_or(0);
+        let link = self.models.link.read(cx).link;
+        let selected_link = LINKS.iter().position(|l| *l == link).unwrap_or(0);
         let tree = match self.settings_target {
             SettingsTarget::Vr => self
                 .vr_settings
@@ -130,20 +139,50 @@ impl AdvancedPage {
             .size_full()
             .gap_3()
             .child(
-                div().flex_none().px_8().pt_4().child(
-                    TabBar::new("advanced-settings-target")
-                        .segmented()
-                        .small()
-                        .selected_index(selected)
-                        .children(
-                            SettingsTarget::ALL.map(|target| Tab::new().label(target.label())),
-                        )
-                        .on_click(cx.listener(|this, index: &usize, _, cx| {
-                            this.settings_target_pinned = true;
-                            this.settings_target = SettingsTarget::ALL[*index];
-                            cx.notify();
-                        })),
-                ),
+                v_flex()
+                    .flex_none()
+                    .px_8()
+                    .pt_4()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .flex_wrap()
+                            .child(
+                                TabBar::new("advanced-settings-target")
+                                    .segmented()
+                                    .small()
+                                    .selected_index(selected)
+                                    .children(
+                                        SettingsTarget::ALL
+                                            .map(|target| Tab::new().label(target.label())),
+                                    )
+                                    .on_click(cx.listener(|this, index: &usize, _, cx| {
+                                        this.settings_target_pinned = true;
+                                        this.settings_target = SettingsTarget::ALL[*index];
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                TabBar::new("advanced-settings-link")
+                                    .segmented()
+                                    .small()
+                                    .selected_index(selected_link)
+                                    .children(
+                                        LINKS.map(|link| Tab::new().label(link_label(link))),
+                                    )
+                                    .on_click(cx.listener(|this, index: &usize, _, cx| {
+                                        this.models.link.update(cx, |link, cx| {
+                                            link.select(LINKS[*index], cx)
+                                        });
+                                    })),
+                            ),
+                    )
+                    .child(caption(
+                        "Settings marked USB or Wi-Fi apply only to that link. The rest are \
+                         shared.",
+                        cx,
+                    )),
             )
             .child(div().flex_1().min_h_0().child(tree))
             .into_any_element()

@@ -11,6 +11,7 @@ use crate::{
     ui::models::{self, Models, SessionModel},
 };
 use balvr_packets::{PathSegment, PathValuePair};
+use balvr_session::StreamLink;
 use gpui_kit::{
     AnyElement, AppContext, Context, ElementId, Entity, Focusable, FontWeight, InteractiveElement,
     IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
@@ -107,6 +108,8 @@ pub struct SettingsTree {
     session: Entity<SessionModel>,
     root: SettingsRoot,
     top_level: Rc<Vec<Entry>>,
+    /// Per-link entries show and edit this link's values
+    link: StreamLink,
     /// `session_settings`, with this view's edits applied until the server echoes them
     json: Rc<json::Value>,
     selected: usize,
@@ -172,6 +175,13 @@ impl SettingsTree {
             cx.observe_in(&models.session, window, |this, _, window, cx| {
                 this.session_changed(window, cx)
             }),
+            cx.observe(&models.link, |this, link, cx| {
+                let link = link.read(cx).link;
+                if link != this.link {
+                    this.link = link;
+                    this.update_search(cx);
+                }
+            }),
             cx.subscribe_in(
                 &search_input,
                 window,
@@ -189,6 +199,7 @@ impl SettingsTree {
             session: models.session.clone(),
             root: root_kind,
             top_level: Rc::new(entries),
+            link: models.link.read(cx).link,
             json: Rc::new(root_kind.json(models.session.read(cx)).clone()),
             selected,
             search_input,
@@ -439,8 +450,8 @@ impl SettingsTree {
 
     fn update_search(&mut self, cx: &mut Context<Self>) {
         let query = self.search_input.read(cx).value().trim().to_lowercase();
-        self.search =
-            (!query.is_empty()).then(|| Rc::new(SearchResults::new(&self.top_level, &query)));
+        self.search = (!query.is_empty())
+            .then(|| Rc::new(SearchResults::new(&self.top_level, self.link, &query)));
         cx.notify();
     }
 

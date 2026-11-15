@@ -180,6 +180,7 @@ H264 encoding is currently NOT supported on Intel ARC GPUs on Windows."
     }
 }
 
+/// `video` is the settings section holding `encoder_config`.
 pub fn encoder_preset_schema(video: &str) -> HigherOrderChoiceSchema {
     HigherOrderChoiceSchema {
         name: "Encoder preset".into(),
@@ -217,8 +218,9 @@ pub fn encoder_preset_schema(video: &str) -> HigherOrderChoiceSchema {
     }
 }
 
-pub fn foveation_preset_schema() -> HigherOrderChoiceSchema {
-    const PREFIX: &str = "session_settings.video.foveated_encoding";
+/// `video` is the settings section holding `foveated_encoding`.
+pub fn foveation_preset_schema(video: &str) -> HigherOrderChoiceSchema {
+    let prefix = format!("{video}.foveated_encoding");
     HigherOrderChoiceSchema {
         name: "Foveation preset".into(),
         strings: [(
@@ -245,21 +247,21 @@ shutterring and high encode/decode latency!"
             HigherOrderChoiceOption {
                 display_name: key.into(),
                 modifiers: [
-                    bool_modifier(&format!("{PREFIX}.enabled"), true),
+                    bool_modifier(&format!("{prefix}.enabled"), true),
                     num_modifier(
-                        &format!("{PREFIX}.content.center_size.content[0]"),
+                        &format!("{prefix}.content.center_size.content[0]"),
                         &center_size_x.to_string(),
                     ),
                     num_modifier(
-                        &format!("{PREFIX}.content.center_size.content[1]"),
+                        &format!("{prefix}.content.center_size.content[1]"),
                         &center_size_y.to_string(),
                     ),
                     num_modifier(
-                        &format!("{PREFIX}.content.edge_ratio.content[0]"),
+                        &format!("{prefix}.content.edge_ratio.content[0]"),
                         &edge_ratio_x.to_string(),
                     ),
                     num_modifier(
-                        &format!("{PREFIX}.content.edge_ratio.content[1]"),
+                        &format!("{prefix}.content.edge_ratio.content[1]"),
                         &edge_ratio_y.to_string(),
                     ),
                 ]

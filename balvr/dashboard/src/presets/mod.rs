@@ -1,18 +1,22 @@
 //! Presets are named bundles of setting values. A preset is "selected" when the session holds
-//! every value of one of its options.
+//! every value of one of its options. The bandwidth presets exist once per stream link: the USB
+//! ones write the plain settings, the Wi-Fi ones their `wireless` copies.
 
 mod builtin;
 mod schema;
 
 use balvr_common::debug;
 use balvr_packets::{PathSegment, PathValuePair};
+use balvr_session::StreamLink;
 use schema::HigherOrderChoiceSchema;
 use serde_json as json;
 use settings_schema::ChoiceControlType;
 
 const VR_VIDEO: &str = "session_settings.video";
+const VR_VIDEO_WIRELESS: &str = "session_settings.video.wireless";
 const VR_AUDIO: &str = "session_settings.audio";
 const DESKTOP_PICTURE: &str = "desktop_settings.picture";
+const DESKTOP_PICTURE_WIRELESS: &str = "desktop_settings.picture.wireless";
 const DESKTOP_AUDIO: &str = "desktop_settings.audio";
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -56,28 +60,47 @@ impl PresetId {
         Self::DesktopMicrophone,
     ];
 
-    fn schema(self) -> HigherOrderChoiceSchema {
+    /// `link` picks the USB or Wi-Fi values of the presets for which `per_link` holds.
+    fn schema(self, link: StreamLink) -> HigherOrderChoiceSchema {
+        let (video, picture) = match link {
+            StreamLink::Usb => (VR_VIDEO, DESKTOP_PICTURE),
+            StreamLink::Wifi => (VR_VIDEO_WIRELESS, DESKTOP_PICTURE_WIRELESS),
+        };
         match self {
             PresetId::Resolution => builtin::resolution_schema(),
-            PresetId::Framerate => builtin::framerate_schema(VR_VIDEO),
-            PresetId::Encoder => builtin::encoder_preset_schema(VR_VIDEO),
-            PresetId::Foveation => builtin::foveation_preset_schema(),
+            PresetId::Framerate => builtin::framerate_schema(video),
+            PresetId::Encoder => builtin::encoder_preset_schema(video),
+            PresetId::Foveation => builtin::foveation_preset_schema(video),
             PresetId::Codec => {
-                builtin::codec_preset_schema("session_settings.video.preferred_codec.variant")
+                builtin::codec_preset_schema(&format!("{video}.preferred_codec.variant"))
             }
             PresetId::GameAudio => builtin::game_audio_schema(VR_AUDIO),
             PresetId::Microphone => builtin::microphone_schema(VR_AUDIO),
             PresetId::HandTrackingInteraction => builtin::hand_tracking_interaction_schema(),
             PresetId::EyeFaceTracking => builtin::eye_face_tracking_schema(),
             PresetId::DesktopLayout => builtin::desktop_layout_schema(),
-            PresetId::DesktopFramerate => builtin::framerate_schema(DESKTOP_PICTURE),
+            PresetId::DesktopFramerate => builtin::framerate_schema(picture),
             PresetId::DesktopCodec => {
-                builtin::codec_preset_schema("desktop_settings.picture.codec.variant")
+                builtin::codec_preset_schema(&format!("{picture}.codec.variant"))
             }
-            PresetId::DesktopEncoder => builtin::encoder_preset_schema(DESKTOP_PICTURE),
+            PresetId::DesktopEncoder => builtin::encoder_preset_schema(picture),
             PresetId::DesktopGameAudio => builtin::game_audio_schema(DESKTOP_AUDIO),
             PresetId::DesktopMicrophone => builtin::microphone_schema(DESKTOP_AUDIO),
         }
+    }
+
+    /// Whether the preset writes settings that have separate USB and Wi-Fi values.
+    pub fn per_link(self) -> bool {
+        matches!(
+            self,
+            Self::Framerate
+                | Self::Encoder
+                | Self::Foveation
+                | Self::Codec
+                | Self::DesktopFramerate
+                | Self::DesktopCodec
+                | Self::DesktopEncoder
+        )
     }
 
     pub fn desktop(self) -> bool {
@@ -105,8 +128,9 @@ pub struct Preset {
 }
 
 impl Preset {
-    pub fn new(id: PresetId) -> Self {
-        let schema = id.schema();
+    /// `link` only matters for presets for which `PresetId::per_link` holds.
+    pub fn new(id: PresetId, link: StreamLink) -> Self {
+        let schema = id.schema(link);
 
         let options = schema
             .options
@@ -197,22 +221,47 @@ mod tests {
     use super::*;
 
     // Presets address settings by string path, so a renamed setting breaks them silently. Every
-    // option must target existing settings and read back as selected once applied.
+    // option of every link must target existing settings and read back as selected once applied.
     #[test]
     fn every_preset_option_targets_existing_settings_and_reads_back_selected() {
-        check_presets(
-            &PresetId::ALL,
-            &json::to_value(balvr_session::session_settings_default()).unwrap(),
-        );
-        check_presets(
-            &PresetId::DESKTOP,
-            &json::to_value(balvr_session::desktop_settings_default()).unwrap(),
-        );
+        for link in [StreamLink::Usb, StreamLink::Wifi] {
+            check_presets(
+                &PresetId::ALL,
+                link,
+                &json::to_value(balvr_session::session_settings_default()).unwrap(),
+            );
+            check_presets(
+                &PresetId::DESKTOP,
+                link,
+                &json::to_value(balvr_session::desktop_settings_default()).unwrap(),
+            );
+        }
     }
 
-    fn check_presets(ids: &[PresetId], default_json: &json::Value) {
+    // The Wi-Fi options of a per-link preset must write some Wi-Fi values, and every other preset
+    // the same settings over both links.
+    #[test]
+    fn per_link_presets_write_different_settings_per_link() {
+        for id in PresetId::ALL.into_iter().chain(PresetId::DESKTOP) {
+            let paths = |link| {
+                Preset::new(id, link).options[0]
+                    .modifiers
+                    .iter()
+                    .map(|modifier| balvr_packets::path_to_string(&modifier.path))
+                    .collect::<Vec<_>>()
+            };
+            let (usb, wifi) = (paths(StreamLink::Usb), paths(StreamLink::Wifi));
+            if id.per_link() {
+                assert_ne!(usb, wifi, "{id:?}");
+            } else {
+                assert_eq!(usb, wifi, "{id:?}");
+            }
+        }
+    }
+
+    fn check_presets(ids: &[PresetId], link: StreamLink, default_json: &json::Value) {
         for id in ids {
-            let preset = Preset::new(*id);
+            let preset = Preset::new(*id, link);
             for (index, option) in preset.options.iter().enumerate() {
                 let mut session_json = default_json.clone();
                 for modifier in &option.modifiers {
@@ -224,7 +273,7 @@ mod tests {
                         }
                         .unwrap_or_else(|| {
                             panic!(
-                                "{}/{}: {} is not a setting",
+                                "{}/{} over {link:?}: {} is not a setting",
                                 preset.name,
                                 option.display_name,
                                 balvr_packets::path_to_string(&modifier.path)
@@ -237,7 +286,7 @@ mod tests {
                 assert_eq!(
                     preset.selected(&session_json),
                     Some(index),
-                    "{}/{}",
+                    "{}/{} over {link:?}",
                     preset.name,
                     option.display_name
                 );
