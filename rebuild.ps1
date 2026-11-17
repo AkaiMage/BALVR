@@ -104,6 +104,19 @@ function Restore-PlatformTools {
     Copy-Item -Path (Join-Path $PlatformToolsStash '*') -Destination $PlatformTools -Recurse -Force
 }
 
+# The adb server outlives this script. Started by a plain `& $Adb ...` call it inherits this
+# script's stdout and stderr, so anything reading the script's output through a pipe never sees
+# the end. Starting it through the shell keeps those handles out of it; later adb calls reuse it.
+function Start-AdbServer {
+    $process = Start-Process -FilePath $Adb -ArgumentList 'start-server' -WindowStyle Hidden -PassThru
+    # ExitCode stays empty unless the handle is opened before the process exits.
+    $null = $process.Handle
+    $process.WaitForExit()
+    if ($process.ExitCode -ne 0) {
+        throw "adb start-server failed with exit code $($process.ExitCode)"
+    }
+}
+
 $ndkCandidates = @(
     (Join-Path $env:LOCALAPPDATA 'Android\Sdk\ndk\26.1.10909125')
 )
@@ -143,6 +156,7 @@ if (-not (Test-Path -LiteralPath $Adb)) {
 }
 
 Write-Host '=== headset ==='
+Start-AdbServer
 $deviceLines = @(& $Adb devices)
 $serials = @()
 foreach ($line in $deviceLines) {
@@ -238,6 +252,7 @@ if (-not (Test-Path -LiteralPath $Apk)) {
 }
 
 Write-Host '=== install APK ==='
+Start-AdbServer
 & $Adb -s $Serial shell am force-stop $PackageName | Out-Host
 & $Adb -s $Serial install -r -d $Apk
 if ($LASTEXITCODE -ne 0) {
