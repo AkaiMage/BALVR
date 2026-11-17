@@ -5,7 +5,8 @@
 // Build (x64 MSVC developer prompt, from the repository root):
 //   cl /nologo /EHsc /std:c++17 /O2 /I balvr/server_openvr/cpp/shared/amf/public/include
 //      /I balvr/server_openvr/cpp/platform/win32 scripts/color-probe/amf_color_probe.cpp
-//      balvr/server_openvr/cpp/platform/win32/RgbToNv12.cpp d3d11.lib /Fe:amf_color_probe.exe
+//      balvr/server_openvr/cpp/platform/win32/RgbToNv12.cpp d3d11.lib ole32.lib
+//      /Fe:amf_color_probe.exe
 // Run:
 //   amf_color_probe OUT.h264 PATCHES.bin [PATCH_SIZE [QP [converter|shader]]]
 // PATCHES.bin receives the patch colors as RGB bytes, row-major over the patch grid of the

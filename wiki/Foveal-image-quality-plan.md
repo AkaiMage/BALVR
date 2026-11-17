@@ -122,3 +122,17 @@ Verification on Pico 4 Enterprise: real AHardwareBuffer/GLES/wgpu readback confi
   The last row means AMF's own chroma downsampling also fit the client's center-sited reconstruction worse, not just the rounding.
 
   Headset run with the inset (2026-10-20, 70 color checks over 6 minutes). Block-mean H.264 minus inset, across checks: mean R +0.30, G -0.01, B +0.33; median +0.41, -0.01, +0.46; per check between -0.8 and +1.3. Median diagonal gains were 0.98-1.00. The 8 checks before this fix had mean -0.90, -0.54, -0.94. G is now centered, and R and B swing around a few tenths of a level depending on content. [INFERENCE] That swing comes from RGB clamping after 4:2:0 reconstruction of saturated chroma, not from the conversion; the patch probe has no such content and measures -0.06, +0.03, -0.06. Every AMF submission completed, and submitting both eyes plus the left Finish took 1.2 ms (median) in that run.
+
+- Small saturated details looked like an "eye-mounted flashlight" (2026-11-17): red flowers were vivid inside the 4:4:4 inset and dull outside it, and only where a petal meets a darker color. Large red areas did not change with gaze, so this was 4:2:0 detail loss rather than a color mismatch. With a 2x2 average, the client's bilinear reconstruction dulls and darkens a small red feature and bleeds red into its neighbors. `RgbToNv12PixelShader` now works in six draws. It averages the chroma, then refines it three times: each sample moves by the mean chroma error of its four pixels as the client reconstructs them. It writes the CbCr plane, then bisects each luma sample so its reconstructed pixel keeps the source's linear luminance. Through the AMF encoder (`amf_color_probe ... 0 4 shader` on a 1024x1024 synthetic frame, decoded with ffmpeg and reconstructed like `YUV_TARGET`), mean CIEDE2000 against the source changed as follows:
+  | Region | 2x2 average | Refined |
+  |---|---|---|
+  | Red petals (1-3 px radius) on dark foliage, petal pixels | 10.27 | 5.63 |
+  | Same, pixels bordering petals | 22.60 | 20.03 |
+  | Same, whole region | 3.76 | 3.14 |
+  | Random 4 px patches offset from the 2x2 grid | 13.10 | 10.75 |
+  | Snow-like smooth gradient | 0.37 | 0.36 |
+  | Colored dots on a light background | 1.88 | 1.88 |
+
+  The mean petal color went from (146, 42, 37) to (180, 49, 48), against a source of (198, 27, 36). A fourth refinement gained under 1%. At constant QP 4 this detail-dense frame took 9% more bits. On the RX 5700 XT the conversion takes 0.44 ms of GPU time per 1312x1248 eye (median of 280), up from 0.10 ms; the 16-step luma search is half of that.
+
+  Headset (2026-11-17, VRChat sakura world): red flowers no longer differ between inside and outside the inset.
