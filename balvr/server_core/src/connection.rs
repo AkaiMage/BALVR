@@ -28,9 +28,9 @@ use balvr_packets::{
 };
 use balvr_server_io::ServerSessionManager;
 use balvr_session::{
-    AudioConfig, BodyTrackingSinkConfig, ClientConnectionConfig, CodecType,
-    ControllersEmulationMode, DesktopSettings, DesktopStreamLayout, EncoderConfig, FrameSize,
-    H264Profile, Settings, SocketProtocol, SteamvrHmdInitConfig, StreamLink,
+    AudioConfig, ClientConnectionConfig, CodecType, ControllersEmulationMode, DesktopSettings,
+    DesktopStreamLayout, EncoderConfig, FrameSize, H264Profile, Settings, SocketProtocol,
+    SteamvrHmdInitConfig, StreamLink,
 };
 use balvr_sockets::{
     CONTROL_PORT, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, ProtoControlSocket, SocketConnection,
@@ -374,8 +374,9 @@ pub fn align_foveation_center_shift(center_shift: f32, edge_size: f32, edge_rati
 }
 
 // SteamVR has to restart for these: the headset's render target, the GPU the D3D device was
-// created on, and the OpenVR devices registered once at driver start. The refresh rate is absent
-// on purpose. It is applied on every connect.
+// created on, and the controllers registered once at driver start. The refresh rate is absent
+// on purpose. It is applied on every connect. Body tracking is absent too: its trackers register
+// with SteamVR the first time they are tracked.
 pub fn compute_restart_settings_hash(
     steamvr_hmd_init_config: &SteamvrHmdInitConfig,
     settings: &Settings,
@@ -408,22 +409,6 @@ pub fn compute_restart_settings_hash(
         false
     };
 
-    let body_tracking_vive_enabled =
-        if let Switch::Enabled(config) = &settings.headset.body_tracking {
-            matches!(config.sink, BodyTrackingSinkConfig::FakeViveTracker)
-        } else if let Switch::Enabled(config) = &settings.headset.multimodal_tracking {
-            config.detached_controllers_steamvr_sink
-        } else {
-            false
-        };
-
-    let body_tracking_has_legs = settings
-        .headset
-        .body_tracking
-        .as_option()
-        .map(|c| c.sources.meta.prefer_full_body)
-        .unwrap_or(false);
-
     let dbg = &settings.extra.logging.debug_groups;
 
     let mut h = DefaultHasher::new();
@@ -446,9 +431,6 @@ pub fn compute_restart_settings_hash(
     controller_is_tracker.hash(&mut h);
     controller_profile.hash(&mut h);
     use_separate_hand_trackers.hash(&mut h);
-    // Body tracking
-    body_tracking_vive_enabled.hash(&mut h);
-    body_tracking_has_legs.hash(&mut h);
     // Debug groups. The filter copies these once at startup, so they still restart SteamVR.
     dbg.server_impl.hash(&mut h);
     dbg.client_impl.hash(&mut h);
@@ -652,6 +634,23 @@ mod tests {
         let mut wider = init;
         wider.eye_resolution_width += 32;
         assert_ne!(compute_restart_settings_hash(&wider, &settings), base_hash);
+    }
+
+    #[test]
+    fn body_tracking_does_not_change_restart_hash() {
+        let settings = SessionConfig::default().to_settings();
+        let init = SteamvrHmdInitConfig::default();
+        let base_hash = compute_restart_settings_hash(&init, &settings);
+
+        let mut off = settings.clone();
+        off.headset.body_tracking = Switch::Disabled;
+        assert_eq!(compute_restart_settings_hash(&init, &off), base_hash);
+
+        let mut osc = settings;
+        if let Switch::Enabled(config) = &mut osc.headset.body_tracking {
+            config.sink = balvr_session::BodyTrackingSinkConfig::VrchatBodyOsc { port: 9000 };
+        }
+        assert_eq!(compute_restart_settings_hash(&init, &osc), base_hash);
     }
 
     #[test]
@@ -2328,6 +2327,9 @@ fn connection_pipeline(
                                 plugged: packet.is_plugged,
                             },
                         );
+                    }
+                    ClientControlPacket::MotionTrackers(trackers) => {
+                        ctx.dashboard_status.lock().report_motion_trackers(trackers);
                     }
                     ClientControlPacket::Buttons(entries) => {
                         {

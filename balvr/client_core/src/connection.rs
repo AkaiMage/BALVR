@@ -813,6 +813,10 @@ fn connection_pipeline(
 
             #[cfg(target_os = "android")]
             let mut battery_deadline = Instant::now();
+            #[cfg(target_os = "android")]
+            let mut motion_trackers_deadline = Instant::now();
+            #[cfg(target_os = "android")]
+            let mut sent_motion_trackers = None;
 
             while is_streaming(&ctx) && *lifecycle_state.read() == LifecycleState::Resumed {
                 if let Ok(packet) = log_channel_receiver.recv_timeout(STREAMING_RECV_TIMEOUT)
@@ -847,6 +851,22 @@ fn connection_pipeline(
                     }
 
                     battery_deadline = Instant::now() + Duration::from_secs(5);
+                }
+
+                // Trackers turned on or off show up on the dashboard within a second.
+                #[cfg(target_os = "android")]
+                if Instant::now() > motion_trackers_deadline {
+                    if let Some(trackers) = balvr_system_info::pico_motion_trackers()
+                        && sent_motion_trackers.as_ref() != Some(&trackers)
+                        && let Some(sender) = &mut *ctx.control_sender.lock()
+                        && sender
+                            .send(&ClientControlPacket::MotionTrackers(trackers.clone()))
+                            .is_ok()
+                    {
+                        sent_motion_trackers = Some(trackers);
+                    }
+
+                    motion_trackers_deadline = Instant::now() + Duration::from_secs(1);
                 }
             }
 

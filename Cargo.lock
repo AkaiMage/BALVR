@@ -1074,6 +1074,7 @@ version = "21.0.0-dev14"
 dependencies = [
  "balvr_common",
  "jni 0.22.4",
+ "libc",
  "local-ip-address",
  "ndk-context",
  "serde",

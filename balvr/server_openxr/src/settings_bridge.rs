@@ -248,13 +248,6 @@ pub fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> bi
             false
         };
 
-    let body_tracking_has_legs = settings
-        .headset
-        .body_tracking
-        .as_option()
-        .map(|c| c.sources.meta.prefer_full_body)
-        .unwrap_or(false);
-
     let foveated_encoding = negotiated.and_then(|n| n.foveated_encoding);
     let foveation_params = foveated_encoding.unwrap_or_default();
     let enable_color_correction = matches!(video.color_correction, Switch::Enabled(_));
@@ -327,7 +320,6 @@ pub fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> bi
         m_enableControllers: controllers_enabled,
         m_controllerIsTracker: controller_is_tracker,
         m_enableBodyTrackingFakeVive: body_tracking_vive_enabled,
-        m_bodyTrackingHasLegs: body_tracking_has_legs,
         m_useSeparateHandTrackers: use_separate_hand_trackers,
         m_streamGeneration: balvr_server_core::compute_stream_settings_hash(&settings),
         m_framePipelineGeneration: balvr_server_core::compute_frame_pipeline_hash(

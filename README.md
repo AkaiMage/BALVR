@@ -66,6 +66,8 @@ Individual resolution controls are under **Advanced > Settings & tools > Setting
 3. Choose **Start desktop** for PC windows and videos, or **Start VR** for SteamVR games. Desktop and VR run one at a time; stop the active streamer before switching. The streamer takes exclusive ownership of USB while running, so dashboard preparation cannot interrupt video.
 4. Use **View tracking details** to check individual trackers, eye, face and body tracking. Motion trackers are optional. Eye calibration, when needed, still takes place in the headset.
 
+Pico Motion Trackers paired in Pico OS need no setup. During a VR stream the headset's body tracking uses them, and SteamVR gets hip, chest, elbow, knee and foot trackers the first time each is tracked. That includes trackers turned on mid-stream, and SteamVR does not restart. Trackers that have not been calibrated open Pico's calibration app once per connection. Without trackers nothing is added. Body tracking can be turned off under **Advanced > Settings & tools > Settings > VR > Headset > Body tracking**.
+
 **Headset setup** shows USB preparation status and connection guidance. Optional Wi-Fi approval, fallback, and manual addresses are under **Advanced connection options**. The three-step **Setup guide** keeps firewall tools, PC microphone-routing software, and reset controls under **Advanced setup options**.
 
 The expandable **Advanced** menu contains **Settings & tools**, **Performance**, and **About**. Settings & tools is the single full settings menu: VR/Desktop trees, USB/Wi-Fi values, logs, installation, debug, and launch/recovery tools. The duplicate preset settings page has been removed; saved streaming settings are unchanged.

@@ -93,14 +93,6 @@ pub enum HandInput {
     HandTracking,
 }
 
-/// Body part a headset motion tracker stands for.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum BodyTrackerRole {
-    Hips,
-    LeftFoot,
-    RightFoot,
-}
-
 /// Which face expression format the headset delivers.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FaceTrackingSource {
@@ -122,7 +114,10 @@ pub struct DeviceStatus {
     pub left_battery: Option<BatteryState>,
     #[serde(default)]
     pub right_battery: Option<BatteryState>,
-    pub motion_trackers: Vec<BodyTrackerRole>,
+    /// PICO Motion Trackers connected to the headset, waist first, then left and right ankle.
+    /// Empty when it cannot tell.
+    pub motion_trackers: Vec<balvr_common::MotionTracker>,
+    /// SteamVR gets body trackers: from body tracking, or from motion trackers tracked as objects.
     pub body_tracking: bool,
     pub eye_tracking: bool,
     pub face_tracking: Option<FaceTrackingSource>,

@@ -4,7 +4,6 @@ use balvr_common::{
     DETACHED_CONTROLLER_LEFT_ID, DETACHED_CONTROLLER_RIGHT_ID, DeviceMotion, GENERIC_TRACKER_1_ID,
     GENERIC_TRACKER_2_ID, GENERIC_TRACKER_3_ID, HEAD_ID, anyhow::Result, glam::Vec3,
 };
-use balvr_events::BodyTrackerRole;
 use balvr_session::BodyTrackingSinkConfig;
 use rosc::{OscMessage, OscPacket, OscType};
 use std::{collections::HashMap, net::UdpSocket, sync::LazyLock};
@@ -119,6 +118,14 @@ pub fn get_default_body_trackers_from_detached_controllers(
     }
 
     poses
+}
+
+/// Body part a BD motion tracker in object tracking stands for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyTrackerRole {
+    Hips,
+    LeftFoot,
+    RightFoot,
 }
 
 /// Default body part of each BD motion tracker.

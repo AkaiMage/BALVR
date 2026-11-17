@@ -203,7 +203,7 @@ bool FakeViveTracker::activate() {
 }
 
 void FakeViveTracker::OnPoseUpdated(uint64_t targetTimestampNs, const FfiDeviceMotion* motion) {
-    if (this->object_id == vr::k_unTrackedDeviceIndexInvalid) {
+    if (!this->is_activated()) {
         return;
     }
 

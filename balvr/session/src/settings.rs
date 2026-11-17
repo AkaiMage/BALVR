@@ -1797,7 +1797,7 @@ pub enum BodyTrackingBDConfig {
         ))]
         high_accuracy: bool,
         #[schema(strings(
-            help = "If trackers have not been calibrated before, the calibration process will start after you connect to the streamer."
+            help = "Open Pico's calibration app when connected motion trackers have not been calibrated, including trackers connected during a stream."
         ))]
         prompt_calibration_on_start: bool,
     },
@@ -2173,6 +2173,9 @@ Because of runtime limitations, this option is ignored when body tracking is act
     pub multimodal_tracking: Switch<MultimodalTracking>,
 
     #[schema(flag = "stream-restart")]
+    #[schema(strings(
+        help = "Pico Motion Trackers paired in the headset are picked up automatically while this is on. They appear in SteamVR the first time they are tracked, without restarting SteamVR."
+    ))]
     pub body_tracking: Switch<BodyTrackingConfig>,
 
     #[schema(flag = "stream-restart")]
@@ -2919,7 +2922,7 @@ pub fn session_settings_default() -> SettingsDefault {
                 },
             },
             body_tracking: SwitchDefault {
-                enabled: false,
+                enabled: true,
                 content: BodyTrackingConfigDefault {
                     gui_collapsed: true,
                     sources: BodyTrackingSourcesConfigDefault {

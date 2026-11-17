@@ -2,10 +2,9 @@
 //! parameters of the running stream ([`StreamInfo`]).
 
 use crate::tracking;
-use balvr_common::{HAND_LEFT_ID, HAND_RIGHT_ID};
+use balvr_common::{HAND_LEFT_ID, HAND_RIGHT_ID, MotionTracker};
 use balvr_events::{
-    BatteryState, BodyTrackerRole, DeviceStatus, EventType, FaceTrackingSource, HandInput,
-    StreamInfo,
+    BatteryState, DeviceStatus, EventType, FaceTrackingSource, HandInput, StreamInfo,
 };
 use balvr_packets::{FaceExpressions, TrackingData};
 use std::time::{Duration, Instant};
@@ -15,20 +14,12 @@ use std::time::{Duration, Instant};
 /// this keeps the dashboard from flickering and bounds tracking-driven events to 2 per second.
 const PRESENCE_DEBOUNCE: Duration = Duration::from_millis(500);
 
-/// Every motion tracker role, in `BodyTrackerRole` order.
-const BODY_TRACKER_ROLES: [BodyTrackerRole; 3] = [
-    BodyTrackerRole::Hips,
-    BodyTrackerRole::LeftFoot,
-    BodyTrackerRole::RightFoot,
-];
-
 /// The tracking-derived part of [`DeviceStatus`]. Copyable so the per-packet path never allocates.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TrackedPresence {
     pub left_hand: HandInput,
     pub right_hand: HandInput,
-    /// Indexed by `BodyTrackerRole as usize`.
-    pub motion_trackers: [bool; 3],
+    /// SteamVR gets body trackers: from body tracking, or from motion trackers tracked as objects.
     pub body_tracking: bool,
     pub eye_tracking: bool,
     pub face_tracking: Option<FaceTrackingSource>,
@@ -40,14 +31,14 @@ impl TrackedPresence {
     pub fn from_tracking(tracking: &TrackingData) -> Self {
         let mut left_controller = false;
         let mut right_controller = false;
-        let mut motion_trackers = [false; 3];
+        let mut motion_tracker_poses = false;
         for (id, _) in &tracking.device_motions {
             if *id == *HAND_LEFT_ID {
                 left_controller = true;
             } else if *id == *HAND_RIGHT_ID {
                 right_controller = true;
-            } else if let Some(role) = tracking::bd_motion_tracker_role(*id) {
-                motion_trackers[role as usize] = true;
+            } else if tracking::bd_motion_tracker_role(*id).is_some() {
+                motion_tracker_poses = true;
             }
         }
 
@@ -56,8 +47,7 @@ impl TrackedPresence {
         Self {
             left_hand: hand_input(left_controller, tracking.hand_skeletons[0].is_some()),
             right_hand: hand_input(right_controller, tracking.hand_skeletons[1].is_some()),
-            motion_trackers,
-            body_tracking: tracking.body.is_some(),
+            body_tracking: tracking.body.is_some() || motion_tracker_poses,
             eye_tracking: face.eyes_combined.is_some()
                 || face.eyes_social.iter().any(Option::is_some),
             face_tracking: face.face_expressions.as_ref().and_then(
@@ -71,13 +61,6 @@ impl TrackedPresence {
                 },
             ),
         }
-    }
-
-    fn motion_tracker_roles(&self) -> Vec<BodyTrackerRole> {
-        BODY_TRACKER_ROLES
-            .into_iter()
-            .filter(|role| self.motion_trackers[*role as usize])
-            .collect()
     }
 }
 
@@ -168,15 +151,18 @@ impl DashboardStatus {
         }
     }
 
+    /// The headset listed its connected motion trackers.
+    pub fn report_motion_trackers(&mut self, trackers: Vec<MotionTracker>) {
+        if self.device_status.motion_trackers != trackers {
+            self.device_status.motion_trackers = trackers;
+            self.send_device_status();
+        }
+    }
+
     pub fn report_tracked_presence(&mut self, presence: TrackedPresence) {
         let status = &mut self.device_status;
-        let motion_trackers_changed = BODY_TRACKER_ROLES.into_iter().any(|role| {
-            status.motion_trackers.contains(&role) != presence.motion_trackers[role as usize]
-        });
-
         if status.left_hand == presence.left_hand
             && status.right_hand == presence.right_hand
-            && !motion_trackers_changed
             && status.body_tracking == presence.body_tracking
             && status.eye_tracking == presence.eye_tracking
             && status.face_tracking == presence.face_tracking
@@ -186,9 +172,6 @@ impl DashboardStatus {
 
         status.left_hand = presence.left_hand;
         status.right_hand = presence.right_hand;
-        if motion_trackers_changed {
-            status.motion_trackers = presence.motion_tracker_roles();
-        }
         status.body_tracking = presence.body_tracking;
         status.eye_tracking = presence.eye_tracking;
         status.face_tracking = presence.face_tracking;
@@ -280,16 +263,13 @@ mod tests {
     }
 
     #[test]
-    fn motion_trackers_map_to_body_roles() {
+    fn object_tracked_motion_trackers_count_as_body_tracking() {
         let presence = TrackedPresence::from_tracking(&packet(
             &[*HEAD_ID, *GENERIC_TRACKER_3_ID, *GENERIC_TRACKER_1_ID],
             [false, false],
         ));
 
-        assert_eq!(
-            presence.motion_tracker_roles(),
-            [BodyTrackerRole::Hips, BodyTrackerRole::RightFoot]
-        );
+        assert!(presence.body_tracking);
 
         let derived = tracking::get_default_body_trackers_from_motion_trackers_bd(&[
             (*GENERIC_TRACKER_1_ID, DeviceMotion::default()),

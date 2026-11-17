@@ -21,6 +21,9 @@ public:
 
     bool register_device(bool await_activation);
     void set_prop(FfiOpenvrProperty prop);
+    // Whether SteamVR activated the device. Synchronizes with Activate(), which runs on a SteamVR
+    // thread, so object_id and prop_container are safe to read afterwards.
+    bool is_activated();
 
 protected:
     uint64_t device_id;

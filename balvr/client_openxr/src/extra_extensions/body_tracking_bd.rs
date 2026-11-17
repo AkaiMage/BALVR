@@ -1,4 +1,5 @@
 use crate::extra_extensions::get_instance_proc;
+use balvr_common::warn;
 use openxr::{
     self as xr, AnyGraphics, raw,
     sys::{self, Handle},
@@ -6,6 +7,7 @@ use openxr::{
 use std::{
     ffi::{CString, c_char},
     ptr,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 #[repr(transparent)]
@@ -44,6 +46,10 @@ pub struct BodyTrackerBD {
     session: xr::Session<AnyGraphics>,
     ext_fns: raw::BodyTrackingBD,
     get_body_tracking_state: GetBodyTrackingStateBD,
+    start_body_tracking_calib_app: StartBodyTrackingCalibAppBD,
+    /// Open Pico's calibration app the first time connected trackers report they are not
+    /// calibrated. Cleared once it has been opened.
+    prompt_calibration: AtomicBool,
 }
 
 impl BodyTrackerBD {
@@ -93,38 +99,38 @@ impl BodyTrackerBD {
             ))?;
         };
 
-        let mut status_code = BodyTrackingStatusCodeBD::INVALID;
-        let mut error_code = BodyTrackingErrorCodeBD::INNER_EXCEPTION;
-
-        if prompt_calibration {
-            unsafe {
-                super::xr_res(get_body_tracking_state(
-                    session.instance().as_raw(),
-                    &mut status_code,
-                    &mut error_code,
-                ))?;
-
-                // todo: include actual Android package name
-                let package_name = CString::new("").unwrap();
-
-                if status_code == BodyTrackingStatusCodeBD::INVALID
-                    || error_code == BodyTrackingErrorCodeBD::TRACKER_NOT_CALIBRATED
-                {
-                    super::xr_res(start_body_tracking_calib_app(
-                        session.instance().as_raw(),
-                        package_name.as_ptr(),
-                        CalibAppFlagBD::MOTION_TRACKER_2,
-                    ))?;
-                }
-            }
-        }
-
         Ok(Self {
             handle,
             session: session.into_any_graphics(),
             ext_fns,
             get_body_tracking_state,
+            start_body_tracking_calib_app,
+            prompt_calibration: AtomicBool::new(prompt_calibration),
         })
+    }
+
+    // Without motion trackers the state is invalid for another reason, so the calibration app
+    // only opens for trackers that are connected, including ones connected after this tracker was
+    // created.
+    fn prompt_calibration_if_needed(&self, error_code: BodyTrackingErrorCodeBD) {
+        if error_code != BodyTrackingErrorCodeBD::TRACKER_NOT_CALIBRATED
+            || !self.prompt_calibration.swap(false, Ordering::Relaxed)
+        {
+            return;
+        }
+
+        // todo: include actual Android package name
+        let package_name = CString::new("").unwrap();
+        let result = unsafe {
+            super::xr_res((self.start_body_tracking_calib_app)(
+                self.session.instance().as_raw(),
+                package_name.as_ptr(),
+                CalibAppFlagBD::MOTION_TRACKER_2,
+            ))
+        };
+        if let Err(error) = result {
+            warn!("Failed to open the Pico motion tracker calibration: {error}");
+        }
     }
 
     pub fn locate_body_joints(
@@ -144,6 +150,8 @@ impl BodyTrackerBD {
         }
 
         if status_code == BodyTrackingStatusCodeBD::INVALID {
+            self.prompt_calibration_if_needed(error_code);
+
             return Ok(None);
         }
 

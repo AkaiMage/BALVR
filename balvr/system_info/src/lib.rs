@@ -4,6 +4,12 @@ pub mod android;
 #[cfg(target_os = "android")]
 pub use android::*;
 
+#[cfg(target_os = "android")]
+mod pico_trackers;
+
+#[cfg(target_os = "android")]
+pub use pico_trackers::pico_motion_trackers;
+
 use balvr_common::settings_schema::SettingsSchema;
 use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};

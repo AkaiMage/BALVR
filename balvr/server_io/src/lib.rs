@@ -89,7 +89,12 @@ impl ServerSessionManager {
         let session_config = if let Some(session_path) = &session_path {
             let config_dir = session_path.parent().unwrap();
             fs::create_dir_all(config_dir).ok();
-            Self::load_session(session_path, config_dir)
+            let mut session_config = Self::load_session(session_path, config_dir);
+            if session_config.turn_on_body_tracking_once() {
+                save_session(&session_config, session_path).ok();
+            }
+
+            session_config
         } else {
             SessionConfig::default()
         };

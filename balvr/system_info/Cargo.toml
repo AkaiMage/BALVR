@@ -14,4 +14,5 @@ serde = { version = "1", features = ["derive"] }
 settings-schema.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
+libc = "0.2"
 ndk-context = "0.1"

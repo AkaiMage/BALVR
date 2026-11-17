@@ -70,6 +70,10 @@ pub struct SessionConfig {
     /// the desktop defaults.
     #[serde(default = "settings::desktop_settings_default")]
     pub desktop_settings: settings::DesktopSettingsDefault,
+    /// Whether body tracking was turned on once. It used to default to off, so Pico motion
+    /// trackers needed setup. Missing from those session files. Turning it off later sticks.
+    #[serde(default)]
+    pub body_tracking_turned_on: bool,
 }
 
 impl Default for SessionConfig {
@@ -93,11 +97,25 @@ impl Default for SessionConfig {
                 refresh_rates: Vec::new(),
             },
             desktop_settings: settings::desktop_settings_default(),
+            body_tracking_turned_on: false,
         }
     }
 }
 
 impl SessionConfig {
+    /// Turns body tracking on the first time this session is loaded, so motion trackers paired in
+    /// the headset work without setup. Returns whether the session changed.
+    pub fn turn_on_body_tracking_once(&mut self) -> bool {
+        if self.body_tracking_turned_on {
+            return false;
+        }
+
+        self.session_settings.headset.body_tracking.enabled = true;
+        self.body_tracking_turned_on = true;
+
+        true
+    }
+
     // If json_value is not a valid representation of SessionConfig (because of version upgrade),
     // use some fuzzy logic to extrapolate as much information as possible.
     // Since SessionConfig cannot have a schema (because SessionSettings would need to also have a
@@ -611,6 +629,26 @@ mod tests {
         SessionConfig::default()
             .merge_from_json(&json::to_value(SessionConfig::default()).unwrap())
             .unwrap();
+    }
+
+    #[test]
+    fn body_tracking_turns_on_once_for_old_sessions() {
+        let mut old = json::to_value(SessionConfig::default()).unwrap();
+        old.as_object_mut()
+            .unwrap()
+            .remove("body_tracking_turned_on");
+        old["session_settings"]["headset"]["body_tracking"]["enabled"] = false.into();
+
+        let mut session = json::from_value::<SessionConfig>(old).unwrap();
+        assert!(session.turn_on_body_tracking_once());
+        assert!(session.session_settings.headset.body_tracking.enabled);
+
+        // Turned off after that, it stays off across saves.
+        session.session_settings.headset.body_tracking.enabled = false;
+        let mut saved =
+            json::from_value::<SessionConfig>(json::to_value(&session).unwrap()).unwrap();
+        assert!(!saved.turn_on_body_tracking_once());
+        assert!(!saved.session_settings.headset.body_tracking.enabled);
     }
 
     #[test]

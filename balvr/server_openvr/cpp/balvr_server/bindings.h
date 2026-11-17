@@ -286,7 +286,6 @@ struct Settings {
     bool m_enableControllers;
     bool m_controllerIsTracker = false;
     bool m_enableBodyTrackingFakeVive = false;
-    bool m_bodyTrackingHasLegs = false;
     bool m_useSeparateHandTrackers = false;
 
     // Encoder settings currently applied. The running encoder rebuilds when either changes.

@@ -6,8 +6,8 @@ use super::{
     widgets::{battery_color, caption, card, section_title, status_dot, wired_preparation_text},
 };
 use crate::data_sources::{ServerRequest, WiredPreparationStatus};
-use balvr_common::ConnectionState;
-use balvr_events::{BodyTrackerRole, DeviceStatus, HandInput};
+use balvr_common::{ConnectionState, MotionTrackerPosition};
+use balvr_events::{DeviceStatus, HandInput};
 use balvr_session::{ClientConnectionConfig, SessionConfig};
 use gpui_kit::{
     App, Context, Div, Entity, FontWeight, IntoElement, ParentElement, Render, SharedString,
@@ -235,6 +235,8 @@ impl HomePage {
                     "Controllers, hands and optional trackers appear when you start streaming."
                 } else if count == 0 {
                     "Trackers are optional. Turn them on and pair them in your headset."
+                } else if !self.device_status.body_tracking {
+                    "Connected but not tracking: calibrate them in the headset, or turn on body tracking."
                 } else {
                     "Your trackers are connected. You're ready to move."
                 },
@@ -282,18 +284,7 @@ impl HomePage {
                 streaming && status.right_hand != HandInput::None,
                 cx,
             ))
-            .children(
-                [
-                    (BodyTrackerRole::Hips, "Hips"),
-                    (BodyTrackerRole::LeftFoot, "Left foot"),
-                    (BodyTrackerRole::RightFoot, "Right foot"),
-                ]
-                .into_iter()
-                .map(|(role, label)| {
-                    let tracked = streaming && status.motion_trackers.contains(&role);
-                    tracking_row(label, tracking_state(streaming, tracked), tracked, cx)
-                }),
-            )
+            .children(motion_tracker_rows(streaming, status, cx))
             .child(tracking_row(
                 "Eyes",
                 tracking_state(streaming, status.eye_tracking),
@@ -304,12 +295,6 @@ impl HomePage {
                 "Face",
                 tracking_state(streaming, status.face_tracking.is_some()),
                 streaming && status.face_tracking.is_some(),
-                cx,
-            ))
-            .child(tracking_row(
-                "Body",
-                tracking_state(streaming, status.body_tracking),
-                streaming && status.body_tracking,
                 cx,
             ))
             .child(caption(
@@ -609,7 +594,48 @@ fn tracking_state(streaming: bool, tracked: bool) -> &'static str {
     }
 }
 
-fn tracking_row(label: &'static str, state: &'static str, active: bool, cx: &App) -> Div {
+/// One row per connected tracker, or one row saying there are none.
+fn motion_tracker_rows(streaming: bool, status: &DeviceStatus, cx: &App) -> Vec<Div> {
+    if !streaming || status.motion_trackers.is_empty() {
+        return vec![tracking_row(
+            "Motion trackers",
+            tracking_state(streaming, false),
+            false,
+            cx,
+        )];
+    }
+
+    status
+        .motion_trackers
+        .iter()
+        .map(|tracker| {
+            let label = match tracker.position {
+                MotionTrackerPosition::Waist => "Waist",
+                MotionTrackerPosition::LeftAnkle => "Left ankle",
+                MotionTrackerPosition::RightAnkle => "Right ankle",
+                MotionTrackerPosition::Unknown => "Motion tracker",
+            };
+            // Pico's body tracking only tracks once the connected trackers are calibrated.
+            let tracking = if status.body_tracking {
+                "Tracking"
+            } else {
+                "Not tracking"
+            };
+            let state = match tracker.battery {
+                Some(battery) => format!("{tracking} · {:.0}%", battery * 100.0),
+                None => tracking.to_owned(),
+            };
+            tracking_row(label, state, status.body_tracking, cx)
+        })
+        .collect()
+}
+
+fn tracking_row(
+    label: &'static str,
+    state: impl Into<SharedString>,
+    active: bool,
+    cx: &App,
+) -> Div {
     h_flex()
         .gap_2()
         .flex_wrap()
@@ -624,6 +650,6 @@ fn tracking_row(label: &'static str, state: &'static str, active: bool, cx: &App
                 } else {
                     cx.theme().muted_foreground
                 })
-                .child(state),
+                .child(state.into()),
         )
 }

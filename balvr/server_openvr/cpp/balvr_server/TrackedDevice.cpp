@@ -106,6 +106,11 @@ bool TrackedDevice::register_device(bool await_activation) {
     }
 }
 
+bool TrackedDevice::is_activated() {
+    auto guard = std::lock_guard<std::mutex>(this->activation_mutex);
+    return this->activation_state == ActivationState::Success;
+}
+
 vr::EVRInitError TrackedDevice::Activate(vr::TrackedDeviceIndex_t object_id) {
     this->object_id = object_id;
     this->prop_container = vr::VRProperties()->TrackedDeviceToPropertyContainer(this->object_id);

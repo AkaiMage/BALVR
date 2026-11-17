@@ -294,6 +294,9 @@ pub enum ClientControlPacket {
     DesktopPlayer(DesktopPlayerControl),
     /// A key of the headset's virtual keyboard went down or up.
     DesktopKey(DesktopKey),
+    /// PICO Motion Trackers connected to the headset, waist first, then left and right ankle. Sent
+    /// when one connects, disconnects, gets its position or changes charge.
+    MotionTrackers(Vec<balvr_common::MotionTracker>),
 }
 
 /// The eyes' resting point on one shown desktop or window.

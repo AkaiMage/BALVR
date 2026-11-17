@@ -128,3 +128,21 @@ pub enum BodySkeleton {
     Fb(Box<BodySkeletonFb>),
     Bd(Box<BodySkeletonBd>),
 }
+
+/// Where a motion tracker is worn, as the headset's body tracking assigned it.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MotionTrackerPosition {
+    Waist,
+    LeftAnkle,
+    RightAnkle,
+    /// Not assigned yet: body tracking has not run since the tracker connected.
+    Unknown,
+}
+
+/// A motion tracker connected to the headset.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct MotionTracker {
+    pub position: MotionTrackerPosition,
+    /// Charge from 0 to 1, when the headset reports one.
+    pub battery: Option<f32>,
+}
