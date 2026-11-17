@@ -8,6 +8,7 @@ use gpui_kit::{
         ActiveTheme, Icon, Sizable,
         button::{Button, ButtonVariants},
         h_flex,
+        scroll::ScrollableElement,
         stepper::{Stepper, StepperItem},
         v_flex,
     },
@@ -22,25 +23,13 @@ pub enum SetupWizardEvent {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
-    Welcome,
-    ResetSettings,
-    HardwareRequirements,
-    SoftwareRequirements,
-    Firewall,
-    Recommendations,
-    Finished,
+    PlugIn,
+    Prepare,
+    Choose,
 }
 
 impl Page {
-    const ALL: [Page; 7] = [
-        Page::Welcome,
-        Page::ResetSettings,
-        Page::HardwareRequirements,
-        Page::SoftwareRequirements,
-        Page::Firewall,
-        Page::Recommendations,
-        Page::Finished,
-    ];
+    const ALL: [Page; 3] = [Page::PlugIn, Page::Prepare, Page::Choose];
 
     fn index(self) -> usize {
         Self::ALL.iter().position(|page| *page == self).unwrap()
@@ -48,72 +37,47 @@ impl Page {
 
     fn step_label(self) -> &'static str {
         match self {
-            Page::Welcome => "Welcome",
-            Page::ResetSettings => "Reset settings",
-            Page::HardwareRequirements => "Hardware",
-            Page::SoftwareRequirements => "Software",
-            Page::Firewall => "Firewall",
-            Page::Recommendations => "Recommendations",
-            Page::Finished => "Finished",
+            Page::PlugIn => "Plug in",
+            Page::Prepare => "Let BALVR prepare",
+            Page::Choose => "Choose your experience",
         }
     }
 
     fn icon(self) -> IconName {
         match self {
-            Page::Welcome => IconName::Sparkles,
-            Page::ResetSettings => IconName::RotateCw,
-            Page::HardwareRequirements => IconName::Cpu,
-            Page::SoftwareRequirements => IconName::Mic,
-            Page::Firewall => IconName::ShieldCheck,
-            Page::Recommendations => IconName::SlidersHorizontal,
-            Page::Finished => IconName::CircleCheck,
+            Page::PlugIn => IconName::Usb,
+            Page::Prepare => IconName::Headset,
+            Page::Choose => IconName::CircleCheck,
         }
     }
 
     fn subtitle(self) -> &'static str {
         match self {
-            Page::Welcome => "This setup wizard will help you setup BALVR.",
-            Page::ResetSettings => "Reset settings",
-            Page::HardwareRequirements => "Hardware requirements",
-            Page::SoftwareRequirements => "Software requirements",
-            Page::Firewall => "Firewall",
-            Page::Recommendations => "Recommendations",
-            Page::Finished => "Finished",
+            Page::PlugIn => "Connect your headset with a USB cable",
+            Page::Prepare => "We take care of the headset app",
+            Page::Choose => "Desktop or VR? Your choice.",
         }
     }
 
     fn paragraph(self) -> &'static str {
         match self {
-            Page::Welcome => "",
-            Page::ResetSettings => {
-                "It is recommended to reset your settings everytime you update BALVR."
+            Page::PlugIn => {
+                "Turn on your headset and connect it to this PC with a data-capable USB cable.\n\
+                 Put on the headset and allow USB debugging if it asks. Choose Always allow \
+                 from this computer if this is your own PC."
             }
-            Page::HardwareRequirements => {
-                "BALVR requires a dedicated and recent graphics card. Low-end Intel integrated \
-                graphics may fail to work.\nMake sure you have at least one output audio device."
+            Page::Prepare => {
+                "Leave the dashboard open. BALVR checks the connected headset before you start \
+                 streaming.\nOn Pico 4 Enterprise, it installs the matching app and enables \
+                 microphone, eye and face permissions automatically. With automatic launch \
+                 enabled, it opens the app for you too.\n\
+                 If eye tracking needs calibration, complete that once in the headset settings."
             }
-            Page::SoftwareRequirements => {
-                if cfg!(windows) {
-                    "To stream the headset microphone on Windows you need to install Virtual \
-                    Audio Cable, VB-Cable, Voicemeeter"
-                } else if cfg!(target_os = "linux") {
-                    "You need the PipeWire (0.3.49+ version) audio system to be able to stream \
-                    audio and use microphone."
-                } else {
-                    "Unsupported OS"
-                }
-            }
-            Page::Firewall => {
-                "To communicate with the headset, some firewall rules need to be set.\nThis \
-                requires administrator rights!"
-            }
-            Page::Recommendations => {
-                "BALVR supports multiple types of PC hardware and headsets but not all might work \
-                correctly with default settings. Please try tweaking different settings like \
-                resolution, bitrate, encoder and others if your BALVR experience is not optimal."
-            }
-            Page::Finished => {
-                r#"You can always restart this setup wizard from "Advanced" -> "Installation" in the sidebar."#
+            Page::Choose => {
+                "On Overview, check the Headset card for live setup progress.\n\
+                 Choose Start desktop for your PC on a big screen, or Start VR for SteamVR games. \
+                 There's no need to change picture or connection settings.\n\
+                 You can reopen this guide any time. Overview shows whether your headset is ready."
             }
         }
     }
@@ -121,7 +85,8 @@ impl Page {
 
 pub struct SetupWizard {
     page: Page,
-    /// Set once "Reset settings" was pressed, to confirm the action
+    advanced: bool,
+    /// Records the reset request, not a backend confirmation.
     settings_reset: bool,
 }
 
@@ -130,7 +95,8 @@ impl EventEmitter<SetupWizardEvent> for SetupWizard {}
 impl SetupWizard {
     pub fn new(_models: &Models, _window: &mut Window, _cx: &mut Context<Self>) -> Self {
         Self {
-            page: Page::Welcome,
+            page: Page::PlugIn,
+            advanced: false,
             settings_reset: false,
         }
     }
@@ -144,13 +110,58 @@ impl SetupWizard {
 
     fn render_actions(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         match self.page {
-            Page::ResetSettings => Some(
-                h_flex()
-                    .gap_3()
-                    .items_center()
+            Page::PlugIn => {
+                Some(
+                    v_flex()
+                        .gap_3()
+                        .child(
+                            Button::new("advanced-setup-options")
+                                .label(if self.advanced {
+                                    "Hide advanced setup options"
+                                } else {
+                                    "Advanced setup options"
+                                })
+                                .outline()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.advanced = !this.advanced;
+                                    cx.notify();
+                                })),
+                        )
+                        .when(self.advanced, |this| {
+                            this
+                    .child(div().text_sm().child(
+                        "USB is the normal connection. Wi-Fi and PC microphone routing may need \
+                         the optional tools below; they are not required just to prepare the headset.",
+                    ))
+                    .child(
+                        Button::new("add-firewall-rules")
+                            .label("Allow Wi-Fi through firewall")
+                            .icon(IconName::ShieldCheck)
+                            .outline()
+                            .on_click(|_, _, cx| models::request(cx, ServerRequest::AddFirewallRules)),
+                    )
+                    .when(cfg!(windows), |this| {
+                        this.child(
+                            Button::new("download-vac")
+                                .label("Download PC microphone helper")
+                                .icon(IconName::Download)
+                                .outline()
+                                .on_click(|_, _, cx| {
+                                    cx.open_url("https://software.muzychenko.net/freeware/vac470lite.zip")
+                                }),
+                        )
+                        .child(div().text_sm().child(
+                            "Headset microphone permission is automatic on Pico 4 Enterprise. \
+                             Using that microphone in PC apps may still need this audio-routing helper.",
+                        ))
+                    })
+                    .child(div().text_sm().child(
+                        "Only reset if you want to discard your saved settings and start over. \
+                         This is not needed for normal setup.",
+                    ))
                     .child(
                         Button::new("reset-settings")
-                            .label("Reset settings")
+                            .label("Reset saved settings")
                             .icon(IconName::RotateCw)
                             .outline()
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -167,30 +178,13 @@ impl SetupWizard {
                                 .text_sm()
                                 .text_color(cx.theme().success)
                                 .child(Icon::new(IconName::Check).small())
-                                .child("Settings reset to defaults"),
+                                .child("Reset requested"),
                         )
                     })
-                    .into_any_element(),
-            ),
-            #[cfg(windows)]
-            Page::SoftwareRequirements => Some(
-                Button::new("download-vac")
-                    .label("Download Virtual Audio Cable (Lite)")
-                    .icon(IconName::Download)
-                    .outline()
-                    .on_click(|_, _, cx| {
-                        cx.open_url("https://software.muzychenko.net/freeware/vac470lite.zip")
-                    })
-                    .into_any_element(),
-            ),
-            Page::Firewall => Some(
-                Button::new("add-firewall-rules")
-                    .label("Add firewall rules")
-                    .icon(IconName::ShieldCheck)
-                    .outline()
-                    .on_click(|_, _, cx| models::request(cx, ServerRequest::AddFirewallRules))
-                    .into_any_element(),
-            ),
+                        })
+                        .into_any_element(),
+                )
+            }
             _ => None,
         }
     }
@@ -204,6 +198,7 @@ impl Render for SetupWizard {
         let theme = cx.theme();
 
         let header = h_flex()
+            .flex_none()
             .px_6()
             .py_4()
             .gap_3()
@@ -254,7 +249,7 @@ impl Render for SetupWizard {
                     .selected_index(index)
                     .items(Page::ALL.into_iter().map(|step| {
                         StepperItem::new()
-                            .when(step.index() < index, |item| item.icon(IconName::Check))
+                            .icon(step.icon())
                             .child(div().text_sm().child(step.step_label()))
                     }))
                     .on_click(cx.listener(|this, step: &usize, _, cx| this.go_to(*step, cx))),
@@ -296,13 +291,14 @@ impl Render for SetupWizard {
             });
 
         let footer = h_flex()
+            .flex_none()
             .px_6()
             .py_4()
             .gap_2()
             .justify_end()
             .border_t_1()
             .border_color(theme.border)
-            .when(page != Page::Welcome, |this| {
+            .when(page != Page::PlugIn, |this| {
                 this.child(
                     Button::new("setup-wizard-back")
                         .label("Back")
@@ -310,9 +306,9 @@ impl Render for SetupWizard {
                         .on_click(cx.listener(move |this, _, _, cx| this.go_to(index - 1, cx))),
                 )
             })
-            .child(if page == Page::Finished {
+            .child(if page == Page::Choose {
                 Button::new("setup-wizard-finish")
-                    .label("Finish")
+                    .label("Go to dashboard")
                     .primary()
                     .on_click(cx.listener(|_, _, _, cx| {
                         cx.emit(SetupWizardEvent::Close { finished: true })
@@ -335,13 +331,21 @@ impl Render for SetupWizard {
                 v_flex()
                     .w_full()
                     .max_w(px(860.))
+                    .max_h_full()
                     .rounded(theme.radius_lg)
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.group_box)
                     .overflow_hidden()
                     .child(header)
-                    .child(h_flex().min_h(px(368.)).child(stepper).child(content))
+                    .child(
+                        h_flex()
+                            .min_h(px(0.))
+                            .overflow_y_scrollbar()
+                            .id("setup-wizard-content")
+                            .child(stepper)
+                            .child(content),
+                    )
                     .child(footer),
             )
     }

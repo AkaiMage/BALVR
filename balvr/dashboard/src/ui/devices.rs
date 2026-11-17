@@ -2,10 +2,11 @@
 //! announced headsets waiting to be trusted, and the trusted wireless headsets.
 
 use super::{
+    OpenPage, Page,
     models::{Models, request},
-    widgets::{caption, card, page, section_title, status_dot},
+    widgets::{caption, card, page, section_title, status_dot, wired_preparation_text},
 };
-use crate::data_sources::ServerRequest;
+use crate::data_sources::{ServerRequest, WiredPreparationStatus};
 use balvr_common::ConnectionState;
 use balvr_packets::ClientConnectionsAction;
 use balvr_session::ClientConnectionConfig;
@@ -37,6 +38,7 @@ const NEW_DEVICE_HOSTNAME: &str = "XXXX.client.local.";
 
 pub struct DevicesPage {
     models: Models,
+    advanced_connections: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -48,6 +50,7 @@ impl DevicesPage {
 
         Self {
             models: models.clone(),
+            advanced_connections: false,
             _subscriptions: vec![cx.observe(&models.session, |_, _, cx| cx.notify())],
         }
     }
@@ -58,6 +61,7 @@ impl Render for DevicesPage {
         let model = self.models.session.read(cx);
         let server_connected = model.server_connected;
         let adb_download_progress = model.adb_download_progress;
+        let preparation = model.wired_preparation.clone();
         let clients = model.session.as_ref().map(|session| {
             let mut clients = session
                 .client_connections
@@ -74,14 +78,34 @@ impl Render for DevicesPage {
 
         let mut body = page(
             "devices-page",
-            "Devices",
-            Some("Headsets this PC streams to, over USB or Wi-Fi.".into()),
+            "Headset setup",
+            Some("Plug in your headset. BALVR takes care of the app.".into()),
             cx,
         );
 
-        if !server_connected {
-            body = body.child(streamer_stopped_banner(cx));
-        }
+        body = body.child(
+            card(cx)
+                .child(section_title("One cable. No manual installation."))
+                .child(caption("1. Turn on your headset and plug it into this PC with a USB data cable.", cx))
+                .child(caption(
+                    "2. Allow USB debugging in the headset if asked. BALVR checks the app \
+                     and prepares your Pico 4 Enterprise automatically.",
+                    cx,
+                ))
+                .child(caption(
+                    "3. When the Headset card says Ready, choose Start desktop or Start VR on Overview.",
+                    cx,
+                )),
+        );
+
+        body = body.child(
+            Button::new("devices-overview")
+                .label("Back to Overview")
+                .primary()
+                .on_click(|_, window, cx| {
+                    window.dispatch_action(Box::new(OpenPage(Page::Home)), cx)
+                }),
+        );
 
         let Some((trusted, untrusted, wired_fallback_hostname)) = clients else {
             return body.child(card(cx).child(caption("Loading the device list…", cx)));
@@ -100,9 +124,49 @@ impl Render for DevicesPage {
             })
             .collect::<Vec<_>>();
 
-        body.child(wired_section(wired, wireless, adb_download_progress, cx))
-            .child(new_devices_section(&untrusted, cx))
-            .child(trusted_devices_section(&wireless_trusted, cx))
+        let advanced = self.advanced_connections;
+        body.child(
+            Button::new("advanced-connection-options")
+                .label(if advanced {
+                    "Hide advanced connection options"
+                } else {
+                    "Advanced connection options"
+                })
+                .outline()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.advanced_connections = !this.advanced_connections;
+                    cx.notify();
+                })),
+        )
+        .when(advanced, |this| {
+            this.child(caption(
+                "Manual addresses are only needed if automatic discovery does not work.",
+                cx,
+            ))
+        })
+        .child(wired_section(
+            wired,
+            wireless,
+            adb_download_progress,
+            advanced,
+            server_connected,
+            &preparation,
+            cx,
+        ))
+        .when(advanced, |this| {
+            this.child(caption(
+                "Wi-Fi is optional. Connect the headset and PC to the same network, start a \
+                 streamer, and approve only a headset you recognize.",
+                cx,
+            ))
+            .child(new_devices_section(&untrusted, advanced, cx))
+            .child(trusted_devices_section(
+                &wireless_trusted,
+                advanced,
+                server_connected,
+                cx,
+            ))
+        })
     }
 }
 
@@ -121,103 +185,13 @@ fn wireless_fallback_client<'a>(
         })
 }
 
-fn streamer_stopped_banner(cx: &App) -> impl IntoElement {
-    let theme = cx.theme();
-
-    h_flex()
-        .gap_4()
-        .p_4()
-        .items_center()
-        .rounded(theme.radius_lg)
-        .border_1()
-        .border_color(theme.warning.opacity(0.5))
-        .bg(theme.warning.opacity(0.08))
-        .child(
-            div()
-                .flex_none()
-                .text_color(theme.warning)
-                .child(Icon::new(IconName::TriangleAlert)),
-        )
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap_1()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("The streamer is not running"),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child(if cfg!(windows) {
-                            "Start Desktop to stream this PC's screen, Launch BALVR OpenXR for \
-                             OpenXR games, or SteamVR for SteamVR games. Devices are discovered \
-                             after one of them is running."
-                        } else {
-                            "BALVR requires running SteamVR. \
-                             Devices will not be discovered or connected."
-                        }),
-                )
-                .child(caption(
-                    "Changes made here are still saved and apply the next time it starts.",
-                    cx,
-                )),
-        )
-        .child(
-            h_flex()
-                .flex_none()
-                .gap_2()
-                .when(cfg!(windows), |this| {
-                    this.child(
-                        Button::new("devices-start-desktop")
-                            .label("Start Desktop")
-                            .outline()
-                            .small()
-                            .on_click(|_, _, cx| {
-                                cx.background_executor()
-                                    .spawn(async {
-                                        crate::desktop::launch(&crate::get_filesystem_layout())
-                                    })
-                                    .detach()
-                            }),
-                    )
-                    .child(
-                        Button::new("devices-launch-openxr")
-                            .label("Launch BALVR OpenXR")
-                            .outline()
-                            .small()
-                            .on_click(|_, _, _| {
-                                #[cfg(windows)]
-                                crate::openxr_runtime::launch_openxr(
-                                    &crate::get_filesystem_layout(),
-                                );
-                            }),
-                    )
-                })
-                .child(
-                    Button::new("devices-launch-steamvr")
-                        .label("Launch SteamVR")
-                        .primary()
-                        .small()
-                        .on_click(|_, _, cx| {
-                            cx.background_executor()
-                                .spawn(async {
-                                    crate::steamvr_launcher::LAUNCHER.lock().launch_steamvr()
-                                })
-                                .detach()
-                        }),
-                ),
-        )
-}
-
 fn wired_section(
     wired: Option<&Client>,
     wireless: Option<&Client>,
     adb_download_progress: Option<f32>,
+    advanced: bool,
+    server_connected: bool,
+    preparation: &WiredPreparationStatus,
     cx: &App,
 ) -> impl IntoElement {
     let theme = cx.theme();
@@ -233,8 +207,8 @@ fn wired_section(
                     .flex_1()
                     .min_w_0()
                     .gap_0p5()
-                    .child(section_title("Wired connection"))
-                    .child(caption("Stream to the headset through the USB cable.", cx)),
+                    .child(section_title("USB connection"))
+                    .child(caption("Use a data-capable USB cable. Allow USB debugging in the headset when asked.", cx)),
             )
             .child(
                 Switch::new("wired-connection")
@@ -260,6 +234,16 @@ fn wired_section(
             ),
     );
 
+    if !server_connected {
+        let (state, detail) = wired_preparation_text(preparation);
+        section = section.child(
+            v_flex()
+                .gap_1()
+                .child(section_title(state.to_owned()))
+                .child(caption(detail.to_owned(), cx)),
+        );
+    }
+
     if let Some(progress) = adb_download_progress.filter(|p| *p < 1.0) {
         section = section.child(
             v_flex()
@@ -268,7 +252,7 @@ fn wired_section(
                     h_flex()
                         .justify_between()
                         .text_sm()
-                        .child("Downloading ADB platform tools")
+                        .child("Downloading USB connection tools")
                         .child(
                             div()
                                 .text_color(theme.muted_foreground)
@@ -277,7 +261,7 @@ fn wired_section(
                 )
                 .child(Progress::new("adb-download").value(progress * 100.0)),
         );
-    } else if let Some((_, data)) = wired {
+    } else if let Some((_, data)) = wired.filter(|_| server_connected) {
         section = section.child(
             device_row(cx)
                 .child(
@@ -287,11 +271,15 @@ fn wired_section(
                         .text_sm()
                         .child(data.display_name.clone()),
                 )
-                .child(connection_status(&data.connection_state, cx)),
+                .child(connection_status(
+                    &data.connection_state,
+                    server_connected,
+                    cx,
+                )),
         );
     }
 
-    if wired.is_some() || wireless.is_some() {
+    if advanced && (wired.is_some() || wireless.is_some()) {
         let mut fallback = v_flex()
             .gap_2()
             .pt_3()
@@ -304,12 +292,12 @@ fn wired_section(
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(Icon::new(IconName::Wifi).small())
-                    .child("Wireless fallback"),
+                    .child("Switching to Wi-Fi"),
             )
             .child(caption(
                 if wired_enabled {
-                    "Unplug the cable to stream over Wi-Fi. Plug it back in to use USB again. \
-                     Over Wi-Fi the stream uses the Wi-Fi framerate, bitrate, codec and foveation."
+                    "Unplug the cable to use Wi-Fi on the same home network. \
+                     Plug it back in to use USB again."
                 } else {
                     "Saved from the last time the cable was connected."
                 },
@@ -321,7 +309,7 @@ fn wired_section(
                 .current_ip
                 .or_else(|| data.manual_ips.iter().next().copied())
                 .map_or_else(
-                    || "Waiting for the headset Wi-Fi address".to_owned(),
+                    || "Wi-Fi address not available yet".to_owned(),
                     |ip| ip.to_string(),
                 );
             let forget_hostname = hostname.clone();
@@ -330,24 +318,34 @@ fn wired_section(
 
             fallback = fallback.child(
                 device_row(cx)
-                    .child(div().flex_1().min_w_0().text_sm().child(address))
-                    .child(connection_status(&data.connection_state, cx))
-                    .child(
-                        Button::new("wireless-fallback-edit")
-                            .label("Edit")
-                            .icon(IconName::Pencil)
-                            .ghost()
-                            .small()
-                            .on_click(move |_, window, cx| {
-                                open_client_editor(
-                                    false,
-                                    edit_hostname.clone(),
-                                    edit_ips.clone(),
-                                    window,
-                                    cx,
-                                )
-                            }),
-                    )
+                    .child(div().flex_1().min_w_0().text_sm().child(if advanced {
+                        address
+                    } else {
+                        "Headset Wi-Fi connection".to_owned()
+                    }))
+                    .child(connection_status(
+                        &data.connection_state,
+                        server_connected,
+                        cx,
+                    ))
+                    .when(advanced, |this| {
+                        this.child(
+                            Button::new("wireless-fallback-edit")
+                                .label("Edit")
+                                .icon(IconName::Pencil)
+                                .ghost()
+                                .small()
+                                .on_click(move |_, window, cx| {
+                                    open_client_editor(
+                                        false,
+                                        edit_hostname.clone(),
+                                        edit_ips.clone(),
+                                        window,
+                                        cx,
+                                    )
+                                }),
+                        )
+                    })
                     .child(
                         Button::new("wireless-fallback-forget")
                             .label("Forget")
@@ -367,14 +365,12 @@ fn wired_section(
                     ),
             );
         } else {
-            fallback = fallback.child(
-                device_row(cx).child(
-                    div()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child("Waiting for the headset Wi-Fi address"),
-                ),
-            );
+            fallback =
+                fallback.child(device_row(cx).child(
+                    div().text_sm().text_color(theme.muted_foreground).child(
+                        "Connect the headset by USB first to remember its Wi-Fi connection.",
+                    ),
+                ));
         }
 
         section = section.child(fallback);
@@ -383,7 +379,7 @@ fn wired_section(
     section
 }
 
-fn new_devices_section(clients: &[Client], cx: &App) -> impl IntoElement {
+fn new_devices_section(clients: &[Client], advanced: bool, cx: &App) -> impl IntoElement {
     let section = card(cx).child(
         h_flex()
             .gap_3()
@@ -394,9 +390,9 @@ fn new_devices_section(clients: &[Client], cx: &App) -> impl IntoElement {
                     .flex_1()
                     .min_w_0()
                     .gap_0p5()
-                    .child(section_title("New wireless devices"))
+                    .child(section_title("Waiting for your approval"))
                     .child(caption(
-                        "Headsets running BALVR on this network. Trust one to let it connect.",
+                        "Approve your headset to allow it to connect to this PC.",
                         cx,
                     )),
             ),
@@ -414,10 +410,10 @@ fn new_devices_section(clients: &[Client], cx: &App) -> impl IntoElement {
         let trust_hostname = hostname.clone();
         device_row(cx)
             .child(icon_tile(IconName::Headset, cx))
-            .child(device_details(hostname, data, cx))
+            .child(device_details(hostname, data, advanced, cx))
             .child(
                 Button::new(SharedString::from(format!("trust-{hostname}")))
-                    .label("Trust")
+                    .label("Approve headset")
                     .icon(IconName::ShieldCheck)
                     .primary()
                     .small()
@@ -434,7 +430,12 @@ fn new_devices_section(clients: &[Client], cx: &App) -> impl IntoElement {
     }))
 }
 
-fn trusted_devices_section(clients: &[&Client], cx: &App) -> impl IntoElement {
+fn trusted_devices_section(
+    clients: &[&Client],
+    advanced: bool,
+    server_connected: bool,
+    cx: &App,
+) -> impl IntoElement {
     let section = card(cx).child(
         h_flex()
             .gap_3()
@@ -445,25 +446,26 @@ fn trusted_devices_section(clients: &[&Client], cx: &App) -> impl IntoElement {
                     .flex_1()
                     .min_w_0()
                     .gap_0p5()
-                    .child(section_title("Trusted wireless devices"))
+                    .child(section_title("Your saved headsets"))
                     .child(caption("Headsets allowed to connect over Wi-Fi.", cx)),
             )
-            .child(
-                Button::new("add-device-manually")
-                    .label("Add device manually")
-                    .icon(IconName::Plus)
-                    .outline()
-                    .small()
-                    .on_click(|_, window, cx| {
-                        open_client_editor(true, NEW_DEVICE_HOSTNAME.into(), vec![], window, cx)
-                    }),
-            ),
+            .when(advanced, |this| {
+                this.child(
+                    Button::new("add-device-manually")
+                        .label("Add device manually")
+                        .icon(IconName::Plus)
+                        .outline()
+                        .small()
+                        .on_click(|_, window, cx| {
+                            open_client_editor(true, NEW_DEVICE_HOSTNAME.into(), vec![], window, cx)
+                        }),
+                )
+            }),
     );
 
     if clients.is_empty() {
         return section.child(empty_state(
-            "No trusted headsets yet. Trust a new device above, or add one manually by its \
-             hostname and IP address.",
+            "No saved headsets yet. Open BALVR on your headset, then approve it above.",
             cx,
         ));
     }
@@ -475,24 +477,30 @@ fn trusted_devices_section(clients: &[&Client], cx: &App) -> impl IntoElement {
 
         device_row(cx)
             .child(icon_tile(IconName::Headset, cx))
-            .child(device_details(hostname, data, cx))
-            .child(connection_status(&data.connection_state, cx))
-            .child(
-                Button::new(SharedString::from(format!("edit-{hostname}")))
-                    .label("Edit")
-                    .icon(IconName::Pencil)
-                    .ghost()
-                    .small()
-                    .on_click(move |_, window, cx| {
-                        open_client_editor(
-                            false,
-                            edit_hostname.clone(),
-                            edit_ips.clone(),
-                            window,
-                            cx,
-                        )
-                    }),
-            )
+            .child(device_details(hostname, data, advanced, cx))
+            .child(connection_status(
+                &data.connection_state,
+                server_connected,
+                cx,
+            ))
+            .when(advanced, |this| {
+                this.child(
+                    Button::new(SharedString::from(format!("edit-{hostname}")))
+                        .label("Edit")
+                        .icon(IconName::Pencil)
+                        .ghost()
+                        .small()
+                        .on_click(move |_, window, cx| {
+                            open_client_editor(
+                                false,
+                                edit_hostname.clone(),
+                                edit_ips.clone(),
+                                window,
+                                cx,
+                            )
+                        }),
+                )
+            })
             .child(
                 Button::new(SharedString::from(format!("remove-{hostname}")))
                     .label("Remove")
@@ -512,13 +520,13 @@ fn trusted_devices_section(clients: &[&Client], cx: &App) -> impl IntoElement {
     }))
 }
 
-/// Display name, hostname, current IP and manually entered IPs of a headset.
-fn device_details(hostname: &str, data: &ClientConnectionConfig, cx: &App) -> impl IntoElement {
-    let current_ip = data
-        .current_ip
-        .map_or_else(|| "Unknown IP".to_owned(), |ip| ip.to_string());
-    let manual_ips = sorted_ips(data);
-
+/// Show identifying network details only when advanced options are open.
+fn device_details(
+    hostname: &str,
+    data: &ClientConnectionConfig,
+    advanced: bool,
+    cx: &App,
+) -> impl IntoElement {
     v_flex()
         .flex_1()
         .min_w_0()
@@ -530,23 +538,37 @@ fn device_details(hostname: &str, data: &ClientConnectionConfig, cx: &App) -> im
                 .truncate()
                 .child(data.display_name.clone()),
         )
-        .child(caption(format!("{hostname} · {current_ip}"), cx))
-        .when(!manual_ips.is_empty(), |this| {
-            this.child(caption(
-                format!("Manual IPs: {}", manual_ips.join(", ")),
-                cx,
-            ))
+        .when(advanced, |this| {
+            let current_ip = data
+                .current_ip
+                .map_or_else(|| "Unknown IP".to_owned(), |ip| ip.to_string());
+            let manual_ips = sorted_ips(data);
+            this.child(caption(format!("{hostname} · {current_ip}"), cx))
+                .when(!manual_ips.is_empty(), |this| {
+                    this.child(caption(
+                        format!("Manual IPs: {}", manual_ips.join(", ")),
+                        cx,
+                    ))
+                })
         })
 }
 
-fn connection_status(state: &ConnectionState, cx: &App) -> impl IntoElement {
+fn connection_status(
+    state: &ConnectionState,
+    server_connected: bool,
+    cx: &App,
+) -> impl IntoElement {
     let theme = cx.theme();
-    let (color, label) = match state {
-        ConnectionState::Disconnected => (theme.muted_foreground, "Disconnected"),
-        ConnectionState::Connecting => (theme.warning, "Connecting"),
-        ConnectionState::Connected => (theme.success, "Connected"),
-        ConnectionState::Streaming => (theme.success, "Streaming"),
-        ConnectionState::Disconnecting => (theme.warning, "Disconnecting"),
+    let (color, label) = if !server_connected {
+        (theme.muted_foreground, "Not connected")
+    } else {
+        match state {
+            ConnectionState::Disconnected => (theme.muted_foreground, "Disconnected"),
+            ConnectionState::Connecting => (theme.warning, "Connecting"),
+            ConnectionState::Connected => (theme.success, "Connected"),
+            ConnectionState::Streaming => (theme.success, "Streaming"),
+            ConnectionState::Disconnecting => (theme.warning, "Disconnecting"),
+        }
     };
 
     h_flex()

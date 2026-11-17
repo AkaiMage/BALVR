@@ -7,28 +7,25 @@ pub mod models;
 mod new_version;
 mod notifications;
 mod performance;
-mod preset_control;
-mod settings;
 mod setup_wizard;
 mod widgets;
 
 use crate::data_sources::{DataSources, PolledEvent, ServerRequest, Waker};
-use balvr_common::{BALVR_GIT_COMMIT, error, warn};
+use balvr_common::{error, warn};
 use balvr_packets::PathValuePair;
 use futures::{StreamExt, channel::mpsc as async_mpsc};
 use gpui_kit::{
-    Action, AnyView, App, AppContext, Context, Entity, ExternalPaths, FontWeight,
-    InteractiveElement, IntoElement, ParentElement, PathPromptOptions, Render, SharedString,
+    Action, AnyView, App, AppContext, Context, Entity, ExternalPaths, FocusHandle, FontWeight,
+    InteractiveElement, IntoElement, ParentElement, PathPromptOptions, Render, Role, SharedString,
     StatefulInteractiveElement, Styled, Subscription, TitlebarOptions, Window, WindowBounds,
     WindowOptions, actions,
     component::{
-        ActiveTheme, Icon, Sizable, Theme, ThemeMode,
-        button::{Button, ButtonVariants},
-        h_flex, v_flex,
+        ActiveTheme, Icon, Sizable, Theme, ThemeMode, button::Button, h_flex,
+        scroll::ScrollableElement, v_flex,
     },
     div,
     prelude::FluentBuilder,
-    px, size,
+    px, rgb, size,
 };
 use models::{Backend, Models, OpenSetupWizardRequested};
 use std::{
@@ -36,35 +33,24 @@ use std::{
     sync::{Arc, mpsc},
 };
 
-actions!(dashboard, [OpenSetupWizard]);
+actions!(dashboard, [OpenSetupWizard, OpenVideoPicker]);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
     Home,
     Devices,
-    Settings,
     Performance,
     Advanced,
     About,
 }
 
 impl Page {
-    const ALL: [Page; 6] = [
-        Page::Home,
-        Page::Devices,
-        Page::Settings,
-        Page::Performance,
-        Page::Advanced,
-        Page::About,
-    ];
-
     fn label(self) -> &'static str {
         match self {
-            Page::Home => "Home",
-            Page::Devices => "Devices",
-            Page::Settings => "Settings",
+            Page::Home => "Overview",
+            Page::Devices => "Headset setup",
             Page::Performance => "Performance",
-            Page::Advanced => "Advanced",
+            Page::Advanced => "Settings & tools",
             Page::About => "About",
         }
     }
@@ -74,11 +60,14 @@ impl Page {
         match self {
             Page::Home => IconName::House,
             Page::Devices => IconName::Headset,
-            Page::Settings => IconName::SlidersHorizontal,
             Page::Performance => IconName::Activity,
             Page::Advanced => IconName::Wrench,
             Page::About => IconName::Info,
         }
+    }
+
+    fn is_advanced(self) -> bool {
+        matches!(self, Page::Performance | Page::Advanced | Page::About)
     }
 }
 
@@ -93,6 +82,25 @@ pub fn run(events_sender: mpsc::Sender<PolledEvent>, events_receiver: mpsc::Rece
         .run(move |cx| {
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
+            Theme::update(cx, |theme| {
+                theme.background = rgb(0x101522).into();
+                theme.foreground = rgb(0xe9eef8).into();
+                theme.group_box = rgb(0x192131).into();
+                theme.border = rgb(0x303b50).into();
+                theme.muted_foreground = rgb(0xa6b1c7).into();
+                theme.secondary = rgb(0x222d41).into();
+                theme.sidebar = rgb(0x131a28).into();
+                theme.sidebar_foreground = theme.foreground;
+                theme.sidebar_accent = rgb(0x2c3855).into();
+                theme.sidebar_accent_foreground = theme.foreground;
+                theme.primary = rgb(0xa8b8ff).into();
+                theme.primary_hover = rgb(0xc0cbff).into();
+                theme.primary_active = rgb(0x93a5f0).into();
+                theme.primary_foreground = rgb(0x131a30).into();
+                theme.ring = theme.primary;
+                theme.radius = px(8.);
+                theme.radius_lg = px(12.);
+            });
 
             // The data source threads wake this task, which drains their events on the UI thread
             let (wake_sender, mut wake_receiver) = async_mpsc::unbounded::<()>();
@@ -121,10 +129,10 @@ pub fn run(events_sender: mpsc::Sender<PolledEvent>, events_receiver: mpsc::Rece
             .detach();
 
             let window_options = WindowOptions {
-                window_bounds: Some(WindowBounds::centered(size(px(1080.), px(720.)), cx)),
+                window_bounds: Some(WindowBounds::centered(size(px(1120.), px(800.)), cx)),
                 window_min_size: Some(size(px(860.), px(560.))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some(format!("BALVR Dashboard (streamer {BALVR_GIT_COMMIT})").into()),
+                    title: Some("BALVR".into()),
                     ..Default::default()
                 }),
                 app_id: Some("balvr.dashboard".into()),
@@ -146,7 +154,9 @@ pub fn run(events_sender: mpsc::Sender<PolledEvent>, events_receiver: mpsc::Rece
 
 struct Shell {
     models: Models,
+    focus_handle: FocusHandle,
     page: Page,
+    advanced_expanded: bool,
     pages: Vec<(Page, AnyView)>,
     notification_bar: Entity<notifications::NotificationBar>,
     setup_wizard: Option<Entity<setup_wizard::SetupWizard>>,
@@ -188,10 +198,14 @@ impl Shell {
 
         let notification_bar =
             cx.new(|cx| notifications::NotificationBar::new(&models, window, cx));
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
 
         Self {
             models,
+            focus_handle,
             page: Page::Home,
+            advanced_expanded: false,
             pages: vec![],
             notification_bar,
             setup_wizard: None,
@@ -209,9 +223,6 @@ impl Shell {
             Page::Home => cx.new(|cx| home::HomePage::new(models, window, cx)).into(),
             Page::Devices => cx
                 .new(|cx| devices::DevicesPage::new(models, window, cx))
-                .into(),
-            Page::Settings => cx
-                .new(|cx| settings::SettingsPage::new(models, window, cx))
                 .into(),
             Page::Performance => cx
                 .new(|cx| performance::PerformancePage::new(models, window, cx))
@@ -258,143 +269,129 @@ impl Shell {
         cx.notify();
     }
 
-    fn render_nav(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex().gap_1().children(Page::ALL.into_iter().map(|page| {
-            let selected = self.page == page;
-            h_flex()
-                .id(SharedString::from(page.label()))
-                .h(px(36.))
-                .px_3()
-                .gap_3()
-                .items_center()
-                .rounded(cx.theme().radius)
-                .text_sm()
-                .cursor_pointer()
-                .when(selected, |this| {
-                    this.bg(cx.theme().sidebar_accent)
-                        .text_color(cx.theme().sidebar_accent_foreground)
-                        .font_weight(FontWeight::SEMIBOLD)
-                })
-                .when(!selected, |this| {
-                    this.text_color(cx.theme().sidebar_foreground.opacity(0.7))
-                        .hover(|this| this.bg(cx.theme().sidebar_accent.opacity(0.5)))
-                })
-                .child(Icon::new(page.icon()).small())
-                .child(page.label())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.page = page;
-                    cx.notify();
-                }))
-        }))
+    fn select_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.page = page;
+        if page.is_advanced() {
+            self.advanced_expanded = true;
+        }
+        cx.notify();
     }
 
-    fn render_steamvr_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (connected, desktop) = {
-            let session = self.models.session.read(cx);
-            (session.server_connected, session.desktop_streamer)
-        };
-        let theme = cx.theme();
+    fn nav_item(&self, page: Page, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let selected = self.page == page;
+        h_flex()
+            .id(SharedString::from(page.label()))
+            .h(px(40.))
+            .px_3()
+            .gap_3()
+            .items_center()
+            .rounded(cx.theme().radius)
+            .text_sm()
+            .cursor_pointer()
+            .when(selected, |this| {
+                this.bg(cx.theme().sidebar_accent)
+                    .text_color(cx.theme().sidebar_accent_foreground)
+                    .font_weight(FontWeight::SEMIBOLD)
+            })
+            .when(!selected, |this| {
+                this.text_color(cx.theme().sidebar_foreground.opacity(0.7))
+                    .hover(|this| this.bg(cx.theme().sidebar_accent.opacity(0.5)))
+            })
+            .child(Icon::new(page.icon()).small())
+            .child(page.label())
+            .on_click(cx.listener(move |this, _, _, cx| this.select_page(page, cx)))
+    }
 
+    fn render_nav(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let advanced_selected = self.page.is_advanced();
         v_flex()
-            .gap_2()
-            .p_3()
-            .rounded(theme.radius_lg)
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.secondary)
+            .gap_1()
+            .child(self.nav_item(Page::Home, cx))
+            .child(self.nav_item(Page::Devices, cx))
             .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .text_xs()
-                    .child(div().size(px(8.)).rounded_full().bg(if connected {
-                        theme.success
-                    } else {
-                        theme.muted_foreground
-                    }))
-                    .child(if desktop {
-                        "Desktop streamer running"
-                    } else if connected {
-                        "Streamer running"
-                    } else {
-                        "Streamer stopped"
+                v_flex()
+                    .mt_6()
+                    .pt_4()
+                    .gap_1()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        h_flex()
+                            .id("advanced-menu")
+                            .h(px(36.))
+                            .px_3()
+                            .gap_3()
+                            .items_center()
+                            .rounded(cx.theme().radius)
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .cursor_pointer()
+                            .hover(|this| this.bg(cx.theme().sidebar_accent.opacity(0.5)))
+                            .when(advanced_selected, |this| {
+                                this.text_color(cx.theme().sidebar_foreground)
+                            })
+                            .child(Icon::new(gpui_kit::assets::IconName::Wrench).small())
+                            .child(div().flex_1().child("Advanced"))
+                            .child(
+                                Icon::new(if self.advanced_expanded {
+                                    gpui_kit::assets::IconName::ChevronDown
+                                } else {
+                                    gpui_kit::assets::IconName::ChevronRight
+                                })
+                                .small(),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.advanced_expanded = !this.advanced_expanded;
+                                cx.notify();
+                            })),
+                    )
+                    .when(self.advanced_expanded, |this| {
+                        this.child(
+                            v_flex()
+                                .ml_3()
+                                .pl_2()
+                                .gap_1()
+                                .border_l_1()
+                                .border_color(cx.theme().border)
+                                .children(
+                                    [Page::Performance, Page::Advanced, Page::About]
+                                        .into_iter()
+                                        .map(|page| self.nav_item(page, cx)),
+                                ),
+                        )
                     }),
             )
-            .when(desktop, |this| {
-                this.child(
-                    Button::new("stop-desktop")
-                        .label("Stop Desktop")
-                        .small()
-                        .w_full()
-                        .on_click(|_, _, cx| {
-                            models::request(cx, ServerRequest::ShutdownSteamvr);
-                        }),
-                )
-                .child(
-                    Button::new("open-video")
-                        .label("Open video")
-                        .icon(gpui_kit::assets::IconName::Film)
-                        .outline()
-                        .small()
-                        .w_full()
-                        .on_click(cx.listener(|this, _, _, cx| this.pick_videos(cx))),
-                )
-            })
-            .when(!desktop, |this| {
-                this.child(if connected {
-                    Button::new("restart-steamvr")
-                        .label("Restart SteamVR")
-                        .small()
-                        .w_full()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.models
-                                .session
-                                .update(cx, |session, cx| session.restart_steamvr(cx))
-                        }))
-                } else {
-                    Button::new("launch-steamvr")
-                        .label("Launch SteamVR")
-                        .primary()
-                        .small()
-                        .w_full()
-                        .on_click(|_, _, cx| {
-                            cx.background_executor()
-                                .spawn(async {
-                                    crate::steamvr_launcher::LAUNCHER.lock().launch_steamvr()
-                                })
-                                .detach()
-                        })
-                })
-            })
-            .when(!connected && cfg!(windows), |this| {
-                this.child(
-                    Button::new("start-desktop")
-                        .label("Start Desktop")
-                        .outline()
-                        .small()
-                        .w_full()
-                        .on_click(|_, _, cx| {
-                            cx.background_executor()
-                                .spawn(async {
-                                    crate::desktop::launch(&crate::get_filesystem_layout())
-                                })
-                                .detach()
-                        }),
-                )
-            })
-            .when(cfg!(windows), |this| {
-                this.child(
-                    Button::new("launch-openxr")
-                        .label("Launch BALVR OpenXR")
-                        .ghost()
-                        .small()
-                        .w_full()
-                        .on_click(|_, _, _| {
-                            #[cfg(windows)]
-                            crate::openxr_runtime::launch_openxr(&crate::get_filesystem_layout());
-                        }),
-                )
-            })
+    }
+
+    fn render_help(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .p_3()
+            .gap_2()
+            .rounded(cx.theme().radius_lg)
+            .bg(cx.theme().secondary.opacity(0.5))
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child("Need a hand?"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Walk through connecting your headset."),
+            )
+            .child(
+                Button::new("sidebar-setup-help")
+                    .label("Setup guide")
+                    .icon(gpui_kit::assets::IconName::Headset)
+                    .outline()
+                    .small()
+                    .w_full()
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.open_setup_wizard(window, cx)),
+                    ),
+            )
     }
 
     /// Sends the video files among `paths` to the desktop streamer and reports the rest.
@@ -405,7 +402,9 @@ impl Shell {
             } else {
                 warn!(
                     "{} is not a video. Supported: {}",
-                    path.file_name().unwrap_or(path.as_os_str()).to_string_lossy(),
+                    path.file_name()
+                        .unwrap_or(path.as_os_str())
+                        .to_string_lossy(),
                     crate::desktop::VIDEO_EXTENSIONS.join(", ")
                 );
             }
@@ -431,7 +430,8 @@ impl Shell {
                 }
                 Err(_) => vec![],
             };
-            this.update(cx, |this, cx| this.open_videos(&paths, cx)).ok();
+            this.update(cx, |this, cx| this.open_videos(&paths, cx))
+                .ok();
         })
         .detach();
     }
@@ -452,7 +452,11 @@ impl Shell {
             .border_2()
             .border_color(theme.primary)
             .child(Icon::new(gpui_kit::assets::IconName::Film).large())
-            .child(div().text_xl().child("Drop a video to play it in the headset"))
+            .child(
+                div()
+                    .text_xl()
+                    .child("Drop a video to play it in the headset"),
+            )
             .child(
                 div()
                     .text_sm()
@@ -460,9 +464,11 @@ impl Shell {
                     .child(crate::desktop::VIDEO_EXTENSIONS.join(", ")),
             )
             .drag_over::<ExternalPaths>(|style, _, _, _| style.visible())
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                this.open_videos(paths.paths(), cx)
-            }))
+            .on_drop(
+                cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                    this.open_videos(paths.paths(), cx)
+                }),
+            )
     }
 }
 
@@ -478,6 +484,10 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let root = div()
+            .id("dashboard-shell")
+            .role(Role::Group)
+            .aria_label("BALVR dashboard")
+            .track_focus(&self.focus_handle)
             .size_full()
             .relative()
             .bg(theme.background)
@@ -485,9 +495,9 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &OpenSetupWizard, window, cx| {
                 this.open_setup_wizard(window, cx)
             }))
+            .on_action(cx.listener(|this, _: &OpenVideoPicker, _, cx| this.pick_videos(cx)))
             .on_action(cx.listener(|this, OpenPage(page): &OpenPage, _, cx| {
-                this.page = *page;
-                cx.notify();
+                this.select_page(*page, cx);
             }));
 
         if self.models.session.read(cx).steamvr_restarting {
@@ -505,7 +515,9 @@ impl Render for Shell {
         }
 
         if let Some(wizard) = &self.setup_wizard {
-            return root.child(wizard.clone()).child(self.render_drop_overlay(cx));
+            return root
+                .child(wizard.clone())
+                .child(self.render_drop_overlay(cx));
         }
 
         let page = self.page_view(self.page, window, cx);
@@ -525,22 +537,32 @@ impl Render for Shell {
                         .border_color(theme.border)
                         .bg(theme.sidebar)
                         .child(
-                            h_flex()
-                                .px_2()
-                                .pt_1()
-                                .gap_2()
-                                .items_baseline()
-                                .child(div().text_xl().font_weight(FontWeight::BOLD).child("BALVR"))
+                            v_flex()
+                                .px_3()
+                                .py_4()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_2xl()
+                                        .font_weight(FontWeight::BOLD)
+                                        .child("BALVR"),
+                                )
                                 .child(
                                     div()
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
-                                        .child(BALVR_GIT_COMMIT),
+                                        .child("Your headset companion"),
                                 ),
                         )
-                        .child(self.render_nav(cx))
-                        .child(div().flex_1())
-                        .child(self.render_steamvr_card(cx)),
+                        .child(
+                            div()
+                                .id("sidebar-navigation")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scrollbar()
+                                .child(self.render_nav(cx)),
+                        )
+                        .child(self.render_help(cx)),
                 )
                 .child(
                     v_flex()

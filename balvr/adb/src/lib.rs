@@ -1,15 +1,15 @@
 pub mod commands;
 mod parse;
 
-use balvr_common::anyhow::{Context, Result};
-use balvr_common::{dbg_connection, error, info, warn};
+use balvr_common::anyhow::{Context, Result, bail};
+use balvr_common::{dbg_connection, info, warn};
 use balvr_session::WiredClientAutoLaunchConfig;
 use balvr_system_info::{
     ClientFlavor, PACKAGE_NAME_GITHUB_DEV, PACKAGE_NAME_GITHUB_STABLE, PACKAGE_NAME_STORE,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
-use std::fs::File;
+use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -39,11 +39,56 @@ const PICO_TRACKING_SWITCHES: [(&str, &str); 2] = [
 /// `global` setting, `1` once the user has run Pico's eye tracking calibration.
 const PICO_EYE_CALIBRATED_SETTING: &str = "is_et_calibrated";
 
+/// Cross-process ownership of the shared ADB transport. Streamers hold this for their entire
+/// lifetime; the dashboard holds it only during one preparation pass. Closing the file releases
+/// ownership even after a crash. Never unlink the file: other processes may have it open.
+pub struct WiredOwnership {
+    _file: File,
+}
+
+impl WiredOwnership {
+    fn open(path: &Path) -> Result<File> {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .context("Cannot open USB preparation ownership lock")
+    }
+
+    pub fn acquire_streamer() -> Result<Self> {
+        let file = Self::open(&std::env::temp_dir().join("balvr-wired-ownership.lock"))?;
+        file.lock()
+            .context("Cannot acquire USB transport ownership")?;
+        Ok(Self { _file: file })
+    }
+
+    pub fn try_dashboard() -> Result<Option<Self>> {
+        Self::try_acquire(Self::open(
+            &std::env::temp_dir().join("balvr-wired-ownership.lock"),
+        )?)
+    }
+
+    fn try_acquire(file: File) -> Result<Option<Self>> {
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self { _file: file })),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => Err(error).context("Cannot lock USB preparation"),
+        }
+    }
+}
+
 pub enum WiredConnectionStatus {
     Ready,
     /// `adb devices` lists no USB headset.
     NoDevice,
+    AuthorizationNeeded,
     NotReady(String),
+}
+
+fn should_autolaunch(launched: Option<&str>, package: &str) -> bool {
+    launched != Some(package)
 }
 
 pub struct WiredConnection {
@@ -55,7 +100,9 @@ pub struct WiredConnection {
     bundled_client: Option<BundledClient>,
     /// Serial whose installed client was last compared with the bundled APK. Cleared when the
     /// cable is unplugged, so plugging in again checks again.
-    client_checked_serial: Mutex<Option<String>>,
+    client_checked_serial: Mutex<Option<(String, String)>>,
+    /// Do not reopen a client the user closed while the cable remains attached.
+    launched_client: Mutex<Option<String>>,
 }
 
 struct BundledClient {
@@ -89,16 +136,13 @@ impl WiredConnection {
         download_progress_callback: impl Fn(usize, Option<usize>),
     ) -> Result<Self> {
         let adb_path = commands::require_adb(layout, download_progress_callback)?;
-        let bundled_client = BundledClient::load(&layout.client_apk()).unwrap_or_else(|e| {
-            error!("Bundled client APK is unusable: {e:?}");
-            None
-        });
-
+        let bundled_client = BundledClient::load(&layout.client_apk())?;
         Ok(Self {
             adb_path,
             device_serial: Mutex::new(None),
             bundled_client,
             client_checked_serial: Mutex::new(None),
+            launched_client: Mutex::new(None),
         })
     }
 
@@ -109,47 +153,145 @@ impl WiredConnection {
         client_type: &ClientFlavor,
         client_autolaunch: Option<WiredClientAutoLaunchConfig>,
     ) -> Result<WiredConnectionStatus> {
-        let Some(device_serial) = commands::list_devices(&self.adb_path)?
+        self.prepare_inner(
+            Some((control_port, stream_port)),
+            client_type,
+            client_autolaunch,
+            |_| {},
+        )
+    }
+
+    /// Prepares the installed app without forwarding streaming ports or requiring it in front.
+    /// The caller must hold `WiredOwnership` throughout this call and construction.
+    pub fn prepare(
+        &self,
+        client_type: &ClientFlavor,
+        client_autolaunch: Option<WiredClientAutoLaunchConfig>,
+        progress: impl Fn(&str),
+    ) -> Result<WiredConnectionStatus> {
+        self.prepare_inner(None, client_type, client_autolaunch, progress)
+    }
+
+    fn prepare_inner(
+        &self,
+        ports: Option<(u16, u16)>,
+        client_type: &ClientFlavor,
+        client_autolaunch: Option<WiredClientAutoLaunchConfig>,
+        progress: impl Fn(&str),
+    ) -> Result<WiredConnectionStatus> {
+        let Some(device) = commands::list_devices(&self.adb_path)?
             .into_iter()
-            .filter_map(|d| d.serial)
-            .find(|s| !s.starts_with("127.0.0.1"))
+            .find(|device| {
+                matches!(
+                    device.connection_state,
+                    Some(parse::ConnectionState::NoPermissions)
+                ) || device.serial.as_ref().is_some_and(|serial| {
+                    !serial.contains(':')
+                        && !serial.starts_with("emulator-")
+                        && !serial.contains("_adb-tls-connect")
+                })
+            })
         else {
             *self.device_serial.lock().unwrap() = None;
             *self.client_checked_serial.lock().unwrap() = None;
+            *self.launched_client.lock().unwrap() = None;
             return Ok(WiredConnectionStatus::NoDevice);
         };
-        *self.device_serial.lock().unwrap() = Some(device_serial.clone());
-
-        let ports = HashSet::from([control_port, stream_port]);
-        let forwarded_ports: HashSet<u16> =
-            commands::list_forwarded_ports(&self.adb_path, &device_serial)?
-                .into_iter()
-                .map(|f| f.local)
-                .collect();
-        let missing_ports = ports.difference(&forwarded_ports);
-        for port in missing_ports {
-            commands::forward_port(&self.adb_path, &device_serial, *port)?;
-            dbg_connection!(
-                "setup_wired_connection: Forwarded port {port} of device {device_serial}"
+        if matches!(
+            device.connection_state,
+            Some(parse::ConnectionState::NoPermissions)
+        ) {
+            bail!(
+                "USB access denied. Install the headset USB driver or configure adb USB permissions, then reconnect."
             );
         }
-
-        // Port forwarding succeeded, so the device is authorized and online.
-        let client_checked =
-            self.client_checked_serial.lock().unwrap().as_deref() == Some(device_serial.as_str());
-        if !client_checked {
-            self.update_bundled_client(&device_serial)?;
-            *self.client_checked_serial.lock().unwrap() = Some(device_serial.clone());
+        let device_serial = device.serial.unwrap();
+        let mut previous_serial = self.device_serial.lock().unwrap();
+        if previous_serial.as_deref() != Some(&device_serial) {
+            *self.client_checked_serial.lock().unwrap() = None;
+            *self.launched_client.lock().unwrap() = None;
+        }
+        *previous_serial = Some(device_serial.clone());
+        drop(previous_serial);
+        match device.connection_state {
+            Some(parse::ConnectionState::Unauthorized | parse::ConnectionState::Authorizing) => {
+                *self.client_checked_serial.lock().unwrap() = None;
+                return Ok(WiredConnectionStatus::AuthorizationNeeded);
+            }
+            Some(parse::ConnectionState::Device) => {}
+            _ => {
+                *self.client_checked_serial.lock().unwrap() = None;
+                bail!(
+                    "Headset is offline or not in Android mode. Wake or restart it and reconnect the USB cable."
+                );
+            }
         }
 
-        let Some(process_name) = get_process_name(&self.adb_path, &device_serial, client_type)
-        else {
-            return Ok(WiredConnectionStatus::NotReady(
-                "No suitable BALVR client is installed".to_owned(),
-            ));
-        };
+        if let Some((control_port, stream_port)) = ports {
+            let ports = HashSet::from([control_port, stream_port]);
+            let forwarded_ports: HashSet<u16> =
+                commands::list_forwarded_ports(&self.adb_path, &device_serial)?
+                    .into_iter()
+                    .map(|f| f.local)
+                    .collect();
+            for port in ports.difference(&forwarded_ports) {
+                commands::forward_port(&self.adb_path, &device_serial, *port)?;
+            }
+        }
 
-        if commands::get_process_id(&self.adb_path, &device_serial, &process_name)?.is_none() {
+        let flavor_key = match client_type {
+            ClientFlavor::Store => "store",
+            ClientFlavor::Github => "github",
+            ClientFlavor::Custom(name) => name,
+        };
+        let checked = self.client_checked_serial.lock().unwrap();
+        let client_checked = checked
+            .as_ref()
+            .is_some_and(|(serial, flavor)| serial == &device_serial && flavor == flavor_key);
+        drop(checked);
+        if !client_checked {
+            progress("Checking headset app");
+            // Preserve a selected store/custom client. Only the matching bundled package may
+            // be installed/replaced; custom clients keep their own grants and app data.
+            let selected = get_process_name(&self.adb_path, &device_serial, client_type)?;
+            if selected
+                .as_deref()
+                .is_none_or(|package| package == bundled_client_package())
+            {
+                self.update_bundled_client(&device_serial, &progress)?;
+            }
+            *self.client_checked_serial.lock().unwrap() =
+                Some((device_serial.clone(), flavor_key.to_owned()));
+        }
+
+        let process_name = get_process_name(&self.adb_path, &device_serial, client_type)?
+            .context("No suitable BALVR client is installed. Install the selected client or select the bundled GitHub client in Advanced.")?;
+
+        if ports.is_none()
+            && (client_autolaunch.is_none()
+                || !should_autolaunch(
+                    self.launched_client.lock().unwrap().as_deref(),
+                    &process_name,
+                ))
+        {
+            return Ok(WiredConnectionStatus::Ready);
+        }
+
+        let process_running =
+            commands::get_process_id(&self.adb_path, &device_serial, &process_name)?.is_some();
+        if ports.is_none()
+            && process_running
+            && commands::is_activity_resumed(&self.adb_path, &device_serial, &process_name)?
+        {
+            // An app already in front counts as handled for this attachment. If the user
+            // closes or backgrounds it later, preparation must not take focus back.
+            *self.launched_client.lock().unwrap() = Some(process_name);
+            return Ok(WiredConnectionStatus::Ready);
+        }
+
+        // The dashboard may foreground a running, paused client once on a new attachment.
+        // Streaming keeps its existing policy: only launch when the process is absent.
+        if !process_running || ports.is_none() {
             if let Some(client_autolaunch) = client_autolaunch {
                 if client_autolaunch.boot_delay > 0 {
                     match commands::get_uptime(&self.adb_path, &device_serial) {
@@ -166,16 +308,26 @@ impl WiredConnection {
                     }
                 }
 
+                progress("Opening headset app");
                 commands::start_application(&self.adb_path, &device_serial, &process_name)?;
+                *self.launched_client.lock().unwrap() = Some(process_name);
+                if ports.is_none() {
+                    return Ok(WiredConnectionStatus::Ready);
+                }
                 Ok(WiredConnectionStatus::NotReady(
                     "Starting BALVR client".to_owned(),
                 ))
             } else {
+                if ports.is_none() {
+                    return Ok(WiredConnectionStatus::Ready);
+                }
                 Ok(WiredConnectionStatus::NotReady(
                     "BALVR client is not running".to_owned(),
                 ))
             }
-        } else if !commands::is_activity_resumed(&self.adb_path, &device_serial, &process_name)? {
+        } else if ports.is_some()
+            && !commands::is_activity_resumed(&self.adb_path, &device_serial, &process_name)?
+        {
             Ok(WiredConnectionStatus::NotReady(
                 "BALVR client is paused".to_owned(),
             ))
@@ -200,19 +352,18 @@ impl WiredConnection {
         commands::wifi_ipv4(&self.adb_path, &device_serial)
     }
 
-    /// Installs the bundled APK on a Pico 4 Enterprise that has no client or a different build
-    /// of it, then grants the client's permissions and turns on Pico eye and face tracking. Fails
-    /// only when the headset cannot be queried, so the next `setup` retries. A failed install is
-    /// logged and not retried until the cable is plugged in again.
-    fn update_bundled_client(&self, device_serial: &str) -> Result<()> {
+    /// Installs the matching bundled client on Pico 4 Enterprise, then applies its permissions.
+    /// Failures propagate so neither dashboard nor streamer mistakes an old app for readiness.
+    fn update_bundled_client(&self, device_serial: &str, progress: &impl Fn(&str)) -> Result<()> {
         let model =
             commands::device_property(&self.adb_path, device_serial, PICO_PRODUCT_MODEL_PROPERTY)?;
         if model != PICO_4_ENTERPRISE_MODEL {
             return Ok(());
         }
         let Some(bundled) = &self.bundled_client else {
-            warn!("A Pico 4 Enterprise is connected, but no client APK ships with this streamer");
-            return Ok(());
+            bail!(
+                "The matching headset APK is missing from this BALVR installation. Restore the bundled client APK or reinstall BALVR, then reconnect the Pico 4 Enterprise."
+            );
         };
 
         let package = bundled_client_package();
@@ -237,23 +388,23 @@ impl WiredConnection {
         if up_to_date {
             dbg_connection!("wired_connection: {package} matches the bundled APK");
         } else {
+            progress("Installing matching headset app");
             info!("Installing {} on the Pico 4 Enterprise", bundled.apk_path);
-            if let Err(e) = self.install_bundled_client(device_serial, package, &bundled.apk_path)
-            {
-                error!("Could not install the bundled client: {e:?}");
-                return Ok(());
-            }
+            self.install_bundled_client(device_serial, package, &bundled.apk_path)
+                .context("Could not install the bundled client. Check headset storage and USB authorization, then reconnect.")?;
             info!("Installed {package} on the Pico 4 Enterprise");
         }
 
         // Runs on every check, so a matching client installed some other way gets them too.
         // Granting one that is already granted does nothing.
+        progress("Enabling microphone, eye and face permissions");
         for permission in PICO_4_ENTERPRISE_PERMISSIONS {
-            if let Err(e) =
-                commands::grant_permission(&self.adb_path, device_serial, package, permission)
-            {
-                warn!("Could not grant {permission} to {package}: {e:?}");
-            }
+            commands::grant_permission(&self.adb_path, device_serial, package, permission)
+                .with_context(|| {
+                    format!(
+                        "Could not grant {permission}. Check headset permissions and reconnect."
+                    )
+                })?;
         }
 
         self.enable_pico_tracking(device_serial);
@@ -316,15 +467,6 @@ impl WiredConnection {
     }
 }
 
-impl Drop for WiredConnection {
-    fn drop(&mut self) {
-        dbg_connection!("wired_connection: Killing ADB server");
-        if let Err(e) = commands::kill_server(&self.adb_path) {
-            error!("{e:?}");
-        }
-    }
-}
-
 /// Package id of the APK that the build places next to the streamer: the GitHub id of this
 /// build's release channel.
 fn bundled_client_package() -> &'static str {
@@ -339,7 +481,7 @@ pub fn get_process_name(
     adb_path: &str,
     device_serial: &str,
     flavor: &ClientFlavor,
-) -> Option<String> {
+) -> Result<Option<String>> {
     let fallbacks = match flavor {
         ClientFlavor::Store => {
             if balvr_common::is_stable() {
@@ -364,11 +506,53 @@ pub fn get_process_name(
         }
     };
 
-    fallbacks
-        .iter()
-        .find(|name| {
-            commands::is_package_installed(adb_path, device_serial, name)
-                .is_ok_and(|installed| installed)
-        })
-        .map(|name| (*name).to_string())
+    for name in fallbacks {
+        if commands::is_package_installed(adb_path, device_serial, name)? {
+            return Ok(Some(name.to_owned()));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ownership_excludes_other_handles_and_releases_on_drop() {
+        let path = std::env::temp_dir().join(format!(
+            "balvr-wired-ownership-test-{}.lock",
+            std::process::id()
+        ));
+        let first = WiredOwnership::try_acquire(WiredOwnership::open(&path).unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(
+            WiredOwnership::try_acquire(WiredOwnership::open(&path).unwrap())
+                .unwrap()
+                .is_none()
+        );
+        drop(first);
+        let next = WiredOwnership::try_acquire(WiredOwnership::open(&path).unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(
+            WiredOwnership::try_acquire(WiredOwnership::open(&path).unwrap())
+                .unwrap()
+                .is_none()
+        );
+        drop(next);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn dashboard_opens_each_selected_client_only_once_per_attachment() {
+        assert!(should_autolaunch(None, "balvr.client.dev"));
+        // Both launching and finding the app already foregrounded mark it handled.
+        assert!(!should_autolaunch(
+            Some("balvr.client.dev"),
+            "balvr.client.dev"
+        ));
+        assert!(should_autolaunch(Some("balvr.client.dev"), "custom.client"));
+    }
 }

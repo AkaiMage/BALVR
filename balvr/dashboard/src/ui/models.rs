@@ -2,7 +2,7 @@
 //! re-renders for the data it shows: the session changes rarely, live statistics arrive every
 //! frame while streaming.
 
-use crate::data_sources::{DataSources, PolledEvent, ServerRequest};
+use crate::data_sources::{DataSources, PolledEvent, ServerRequest, WiredPreparationStatus};
 use balvr_common::{ConnectionState, LogEntry};
 use balvr_events::{
     DeviceStatus, Event, EventType, GraphStatistics, StatisticsSummary, StreamInfo,
@@ -58,6 +58,7 @@ pub struct SessionModel {
     pub drivers: Vec<PathBuf>,
     pub adb_download_progress: Option<f32>,
     pub steamvr_restarting: bool,
+    pub wired_preparation: WiredPreparationStatus,
     pub new_version: Option<NewVersion>,
 }
 
@@ -204,6 +205,7 @@ impl Models {
                 drivers: vec![],
                 adb_download_progress: None,
                 steamvr_restarting: false,
+                wired_preparation: WiredPreparationStatus::Checking,
                 new_version: None,
             }),
             live,
@@ -223,6 +225,7 @@ impl Models {
         }
         let server_connected = cx.global::<Backend>().0.server_connected();
         let desktop_streamer = server_connected && cx.global::<Backend>().0.desktop_streamer();
+        let wired_preparation = cx.global::<Backend>().0.wired_preparation();
 
         let mut session_changed = false;
         let mut live_changed = false;
@@ -230,6 +233,10 @@ impl Models {
         let mut first_session = false;
 
         self.session.update(cx, |model, cx| {
+            if model.wired_preparation != wired_preparation {
+                model.wired_preparation = wired_preparation;
+                session_changed = true;
+            }
             if model.server_connected != server_connected
                 || model.desktop_streamer != desktop_streamer
             {

@@ -527,11 +527,15 @@ pub struct ServerCoreContext {
     connection_context: Arc<ConnectionContext>,
     connection_thread: Arc<RwLock<Option<JoinHandle<()>>>>,
     webserver_runtime: Option<Runtime>,
+    // Dropped last, after connection threads and the web server are shut down.
+    _wired_ownership: balvr_adb::WiredOwnership,
 }
 
 impl ServerCoreContext {
     pub fn new() -> (Self, mpsc::Receiver<ServerCoreEvent>) {
         dbg_server_core!("Creating");
+        let wired_ownership = balvr_adb::WiredOwnership::acquire_streamer()
+            .expect("Cannot safely take ownership of USB headset preparation");
 
         if SESSION_MANAGER
             .read()
@@ -591,6 +595,7 @@ impl ServerCoreContext {
                 connection_context,
                 connection_thread: Arc::new(RwLock::new(None)),
                 webserver_runtime: Some(webserver_runtime),
+                _wired_ownership: wired_ownership,
             },
             events_receiver,
         )
@@ -712,10 +717,9 @@ impl ServerCoreContext {
 
     /// Playback of every open video, for a streaming headset's panel controls.
     pub fn send_desktop_player_states(&self, states: Vec<balvr_packets::DesktopPlayerState>) {
-        self.connection_context
-            .desktop_control
-            .lock()
-            .send(&balvr_packets::ServerControlPacket::DesktopPlayerStates(states));
+        self.connection_context.desktop_control.lock().send(
+            &balvr_packets::ServerControlPacket::DesktopPlayerStates(states),
+        );
     }
 
     /// Stores the decoder setup (parameter sets or sequence header) of one desktop stream and

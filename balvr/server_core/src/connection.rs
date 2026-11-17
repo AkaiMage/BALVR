@@ -1316,6 +1316,9 @@ pub fn handshake_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
                 Ok(WiredConnectionStatus::NoDevice) => {
                     dbg_connection!("handshake_loop: No wired devices found");
                 }
+                Ok(WiredConnectionStatus::AuthorizationNeeded) => {
+                    warn!("Allow USB debugging in the headset to enable the wired connection");
+                }
                 Ok(WiredConnectionStatus::NotReady(_reason)) => {
                     dbg_connection!("handshake_loop: Wired connection not ready: {_reason}");
                 }
@@ -1832,8 +1835,7 @@ fn connection_pipeline(
 
     let control_sender = Arc::new(Mutex::new(socket.request_reliable_stream()?));
     // Audio and haptics are a few KB each and go ahead of video shards waiting for the socket.
-    let game_audio_sender: balvr_sockets::StreamSender<()> =
-        socket.request_priority_stream(AUDIO);
+    let game_audio_sender: balvr_sockets::StreamSender<()> = socket.request_priority_stream(AUDIO);
 
     let mut control_receiver = socket.subscribe_to_reliable_stream()?;
     let mut microphone_receiver: balvr_sockets::StreamReceiver<()> =
@@ -2484,7 +2486,9 @@ fn connection_pipeline(
                     }
                     ClientControlPacket::DesktopKey(key) => {
                         if desktop_session {
-                            ctx.events_sender.send(ServerCoreEvent::DesktopKey(key)).ok();
+                            ctx.events_sender
+                                .send(ServerCoreEvent::DesktopKey(key))
+                                .ok();
                         }
                     }
                 }

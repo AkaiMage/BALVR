@@ -1,8 +1,8 @@
 // https://android.googlesource.com/platform/packages/modules/adb/+/refs/heads/main/docs/user/adb.1.md
 
 use crate::parse::{self, Device, ForwardedPorts};
-use balvr_filesystem as afs;
 use anyhow::{Context, Result, anyhow};
+use balvr_filesystem as afs;
 use std::{
     collections::HashSet,
     io::{Cursor, Read},
@@ -84,6 +84,12 @@ pub fn get_process_id(
     .output()
     .context(format!("Failed to get ID of process {process_name}"))?;
     let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if !output.status.success() && output.status.code() != Some(1) {
+        return Err(anyhow!(
+            "Cannot query {process_name}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
     if text.is_empty() {
         return Ok(None);
     }
@@ -175,7 +181,7 @@ fn get_platform_tools_url() -> String {
 // Applications
 
 pub fn start_application(adb_path: &str, device_serial: &str, application_id: &str) -> Result<()> {
-    get_command(
+    let output = get_command(
         adb_path,
         &[
             "-s",
@@ -189,6 +195,13 @@ pub fn start_application(adb_path: &str, device_serial: &str, application_id: &s
     )
     .output()
     .context(format!("Failed to start {application_id}"))?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "Cannot open {application_id}: {} {}. Open the app in the headset or check USB authorization.",
+            String::from_utf8_lossy(&output.stdout).trim(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
 
     Ok(())
 }
@@ -218,6 +231,12 @@ pub fn list_devices(adb_path: &str) -> Result<Vec<Device>> {
     let output = get_command(adb_path, &["devices", "-l"])
         .output()
         .context("Failed to list ADB devices")?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "Cannot list USB headsets: {}. Check adb and reconnect the cable.",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
     let text = String::from_utf8_lossy(&output.stdout);
     let devices = text
         .lines()
@@ -340,7 +359,15 @@ pub fn get_setting(
 ) -> Result<String> {
     let output = get_command(
         adb_path,
-        &["-s", device_serial, "shell", "settings", "get", namespace, key],
+        &[
+            "-s",
+            device_serial,
+            "shell",
+            "settings",
+            "get",
+            namespace,
+            key,
+        ],
     )
     .output()
     .with_context(|| format!("Failed to read setting {namespace}/{key}"))?;
@@ -439,6 +466,12 @@ pub fn list_installed_packages(adb_path: &str, device_serial: &str) -> Result<Ha
     )
     .output()
     .context("Failed to list installed packages")?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "Cannot query installed headset apps: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
     let text = String::from_utf8_lossy(&output.stdout);
     let packages = text.lines().map(|l| l.replace("package:", "")).collect();
 
@@ -520,17 +553,6 @@ pub fn forward_port(adb_path: &str, device_serial: &str, port: u16) -> Result<()
     .context(format!(
         "Failed to forward port {port:?} of device {device_serial:?}"
     ))?;
-
-    Ok(())
-}
-
-/////////
-// Server
-
-pub fn kill_server(adb_path: &str) -> Result<()> {
-    get_command(adb_path, &["kill-server"])
-        .output()
-        .context("Failed to kill ADB server")?;
 
     Ok(())
 }

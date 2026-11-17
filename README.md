@@ -4,13 +4,13 @@
 
 BALVR streams VR from a Windows PC to a Pico 4 Enterprise. It is a fork of [ALVR](https://github.com/alvr-org/ALVR) v21.0.0-dev14. History diverges from upstream at `22f991bac` (`feat: add the PyroWave codec`). The commits after that retune the stream for this headset: its 2560 view, Adreno 650 decoder, eye tracking, and Enterprise face tracking.
 
-Install the BALVR client built from this tree. The stream protocol has changed since upstream ALVR, so a store build or an upstream APK will not connect.
+Keep the dashboard open and plug in the Pico 4 Enterprise over USB. BALVR installs the matching bundled client and prepares its permissions automatically. The stream protocol has changed since upstream ALVR, so a store build or an upstream APK will not connect.
 
 The work was developed on Windows with an AMD GPU (AMF, including Navi 1). NVIDIA and Intel encoders are still in the tree from upstream.
 
 ## Picture
 
-The Pico 4's largest view is 2560×2560 per eye. Transcoding resolution, the emulated headset view, and the resolution preset all default to that size (dashboard label **High**, encoded side by side as 5120×2560). Games render the streamed size and the compositor copies those pixels 1:1. Before SteamVR launches, an **Auto** render resolution in `steamvr.vrsettings` is switched to Custom 100%. A Custom percentage that is already set is left as it is. SteamVR refuses driver writes to that setting, so the dashboard edits the file while SteamVR is closed.
+The Pico 4's largest view is 2560×2560 per eye. Transcoding resolution and the emulated headset view default to that size (encoded side by side as 5120×2560). Games render the streamed size and the compositor copies those pixels 1:1. Before SteamVR launches, an **Auto** render resolution in `steamvr.vrsettings` is switched to Custom 100%. A Custom percentage that is already set is left as it is. SteamVR refuses driver writes to that setting, so the dashboard edits the file while SteamVR is closed.
 
 Each eye is its own H.264 or HEVC stream. The client presents a pair only when both eyes share a timestamp, and repeats the last complete pair until the next one arrives. Foveated encoding is on, with a sharp center of 0.25×0.25 of each eye. Eye tracking moves that center for SteamVR games and for games on BALVR's OpenXR runtime. Peripheral pixels are box-filtered across the source texels they cover.
 
@@ -51,26 +51,30 @@ The dashboard lists graphics adapters in DXGI order, the same order the encoder 
 
 ## Face tracking
 
-The Pico 4 Enterprise exposes the legacy Pico face API. Those weights are sent as VRChat's `/tracking/face/v1` OSC blob (102 Unified Expressions). The dashboard preset defaults to **VRChat OSC** with full eye and face tracking. Blink reads the blink weights.
+The Pico 4 Enterprise exposes the legacy Pico face API. Those weights are sent as VRChat's `/tracking/face/v1` OSC blob (102 Unified Expressions). The default configuration enables VRChat OSC with full eye and face tracking. Blink reads the blink weights.
 
-## Resolution presets
+## Resolution
 
-The Resolution dropdown stores a per-eye width. The label is the side-by-side encoded width, and the height follows the per-eye width. Every preset is a multiple of 64, so the encoded frame (both eyes wide, one eye tall) stays on a 64-pixel grid for AMF. The Pico 4 clamps anything above its 2560 view, so Ultra and Extreme are clamped on this headset.
+Individual resolution controls are under **Advanced > Settings & tools > Settings > VR > Video**. Resolution is shared between USB and Wi-Fi. The Pico 4 clamps the per-eye view to 2560; increasing it beyond that does not increase this headset's view size.
 
-| Preset | Per eye | Encoded frame |
-| --- | --- | --- |
-| Very Low | 1536 | 3072×1536 |
-| Low | 1856 | 3712×1856 |
-| Medium | 2112 | 4224×2112 |
-| High (default) | 2560 | 5120×2560 |
-| Ultra | 2816 | 5632×2816 |
-| Extreme | 3008 | 6016×3008 |
+## Using the dashboard
+
+**Overview** shows headset preparation, trackers and hands, desktop streamer, and VR streamer. **Ready** means the headset app has been prepared, not that a stream is running. Live tracking is checked only while streaming.
+
+1. Turn on the headset and plug it into this PC with a USB data cable. Allow USB debugging in the headset if asked. On your own PC, select **Always allow**.
+2. Leave the dashboard open. With USB enabled, it checks the Pico 4 Enterprise's app against the bundled APK, installs it if needed, grants microphone/eye/face/capture permissions, and enables Pico eye and face tracking. Automatic client launch opens the app once per attachment; closing it while idle does not repeatedly reopen it. USB and automatic-launch settings remain configurable.
+3. Choose **Start desktop** for PC windows and videos, or **Start VR** for SteamVR games. Desktop and VR run one at a time; stop the active streamer before switching. The streamer takes exclusive ownership of USB while running, so dashboard preparation cannot interrupt video.
+4. Use **View tracking details** to check individual trackers, eye, face and body tracking. Motion trackers are optional. Eye calibration, when needed, still takes place in the headset.
+
+**Headset setup** shows USB preparation status and connection guidance. Optional Wi-Fi approval, fallback, and manual addresses are under **Advanced connection options**. The three-step **Setup guide** keeps firewall tools, PC microphone-routing software, and reset controls under **Advanced setup options**.
+
+The expandable **Advanced** menu contains **Settings & tools**, **Performance**, and **About**. Settings & tools is the single full settings menu: VR/Desktop trees, USB/Wi-Fi values, logs, installation, debug, and launch/recovery tools. The duplicate preset settings page has been removed; saved streaming settings are unchanged.
 
 ## Requirements
 
-- A Pico 4 Enterprise with the BALVR client.
+- A Pico 4 Enterprise; the matching headset app is included with the streamer.
 - Windows 10 or 11, SteamVR, and a GPU with a hardware encoder.
-- For the wired path, a USB cable, developer mode, and USB debugging. The dashboard's wired toggle uses the bundled `adb`. For Wi-Fi, 5 GHz on the headset and Ethernet on the PC.
+- A USB data cable, developer mode, and USB debugging. The dashboard uses the bundled `adb` for automatic preparation. For optional Wi-Fi, use 5 GHz on the headset and Ethernet on the PC.
 
 Firewall rules, driver registration, and the rest of the SteamVR setup are unchanged from upstream: [Installation guide](https://github.com/alvr-org/ALVR/wiki/Installation-guide), [Troubleshooting](https://github.com/alvr-org/ALVR/wiki/Troubleshooting).
 

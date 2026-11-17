@@ -52,6 +52,31 @@ pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
 const LOCAL_REQUEST_TIMEOUT: Duration = Duration::from_millis(200);
 const REMOTE_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+/// Local USB preparation, deliberately separate from the streamer's connection/stream state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WiredPreparationStatus {
+    Checking,
+    Disabled,
+    StreamerOwned,
+    Unplugged,
+    AuthorizationNeeded,
+    Preparing(String),
+    Ready,
+    Failed(String),
+}
+
+fn set_wired_preparation(
+    status: &Mutex<WiredPreparationStatus>,
+    next: WiredPreparationStatus,
+    waker: &Waker,
+) {
+    let mut current = status.lock();
+    if *current != next {
+        *current = next;
+        drop(current);
+        waker();
+    }
+}
 
 enum SessionSource {
     Local(Box<ServerSessionManager>),
@@ -163,6 +188,8 @@ pub struct DataSources {
     requests_thread: Option<JoinHandle<()>>,
     events_thread: Option<JoinHandle<()>>,
     ping_thread: Option<JoinHandle<()>>,
+    wired_preparation: Arc<Mutex<WiredPreparationStatus>>,
+    wired_thread: Option<JoinHandle<()>>,
 }
 
 impl DataSources {
@@ -181,6 +208,120 @@ impl DataSources {
         let session_manager = get_local_session_source();
         let port = session_manager.settings().connection.web_server_port;
         let session_source = Arc::new(Mutex::new(SessionSource::Local(Box::new(session_manager))));
+        // Do not run even an adb availability probe before checking for an already-running
+        // streamer. Version-incompatible streamers also own their USB transport.
+        let streamer_probe = Arc::new(Mutex::new(None));
+        let wired_preparation = Arc::new(Mutex::new(WiredPreparationStatus::Checking));
+        let wired_thread = thread::spawn({
+            let running = Arc::clone(&running);
+            let server_connected = Arc::clone(&server_connected);
+            let streamer_probe = Arc::clone(&streamer_probe);
+            let session_source = Arc::clone(&session_source);
+            let status = Arc::clone(&wired_preparation);
+            let waker = Arc::clone(&waker);
+            let layout = filesystem_layout.clone();
+            move || {
+                use balvr_adb::{WiredConnection, WiredConnectionStatus, WiredOwnership};
+                let mut connection = None;
+                let mut retry_at = Instant::now();
+                while running.value() {
+                    let publish = |next| set_wired_preparation(&status, next, &waker);
+                    let settings = {
+                        let source = session_source.lock();
+                        match &*source {
+                            SessionSource::Local(manager) if !server_connected.value() => manager
+                                .session()
+                                .client_connections
+                                .contains_key(balvr_sockets::WIRED_CLIENT_HOSTNAME)
+                                .then(|| manager.settings().connection.clone()),
+                            _ => None,
+                        }
+                    };
+                    // The HTTP flag is only a courtesy for older streamers. The OS lock is the
+                    // authority: a new streamer acquires it before creating any runtime/thread.
+                    if streamer_probe.lock().is_none() {
+                        publish(WiredPreparationStatus::Checking);
+                    } else if *streamer_probe.lock() == Some(true) || server_connected.value() {
+                        connection = None;
+                        publish(WiredPreparationStatus::StreamerOwned);
+                    } else if let Some(settings) = settings {
+                        match WiredOwnership::try_dashboard() {
+                            Ok(None) => {
+                                connection = None;
+                                retry_at = Instant::now();
+                                publish(WiredPreparationStatus::StreamerOwned);
+                            }
+                            Err(error) => {
+                                connection = None;
+                                publish(WiredPreparationStatus::Failed(format!("{error:#}")));
+                            }
+                            Ok(Some(_ownership)) if Instant::now() >= retry_at => {
+                                let result = (|| {
+                                    if connection.is_none() {
+                                        publish(WiredPreparationStatus::Checking);
+                                        connection =
+                                            Some(WiredConnection::new(&layout, |done, total| {
+                                                let phase = total.map_or_else(
+                                                    || "Downloading USB tools".to_owned(),
+                                                    |total| {
+                                                        format!(
+                                                            "Downloading USB tools: {}%",
+                                                            done * 100 / total.max(1)
+                                                        )
+                                                    },
+                                                );
+                                                publish(WiredPreparationStatus::Preparing(phase));
+                                            })?);
+                                    }
+                                    connection.as_ref().unwrap().prepare(
+                                        &settings.wired_client_type,
+                                        settings.wired_client_autolaunch.as_option().cloned(),
+                                        |phase| {
+                                            publish(WiredPreparationStatus::Preparing(
+                                                phase.to_owned(),
+                                            ))
+                                        },
+                                    )
+                                })();
+                                let next = match result {
+                                    Ok(WiredConnectionStatus::Ready) => {
+                                        WiredPreparationStatus::Ready
+                                    }
+                                    Ok(WiredConnectionStatus::NoDevice) => {
+                                        WiredPreparationStatus::Unplugged
+                                    }
+                                    Ok(WiredConnectionStatus::AuthorizationNeeded) => {
+                                        WiredPreparationStatus::AuthorizationNeeded
+                                    }
+                                    Ok(WiredConnectionStatus::NotReady(reason)) => {
+                                        WiredPreparationStatus::Preparing(reason)
+                                    }
+                                    Err(error) => {
+                                        // Slow failures (install, permissions) must not spin or
+                                        // flicker every frame. Reconnect remains safe on retry.
+                                        retry_at = Instant::now() + Duration::from_secs(10);
+                                        WiredPreparationStatus::Failed(format!("{error:#}"))
+                                    }
+                                };
+                                publish(next);
+                            }
+                            Ok(Some(_)) => {}
+                        }
+                    } else {
+                        connection = None;
+                        retry_at = Instant::now();
+                        publish(WiredPreparationStatus::Disabled);
+                    }
+                    // Keep shutdown responsive without ever abandoning an in-flight adb child.
+                    for _ in 0..10 {
+                        if !running.value() {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            }
+        });
 
         let version_check_thread = thread::spawn({
             let waker = Arc::clone(&waker);
@@ -505,6 +646,7 @@ impl DataSources {
             let session_source = Arc::clone(&session_source);
             let server_connected = Arc::clone(&server_connected);
             let desktop_streamer = Arc::clone(&desktop_streamer);
+            let streamer_probe = Arc::clone(&streamer_probe);
             let waker = Arc::clone(&waker);
             move || {
                 const PING_INTERVAL: Duration = Duration::from_secs(1);
@@ -526,6 +668,7 @@ impl DataSources {
                             Version::from_str(&r.into_body().read_to_string().ok()?).ok()
                         });
 
+                    *streamer_probe.lock() = Some(maybe_server_version.is_some());
                     let connected = if let Some(version) = maybe_server_version {
                         // We need exact match because we don't do session extrapolation at the
                         // dashboard level. In the future we may relax the contraint and consider
@@ -604,6 +747,8 @@ impl DataSources {
             requests_thread: Some(requests_thread),
             events_thread: Some(events_thread),
             ping_thread: Some(ping_thread),
+            wired_preparation,
+            wired_thread: Some(wired_thread),
         }
     }
 
@@ -622,6 +767,10 @@ impl DataSources {
     pub fn desktop_streamer(&self) -> bool {
         self.desktop_streamer.value()
     }
+
+    pub fn wired_preparation(&self) -> WiredPreparationStatus {
+        self.wired_preparation.lock().clone()
+    }
 }
 
 impl Drop for DataSources {
@@ -632,5 +781,6 @@ impl Drop for DataSources {
         self.requests_thread.take().unwrap().join().ok();
         self.events_thread.take().unwrap().join().ok();
         self.ping_thread.take().unwrap().join().ok();
+        self.wired_thread.take().unwrap().join().ok();
     }
 }

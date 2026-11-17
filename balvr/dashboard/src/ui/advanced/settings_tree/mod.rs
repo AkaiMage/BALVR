@@ -6,10 +6,7 @@ mod format;
 mod graphics_adapters;
 mod schema;
 
-use crate::{
-    presets::json_values_eq,
-    ui::models::{self, Models, SessionModel},
-};
+use crate::ui::models::{self, Models, SessionModel};
 use balvr_packets::{PathSegment, PathValuePair};
 use balvr_session::StreamLink;
 use gpui_kit::{
@@ -34,6 +31,22 @@ use schema::{ChoiceItem, Entry, Node, NodeKind, NumberSpec, SearchResults};
 use serde_json as json;
 use settings_schema::{NumberType, NumericGuiType};
 use std::{collections::HashMap, rc::Rc};
+
+/// Compares JSON values, treating floats within f32 precision as equal: session settings
+/// store f32 values, which may not round-trip exactly through JSON's f64 representation.
+fn json_values_eq(a: &json::Value, b: &json::Value) -> bool {
+    // is_f64() excludes integers, while as_f64() alone would silently convert them
+    if let json::Value::Number(n1) = a
+        && let json::Value::Number(n2) = b
+        && (n1.is_f64() || n2.is_f64())
+        && let Some(f1) = n1.as_f64()
+        && let Some(f2) = n2.as_f64()
+    {
+        (f1 - f2).abs() < f32::EPSILON as f64
+    } else {
+        a == b
+    }
+}
 
 type Dropdown = SelectState<Vec<ChoiceItem>>;
 
@@ -94,9 +107,7 @@ impl SettingsRoot {
 
     fn schema(self) -> settings_schema::SchemaNode {
         match self {
-            Self::Vr => {
-                balvr_session::Settings::schema(balvr_session::session_settings_default())
-            }
+            Self::Vr => balvr_session::Settings::schema(balvr_session::session_settings_default()),
             Self::Desktop => {
                 balvr_session::DesktopSettings::schema(balvr_session::desktop_settings_default())
             }

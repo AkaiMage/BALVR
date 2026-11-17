@@ -24,34 +24,14 @@ use std::{
 const TIMEOUT: Duration = Duration::from_secs(5);
 const BAR_HEIGHT: f32 = 36.;
 const NOTIFICATION_TIPS: &[&str] = &[
-    // The following tips are ordered roughtly in the order settings appear
-    r#"If you started having crashes after changing some settings, reset BALVR by re-running "Run setup wizard" from "Advanced"->"Installation" and clicking "Reset settings"."#,
-    r#"Some settings are hidden inside collapsed groups in "Advanced"->"All settings". Expand them, or use the search box to find any setting by name."#,
-    r#"It's highly advisable to keep audio settings as default in BALVR and modify the default audio device in the taskbar tray."#,
-    r#"Increasing "Advanced"->"Video"->"Maximum buffering" may reduce stutters at the cost of more latency."#,
-    r#"Sometimes switching between h264 and HEVC codecs is necessary on certain GPUs to fix crashing or fallback to software encoding."#,
-    r#"If you're using an NVIDIA GPU, it's best to use high-bitrate H264; if you're using an AMD GPU, HEVC might look better."#,
-    r#"If you experience "white snow" flickering, set "Settings"->"Resolution" to "Low" and disable "Advanced"->"Video"->"Foveated encoding"."#,
-    r#"Increasing "Advanced"->"Video"->"Color correction"->"Sharpness" may improve the perceived image quality."#,
-    r#"If you have problems syncing external controllers or trackers to BALVR tracking space, add one element to "Advanced"->"Headset"->"Extra OpenVR properties", then set a custom "Tracking system name string"."#,
-    r#"To change the visual appearance of controllers, set "Advanced"->"Headset"->"Controllers"->"Emulation mode"."#,
-    r#"BALVR supports custom button bindings."#,
-    r#"BALVR supports hand tracking gestures ("Settings"->"Hand tracking interaction"->"BALVR bindings")."#,
-    r#"If hand tracking gestures are annoying, you can disable them in "Advanced"->"Headset"->"Controllers"->"Hand tracking interaction". Alternatively, you can enable "Hand tracking interaction"->"Only touch"."#,
-    r#"You can fine-tune the controllers' responsiveness with "Advanced"->"Headset"->"Controllers"->"Prediction"."#,
-    r#"If the visual controller/hand models do not match the physical controller's position, you can tweak the offset in "Advanced"->"Headset"->"Controllers"->"Left controller position/rotation offset" (affects both controllers)."#,
-    r#"When using external trackers or controllers, you should set both "Advanced"->"Headset"->"Position/Rotation recentering mode" to "Disabled"."#,
-    r#"You can enable tilt mode. Set "Advanced"->"Headset"->"Position recentering mode" to "Local" and "Advanced"->"Headset"->"Rotation recentering mode" to "Tilted"."#,
-    r#"If you often experience image glitching, you can trade that with stutter frames using "Advanced"->"Connection"->"Avoid video glitching"."#,
-    r#"You can run custom commands/programs at headset connection/disconnection using "Advanced"->"Connection"->"Enable on connect/disconnect script"."#,
-    r#"In case you want to report a bug, to get a log file, enable "Advanced"->"Extra"->"Logging"->"Log to disk". The log will be inside "session_log.txt"."#,
-    r#"For hacking purposes, you can enable "Advanced"->"Extra"->"Logging"->"Log tracking", "Log button presses" and "Log haptics". You can get the data using a websocket at ws://localhost:8082/api/events."#,
-    r#"In case you want to report a bug and share your log, you should enable "Advanced"->"Extra"->"Logging"->"Prefer backtrace"."#,
-    r#"You can quickly cycle through tips like this one with the "Next tip" button, or by toggling "Advanced"->"Extra"->"Logging"->"Show notification tip"."#,
-    r#"It's handy to enable "Advanced"->"Extra"->"SteamVR Launcher"->"Open and close SteamVR automatically"."#,
-    r#"If you want to share a video recording for reporting a bug, you can enable "Advanced"->"Extra"->"Capture"->"Rolling video files" to limit the file size of the upload."#,
-    // Miscellaneous
-    r#"If your headset does not appear in the device list, it might be in a different subnet. Try "Devices"->"Add device manually" with IP shown from inside device."#,
+    "Start desktop to use your PC on a big screen, or start VR to play PC VR games.",
+    "Plug your headset into this PC with a USB data cable. BALVR handles headset preparation.",
+    "Allow USB debugging in the headset when asked. On your own PC, choose Always allow.",
+    "The Headset card shows setup progress. You don't need to install the Pico 4 Enterprise app by hand.",
+    "Trackers are optional. Turn them on and pair them in your headset to see their status on Overview.",
+    "Need help connecting? Open Setup guide in the sidebar.",
+    "Desktop and VR run one at a time. Stop the current streamer before switching.",
+    "Picture, sound and other technical controls are tucked away in Advanced.",
 ];
 
 struct Notification {

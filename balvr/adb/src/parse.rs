@@ -95,13 +95,13 @@ pub fn parse_device(line: &str) -> Option<Device> {
             remaining = right;
             Some(ConnectionState::NoPermissions)
         } else {
-            None
+            Some(ConnectionState::NoPermissions)
         }
     } else if let Some((left, right)) = remaining.split_once(' ') {
         remaining = right;
         parse_connection_state(left)
     } else {
-        None
+        parse_connection_state(remaining)
     };
 
     let mut slices = remaining.split_whitespace();
@@ -205,7 +205,37 @@ fn inet_ipv4(line: &str) -> Option<std::net::Ipv4Addr> {
 
 #[cfg(test)]
 mod tests {
-    use super::wifi_ipv4;
+    use super::{ConnectionState, parse_device, wifi_ipv4};
+
+    #[test]
+    fn device_authorization_without_metadata_is_observable() {
+        let device = parse_device(&format!("{:<22} unauthorized", "pico-serial")).unwrap();
+        assert!(matches!(
+            device.connection_state,
+            Some(ConnectionState::Unauthorized)
+        ));
+        let device = parse_device(&format!("{:<22} offline", "pico-serial")).unwrap();
+        assert!(matches!(
+            device.connection_state,
+            Some(ConnectionState::Offline)
+        ));
+        let device = parse_device(&format!("{:<22} device", "pico-serial")).unwrap();
+        assert!(matches!(
+            device.connection_state,
+            Some(ConnectionState::Device)
+        ));
+    }
+
+    #[test]
+    fn missing_usb_permissions_and_empty_listing_are_distinct() {
+        let device = parse_device(&format!("{:<22} no permissions", "(no serial number)")).unwrap();
+        assert!(matches!(
+            device.connection_state,
+            Some(ConnectionState::NoPermissions)
+        ));
+        assert!(device.serial.is_none());
+        assert!(parse_device("").is_none());
+    }
 
     #[test]
     fn wifi_address_prefers_wlan_over_usb_tethering() {

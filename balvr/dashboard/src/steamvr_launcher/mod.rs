@@ -4,7 +4,6 @@ mod linux_steamvr;
 mod windows_steamvr;
 
 use crate::data_sources;
-use balvr_adb::commands as adb;
 use balvr_common::{
     anyhow::{Context, Result},
     debug, error,
@@ -205,13 +204,6 @@ impl Launcher {
             crate::openxr_runtime::try_restore_system_runtime(&layout);
         }
 
-        // The ADB server might be left running because of an unclean termination of SteamVR.
-        // Kill it unconditionally to ensure clean state, regardless of current connection mode.
-        // Note: this will also kill a system-wide ADB server not started by BALVR.
-        if let Some(path) = adb::get_adb_path(&crate::get_filesystem_layout()) {
-            adb::kill_server(&path).ok();
-        }
-
         #[cfg(target_os = "linux")]
         {
             if let Err(e) = linux_steamvr::maybe_unwrap_vrcompositor_launcher() {
@@ -324,7 +316,10 @@ mod tests {
         let root = std::env::temp_dir().join(format!(
             "balvr-driver-registration-{}-{}",
             std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         let current = root.join("active");
         let cases = [

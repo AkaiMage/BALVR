@@ -116,3 +116,38 @@ pub fn battery_color(gauge: f32, cx: &App) -> Hsla {
         cx.theme().success
     }
 }
+
+/// Preparation is separate from a live stream: a saved pairing never implies a cable is present.
+pub fn wired_preparation_text(
+    status: &crate::data_sources::WiredPreparationStatus,
+) -> (&str, &str) {
+    use crate::data_sources::WiredPreparationStatus;
+    match status {
+        WiredPreparationStatus::Checking => (
+            "Checking headset",
+            "Leave your headset plugged in. We're checking what it needs.",
+        ),
+        WiredPreparationStatus::Disabled => (
+            "USB is turned off",
+            "Turn on USB connection in Headset setup to prepare your headset automatically.",
+        ),
+        WiredPreparationStatus::StreamerOwned => (
+            "Waiting for headset",
+            "Your streamer is taking care of the connection. Keep the USB cable plugged in and allow USB debugging if asked.",
+        ),
+        WiredPreparationStatus::Unplugged => (
+            "Plug in your headset",
+            "Turn on your headset and connect it to this PC with a USB data cable.",
+        ),
+        WiredPreparationStatus::AuthorizationNeeded => (
+            "Allow connection in headset",
+            "Put on your headset and allow USB debugging. On your own PC, choose Always allow.",
+        ),
+        WiredPreparationStatus::Preparing(detail) => ("Preparing headset", detail),
+        WiredPreparationStatus::Ready => (
+            "Ready",
+            "Your headset app is prepared. Choose desktop or VR to start streaming.",
+        ),
+        WiredPreparationStatus::Failed(detail) => ("Setup needs attention", detail),
+    }
+}

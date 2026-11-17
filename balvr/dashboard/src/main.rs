@@ -7,7 +7,6 @@ mod desktop;
 mod linux_checks;
 mod logging_backend;
 mod openxr_runtime;
-mod presets;
 mod steamvr_launcher;
 mod ui;
 

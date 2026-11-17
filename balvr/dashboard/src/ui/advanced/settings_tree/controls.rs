@@ -7,7 +7,7 @@ use super::{
     lookup,
     schema::{ChoiceItem, Entry, Node, NodeKind, NumberSpec, Variant, display_path},
 };
-use crate::ui::{settings::link_label, widgets};
+use crate::ui::{advanced::link_label, widgets};
 use balvr_packets::PathSegment;
 use balvr_session::StreamLink;
 use gpui_kit::{
@@ -929,8 +929,5 @@ enum ListEdit {
 }
 
 fn json_list_eq(a: &[json::Value], b: &[json::Value]) -> bool {
-    a.len() == b.len()
-        && a.iter()
-            .zip(b)
-            .all(|(a, b)| crate::presets::json_values_eq(a, b))
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| super::json_values_eq(a, b))
 }
