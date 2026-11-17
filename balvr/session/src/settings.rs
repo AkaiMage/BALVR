@@ -919,7 +919,7 @@ pub struct EncoderConfig {
     #[schema(
         strings(
             display_name = "Enable VBAQ/CAQ",
-            help = "Enables Variance Based Adaptive Quantization on h264 and HEVC, and Content Adaptive Quantization on AV1"
+            help = "Enables Variance Based Adaptive Quantization on h264 and HEVC, and Content Adaptive Quantization on AV1. Gives smooth areas such as snow or sky more bits, so gradients next to detailed content don't break into bands or blocks."
         ),
         flag = "stream-restart"
     )]
@@ -3313,7 +3313,7 @@ pub fn encoder_config_default() -> EncoderConfigDefault {
         quality_preset: EncoderQualityPresetDefault {
             variant: EncoderQualityPresetDefaultVariant::Balanced,
         },
-        enable_vbaq: false,
+        enable_vbaq: true,
         amf: AmfConfigDefault {
             gui_collapsed: true,
             enable_pre_analysis: false,
