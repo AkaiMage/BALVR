@@ -80,7 +80,6 @@ struct Runtime {
     qpc_freq: i64,
     eye_w: u32,
     eye_h: u32,
-    refresh_hz: f32,
     compositor_pid: u32,
     head: PoseMsg,
     /// Tracking poll time of `head`. Submitted frames use this, not a newer sample.
@@ -167,7 +166,7 @@ pub unsafe extern "system" fn xr_get_instance_proc_addr(
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
     unsafe { *function = None };
-    let Ok(name) = (unsafe { CStr::from_ptr(name) }.to_str()) else {
+    let Ok(name) = unsafe { CStr::from_ptr(name) }.to_str() else {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     };
     let global = matches!(
@@ -190,126 +189,78 @@ pub unsafe extern "system" fn xr_get_instance_proc_addr(
 }
 
 fn lookup(name: &str) -> Option<xr::pfn::VoidFunction> {
-    let ptr: unsafe extern "system" fn() = match name {
-        "xrEnumerateInstanceExtensionProperties" => unsafe {
-            std::mem::transmute(xr_enumerate_instance_extension_properties as usize)
-        },
-        "xrEnumerateApiLayerProperties" => unsafe {
-            std::mem::transmute(xr_enumerate_api_layer_properties as usize)
-        },
-        "xrCreateInstance" => unsafe { std::mem::transmute(xr_create_instance as usize) },
-        "xrDestroyInstance" => unsafe { std::mem::transmute(xr_destroy_instance as usize) },
-        "xrGetInstanceProperties" => unsafe {
-            std::mem::transmute(xr_get_instance_properties as usize)
-        },
-        "xrGetInstanceProcAddr" => unsafe {
-            std::mem::transmute(xr_get_instance_proc_addr as usize)
-        },
-        "xrResultToString" => unsafe { std::mem::transmute(xr_result_to_string as usize) },
-        "xrStructureTypeToString" => unsafe {
-            std::mem::transmute(xr_structure_type_to_string as usize)
-        },
-        "xrGetSystem" => unsafe { std::mem::transmute(xr_get_system as usize) },
-        "xrGetSystemProperties" => unsafe {
-            std::mem::transmute(xr_get_system_properties as usize)
-        },
-        "xrEnumerateViewConfigurations" => unsafe {
-            std::mem::transmute(xr_enumerate_view_configurations as usize)
-        },
-        "xrGetViewConfigurationProperties" => unsafe {
-            std::mem::transmute(xr_get_view_configuration_properties as usize)
-        },
-        "xrEnumerateViewConfigurationViews" => unsafe {
-            std::mem::transmute(xr_enumerate_view_configuration_views as usize)
-        },
-        "xrEnumerateEnvironmentBlendModes" => unsafe {
-            std::mem::transmute(xr_enumerate_environment_blend_modes as usize)
-        },
-        "xrCreateSession" => unsafe { std::mem::transmute(xr_create_session as usize) },
-        "xrDestroySession" => unsafe { std::mem::transmute(xr_destroy_session as usize) },
-        "xrBeginSession" => unsafe { std::mem::transmute(xr_begin_session as usize) },
-        "xrEndSession" => unsafe { std::mem::transmute(xr_end_session as usize) },
-        "xrRequestExitSession" => unsafe { std::mem::transmute(xr_request_exit_session as usize) },
-        "xrPollEvent" => unsafe { std::mem::transmute(xr_poll_event as usize) },
-        "xrLocateViews" => unsafe { std::mem::transmute(xr_locate_views as usize) },
-        "xrEnumerateReferenceSpaces" => unsafe {
-            std::mem::transmute(xr_enumerate_reference_spaces as usize)
-        },
-        "xrCreateReferenceSpace" => unsafe {
-            std::mem::transmute(xr_create_reference_space as usize)
-        },
-        "xrGetReferenceSpaceBoundsRect" => unsafe {
-            std::mem::transmute(xr_get_reference_space_bounds_rect as usize)
-        },
-        "xrCreateActionSpace" => unsafe { std::mem::transmute(xr_create_action_space as usize) },
-        "xrLocateSpace" => unsafe { std::mem::transmute(xr_locate_space as usize) },
-        "xrDestroySpace" => unsafe { std::mem::transmute(xr_destroy_space as usize) },
-        "xrEnumerateSwapchainFormats" => unsafe {
-            std::mem::transmute(xr_enumerate_swapchain_formats as usize)
-        },
-        "xrCreateSwapchain" => unsafe { std::mem::transmute(xr_create_swapchain as usize) },
-        "xrDestroySwapchain" => unsafe { std::mem::transmute(xr_destroy_swapchain as usize) },
-        "xrEnumerateSwapchainImages" => unsafe {
-            std::mem::transmute(xr_enumerate_swapchain_images as usize)
-        },
-        "xrAcquireSwapchainImage" => unsafe {
-            std::mem::transmute(xr_acquire_swapchain_image as usize)
-        },
-        "xrWaitSwapchainImage" => unsafe { std::mem::transmute(xr_wait_swapchain_image as usize) },
-        "xrReleaseSwapchainImage" => unsafe {
-            std::mem::transmute(xr_release_swapchain_image as usize)
-        },
-        "xrWaitFrame" => unsafe { std::mem::transmute(xr_wait_frame as usize) },
-        "xrBeginFrame" => unsafe { std::mem::transmute(xr_begin_frame as usize) },
-        "xrEndFrame" => unsafe { std::mem::transmute(xr_end_frame as usize) },
-        "xrStringToPath" => unsafe { std::mem::transmute(xr_string_to_path as usize) },
-        "xrPathToString" => unsafe { std::mem::transmute(xr_path_to_string as usize) },
-        "xrCreateActionSet" => unsafe { std::mem::transmute(xr_create_action_set as usize) },
-        "xrDestroyActionSet" => unsafe { std::mem::transmute(xr_destroy_action_set as usize) },
-        "xrCreateAction" => unsafe { std::mem::transmute(xr_create_action as usize) },
-        "xrDestroyAction" => unsafe { std::mem::transmute(xr_destroy_action as usize) },
-        "xrSuggestInteractionProfileBindings" => unsafe {
-            std::mem::transmute(xr_suggest_interaction_profile_bindings as usize)
-        },
-        "xrAttachSessionActionSets" => unsafe {
-            std::mem::transmute(xr_attach_session_action_sets as usize)
-        },
-        "xrGetCurrentInteractionProfile" => unsafe {
-            std::mem::transmute(xr_get_current_interaction_profile as usize)
-        },
-        "xrSyncActions" => unsafe { std::mem::transmute(xr_sync_actions as usize) },
-        "xrGetActionStateBoolean" => unsafe {
-            std::mem::transmute(xr_get_action_state_boolean as usize)
-        },
-        "xrGetActionStateFloat" => unsafe {
-            std::mem::transmute(xr_get_action_state_float as usize)
-        },
-        "xrGetActionStateVector2f" => unsafe {
-            std::mem::transmute(xr_get_action_state_vector2f as usize)
-        },
-        "xrGetActionStatePose" => unsafe { std::mem::transmute(xr_get_action_state_pose as usize) },
-        "xrEnumerateBoundSourcesForAction" => unsafe {
-            std::mem::transmute(xr_enumerate_bound_sources_for_action as usize)
-        },
-        "xrGetInputSourceLocalizedName" => unsafe {
-            std::mem::transmute(xr_get_input_source_localized_name as usize)
-        },
-        "xrApplyHapticFeedback" => unsafe {
-            std::mem::transmute(xr_apply_haptic_feedback as usize)
-        },
-        "xrStopHapticFeedback" => unsafe { std::mem::transmute(xr_stop_haptic_feedback as usize) },
-        "xrGetD3D11GraphicsRequirementsKHR" => unsafe {
-            std::mem::transmute(xr_get_d3d11_graphics_requirements_khr as usize)
-        },
-        "xrConvertWin32PerformanceCounterToTimeKHR" => unsafe {
-            std::mem::transmute(xr_convert_win32_performance_counter_to_time_khr as usize)
-        },
-        "xrConvertTimeToWin32PerformanceCounterKHR" => unsafe {
-            std::mem::transmute(xr_convert_time_to_win32_performance_counter_khr as usize)
-        },
+    let ptr = match name {
+        "xrEnumerateInstanceExtensionProperties" => {
+            xr_enumerate_instance_extension_properties as *const ()
+        }
+        "xrEnumerateApiLayerProperties" => xr_enumerate_api_layer_properties as *const (),
+        "xrCreateInstance" => xr_create_instance as *const (),
+        "xrDestroyInstance" => xr_destroy_instance as *const (),
+        "xrGetInstanceProperties" => xr_get_instance_properties as *const (),
+        "xrGetInstanceProcAddr" => xr_get_instance_proc_addr as *const (),
+        "xrResultToString" => xr_result_to_string as *const (),
+        "xrStructureTypeToString" => xr_structure_type_to_string as *const (),
+        "xrGetSystem" => xr_get_system as *const (),
+        "xrGetSystemProperties" => xr_get_system_properties as *const (),
+        "xrEnumerateViewConfigurations" => xr_enumerate_view_configurations as *const (),
+        "xrGetViewConfigurationProperties" => xr_get_view_configuration_properties as *const (),
+        "xrEnumerateViewConfigurationViews" => xr_enumerate_view_configuration_views as *const (),
+        "xrEnumerateEnvironmentBlendModes" => xr_enumerate_environment_blend_modes as *const (),
+        "xrCreateSession" => xr_create_session as *const (),
+        "xrDestroySession" => xr_destroy_session as *const (),
+        "xrBeginSession" => xr_begin_session as *const (),
+        "xrEndSession" => xr_end_session as *const (),
+        "xrRequestExitSession" => xr_request_exit_session as *const (),
+        "xrPollEvent" => xr_poll_event as *const (),
+        "xrLocateViews" => xr_locate_views as *const (),
+        "xrEnumerateReferenceSpaces" => xr_enumerate_reference_spaces as *const (),
+        "xrCreateReferenceSpace" => xr_create_reference_space as *const (),
+        "xrGetReferenceSpaceBoundsRect" => xr_get_reference_space_bounds_rect as *const (),
+        "xrCreateActionSpace" => xr_create_action_space as *const (),
+        "xrLocateSpace" => xr_locate_space as *const (),
+        "xrDestroySpace" => xr_destroy_space as *const (),
+        "xrEnumerateSwapchainFormats" => xr_enumerate_swapchain_formats as *const (),
+        "xrCreateSwapchain" => xr_create_swapchain as *const (),
+        "xrDestroySwapchain" => xr_destroy_swapchain as *const (),
+        "xrEnumerateSwapchainImages" => xr_enumerate_swapchain_images as *const (),
+        "xrAcquireSwapchainImage" => xr_acquire_swapchain_image as *const (),
+        "xrWaitSwapchainImage" => xr_wait_swapchain_image as *const (),
+        "xrReleaseSwapchainImage" => xr_release_swapchain_image as *const (),
+        "xrWaitFrame" => xr_wait_frame as *const (),
+        "xrBeginFrame" => xr_begin_frame as *const (),
+        "xrEndFrame" => xr_end_frame as *const (),
+        "xrStringToPath" => xr_string_to_path as *const (),
+        "xrPathToString" => xr_path_to_string as *const (),
+        "xrCreateActionSet" => xr_create_action_set as *const (),
+        "xrDestroyActionSet" => xr_destroy_action_set as *const (),
+        "xrCreateAction" => xr_create_action as *const (),
+        "xrDestroyAction" => xr_destroy_action as *const (),
+        "xrSuggestInteractionProfileBindings" => {
+            xr_suggest_interaction_profile_bindings as *const ()
+        }
+        "xrAttachSessionActionSets" => xr_attach_session_action_sets as *const (),
+        "xrGetCurrentInteractionProfile" => xr_get_current_interaction_profile as *const (),
+        "xrSyncActions" => xr_sync_actions as *const (),
+        "xrGetActionStateBoolean" => xr_get_action_state_boolean as *const (),
+        "xrGetActionStateFloat" => xr_get_action_state_float as *const (),
+        "xrGetActionStateVector2f" => xr_get_action_state_vector2f as *const (),
+        "xrGetActionStatePose" => xr_get_action_state_pose as *const (),
+        "xrEnumerateBoundSourcesForAction" => xr_enumerate_bound_sources_for_action as *const (),
+        "xrGetInputSourceLocalizedName" => xr_get_input_source_localized_name as *const (),
+        "xrApplyHapticFeedback" => xr_apply_haptic_feedback as *const (),
+        "xrStopHapticFeedback" => xr_stop_haptic_feedback as *const (),
+        "xrGetD3D11GraphicsRequirementsKHR" => xr_get_d3d11_graphics_requirements_khr as *const (),
+        "xrConvertWin32PerformanceCounterToTimeKHR" => {
+            xr_convert_win32_performance_counter_to_time_khr as *const ()
+        }
+        "xrConvertTimeToWin32PerformanceCounterKHR" => {
+            xr_convert_time_to_win32_performance_counter_khr as *const ()
+        }
         _ => return None,
     };
-    Some(unsafe { std::mem::transmute(ptr) })
+    // SAFETY: every entry is an `extern "system"` function; the loader casts it back to the
+    // signature named by `name` before calling it.
+    Some(unsafe { std::mem::transmute::<*const (), xr::pfn::VoidFunction>(ptr) })
 }
 
 fn with_runtime<T>(f: impl FnOnce(&mut Runtime) -> T) -> Result<T, xr::Result> {
@@ -412,7 +363,7 @@ unsafe extern "system" fn xr_create_instance(
     if info.enabled_extension_count > 0 && !info.enabled_extension_names.is_null() {
         for index in 0..info.enabled_extension_count {
             let name_ptr = unsafe { *info.enabled_extension_names.add(index as usize) };
-            let Ok(name) = (unsafe { CStr::from_ptr(name_ptr) }.to_str()) else {
+            let Ok(name) = unsafe { CStr::from_ptr(name_ptr) }.to_str() else {
                 return xr::Result::ERROR_EXTENSION_NOT_PRESENT;
             };
             if !extension_supported(name) {
@@ -447,11 +398,6 @@ unsafe extern "system" fn xr_create_instance(
     *guard = Some(Runtime {
         eye_w: link.ack.eye_w.max(1),
         eye_h: link.ack.eye_h.max(1),
-        refresh_hz: if link.ack.refresh_hz > 1.0 {
-            link.ack.refresh_hz
-        } else {
-            72.0
-        },
         compositor_pid: link.ack.pid,
         link: Arc::new(Mutex::new(link)),
         session: None,
@@ -520,12 +466,10 @@ unsafe extern "system" fn xr_result_to_string(
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
     let text = format!("{result:?}");
-    let mut array = [0 as c_char; 128];
     // XR_MAX_RESULT_STRING_SIZE is 64
     let mut small = [0 as c_char; 64];
     write_array(&mut small, &text);
     unsafe { std::ptr::copy_nonoverlapping(small.as_ptr(), buffer, small.len()) };
-    let _ = array;
     xr::Result::SUCCESS
 }
 
@@ -939,9 +883,9 @@ unsafe extern "system" fn xr_poll_event(
     if instance.into_raw() != INSTANCE_ID || event.is_null() {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
-    let Some(state) = (with_runtime(|runtime| runtime.events.pop_front())
+    let Some(state) = with_runtime(|runtime| runtime.events.pop_front())
         .ok()
-        .flatten())
+        .flatten()
     else {
         return xr::Result::EVENT_UNAVAILABLE;
     };
@@ -1728,7 +1672,7 @@ unsafe extern "system" fn xr_string_to_path(
     if instance.into_raw() != INSTANCE_ID || string.is_null() || path.is_null() {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
-    let Ok(text) = (unsafe { CStr::from_ptr(string) }.to_str()) else {
+    let Ok(text) = unsafe { CStr::from_ptr(string) }.to_str() else {
         return xr::Result::ERROR_PATH_INVALID;
     };
     if !text.starts_with('/') {
@@ -1761,9 +1705,9 @@ unsafe extern "system" fn xr_path_to_string(
     if instance.into_raw() != INSTANCE_ID || count.is_null() {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
-    let Some(text) = (with_runtime(|runtime| runtime.paths.get(&path.into_raw()).cloned())
+    let Some(text) = with_runtime(|runtime| runtime.paths.get(&path.into_raw()).cloned())
         .ok()
-        .flatten())
+        .flatten()
     else {
         return xr::Result::ERROR_PATH_INVALID;
     };

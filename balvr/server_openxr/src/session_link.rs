@@ -19,10 +19,6 @@ pub fn snapshot() -> Option<SessionSnapshot> {
         .and_then(|payload| openxr_session::decode_snapshot(&payload).ok())
 }
 
-pub fn set_active(active: bool) {
-    let _ = rpc(openxr_session::SESSION, &[u8::from(active)]);
-}
-
 pub fn send_video(
     timestamp_ns: u64,
     is_idr: bool,
@@ -44,15 +40,6 @@ pub fn send_video(
     rpc(openxr_session::VIDEO, &payload).is_some()
 }
 
-pub fn send_haptics(hand: u8, duration_ns: u64, frequency: f32, amplitude: f32) {
-    let mut payload = Vec::with_capacity(17);
-    payload.push(hand);
-    payload.extend_from_slice(&duration_ns.to_le_bytes());
-    payload.extend_from_slice(&frequency.to_le_bytes());
-    payload.extend_from_slice(&amplitude.to_le_bytes());
-    let _ = rpc(openxr_session::HAPTICS, &payload);
-}
-
 pub fn config_nals(codec: i32, nal: &[u8]) {
     let mut payload = Vec::with_capacity(1 + nal.len());
     payload.push(codec as u8);
@@ -70,7 +57,7 @@ pub fn encoder_params() -> Option<(u64, f32)> {
     Some((bitrate, framerate))
 }
 
-fn rpc(tag: u32, payload: &[u8]) -> Option<Vec<u8>> {
+pub fn rpc(tag: u32, payload: &[u8]) -> Option<Vec<u8>> {
     let mut guard = PIPE.lock().unwrap_or_else(|error| error.into_inner());
     if guard.is_none() {
         *guard = connect().ok();

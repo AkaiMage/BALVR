@@ -1,7 +1,7 @@
 #![cfg(windows)]
 
 use crate::settings_bridge::bindings;
-use balvr_common::{BalvrFoveatedEncodingParams, Pose, ViewParams};
+use balvr_common::{Pose, ViewParams};
 use balvr_session::CodecType;
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -13,9 +13,6 @@ use std::{
 pub static LOCAL_VIEW_PARAMS: LazyLock<balvr_common::parking_lot::RwLock<[ViewParams; 2]>> =
     LazyLock::new(|| balvr_common::parking_lot::RwLock::new([ViewParams::DUMMY; 2]));
 
-pub static HEAD_POSE: LazyLock<balvr_common::parking_lot::Mutex<Pose>> =
-    LazyLock::new(|| balvr_common::parking_lot::Mutex::new(Pose::IDENTITY));
-
 pub static HEAD_POSE_QUEUE: LazyLock<balvr_common::parking_lot::Mutex<VecDeque<(Duration, Pose)>>> =
     LazyLock::new(|| balvr_common::parking_lot::Mutex::new(VecDeque::new()));
 
@@ -25,7 +22,7 @@ static FOVEATION_CENTERS: LazyLock<
 
 // Eye-tracked centers the driver computed for each tracking stamp, which is also the frame's
 // target timestamp. FFR asks for them by that timestamp before compressing the frame.
-static EYE_TRACKED_CENTERS: LazyLock<
+pub static EYE_TRACKED_CENTERS: LazyLock<
     balvr_common::parking_lot::Mutex<VecDeque<(u64, [[f32; 2]; 2])>>,
 > = LazyLock::new(|| balvr_common::parking_lot::Mutex::new(VecDeque::new()));
 
@@ -46,12 +43,8 @@ pub trait DesktopSink: Send + Sync {
     fn decoder_config(&self, stream: u8, codec: CodecType, config_nal: Vec<u8>);
 }
 
-static DESKTOP_SINK: LazyLock<balvr_common::parking_lot::Mutex<Option<Arc<dyn DesktopSink>>>> =
+pub static DESKTOP_SINK: LazyLock<balvr_common::parking_lot::Mutex<Option<Arc<dyn DesktopSink>>>> =
     LazyLock::new(|| balvr_common::parking_lot::Mutex::new(None));
-
-pub fn set_desktop_sink(sink: Option<Arc<dyn DesktopSink>>) {
-    *DESKTOP_SINK.lock() = sink;
-}
 
 fn desktop_sink() -> Option<Arc<dyn DesktopSink>> {
     DESKTOP_SINK.lock().clone()
@@ -59,13 +52,13 @@ fn desktop_sink() -> Option<Arc<dyn DesktopSink>> {
 
 /// Bitrate and rate one desktop stream is meant to encode at, and what its encoder was given.
 #[derive(Default)]
-struct DesktopStreamRate {
-    target: (u64, f32),
+pub struct DesktopStreamRate {
+    pub target: (u64, f32),
     /// None until the stream's current encoder got anything.
-    sent: Option<(u64, f32)>,
+    pub sent: Option<(u64, f32)>,
 }
 
-static DESKTOP_RATES: LazyLock<
+pub static DESKTOP_RATES: LazyLock<
     balvr_common::parking_lot::Mutex<BTreeMap<u8, DesktopStreamRate>>,
 > = LazyLock::new(|| balvr_common::parking_lot::Mutex::new(BTreeMap::new()));
 
@@ -168,38 +161,7 @@ pub fn prepare_native(session_path: &str, driver_root: &str) {
 #[link(name = "rpcrt4")]
 unsafe extern "C" {
     fn balvr_openxr_settings_size() -> u32;
-    fn balvr_openxr_device_init(settings: *const bindings::Settings, out_luid: *mut u64) -> bool;
-    fn balvr_openxr_encoder_init(settings: *const bindings::Settings, out_luid: *mut u64) -> bool;
-    fn balvr_openxr_encoder_shutdown();
     fn balvr_openxr_encoder_insert_idr();
-    pub fn balvr_openxr_encoder_submit(
-        left_handle: u64,
-        right_handle: u64,
-        left_slice: u32,
-        right_slice: u32,
-        left_fov: *const f32,
-        right_fov: *const f32,
-        left_bounds: *const f32,
-        right_bounds: *const f32,
-        head_pose: *const f32,
-        presentation_time: u64,
-        target_timestamp_ns: u64,
-    ) -> bool;
-    fn balvr_desktop_device_init(adapter_index: u32) -> bool;
-    fn balvr_desktop_shutdown();
-    fn balvr_desktop_outputs(out: *mut DesktopOutputDesc, capacity: u32) -> u32;
-    fn balvr_desktop_session_create(
-        settings: *const bindings::Settings,
-        stream: u8,
-        foveation: *const DesktopFoveation,
-    ) -> *mut DesktopEncodeSession;
-    fn balvr_desktop_session_destroy(session: *mut DesktopEncodeSession);
-    fn balvr_desktop_session_insert_idr(session: *mut DesktopEncodeSession);
-    fn balvr_desktop_session_set_foveation_center(
-        session: *mut DesktopEncodeSession,
-        shift_x: f32,
-        shift_y: f32,
-    );
     fn balvr_desktop_frame_foveation_center(
         timestamp_ns: u64,
         shift_x: *mut f32,
@@ -207,268 +169,9 @@ unsafe extern "C" {
     ) -> bool;
     fn balvr_desktop_current_stream() -> i32;
     fn balvr_desktop_current_insert_idr();
-    fn balvr_desktop_encode(
-        sessions: *const *mut DesktopEncodeSession,
-        session_count: u32,
-        regions: *const DesktopRegion,
-        region_count: u32,
-        timestamp_ns: u64,
-        encoded: *mut u32,
-    ) -> bool;
-    fn balvr_desktop_watch_window(hwnd: u64);
-    fn balvr_desktop_wait_frame(timeout_us: u32) -> bool;
-    fn balvr_desktop_video_open(path: *const u16, adapter_index: u32) -> u32;
-    fn balvr_desktop_video_close(id: u32);
-    fn balvr_desktop_video_play(id: u32) -> bool;
-    fn balvr_desktop_video_pause(id: u32) -> bool;
-    fn balvr_desktop_video_seek(id: u32, seconds: f64) -> bool;
-    fn balvr_desktop_video_volume(id: u32, volume: f32) -> bool;
-    fn balvr_desktop_video_status(id: u32, out: *mut DesktopVideoStatus) -> bool;
 }
 
-/// C++ `DesktopEncodeSession`: one desktop stream's composition pass and encoder.
-#[repr(C)]
-struct DesktopEncodeSession {
-    _private: [u8; 0],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub struct DesktopOutputDesc {
-    pub index: u32,
-    pub left: i32,
-    pub top: i32,
-    pub right: i32,
-    pub bottom: i32,
-}
-
-/// One source drawn into one desktop stream's picture.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct DesktopRegion {
-    /// Index of the stream's encoder in the encoders passed to `encode_desktop_frame`.
-    pub encoder: u32,
-    /// `DESKTOP_MONITOR` with `id` the output index, `DESKTOP_WINDOW` with `id` the HWND, or
-    /// `DESKTOP_VIDEO` with `id` an open video. A window is its own capture, so one covered by
-    /// another window still shows its contents.
-    pub kind: u32,
-    pub id: u64,
-    /// Where the source sits in the stream's picture: [u0, v0, u1, v1], origin top left.
-    pub picture: [f32; 4],
-}
-
-pub const DESKTOP_MONITOR: u32 = 0;
-pub const DESKTOP_WINDOW: u32 = 1;
-pub const DESKTOP_VIDEO: u32 = 2;
-
-pub fn desktop_outputs() -> Vec<DesktopOutputDesc> {
-    let mut outputs = vec![DesktopOutputDesc::default(); 16];
-    let count = unsafe { balvr_desktop_outputs(outputs.as_mut_ptr(), outputs.len() as u32) };
-    outputs.truncate(count as usize);
-    outputs
-}
-
-/// Opens the desktop streamer's D3D11 device on `adapter_index`, or the first adapter.
-pub fn init_desktop_device(adapter_index: u32) -> bool {
-    unsafe { balvr_desktop_device_init(adapter_index) }
-}
-
-/// Drops the captures and the device. Every `DesktopEncoder` must be dropped first.
-pub fn shutdown_desktop() {
-    DESKTOP_RATES.lock().clear();
-    unsafe { balvr_desktop_shutdown() };
-}
-
-/// C++ `DesktopVideoStatus`: where one open video's playback is.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct DesktopVideoStatus {
-    /// Seconds; 0 while unknown or for an endless stream.
-    pub duration: f64,
-    pub position: f64,
-    /// 0..1.
-    pub volume: f32,
-    /// Native picture size, 0 x 0 until the player knows it.
-    pub width: u32,
-    pub height: u32,
-    pub playing: u32,
-    pub ended: u32,
-    /// 0, or why the file cannot play: an HRESULT, else a media engine error code.
-    pub error: i32,
-}
-
-/// Starts playing `path` on the desktop device, opening that device on `adapter_index` when no
-/// capture runs. Its audio plays on the PC's default output device. The id of the new video, or
-/// `None` when no player could be made.
-pub fn open_desktop_video(path: &std::path::Path, adapter_index: u32) -> Option<u32> {
-    use std::os::windows::ffi::OsStrExt;
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    let id = unsafe { balvr_desktop_video_open(wide.as_ptr(), adapter_index) };
-    (id != 0).then_some(id)
-}
-
-/// Stops and forgets an open video. Its frames stay valid for a capture already using them.
-pub fn close_desktop_video(id: u32) {
-    unsafe { balvr_desktop_video_close(id) };
-}
-
-/// False for a video that is not open or refused the call.
-pub fn play_desktop_video(id: u32) -> bool {
-    unsafe { balvr_desktop_video_play(id) }
-}
-
-pub fn pause_desktop_video(id: u32) -> bool {
-    unsafe { balvr_desktop_video_pause(id) }
-}
-
-/// To `seconds` from the start.
-pub fn seek_desktop_video(id: u32, seconds: f64) -> bool {
-    unsafe { balvr_desktop_video_seek(id, seconds) }
-}
-
-/// 0..1.
-pub fn set_desktop_video_volume(id: u32, volume: f32) -> bool {
-    unsafe { balvr_desktop_video_volume(id, volume) }
-}
-
-/// `None` for a video that is not open.
-pub fn desktop_video_status(id: u32) -> Option<DesktopVideoStatus> {
-    let mut status = DesktopVideoStatus::default();
-    unsafe { balvr_desktop_video_status(id, &mut status) }.then_some(status)
-}
-
-/// C++ `DesktopFoveation`: how a session squeezes its picture before encoding.
-#[repr(C)]
-struct DesktopFoveation {
-    /// The whole encoded picture: the views laid out, each one view's encoded size.
-    encoded_width: u32,
-    encoded_height: u32,
-    view_ratio: [f32; 2],
-    center_size: [f32; 2],
-    edge_ratio: [f32; 2],
-    center_shift: [f32; 2],
-    views: [u32; 2],
-}
-
-/// One desktop stream's encoder, at the picture size and rate in the settings it was built with.
-pub struct DesktopEncoder {
-    session: *mut DesktopEncodeSession,
-    stream: u8,
-}
-
-impl DesktopEncoder {
-    /// `settings` holds this stream's picture: `m_renderWidth`×`m_renderHeight` at `m_refreshRate`.
-    /// With `foveation`, one view's squeeze, the picture's `views` are each squeezed alike and
-    /// laid out the same way in the encoded picture.
-    pub fn new(
-        settings: &bindings::Settings,
-        stream: u8,
-        foveation: Option<&BalvrFoveatedEncodingParams>,
-        views: [u8; 2],
-    ) -> Option<Self> {
-        if !settings_layout_matches() {
-            return None;
-        }
-        let views = views.map(|count| u32::from(count.max(1)));
-        let foveation = foveation.map(|params| DesktopFoveation {
-            encoded_width: params.encoded_view_resolution[0] * views[0],
-            encoded_height: params.encoded_view_resolution[1] * views[1],
-            view_ratio: params.view_ratio,
-            center_size: params.center_size,
-            edge_ratio: params.edge_ratio,
-            center_shift: params.center_shifts[0],
-            views,
-        });
-        // A new encoder starts at its default bitrate until it is given one.
-        DESKTOP_RATES.lock().entry(stream).or_default().sent = None;
-        let session = unsafe {
-            balvr_desktop_session_create(
-                settings,
-                stream,
-                foveation.as_ref().map_or(std::ptr::null(), |foveation| foveation),
-            )
-        };
-        (!session.is_null()).then_some(Self { session, stream })
-    }
-
-    pub fn stream(&self) -> u8 {
-        self.stream
-    }
-
-    pub fn request_idr(&self) {
-        unsafe { balvr_desktop_session_insert_idr(self.session) };
-    }
-
-    /// Moves the full-resolution region of a foveated stream: the aligned center shift per axis.
-    /// The next frames are encoded with it, even of a still picture.
-    pub fn set_foveation_center(&self, shift: [f32; 2]) {
-        unsafe { balvr_desktop_session_set_foveation_center(self.session, shift[0], shift[1]) };
-    }
-}
-
-impl Drop for DesktopEncoder {
-    fn drop(&mut self) {
-        unsafe { balvr_desktop_session_destroy(self.session) };
-    }
-}
-
-/// Bitrate and rate `stream`'s encoder should run at. Each encoder is handed a change once.
-pub fn set_desktop_stream_rate(stream: u8, bitrate_bps: u64, framerate: f32) {
-    DESKTOP_RATES.lock().entry(stream).or_default().target = (bitrate_bps, framerate);
-}
-
-/// What one desktop encode call did.
-pub struct DesktopEncodeOutcome {
-    /// Every stream had a picture.
-    pub every_stream: bool,
-    /// Streams handed to their encoder. One whose sources did not change is skipped.
-    pub encoded: u32,
-}
-
-/// Captures the sources once, then composes and encodes every encoder's picture. Output reaches
-/// the desktop sink before this returns.
-pub fn encode_desktop_frame(
-    encoders: &[&DesktopEncoder],
-    regions: &[DesktopRegion],
-    timestamp_ns: u64,
-) -> DesktopEncodeOutcome {
-    if encoders.is_empty() {
-        return DesktopEncodeOutcome {
-            every_stream: false,
-            encoded: 0,
-        };
-    }
-    let sessions: Vec<*mut DesktopEncodeSession> =
-        encoders.iter().map(|encoder| encoder.session).collect();
-    let mut encoded = 0;
-    let every_stream = unsafe {
-        balvr_desktop_encode(
-            sessions.as_ptr(),
-            sessions.len() as u32,
-            regions.as_ptr(),
-            regions.len() as u32,
-            timestamp_ns,
-            &mut encoded,
-        )
-    };
-    DesktopEncodeOutcome {
-        every_stream,
-        encoded,
-    }
-}
-
-/// The window whose new frames end `wait_desktop_frame`. 0 watches none.
-pub fn watch_desktop_window(hwnd: u64) {
-    unsafe { balvr_desktop_watch_window(hwnd) };
-}
-
-/// Waits until the watched window delivers a frame, at most `timeout`. True when one arrived.
-pub fn wait_desktop_frame(timeout: Duration) -> bool {
-    let timeout_us = u32::try_from(timeout.as_micros()).unwrap_or(u32::MAX);
-    unsafe { balvr_desktop_wait_frame(timeout_us) }
-}
-
-fn settings_layout_matches() -> bool {
+pub fn settings_layout_matches() -> bool {
     let native = unsafe { balvr_openxr_settings_size() } as usize;
     let rust = std::mem::size_of::<bindings::Settings>();
     if native != rust {
@@ -477,38 +180,6 @@ fn settings_layout_matches() -> bool {
         );
     }
     native == rust
-}
-
-pub fn prepare_device(settings: &bindings::Settings) -> Option<u64> {
-    if !settings_layout_matches() {
-        return None;
-    }
-    let mut luid = 0u64;
-    let ok = unsafe { balvr_openxr_device_init(settings, &mut luid) };
-    if !ok {
-        eprintln!("BALVR OpenXR: graphics device failed to start");
-        return None;
-    }
-    Some(luid)
-}
-
-pub fn start_encoder(settings: &bindings::Settings) -> Option<u64> {
-    if !settings_layout_matches() {
-        return None;
-    }
-    let mut luid = 0u64;
-    // New encoders start at the encoder's default bitrate until they are given one.
-    DYNAMIC_PARAMS.lock().sent = None;
-    let ok = unsafe { balvr_openxr_encoder_init(settings, &mut luid) };
-    if !ok {
-        eprintln!("BALVR OpenXR: encoder failed to start");
-        return None;
-    }
-    Some(luid)
-}
-
-pub fn stop_encoder() {
-    unsafe { balvr_openxr_encoder_shutdown() };
 }
 
 pub fn request_idr() {
@@ -522,26 +193,6 @@ extern "C" fn RequestIDR() {
         unsafe { balvr_desktop_current_insert_idr() };
     } else {
         request_idr();
-    }
-}
-
-pub fn remember_pose(timestamp_ns: u64, pose: Pose) {
-    let mut queue = HEAD_POSE_QUEUE.lock();
-    queue.push_back((Duration::from_nanos(timestamp_ns), pose));
-    while queue.len() > 360 {
-        queue.pop_front();
-    }
-}
-
-pub fn remember_eye_tracked_centers(timestamp_ns: u64, centers: [[f32; 2]; 2]) {
-    let mut queue = EYE_TRACKED_CENTERS.lock();
-    // The game reads several snapshots per frame, most with the same stamp.
-    if queue.back().is_some_and(|(ts, _)| *ts == timestamp_ns) {
-        return;
-    }
-    queue.push_back((timestamp_ns, centers));
-    while queue.len() > 360 {
-        queue.pop_front();
     }
 }
 
@@ -737,16 +388,16 @@ extern "C" fn ReportComposed(_timestamp_ns: u64, _offset_ns: u64) {
 /// encoder's rate control, so a change is handed out once per encoder, like the driver does.
 const ENCODERS_PER_FRAME: u8 = 2;
 
-struct DynamicParams {
+pub struct DynamicParams {
     /// Last bitrate and frame rate resolved, for when the driver cannot be asked.
     resolved: (u64, f32),
     /// What the encoders were last given. None until the current encoders got anything.
-    sent: Option<(u64, f32)>,
+    pub sent: Option<(u64, f32)>,
     /// Encoders still to be given `sent`.
     pending: u8,
 }
 
-static DYNAMIC_PARAMS: balvr_common::parking_lot::Mutex<DynamicParams> =
+pub static DYNAMIC_PARAMS: balvr_common::parking_lot::Mutex<DynamicParams> =
     balvr_common::parking_lot::Mutex::new(DynamicParams {
         resolved: (0, 0.0),
         sent: None,
@@ -928,15 +579,3 @@ extern "C" fn TakeSkippedVsyncs() -> u32 {
 }
 #[unsafe(no_mangle)]
 extern "C" fn DriverReadyIdle(_set_default_chaperone: bool) {}
-
-pub fn pose_from_glam(pose: Pose) -> [f32; 7] {
-    [
-        pose.position.x,
-        pose.position.y,
-        pose.position.z,
-        pose.orientation.x,
-        pose.orientation.y,
-        pose.orientation.z,
-        pose.orientation.w,
-    ]
-}

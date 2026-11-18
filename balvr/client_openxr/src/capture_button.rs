@@ -12,19 +12,23 @@ use std::{
 pub const KEYCODE_CAMERA: u32 = 27;
 
 /// A press held this long is not a tap, so release does not recenter.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 const HOLD: Duration = Duration::from_millis(400);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub enum CaptureGesture {
     Recenter,
     ToggleFlashlight,
 }
 
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub struct CaptureButton {
     down_at: Option<Instant>,
     flashlight_fired: bool,
 }
 
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 impl CaptureButton {
     pub fn new() -> Self {
         Self {
@@ -77,6 +81,7 @@ pub fn set_right_trigger_down(down: bool) {
     RIGHT_TRIGGER_DOWN.store(down, Ordering::Relaxed);
 }
 
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub fn right_trigger_down() -> bool {
     RIGHT_TRIGGER_DOWN.load(Ordering::Relaxed)
 }

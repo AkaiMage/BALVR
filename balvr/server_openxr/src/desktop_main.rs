@@ -15,6 +15,8 @@ mod desktop;
 #[cfg(windows)]
 mod desktop_bitrate;
 #[cfg(windows)]
+mod desktop_encoder;
+#[cfg(windows)]
 mod desktop_foveation;
 #[cfg(windows)]
 mod desktop_video;

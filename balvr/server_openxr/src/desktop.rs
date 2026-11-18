@@ -4,10 +4,10 @@
 
 use crate::{
     desktop_bitrate::{self, Attention, StreamBytes, StreamDemand, StreamSight, UsageMeter},
+    desktop_encoder::{self, DesktopEncoder, DesktopPicture, DesktopRegion},
     desktop_foveation::{region_move, sized_to_fovea, view_focus, views_foveation},
     desktop_video::stereo_layout,
-    encoder_ffi::{self, DesktopEncoder, DesktopRegion},
-    settings_bridge::{self, DesktopPicture},
+    encoder_ffi,
 };
 use balvr_common::{error, info, parking_lot::Mutex, warn};
 use balvr_filesystem as afs;
@@ -43,16 +43,15 @@ use windows::{
                 MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN,
                 MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, MapVirtualKeyW, SendInput,
                 VIRTUAL_KEY, VK_APPS, VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_HOME, VK_INSERT,
-                VK_LEFT, VK_LWIN, VK_NEXT, VK_NUMLOCK, VK_PRIOR, VK_RCONTROL, VK_RIGHT,
-                VK_RMENU, VK_RWIN, VK_SNAPSHOT, VK_UP,
+                VK_LEFT, VK_LWIN, VK_NEXT, VK_NUMLOCK, VK_PRIOR, VK_RCONTROL, VK_RIGHT, VK_RMENU,
+                VK_RWIN, VK_SNAPSHOT, VK_UP,
             },
             WindowsAndMessaging::{
-                EnumWindows, GW_OWNER, GWL_EXSTYLE, GetForegroundWindow, GetWindow,
-                GetWindowLongW, GetWindowPlacement, GetWindowRect, GetWindowTextW,
-                GetWindowThreadProcessId, HWND_TOP, IsHungAppWindow, IsIconic, IsWindow,
-                IsWindowVisible, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOMOVE, SWP_NOSIZE,
-                SetCursorPos, SetForegroundWindow, SetWindowPos, ShowWindowAsync, WINDOWPLACEMENT,
-                WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+                EnumWindows, GW_OWNER, GWL_EXSTYLE, GetForegroundWindow, GetWindow, GetWindowLongW,
+                GetWindowPlacement, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+                HWND_TOP, IsHungAppWindow, IsIconic, IsWindow, IsWindowVisible, SW_RESTORE,
+                SWP_ASYNCWINDOWPOS, SWP_NOMOVE, SWP_NOSIZE, SetCursorPos, SetForegroundWindow,
+                SetWindowPos, ShowWindowAsync, WINDOWPLACEMENT, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
             },
         },
     },
@@ -198,14 +197,17 @@ impl LiveSources {
             });
         }
         sources.extend(self.windows.iter().cloned());
-        sources.extend(self.videos.iter().filter(|video| video.width > 0).map(|video| {
-            DesktopSourceInfo {
-                id: StreamSourceId::Video(video.id),
-                name: video.name.clone(),
-                width: video.width,
-                height: video.height,
-            }
-        }));
+        sources.extend(
+            self.videos
+                .iter()
+                .filter(|video| video.width > 0)
+                .map(|video| DesktopSourceInfo {
+                    id: StreamSourceId::Video(video.id),
+                    name: video.name.clone(),
+                    width: video.width,
+                    height: video.height,
+                }),
+        );
         sources
     }
 
@@ -244,10 +246,12 @@ impl LiveSources {
         if info.regions.is_empty() {
             return None;
         }
-        info.regions.iter().try_fold(0.0_f32, |fastest, (source, _)| {
-            let limit = self.detail.get(source)?.max_fps?;
-            Some(fastest.max(f32::from(limit)))
-        })
+        info.regions
+            .iter()
+            .try_fold(0.0_f32, |fastest, (source, _)| {
+                let limit = self.detail.get(source)?.max_fps?;
+                Some(fastest.max(f32::from(limit)))
+            })
     }
 
     /// Whether a panel of one of `info`'s sources is in the headset's view, and the fewest
@@ -257,13 +261,14 @@ impl LiveSources {
         info.regions
             .iter()
             .map(|(source, _)| {
-                self.detail
-                    .get(source)
-                    .map_or((true, 0.0), |detail| (detail.in_view, f32::from(detail.gaze_deg)))
+                self.detail.get(source).map_or((true, 0.0), |detail| {
+                    (detail.in_view, f32::from(detail.gaze_deg))
+                })
             })
-            .fold((info.regions.is_empty(), f32::MAX), |(seen, nearest), (in_view, gaze)| {
-                (seen || in_view, nearest.min(gaze))
-            })
+            .fold(
+                (info.regions.is_empty(), f32::MAX),
+                |(seen, nearest), (in_view, gaze)| (seen || in_view, nearest.min(gaze)),
+            )
     }
 
     /// Each source a panel shows, once, in panel order. Before any panel picked a source this
@@ -297,12 +302,20 @@ impl LiveSources {
 /// Where `gaze` falls in a stream's picture: center x and y, then the radius across and down, as
 /// fractions of the picture. `None` when the stream does not show the source the eyes are on.
 fn stream_focus(info: &DesktopStreamInfo, gaze: &DesktopGaze) -> Option<[f32; 4]> {
-    let (_, [u0, v0, u1, v1]) = info.regions.iter().find(|(source, _)| *source == gaze.source)?;
+    let (_, [u0, v0, u1, v1]) = info
+        .regions
+        .iter()
+        .find(|(source, _)| *source == gaze.source)?;
     let (width, height) = (info.width.max(1) as f32, info.height.max(1) as f32);
     let (across, down) = (u1 - u0, v1 - v0);
     // The radius is a fraction of the source's long side, wherever the source sits in the picture.
     let radius = gaze.radius * (across * width).max(down * height);
-    Some([u0 + gaze.x * across, v0 + gaze.y * down, radius / width, radius / height])
+    Some([
+        u0 + gaze.x * across,
+        v0 + gaze.y * down,
+        radius / width,
+        radius / height,
+    ])
 }
 
 /// The radius the eyes see sharply in a stream whose picture holds `views`, as `[across, down]`
@@ -516,7 +529,9 @@ fn plan_streams(
                             free
                         }
                     };
-                    let long = source.long_side_cap.map_or(long_side, |cap| cap.min(long_side));
+                    let long = source
+                        .long_side_cap
+                        .map_or(long_side, |cap| cap.min(long_side));
                     let (width, height) = per_source_size(long, source.width, source.height);
                     Some(PlannedStream {
                         info: DesktopStreamInfo {
@@ -625,7 +640,7 @@ pub fn run() {
     let (context, events) = ServerCoreContext::new();
     let context = Arc::new(context);
     let bytes = Arc::new(StreamBytes::default());
-    encoder_ffi::set_desktop_sink(Some(Arc::new(DesktopVideo {
+    desktop_encoder::set_desktop_sink(Some(Arc::new(DesktopVideo {
         context: Arc::clone(&context),
         bytes: Arc::clone(&bytes),
     })));
@@ -755,15 +770,17 @@ pub fn run() {
                 sources.lock().selected.remove(&panel);
             }
             ServerCoreEvent::DesktopDetail(detail) => {
-                sources.lock().detail =
-                    detail.into_iter().map(|detail| (detail.source, detail)).collect();
+                sources.lock().detail = detail
+                    .into_iter()
+                    .map(|detail| (detail.source, detail))
+                    .collect();
             }
             ServerCoreEvent::DesktopGaze(gaze) => {
                 sources.lock().gaze = gaze;
             }
             ServerCoreEvent::DesktopOpenVideo(path) => {
                 let adapter_index = balvr_server_core::desktop_settings().picture.adapter_index;
-                match encoder_ffi::open_desktop_video(&path, adapter_index) {
+                match desktop_encoder::open_desktop_video(&path, adapter_index) {
                     Some(id) => {
                         info!("Desktop video {id} opened: {}", path.display());
                         let name = path.file_name().map_or_else(
@@ -816,10 +833,10 @@ pub fn run() {
     // is dropped here.
     let videos = mem::take(&mut sources.lock().videos);
     for video in videos {
-        encoder_ffi::close_desktop_video(video.id);
+        desktop_encoder::close_desktop_video(video.id);
     }
-    encoder_ffi::shutdown_desktop();
-    encoder_ffi::set_desktop_sink(None);
+    desktop_encoder::shutdown_desktop();
+    desktop_encoder::set_desktop_sink(None);
     info!("Desktop streamer stopped");
 }
 
@@ -829,7 +846,7 @@ fn control_video(sources: &Mutex<LiveSources>, id: u32, command: DesktopPlayerCo
     if command == DesktopPlayerCommand::Close {
         if let Some(video) = sources.lock().forget_video(id) {
             info!("Desktop video {id} closed: {}", video.path.display());
-            encoder_ffi::close_desktop_video(id);
+            desktop_encoder::close_desktop_video(id);
         }
         return;
     }
@@ -837,10 +854,12 @@ fn control_video(sources: &Mutex<LiveSources>, id: u32, command: DesktopPlayerCo
         return;
     }
     let done = match command {
-        DesktopPlayerCommand::Play => encoder_ffi::play_desktop_video(id),
-        DesktopPlayerCommand::Pause => encoder_ffi::pause_desktop_video(id),
-        DesktopPlayerCommand::Seek(seconds) => encoder_ffi::seek_desktop_video(id, seconds),
-        DesktopPlayerCommand::Volume(volume) => encoder_ffi::set_desktop_video_volume(id, volume),
+        DesktopPlayerCommand::Play => desktop_encoder::play_desktop_video(id),
+        DesktopPlayerCommand::Pause => desktop_encoder::pause_desktop_video(id),
+        DesktopPlayerCommand::Seek(seconds) => desktop_encoder::seek_desktop_video(id, seconds),
+        DesktopPlayerCommand::Volume(volume) => {
+            desktop_encoder::set_desktop_video_volume(id, volume)
+        }
         DesktopPlayerCommand::Close => true,
     };
     if !done {
@@ -866,7 +885,7 @@ fn report_players(
     let mut states = Vec::with_capacity(sources.videos.len());
     let mut failed = Vec::new();
     for video in &mut sources.videos {
-        let status = encoder_ffi::desktop_video_status(video.id);
+        let status = desktop_encoder::desktop_video_status(video.id);
         let Some(status) = status.filter(|status| status.error == 0) else {
             let code = status.map_or(0, |status| status.error as u32);
             let reason = if code == 0xc00d_5212 {
@@ -905,7 +924,7 @@ fn report_players(
     }
     for id in failed {
         sources.forget_video(id);
-        encoder_ffi::close_desktop_video(id);
+        desktop_encoder::close_desktop_video(id);
     }
     drop(sources);
     context.send_desktop_player_states(states);
@@ -970,12 +989,12 @@ fn capture_thread(
     shared: &CaptureShared,
 ) {
     let adapter_index = shared.config.lock().settings.picture.adapter_index;
-    if !encoder_ffi::init_desktop_device(adapter_index) {
+    if !desktop_encoder::init_desktop_device(adapter_index) {
         error!("Desktop capture device did not start");
         return;
     }
     capture_loop(context, sources, bytes, shared);
-    encoder_ffi::shutdown_desktop();
+    desktop_encoder::shutdown_desktop();
 }
 
 fn capture_loop(
@@ -1185,7 +1204,10 @@ fn capture_loop(
             }
             // Each stream is its own decoder on the headset. Past its limit the bitrate would be
             // clamped by the encoder, or not decoded in time, so it goes to the next stream.
-            let decoder_max_bps = config.server.decoder_limits.map(|limits| limits.max_bitrate_bps);
+            let decoder_max_bps = config
+                .server
+                .decoder_limits
+                .map(|limits| limits.max_bitrate_bps);
             desktop_bitrate::split_bitrate(
                 total_bps,
                 decoder_max_bps,
@@ -1217,9 +1239,7 @@ fn capture_loop(
                 let was_focused = stream.focused;
                 stream.focused = focus.is_some() && front && !stream.sight.paused;
                 let next_cap = match &focus {
-                    Some(focus) if !front => {
-                        focus.background_fps.clamp(1.0, rates[index].max(1.0))
-                    }
+                    Some(focus) if !front => focus.background_fps.clamp(1.0, rates[index].max(1.0)),
                     _ => rates[index],
                 };
                 if stream.focused && (!was_focused || next_cap > stream.frame_cap) {
@@ -1245,7 +1265,7 @@ fn capture_loop(
                 }
                 stream.granted_bps = Some(bitrate_bps);
                 stream.granted_fps = Some(fps);
-                encoder_ffi::set_desktop_stream_rate(stream.plan.info.stream, bitrate_bps, fps);
+                desktop_encoder::set_desktop_stream_rate(stream.plan.info.stream, bitrate_bps, fps);
             }
             if (look_moved || sight_changed) && streams.len() > 1 {
                 let split: Vec<String> = streams
@@ -1262,7 +1282,10 @@ fn capture_loop(
                         )
                     })
                     .collect();
-                info!("Desktop bitrate follows the look and view: {}", split.join(", "));
+                info!(
+                    "Desktop bitrate follows the look and view: {}",
+                    split.join(", ")
+                );
             }
         }
 
@@ -1294,8 +1317,7 @@ fn capture_loop(
                 // for the next tick, but never faster than its frame rate.
                 let stream = &streams[focused];
                 let period = Duration::from_secs_f32(1.0 / stream.frame_cap.max(1.0));
-                let frame_ready =
-                    focused_frame && stream.frame_pace.is_none_or(|pace| now >= pace);
+                let frame_ready = focused_frame && stream.frame_pace.is_none_or(|pace| now >= pace);
                 if stream.next_due <= now || frame_ready {
                     let encoded = encode_streams(
                         &mut streams,
@@ -1321,8 +1343,7 @@ fn capture_loop(
                                 return false;
                             }
                             let stream = &streams[index];
-                            let period =
-                                Duration::from_secs_f32(1.0 / stream.frame_cap.max(1.0));
+                            let period = Duration::from_secs_f32(1.0 / stream.frame_cap.max(1.0));
                             let overdue = now.saturating_duration_since(stream.next_due);
                             background_encode_now(gap, stream.encode_cost, overdue, period)
                         })
@@ -1362,19 +1383,23 @@ fn capture_loop(
             })
             .min()
             .unwrap_or_else(|| Instant::now() + IDLE_WAIT);
-        let sleep = wake.saturating_duration_since(Instant::now()).min(IDLE_WAIT);
+        let sleep = wake
+            .saturating_duration_since(Instant::now())
+            .min(IDLE_WAIT);
         // The looked-at window's frames end the wait early. Other sources keep the tick.
         let watched = focused
-            .and_then(|focused| match streams[focused].plan.info.regions.as_slice() {
-                [(StreamSourceId::Window(hwnd), _)] => Some(*hwnd),
-                _ => None,
-            })
+            .and_then(
+                |focused| match streams[focused].plan.info.regions.as_slice() {
+                    [(StreamSourceId::Window(hwnd), _)] => Some(*hwnd),
+                    _ => None,
+                },
+            )
             .unwrap_or(0);
         if watched != watched_window {
-            encoder_ffi::watch_desktop_window(watched);
+            desktop_encoder::watch_desktop_window(watched);
             watched_window = watched;
         }
-        focused_frame = !sleep.is_zero() && encoder_ffi::wait_desktop_frame(sleep);
+        focused_frame = !sleep.is_zero() && desktop_encoder::wait_desktop_frame(sleep);
     }
 }
 
@@ -1395,13 +1420,15 @@ fn encode_streams(
     }
     *last_timestamp_ns = timestamp_ns;
 
-    let encoders: Vec<&DesktopEncoder> =
-        indices.iter().map(|&index| &streams[index].encoder).collect();
+    let encoders: Vec<&DesktopEncoder> = indices
+        .iter()
+        .map(|&index| &streams[index].encoder)
+        .collect();
     regions.clear();
     for (slot, &index) in indices.iter().enumerate() {
         regions.extend(stream_regions(slot as u32, &streams[index].plan.info));
     }
-    let outcome = encoder_ffi::encode_desktop_frame(&encoders, regions, timestamp_ns);
+    let outcome = desktop_encoder::encode_desktop_frame(&encoders, regions, timestamp_ns);
     if outcome.every_stream {
         *logged_failure = false;
     } else if !*logged_failure {
@@ -1462,14 +1489,19 @@ fn apply_plan(streams: &mut Vec<LiveStream>, plan: &[PlannedStream], config: &En
             streams.push(stream);
             continue;
         }
-        let settings = settings_bridge::make_desktop_settings(
+        let settings = desktop_encoder::make_desktop_settings(
             &config.settings,
             &config.app,
             &config.server,
             planned.picture(),
         );
         let foveation = planned.info.foveation.as_ref();
-        match DesktopEncoder::new(&settings, planned.info.stream, foveation, planned.info.views) {
+        match DesktopEncoder::new(
+            &settings,
+            planned.info.stream,
+            foveation,
+            planned.info.views,
+        ) {
             Some(encoder) => streams.push(LiveStream {
                 plan: planned.clone(),
                 encoder,
@@ -1824,9 +1856,9 @@ fn screen_rect(sources: &LiveSources, source: StreamSourceId) -> Option<RECT> {
 /// desktop stay distinct and its picture is the whole capture.
 fn source_capture(source: StreamSourceId) -> (u32, u64) {
     match source {
-        StreamSourceId::Monitor(index) => (encoder_ffi::DESKTOP_MONITOR, u64::from(index)),
-        StreamSourceId::Window(hwnd) => (encoder_ffi::DESKTOP_WINDOW, hwnd),
-        StreamSourceId::Video(id) => (encoder_ffi::DESKTOP_VIDEO, u64::from(id)),
+        StreamSourceId::Monitor(index) => (desktop_encoder::DESKTOP_MONITOR, u64::from(index)),
+        StreamSourceId::Window(hwnd) => (desktop_encoder::DESKTOP_WINDOW, hwnd),
+        StreamSourceId::Video(id) => (desktop_encoder::DESKTOP_VIDEO, u64::from(id)),
     }
 }
 
@@ -1894,7 +1926,7 @@ fn window_rect(hwnd: u64) -> Option<RECT> {
 }
 
 fn refresh_sources(sources: &mut LiveSources) {
-    let outputs = encoder_ffi::desktop_outputs();
+    let outputs = desktop_encoder::desktop_outputs();
     sources.monitors = outputs
         .into_iter()
         .filter_map(|output| {
@@ -2063,13 +2095,8 @@ fn single_instance() -> bool {
     let name: Vec<u16> = "Local\\BALVRDesktopStreamer\0".encode_utf16().collect();
     unsafe {
         match CreateMutexW(None, true, PCWSTR(name.as_ptr())) {
-            Ok(handle) => {
-                if GetLastError() == ERROR_ALREADY_EXISTS {
-                    return false;
-                }
-                std::mem::forget(handle);
-                true
-            }
+            // The handle is never closed, so this process holds the mutex until it exits.
+            Ok(_) => GetLastError() != ERROR_ALREADY_EXISTS,
             Err(_) => true,
         }
     }
@@ -2134,7 +2161,11 @@ mod tests {
 
     #[test]
     fn a_shown_window_missing_from_one_refresh_stays_listed_until_closed() {
-        let previous = vec![listed(7, "b video"), listed(9, "a video"), listed(11, "c idle")];
+        let previous = vec![
+            listed(7, "b video"),
+            listed(9, "a video"),
+            listed(11, "c idle"),
+        ];
         let shown = [
             StreamSourceId::Monitor(0),
             StreamSourceId::Window(7),
@@ -2239,7 +2270,12 @@ mod tests {
             width: 2560,
             height: 1440,
         };
-        let alone = plan_streams(shared, &[capped(shown(monitor, 2560, 1440), 1280)], 90.0, &[]);
+        let alone = plan_streams(
+            shared,
+            &[capped(shown(monitor, 2560, 1440), 1280)],
+            90.0,
+            &[],
+        );
         assert_eq!((alone[0].info.width, alone[0].info.height), (1280, 720));
 
         // Each source on its own: the cap shrinks one, and a cap above the layout's long side
@@ -2303,7 +2339,10 @@ mod tests {
             .collect();
         assert_eq!(streams, vec![(0, 1920, 1088), (1, 1920, 1440)]);
         assert!(first.iter().all(|plan| plan.fps == 72.0));
-        assert_eq!(first[1].info.regions, vec![(landscape, [0.0, 0.0, 1.0, 1.0])]);
+        assert_eq!(
+            first[1].info.regions,
+            vec![(landscape, [0.0, 0.0, 1.0, 1.0])]
+        );
 
         let second = plan_streams(
             layout,
@@ -2345,7 +2384,10 @@ mod tests {
             stream: 0,
             width: 2000,
             height: 1000,
-            regions: vec![(monitor, [0.0, 0.0, 0.5, 1.0]), (window, [0.5, 0.0, 1.0, 0.5])],
+            regions: vec![
+                (monitor, [0.0, 0.0, 0.5, 1.0]),
+                (window, [0.5, 0.0, 1.0, 0.5]),
+            ],
             foveation: None,
             views: [1, 1],
         };
@@ -2357,8 +2399,14 @@ mod tests {
         };
         // The window is 1000x500 here, so a tenth of its long side is 100 pixels.
         let [x, y, across, down] = stream_focus(&info, &gaze).unwrap();
-        assert!((x - 0.75).abs() < 1e-6 && (y - 0.25).abs() < 1e-6, "{x} {y}");
-        assert!((across - 0.05).abs() < 1e-6 && (down - 0.1).abs() < 1e-6, "{across} {down}");
+        assert!(
+            (x - 0.75).abs() < 1e-6 && (y - 0.25).abs() < 1e-6,
+            "{x} {y}"
+        );
+        assert!(
+            (across - 0.05).abs() < 1e-6 && (down - 0.1).abs() < 1e-6,
+            "{across} {down}"
+        );
         // A stream without the gazed source has no focus.
         let other = DesktopGaze {
             source: StreamSourceId::Window(9),
@@ -2381,21 +2429,33 @@ mod tests {
             stream: 0,
             width: 2000,
             height: 1000,
-            regions: vec![(monitor, [0.0, 0.0, 0.5, 1.0]), (window, [0.5, 0.0, 1.0, 0.5])],
+            regions: vec![
+                (monitor, [0.0, 0.0, 0.5, 1.0]),
+                (window, [0.5, 0.0, 1.0, 0.5]),
+            ],
             foveation: None,
             views: [1, 1],
         };
         let both = [reported(monitor, Some(100)), reported(window, Some(100))];
         let [across, down] = stream_fovea(&shared, [1, 1], &both).unwrap();
-        assert!((across - 0.05).abs() < 1e-6 && (down - 0.1).abs() < 1e-6, "{across} {down}");
+        assert!(
+            (across - 0.05).abs() < 1e-6 && (down - 0.1).abs() < 1e-6,
+            "{across} {down}"
+        );
         // The source that needs more of its picture sharp sets it: 200 pixels from the window.
         let wider = [reported(monitor, Some(100)), reported(window, Some(200))];
         let [across, down] = stream_fovea(&shared, [1, 1], &wider).unwrap();
-        assert!((across - 0.1).abs() < 1e-6 && (down - 0.2).abs() < 1e-6, "{across} {down}");
+        assert!(
+            (across - 0.1).abs() < 1e-6 && (down - 0.2).abs() < 1e-6,
+            "{across} {down}"
+        );
         // One source without a report, as without eye tracking, leaves the setting alone.
         let silent = [reported(monitor, Some(100)), reported(window, None)];
         assert_eq!(stream_fovea(&shared, [1, 1], &silent), None);
-        assert_eq!(stream_fovea(&shared, [1, 1], &[reported(monitor, Some(100))]), None);
+        assert_eq!(
+            stream_fovea(&shared, [1, 1], &[reported(monitor, Some(100))]),
+            None
+        );
 
         // A side by side picture: a tenth of its 2000 pixel long side is 200, a fifth of one view
         // across and of its height down.
@@ -2404,7 +2464,10 @@ mod tests {
             ..shared
         };
         let [across, down] = stream_fovea(&stereo, [2, 1], &both[..1]).unwrap();
-        assert!((across - 0.2).abs() < 1e-6 && (down - 0.2).abs() < 1e-6, "{across} {down}");
+        assert!(
+            (across - 0.2).abs() < 1e-6 && (down - 0.2).abs() < 1e-6,
+            "{across} {down}"
+        );
     }
 
     #[test]
@@ -2424,7 +2487,10 @@ mod tests {
             stream: 0,
             width: 1920,
             height: 1080,
-            regions: sources.iter().map(|&source| (source, [0.0, 0.0, 1.0, 1.0])).collect(),
+            regions: sources
+                .iter()
+                .map(|&source| (source, [0.0, 0.0, 1.0, 1.0]))
+                .collect(),
             foveation: None,
             views: [1, 1],
         };
@@ -2432,9 +2498,12 @@ mod tests {
         // Before the headset says anything, nothing is limited.
         assert_eq!(sources.frame_limit(&stream(&[monitor])), None);
 
-        sources.detail = [(monitor, detail(monitor, Some(10))), (window, detail(window, Some(30)))]
-            .into_iter()
-            .collect();
+        sources.detail = [
+            (monitor, detail(monitor, Some(10))),
+            (window, detail(window, Some(30))),
+        ]
+        .into_iter()
+        .collect();
         assert_eq!(sources.frame_limit(&stream(&[monitor])), Some(10.0));
         // A stream shared by both runs at the faster one's rate.
         assert_eq!(sources.frame_limit(&stream(&[monitor, window])), Some(30.0));
@@ -2463,12 +2532,7 @@ mod tests {
         let period = Duration::from_millis(33);
         let cost = Duration::from_millis(15);
         let gap = Duration::from_millis(2);
-        assert!(!background_encode_now(
-            gap,
-            cost,
-            Duration::ZERO,
-            period
-        ));
+        assert!(!background_encode_now(gap, cost, Duration::ZERO, period));
         assert!(!background_encode_now(
             gap,
             cost,
@@ -2530,7 +2594,7 @@ mod tests {
             &root.join("session.json").to_string_lossy(),
             &root.to_string_lossy(),
         );
-        assert!(encoder_ffi::init_desktop_device(0));
+        assert!(desktop_encoder::init_desktop_device(0));
 
         balvr_server_core::initialize_environment(afs::Layout::new(&root));
         let app = balvr_server_core::app_settings();
@@ -2553,7 +2617,7 @@ mod tests {
                 decoder_limits: None,
             };
             for &(w, h) in &[(1920u32, 1088u32), (2560u32, 1440u32)] {
-                let settings0 = settings_bridge::make_desktop_settings(
+                let settings0 = desktop_encoder::make_desktop_settings(
                     &desktop,
                     &app,
                     &server,
@@ -2563,7 +2627,7 @@ mod tests {
                         fps: 90.0,
                     },
                 );
-                let settings1 = settings_bridge::make_desktop_settings(
+                let settings1 = desktop_encoder::make_desktop_settings(
                     &desktop,
                     &app,
                     &server,
@@ -2579,8 +2643,8 @@ mod tests {
                     .expect("AMF stream 0 should start");
                 let enc1 = DesktopEncoder::new(&settings1, 1, fov1.as_ref(), views1)
                     .expect("AMF stream 1 should start");
-                encoder_ffi::set_desktop_stream_rate(0, 150_000_000, 90.0);
-                encoder_ffi::set_desktop_stream_rate(1, 20_000_000, 30.0);
+                desktop_encoder::set_desktop_stream_rate(0, 150_000_000, 90.0);
+                desktop_encoder::set_desktop_stream_rate(1, 20_000_000, 30.0);
                 let regions = [
                     DesktopRegion {
                         encoder: 0,
@@ -2604,20 +2668,23 @@ mod tests {
                         enc1.set_foveation_center([-sx, -sy]);
                     }
                     if i == 20 {
-                        encoder_ffi::set_desktop_stream_rate(0, 20_000_000, 30.0);
-                        encoder_ffi::set_desktop_stream_rate(1, 150_000_000, 90.0);
+                        desktop_encoder::set_desktop_stream_rate(0, 20_000_000, 30.0);
+                        desktop_encoder::set_desktop_stream_rate(1, 150_000_000, 90.0);
                     }
-                    let out = encoder_ffi::encode_desktop_frame(
+                    let out = desktop_encoder::encode_desktop_frame(
                         &[&enc0, &enc1],
                         &regions,
                         (i + 1) * 11_111_111,
                     );
                     total_encoded += out.encoded;
                 }
-                assert!(total_encoded >= 40, "expected >=40 encoded frames, got {total_encoded}");
+                assert!(
+                    total_encoded >= 40,
+                    "expected >=40 encoded frames, got {total_encoded}"
+                );
             }
         }
-        encoder_ffi::shutdown_desktop();
+        desktop_encoder::shutdown_desktop();
     }
 
     #[test]
@@ -2638,7 +2705,7 @@ mod tests {
 
         for session in 0..3u64 {
             std::thread::spawn(move || {
-                assert!(encoder_ffi::init_desktop_device(0));
+                assert!(desktop_encoder::init_desktop_device(0));
                 let app = balvr_server_core::app_settings();
                 let desktop = balvr_server_core::desktop_settings();
                 let server = DesktopServerConfig {
@@ -2650,7 +2717,7 @@ mod tests {
                     enable_hdr: false,
                     decoder_limits: None,
                 };
-                let settings = settings_bridge::make_desktop_settings(
+                let settings = desktop_encoder::make_desktop_settings(
                     &desktop,
                     &app,
                     &server,
@@ -2662,7 +2729,7 @@ mod tests {
                 );
                 let enc = DesktopEncoder::new(&settings, 0, None, [1, 1])
                     .expect("AMF stream 0 should start");
-                encoder_ffi::set_desktop_stream_rate(0, 20_000_000, 60.0);
+                desktop_encoder::set_desktop_stream_rate(0, 20_000_000, 60.0);
                 let regions = [DesktopRegion {
                     encoder: 0,
                     kind,
@@ -2670,7 +2737,7 @@ mod tests {
                     picture: [0.0, 0.0, 1.0, 1.0],
                 }];
                 for frame in 0..5u64 {
-                    let _ = encoder_ffi::encode_desktop_frame(
+                    let _ = desktop_encoder::encode_desktop_frame(
                         &[&enc],
                         &regions,
                         (session * 10 + frame + 1) * 16_666_667,
@@ -2678,7 +2745,7 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(16));
                 }
                 drop(enc);
-                encoder_ffi::shutdown_desktop();
+                desktop_encoder::shutdown_desktop();
             })
             .join()
             .expect("capture session thread should not crash or panic");

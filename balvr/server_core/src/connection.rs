@@ -1907,9 +1907,7 @@ fn connection_pipeline(
                             packet = newer;
                         }
                         Ok(newer) => {
-                            let sent_timestamp = packet.header.timestamp;
                             send_video_packet(&ctx, &mut video_sender, &mut write_report, packet);
-                            last_sent_timestamp = Some(sent_timestamp);
                             packet = newer;
                             break;
                         }

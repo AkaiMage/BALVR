@@ -179,7 +179,7 @@ impl CompositorLink {
         let name = PCWSTR(wide.as_ptr());
         let started = std::time::Instant::now();
         let handle = loop {
-            unsafe { WaitNamedPipeW(name, 500).ok() };
+            let _ = unsafe { WaitNamedPipeW(name, 500) };
             match unsafe {
                 CreateFileW(
                     name,
@@ -217,10 +217,6 @@ impl CompositorLink {
             )));
         }
         Ok(Self { file, ack })
-    }
-
-    pub fn compositor(&self) -> SendHandle {
-        SendHandle { pid: self.ack.pid }
     }
 
     pub fn wait_frame(&mut self) -> io::Result<WaitFrameResult> {

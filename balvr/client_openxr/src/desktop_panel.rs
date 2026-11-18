@@ -134,11 +134,46 @@ impl StepSetting {
 
 /// In `PanelColor` field order: brightness, contrast, saturation, gamma, sharpening.
 const COLOR_SETTINGS: [StepSetting; 5] = [
-    StepSetting { name: "Brightness", min: -0.5, max: 0.5, step: 0.05, decimals: 2, signed: true },
-    StepSetting { name: "Contrast", min: 0.5, max: 2.0, step: 0.05, decimals: 2, signed: false },
-    StepSetting { name: "Saturation", min: 0.0, max: 2.0, step: 0.05, decimals: 2, signed: false },
-    StepSetting { name: "Gamma", min: 0.5, max: 2.0, step: 0.05, decimals: 2, signed: false },
-    StepSetting { name: "Sharpening", min: 0.0, max: 2.0, step: 0.1, decimals: 2, signed: false },
+    StepSetting {
+        name: "Brightness",
+        min: -0.5,
+        max: 0.5,
+        step: 0.05,
+        decimals: 2,
+        signed: true,
+    },
+    StepSetting {
+        name: "Contrast",
+        min: 0.5,
+        max: 2.0,
+        step: 0.05,
+        decimals: 2,
+        signed: false,
+    },
+    StepSetting {
+        name: "Saturation",
+        min: 0.0,
+        max: 2.0,
+        step: 0.05,
+        decimals: 2,
+        signed: false,
+    },
+    StepSetting {
+        name: "Gamma",
+        min: 0.5,
+        max: 2.0,
+        step: 0.05,
+        decimals: 2,
+        signed: false,
+    },
+    StepSetting {
+        name: "Sharpening",
+        min: 0.0,
+        max: 2.0,
+        step: 0.1,
+        decimals: 2,
+        signed: false,
+    },
 ];
 /// Frame rates a panel can be limited to, slowest first. Past the last one the panel takes every
 /// frame the PC encodes, at up to the headset's refresh rate.
@@ -149,12 +184,54 @@ const FRAME_RATE_ROW: usize = COLOR_SETTINGS.len();
 const STEREO_ROW: usize = FRAME_RATE_ROW + 1;
 /// In `CrtEffect` field order: lines, scanlines, mask, curvature, glow, vignette.
 const CRT_SETTINGS: [StepSetting; 6] = [
-    StepSetting { name: "Lines", min: 120.0, max: 1080.0, step: 30.0, decimals: 0, signed: false },
-    StepSetting { name: "Scanlines", min: 0.0, max: 1.0, step: 0.05, decimals: 2, signed: false },
-    StepSetting { name: "Mask", min: 0.0, max: 1.0, step: 0.05, decimals: 2, signed: false },
-    StepSetting { name: "Curvature", min: 0.0, max: 1.0, step: 0.05, decimals: 2, signed: false },
-    StepSetting { name: "Glow", min: 0.0, max: 1.0, step: 0.05, decimals: 2, signed: false },
-    StepSetting { name: "Vignette", min: 0.0, max: 1.0, step: 0.05, decimals: 2, signed: false },
+    StepSetting {
+        name: "Lines",
+        min: 120.0,
+        max: 1080.0,
+        step: 30.0,
+        decimals: 0,
+        signed: false,
+    },
+    StepSetting {
+        name: "Scanlines",
+        min: 0.0,
+        max: 1.0,
+        step: 0.05,
+        decimals: 2,
+        signed: false,
+    },
+    StepSetting {
+        name: "Mask",
+        min: 0.0,
+        max: 1.0,
+        step: 0.05,
+        decimals: 2,
+        signed: false,
+    },
+    StepSetting {
+        name: "Curvature",
+        min: 0.0,
+        max: 1.0,
+        step: 0.05,
+        decimals: 2,
+        signed: false,
+    },
+    StepSetting {
+        name: "Glow",
+        min: 0.0,
+        max: 1.0,
+        step: 0.05,
+        decimals: 2,
+        signed: false,
+    },
+    StepSetting {
+        name: "Vignette",
+        min: 0.0,
+        max: 1.0,
+        step: 0.05,
+        decimals: 2,
+        signed: false,
+    },
 ];
 /// The effect section's first row picks the effect. The chosen effect's settings follow it.
 const EFFECT_KIND_ROW: usize = 0;
@@ -318,7 +395,11 @@ impl StereoMode {
     /// panels, whose long edge carries the source's long side.
     fn long_side_scale(self, width: f32, height: f32, landscape: bool) -> f32 {
         let [cols, rows] = self.views();
-        let along = if landscape { width / cols as f32 } else { height / rows as f32 };
+        let along = if landscape {
+            width / cols as f32
+        } else {
+            height / rows as f32
+        };
         (width.max(height) / along.max(1e-6)).max(1.0)
     }
 }
@@ -452,7 +533,11 @@ struct Scrub {
 /// `seconds` as m:ss, or as h:mm:ss when `hours`. Partial seconds are dropped, so the text
 /// changes once a second.
 fn format_time(seconds: f64, hours: bool) -> String {
-    let total = if seconds.is_finite() { seconds.max(0.0) as u64 } else { 0 };
+    let total = if seconds.is_finite() {
+        seconds.max(0.0) as u64
+    } else {
+        0
+    };
     let (minutes, secs) = (total / 60, total % 60);
     if hours {
         format!("{}:{:02}:{secs:02}", minutes / 60, minutes % 60)
@@ -547,9 +632,14 @@ fn setting_value_mut(
 fn step_frame_limit(limit: Option<u16>, steps: i32) -> Option<u16> {
     let top = FRAME_LIMITS.len() as i32;
     let index = limit.map_or(top, |limit| {
-        FRAME_LIMITS.iter().position(|&step| step >= limit).unwrap_or(FRAME_LIMITS.len()) as i32
+        FRAME_LIMITS
+            .iter()
+            .position(|&step| step >= limit)
+            .unwrap_or(FRAME_LIMITS.len()) as i32
     });
-    FRAME_LIMITS.get((index + steps).clamp(0, top) as usize).copied()
+    FRAME_LIMITS
+        .get((index + steps).clamp(0, top) as usize)
+        .copied()
 }
 
 pub struct DesktopPanel {
@@ -883,12 +973,26 @@ impl DesktopPanel {
     pub fn panel_pictures(&self) -> Vec<PanelPicture> {
         let mut panels = Vec::with_capacity(1 + self.copies.len());
         if !self.emptied {
-            panels.push((PANEL_ID, self.source, self.pose, self.width, self.height, self.look));
+            panels.push((
+                PANEL_ID,
+                self.source,
+                self.pose,
+                self.width,
+                self.height,
+                self.look,
+            ));
         }
         for (order, copy) in self.copies.iter().enumerate() {
             // The same shift the ray uses, so the picture and the cursor stay on one surface.
             let pose = drawn_pose(copy.pose, (order + 1) as f32 * SURFACE_BIAS_M);
-            panels.push((copy.id, copy.source, pose, copy.width, copy.height, copy.look));
+            panels.push((
+                copy.id,
+                copy.source,
+                pose,
+                copy.width,
+                copy.height,
+                copy.look,
+            ));
         }
         panels
             .into_iter()
@@ -909,14 +1013,28 @@ impl DesktopPanel {
                     color: look.color,
                     effect: look.effect(),
                     span: long_edge_span(
-                        self.head.position, pose, width_m, height_m, curve_half_angle(look.curve_deg),
+                        self.head.position,
+                        pose,
+                        width_m,
+                        height_m,
+                        curve_half_angle(look.curve_deg),
                     ),
                     gaze_angle: self.gaze.map(|gaze| {
-                        gaze_angle(gaze, pose, width_m, height_m, curve_half_angle(look.curve_deg))
+                        gaze_angle(
+                            gaze,
+                            pose,
+                            width_m,
+                            height_m,
+                            curve_half_angle(look.curve_deg),
+                        )
                     }),
                     in_view: self.view_fov.is_none_or(|fov| {
                         in_view(
-                            self.head, fov, pose, width_m, height_m,
+                            self.head,
+                            fov,
+                            pose,
+                            width_m,
+                            height_m,
                             curve_half_angle(look.curve_deg),
                         )
                     }),
@@ -950,7 +1068,10 @@ impl DesktopPanel {
         let fallback = self.sources[0].id;
         // A deleted first picture keeps no choice on the PC until it is placed again.
         if !known.contains(&self.source) {
-            info!("Desktop panel source {:?} is gone; showing {fallback:?}", self.source);
+            info!(
+                "Desktop panel source {:?} is gone; showing {fallback:?}",
+                self.source
+            );
             self.source = fallback;
             if !self.emptied {
                 self.note_source(PANEL_ID);
@@ -999,7 +1120,8 @@ impl DesktopPanel {
     /// The PC opened `show.source` for a new panel to show in `show.layout`. It opens once the
     /// catalog lists the source, since its size sets the panel's shape.
     pub fn show_source(&mut self, show: DesktopShowSource) {
-        self.pending_shows.retain(|pending| pending.source != show.source);
+        self.pending_shows
+            .retain(|pending| pending.source != show.source);
         self.pending_shows.push(show);
         self.apply_pending_shows();
     }
@@ -1163,7 +1285,8 @@ impl DesktopPanel {
     /// The stream holding the source under the gaze. A picture being watched is never blended,
     /// so a slow video looked at shows each frame as it arrives.
     pub fn looked_stream(&self) -> Option<u8> {
-        self.stream_region(self.looked_source()?).map(|(stream, _)| stream)
+        self.stream_region(self.looked_source()?)
+            .map(|(stream, _)| stream)
     }
 
     /// Where the eyes rest on a panel's source, with the radius they see sharply, for its
@@ -1177,7 +1300,11 @@ impl DesktopPanel {
         let hit = self.raycast(gaze)?;
         let (pose, width, height) = self.panel_geom(hit.panel)?;
         let span = long_edge_span(
-            gaze.position, pose, width, height, self.panel_half_angle(hit.panel),
+            gaze.position,
+            pose,
+            width,
+            height,
+            self.panel_half_angle(hit.panel),
         );
         let stereo = self.panel_look(hit.panel).stereo;
         let source = self.panel_source(hit.panel);
@@ -1200,8 +1327,8 @@ impl DesktopPanel {
             return needs;
         }
         let gaze = self.gaze.unwrap_or(self.head);
-        let first = (!self.emptied)
-            .then_some((self.source, self.pose, self.width, self.height, self.look));
+        let first =
+            (!self.emptied).then_some((self.source, self.pose, self.width, self.height, self.look));
         let copies = self
             .copies
             .iter()
@@ -1265,7 +1392,6 @@ impl DesktopPanel {
         self.menu_panel.is_some()
     }
 
-
     /// The panel the menu or a video's control bar is drawn on.
     pub fn menu_frame(&self) -> Option<MenuFrame> {
         if let Some((pose, width_m, height_m)) = self.menu_geom() {
@@ -1312,10 +1438,20 @@ impl DesktopPanel {
         let mut quads = Vec::with_capacity(24 + self.visible_sources().len() * 3);
         // A curved panel is darkened in the panel pass, so the dim follows the arc. A flat
         // one keeps this quad.
-        if self.menu_panel.is_none_or(|id| self.panel_look(id).curve_deg <= 0.0) {
+        if self
+            .menu_panel
+            .is_none_or(|id| self.panel_look(id).curve_deg <= 0.0)
+        {
             let mut dim = self.quad(
-                pose, 0.0, 0.0, width * 0.5, height * 0.5, 0.008,
-                [0.0, 0.0, 0.0, 0.42], false, [0.0, 1.0],
+                pose,
+                0.0,
+                0.0,
+                width * 0.5,
+                height * 0.5,
+                0.008,
+                [0.0, 0.0, 0.0, 0.42],
+                false,
+                [0.0, 1.0],
             );
             dim.corner_radius = 0.0;
             quads.push(dim);
@@ -1327,21 +1463,44 @@ impl DesktopPanel {
             (0.0, 0.014, [0.008, 0.011, 0.019, 1.0]),
         ] {
             let mut card = self.quad(
-                pose, 0.0, 0.0, bw * 0.5 + bh * (0.25 + padding),
-                top + bh * padding, depth, color, false, [0.0, 1.0],
+                pose,
+                0.0,
+                0.0,
+                bw * 0.5 + bh * (0.25 + padding),
+                top + bh * padding,
+                depth,
+                color,
+                false,
+                [0.0, 1.0],
             );
             card.corner_radius = bh * (0.24 + padding);
             quads.push(card);
         }
-        quads.push(self.labeled(pose, 0.0, top - bh * 0.65,
-            bw * 0.5, bh * 0.5, 0.020, TITLE_LABEL));
+        quads.push(self.labeled(
+            pose,
+            0.0,
+            top - bh * 0.65,
+            bw * 0.5,
+            bh * 0.5,
+            0.020,
+            TITLE_LABEL,
+        ));
         for (line, y, scale) in [
-            (SOURCE_HEADER_LABEL, top - bh * (9.25 + self.section_height()), 0.65),
+            (
+                SOURCE_HEADER_LABEL,
+                top - bh * (9.25 + self.section_height()),
+                0.65,
+            ),
             (HINT_LABEL, -top + bh * 0.55, 0.70),
         ] {
             let mut label = self.labeled(
-                pose, -bw * (1.0 - scale) * 0.5, y,
-                bw * scale * 0.5, bh * scale * 0.5, 0.020, line,
+                pose,
+                -bw * (1.0 - scale) * 0.5,
+                y,
+                bw * scale * 0.5,
+                bh * scale * 0.5,
+                0.020,
+                line,
             );
             label.color = MENU_MUTED;
             quads.push(label);
@@ -1358,8 +1517,17 @@ impl DesktopPanel {
                 (false, false) => [0.018, 0.026, 0.040, 1.0],
             };
             let y = self.button_center_y(index);
-            quads.push(self.quad(pose, 0.0, y, bw * 0.5, bh * 0.5,
-                0.016, color, false, [0.0, 1.0]));
+            quads.push(self.quad(
+                pose,
+                0.0,
+                y,
+                bw * 0.5,
+                bh * 0.5,
+                0.016,
+                color,
+                false,
+                [0.0, 1.0],
+            ));
             // Leave the right-hand end free for the source chevron and the checkbox.
             let label_scale = if index == DUPLICATE_BUTTON || index == DELETE_BUTTON {
                 1.0
@@ -1367,8 +1535,13 @@ impl DesktopPanel {
                 0.90
             };
             let mut label = self.labeled(
-                pose, -bw * (1.0 - label_scale) * 0.5, y,
-                bw * label_scale * 0.5, bh * label_scale * 0.5, 0.020, index,
+                pose,
+                -bw * (1.0 - label_scale) * 0.5,
+                y,
+                bw * label_scale * 0.5,
+                bh * label_scale * 0.5,
+                0.020,
+                index,
             );
             if index == DELETE_BUTTON {
                 label.color = MENU_DANGER_TEXT;
@@ -1380,10 +1553,20 @@ impl DesktopPanel {
                 let checked = if index == KEYBOARD_BUTTON {
                     self.keyboard.shown()
                 } else {
-                    self.menu_panel.is_some_and(|id| self.panel_allows_rotation(id))
+                    self.menu_panel
+                        .is_some_and(|id| self.panel_allows_rotation(id))
                 };
-                let mut outer = self.quad(pose, x, y, half, half, 0.021,
-                    if checked { MENU_ACCENT } else { MENU_MUTED }, false, [0.0, 1.0]);
+                let mut outer = self.quad(
+                    pose,
+                    x,
+                    y,
+                    half,
+                    half,
+                    0.021,
+                    if checked { MENU_ACCENT } else { MENU_MUTED },
+                    false,
+                    [0.0, 1.0],
+                );
                 outer.corner_radius = half * 0.3;
                 quads.push(outer);
                 if checked {
@@ -1394,14 +1577,30 @@ impl DesktopPanel {
                         let mid = (from + to) * 0.5;
                         let span = to - from;
                         // Longer by the thickness so the two rounded ends overlap at the joint.
-                        quads.push(self.stroke(pose, mid.x, mid.y,
-                            span.length() * 0.5 + bh * 0.014, bh * 0.014,
-                            span.y.atan2(span.x), 0.022, MENU_TEXT));
+                        quads.push(self.stroke(
+                            pose,
+                            mid.x,
+                            mid.y,
+                            span.length() * 0.5 + bh * 0.014,
+                            bh * 0.014,
+                            span.y.atan2(span.x),
+                            0.022,
+                            MENU_TEXT,
+                        ));
                     }
                 } else {
                     let inner_half = half - bh * 0.022;
-                    let mut inner = self.quad(pose, x, y, inner_half, inner_half, 0.022,
-                        color, false, [0.0, 1.0]);
+                    let mut inner = self.quad(
+                        pose,
+                        x,
+                        y,
+                        inner_half,
+                        inner_half,
+                        0.022,
+                        color,
+                        false,
+                        [0.0, 1.0],
+                    );
                     inner.corner_radius = inner_half * 0.3;
                     quads.push(inner);
                 }
@@ -1417,32 +1616,62 @@ impl DesktopPanel {
             let direction = if open { -1.0 } else { 1.0 };
             for side in [-1.0, 1.0] {
                 quads.push(self.stroke(
-                    pose, bw * 0.5 - bh * 0.38 + side * bh * 0.055,
-                    self.button_center_y(button), bh * 0.08, bh * 0.014,
-                    side * direction * std::f32::consts::FRAC_PI_4, 0.021, MENU_MUTED,
+                    pose,
+                    bw * 0.5 - bh * 0.38 + side * bh * 0.055,
+                    self.button_center_y(button),
+                    bh * 0.08,
+                    bh * 0.014,
+                    side * direction * std::f32::consts::FRAC_PI_4,
+                    0.021,
+                    MENU_MUTED,
                 ));
             }
         }
         if self.dropdown_open {
             for (row, source) in self.visible_sources().iter().enumerate() {
                 let y = self.dropdown_row_y(row);
-                let selected = self.menu_panel.is_some_and(|id| self.panel_source(id) == source.id);
+                let selected = self
+                    .menu_panel
+                    .is_some_and(|id| self.panel_source(id) == source.id);
                 let hovered = self.hovered_source == Some(row);
                 let color = match (selected, hovered) {
                     (_, true) => [0.032, 0.065, 0.125, 1.0],
                     (true, false) => [0.020, 0.050, 0.105, 1.0],
                     _ => [0.011, 0.016, 0.026, 1.0],
                 };
-                quads.push(self.quad(pose, 0.0, y, bw * 0.5, bh * 0.5,
-                    0.016, color, false, [0.0, 1.0]));
+                quads.push(self.quad(
+                    pose,
+                    0.0,
+                    y,
+                    bw * 0.5,
+                    bh * 0.5,
+                    0.016,
+                    color,
+                    false,
+                    [0.0, 1.0],
+                ));
                 if selected {
                     quads.push(self.quad(
-                        pose, -bw * 0.5 + bh * 0.045, y, bh * 0.018, bh * 0.22,
-                        0.019, MENU_ACCENT, false, [0.0, 1.0],
+                        pose,
+                        -bw * 0.5 + bh * 0.045,
+                        y,
+                        bh * 0.018,
+                        bh * 0.22,
+                        0.019,
+                        MENU_ACCENT,
+                        false,
+                        [0.0, 1.0],
                     ));
                 }
-                let mut label = self.labeled(pose, 0.0, y, bw * 0.5, bh * 0.5,
-                    0.020, ROW_LABEL_START + row);
+                let mut label = self.labeled(
+                    pose,
+                    0.0,
+                    y,
+                    bw * 0.5,
+                    bh * 0.5,
+                    0.020,
+                    ROW_LABEL_START + row,
+                );
                 if selected {
                     label.color = MENU_ACCENT;
                 }
@@ -1453,12 +1682,18 @@ impl DesktopPanel {
                 let track_height = (rows * 1.1 - 0.1) * bh;
                 let track_top = self.dropdown_row_y(0) + bh * 0.5;
                 let thumb_height = track_height * rows / self.sources.len() as f32;
-                let progress = self.dropdown_scroll as f32
-                    / (self.sources.len() - DROPDOWN_ROWS) as f32;
+                let progress =
+                    self.dropdown_scroll as f32 / (self.sources.len() - DROPDOWN_ROWS) as f32;
                 quads.push(self.quad(
-                    pose, bw * 0.5 + bh * 0.12,
+                    pose,
+                    bw * 0.5 + bh * 0.12,
                     track_top - thumb_height * 0.5 - progress * (track_height - thumb_height),
-                    bh * 0.025, thumb_height * 0.5, 0.020, MENU_MUTED, false, [0.0, 1.0],
+                    bh * 0.025,
+                    thumb_height * 0.5,
+                    0.020,
+                    MENU_MUTED,
+                    false,
+                    [0.0, 1.0],
                 ));
             }
         }
@@ -1472,10 +1707,26 @@ impl DesktopPanel {
                 } else {
                     [0.011, 0.016, 0.026, 1.0]
                 };
-                quads.push(self.quad(pose, 0.0, y, bw * 0.5, bh * 0.5,
-                    0.016, fill, false, [0.0, 1.0]));
-                let mut label = self.labeled(pose, 0.0, y, bw * 0.5, bh * 0.5,
-                    0.020, ROW_LABEL_START + row);
+                quads.push(self.quad(
+                    pose,
+                    0.0,
+                    y,
+                    bw * 0.5,
+                    bh * 0.5,
+                    0.016,
+                    fill,
+                    false,
+                    [0.0, 1.0],
+                ));
+                let mut label = self.labeled(
+                    pose,
+                    0.0,
+                    y,
+                    bw * 0.5,
+                    bh * 0.5,
+                    0.020,
+                    ROW_LABEL_START + row,
+                );
                 if row + 1 == rows {
                     quads.push(label);
                     continue;
@@ -1495,15 +1746,31 @@ impl DesktopPanel {
                     } else {
                         [0.030, 0.045, 0.070, 1.0]
                     };
-                    let mut key = self.quad(pose, x, y, half, half, 0.021,
-                        key_fill, false, [0.0, 1.0]);
+                    let mut key =
+                        self.quad(pose, x, y, half, half, 0.021, key_fill, false, [0.0, 1.0]);
                     key.corner_radius = half * 0.3;
                     quads.push(key);
-                    quads.push(self.stroke(pose, x, y, bh * 0.13, bh * 0.016, 0.0, 0.022,
-                        MENU_TEXT));
+                    quads.push(self.stroke(
+                        pose,
+                        x,
+                        y,
+                        bh * 0.13,
+                        bh * 0.016,
+                        0.0,
+                        0.022,
+                        MENU_TEXT,
+                    ));
                     if part == RowPart::Plus {
-                        quads.push(self.stroke(pose, x, y, bh * 0.13, bh * 0.016,
-                            std::f32::consts::FRAC_PI_2, 0.022, MENU_TEXT));
+                        quads.push(self.stroke(
+                            pose,
+                            x,
+                            y,
+                            bh * 0.13,
+                            bh * 0.016,
+                            std::f32::consts::FRAC_PI_2,
+                            0.022,
+                            MENU_TEXT,
+                        ));
                     }
                 }
             }
@@ -1529,10 +1796,12 @@ impl DesktopPanel {
             "Panel options".to_string(),
             "SOURCE".to_string(),
             if self.dropdown_open && self.sources.len() > DROPDOWN_ROWS {
-                format!("{}–{} of {}  ·  Thumbstick to scroll",
+                format!(
+                    "{}–{} of {}  ·  Thumbstick to scroll",
                     self.dropdown_scroll + 1,
                     self.dropdown_scroll + self.visible_sources().len(),
-                    self.sources.len())
+                    self.sources.len()
+                )
             } else if self.section.is_some() {
                 "Thumbstick on a row to sweep it".to_string()
             } else {
@@ -1544,7 +1813,11 @@ impl DesktopPanel {
             let rows = self.section_rows(section);
             labels.extend((0..rows).map(|row| self.row_label(section, row)));
         } else if self.dropdown_open {
-            labels.extend(self.visible_sources().iter().map(|source| source.name.clone()));
+            labels.extend(
+                self.visible_sources()
+                    .iter()
+                    .map(|source| source.name.clone()),
+            );
         }
         labels
     }
@@ -1608,7 +1881,8 @@ impl DesktopPanel {
             self.source = copy.source;
             self.allow_rotation = copy.allow_rotation;
             self.look = copy.look;
-            self.pending_selects.retain(|select| select.panel != copy.id);
+            self.pending_selects
+                .retain(|select| select.panel != copy.id);
             self.pending_closes.push(copy.id);
             self.note_source(PANEL_ID);
         }
@@ -1653,8 +1927,7 @@ impl DesktopPanel {
             } else {
                 let id = self.next_id;
                 self.next_id = self.next_id.saturating_add(1);
-                let step =
-                    (self.copies.len() + 1) as f32 * DISTANCE_M * DUPLICATE_FORWARD_FRACTION;
+                let step = (self.copies.len() + 1) as f32 * DISTANCE_M * DUPLICATE_FORWARD_FRACTION;
                 let pose = drawn_pose(base, step.min(DISTANCE_M - MIN_DISTANCE_M));
                 self.copies.push(CopyPanel {
                     id,
@@ -1667,7 +1940,10 @@ impl DesktopPanel {
                 });
                 self.note_source(id);
             }
-            info!("Desktop video panel opened for {:?} ({:?})", show.source, stereo);
+            info!(
+                "Desktop video panel opened for {:?} ({:?})",
+                show.source, stereo
+            );
         }
     }
 
@@ -1692,7 +1968,8 @@ impl DesktopPanel {
     }
 
     fn send_player(&mut self, source: StreamSourceId, command: DesktopPlayerCommand) {
-        self.pending_players.push(DesktopPlayerControl { source, command });
+        self.pending_players
+            .push(DesktopPlayerControl { source, command });
     }
 
     /// Which video panel's control bar is shown when the menu is closed: a scrubbed one, else one
@@ -1710,10 +1987,15 @@ impl DesktopPanel {
         {
             return Some(id);
         }
-        let rays = match self.bar_rays.map(|ray| ray.filter(|id| self.is_video_panel(*id))) {
-            [Some(left), Some(right)] => {
-                Some(if self.prefer_right_hand() { right } else { left })
-            }
+        let rays = match self
+            .bar_rays
+            .map(|ray| ray.filter(|id| self.is_video_panel(*id)))
+        {
+            [Some(left), Some(right)] => Some(if self.prefer_right_hand() {
+                right
+            } else {
+                left
+            }),
             [Some(id), None] | [None, Some(id)] => Some(id),
             [None, None] => None,
         };
@@ -1745,7 +2027,9 @@ impl DesktopPanel {
             .flatten()
             .find(|scrub| scrub.panel == id)
             .filter(|_| state.duration > 0.0)
-            .map_or(state.position, |scrub| f64::from(scrub.fraction) * state.duration);
+            .map_or(state.position, |scrub| {
+                f64::from(scrub.fraction) * state.duration
+            });
         let hours = state.duration >= 3600.0 || shown >= 3600.0;
         (state, shown, hours)
     }
@@ -1838,7 +2122,17 @@ impl DesktopPanel {
                 (false, true) => [0.032, 0.065, 0.125, 1.0],
                 (false, false) => [0.018, 0.026, 0.040, 1.0],
             };
-            quads.push(self.quad(pose, cx, y, key_half, key_half, 0.016, fill, false, [0.0, 1.0]));
+            quads.push(self.quad(
+                pose,
+                cx,
+                y,
+                key_half,
+                key_half,
+                0.016,
+                fill,
+                false,
+                [0.0, 1.0],
+            ));
         }
 
         // Play, pause, or replay glyph on the first key.
@@ -1948,14 +2242,7 @@ impl DesktopPanel {
         }
 
         let line_h = h * 0.62;
-        quads.push(self.bar_label_quad(
-            pose,
-            bar.time_x,
-            y,
-            line_h,
-            BAR_TIME_LABEL,
-            MENU_TEXT,
-        ));
+        quads.push(self.bar_label_quad(pose, bar.time_x, y, line_h, BAR_TIME_LABEL, MENU_TEXT));
         quads.push(self.bar_label_quad(
             pose,
             bar.volume_x,
@@ -2046,9 +2333,8 @@ impl DesktopPanel {
             return None;
         }
         let t = (pose.position - aim.position).dot(normal) / denom;
-        (t > 0.0).then(|| {
-            (aim.position + direction * t - pose.position).dot(pose.orientation * Vec3::X)
-        })
+        (t > 0.0)
+            .then(|| (aim.position + direction * t - pose.position).dot(pose.orientation * Vec3::X))
     }
 
     fn handle_video_pointer(
@@ -2197,7 +2483,10 @@ impl DesktopPanel {
             copy.allow_rotation = allow;
         }
         self.set_panel_pose(id, self.panel_pose(id));
-        info!("Desktop panel rotation {}", if allow { "allowed" } else { "locked level" });
+        info!(
+            "Desktop panel rotation {}",
+            if allow { "allowed" } else { "locked level" }
+        );
     }
 
     fn panel_allows_rotation(&self, id: u64) -> bool {
@@ -2236,7 +2525,9 @@ impl DesktopPanel {
 
     /// The look of the panel the menu is open on.
     fn menu_look(&self) -> PanelLook {
-        self.menu_panel.map(|id| self.panel_look(id)).unwrap_or_default()
+        self.menu_panel
+            .map(|id| self.panel_look(id))
+            .unwrap_or_default()
     }
 
     /// Rows of `section`, Reset last. The effect section lists the chosen effect's settings.
@@ -2301,12 +2592,18 @@ impl DesktopPanel {
                 look.frame_limit = step_frame_limit(look.frame_limit, steps);
             }
             (Section::Picture, STEREO_ROW) => {
-                let index = STEREO_MODES.iter().position(|&mode| mode == look.stereo).unwrap_or(0);
+                let index = STEREO_MODES
+                    .iter()
+                    .position(|&mode| mode == look.stereo)
+                    .unwrap_or(0);
                 let last = STEREO_MODES.len() as i32 - 1;
                 look.stereo = STEREO_MODES[(index as i32 + steps).clamp(0, last) as usize];
             }
             (Section::Effect, EFFECT_KIND_ROW) => {
-                let index = EFFECT_KINDS.iter().position(|&kind| kind == look.effect).unwrap_or(0);
+                let index = EFFECT_KINDS
+                    .iter()
+                    .position(|&kind| kind == look.effect)
+                    .unwrap_or(0);
                 let last = EFFECT_KINDS.len() as i32 - 1;
                 look.effect = EFFECT_KINDS[(index as i32 + steps).clamp(0, last) as usize];
             }
@@ -2420,7 +2717,9 @@ impl DesktopPanel {
 
     fn row_hit(&self, u: f32, v: f32) -> Option<(usize, RowPart)> {
         let rows = self.section_rows(self.section?);
-        let (_, width, height) = self.menu_geom().unwrap_or((self.pose, self.width, self.height));
+        let (_, width, height) = self
+            .menu_geom()
+            .unwrap_or((self.pose, self.width, self.height));
         let x = (u - 0.5) * width;
         let y = (0.5 - v) * height;
         let (button_width, button_height) = self.button_size();
@@ -2450,7 +2749,9 @@ impl DesktopPanel {
     }
 
     fn button_size(&self) -> (f32, f32) {
-        let (_, width, height) = self.menu_geom().unwrap_or((self.pose, self.width, self.height));
+        let (_, width, height) = self
+            .menu_geom()
+            .unwrap_or((self.pose, self.width, self.height));
         // Keep the complete picker on the picture, including the last source's hit target.
         // Uniform scaling preserves the atlas's text proportions on narrow/short panels.
         let scale = 1.0_f32
@@ -2462,22 +2763,25 @@ impl DesktopPanel {
     fn button_center_y(&self, index: usize) -> f32 {
         let (_, height) = self.button_size();
         let top = self.menu_height_rows() * height * 0.5;
-        top - height * match index {
-            DUPLICATE_BUTTON => 1.85,
-            DELETE_BUTTON => 2.95,
-            ROTATION_BUTTON => 4.05,
-            KEYBOARD_BUTTON => 5.15,
-            COLOR_BUTTON => 7.35,
-            EFFECT_BUTTON => match self.section {
-                Some(Section::Picture) => 8.45 + self.section_height(),
-                _ => 8.45,
-            },
-            _ => 9.95 + self.section_height(),
-        }
+        top - height
+            * match index {
+                DUPLICATE_BUTTON => 1.85,
+                DELETE_BUTTON => 2.95,
+                ROTATION_BUTTON => 4.05,
+                KEYBOARD_BUTTON => 5.15,
+                COLOR_BUTTON => 7.35,
+                EFFECT_BUTTON => match self.section {
+                    Some(Section::Picture) => 8.45 + self.section_height(),
+                    _ => 8.45,
+                },
+                _ => 9.95 + self.section_height(),
+            }
     }
 
     fn button_index(&self, u: f32, v: f32) -> Option<usize> {
-        let (_, width, height) = self.menu_geom().unwrap_or((self.pose, self.width, self.height));
+        let (_, width, height) = self
+            .menu_geom()
+            .unwrap_or((self.pose, self.width, self.height));
         let x = (u - 0.5) * width;
         let y = (0.5 - v) * height;
         let (button_width, button_height) = self.button_size();
@@ -2498,7 +2802,9 @@ impl DesktopPanel {
     }
 
     fn curve_hit(&self, u: f32, v: f32) -> Option<RowPart> {
-        let (_, width, height) = self.menu_geom().unwrap_or((self.pose, self.width, self.height));
+        let (_, width, height) = self
+            .menu_geom()
+            .unwrap_or((self.pose, self.width, self.height));
         let x = (u - 0.5) * width;
         let y = (0.5 - v) * height;
         let (button_width, button_height) = self.button_size();
@@ -2537,7 +2843,17 @@ impl DesktopPanel {
         } else {
             [0.011, 0.016, 0.026, 1.0]
         };
-        quads.push(self.quad(pose, 0.0, y, bw * 0.5, bh * 0.5, 0.016, fill, false, [0.0, 1.0]));
+        quads.push(self.quad(
+            pose,
+            0.0,
+            y,
+            bw * 0.5,
+            bh * 0.5,
+            0.016,
+            fill,
+            false,
+            [0.0, 1.0],
+        ));
         let mut label = self.labeled(pose, 0.0, y, bw * 0.5, bh * 0.5, 0.020, CURVE_LABEL);
         if self.menu_look().curve_deg > 0.0 {
             label.color = MENU_ACCENT;
@@ -2558,8 +2874,14 @@ impl DesktopPanel {
             quads.push(self.stroke(pose, x, y, bh * 0.13, bh * 0.016, 0.0, 0.022, MENU_TEXT));
             if part == RowPart::Plus {
                 quads.push(self.stroke(
-                    pose, x, y, bh * 0.13, bh * 0.016,
-                    std::f32::consts::FRAC_PI_2, 0.022, MENU_TEXT,
+                    pose,
+                    x,
+                    y,
+                    bh * 0.13,
+                    bh * 0.016,
+                    std::f32::consts::FRAC_PI_2,
+                    0.022,
+                    MENU_TEXT,
                 ));
             }
         }
@@ -2576,8 +2898,7 @@ impl DesktopPanel {
         label: bool,
         label_span: [f32; 2],
     ) -> MenuQuad {
-        let center =
-            pose.position + pose.orientation * Vec3::new(local_x, local_y, toward_viewer);
+        let center = pose.position + pose.orientation * Vec3::new(local_x, local_y, toward_viewer);
         MenuQuad {
             center,
             right: pose.orientation * Vec3::X * half_width,
@@ -2601,8 +2922,17 @@ impl DesktopPanel {
         toward_viewer: f32,
         color: [f32; 4],
     ) -> MenuQuad {
-        let mut stroke = self.quad(pose, local_x, local_y, half_length, half_thickness,
-            toward_viewer, color, false, [0.0, 1.0]);
+        let mut stroke = self.quad(
+            pose,
+            local_x,
+            local_y,
+            half_length,
+            half_thickness,
+            toward_viewer,
+            color,
+            false,
+            [0.0, 1.0],
+        );
         let rotation = pose.orientation * Quat::from_rotation_z(angle);
         stroke.right = rotation * Vec3::X * half_length;
         stroke.up = rotation * Vec3::Y * half_thickness;
@@ -2719,8 +3049,7 @@ impl DesktopPanel {
 
     fn note_source(&mut self, panel: u64) {
         let source = self.panel_source(panel);
-        self.pending_selects
-            .retain(|select| select.panel != panel);
+        self.pending_selects.retain(|select| select.panel != panel);
         self.pending_selects.push(DesktopSelect { panel, source });
     }
 
@@ -2746,7 +3075,9 @@ impl DesktopPanel {
     }
 
     fn visible_sources(&self) -> &[DesktopSourceInfo] {
-        let start = self.dropdown_scroll.min(self.sources.len().saturating_sub(DROPDOWN_ROWS));
+        let start = self
+            .dropdown_scroll
+            .min(self.sources.len().saturating_sub(DROPDOWN_ROWS));
         &self.sources[start..(start + DROPDOWN_ROWS).min(self.sources.len())]
     }
 
@@ -2759,15 +3090,20 @@ impl DesktopPanel {
         if !self.dropdown_open {
             return None;
         }
-        let (_, width, height) = self.menu_geom().unwrap_or((self.pose, self.width, self.height));
+        let (_, width, height) = self
+            .menu_geom()
+            .unwrap_or((self.pose, self.width, self.height));
         let x = (u - 0.5) * width;
         let y = (0.5 - v) * height;
         let (button_width, button_height) = self.button_size();
-        self.visible_sources().iter().enumerate().find_map(|(row, _)| {
-            let center_y = self.dropdown_row_y(row);
-            (x.abs() <= button_width * 0.5 && (y - center_y).abs() <= button_height * 0.5)
-                .then_some(row)
-        })
+        self.visible_sources()
+            .iter()
+            .enumerate()
+            .find_map(|(row, _)| {
+                let center_y = self.dropdown_row_y(row);
+                (x.abs() <= button_width * 0.5 && (y - center_y).abs() <= button_height * 0.5)
+                    .then_some(row)
+            })
     }
 
     fn choose_source(&mut self, row: usize) {
@@ -2816,14 +3152,17 @@ impl DesktopPanel {
                 .filter(|keys| cast.as_ref().is_none_or(|cast| keys.t < cast.t));
             let mouse_busy = self.click[hand].is_some() || self.scrub[hand].is_some();
             self.keyboard_hands[hand] = !mouse_busy
-                && (near_keys[hand]
-                    || keyboard_hit.is_some()
-                    || self.keyboard.laser_holding(hand));
+                && (near_keys[hand] || keyboard_hit.is_some() || self.keyboard.laser_holding(hand));
             if self.keyboard_hands[hand] {
                 self.bar_rays[hand] = None;
                 let ray_hit = keyboard_hit.filter(|_| !near_keys[hand]);
-                self.keyboard
-                    .laser(hand, ray_hit.map(|hit| (hit.u, hit.v)), down, rising, self.clock);
+                self.keyboard.laser(
+                    hand,
+                    ray_hit.map(|hit| (hit.u, hit.v)),
+                    down,
+                    rising,
+                    self.clock,
+                );
                 let holding = self.keyboard.laser_holding(hand);
                 self.markers[hand] = match (self.keyboard.tips()[hand], aims[hand]) {
                     // A short stick from the tip down to the key it is over.
@@ -2876,9 +3215,9 @@ impl DesktopPanel {
                         });
                     }
                 } else if rising {
-                    let on_menu = cast.as_ref().is_some_and(|cast| {
-                        Some(cast.panel) == self.menu_panel
-                    });
+                    let on_menu = cast
+                        .as_ref()
+                        .is_some_and(|cast| Some(cast.panel) == self.menu_panel);
                     let button = cast
                         .as_ref()
                         .filter(|_| on_menu)
@@ -2939,7 +3278,9 @@ impl DesktopPanel {
                     self.hovered_curve = self.curve_hit(cast.u, cast.v);
                 }
             } else if self.scrub[hand].is_some()
-                || cast.as_ref().is_some_and(|cast| self.is_video_panel(cast.panel))
+                || cast
+                    .as_ref()
+                    .is_some_and(|cast| self.is_video_panel(cast.panel))
             {
                 self.handle_video_pointer(hand, aims[hand], cast.as_ref(), down, rising);
             } else if rising {
@@ -3030,8 +3371,7 @@ impl DesktopPanel {
                         end,
                         hit: point.is_some(),
                         pressed: self.click[hand].is_some() || self.scrub[hand].is_some(),
-                        right: self
-                            .click[hand]
+                        right: self.click[hand]
                             .map(|held| held.right)
                             .unwrap_or(thumb_on_buttons[hand]),
                     })
@@ -3056,15 +3396,17 @@ impl DesktopPanel {
                 self.click_started[hand] = false;
             }
             // A hand on the keyboard leaves the cursor where it is.
-            hits[hand] = aims[hand].filter(|_| !self.keyboard_hands[hand]).and_then(|aim| {
-                self.raycast(aim).and_then(|hit| {
-                    let source = self.panel_source(hit.panel);
-                    (!matches!(source, StreamSourceId::Video(_))).then(|| {
-                        let (x, y) = self.source_point(hit.panel, hit.u, hit.v);
-                        (x, y, source)
+            hits[hand] = aims[hand]
+                .filter(|_| !self.keyboard_hands[hand])
+                .and_then(|aim| {
+                    self.raycast(aim).and_then(|hit| {
+                        let source = self.panel_source(hit.panel);
+                        (!matches!(source, StreamSourceId::Video(_))).then(|| {
+                            let (x, y) = self.source_point(hit.panel, hit.u, hit.v);
+                            (x, y, source)
+                        })
                     })
-                })
-            });
+                });
             let on = hits[hand].is_some();
             if on && !self.was_on[hand] {
                 self.entered_frame[hand] = Some(self.frame);
@@ -3075,12 +3417,9 @@ impl DesktopPanel {
             return None;
         }
         let (x, y, source) = self.tracked_point(hits)?;
-        if self
-            .last_cursor
-            .is_some_and(|(px, py, previous)| {
-                previous == source && (px - x).abs() < 1e-4 && (py - y).abs() < 1e-4
-            })
-        {
+        if self.last_cursor.is_some_and(|(px, py, previous)| {
+            previous == source && (px - x).abs() < 1e-4 && (py - y).abs() < 1e-4
+        }) {
             return None;
         }
         self.last_cursor = Some((x, y, source));
@@ -3109,7 +3448,11 @@ impl DesktopPanel {
         match hits {
             [None, None] => None,
             [Some(hit), None] | [None, Some(hit)] => Some(hit),
-            [Some(left), Some(right)] => Some(if self.prefer_right_hand() { right } else { left }),
+            [Some(left), Some(right)] => Some(if self.prefer_right_hand() {
+                right
+            } else {
+                left
+            }),
         }
     }
 
@@ -3122,7 +3465,11 @@ impl DesktopPanel {
         stick: [Vec2; 2],
         dt: f32,
     ) -> Option<DesktopScroll> {
-        let dt = if dt.is_finite() { dt.clamp(0.0, 0.1) } else { 0.0 };
+        let dt = if dt.is_finite() {
+            dt.clamp(0.0, 0.1)
+        } else {
+            0.0
+        };
         let tilt = stick_past_deadzone(stick[0]).x + stick_past_deadzone(stick[1]).x;
         if self.hovered_curve.is_some() {
             if tilt != 0.0 {
@@ -3152,7 +3499,11 @@ impl DesktopPanel {
             return None;
         }
         if self.dropdown_open {
-            let dt = if dt.is_finite() { dt.clamp(0.0, 0.1) } else { 0.0 };
+            let dt = if dt.is_finite() {
+                dt.clamp(0.0, 0.1)
+            } else {
+                0.0
+            };
             self.dropdown_scroll_accum += (stick[0].y + stick[1].y) * dt * 8.0;
             let steps = self.dropdown_scroll_accum.trunc() as i32;
             self.dropdown_scroll_accum -= steps as f32;
@@ -3168,7 +3519,11 @@ impl DesktopPanel {
             Some(Grab::One { hand, .. }) => Some(hand),
             _ => None,
         };
-        let dt = if dt.is_finite() { dt.clamp(0.0, 0.1) } else { 0.0 };
+        let dt = if dt.is_finite() {
+            dt.clamp(0.0, 0.1)
+        } else {
+            0.0
+        };
         let mut wheel = Vec2::ZERO;
         let mut cursor = None;
         let mut seek_tilt = 0.0f32;
@@ -3204,7 +3559,11 @@ impl DesktopPanel {
             *accum -= steps as f32;
             if steps != 0 {
                 let state = self.player_state(source);
-                let max = if state.duration > 0.0 { state.duration } else { f64::MAX };
+                let max = if state.duration > 0.0 {
+                    state.duration
+                } else {
+                    f64::MAX
+                };
                 let target = (state.position + f64::from(steps) * STICK_SEEK_S).clamp(0.0, max);
                 self.send_player(source, DesktopPlayerCommand::Seek(target));
                 let stored = self.player_state_mut(source);
@@ -3236,9 +3595,9 @@ impl DesktopPanel {
     }
 
     fn point_on_panel(&self, panel: u64, u: f32, v: f32) -> Vec3 {
-        let (pose, width, height) = self
-            .panel_geom(panel)
-            .unwrap_or((self.pose, self.width, self.height));
+        let (pose, width, height) =
+            self.panel_geom(panel)
+                .unwrap_or((self.pose, self.width, self.height));
         let pose = self.surface_pose(panel, pose);
         surface_point(
             pose,
@@ -3252,6 +3611,7 @@ impl DesktopPanel {
 
     /// Picture coordinates where `aim` meets the panel. Origin is the top left. `None` when the
     /// aim line misses the picture.
+    #[cfg(test)]
     fn hit(&self, aim: Pose) -> Option<(f32, f32)> {
         self.raycast(aim).map(|hit| (hit.u, hit.v))
     }
@@ -3287,13 +3647,23 @@ impl DesktopPanel {
     fn raycast_aim(&self, aim: Pose) -> Option<RayHit> {
         let mut best: Option<RayHit> = None;
         let mut consider = |hit: RayHit| {
-            if hit.t > 0.0 && best.as_ref().map(|current| hit.t < current.t).unwrap_or(true) {
+            if hit.t > 0.0
+                && best
+                    .as_ref()
+                    .map(|current| hit.t < current.t)
+                    .unwrap_or(true)
+            {
                 best = Some(hit);
             }
         };
         if !self.emptied
             && let Some(hit) = self.raycast_rect(
-                PANEL_ID, self.pose, self.width, self.height, self.panel_half_angle(PANEL_ID), aim,
+                PANEL_ID,
+                self.pose,
+                self.width,
+                self.height,
+                self.panel_half_angle(PANEL_ID),
+                aim,
             )
         {
             consider(hit);
@@ -3301,7 +3671,12 @@ impl DesktopPanel {
         for (order, copy) in self.copies.iter().enumerate() {
             let pose = drawn_pose(copy.pose, (order + 1) as f32 * SURFACE_BIAS_M);
             if let Some(hit) = self.raycast_rect(
-                copy.id, pose, copy.width, copy.height, self.panel_half_angle(copy.id), aim,
+                copy.id,
+                pose,
+                copy.width,
+                copy.height,
+                self.panel_half_angle(copy.id),
+                aim,
             ) {
                 consider(hit);
             }
@@ -3350,7 +3725,16 @@ impl DesktopPanel {
         let head_on_front = (self.head.position - pose.position).dot(normal) > 0.0;
         if half_angle >= 1e-4 {
             return self.raycast_curve(
-                panel, pose, width, height, half_angle, aim, right, up, normal, direction,
+                panel,
+                pose,
+                width,
+                height,
+                half_angle,
+                aim,
+                right,
+                up,
+                normal,
+                direction,
                 head_on_front,
             );
         }
@@ -3398,7 +3782,11 @@ impl DesktopPanel {
     ) -> Option<RayHit> {
         let rel = aim.position - pose.position;
         let origin = Vec3::new(rel.dot(right), rel.dot(up), rel.dot(normal));
-        let delta = Vec3::new(direction.dot(right), direction.dot(up), direction.dot(normal));
+        let delta = Vec3::new(
+            direction.dot(right),
+            direction.dot(up),
+            direction.dot(normal),
+        );
         let radius = width * 0.5 / half_angle;
         // x^2 + (z - radius)^2 = radius^2.
         let a = delta.x * delta.x + delta.z * delta.z;
@@ -3613,8 +4001,12 @@ impl DesktopPanel {
         self.set_panel_pose(
             id,
             Pose {
-                orientation: current.orientation.slerp(orientation, ease(HELD_ROTATION_RATE)),
-                position: current.position.lerp(target.position, ease(HELD_POSITION_RATE)),
+                orientation: current
+                    .orientation
+                    .slerp(orientation, ease(HELD_ROTATION_RATE)),
+                position: current
+                    .position
+                    .lerp(target.position, ease(HELD_POSITION_RATE)),
             },
         );
     }
@@ -3637,7 +4029,11 @@ impl DesktopPanel {
                 Vec3::NEG_Z
             }
         };
-        let distance = if distance > 1e-4 { distance } else { DISTANCE_M };
+        let distance = if distance > 1e-4 {
+            distance
+        } else {
+            DISTANCE_M
+        };
         let next = (distance * (1.0 + amount)).clamp(MIN_DISTANCE_M, MAX_DISTANCE_M);
         self.head.position + dir * next
     }
@@ -3801,8 +4197,7 @@ fn two_hand_target(
     } else {
         Quat::from_rotation_arc(initial_span / initial_len, span / len)
     };
-    let scale =
-        (len / initial_len).clamp(MIN_WIDTH_M / initial_width, MAX_WIDTH_M / initial_width);
+    let scale = (len / initial_len).clamp(MIN_WIDTH_M / initial_width, MAX_WIDTH_M / initial_width);
     let initial_mid = (initial_left + initial_right) * 0.5;
     let mid = (left + right) * 0.5;
     let pose = Pose {
@@ -3826,7 +4221,9 @@ fn level_facing(back: Vec3, orientation: Quat) -> Quat {
         level_right.normalize()
     } else {
         let flat = orientation * Vec3::X;
-        Vec3::new(flat.x, 0.0, flat.z).try_normalize().unwrap_or(Vec3::X)
+        Vec3::new(flat.x, 0.0, flat.z)
+            .try_normalize()
+            .unwrap_or(Vec3::X)
     };
     let back = right.cross(back.cross(right)).normalize();
     let up = back.cross(right);
@@ -3889,30 +4286,72 @@ mod tests {
     fn grip_stick_pushes_the_panel_and_scales_it() {
         let mut panel = DesktopPanel::new(1.0);
         let head = head_looking_forward();
-        panel.update(head, [None, None], [false, false], [Vec2::ZERO, Vec2::ZERO], 0.01);
+        panel.update(
+            head,
+            [None, None],
+            [false, false],
+            [Vec2::ZERO, Vec2::ZERO],
+            0.01,
+        );
         let hand = panel.pose;
-        panel.update(head, [None, Some(hand)], [false, true], [Vec2::ZERO, Vec2::ZERO], 0.01);
+        panel.update(
+            head,
+            [None, Some(hand)],
+            [false, true],
+            [Vec2::ZERO, Vec2::ZERO],
+            0.01,
+        );
         let start = panel.pose.position;
         let width = panel.width;
         let start_distance = (start - head.position).length();
 
-        panel.update(head, [None, Some(hand)], [false, true], [Vec2::ZERO, Vec2::Y], 1.0);
+        panel.update(
+            head,
+            [None, Some(hand)],
+            [false, true],
+            [Vec2::ZERO, Vec2::Y],
+            1.0,
+        );
         let pushed = panel.pose.position - head.position;
         assert!(pushed.length() > start_distance + 0.4);
         assert!((pushed.normalize() - (start - head.position).normalize()).length() < 1e-3);
         assert!((panel.width - width).abs() < 1e-3);
-        panel.update(head, [None, Some(hand)], [false, true], [Vec2::ZERO, Vec2::ZERO], 0.01);
+        panel.update(
+            head,
+            [None, Some(hand)],
+            [false, true],
+            [Vec2::ZERO, Vec2::ZERO],
+            0.01,
+        );
         assert!((panel.pose.position - (head.position + pushed)).length() < 1e-4);
 
         let far = pushed.length();
-        panel.update(head, [None, Some(hand)], [false, true], [Vec2::ZERO, Vec2::NEG_Y], 1.0);
+        panel.update(
+            head,
+            [None, Some(hand)],
+            [false, true],
+            [Vec2::ZERO, Vec2::NEG_Y],
+            1.0,
+        );
         assert!((panel.pose.position - head.position).length() < far - 0.4);
 
         let before = panel.width;
-        panel.update(head, [None, Some(hand)], [false, true], [Vec2::ZERO, Vec2::X], 1.0);
+        panel.update(
+            head,
+            [None, Some(hand)],
+            [false, true],
+            [Vec2::ZERO, Vec2::X],
+            1.0,
+        );
         assert!(panel.width > before * 1.3);
         let grown = panel.width;
-        panel.update(head, [None, Some(hand)], [false, true], [Vec2::ZERO, Vec2::NEG_X], 1.0);
+        panel.update(
+            head,
+            [None, Some(hand)],
+            [false, true],
+            [Vec2::ZERO, Vec2::NEG_X],
+            1.0,
+        );
         assert!(panel.width < grown * 0.7);
     }
 
@@ -3923,14 +4362,26 @@ mod tests {
         // panel's quaternion must not drift.
         let mut panel = DesktopPanel::new(16.0 / 9.0);
         let head = head_looking_forward();
-        panel.update(head, [None, None], [false, false], [Vec2::ZERO, Vec2::ZERO], 0.01);
+        panel.update(
+            head,
+            [None, None],
+            [false, false],
+            [Vec2::ZERO, Vec2::ZERO],
+            0.01,
+        );
         let hand = Pose {
             orientation: Quat::from_rotation_y(0.3) * (1.0 + 1e-5),
             position: Vec3::new(0.2, 1.2, -0.4),
         };
         for stick in [Vec2::Y, Vec2::X, Vec2::NEG_X, Vec2::NEG_Y] {
             for _ in 0..400 {
-                panel.update(head, [None, Some(hand)], [false, true], [Vec2::ZERO, stick], 1.0 / 72.0);
+                panel.update(
+                    head,
+                    [None, Some(hand)],
+                    [false, true],
+                    [Vec2::ZERO, stick],
+                    1.0 / 72.0,
+                );
             }
         }
         let err = (panel.pose.orientation.length() - 1.0).abs();
@@ -3941,25 +4392,70 @@ mod tests {
     fn pulling_the_panel_inside_the_hand_still_hits_where_it_is_aimed() {
         let mut panel = DesktopPanel::new(1.0);
         let head = head_looking_forward();
-        panel.update(head, [None, None], [false, false], [Vec2::ZERO, Vec2::ZERO], 0.01);
+        panel.update(
+            head,
+            [None, None],
+            [false, false],
+            [Vec2::ZERO, Vec2::ZERO],
+            0.01,
+        );
         let hand = panel.pose;
-        panel.update(head, [None, Some(hand)], [false, true], [Vec2::ZERO, Vec2::ZERO], 0.01);
+        panel.update(
+            head,
+            [None, Some(hand)],
+            [false, true],
+            [Vec2::ZERO, Vec2::ZERO],
+            0.01,
+        );
         let width = panel.width;
         // Far, then huge, then back in close, then small again. The hand stays where the grab started.
         for _ in 0..40 {
-            panel.update(head, [None, Some(hand)], [false, true], [Vec2::ZERO, Vec2::Y], 0.1);
+            panel.update(
+                head,
+                [None, Some(hand)],
+                [false, true],
+                [Vec2::ZERO, Vec2::Y],
+                0.1,
+            );
         }
         for _ in 0..40 {
-            panel.update(head, [None, Some(hand)], [false, true], [Vec2::ZERO, Vec2::X], 0.1);
+            panel.update(
+                head,
+                [None, Some(hand)],
+                [false, true],
+                [Vec2::ZERO, Vec2::X],
+                0.1,
+            );
         }
         for _ in 0..80 {
-            panel.update(head, [None, Some(hand)], [false, true], [Vec2::ZERO, Vec2::NEG_Y], 0.1);
+            panel.update(
+                head,
+                [None, Some(hand)],
+                [false, true],
+                [Vec2::ZERO, Vec2::NEG_Y],
+                0.1,
+            );
         }
         for _ in 0..80 {
-            panel.update(head, [None, Some(hand)], [false, true], [Vec2::ZERO, Vec2::NEG_X], 0.1);
+            panel.update(
+                head,
+                [None, Some(hand)],
+                [false, true],
+                [Vec2::ZERO, Vec2::NEG_X],
+                0.1,
+            );
         }
-        panel.update(head, [None, None], [false, false], [Vec2::ZERO, Vec2::ZERO], 0.01);
-        assert!((panel.pose.position - head.position).length() < (hand.position - head.position).length() - 0.2);
+        panel.update(
+            head,
+            [None, None],
+            [false, false],
+            [Vec2::ZERO, Vec2::ZERO],
+            0.01,
+        );
+        assert!(
+            (panel.pose.position - head.position).length()
+                < (hand.position - head.position).length() - 0.2
+        );
         assert!((panel.width - width).abs() < width);
 
         let aim = aim_through(hand.position, panel.pose.position);
@@ -4037,7 +4533,11 @@ mod tests {
         let aim = aim_through(panel.head.position, drawn);
         panel.poll_pointer([None, Some(aim)], [false, false], [false, false]);
         let ray = panel.aim_markers()[1].unwrap();
-        assert!((ray.end - drawn).length() < 1e-3, "{}", (ray.end - drawn).length());
+        assert!(
+            (ray.end - drawn).length() < 1e-3,
+            "{}",
+            (ray.end - drawn).length()
+        );
         let cursor = panel.poll_cursor([None, Some(aim)]).unwrap();
         assert!((cursor.x - 0.5).abs() < 1e-3 && (cursor.y - 0.5).abs() < 1e-3);
     }
@@ -4058,7 +4558,10 @@ mod tests {
         let start = gap(&panel);
         panel.update(head, [None, Some(moved)], [false, true], idle, 1.0 / 72.0);
         let after_frame = gap(&panel);
-        assert!(after_frame > 0.5 * start && after_frame < 0.9 * start, "{after_frame}");
+        assert!(
+            after_frame > 0.5 * start && after_frame < 0.9 * start,
+            "{after_frame}"
+        );
         for _ in 0..72 {
             panel.update(head, [None, Some(moved)], [false, true], idle, 1.0 / 72.0);
         }
@@ -4069,7 +4572,13 @@ mod tests {
     fn two_hands_scale_with_their_distance() {
         let mut panel = DesktopPanel::new(1.0);
         let head = head_looking_forward();
-        panel.update(head, [None, None], [false, false], [Vec2::ZERO, Vec2::ZERO], 0.01);
+        panel.update(
+            head,
+            [None, None],
+            [false, false],
+            [Vec2::ZERO, Vec2::ZERO],
+            0.01,
+        );
         let center = panel.pose.position;
         let width = panel.width;
         let left = Pose {
@@ -4117,10 +4626,7 @@ mod tests {
     fn aim_at_the_center_is_the_middle_of_the_picture() {
         let panel = DesktopPanel::new(16.0 / 9.0);
         let hit = panel
-            .hit(aim_through(
-                Vec3::new(0.0, 1.6, 0.0),
-                panel.pose.position,
-            ))
+            .hit(aim_through(Vec3::new(0.0, 1.6, 0.0), panel.pose.position))
             .unwrap();
         assert!((hit.0 - 0.5).abs() < 1e-3, "{}", hit.0);
         assert!((hit.1 - 0.5).abs() < 1e-3, "{}", hit.1);
@@ -4176,7 +4682,11 @@ mod tests {
     fn aim_past_the_edge_does_not_hit() {
         let panel = DesktopPanel::new(1.0);
         let beside = panel.pose.position + Vec3::new(panel.width, 0.0, 0.0);
-        assert!(panel.hit(aim_through(Vec3::new(0.0, 1.6, 0.0), beside)).is_none());
+        assert!(
+            panel
+                .hit(aim_through(Vec3::new(0.0, 1.6, 0.0), beside))
+                .is_none()
+        );
     }
 
     #[test]
@@ -4187,7 +4697,11 @@ mod tests {
         let press = panel.poll_pointer(aims, [false, true], [false, false]);
         assert_eq!(press.len(), 1);
         assert!(!press[0].right_button && press[0].pressed);
-        assert!(panel.poll_pointer(aims, [false, true], [false, true]).is_empty());
+        assert!(
+            panel
+                .poll_pointer(aims, [false, true], [false, true])
+                .is_empty()
+        );
         let release = panel.poll_pointer(aims, [false, false], [false, true]);
         assert_eq!(release.len(), 1);
         assert!(!release[0].right_button && !release[0].pressed);
@@ -4229,11 +4743,7 @@ mod tests {
             .poll_scroll([Some(center), None], [Vec2::Y, Vec2::ZERO], 0.05)
             .unwrap();
         let both = panel
-            .poll_scroll(
-                [Some(center), Some(corner_aim)],
-                [Vec2::Y, Vec2::X],
-                0.05,
-            )
+            .poll_scroll([Some(center), Some(corner_aim)], [Vec2::Y, Vec2::X], 0.05)
             .unwrap();
         assert!((both.wheel_y - one.wheel_y).abs() < 1e-2);
         assert!((both.wheel_x - one.wheel_y).abs() < 1e-2);
@@ -4256,12 +4766,24 @@ mod tests {
     fn the_hand_resizing_the_panel_does_not_also_scroll() {
         let mut panel = DesktopPanel::new(1.0);
         let head = head_looking_forward();
-        panel.update(head, [None, None], [false, false], [Vec2::ZERO, Vec2::ZERO], 0.01);
+        panel.update(
+            head,
+            [None, None],
+            [false, false],
+            [Vec2::ZERO, Vec2::ZERO],
+            0.01,
+        );
         let hand = Pose {
             position: panel.pose.position + Vec3::new(0.0, 0.0, 0.2),
             ..Pose::IDENTITY
         };
-        panel.update(head, [None, Some(hand)], [false, true], [Vec2::ZERO, Vec2::Y], 0.01);
+        panel.update(
+            head,
+            [None, Some(hand)],
+            [false, true],
+            [Vec2::ZERO, Vec2::Y],
+            0.01,
+        );
         let aim = aim_through(Vec3::new(0.0, 1.6, 0.0), panel.pose.position);
         assert!(
             panel
@@ -4336,7 +4858,8 @@ mod tests {
 
     fn split_aims(panel: &DesktopPanel) -> (Pose, Pose) {
         let left = aim_through(Vec3::new(0.0, 1.6, 0.0), panel.pose.position);
-        let right_point = panel.pose.position + panel.pose.orientation * Vec3::X * panel.width * 0.25;
+        let right_point =
+            panel.pose.position + panel.pose.orientation * Vec3::X * panel.width * 0.25;
         let right = aim_through(Vec3::new(0.0, 1.6, 0.0), right_point);
         (left, right)
     }
@@ -4368,7 +4891,13 @@ mod tests {
             orientation: Quat::from_rotation_y(std::f32::consts::PI),
             ..panel.head
         };
-        panel.update(away, [None, None], [false, false], [Vec2::ZERO, Vec2::ZERO], 0.01);
+        panel.update(
+            away,
+            [None, None],
+            [false, false],
+            [Vec2::ZERO, Vec2::ZERO],
+            0.01,
+        );
         panel.toggle_menu();
         assert!(!panel.menu_open());
     }
@@ -4380,7 +4909,13 @@ mod tests {
             orientation: Quat::from_rotation_y(std::f32::consts::PI),
             ..panel.head
         };
-        panel.update(away, [None, None], [false, false], [Vec2::ZERO, Vec2::ZERO], 0.01);
+        panel.update(
+            away,
+            [None, None],
+            [false, false],
+            [Vec2::ZERO, Vec2::ZERO],
+            0.01,
+        );
         panel.toggle_menu();
         assert!(!panel.menu_open());
 
@@ -4393,7 +4928,13 @@ mod tests {
         );
         panel.toggle_menu();
         assert!(panel.menu_open());
-        panel.update(away, [None, None], [false, false], [Vec2::ZERO, Vec2::ZERO], 0.01);
+        panel.update(
+            away,
+            [None, None],
+            [false, false],
+            [Vec2::ZERO, Vec2::ZERO],
+            0.01,
+        );
         panel.toggle_menu();
         assert!(!panel.menu_open());
     }
@@ -4468,7 +5009,10 @@ mod tests {
         let offset = copy.pose.position - panel.pose.position;
         let forward = offset.dot(normal);
         assert!(forward > 0.02 && forward < 0.1, "{forward}");
-        assert!((offset - normal * forward).length() < 1e-4, "stays centered on the original");
+        assert!(
+            (offset - normal * forward).length() < 1e-4,
+            "stays centered on the original"
+        );
         assert!(copy.pose.orientation.angle_between(panel.pose.orientation) < 1e-4);
         assert!((copy.width - panel.width * DUPLICATE_SCALE).abs() < 1e-4);
         assert!((copy.width / copy.height - panel.width / panel.height).abs() < 1e-4);
@@ -4478,7 +5022,10 @@ mod tests {
         let center = aim_through(head, panel.pose.position);
         assert_eq!(panel.raycast(center).unwrap().panel, copy.id);
         let rim = panel.pose.position + panel.pose.orientation * Vec3::X * panel.width * 0.48;
-        assert_eq!(panel.raycast(aim_through(head, rim)).unwrap().panel, PANEL_ID);
+        assert_eq!(
+            panel.raycast(aim_through(head, rim)).unwrap().panel,
+            PANEL_ID
+        );
     }
 
     /// A 1 m wide panel 2 m from the origin, `yaw_deg` to the left of straight ahead, facing it.
@@ -4537,7 +5084,11 @@ mod tests {
         let needs = panel.source_needs();
         assert_eq!(needs.len(), 1);
         assert_eq!(needs[0].source, StreamSourceId::Monitor(0));
-        assert!((needs[0].span - facing).abs() < 1e-4, "{} {facing}", needs[0].span);
+        assert!(
+            (needs[0].span - facing).abs() < 1e-4,
+            "{} {facing}",
+            needs[0].span
+        );
 
         // Turned 60° away, the same panel spans much less.
         let turned = Pose {
@@ -4559,7 +5110,11 @@ mod tests {
         panel.set_gaze(Some(panel.head));
         let need = panel.source_needs()[0];
         let radius = FOVEA_DEG.to_radians() / need.span;
-        assert!((need.fovea.unwrap() - radius).abs() < 1e-6, "{:?} {radius}", need.fovea);
+        assert!(
+            (need.fovea.unwrap() - radius).abs() < 1e-6,
+            "{:?} {radius}",
+            need.fovea
+        );
         assert!(need.density > 0.9, "{}", need.density);
 
         // Eyes far to the side: the panel needs less, by its nearest point's angle.
@@ -4577,8 +5132,14 @@ mod tests {
     fn a_panel_away_from_the_eyes_needs_less_but_never_less_than_the_floor() {
         assert_eq!(peripheral_density(0.0), 1.0);
         assert!((peripheral_density(15f32.to_radians()) - 1.0 / 1.5).abs() < 1e-6);
-        assert_eq!(peripheral_density(30f32.to_radians()), PERIPHERAL_MIN_DENSITY);
-        assert_eq!(peripheral_density(180f32.to_radians()), PERIPHERAL_MIN_DENSITY);
+        assert_eq!(
+            peripheral_density(30f32.to_radians()),
+            PERIPHERAL_MIN_DENSITY
+        );
+        assert_eq!(
+            peripheral_density(180f32.to_radians()),
+            PERIPHERAL_MIN_DENSITY
+        );
     }
 
     /// Grab where the panel is, then turn the hand by `turn` and move it by `shift`, and wait
@@ -4621,7 +5182,10 @@ mod tests {
         grab_and_move(&mut panel, turn, Vec3::new(0.6, 0.5, 0.0));
         let toward_head = (panel.head.position - panel.pose.position).normalize();
         let facing = panel.pose.orientation * Vec3::Z;
-        assert!((facing - toward_head).length() < 1e-3, "{facing} vs {toward_head}");
+        assert!(
+            (facing - toward_head).length() < 1e-3,
+            "{facing} vs {toward_head}"
+        );
         assert!((panel.pose.orientation * Vec3::X).y.abs() < 1e-4);
 
         panel.pose = start;
@@ -4647,7 +5211,8 @@ mod tests {
 
     #[test]
     fn a_panel_facing_straight_up_keeps_its_heading_when_leveled() {
-        let facing_up = Quat::from_rotation_y(0.7) * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+        let facing_up =
+            Quat::from_rotation_y(0.7) * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
         let leveled = without_roll(facing_up);
         assert!(leveled.angle_between(facing_up) < 1e-3);
         assert!(((leveled * Vec3::X).y).abs() < 1e-4);
@@ -4658,12 +5223,14 @@ mod tests {
         for width in [MIN_WIDTH_M, 1.28, MAX_WIDTH_M] {
             for aspect in [0.25, 16.0 / 9.0, 4.0] {
                 let mut panel = placed_panel();
-                panel.sources = (0..14).map(|id| DesktopSourceInfo {
-                    id: StreamSourceId::Monitor(id),
-                    name: format!("Display {id}"),
-                    width: 1920,
-                    height: 1080,
-                }).collect();
+                panel.sources = (0..14)
+                    .map(|id| DesktopSourceInfo {
+                        id: StreamSourceId::Monitor(id),
+                        name: format!("Display {id}"),
+                        width: 1920,
+                        height: 1080,
+                    })
+                    .collect();
                 panel.width = width;
                 panel.height = width / aspect;
                 panel.menu_panel = Some(PANEL_ID);
@@ -4673,26 +5240,43 @@ mod tests {
                 for row in 0..DROPDOWN_ROWS {
                     let y = panel.dropdown_row_y(row);
                     assert!(y.abs() + bh * 0.5 < panel.height * 0.5);
-                    let aim = aim_through(panel.head.position,
-                        panel.pose.position + panel.pose.orientation * Vec3::Y * y);
-                    assert!(panel.poll_pointer([Some(aim), None],
-                        [false, false], [false, false]).is_empty());
+                    let aim = aim_through(
+                        panel.head.position,
+                        panel.pose.position + panel.pose.orientation * Vec3::Y * y,
+                    );
+                    assert!(
+                        panel
+                            .poll_pointer([Some(aim), None], [false, false], [false, false])
+                            .is_empty()
+                    );
                     assert_eq!(panel.hovered_source, Some(row));
                     assert_eq!(panel.hovered_button, None);
                 }
                 for _ in 0..20 {
-                    assert!(panel.poll_scroll([None, None],
-                        [Vec2::NEG_Y, Vec2::ZERO], 0.1).is_none());
+                    assert!(
+                        panel
+                            .poll_scroll([None, None], [Vec2::NEG_Y, Vec2::ZERO], 0.1)
+                            .is_none()
+                    );
                 }
                 let last = panel.dropdown_row_y(DROPDOWN_ROWS - 1);
-                let aim = aim_through(panel.head.position,
-                    panel.pose.position + panel.pose.orientation * Vec3::Y * last);
-                assert!(panel.poll_pointer([Some(aim), None],
-                    [true, false], [false, false]).is_empty());
+                let aim = aim_through(
+                    panel.head.position,
+                    panel.pose.position + panel.pose.orientation * Vec3::Y * last,
+                );
+                assert!(
+                    panel
+                        .poll_pointer([Some(aim), None], [true, false], [false, false])
+                        .is_empty()
+                );
                 assert_eq!(panel.source, StreamSourceId::Monitor(13));
                 assert!(!panel.dropdown_open);
-                assert!(panel.take_selections().iter()
-                    .any(|selection| selection.source == StreamSourceId::Monitor(13)));
+                assert!(
+                    panel
+                        .take_selections()
+                        .iter()
+                        .any(|selection| selection.source == StreamSourceId::Monitor(13))
+                );
             }
         }
     }
@@ -4726,8 +5310,8 @@ mod tests {
         panel.toggle_menu();
         assert_eq!(panel.menu_panel, Some(panel.copies[0].id));
         let dim = &panel.menu_quads()[0];
-        let expected = panel.copies[0].pose.position
-            + panel.copies[0].pose.orientation * Vec3::Z * 0.008;
+        let expected =
+            panel.copies[0].pose.position + panel.copies[0].pose.orientation * Vec3::Z * 0.008;
         assert!((dim.center - expected).length() < 1e-3);
         assert!(!dim.label);
     }
@@ -4775,12 +5359,15 @@ mod tests {
         panel.poll_pointer([Some(row_aim), None], [true, false], [false, false]);
         assert!(!panel.dropdown_open);
         assert_eq!(panel.source, StreamSourceId::Window(4));
-        assert!((panel.width / panel.height - 0.5).abs() < 1e-2, "{}", panel.height);
         assert!(
-            panel
-                .take_selections()
-                .iter()
-                .any(|select| select.panel == PANEL_ID && select.source == StreamSourceId::Window(4))
+            (panel.width / panel.height - 0.5).abs() < 1e-2,
+            "{}",
+            panel.height
+        );
+        assert!(
+            panel.take_selections().iter().any(
+                |select| select.panel == PANEL_ID && select.source == StreamSourceId::Window(4)
+            )
         );
     }
 
@@ -4820,10 +5407,14 @@ mod tests {
     fn click_menu_at(panel: &mut DesktopPanel, x: f32, y: f32) {
         let aim = menu_aim(panel, x, y);
         assert!(
-            panel.poll_pointer([Some(aim), None], [true, false], [false, false]).is_empty()
+            panel
+                .poll_pointer([Some(aim), None], [true, false], [false, false])
+                .is_empty()
         );
         assert!(
-            panel.poll_pointer([Some(aim), None], [false, false], [false, false]).is_empty()
+            panel
+                .poll_pointer([Some(aim), None], [false, false], [false, false])
+                .is_empty()
         );
     }
 
@@ -4897,7 +5488,10 @@ mod tests {
         press_key(&mut panel, FRAME_RATE_ROW, RowPart::Minus);
         press_key(&mut panel, FRAME_RATE_ROW, RowPart::Minus);
         assert_eq!(panel.panel_look(PANEL_ID).frame_limit, Some(45));
-        assert_eq!(panel.menu_labels()[ROW_LABEL_START + FRAME_RATE_ROW], "Frame rate  45 fps");
+        assert_eq!(
+            panel.menu_labels()[ROW_LABEL_START + FRAME_RATE_ROW],
+            "Frame rate  45 fps"
+        );
         // The copy still takes every frame, so the source does too.
         assert_eq!(max_fps(&panel), None);
 
@@ -4914,7 +5508,10 @@ mod tests {
             press_key(&mut panel, FRAME_RATE_ROW, RowPart::Plus);
         }
         assert_eq!(panel.panel_look(copy).frame_limit, None);
-        assert_eq!(panel.menu_labels()[ROW_LABEL_START + FRAME_RATE_ROW], "Frame rate  Full");
+        assert_eq!(
+            panel.menu_labels()[ROW_LABEL_START + FRAME_RATE_ROW],
+            "Frame rate  Full"
+        );
         assert_eq!(max_fps(&panel), None);
 
         // Reset lifts the limit with the color.
@@ -4979,8 +5576,11 @@ mod tests {
 
         // A resting stick drifts a little. That must not creep the value.
         for _ in 0..50 {
-            assert!(panel.poll_scroll([Some(aim), None], [Vec2::new(0.1, 0.0), Vec2::ZERO], 0.1)
-                .is_none());
+            assert!(
+                panel
+                    .poll_scroll([Some(aim), None], [Vec2::new(0.1, 0.0), Vec2::ZERO], 0.1)
+                    .is_none()
+            );
         }
         assert_eq!(panel.panel_look(PANEL_ID).color.saturation, 1.0);
 
@@ -5029,11 +5629,18 @@ mod tests {
         let y = panel.button_center_y(SOURCE_BUTTON);
         click_menu_y(panel, y);
         assert!(panel.dropdown_open);
-        let row = panel.visible_sources().iter().position(|info| info.id == source).unwrap();
+        let row = panel
+            .visible_sources()
+            .iter()
+            .position(|info| info.id == source)
+            .unwrap();
         let y = panel.dropdown_row_y(row);
         click_menu_y(panel, y);
         assert!(!panel.dropdown_open);
-        assert_eq!(panel.take_selections(), vec![DesktopSelect { panel: id, source }]);
+        assert_eq!(
+            panel.take_selections(),
+            vec![DesktopSelect { panel: id, source }]
+        );
     }
 
     fn delete_from_menu(panel: &mut DesktopPanel, id: u64) {
@@ -5095,14 +5702,20 @@ mod tests {
         delete_from_menu(&mut panel, PANEL_ID);
         assert!(panel.copies.is_empty());
         let (kept, kept_width, kept_height) = panel.panel_geom(PANEL_ID).unwrap();
-        assert_eq!((kept.position, kept.orientation), (pose.position, pose.orientation));
+        assert_eq!(
+            (kept.position, kept.orientation),
+            (pose.position, pose.orientation)
+        );
         assert_eq!((kept_width, kept_height), (width, height));
         assert_eq!(panel.source, window);
         // The PC drops the copy's id and moves its source to the first picture's.
         assert_eq!(panel.take_closed_panels(), vec![copy]);
         assert_eq!(
             panel.take_selections(),
-            vec![DesktopSelect { panel: PANEL_ID, source: window }]
+            vec![DesktopSelect {
+                panel: PANEL_ID,
+                source: window
+            }]
         );
     }
 
@@ -5137,7 +5750,10 @@ mod tests {
         assert!(!panel.menu_open());
         assert_eq!(
             panel.take_selections(),
-            vec![DesktopSelect { panel: PANEL_ID, source: StreamSourceId::Monitor(0) }]
+            vec![DesktopSelect {
+                panel: PANEL_ID,
+                source: StreamSourceId::Monitor(0)
+            }]
         );
         panel.update(
             head_looking_forward(),
@@ -5162,7 +5778,12 @@ mod tests {
         let regions = unique
             .iter()
             .enumerate()
-            .map(|(index, &id)| (id, [index as f32 * cell, 0.0, (index + 1) as f32 * cell, 1.0]))
+            .map(|(index, &id)| {
+                (
+                    id,
+                    [index as f32 * cell, 0.0, (index + 1) as f32 * cell, 1.0],
+                )
+            })
             .collect::<Vec<_>>();
         panel.set_streams(DesktopStreams {
             sources: panel.sources.clone(),
@@ -5288,7 +5909,13 @@ mod tests {
         duplicate(&mut panel);
         panel.poll_pointer([None, None], [false, false], [false, false]);
         let copy = panel.copies[0].id;
-        assert_eq!(panel.take_selections(), vec![DesktopSelect { panel: copy, source: window }]);
+        assert_eq!(
+            panel.take_selections(),
+            vec![DesktopSelect {
+                panel: copy,
+                source: window
+            }]
+        );
         assert_eq!(panel.source, window);
         assert_eq!(panel.copies[0].source, window);
         assert_picture_sources(&mut panel, &[(window, 0.8), (window, 0.8)]);
@@ -5304,7 +5931,13 @@ mod tests {
         duplicate(&mut panel);
         panel.poll_pointer([None, None], [false, false], [false, false]);
         let copy = panel.copies[0].id;
-        assert_eq!(panel.take_selections(), vec![DesktopSelect { panel: copy, source: desktop }]);
+        assert_eq!(
+            panel.take_selections(),
+            vec![DesktopSelect {
+                panel: copy,
+                source: desktop
+            }]
+        );
         assert_picture_sources(&mut panel, &[(desktop, 16.0 / 9.0), (desktop, 16.0 / 9.0)]);
 
         select_from_menu(&mut panel, copy, window);
@@ -5368,9 +6001,7 @@ mod tests {
             1.0,
         );
         assert!((panel.pose.position - primary).length() < 1e-4);
-        assert!(
-            (panel.copies[0].pose.position - (copy.position + Vec3::X * 0.25)).length() < 1e-3
-        );
+        assert!((panel.copies[0].pose.position - (copy.position + Vec3::X * 0.25)).length() < 1e-3);
     }
 
     #[test]
@@ -5428,12 +6059,24 @@ mod tests {
 
         // The 3D row steps through every mode, Flat first.
         open_section_on(&mut panel, PANEL_ID, Section::Picture);
-        assert_eq!(panel.menu_labels()[ROW_LABEL_START + STEREO_ROW], "3D  Flat");
+        assert_eq!(
+            panel.menu_labels()[ROW_LABEL_START + STEREO_ROW],
+            "3D  Flat"
+        );
         press_key(&mut panel, STEREO_ROW, RowPart::Plus);
-        assert_eq!(panel.panel_look(PANEL_ID).stereo, StereoMode::HalfSideBySide);
+        assert_eq!(
+            panel.panel_look(PANEL_ID).stereo,
+            StereoMode::HalfSideBySide
+        );
         press_key(&mut panel, STEREO_ROW, RowPart::Plus);
-        assert_eq!(panel.panel_look(PANEL_ID).stereo, StereoMode::FullSideBySide);
-        assert_eq!(panel.menu_labels()[ROW_LABEL_START + STEREO_ROW], "3D  Side by side");
+        assert_eq!(
+            panel.panel_look(PANEL_ID).stereo,
+            StereoMode::FullSideBySide
+        );
+        assert_eq!(
+            panel.menu_labels()[ROW_LABEL_START + STEREO_ROW],
+            "3D  Side by side"
+        );
 
         // Full side by side: each eye half the region, a 1920x1080 view, pointer in the left.
         assert!((panel.width / panel.height - 3840.0 / 1080.0 / 2.0).abs() < 1e-3);
@@ -5443,8 +6086,18 @@ mod tests {
         let need = panel.source_needs()[0];
         assert_eq!(need.views, [2, 1]);
         // The panel is narrower but its long edge carries only half the source's width.
-        let span = long_edge_span(panel.head.position, panel.pose, panel.width, panel.height, 0.0);
-        assert!((need.span - span * 2.0).abs() < 1e-4, "{} {span}", need.span);
+        let span = long_edge_span(
+            panel.head.position,
+            panel.pose,
+            panel.width,
+            panel.height,
+            0.0,
+        );
+        assert!(
+            (need.span - span * 2.0).abs() < 1e-4,
+            "{} {span}",
+            need.span
+        );
         assert!(need.span > flat_span * 0.9);
 
         // Half top and bottom: the source's aspect, each eye half the region's height.
@@ -5457,7 +6110,11 @@ mod tests {
         let need = panel.source_needs()[0];
         assert_eq!(need.views, [1, 2]);
         // A landscape panel's long edge still carries the whole width.
-        assert!((need.span - flat_span).abs() < 1e-4, "{} {flat_span}", need.span);
+        assert!(
+            (need.span - flat_span).abs() < 1e-4,
+            "{} {flat_span}",
+            need.span
+        );
 
         // Full top and bottom doubles the aspect; the row stops at the last mode.
         press_key(&mut panel, STEREO_ROW, RowPart::Plus);
@@ -5477,9 +6134,18 @@ mod tests {
     #[test]
     fn a_3d_long_side_scale_compares_one_view_to_the_source() {
         // A portrait panel of a top-and-bottom 1080x3840 source: its long edge carries half.
-        assert_eq!(StereoMode::FullTopBottom.long_side_scale(1080.0, 3840.0, false), 2.0);
-        assert_eq!(StereoMode::FullSideBySide.long_side_scale(3840.0, 1080.0, true), 2.0);
-        assert_eq!(StereoMode::HalfTopBottom.long_side_scale(3840.0, 1080.0, true), 1.0);
+        assert_eq!(
+            StereoMode::FullTopBottom.long_side_scale(1080.0, 3840.0, false),
+            2.0
+        );
+        assert_eq!(
+            StereoMode::FullSideBySide.long_side_scale(3840.0, 1080.0, true),
+            2.0
+        );
+        assert_eq!(
+            StereoMode::HalfTopBottom.long_side_scale(3840.0, 1080.0, true),
+            1.0
+        );
         assert_eq!(StereoMode::Flat.long_side_scale(3840.0, 1080.0, true), 1.0);
     }
 
@@ -5564,7 +6230,11 @@ mod tests {
         }
         let pose = panel.keyboard.pose();
         let expected = (moved * (hand.inverse() * start)).position;
-        assert!(pose.position.distance(expected) < 0.05, "{:?}", pose.position);
+        assert!(
+            pose.position.distance(expected) < 0.05,
+            "{:?}",
+            pose.position
+        );
         let facing = desktop_keyboard::facing(head.position, pose.position);
         assert!(pose.orientation.angle_between(facing) < 1e-3);
         assert_eq!(panel.pose.position, panel_pose.position);
@@ -5643,7 +6313,13 @@ mod tests {
         });
         // Waits for placement and the catalog.
         assert!(panel.copies.is_empty());
-        panel.update(Pose::IDENTITY, [None, None], [false, false], [Vec2::ZERO; 2], 0.01);
+        panel.update(
+            Pose::IDENTITY,
+            [None, None],
+            [false, false],
+            [Vec2::ZERO; 2],
+            0.01,
+        );
         panel.set_streams(DesktopStreams {
             sources: vec![
                 DesktopSourceInfo {

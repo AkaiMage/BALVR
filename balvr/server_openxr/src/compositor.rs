@@ -1,8 +1,9 @@
 use crate::{
-    encoder_ffi::{self, HEAD_POSE, LOCAL_VIEW_PARAMS},
+    compositor_encoder::{self, HEAD_POSE},
+    encoder_ffi::{self, LOCAL_VIEW_PARAMS},
     session_link, settings_bridge,
 };
-use balvr_common::{Pose, error, info};
+use balvr_common::{Pose, error, info, openxr_session};
 use balvr_filesystem as afs;
 use balvr_xr_runtime::protocol::{
     self, CONTROLLERS, CONTROLLERS_RESULT, HAPTICS, HAPTICS_ACK, HELLO, HELLO_ACK, HelloAck,
@@ -76,7 +77,7 @@ fn hand_headset_to_steamvr() {
     if HAND_BACK.swap(true, Ordering::Relaxed) {
         return;
     }
-    session_link::set_active(false);
+    set_session_active(false);
     eprintln!("BALVR OpenXR: game left, SteamVR is the headset session again");
     std::process::exit(0);
 }
@@ -112,14 +113,13 @@ static HANDS: LazyLock<Mutex<Hands>> = LazyLock::new(|| {
 });
 
 pub fn run() {
-    // Held for the life of this process so a game cannot start a second compositor.
+    // Never closed, so it is held for the life of this process and a game cannot start a second
+    // compositor.
     unsafe {
         let name: Vec<u16> = "Local\\BALVROpenXRCompositorAlive\0"
             .encode_utf16()
             .collect();
-        if let Ok(handle) = CreateMutexW(None, true, PCWSTR(name.as_ptr())) {
-            std::mem::forget(handle);
-        }
+        let _ = CreateMutexW(None, true, PCWSTR(name.as_ptr()));
     }
     let exe = std::env::current_exe().unwrap_or_default();
     let layout = afs::filesystem_layout_from_dashboard_exe(&exe)
@@ -135,9 +135,9 @@ pub fn run() {
         &layout.openvr_driver_root_dir.to_string_lossy(),
     );
 
-    let initial = settings_bridge::make_settings(None);
-    let (eye_w, eye_h, refresh_hz) = settings_bridge::eye_size(&initial);
-    let luid = encoder_ffi::prepare_device(&initial).unwrap_or(0);
+    let initial = compositor_encoder::make_settings(None);
+    let (eye_w, eye_h, refresh_hz) = compositor_encoder::eye_size(&initial);
+    let luid = compositor_encoder::prepare_device(&initial).unwrap_or(0);
     let state = Arc::new(Mutex::new(SharedState {
         luid,
         refresh_hz,
@@ -186,7 +186,7 @@ fn begin_openxr_session(state: &Mutex<SharedState>) {
     if let Some(snapshot) = session_link::snapshot() {
         apply_snapshot(state, &snapshot);
     }
-    session_link::set_active(true);
+    set_session_active(true);
     encoder_ffi::request_idr();
     eprintln!("BALVR OpenXR: session begun on the driver headset connection");
 }
@@ -236,7 +236,7 @@ fn ensure_encoder(
     if let Some(previous) = *started {
         error!("OpenXR encoder restarting for new stream parameters: {previous:?} -> {key:?}");
     }
-    let mut settings = settings_bridge::make_settings(None);
+    let mut settings = compositor_encoder::make_settings(None);
     settings.m_renderWidth = snapshot.eye_w * 2;
     settings.m_renderHeight = snapshot.eye_h;
     let emulated_w = if snapshot.emulated_w > 0 {
@@ -272,8 +272,8 @@ fn ensure_encoder(
     }
     let _encoder = ENCODER.lock().unwrap_or_else(|error| error.into_inner());
     *started = None;
-    encoder_ffi::stop_encoder();
-    if let Some(luid) = encoder_ffi::start_encoder(&settings) {
+    compositor_encoder::stop_encoder();
+    if let Some(luid) = compositor_encoder::start_encoder(&settings) {
         *started = Some(key);
         if let Ok(mut shared) = state.lock() {
             shared.luid = luid;
@@ -305,7 +305,7 @@ fn apply_snapshot(
     *LOCAL_VIEW_PARAMS.write() = snapshot.views;
     *TRACKING_STAMP.lock() = Some((stamp, snapshot.head));
     if let Some(centers) = snapshot.foveation_centers {
-        encoder_ffi::remember_eye_tracked_centers(snapshot.stamp_ns, centers);
+        compositor_encoder::remember_eye_tracked_centers(snapshot.stamp_ns, centers);
     }
     if let Ok(mut queue) = POSE_QUEUE.lock() {
         queue.push_back((stamp, snapshot.head));
@@ -460,11 +460,11 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
                         .unwrap_or((requested, pose_from_msg(submit.pose)))
                 });
                 let timestamp_ns = u64::try_from(timestamp.as_nanos()).unwrap_or(0);
-                encoder_ffi::remember_pose(timestamp_ns, pose);
-                let head = encoder_ffi::pose_from_glam(pose);
+                compositor_encoder::remember_pose(timestamp_ns, pose);
+                let head = compositor_encoder::pose_from_glam(pose);
                 let _encoder = ENCODER.lock().unwrap_or_else(|error| error.into_inner());
                 let ok = unsafe {
-                    encoder_ffi::balvr_openxr_encoder_submit(
+                    compositor_encoder::balvr_openxr_encoder_submit(
                         submit.left_handle,
                         submit.right_handle,
                         submit.left_slice,
@@ -514,7 +514,7 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
             }
             HAPTICS => {
                 let haptic = protocol::decode_haptics(&payload)?;
-                session_link::send_haptics(
+                send_haptics(
                     haptic.hand,
                     haptic.duration_ns.max(0) as u64,
                     haptic.frequency,
@@ -558,4 +558,17 @@ fn pose_from_msg(pose: PoseMsg) -> Pose {
         position: balvr_common::glam::Vec3::new(pose.px, pose.py, pose.pz),
         orientation: balvr_common::glam::Quat::from_xyzw(pose.qx, pose.qy, pose.qz, pose.qw),
     }
+}
+
+fn set_session_active(active: bool) {
+    let _ = session_link::rpc(openxr_session::SESSION, &[u8::from(active)]);
+}
+
+fn send_haptics(hand: u8, duration_ns: u64, frequency: f32, amplitude: f32) {
+    let mut payload = Vec::with_capacity(17);
+    payload.push(hand);
+    payload.extend_from_slice(&duration_ns.to_le_bytes());
+    payload.extend_from_slice(&frequency.to_le_bytes());
+    payload.extend_from_slice(&amplitude.to_le_bytes());
+    let _ = session_link::rpc(openxr_session::HAPTICS, &payload);
 }

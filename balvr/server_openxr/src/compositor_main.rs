@@ -13,6 +13,8 @@ fn main() {
 #[cfg(windows)]
 mod compositor;
 #[cfg(windows)]
+mod compositor_encoder;
+#[cfg(windows)]
 mod encoder_ffi;
 #[cfg(windows)]
 mod session_link;
