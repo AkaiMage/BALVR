@@ -144,8 +144,8 @@ pub enum BodyTracker {
 #[derive(Clone)]
 pub struct InteractionSourcesConfig {
     pub face_tracking: Option<FaceTrackingSourcesConfig>,
-    /// Something on the PC uses the headset's eyes: foveated encoding, SteamVR games or face
-    /// tracking. Starts the eye tracker even with face tracking off.
+    /// Something on the PC uses the headset's eyes: foveated encoding, SteamVR games, social
+    /// presence or face tracking. Starts the eye trackers even with face tracking off.
     pub eye_tracking: bool,
     pub body_tracking: Option<BodyTrackingSourcesConfig>,
     pub prefers_multimodal_input: bool,
@@ -164,6 +164,7 @@ impl InteractionSourcesConfig {
             }),
             eye_tracking: eye_tracking.foveated_encoding
                 || eye_tracking.steamvr_eye_gaze
+                || settings.headset.social_presence.enabled()
                 || face_tracking.is_some(),
             body_tracking: settings
                 .headset
@@ -594,11 +595,13 @@ impl InteractionContext {
             );
         }
 
-        if let Some(config) = &config.face_tracking {
+        if config.eye_tracking {
             // Note: this is actually used by multiple vendors
             self.face_sources.eyes_social =
                 check_ext_object("EyeTrackerSocial", EyeTrackerSocial::new(&self.xr_session));
+        }
 
+        if let Some(config) = &config.face_tracking {
             if matches!(config, FaceTrackingSourcesConfig::PreferFullFaceTracking) {
                 // Leave an existing HTC tracker in place when these are unavailable. It is created
                 // at startup and cannot be destroyed early.

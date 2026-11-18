@@ -1,6 +1,6 @@
 use balvr_common::{anyhow::Result, gaze, glam::EulerRot};
 use balvr_packets::{FaceData, FaceExpressions};
-use balvr_session::FaceTrackingSocialPresenceSinkConfig;
+use balvr_session::SocialPresenceSinkConfig;
 use rosc::{OscMessage, OscPacket, OscType};
 use std::{f32::consts::PI, net::UdpSocket};
 
@@ -362,17 +362,17 @@ fn encode_vrchat_face_payload(keys: &[f32; VRCHAT_FACE_KEY_COUNT]) -> Vec<u8> {
 }
 
 pub struct FaceTrackingSink {
-    config: FaceTrackingSocialPresenceSinkConfig,
+    config: SocialPresenceSinkConfig,
     socket: UdpSocket,
     packet_buffer: Vec<u8>,
     pupil_ranges: [PupilRange; 2],
 }
 
 impl FaceTrackingSink {
-    pub fn new(config: FaceTrackingSocialPresenceSinkConfig, local_osc_port: u16) -> Result<Self> {
+    pub fn new(config: SocialPresenceSinkConfig, local_osc_port: u16) -> Result<Self> {
         let port = match config {
-            FaceTrackingSocialPresenceSinkConfig::VrchatOsc { port } => port,
-            FaceTrackingSocialPresenceSinkConfig::VrcFaceTracking => VRCFT_PORT,
+            SocialPresenceSinkConfig::VrchatOsc { port } => port,
+            SocialPresenceSinkConfig::VrcFaceTracking => VRCFT_PORT,
         };
 
         let socket = UdpSocket::bind(format!("127.0.0.1:{local_osc_port}"))?;
@@ -408,7 +408,7 @@ impl FaceTrackingSink {
 
     pub fn send_tracking(&mut self, face_data: &FaceData) {
         match self.config {
-            FaceTrackingSocialPresenceSinkConfig::VrchatOsc { .. } => {
+            SocialPresenceSinkConfig::VrchatOsc { .. } => {
                 if let [Some(left), Some(right)] = face_data.eyes_social {
                     let (left_pitch, left_yaw, _) = left.to_euler(EulerRot::XYZ);
                     let (right_pitch, right_yaw, _) = right.to_euler(EulerRot::XYZ);
@@ -468,7 +468,7 @@ impl FaceTrackingSink {
                     );
                 }
             }
-            FaceTrackingSocialPresenceSinkConfig::VrcFaceTracking => {
+            SocialPresenceSinkConfig::VrcFaceTracking => {
                 self.packet_buffer.clear();
 
                 if let [Some(left_quat), Some(right_quat)] = face_data.eyes_social {

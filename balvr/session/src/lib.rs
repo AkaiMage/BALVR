@@ -149,6 +149,10 @@ impl SessionConfig {
                         new_session_settings_json,
                         &mut settings_json,
                     );
+                    carry_moved_social_presence_settings(
+                        new_session_settings_json,
+                        &mut settings_json,
+                    );
                     settings_json
                 });
         let maybe_desktop_settings = json_value
@@ -247,6 +251,37 @@ fn carry_moved_eye_tracking_settings(saved: &json::Value, settings: &mut json::V
     if osc_override["enabled"].is_boolean() && osc_override["content"]["port"].is_u64() {
         eye_tracking["osc_override"] = osc_override.clone();
     }
+}
+
+// Social presence moved out of face tracking, where face tracking off also turned it off. A
+// session from before the move keeps sending exactly when it did.
+fn carry_moved_social_presence_settings(saved: &json::Value, settings: &mut json::Value) {
+    let headset = &saved["headset"];
+    if !headset["social_presence"].is_null() {
+        return;
+    }
+    let face_tracking = &headset["face_tracking"];
+    let saved_sink = &face_tracking["content"]["sink"]["social_presence"];
+    let content = &saved_sink["content"];
+    let (Some(face_enabled), Some(sink_enabled)) = (
+        face_tracking["enabled"].as_bool(),
+        saved_sink["enabled"].as_bool(),
+    ) else {
+        return;
+    };
+    if !matches!(
+        content["variant"].as_str(),
+        Some("VrchatOsc" | "VrcFaceTracking")
+    ) || content["VrchatOsc"]["port"]
+        .as_u64()
+        .is_none_or(|port| port > u16::MAX as u64)
+    {
+        return;
+    }
+    settings["headset"]["social_presence"] = json::json!({
+        "enabled": face_enabled && sink_enabled,
+        "content": content,
+    });
 }
 
 // Current data extrapolation strategy: match both field name and value type exactly.
@@ -705,6 +740,32 @@ mod tests {
             eye_tracking.osc_override.as_option().map(|osc| osc.port),
             Some(1234)
         );
+    }
+
+    #[test]
+    fn social_presence_moves_out_of_face_tracking() {
+        let saved = |face_enabled: bool| {
+            let mut old = json::to_value(SessionConfig::default()).unwrap();
+            let headset = &mut old["session_settings"]["headset"];
+            headset.as_object_mut().unwrap().remove("social_presence");
+            headset["face_tracking"]["enabled"] = face_enabled.into();
+            headset["face_tracking"]["content"]["sink"] = json::json!({
+                "social_presence": {
+                    "enabled": true,
+                    "content": { "VrchatOsc": { "port": 9001 }, "variant": "VrcFaceTracking" },
+                },
+            });
+            let mut session = SessionConfig::default();
+            session.merge_from_json(&old).unwrap();
+            session.to_settings().headset.social_presence
+        };
+
+        assert!(matches!(
+            saved(true).into_option(),
+            Some(settings::SocialPresenceSinkConfig::VrcFaceTracking)
+        ));
+        // Face tracking off used to stop the output too.
+        assert!(!saved(false).enabled());
     }
 
     #[test]

@@ -1730,7 +1730,7 @@ pub enum FaceTrackingSourcesConfig {
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
-pub enum FaceTrackingSocialPresenceSinkConfig {
+pub enum SocialPresenceSinkConfig {
     #[schema(strings(
         display_name = "VRChat OSC",
         help = "Eye gaze and eyelids via /tracking/eye/*, plus native face tracking via /tracking/face/v1 (Unified Expressions, PICO/BD face tracking only)"
@@ -1738,12 +1738,6 @@ pub enum FaceTrackingSocialPresenceSinkConfig {
     VrchatOsc { port: u16 },
     #[schema(strings(display_name = "VRCFaceTracking"))]
     VrcFaceTracking,
-}
-
-#[derive(SettingsSchema, Serialize, Deserialize, Clone)]
-pub struct FaceTrackingSinkConfig {
-    #[schema(strings(help = "Forward eye and face tracking to another application"))]
-    pub social_presence: Switch<FaceTrackingSocialPresenceSinkConfig>,
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
@@ -1755,7 +1749,6 @@ pub struct OscPort {
 #[schema(collapsible)]
 pub struct FaceTrackingConfig {
     pub sources: FaceTrackingSourcesConfig,
-    pub sink: FaceTrackingSinkConfig,
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
@@ -2169,6 +2162,12 @@ This is mainly for Quest headsets, mileage may vary on other devices."#
     pub eye_tracking: EyeTrackingConfig,
 
     pub face_tracking: Switch<FaceTrackingConfig>,
+
+    #[schema(strings(
+        display_name = "Social presence",
+        help = "Forward eye and face tracking to another application. Eye gaze and eyelids go out with face tracking off; face expressions need face tracking."
+    ))]
+    pub social_presence: Switch<SocialPresenceSinkConfig>,
 
     #[schema(flag = "stream-restart")]
     #[schema(strings(
@@ -2910,18 +2909,13 @@ pub fn session_settings_default() -> SettingsDefault {
                     sources: FaceTrackingSourcesConfigDefault {
                         variant: FaceTrackingSourcesConfigDefaultVariant::PreferFullFaceTracking,
                     },
-                    sink: FaceTrackingSinkConfigDefault {
-                        social_presence: SwitchDefault {
-                            enabled: true,
-                            content: FaceTrackingSocialPresenceSinkConfigDefault {
-                                VrchatOsc: FaceTrackingSocialPresenceSinkConfigVrchatOscDefault {
-                                    port: 9000,
-                                },
-                                variant:
-                                    FaceTrackingSocialPresenceSinkConfigDefaultVariant::VrchatOsc,
-                            },
-                        },
-                    },
+                },
+            },
+            social_presence: SwitchDefault {
+                enabled: true,
+                content: SocialPresenceSinkConfigDefault {
+                    VrchatOsc: SocialPresenceSinkConfigVrchatOscDefault { port: 9000 },
+                    variant: SocialPresenceSinkConfigDefaultVariant::VrchatOsc,
                 },
             },
             multimodal_tracking: SwitchDefault {

@@ -51,7 +51,7 @@ The dashboard lists graphics adapters in DXGI order, the same order the encoder 
 
 ## Face tracking
 
-The Pico 4 Enterprise exposes the legacy Pico face API. Those weights are sent as VRChat's `/tracking/face/v1` OSC blob (102 Unified Expressions). The default configuration enables VRChat OSC with full eye and face tracking. Blink reads the blink weights.
+The Pico 4 Enterprise exposes the legacy Pico face API. Those weights are sent as VRChat's `/tracking/face/v1` OSC blob (102 Unified Expressions). The default configuration enables VRChat OSC with full eye and face tracking. Blink reads the blink weights. The VRChat output is its own "Social presence" setting: with face tracking off it still sends eye gaze and eyelids, without the face blob.
 
 ## Resolution
 
