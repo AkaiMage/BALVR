@@ -1,0 +1,17 @@
+#!/bin/sh
+# Rejects a commit while `cargo fmt` would change any Rust file in the workspace.
+# Enable once per clone: git config core.hooksPath .githooks
+# The check reads the working tree, so unformatted unstaged edits block the commit too.
+
+if ! git diff --cached --quiet --diff-filter=ACMR -- '*.rs'; then
+    unformatted=$(cargo fmt --all -- --check -l)
+    status=$?
+    if [ "$status" -ne 0 ]; then
+        echo "pre-commit: cargo fmt would change these files:" >&2
+        if [ -n "$unformatted" ]; then
+            echo "$unformatted" >&2
+        fi
+        echo "Run 'cargo fmt --all', stage the result, and commit again." >&2
+        exit 1
+    fi
+fi

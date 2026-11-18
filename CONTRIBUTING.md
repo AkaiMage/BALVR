@@ -23,6 +23,14 @@ Integrating and remarking some points:
 
 Checklist for code style. This is on top of common Rust styling rules. These rules are not mandatory but they might be pointed out if not respected in PRs.
 
+### Formatting
+
+Rust code must match `cargo fmt`. The repository ships a pre-commit hook that rejects a commit while `cargo fmt --all -- --check` fails. Enable it once per clone:
+
+```sh
+git config core.hooksPath .githooks
+```
+
 ### Naming
 
 - Respect Rust naming conventions (not respecting this will cause a warning).
