@@ -908,7 +908,8 @@ pub fn get_hand_data(
                 .location_flags
                 .contains(xr::SpaceLocationFlags::ORIENTATION_VALID)
             {
-                last_palm_pose.orientation = crate::from_xr_quat(joint_locations[0].pose.orientation);
+                last_palm_pose.orientation =
+                    crate::from_xr_quat(joint_locations[0].pose.orientation);
             }
             if joint_locations[0]
                 .location_flags

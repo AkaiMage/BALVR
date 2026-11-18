@@ -122,7 +122,11 @@ impl HandGestures {
     }
 
     pub fn update(&mut self, joints: &[Pose; JOINTS], head: Pose, dt: f32) -> Option<HandInput> {
-        let dt = if dt.is_finite() { dt.clamp(0.0, 0.1) } else { 0.0 };
+        let dt = if dt.is_finite() {
+            dt.clamp(0.0, 0.1)
+        } else {
+            0.0
+        };
         let wrist = joints[WRIST].position;
         let palm = joints[PALM];
         let thumb = joints[THUMB_TIP].position;
@@ -133,8 +137,16 @@ impl HandGestures {
         }
 
         let fist = curled(wrist, joints[INDEX_PROXIMAL].position, index_tip)
-            && curled(wrist, joints[MIDDLE_PROXIMAL].position, joints[MIDDLE_TIP].position)
-            && curled(wrist, joints[RING_PROXIMAL].position, joints[RING_TIP].position)
+            && curled(
+                wrist,
+                joints[MIDDLE_PROXIMAL].position,
+                joints[MIDDLE_TIP].position,
+            )
+            && curled(
+                wrist,
+                joints[RING_PROXIMAL].position,
+                joints[RING_TIP].position,
+            )
             && curled(
                 wrist,
                 joints[LITTLE_PROXIMAL].position,
@@ -230,7 +242,6 @@ impl HandGestures {
     }
 }
 
-
 /// Controller wins on a side that has one. A hand never adds a second click on top of it.
 pub fn side_input(
     controller_aim: Option<Pose>,
@@ -281,7 +292,11 @@ pub fn side_input(
 }
 
 fn latched(held: bool, gap: f32) -> bool {
-    if held { gap <= PINCH_OFF_M } else { gap <= PINCH_ON_M }
+    if held {
+        gap <= PINCH_OFF_M
+    } else {
+        gap <= PINCH_ON_M
+    }
 }
 
 fn curled(wrist: Vec3, knuckle: Vec3, tip: Vec3) -> bool {
@@ -394,7 +409,10 @@ mod tests {
         let hand = gestures.update(&joints, head, 0.016).unwrap();
         assert!(hand.aim.is_none(), "a fist threw a ray");
         assert!(hand.fist);
-        assert!(hand.grab_aim.is_some(), "the fist forgot where it was pointing");
+        assert!(
+            hand.grab_aim.is_some(),
+            "the fist forgot where it was pointing"
+        );
         assert!(!hand.pinch);
     }
 
@@ -424,7 +442,10 @@ mod tests {
             (aim.orientation * Vec3::NEG_Z - forward).length() < 1e-3,
             "the click swayed the ray"
         );
-        assert!((aim.position.x - 0.03).abs() < 1e-3, "a drag did not follow the knuckle");
+        assert!(
+            (aim.position.x - 0.03).abs() < 1e-3,
+            "a drag did not follow the knuckle"
+        );
     }
 
     #[test]
@@ -466,7 +487,11 @@ mod tests {
         shift(&mut joints, Vec3::Y * 0.03);
         joints[THUMB_TIP].position = joints[MIDDLE_TIP].position;
         let hand = gestures.update(&joints, head, 0.1).unwrap();
-        assert!(hand.scroll.y > 0.5, "an upward drag scrolled {}", hand.scroll.y);
+        assert!(
+            hand.scroll.y > 0.5,
+            "an upward drag scrolled {}",
+            hand.scroll.y
+        );
         assert!(!hand.right_click);
         joints[THUMB_TIP].position = joints[MIDDLE_TIP].position + Vec3::X * 0.05;
         let hand = gestures.update(&joints, head, 0.016).unwrap();
@@ -501,7 +526,15 @@ mod tests {
             right_click: true,
             menu: true,
         };
-        let side = side_input(Some(aim), Some(at(Vec3::ZERO)), false, false, Vec2::X, false, Some(hand));
+        let side = side_input(
+            Some(aim),
+            Some(at(Vec3::ZERO)),
+            false,
+            false,
+            Vec2::X,
+            false,
+            Some(hand),
+        );
         assert!(!side.trigger);
         assert!(!side.squeeze);
         assert!(!side.menu);

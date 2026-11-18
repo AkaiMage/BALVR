@@ -1,8 +1,8 @@
 use crate::{
     InstallationInfo, Progress, ReleaseChannelsInfo, ReleaseInfo, UiMessage, WorkerMessage,
 };
-use balvr_common::{ToAny, anyhow::Result, semver::Version};
 use anyhow::{Context, bail};
+use balvr_common::{ToAny, anyhow::Result, semver::Version};
 use flate2::read::GzDecoder;
 use futures_util::StreamExt;
 use std::{

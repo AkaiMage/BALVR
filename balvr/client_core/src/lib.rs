@@ -319,7 +319,9 @@ impl ClientCoreContext {
         dbg_client_core!("send_desktop_player");
 
         if let Some(sender) = &mut *self.connection_context.control_sender.lock() {
-            sender.send(&ClientControlPacket::DesktopPlayer(control)).ok();
+            sender
+                .send(&ClientControlPacket::DesktopPlayer(control))
+                .ok();
         }
     }
 
@@ -353,7 +355,9 @@ impl ClientCoreContext {
         dbg_client_core!("send_desktop_detail");
 
         if let Some(sender) = &mut *self.connection_context.control_sender.lock() {
-            sender.send(&ClientControlPacket::DesktopDetail(detail)).ok();
+            sender
+                .send(&ClientControlPacket::DesktopDetail(detail))
+                .ok();
         }
     }
 

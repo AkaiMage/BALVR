@@ -60,7 +60,10 @@ struct DecoderWorker {
 }
 
 enum DecoderJob {
-    Build { stream: u8, config: VideoDecoderConfig },
+    Build {
+        stream: u8,
+        config: VideoDecoderConfig,
+    },
     Retire(VideoDecoderSource),
 }
 
@@ -348,7 +351,6 @@ fn holds_pending(buffer: Option<UVec2>, shown: UVec2, pending: UVec2) -> bool {
         _ => true,
     }
 }
-
 
 /// One button row is drawn this many pixels tall, so menu text is not a handful of eye-buffer pixels.
 /// A row spans about 25 to 45 display pixels at the starting distance. The compositor reads the whole
@@ -665,7 +667,8 @@ impl DesktopStreamContext {
         let xr_exts = xr_session.instance().exts();
 
         if xr_exts.fb_display_refresh_rate.is_some()
-            && let Err(error) = xr_session.request_display_refresh_rate(negotiated.refresh_rate_hint)
+            && let Err(error) =
+                xr_session.request_display_refresh_rate(negotiated.refresh_rate_hint)
         {
             error!("Failed to request display refresh rate: {error:?}");
         }
@@ -729,7 +732,13 @@ impl DesktopStreamContext {
         let crt_baker = CrtBaker::new(Rc::clone(&gfx_ctx));
         let gpu_timer = GpuPassTimer::new(
             Rc::clone(&gfx_ctx),
-            &[TIMED_COPY, TIMED_PANELS, TIMED_OVERLAY, TIMED_MENU, TIMED_CRT],
+            &[
+                TIMED_COPY,
+                TIMED_PANELS,
+                TIMED_OVERLAY,
+                TIMED_MENU,
+                TIMED_CRT,
+            ],
         );
         let overlay = DesktopOverlayRenderer::new(
             Rc::clone(&gfx_ctx),
@@ -1149,7 +1158,11 @@ impl DesktopStreamContext {
                 panel.looked_stream(),
                 panel.panel_pictures(),
                 panel.menu_quads(),
-                panel.aim_markers().into_iter().flatten().collect::<Vec<_>>(),
+                panel
+                    .aim_markers()
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>(),
                 panel.menu_labels(),
                 panel.menu_frame(),
                 panel.gaze_target(),
@@ -1157,8 +1170,11 @@ impl DesktopStreamContext {
             )
         };
 
-        let stream_in_view =
-            |id: u8| pictures.iter().any(|picture| picture.in_view && picture.stream == id);
+        let stream_in_view = |id: u8| {
+            pictures
+                .iter()
+                .any(|picture| picture.in_view && picture.stream == id)
+        };
         // The picture being watched shows each frame as it arrives, however slow its content.
         let mut reported_timestamps: Vec<Duration> = Vec::new();
         for (stream, (_, source)) in &mut self.decoders {
@@ -1330,8 +1346,8 @@ impl DesktopStreamContext {
             .filter_map(|picture| {
                 let stream = self.pictures.get(&picture.stream)?;
                 // Eye 1 has its own CRT only where it shows another part of the stream.
-                let crt = [0, 1]
-                    .map(|eye| self.crt_bakes.get(&(picture.id, crt_eye(picture, eye))));
+                let crt =
+                    [0, 1].map(|eye| self.crt_bakes.get(&(picture.id, crt_eye(picture, eye))));
                 panel_surface(picture, stream, crt, now)
             })
             .collect::<Vec<_>>();
@@ -1349,7 +1365,9 @@ impl DesktopStreamContext {
             / 2.0;
         surfaces.sort_by(|a, b| {
             a.cutout.cmp(&b.cutout).then_with(|| {
-                a.center.distance_squared(head).total_cmp(&b.center.distance_squared(head))
+                a.center
+                    .distance_squared(head)
+                    .total_cmp(&b.center.distance_squared(head))
             })
         });
         let panels = if surfaces.is_empty() && panel_pointers.is_empty() {
@@ -1387,7 +1405,6 @@ impl DesktopStreamContext {
         if let Some(placement) = menu_placement {
             quads.push(self.layer_quad(OverlaySurface::Menu, &placement));
         }
-
 
         let overlay = overlay.map(|()| {
             let rect = xr::Rect2Di {
@@ -1515,7 +1532,10 @@ impl DesktopStreamContext {
             let PanelEffect::Crt(crt) = picture.effect else {
                 continue;
             };
-            let Some(stream) = self.pictures.get(&picture.stream).filter(|stream| stream.ready)
+            let Some(stream) = self
+                .pictures
+                .get(&picture.stream)
+                .filter(|stream| stream.ready)
             else {
                 continue;
             };
@@ -1731,12 +1751,8 @@ impl DesktopStreamContext {
         {
             return Ok(());
         }
-        let swapchain = AppSwapchain::create(
-            &self.xr_session,
-            &self.gfx_context,
-            size,
-            self.format,
-        )?;
+        let swapchain =
+            AppSwapchain::create(&self.xr_session, &self.gfx_context, size, self.format)?;
         let images = swapchain
             .enumerate_images()
             .map_err(|error| anyhow!("{error:?}"))?;
@@ -1847,14 +1863,25 @@ fn panel_surface(
             let (left, right) = (left?, right?);
             let texture = [left.target.gl_texture(), right.target.gl_texture()];
             let faded_from = |bake: &CrtBake| {
-                bake.previous.as_ref().filter(|_| bake.fades).map(CrtTarget::gl_texture)
+                bake.previous
+                    .as_ref()
+                    .filter(|_| bake.fades)
+                    .map(CrtTarget::gl_texture)
             };
             let (previous, blend) = match (faded_from(left), faded_from(right)) {
                 (Some(left), Some(right)) => ([left, right], weight),
                 _ => (texture, 1.0),
             };
             let uv = [[0.0, 0.0, 1.0, 1.0]; 2];
-            (texture, previous, blend, uv, left.target.mipmapped(), PanelColor::default(), true)
+            (
+                texture,
+                previous,
+                blend,
+                uv,
+                left.target.mipmapped(),
+                PanelColor::default(),
+                true,
+            )
         }
     };
     let orientation = picture.pose.orientation.normalize();
@@ -1878,7 +1905,11 @@ fn panel_surface(
 /// The eye whose CRT eye `eye` of `picture` shows: its own where the eyes see different parts of
 /// the stream, else eye 0's, drawn once for both.
 fn crt_eye(picture: &PanelPicture, eye: usize) -> usize {
-    if picture.uv[0] == picture.uv[1] { 0 } else { eye }
+    if picture.uv[0] == picture.uv[1] {
+        0
+    } else {
+        eye
+    }
 }
 
 fn side_name(hand: usize) -> &'static str {
@@ -1934,7 +1965,8 @@ fn desktop_input_loop(
             continue;
         };
 
-        if let Ok(location) = view_reference_space.locate(stage_reference_space, crate::to_xr_time(now))
+        if let Ok(location) =
+            view_reference_space.locate(stage_reference_space, crate::to_xr_time(now))
             && location
                 .location_flags
                 .contains(xr::SpaceLocationFlags::ORIENTATION_VALID)
@@ -2071,9 +2103,7 @@ fn desktop_input_loop(
                             &xr::HapticVibration::new()
                                 .amplitude(KEY_CLICK_AMPLITUDE)
                                 .frequency(xr::FREQUENCY_UNSPECIFIED)
-                                .duration(xr::Duration::from_nanos(
-                                    KEY_CLICK.as_nanos() as i64,
-                                )),
+                                .duration(xr::Duration::from_nanos(KEY_CLICK.as_nanos() as i64)),
                         )
                         .ok();
                 }
@@ -2241,7 +2271,9 @@ impl GazeFollow {
         }
         // Still leaving where it was, longer than a saccade takes to land.
         let sweeping = left
-            && self.moving.is_some_and(|since| now.duration_since(since) >= SACCADE_TIME)
+            && self
+                .moving
+                .is_some_and(|since| now.duration_since(since) >= SACCADE_TIME)
             && now.duration_since(sent_at) >= SWEEP_INTERVAL
             && gaze_moved(sent, gaze, 0.25);
         if sweeping || rested && gaze_moved(sent, gaze, 0.5) {
@@ -2398,7 +2430,11 @@ mod tests {
         // The head sweeps the point across at 3 hundredths every 10 ms, more than a quarter of the
         // radius in a dwell, and stops at 0.74.
         let sent: Vec<u64> = (1..=18u64)
-            .filter(|step| follow.update(at(0.2 + 0.03 * *step as f32), ms(10 * step)).is_some())
+            .filter(|step| {
+                follow
+                    .update(at(0.2 + 0.03 * *step as f32), ms(10 * step))
+                    .is_some()
+            })
             .map(|step| 10 * step)
             .collect();
         // Nothing before a saccade would have landed, then the point as it goes.
@@ -2507,10 +2543,7 @@ mod tests {
         );
 
         // Looking back restores full scanline resolution on that very frame.
-        steps.update(
-            &[(5, full_px, full_px)],
-            start + Duration::from_secs(6),
-        );
+        steps.update(&[(5, full_px, full_px)], start + Duration::from_secs(6));
         assert_eq!(
             CrtTarget::size_for_capped(&crt, aspect, steps.step(5).unwrap()),
             UVec2::new(2080, 1170)

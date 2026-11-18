@@ -130,7 +130,8 @@ impl Layout {
             let openvr_driver_root_dir =
                 or_path(option_env!("BALVR_OPENVR_DRIVER_ROOT_DIR"), "lib64/balvr");
             let firewall_script_dir = or_path(option_env!("FIREWALL_SCRIPT_DIR"), "libexec/balvr");
-            let firewalld_config_dir = or_path(option_env!("FIREWALLD_CONFIG_DIR"), "libexec/balvr");
+            let firewalld_config_dir =
+                or_path(option_env!("FIREWALLD_CONFIG_DIR"), "libexec/balvr");
             let ufw_config_dir = or_path(option_env!("UFW_CONFIG_DIR"), "libexec/balvr");
 
             let config_dir = option_env!("BALVR_CONFIG_DIR")

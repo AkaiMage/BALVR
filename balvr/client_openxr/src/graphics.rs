@@ -57,11 +57,7 @@ pub fn create_eye_tracked_foveation_profile(
     };
     let mut system_props = xr::sys::SystemProperties::out((&raw mut eye_tracked_props).cast());
     let code = unsafe {
-        (instance.fp().get_system_properties)(
-            instance.as_raw(),
-            system,
-            system_props.as_mut_ptr(),
-        )
+        (instance.fp().get_system_properties)(instance.as_raw(), system, system_props.as_mut_ptr())
     };
     if xr_ok(code).is_err() || eye_tracked_props.supports_foveation_eye_tracked == xr::sys::FALSE {
         return None;

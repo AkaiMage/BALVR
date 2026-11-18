@@ -31,10 +31,14 @@ pub fn stream_foveation(
         params.view_ratio[axis] = (optimized / encoded as f64) as f32;
         params.center_size[axis] = center_size as f32;
     }
-    let squeezed = params.encoded_view_resolution[0] < width
-        || params.encoded_view_resolution[1] < height;
-    (squeezed && params.center_size.iter().all(|size| (0.0..1.0).contains(size)))
-        .then_some(params)
+    let squeezed =
+        params.encoded_view_resolution[0] < width || params.encoded_view_resolution[1] < height;
+    (squeezed
+        && params
+            .center_size
+            .iter()
+            .all(|size| (0.0..1.0).contains(size)))
+    .then_some(params)
 }
 
 /// The aligned center shift that puts the full-resolution region's middle at `point`, fractions
@@ -93,7 +97,10 @@ pub fn views_foveation(
         [1, 1]
     };
     let (across, down) = (u32::from(views[0]), u32::from(views[1]));
-    (stream_foveation(width / across, height / down, config), views)
+    (
+        stream_foveation(width / across, height / down, config),
+        views,
+    )
 }
 
 /// `focus`, `[x, y, radius across, radius down]` in fractions of a picture holding `views`, as the
@@ -158,10 +165,17 @@ mod tests {
         // 1024 center pixels plus 1536 edge pixels at a third: 1536 across.
         assert_eq!(params.encoded_view_resolution, [1536, 960]);
         assert_eq!(params.view_ratio, [1.0, 1.0]);
-        assert!((params.center_size[0] - 0.4).abs() < 1e-6, "{:?}", params.center_size);
+        assert!(
+            (params.center_size[0] - 0.4).abs() < 1e-6,
+            "{:?}",
+            params.center_size
+        );
 
         // No squeeze, no foveation.
-        assert_eq!(stream_foveation(2560, 1440, &config([0.4, 0.5], [1.0, 1.0])), None);
+        assert_eq!(
+            stream_foveation(2560, 1440, &config([0.4, 0.5], [1.0, 1.0])),
+            None
+        );
     }
 
     #[test]
@@ -172,8 +186,16 @@ mod tests {
 
         // A large panel: the sharp radius is a twentieth of a view across and 9 hundredths down.
         let large = sized_to_fovea(&setting, Some([0.05, 0.09]));
-        assert!((large.center_size[0] - 0.15).abs() < 1e-6, "{:?}", large.center_size);
-        assert!((large.center_size[1] - 0.27).abs() < 1e-6, "{:?}", large.center_size);
+        assert!(
+            (large.center_size[0] - 0.15).abs() < 1e-6,
+            "{:?}",
+            large.center_size
+        );
+        assert!(
+            (large.center_size[1] - 0.27).abs() < 1e-6,
+            "{:?}",
+            large.center_size
+        );
         assert_eq!(large.edge_ratio, [3.0, 3.0]);
         // It encodes fewer pixels than the setting would.
         let sized = stream_foveation(2560, 1440, &large).unwrap();
@@ -182,9 +204,15 @@ mod tests {
         assert!(sized.encoded_view_resolution[1] < set.encoded_view_resolution[1]);
 
         // A small panel, where the sharp area fills the view, keeps the setting and no more.
-        assert_eq!(sized_to_fovea(&setting, Some([0.3, 0.5])).center_size, [0.4, 0.5]);
+        assert_eq!(
+            sized_to_fovea(&setting, Some([0.3, 0.5])).center_size,
+            [0.4, 0.5]
+        );
         // A huge one stops at the setting's lowest.
-        assert_eq!(sized_to_fovea(&setting, Some([0.01, 0.01])).center_size, [0.1, 0.1]);
+        assert_eq!(
+            sized_to_fovea(&setting, Some([0.01, 0.01])).center_size,
+            [0.1, 0.1]
+        );
     }
 
     #[test]
@@ -193,7 +221,10 @@ mod tests {
         let params = stream_foveation(size[0], size[1], &config([0.4, 0.5], [3.0, 3.0])).unwrap();
         let middle = [0.0, 0.0];
         // The region spans 0.3 to 0.7 across. Half a 0.1 radius from 0.62 stays inside it.
-        assert_eq!(region_move(&params, size, middle, [0.62, 0.5, 0.1, 0.18]), None);
+        assert_eq!(
+            region_move(&params, size, middle, [0.62, 0.5, 0.1, 0.18]),
+            None
+        );
         // From 0.68 it reaches past 0.7, so the region centers on the eyes.
         let moved = region_move(&params, size, middle, [0.68, 0.5, 0.1, 0.18]).unwrap();
         let low = 0.3 * (moved[0] + 1.0);
@@ -201,7 +232,10 @@ mod tests {
         assert_eq!(moved[1], 0.0);
         // At the picture's edge the region cannot go farther, so it stays.
         let edge = region_move(&params, size, middle, [0.99, 0.5, 0.1, 0.18]).unwrap();
-        assert_eq!(region_move(&params, size, edge, [0.995, 0.5, 0.1, 0.18]), None);
+        assert_eq!(
+            region_move(&params, size, edge, [0.995, 0.5, 0.1, 0.18]),
+            None
+        );
     }
 
     #[test]
@@ -216,7 +250,13 @@ mod tests {
 
         // The eyes a third across the left view: a third across each view, radius doubled across.
         let [x, y, across, down] = view_focus([1.0 / 6.0, 0.5, 0.05, 0.1], [2, 1]);
-        assert!((x - 1.0 / 3.0).abs() < 1e-6 && (y - 0.5).abs() < 1e-6, "{x} {y}");
-        assert!((across - 0.1).abs() < 1e-6 && (down - 0.1).abs() < 1e-6, "{across} {down}");
+        assert!(
+            (x - 1.0 / 3.0).abs() < 1e-6 && (y - 0.5).abs() < 1e-6,
+            "{x} {y}"
+        );
+        assert!(
+            (across - 0.1).abs() < 1e-6 && (down - 0.1).abs() < 1e-6,
+            "{across} {down}"
+        );
     }
 }

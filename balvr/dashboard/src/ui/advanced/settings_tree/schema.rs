@@ -529,7 +529,10 @@ mod tests {
     // `wireless` copy and starts from its defaults.
     #[test]
     fn wireless_namesakes_get_wifi_variants() {
-        for (root, section) in [(SettingsRoot::Vr, "video"), (SettingsRoot::Desktop, "picture")] {
+        for (root, section) in [
+            (SettingsRoot::Vr, "video"),
+            (SettingsRoot::Desktop, "picture"),
+        ] {
             let tree = Node::build(vec![root.path_root().into()], root.schema());
             let section = entry(entries(&tree), section);
             let section_entries = entries(&section.node);

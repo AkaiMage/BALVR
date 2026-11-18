@@ -89,7 +89,11 @@ pub(crate) fn picture_fragment_shader(
     } else if fix_limited_range {
         defines.push("#define FIX_LIMITED_RANGE".to_owned());
     }
-    defines.extend(extra_defines.iter().map(|define| format!("#define {define}")));
+    defines.extend(
+        extra_defines
+            .iter()
+            .map(|define| format!("#define {define}")),
+    );
 
     let mut lines: Vec<&str> = include_str!("../resources/staging_fragment.glsl")
         .lines()

@@ -155,12 +155,9 @@ pub fn build_streamer(
 
         let _push_guard = sh.push_dir(afs::crate_dir("server_openvr"));
 
-        cmd!(
-            sh,
-            "cargo build {common_flags_ref...} {gpl_flag...}"
-        )
-        .run()
-        .unwrap();
+        cmd!(sh, "cargo build {common_flags_ref...} {gpl_flag...}")
+            .run()
+            .unwrap();
 
         sh.copy_file(
             artifacts_dir.join(afs::dynlib_fname("balvr_server_openvr")),

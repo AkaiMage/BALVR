@@ -27,6 +27,8 @@ use std::{
     collections::HashMap,
     marker::PhantomData,
     mem,
+    net::{IpAddr, TcpListener, UdpSocket},
+    ops::{Deref, DerefMut},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering as AtomicOrdering},
@@ -34,8 +36,6 @@ use std::{
     },
     thread,
     time::Duration,
-    net::{IpAddr, TcpListener, UdpSocket},
-    ops::{Deref, DerefMut},
 };
 
 trait MultiplexedSocketWriter {
@@ -507,7 +507,9 @@ mod tests {
     }
 
     fn pattern(len: usize, seed: u8) -> Vec<u8> {
-        (0..len).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect()
+        (0..len)
+            .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
+            .collect()
     }
 
     /// Reads the socket until `done` says to stop, or for 10 seconds.
@@ -532,7 +534,9 @@ mod tests {
         let mut bulk_sender = sending.request_stream::<u32>(BULK);
         let mut priority_sender = sending.request_priority_stream::<u32>(PRIORITY);
         let bulk = thread::spawn(move || bulk_sender.send_header_with_payload(&1, &big));
-        priority_sender.send_header_with_payload(&2, &small).unwrap();
+        priority_sender
+            .send_header_with_payload(&2, &small)
+            .unwrap();
         priority_sender.send_header(&3).unwrap();
         bulk.join().unwrap().unwrap();
 
@@ -574,7 +578,8 @@ mod tests {
         });
         thread::sleep(Duration::from_millis(100));
         let mut priority_sender = sending.request_priority_stream::<()>(PRIORITY);
-        let priority = thread::spawn(move || priority_sender.send_header_with_payload(&(), &[2; 64]));
+        let priority =
+            thread::spawn(move || priority_sender.send_header_with_payload(&(), &[2; 64]));
 
         let mut order = Vec::new();
         pump(&mut receiving, || {

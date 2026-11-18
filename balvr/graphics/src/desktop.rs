@@ -88,7 +88,9 @@ impl GpuPassTimer {
     pub fn new(context: Rc<GraphicsContext>, names: &[&'static str]) -> Self {
         let gl = &context.gl_context;
         context.make_current();
-        let supported = gl.supported_extensions().contains("GL_EXT_disjoint_timer_query");
+        let supported = gl
+            .supported_extensions()
+            .contains("GL_EXT_disjoint_timer_query");
         let passes = if supported {
             names
                 .iter()
@@ -419,7 +421,12 @@ impl DesktopPictureBlitter {
         unsafe {
             self.context
                 .render_ahardwarebuffer_using_texture(buffer, self.surface_texture, || {
-                    if let Some(FoveatedFrame { params, views, center }) = foveation {
+                    if let Some(FoveatedFrame {
+                        params,
+                        views,
+                        center,
+                    }) = foveation
+                    {
                         let foveated = &self.foveated;
                         ck!(gl.use_program(Some(foveated.program)));
                         // The vertex uv stays the full picture's; the fragment squeezes it, then
@@ -452,11 +459,8 @@ impl DesktopPictureBlitter {
                             let view = UVec2::from_array(params.encoded_view_resolution)
                                 .max(UVec2::ONE)
                                 .as_vec2();
-                            let inset = Vec2::select(
-                                views.cmpgt(UVec2::ONE),
-                                0.5 / view,
-                                Vec2::ZERO,
-                            );
+                            let inset =
+                                Vec2::select(views.cmpgt(UVec2::ONE), 0.5 / view, Vec2::ZERO);
                             ck!(gl.uniform_2_f32(
                                 Some(&foveated.view_inset_uloc),
                                 inset.x,
@@ -471,14 +475,8 @@ impl DesktopPictureBlitter {
                             picture_scale.y
                         ));
                     }
-                    ck!(gl.bind_framebuffer(
-                        gl::DRAW_FRAMEBUFFER,
-                        Some(target.framebuffer)
-                    ));
-                    ck!(gl.invalidate_framebuffer(
-                        gl::DRAW_FRAMEBUFFER,
-                        &[gl::COLOR_ATTACHMENT0]
-                    ));
+                    ck!(gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, Some(target.framebuffer)));
+                    ck!(gl.invalidate_framebuffer(gl::DRAW_FRAMEBUFFER, &[gl::COLOR_ATTACHMENT0]));
                     ck!(gl.viewport(0, 0, size.x, size.y));
                     ck!(gl.disable(gl::SCISSOR_TEST));
                     ck!(gl.disable(gl::STENCIL_TEST));
@@ -1127,9 +1125,8 @@ impl PanelGeometry {
                 include_str!("../resources/pointer_geometry.glsl"),
                 include_str!("../resources/pointer_geometry_fragment.glsl"),
             );
-            let pointer_uniform = |name: &str| {
-                ck!(gl.get_uniform_location(pointer_program, name)).unwrap()
-            };
+            let pointer_uniform =
+                |name: &str| ck!(gl.get_uniform_location(pointer_program, name)).unwrap();
             let pointer = PointerProgram {
                 program: pointer_program,
                 view_proj: pointer_uniform("view_proj"),
@@ -1383,7 +1380,11 @@ impl PanelGeometry {
         bound: &mut Option<bool>,
     ) {
         unsafe {
-            let program = if panel.cutout { &self.cutout } else { &self.plain };
+            let program = if panel.cutout {
+                &self.cutout
+            } else {
+                &self.plain
+            };
             if *bound != Some(panel.cutout) {
                 gl.use_program(Some(program.program));
                 gl.uniform_matrix_4_f32_slice(Some(&program.view_proj), false, view_proj);
@@ -1409,16 +1410,8 @@ impl PanelGeometry {
                 gl.bind_texture(gl::TEXTURE_2D, Some(texture));
                 gl.tex_parameter_i32(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, min as i32);
                 gl.tex_parameter_i32(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, gl::LINEAR as i32);
-                gl.tex_parameter_i32(
-                    gl::TEXTURE_2D,
-                    gl::TEXTURE_WRAP_S,
-                    gl::CLAMP_TO_EDGE as i32,
-                );
-                gl.tex_parameter_i32(
-                    gl::TEXTURE_2D,
-                    gl::TEXTURE_WRAP_T,
-                    gl::CLAMP_TO_EDGE as i32,
-                );
+                gl.tex_parameter_i32(gl::TEXTURE_2D, gl::TEXTURE_WRAP_S, gl::CLAMP_TO_EDGE as i32);
+                gl.tex_parameter_i32(gl::TEXTURE_2D, gl::TEXTURE_WRAP_T, gl::CLAMP_TO_EDGE as i32);
                 if self.anisotropy > 1.0 {
                     gl.tex_parameter_f32(
                         gl::TEXTURE_2D,
@@ -1427,7 +1420,10 @@ impl PanelGeometry {
                     );
                 }
             }
-            gl.uniform_1_f32(Some(&program.blend), if blended { panel.blend } else { 1.0 });
+            gl.uniform_1_f32(
+                Some(&program.blend),
+                if blended { panel.blend } else { 1.0 },
+            );
             let (center, right, up) = (panel.center, panel.right, panel.up);
             gl.uniform_3_f32(Some(&program.center), center.x, center.y, center.z);
             gl.uniform_3_f32(Some(&program.right_edge), right.x, right.y, right.z);
@@ -1476,9 +1472,10 @@ impl PanelGeometry {
             );
             gl.depth_mask(false);
             gl.enable(gl::BLEND);
-            for (depth_func, equation, straight) in
-                [(gl::GREATER, gl::FUNC_ADD, false), (gl::EQUAL, gl::MAX, true)]
-            {
+            for (depth_func, equation, straight) in [
+                (gl::GREATER, gl::FUNC_ADD, false),
+                (gl::EQUAL, gl::MAX, true),
+            ] {
                 gl.depth_func(depth_func);
                 gl.blend_equation(equation);
                 gl.blend_func(gl::ONE, gl::ONE_MINUS_SRC_ALPHA);
@@ -1872,8 +1869,7 @@ fn label_atlas(lines: &[String], style: LabelStyle) -> (Vec<u8>, u32, u32) {
 
     let width = style.width;
     let height = style.row_height * lines.len().max(1) as u32;
-    let font =
-        FontRef::try_from_slice(include_bytes!("../resources/Ubuntu-Medium.ttf")).unwrap();
+    let font = FontRef::try_from_slice(include_bytes!("../resources/Ubuntu-Medium.ttf")).unwrap();
     let mut buffer = vec![0u8; (width * height * 4) as usize];
     let scaled = font.as_scaled(style.font_px);
     let available_width = width as f32 - style.inset * 2.0;
@@ -1902,9 +1898,7 @@ fn label_atlas(lines: &[String], style: LabelStyle) -> (Vec<u8>, u32, u32) {
             let id = scaled.glyph_id(ch);
             advance += previous.map_or(0.0, |prev| scaled.kern(prev, id));
             advance += scaled.h_advance(id);
-            if advance + scaled.kern(id, ellipsis) + scaled.h_advance(ellipsis)
-                <= available_width
-            {
+            if advance + scaled.kern(id, ellipsis) + scaled.h_advance(ellipsis) <= available_width {
                 ellipsis_end = offset + ch.len_utf8();
             }
             previous = Some(id);
@@ -1916,9 +1910,8 @@ fn label_atlas(lines: &[String], style: LabelStyle) -> (Vec<u8>, u32, u32) {
 
         let row_top = index as u32 * style.row_height;
         let row_bottom = row_top + style.row_height;
-        let baseline = row_top as f32
-            + (style.row_height as f32 - scaled.height()) * 0.5
-            + scaled.ascent();
+        let baseline =
+            row_top as f32 + (style.row_height as f32 - scaled.height()) * 0.5 + scaled.ascent();
         let mut x = if style.centered {
             (width as f32 - text_width(&text)) * 0.5
         } else {
@@ -2093,7 +2086,11 @@ fn overlay_pipeline(
     })
 }
 
-fn label_pipeline(device: &Device, layout: &BindGroupLayout, format: TextureFormat) -> RenderPipeline {
+fn label_pipeline(
+    device: &Device,
+    layout: &BindGroupLayout,
+    format: TextureFormat,
+) -> RenderPipeline {
     overlay_pipeline(
         device,
         "desktop menu label",
@@ -2183,10 +2180,22 @@ fn draw_menu(pass: &mut RenderPass, eye: &ViewParams, quad: &MenuQuad) {
     let mut bytes = [0u8; 128];
     let alpha = quad.color[3];
     let values = view_projection(eye).to_cols_array().into_iter().chain([
-        quad.center.x, quad.center.y, quad.center.z, quad.label_span[0],
-        quad.right.x, quad.right.y, quad.right.z, quad.label_span[1],
-        quad.up.x, quad.up.y, quad.up.z, quad.corner_radius,
-        quad.color[0] * alpha, quad.color[1] * alpha, quad.color[2] * alpha, alpha,
+        quad.center.x,
+        quad.center.y,
+        quad.center.z,
+        quad.label_span[0],
+        quad.right.x,
+        quad.right.y,
+        quad.right.z,
+        quad.label_span[1],
+        quad.up.x,
+        quad.up.y,
+        quad.up.z,
+        quad.corner_radius,
+        quad.color[0] * alpha,
+        quad.color[1] * alpha,
+        quad.color[2] * alpha,
+        alpha,
     ]);
     for (dest, value) in bytes.chunks_exact_mut(4).zip(values) {
         dest.copy_from_slice(&value.to_le_bytes());
@@ -2217,7 +2226,12 @@ fn pointer_params(eye: &ViewParams, ray: &PointerRay) -> (Mat4, [[f32; 4]; 4]) {
             [ray.origin.x, ray.origin.y, ray.origin.z, half_width],
             [ray.end.x, ray.end.y, ray.end.z, 0.0],
             [eye_pos.x, eye_pos.y, eye_pos.z, 1.0],
-            [color[0] * color[3], color[1] * color[3], color[2] * color[3], color[3]],
+            [
+                color[0] * color[3],
+                color[1] * color[3],
+                color[2] * color[3],
+                color[3],
+            ],
         ],
     )
 }
@@ -2258,18 +2272,16 @@ mod tests {
         else {
             return;
         };
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: None,
-                required_features: wgpu::Features::PUSH_CONSTANTS,
-                required_limits: wgpu::Limits {
-                    max_push_constant_size: crate::MAX_PUSH_CONSTANTS_SIZE,
-                    ..adapter.limits()
-                },
-                memory_hints: wgpu::MemoryHints::Performance,
-                trace: wgpu::Trace::Off,
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: None,
+            required_features: wgpu::Features::PUSH_CONSTANTS,
+            required_limits: wgpu::Limits {
+                max_push_constant_size: crate::MAX_PUSH_CONSTANTS_SIZE,
+                ..adapter.limits()
             },
-        ))
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+        }))
         .expect("device");
         let format = TextureFormat::Rgba8UnormSrgb;
         let _pointer = pointer_pipeline(&device, format);
@@ -2277,8 +2289,13 @@ mod tests {
         let layout = label_layout(&device);
         let _label = label_pipeline(&device, &layout, format);
         for style in [MENU_LABELS, KEY_LABELS] {
-            let _labels =
-                label_bind_group(&device, &queue, &layout, &["Duplicate Panel".to_owned()], style);
+            let _labels = label_bind_group(
+                &device,
+                &queue,
+                &layout,
+                &["Duplicate Panel".to_owned()],
+                style,
+            );
         }
         let _resolve = resolve_pipeline(&device, format);
     }
@@ -2342,14 +2359,20 @@ mod tests {
         // A point at the outer angle to the right lands on the circle's edge.
         let edge_x = SHARPEN_OUTER_DEG.to_radians().tan() * 1.35;
         let edge = sharpen_fovea(&eye, Vec3::new(edge_x, 0.0, -1.35), viewport);
-        assert!((edge[0] - ahead[0] - ahead[3]).abs() < 1.0, "{ahead:?} {edge:?}");
+        assert!(
+            (edge[0] - ahead[0] - ahead[3]).abs() < 1.0,
+            "{ahead:?} {edge:?}"
+        );
         assert!(ahead[2] < ahead[3]);
 
         // Up in the room is up in window pixels, as gl_FragCoord counts.
         let above = sharpen_fovea(&eye, Vec3::new(0.0, 0.3, -1.35), viewport);
         assert!(above[1] > ahead[1]);
 
-        assert_eq!(sharpen_fovea(&eye, Vec3::new(0.0, 0.0, 1.0), viewport), [0.0; 4]);
+        assert_eq!(
+            sharpen_fovea(&eye, Vec3::new(0.0, 0.0, 1.0), viewport),
+            [0.0; 4]
+        );
     }
 
     #[test]

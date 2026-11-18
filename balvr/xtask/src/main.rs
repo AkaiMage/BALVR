@@ -226,9 +226,7 @@ fn main() {
                         );
                     }
                 }
-                "build-streamer" => {
-                    build::build_streamer(profile, gpl, None, false, keep_config)
-                }
+                "build-streamer" => build::build_streamer(profile, gpl, None, false, keep_config),
                 "build-launcher" => build::build_launcher(profile, false),
                 "build-server-lib" => build::build_server_lib(profile, None, false),
                 "build-client" => build::build_android_client(profile),

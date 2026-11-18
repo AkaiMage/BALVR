@@ -343,7 +343,10 @@ impl BitrateManager {
     fn note_latency(&mut self, now: Instant, latency: Duration) {
         self.latency_samples.push_back((now, latency));
         self.prune_latency_samples(now);
-        self.latency_floor = Some(self.latency_floor.map_or(latency, |floor| floor.min(latency)));
+        self.latency_floor = Some(
+            self.latency_floor
+                .map_or(latency, |floor| floor.min(latency)),
+        );
     }
 
     /// Moves the floor to the window's low percentile, which lets it rise to a lasting latency.
@@ -386,7 +389,10 @@ impl BitrateManager {
         };
         if self.last_requested_bps > 0.0 {
             if sent_bps > 0.0 {
-                sent_bps.clamp(self.last_requested_bps * 0.5, self.last_requested_bps * 1.25)
+                sent_bps.clamp(
+                    self.last_requested_bps * 0.5,
+                    self.last_requested_bps * 1.25,
+                )
             } else {
                 self.last_requested_bps
             }
@@ -444,8 +450,7 @@ impl BitrateManager {
 
         let nominal_s = self.nominal_frame_interval.as_secs_f32().max(1e-4);
         let frame_rate_bps = size_bytes as f32 * 8.0 / nominal_s;
-        let inst_throughput_bps =
-            size_bytes as f32 * 8.0 / network_latency.as_secs_f32().max(1e-5);
+        let inst_throughput_bps = size_bytes as f32 * 8.0 / network_latency.as_secs_f32().max(1e-5);
         let congested = self.is_network_congested(config, network_latency);
         let last_total_bps = self.last_requested_bps + self.last_inset_bps;
 
@@ -481,8 +486,8 @@ impl BitrateManager {
                     let severity = (max_decoder.as_secs_f32()
                         / decoder_latency.as_secs_f32().max(1e-4))
                     .clamp(0.70, 0.99);
-                    let factor = f32::min(limiter.latency_overstep_multiplier, severity)
-                        .clamp(0.70, 0.99);
+                    let factor =
+                        f32::min(limiter.latency_overstep_multiplier, severity).clamp(0.70, 0.99);
                     self.dynamic_decoder_max_bps =
                         (base_bps * factor).max(MIN_ADAPTIVE_BITRATE_BPS);
                     self.update_needed = true;
@@ -537,10 +542,10 @@ impl BitrateManager {
             (0.0, 0.0)
         };
         if self.foveal_inset.is_some() && elapsed >= Duration::from_millis(20) {
-            self.inset_bps_average = Some(
-                self.inset_bps_average
-                    .map_or(inset_sent_bps, |average| 0.5 * average + 0.5 * inset_sent_bps),
-            );
+            self.inset_bps_average =
+                Some(self.inset_bps_average.map_or(inset_sent_bps, |average| {
+                    0.5 * average + 0.5 * inset_sent_bps
+                }));
         }
         self.last_update_instant = now;
         self.sent_bytes_since_update = 0;
@@ -625,10 +630,9 @@ impl BitrateManager {
                         .get_average()
                         .saturating_sub(floor)
                         .max(MIN_TRANSMISSION);
-                    let link_bps = self.probe_bytes_average.get_average()
-                        * 8.0
-                        * saturation_multiplier
-                        / transmission.as_secs_f32();
+                    let link_bps =
+                        self.probe_bytes_average.get_average() * 8.0 * saturation_multiplier
+                            / transmission.as_secs_f32();
                     bitrate_directives.scaled_calculated_throughput_bps = Some(link_bps);
                     link_picture_bps = Some(split(link_bps).0.max(MIN_ADAPTIVE_BITRATE_BPS));
 
@@ -677,8 +681,7 @@ impl BitrateManager {
                         // Without congestion nothing comes down: the estimate only leads the
                         // climb. A still picture's small frames or latency samples left from a
                         // drained queue would otherwise pull it under what the link carries.
-                        let prev_total_bps =
-                            prev_bps + prev_inset_bps.unwrap_or(fixed_inset_bps);
+                        let prev_total_bps = prev_bps + prev_inset_bps.unwrap_or(fixed_inset_bps);
                         let total_bps = if congested {
                             link_bps
                         } else {
@@ -711,9 +714,9 @@ impl BitrateManager {
                             < max_decoder_s * 0.6
                         && prev_bps >= self.dynamic_decoder_max_bps * 0.9
                     {
-                        self.dynamic_decoder_max_bps =
-                            (self.dynamic_decoder_max_bps * DECODER_RECOVERY_FACTOR)
-                                .min(ceiling_bps);
+                        self.dynamic_decoder_max_bps = (self.dynamic_decoder_max_bps
+                            * DECODER_RECOVERY_FACTOR)
+                            .min(ceiling_bps);
                     }
                     if self.dynamic_decoder_max_bps < throughput_bps {
                         self.report.decoder_caps += 1;
@@ -761,7 +764,8 @@ impl BitrateManager {
                             * limiter.max_saturation_multiplier
                             / saturation;
                         bitrate_directives.encoder_latency_limiter_bps = Some(max_bps);
-                        if saturation > limiter.max_saturation_multiplier && max_bps < throughput_bps
+                        if saturation > limiter.max_saturation_multiplier
+                            && max_bps < throughput_bps
                         {
                             self.report.encoder_caps += 1;
                             throughput_bps = max_bps;
@@ -1025,8 +1029,7 @@ mod tests {
 
             let transmission_s = (picture_bytes + inset_bytes) as f32 * 8.0 / link.bps;
             let latency = link.base + Duration::from_secs_f32(link.backlog_s + transmission_s);
-            link.backlog_s =
-                (link.backlog_s + transmission_s - interval.as_secs_f32()).max(0.0);
+            link.backlog_s = (link.backlog_s + transmission_s - interval.as_secs_f32()).max(0.0);
             mgr.report_frame_latencies_at(*now, &cfg.mode, *ts, latency, Duration::from_millis(5));
         }
         updates
@@ -1050,9 +1053,17 @@ mod tests {
             frame_interval: Duration::from_micros(33_333),
             encoder_latency: Duration::from_millis(35),
         };
-        let updates = simulate_game(&mut mgr, &cfg, &mut now, &mut ts, &mut usb, &laggy, 20.0, None);
-        let lowest = updates.iter().map(|&(picture, _)| picture).fold(f32::MAX, f32::min);
-        assert!(lowest >= 150e6, "a busy GPU drained the bitrate to {lowest}");
+        let updates = simulate_game(
+            &mut mgr, &cfg, &mut now, &mut ts, &mut usb, &laggy, 20.0, None,
+        );
+        let lowest = updates
+            .iter()
+            .map(|&(picture, _)| picture)
+            .fold(f32::MAX, f32::min);
+        assert!(
+            lowest >= 150e6,
+            "a busy GPU drained the bitrate to {lowest}"
+        );
     }
 
     fn average(values: impl Iterator<Item = f32>) -> f32 {
@@ -1073,7 +1084,10 @@ mod tests {
             backlog_s: 0.0,
         };
         let updates = simulate(&mut mgr, &cfg, &mut now, &mut ts, &mut link, 10.0, None);
-        let lowest = updates.iter().map(|&(picture, _)| picture).fold(f32::MAX, f32::min);
+        let lowest = updates
+            .iter()
+            .map(|&(picture, _)| picture)
+            .fold(f32::MAX, f32::min);
         let last = updates.last().unwrap().0;
         assert!(lowest >= 100e6, "the bitrate drained to {lowest}");
         assert!(last >= 200e6, "expected the decoder's 220 Mbps, got {last}");
@@ -1081,9 +1095,15 @@ mod tests {
         // The route gets 25 ms slower mid-stream and stays that way.
         link.base += Duration::from_millis(25);
         let updates = simulate(&mut mgr, &cfg, &mut now, &mut ts, &mut link, 15.0, None);
-        let lowest = updates.iter().map(|&(picture, _)| picture).fold(f32::MAX, f32::min);
+        let lowest = updates
+            .iter()
+            .map(|&(picture, _)| picture)
+            .fold(f32::MAX, f32::min);
         let last = updates.last().unwrap().0;
-        assert!(lowest >= 60e6, "a lasting slower route drained the bitrate to {lowest}");
+        assert!(
+            lowest >= 60e6,
+            "a lasting slower route drained the bitrate to {lowest}"
+        );
         assert!(last >= 200e6, "expected a return to 220 Mbps, got {last}");
     }
 
@@ -1100,7 +1120,10 @@ mod tests {
         };
         simulate(&mut mgr, &cfg, &mut now, &mut ts, &mut link, 5.0, None);
         let settled = simulate(&mut mgr, &cfg, &mut now, &mut ts, &mut link, 10.0, None);
-        let lowest = settled.iter().map(|&(picture, _)| picture).fold(f32::MAX, f32::min);
+        let lowest = settled
+            .iter()
+            .map(|&(picture, _)| picture)
+            .fold(f32::MAX, f32::min);
         let mean = average(settled.iter().map(|&(picture, _)| picture));
         assert!(lowest >= 40e6, "the bitrate drained to {lowest}");
         assert!(
@@ -1130,8 +1153,24 @@ mod tests {
             base: Duration::from_millis(8),
             backlog_s: 0.0,
         };
-        simulate(&mut mgr, &cfg, &mut now, &mut ts, &mut link, 5.0, Some(150e6));
-        let settled = simulate(&mut mgr, &cfg, &mut now, &mut ts, &mut link, 10.0, Some(150e6));
+        simulate(
+            &mut mgr,
+            &cfg,
+            &mut now,
+            &mut ts,
+            &mut link,
+            5.0,
+            Some(150e6),
+        );
+        let settled = simulate(
+            &mut mgr,
+            &cfg,
+            &mut now,
+            &mut ts,
+            &mut link,
+            10.0,
+            Some(150e6),
+        );
         let picture = average(settled.iter().map(|&(picture, _)| picture));
         assert!(
             (20e6..=130e6).contains(&picture),

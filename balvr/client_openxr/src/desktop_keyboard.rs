@@ -247,15 +247,45 @@ impl LayoutBuilder {
     }
 
     fn key(&mut self, x: f32, y: f32, width: f32, vk: u16, legend: &str) {
-        self.add(x, y, width, 1.0, Action::Key(vk), Glyph::Legend, legend, None, false);
+        self.add(
+            x,
+            y,
+            width,
+            1.0,
+            Action::Key(vk),
+            Glyph::Legend,
+            legend,
+            None,
+            false,
+        );
     }
 
     fn special(&mut self, x: f32, y: f32, width: f32, vk: u16, legend: &str) {
-        self.add(x, y, width, 1.0, Action::Key(vk), Glyph::Legend, legend, None, true);
+        self.add(
+            x,
+            y,
+            width,
+            1.0,
+            Action::Key(vk),
+            Glyph::Legend,
+            legend,
+            None,
+            true,
+        );
     }
 
     fn dual(&mut self, x: f32, y: f32, vk: u16, legend: &str, shifted: &str) {
-        self.add(x, y, 1.0, 1.0, Action::Key(vk), Glyph::Legend, legend, Some(shifted), false);
+        self.add(
+            x,
+            y,
+            1.0,
+            1.0,
+            Action::Key(vk),
+            Glyph::Legend,
+            legend,
+            Some(shifted),
+            false,
+        );
     }
 
     /// A row of 1-unit keys from `x`.
@@ -278,25 +308,55 @@ fn us_ansi() -> (Vec<Key>, Vec<String>) {
     for (group, x) in [(0u16, 2.0), (4, 6.5), (8, 11.0)] {
         for index in 0..4u16 {
             let number = group + index + 1;
-            b.special(x + index as f32, 0.0, 1.0, vk::F1 + number - 1, &format!("F{number}"));
+            b.special(
+                x + index as f32,
+                0.0,
+                1.0,
+                vk::F1 + number - 1,
+                &format!("F{number}"),
+            );
         }
     }
     b.special(15.25, 0.0, 1.0, vk::SNAPSHOT, "PrtSc");
     b.special(16.25, 0.0, 1.0, vk::SCROLL, "ScrLk");
     b.special(17.25, 0.0, 1.0, vk::PAUSE, "Pause");
-    b.add(21.5, 0.0, 1.0, 1.0, Action::Close, Glyph::Cross, "", None, true);
+    b.add(
+        21.5,
+        0.0,
+        1.0,
+        1.0,
+        Action::Close,
+        Glyph::Cross,
+        "",
+        None,
+        true,
+    );
 
     // Number row.
     let y = 1.5;
     b.dual(0.0, y, vk::OEM_3, "`", "~");
     for (index, (digit, shifted)) in [
-        ('1', "!"), ('2', "@"), ('3', "#"), ('4', "$"), ('5', "%"),
-        ('6', "^"), ('7', "&"), ('8', "*"), ('9', "("), ('0', ")"),
+        ('1', "!"),
+        ('2', "@"),
+        ('3', "#"),
+        ('4', "$"),
+        ('5', "%"),
+        ('6', "^"),
+        ('7', "&"),
+        ('8', "*"),
+        ('9', "("),
+        ('0', ")"),
     ]
     .into_iter()
     .enumerate()
     {
-        b.dual(1.0 + index as f32, y, digit as u16, &digit.to_string(), shifted);
+        b.dual(
+            1.0 + index as f32,
+            y,
+            digit as u16,
+            &digit.to_string(),
+            shifted,
+        );
     }
     b.dual(11.0, y, vk::OEM_MINUS, "-", "_");
     b.dual(12.0, y, vk::OEM_PLUS, "=", "+");
@@ -313,41 +373,123 @@ fn us_ansi() -> (Vec<Key>, Vec<String>) {
     let y = 2.5;
     b.special(0.0, y, 1.5, vk::TAB, "Tab");
     for (index, letter) in "QWERTYUIOP".chars().enumerate() {
-        b.key(1.5 + index as f32, y, 1.0, letter as u16, &letter.to_string());
+        b.key(
+            1.5 + index as f32,
+            y,
+            1.0,
+            letter as u16,
+            &letter.to_string(),
+        );
     }
     b.dual(11.5, y, vk::OEM_4, "[", "{");
     b.dual(12.5, y, vk::OEM_6, "]", "}");
-    b.add(13.5, y, 1.5, 1.0, Action::Key(vk::OEM_5), Glyph::Legend, "\\", Some("|"), false);
+    b.add(
+        13.5,
+        y,
+        1.5,
+        1.0,
+        Action::Key(vk::OEM_5),
+        Glyph::Legend,
+        "\\",
+        Some("|"),
+        false,
+    );
     b.special(15.25, y, 1.0, vk::DELETE, "Del");
     b.special(16.25, y, 1.0, vk::END, "End");
     b.special(17.25, y, 1.0, vk::NEXT, "PgDn");
-    b.row(18.5, y, &[(vk::NUMPAD0 + 7, "7"), (vk::NUMPAD0 + 8, "8"), (vk::NUMPAD0 + 9, "9")]);
-    b.add(21.5, y, 1.0, 2.0, Action::Key(vk::ADD), Glyph::Legend, "+", None, false);
+    b.row(
+        18.5,
+        y,
+        &[
+            (vk::NUMPAD0 + 7, "7"),
+            (vk::NUMPAD0 + 8, "8"),
+            (vk::NUMPAD0 + 9, "9"),
+        ],
+    );
+    b.add(
+        21.5,
+        y,
+        1.0,
+        2.0,
+        Action::Key(vk::ADD),
+        Glyph::Legend,
+        "+",
+        None,
+        false,
+    );
 
     // Home row.
     let y = 3.5;
     b.special(0.0, y, 1.75, vk::CAPITAL, "Caps");
     for (index, letter) in "ASDFGHJKL".chars().enumerate() {
-        b.key(1.75 + index as f32, y, 1.0, letter as u16, &letter.to_string());
+        b.key(
+            1.75 + index as f32,
+            y,
+            1.0,
+            letter as u16,
+            &letter.to_string(),
+        );
     }
     b.dual(10.75, y, vk::OEM_1, ";", ":");
     b.dual(11.75, y, vk::OEM_7, "'", "\"");
     b.special(12.75, y, 2.25, vk::RETURN, "Enter");
-    b.row(18.5, y, &[(vk::NUMPAD0 + 4, "4"), (vk::NUMPAD0 + 5, "5"), (vk::NUMPAD0 + 6, "6")]);
+    b.row(
+        18.5,
+        y,
+        &[
+            (vk::NUMPAD0 + 4, "4"),
+            (vk::NUMPAD0 + 5, "5"),
+            (vk::NUMPAD0 + 6, "6"),
+        ],
+    );
 
     // Bottom letter row.
     let y = 4.5;
     b.special(0.0, y, 2.25, vk::LSHIFT, "Shift");
     for (index, letter) in "ZXCVBNM".chars().enumerate() {
-        b.key(2.25 + index as f32, y, 1.0, letter as u16, &letter.to_string());
+        b.key(
+            2.25 + index as f32,
+            y,
+            1.0,
+            letter as u16,
+            &letter.to_string(),
+        );
     }
     b.dual(9.25, y, vk::OEM_COMMA, ",", "<");
     b.dual(10.25, y, vk::OEM_PERIOD, ".", ">");
     b.dual(11.25, y, vk::OEM_2, "/", "?");
     b.special(12.25, y, 2.75, vk::RSHIFT, "Shift");
-    b.add(16.25, y, 1.0, 1.0, Action::Key(vk::UP), Glyph::Arrow(1), "", None, true);
-    b.row(18.5, y, &[(vk::NUMPAD0 + 1, "1"), (vk::NUMPAD0 + 2, "2"), (vk::NUMPAD0 + 3, "3")]);
-    b.add(21.5, y, 1.0, 2.0, Action::Key(vk::RETURN), Glyph::Legend, "Enter", None, true);
+    b.add(
+        16.25,
+        y,
+        1.0,
+        1.0,
+        Action::Key(vk::UP),
+        Glyph::Arrow(1),
+        "",
+        None,
+        true,
+    );
+    b.row(
+        18.5,
+        y,
+        &[
+            (vk::NUMPAD0 + 1, "1"),
+            (vk::NUMPAD0 + 2, "2"),
+            (vk::NUMPAD0 + 3, "3"),
+        ],
+    );
+    b.add(
+        21.5,
+        y,
+        1.0,
+        2.0,
+        Action::Key(vk::RETURN),
+        Glyph::Legend,
+        "Enter",
+        None,
+        true,
+    );
 
     // Space row.
     let y = 5.5;
@@ -360,7 +502,17 @@ fn us_ansi() -> (Vec<Key>, Vec<String>) {
         b.special(x, y, width, vk, legend);
         x += width;
     }
-    b.add(x, y, 6.25, 1.0, Action::Key(vk::SPACE), Glyph::None, "", None, false);
+    b.add(
+        x,
+        y,
+        6.25,
+        1.0,
+        Action::Key(vk::SPACE),
+        Glyph::None,
+        "",
+        None,
+        false,
+    );
     x += 6.25;
     for (vk, legend) in [
         (vk::RMENU, "Alt"),
@@ -371,8 +523,22 @@ fn us_ansi() -> (Vec<Key>, Vec<String>) {
         b.special(x, y, 1.25, vk, legend);
         x += 1.25;
     }
-    for (x, vk, turns) in [(15.25, vk::LEFT, 2), (16.25, vk::DOWN, 3), (17.25, vk::RIGHT, 0)] {
-        b.add(x, y, 1.0, 1.0, Action::Key(vk), Glyph::Arrow(turns), "", None, true);
+    for (x, vk, turns) in [
+        (15.25, vk::LEFT, 2),
+        (16.25, vk::DOWN, 3),
+        (17.25, vk::RIGHT, 0),
+    ] {
+        b.add(
+            x,
+            y,
+            1.0,
+            1.0,
+            Action::Key(vk),
+            Glyph::Arrow(turns),
+            "",
+            None,
+            true,
+        );
     }
     b.key(18.5, y, 2.0, vk::NUMPAD0, "0");
     b.key(20.5, y, 1.0, vk::DECIMAL, ".");
@@ -384,7 +550,10 @@ fn us_ansi() -> (Vec<Key>, Vec<String>) {
 enum Modifier {
     Off,
     /// Down for the next key. `used` once a key was typed while it was held down.
-    Latched { at: Instant, used: bool },
+    Latched {
+        at: Instant,
+        used: bool,
+    },
     Locked,
 }
 
@@ -735,7 +904,10 @@ impl VirtualKeyboard {
             self.modifiers[key] = match self.modifiers[key] {
                 Modifier::Off => {
                     self.events.push(DesktopKey { vk, down: true });
-                    Modifier::Latched { at: now, used: false }
+                    Modifier::Latched {
+                        at: now,
+                        used: false,
+                    }
                 }
                 Modifier::Latched { at, used: false } if now.duration_since(at) <= DOUBLE_TAP => {
                     Modifier::Locked
@@ -789,11 +961,10 @@ impl VirtualKeyboard {
             return;
         }
         self.events.push(DesktopKey { vk, down: false });
-        let typing = self.holds.iter().any(|hold| {
-            self.keys[hold.key]
-                .vk()
-                .is_some_and(|vk| !is_modifier(vk))
-        });
+        let typing = self
+            .holds
+            .iter()
+            .any(|hold| self.keys[hold.key].vk().is_some_and(|vk| !is_modifier(vk)));
         if typing {
             return;
         }
@@ -904,8 +1075,11 @@ impl VirtualKeyboard {
                 Glyph::None => {}
                 Glyph::Legend => match key.shifted {
                     Some(shifted) => {
-                        let (main_color, shifted_color) =
-                            if shift { (TEXT_MUTED, TEXT) } else { (TEXT, TEXT_MUTED) };
+                        let (main_color, shifted_color) = if shift {
+                            (TEXT_MUTED, TEXT)
+                        } else {
+                            (TEXT, TEXT_MUTED)
+                        };
                         legends.push(legend(
                             center_x,
                             center_y + 0.2,
@@ -932,7 +1106,8 @@ impl VirtualKeyboard {
                 Glyph::Arrow(turns) => {
                     let angle = turns as f32 * std::f32::consts::FRAC_PI_2;
                     let (sin, cos) = angle.sin_cos();
-                    let along = |distance: f32| (center_x + cos * distance, center_y + sin * distance);
+                    let along =
+                        |distance: f32| (center_x + cos * distance, center_y + sin * distance);
                     let (shaft_x, shaft_y) = along(-0.04);
                     quads.push(stroke(shaft_x, shaft_y, 0.18, 0.03, angle, TEXT));
                     let (tip_x, tip_y) = along(0.16);
@@ -1154,7 +1329,11 @@ mod tests {
         let mut keyboard = shown_keyboard();
         let now = Instant::now();
         tap(&mut keyboard, vk::LCONTROL, now);
-        tap(&mut keyboard, vk::LCONTROL, now + Duration::from_millis(200));
+        tap(
+            &mut keyboard,
+            vk::LCONTROL,
+            now + Duration::from_millis(200),
+        );
         tap(&mut keyboard, 'C' as u16, now + Duration::from_secs(1));
         tap(&mut keyboard, 'V' as u16, now + Duration::from_secs(2));
         tap(&mut keyboard, vk::LCONTROL, now + Duration::from_secs(3));

@@ -261,7 +261,9 @@ async fn open_desktop_video(
     if !path.is_file() {
         return StatusCode::BAD_REQUEST;
     }
-    ctx.events_sender.send(ServerCoreEvent::DesktopOpenVideo(path)).ok();
+    ctx.events_sender
+        .send(ServerCoreEvent::DesktopOpenVideo(path))
+        .ok();
     StatusCode::OK
 }
 

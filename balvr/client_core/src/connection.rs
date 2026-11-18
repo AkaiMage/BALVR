@@ -1109,7 +1109,10 @@ mod tests {
         let mut assembler = SliceAssembler::new();
         let frame = assembler.push(T0, false, true, &[1], false);
         assert_eq!(frame.frame, Some(vec![1]));
-        assert!(!frame.key_frame, "a frame of predicted slices is no key frame");
+        assert!(
+            !frame.key_frame,
+            "a frame of predicted slices is no key frame"
+        );
     }
 
     #[test]
@@ -1125,7 +1128,10 @@ mod tests {
                 request_idr: true
             }
         );
-        assert_eq!(assembler.push(T1, true, true, &[3], true).frame, Some(vec![3]));
+        assert_eq!(
+            assembler.push(T1, true, true, &[3], true).frame,
+            Some(vec![3])
+        );
     }
 
     #[test]
@@ -1134,7 +1140,10 @@ mod tests {
         assembler.push(T0, true, false, &[1], true);
         assembler.mark_corrupted();
         assert!(assembler.push(T0, false, true, &[2], true).request_idr);
-        assert_eq!(assembler.push(T1, true, true, &[4], true).frame, Some(vec![4]));
+        assert_eq!(
+            assembler.push(T1, true, true, &[4], true).frame,
+            Some(vec![4])
+        );
     }
 
     #[test]

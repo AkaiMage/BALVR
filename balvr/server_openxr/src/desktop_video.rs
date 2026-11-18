@@ -67,14 +67,26 @@ mod tests {
 
     #[test]
     fn half_and_full_tags_name_the_layout_whatever_the_size() {
-        assert_eq!(stereo_layout("Movie.2019.HSBS.1080p.mkv", 1920, 1080), HalfSideBySide);
-        assert_eq!(stereo_layout("Movie [Half-SBS].mp4", 3840, 1080), HalfSideBySide);
+        assert_eq!(
+            stereo_layout("Movie.2019.HSBS.1080p.mkv", 1920, 1080),
+            HalfSideBySide
+        );
+        assert_eq!(
+            stereo_layout("Movie [Half-SBS].mp4", 3840, 1080),
+            HalfSideBySide
+        );
         assert_eq!(stereo_layout("Movie h-sbs.mp4", 3840, 1080), HalfSideBySide);
-        assert_eq!(stereo_layout("Movie Full-SBS.mp4", 1920, 1080), FullSideBySide);
+        assert_eq!(
+            stereo_layout("Movie Full-SBS.mp4", 1920, 1080),
+            FullSideBySide
+        );
         assert_eq!(stereo_layout("Movie.FSBS.mp4", 1920, 1080), FullSideBySide);
         assert_eq!(stereo_layout("Movie.HalfOU.mkv", 1920, 2160), HalfTopBottom);
         assert_eq!(stereo_layout("Movie.H-TAB.mkv", 1920, 2160), HalfTopBottom);
-        assert_eq!(stereo_layout("Movie_full_ou.mkv", 1920, 1080), FullTopBottom);
+        assert_eq!(
+            stereo_layout("Movie_full_ou.mkv", 1920, 1080),
+            FullTopBottom
+        );
         assert_eq!(stereo_layout("Movie.FTAB.mkv", 1920, 1080), FullTopBottom);
     }
 

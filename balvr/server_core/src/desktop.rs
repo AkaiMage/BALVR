@@ -435,7 +435,9 @@ mod tests {
         video.connect(sender);
 
         let t = Duration::from_millis(10);
-        let first = video.send(0, t, true, false, None, vec![0; 3], true).unwrap();
+        let first = video
+            .send(0, t, true, false, None, vec![0; 3], true)
+            .unwrap();
         assert_eq!(
             first,
             DesktopSendOutcome {
@@ -443,15 +445,21 @@ mod tests {
                 ..Default::default()
             }
         );
-        let first_done = video.send(0, t, true, true, None, vec![0; 2], true).unwrap();
+        let first_done = video
+            .send(0, t, true, true, None, vec![0; 2], true)
+            .unwrap();
         assert_eq!(first_done.picture_complete, Some((5, true)));
         assert!(!first_done.frame_started);
         // The second stream's picture of the same capture adds to the frame.
-        let second = video.send(1, t, true, true, None, vec![0; 7], true).unwrap();
+        let second = video
+            .send(1, t, true, true, None, vec![0; 7], true)
+            .unwrap();
         assert_eq!(second.picture_complete, Some((7, false)));
         assert!(!second.frame_started);
 
-        let next = video.send(1, t * 2, false, true, None, vec![0; 1], true).unwrap();
+        let next = video
+            .send(1, t * 2, false, true, None, vec![0; 1], true)
+            .unwrap();
         assert!(next.frame_started);
         assert_eq!(next.picture_complete, Some((1, true)));
         assert_eq!(receiver.try_iter().count(), 4);

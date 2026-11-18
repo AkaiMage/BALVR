@@ -202,7 +202,8 @@ pub fn split_bitrate(
             * demand.gaze.clamp(1e-3, 1.0)
     };
     let weight_sum: f64 = (0..demands.len()).map(weight).sum();
-    let share = |index: usize| (floor + (total - floor * count) * weight(index) / weight_sum).min(cap);
+    let share =
+        |index: usize| (floor + (total - floor * count) * weight(index) / weight_sum).min(cap);
 
     // What a lending picture keeps. The picture looked at most recently never lends.
     let kept = |index: usize| -> Option<f64> {
@@ -440,12 +441,19 @@ mod tests {
             ..demand(1.0, 0)
         };
         // Without the paused one's floor, the two visible ones split the whole budget.
-        let shares = split(100 * MBPS, &[demand(1.0, 1), paused, demand(1.0, 2)], Some(&config));
+        let shares = split(
+            100 * MBPS,
+            &[demand(1.0, 1), paused, demand(1.0, 2)],
+            Some(&config),
+        );
         assert_eq!(shares[1], 0);
         assert_eq!(shares[0] + shares[2], 100 * MBPS);
         assert_eq!(shares[0], shares[2]);
         // Nothing to give when every stream is paused.
-        assert_eq!(split(100 * MBPS, &[paused, paused], Some(&config)), vec![0, 0]);
+        assert_eq!(
+            split(100 * MBPS, &[paused, paused], Some(&config)),
+            vec![0, 0]
+        );
     }
 
     #[test]
@@ -524,11 +532,19 @@ mod tests {
 
     #[test]
     fn bitrate_past_the_decoder_limit_moves_down_the_look_order() {
-        let demands = [demand(1.0, 0), demand(1.0, 1), demand(1.0, 2), demand(1.0, 3)];
+        let demands = [
+            demand(1.0, 0),
+            demand(1.0, 1),
+            demand(1.0, 2),
+            demand(1.0, 3),
+        ];
         let config = focus(0.5, 0, false);
         // 320 for the first is past 220. The other three split the remaining 380 at 4:2:1.
         let shares = split_limited(600 * MBPS, Some(220 * MBPS), &demands, Some(&config));
-        assert_shares(&shares, &[220.0, 380.0 * 4.0 / 7.0, 380.0 * 2.0 / 7.0, 380.0 / 7.0]);
+        assert_shares(
+            &shares,
+            &[220.0, 380.0 * 4.0 / 7.0, 380.0 * 2.0 / 7.0, 380.0 / 7.0],
+        );
 
         // Every picture at the limit leaves the rest unused rather than overfeed a decoder.
         let shares = split_limited(900 * MBPS, Some(220 * MBPS), &demands[..3], Some(&config));

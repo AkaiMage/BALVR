@@ -226,7 +226,13 @@ impl MultiplexedTcpReader {
             // Without a free buffer the packet is read and dropped rather than waited for: one
             // slow stream must not hold up the shards of every other stream behind it.
             let buffer = (shard_index == 0)
-                .then(|| stream_queues.get(&stream_id)?.used_buffer_receiver.try_recv().ok())
+                .then(|| {
+                    stream_queues
+                        .get(&stream_id)?
+                        .used_buffer_receiver
+                        .try_recv()
+                        .ok()
+                })
                 .flatten()
                 .map(|mut buffer| {
                     buffer.clear();

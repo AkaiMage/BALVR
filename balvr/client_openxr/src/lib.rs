@@ -1,7 +1,7 @@
 mod c_api;
 mod capture_button;
-mod desktop_keyboard;
 mod desktop_hands;
+mod desktop_keyboard;
 mod desktop_panel;
 mod desktop_stream;
 mod extra_extensions;
@@ -821,7 +821,8 @@ pub fn entry_point() {
                             // The runtime tore its passthrough down, so the layer kept here would
                             // be submitted dead and Pico shows black around the panels.
                             if flags.contains(xr::PassthroughStateChangedFlagsFB::REINIT_REQUIRED)
-                                || flags.contains(xr::PassthroughStateChangedFlagsFB::RESTORED_ERROR)
+                                || flags
+                                    .contains(xr::PassthroughStateChangedFlagsFB::RESTORED_ERROR)
                             {
                                 if passthrough_layer.take().is_some() {
                                     passthrough_layer =
@@ -872,8 +873,7 @@ pub fn entry_point() {
                             pending_desktop_shows.clear();
                             pending_player_states = None;
                             if passthrough_layer.is_none() {
-                                passthrough_layer =
-                                    create_passthrough_layer(&xr_session, platform);
+                                passthrough_layer = create_passthrough_layer(&xr_session, platform);
                             }
 
                             interaction_context
@@ -1063,7 +1063,9 @@ pub fn entry_point() {
                 // a new one right after it tore the last one down.
                 if passthrough_layer.is_none()
                     && PassthroughLayer::supported(&xr_session)
-                    && stream_context.as_ref().is_some_and(ActiveStream::wants_passthrough_layer)
+                    && stream_context
+                        .as_ref()
+                        .is_some_and(ActiveStream::wants_passthrough_layer)
                     && passthrough_retry_at.is_none_or(|at| Instant::now() >= at)
                 {
                     passthrough_retry_at = Some(Instant::now() + PASSTHROUGH_RETRY);
@@ -1156,7 +1158,9 @@ pub fn entry_point() {
                 let rendered = match &mut stream_context {
                     Some(ActiveStream::Vr(stream)) => stream
                         .render(frame_interval, vsync_time)
-                        .map(|(layer, display_time)| (FrameLayers::Projection(layer), display_time)),
+                        .map(|(layer, display_time)| {
+                            (FrameLayers::Projection(layer), display_time)
+                        }),
                     Some(ActiveStream::Desktop(desktop)) => desktop
                         .render(vsync_time)
                         .map(|frame| (FrameLayers::Desktop(frame), vsync_time)),
