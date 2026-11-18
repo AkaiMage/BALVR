@@ -19,7 +19,7 @@ pub use connection::{
 };
 pub use desktop::{compute_desktop_contract_hash, compute_desktop_stream_settings_hash};
 pub use logging_backend::init_logging;
-pub use tracking::HandType;
+pub use tracking::{EyeSample, HandType};
 
 use crate::connection::VideoPacket;
 use balvr_common::{
@@ -680,12 +680,19 @@ impl ServerCoreContext {
     /// Return head-local gaze for an exact retained tracking timestamp, with -Z along the gaze.
     /// Returns None if the sample has no gaze or is no longer in the bounded history.
     pub fn get_combined_eye_gaze(&self, sample_timestamp: Duration) -> Option<Quat> {
-        dbg_server_core!("get_combined_eye_gaze: sample_ts={sample_timestamp:?}");
+        self.get_eye_sample(sample_timestamp)
+            .and_then(|sample| sample.gaze)
+    }
+
+    /// Return the eye state for an exact retained tracking timestamp. None if the sample is no
+    /// longer in the bounded history.
+    pub fn get_eye_sample(&self, sample_timestamp: Duration) -> Option<EyeSample> {
+        dbg_server_core!("get_eye_sample: sample_ts={sample_timestamp:?}");
 
         self.connection_context
             .tracking_manager
             .read()
-            .get_combined_eye_gaze(sample_timestamp)
+            .get_eye_sample(sample_timestamp)
     }
 
     pub fn get_motion_to_photon_latency(&self) -> Duration {

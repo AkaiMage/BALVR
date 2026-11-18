@@ -1,6 +1,7 @@
 #pragma once
 #include "RgbToNv12.h"
 #include "VideoEncoder.h"
+#include "balvr_server/CenterRoiMap.h"
 
 #include <memory>
 
@@ -98,12 +99,18 @@ public:
     void UpdateCenterRoi(
         const float viewRatio[2], const float centerShift[2], const uint32_t views[2]
     );
+    // Moves the lens-center ROI map of a VR picture to the full-resolution region this frame was
+    // packed around: `shifts` [eye][axis] as the FFR pass uploaded them. Rewrites the map only
+    // when they change. Does nothing without a center ROI map or for a flat picture.
+    void UpdateEyeCenterRoi(const float shifts[2][2]);
 
 private:
     void PrepareCenterRoi(amf::AMFComponentPtr encoder);
+    // `tiles` holds views[0] * views[1] entries, row by row.
     bool WriteCenterRoi(
-        const float viewRatio[2], const float centerShift[2], const uint32_t views[2]
+        const float viewRatio[2], const uint32_t views[2], const CenterRoiTile* tiles
     );
+    bool WriteEyeCenterRoi(const float shifts[2][2]);
     void AttachCenterRoi(amf::AMFData* data);
     static const wchar_t* START_TIME_PROPERTY;
     static const wchar_t* FRAME_INDEX_PROPERTY;
@@ -167,6 +174,8 @@ private:
     bool m_hasPreAnalysis;
     bool m_hasCenterRoi;
     amf::AMFSurfacePtr m_roiSurface;
+    // Eye center shifts the ROI map was last written for.
+    float m_roiEyeShifts[2][2] = {};
 
     bool m_sliceOutput;
     int m_slicesPerFrame;

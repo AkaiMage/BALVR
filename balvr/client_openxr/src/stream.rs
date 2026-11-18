@@ -416,13 +416,21 @@ impl StreamContext {
                 }
             };
 
-            xr_session
-                .create_foveation_profile(Some(xr::FoveationLevelProfile {
-                    level: xr::FoveationLevelFB::from_raw(level as i32),
-                    vertical_offset: config.vertical_offset_deg,
-                    dynamic: xr::FoveationDynamicFB::from_raw(dynamic as i32),
-                }))
-                .ok()
+            let level = xr::FoveationLevelFB::from_raw(level as i32);
+            // Where the eye tracker can drive it, the full-resolution region follows the eyes, as
+            // the stream's own sharp region does. Fixed foveation would shade the gaze at low rate
+            // whenever the eyes leave the lens center.
+            crate::graphics::create_eye_tracked_foveation_profile(&xr_session, level, dynamic)
+                .inspect(|_| info!("Stream swapchain foveation follows the eyes"))
+                .or_else(|| {
+                    xr_session
+                        .create_foveation_profile(Some(xr::FoveationLevelProfile {
+                            level,
+                            vertical_offset: config.vertical_offset_deg,
+                            dynamic: xr::FoveationDynamicFB::from_raw(dynamic as i32),
+                        }))
+                        .ok()
+                })
         } else {
             None
         };
@@ -1339,6 +1347,7 @@ fn stream_input_loop(
             stage_reference_space,
             view_reference_space,
             head_motion.pose.orientation,
+            last_view_params.map(|view| view.pose.position),
             now,
         );
 

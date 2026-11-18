@@ -431,6 +431,8 @@ pub fn compute_restart_settings_hash(
     controller_is_tracker.hash(&mut h);
     controller_profile.hash(&mut h);
     use_separate_hand_trackers.hash(&mut h);
+    // The HMD declares eye gaze support once, when SteamVR activates it.
+    settings.headset.eye_tracking.steamvr_eye_gaze.hash(&mut h);
     // Debug groups. The filter copies these once at startup, so they still restart SteamVR.
     dbg.server_impl.hash(&mut h);
     dbg.client_impl.hash(&mut h);
@@ -458,11 +460,7 @@ fn foveation_hash(settings: &Settings) -> FoveationHash {
     if let Switch::Enabled(config) = &settings.video.foveated_encoding {
         FoveationHash {
             enabled: true,
-            eye_tracking: settings
-                .headset
-                .face_tracking
-                .as_option()
-                .is_some_and(|config| config.sink.eye_tracked_foveated_encoding),
+            eye_tracking: settings.headset.eye_tracking.foveated_encoding,
             center_size: config.center_size,
             center_shift: config.center_shift,
             edge_ratio: config.edge_ratio,

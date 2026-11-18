@@ -109,6 +109,22 @@ bool Hmd::activate() {
 
     vr::VRDriverInput()->CreateBooleanComponent(this->prop_container, "/proximity", &m_proximity);
 
+    // SteamVR serves XR_EXT_eye_gaze_interaction from this component. Its path must be
+    // /eyetracking. The property comes from the session settings, set above.
+    vr::ETrackedPropertyError eyeGazePropError = vr::TrackedProp_Success;
+    if (vr_properties->GetBoolProperty(
+            this->prop_container, vr::Prop_SupportsXrEyeGazeInteraction_Bool, &eyeGazePropError
+        )
+        && m_eyeTracking == vr::k_ulInvalidInputComponentHandle) {
+        const auto error = vr::VRDriverInput()->CreateEyeTrackingComponent(
+            this->prop_container, "/eyetracking", &m_eyeTracking
+        );
+        if (error != vr::VRInputError_None) {
+            Warn("Could not create the SteamVR eye tracking component: %d\n", static_cast<int>(error));
+            m_eyeTracking = vr::k_ulInvalidInputComponentHandle;
+        }
+    }
+
     HmdMatrix_SetIdentity(&m_eyeToHeadLeft);
     HmdMatrix_SetIdentity(&m_eyeToHeadRight);
 
@@ -470,6 +486,27 @@ void Hmd::SetViewParams(const FfiViewParams params[2]) {
 
 void Hmd::SetProximityState(bool headsetIsWorn) {
     vr::VRDriverInput()->UpdateBooleanComponent(m_proximity, headsetIsWorn, 0.0);
+}
+
+void Hmd::SetEyeGaze(const FfiEyeGaze& gaze) {
+    if (m_eyeTracking == vr::k_ulInvalidInputComponentHandle) {
+        return;
+    }
+
+    vr::VREyeTrackingData_t data {};
+    data.bActive = gaze.active;
+    data.bValid = gaze.valid;
+    data.bTracked = gaze.valid;
+    // The ray starts at the head origin, the midpoint between the eyes. The target is the fixation
+    // point when the vergence distance is known, else one meter along the gaze.
+    const float distance = gaze.valid && gaze.fixationDistance > 0.0f ? gaze.fixationDistance : 1.0f;
+    for (int axis = 0; axis < 3; axis++) {
+        data.vGazeTarget.v[axis] = gaze.valid ? gaze.direction[axis] * distance : 0.0f;
+    }
+    if (!gaze.valid) {
+        data.vGazeTarget.v[2] = -1.0f;
+    }
+    vr::VRDriverInput()->UpdateEyeTrackingComponent(m_eyeTracking, &data, 0.0);
 }
 
 void Hmd::GetWindowBounds(int32_t* pnX, int32_t* pnY, uint32_t* pnWidth, uint32_t* pnHeight) {

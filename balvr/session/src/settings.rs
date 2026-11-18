@@ -813,24 +813,10 @@ Does not work with the "Reduce color banding" option, requires enabling "Use pre
     pub enable_adaptive_filter: bool,
     #[schema(strings(
         display_name = "Center bitrate priority",
-        help = "Gives the center of each eye more of the bitrate and the edges less. On for H.264+ and H.265+. The map follows the foveation center, and on a foveated frame it covers the sharp packed center."
+        help = "Gives the full-resolution center of each eye more of the bitrate and the edges less. The map follows the foveation center, and with eye tracking the gaze. The total bitrate stays what Adaptive or Constant bitrate sets. H.264 and HEVC."
     ))]
     #[schema(flag = "stream-restart")]
     pub center_bitrate_priority: bool,
-    #[schema(strings(
-        display_name = "H.264+ bitrate",
-        help = "Megabits per second per eye while H.264+ is selected. Each stream is held to the lowest of the H.264 level's limit, the GPU's limit and the Pico 4 Enterprise decoder's 220 Mbps."
-    ))]
-    #[schema(gui(slider(min = 10, max = 220, step = 10)))]
-    #[schema(flag = "stream-restart")]
-    pub h264_plus_mbps: i64,
-    #[schema(strings(
-        display_name = "H.265+ bitrate",
-        help = "Megabits per second per eye while H.265+ is selected. Each stream is held to the lowest of the HEVC level's limit, the GPU's limit and the Pico 4 Enterprise decoder's 160 Mbps."
-    ))]
-    #[schema(gui(slider(min = 10, max = 160, step = 10)))]
-    #[schema(flag = "stream-restart")]
-    pub hevc_plus_mbps: i64,
     #[schema(strings(
         display_name = "Usage",
         help = "Baseline encoder preset. Ultra low latency matches BALVR's previous behavior. Options below still override the preset."
@@ -1245,9 +1231,9 @@ pub struct ColorCorrectionConfig {
 #[schema(gui = "button_group")]
 pub enum CodecType {
     #[default]
-    #[schema(strings(display_name = "H.264+"))]
+    #[schema(strings(display_name = "H.264"))]
     H264 = 0,
-    #[schema(strings(display_name = "H.265+"))]
+    #[schema(strings(display_name = "HEVC"))]
     Hevc = 1,
     #[schema(strings(display_name = "AV1"))]
     AV1 = 2,
@@ -1497,7 +1483,10 @@ For eye-tracked foveation, enable Headset > Face tracking > Sink > Eye-tracked f
     #[schema(flag = "steamvr-restart")]
     pub adapter_index: u32,
 
-    #[schema(strings(display_name = "Client-side foveation"))]
+    #[schema(strings(
+        display_name = "Client-side foveation",
+        help = "Shades the edges of the stream on the headset at a lower rate. Where the runtime supports it, as on Pico 4 Enterprise, the full-rate region follows the eyes; elsewhere it stays at the lens center."
+    ))]
     pub clientside_foveation: Switch<ClientsideFoveationConfig>,
 
     #[schema(strings(
@@ -1755,12 +1744,6 @@ pub enum FaceTrackingSocialPresenceSinkConfig {
 pub struct FaceTrackingSinkConfig {
     #[schema(strings(help = "Forward eye and face tracking to another application"))]
     pub social_presence: Switch<FaceTrackingSocialPresenceSinkConfig>,
-    #[schema(strings(
-        display_name = "Eye-tracked foveated encoding",
-        help = "Use the selected eye tracking input to move the foveation center. Requires Video > Foveated encoding to be enabled. Turn this off to keep fixed foveated encoding."
-    ))]
-    #[schema(flag = "stream-restart")]
-    pub eye_tracked_foveated_encoding: bool,
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
@@ -1772,12 +1755,29 @@ pub struct OscPort {
 #[schema(collapsible)]
 pub struct FaceTrackingConfig {
     pub sources: FaceTrackingSourcesConfig,
-    #[schema(strings(
-        display_name = "Eye tracking OSC override",
-        help = "Use external combined gaze received over OSC/UDP on localhost instead of headset eye directions. This input is shared by foveated encoding and social output. Turn this off to use headset eye tracking."
-    ))]
-    pub eye_tracking_osc_override: Switch<OscPort>,
     pub sink: FaceTrackingSinkConfig,
+}
+
+#[derive(SettingsSchema, Serialize, Deserialize, Clone)]
+#[schema(collapsible)]
+pub struct EyeTrackingConfig {
+    #[schema(strings(
+        display_name = "Eye-tracked foveated encoding",
+        help = "Use the selected eye tracking input to move the foveation center. Requires Video > Foveated encoding to be enabled. Turn this off to keep fixed foveated encoding. Works with face tracking off."
+    ))]
+    #[schema(flag = "stream-restart")]
+    pub foveated_encoding: bool,
+    #[schema(strings(
+        display_name = "SteamVR eye gaze",
+        help = "Give SteamVR games the headset's eye gaze through XR_EXT_eye_gaze_interaction, for eye-tracked foveated rendering (for example Quad-Views-Foveated or OpenXR Toolkit) and gaze input. Needs SteamVR 2.12 or newer and a headset with eye tracking. Works with face tracking off."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub steamvr_eye_gaze: bool,
+    #[schema(strings(
+        display_name = "OSC override",
+        help = "Use external combined gaze received over OSC/UDP on localhost instead of headset eye directions. This input is shared by foveated encoding, SteamVR eye gaze and social output. Turn this off to use headset eye tracking."
+    ))]
+    pub osc_override: Switch<OscPort>,
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq, Default)]
@@ -2162,6 +2162,11 @@ This is mainly for Quest headsets, mileage may vary on other devices."#
 
     #[schema(flag = "steamvr-restart")]
     pub enable_vive_tracker_proxy: bool,
+
+    #[schema(strings(
+        help = "Eye gaze for foveated encoding and SteamVR games. Separate from face tracking, so either works without the other."
+    ))]
+    pub eye_tracking: EyeTrackingConfig,
 
     pub face_tracking: Switch<FaceTrackingConfig>,
 
@@ -2843,7 +2848,7 @@ pub fn session_settings_default() -> SettingsDefault {
             foveated_encoding: foveated_encoding_default(),
             wireless: wireless_video_default(),
             clientside_foveation: SwitchDefault {
-                enabled: false,
+                enabled: true,
                 content: ClientsideFoveationConfigDefault {
                     mode: ClientsideFoveationModeDefault {
                         Static: ClientsideFoveationModeStaticDefault {
@@ -2889,16 +2894,21 @@ pub fn session_settings_default() -> SettingsDefault {
             extra_openvr_props: default_custom_openvr_props.clone(),
             tracking_ref_only: false,
             enable_vive_tracker_proxy: false,
+            eye_tracking: EyeTrackingConfigDefault {
+                gui_collapsed: false,
+                foveated_encoding: true,
+                steamvr_eye_gaze: true,
+                osc_override: SwitchDefault {
+                    enabled: false,
+                    content: OscPortDefault { port: 9945 },
+                },
+            },
             face_tracking: SwitchDefault {
                 enabled: true,
                 content: FaceTrackingConfigDefault {
                     gui_collapsed: false,
                     sources: FaceTrackingSourcesConfigDefault {
                         variant: FaceTrackingSourcesConfigDefaultVariant::PreferFullFaceTracking,
-                    },
-                    eye_tracking_osc_override: SwitchDefault {
-                        enabled: false,
-                        content: OscPortDefault { port: 9945 },
                     },
                     sink: FaceTrackingSinkConfigDefault {
                         social_presence: SwitchDefault {
@@ -2911,7 +2921,6 @@ pub fn session_settings_default() -> SettingsDefault {
                                     FaceTrackingSocialPresenceSinkConfigDefaultVariant::VrchatOsc,
                             },
                         },
-                        eye_tracked_foveated_encoding: true,
                     },
                 },
             },
@@ -3323,9 +3332,7 @@ pub fn encoder_config_default() -> EncoderConfigDefault {
             preproc_sigma: 4,
             preproc_tor: 7,
             enable_adaptive_filter: false,
-            center_bitrate_priority: false,
-            h264_plus_mbps: 220,
-            hevc_plus_mbps: 160,
+            center_bitrate_priority: true,
             usage: AmfUsageDefault {
                 variant: AmfUsageDefaultVariant::UltraLowLatency,
             },

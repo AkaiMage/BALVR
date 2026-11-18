@@ -581,6 +581,12 @@ void SetProximityState(bool headset_is_worn) {
     }
 }
 
+void SetEyeGaze(FfiEyeGaze gaze) {
+    if (g_driver_provider.hmd) {
+        g_driver_provider.hmd->SetEyeGaze(gaze);
+    }
+}
+
 void SetChaperoneArea(float areaWidth, float areaHeight) {
     _SetChaperoneArea(areaWidth, areaHeight);
 }

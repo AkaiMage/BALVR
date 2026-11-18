@@ -658,6 +658,7 @@ impl DesktopStreamContext {
             .write()
             .select_sources(&InteractionSourcesConfig {
                 face_tracking: None,
+                eye_tracking: false,
                 body_tracking: None,
                 prefers_multimodal_input: false,
             });
@@ -706,8 +707,11 @@ impl DesktopStreamContext {
                 .map(|image| *image as _)
                 .collect())
         };
-        let panel_foveation =
-            graphics::create_eye_tracked_foveation_profile(&xr_session, xr::FoveationLevelFB::HIGH);
+        let panel_foveation = graphics::create_eye_tracked_foveation_profile(
+            &xr_session,
+            xr::FoveationLevelFB::HIGH,
+            false,
+        );
         let (left_panels, left_foveated) = AppSwapchain::create_foveated(
             &xr_session,
             &gfx_ctx,

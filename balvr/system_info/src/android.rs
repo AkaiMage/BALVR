@@ -36,6 +36,23 @@ fn get_api_level() -> i32 {
     .unwrap()
 }
 
+/// Whether the app holds `permission` now. False when the check itself fails.
+pub fn has_permission(permission: &str) -> bool {
+    vm().attach_current_thread(|env| {
+        let permission = env.new_string(permission)?;
+        let status = env
+            .call_method(
+                unsafe { JObject::global_kind_from_raw(context()) },
+                jni_str!("checkSelfPermission"),
+                jni_sig!("(Ljava/lang/String;)I"),
+                &[(&permission).into()],
+            )?
+            .i()?;
+        JniResult::Ok(status == 0)
+    })
+    .unwrap_or(false)
+}
+
 /// Requests missing permissions together without waiting for the user's response.
 pub fn try_get_permissions(permissions: &[&str]) {
     vm().attach_current_thread(|env| {

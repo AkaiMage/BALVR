@@ -368,6 +368,16 @@ pub extern "C" fn set_device_openvr_props(instance_ptr: *mut c_void, device_id: 
         }
         set_prop(DeviceProvidesBatteryStatusBool, "true");
         set_prop(ContainsProximitySensorBool, "true");
+        // SteamVR advertises XR_EXT_eye_gaze_interaction for this. The HMD creates its
+        // /eyetracking input component only when the property is set.
+        set_prop(
+            SupportsXrEyeGazeInteractionBool,
+            if settings.headset.eye_tracking.steamvr_eye_gaze {
+                "true"
+            } else {
+                "false"
+            },
+        );
 
         for prop in &settings.headset.extra_openvr_props {
             set_prop(prop.key, &prop.value);

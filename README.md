@@ -21,7 +21,7 @@ The headset's hardware decoder sets the bitrate ceiling, per stream. With the le
 | H.264 | up to 6.1 | 220 Mbps |
 | HEVC | high tier, up to 6.1 | 160 Mbps |
 
-H.264+ and H.265+ can put extra bitrate on the foveated center. Those per-eye overrides default to the same caps. On AMD, the AMF options are in the dashboard, and each slice goes out as its own packet when the GPU can emit slices. Navi 1 does not advertise HEVC slice output and stalls if it is asked for slices, so those GPUs send the finished frame as one picture. A Navi 1 that omits its HEVC tier cap is tried as high tier, which is what this decoder accepts.
+With "Center bitrate priority" (on by default), AMF gives the full-resolution center of each eye more of the frame's bitrate and the edges less, following the gaze; Adaptive or Constant bitrate still sets the total. On AMD, the AMF options are in the dashboard, and each slice goes out as its own packet when the GPU can emit slices. Navi 1 does not advertise HEVC slice output and stalls if it is asked for slices, so those GPUs send the finished frame as one picture. A Navi 1 that omits its HEVC tier cap is tried as high tier, which is what this decoder accepts.
 
 ### Color
 

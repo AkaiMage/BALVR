@@ -1,6 +1,7 @@
 mod body_tracking_bd;
 mod body_tracking_fb;
 mod eye_gaze_interaction;
+mod eye_tracking_pico;
 mod eye_tracking_social;
 mod face_tracking2_fb;
 mod face_tracking_pico;
@@ -14,6 +15,7 @@ mod passthrough_htc;
 pub use body_tracking_bd::*;
 pub use body_tracking_fb::*;
 pub use eye_gaze_interaction::*;
+pub use eye_tracking_pico::*;
 pub use eye_tracking_social::*;
 pub use face_tracking_pico::*;
 pub use face_tracking2_fb::*;

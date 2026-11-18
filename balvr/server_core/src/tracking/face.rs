@@ -1,4 +1,4 @@
-use balvr_common::{anyhow::Result, glam::EulerRot};
+use balvr_common::{anyhow::Result, gaze, glam::EulerRot};
 use balvr_packets::{FaceData, FaceExpressions};
 use balvr_session::FaceTrackingSocialPresenceSinkConfig;
 use rosc::{OscMessage, OscPacket, OscType};
@@ -199,6 +199,32 @@ fn face_bd_weights(
     }
 }
 
+/// Left and right blink weights from the face expressions, 0 open to 1 closed.
+fn eye_blinks(face_expressions: &Option<FaceExpressions>) -> [Option<f32>; 2] {
+    if let Some(weights) = face_bd_weights(face_expressions) {
+        return [
+            Some(weights[bd::EYE_BLINK_L]),
+            Some(weights[bd::EYE_BLINK_R]),
+        ];
+    }
+    match face_expressions {
+        Some(FaceExpressions::Fb(items)) => [items.get(12).copied(), items.get(13).copied()],
+        Some(FaceExpressions::Htc { eye: Some(eye), .. }) => {
+            [eye.first().copied(), eye.get(2).copied()]
+        }
+        _ => [None; 2],
+    }
+}
+
+/// How open the more open eye is, 0 closed to 1 open: the eye tracker's own openness, else the
+/// face expressions' blink weights. The gaze still follows one open eye in a wink.
+pub fn eye_openness(face_data: &FaceData) -> Option<f32> {
+    let more_open = |values: [Option<f32>; 2]| values.into_iter().flatten().reduce(f32::max);
+    more_open(face_data.eye_openness).or_else(|| {
+        more_open(eye_blinks(&face_data.face_expressions).map(|blink| blink.map(|b| 1.0 - b)))
+    })
+}
+
 // Maps BD (ARKit-like) weights to VRChat's Unified Expressions key order. Keys the BD runtime
 // does not provide stay at 0, as required by the OSC payload format.
 fn bd_to_unified_expressions(w: &[f32; BD_FACE_EXPRESSION_COUNT]) -> [f32; VRCHAT_FACE_KEY_COUNT] {
@@ -283,6 +309,51 @@ fn bd_to_unified_expressions(w: &[f32; BD_FACE_EXPRESSION_COUNT]) -> [f32; VRCHA
     ue
 }
 
+// A range narrower than this fraction of its largest size has not seen the light change yet, so a
+// position in it would be measurement noise.
+const MIN_PUPIL_RANGE_FRACTION: f32 = 0.15;
+
+/// The smallest and largest pupil size one eye has shown while open. The runtime's unit is not
+/// millimeters and not documented, so a size only means something as a position in this range,
+/// as VRCFaceTracking normalizes pupil size too.
+#[derive(Default, Clone, Copy)]
+struct PupilRange {
+    seen: Option<(f32, f32)>,
+}
+
+impl PupilRange {
+    /// Dilation weight from -1 (smallest seen) to 1 (largest seen). 0 without a reading, while
+    /// the eye is closed, and while the range is still too narrow. A closed eye does not widen
+    /// the range: the eyelid cuts off the pupil the camera measures.
+    fn weight(&mut self, size: Option<f32>, open: bool) -> f32 {
+        let Some(size) = size.filter(|size| size.is_finite() && *size > 0.0) else {
+            return 0.0;
+        };
+        if !open {
+            return 0.0;
+        }
+        let (min, max) = self
+            .seen
+            .map_or((size, size), |(min, max)| (min.min(size), max.max(size)));
+        self.seen = Some((min, max));
+
+        let range = max - min;
+        if range < max * MIN_PUPIL_RANGE_FRACTION {
+            return 0.0;
+        }
+        ((size - min) / range * 2.0 - 1.0).clamp(-1.0, 1.0)
+    }
+}
+
+// Unified Expressions EyeDilation and EyeConstrict are opposing weights from one -1 to 1 value
+// per eye, as VRCFaceTracking writes them into the same payload.
+fn set_pupil_keys(keys: &mut [f32; VRCHAT_FACE_KEY_COUNT], [left, right]: [f32; 2]) {
+    keys[10] = right.max(0.0); // EyeDilationRight
+    keys[11] = left.max(0.0); // EyeDilationLeft
+    keys[12] = (-right).max(0.0); // EyeConstrictRight
+    keys[13] = (-left).max(0.0); // EyeConstrictLeft
+}
+
 // VRChat decodes each byte as byte / 255.
 fn encode_vrchat_face_payload(keys: &[f32; VRCHAT_FACE_KEY_COUNT]) -> Vec<u8> {
     keys.iter()
@@ -294,6 +365,7 @@ pub struct FaceTrackingSink {
     config: FaceTrackingSocialPresenceSinkConfig,
     socket: UdpSocket,
     packet_buffer: Vec<u8>,
+    pupil_ranges: [PupilRange; 2],
 }
 
 impl FaceTrackingSink {
@@ -310,6 +382,7 @@ impl FaceTrackingSink {
             config,
             socket,
             packet_buffer: vec![],
+            pupil_ranges: [PupilRange::default(); 2],
         })
     }
 
@@ -361,21 +434,11 @@ impl FaceTrackingSink {
                     );
                 }
 
-                let bd_weights = face_bd_weights(&face_data.face_expressions);
-                let (left_eye_blink, right_eye_blink) = if let Some(weights) = &bd_weights {
-                    (
-                        Some(weights[bd::EYE_BLINK_L]),
-                        Some(weights[bd::EYE_BLINK_R]),
-                    )
-                } else {
-                    match &face_data.face_expressions {
-                        Some(FaceExpressions::Fb(items)) => (Some(items[12]), Some(items[13])),
-                        Some(FaceExpressions::Htc { eye, .. }) => {
-                            (eye.as_ref().map(|v| v[0]), eye.as_ref().map(|v| v[2]))
-                        }
-                        _ => (None, None),
-                    }
-                };
+                let [left_eye_blink, right_eye_blink] =
+                    match eye_blinks(&face_data.face_expressions) {
+                        [None, None] => face_data.eye_openness.map(|open| open.map(|o| 1.0 - o)),
+                        blinks => blinks,
+                    };
 
                 if let (Some(left), Some(right)) = (left_eye_blink, right_eye_blink) {
                     self.send_osc_message(
@@ -389,8 +452,16 @@ impl FaceTrackingSink {
                     );
                 }
 
-                if let Some(weights) = &bd_weights {
-                    let keys = bd_to_unified_expressions(weights);
+                // Learned on every sample, also those without face weights to send.
+                let open = face_data
+                    .eye_openness
+                    .map(|openness| openness.is_none_or(|o| o >= gaze::BLINK_OPENNESS));
+                let pupils = [0, 1]
+                    .map(|eye| self.pupil_ranges[eye].weight(face_data.pupil_size[eye], open[eye]));
+
+                if let Some(weights) = &face_bd_weights(&face_data.face_expressions) {
+                    let mut keys = bd_to_unified_expressions(weights);
+                    set_pupil_keys(&mut keys, pupils);
                     self.send_osc_message(
                         VRCHAT_FACE_OSC_PATH,
                         vec![OscType::Blob(encode_vrchat_face_payload(&keys))],
@@ -467,5 +538,34 @@ mod tests {
 
         assert_eq!(keys[8], 1.0);
         assert_eq!(keys[9], 1.0);
+    }
+
+    #[test]
+    fn pupil_weights_fill_dilation_and_constriction_keys() {
+        let mut keys = [0.0; VRCHAT_FACE_KEY_COUNT];
+        // Left pupil half dilated, right pupil half constricted.
+        set_pupil_keys(&mut keys, [0.5, -0.5]);
+        let blob = encode_vrchat_face_payload(&keys);
+        assert_eq!(blob[10], 0); // EyeDilationRight
+        assert_eq!(blob[11], 128); // EyeDilationLeft
+        assert_eq!(blob[12], 128); // EyeConstrictRight
+        assert_eq!(blob[13], 0); // EyeConstrictLeft
+    }
+
+    #[test]
+    fn pupil_size_is_a_position_in_the_range_seen() {
+        let mut range = PupilRange::default();
+        // Pico's sizes are not millimeters. A range too narrow to mean anything stays neutral.
+        assert_eq!(range.weight(Some(30.0), true), 0.0);
+        assert_eq!(range.weight(Some(31.0), true), 0.0);
+
+        assert_eq!(range.weight(Some(20.0), true), -1.0);
+        assert_eq!(range.weight(Some(40.0), true), 1.0);
+        assert_eq!(range.weight(Some(30.0), true), 0.0);
+
+        // A closed eye or a missing reading is neutral and leaves the range alone.
+        assert_eq!(range.weight(Some(80.0), false), 0.0);
+        assert_eq!(range.weight(None, true), 0.0);
+        assert_eq!(range.weight(Some(40.0), true), 1.0);
     }
 }

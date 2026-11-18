@@ -1,8 +1,8 @@
 use crate::{
     Platform,
     extra_extensions::{
-        self, BodyTrackerBD, BodyTrackerFB, EyeTrackerSocial, FaceTracker2FB, FaceTrackerBD,
-        FaceTrackerPico, FacialTrackerHTC, MotionTrackerBD, MultimodalMeta,
+        self, BodyTrackerBD, BodyTrackerFB, EyeTrackerPico, EyeTrackerSocial, FaceTracker2FB,
+        FaceTrackerBD, FaceTrackerPico, FacialTrackerHTC, MotionTrackerBD, MultimodalMeta,
     },
 };
 use balvr_common::{
@@ -128,6 +128,7 @@ pub enum FaceExpressionsTracker {
 pub struct FaceSources {
     eyes_combined: Option<(xr::Action<xr::Posef>, xr::Space)>,
     eyes_social: Option<EyeTrackerSocial>,
+    eye_tracker_pico: Option<EyeTrackerPico>,
     face_expressions_tracker: Option<FaceExpressionsTracker>,
 }
 
@@ -143,6 +144,9 @@ pub enum BodyTracker {
 #[derive(Clone)]
 pub struct InteractionSourcesConfig {
     pub face_tracking: Option<FaceTrackingSourcesConfig>,
+    /// Something on the PC uses the headset's eyes: foveated encoding, SteamVR games or face
+    /// tracking. Starts the eye tracker even with face tracking off.
+    pub eye_tracking: bool,
     pub body_tracking: Option<BodyTrackingSourcesConfig>,
     pub prefers_multimodal_input: bool,
 }
@@ -150,14 +154,17 @@ pub struct InteractionSourcesConfig {
 impl InteractionSourcesConfig {
     pub fn new(settings: &Settings) -> Self {
         let face_tracking = settings.headset.face_tracking.as_option();
-        let eye_tracking_osc_override =
-            face_tracking.is_some_and(|c| c.eye_tracking_osc_override.enabled());
+        let eye_tracking = &settings.headset.eye_tracking;
+        let eye_tracking_osc_override = eye_tracking.osc_override.enabled();
 
         Self {
             face_tracking: face_tracking.map(|c| c.sources.clone()).filter(|sources| {
                 !eye_tracking_osc_override
                     || *sources == FaceTrackingSourcesConfig::PreferFullFaceTracking
             }),
+            eye_tracking: eye_tracking.foveated_encoding
+                || eye_tracking.steamvr_eye_gaze
+                || face_tracking.is_some(),
             body_tracking: settings
                 .headset
                 .body_tracking
@@ -483,6 +490,7 @@ impl InteractionContext {
             face_sources: FaceSources {
                 eyes_combined,
                 eyes_social: None,
+                eye_tracker_pico: None,
                 face_expressions_tracker,
             },
             body_source: None,
@@ -497,6 +505,7 @@ impl InteractionContext {
 
         self.multimodal_hands_enabled = false;
         self.face_sources.eyes_social = None;
+        self.face_sources.eye_tracker_pico = None;
 
         // HTC trackers must not be destroyed or the app will crash
         if !matches!(
@@ -549,6 +558,40 @@ impl InteractionContext {
             && handle.resume().is_ok()
         {
             self.multimodal_hands_enabled = true;
+        }
+
+        // The permission request at startup does not wait for an answer. Without it the gaze is
+        // never active, which on the PC only shows as foveation staying put.
+        #[cfg(target_os = "android")]
+        if config.eye_tracking
+            && extra_extensions::supports_eye_gaze_interaction(&self.xr_session, self.xr_system)
+            && let Some(permission) = match self.platform {
+                Platform::QuestPro => Some("com.oculus.permission.EYE_TRACKING"),
+                Platform::PicoNeo3 | Platform::Pico4Pro | Platform::Pico4Enterprise => {
+                    Some("com.picovr.permission.EYE_TRACKING")
+                }
+                _ => None,
+            }
+            && !balvr_system_info::has_permission(permission)
+        {
+            warn!(
+                "Eye tracking permission {permission} is not granted: foveated encoding keeps \
+                 its configured center and SteamVR games get no gaze"
+            );
+        }
+
+        // After the face tracker above was dropped: dropping it stops Pico's face mode, which
+        // must not undo the eye tracker started here.
+        if config.eye_tracking
+            && matches!(
+                self.platform,
+                Platform::PicoNeo3 | Platform::Pico4Pro | Platform::Pico4Enterprise
+            )
+        {
+            self.face_sources.eye_tracker_pico = check_ext_object(
+                "EyeTrackerPico",
+                EyeTrackerPico::new(self.xr_session.clone()),
+            );
         }
 
         if let Some(config) = &config.face_tracking {
@@ -1200,8 +1243,9 @@ fn open_pico_face_tracker(
 }
 
 // Return native combined and per-eye social gazes separately, both in head-local space.
-// For foveation, the server prefers combined gaze and only derives a common gaze from
-// the social pair when native combined gaze is absent.
+// `eyes` are the head-local left and right eye positions; they place the per-eye gazes derived
+// from the combined gaze and the vergence distance.
+#[expect(clippy::too_many_arguments)]
 pub fn get_face_data(
     xr_session: &xr::Session<xr::OpenGlEs>,
     platform: Platform,
@@ -1209,6 +1253,7 @@ pub fn get_face_data(
     stage_reference_space: &xr::Space,
     view_reference_space: &xr::Space,
     head_orientation: Quat,
+    eyes: [Vec3; 2],
     time: Duration,
 ) -> FaceData {
     let xr_time = crate::to_xr_time(time);
@@ -1247,7 +1292,7 @@ pub fn get_face_data(
         None
     };
 
-    let eyes_social = if let Some(tracker) = &sources.eyes_social
+    let mut eyes_social = if let Some(tracker) = &sources.eyes_social
         && let Ok(gazes) = tracker.get_eye_gazes(view_reference_space, xr_time)
     {
         [
@@ -1257,6 +1302,37 @@ pub fn get_face_data(
     } else {
         [None, None]
     };
+
+    let (eye_openness, pupil_size, fixation_distance) = if let Some(tracker) =
+        &sources.eye_tracker_pico
+    {
+        let fixation_distance = tracker
+            .per_eye_rays()
+            .ok()
+            .flatten()
+            .and_then(|[left, right]| {
+                gaze::vergence_fixation_distance(
+                    [left.direction, right.direction],
+                    left.origin.zip(right.origin).map(|(l, r)| [l, r]),
+                    eyes[0].distance(eyes[1]),
+                )
+            });
+        (
+            tracker.openness().unwrap_or_default(),
+            tracker.pupil_sizes().unwrap_or_default(),
+            fixation_distance,
+        )
+    } else {
+        ([None; 2], [None; 2], None)
+    };
+
+    // Pico has no per-eye gaze in OpenXR. Its per-eye rays are in an undocumented frame, so only
+    // their vergence is used, around the combined gaze that is known to be head-local.
+    if eyes_social == [None, None]
+        && let (Some(combined), Some(distance)) = (eyes_combined, fixation_distance)
+    {
+        eyes_social = gaze::fixation_orientations(combined, distance, eyes).map(Some);
+    }
 
     let face_expressions = if let Some(tracker) = &sources.face_expressions_tracker {
         match tracker {
@@ -1293,6 +1369,9 @@ pub fn get_face_data(
     FaceData {
         eyes_combined,
         eyes_social,
+        eye_openness,
+        pupil_size,
+        fixation_distance,
         face_expressions,
     }
 }

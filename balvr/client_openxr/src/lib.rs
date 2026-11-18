@@ -666,6 +666,7 @@ pub fn entry_point() {
             };
             let lobby_interaction_sources = InteractionSourcesConfig {
                 face_tracking: None,
+                eye_tracking: false,
                 body_tracking: lobby_body_tracking_config,
                 prefers_multimodal_input: true,
             };

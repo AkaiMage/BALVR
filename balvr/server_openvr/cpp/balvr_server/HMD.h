@@ -40,6 +40,7 @@ public:
     void StopStreaming();
     void SetViewParams(const FfiViewParams params[2]);
     void SetProximityState(bool headsetIsWorn);
+    void SetEyeGaze(const FfiEyeGaze& gaze);
 
 private:
     vr::ETrackedPropertyError AdvertiseOfferedRefreshRates();
@@ -47,6 +48,8 @@ private:
     void RebuildEncoderForRefreshRate();
 
     vr::VRInputComponentHandle_t m_proximity;
+    // Set when SteamVR games get the eye gaze (Prop_SupportsXrEyeGazeInteraction_Bool).
+    vr::VRInputComponentHandle_t m_eyeTracking = vr::k_ulInvalidInputComponentHandle;
 
     FfiViewParams m_viewParams[2];
 

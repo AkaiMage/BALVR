@@ -20,7 +20,7 @@ use balvr_common::{
     inputs as inp, warn,
 };
 use balvr_events::{EventType, TrackingEvent};
-use balvr_packets::TrackingData;
+use balvr_packets::{FaceData, TrackingData};
 use balvr_session::{
     BodyTrackingConfig, HeadsetConfig, RecenteringMode, Settings, VMCConfig,
     settings_schema::Switch,
@@ -51,12 +51,33 @@ struct MotionConfig {
     angular_velocity_cutoff: f32,
 }
 
+/// The eye tracking state of one tracking sample, in the headset's head-local frame.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct EyeSample {
+    /// -Z along the combined gaze.
+    pub gaze: Option<Quat>,
+    /// How open the more open eye is, 0 closed to 1 open.
+    pub openness: Option<f32>,
+    /// Meters from the point between the eyes to where the gazes cross.
+    pub fixation_distance: Option<f32>,
+}
+
+impl EyeSample {
+    pub fn from_face(face: &FaceData) -> Self {
+        Self {
+            gaze: face.eyes_combined,
+            openness: face::eye_openness(face),
+            fixation_distance: face.fixation_distance,
+        }
+    }
+}
+
 pub struct TrackingManager {
     last_head_pose: Pose,             // client's reference space
     inverse_recentering_origin: Pose, // client's reference space
     device_motions_history: HashMap<u64, VecDeque<(Duration, DeviceMotion)>>,
     hand_skeletons_history: [VecDeque<(Duration, [Pose; 26])>; 2],
-    combined_eye_gaze_history: VecDeque<(Duration, Option<Quat>)>,
+    eye_history: VecDeque<(Duration, EyeSample)>,
     max_history_size: usize,
 }
 
@@ -67,7 +88,7 @@ impl TrackingManager {
             inverse_recentering_origin: Pose::IDENTITY,
             device_motions_history: HashMap::new(),
             hand_skeletons_history: [VecDeque::new(), VecDeque::new()],
-            combined_eye_gaze_history: VecDeque::new(),
+            eye_history: VecDeque::new(),
             max_history_size,
         }
     }
@@ -259,20 +280,20 @@ impl TrackingManager {
             .map(|(_, skeleton)| skeleton)
     }
 
-    pub fn report_combined_eye_gaze(&mut self, timestamp: Duration, gaze: Option<Quat>) {
-        self.combined_eye_gaze_history.push_back((timestamp, gaze));
+    pub fn report_eye_sample(&mut self, timestamp: Duration, sample: EyeSample) {
+        self.eye_history.push_back((timestamp, sample));
 
-        if self.combined_eye_gaze_history.len() > self.max_history_size {
-            self.combined_eye_gaze_history.pop_front();
+        if self.eye_history.len() > self.max_history_size {
+            self.eye_history.pop_front();
         }
     }
 
-    pub fn get_combined_eye_gaze(&self, sample_timestamp: Duration) -> Option<Quat> {
+    pub fn get_eye_sample(&self, sample_timestamp: Duration) -> Option<EyeSample> {
         // Use the first retained sample for an exact timestamp, including missing gaze.
-        self.combined_eye_gaze_history
+        self.eye_history
             .iter()
             .find(|(timestamp, _)| *timestamp == sample_timestamp)
-            .and_then(|(_, gaze)| *gaze)
+            .map(|(_, sample)| *sample)
     }
 
     pub fn unrecenter_view_params(&self, view_params: &mut [ViewParams; 2]) {
@@ -305,9 +326,9 @@ pub fn tracking_loop(
 
     let eye_tracking_osc_port = initial_settings
         .headset
-        .face_tracking
+        .eye_tracking
+        .osc_override
         .as_option()
-        .and_then(|config| config.eye_tracking_osc_override.as_option())
         .map(|config| config.port);
     let mut eye_gaze_receiver = eye_tracking_osc_port.and_then(|port| {
         EyeGazeReceiver::new(port)
@@ -366,8 +387,10 @@ pub fn tracking_loop(
 
         if eye_tracking_osc_port.is_some() {
             // Select one eye input before foveation and social output consume it. Do not fall
-            // back to headset eyes when OSC input is missing, invalid or unavailable.
+            // back to headset eyes when OSC input is missing, invalid or unavailable. The headset's
+            // vergence belongs to its own gaze; its eyelid openness still applies.
             tracking.face.eyes_social = [None; 2];
+            tracking.face.fixation_distance = None;
             tracking.face.eyes_combined = if let Some(receiver) = &mut eye_gaze_receiver {
                 match receiver.receive(timestamp) {
                     Ok(gaze) => gaze,
@@ -448,7 +471,8 @@ pub fn tracking_loop(
                 tracking_manager_lock.report_hand_skeleton(HandType::Right, timestamp, skeleton);
             }
 
-            tracking_manager_lock.report_combined_eye_gaze(timestamp, tracking.face.eyes_combined);
+            tracking_manager_lock
+                .report_eye_sample(timestamp, EyeSample::from_face(&tracking.face));
 
             if session_manager_lock.settings().extra.logging.log_tracking {
                 let device_motions = device_motion_keys

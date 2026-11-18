@@ -1,4 +1,6 @@
 #include "VideoEncoderAMF.h"
+#include <cstring>
+#include <vector>
 #include "BALVR-common/packet_types.h"
 
 #include "balvr_server/Logger.h"
@@ -1731,46 +1733,6 @@ void VideoEncoderAMF::Shutdown() {
     Debug("Successfully shutdown VideoEncoderAMF.\n");
 }
 
-static float CenterFraction(float center, float edge) {
-    if (center < 0.05f) {
-        center = 0.05f;
-    }
-    if (center > 1.0f) {
-        center = 1.0f;
-    }
-    if (edge < 1.01f) {
-        return center;
-    }
-    float scale = center + (1.0f - center) / edge;
-    if (scale < 0.05f) {
-        return center;
-    }
-    float fraction = center / scale;
-    if (fraction < 0.05f) {
-        return 0.05f;
-    }
-    if (fraction > 1.0f) {
-        return 1.0f;
-    }
-    return fraction;
-}
-
-// Center of the post-warp 1:1 region along one axis, as a fraction of the squeezed view (before
-// `viewRatio` tile padding), for `centerShift` in -1..1.
-static float WarpedCenterMid(float center, float edge, float shift) {
-    if (center <= 0.0f || center >= 1.0f) {
-        return 0.5f;
-    }
-    if (edge < 1.01f) {
-        return 0.5f + 0.5f * (1.0f - center) * shift;
-    }
-    float c0 = (1.0f - center) * 0.5f;
-    float c2 = (edge - 1.0f) * center + 1.0f;
-    float lo = c0 * (shift + 1.0f) / c2;
-    float hi = c0 * (shift - 1.0f) / c2 + 1.0f;
-    return (lo + hi) * 0.5f;
-}
-
 void VideoEncoderAMF::PrepareCenterRoi(amf::AMFComponentPtr encoder) {
     m_roiSurface = nullptr;
     m_hasCenterRoi = false;
@@ -1796,20 +1758,29 @@ void VideoEncoderAMF::PrepareCenterRoi(amf::AMFComponentPtr encoder) {
         return;
     }
 
-    const uint32_t views[2]
-        = { Picture() == EncodedPicture::BothEyes && m_renderWidth >= 2 ? 2u : 1u, 1u };
-    const float viewRatio[2] = { 1.0f, 1.0f };
-    const float centerShift[2] = { 0.0f, 0.0f };
-    if (!WriteCenterRoi(viewRatio, centerShift, views)) {
+    bool written;
+    if (Picture() == EncodedPicture::Flat) {
+        // A desktop stream moves its map with UpdateCenterRoi once its views are known.
+        const uint32_t views[2] = { 1u, 1u };
+        const float viewRatio[2] = { 1.0f, 1.0f };
+        const CenterRoiTile tile = { { 0.0f, 0.0f }, false };
+        written = WriteCenterRoi(viewRatio, views, &tile);
+    } else {
+        // The configured centers until the first frame's gaze-driven ones arrive.
+        written = WriteEyeCenterRoi(Settings_Instance()->m_foveatedEncoding.centerShifts);
+    }
+    if (!written) {
         return;
     }
     m_hasCenterRoi = true;
+    const uint32_t views[2]
+        = { Picture() == EncodedPicture::BothEyes && m_renderWidth >= 2 ? 2u : 1u, 1u };
     const int block = m_codec == BALVR_CODEC_H264 ? 16 : 64;
     const int cols = (m_renderWidth + block - 1) / block;
     const int rows = (m_renderHeight + block - 1) / block;
     Info(
         "AMF center bitrate map on (%s, %dx%d blocks, %s).\n",
-        m_codec == BALVR_CODEC_HEVC ? "H.265+" : "H.264+",
+        m_codec == BALVR_CODEC_HEVC ? "HEVC" : "H.264",
         cols,
         rows,
         views[0] > 1 ? "both eyes" : "one eye"
@@ -1817,7 +1788,7 @@ void VideoEncoderAMF::PrepareCenterRoi(amf::AMFComponentPtr encoder) {
 }
 
 bool VideoEncoderAMF::WriteCenterRoi(
-    const float viewRatio[2], const float centerShift[2], const uint32_t views[2]
+    const float viewRatio[2], const uint32_t views[2], const CenterRoiTile* tiles
 ) {
     if (!m_amfContext) {
         return false;
@@ -1845,42 +1816,47 @@ bool VideoEncoderAMF::WriteCenterRoi(
     }
     const bool foveated = Settings_Instance()->m_enableFoveatedEncoding;
     const auto& fov = Settings_Instance()->m_foveatedEncoding;
-    const float edgeX = foveated ? fov.edgeRatio[0] : 1.0f;
-    const float edgeY = foveated ? fov.edgeRatio[1] : 1.0f;
-    const float ratioX = viewRatio[0] > 0.05f ? viewRatio[0] : 1.0f;
-    const float ratioY = viewRatio[1] > 0.05f ? viewRatio[1] : 1.0f;
-    const float fracX = CenterFraction(fov.centerSize[0], edgeX);
-    const float fracY = CenterFraction(fov.centerSize[1], edgeY);
-    const float midX = WarpedCenterMid(fov.centerSize[0], edgeX, centerShift[0]);
-    const float midY = WarpedCenterMid(fov.centerSize[1], edgeY, centerShift[1]);
-    const float viewsX = static_cast<float>(views[0] ? views[0] : 1u);
-    const float viewsY = static_cast<float>(views[1] ? views[1] : 1u);
-
-    for (int y = 0; y < rows; ++y) {
-        auto* row = reinterpret_cast<uint32_t*>(bytes + y * pitch);
-        const float uY = ((y * block) + (block * 0.5f)) / (float)m_renderHeight * viewsY;
-        const float tileY = (std::min)(std::floor(uY), viewsY - 1.0f);
-        const float viewY = (uY - tileY) / ratioY;
-        const float ry = std::fabs(viewY - midY) * 2.0f / fracY;
-        for (int x = 0; x < cols; ++x) {
-            const float uX = ((x * block) + (block * 0.5f)) / (float)m_renderWidth * viewsX;
-            const float tileX = (std::min)(std::floor(uX), viewsX - 1.0f);
-            const float viewX = (uX - tileX) / ratioX;
-            uint32_t importance = 0;
-            if (viewX <= 1.0f && viewY <= 1.0f) {
-                const float rx = std::fabs(viewX - midX) * 2.0f / fracX;
-                const float radius = std::sqrt((rx * rx) + (ry * ry));
-                if (radius <= 1.0f) {
-                    importance = 10;
-                } else if (radius < 2.0f) {
-                    importance = (uint32_t)(10.0f * (2.0f - radius));
-                }
-            }
-            row[x] = importance;
-        }
-    }
+    const float edgeRatio[2]
+        = { foveated ? fov.edgeRatio[0] : 1.0f, foveated ? fov.edgeRatio[1] : 1.0f };
+    FillCenterRoiMap(
+        m_renderWidth,
+        m_renderHeight,
+        block,
+        fov.centerSize,
+        edgeRatio,
+        viewRatio,
+        views,
+        tiles,
+        reinterpret_cast<uint32_t*>(bytes),
+        pitch / (int)sizeof(uint32_t)
+    );
     m_roiSurface = roiSurface;
     return true;
+}
+
+bool VideoEncoderAMF::WriteEyeCenterRoi(const float shifts[2][2]) {
+    const auto* settings = Settings_Instance();
+    // The packed eye fills `viewRatio` of its tile, the rest is alignment padding.
+    const float viewRatio[2] = {
+        settings->m_enableFoveatedEncoding ? settings->m_foveatedEncoding.viewRatio[0] : 1.0f,
+        settings->m_enableFoveatedEncoding ? settings->m_foveatedEncoding.viewRatio[1] : 1.0f,
+    };
+    // The FFR pass packs the right eye mirrored, and its X shift is in that mirrored space.
+    const CenterRoiTile left = { { shifts[0][0], shifts[0][1] }, false };
+    const CenterRoiTile right = { { shifts[1][0], shifts[1][1] }, true };
+    bool written;
+    if (Picture() == EncodedPicture::BothEyes && m_renderWidth >= 2) {
+        const uint32_t views[2] = { 2u, 1u };
+        const CenterRoiTile tiles[2] = { left, right };
+        written = WriteCenterRoi(viewRatio, views, tiles);
+    } else {
+        const uint32_t views[2] = { 1u, 1u };
+        written = WriteCenterRoi(viewRatio, views, EyeIndex() == 1 ? &right : &left);
+    }
+    if (written) {
+        std::memcpy(m_roiEyeShifts, shifts, sizeof(m_roiEyeShifts));
+    }
+    return written;
 }
 
 void VideoEncoderAMF::UpdateCenterRoi(
@@ -1889,7 +1865,19 @@ void VideoEncoderAMF::UpdateCenterRoi(
     if (!m_hasCenterRoi) {
         return;
     }
-    WriteCenterRoi(viewRatio, centerShift, views);
+    const uint32_t count = (views[0] ? views[0] : 1u) * (views[1] ? views[1] : 1u);
+    const std::vector<CenterRoiTile> tiles(
+        count, CenterRoiTile { { centerShift[0], centerShift[1] }, false }
+    );
+    WriteCenterRoi(viewRatio, views, tiles.data());
+}
+
+void VideoEncoderAMF::UpdateEyeCenterRoi(const float shifts[2][2]) {
+    if (!m_hasCenterRoi || Picture() == EncodedPicture::Flat
+        || std::memcmp(shifts, m_roiEyeShifts, sizeof(m_roiEyeShifts)) == 0) {
+        return;
+    }
+    WriteEyeCenterRoi(shifts);
 }
 
 void VideoEncoderAMF::AttachCenterRoi(amf::AMFData* data) {
@@ -1928,19 +1916,6 @@ void VideoEncoderAMF::Submit(
         // pictures, so it gets half.
         if (Picture() == EncodedPicture::OneEye) {
             bitRateIn /= 2;
-        }
-        // The center bitrate is for the lens center, which a flat picture does not have.
-        if (Settings_Instance()->m_amf.centerBitratePriority
-            && Picture() != EncodedPicture::Flat) {
-            long long plusMbps = 0;
-            if (m_codec == BALVR_CODEC_H264) {
-                plusMbps = Settings_Instance()->m_amf.h264PlusMbps;
-            } else if (m_codec == BALVR_CODEC_HEVC) {
-                plusMbps = Settings_Instance()->m_amf.hevcPlusMbps;
-            }
-            if (plusMbps > 0) {
-                bitRateIn = plusMbps * 1'000'000LL;
-            }
         }
 
         // The limits are per second, and the target is spread over m_refreshRate frames. A stream

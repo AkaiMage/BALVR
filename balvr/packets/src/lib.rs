@@ -518,8 +518,17 @@ pub struct FaceData {
     /// The sample is associated with TrackingData::poll_timestamp, not an independent gaze clock.
     pub eyes_combined: Option<Quat>,
     /// Head-local per-eye orientations, potentially smoothed by the runtime for social presence.
-    /// Also used as a foveation input fallback when native combined gaze is unavailable.
+    /// On runtimes without per-eye gaze, the client derives them from the combined gaze and
+    /// `fixation_distance`.
     pub eyes_social: [Option<Quat>; 2],
+    /// Left and right eye openness from the eye tracker: 0 closed, 1 open.
+    pub eye_openness: [Option<f32>; 2],
+    /// Left and right pupil size in the runtime's own unit. Pico reports about 26 to 33 in a
+    /// bright scene, likely eye camera pixels, so only its changes mean anything.
+    pub pupil_size: [Option<f32>; 2],
+    /// Meters from the point between the eyes to where the two gazes cross, from their vergence.
+    /// `gaze::MAX_FIXATION_DISTANCE` when the gazes are parallel.
+    pub fixation_distance: Option<f32>,
 
     pub face_expressions: Option<FaceExpressions>,
 }

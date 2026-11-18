@@ -1,16 +1,57 @@
-use crate::{FfiDeviceMotion, FfiFov, FfiHandSkeleton, FfiPose, FfiQuat, FfiViewParams};
+use crate::{
+    FfiDeviceMotion, FfiEyeGaze, FfiFov, FfiHandSkeleton, FfiPose, FfiQuat, FfiViewParams,
+};
 use balvr_common::{
     BODY_CHEST_ID, BODY_HIPS_ID, BODY_LEFT_ELBOW_ID, BODY_LEFT_FOOT_ID, BODY_LEFT_KNEE_ID,
     BODY_RIGHT_ELBOW_ID, BODY_RIGHT_FOOT_ID, BODY_RIGHT_KNEE_ID, DeviceMotion, Fov, HAND_LEFT_ID,
-    HAND_RIGHT_ID, Pose, ViewParams,
+    HAND_RIGHT_ID, Pose, ViewParams, gaze,
     glam::{EulerRot, Quat, Vec3},
 };
+use balvr_server_core::EyeSample;
 use std::{
     f32::consts::{FRAC_PI_2, PI},
     sync::LazyLock,
+    time::{Duration, Instant},
 };
 
 const DEG_TO_RAD: f32 = PI / 180.0;
+
+// SteamVR reports the eye tracker inactive once no gaze has arrived for this long.
+const EYE_TRACKER_ACTIVE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Turns the headset's eye samples into SteamVR eye tracking updates: the raw gaze, unfiltered,
+/// since games filter and predict for their own frames.
+#[derive(Default)]
+pub struct SteamvrEyeGaze {
+    last_gaze_at: Option<Instant>,
+}
+
+impl SteamvrEyeGaze {
+    pub fn update(&mut self, sample: EyeSample, now: Instant) -> FfiEyeGaze {
+        let direction = sample
+            .gaze
+            .filter(|gaze| gaze.is_finite() && gaze.length_squared() > f32::EPSILON)
+            .map(|gaze| gaze.normalize() * Vec3::NEG_Z);
+        if direction.is_some() {
+            self.last_gaze_at = Some(now);
+        }
+        let blinking = sample
+            .openness
+            .is_some_and(|openness| openness < gaze::BLINK_OPENNESS);
+
+        FfiEyeGaze {
+            active: self
+                .last_gaze_at
+                .is_some_and(|at| now.saturating_duration_since(at) < EYE_TRACKER_ACTIVE_TIMEOUT),
+            valid: direction.is_some() && !blinking,
+            direction: direction.unwrap_or(Vec3::NEG_Z).to_array(),
+            fixationDistance: sample
+                .fixation_distance
+                .filter(|distance| distance.is_finite() && *distance > 0.0)
+                .unwrap_or(0.0),
+        }
+    }
+}
 
 pub static BODY_TRACKER_IDS: LazyLock<[u64; 8]> = LazyLock::new(|| {
     [

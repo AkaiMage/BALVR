@@ -304,6 +304,16 @@ void CEncoder::Run() {
                         m_encodeFinished.Set();
                     });
                 }
+                // The center bitrate map follows the region this frame was packed around.
+                float frameShifts[2][2];
+                if (m_FrameRender->GetFoveationCenterShifts(m_targetTimestampNs, frameShifts)) {
+                    if (auto* amf = dynamic_cast<VideoEncoderAMF*>(m_videoEncoder.get())) {
+                        amf->UpdateEyeCenterRoi(frameShifts);
+                    }
+                    if (m_rightEncoder) {
+                        m_rightEncoder->UpdateEyeCenterRoi(frameShifts);
+                    }
+                }
                 if (m_perEye && m_rightEncoder) {
                     D3D11_TEXTURE2D_DESC eyeDesc;
                     m_eyeTexture[0]->GetDesc(&eyeDesc);

@@ -1,18 +1,39 @@
 use balvr_common::{
-    BalvrFoveatedEncodingParams, ViewParams,
+    BalvrFoveatedEncodingParams, ViewParams, gaze,
     glam::{Quat, UVec2, Vec2, Vec3},
 };
-use balvr_server_core::align_foveation_center_shift;
+use balvr_server_core::{EyeSample, align_foveation_center_shift};
 use std::{
     collections::VecDeque,
     time::{Duration, Instant},
 };
 
+// Smooths tracker noise while the eye holds still or follows something slowly.
 const GAZE_FILTER_TIME_CONSTANT: Duration = Duration::from_millis(30);
+// A sample this far from the filtered gaze is a saccade: the center jumps to it instead of easing
+// over, which would add the filter's lag to every landing. Tracker noise stays well inside it.
+const SACCADE_SNAP_ANGLE: f32 = 3.0 * std::f32::consts::PI / 180.0;
+// Vergence is noisier than direction and only shifts each eye's center by a little.
+const VERGENCE_FILTER_TIME_CONSTANT: Duration = Duration::from_millis(100);
 const INVALID_GAZE_HOLD_DURATION: Duration = Duration::from_secs(1);
+// Once the held gaze expires the centers ease back to the configured ones over this long.
+const GAZE_LOSS_RETURN_DURATION: Duration = Duration::from_millis(500);
+// A frame stamp without its own centers takes the latest earlier ones up to this old.
+const CENTER_LOOKUP_MAX_AGE: Duration = Duration::from_millis(100);
 // Maximum retained center entries: tracking updates, not video frames.
 const CENTER_HISTORY_CAPACITY: usize = 360;
 const CENTER_BOUNDARY_EPSILON: f32 = 1e-5;
+
+#[derive(Clone, Copy)]
+struct FilteredGaze {
+    // Tracking timestamp and server event-processing time of the sample.
+    timestamp: Duration,
+    processed_at: Instant,
+    // Head-local direction, in the head orientation predicted for the frame.
+    direction: Vec3,
+    // Vergence in diopters (1 / meters), once a fixation distance has arrived.
+    diopters: Option<f32>,
+}
 
 pub struct EyeTrackedFoveation {
     pub view_params: Option<[ViewParams; 2]>,
@@ -20,8 +41,9 @@ pub struct EyeTrackedFoveation {
     // Total non-central extent on each axis, in pixels (both edges combined).
     edge_size: Vec2,
     last_update_timestamp: Option<Duration>,
-    // Tracking timestamp, server event-processing time, and filtered head-local direction.
-    last_valid_sample: Option<(Duration, Instant, Vec3)>,
+    last_valid_sample: Option<FilteredGaze>,
+    // Tracking timestamp and centers of the last update that had a gaze, held ones included.
+    last_gaze_centers: Option<(Duration, [[f32; 2]; 2])>,
     center_history: VecDeque<(Duration, [[f32; 2]; 2])>,
 }
 
@@ -35,14 +57,24 @@ impl EyeTrackedFoveation {
             edge_size: resolution - Vec2::from_array(params.center_size) * resolution,
             last_update_timestamp: None,
             last_valid_sample: None,
+            last_gaze_centers: None,
             center_history: VecDeque::new(),
         }
     }
 
-    /// Update from head-local gaze at the tracking `poll_timestamp`, used for filtering and history.
+    /// Update from the eye sample at the tracking `poll_timestamp`, used for filtering and history.
+    /// `head_correction` rotates the head-local gaze into the head orientation the frame is
+    /// rendered with: predicted head orientation inverse times sampled head orientation. While
+    /// the head turns the eyes hold on the world, so they counter-rotate in the head by as much.
     /// `now` is the server's monotonic time when handling the event. Either clock can expire a
-    /// held sample; missing or invalid gaze does not refresh its age.
-    pub fn update(&mut self, timestamp: Duration, orientation: Option<Quat>, now: Instant) {
+    /// held sample; missing, invalid or blinking gaze does not refresh its age.
+    pub fn update(
+        &mut self,
+        timestamp: Duration,
+        sample: EyeSample,
+        head_correction: Quat,
+        now: Instant,
+    ) {
         // Duplicate or reordered tracking packets must not rewind or refresh the filter.
         if self
             .last_update_timestamp
@@ -52,53 +84,139 @@ impl EyeTrackedFoveation {
         }
         self.last_update_timestamp = Some(timestamp);
 
-        if self
-            .last_valid_sample
-            .is_some_and(|(sample_timestamp, processed_at, _)| {
-                timestamp.saturating_sub(sample_timestamp) > INVALID_GAZE_HOLD_DURATION
-                    || now.saturating_duration_since(processed_at) > INVALID_GAZE_HOLD_DURATION
-            })
-        {
+        if self.last_valid_sample.is_some_and(|previous| {
+            timestamp.saturating_sub(previous.timestamp) > INVALID_GAZE_HOLD_DURATION
+                || now.saturating_duration_since(previous.processed_at) > INVALID_GAZE_HOLD_DURATION
+        }) {
             self.last_valid_sample = None;
         }
 
-        if let Some(orientation) = orientation
+        // A blink holds the last gaze instead of following the eyelid.
+        let blinking = sample
+            .openness
+            .is_some_and(|openness| openness < gaze::BLINK_OPENNESS);
+        if !blinking
+            && let Some(orientation) = sample.gaze
             && orientation.is_finite()
             && orientation.length_squared().is_finite()
             && orientation.length_squared() > f32::EPSILON
+            && head_correction.is_finite()
         {
-            let direction = orientation.normalize() * Vec3::NEG_Z;
+            let direction =
+                (head_correction.normalize() * (orientation.normalize() * Vec3::NEG_Z)).normalize();
             if direction.z < -f32::EPSILON {
-                let direction =
-                    if let Some((previous_timestamp, _, previous)) = self.last_valid_sample {
-                        let delta = timestamp.saturating_sub(previous_timestamp).as_secs_f32();
-                        let alpha = 1.0 - (-delta / GAZE_FILTER_TIME_CONSTANT.as_secs_f32()).exp();
-
-                        previous.lerp(direction, alpha).normalize()
-                    } else {
-                        direction
-                    };
-                self.last_valid_sample = Some((timestamp, now, direction));
+                let diopters = sample
+                    .fixation_distance
+                    .filter(|distance| distance.is_finite() && *distance > 0.0)
+                    .map(|distance| 1.0 / distance);
+                let filtered = match self.last_valid_sample {
+                    Some(previous)
+                        if previous.direction.angle_between(direction) <= SACCADE_SNAP_ANGLE =>
+                    {
+                        let delta = timestamp.saturating_sub(previous.timestamp).as_secs_f32();
+                        let alpha = |time_constant: Duration| {
+                            1.0 - (-delta / time_constant.as_secs_f32()).exp()
+                        };
+                        FilteredGaze {
+                            timestamp,
+                            processed_at: now,
+                            direction: previous
+                                .direction
+                                .lerp(direction, alpha(GAZE_FILTER_TIME_CONSTANT))
+                                .normalize(),
+                            diopters: match (previous.diopters, diopters) {
+                                (Some(previous), Some(current)) => Some(
+                                    previous
+                                        + (current - previous)
+                                            * alpha(VERGENCE_FILTER_TIME_CONSTANT),
+                                ),
+                                (previous, current) => current.or(previous),
+                            },
+                        }
+                    }
+                    previous => FilteredGaze {
+                        timestamp,
+                        processed_at: now,
+                        direction,
+                        diopters: diopters.or(previous.and_then(|previous| previous.diopters)),
+                    },
+                };
+                self.last_valid_sample = Some(filtered);
             }
         }
 
-        let Some((_, _, direction)) = self.last_valid_sample else {
+        let centers = if let Some(FilteredGaze {
+            direction,
+            diopters,
+            ..
+        }) = self.last_valid_sample
+        {
+            let Some(centers) = self.gaze_centers(direction, diopters) else {
+                return;
+            };
+            self.last_gaze_centers = Some((timestamp, centers));
+            centers
+        } else if let Some((lost_at, last)) = self.last_gaze_centers {
+            // The held gaze expired: ease back to the configured centers instead of jumping
+            // there, which shows as the sharp region snapping across the view.
+            let progress = timestamp.saturating_sub(lost_at).as_secs_f32()
+                / GAZE_LOSS_RETURN_DURATION.as_secs_f32();
+            if progress >= 1.0 {
+                self.last_gaze_centers = None;
+                return;
+            }
+            self.static_blend(last, progress)
+        } else {
             return;
         };
+        self.center_history.push_back((timestamp, centers));
+        while self.center_history.len() > CENTER_HISTORY_CAPACITY {
+            self.center_history.pop_front();
+        }
+    }
+
+    /// `from` centers moved `progress` (0 to 1) of the way to the configured ones, aligned.
+    fn static_blend(&self, from: [[f32; 2]; 2], progress: f32) -> [[f32; 2]; 2] {
+        let [edge_ratio_x, edge_ratio_y] = self.params.edge_ratio;
+        let mut centers = from;
+        for (eye, center) in centers.iter_mut().enumerate() {
+            let target = self.params.center_shifts[eye];
+            let x = center[0] + (target[0] - center[0]) * progress;
+            let y = center[1] + (target[1] - center[1]) * progress;
+            *center = [
+                align_foveation_center_shift(x, self.edge_size.x, edge_ratio_x),
+                align_foveation_center_shift(y, self.edge_size.y, edge_ratio_y),
+            ];
+        }
+        centers
+    }
+
+    /// Aligned centers for a head-local gaze `direction` and vergence in `diopters`, with the
+    /// right eye's X mirrored as packed. None until this client's view poses and FOV arrive.
+    fn gaze_centers(&self, direction: Vec3, diopters: Option<f32>) -> Option<[[f32; 2]; 2]> {
         // Wait for this client's real eye poses and FOV, including after a reconnect.
-        let Some(view_params) = self.view_params else {
-            return;
-        };
+        let view_params = self.view_params?;
         let center_size = Vec2::from_array(self.params.center_size);
         let [left_view, right_view] = view_params;
-        let (Some(left), Some(right)) = (
-            project_gaze(direction, left_view, center_size),
-            project_gaze(direction, right_view, center_size),
-        ) else {
-            return;
+        // Each eye looks at the fixation point from its own position. Without a vergence distance
+        // both look along the shared direction, as at infinity.
+        let fixation_distance = diopters
+            .filter(|diopters| *diopters > 1.0 / gaze::MAX_FIXATION_DISTANCE)
+            .map(|diopters| 1.0 / diopters);
+        let project = |direction: Vec3| {
+            let [left, right] = fixation_distance.map_or([direction; 2], |distance| {
+                gaze::fixation_directions(
+                    direction,
+                    distance,
+                    view_params.map(|view| view.pose.position),
+                )
+            });
+            Some([
+                project_gaze(left, left_view, center_size)?,
+                project_gaze(right, right_view, center_size)?,
+            ])
         };
-        let mut centers = [left, right];
-
+        let mut centers = project(direction)?;
         if centers
             .iter()
             .any(|center| center.abs().cmpgt(Vec2::ONE).any())
@@ -164,11 +282,8 @@ impl EyeTrackedFoveation {
             // keep the original projections; alignment below clamps each eye independently.
             if let Some(correction) = maybe_correction {
                 let corrected = ray + correction.extend(0.0);
-                if let (Some(left), Some(right)) = (
-                    project_gaze(corrected, left_view, center_size),
-                    project_gaze(corrected, right_view, center_size),
-                ) {
-                    centers = [left, right];
+                if let Some(corrected_centers) = project(corrected) {
+                    centers = corrected_centers;
                 }
             }
         }
@@ -184,26 +299,25 @@ impl EyeTrackedFoveation {
                 align_foveation_center_shift(center.y, self.edge_size.y, edge_ratio_y),
             ]
         });
-        self.center_history.push_back((timestamp, centers));
-        while self.center_history.len() > CENTER_HISTORY_CAPACITY {
-            self.center_history.pop_front();
-        }
+        Some(centers)
     }
 
-    /// Return aligned centers only for an exact tracking timestamp still in the bounded history.
-    /// Gaze expiry stops reusing the input sample, but preserves stored centers for repeated frames.
+    /// Aligned centers for the tracking timestamp, or for the latest one before it within
+    /// `CENTER_LOOKUP_MAX_AGE`: a frame rendered for a stamp the filter skipped, such as a
+    /// reordered packet, keeps the gaze instead of jumping to the configured centers.
     pub fn centers(&self, timestamp: Duration) -> Option<[[f32; 2]; 2]> {
         self.center_history
             .iter()
             .rev()
-            .find_map(|(sample_timestamp, centers)| {
-                (*sample_timestamp == timestamp).then_some(*centers)
+            .find(|(sample_timestamp, _)| {
+                *sample_timestamp <= timestamp
+                    && timestamp - *sample_timestamp <= CENTER_LOOKUP_MAX_AGE
             })
+            .map(|(_, centers)| *centers)
     }
 }
 
-// Project a shared head-local direction into one eye; view orientation maps eye-local to head-local.
-// Eye positions are unused, so this does not model finite-distance binocular parallax.
+// Project one eye's head-local gaze direction; view orientation maps eye-local to head-local.
 // Return center shifts, not UVs, before right-eye X mirroring, alignment, or clamping.
 fn project_gaze(direction: Vec3, view: ViewParams, center_size: Vec2) -> Option<Vec2> {
     let direction = view.pose.orientation.inverse() * direction;
@@ -240,4 +354,159 @@ fn project_gaze(direction: Vec3, view: ViewParams, center_size: Vec2) -> Option<
     );
 
     center_shift.is_finite().then_some(center_shift)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use balvr_common::{Fov, Pose};
+
+    const IPD: f32 = 0.064;
+    const FRAME: Duration = Duration::from_micros(11_111);
+
+    fn foveation() -> EyeTrackedFoveation {
+        let mut foveation = EyeTrackedFoveation::new(
+            BalvrFoveatedEncodingParams {
+                center_size: [0.25, 0.25],
+                edge_ratio: [1.0, 1.0],
+                ..Default::default()
+            },
+            UVec2::splat(2000),
+        );
+        let fov = Fov {
+            left: -0.87,
+            right: 0.87,
+            up: 0.87,
+            down: -0.87,
+        };
+        foveation.view_params = Some([-1.0, 1.0].map(|side| ViewParams {
+            pose: Pose {
+                orientation: Quat::IDENTITY,
+                position: Vec3::new(side * IPD / 2.0, 0.0, 0.0),
+            },
+            fov,
+        }));
+        foveation
+    }
+
+    // Gaze turned right by `degrees`.
+    fn sample(degrees: f32) -> EyeSample {
+        EyeSample {
+            gaze: Some(Quat::from_rotation_y(-degrees.to_radians())),
+            openness: Some(1.0),
+            fixation_distance: None,
+        }
+    }
+
+    fn feed(foveation: &mut EyeTrackedFoveation, frame: u32, sample: EyeSample) -> [[f32; 2]; 2] {
+        let timestamp = FRAME * frame;
+        foveation.update(timestamp, sample, Quat::IDENTITY, Instant::now());
+        foveation.centers(timestamp).unwrap()
+    }
+
+    #[test]
+    fn saccade_lands_without_filter_lag() {
+        let mut moved = foveation();
+        feed(&mut moved, 1, sample(0.0));
+        let landed = feed(&mut moved, 2, sample(10.0));
+
+        let direct = feed(&mut foveation(), 2, sample(10.0));
+        assert_eq!(landed, direct);
+    }
+
+    #[test]
+    fn small_movements_are_smoothed() {
+        let mut foveation = foveation();
+        let start = feed(&mut foveation, 1, sample(0.0));
+        let smoothed = feed(&mut foveation, 2, sample(2.0));
+        let full = feed(&mut self::foveation(), 2, sample(2.0));
+        assert!(start[0][0] < smoothed[0][0] && smoothed[0][0] < full[0][0]);
+    }
+
+    #[test]
+    fn blink_holds_the_last_gaze() {
+        let mut foveation = foveation();
+        let open = feed(&mut foveation, 1, sample(0.0));
+        let closed = feed(
+            &mut foveation,
+            2,
+            EyeSample {
+                openness: Some(0.1),
+                ..sample(15.0)
+            },
+        );
+        assert_eq!(closed, open);
+
+        let reopened = feed(&mut foveation, 3, sample(15.0));
+        assert_eq!(reopened, feed(&mut self::foveation(), 3, sample(15.0)));
+    }
+
+    #[test]
+    fn turning_head_counter_rotates_the_gaze() {
+        // The head is predicted to turn left by 5 degrees while the eyes hold on the world.
+        let predicted = Quat::from_rotation_y(5.0_f32.to_radians());
+        let mut foveation = foveation();
+        foveation.update(FRAME, sample(0.0), predicted.inverse(), Instant::now());
+        let corrected = foveation.centers(FRAME).unwrap();
+
+        let direct = feed(&mut self::foveation(), 1, sample(5.0));
+        for (corrected, direct) in corrected.iter().flatten().zip(direct.iter().flatten()) {
+            assert!((corrected - direct).abs() < 0.01, "{corrected} vs {direct}");
+        }
+        assert!(corrected[0][0] > 0.05);
+    }
+
+    #[test]
+    fn near_fixation_converges_each_eye() {
+        let far = feed(&mut foveation(), 1, sample(0.0));
+        let near = feed(
+            &mut foveation(),
+            1,
+            EyeSample {
+                fixation_distance: Some(0.3),
+                ..sample(0.0)
+            },
+        );
+        // The left eye turns right and the right eye turns left. The right eye's X is mirrored
+        // in the packed frame, so both move toward +X.
+        assert!(near[0][0] > far[0][0]);
+        assert!(near[1][0] > far[1][0]);
+        assert_eq!(near[0][1], far[0][1]);
+    }
+
+    #[test]
+    fn lost_gaze_eases_back_to_the_configured_centers() {
+        let mut foveation = foveation();
+        let looking = feed(&mut foveation, 1, sample(15.0));
+        let missing = EyeSample {
+            gaze: None,
+            ..sample(0.0)
+        };
+        // Held for the hold time: frame 91 is 999.99 ms after frame 1.
+        assert_eq!(feed(&mut foveation, 91, missing), looking);
+
+        // Then about halfway back to the configured centers (0 here), not snapped there.
+        let partway = feed(&mut foveation, 91 + 23, missing);
+        assert!(
+            0.0 < partway[0][0] && partway[0][0] < looking[0][0],
+            "{partway:?} vs {looking:?}"
+        );
+
+        // Back after the return time, when the encoder uses the configured centers itself.
+        let back = FRAME * (91 + 60);
+        foveation.update(back, missing, Quat::IDENTITY, Instant::now());
+        assert_eq!(foveation.centers(back), None);
+    }
+
+    #[test]
+    fn skipped_stamp_keeps_the_latest_centers() {
+        let mut foveation = foveation();
+        let looking = feed(&mut foveation, 1, sample(15.0));
+        feed(&mut foveation, 3, sample(15.0));
+        // A reordered packet is not filtered, but a frame rendered for it keeps the gaze.
+        foveation.update(FRAME * 2, sample(0.0), Quat::IDENTITY, Instant::now());
+        assert_eq!(foveation.centers(FRAME * 2), Some(looking));
+        // Far past the last update there is nothing to reuse.
+        assert_eq!(foveation.centers(FRAME * 30), None);
+    }
 }

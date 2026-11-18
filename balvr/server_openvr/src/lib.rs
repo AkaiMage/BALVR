@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod center_roi_map_tests;
 mod foveated_encoding;
 mod graphics;
 #[cfg(windows)]
@@ -21,6 +23,7 @@ use bindings::*;
 use balvr_common::{
     BUTTON_INFO, HAND_LEFT_ID, HAND_RIGHT_ID, HAND_TRACKER_LEFT_ID, HAND_TRACKER_RIGHT_ID, HEAD_ID,
     Pose, ViewParams, error,
+    glam::Quat,
     parking_lot::{Mutex, RwLock},
     settings_schema::Switch,
     warn,
@@ -191,8 +194,6 @@ fn ffi_amf_settings(amf: &balvr_session::AmfConfig) -> FfiAmfSettings {
         av1QIndexInterB: av1.q_index_inter_b,
         enableAdaptiveFilter: amf.enable_adaptive_filter,
         centerBitratePriority: amf.center_bitrate_priority,
-        h264PlusMbps: amf.h264_plus_mbps,
-        hevcPlusMbps: amf.hevc_plus_mbps,
     }
 }
 
@@ -394,6 +395,7 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
         }
 
         let mut last_resync = Instant::now();
+        let mut steamvr_eye_gaze = tracking::SteamvrEyeGaze::default();
         loop {
             let Ok(event) = events_receiver.recv() else {
                 break;
@@ -411,9 +413,8 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                         .filter(|_| {
                             balvr_server_core::settings()
                                 .headset
-                                .face_tracking
-                                .as_option()
-                                .is_some_and(|config| config.sink.eye_tracked_foveated_encoding)
+                                .eye_tracking
+                                .foveated_encoding
                         })
                         .map(|params| {
                             EyeTrackedFoveation::new(params, config.transcoding_view_resolution)
@@ -509,14 +510,6 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                         });
 
                     if let Some(context) = &*SERVER_CORE_CONTEXT.read() {
-                        if let Some(foveation) = &mut *EYE_TRACKED_FOVEATION.lock() {
-                            foveation.update(
-                                poll_timestamp,
-                                context.get_combined_eye_gaze(poll_timestamp),
-                                Instant::now(),
-                            );
-                        }
-
                         let target_timestamp =
                             poll_timestamp + context.get_motion_to_photon_latency();
                         let controllers_pose_time_offset = context.get_tracker_pose_time_offset();
@@ -524,19 +517,37 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                         let target_controller_timestamp =
                             target_timestamp.saturating_sub(controllers_pose_time_offset);
 
-                        let ffi_head_motion = context
-                            .get_device_motion(*HEAD_ID, poll_timestamp)
-                            .map(|motion| {
-                                let motion = motion.predict(poll_timestamp, target_timestamp);
+                        let head_motion = context.get_device_motion(*HEAD_ID, poll_timestamp);
+                        let predicted_head_motion = head_motion
+                            .map(|motion| motion.predict(poll_timestamp, target_timestamp));
 
-                                let mut head_pose_queue_lock = HEAD_POSE_QUEUE.lock();
-                                head_pose_queue_lock.push_back((poll_timestamp, motion.pose));
-                                while head_pose_queue_lock.len() > 360 {
-                                    head_pose_queue_lock.pop_front();
-                                }
+                        let eye_sample = context.get_eye_sample(poll_timestamp).unwrap_or_default();
+                        if let Some(foveation) = &mut *EYE_TRACKED_FOVEATION.lock() {
+                            // The frame is rendered with the predicted head orientation.
+                            let head_correction = head_motion.zip(predicted_head_motion).map_or(
+                                Quat::IDENTITY,
+                                |(sampled, predicted)| {
+                                    predicted.pose.orientation.inverse() * sampled.pose.orientation
+                                },
+                            );
+                            foveation.update(
+                                poll_timestamp,
+                                eye_sample,
+                                head_correction,
+                                Instant::now(),
+                            );
+                        }
+                        unsafe { SetEyeGaze(steamvr_eye_gaze.update(eye_sample, Instant::now())) };
 
-                                tracking::to_ffi_motion(*HEAD_ID, motion)
-                            });
+                        let ffi_head_motion = predicted_head_motion.map(|motion| {
+                            let mut head_pose_queue_lock = HEAD_POSE_QUEUE.lock();
+                            head_pose_queue_lock.push_back((poll_timestamp, motion.pose));
+                            while head_pose_queue_lock.len() > 360 {
+                                head_pose_queue_lock.pop_front();
+                            }
+
+                            tracking::to_ffi_motion(*HEAD_ID, motion)
+                        });
 
                         let (ffi_left_controller_motion, ffi_right_controller_motion) =
                             if let Some(offsets) = controller_offsets {

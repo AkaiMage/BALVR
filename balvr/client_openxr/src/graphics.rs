@@ -34,10 +34,12 @@ pub fn swapchain_format(
 
 /// Creates a foveation profile whose full-resolution region follows the runtime's eye tracker.
 /// Returns `None` without `XR_META_foveation_eye_tracked` or on a system whose eye tracker cannot
-/// drive swapchain foveation, so desktop panels never fall back to fixed center-locked blur.
+/// drive swapchain foveation, so callers never fall back to fixed center-locked blur by accident.
+/// `dynamic` is tried first, then the other mode, since runtimes accept only some.
 pub fn create_eye_tracked_foveation_profile(
     session: &xr::Session<xr::OpenGlEs>,
     level: xr::FoveationLevelFB,
+    dynamic: bool,
 ) -> Option<xr::FoveationProfileFB> {
     let instance = session.instance();
     let exts = instance.exts();
@@ -68,10 +70,11 @@ pub fn create_eye_tracked_foveation_profile(
         next: ptr::null(),
         flags: xr::sys::FoveationEyeTrackedProfileCreateFlagsMETA::EMPTY,
     };
-    for dynamic in [
+    let modes = [
         xr::FoveationDynamicFB::DISABLED,
         xr::FoveationDynamicFB::LEVEL_ENABLED,
-    ] {
+    ];
+    for dynamic in if dynamic { [modes[1], modes[0]] } else { modes } {
         let mut level_profile = xr::sys::FoveationLevelProfileCreateInfoFB {
             ty: xr::sys::FoveationLevelProfileCreateInfoFB::TYPE,
             next: (&raw const eye_tracked).cast_mut().cast(),

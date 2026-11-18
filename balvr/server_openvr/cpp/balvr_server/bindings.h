@@ -116,6 +116,18 @@ struct FfiFoveationCenters {
     float centerShifts[2][2];
 };
 
+// Raw headset eye gaze for SteamVR's /eyetracking input component.
+struct FfiEyeGaze {
+    // The headset's eye tracker is running.
+    bool active;
+    // This sample has a gaze: false while it is missing or the eyes are closed.
+    bool valid;
+    // Head-local unit direction, -Z forward, +Y up, +X right.
+    float direction[3];
+    // Meters to where the gazes cross, 0 when unknown.
+    float fixationDistance;
+};
+
 // Integer fields use -1 to keep BALVR's built-in behavior or the driver default.
 // Toggle fields use -1 for default, 0 for off, and 1 for on.
 struct FfiAmfSettings {
@@ -204,8 +216,6 @@ struct FfiAmfSettings {
     long long av1QIndexInterB;
     bool enableAdaptiveFilter;
     bool centerBitratePriority;
-    long long h264PlusMbps;
-    long long hevcPlusMbps;
 };
 
 struct Settings {
@@ -419,6 +429,7 @@ extern "C" void SetLocalViewParams(const FfiViewParams params[2]);
 extern "C" void SetBattery(unsigned long long deviceID, float gauge_value, bool is_plugged);
 extern "C" void SetButton(unsigned long long buttonID, FfiButtonValue value);
 extern "C" void SetProximityState(bool headset_is_worn);
+extern "C" void SetEyeGaze(FfiEyeGaze gaze);
 
 extern "C" void InitOpenvrClient();
 extern "C" void ShutdownOpenvrClient();

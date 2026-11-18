@@ -186,6 +186,10 @@ value = "1"
 [[package.metadata.android.application.meta_data]]
 name = "picovr.software.face_tracking"
 value = "true"
+# Unlocks the per-eye gaze and openness calls of Pico's private eye tracking API.
+[[package.metadata.android.application.meta_data]]
+name = "pvr.app.et_tob_advance"
+value = "true"
 [[package.metadata.android.application.meta_data]]
 name = "pvr.app.type"
 value = "vr"

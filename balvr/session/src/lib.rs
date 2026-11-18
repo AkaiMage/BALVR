@@ -140,11 +140,16 @@ impl SessionConfig {
             json_value
                 .get(SESSION_SETTINGS_STR)
                 .map(|new_session_settings_json| {
-                    extrapolate_session_settings_from_session_settings(
+                    let mut settings_json = extrapolate_session_settings_from_session_settings(
                         &old_session_fields[SESSION_SETTINGS_STR],
                         new_session_settings_json,
                         &Settings::schema(settings::session_settings_default()),
-                    )
+                    );
+                    carry_moved_eye_tracking_settings(
+                        new_session_settings_json,
+                        &mut settings_json,
+                    );
+                    settings_json
                 });
         let maybe_desktop_settings = json_value
             .get(DESKTOP_SETTINGS_STR)
@@ -212,6 +217,35 @@ impl SessionConfig {
 
         json::from_value::<DesktopSettings>(json_session_settings_to_settings(&json, &schema))
             .expect("Desktop session settings must convert to desktop settings")
+    }
+}
+
+// Eye tracking settings used to live under face tracking, so turning face tracking off turned
+// them off too. A session saved before they moved keeps its choices.
+fn carry_moved_eye_tracking_settings(saved: &json::Value, settings: &mut json::Value) {
+    let headset = &saved["headset"];
+    if !headset["eye_tracking"].is_null() {
+        return;
+    }
+    let face_tracking = &headset["face_tracking"]["content"];
+    let eye_tracking = &mut settings["headset"]["eye_tracking"];
+    for (saved_value, name) in [
+        (
+            &face_tracking["sink"]["eye_tracked_foveated_encoding"],
+            "foveated_encoding",
+        ),
+        (
+            &face_tracking["sink"]["steamvr_eye_gaze"],
+            "steamvr_eye_gaze",
+        ),
+    ] {
+        if saved_value.is_boolean() {
+            eye_tracking[name] = saved_value.clone();
+        }
+    }
+    let osc_override = &face_tracking["eye_tracking_osc_override"];
+    if osc_override["enabled"].is_boolean() && osc_override["content"]["port"].is_u64() {
+        eye_tracking["osc_override"] = osc_override.clone();
     }
 }
 
@@ -649,6 +683,28 @@ mod tests {
             json::from_value::<SessionConfig>(json::to_value(&session).unwrap()).unwrap();
         assert!(!saved.turn_on_body_tracking_once());
         assert!(!saved.session_settings.headset.body_tracking.enabled);
+    }
+
+    #[test]
+    fn eye_tracking_settings_move_out_of_face_tracking() {
+        let mut old = json::to_value(SessionConfig::default()).unwrap();
+        let headset = &mut old["session_settings"]["headset"];
+        headset.as_object_mut().unwrap().remove("eye_tracking");
+        let face_tracking = &mut headset["face_tracking"]["content"];
+        face_tracking["sink"]["eye_tracked_foveated_encoding"] = false.into();
+        face_tracking["sink"]["steamvr_eye_gaze"] = false.into();
+        face_tracking["eye_tracking_osc_override"] =
+            json::json!({ "enabled": true, "content": { "port": 1234 } });
+
+        let mut session = SessionConfig::default();
+        session.merge_from_json(&old).unwrap();
+        let eye_tracking = session.to_settings().headset.eye_tracking;
+        assert!(!eye_tracking.foveated_encoding);
+        assert!(!eye_tracking.steamvr_eye_gaze);
+        assert_eq!(
+            eye_tracking.osc_override.as_option().map(|osc| osc.port),
+            Some(1234)
+        );
     }
 
     #[test]
