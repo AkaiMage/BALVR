@@ -397,10 +397,16 @@ pub fn tracking_loop(
                 .into_option()
         };
 
+        // The OSC send does not need the tracking or session locks.
+        if let Some(sink) = &mut face_tracking_sink {
+            sink.send_tracking(&tracking.face);
+        }
+
         let device_motion_keys;
         {
-            let mut tracking_manager_lock = ctx.tracking_manager.write();
+            // Session first, then tracking: the control thread recenters in this order.
             let session_manager_lock = SESSION_MANAGER.read();
+            let mut tracking_manager_lock = ctx.tracking_manager.write();
             let headset_config = &session_manager_lock.settings().headset;
 
             tracking.device_motions.extend_from_slice(
@@ -443,10 +449,6 @@ pub fn tracking_loop(
             }
 
             tracking_manager_lock.report_combined_eye_gaze(timestamp, tracking.face.eyes_combined);
-
-            if let Some(sink) = &mut face_tracking_sink {
-                sink.send_tracking(&tracking.face);
-            }
 
             if session_manager_lock.settings().extra.logging.log_tracking {
                 let device_motions = device_motion_keys

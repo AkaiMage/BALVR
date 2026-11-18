@@ -1,5 +1,7 @@
 #include "OvrDirectModeComponent.h"
 
+#include <set>
+
 OvrDirectModeComponent::OvrDirectModeComponent(
     std::shared_ptr<CD3DRender> pD3DRender, std::shared_ptr<PoseHistory> poseHistory
 )
@@ -55,7 +57,18 @@ void OvrDirectModeComponent::CreateSwapTextureSet(
 
     ProcessResource* processResource = new ProcessResource();
     processResource->pid = unPid;
-    m_swapchainIndices[processResource] = 0;
+
+    // On failure, drop the handles inserted by earlier iterations so nothing keeps pointing at
+    // the freed set, and hand back no handles.
+    auto fail = [&](int created) {
+        for (int j = 0; j < created; j++) {
+            m_handleMap.erase(processResource->sharedHandles[j]);
+        }
+        for (int j = 0; j < 3; j++) {
+            pOutSwapTextureSet->rSharedTextureHandles[j] = 0;
+        }
+        delete processResource;
+    };
 
     for (int i = 0; i < 3; i++) {
         HRESULT hr = m_pD3DRender->GetDevice()->CreateTexture2D(
@@ -64,9 +77,8 @@ void OvrDirectModeComponent::CreateSwapTextureSet(
         // LogDriver("texture%d %p res:%d %s", i, texture[i], hr, GetDxErrorStr(hr).c_str());
         if (FAILED(hr)) {
             Error("CreateSwapTextureSet CreateTexture2D %p %ls", hr, GetErrorStr(hr).c_str());
-            m_swapchainIndices.erase(processResource);
-            delete processResource;
-            break;
+            fail(i);
+            return;
         }
 
         IDXGIResource* pResource;
@@ -75,19 +87,17 @@ void OvrDirectModeComponent::CreateSwapTextureSet(
         );
         if (FAILED(hr)) {
             Error("CreateSwapTextureSet QueryInterface %p %ls", hr, GetErrorStr(hr).c_str());
-            m_swapchainIndices.erase(processResource);
-            delete processResource;
-            break;
+            fail(i);
+            return;
         }
         // LogDriver("QueryInterface %p res:%d %s", pResource, hr, GetDxErrorStr(hr).c_str());
 
         hr = pResource->GetSharedHandle(&processResource->sharedHandles[i]);
+        pResource->Release();
         if (FAILED(hr)) {
             Error("CreateSwapTextureSet GetSharedHandle %p %ls", hr, GetErrorStr(hr).c_str());
-            m_swapchainIndices.erase(processResource);
-            delete processResource;
-            pResource->Release();
-            break;
+            fail(i);
+            return;
         }
         // LogDriver("GetSharedHandle %p res:%d %s", processResource->sharedHandles[i], hr,
         // GetDxErrorStr(hr).c_str());
@@ -99,11 +109,9 @@ void OvrDirectModeComponent::CreateSwapTextureSet(
         pOutSwapTextureSet->rSharedTextureHandles[i]
             = (vr::SharedTextureHandle_t)processResource->sharedHandles[i];
 
-        pResource->Release();
-
         Debug("Created Texture %d %p", i, processResource->sharedHandles[i]);
     }
-    // m_processMap.insert(std::pair<uint32_t, ProcessResource *>(unPid, processResource));
+    m_swapchainIndices[processResource] = 0;
 }
 
 /** Used to textures created using CreateSwapTextureSet.  Only one of the set's handles needs to be
@@ -129,16 +137,20 @@ void OvrDirectModeComponent::DestroySwapTextureSet(vr::SharedTextureHandle_t sha
 void OvrDirectModeComponent::DestroyAllSwapTextureSets(uint32_t unPid) {
     Debug("OvrDirectModeComponent::DestroyAllSwapTextureSets pid=%d", unPid);
 
+    // Collect the sets first: each set has three entries in m_handleMap, so deleting a set while
+    // iterating would leave its remaining entries pointing at freed memory.
+    std::set<ProcessResource*> sets;
     for (auto it = m_handleMap.begin(); it != m_handleMap.end();) {
         if (it->second.first->pid == unPid) {
-            if (it->second.second == 0) {
-                m_swapchainIndices.erase(it->second.first);
-                delete it->second.first;
-            }
-            m_handleMap.erase(it++);
+            sets.insert(it->second.first);
+            it = m_handleMap.erase(it);
         } else {
             ++it;
         }
+    }
+    for (ProcessResource* p : sets) {
+        m_swapchainIndices.erase(p);
+        delete p;
     }
 }
 
@@ -246,8 +258,7 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
     m_submitLayer = 0;
 
     if (m_prevTargetTimestampNs == m_targetTimestampNs) {
-        Debug("Discard duplicated frame. FrameIndex=%llu (Ignoring)", m_targetTimestampNs);
-        // return;
+        Debug("Duplicated frame. FrameIndex=%llu (encoding it anyway)", m_targetTimestampNs);
     }
 
     ID3D11Texture2D* pSyncTexture = m_pD3DRender->GetSharedTexture((HANDLE)syncTexture);
@@ -374,7 +385,7 @@ bool OvrDirectModeComponent::CopyTexture(uint32_t layerCount) {
         uint64_t submitFrameIndex = m_targetTimestampNs;
 
         // Copy entire texture to staging so we can read the pixels to send to remote device.
-        m_pEncoder->CopyToStaging(
+        const bool rendered = m_pEncoder->CopyToStaging(
             pTexture,
             bounds,
             poses,
@@ -387,6 +398,12 @@ bool OvrDirectModeComponent::CopyTexture(uint32_t layerCount) {
         );
 
         m_pD3DRender->GetContext()->Flush();
+        if (!rendered) {
+            // Skip the frame. The wait above consumed the encoder's idle signal, and no encode
+            // follows to set it again, so hand it back.
+            m_pEncoder->SignalEncodeFinished();
+            return false;
+        }
     }
     return true;
 }

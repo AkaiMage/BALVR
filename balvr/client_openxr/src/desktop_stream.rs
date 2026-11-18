@@ -926,7 +926,7 @@ impl DesktopStreamContext {
 
     /// Moves the display and the input polling to a new refresh rate.
     pub fn set_refresh_rate(&mut self, refresh_rate: f32) {
-        if !refresh_rate.is_finite() || refresh_rate <= 0.0 {
+        if !crate::stream::valid_refresh_rate(refresh_rate) {
             error!("Ignoring invalid refresh rate {refresh_rate}");
             return;
         }
@@ -1945,9 +1945,9 @@ fn desktop_input_loop(
     let mut sent_sight: Vec<Sight> = Vec::new();
     let mut gaze_follow = GazeFollow::default();
     let mut deadline = Instant::now();
+    let mut last_iteration = Instant::now();
     while running.value() {
-        let frame_interval =
-            Duration::from_secs_f32(1.0 / f32::from_bits(refresh_rate.load(Ordering::Relaxed)));
+        let frame_interval = crate::stream::input_frame_interval(&refresh_rate);
         let int_ctx = interaction_ctx.read();
         if let Err(e) = xr_session.sync_actions(&[(&int_ctx.action_set).into()]) {
             // The session can be visible without input focus.
@@ -1983,7 +1983,14 @@ fn desktop_input_loop(
         let mut stick = [Vec2::ZERO; 2];
         let mut thumb = [false; 2];
         let mut menu = false;
-        let dt = frame_interval.as_secs_f32();
+        // The loop polls at a third of the frame interval; integrate over the real step,
+        // capped so returning from an unfocused pause does not jump held panels.
+        let iteration = Instant::now();
+        let dt = iteration
+            .saturating_duration_since(last_iteration)
+            .as_secs_f32()
+            .min(0.1);
+        last_iteration = iteration;
         for hand in 0..2 {
             let data = interaction::get_hand_data(
                 &xr_session,
@@ -2065,7 +2072,7 @@ fn desktop_input_loop(
             // A fist has no click ray, but the grab still needs the ray it closed on.
             panel.set_aims(grab_aims);
             panel.set_hand_tips(tips);
-            panel.update(head, grips, squeeze, stick, frame_interval.as_secs_f32());
+            panel.update(head, grips, squeeze, stick, dt);
             if menu {
                 panel.toggle_menu();
                 info!("Thumb-ring pinch: panel menu");
@@ -2076,7 +2083,7 @@ fn desktop_input_loop(
             if let Some(cursor) = panel.poll_cursor(aims) {
                 core_ctx.send_desktop_cursor(cursor);
             }
-            if let Some(scroll) = panel.poll_scroll(aims, stick, frame_interval.as_secs_f32()) {
+            if let Some(scroll) = panel.poll_scroll(aims, stick, dt) {
                 core_ctx.send_desktop_scroll(scroll);
             }
             for select in panel.take_selections() {
@@ -2207,8 +2214,7 @@ fn desktop_input_loop(
             }
         }
 
-        deadline += frame_interval / 3;
-        thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        crate::stream::sleep_until_next_input_poll(&mut deadline, frame_interval);
     }
 }
 

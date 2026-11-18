@@ -183,16 +183,28 @@ impl Shell {
 
         window.on_window_should_close(cx, {
             let session = models.session.clone();
+            let shutting_down = std::rc::Rc::new(std::cell::Cell::new(false));
             move |_, cx| {
                 let close_steamvr =
                     session.read(cx).settings.as_ref().is_some_and(|s| {
                         s.extra.steamvr_launcher.open_close_steamvr_with_dashboard
                     });
-                if close_steamvr {
-                    shutdown_steamvr(cx);
+                if !close_steamvr {
+                    return true;
                 }
 
-                true
+                // Waiting for SteamVR can take seconds; keep the window responsive and quit once
+                // the shutdown finishes.
+                if !shutting_down.replace(true) {
+                    let shutdown = shutdown_steamvr(cx);
+                    cx.spawn(async move |cx| {
+                        shutdown.await;
+                        cx.update(|cx| cx.quit());
+                    })
+                    .detach();
+                }
+
+                false
             }
         });
 
@@ -472,12 +484,15 @@ impl Shell {
     }
 }
 
-/// Asks the streamer to stop SteamVR and waits for it, killing it after a grace period.
-pub fn shutdown_steamvr(cx: &App) {
+/// Asks the streamer to stop SteamVR and waits for it on a background thread, killing it after a
+/// grace period.
+pub fn shutdown_steamvr(cx: &App) -> gpui_kit::Task<()> {
     models::request(cx, ServerRequest::ShutdownSteamvr);
-    crate::steamvr_launcher::LAUNCHER
-        .lock()
-        .ensure_steamvr_shutdown();
+    cx.background_executor().spawn(async {
+        crate::steamvr_launcher::LAUNCHER
+            .lock()
+            .ensure_steamvr_shutdown()
+    })
 }
 
 impl Render for Shell {

@@ -30,6 +30,9 @@ const PLATFORM_TOOLS_OS: &str = "darwin";
 const PLATFORM_TOOLS_OS: &str = "windows";
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// Upper bound for reading a download body. Multi-megabyte files must not hit the short request
+/// timeout on slow links, but a stalled transfer still has to end eventually.
+const DOWNLOAD_BODY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 fn get_command(adb_path: &str, args: &[&str]) -> Command {
     let mut command = Command::new(adb_path);
@@ -43,7 +46,9 @@ fn get_command(adb_path: &str, args: &[&str]) -> Command {
 
 pub fn download(url: &str, progress_callback: impl Fn(usize, Option<usize>)) -> Result<Vec<u8>> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(REQUEST_TIMEOUT))
+        .timeout_connect(Some(REQUEST_TIMEOUT))
+        .timeout_recv_response(Some(REQUEST_TIMEOUT))
+        .timeout_recv_body(Some(DOWNLOAD_BODY_TIMEOUT))
         .build()
         .into();
     let response = agent.get(url).call()?;
@@ -118,6 +123,12 @@ pub fn is_activity_resumed(
     )
     .output()
     .context(format!("Failed to get state of activity {activity_name}"))?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "Cannot query activity {activity_name}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
     let text = String::from_utf8_lossy(&output.stdout);
     if let Some(line) = text
         .lines()
@@ -160,7 +171,12 @@ fn install_adb(
     progress_callback: impl Fn(usize, Option<usize>),
 ) -> Result<()> {
     let mut reader = Cursor::new(download_adb(progress_callback)?);
-    ZipArchive::new(&mut reader)?.extract(layout.executables_dir.clone())?;
+    if let Err(e) = ZipArchive::new(&mut reader)?.extract(layout.executables_dir.clone()) {
+        // A partial extraction can leave adb without its libraries, which `get_adb_path` would
+        // still accept. Remove it so the next attempt downloads again.
+        std::fs::remove_dir_all(layout.executables_dir.join("platform-tools")).ok();
+        return Err(e.into());
+    }
 
     Ok(())
 }
@@ -282,7 +298,21 @@ pub fn installed_apk_path(
     )
     .output()
     .with_context(|| format!("Failed to find the APK of {application_id}"))?;
-    // `pm path` exits with 1 and prints nothing when the package is missing.
+    // `pm path` exits with 1 and prints nothing when the package is missing. Anything else that
+    // fails (device offline, adb error) is an error, not "not installed".
+    if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if output.status.code() == Some(1) && stdout.trim().is_empty() && stderr.trim().is_empty() {
+            return Ok(None);
+        }
+        let detail = if stderr.trim().is_empty() {
+            stdout.trim()
+        } else {
+            stderr.trim()
+        };
+        return Err(anyhow!("pm path {application_id} failed: {detail}"));
+    }
     let text = String::from_utf8_lossy(&output.stdout);
 
     Ok(text
@@ -326,12 +356,19 @@ pub fn is_package_installed(
 }
 
 pub fn uninstall_package(adb_path: &str, device_serial: &str, application_id: &str) -> Result<()> {
-    get_command(
+    let output = get_command(
         adb_path,
         &["-s", device_serial, "uninstall", application_id],
     )
     .output()
     .context(format!("Failed to uninstall {application_id}"))?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "adb uninstall {application_id} failed: {} {}",
+            String::from_utf8_lossy(&output.stdout).trim(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
 
     Ok(())
 }
@@ -507,6 +544,12 @@ pub fn get_uptime(adb_path: &str, device_serial: &str) -> Result<Duration> {
     )
     .output()
     .context("Failed to get system uptime")?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "cat /proc/uptime failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
 
     let output_str = String::from_utf8_lossy(&output.stdout);
 
@@ -529,6 +572,12 @@ pub fn list_forwarded_ports(adb_path: &str, device_serial: &str) -> Result<Vec<F
         .context(format!(
             "Failed to list forwarded ports of device {device_serial:?}"
         ))?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "adb forward --list failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
     let text = String::from_utf8_lossy(&output.stdout);
     let forwarded_ports = text
         .lines()
@@ -539,7 +588,7 @@ pub fn list_forwarded_ports(adb_path: &str, device_serial: &str) -> Result<Vec<F
 }
 
 pub fn forward_port(adb_path: &str, device_serial: &str, port: u16) -> Result<()> {
-    get_command(
+    let output = get_command(
         adb_path,
         &[
             "-s",
@@ -553,6 +602,12 @@ pub fn forward_port(adb_path: &str, device_serial: &str, port: u16) -> Result<()
     .context(format!(
         "Failed to forward port {port:?} of device {device_serial:?}"
     ))?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "adb forward tcp:{port} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
 
     Ok(())
 }

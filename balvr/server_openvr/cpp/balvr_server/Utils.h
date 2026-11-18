@@ -12,6 +12,7 @@
 #include <vector>
 #include <windows.h>
 #include <wininet.h>
+#include <wchar.h>
 #include <ws2tcpip.h>
 #define _USE_MATH_DEFINES
 #include <versionhelpers.h>
@@ -48,6 +49,12 @@ inline std::wstring GetErrorStr(HRESULT hr) {
         0,
         NULL
     );
+    if (!s) {
+        wchar_t fallback[11];
+        swprintf_s(fallback, sizeof(fallback) / sizeof(*fallback), L"0x%08lX",
+                   static_cast<unsigned long>(hr));
+        return fallback;
+    }
     ret = s;
     LocalFree(s);
 

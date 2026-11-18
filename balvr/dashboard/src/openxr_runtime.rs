@@ -3,6 +3,8 @@
 //! Games discover the runtime through `%LOCALAPPDATA%\openxr\1\active_runtime.json`. An optional
 //! elevated install also sets `HKLM\SOFTWARE\Khronos\OpenXR\1` `ActiveRuntime` for older loaders.
 
+#![cfg_attr(not(windows), allow(dead_code))]
+
 use balvr_common::{error, info};
 use balvr_filesystem as afs;
 use serde_json::json;
@@ -14,7 +16,7 @@ use std::{
     thread,
     time::Duration,
 };
-use sysinfo::{ProcessesToUpdate, System};
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 
 const RUNTIME_NAME: &str = "BALVR";
 const PREVIOUS_SUFFIX: &str = "active_runtime.json.balvr-previous";
@@ -129,23 +131,34 @@ pub fn restore_previous_runtime() {
     }
 }
 
-pub fn compositor_running() -> bool {
-    System::new_all()
+fn compositor_running_in(system: &System) -> bool {
+    system
         .processes_by_name(OsStr::new(&afs::exec_fname("balvr_xr_compositor")))
         .count()
         != 0
 }
 
+pub fn compositor_running() -> bool {
+    compositor_running_in(&crate::steamvr_launcher::process_snapshot())
+}
+
 #[cfg_attr(windows, allow(dead_code))]
 pub fn stop_compositor() {
-    let mut system = System::new_all();
+    let mut system = crate::steamvr_launcher::process_snapshot();
     for process in system.processes_by_name(OsStr::new(&afs::exec_fname("balvr_xr_compositor"))) {
         info!("Stopping BALVR OpenXR compositor");
         process.kill();
     }
-    system.refresh_processes(ProcessesToUpdate::All, true);
     let start = std::time::Instant::now();
-    while start.elapsed() < Duration::from_secs(3) && compositor_running() {
+    while start.elapsed() < Duration::from_secs(3) {
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing(),
+        );
+        if !compositor_running_in(&system) {
+            break;
+        }
         thread::sleep(Duration::from_millis(100));
     }
 }
@@ -244,6 +257,8 @@ fn system_runtime_is_balvr(layout: &afs::Layout) -> bool {
         .is_some_and(|current| paths_equal(&current, &manifest.to_string_lossy()))
 }
 
+static INSTALL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Writes the per-user runtime, then the system registry SteamVR's OpenXR page reads.
 /// Elevation is requested only when the system value is not already BALVR.
 pub fn ensure_system_runtime(layout: &afs::Layout) {
@@ -253,6 +268,7 @@ pub fn ensure_system_runtime(layout: &afs::Layout) {
     }
     #[cfg(windows)]
     {
+        let _guard = INSTALL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         install_user_runtime(layout);
         if system_runtime_is_balvr(layout) || try_install_system_runtime(layout) {
             return;
@@ -266,6 +282,15 @@ pub fn ensure_system_runtime(layout: &afs::Layout) {
     }
 }
 
+fn backup_previous_hklm_runtime(layout: &afs::Layout, target_manifest: &str) {
+    let previous_file = layout.config_dir.join("openxr_previous_hklm.txt");
+    if let Some(previous) = reg_query_active_runtime()
+        && !paths_equal(&previous, target_manifest)
+    {
+        fs::write(&previous_file, &previous).ok();
+    }
+}
+
 /// Sets the machine-wide runtime for loaders that ignore LocalAppData. Fails without elevation.
 pub fn try_install_system_runtime(layout: &afs::Layout) -> bool {
     let manifest = layout.executables_dir.join("balvr_xr_runtime.json");
@@ -273,12 +298,7 @@ pub fn try_install_system_runtime(layout: &afs::Layout) -> bool {
         install_user_runtime(layout);
     }
     let path = manifest.to_string_lossy().to_string();
-    let previous_file = layout.config_dir.join("openxr_previous_hklm.txt");
-    if let Some(previous) = reg_query_active_runtime()
-        && previous != path
-    {
-        fs::write(&previous_file, &previous).ok();
-    }
+    backup_previous_hklm_runtime(layout, &path);
     let ok = reg_add(HKLM_KEY, &path) && reg_add(HKLM_KEY_WOW64, &path);
     if ok {
         info!("Registered BALVR as the system OpenXR runtime");
@@ -286,11 +306,9 @@ pub fn try_install_system_runtime(layout: &afs::Layout) -> bool {
     ok
 }
 
-/// Prompts for elevation and writes the HKLM ActiveRuntime value.
+/// Prompts for elevation and writes the HKLM ActiveRuntime value. Callers try the unelevated
+/// `try_install_system_runtime` first.
 pub fn install_system_runtime_elevated(layout: &afs::Layout) {
-    if try_install_system_runtime(layout) {
-        return;
-    }
     #[cfg(not(windows))]
     {
         let _ = layout;
@@ -301,6 +319,7 @@ pub fn install_system_runtime_elevated(layout: &afs::Layout) {
         install_user_runtime(layout);
         let manifest = layout.executables_dir.join("balvr_xr_runtime.json");
         let path = manifest.to_string_lossy().replace('"', "");
+        backup_previous_hklm_runtime(layout, &path);
         let command = format!(
             "reg add \"{HKLM_KEY}\" /v ActiveRuntime /t REG_SZ /d \"{path}\" /f & reg add \"{HKLM_KEY_WOW64}\" /v ActiveRuntime /t REG_SZ /d \"{path}\" /f"
         );

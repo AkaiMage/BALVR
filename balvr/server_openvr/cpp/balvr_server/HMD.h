@@ -30,7 +30,7 @@ public:
     Hmd();
     virtual ~Hmd();
     void OnPoseUpdated(uint64_t targetTimestampNs, FfiDeviceMotion motion);
-    void StartStreaming();
+    bool StartStreaming();
     // The stream moved to the rate now in Settings_Instance() while connected: tell SteamVR and
     // rebuild what was created for the old rate.
     void ChangeRefreshRate();

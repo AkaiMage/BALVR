@@ -1,20 +1,18 @@
 #![cfg(windows)]
 
 use crate::settings_bridge::bindings;
-use balvr_common::{Pose, ViewParams};
+use balvr_common::ViewParams;
 use balvr_session::CodecType;
 use std::{
     collections::{BTreeMap, VecDeque},
-    ffi::{CStr, c_char},
-    sync::{Arc, LazyLock},
-    time::Duration,
+    ffi::{CStr, CString, c_char},
+    sync::{Arc, LazyLock, OnceLock},
+    time::{Duration, Instant},
 };
 
-pub static LOCAL_VIEW_PARAMS: LazyLock<balvr_common::parking_lot::RwLock<[ViewParams; 2]>> =
-    LazyLock::new(|| balvr_common::parking_lot::RwLock::new([ViewParams::DUMMY; 2]));
-
-pub static HEAD_POSE_QUEUE: LazyLock<balvr_common::parking_lot::Mutex<VecDeque<(Duration, Pose)>>> =
-    LazyLock::new(|| balvr_common::parking_lot::Mutex::new(VecDeque::new()));
+pub static FRAME_VIEWS: LazyLock<
+    balvr_common::parking_lot::Mutex<VecDeque<(Duration, [ViewParams; 2])>>,
+> = LazyLock::new(|| balvr_common::parking_lot::Mutex::new(VecDeque::with_capacity(360)));
 
 static FOVEATION_CENTERS: LazyLock<
     balvr_common::parking_lot::Mutex<VecDeque<(u64, [[f32; 2]; 2])>>,
@@ -26,7 +24,7 @@ pub static EYE_TRACKED_CENTERS: LazyLock<
     balvr_common::parking_lot::Mutex<VecDeque<(u64, [[f32; 2]; 2])>>,
 > = LazyLock::new(|| balvr_common::parking_lot::Mutex::new(VecDeque::new()));
 
-static SHADERS_READY: std::sync::Once = std::sync::Once::new();
+static NATIVE_INIT: OnceLock<(CString, CString)> = OnceLock::new();
 
 /// Where desktop stream output goes. Encoders call the output callbacks on the capture thread
 /// while a desktop stream is current; VR output never reaches this.
@@ -123,7 +121,11 @@ pub static mut g_sessionPath: *const c_char = std::ptr::null();
 pub static mut g_driverRootDir: *const c_char = std::ptr::null();
 
 pub fn prepare_native(session_path: &str, driver_root: &str) {
-    SHADERS_READY.call_once(|| unsafe {
+    NATIVE_INIT.get_or_init(|| unsafe {
+        let session = CString::new(session_path).expect("NUL in session path");
+        let root = CString::new(driver_root).expect("NUL in driver root");
+        g_sessionPath = session.as_ptr();
+        g_driverRootDir = root.as_ptr();
         FRAME_RENDER_VS_CSO_PTR = FRAME_RENDER_VS_CSO.as_ptr();
         FRAME_RENDER_VS_CSO_LEN = FRAME_RENDER_VS_CSO.len() as u32;
         FRAME_RENDER_PS_CSO_PTR = FRAME_RENDER_PS_CSO.as_ptr();
@@ -138,13 +140,8 @@ pub fn prepare_native(session_path: &str, driver_root: &str) {
         RGBTOYUV420_CSO_LEN = RGBTOYUV420_CSO.len() as u32;
         RGB_TO_NV12_CSO_PTR = RGB_TO_NV12_CSO.as_ptr();
         RGB_TO_NV12_CSO_LEN = RGB_TO_NV12_CSO.len() as u32;
+        (session, root)
     });
-    let session = std::ffi::CString::new(session_path).unwrap();
-    let root = std::ffi::CString::new(driver_root).unwrap();
-    unsafe {
-        g_sessionPath = session.into_raw();
-        g_driverRootDir = root.into_raw();
-    }
 }
 
 // Native libs from build.rs are recorded on the runtime rlib. This binary never references that
@@ -232,7 +229,7 @@ extern "C" fn LogPeriodically(_tag: *const c_char, string_ptr: *const c_char) {
 
 #[unsafe(no_mangle)]
 extern "C" fn SetVideoConfigNals(buffer_ptr: *const u8, len: i32, codec: i32) {
-    if buffer_ptr.is_null() || len < 0 {
+    if len < 0 || (len > 0 && buffer_ptr.is_null()) {
         return;
     }
     let codec = match codec {
@@ -241,7 +238,11 @@ extern "C" fn SetVideoConfigNals(buffer_ptr: *const u8, len: i32, codec: i32) {
         3 => CodecType::Pyrowave,
         _ => CodecType::AV1,
     };
-    let buffer = unsafe { std::slice::from_raw_parts(buffer_ptr, len as usize) };
+    let buffer = if len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(buffer_ptr, len as usize) }
+    };
     let codec_id = match codec {
         CodecType::H264 => 0,
         CodecType::Hevc => 1,
@@ -305,13 +306,12 @@ extern "C" fn VideoSend(
         return;
     }
     let timestamp = Duration::from_nanos(timestamp_ns);
-    let queue = HEAD_POSE_QUEUE.lock();
-    let head_pose = queue
+    let views = FRAME_VIEWS
+        .lock()
         .iter()
-        .find_map(|(ts, pose)| (*ts == timestamp).then_some(*pose))
-        .or_else(|| queue.back().map(|(_, pose)| *pose));
-    drop(queue);
-    let Some(head_pose) = head_pose else {
+        .rev()
+        .find_map(|(ts, views)| (*ts == timestamp).then_some(*views));
+    let Some(global_view_params) = views else {
         eprintln!("BALVR OpenXR: dropping encoded frame without a pose");
         return;
     };
@@ -320,17 +320,6 @@ extern "C" fn VideoSend(
         .iter()
         .rev()
         .find_map(|(ts, centers)| (*ts == timestamp_ns).then_some(*centers));
-    let local = *LOCAL_VIEW_PARAMS.read();
-    let global_view_params = [
-        ViewParams {
-            pose: head_pose * local[0].pose,
-            fov: local[0].fov,
-        },
-        ViewParams {
-            pose: head_pose * local[1].pose,
-            fov: local[1].fov,
-        },
-    ];
 
     if !crate::session_link::send_video(
         timestamp_ns,
@@ -388,18 +377,24 @@ extern "C" fn ReportComposed(_timestamp_ns: u64, _offset_ns: u64) {
 /// encoder's rate control, so a change is handed out once per encoder, like the driver does.
 const ENCODERS_PER_FRAME: u8 = 2;
 
+/// Both eye encoders ask every frame. Re-asking the driver this often only adds pipe round trips.
+const PARAMS_REFRESH: Duration = Duration::from_millis(100);
+
 pub struct DynamicParams {
     /// Last bitrate and frame rate resolved, for when the driver cannot be asked.
     resolved: (u64, f32),
+    /// When `resolved` was last refreshed. None until something was resolved.
+    pub resolved_at: Option<Instant>,
     /// What the encoders were last given. None until the current encoders got anything.
     pub sent: Option<(u64, f32)>,
     /// Encoders still to be given `sent`.
-    pending: u8,
+    pub pending: u8,
 }
 
 pub static DYNAMIC_PARAMS: balvr_common::parking_lot::Mutex<DynamicParams> =
     balvr_common::parking_lot::Mutex::new(DynamicParams {
         resolved: (0, 0.0),
+        resolved_at: None,
         sent: None,
         pending: 0,
     });
@@ -422,19 +417,12 @@ fn session_bitrate() -> (u64, f32) {
     };
     (
         (mbps * 1_000_000.0) as u64,
-        negotiated_refresh_hz(settings.video.preferred_fps),
+        fallback_refresh_hz(settings.video.preferred_fps),
     )
 }
 
-/// The rate the client agreed to, which can differ from `preferred_fps` when the client does not
-/// support it. The driver holds the live value; the persisted init config is the fallback, and
-/// the requested rate is the last resort before anything was ever negotiated.
-fn negotiated_refresh_hz(requested: f32) -> f32 {
-    if let Some(snapshot) = crate::session_link::snapshot()
-        && snapshot.refresh_hz > 1.0
-    {
-        return snapshot.refresh_hz;
-    }
+/// Use the persisted headset rate before the first reply from the driver.
+fn fallback_refresh_hz(requested: f32) -> f32 {
     let persisted = balvr_server_core::steamvr_hmd_init_config().refresh_rate;
     if persisted > 1 {
         persisted as f32
@@ -448,20 +436,24 @@ extern "C" fn GetDynamicEncoderParams() -> bindings::FfiDynamicEncoderParams {
     if let Some(stream) = current_desktop_stream() {
         return desktop_stream_params(stream);
     }
-    let queried = crate::session_link::encoder_params();
-    let resolved = queried.unwrap_or_else(|| {
-        let cached = DYNAMIC_PARAMS.lock().resolved;
-        if cached.0 > 0 {
-            cached
-        } else {
-            session_bitrate()
-        }
-    });
+    let mut state = DYNAMIC_PARAMS.lock();
+    if state
+        .resolved_at
+        .is_none_or(|at| at.elapsed() >= PARAMS_REFRESH)
+    {
+        state.resolved = crate::session_link::encoder_params().unwrap_or_else(|| {
+            if state.resolved.0 > 0 {
+                state.resolved
+            } else {
+                session_bitrate()
+            }
+        });
+        state.resolved_at = Some(Instant::now());
+    }
+    let resolved = state.resolved;
     if resolved.0 == 0 {
         return bindings::FfiDynamicEncoderParams::default();
     }
-    let mut state = DYNAMIC_PARAMS.lock();
-    state.resolved = resolved;
     if state.sent != Some(resolved) {
         state.sent = Some(resolved);
         state.pending = ENCODERS_PER_FRAME;
@@ -552,8 +544,8 @@ extern "C" fn ReportEncoderFoveationCenters(
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn GetSerialNumber(_device_id: u64, out_string: *mut c_char) -> u64 {
-    if !out_string.is_null() {
+extern "C" fn GetSerialNumber(_device_id: u64, out_string: *mut c_char, out_capacity: u64) -> u64 {
+    if !out_string.is_null() && out_capacity > 0 {
         unsafe { *out_string = 0 };
     }
     0
@@ -563,19 +555,5 @@ extern "C" fn GetSerialNumber(_device_id: u64, out_string: *mut c_char) -> u64 {
 extern "C" fn SetOpenvrProps(_instance: *mut std::ffi::c_void, _device_id: u64) {}
 #[unsafe(no_mangle)]
 extern "C" fn RegisterButtons(_instance: *mut std::ffi::c_void, _device_id: u64) {}
-#[unsafe(no_mangle)]
-extern "C" fn WaitForVSync() {
-    std::thread::sleep(Duration::from_millis(8));
-}
-#[unsafe(no_mangle)]
-extern "C" fn StartVsyncAnnouncer() {}
-#[unsafe(no_mangle)]
-extern "C" fn StopVsyncAnnouncer() {}
-#[unsafe(no_mangle)]
-extern "C" fn PaceAfterPresent(_throttle_frames: u32) {}
-#[unsafe(no_mangle)]
-extern "C" fn TakeSkippedVsyncs() -> u32 {
-    0
-}
 #[unsafe(no_mangle)]
 extern "C" fn DriverReadyIdle(_set_default_chaperone: bool) {}

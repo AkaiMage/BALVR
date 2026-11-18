@@ -53,8 +53,8 @@ pub fn record_audio_blocking(
             let sample_buffer =
                 unsafe { slice::from_raw_parts(data_ptr as *mut u8, buffer_size) }.to_vec();
 
-            // it will block only when the channel is full
-            samples_sender.send(sample_buffer).ok();
+            // Never block the real-time callback: drop the buffer if the sender is behind
+            samples_sender.try_send(sample_buffer).ok();
 
             AudioCallbackResult::Continue
         }))
@@ -75,7 +75,7 @@ pub fn record_audio_blocking(
     stream.request_start()?;
 
     while is_running() && error.lock().is_none() {
-        while let Ok(sample_buffer) = samples_receiver.recv_timeout(INPUT_RECV_TIMEOUT) {
+        if let Ok(sample_buffer) = samples_receiver.recv_timeout(INPUT_RECV_TIMEOUT) {
             sender.send_header_with_payload(&(), &sample_buffer).ok();
         }
     }
@@ -125,17 +125,21 @@ pub fn play_audio_loop(
         .data_callback({
             let sample_buffer = Arc::clone(&sample_buffer);
             Box::new(move |_, data_ptr, frames_count| {
-                assert!(frames_count == batch_frames_count as i32);
+                // The frame count is checked after opening the stream; never panic across FFI
+                // if the runtime still delivers a different size.
+                let Ok(frames) = usize::try_from(frames_count) else {
+                    return AudioCallbackResult::Continue;
+                };
+                if frames == 0 || data_ptr.is_null() {
+                    return AudioCallbackResult::Continue;
+                }
 
-                let samples = balvr_audio::get_next_frame_batch(
-                    &mut *sample_buffer.lock(),
-                    2,
-                    batch_frames_count as _,
-                );
+                let samples =
+                    balvr_audio::get_next_frame_batch(&mut *sample_buffer.lock(), 2, frames as _);
 
                 let out_frames = unsafe {
                     // 2 channels
-                    slice::from_raw_parts_mut(data_ptr as *mut f32, frames_count as usize * 2)
+                    slice::from_raw_parts_mut(data_ptr as *mut f32, frames * 2)
                 };
                 out_frames.copy_from_slice(&samples);
 

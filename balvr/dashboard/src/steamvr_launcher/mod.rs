@@ -23,7 +23,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use sysinfo::{ProcessesToUpdate, System};
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -43,15 +43,31 @@ pub(super) fn spawn_and_reap(command: &mut Command) -> Result<()> {
 const DRIVER_KEY: &str = "driver_balvr_server";
 const BLOCKED_KEY: &str = "blocked_by_safe_mode";
 
+fn refresh_process_list(system: &mut System) {
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
+    );
+}
+
+/// Process list only (names, pids, exe paths). `System::new_all()` also loads disks, networks
+/// and components, which is wasteful for the frequent polls here.
+pub fn process_snapshot() -> System {
+    let mut system = System::new();
+    refresh_process_list(&mut system);
+    system
+}
+
 pub fn is_steamvr_running() -> bool {
-    System::new_all()
+    process_snapshot()
         .processes_by_name(OsStr::new(&afs::exec_fname("vrserver")))
         .count()
         != 0
 }
 
 pub fn maybe_kill_steamvr() {
-    let mut system = System::new_all();
+    let mut system = process_snapshot();
 
     #[allow(unused_variables)]
     for process in system.processes_by_name(OsStr::new(&afs::exec_fname("vrmonitor"))) {
@@ -65,7 +81,7 @@ pub fn maybe_kill_steamvr() {
         thread::sleep(Duration::from_secs(1));
     }
 
-    system.refresh_processes(ProcessesToUpdate::All, true);
+    refresh_process_list(&mut system);
 
     #[allow(unused_variables)]
     for process in system.processes_by_name(OsStr::new(&afs::exec_fname("vrserver"))) {

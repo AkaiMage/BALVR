@@ -14,10 +14,10 @@ static const unsigned char HEVC_NAL_TYPE_VPS = 32;
 static const unsigned char H264_NAL_TYPE_AUD = 9;
 static const unsigned char HEVC_NAL_TYPE_AUD = 35;
 
-int8_t getNalPrefixSize(unsigned char* buf) {
-    if (memcmp(buf, NAL_PREFIX_3B, sizeof(NAL_PREFIX_3B)) == 0) {
+static int getNalPrefixSize(const unsigned char* buf, int len) {
+    if (len >= 3 && memcmp(buf, NAL_PREFIX_3B, sizeof(NAL_PREFIX_3B)) == 0) {
         return sizeof(NAL_PREFIX_3B);
-    } else if (memcmp(buf, NAL_PREFIX_4B, sizeof(NAL_PREFIX_4B)) == 0) {
+    } else if (len >= 4 && memcmp(buf, NAL_PREFIX_4B, sizeof(NAL_PREFIX_4B)) == 0) {
         return sizeof(NAL_PREFIX_4B);
     } else {
         return -1;
@@ -34,14 +34,9 @@ void sendHeaders(int codec, unsigned char*& buf, int& len, int nalNum) {
     int headersLen = 0;
     int foundHeaders = -1; // Offset by 1 header to find the length until the next header
 
-    while (headersLen <= len) {
-        if (headersLen + sizeof(NAL_PREFIX_4B) > (unsigned)len) {
-            cursor++;
-            headersLen++;
-            continue;
-        }
-        int8_t prefixSize = getNalPrefixSize(cursor);
-        if (prefixSize == -1) {
+    while (len - headersLen >= 3) {
+        const int prefixSize = getNalPrefixSize(cursor, len - headersLen);
+        if (prefixSize < 0 || prefixSize == len - headersLen) {
             cursor++;
             headersLen++;
             continue;
@@ -66,13 +61,19 @@ void sendHeaders(int codec, unsigned char*& buf, int& len, int nalNum) {
 }
 
 void processH264Nals(unsigned char*& buf, int& len) {
-    unsigned char prefixSize = getNalPrefixSize(buf);
+    int prefixSize = getNalPrefixSize(buf, len);
+    if (prefixSize < 0 || prefixSize >= len) {
+        return;
+    }
     unsigned char nalType = buf[prefixSize] & 0x1F;
 
     if (nalType == H264_NAL_TYPE_AUD && len > prefixSize * 2 + 2) {
         buf += prefixSize + 2;
         len -= prefixSize + 2;
-        prefixSize = getNalPrefixSize(buf);
+        prefixSize = getNalPrefixSize(buf, len);
+        if (prefixSize < 0 || prefixSize >= len) {
+            return;
+        }
         nalType = buf[prefixSize] & 0x1F;
     }
     if (nalType == H264_NAL_TYPE_SPS) {
@@ -81,13 +82,19 @@ void processH264Nals(unsigned char*& buf, int& len) {
 }
 
 void processHevcNals(unsigned char*& buf, int& len) {
-    unsigned char prefixSize = getNalPrefixSize(buf);
+    int prefixSize = getNalPrefixSize(buf, len);
+    if (prefixSize < 0 || prefixSize >= len) {
+        return;
+    }
     unsigned char nalType = (buf[prefixSize] >> 1) & 0x3F;
 
     if (nalType == HEVC_NAL_TYPE_AUD && len > prefixSize * 2 + 3) {
         buf += prefixSize + 3;
         len -= prefixSize + 3;
-        prefixSize = getNalPrefixSize(buf);
+        prefixSize = getNalPrefixSize(buf, len);
+        if (prefixSize < 0 || prefixSize >= len) {
+            return;
+        }
         nalType = (buf[prefixSize] >> 1) & 0x3F;
     }
     if (nalType == HEVC_NAL_TYPE_VPS) {
@@ -104,9 +111,7 @@ void ParseFrameNals(
     bool isFrameComplete,
     int eyeIndex
 ) {
-    static bool av1GotFrame = false;
-
-    if ((unsigned)len < sizeof(NAL_PREFIX_4B)) {
+    if (!buf || len < 4) {
         return;
     }
 
@@ -114,8 +119,7 @@ void ParseFrameNals(
         processH264Nals(buf, len);
     } else if (codec == BALVR_CODEC_HEVC) {
         processHevcNals(buf, len);
-    } else if (codec == BALVR_CODEC_AV1 && !av1GotFrame) {
-        av1GotFrame = true;
+    } else if (codec == BALVR_CODEC_AV1 && isIdr) {
         SetVideoConfigNals(0, 0, codec);
     }
 

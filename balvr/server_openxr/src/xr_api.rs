@@ -32,6 +32,7 @@ impl Result {
     pub const ERROR_PATH_INVALID: Self = Self(-19);
     pub const ERROR_LAYER_INVALID: Self = Self(-23);
     pub const ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED: Self = Self(-26);
+    pub const ERROR_SESSION_NOT_STOPPING: Self = Self(-29);
     pub const ERROR_REFERENCE_SPACE_UNSUPPORTED: Self = Self(-31);
     pub const ERROR_FORM_FACTOR_UNAVAILABLE: Self = Self(-35);
     pub const ERROR_CALL_ORDER_INVALID: Self = Self(-37);
@@ -197,6 +198,7 @@ impl SessionState {
     pub const SYNCHRONIZED: Self = Self(3);
     pub const VISIBLE: Self = Self(4);
     pub const FOCUSED: Self = Self(5);
+    pub const STOPPING: Self = Self(6);
     pub const EXITING: Self = Self(8);
 }
 

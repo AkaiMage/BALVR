@@ -272,9 +272,10 @@ public:
         encoder->SetParams(GetDynamicEncoderParams());
         encoder->PushFrame(0, idrScheduler.CheckIDRInsertion());
 
-        balvr::FramePacket framePacket;
+        balvr::FramePacket framePacket {};
         if (!encoder->GetEncoded(framePacket)) {
-            assert(false);
+            // No packet for this frame (EAGAIN); framePacket holds nothing to parse.
+            return;
         }
 
         ParseFrameNals(

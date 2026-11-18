@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <memory>
 #include <stdint.h>
 #include <string>
@@ -74,6 +75,17 @@ public:
     ComPtr<ID3D11Texture2D> GetTexture();
 
 private:
+    bool Initialize();
+    ComPtr<ID3D11ShaderResourceView> GetInputView(ID3D11Texture2D* texture, DXGI_FORMAT& format);
+    struct InputView {
+        ID3D11Texture2D* texture = nullptr;
+        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+        ComPtr<ID3D11ShaderResourceView> view;
+    };
+    // The view retains its resource; bound the number of retired swap textures it can keep alive.
+    std::array<InputView, 32> m_inputViews;
+    size_t m_nextInputView = 0;
+
     // Shader flags that bring a texture of `format` into the composition's color space.
     uint32_t InputColorAdjust(DXGI_FORMAT format) const;
     // Color correction, foveation, and HDR conversion of the composed target.

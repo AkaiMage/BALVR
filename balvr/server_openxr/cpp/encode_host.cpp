@@ -5,247 +5,73 @@
 
 #include <cstdarg>
 #include <cstdint>
-#include <cstring>
 #include <d3d11_1.h>
-#include <d3dcompiler.h>
 #include <dxgi.h>
 #include <dxgi1_2.h>
 #include <map>
 #include <memory>
 #include <stdio.h>
 #include <string>
+#include <utility>
 #include <wrl/client.h>
 
 static Settings g_settings{};
 static std::shared_ptr<CD3DRender> g_d3d;
 static std::shared_ptr<CEncoder> g_encoder;
-static std::map<uint64_t, ID3D11Texture2D*> g_opened;
-static std::map<std::pair<uint64_t, uint32_t>, ID3D11Texture2D*> g_flat;
-static std::map<uint64_t, ID3D11Texture2D*> g_private;
+static std::map<uint64_t, Microsoft::WRL::ComPtr<ID3D11Texture2D>> g_opened;
+static std::map<std::pair<uint64_t, uint32_t>, Microsoft::WRL::ComPtr<ID3D11Texture2D>> g_flat;
+static std::map<uint64_t, Microsoft::WRL::ComPtr<ID3D11Texture2D>> g_private;
 
-static void release_flat() {
-    for (auto& entry : g_flat) {
-        if (entry.second) {
-            entry.second->Release();
-        }
+extern "C" void balvr_openxr_release_image(uint64_t handle) {
+    g_opened.erase(handle);
+    g_private.erase(handle);
+    auto first = g_flat.lower_bound({handle, 0});
+    auto last = first;
+    while (last != g_flat.end() && last->first.first == handle) {
+        ++last;
     }
-    g_flat.clear();
-    for (auto& entry : g_private) {
-        if (entry.second) {
-            entry.second->Release();
-        }
-    }
-    g_private.clear();
+    g_flat.erase(first, last);
 }
 
 // A shared texture array ignores the slice index in CopySubresourceRegion on some AMD drivers.
 // Copy the whole array onto a private texture first, then take the slice from that.
-static ID3D11Texture2D* private_array(uint64_t handle, ID3D11Texture2D* source) {
+static ID3D11Texture2D* private_array(uint64_t handle, D3D11_TEXTURE2D_DESC desc) {
     auto found = g_private.find(handle);
     if (found != g_private.end()) {
-        return found->second;
+        return found->second.Get();
     }
-    D3D11_TEXTURE2D_DESC desc{};
-    source->GetDesc(&desc);
     desc.MiscFlags = 0;
     desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
     desc.CPUAccessFlags = 0;
     desc.Usage = D3D11_USAGE_DEFAULT;
-    ID3D11Texture2D* copy = nullptr;
-    if (FAILED(g_d3d->GetDevice()->CreateTexture2D(&desc, nullptr, &copy))) {
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> copy;
+    if (FAILED(g_d3d->GetDevice()->CreateTexture2D(&desc, nullptr, copy.GetAddressOf()))) {
         fprintf(stderr, "BALVR OpenXR: private eye copy failed\n");
         return nullptr;
     }
-    g_private.emplace(handle, copy);
-    return copy;
-}
-
-// CopySubresourceRegion drops the second slice of a shared texture array on some AMD drivers,
-// so each eye is drawn from the array with the slice index in a constant.
-static bool blit_array_slice(ID3D11Texture2D* source, ID3D11Texture2D* dest, uint32_t slice) {
-    static ID3D11VertexShader* vs = nullptr;
-    static ID3D11PixelShader* ps = nullptr;
-    static ID3D11SamplerState* sampler = nullptr;
-    static ID3D11Buffer* slice_cb = nullptr;
-    static ID3D11RasterizerState* raster = nullptr;
-    static bool failed = false;
-    if (failed || !g_d3d || !g_d3d->GetDevice() || !g_d3d->GetContext()) {
-        return false;
-    }
-    ID3D11Device* device = g_d3d->GetDevice();
-    ID3D11DeviceContext* context = g_d3d->GetContext();
-    if (!vs || !ps || !sampler || !slice_cb || !raster) {
-        const char* vs_src = R"(
-            struct Out { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
-            Out main(uint id : SV_VertexID) {
-                Out o;
-                // Corner is 0 or 2. Clip position uses that range, and the visible
-                // part of the triangle interpolates the texture coordinate through 0..1.
-                float2 corner = float2((id << 1) & 2, id & 2);
-                o.uv = corner;
-                o.pos = float4(corner.x * 2.0 - 1.0, 1.0 - corner.y * 2.0, 0.0, 1.0);
-                return o;
-            }
-        )";
-        const char* ps_src = R"(
-            cbuffer SliceCB : register(b0) { uint slice; };
-            Texture2DArray tex : register(t0);
-            SamplerState samp : register(s0);
-            float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
-                return tex.SampleLevel(samp, float3(uv, (float)slice), 0);
-            }
-        )";
-        ID3DBlob* vs_blob = nullptr;
-        ID3DBlob* ps_blob = nullptr;
-        ID3DBlob* errors = nullptr;
-        if (FAILED(D3DCompile(
-                vs_src, strlen(vs_src), nullptr, nullptr, nullptr, "main", "vs_4_0", 0, 0, &vs_blob, &errors
-            ))
-            || FAILED(D3DCompile(
-                ps_src, strlen(ps_src), nullptr, nullptr, nullptr, "main", "ps_4_0", 0, 0, &ps_blob, &errors
-            ))
-            || FAILED(device->CreateVertexShader(
-                vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), nullptr, &vs
-            ))
-            || FAILED(device->CreatePixelShader(
-                ps_blob->GetBufferPointer(), ps_blob->GetBufferSize(), nullptr, &ps
-            ))) {
-            if (errors) {
-                fprintf(stderr, "BALVR OpenXR: eye blit shader: %s\n", (char*)errors->GetBufferPointer());
-            }
-            failed = true;
-            if (vs_blob) vs_blob->Release();
-            if (ps_blob) ps_blob->Release();
-            if (errors) errors->Release();
-            return false;
-        }
-        vs_blob->Release();
-        ps_blob->Release();
-        if (errors) errors->Release();
-        D3D11_SAMPLER_DESC sampler_desc{};
-        sampler_desc.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
-        sampler_desc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
-        sampler_desc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
-        sampler_desc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-        D3D11_BUFFER_DESC cb_desc{};
-        cb_desc.ByteWidth = 16;
-        cb_desc.Usage = D3D11_USAGE_DYNAMIC;
-        cb_desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-        cb_desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-        D3D11_RASTERIZER_DESC raster_desc{};
-        raster_desc.FillMode = D3D11_FILL_SOLID;
-        raster_desc.CullMode = D3D11_CULL_NONE;
-        if (FAILED(device->CreateSamplerState(&sampler_desc, &sampler))
-            || FAILED(device->CreateBuffer(&cb_desc, nullptr, &slice_cb))
-            || FAILED(device->CreateRasterizerState(&raster_desc, &raster))) {
-            failed = true;
-            return false;
-        }
-    }
-
-    D3D11_TEXTURE2D_DESC desc{};
-    source->GetDesc(&desc);
-    auto srv_format = desc.Format;
-    if (srv_format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) {
-        srv_format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    } else if (srv_format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) {
-        srv_format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    } else if (srv_format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB) {
-        srv_format = DXGI_FORMAT_B8G8R8X8_UNORM;
-    }
-    D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc{};
-    srv_desc.Format = srv_format;
-    srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
-    srv_desc.Texture2DArray.MostDetailedMip = 0;
-    srv_desc.Texture2DArray.MipLevels = 1;
-    srv_desc.Texture2DArray.FirstArraySlice = 0;
-    srv_desc.Texture2DArray.ArraySize = desc.ArraySize;
-    ID3D11ShaderResourceView* srv = nullptr;
-    ID3D11RenderTargetView* rtv = nullptr;
-    HRESULT srv_hr = device->CreateShaderResourceView(source, &srv_desc, &srv);
-    if (FAILED(srv_hr)) {
-        srv_desc.Format = desc.Format;
-        srv_hr = device->CreateShaderResourceView(source, &srv_desc, &srv);
-    }
-    HRESULT rtv_hr = device->CreateRenderTargetView(dest, nullptr, &rtv);
-    if (FAILED(srv_hr) || FAILED(rtv_hr)) {
-        static bool logged_view = false;
-        if (!logged_view) {
-            logged_view = true;
-            fprintf(
-                stderr,
-                "BALVR OpenXR: eye slice view failed srv=%08lx rtv=%08lx format %d slice %u\n",
-                srv_hr,
-                rtv_hr,
-                desc.Format,
-                slice
-            );
-        }
-        if (srv) srv->Release();
-        if (rtv) rtv->Release();
-        return false;
-    }
-    struct SliceCB {
-        uint32_t slice;
-        uint32_t pad[3];
-    } constants{ slice, { 0, 0, 0 } };
-    D3D11_MAPPED_SUBRESOURCE mapped{};
-    if (FAILED(context->Map(slice_cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-        srv->Release();
-        rtv->Release();
-        return false;
-    }
-    memcpy(mapped.pData, &constants, sizeof(constants));
-    context->Unmap(slice_cb, 0);
-
-    D3D11_VIEWPORT viewport{};
-    viewport.Width = (float)desc.Width;
-    viewport.Height = (float)desc.Height;
-    viewport.MaxDepth = 1.f;
-    ID3D11RasterizerState* previous_raster = nullptr;
-    context->RSGetState(&previous_raster);
-    context->OMSetRenderTargets(1, &rtv, nullptr);
-    context->RSSetViewports(1, &viewport);
-    context->RSSetState(raster);
-    context->VSSetShader(vs, nullptr, 0);
-    context->PSSetShader(ps, nullptr, 0);
-    context->PSSetShaderResources(0, 1, &srv);
-    context->PSSetSamplers(0, 1, &sampler);
-    context->PSSetConstantBuffers(0, 1, &slice_cb);
-    context->IASetInputLayout(nullptr);
-    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    context->Draw(3, 0);
-    ID3D11ShaderResourceView* unbound = nullptr;
-    ID3D11RenderTargetView* unbound_rt = nullptr;
-    ID3D11Buffer* unbound_cb = nullptr;
-    context->PSSetShaderResources(0, 1, &unbound);
-    context->PSSetConstantBuffers(0, 1, &unbound_cb);
-    context->OMSetRenderTargets(1, &unbound_rt, nullptr);
-    context->RSSetState(previous_raster);
-    if (previous_raster) {
-        previous_raster->Release();
-    }
-    srv->Release();
-    rtv->Release();
-    return true;
+    return g_private.emplace(handle, std::move(copy)).first->second.Get();
 }
 
 // FrameRender samples a Texture2D shader view. Single-pass instanced submits one texture array
 // with a slice per eye, so copy the requested slice into a 2D texture before the encoder sees it.
-static ID3D11Texture2D* flatten_slice(uint64_t handle, ID3D11Texture2D* source, uint32_t slice) {
-    if (!source || !g_d3d || !g_d3d->GetDevice() || !g_d3d->GetContext()) {
-        return source;
-    }
-    D3D11_TEXTURE2D_DESC desc{};
-    source->GetDesc(&desc);
+static ID3D11Texture2D* flatten_slice(
+    uint64_t handle, ID3D11Texture2D* source, const D3D11_TEXTURE2D_DESC& desc,
+    ID3D11Texture2D* local, uint32_t slice
+) {
     if (desc.ArraySize <= 1) {
         return source;
+    }
+    if (!local) {
+        return nullptr;
+    }
+    if (slice >= desc.ArraySize) {
+        slice = 0;
     }
     auto key = std::make_pair(handle, slice);
     ID3D11Texture2D* dest = nullptr;
     auto found = g_flat.find(key);
     if (found != g_flat.end()) {
-        dest = found->second;
+        dest = found->second.Get();
     } else {
         D3D11_TEXTURE2D_DESC copy = desc;
         copy.ArraySize = 1;
@@ -254,24 +80,18 @@ static ID3D11Texture2D* flatten_slice(uint64_t handle, ID3D11Texture2D* source, 
         copy.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
         copy.SampleDesc.Count = 1;
         copy.SampleDesc.Quality = 0;
-        if (FAILED(g_d3d->GetDevice()->CreateTexture2D(&copy, nullptr, &dest))) {
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> target;
+        if (FAILED(g_d3d->GetDevice()->CreateTexture2D(&copy, nullptr, target.GetAddressOf()))) {
             fprintf(stderr, "BALVR OpenXR: failed to flatten a texture array\n");
-            return source;
+            return nullptr;
         }
-        g_flat[key] = dest;
-    }
-    if (slice >= desc.ArraySize) {
-        slice = 0;
+        dest = g_flat.emplace(key, std::move(target)).first->second.Get();
     }
     UINT subresource = slice * desc.MipLevels;
-    ID3D11Texture2D* local = private_array(handle, source);
-    if (local) {
-        g_d3d->GetContext()->CopyResource(local, source);
-        g_d3d->GetContext()->CopySubresourceRegion(dest, 0, 0, 0, 0, local, subresource, nullptr);
-    } else if (desc.SampleDesc.Count > 1) {
-        g_d3d->GetContext()->ResolveSubresource(dest, 0, source, subresource, desc.Format);
+    if (desc.SampleDesc.Count > 1) {
+        g_d3d->GetContext()->ResolveSubresource(dest, 0, local, subresource, desc.Format);
     } else {
-        g_d3d->GetContext()->CopySubresourceRegion(dest, 0, 0, 0, 0, source, subresource, nullptr);
+        g_d3d->GetContext()->CopySubresourceRegion(dest, 0, 0, 0, 0, local, subresource, nullptr);
     }
     return dest;
 }
@@ -320,31 +140,19 @@ static ID3D11Texture2D* open_shared(uint64_t handle_value) {
     }
     auto found = g_opened.find(handle_value);
     if (found != g_opened.end()) {
-        return found->second;
+        return found->second.Get();
     }
 
-    ID3D11Texture2D* texture = nullptr;
-    ID3D11Device1* device1 = nullptr;
-    if (SUCCEEDED(g_d3d->GetDevice()->QueryInterface(__uuidof(ID3D11Device1), (void**)&device1))) {
-        HRESULT hr = device1->OpenSharedResource1(
-            (HANDLE)handle_value, __uuidof(ID3D11Texture2D), (void**)&texture
-        );
-        device1->Release();
-        if (FAILED(hr)) {
-            texture = nullptr;
-        }
+    Microsoft::WRL::ComPtr<ID3D11Device1> device;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+    if (FAILED(g_d3d->GetDevice()->QueryInterface(IID_PPV_ARGS(device.GetAddressOf()))) ||
+        FAILED(device->OpenSharedResource1((HANDLE)handle_value, IID_PPV_ARGS(texture.GetAddressOf())))) {
+        return nullptr;
     }
-    if (!texture) {
-        texture = g_d3d->GetSharedTexture((HANDLE)handle_value);
-    }
-    if (texture) {
-        g_opened.emplace(handle_value, texture);
-    }
-    return texture;
+    return g_opened.emplace(handle_value, std::move(texture)).first->second.Get();
 }
 
-// Only a successful acquire may be released. Releasing after a timeout moves the key out from
-// under the game, and its next xrWaitSwapchainImage then waits forever.
+// ReleaseSync is valid only after a successful acquire.
 static bool acquire_keyed(ID3D11Texture2D* texture, IDXGIKeyedMutex** mutex) {
     *mutex = nullptr;
     if (!texture) {
@@ -353,7 +161,7 @@ static bool acquire_keyed(ID3D11Texture2D* texture, IDXGIKeyedMutex** mutex) {
     if (FAILED(texture->QueryInterface(__uuidof(IDXGIKeyedMutex), (void**)mutex))) {
         return false;
     }
-    HRESULT hr = (*mutex)->AcquireSync(1, 2000);
+    HRESULT hr = (*mutex)->AcquireSync(0, 0);
     if (hr != S_OK) {
         (*mutex)->Release();
         *mutex = nullptr;
@@ -416,7 +224,8 @@ extern "C" void balvr_openxr_encoder_shutdown() {
         g_encoder.reset();
     }
     g_opened.clear();
-    release_flat();
+    g_flat.clear();
+    g_private.clear();
     g_d3d.reset();
 }
 
@@ -431,27 +240,43 @@ extern "C" bool balvr_openxr_encoder_submit(
     uint64_t right_handle,
     uint32_t left_slice,
     uint32_t right_slice,
-    const float left_fov[4],
-    const float right_fov[4],
     const float left_bounds[4],
     const float right_bounds[4],
-    const float head_pose[7],
     uint64_t presentation_time,
     uint64_t target_timestamp_ns
 ) {
-    if (!g_d3d || !g_encoder) {
+    if (!g_d3d) {
         return false;
     }
     ID3D11Texture2D* left = open_shared(left_handle);
-    ID3D11Texture2D* right = open_shared(right_handle);
+    ID3D11Texture2D* right = right_handle == left_handle ? left : open_shared(right_handle);
     if (!left || !right) {
         fprintf(stderr, "BALVR OpenXR: failed to open shared eye textures\n");
         return false;
     }
+    if (!g_encoder) {
+        IDXGIKeyedMutex* left_mutex = nullptr;
+        IDXGIKeyedMutex* right_mutex = nullptr;
+        bool left_ready = acquire_keyed(left, &left_mutex);
+        bool right_ready = right == left || acquire_keyed(right, &right_mutex);
+        if (left_mutex) {
+            left_mutex->ReleaseSync(0);
+            left_mutex->Release();
+        }
+        if (right_mutex) {
+            right_mutex->ReleaseSync(0);
+            right_mutex->Release();
+        }
+        return left_ready && right_ready;
+    }
 
-    // The game released these images with key 1 and its next xrWaitSwapchainImage waits for
-    // key 0. Every submit, skipped or not, has to take key 1 and hand back key 0, or the game
-    // stalls for the whole wait timeout the next time it reuses the image.
+    // Skip when the encoder still owns the immediate context.
+    if (!g_encoder->TryWaitForEncode()) {
+        return true;
+    }
+
+    // Both sides hand the texture back at key 0. Do not wait on the pipe if the game
+    // already owns an image again.
     IDXGIKeyedMutex* left_mutex = nullptr;
     IDXGIKeyedMutex* right_mutex = nullptr;
     bool left_ready = acquire_keyed(left, &left_mutex);
@@ -469,17 +294,10 @@ extern "C" bool balvr_openxr_encoder_submit(
         }
     };
     if (!left_ready || !right_ready) {
-        fprintf(stderr, "BALVR OpenXR: timed out waiting for the game to release an eye texture\n");
+        fprintf(stderr, "BALVR OpenXR: shared eye texture unavailable\n");
         release_to_game();
+        g_encoder->SignalEncodeFinished();
         return false;
-    }
-
-    // The encoder thread uses this immediate context. Waiting here stalls the game for
-    // the whole encode, and the frames that pile up during startup are what the headset
-    // has to catch up on. Skip this frame and keep the last encoded one instead.
-    if (!g_encoder->TryWaitForEncode()) {
-        release_to_game();
-        return true;
     }
 
     // Stretch each eye across its half of the encoded frame. An identity pose keeps that
@@ -530,9 +348,29 @@ extern "C" bool balvr_openxr_encoder_submit(
         fflush(stderr);
     }
 
-    ID3D11Texture2D* textures[1][2] = {
-        { flatten_slice(left_handle, left, slice_l), flatten_slice(right_handle, right, slice_r) }
+    auto copy_array = [&](uint64_t handle, ID3D11Texture2D* texture, const D3D11_TEXTURE2D_DESC& desc) {
+        auto local = desc.ArraySize > 1 ? private_array(handle, desc) : nullptr;
+        if (local) {
+            g_d3d->GetContext()->CopyResource(local, texture);
+        }
+        return local;
     };
+    D3D11_TEXTURE2D_DESC right_desc = left_desc;
+    if (!same_texture) {
+        right->GetDesc(&right_desc);
+    }
+    auto left_array = copy_array(left_handle, left, left_desc);
+    auto right_array = same_texture ? left_array : copy_array(right_handle, right, right_desc);
+    ID3D11Texture2D* textures[1][2] = {{
+        flatten_slice(left_handle, left, left_desc, left_array, slice_l),
+        flatten_slice(right_handle, right, right_desc, right_array, slice_r),
+    }};
+    if (!textures[0][0] || !textures[0][1]) {
+        g_d3d->GetContext()->Flush();
+        release_to_game();
+        g_encoder->SignalEncodeFinished();
+        return false;
+    }
     vr::VRTextureBounds_t bounds[1][2] = {};
     bounds[0][0] = { bound_l[0], bound_l[1], bound_l[2], bound_l[3] };
     bounds[0][1] = { bound_r[0], bound_r[1], bound_r[2], bound_r[3] };
@@ -540,18 +378,12 @@ extern "C" bool balvr_openxr_encoder_submit(
     poses[0].m[0][0] = 1.f;
     poses[0].m[1][1] = 1.f;
     poses[0].m[2][2] = 1.f;
-    (void)head_pose;
-    (void)left_fov;
-    (void)right_fov;
 
     bool ok = false;
     try {
         ok = g_encoder->CopyToStaging(
             textures, bounds, poses, 1, false, presentation_time, target_timestamp_ns, "", ""
         );
-        if (ok) {
-            g_encoder->NewFrameReady();
-        }
     } catch (const std::exception& error) {
         fprintf(stderr, "BALVR OpenXR: submit threw: %s\n", error.what());
         ok = false;
@@ -560,8 +392,13 @@ extern "C" bool balvr_openxr_encoder_submit(
         ok = false;
     }
 
-    release_to_game();
     if (!ok) {
+        g_d3d->GetContext()->Flush();
+    }
+    release_to_game();
+    if (ok) {
+        g_encoder->NewFrameReady();
+    } else {
         g_encoder->SignalEncodeFinished();
     }
     return ok;

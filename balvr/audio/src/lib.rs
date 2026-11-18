@@ -166,7 +166,7 @@ pub enum AudioChannel {
     LowFrequency,
 }
 
-fn downmix_channels(channels: &[AudioChannel], data: &[u8], out_channels: u16) -> Vec<u8> {
+fn downmix_channels(channels: &[AudioChannel], data: &[u8], out_channels: u16, out: &mut Vec<u8>) {
     let mut left = 0.0;
     let mut right = 0.0;
 
@@ -193,37 +193,37 @@ fn downmix_channels(channels: &[AudioChannel], data: &[u8], out_channels: u16) -
     }
 
     if out_channels == 1 {
-        let bytes = ((left + right) / 2.0).to_sample::<i16>().to_ne_bytes();
-        vec![bytes[0], bytes[1]]
+        out.extend_from_slice(&((left + right) / 2.0).to_sample::<i16>().to_ne_bytes());
     } else {
-        let left_bytes = left.to_sample::<i16>().to_ne_bytes();
-        let right_bytes = right.to_sample::<i16>().to_ne_bytes();
-        vec![left_bytes[0], left_bytes[1], right_bytes[0], right_bytes[1]]
+        out.extend_from_slice(&left.to_sample::<i16>().to_ne_bytes());
+        out.extend_from_slice(&right.to_sample::<i16>().to_ne_bytes());
     }
 }
 
-fn downmix_audio(data: Vec<u8>, in_channels: u16, out_channels: u16) -> Vec<u8> {
+fn downmix_audio(data: &[u8], in_channels: u16, out_channels: u16) -> Vec<u8> {
     if in_channels == out_channels {
-        data
+        data.to_vec()
     } else if in_channels == 1 && out_channels == 2 {
-        data.chunks_exact(2)
-            .flat_map(|c| vec![c[0], c[1], c[0], c[1]])
-            .collect()
+        let mut out = Vec::with_capacity(data.len() * 2);
+        for c in data.chunks_exact(2) {
+            out.extend_from_slice(&[c[0], c[1], c[0], c[1]]);
+        }
+        out
     } else {
-        let channels = match in_channels {
-            2 => vec![AudioChannel::FrontLeft, AudioChannel::FrontRight],
-            3 => vec![
+        let channels: &[AudioChannel] = match in_channels {
+            2 => &[AudioChannel::FrontLeft, AudioChannel::FrontRight],
+            3 => &[
                 AudioChannel::FrontLeft,
                 AudioChannel::FrontRight,
                 AudioChannel::LowFrequency,
             ],
-            4 => vec![
+            4 => &[
                 AudioChannel::FrontLeft,
                 AudioChannel::FrontRight,
                 AudioChannel::BackLeft,
                 AudioChannel::BackRight,
             ],
-            6 => vec![
+            6 => &[
                 AudioChannel::FrontLeft,
                 AudioChannel::FrontRight,
                 AudioChannel::Center,
@@ -231,7 +231,7 @@ fn downmix_audio(data: Vec<u8>, in_channels: u16, out_channels: u16) -> Vec<u8> 
                 AudioChannel::SurroundLeft, // Sometimes actually BackLeft, has same level so it's okay
                 AudioChannel::SurroundRight, // Sometimes actually BackRight, has same level so it's okay
             ],
-            8 => vec![
+            8 => &[
                 AudioChannel::FrontLeft,
                 AudioChannel::FrontRight,
                 AudioChannel::Center,
@@ -244,9 +244,12 @@ fn downmix_audio(data: Vec<u8>, in_channels: u16, out_channels: u16) -> Vec<u8> 
             _ => unreachable!("Invalid input channel count"),
         };
 
-        data.chunks_exact(in_channels as usize * 2)
-            .flat_map(|c| downmix_channels(&channels, c, out_channels))
-            .collect()
+        let frame_bytes = in_channels as usize * 2;
+        let mut out = Vec::with_capacity(data.len() / frame_bytes * out_channels as usize * 2);
+        for c in data.chunks_exact(frame_bytes) {
+            downmix_channels(channels, c, out_channels, &mut out);
+        }
+        out
     }
 }
 
@@ -285,6 +288,15 @@ pub fn record_audio_blocking(
         buffer_size: BufferSize::Default,
     };
 
+    let sample_format = config.sample_format();
+    if !matches!(
+        sample_format,
+        SampleFormat::I16 | SampleFormat::I32 | SampleFormat::U16 | SampleFormat::F32
+    ) {
+        bail!("Audio sample format {sample_format:?} is not supported.");
+    }
+    let in_channels = config.channels();
+
     let state = Arc::new(Mutex::new(AudioRecordState::Recording));
 
     // The capture callback only queues each batch. A dedicated thread sends it, so a socket busy
@@ -297,32 +309,47 @@ pub fn record_audio_blocking(
             let _priority = crate::windows::raise_audio_thread_priority();
             // Ends when the capture stream, which holds the other end, is dropped.
             while let Ok(data) = batch_receiver.recv() {
-                sender.send_header_with_payload(&(), &data).ok();
+                if let Err(e) = sender.send_header_with_payload(&(), &data) {
+                    balvr_common::debug!("Failed to send audio batch: {e}");
+                }
             }
         });
 
         let stream = device.build_input_stream_raw(
             &stream_config,
-            config.sample_format(),
+            sample_format,
             {
                 let state = Arc::clone(&state);
                 let is_running = Arc::clone(&is_running);
+                // Reused across callbacks to avoid allocating on the real-time audio thread.
+                let mut pcm = Vec::<u8>::new();
                 move |data, _| {
-                    let data = if config.sample_format() == SampleFormat::F32 {
-                        data.bytes()
-                            .chunks_exact(4)
-                            .flat_map(|b| {
-                                f32::from_ne_bytes([b[0], b[1], b[2], b[3]])
-                                    .to_sample::<i16>()
-                                    .to_ne_bytes()
-                                    .to_vec()
-                            })
-                            .collect()
-                    } else {
-                        data.bytes().to_vec()
-                    };
+                    pcm.clear();
+                    match sample_format {
+                        SampleFormat::I16 => {
+                            for s in data.as_slice::<i16>().unwrap_or_default() {
+                                pcm.extend_from_slice(&s.to_ne_bytes());
+                            }
+                        }
+                        SampleFormat::I32 => {
+                            for s in data.as_slice::<i32>().unwrap_or_default() {
+                                pcm.extend_from_slice(&s.to_sample::<i16>().to_ne_bytes());
+                            }
+                        }
+                        SampleFormat::U16 => {
+                            for s in data.as_slice::<u16>().unwrap_or_default() {
+                                pcm.extend_from_slice(&s.to_sample::<i16>().to_ne_bytes());
+                            }
+                        }
+                        SampleFormat::F32 => {
+                            for s in data.as_slice::<f32>().unwrap_or_default() {
+                                pcm.extend_from_slice(&s.to_sample::<i16>().to_ne_bytes());
+                            }
+                        }
+                        _ => (),
+                    }
 
-                    let data = downmix_audio(data, config.channels(), channels_count);
+                    let data = downmix_audio(&pcm, in_channels, channels_count);
 
                     if is_running() {
                         batches.try_send(data).ok();
@@ -338,10 +365,14 @@ pub fn record_audio_blocking(
             None,
         )?;
 
+        // Only mute (and later unmute) a device the user had not already muted.
         #[cfg(windows)]
-        if mute && device.supports_output() {
-            crate::windows::set_mute_windows_device(device, true).ok();
-        }
+        let muted_by_us = mute
+            && device.supports_output()
+            && !crate::windows::is_windows_device_muted(device).unwrap_or(true)
+            && crate::windows::set_mute_windows_device(device, true)
+                .inspect_err(|e| balvr_common::warn!("Failed to mute audio device: {e}"))
+                .is_ok();
 
         let mut res = stream.play().to_any();
 
@@ -356,8 +387,8 @@ pub fn record_audio_blocking(
         }
 
         #[cfg(windows)]
-        if mute && device.supports_output() {
-            set_mute_windows_device(device, false).ok();
+        if muted_by_us && let Err(e) = set_mute_windows_device(device, false) {
+            balvr_common::warn!("Failed to unmute audio device: {e}");
         }
 
         res
@@ -406,12 +437,16 @@ pub fn receive_samples_loop(
     batch_frames_count: usize,
     average_buffer_frames_count: usize,
 ) -> Result<()> {
+    // The overflow cross-fade below needs at least one batch left in the buffer after draining.
+    let average_buffer_frames_count = average_buffer_frames_count.max(batch_frames_count);
     let mut recovery_sample_buffer = vec![];
     while is_running() {
         let data = match receiver.recv(Duration::from_millis(500)) {
             Ok(data) => data,
             Err(ConnectionError::TryAgain(_)) => continue,
-            Err(ConnectionError::Other(e)) => return Err(e),
+            // StreamReceiver::recv only returns Other when StreamSocket drops its channel at
+            // stream teardown, which can race ahead of the caller's is_running() state update.
+            Err(ConnectionError::Other(_)) => return Ok(()),
         };
         let (_, packet) = data.get()?;
 
@@ -584,7 +619,4 @@ pub fn play_audio_loop(
         batch_frames_count,
         average_buffer_frames_count,
     )
-    .ok();
-
-    Ok(())
 }

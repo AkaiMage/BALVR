@@ -33,46 +33,15 @@ const char* encoder(BALVR_CODEC codec) {
     throw std::runtime_error("invalid codec " + std::to_string(codec));
 }
 
-void set_hwframe_ctx(AVCodecContext* ctx, AVBufferRef* hw_device_ctx) {
-    AVBufferRef* hw_frames_ref;
-    AVHWFramesContext* frames_ctx = NULL;
-    int err = 0;
-
-    if (!(hw_frames_ref = av_hwframe_ctx_alloc(hw_device_ctx))) {
-        throw std::runtime_error("Failed to create VAAPI frame context.");
-    }
-    frames_ctx = (AVHWFramesContext*)(hw_frames_ref->data);
-    frames_ctx->format = AV_PIX_FMT_VAAPI;
-    frames_ctx->sw_format = (Settings_Instance()->m_codec == BALVR_CODEC_HEVC
-                             || Settings_Instance()->m_codec == BALVR_CODEC_AV1)
-            && Settings_Instance()->m_use10bitEncoder
-        ? AV_PIX_FMT_P010
-        : AV_PIX_FMT_NV12;
-    frames_ctx->width = ctx->width;
-    frames_ctx->height = ctx->height;
-    frames_ctx->initial_pool_size = 3;
-    if ((err = av_hwframe_ctx_init(hw_frames_ref)) < 0) {
-        av_buffer_unref(&hw_frames_ref);
-        throw balvr::AvException("Failed to initialize VAAPI frame context:", err);
-    }
-    ctx->hw_frames_ctx = av_buffer_ref(hw_frames_ref);
-    if (!ctx->hw_frames_ctx)
-        err = AVERROR(ENOMEM);
-
-    av_buffer_unref(&hw_frames_ref);
-}
-
 // Map the vulkan frames to corresponding vaapi frames
 AVFrame*
 map_frame(AVBufferRef* hw_frames_ref, AVBufferRef* drm_device_ctx, balvr::VkFrame& input_frame) {
     auto frames_ctx = (AVHWFramesContext*)(hw_frames_ref->data);
 
-    AVFrame* mapped_frame = av_frame_alloc();
-    mapped_frame->format = AV_PIX_FMT_VAAPI;
-    mapped_frame->hw_frames_ctx = av_buffer_ref(hw_frames_ref);
-
+    int err;
     AVBufferRef* drm_frames_ref = NULL;
     if (!(drm_frames_ref = av_hwframe_ctx_alloc(drm_device_ctx))) {
+        av_buffer_unref(&hw_frames_ref);
         throw std::runtime_error("Failed to create vulkan frame context.");
     }
     AVHWFramesContext* drm_frames_ctx = (AVHWFramesContext*)(drm_frames_ref->data);
@@ -81,53 +50,39 @@ map_frame(AVBufferRef* hw_frames_ref, AVBufferRef* drm_device_ctx, balvr::VkFram
     drm_frames_ctx->width = frames_ctx->width;
     drm_frames_ctx->height = frames_ctx->height;
     drm_frames_ctx->initial_pool_size = 0;
-    int err;
     if ((err = av_hwframe_ctx_init(drm_frames_ref)) < 0) {
         av_buffer_unref(&drm_frames_ref);
+        av_buffer_unref(&hw_frames_ref);
         throw balvr::AvException("Failed to initialize DRM frame context:", err);
     }
 
     AVFrame* vk_frame = av_frame_alloc();
+    AVFrame* mapped_frame = av_frame_alloc();
+    if (!vk_frame || !mapped_frame) {
+        av_frame_free(&vk_frame);
+        av_frame_free(&mapped_frame);
+        av_buffer_unref(&drm_frames_ref);
+        av_buffer_unref(&hw_frames_ref);
+        throw balvr::AvException("Failed to allocate DRM mapping frames:", AVERROR(ENOMEM));
+    }
+    mapped_frame->format = AV_PIX_FMT_VAAPI;
+    mapped_frame->hw_frames_ctx = hw_frames_ref;
     vk_frame->width = frames_ctx->width;
     vk_frame->height = frames_ctx->height;
     vk_frame->hw_frames_ctx = drm_frames_ref;
     vk_frame->data[0] = (uint8_t*)(AVDRMFrameDescriptor*)input_frame;
     vk_frame->format = AV_PIX_FMT_DRM_PRIME;
     vk_frame->buf[0] = av_buffer_alloc(1);
-    av_hwframe_map(mapped_frame, vk_frame, AV_HWFRAME_MAP_READ);
+    err = vk_frame->buf[0] ? av_hwframe_map(mapped_frame, vk_frame, AV_HWFRAME_MAP_READ)
+                           : AVERROR(ENOMEM);
     av_frame_free(&vk_frame);
 
-    av_buffer_unref(&hw_frames_ref);
+    if (err < 0) {
+        av_frame_free(&mapped_frame);
+        throw balvr::AvException("Failed to map Vulkan output for VAAPI:", err);
+    }
 
     return mapped_frame;
-}
-
-// Import VA surface
-AVFrame* import_frame(AVBufferRef* hw_frames_ref, balvr::DrmImage& drm) {
-    AVFrame* va_frame = av_frame_alloc();
-    int err = av_hwframe_get_buffer(hw_frames_ref, va_frame, 0);
-    if (err < 0) {
-        throw balvr::AvException("Failed to get hwframe buffer:", err);
-    }
-
-    AVFrame* mapped_frame = av_frame_alloc();
-    mapped_frame->format = AV_PIX_FMT_DRM_PRIME;
-    err = av_hwframe_map(mapped_frame, va_frame, AV_HWFRAME_MAP_WRITE);
-    if (err < 0) {
-        throw balvr::AvException("Failed to export va frame:", err);
-    }
-
-    auto desc = reinterpret_cast<AVDRMFrameDescriptor*>(mapped_frame->data[0]);
-    drm.fd = desc->objects[0].fd;
-    drm.format = desc->layers[0].format;
-    drm.modifier = desc->objects[0].format_modifier;
-    drm.planes = desc->layers[0].nb_planes;
-    for (uint32_t i = 0; i < drm.planes; ++i) {
-        drm.strides[0] = desc->layers[0].planes[i].pitch;
-        drm.offsets[0] = desc->layers[0].planes[i].offset;
-    }
-
-    return va_frame;
 }
 
 // Last target the bitrate manager delivered; see initEncoding.
@@ -309,16 +264,9 @@ balvr::EncodePipelineVAAPI::EncodePipelineVAAPI(
     }
 
     encoder_frame = av_frame_alloc();
-    if (vendor == Vendor::Intel || getenv("BALVR_VAAPI_IMPORT_SURFACE")) {
-        // TODO: Fix output import
-        Info("Importing VA surface");
-        DrmImage drm;
-        mapped_frame = import_frame(hw_frames_ref, drm);
-        // r->ImportOutput(drm);
-    } else {
-        mapped_frame = map_frame(hw_frames_ref, drm_ctx, input_frame);
-        // std::cout << "mapped frame" << std::endl;
-    }
+    // Every vendor maps the renderer's output image. Importing a VA surface instead left the
+    // encoder reading a surface the renderer never wrote to.
+    mapped_frame = map_frame(hw_frames_ref, drm_ctx, input_frame);
 
     filter_graph = avfilter_graph_alloc();
 
@@ -391,6 +339,9 @@ balvr::EncodePipelineVAAPI::EncodePipelineVAAPI(
     }
 
     encoder_ctx->hw_frames_ctx = av_buffer_ref(out_hw_frames);
+    if (!encoder_ctx->hw_frames_ctx) {
+        throw balvr::AvException("Failed to reference VAAPI output frames:", AVERROR(ENOMEM));
+    }
 
     err = avcodec_open2(encoder_ctx, codec, NULL);
     if (err < 0) {

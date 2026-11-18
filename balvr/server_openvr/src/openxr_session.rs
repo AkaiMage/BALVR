@@ -69,8 +69,9 @@ fn thread_priority() {
 }
 
 fn serve_one(file: &mut File) -> io::Result<()> {
+    let mut payload = Vec::new();
     loop {
-        let (tag, payload) = openxr_session::read_packet(file)?;
+        let tag = openxr_session::read_framed(file, &mut payload, openxr_session::MAX_PAYLOAD)?;
         let response = match tag {
             openxr_session::SNAPSHOT => openxr_session::encode_snapshot(&snapshot()),
             openxr_session::VIDEO => {
@@ -284,39 +285,105 @@ fn encode_encoder_params() -> Vec<u8> {
 fn accept() -> io::Result<File> {
     use windows::{
         Win32::{
-            Foundation::{ERROR_PIPE_CONNECTED, GetLastError, INVALID_HANDLE_VALUE},
-            Storage::FileSystem::PIPE_ACCESS_DUPLEX,
-            System::Pipes::{
-                ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
-                PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+            Foundation::{
+                CloseHandle, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, HLOCAL,
+                INVALID_HANDLE_VALUE, LocalFree,
+            },
+            Security::{
+                Authorization::{
+                    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+                    SDDL_REVISION_1,
+                },
+                GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+                SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER, TokenUser,
+            },
+            Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX},
+            System::{
+                Pipes::{
+                    ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE,
+                    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+                },
+                Threading::{GetCurrentProcess, OpenProcessToken},
             },
         },
-        core::PCWSTR,
+        core::{PCWSTR, PWSTR},
     };
 
     let name: Vec<u16> = openxr_session::PIPE_NAME
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
+    // Use the actual process user, not the token's default owner (which may be a group).
+    // vrserver and the OpenXR adapter must run under the same account.
+    #[repr(C)]
+    struct TokenUserBuffer {
+        user: TOKEN_USER,
+        sid: [u8; SECURITY_MAX_SID_SIZE as usize],
+    }
+    let mut token = HANDLE::default();
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
+        .map_err(io::Error::other)?;
+    let mut user = TokenUserBuffer {
+        user: TOKEN_USER::default(),
+        sid: [0; SECURITY_MAX_SID_SIZE as usize],
+    };
+    let result = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            Some((&raw mut user).cast()),
+            size_of::<TokenUserBuffer>() as u32,
+            &mut 0,
+        )
+    };
+    let _ = unsafe { CloseHandle(token) };
+    result.map_err(io::Error::other)?;
+
+    let mut sid = PWSTR::null();
+    unsafe { ConvertSidToStringSidW(user.user.User.Sid, &mut sid) }.map_err(io::Error::other)?;
+    let sid_string = unsafe { sid.to_string() };
+    let _ = unsafe { LocalFree(Some(HLOCAL(sid.0.cast()))) };
+    let sddl: Vec<u16> = format!("D:P(A;;GA;;;{})", sid_string.map_err(io::Error::other)?)
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl.as_ptr()),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            None,
+        )
+    }
+    .map_err(io::Error::other)?;
+    let security = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor.0,
+        bInheritHandle: false.into(),
+    };
     let handle = unsafe {
         CreateNamedPipeW(
             PCWSTR(name.as_ptr()),
-            PIPE_ACCESS_DUPLEX,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-            PIPE_UNLIMITED_INSTANCES,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1,
             4 * 1024 * 1024,
             64 * 1024,
             0,
-            None,
+            Some(&raw const security),
         )
     };
-    if handle == INVALID_HANDLE_VALUE {
-        let code = unsafe { GetLastError() }.0 as i32;
-        return Err(io::Error::from_raw_os_error(code));
+    let error = (handle == INVALID_HANDLE_VALUE).then(|| unsafe { GetLastError() });
+    let _ = unsafe { LocalFree(Some(HLOCAL(descriptor.0))) };
+    if let Some(code) = error {
+        return Err(io::Error::from_raw_os_error(code.0 as i32));
     }
     if let Err(error) = unsafe { ConnectNamedPipe(handle, None) }
         && error.code() != ERROR_PIPE_CONNECTED.to_hresult()
     {
+        // serve() retries; without this every failed connect would leak a pipe instance.
+        let _ = unsafe { CloseHandle(handle) };
         return Err(io::Error::other(error.to_string()));
     }
     Ok(unsafe { File::from_raw_handle(handle.0 as *mut _) })

@@ -3,6 +3,8 @@
 #include "balvr_server/Utils.h"
 #include "balvr_server/bindings.h"
 
+#include <algorithm>
+
 #define VPLVERSION(major, minor) (major << 16 | minor)
 #define MAJOR_API_VERSION_REQUIRED 2
 #define MINOR_API_VERSION_REQUIRED 9
@@ -28,6 +30,32 @@
         if (res != MFX_ERR_NONE)                                                                   \
             ERROR_THROW("\"%s\" failed with %d", #expr, res);                                      \
     }
+
+static void SetTargetBitrate(
+    mfxInfoMFX& params,
+    uint64_t bitrateBps,
+    uint64_t initBufferSizeKB = 0,
+    uint64_t initInitialDelayKB = 0
+) {
+    constexpr uint64_t maxField = UINT16_MAX;
+    const auto kbps = (std::min)((std::max)(bitrateBps / 1000, uint64_t{1}), maxField * maxField);
+    const auto multiplier = (kbps + maxField - 1) / maxField;
+    params.BRCParamMultiplier = static_cast<mfxU16>(multiplier);
+    params.TargetKbps = static_cast<mfxU16>((kbps + multiplier / 2) / multiplier);
+    if (params.RateControlMethod == MFX_RATECONTROL_VBR) {
+        params.MaxKbps = params.TargetKbps;
+    }
+    // BRCParamMultiplier scales BufferSizeInKB and InitialDelayInKB too; keep their byte sizes
+    // within what MFXVideoENCODE_Init allocated so MFXVideoENCODE_Reset does not reject the change.
+    if (initBufferSizeKB > 0) {
+        const auto scaled = (std::min)(initBufferSizeKB / multiplier, maxField);
+        params.BufferSizeInKB = static_cast<mfxU16>((std::max)(scaled, uint64_t{1}));
+    }
+    if (initInitialDelayKB > 0) {
+        const auto scaled = (std::min)(initInitialDelayKB / multiplier, maxField);
+        params.InitialDelayInKB = static_cast<mfxU16>((std::max)(scaled, uint64_t{1}));
+    }
+}
 
 VideoEncoderVPL::VideoEncoderVPL(std::shared_ptr<CD3DRender> pD3DRender, int width, int height)
     : m_pD3DRender(pD3DRender)
@@ -72,8 +100,16 @@ void VideoEncoderVPL::Transmit(
 
     auto dynParams = GetDynamicEncoderParams();
     if (dynParams.updated) {
-        m_vplEncodeParams.mfx.TargetKbps = dynParams.bitrate_bps / 1000;
-        MFXVideoENCODE_Reset(m_vplSession, &m_vplEncodeParams);
+        auto updated = m_vplEncodeParams;
+        SetTargetBitrate(
+            updated.mfx, dynParams.bitrate_bps, m_initBufferSizeKB, m_initInitialDelayKB
+        );
+        const auto status = MFXVideoENCODE_Reset(m_vplSession, &updated);
+        if (status < MFX_ERR_NONE) {
+            VPL_WARN("bitrate reset failed: %d", status);
+        } else {
+            m_vplEncodeParams = updated;
+        }
     }
 
     auto encSurface = VplImportTexture(pTexture);
@@ -186,8 +222,8 @@ void VideoEncoderVPL::InitVplEncode() {
     m_vplEncodeParams.mfx.CodecId = m_vplCodec;
     m_vplEncodeParams.mfx.CodecProfile = m_vplCodecProfile;
     m_vplEncodeParams.mfx.TargetUsage = m_vplQualityPreset;
-    m_vplEncodeParams.mfx.TargetKbps = m_bitrateInMBits * 1000;
     m_vplEncodeParams.mfx.RateControlMethod = m_vplRateControlMode;
+    SetTargetBitrate(m_vplEncodeParams.mfx, uint64_t(m_bitrateInMBits) * 1'000'000);
     m_vplEncodeParams.mfx.FrameInfo.FrameRateExtN = m_refreshRate;
     m_vplEncodeParams.mfx.FrameInfo.FrameRateExtD = 1;
     m_vplEncodeParams.mfx.FrameInfo.FourCC = m_vplColorFormat;
@@ -213,6 +249,15 @@ void VideoEncoderVPL::InitVplEncode() {
 
     // Initialize ENCODE
     VPL_VERIFY(MFXVideoENCODE_Init(m_vplSession, &m_vplEncodeParams));
+
+    mfxVideoParam actual = {};
+    if (MFXVideoENCODE_GetVideoParam(m_vplSession, &actual) >= MFX_ERR_NONE) {
+        m_vplEncodeParams.mfx = actual.mfx;
+    }
+    const uint64_t initMult
+        = m_vplEncodeParams.mfx.BRCParamMultiplier ? m_vplEncodeParams.mfx.BRCParamMultiplier : 1;
+    m_initBufferSizeKB = uint64_t(m_vplEncodeParams.mfx.BufferSizeInKB) * initMult;
+    m_initInitialDelayKB = uint64_t(m_vplEncodeParams.mfx.InitialDelayInKB) * initMult;
 }
 
 mfxFrameSurface1* VideoEncoderVPL::VplImportTexture(ID3D11Texture2D* texture) {

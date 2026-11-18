@@ -2,31 +2,26 @@
 //! the settings their encoders start with.
 
 use crate::{
-    encoder_ffi::{DYNAMIC_PARAMS, EYE_TRACKED_CENTERS, HEAD_POSE_QUEUE, settings_layout_matches},
+    encoder_ffi::{DYNAMIC_PARAMS, EYE_TRACKED_CENTERS, FRAME_VIEWS, settings_layout_matches},
     settings_bridge::{PictureFormat, bindings, encoder_settings},
 };
-use balvr_common::{Pose, settings_schema::Switch};
+use balvr_common::{ViewParams, settings_schema::Switch};
 use balvr_server_core::ServerNegotiatedStreamingConfig;
 use balvr_session::{BodyTrackingSinkConfig, ControllersEmulationMode};
-use std::{sync::LazyLock, time::Duration};
-
-pub static HEAD_POSE: LazyLock<balvr_common::parking_lot::Mutex<Pose>> =
-    LazyLock::new(|| balvr_common::parking_lot::Mutex::new(Pose::IDENTITY));
+use std::time::Duration;
 
 unsafe extern "C" {
     fn balvr_openxr_device_init(settings: *const bindings::Settings, out_luid: *mut u64) -> bool;
     fn balvr_openxr_encoder_init(settings: *const bindings::Settings, out_luid: *mut u64) -> bool;
     fn balvr_openxr_encoder_shutdown();
+    pub fn balvr_openxr_release_image(handle: u64);
     pub fn balvr_openxr_encoder_submit(
         left_handle: u64,
         right_handle: u64,
         left_slice: u32,
         right_slice: u32,
-        left_fov: *const f32,
-        right_fov: *const f32,
         left_bounds: *const f32,
         right_bounds: *const f32,
-        head_pose: *const f32,
         presentation_time: u64,
         target_timestamp_ns: u64,
     ) -> bool;
@@ -51,7 +46,12 @@ pub fn start_encoder(settings: &bindings::Settings) -> Option<u64> {
     }
     let mut luid = 0u64;
     // New encoders start at the encoder's default bitrate until they are given one.
-    DYNAMIC_PARAMS.lock().sent = None;
+    {
+        let mut params = DYNAMIC_PARAMS.lock();
+        params.sent = None;
+        params.resolved_at = None;
+        params.pending = 0;
+    }
     let ok = unsafe { balvr_openxr_encoder_init(settings, &mut luid) };
     if !ok {
         eprintln!("BALVR OpenXR: encoder failed to start");
@@ -64,12 +64,16 @@ pub fn stop_encoder() {
     unsafe { balvr_openxr_encoder_shutdown() };
 }
 
-pub fn remember_pose(timestamp_ns: u64, pose: Pose) {
-    let mut queue = HEAD_POSE_QUEUE.lock();
-    queue.push_back((Duration::from_nanos(timestamp_ns), pose));
-    while queue.len() > 360 {
+pub fn remember_views(timestamp: Duration, views: [ViewParams; 2]) {
+    let mut queue = FRAME_VIEWS.lock();
+    if let Some((_, existing)) = queue.back_mut().filter(|(stamp, _)| *stamp == timestamp) {
+        *existing = views;
+        return;
+    }
+    if queue.len() == 360 {
         queue.pop_front();
     }
+    queue.push_back((timestamp, views));
 }
 
 pub fn remember_eye_tracked_centers(timestamp_ns: u64, centers: [[f32; 2]; 2]) {
@@ -82,18 +86,6 @@ pub fn remember_eye_tracked_centers(timestamp_ns: u64, centers: [[f32; 2]; 2]) {
     while queue.len() > 360 {
         queue.pop_front();
     }
-}
-
-pub fn pose_from_glam(pose: Pose) -> [f32; 7] {
-    [
-        pose.position.x,
-        pose.position.y,
-        pose.position.z,
-        pose.orientation.x,
-        pose.orientation.y,
-        pose.orientation.z,
-        pose.orientation.w,
-    ]
 }
 
 pub fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> bindings::Settings {
@@ -217,8 +209,8 @@ pub fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> bi
 }
 
 pub fn eye_size(settings: &bindings::Settings) -> (u32, u32, f32) {
-    let eye_w = (settings.m_renderWidth / 2).max(1) as u32;
-    let eye_h = settings.m_renderHeight.max(1) as u32;
+    let eye_w = (settings.m_renderWidth / 2).max(1);
+    let eye_h = settings.m_renderHeight.max(1);
     let refresh = (settings.m_refreshRate as f32).max(1.0);
     (eye_w, eye_h, refresh)
 }

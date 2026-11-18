@@ -1714,9 +1714,6 @@ impl DesktopOverlayRenderer {
         let Some(target) = framed.targets.get(image_index as usize) else {
             return;
         };
-        if quads.is_empty() {
-            return;
-        }
 
         let mut encoder = self
             .context
@@ -2268,7 +2265,10 @@ mod tests {
         let Some(adapter) = instance
             .enumerate_adapters(wgpu::Backends::all())
             .into_iter()
-            .next()
+            .find(|adapter| {
+                adapter.features().contains(wgpu::Features::PUSH_CONSTANTS)
+                    && adapter.limits().max_push_constant_size >= crate::MAX_PUSH_CONSTANTS_SIZE
+            })
         else {
             return;
         };

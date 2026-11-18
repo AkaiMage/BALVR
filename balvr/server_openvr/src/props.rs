@@ -17,9 +17,19 @@ use balvr_session::{
     ControllersEmulationMode, HeadsetEmulationMode, OpenvrPropKey, OpenvrPropType, OpenvrProperty,
 };
 use std::{
-    ffi::{CString, c_char, c_void},
+    ffi::{c_char, c_void},
     ptr,
 };
+
+// The bytes of `value` that fit a C string of at most `max_len` bytes before the NUL: cut at an
+// embedded NUL, then at the last char boundary within `max_len`.
+fn c_str_bytes(value: &str, max_len: usize) -> &[u8] {
+    let mut end = value.find('\0').unwrap_or(value.len()).min(max_len);
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value.as_bytes()[..end]
+}
 
 pub fn set_openvr_prop(instance_ptr: Option<*mut c_void>, device_id: u64, prop: OpenvrProperty) {
     let key = prop.key as u32;
@@ -73,14 +83,21 @@ pub fn set_openvr_prop(instance_ptr: Option<*mut c_void>, device_id: u64, prop: 
                 .map(|double_| FfiOpenvrPropertyValue { double_ }),
         ),
         OpenvrPropType::String => {
-            let c_string = CString::new(value.clone()).unwrap();
-            let mut string = [0; 256];
+            let mut string: [c_char; 256] = [0; 256];
+            let bytes = c_str_bytes(&value, string.len() - 1);
+            if bytes.len() < value.len() {
+                warn!(
+                    "{device_name} OpenVR property {:?} truncated to {} bytes",
+                    prop.key,
+                    bytes.len()
+                );
+            }
 
             unsafe {
                 ptr::copy_nonoverlapping(
-                    c_string.as_ptr(),
+                    bytes.as_ptr().cast::<c_char>(),
                     string.as_mut_ptr(),
-                    c_string.as_bytes_with_nul().len(),
+                    bytes.len(),
                 );
             }
 
@@ -177,24 +194,32 @@ fn serial_number(device_id: u64) -> String {
     }
 }
 
+// Returns the buffer size the full serial number needs, NUL included. Writes at most
+// `out_capacity` bytes, NUL included, so a serial that changed between the size query and the
+// copy is truncated rather than overflowing.
 #[unsafe(no_mangle)]
-pub extern "C" fn get_serial_number(device_id: u64, out_str: *mut c_char) -> u64 {
+pub extern "C" fn get_serial_number(
+    device_id: u64,
+    out_str: *mut c_char,
+    out_capacity: u64,
+) -> u64 {
     let string = serial_number(device_id);
+    let bytes = c_str_bytes(&string, usize::MAX);
 
-    let cstring = CString::new(string).unwrap();
-
-    let len = cstring.to_bytes_with_nul().len();
-
-    if !out_str.is_null() {
-        unsafe { ptr::copy_nonoverlapping(cstring.as_ptr(), out_str, len) };
+    if !out_str.is_null() && out_capacity > 0 {
+        let copied = c_str_bytes(&string, out_capacity as usize - 1);
+        unsafe {
+            ptr::copy_nonoverlapping(copied.as_ptr().cast::<c_char>(), out_str, copied.len());
+            *out_str.add(copied.len()) = 0;
+        }
     }
 
-    len as u64
+    bytes.len() as u64 + 1
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn set_device_openvr_props(instance_ptr: *mut c_void, device_id: u64) {
-    #[expect(clippy::enum_glob_use)]
+    #[allow(clippy::enum_glob_use)]
     use OpenvrPropKey::*;
 
     let settings = balvr_server_core::settings();

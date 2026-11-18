@@ -449,11 +449,10 @@ impl LobbyRenderer {
             });
 
             fn transform_draw(pass: &mut RenderPass, transform: Mat4, vertices_count: u32) {
-                let data = transform
-                    .to_cols_array()
-                    .iter()
-                    .flat_map(|v| v.to_le_bytes())
-                    .collect::<Vec<u8>>();
+                let mut data = [0u8; 64];
+                for (dst, v) in data.chunks_exact_mut(4).zip(transform.to_cols_array()) {
+                    dst.copy_from_slice(&v.to_le_bytes());
+                }
                 pass.set_push_constants(
                     ShaderStages::VERTEX_FRAGMENT,
                     TRANSFORM_CONST_OFFSET,

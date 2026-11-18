@@ -3,8 +3,9 @@
 #
 # Usage:
 #   ./docker/build-windows.sh                  # full build
-#   ./docker/build-windows.sh <xtask-args...>  # run a specific cargo xtask subcommand
+#   ./docker/build-windows.sh check            # cargo xwin check -D warnings
 #   ./docker/build-windows.sh shell            # interactive shell for debugging
+#   ./docker/build-windows.sh <xtask-args...>  # run a specific cargo xtask subcommand
 #
 # The Windows MSVC SDK is downloaded by cargo-xwin on first run and cached in a
 # named Docker volume (balvr-xwin-cache). libvpl is cross-compiled from source on
@@ -13,11 +14,6 @@
 # Note: cargo xtask build-streamer/build-launcher do not support Linux→Windows
 # cross-compilation (they don't pass --target). The default build here compiles
 # the server and launcher packages directly via cargo xwin.
-#
-# Usage:
-#   ./docker/build-windows.sh         # full build
-#   ./docker/build-windows.sh check   # cargo xwin check -D warnings (matches CI)
-#   ./docker/build-windows.sh shell   # interactive shell for debugging
 
 set -euo pipefail
 

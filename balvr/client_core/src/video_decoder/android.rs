@@ -3,7 +3,7 @@ use balvr_common::{
     RelaxedAtomic, ToAny,
     anyhow::{Context, Result, anyhow, bail},
     error, info,
-    parking_lot::{Condvar, Mutex},
+    parking_lot::Mutex,
     warn,
 };
 use balvr_session::{CodecType, MediacodecPropType};
@@ -21,7 +21,7 @@ use std::{
     ffi::c_void,
     ops::Deref,
     ptr,
-    sync::{Arc, Weak},
+    sync::{Arc, Weak, mpsc},
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -56,12 +56,18 @@ impl VideoDecoderSink {
 
         match decoder.dequeue_input_buffer(Duration::ZERO) {
             Ok(DequeuedInputBufferResult::Buffer(mut buffer)) => {
+                let input = buffer.buffer_mut();
+                if data.len() > input.len() {
+                    // Hand the buffer back empty; the caller treats the error as a lost frame.
+                    let capacity = input.len();
+                    decoder.queue_input_buffer(buffer, 0, 0, timestamp.as_nanos() as _, 0)?;
+                    bail!(
+                        "Video frame of {} bytes exceeds decoder input buffer of {capacity} bytes",
+                        data.len()
+                    );
+                }
                 unsafe {
-                    ptr::copy_nonoverlapping(
-                        data.as_ptr(),
-                        buffer.buffer_mut().as_mut_ptr().cast(),
-                        data.len(),
-                    )
+                    ptr::copy_nonoverlapping(data.as_ptr(), input.as_mut_ptr().cast(), data.len())
                 };
 
                 // NB: the function expects the timestamp in micros, but nanos is used to have
@@ -79,7 +85,8 @@ impl VideoDecoderSink {
 
 struct QueuedImage {
     timestamp: Duration,
-    image: Image,
+    buffer: *mut c_void,
+    _image: Image,
 }
 unsafe impl Send for QueuedImage {}
 
@@ -121,17 +128,9 @@ impl VideoDecoderSource {
         let discard_oldest =
             self.buffering_running_average > self.config.max_buffering_frames as f32;
 
-        image_queue.dequeue(discard_oldest).map(|queued_image| {
-            (
-                queued_image.timestamp,
-                queued_image
-                    .image
-                    .hardware_buffer()
-                    .unwrap()
-                    .as_ptr()
-                    .cast(),
-            )
-        })
+        image_queue
+            .dequeue(discard_oldest)
+            .map(|queued_image| (queued_image.timestamp, queued_image.buffer))
     }
 }
 
@@ -208,7 +207,7 @@ fn decoder_lifecycle(
     frame_result_callback: Weak<impl Fn(Result<Duration>) + Send + Sync + 'static>,
     running: Arc<RelaxedAtomic>,
     decoder_sink: Arc<Mutex<Option<SharedMediaCodec>>>,
-    decoder_ready_notifier: Arc<Condvar>,
+    decoder_ready: mpsc::SyncSender<()>,
     image_queue: Arc<Mutex<DecoderImages>>,
     image_reader: &mut ImageReader,
 ) -> Result<()> {
@@ -230,13 +229,30 @@ fn decoder_lifecycle(
 
             match image_reader.acquire_next_image() {
                 Ok(AcquireResult::Image(image)) => {
-                    let timestamp = Duration::from_nanos(image.timestamp().unwrap() as u64);
+                    let timestamp = match image.timestamp() {
+                        Ok(timestamp) => Duration::from_nanos(timestamp as u64),
+                        Err(e) => {
+                            error!("ImageReader timestamp error: {e}");
+                            return;
+                        }
+                    };
+                    let buffer = match image.hardware_buffer() {
+                        Ok(buffer) => buffer.as_ptr().cast(),
+                        Err(e) => {
+                            error!("ImageReader hardware buffer error: {e}");
+                            return;
+                        }
+                    };
 
                     if let Some(callback) = frame_result_callback.upgrade() {
                         callback(Ok(timestamp));
                     }
 
-                    image_queue.push(QueuedImage { timestamp, image });
+                    image_queue.push(QueuedImage {
+                        timestamp,
+                        buffer,
+                        _image: image,
+                    });
                 }
                 Ok(e) => {
                     error!("ImageReader error: {e:?}");
@@ -310,13 +326,9 @@ fn decoder_lifecycle(
 
     let decoder = Arc::new(FakeThreadSafe(decoder));
 
-    {
-        let mut decoder_lock = decoder_sink.lock();
-
-        *decoder_lock = Some(Arc::clone(&decoder));
-
-        decoder_ready_notifier.notify_one();
-    }
+    *decoder_sink.lock() = Some(Arc::clone(&decoder));
+    let _ = decoder_ready.send(());
+    drop(decoder_ready);
 
     let mut error_counter = 0;
     while running.value() {
@@ -363,10 +375,10 @@ pub fn video_decoder_split(
     config: VideoDecoderConfig,
     csd_0: Vec<u8>,
     frame_result_callback: impl Fn(Result<Duration>) + Send + Sync + 'static,
-) -> Result<(VideoDecoderSink, VideoDecoderSource)> {
+) -> (VideoDecoderSink, VideoDecoderSource) {
     let running = Arc::new(RelaxedAtomic::new(true));
     let decoder_sink = Arc::new(Mutex::new(None::<SharedMediaCodec>));
-    let decoder_ready_notifier = Arc::new(Condvar::new());
+    let (decoder_ready, ready_receiver) = mpsc::sync_channel(1);
     // Keep the target buffering in the middle of the queue, reserving room for a held image
     // and its replacement even when buffering is disabled. Never exceed ImageReader's limit.
     let queue_capacity = ((2. * config.max_buffering_frames).ceil() as usize)
@@ -382,7 +394,6 @@ pub fn video_decoder_split(
         let config = config.clone();
         let running = Arc::clone(&running);
         let decoder_sink = Arc::clone(&decoder_sink);
-        let decoder_ready_notifier = Arc::clone(&decoder_ready_notifier);
         let image_queue = Arc::clone(&image_queue);
         move || {
             let mut image_reader = match ImageReader::new_with_usage(
@@ -394,6 +405,7 @@ pub fn video_decoder_split(
             ) {
                 Ok(reader) => reader,
                 Err(e) => {
+                    drop(decoder_ready);
                     frame_result_callback(Err(anyhow!("{e}")));
                     return;
                 }
@@ -407,7 +419,7 @@ pub fn video_decoder_split(
                 Arc::downgrade(&frame_result_callback),
                 running,
                 decoder_sink,
-                decoder_ready_notifier,
+                decoder_ready,
                 Arc::clone(&image_queue),
                 &mut image_reader,
             ) {
@@ -427,16 +439,8 @@ pub fn video_decoder_split(
         }
     });
 
-    // Make sure the decoder is ready: we don't want to try to enqueue frame and lose them, to avoid
-    // image corruption.
-    {
-        let mut decoder_lock = decoder_sink.lock();
-
-        if decoder_lock.is_none() {
-            // No spurious wakeups
-            decoder_ready_notifier.wait(&mut decoder_lock);
-        }
-    }
+    // Wait until the worker has published the codec or failed during setup.
+    let _ = ready_receiver.recv();
 
     let sink = VideoDecoderSink {
         inner: decoder_sink,
@@ -449,5 +453,5 @@ pub fn video_decoder_split(
         buffering_running_average: 0.0,
     };
 
-    Ok((sink, source))
+    (sink, source)
 }

@@ -14,7 +14,7 @@ use std::{
     sync::mpsc::{Receiver, Sender},
 };
 
-const APK_NAME: &str = "client.apk";
+const APK_NAME: &str = "balvr_client_android.apk";
 
 pub fn installations_dir() -> PathBuf {
     data_dir().join("installations")
@@ -31,17 +31,17 @@ pub fn worker(
                 .user_agent("BALVR-Launcher")
                 .build()
                 .unwrap();
-            let version_data = match fetch_all_releases(&req_client).await {
-                Ok(data) => data,
-                Err(e) => {
-                    eprintln!("Error fetching version data: {e}");
-                    return;
-                }
-            };
-
-            worker_message_sender
-                .send(WorkerMessage::ReleaseChannelsInfo(version_data))
-                .unwrap();
+            // Keep the worker alive on failure so the UI shows the error and Quit still works.
+            match fetch_all_releases(&req_client).await {
+                Ok(data) => worker_message_sender
+                    .send(WorkerMessage::ReleaseChannelsInfo(data))
+                    .unwrap(),
+                Err(e) => worker_message_sender
+                    .send(WorkerMessage::Error(format!(
+                        "Failed to fetch BALVR releases: {e}"
+                    )))
+                    .unwrap(),
+            }
 
             loop {
                 let Ok(message) = ui_message_receiver.recv() else {
@@ -87,7 +87,13 @@ async fn fetch_all_releases(client: &reqwest::Client) -> Result<ReleaseChannelsI
 }
 
 async fn fetch_releases_for_repo(client: &reqwest::Client, url: &str) -> Result<Vec<ReleaseInfo>> {
-    let response: serde_json::Value = client.get(url).send().await?.json().await?;
+    let response: serde_json::Value = client
+        .get(url)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
 
     let mut releases = Vec::new();
     for value in response.as_array().to_any()? {
@@ -137,12 +143,11 @@ fn install_and_launch_apk(
     }))?;
 
     let root = installations_dir().join(&release.version);
-    let apk_name = "balvr_client_android.apk";
-    let apk_path = root.join(apk_name);
+    let apk_path = root.join(APK_NAME);
     if !apk_path.exists() {
         let apk_url = release
             .assets
-            .get(apk_name)
+            .get(APK_NAME)
             .ok_or(anyhow::anyhow!("Unable to determine download URL"))?;
         let apk_buffer = balvr_adb::commands::download(apk_url, |downloaded, total| {
             let progress = total.map_or(0.0, |t| downloaded as f32 / t as f32);
@@ -153,8 +158,12 @@ fn install_and_launch_apk(
                 }))
                 .ok();
         })?;
-        let mut file = File::create(&apk_path)?;
+        // Write to a temporary file first so a failed write is never mistaken for a cached APK.
+        let part_path = root.join(format!("{APK_NAME}.part"));
+        let mut file = File::create(&part_path)?;
         file.write_all(&apk_buffer)?;
+        drop(file);
+        fs::rename(&part_path, &apk_path)?;
     }
 
     let layout = balvr_filesystem::Layout::new(&root);
@@ -220,7 +229,7 @@ async fn download(
     url: &str,
     client: &reqwest::Client,
 ) -> Result<Vec<u8>> {
-    let res = client.get(url).send().await?;
+    let res = client.get(url).send().await?.error_for_status()?;
     let total_size = res.content_length();
     let mut stream = res.bytes_stream();
     let mut buffer = Vec::new();
@@ -276,13 +285,25 @@ async fn install_server(
 
     let installation_dir = installations_dir().join(&release_info.version);
 
+    let existed = installation_dir.exists();
     fs::create_dir_all(&installation_dir)?;
 
     let mut buffer = Cursor::new(buffer);
-    if cfg!(windows) {
-        zip::ZipArchive::new(&mut buffer)?.extract(&installation_dir)?;
+    let extracted = if cfg!(windows) {
+        zip::ZipArchive::new(&mut buffer)
+            .and_then(|mut archive| archive.extract(&installation_dir))
+            .map_err(anyhow::Error::from)
     } else {
-        tar::Archive::new(&mut GzDecoder::new(&mut buffer)).unpack(&installation_dir)?;
+        tar::Archive::new(&mut GzDecoder::new(&mut buffer))
+            .unpack(&installation_dir)
+            .map_err(anyhow::Error::from)
+    };
+    if let Err(e) = extracted {
+        // A partial new directory would otherwise be listed as installed.
+        if !existed {
+            fs::remove_dir_all(&installation_dir).ok();
+        }
+        return Err(e);
     }
 
     if let Some(session_version) = session_version {

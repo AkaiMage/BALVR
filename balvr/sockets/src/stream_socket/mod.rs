@@ -38,6 +38,10 @@ use std::{
     time::Duration,
 };
 
+/// Largest packet a receiver reassembles. It bounds what a corrupt or spoofed shard prefix can make
+/// the receiver reserve; video frames are far smaller.
+const MAX_PACKET_BYTES: usize = 64 * 1024 * 1024;
+
 trait MultiplexedSocketWriter {
     // Note: consts are not trait-safe, we require a method
     fn payload_offset(&self) -> usize;
@@ -510,6 +514,45 @@ mod tests {
         (0..len)
             .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
             .collect()
+    }
+
+    #[test]
+    fn udp_shards_rebuild_a_packet_with_a_short_final_shard() {
+        use std::net::UdpSocket;
+
+        let socket = || UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sending = socket();
+        let receiving = socket();
+        sending.connect(receiving.local_addr().unwrap()).unwrap();
+        receiving.connect(sending.local_addr().unwrap()).unwrap();
+        receiving
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let wrap = |socket| {
+            let (writer, reader) = udp::split_multiplexed(socket, 1200).unwrap();
+            StreamSocket {
+                send_socket: SharedWriter::new(writer),
+                receive_socket: reader,
+                queues: HashMap::new(),
+            }
+        };
+        let (sending, mut receiving) = (wrap(sending), wrap(receiving));
+        let mut receiver = receiving.subscribe_to_stream::<u32>(BULK, 2);
+        let expected = pattern(2500, 7);
+        sending
+            .request_stream::<u32>(BULK)
+            .send_header_with_payload(&18, &expected)
+            .unwrap();
+
+        let mut received = None;
+        pump(&mut receiving, || {
+            if let Ok(data) = receiver.recv(Duration::ZERO) {
+                let (header, payload) = data.get().unwrap();
+                received = Some((header, payload.to_vec()));
+            }
+            received.is_some()
+        });
+        assert_eq!(received, Some((18, expected)));
     }
 
     /// Reads the socket until `done` says to stop, or for 10 seconds.

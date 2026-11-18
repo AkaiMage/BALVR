@@ -151,6 +151,8 @@ FrameRender::FrameRender(std::shared_ptr<CD3DRender> pD3DRender)
 FrameRender::~FrameRender() { }
 
 void FrameRender::Reset() {
+    m_inputViews = {};
+    m_nextInputView = 0;
     m_ffr.reset();
     m_yuvPipeline.reset();
     m_colorCorrectionPipeline.reset();
@@ -168,6 +170,19 @@ bool FrameRender::Startup() {
     if (m_pStagingTexture) {
         return true;
     }
+    try {
+        if (Initialize()) {
+            return true;
+        }
+    } catch (...) {
+        Reset();
+        throw;
+    }
+    Reset();
+    return false;
+}
+
+bool FrameRender::Initialize() {
 
     //
     // Create staging texture
@@ -554,32 +569,9 @@ bool FrameRender::Startup() {
                 0.0,
                 0.0 };
 
-        YUVParams paramStruct_bt2020_8bit_limited
-            = { { 0.0627451f, 0.5019608f, 0.5019608f, 0.0f }, // offset
-                { 0.2256129f, 0.5822824f, 0.0509282f, 0.0f }, // yCoeff
-                { -0.1226554f, -0.3165603f, 0.4392157f, 0.0f }, // uCoeff
-                { 0.4392157f, -0.4038902f, -0.0353255f, 0.0f }, // vCoeff
-                (float)texWidth,
-                (float)texHeight,
-                0.0,
-                0.0 };
-
-        YUVParams paramStruct_bt2020_10bit_limited
-            = { { 0.0625611f, 0.5004888f, 0.5004888f, 0.0f }, // offset
-                { 0.2249513f, 0.5805748f, 0.0507789f, 0.0f }, // yCoeff
-                { -0.1222957f, -0.3156319f, 0.4379277f, 0.0f }, // uCoeff
-                { 0.4379277f, -0.4027058f, -0.0352219f, 0.0f }, // vCoeff
-                (float)texWidth,
-                (float)texHeight,
-                0.0,
-                0.0 };
-
-        YUVParams& paramStruct = paramStruct_bt2020_8bit_full;
-        if (Settings_Instance()->m_use10bitEncoder) {
-            paramStruct = paramStruct_bt2020_10bit_full;
-        } else {
-            paramStruct = paramStruct_bt2020_8bit_full;
-        }
+        const YUVParams& paramStruct = Settings_Instance()->m_use10bitEncoder
+            ? paramStruct_bt2020_10bit_full
+            : paramStruct_bt2020_8bit_full;
 
         ComPtr<ID3D11Buffer> paramBuffer = CreateBuffer(m_pD3DRender->GetDevice(), paramStruct);
 
@@ -694,29 +686,11 @@ bool FrameRender::RenderFrame(
             continue;
         }
 
-        D3D11_TEXTURE2D_DESC srcDesc;
-        textures[0]->GetDesc(&srcDesc);
-
-        D3D11_SHADER_RESOURCE_VIEW_DESC SRVDesc = {};
-        SRVDesc.Format = srcDesc.Format;
-        SRVDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-        SRVDesc.Texture2D.MostDetailedMip = 0;
-        SRVDesc.Texture2D.MipLevels = 1;
-
-        ComPtr<ID3D11ShaderResourceView> pShaderResourceView[2];
-
-        HRESULT hr = m_pD3DRender->GetDevice()->CreateShaderResourceView(
-            textures[0], &SRVDesc, pShaderResourceView[0].ReleaseAndGetAddressOf()
-        );
-        if (FAILED(hr)) {
-            Error("CreateShaderResourceView %p %ls\n", hr, GetErrorStr(hr).c_str());
-            return false;
-        }
-        hr = m_pD3DRender->GetDevice()->CreateShaderResourceView(
-            textures[1], &SRVDesc, pShaderResourceView[1].ReleaseAndGetAddressOf()
-        );
-        if (FAILED(hr)) {
-            Error("CreateShaderResourceView %p %ls\n", hr, GetErrorStr(hr).c_str());
+        DXGI_FORMAT leftFormat;
+        DXGI_FORMAT rightFormat;
+        auto leftView = GetInputView(textures[0], leftFormat);
+        auto rightView = GetInputView(textures[1], rightFormat);
+        if (!leftView || !rightView) {
             return false;
         }
 
@@ -726,7 +700,7 @@ bool FrameRender::RenderFrame(
             m_pD3DRender->GetContext()->OMSetBlendState(m_pBlendState.Get(), NULL, 0xffffffff);
         }
 
-        const uint32_t inputColorAdjust = InputColorAdjust(SRVDesc.Format);
+        const uint32_t inputColorAdjust = InputColorAdjust(leftFormat);
 
         //
         // Update uv-coordinates in vertex buffer according to bounds.
@@ -834,7 +808,7 @@ bool FrameRender::RenderFrame(
         };
 
         D3D11_MAPPED_SUBRESOURCE mapped = { 0 };
-        hr = m_pD3DRender->GetContext()->Map(
+        const HRESULT hr = m_pD3DRender->GetContext()->Map(
             m_pVertexBuffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped
         );
         if (FAILED(hr)) {
@@ -871,8 +845,7 @@ bool FrameRender::RenderFrame(
         m_pD3DRender->GetContext()->VSSetShader(m_pVertexShader.Get(), nullptr, 0);
         m_pD3DRender->GetContext()->PSSetShader(m_pPixelShader.Get(), nullptr, 0);
 
-        ID3D11ShaderResourceView* shaderResourceView[2]
-            = { pShaderResourceView[0].Get(), pShaderResourceView[1].Get() };
+        ID3D11ShaderResourceView* shaderResourceView[2] = { leftView.Get(), rightView.Get() };
         m_pD3DRender->GetContext()->PSSetShaderResources(0, 2, shaderResourceView);
 
         m_pD3DRender->GetContext()->PSSetSamplers(0, 1, m_pSamplerLinear.GetAddressOf());
@@ -903,30 +876,48 @@ bool FrameRender::RenderFrame(
     return true;
 }
 
+ComPtr<ID3D11ShaderResourceView> FrameRender::GetInputView(
+    ID3D11Texture2D* texture, DXGI_FORMAT& format
+) {
+    for (const auto& entry : m_inputViews) {
+        if (entry.texture == texture) {
+            format = entry.format;
+            return entry.view;
+        }
+    }
+
+    D3D11_TEXTURE2D_DESC textureDesc;
+    texture->GetDesc(&textureDesc);
+    D3D11_SHADER_RESOURCE_VIEW_DESC desc = {};
+    desc.Format = textureDesc.Format;
+    desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    desc.Texture2D.MipLevels = 1;
+    ComPtr<ID3D11ShaderResourceView> view;
+    const HRESULT hr = m_pD3DRender->GetDevice()->CreateShaderResourceView(texture, &desc, &view);
+    if (FAILED(hr)) {
+        Error("CreateShaderResourceView %p %ls\n", hr, GetErrorStr(hr).c_str());
+        return {};
+    }
+    format = desc.Format;
+    m_inputViews[m_nextInputView] = { texture, format, view };
+    m_nextInputView = (m_nextInputView + 1) % m_inputViews.size();
+    return view;
+}
+
 bool FrameRender::RenderPicture(ID3D11Texture2D* texture, uint64_t targetTimestampNs) {
     if (!texture) {
         return false;
     }
     auto* context = m_pD3DRender->GetContext();
 
-    D3D11_TEXTURE2D_DESC srcDesc;
-    texture->GetDesc(&srcDesc);
-    D3D11_SHADER_RESOURCE_VIEW_DESC SRVDesc = {};
-    SRVDesc.Format = srcDesc.Format;
-    SRVDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-    SRVDesc.Texture2D.MostDetailedMip = 0;
-    SRVDesc.Texture2D.MipLevels = 1;
-    ComPtr<ID3D11ShaderResourceView> view;
-    HRESULT hr = m_pD3DRender->GetDevice()->CreateShaderResourceView(
-        texture, &SRVDesc, view.ReleaseAndGetAddressOf()
-    );
-    if (FAILED(hr)) {
-        Error("CreateShaderResourceView %p %ls\n", hr, GetErrorStr(hr).c_str());
+    DXGI_FORMAT format;
+    auto view = GetInputView(texture, format);
+    if (!view) {
         return false;
     }
 
     // One quad over the whole target in clip space, drawn by the first view's shader path.
-    const uint32_t view0 = InputColorAdjust(SRVDesc.Format) * 2;
+    const uint32_t view0 = InputColorAdjust(format) * 2;
     SimpleVertex vertices[] = {
         { DirectX::XMFLOAT4(-1.f, -1.f, 0.5f, 1.f), DirectX::XMFLOAT2(0.f, 1.f), view0 },
         { DirectX::XMFLOAT4(1.f, 1.f, 0.5f, 1.f), DirectX::XMFLOAT2(1.f, 0.f), view0 },
@@ -934,7 +925,7 @@ bool FrameRender::RenderPicture(ID3D11Texture2D* texture, uint64_t targetTimesta
         { DirectX::XMFLOAT4(-1.f, 1.f, 0.5f, 1.f), DirectX::XMFLOAT2(0.f, 0.f), view0 },
     };
     D3D11_MAPPED_SUBRESOURCE mapped = { 0 };
-    hr = context->Map(m_pVertexBuffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+    HRESULT hr = context->Map(m_pVertexBuffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
     if (FAILED(hr)) {
         Error("Map %p %ls\n", hr, GetErrorStr(hr).c_str());
         return false;

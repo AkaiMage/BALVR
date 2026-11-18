@@ -17,13 +17,15 @@ void RenderPipelineYUV::Initialize(
     ID3D11Buffer* shaderBuffer
 ) {
     mInputTextureViews.clear();
+    mInputTextureViewPtrs.clear();
     for (auto tex : inputTextures) {
-        ID3D11ShaderResourceView* resourceView;
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> resourceView;
         OK_OR_THROW(
             mDevice->CreateShaderResourceView(tex, nullptr, &resourceView),
             "Failed to create input texture resosurce view."
         );
-        mInputTextureViews.push_back(resourceView);
+        mInputTextureViewPtrs.push_back(resourceView.Get());
+        mInputTextureViews.push_back(std::move(resourceView));
     }
 
     D3D11_TEXTURE2D_DESC renderTargetDesc;
@@ -40,7 +42,6 @@ void RenderPipelineYUV::Initialize(
     srvDescY.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
     srvDescY.Texture2D.MostDetailedMip = 0;
     srvDescY.Texture2D.MipLevels = 1;
-    ID3D11ShaderResourceView* pSRVY;
     OK_OR_THROW(
         mDevice->CreateShaderResourceView(renderTarget, &srvDescY, &mRenderTargetResourceViewY),
         "Failed to create render target resosurce view."
@@ -52,7 +53,6 @@ void RenderPipelineYUV::Initialize(
     srvDescUV.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
     srvDescUV.Texture2D.MostDetailedMip = 0;
     srvDescUV.Texture2D.MipLevels = 1;
-    ID3D11ShaderResourceView* pSRVUV;
     OK_OR_THROW(
         mDevice->CreateShaderResourceView(renderTarget, &srvDescUV, &mRenderTargetResourceViewUV),
         "Failed to create render target resosurce view."
@@ -63,7 +63,6 @@ void RenderPipelineYUV::Initialize(
     rtvDescLuminance.Format = yFormat;
     rtvDescLuminance.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
     rtvDescLuminance.Texture2D.MipSlice = 0;
-    ID3D11RenderTargetView* pRTVLuminance;
     OK_OR_THROW(
         mDevice->CreateRenderTargetView(renderTarget, &rtvDescLuminance, &mRenderTargetViewY),
         "Failed to create ID3D11RenderTargetView."
@@ -74,7 +73,6 @@ void RenderPipelineYUV::Initialize(
     rtvDescChrominance.Format = uvFormat;
     rtvDescChrominance.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
     rtvDescChrominance.Texture2D.MipSlice = 0;
-    ID3D11RenderTargetView* pRTVChrominance;
     OK_OR_THROW(
         mDevice->CreateRenderTargetView(renderTarget, &rtvDescChrominance, &mRenderTargetViewUV),
         "Failed to create ID3D11RenderTargetView."
@@ -109,7 +107,7 @@ void RenderPipelineYUV::Initialize(
     ID3D11Buffer* shaderBuffer
 ) {
     auto pixelShader = CreatePixelShader(mDevice.Get(), pixelShaderCSO);
-    Initialize(inputTextures, quadVertexShader, pixelShader, renderTarget, shaderBuffer);
+    Initialize(inputTextures, quadVertexShader, pixelShader.Get(), renderTarget, shaderBuffer);
 }
 
 void RenderPipelineYUV::Render(ID3D11DeviceContext* otherContext) {
@@ -129,11 +127,9 @@ void RenderPipelineYUV::Render(ID3D11DeviceContext* otherContext) {
         context->PSSetConstantBuffers(0, 1, mShaderBuffer.GetAddressOf());
     }
 
-    std::vector<ID3D11ShaderResourceView*> inputTextureViewPtrs;
-    for (auto texView : mInputTextureViews) {
-        inputTextureViewPtrs.push_back(texView.Get());
-    }
-    context->PSSetShaderResources(0, (UINT)mInputTextureViews.size(), &inputTextureViewPtrs[0]);
+    context->PSSetShaderResources(
+        0, (UINT)mInputTextureViewPtrs.size(), mInputTextureViewPtrs.data()
+    );
 
     context->VSSetShader(mVertexShader.Get(), nullptr, 0);
     context->PSSetShader(mPixelShader.Get(), nullptr, 0);

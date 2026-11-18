@@ -343,7 +343,18 @@ fn installation_row(
                             let release_info = this
                                 .release_channels_info
                                 .as_ref()
-                                .and_then(|info| actions::get_release(info, &apk_version));
+                                .and_then(|info| actions::get_release(info, &apk_version))
+                                .or_else(|| {
+                                    this.installations
+                                        .iter()
+                                        .any(|inst| {
+                                            inst.version == apk_version && inst.is_apk_downloaded
+                                        })
+                                        .then(|| crate::ReleaseInfo {
+                                            version: apk_version.clone(),
+                                            assets: std::collections::BTreeMap::new(),
+                                        })
+                                });
                             if let Some(release_info) = release_info {
                                 this.ui_message_sender
                                     .send(UiMessage::InstallClient(release_info))

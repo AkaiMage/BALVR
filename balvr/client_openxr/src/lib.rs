@@ -19,7 +19,7 @@ use crate::{
 };
 use balvr_client_core::{ClientCapabilities, ClientCoreContext, ClientCoreEvent};
 use balvr_common::{
-    Fov, HAND_LEFT_ID, Pose, debug, error,
+    Fov, HAND_LEFT_ID, HAND_RIGHT_ID, Pose, debug, error,
     glam::{Quat, UVec2, Vec3},
     info,
     parking_lot::RwLock,
@@ -891,7 +891,14 @@ pub fn entry_point() {
                             if !session_running {
                                 continue;
                             }
-                            let idx = if device_id == *HAND_LEFT_ID { 0 } else { 1 };
+                            let idx = if device_id == *HAND_LEFT_ID {
+                                0
+                            } else if device_id == *HAND_RIGHT_ID {
+                                1
+                            } else {
+                                // Trackers and other devices have no vibration action
+                                continue;
+                            };
                             let action =
                                 &interaction_context.read().hands_interaction[idx].vibration_action;
 
@@ -1520,7 +1527,6 @@ fn on_android_input(
 fn android_main(app: android_activity::AndroidApp) {
     use android_activity::{MainEvent, PollEvent};
     use capture_button::CaptureButton;
-    use std::time::Instant;
 
     // The previous activity's destroy flag lives for the process. Leaving it
     // set made this launch skip xrCreateInstance and sit on a black activity.
@@ -1566,9 +1572,7 @@ fn android_main(app: android_activity::AndroidApp) {
             _ => (),
         });
 
-        if let Some(gesture) =
-            capture_button.poll(Instant::now(), capture_button::right_trigger_down())
-        {
+        if let Some(gesture) = capture_button.poll(capture_button::right_trigger_down()) {
             capture_button::push(gesture);
         }
 

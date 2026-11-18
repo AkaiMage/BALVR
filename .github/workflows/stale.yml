@@ -9,6 +9,8 @@ jobs:
     steps:
       - uses: actions/stale@v10
         with:
+          days-before-stale: 30
+          days-before-close: 5
           stale-issue-message: 'This issue is stale because it has been open 30 days with no activity. Remove stale label or comment or this will be closed in 5 days.'
-          exempt-issue-labels: 'bug,documentation,enhancement,good-first-issue,hep-wanted,needs-testing,release'
+          exempt-issue-labels: 'bug,documentation,enhancement,good-first-issue,help-wanted,needs-testing,release'
           exempt-draft-pr: true

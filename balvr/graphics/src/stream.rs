@@ -324,7 +324,8 @@ impl StreamRenderer {
             staging_textures_gl.try_into().unwrap(),
             staging_resolution,
             fix_limited_range,
-            target_format != wgpu::TextureFormat::Rgba16Float,
+            // Diagnostic readback that stalls the GPU; debug builds only.
+            cfg!(debug_assertions) && target_format != wgpu::TextureFormat::Rgba16Float,
         );
 
         Self {
@@ -446,11 +447,13 @@ impl StreamRenderer {
 
             let transform = proj_mat * view_mat * model_mat;
 
-            let transform_bytes = transform
-                .to_cols_array()
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect::<Vec<u8>>();
+            let mut transform_bytes = [0u8; 64];
+            for (dst, v) in transform_bytes
+                .chunks_exact_mut(4)
+                .zip(transform.to_cols_array())
+            {
+                dst.copy_from_slice(&v.to_le_bytes());
+            }
 
             render_pass.set_pipeline(&self.pipeline);
             render_pass.set_push_constants(

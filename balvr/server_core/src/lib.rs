@@ -54,7 +54,7 @@ use std::{
     io::Write,
     sync::{
         Arc, LazyLock, OnceLock,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicU8, AtomicU64, Ordering},
         mpsc::{self, SyncSender, TrySendError},
     },
     thread::{self, JoinHandle},
@@ -78,8 +78,7 @@ static SESSION_MANAGER: LazyLock<RwLock<ServerSessionManager>> = LazyLock::new(|
 pub fn initialize_environment(layout: afs::Layout) {
     FILESYSTEM_LAYOUT.set(layout).unwrap();
 
-    // This ensures that the session is written to disk
-    SESSION_MANAGER.write().session_mut();
+    LazyLock::force(&SESSION_MANAGER);
 }
 
 /// What the client's hardware video decoder accepts for one codec. Every limit is per stream:
@@ -212,7 +211,7 @@ pub struct ConnectionContext {
     video_recording_file: Mutex<Option<File>>,
     connection_threads: Mutex<Vec<JoinHandle<()>>>,
     clients_to_be_removed: Mutex<HashSet<String>>,
-    video_channel_sender: Mutex<Option<SyncSender<VideoPacket>>>,
+    video_channel_sender: Mutex<Option<VideoChannel>>,
     haptics_sender: Mutex<Option<StreamSender<Haptics>>>,
     dashboard_status: Mutex<device_status::DashboardStatus>,
     /// The desktop streams and their decoder configs, sent to the headset as they change.
@@ -224,15 +223,46 @@ pub struct ConnectionContext {
     foveal_inset_bitrate_bps: AtomicU64,
 }
 
+/// While a rolling recording waits for its IDR, how often to ask the encoder for one again.
+const ROLLING_IDR_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The VR video queue of the current connection and the send state that belongs to it. Each
+/// connection starts from a fresh one.
+struct VideoChannel {
+    sender: SyncSender<VideoPacket>,
+    /// Starts corrupted: the client didn't receive the initial IDR yet.
+    stream_corrupted: bool,
+    last_idr_instant: Instant,
+    /// When a rolling recording last asked for the IDR that starts its next file.
+    last_rolling_idr_request: Option<Instant>,
+    /// Bytes of the picture each eye is still sending, by timestamp.
+    pending_frame_bytes: [Option<(Duration, usize)>; 2],
+    /// A failed send of one slice must not be followed by the rest of that frame, or the
+    /// client would decode a picture with a hole in it.
+    broken_frame: Option<Duration>,
+}
+
+impl VideoChannel {
+    fn new(sender: SyncSender<VideoPacket>) -> Self {
+        Self {
+            sender,
+            stream_corrupted: true,
+            last_idr_instant: Instant::now(),
+            last_rolling_idr_request: None,
+            pending_frame_bytes: [None; 2],
+            broken_frame: None,
+        }
+    }
+}
+
 /// Records the VR video stream to a file. Not offered for desktop sessions: their streams are
 /// separate pictures that no single elementary stream file can hold.
-pub fn create_recording_file(connection_context: &ConnectionContext, settings: &Settings) {
+pub fn create_recording_file(connection_context: &ConnectionContext, codec: CodecType) {
     if streamer_kind() == StreamerKind::Desktop {
         warn!("Video recording is not available for desktop streams");
         return;
     }
 
-    let codec = settings.video.preferred_codec;
     let ext = match codec {
         CodecType::H264 => "h264",
         CodecType::Hevc => "h265",
@@ -307,6 +337,12 @@ pub fn streamer_kind() -> StreamerKind {
 /// VR settings. The desktop streamer reads `desktop_settings()` and `app_settings()` instead.
 pub fn settings() -> Settings {
     SESSION_MANAGER.read().settings().clone()
+}
+
+/// Runs `f` on the current VR settings under the session read lock, without cloning them. Keep
+/// `f` short: it holds the lock.
+pub fn with_settings<R>(f: impl FnOnce(&Settings) -> R) -> R {
+    f(SESSION_MANAGER.read().settings())
 }
 
 /// Settings of a desktop session: picture, codec, layout, decoder, and audio.
@@ -884,23 +920,29 @@ impl ServerCoreContext {
     ) {
         dbg_server_core!("send_video_nal");
 
-        // start in the corrupts state, the client didn't receive the initial IDR yet.
-        static STREAM_CORRUPTED: AtomicBool = AtomicBool::new(true);
-        static LAST_IDR_INSTANT: LazyLock<Mutex<Instant>> =
-            LazyLock::new(|| Mutex::new(Instant::now()));
-        // Bytes of the picture each eye is still sending, by timestamp.
-        static PENDING_FRAME_BYTES: Mutex<[Option<(Duration, usize)>; 2]> = Mutex::new([None; 2]);
-        // A failed send of one slice must not be followed by the rest of that frame, or the
-        // client would decode a picture with a hole in it.
-        static BROKEN_FRAME: Mutex<Option<Duration>> = Mutex::new(None);
+        // Read before taking the video queue lock: the connection thread takes that lock while
+        // holding the session write lock.
+        let (rolling_interval, avoid_video_glitching, codec) = {
+            let session_manager_lock = SESSION_MANAGER.read();
+            let settings = session_manager_lock.settings();
+            (
+                settings
+                    .extra
+                    .capture
+                    .rolling_video_files
+                    .as_option()
+                    .map(|config| Duration::from_secs(config.duration_s)),
+                settings.connection.avoid_video_glitching,
+                settings.video.preferred_codec,
+            )
+        };
 
-        if let Some(sender) = &*self.connection_context.video_channel_sender.lock() {
+        if let Some(channel) = &mut *self.connection_context.video_channel_sender.lock() {
             let buffer_size = nal_buffer.len();
             // Size of this eye's whole picture once its last packet is here. With per-eye
             // streams the right eye is a second picture of the same frame and is added to it.
             let picture_bytes = {
-                let mut pending = PENDING_FRAME_BYTES.lock();
-                let slot = &mut pending[usize::from(eye_index.min(1))];
+                let slot = &mut channel.pending_frame_bytes[usize::from(eye_index.min(1))];
                 let total = match slot.as_mut() {
                     Some((pending_timestamp, bytes)) if *pending_timestamp == timestamp => {
                         *bytes += buffer_size;
@@ -918,44 +960,34 @@ impl ServerCoreContext {
             };
 
             if is_idr {
-                STREAM_CORRUPTED.store(false, Ordering::SeqCst);
+                channel.stream_corrupted = false;
             }
 
-            if let Switch::Enabled(config) = &SESSION_MANAGER
-                .read()
-                .settings()
-                .extra
-                .capture
-                .rolling_video_files
-                && Instant::now()
-                    > *LAST_IDR_INSTANT.lock() + Duration::from_secs(config.duration_s)
-            {
-                self.connection_context
-                    .events_sender
-                    .send(ServerCoreEvent::RequestIDR)
-                    .ok();
-
-                if is_idr {
-                    create_recording_file(
-                        &self.connection_context,
-                        SESSION_MANAGER.read().settings(),
-                    );
-                    *LAST_IDR_INSTANT.lock() = Instant::now();
+            if let Some(interval) = rolling_interval {
+                let now = Instant::now();
+                if now > channel.last_idr_instant + interval {
+                    if is_idr {
+                        create_recording_file(&self.connection_context, codec);
+                        channel.last_idr_instant = now;
+                        channel.last_rolling_idr_request = None;
+                    } else if channel
+                        .last_rolling_idr_request
+                        .is_none_or(|then| now.duration_since(then) >= ROLLING_IDR_RETRY_INTERVAL)
+                    {
+                        self.connection_context
+                            .events_sender
+                            .send(ServerCoreEvent::RequestIDR)
+                            .ok();
+                        channel.last_rolling_idr_request = Some(now);
+                    }
                 }
             }
 
-            let frame_already_broken = *BROKEN_FRAME.lock() == Some(timestamp);
-            if frame_already_broken {
+            if channel.broken_frame == Some(timestamp) {
                 if is_frame_complete {
-                    *BROKEN_FRAME.lock() = None;
+                    channel.broken_frame = None;
                 }
-            } else if !STREAM_CORRUPTED.load(Ordering::SeqCst)
-                || !SESSION_MANAGER
-                    .read()
-                    .settings()
-                    .connection
-                    .avoid_video_glitching
-            {
+            } else if !channel.stream_corrupted || !avoid_video_glitching {
                 if let Some(sender) = &*self.connection_context.video_mirror_sender.lock() {
                     sender.send(nal_buffer.clone()).ok();
                 }
@@ -964,7 +996,7 @@ impl ServerCoreContext {
                     file.write_all(&nal_buffer).ok();
                 }
 
-                let sender_result = sender.try_send(VideoPacket {
+                let sender_result = channel.sender.try_send(VideoPacket {
                     header: VideoPacketHeader {
                         timestamp,
                         global_view_params,
@@ -978,8 +1010,8 @@ impl ServerCoreContext {
                     enqueued_at: Instant::now(),
                 });
                 if matches!(sender_result, Err(TrySendError::Full(_))) {
-                    STREAM_CORRUPTED.store(true, Ordering::SeqCst);
-                    *BROKEN_FRAME.lock() = Some(timestamp);
+                    channel.stream_corrupted = true;
+                    channel.broken_frame = Some(timestamp);
                     self.connection_context
                         .events_sender
                         .send(ServerCoreEvent::RequestIDR)
@@ -987,7 +1019,7 @@ impl ServerCoreContext {
                     warn!("Dropping video packet. Reason: Can't push to network");
                 }
             } else {
-                *BROKEN_FRAME.lock() = Some(timestamp);
+                channel.broken_frame = Some(timestamp);
                 warn!("Dropping video packet. Reason: Waiting for IDR frame");
             }
 
@@ -1027,7 +1059,9 @@ impl ServerCoreContext {
     ) {
         dbg_server_core!("send_foveal_inset");
 
-        if let Some(sender) = &*self.connection_context.video_channel_sender.lock() {
+        if let Some(VideoChannel { sender, .. }) =
+            &*self.connection_context.video_channel_sender.lock()
+        {
             let size_bytes = buffer.len();
             let result = sender.try_send(VideoPacket {
                 header: VideoPacketHeader {
@@ -1185,16 +1219,6 @@ impl Drop for ServerCoreContext {
             session.restart_settings_hash = new_hash;
             session.stream_settings_hash = stream_hash;
             session.bitstream_contract_hash = contract_hash;
-        }
-
-        // todo: check if this is still needed
-        while SESSION_MANAGER
-            .read()
-            .client_list()
-            .iter()
-            .any(|(_, info)| info.connection_state != ConnectionState::Disconnected)
-        {
-            thread::sleep(Duration::from_millis(100));
         }
 
         self.webserver_runtime.take();

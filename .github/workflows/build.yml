@@ -108,6 +108,7 @@ jobs:
       - name: Prepare deps
         env:
           RUST_BACKTRACE: 1
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: cargo xtask prepare-deps --platform android
 
       - name: Build client

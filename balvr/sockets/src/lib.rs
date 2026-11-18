@@ -80,17 +80,18 @@ fn set_socket_buffers(socket: &socket2::Socket, buffer_config: SocketBufferConfi
 fn set_dscp(socket: &Socket, dscp: Option<DscpTos>) {
     // https://en.wikipedia.org/wiki/Differentiated_services
     if let Some(dscp) = dscp {
-        let tos = match dscp {
+        let dscp_value = match dscp {
             DscpTos::BestEffort => 0,
-            DscpTos::ClassSelector(precedence) => precedence << 3,
+            DscpTos::ClassSelector(precedence) => u32::from(precedence) << 3,
             DscpTos::AssuredForwarding {
                 class,
                 drop_probability,
-            } => (class << 3) | drop_probability as u8,
+            } => (u32::from(class) << 3) | ((drop_probability as u32) << 1),
             DscpTos::ExpeditedForwarding => 0b101110,
         };
 
-        socket.set_tos_v4((tos << 2) as u32).ok();
+        // DSCP is six bits; the slider limits are GUI-only.
+        socket.set_tos_v4((dscp_value & 0x3f) << 2).ok();
     }
 }
 
@@ -244,7 +245,7 @@ impl SocketConnection {
         Ok(ControlSocketReceiver {
             inner: self.control_socket.inner.try_clone().to_con()?,
             buffer: vec![],
-            recv_cursor: None,
+            recv_cursor: 0,
             _phantom: PhantomData,
         })
     }

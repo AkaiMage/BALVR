@@ -16,14 +16,12 @@ fn main() {
     println!("cargo:rerun-if-changed=cpp/window_capture.h");
     println!("cargo:rerun-if-changed=cpp/video_player.cpp");
     println!("cargo:rerun-if-changed=cpp/video_player.h");
-    println!("cargo:rerun-if-changed=cpp/steamvr_pause.cpp");
 
     let mut sources = vec![
         PathBuf::from("cpp/encode_host.cpp"),
         PathBuf::from("cpp/desktop_encode.cpp"),
         PathBuf::from("cpp/window_capture.cpp"),
         PathBuf::from("cpp/video_player.cpp"),
-        PathBuf::from("cpp/steamvr_pause.cpp"),
     ];
     for entry in walkdir::WalkDir::new(&openvr_cpp)
         .into_iter()
@@ -124,18 +122,38 @@ fn main() {
 }
 
 fn windows_sdk_cppwinrt() -> PathBuf {
-    let root = PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\Include");
-    let mut found: Vec<_> = std::fs::read_dir(&root)
-        .unwrap_or_else(|_| panic!("Windows SDK include directory is missing"))
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.path())
-        .filter(|path| path.join("cppwinrt").join("winrt").join("base.h").exists())
-        .collect();
-    found.sort();
-    found
-        .pop()
-        .unwrap_or_else(|| panic!("Windows SDK C++/WinRT headers are missing"))
-        .join("cppwinrt")
+    println!("cargo:rerun-if-env-changed=WindowsSdkDir");
+    println!("cargo:rerun-if-env-changed=ProgramFiles(x86)");
+    let sdk = env::var_os("WindowsSdkDir")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env::var_os("ProgramFiles(x86)").expect("ProgramFiles(x86) is missing"))
+                .join("Windows Kits")
+                .join("10")
+        });
+    std::fs::read_dir(sdk.join("Include"))
+        .expect("Windows SDK include directory is missing")
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let version = entry.file_name();
+            let parts: [u32; 4] = version
+                .to_str()?
+                .split('.')
+                .map(str::parse)
+                .collect::<Result<Vec<_>, _>>()
+                .ok()?
+                .try_into()
+                .ok()?;
+            let dir = entry.path().join("cppwinrt");
+            dir.join("winrt")
+                .join("base.h")
+                .is_file()
+                .then_some((parts, dir))
+        })
+        .max_by_key(|(version, _)| *version)
+        .map(|(_, dir)| dir)
+        .expect("Windows SDK C++/WinRT headers are missing")
 }
 
 fn encoder_source(path: &std::path::Path) -> bool {

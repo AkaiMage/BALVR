@@ -795,7 +795,7 @@ impl StreamContext {
     /// Moves the display and the input polling to a new refresh rate without restarting the
     /// stream. The server switches its own pacing and encoder to the same rate.
     pub fn set_refresh_rate(&mut self, refresh_rate: f32) {
-        if !refresh_rate.is_finite() || refresh_rate <= 0.0 {
+        if !valid_refresh_rate(refresh_rate) {
             error!("Ignoring invalid refresh rate {refresh_rate}");
             return;
         }
@@ -1186,6 +1186,33 @@ impl Drop for StreamContext {
     }
 }
 
+/// Refresh rate used when the negotiated value is outside the range that can pace input.
+const FALLBACK_REFRESH_RATE: f32 = 72.0;
+
+pub(crate) fn valid_refresh_rate(rate: f32) -> bool {
+    // Neither a sub-Hz display nor a display above 1000 Hz is supported.
+    (1.0..=1000.0).contains(&rate)
+}
+
+/// The display frame interval for `refresh_rate` (`f32` bits). The initial rate comes from the
+/// negotiated config unvalidated, and `Duration::from_secs_f32` panics on infinity.
+pub(crate) fn input_frame_interval(refresh_rate: &AtomicU32) -> Duration {
+    let rate = f32::from_bits(refresh_rate.load(Ordering::Relaxed));
+    let rate = if valid_refresh_rate(rate) {
+        rate
+    } else {
+        FALLBACK_REFRESH_RATE
+    };
+    Duration::from_secs_f32(1.0 / rate)
+}
+
+/// Advances the input loop's pacing deadline by a third of a frame. A deadline left behind by a
+/// stall restarts from now instead of running unthrottled until it catches up.
+pub(crate) fn sleep_until_next_input_poll(deadline: &mut Instant, frame_interval: Duration) {
+    *deadline = (*deadline + frame_interval / 3).max(Instant::now());
+    thread::sleep(deadline.saturating_duration_since(Instant::now()));
+}
+
 fn stream_input_loop(
     core_ctx: &ClientCoreContext,
     xr_session: xr::Session<xr::OpenGlEs>,
@@ -1203,8 +1230,7 @@ fn stream_input_loop(
 
     let mut deadline = Instant::now();
     while running.value() {
-        let frame_interval =
-            Duration::from_secs_f32(1.0 / f32::from_bits(refresh_rate.load(Ordering::Relaxed)));
+        let frame_interval = input_frame_interval(&refresh_rate);
         let int_ctx_lock = interaction_ctx.read();
         // Streaming related inputs are updated here. Make sure every input poll is done in this
         // thread
@@ -1237,6 +1263,9 @@ fn stream_input_loop(
             target_time,
             &last_view_params,
         ) else {
+            // Tracking is routinely invalid (headset off, tracking lost): keep pacing.
+            drop(int_ctx_lock);
+            sleep_until_next_input_poll(&mut deadline, frame_interval);
             continue;
         };
 
@@ -1357,8 +1386,7 @@ fn stream_input_loop(
             core_ctx.send_buttons(button_entries);
         }
 
-        deadline += frame_interval / 3;
-        thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        sleep_until_next_input_poll(&mut deadline, frame_interval);
     }
 }
 
@@ -1443,5 +1471,19 @@ mod flashlight_tests {
         assert!(far.radius_px < ahead.radius_px);
 
         assert!(user_facing_circle(eye_at_origin(), Vec3::new(0.0, 0.0, 1.0), size).is_none());
+    }
+}
+
+#[cfg(test)]
+mod input_pacing_tests {
+    use super::*;
+
+    #[test]
+    fn negotiated_rate_cannot_disable_input_pacing() {
+        let interval = |rate: f32| input_frame_interval(&AtomicU32::new(rate.to_bits()));
+        for rate in [0.0, f32::MIN_POSITIVE, f32::MAX, f32::NAN, f32::INFINITY] {
+            assert_eq!(interval(rate), interval(72.0));
+        }
+        assert!(interval(120.0) < interval(72.0));
     }
 }

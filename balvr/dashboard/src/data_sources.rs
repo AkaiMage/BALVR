@@ -109,7 +109,9 @@ pub fn clean_session() {
 
 // Disallows all methods for mutating (and overwriting to disk) the session
 pub fn get_read_only_local_session() -> Arc<ServerSessionManager> {
-    Arc::new(get_local_session_source())
+    Arc::new(ServerSessionManager::read_only(
+        &crate::get_filesystem_layout().session(),
+    ))
 }
 
 fn report_event_local(waker: &Waker, sender: &mpsc::Sender<PolledEvent>, event_type: EventType) {
@@ -343,7 +345,8 @@ impl DataSources {
                         .as_option()?
                         .hide_while_version;
 
-                    VersionReq::parse(&format!(">{version}")).unwrap()
+                    // The text is user-editable; an invalid requirement just skips the check.
+                    VersionReq::parse(&format!(">{version}")).ok()?
                 };
 
                 let request_agent: ureq::Agent = ureq::Agent::config_builder()
@@ -400,11 +403,36 @@ impl DataSources {
                     .into();
 
                 while running.value() {
-                    while let Ok(request) = requests_receiver.try_recv() {
+                    let request = match requests_receiver.recv_timeout(Duration::from_millis(100)) {
+                        Ok(request) => request,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
+                    {
                         debug!(
                             "Dashboard request: {}",
                             serde_json::to_string(&request).unwrap()
                         );
+
+                        // Firewall changes wait on an elevation prompt; run them without holding
+                        // the session lock so the ping, wired and version threads keep going.
+                        if matches!(
+                            request,
+                            ServerRequest::AddFirewallRules | ServerRequest::RemoveFirewallRules
+                        ) && matches!(*session_source.lock(), SessionSource::Local(_))
+                        {
+                            let action = if matches!(request, ServerRequest::AddFirewallRules) {
+                                FirewallRulesAction::Add
+                            } else {
+                                FirewallRulesAction::Remove
+                            };
+                            match balvr_server_io::firewall_rules(action, &filesystem_layout) {
+                                Ok(()) => info!("Successfully updated firewall rules!"),
+                                Err(e) => error!("Failed to update firewall rules! code: {e}"),
+                            }
+                            waker();
+                            continue;
+                        }
 
                         if let SessionSource::Local(session_manager) = &mut *session_source.lock() {
                             match request {
@@ -429,25 +457,9 @@ impl DataSources {
 
                                     report_session_local(&waker, &events_sender, session_manager);
                                 }
-                                ServerRequest::AddFirewallRules => {
-                                    if let Err(e) = balvr_server_io::firewall_rules(
-                                        FirewallRulesAction::Add,
-                                        &filesystem_layout,
-                                    ) {
-                                        error!("Failed to add firewall rules! code: {e}");
-                                    } else {
-                                        info!("Successfully added firewall rules!");
-                                    }
-                                }
-                                ServerRequest::RemoveFirewallRules => {
-                                    if let Err(e) = balvr_server_io::firewall_rules(
-                                        FirewallRulesAction::Remove,
-                                        &filesystem_layout,
-                                    ) {
-                                        error!("Failed to remove firewall rules! code: {e}");
-                                    } else {
-                                        info!("Successfully removed firewall rules!");
-                                    }
+                                ServerRequest::AddFirewallRules
+                                | ServerRequest::RemoveFirewallRules => {
+                                    // Handled above, outside the session lock
                                 }
                                 ServerRequest::RegisterBalvrDriver => {
                                     let balvr_driver_dir =
@@ -568,8 +580,6 @@ impl DataSources {
                             }
                         }
                     }
-
-                    thread::sleep(Duration::from_millis(100));
                 }
             }
         });
@@ -601,6 +611,8 @@ impl DataSources {
                     let mut req = uri.into_client_request().unwrap();
                     req.headers_mut()
                         .insert("X-BALVR", HeaderValue::from_str("true").unwrap());
+                    // Bound the handshake so a half-open peer can't hang this thread (and Drop).
+                    socket.set_read_timeout(Some(Duration::from_secs(2))).ok();
 
                     let Ok((mut ws, _)) = tungstenite::client(req, socket) else {
                         thread::sleep(Duration::from_millis(500));
@@ -725,7 +737,8 @@ impl DataSources {
                         waker();
                     }
 
-                    deadline += PING_INTERVAL;
+                    // Don't catch up with a burst of pings after a suspend or a stall.
+                    deadline = (deadline + PING_INTERVAL).max(Instant::now());
 
                     while Instant::now() < deadline {
                         if !running.value() {

@@ -7,7 +7,7 @@ use axum::{
     extract::{Request, State, WebSocketUpgrade, ws::Message},
     http::{
         HeaderValue, Method, StatusCode,
-        header::{CACHE_CONTROL, CONTENT_TYPE},
+        header::{CACHE_CONTROL, CONTENT_TYPE, HOST, ORIGIN},
     },
     middleware,
     response::Response,
@@ -19,7 +19,7 @@ use balvr_packets::{ButtonEntry, ClientConnectionsAction, FirewallRulesAction, P
 use balvr_session::SessionConfig;
 use serde_json as json;
 use std::{
-    net::{Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::Arc,
     time::Duration,
@@ -32,14 +32,64 @@ use tower_http::{
 
 const X_BALVR: &str = "X-BALVR";
 
+/// Whether `authority` (`host[:port]`) names the loopback interface.
+fn is_loopback_authority(authority: &str) -> bool {
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or_default()
+    } else {
+        authority
+            .rsplit_once(':')
+            .map_or(authority, |(host, _port)| host)
+    };
+
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
 // This is the actual core part of cors
 // We require the X-BALVR header, but the browser forces a cors preflight
 // if the site tries to send a request with it set since it's not-whitelisted
 //
 // The dashboard can just set the header and be allowed through without the preflight
 // thus not getting blocked by allow_untrusted_http being disabled
-async fn ensure_preflight(request: Request, next: middleware::Next) -> Response {
-    if request.headers().contains_key(X_BALVR) || request.method() == Method::OPTIONS {
+//
+// Unless remote access is allowed, the Host header must name localhost, so a page that rebinds
+// its own DNS name to 127.0.0.1 is not treated as this server. A browser Origin must be local too
+// unless untrusted HTTP is allowed.
+async fn ensure_preflight(
+    request: Request,
+    next: middleware::Next,
+    allow_remote_dashboard: bool,
+    allow_untrusted_http: bool,
+) -> Response {
+    let headers = request.headers();
+    let host_allowed = allow_remote_dashboard
+        || headers
+            .get(HOST)
+            .and_then(|host| host.to_str().ok())
+            .or_else(|| {
+                request
+                    .uri()
+                    .authority()
+                    .map(|authority| authority.as_str())
+            })
+            .is_some_and(is_loopback_authority);
+    let origin_allowed = allow_untrusted_http
+        || headers.get(ORIGIN).is_none_or(|origin| {
+            origin
+                .to_str()
+                .ok()
+                .and_then(|origin| origin.split_once("://"))
+                .is_some_and(|(_scheme, authority)| is_loopback_authority(authority))
+        });
+    if !host_allowed || !origin_allowed {
+        return Response::builder()
+            .status(StatusCode::FORBIDDEN)
+            .body("host or origin not allowed".into())
+            .unwrap();
+    }
+
+    if headers.contains_key(X_BALVR) || request.method() == Method::OPTIONS {
         next.run(request).await
     } else {
         Response::builder()
@@ -136,7 +186,11 @@ pub async fn web_server(connection_context: Arc<ConnectionContext>) -> Result<()
             CACHE_CONTROL,
             HeaderValue::from_static("no-cache, no-store, must-revalidate"),
         ))
-        .layer(middleware::from_fn(ensure_preflight))
+        .layer(middleware::from_fn(
+            move |request: Request, next: middleware::Next| {
+                ensure_preflight(request, next, allow_remote_dashboard, allow_untrusted_http)
+            },
+        ))
         .with_state(connection_context);
 
     // SteamVR's driver and the OpenXR compositor both start a server. The one that loses the
@@ -150,7 +204,7 @@ pub async fn web_server(connection_context: Arc<ConnectionContext>) -> Result<()
                     warn!("Web server port {web_server_port} is in use ({error}). Waiting for it.");
                     announced = true;
                 }
-                std::thread::sleep(Duration::from_millis(500));
+                tokio::time::sleep(Duration::from_millis(500)).await;
             }
         }
     };
@@ -268,7 +322,14 @@ async fn open_desktop_video(
 }
 
 async fn start_recording(State(ctx): State<Arc<ConnectionContext>>) {
-    crate::create_recording_file(&ctx, crate::SESSION_MANAGER.read().settings())
+    crate::create_recording_file(
+        &ctx,
+        crate::SESSION_MANAGER
+            .read()
+            .settings()
+            .video
+            .preferred_codec,
+    )
 }
 
 async fn stop_recording(State(ctx): State<Arc<ConnectionContext>>) {

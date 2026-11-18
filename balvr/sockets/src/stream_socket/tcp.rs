@@ -91,7 +91,7 @@ pub fn connect_to_client(
     port: u16,
     buffer_config: SocketBufferConfig,
 ) -> ConResult<TcpStream> {
-    let split_timeout = timeout / client_ips.len() as u32;
+    let split_timeout = timeout / client_ips.len().max(1) as u32;
 
     let mut res = balvr_common::try_again();
     for ip in client_ips {
@@ -203,8 +203,14 @@ impl MultiplexedTcpReader {
         let shard_index = u32::from_le_bytes(prefix[10..14].try_into().unwrap()) as usize;
         let shard_size = u32::from_le_bytes(prefix[14..18].try_into().unwrap()) as usize;
 
-        // TCP does not corrupt bytes: a bad prefix means the stream lost its framing.
-        if shards_count == 0 || shard_index >= shards_count || shard_size > MAX_SHARD_PAYLOAD {
+        // TCP does not corrupt bytes: a bad prefix means the stream lost its framing. Every shard
+        // but the last is full, so the reassembled packet has no gaps.
+        if shards_count == 0
+            || shards_count > super::MAX_PACKET_BYTES.div_ceil(MAX_SHARD_PAYLOAD)
+            || shard_index >= shards_count
+            || shard_size > MAX_SHARD_PAYLOAD
+            || (shard_index + 1 < shards_count && shard_size != MAX_SHARD_PAYLOAD)
+        {
             con_bail!(
                 "Corrupted stream shard: {shard_index} of {shards_count}, {shard_size} bytes"
             );
@@ -214,7 +220,9 @@ impl MultiplexedTcpReader {
             .in_progress_packets
             .get(&stream_id)
             .is_some_and(|packet| {
-                packet.packet_index == packet_index && packet.next_shard == shard_index
+                packet.packet_index == packet_index
+                    && packet.shards_count == shards_count
+                    && packet.next_shard == shard_index
             });
         if !continues {
             if let Some(old) = self.in_progress_packets.remove(&stream_id)

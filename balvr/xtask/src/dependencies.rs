@@ -26,8 +26,6 @@ pub fn choco_install(sh: &Shell, packages: &[&str]) -> Result<(), xshell::Error>
 }
 
 pub fn prepare_x264_windows(deps_path: &Path) {
-    let sh = Shell::new().unwrap();
-
     const VERSION: &str = "0.164";
     const REVISION: usize = 3086;
 
@@ -61,8 +59,6 @@ Cflags: -I${{includedir}}
         ),
     )
     .unwrap();
-
-    cmd!(sh, "setx PKG_CONFIG_PATH {deps_path}").run().unwrap();
 }
 
 pub fn prepare_ffmpeg_windows(deps_path: &Path) {
@@ -427,9 +423,8 @@ pub fn build_ffmpeg_linux(enable_nvenc: bool, deps_path: &Path) {
             ];
 
             let env_vars = format!(
-                "PKG_CONFIG_PATH='{}:{}' ",
-                vulkan_pc_path.display(),
-                header_build_dir.join("lib/pkgconfig").display()
+                "PKG_CONFIG_PATH='{}' ",
+                pkg_config_path_with(&[&vulkan_pc_path, &header_build_dir.join("lib/pkgconfig")])
             );
             let flags_combined = flags.join(" ");
             let nvenc_flags_combined = nvenc_flags.join(" ");
@@ -441,10 +436,7 @@ pub fn build_ffmpeg_linux(enable_nvenc: bool, deps_path: &Path) {
             cmd!(sh, "bash -c {command}").run().unwrap();
         }
     } else {
-        let _vulkan_env = sh.push_env(
-            "PKG_CONFIG_PATH",
-            format!("{}:$PKG_CONFIG_PATH", vulkan_pc_path.display()),
-        );
+        let _vulkan_env = sh.push_env("PKG_CONFIG_PATH", pkg_config_path_with(&[&vulkan_pc_path]));
         cmd!(sh, "./configure {install_prefix} {flags...}")
             .run()
             .unwrap();
@@ -453,6 +445,20 @@ pub fn build_ffmpeg_linux(enable_nvenc: bool, deps_path: &Path) {
     let nproc = cmd!(sh, "nproc").read().unwrap();
     cmd!(sh, "make -j{nproc}").run().unwrap();
     cmd!(sh, "make install").run().unwrap();
+}
+
+/// `paths` prepended to the inherited PKG_CONFIG_PATH (process environments don't expand `$VAR`).
+fn pkg_config_path_with(paths: &[&Path]) -> String {
+    let mut entries = paths
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>();
+    if let Ok(inherited) = std::env::var("PKG_CONFIG_PATH")
+        && !inherited.is_empty()
+    {
+        entries.push(inherited);
+    }
+    entries.join(":")
 }
 
 pub fn prepare_macos_deps() {}

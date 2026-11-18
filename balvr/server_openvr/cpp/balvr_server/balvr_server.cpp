@@ -379,11 +379,7 @@ bool InitializeStreaming(Settings settings) {
         g_driver_provider.devices_initialized = true;
     }
 
-    if (g_driver_provider.hmd) {
-        g_driver_provider.hmd->StartStreaming();
-    }
-
-    return true;
+    return g_driver_provider.hmd && g_driver_provider.hmd->StartStreaming();
 }
 
 void ApplyStreamSettings(Settings settings) {
@@ -436,14 +432,15 @@ void RequestIDR() {
 void SetTracking(
     unsigned long long targetTimestampNs,
     float controllerPoseTimeOffsetS,
-    FfiDeviceMotion headMotion,
+    const FfiDeviceMotion* headMotion,
     FfiHandData leftHandData,
     FfiHandData rightHandData,
     const FfiDeviceMotion* bodyTrackerMotions,
     int bodyTrackerMotionCount
 ) {
-    if (g_driver_provider.hmd) {
-        g_driver_provider.hmd->OnPoseUpdated(targetTimestampNs, headMotion);
+    // Null while the headset pose is unknown: SteamVR keeps the last pose rather than a zero one.
+    if (g_driver_provider.hmd && headMotion) {
+        g_driver_provider.hmd->OnPoseUpdated(targetTimestampNs, *headMotion);
     }
 
     if (g_driver_provider.left_hand_tracker) {

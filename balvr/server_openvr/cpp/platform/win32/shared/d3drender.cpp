@@ -55,7 +55,7 @@ namespace
 		HRESULT hRes = D3D11CreateDevice( pDXGIAdapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, creationFlags, NULL, 0, D3D11_SDK_VERSION, pD3D11Device, &eFeatureLevel, pD3D11Context );
 #if _DEBUG
 		// CreateDevice fails on Win10 in debug if the Win10 SDK isn't installed.
-		if ( pD3D11Device == NULL )
+		if ( hRes == DXGI_ERROR_SDK_COMPONENT_MISSING )
 		{
 			hRes = D3D11CreateDevice( pDXGIAdapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, NULL, 0, D3D11_SDK_VERSION, pD3D11Device, &eFeatureLevel, pD3D11Context );
 		}
@@ -145,6 +145,7 @@ CD3DRender::CD3DRender()
 //--------------------------------------------------------------------------------------------------
 CD3DRender::~CD3DRender()
 {
+	Shutdown();
 	SAFE_RELEASE( m_pDXGIFactory );
 }
 
@@ -290,6 +291,11 @@ bool CD3DRender::Initialize( uint32_t nDisplayWidth, uint32_t nDisplayHeight )
 void CD3DRender::Shutdown()
 {
 	SetFullscreen( FALSE );
+	for ( const auto &entry : m_SharedTextureCache )
+	{
+		entry.m_pTexture->Release();
+	}
+	m_SharedTextureCache.clear();
 	SAFE_RELEASE( m_pD3D11Context );
 	SAFE_RELEASE( m_pD3D11Device );
 	SAFE_RELEASE( m_pDXGISwapChain );

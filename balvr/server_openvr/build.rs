@@ -39,7 +39,7 @@ fn main() {
         "windows" => "cpp/platform/win32",
         "linux" => "cpp/platform/linux",
         "macos" => "cpp/platform/macos",
-        _ => panic!(),
+        _ => panic!("Unsupported OpenVR driver target OS: {platform_name}"),
     };
 
     let common_iter = walkdir::WalkDir::new("cpp")

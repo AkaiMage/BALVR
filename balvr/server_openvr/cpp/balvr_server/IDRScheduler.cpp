@@ -8,28 +8,29 @@ IDRScheduler::IDRScheduler() { }
 IDRScheduler::~IDRScheduler() { }
 
 void IDRScheduler::OnStreamStart() {
-    m_minIDRFrameInterval = Settings_Instance()->m_minimumIdrIntervalMs * 1000;
-    m_scheduled = false;
-    InsertIDR();
+    std::unique_lock lock(m_mutex);
+    m_minIDRFrameInterval = std::chrono::milliseconds(Settings_Instance()->m_minimumIdrIntervalMs);
+    m_lastIDR.reset();
+    m_scheduled = true;
 }
 
 void IDRScheduler::InsertIDR() {
     std::unique_lock lock(m_mutex);
-
-    m_insertIDRTime = GetTimestampUs() - MIN_IDR_FRAME_INTERVAL * 2;
     m_scheduled = true;
 }
 
 bool IDRScheduler::CheckIDRInsertion() {
     std::unique_lock lock(m_mutex);
-
-    if (m_scheduled) {
-        if (m_insertIDRTime <= GetTimestampUs()) {
-            m_scheduled = false;
-            return true;
-        }
+    if (!m_scheduled) {
+        return false;
     }
-    return false;
+    const auto now = std::chrono::steady_clock::now();
+    if (m_lastIDR && now - *m_lastIDR < m_minIDRFrameInterval) {
+        return false;
+    }
+    m_scheduled = false;
+    m_lastIDR = now;
+    return true;
 }
 
 bool IDRScheduler::IsScheduled() {

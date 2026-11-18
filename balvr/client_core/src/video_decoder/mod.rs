@@ -173,8 +173,7 @@ pub fn create_decoder(
             config.clone(),
             config.config_buffer,
             report_frame_decoded,
-        )
-        .unwrap();
+        );
 
         (
             VideoDecoderSink {

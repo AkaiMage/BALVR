@@ -6,6 +6,7 @@ use std::{
     collections::{HashMap, VecDeque},
     ffi::{CStr, c_char, c_void},
     sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 
 use crate::xr_api as xr;
@@ -13,7 +14,7 @@ use crate::xr_api as xr;
 use crate::{
     d3d11::{GpuDevice, SharedImage},
     ipc::CompositorLink,
-    protocol::{HapticsMsg, PoseMsg, Submit},
+    protocol::{EyeViews, HapticsMsg, PoseMsg, Submit},
 };
 
 const INSTANCE_ID: u64 = 1;
@@ -48,20 +49,44 @@ struct Binding {
     action: u64,
     path_id: u64,
     path: String,
+    scalar: [u64; 3],
+    vector: [u64; 2],
 }
 
 struct SwapchainRec {
     images: Vec<SharedImage>,
     acquired: VecDeque<u32>,
+    wait_state: ImageWaitState,
     last_released: Option<u32>,
     width: u32,
     height: u32,
     array_size: u32,
 }
 
+#[derive(PartialEq)]
+enum ImageWaitState {
+    Idle,
+    Waiting,
+    Ready,
+}
+
+fn shared_handles(images: &[SharedImage]) -> Option<[u64; 3]> {
+    let [first, second, third] = images else {
+        return None;
+    };
+    Some([
+        first.shared_handle()?,
+        second.shared_handle()?,
+        third.shared_handle()?,
+    ])
+}
+
 struct SessionRec {
     device: GpuDevice,
     running: bool,
+    exit_requested: bool,
+    frame_period: Duration,
+    frame_deadline: Option<Instant>,
 }
 
 struct Runtime {
@@ -80,12 +105,9 @@ struct Runtime {
     qpc_freq: i64,
     eye_w: u32,
     eye_h: u32,
-    compositor_pid: u32,
-    head: PoseMsg,
-    /// Tracking poll time of `head`. Submitted frames use this, not a newer sample.
-    head_stamp: i64,
-    eye_pose: [PoseMsg; 2],
-    eye_fov: [[f32; 4]; 2],
+    adapter_luid: u64,
+    refresh_hz: f32,
+    tracking: VecDeque<(i64, EyeViews)>,
     bindings: Vec<Binding>,
     left_pose: PoseMsg,
     right_pose: PoseMsg,
@@ -398,7 +420,8 @@ unsafe extern "system" fn xr_create_instance(
     *guard = Some(Runtime {
         eye_w: link.ack.eye_w.max(1),
         eye_h: link.ack.eye_h.max(1),
-        compositor_pid: link.ack.pid,
+        adapter_luid: link.ack.adapter_luid,
+        refresh_hz: link.ack.refresh_hz,
         link: Arc::new(Mutex::new(link)),
         session: None,
         spaces: HashMap::new(),
@@ -410,10 +433,7 @@ unsafe extern "system" fn xr_create_instance(
         attached: false,
         qpc_origin: qpc_now(),
         qpc_freq: qpc_freq(),
-        head: PoseMsg::IDENTITY,
-        head_stamp: 0,
-        eye_pose: [eye_offset(0), eye_offset(1)],
-        eye_fov: [default_fov_angles(), default_fov_angles()],
+        tracking: VecDeque::with_capacity(4),
         bindings: Vec::new(),
         left_pose: PoseMsg::IDENTITY,
         right_pose: PoseMsg::IDENTITY,
@@ -658,6 +678,11 @@ unsafe extern "system" fn xr_create_session(
         runtime.session = Some(SessionRec {
             device,
             running: false,
+            exit_requested: false,
+            frame_period: Duration::from_nanos(
+                (1_000_000_000.0 / runtime.refresh_hz.max(1.0)) as u64,
+            ),
+            frame_deadline: None,
         });
         runtime.events.push_back(xr::SessionState::IDLE);
         runtime.events.push_back(xr::SessionState::READY);
@@ -673,20 +698,45 @@ unsafe extern "system" fn xr_destroy_session(session: xr::Session) -> xr::Result
     if session.into_raw() != SESSION_ID {
         return xr::Result::ERROR_HANDLE_INVALID;
     }
-    with_runtime(|runtime| {
-        runtime.session = None;
-        runtime.swapchains.clear();
-        runtime.running_clear();
-        xr::Result::SUCCESS
-    })
-    .unwrap_or(xr::Result::SUCCESS)
+    let Ok(Some((link, swapchains))) = with_runtime(|runtime| {
+        runtime.session.take()?;
+        runtime.events.clear();
+        runtime.tracking.clear();
+        runtime.attached = false;
+        Some((
+            Arc::clone(&runtime.link),
+            std::mem::take(&mut runtime.swapchains),
+        ))
+    }) else {
+        return xr::Result::ERROR_HANDLE_INVALID;
+    };
+    let mut link = link.lock().unwrap_or_else(|error| error.into_inner());
+    for chain in swapchains.into_values() {
+        if let Some(handles) = shared_handles(&chain.images)
+            && link.release_images(&handles).is_err()
+        {
+            return xr::Result::ERROR_RUNTIME_FAILURE;
+        }
+    }
+    xr::Result::SUCCESS
 }
 
 impl Runtime {
-    fn running_clear(&mut self) {
-        if let Some(session) = &mut self.session {
-            session.running = false;
-        }
+    fn tracking_at(&self, display_time: xr::Time) -> EyeViews {
+        self.tracking
+            .iter()
+            .rev()
+            .find(|(time, _)| *time == display_time.as_nanos())
+            .or_else(|| self.tracking.back())
+            .map_or_else(
+                || EyeViews {
+                    head: PoseMsg::IDENTITY,
+                    eyes: [eye_offset(0), eye_offset(1)],
+                    fov: [default_fov_angles(); 2],
+                    stamp_ns: 0,
+                },
+                |(_, views)| *views,
+            )
     }
 
     fn qpc_to_time(&self, counter: i64) -> i64 {
@@ -715,7 +765,7 @@ impl Runtime {
             .is_some_and(|path| path.contains("oculus/touch"))
     }
 
-    fn binding_path(&self, action: u64, subaction: u64) -> Option<String> {
+    fn binding(&self, action: u64, subaction: u64) -> Option<&Binding> {
         let subaction = self.paths.get(&subaction).map(String::as_str).unwrap_or("");
         let mut fallback = None;
         for binding in &self.bindings {
@@ -726,36 +776,27 @@ impl Runtime {
                 continue;
             }
             if self.is_touch_profile(binding.profile) {
-                return Some(binding.path.clone());
+                return Some(binding);
             }
-            fallback = Some(binding.path.clone());
+            fallback = Some(binding);
         }
         fallback
     }
 
-    fn button(&self, path: &str) -> Option<f32> {
-        self.buttons.get(&balvr_common::hash_string(path)).copied()
+    fn scalar(&self, binding: &Binding) -> f32 {
+        binding
+            .scalar
+            .iter()
+            .find_map(|id| self.buttons.get(id))
+            .copied()
+            .unwrap_or(0.0)
     }
 
-    fn scalar(&self, path: &str) -> f32 {
-        if let Some(value) = self.button(path) {
-            return value;
-        }
-        if let Some(value) = self.button(&format!("{path}/value")) {
-            return value;
-        }
-        self.button(&format!("{path}/click")).unwrap_or(0.0)
-    }
-
-    fn vector(&self, path: &str) -> (f32, f32) {
-        let base = path
-            .strip_suffix("/x")
-            .or_else(|| path.strip_suffix("/y"))
-            .unwrap_or(path);
-        (
-            self.button(&format!("{base}/x")).unwrap_or(0.0),
-            self.button(&format!("{base}/y")).unwrap_or(0.0),
-        )
+    fn vector(&self, binding: &Binding) -> (f32, f32) {
+        let [x, y] = binding
+            .vector
+            .map(|id| self.buttons.get(&id).copied().unwrap_or(0.0));
+        (x, y)
     }
 
     fn note_input(&mut self, action: u64, subaction: u64, x: f32, y: f32) -> (bool, xr::Time) {
@@ -778,7 +819,7 @@ impl Runtime {
     }
 
     fn action_pose(&self, action: u64, subaction: u64) -> Option<PoseMsg> {
-        let path = self.binding_path(action, subaction)?;
+        let path = &self.binding(action, subaction)?.path;
         let pose = if path.contains("/right") {
             self.right_pose
         } else {
@@ -816,7 +857,7 @@ impl Runtime {
         frequency: f32,
         amplitude: f32,
     ) -> Option<HapticsMsg> {
-        let path = self.binding_path(action, subaction)?;
+        let path = &self.binding(action, subaction)?.path;
         Some(HapticsMsg {
             hand: u8::from(path.contains("/right")),
             duration_ns,
@@ -845,6 +886,9 @@ unsafe extern "system" fn xr_begin_session(
             return xr::Result::ERROR_SESSION_RUNNING;
         }
         session.running = true;
+        session.exit_requested = false;
+        session.frame_deadline = None;
+        runtime.tracking.clear();
         runtime.events.push_back(xr::SessionState::SYNCHRONIZED);
         runtime.events.push_back(xr::SessionState::VISIBLE);
         runtime.events.push_back(xr::SessionState::FOCUSED);
@@ -858,8 +902,18 @@ unsafe extern "system" fn xr_end_session(session: xr::Session) -> xr::Result {
         return xr::Result::ERROR_HANDLE_INVALID;
     }
     with_runtime(|runtime| {
-        runtime.running_clear();
+        let Some(session) = runtime.session.as_mut() else {
+            return xr::Result::ERROR_HANDLE_INVALID;
+        };
+        if !session.running {
+            return xr::Result::ERROR_SESSION_NOT_RUNNING;
+        }
+        if !session.exit_requested {
+            return xr::Result::ERROR_SESSION_NOT_STOPPING;
+        }
+        session.running = false;
         runtime.events.push_back(xr::SessionState::IDLE);
+        runtime.events.push_back(xr::SessionState::EXITING);
         xr::Result::SUCCESS
     })
     .unwrap_or(xr::Result::ERROR_HANDLE_INVALID)
@@ -870,7 +924,18 @@ unsafe extern "system" fn xr_request_exit_session(session: xr::Session) -> xr::R
         return xr::Result::ERROR_HANDLE_INVALID;
     }
     with_runtime(|runtime| {
-        runtime.events.push_back(xr::SessionState::EXITING);
+        let Some(session) = runtime.session.as_mut() else {
+            return xr::Result::ERROR_HANDLE_INVALID;
+        };
+        if !session.running {
+            return xr::Result::ERROR_SESSION_NOT_RUNNING;
+        }
+        if !session.exit_requested {
+            session.exit_requested = true;
+            runtime.events.push_back(xr::SessionState::VISIBLE);
+            runtime.events.push_back(xr::SessionState::SYNCHRONIZED);
+            runtime.events.push_back(xr::SessionState::STOPPING);
+        }
         xr::Result::SUCCESS
     })
     .unwrap_or(xr::Result::ERROR_HANDLE_INVALID)
@@ -1012,17 +1077,6 @@ unsafe extern "system" fn xr_locate_views(
         return xr::Result::ERROR_VIEW_CONFIGURATION_TYPE_UNSUPPORTED;
     }
     unsafe { *count = 2 };
-    if let Ok(Ok(views)) = call_pipe(|link| link.locate_head()) {
-        with_runtime(|runtime| {
-            runtime.head = views.head;
-            runtime.head_stamp = i64::try_from(views.stamp_ns).unwrap_or(i64::MAX);
-            if eyes_separated(views.eyes) {
-                runtime.eye_pose = views.eyes;
-                runtime.eye_fov = views.fov;
-            }
-        })
-        .ok();
-    }
     let (head, eye_pose, eye_fov, view_space) = with_runtime(|runtime| {
         let view_space = matches!(
             runtime
@@ -1031,7 +1085,8 @@ unsafe extern "system" fn xr_locate_views(
                 .map(|space| space.kind),
             Some(SpaceKind::Reference(xr::ReferenceSpaceType::VIEW))
         );
-        (runtime.head, runtime.eye_pose, runtime.eye_fov, view_space)
+        let tracking = runtime.tracking_at(info.display_time);
+        (tracking.head, tracking.eyes, tracking.fov, view_space)
     })
     .unwrap_or((
         PoseMsg::IDENTITY,
@@ -1172,26 +1227,16 @@ unsafe extern "system" fn xr_create_action_space(
 unsafe extern "system" fn xr_locate_space(
     space: xr::Space,
     base: xr::Space,
-    _time: xr::Time,
+    time: xr::Time,
     location: *mut xr::SpaceLocation,
 ) -> xr::Result {
     if location.is_null() {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
-    if let Ok(Ok(views)) = call_pipe(|link| link.locate_head()) {
-        with_runtime(|runtime| {
-            runtime.head = views.head;
-            if eyes_separated(views.eyes) {
-                runtime.eye_pose = views.eyes;
-                runtime.eye_fov = views.fov;
-            }
-        })
-        .ok();
-    }
     let located = with_runtime(|runtime| {
         let space_kind = runtime.spaces.get(&space.into_raw()).map(|s| s.kind);
         let base_kind = runtime.spaces.get(&base.into_raw()).map(|s| s.kind);
-        let head = runtime.head;
+        let head = runtime.tracking_at(time).head;
         let hand = match space_kind {
             Some(SpaceKind::Action { action, subaction }) => runtime.action_pose(action, subaction),
             _ => None,
@@ -1290,22 +1335,22 @@ unsafe extern "system" fn xr_create_swapchain(
         runtime
             .session
             .as_ref()
-            .map(|session| (session.device.share(), runtime.compositor_pid))
+            .map(|session| (session.device.share(), Arc::clone(&runtime.link)))
     });
-    let created = match device {
-        Ok(Some((device, pid))) => device.create_images(
-            info.width,
-            info.height,
-            info.format,
-            info.sample_count,
-            info.array_size,
-            info.mip_count,
-            depth,
-            &crate::ipc::SendHandle { pid },
-        ),
-        Ok(None) => Err("no session".to_string()),
+    let (device, link) = match device {
+        Ok(Some(device)) => device,
+        Ok(None) => return xr::Result::ERROR_HANDLE_INVALID,
         Err(error) => return error,
     };
+    let created = device.create_images(
+        info.width,
+        info.height,
+        info.format,
+        info.sample_count,
+        info.array_size,
+        info.mip_count,
+        depth,
+    );
     let images = match created {
         Ok(images) => images,
         Err(error) => {
@@ -1313,7 +1358,20 @@ unsafe extern "system" fn xr_create_swapchain(
             return xr::Result::ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED;
         }
     };
+    let handles = shared_handles(&images);
+    let mut link = handles
+        .as_ref()
+        .map(|_| link.lock().unwrap_or_else(|error| error.into_inner()));
+    if let (Some(link), Some(handles)) = (&mut link, &handles)
+        && let Err(error) = link.share_images(handles)
+    {
+        eprintln!("BALVR OpenXR: registering swapchain images failed: {error}");
+        return xr::Result::ERROR_RUNTIME_FAILURE;
+    }
     let id = with_runtime(|runtime| {
+        if runtime.session.is_none() {
+            return 0;
+        }
         let id = runtime.alloc_id();
         let width = images
             .first()
@@ -1328,6 +1386,7 @@ unsafe extern "system" fn xr_create_swapchain(
             SwapchainRec {
                 images,
                 acquired: VecDeque::new(),
+                wait_state: ImageWaitState::Idle,
                 last_released: None,
                 width,
                 height,
@@ -1338,6 +1397,9 @@ unsafe extern "system" fn xr_create_swapchain(
     })
     .unwrap_or(0);
     if id == 0 {
+        if let (Some(link), Some(handles)) = (&mut link, &handles) {
+            let _ = link.release_images(handles);
+        }
         return xr::Result::ERROR_HANDLE_INVALID;
     }
     unsafe { *swapchain = xr::Swapchain::from_raw(id) };
@@ -1345,11 +1407,22 @@ unsafe extern "system" fn xr_create_swapchain(
 }
 
 unsafe extern "system" fn xr_destroy_swapchain(swapchain: xr::Swapchain) -> xr::Result {
-    with_runtime(|runtime| {
-        runtime.swapchains.remove(&swapchain.into_raw());
-        xr::Result::SUCCESS
-    })
-    .unwrap_or(xr::Result::ERROR_HANDLE_INVALID)
+    let Ok(Some((chain, link))) = with_runtime(|runtime| {
+        let chain = runtime.swapchains.remove(&swapchain.into_raw())?;
+        Some((chain, Arc::clone(&runtime.link)))
+    }) else {
+        return xr::Result::ERROR_HANDLE_INVALID;
+    };
+    if let Some(handles) = shared_handles(&chain.images)
+        && link
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .release_images(&handles)
+            .is_err()
+    {
+        return xr::Result::ERROR_RUNTIME_FAILURE;
+    }
+    xr::Result::SUCCESS
 }
 
 unsafe extern "system" fn xr_enumerate_swapchain_images(
@@ -1427,23 +1500,56 @@ unsafe extern "system" fn xr_wait_swapchain_image(
     } else {
         unsafe { (*info).timeout.as_nanos() }
     };
-    // An infinite keyed-mutex wait freezes the game if the compositor missed the release.
-    let timeout_ms = if timeout_ns >= xr::Duration::INFINITE.as_nanos() {
-        2_000
+    let timeout_ms = if timeout_ns == xr::Duration::INFINITE.as_nanos() {
+        u32::MAX
     } else {
-        (timeout_ns / 1_000_000).clamp(0, 2_000) as u32
+        (timeout_ns.max(0) as u64)
+            .div_ceil(1_000_000)
+            .min(u32::MAX as u64 - 1) as u32
     };
+    let handle = swapchain.into_raw();
+    let (index, waiter) = match with_runtime(|runtime| {
+        let chain = runtime
+            .swapchains
+            .get_mut(&handle)
+            .ok_or(xr::Result::ERROR_HANDLE_INVALID)?;
+        let index = chain
+            .acquired
+            .front()
+            .copied()
+            .ok_or(xr::Result::ERROR_CALL_ORDER_INVALID)?;
+        if chain.wait_state != ImageWaitState::Idle {
+            return Err(xr::Result::ERROR_CALL_ORDER_INVALID);
+        }
+        chain.wait_state = ImageWaitState::Waiting;
+        Ok((index, chain.images[index as usize].waiter()))
+    })
+    .and_then(|result| result)
+    {
+        Ok(wait) => wait,
+        Err(error) => return error,
+    };
+    let acquired = waiter.acquire(timeout_ms);
     with_runtime(|runtime| {
-        let Some(chain) = runtime.swapchains.get(&swapchain.into_raw()) else {
+        let Some(chain) = runtime.swapchains.get_mut(&handle) else {
             return xr::Result::ERROR_HANDLE_INVALID;
         };
-        let Some(index) = chain.acquired.back().copied() else {
-            return xr::Result::ERROR_CALL_ORDER_INVALID;
-        };
-        if chain.images[index as usize].acquire(timeout_ms) {
-            xr::Result::SUCCESS
-        } else {
-            xr::Result::TIMEOUT_EXPIRED
+        match acquired {
+            Ok(true) => {
+                chain.wait_state = ImageWaitState::Ready;
+                if chain.last_released == Some(index) {
+                    chain.last_released = None;
+                }
+                xr::Result::SUCCESS
+            }
+            Ok(false) => {
+                chain.wait_state = ImageWaitState::Idle;
+                xr::Result::TIMEOUT_EXPIRED
+            }
+            Err(()) => {
+                chain.wait_state = ImageWaitState::Idle;
+                xr::Result::ERROR_RUNTIME_FAILURE
+            }
         }
     })
     .unwrap_or(xr::Result::ERROR_HANDLE_INVALID)
@@ -1453,14 +1559,47 @@ unsafe extern "system" fn xr_release_swapchain_image(
     swapchain: xr::Swapchain,
     _info: *const xr::SwapchainImageReleaseInfo,
 ) -> xr::Result {
+    let handle = swapchain.into_raw();
+    let device = match with_runtime(|runtime| {
+        let chain = runtime
+            .swapchains
+            .get(&handle)
+            .ok_or(xr::Result::ERROR_HANDLE_INVALID)?;
+        if chain.wait_state != ImageWaitState::Ready {
+            return Err(xr::Result::ERROR_CALL_ORDER_INVALID);
+        }
+        let session = runtime
+            .session
+            .as_ref()
+            .ok_or(xr::Result::ERROR_HANDLE_INVALID)?;
+        Ok(chain.images[0]
+            .shared_handle()
+            .map(|_| session.device.share()))
+    })
+    .and_then(|result| result)
+    {
+        Ok(device) => device,
+        Err(error) => return error,
+    };
+    // Publish the application's queued rendering before handing the keyed mutex to the reader.
+    if let Some(device) = device {
+        device.flush();
+    }
     with_runtime(|runtime| {
-        let Some(chain) = runtime.swapchains.get_mut(&swapchain.into_raw()) else {
+        let Some(chain) = runtime.swapchains.get_mut(&handle) else {
             return xr::Result::ERROR_HANDLE_INVALID;
         };
-        let Some(index) = chain.acquired.pop_front() else {
+        if chain.wait_state != ImageWaitState::Ready {
+            return xr::Result::ERROR_CALL_ORDER_INVALID;
+        }
+        let Some(index) = chain.acquired.front().copied() else {
             return xr::Result::ERROR_CALL_ORDER_INVALID;
         };
-        chain.images[index as usize].release_for_compositor();
+        if chain.images[index as usize].release().is_err() {
+            return xr::Result::ERROR_RUNTIME_FAILURE;
+        }
+        chain.acquired.pop_front();
+        chain.wait_state = ImageWaitState::Idle;
         chain.last_released = Some(index);
         xr::Result::SUCCESS
     })
@@ -1475,20 +1614,63 @@ unsafe extern "system" fn xr_wait_frame(
     if session.into_raw() != SESSION_ID || state.is_null() {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
-    let paced = call_pipe(|link| link.wait_frame());
-    let Ok(Ok(paced)) = paced else {
+    let deadline = match with_runtime(|runtime| {
+        let session = runtime
+            .session
+            .as_mut()
+            .ok_or(xr::Result::ERROR_HANDLE_INVALID)?;
+        if !session.running {
+            return Err(xr::Result::ERROR_SESSION_NOT_RUNNING);
+        }
+        let now = Instant::now();
+        let deadline = session
+            .frame_deadline
+            .map_or(now, |last| (last + session.frame_period).max(now));
+        session.frame_deadline = Some(deadline);
+        Ok(deadline)
+    })
+    .and_then(|result| result)
+    {
+        Ok(deadline) => deadline,
+        Err(error) => return error,
+    };
+    if let Some(delay) = deadline.checked_duration_since(Instant::now()) {
+        std::thread::sleep(delay);
+    }
+    // No runtime or pipe lock was held while sleeping. Sample tracking after the deadline.
+    let Ok(Ok(paced)) = call_pipe(|link| link.wait_frame()) else {
         return xr::Result::ERROR_RUNTIME_FAILURE;
     };
-    let time = with_runtime(|runtime| {
+    let period_ns = paced.period_ns.clamp(1, 1_000_000_000);
+    let Ok(Some((time, exit_requested))) = with_runtime(|runtime| {
         let now = runtime.qpc_to_time(qpc_now());
-        now + paced.latency_ns.max(0)
-    })
-    .unwrap_or(0);
+        let session = runtime.session.as_mut().filter(|session| session.running)?;
+        let exit_requested = session.exit_requested;
+        session.frame_period = Duration::from_nanos(period_ns as u64);
+        let mut views = paced.views;
+        if !eyes_separated(views.eyes) {
+            let last = runtime.tracking_at(xr::Time::from_nanos(0));
+            views.eyes = last.eyes;
+            views.fov = last.fov;
+        }
+        let time = now.saturating_add(paced.latency_ns.max(0));
+        let time = runtime
+            .tracking
+            .back()
+            .map_or(time, |(last, _)| time.max(last.saturating_add(1)));
+        if runtime.tracking.len() == 4 {
+            runtime.tracking.pop_front();
+        }
+        runtime.tracking.push_back((time, views));
+        Some((time, exit_requested))
+    }) else {
+        return xr::Result::ERROR_SESSION_NOT_RUNNING;
+    };
     let frame_state = unsafe { &mut *state };
     frame_state.ty = xr::StructureType::FRAME_STATE;
     frame_state.predicted_display_time = xr::Time::from_nanos(time);
-    frame_state.predicted_display_period = xr::Duration::from_nanos(paced.period_ns.max(1));
-    frame_state.should_render = if paced.should_render {
+    frame_state.predicted_display_period = xr::Duration::from_nanos(period_ns);
+    frame_state.should_render = if paced.should_render && !exit_requested {
         xr::TRUE
     } else {
         xr::FALSE
@@ -1564,14 +1746,12 @@ unsafe extern "system" fn xr_end_frame(
     } else {
         left
     };
-    if let Ok(Some(device)) = with_runtime(|runtime| {
-        runtime
-            .session
-            .as_ref()
-            .map(|session| session.device.share())
-    }) {
-        device.flush();
-    }
+    let link = match with_runtime(|runtime| Arc::clone(&runtime.link)) {
+        Ok(link) => link,
+        Err(error) => return error,
+    };
+    // Keep submissions ordered with image deregistration on the same pipe.
+    let mut link = link.lock().unwrap_or_else(|error| error.into_inner());
     let submit = with_runtime(|runtime| {
         if info.layer_count > 1 && !runtime.logged_extra_layers {
             runtime.logged_extra_layers = true;
@@ -1586,14 +1766,8 @@ unsafe extern "system" fn xr_end_frame(
         let right_chain = runtime
             .swapchains
             .get(&right.sub_image.swapchain.into_raw())?;
-        let left_index = left_chain
-            .last_released
-            .or_else(|| left_chain.acquired.back().copied())
-            .unwrap_or(0);
-        let right_index = right_chain
-            .last_released
-            .or_else(|| right_chain.acquired.back().copied())
-            .unwrap_or(0);
+        let left_index = left_chain.last_released?;
+        let right_index = right_chain.last_released?;
         let left_image = left_chain.images.get(left_index as usize)?;
         let right_image = right_chain.images.get(right_index as usize)?;
         {
@@ -1616,24 +1790,13 @@ unsafe extern "system" fn xr_end_frame(
                 ));
             }
         }
+        let tracking = runtime.tracking_at(info.display_time);
         Some(Submit {
-            time_ns: runtime.head_stamp,
-            left_handle: left_image.remote_handle(),
-            right_handle: right_image.remote_handle(),
+            time_ns: i64::try_from(tracking.stamp_ns).unwrap_or(i64::MAX),
+            left_handle: left_image.shared_handle()?,
+            right_handle: right_image.shared_handle()?,
             left_slice: left.sub_image.image_array_index,
             right_slice: right.sub_image.image_array_index,
-            left_fov: [
-                left.fov.angle_left,
-                left.fov.angle_right,
-                left.fov.angle_up,
-                left.fov.angle_down,
-            ],
-            right_fov: [
-                right.fov.angle_left,
-                right.fov.angle_right,
-                right.fov.angle_up,
-                right.fov.angle_down,
-            ],
             left_bounds: uv_bounds(
                 left.sub_image.image_rect,
                 left_chain.width,
@@ -1644,23 +1807,22 @@ unsafe extern "system" fn xr_end_frame(
                 right_chain.width,
                 right_chain.height,
             ),
-            pose: runtime.head,
+            pose: tracking.head,
         })
     });
     let Ok(Some(submit)) = submit else {
         return xr::Result::ERROR_LAYER_INVALID;
     };
-    match call_pipe(|link| link.submit(&submit)) {
-        Ok(Ok(true)) => xr::Result::SUCCESS,
-        Ok(Ok(false)) => {
+    match link.submit(&submit) {
+        Ok(true) => xr::Result::SUCCESS,
+        Ok(false) => {
             eprintln!("BALVR OpenXR: compositor dropped a frame");
             xr::Result::SUCCESS
         }
-        Ok(Err(error)) => {
+        Err(error) => {
             eprintln!("BALVR OpenXR: submit failed: {error}");
             xr::Result::ERROR_RUNTIME_FAILURE
         }
-        Err(error) => error,
     }
 }
 
@@ -1784,11 +1946,24 @@ unsafe extern "system" fn xr_suggest_interaction_profile_bindings(
             let suggested = unsafe { &*info.suggested_bindings.add(index) };
             let path_id = suggested.binding.into_raw();
             let path = runtime.paths.get(&path_id).cloned().unwrap_or_default();
+            let hash = balvr_common::hash_string;
+            let scalar = [
+                hash(&path),
+                hash(&format!("{path}/value")),
+                hash(&format!("{path}/click")),
+            ];
+            let base = path
+                .strip_suffix("/x")
+                .or_else(|| path.strip_suffix("/y"))
+                .unwrap_or(&path);
+            let vector = [hash(&format!("{base}/x")), hash(&format!("{base}/y"))];
             runtime.bindings.push(Binding {
                 profile,
                 action: suggested.action.into_raw(),
                 path_id,
                 path,
+                scalar,
+                vector,
             });
         }
         xr::Result::SUCCESS
@@ -1880,10 +2055,10 @@ unsafe extern "system" fn xr_get_action_state_boolean(
         return xr::Result::ERROR_VALIDATION_FAILURE;
     };
     let (pressed, changed, time, active) = with_runtime(|runtime| {
-        let Some(path) = runtime.binding_path(action, subaction) else {
+        let Some(binding) = runtime.binding(action, subaction) else {
             return (false, false, xr::Time::from_nanos(0), false);
         };
-        let pressed = runtime.scalar(&path) > 0.5;
+        let pressed = runtime.scalar(binding) > 0.5;
         let (changed, time) = runtime.note_input(action, subaction, f32::from(pressed), 0.0);
         (pressed, changed, time, true)
     })
@@ -1909,10 +2084,10 @@ unsafe extern "system" fn xr_get_action_state_float(
         return xr::Result::ERROR_VALIDATION_FAILURE;
     };
     let (value, changed, time, active) = with_runtime(|runtime| {
-        let Some(path) = runtime.binding_path(action, subaction) else {
+        let Some(binding) = runtime.binding(action, subaction) else {
             return (0.0, false, xr::Time::from_nanos(0), false);
         };
-        let value = runtime.scalar(&path);
+        let value = runtime.scalar(binding);
         let (changed, time) = runtime.note_input(action, subaction, value, 0.0);
         (value, changed, time, true)
     })
@@ -1938,10 +2113,10 @@ unsafe extern "system" fn xr_get_action_state_vector2f(
         return xr::Result::ERROR_VALIDATION_FAILURE;
     };
     let (x, y, changed, time, active) = with_runtime(|runtime| {
-        let Some(path) = runtime.binding_path(action, subaction) else {
+        let Some(binding) = runtime.binding(action, subaction) else {
             return (0.0, 0.0, false, xr::Time::from_nanos(0), false);
         };
-        let (x, y) = runtime.vector(&path);
+        let (x, y) = runtime.vector(binding);
         let (changed, time) = runtime.note_input(action, subaction, x, y);
         (x, y, changed, time, true)
     })
@@ -1967,7 +2142,7 @@ unsafe extern "system" fn xr_get_action_state_pose(
         return xr::Result::ERROR_VALIDATION_FAILURE;
     };
     let active =
-        with_runtime(|runtime| runtime.binding_path(action, subaction).is_some()).unwrap_or(false);
+        with_runtime(|runtime| runtime.binding(action, subaction).is_some()).unwrap_or(false);
     let state = unsafe { &mut *state };
     state.ty = xr::StructureType::ACTION_STATE_POSE;
     state.is_active = if active { xr::TRUE } else { xr::FALSE };
@@ -2075,15 +2250,7 @@ unsafe extern "system" fn xr_get_d3d11_graphics_requirements_khr(
     if instance.into_raw() != INSTANCE_ID || system_id.into_raw() != 1 || requirements.is_null() {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
-    let luid = with_runtime(|runtime| {
-        runtime
-            .link
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .ack
-            .adapter_luid
-    })
-    .unwrap_or(0);
+    let luid = with_runtime(|runtime| runtime.adapter_luid).unwrap_or(0);
     let requirements = unsafe { &mut *requirements };
     requirements.ty = xr::StructureType::GRAPHICS_REQUIREMENTS_D3D11_KHR;
     requirements.adapter_luid = luid_from_u64(luid);

@@ -4,6 +4,13 @@
 
 class Hmd;
 
+void SetViveTrackerProperties(
+    vr::PropertyContainerHandle_t container,
+    const char* trackingSystem,
+    const char* serialNumber,
+    const char* deviceType
+);
+
 class ViveTrackerProxy final : public vr::ITrackedDeviceServerDriver {
     vr::TrackedDeviceIndex_t m_unObjectId;
     Hmd* m_HMDOwner;

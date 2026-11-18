@@ -137,10 +137,10 @@ private:
         bool startup
     );
     amf::AMFContextPtr m_amfContext;
-    AMFPipelinePtr m_pipeline;
+    AMFPipelinePtr m_pipeline = nullptr;
     std::vector<amf::AMFComponentPtr> m_amfComponents;
 
-    std::ofstream fpOut;
+    bool m_factoryInitialized = false;
 
     std::shared_ptr<CD3DRender> m_d3dRender;
 

@@ -16,7 +16,8 @@ pub const SESSION: u32 = 4;
 pub const CONFIG_NALS: u32 = 5;
 pub const ENCODER_PARAMS: u32 = 6;
 
-const MAX_PAYLOAD: usize = 8 * 1024 * 1024;
+pub const MAX_PAYLOAD: usize = 8 * 1024 * 1024;
+const HEADER_LEN: usize = 8;
 
 #[derive(Clone)]
 pub struct SessionSnapshot {
@@ -64,24 +65,82 @@ pub struct VideoFrame<'a> {
     pub nal: &'a [u8],
 }
 
-pub fn write_packet(writer: &mut impl Write, tag: u32, payload: &[u8]) -> io::Result<()> {
-    writer.write_all(&tag.to_le_bytes())?;
-    writer.write_all(&(payload.len() as u32).to_le_bytes())?;
-    writer.write_all(payload)?;
-    Ok(())
+fn write_parts(
+    writer: &mut impl Write,
+    tag: u32,
+    prefix: &[u8],
+    payload: &[u8],
+    max_payload: usize,
+) -> io::Result<()> {
+    let len = prefix.len().saturating_add(payload.len());
+    let len_u32 = u32::try_from(len)
+        .ok()
+        .filter(|_| len <= max_payload)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "packet payload exceeds the wire limit",
+            )
+        })?;
+    let mut header = [0u8; 256];
+    header[..4].copy_from_slice(&tag.to_le_bytes());
+    header[4..HEADER_LEN].copy_from_slice(&len_u32.to_le_bytes());
+    let prefix_end = HEADER_LEN + prefix.len();
+    header[HEADER_LEN..prefix_end].copy_from_slice(prefix);
+    // One pipe write for small control messages. Large NALs go straight to the pipe instead
+    // of being copied into a packet buffer.
+    if let Some(end) = prefix_end
+        .checked_add(payload.len())
+        .filter(|end| *end <= header.len())
+    {
+        header[prefix_end..end].copy_from_slice(payload);
+        writer.write_all(&header[..end])
+    } else {
+        writer.write_all(&header[..prefix_end])?;
+        writer.write_all(payload)
+    }
 }
 
-pub fn read_packet(reader: &mut impl Read) -> io::Result<(u32, Vec<u8>)> {
-    let mut header = [0u8; 8];
+pub fn write_config_nals(writer: &mut impl Write, codec: u8, nal: &[u8]) -> io::Result<()> {
+    write_parts(writer, CONFIG_NALS, &[codec], nal, MAX_PAYLOAD)
+}
+
+pub fn write_framed(
+    writer: &mut impl Write,
+    tag: u32,
+    payload: &[u8],
+    max_payload: usize,
+) -> io::Result<()> {
+    write_parts(writer, tag, &[], payload, max_payload)
+}
+
+/// Reads one packet into `payload`, reusing its allocation, and returns the tag.
+pub fn read_framed(
+    reader: &mut impl Read,
+    payload: &mut Vec<u8>,
+    max_payload: usize,
+) -> io::Result<u32> {
+    let mut header = [0u8; HEADER_LEN];
     reader.read_exact(&mut header)?;
-    let tag = u32::from_le_bytes(header[0..4].try_into().unwrap());
-    let len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
-    if len > MAX_PAYLOAD {
-        return Err(io::Error::other("openxr session packet too large"));
+    let tag = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+    let len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
+    if len > max_payload {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("packet payload of {len} bytes exceeds {max_payload}"),
+        ));
     }
-    let mut payload = vec![0u8; len];
-    reader.read_exact(&mut payload)?;
-    Ok((tag, payload))
+    payload.clear();
+    payload.reserve(len);
+    // Reads into spare capacity, so the buffer is not zero-filled first.
+    if reader.by_ref().take(len as u64).read_to_end(payload)? != len {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(tag)
+}
+
+pub fn write_packet(writer: &mut impl Write, tag: u32, payload: &[u8]) -> io::Result<()> {
+    write_framed(writer, tag, payload, MAX_PAYLOAD)
 }
 
 pub fn encode_snapshot(snapshot: &SessionSnapshot) -> Vec<u8> {
@@ -183,19 +242,33 @@ pub fn decode_snapshot(bytes: &[u8]) -> io::Result<SessionSnapshot> {
     })
 }
 
-pub fn encode_video(frame: VideoFrame<'_>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(64 + frame.nal.len());
-    push_u64(&mut out, frame.timestamp_ns);
-    out.push(u8::from(frame.is_idr));
-    out.push(u8::from(frame.is_frame_complete));
-    out.push(frame.eye_index);
-    for view in &frame.views {
-        push_pose(&mut out, view.pose);
-        push_fov(&mut out, view.fov);
+pub fn write_video(writer: &mut impl Write, frame: VideoFrame<'_>) -> io::Result<()> {
+    // Timestamp, 3 flags, two 11-float views, and a flag plus up to 4 gaze floats.
+    const METADATA_LEN: usize = 8 + 3 + 2 * 11 * 4 + 1 + 4 * 4;
+    let mut metadata = [0u8; METADATA_LEN];
+    let mut out = &mut metadata[..];
+    out.write_all(&frame.timestamp_ns.to_le_bytes())?;
+    out.write_all(&[
+        frame.is_idr as u8,
+        frame.is_frame_complete as u8,
+        frame.eye_index,
+    ])?;
+    for view in frame.views {
+        for value in pose_values(view.pose)
+            .into_iter()
+            .chain(fov_values(view.fov))
+        {
+            out.write_all(&value.to_le_bytes())?;
+        }
     }
-    push_centers(&mut out, frame.centers);
-    out.extend_from_slice(frame.nal);
-    out
+    out.write_all(&[frame.centers.is_some() as u8])?;
+    if let Some(centers) = frame.centers {
+        for value in centers.into_iter().flatten() {
+            out.write_all(&value.to_le_bytes())?;
+        }
+    }
+    let used = METADATA_LEN - out.len();
+    write_parts(writer, VIDEO, &metadata[..used], frame.nal, MAX_PAYLOAD)
 }
 
 pub fn decode_video(bytes: &[u8]) -> io::Result<VideoFrame<'_>> {
@@ -285,19 +358,31 @@ fn push_f32(out: &mut Vec<u8>, value: f32) {
     out.extend_from_slice(&value.to_le_bytes());
 }
 fn push_pose(out: &mut Vec<u8>, pose: Pose) {
-    push_f32(out, pose.position.x);
-    push_f32(out, pose.position.y);
-    push_f32(out, pose.position.z);
-    push_f32(out, pose.orientation.x);
-    push_f32(out, pose.orientation.y);
-    push_f32(out, pose.orientation.z);
-    push_f32(out, pose.orientation.w);
+    for value in pose_values(pose) {
+        push_f32(out, value);
+    }
 }
+
+fn pose_values(pose: Pose) -> [f32; 7] {
+    [
+        pose.position.x,
+        pose.position.y,
+        pose.position.z,
+        pose.orientation.x,
+        pose.orientation.y,
+        pose.orientation.z,
+        pose.orientation.w,
+    ]
+}
+
 fn push_fov(out: &mut Vec<u8>, fov: Fov) {
-    push_f32(out, fov.left);
-    push_f32(out, fov.right);
-    push_f32(out, fov.up);
-    push_f32(out, fov.down);
+    for value in fov_values(fov) {
+        push_f32(out, value);
+    }
+}
+
+fn fov_values(fov: Fov) -> [f32; 4] {
+    [fov.left, fov.right, fov.up, fov.down]
 }
 
 fn take_u8(bytes: &mut &[u8]) -> io::Result<u8> {
@@ -349,4 +434,55 @@ fn take_fov(bytes: &mut &[u8]) -> io::Result<Fov> {
         up: take_f32(bytes)?,
         down: take_f32(bytes)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_oversized_payload_before_writing() {
+        let mut wire = Vec::new();
+        let error = write_framed(&mut wire, VIDEO, &[0; 5], 4).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(wire.is_empty());
+    }
+
+    #[test]
+    fn streams_a_video_packet_and_reuses_the_read_buffer() {
+        let mut wire = Vec::new();
+        let nal = [0x37; 512];
+        let frame = VideoFrame {
+            timestamp_ns: 123,
+            is_idr: true,
+            is_frame_complete: true,
+            eye_index: 1,
+            views: [ViewParams::DUMMY; 2],
+            centers: Some([[0.25, 0.75], [0.5, 1.0]]),
+            nal: &nal,
+        };
+        write_video(&mut wire, frame).unwrap();
+        write_packet(&mut wire, SNAPSHOT, &[]).unwrap();
+        let mut reader = wire.as_slice();
+        let mut buffer = Vec::with_capacity(1024);
+        let expected_ptr = buffer.as_ptr();
+        assert_eq!(
+            read_framed(&mut reader, &mut buffer, MAX_PAYLOAD).unwrap(),
+            VIDEO
+        );
+        let decoded = decode_video(&buffer).unwrap();
+        assert_eq!(decoded.timestamp_ns, frame.timestamp_ns);
+        assert_eq!(decoded.is_idr, frame.is_idr);
+        assert_eq!(decoded.is_frame_complete, frame.is_frame_complete);
+        assert_eq!(decoded.eye_index, frame.eye_index);
+        assert_eq!(decoded.centers, frame.centers);
+        assert_eq!(decoded.nal, frame.nal);
+        assert_eq!(buffer.as_ptr(), expected_ptr);
+        assert_eq!(
+            read_framed(&mut reader, &mut buffer, MAX_PAYLOAD).unwrap(),
+            SNAPSHOT
+        );
+        assert!(buffer.is_empty());
+        assert_eq!(buffer.as_ptr(), expected_ptr);
+    }
 }

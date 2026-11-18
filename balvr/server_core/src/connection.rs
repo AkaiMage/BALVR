@@ -11,11 +11,11 @@ use crate::{
 use balvr_adb::{WiredConnection, WiredConnectionStatus};
 use balvr_common::{
     AnyhowToCon, BUTTON_INFO, BalvrFoveatedEncodingParams, CONTROLLER_PROFILE_INFO, ConResult,
-    ConnectionError, ConnectionState, LifecycleState, QUEST_CONTROLLER_PROFILE_PATH, con_bail,
-    dbg_connection, debug, error,
+    ConnectionError, ConnectionState, LifecycleState, OneShotNotifier,
+    QUEST_CONTROLLER_PROFILE_PATH, con_bail, dbg_connection, debug, error,
     glam::{UVec2, Vec2},
     info,
-    parking_lot::{Condvar, Mutex, RwLock},
+    parking_lot::{Mutex, RwLock},
     settings_schema::Switch,
     warn,
 };
@@ -1577,7 +1577,7 @@ fn try_connect(
 
     dbg_connection!("try_connect: Pushing new client connection thread");
 
-    ctx.connection_threads.lock().push(thread::spawn({
+    let connection_thread = thread::spawn({
         let ctx = Arc::clone(&ctx);
         move || {
             if let Err(e) = connection_pipeline(
@@ -1591,20 +1591,24 @@ fn try_connect(
                 error!("Handshake error for {client_hostname}: {e}");
             }
 
-            let mut clients_to_be_removed = ctx.clients_to_be_removed.lock();
-
-            let action = if clients_to_be_removed.contains(&client_hostname) {
-                clients_to_be_removed.remove(&client_hostname);
-
-                ClientConnectionsAction::RemoveEntry
-            } else {
-                ClientConnectionsAction::SetConnectionState(ConnectionState::Disconnected)
+            let action = {
+                let mut clients_to_be_removed = ctx.clients_to_be_removed.lock();
+                if clients_to_be_removed.remove(&client_hostname) {
+                    ClientConnectionsAction::RemoveEntry
+                } else {
+                    ClientConnectionsAction::SetConnectionState(ConnectionState::Disconnected)
+                }
             };
             SESSION_MANAGER
                 .write()
                 .update_client_connections(client_hostname, action);
         }
-    }));
+    });
+
+    let mut connection_threads = ctx.connection_threads.lock();
+    // Drop the handles of finished connections so they don't pile up across reconnects.
+    connection_threads.retain(|thread| !thread.is_finished());
+    connection_threads.push(connection_thread);
 
     Ok(())
 }
@@ -1795,7 +1799,7 @@ fn connection_pipeline(
 
     dbg_connection!("connection_pipeline: Handshake successful, spawning threads");
 
-    let disconnect_notif = Arc::new(Condvar::new());
+    let disconnect_notif = Arc::new(OneShotNotifier::new());
 
     let (steamvr_pipeline_frames, bitrate_history_size, decoder_max_bps, foveal_inset) =
         match &negotiated {
@@ -1869,7 +1873,7 @@ fn connection_pipeline(
         let haptics_sender = socket.request_priority_stream(HAPTICS);
         let (video_channel_sender, video_channel_receiver) =
             std::sync::mpsc::sync_channel(app.connection.max_queued_server_video_frames);
-        *ctx.video_channel_sender.lock() = Some(video_channel_sender);
+        *ctx.video_channel_sender.lock() = Some(crate::VideoChannel::new(video_channel_sender));
         *ctx.haptics_sender.lock() = Some(haptics_sender);
 
         let ctx = Arc::clone(&ctx);
@@ -2111,11 +2115,16 @@ fn connection_pipeline(
                     return;
                 };
 
-                if let Some(stats) = &mut *ctx.statistics_manager.write() {
+                // The statistics lock is taken after the session elsewhere, so release it before
+                // reading the session.
+                let report = ctx.statistics_manager.write().as_mut().map(|stats| {
                     let timestamp = client_stats.target_timestamp;
                     let decoder_latency = client_stats.video_decode;
                     let (network_latency, game_latency) = stats.report_statistics(client_stats);
+                    (timestamp, decoder_latency, network_latency, game_latency)
+                });
 
+                if let Some((timestamp, decoder_latency, network_latency, game_latency)) = report {
                     ctx.events_sender
                         .send(ServerCoreEvent::GameRenderLatencyFeedback(game_latency))
                         .ok();
@@ -2210,7 +2219,7 @@ fn connection_pipeline(
                 if let Err(e) = control_sender.lock().send(&ServerControlPacket::KeepAlive) {
                     info!("Client disconnected. Cause: {e:?}");
 
-                    disconnect_notif.notify_one();
+                    disconnect_notif.notify();
 
                     return;
                 }
@@ -2496,7 +2505,7 @@ fn connection_pipeline(
                 disconnection_deadline = Instant::now() + KEEPALIVE_TIMEOUT;
             }
 
-            disconnect_notif.notify_one()
+            disconnect_notif.notify()
         }
     });
 
@@ -2511,7 +2520,7 @@ fn connection_pipeline(
                     Err(e) => {
                         info!("Client disconnected. Cause: {e}");
 
-                        disconnect_notif.notify_one();
+                        disconnect_notif.notify();
 
                         return;
                     }
@@ -2534,7 +2543,7 @@ fn connection_pipeline(
                 thread::sleep(STREAMING_RECV_TIMEOUT);
             }
 
-            disconnect_notif.notify_one()
+            disconnect_notif.notify()
         }
     });
 
@@ -2553,7 +2562,7 @@ fn connection_pipeline(
     }
     if !desktop_session && app.extra.capture.startup_video_recording {
         info!("Creating recording file");
-        crate::create_recording_file(&ctx, session_manager_lock.settings());
+        crate::create_recording_file(&ctx, session_manager_lock.settings().video.preferred_codec);
     }
 
     session_manager_lock.update_client_connections(

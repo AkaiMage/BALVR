@@ -18,12 +18,15 @@ TrackedDevice::TrackedDevice(uint64_t device_id, vr::ETrackedDeviceClass device_
 }
 
 std::string TrackedDevice::get_serial_number() {
-    auto size = GetSerialNumber(this->device_id, nullptr);
+    auto size = GetSerialNumber(this->device_id, nullptr, 0);
+    if (size == 0) {
+        return std::string();
+    }
 
     auto buffer = std::vector<char>(size);
-    GetSerialNumber(this->device_id, &buffer[0]);
+    GetSerialNumber(this->device_id, buffer.data(), buffer.size());
 
-    return std::string(&buffer[0]);
+    return std::string(buffer.data());
 }
 
 void TrackedDevice::set_prop(FfiOpenvrProperty prop) {

@@ -9,7 +9,7 @@ pub use openvrpaths::*;
 use balvr_common::{
     ConnectionState,
     anyhow::{Result, bail},
-    error, info,
+    error,
 };
 use balvr_events::EventType;
 use balvr_packets::{ClientConnectionsAction, PathSegment, PathValuePair};
@@ -19,12 +19,27 @@ use std::{
     collections::{HashMap, hash_map::Entry},
     fmt::{self, Debug},
     fs,
+    io::Write,
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
 };
 
+// Writes to a temporary file in the same directory and renames it over `path`, so a concurrent
+// reader (dashboard or streamer) never sees a truncated session.json.
 fn save_session(session: &SessionConfig, path: &Path) -> Result<()> {
-    fs::write(path, json::to_string_pretty(session)?)?;
+    let dir = path.parent().filter(|path| !path.as_os_str().is_empty());
+    let mut file = tempfile::NamedTempFile::new_in(dir.unwrap_or_else(|| Path::new(".")))?;
+    file.write_all(&json::to_vec_pretty(session)?)?;
+    for attempt in 0..4 {
+        match file.persist(path) {
+            Ok(_) => return Ok(()),
+            Err(err) if attempt < 3 => {
+                file = err.file;
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(err) => return Err(err.error.into()),
+        }
+    }
 
     Ok(())
 }
@@ -61,8 +76,10 @@ impl DerefMut for SessionLock<'_> {
 
 impl Drop for SessionLock<'_> {
     fn drop(&mut self) {
-        if let Some(session_path) = self.session_path {
-            save_session(self.session_desc, session_path).ok();
+        if let Some(session_path) = self.session_path
+            && let Err(e) = save_session(self.session_desc, session_path)
+        {
+            error!("Failed to save session.json: {e}");
         }
 
         (*self.settings, *self.desktop_settings) = link_settings(self.session_desc, self.link);
@@ -89,9 +106,13 @@ impl ServerSessionManager {
         let session_config = if let Some(session_path) = &session_path {
             let config_dir = session_path.parent().unwrap();
             fs::create_dir_all(config_dir).ok();
-            let mut session_config = Self::load_session(session_path, config_dir);
-            if session_config.turn_on_body_tracking_once() {
-                save_session(&session_config, session_path).ok();
+            let (mut session_config, loaded, migrated) = Self::load_session(session_path, true);
+            // Never persist a default session that came from a missing or invalid file.
+            if loaded
+                && (session_config.turn_on_body_tracking_once() || migrated)
+                && let Err(error) = save_session(&session_config, session_path)
+            {
+                error!("Failed to save migrated session.json: {error}");
             }
 
             session_config
@@ -99,6 +120,19 @@ impl ServerSessionManager {
             SessionConfig::default()
         };
 
+        Self::from_config(session_config, session_path)
+    }
+
+    /// Loads settings without writing migrations, backups or defaults to disk.
+    pub fn read_only(path: &Path) -> Self {
+        let (mut session_config, loaded, _) = Self::load_session(path, false);
+        if loaded {
+            session_config.turn_on_body_tracking_once();
+        }
+        Self::from_config(session_config, None)
+    }
+
+    fn from_config(session_config: SessionConfig, session_path: Option<PathBuf>) -> Self {
         let link = StreamLink::Usb;
         let (settings, desktop_settings) = link_settings(&session_config, link);
         Self {
@@ -110,53 +144,53 @@ impl ServerSessionManager {
         }
     }
 
-    fn load_session(session_path: &Path, config_dir: &Path) -> SessionConfig {
-        let session_string = fs::read_to_string(session_path).unwrap_or_default();
+    /// Returns the session, whether it loaded successfully, and whether its schema changed.
+    fn load_session(session_path: &Path, backup: bool) -> (SessionConfig, bool, bool) {
+        let config_dir = session_path.parent().unwrap_or_else(|| Path::new("."));
+        let session_string = match fs::read_to_string(session_path) {
+            Ok(string) => string,
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    error!("Failed to read session.json: {e}");
+                }
+                return (SessionConfig::default(), false, false);
+            }
+        };
 
-        if session_string.is_empty() {
-            return SessionConfig::default();
+        if session_string.trim().is_empty() {
+            return (SessionConfig::default(), false, false);
         }
 
-        let session_json = json::from_str::<json::Value>(&session_string)
-            .unwrap_or_else(|e| {
-                error!(
-                    "{} {} {}\n{}",
-                    "Failed to load session.json.",
-                    "Its contents will be reset and the original file content stored as session_invalid.json.",
-                    "See error message below for details:",
-                    e
+        let session_json = match json::from_str::<json::Value>(&session_string) {
+            Ok(value) if value.is_object() => value,
+            result => {
+                let reason = result.err().map_or_else(
+                    || "expected a JSON object".to_owned(),
+                    |error| error.to_string(),
                 );
-                json::Value::Null
-            });
-
-        if session_json.is_null() {
-            fs::write(config_dir.join("session_invalid.json"), &session_string).ok();
-            return SessionConfig::default();
-        }
+                error!("Failed to load session.json: {reason}");
+                if backup {
+                    fs::write(config_dir.join("session_invalid.json"), &session_string).ok();
+                }
+                return (SessionConfig::default(), false, false);
+            }
+        };
 
         if let Ok(session) = json::from_value::<SessionConfig>(session_json.clone()) {
-            return session;
+            return (session, true, false);
         }
 
-        fs::write(config_dir.join("session_old.json"), &session_string).ok();
+        if backup {
+            fs::write(config_dir.join("session_old.json"), &session_string).ok();
+        }
         let mut session_desc = SessionConfig::default();
         match session_desc.merge_from_json(&session_json) {
-            Ok(_) => info!(
-                "{} {}",
-                "Session extrapolated successfully.",
-                "Old session.json is stored as session_old.json"
-            ),
-            Err(e) => error!(
-                "{} {} {}",
-                "Error while extrapolating session.",
-                "Old session.json is stored as session_old.json.",
-                e
-            ),
+            Ok(()) => (session_desc, true, true),
+            Err(error) => {
+                error!("Failed to migrate session.json: {error}");
+                (session_desc, false, false)
+            }
         }
-        // not essential, but useful to avoid duplicated errors
-        save_session(&session_desc, session_path).ok();
-
-        session_desc
     }
 
     // prefer settings()
@@ -221,12 +255,13 @@ impl ServerSessionManager {
         }
 
         // session_json has been updated
-        self.session_config = serde_json::from_value(session_json)?;
-        (self.settings, self.desktop_settings) = link_settings(&self.session_config, self.link);
-
+        let updated_config: SessionConfig = serde_json::from_value(session_json)?;
         if let Some(session_path) = &self.session_path {
-            save_session(&self.session_config, session_path)?;
+            save_session(&updated_config, session_path)?;
         }
+
+        self.session_config = updated_config;
+        (self.settings, self.desktop_settings) = link_settings(&self.session_config, self.link);
 
         balvr_events::send_event(EventType::Session(Box::new(self.session_config.clone())));
 
@@ -358,5 +393,57 @@ impl ServerSessionManager {
 impl Debug for ServerSessionManager {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:?}", self.session_path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bad_session_is_not_overwritten_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        for contents in ["", "{\"session_settings\":", "{}"] {
+            fs::write(&path, contents).unwrap();
+            ServerSessionManager::new(Some(path.clone()));
+            assert_eq!(fs::read_to_string(&path).unwrap(), contents);
+        }
+    }
+
+    #[test]
+    fn only_writable_loader_persists_body_tracking_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        save_session(&SessionConfig::default(), &path).unwrap();
+        let original = fs::read(&path).unwrap();
+
+        assert!(
+            ServerSessionManager::read_only(&path)
+                .session()
+                .body_tracking_turned_on
+        );
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        ServerSessionManager::new(Some(path.clone()));
+        let saved: SessionConfig = json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(saved.body_tracking_turned_on);
+    }
+
+    #[test]
+    fn failed_save_does_not_mutate_in_memory_session_values() {
+        let dir = tempfile::tempdir().unwrap();
+        // Point session_path inside a non-existent subdirectory so save_session fails.
+        let unwritable = dir.path().join("missing_dir").join("session.json");
+        let mut manager =
+            ServerSessionManager::from_config(SessionConfig::default(), Some(unwritable));
+        let original_fps = manager.settings().video.preferred_fps;
+
+        let err = manager.set_session_values(vec![PathValuePair {
+            path: balvr_packets::parse_path("session_settings.video.preferred_fps").unwrap(),
+            value: json::json!(original_fps + 18.0),
+        }]);
+        assert!(err.is_err());
+        assert_eq!(manager.settings().video.preferred_fps, original_fps);
     }
 }

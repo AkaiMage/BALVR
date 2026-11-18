@@ -19,13 +19,15 @@ void RenderPipeline::Initialize(
     bool overrideAlpha
 ) {
     mInputTextureViews.clear();
+    mInputTextureViewPtrs.clear();
     for (auto tex : inputTextures) {
-        ID3D11ShaderResourceView* resourceView;
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> resourceView;
         OK_OR_THROW(
             mDevice->CreateShaderResourceView(tex, nullptr, &resourceView),
             "Failed to create input texture resosurce view."
         );
-        mInputTextureViews.push_back(resourceView);
+        mInputTextureViewPtrs.push_back(resourceView.Get());
+        mInputTextureViews.push_back(std::move(resourceView));
     }
 
     OK_OR_THROW(
@@ -85,7 +87,7 @@ void RenderPipeline::Initialize(
     Initialize(
         inputTextures,
         quadVertexShader,
-        pixelShader,
+        pixelShader.Get(),
         renderTarget,
         shaderBuffer,
         enableAlphaBlend,
@@ -105,11 +107,9 @@ void RenderPipeline::Render(ID3D11DeviceContext* otherContext) {
         context->PSSetConstantBuffers(0, 1, mShaderBuffer.GetAddressOf());
     }
 
-    std::vector<ID3D11ShaderResourceView*> inputTextureViewPtrs;
-    for (auto texView : mInputTextureViews) {
-        inputTextureViewPtrs.push_back(texView.Get());
-    }
-    context->PSSetShaderResources(0, (UINT)mInputTextureViews.size(), &inputTextureViewPtrs[0]);
+    context->PSSetShaderResources(
+        0, (UINT)mInputTextureViewPtrs.size(), mInputTextureViewPtrs.data()
+    );
 
     context->VSSetShader(mVertexShader.Get(), nullptr, 0);
     context->PSSetShader(mPixelShader.Get(), nullptr, 0);

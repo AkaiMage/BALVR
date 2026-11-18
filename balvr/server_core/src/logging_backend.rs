@@ -39,8 +39,12 @@ pub fn init_logging(session_log_path: Option<PathBuf>, crash_log_path: Option<Pa
         })
         .format(move |out, message, record| {
             let maybe_event = format!("{message}");
-            let event_type = if maybe_event.starts_with('{') && maybe_event.ends_with('}') {
-                serde_json::from_str(&maybe_event).unwrap()
+            // Text that only looks like a serialized event is logged as plain text.
+            let parsed_event = (maybe_event.starts_with('{') && maybe_event.ends_with('}'))
+                .then(|| serde_json::from_str::<EventType>(&maybe_event).ok())
+                .flatten();
+            let event_type = if let Some(event_type) = parsed_event {
+                event_type
             } else if record.level() == LevelFilter::Debug
                 && balvr_common::is_enabled_debug_group(record.target(), &debug_groups_config)
             {

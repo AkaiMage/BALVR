@@ -38,9 +38,14 @@ pub fn show(new_version: NewVersion, window: &mut Window, cx: &mut App) {
                 .icon(IconName::ExternalLink)
                 .primary()
                 .on_click(move |_, window, cx| {
-                    if Command::new(path.as_path()).spawn().is_ok() {
-                        super::shutdown_steamvr(cx);
-                        window.close_dialog(cx);
+                    match Command::new(path.as_path()).spawn() {
+                        Ok(_) => {
+                            super::shutdown_steamvr(cx).detach();
+                            window.close_dialog(cx);
+                        }
+                        Err(error) => {
+                            balvr_common::error!("Could not start {}: {error}", path.display());
+                        }
                     }
                 })
         } else {

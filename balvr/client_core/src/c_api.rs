@@ -136,12 +136,12 @@ pub extern "C" fn balvr_initialize_logging() {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn balvr_path_string_to_id(path: *const c_char) -> u64 {
-    balvr_common::hash_string(unsafe { CStr::from_ptr(path) }.to_str().unwrap())
+    balvr_common::hash_string(&unsafe { CStr::from_ptr(path) }.to_string_lossy())
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn balvr_log(level: BalvrLogLevel, message: *const c_char) {
-    let message = unsafe { CStr::from_ptr(message) }.to_str().unwrap();
+    let message = unsafe { CStr::from_ptr(message) }.to_string_lossy();
     match level {
         BalvrLogLevel::Error => error!("[BALVR NATIVE] {message}"),
         BalvrLogLevel::Warn => warn!("[BALVR NATIVE] {message}"),
@@ -153,23 +153,24 @@ pub extern "C" fn balvr_log(level: BalvrLogLevel, message: *const c_char) {
 #[unsafe(no_mangle)]
 #[cfg_attr(not(debug_assertions), expect(unused_variables))]
 pub extern "C" fn balvr_dbg_client_impl(message: *const c_char) {
-    balvr_common::dbg_client_impl!("{}", unsafe { CStr::from_ptr(message) }.to_str().unwrap())
+    balvr_common::dbg_client_impl!("{}", unsafe { CStr::from_ptr(message) }.to_string_lossy())
 }
 
 #[unsafe(no_mangle)]
 #[cfg_attr(not(debug_assertions), expect(unused_variables))]
 pub extern "C" fn balvr_dbg_decoder(message: *const c_char) {
-    balvr_common::dbg_decoder!("{}", unsafe { CStr::from_ptr(message) }.to_str().unwrap())
+    balvr_common::dbg_decoder!("{}", unsafe { CStr::from_ptr(message) }.to_string_lossy())
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn balvr_log_time(tag: *const c_char) {
-    let tag = unsafe { CStr::from_ptr(tag) }.to_str().unwrap();
+    let tag = unsafe { CStr::from_ptr(tag) }.to_string_lossy();
     error!("[BALVR NATIVE] {tag}: {:?}", Instant::now());
 }
 
 fn string_to_c_str(buffer: *mut c_char, value: &str) -> u64 {
-    let cstring = CString::new(value).unwrap();
+    // An interior NUL would make CString::new fail; never panic across FFI.
+    let cstring = CString::new(value.replace('\0', "")).unwrap_or_default();
     if !buffer.is_null() {
         unsafe {
             ptr::copy_nonoverlapping(cstring.as_ptr(), buffer, cstring.as_bytes_with_nul().len());
@@ -199,7 +200,7 @@ pub extern "C" fn balvr_protocol_id(protocol_buffer: *mut c_char) -> u64 {
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub extern "C" fn balvr_try_get_permission(permission: *const c_char) {
-    balvr_system_info::try_get_permission(unsafe { CStr::from_ptr(permission) }.to_str().unwrap());
+    balvr_system_info::try_get_permission(&unsafe { CStr::from_ptr(permission) }.to_string_lossy());
 }
 
 /// NB: for android, `context` must be thread safe.
@@ -351,7 +352,7 @@ pub extern "C" fn balvr_poll_event(out_event: *mut BalvrEvent) -> bool {
 // Returns the length of the message. message_buffer can be null.
 #[unsafe(no_mangle)]
 pub extern "C" fn balvr_hud_message(message_buffer: *mut c_char) -> u64 {
-    let cstring = CString::new(HUD_MESSAGE.lock().clone()).unwrap();
+    let cstring = CString::new(HUD_MESSAGE.lock().replace('\0', "")).unwrap_or_default();
     if !message_buffer.is_null() {
         unsafe {
             ptr::copy_nonoverlapping(
@@ -468,12 +469,16 @@ pub extern "C" fn balvr_send_tracking(
     combined_eye_gaze: *const BalvrQuat,
 ) {
     let mut raw_motions = vec![BalvrDeviceMotion::default(); device_motions_count as _];
-    unsafe {
-        ptr::copy_nonoverlapping(
-            device_motions,
-            raw_motions.as_mut_ptr(),
-            device_motions_count as usize,
-        );
+    if !device_motions.is_null() {
+        unsafe {
+            ptr::copy_nonoverlapping(
+                device_motions,
+                raw_motions.as_mut_ptr(),
+                device_motions_count as usize,
+            );
+        }
+    } else {
+        raw_motions.clear();
     }
 
     let device_motions = raw_motions
@@ -580,7 +585,7 @@ pub extern "C" fn balvr_report_frame_decoded(target_timestamp_ns: u64) {
 #[unsafe(no_mangle)]
 pub extern "C" fn balvr_report_fatal_decoder_error(message: *const c_char) {
     if let Some(context) = &*CLIENT_CORE_CONTEXT.lock() {
-        context.report_fatal_decoder_error(unsafe { CStr::from_ptr(message).to_str().unwrap() });
+        context.report_fatal_decoder_error(&unsafe { CStr::from_ptr(message) }.to_string_lossy());
     }
 }
 
@@ -705,8 +710,12 @@ pub extern "C" fn balvr_resume_opengl(
     swapchain_textures: *mut *const u32,
     swapchain_length: u32,
 ) {
+    let Some(graphics_context) = GRAPHICS_CONTEXT.with_borrow(|c| c.clone()) else {
+        error!("balvr_resume_opengl called before balvr_initialize_opengl");
+        return;
+    };
     LOBBY_RENDERER.set(Some(LobbyRenderer::new(
-        GRAPHICS_CONTEXT.with_borrow(|c| c.as_ref().unwrap().clone()),
+        graphics_context,
         UVec2::new(preferred_view_width, preferred_view_height),
         convert_swapchain_array(swapchain_textures, swapchain_length),
         "",
@@ -723,7 +732,7 @@ pub extern "C" fn balvr_pause_opengl() {
 pub extern "C" fn balvr_update_hud_message_opengl(message: *const c_char) {
     LOBBY_RENDERER.with_borrow(|renderer| {
         if let Some(renderer) = renderer {
-            renderer.update_hud_message(unsafe { CStr::from_ptr(message) }.to_str().unwrap());
+            renderer.update_hud_message(&unsafe { CStr::from_ptr(message) }.to_string_lossy());
         }
     });
 }
@@ -741,8 +750,12 @@ pub extern "C" fn balvr_start_stream_opengl(config: BalvrStreamConfig) {
         upscale_factor: config.upscale_factor,
     });
 
+    let Some(graphics_context) = GRAPHICS_CONTEXT.with_borrow(|c| c.clone()) else {
+        error!("balvr_start_stream_opengl called before balvr_initialize_opengl");
+        return;
+    };
     STREAM_RENDERER.set(Some(StreamRenderer::new(
-        GRAPHICS_CONTEXT.with_borrow(|c| c.as_ref().unwrap().clone()),
+        graphics_context,
         view_resolution,
         balvr_graphics::compute_target_view_resolution(view_resolution, &upscaling),
         swapchain_textures,
@@ -925,7 +938,7 @@ pub extern "C" fn balvr_create_decoder(config: BalvrDecoderConfig) {
             options
                 .iter()
                 .map(|option| unsafe {
-                    let key = CStr::from_ptr(option.key).to_str().unwrap();
+                    let key = CStr::from_ptr(option.key).to_string_lossy().into_owned();
                     let prop = match option.ty {
                         BalvrMediacodecPropType::Float => MediacodecProperty {
                             ty: MediacodecPropType::Float,
@@ -942,13 +955,12 @@ pub extern "C" fn balvr_create_decoder(config: BalvrDecoderConfig) {
                         BalvrMediacodecPropType::String => MediacodecProperty {
                             ty: MediacodecPropType::String,
                             value: CStr::from_ptr(option.value.string)
-                                .to_str()
-                                .unwrap()
-                                .to_owned(),
+                                .to_string_lossy()
+                                .into_owned(),
                         },
                     };
 
-                    (key.to_owned(), prop)
+                    (key, prop)
                 })
                 .collect()
         } else {

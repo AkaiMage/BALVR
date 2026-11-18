@@ -1,10 +1,14 @@
 //! D3D11 swapchain images shared with the compositor process.
 
-use std::{ffi::c_void, mem::ManuallyDrop};
+use std::{
+    ffi::c_void,
+    mem::ManuallyDrop,
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+};
 
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE},
+        Foundation::{S_OK, WAIT_TIMEOUT},
         Graphics::{
             Direct3D11::{
                 D3D11_BIND_DEPTH_STENCIL, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
@@ -17,17 +21,14 @@ use windows::{
                 IDXGIResource1,
             },
         },
-        System::Threading::{GetCurrentProcess, OpenProcess, PROCESS_DUP_HANDLE},
     },
     core::Interface,
 };
 
-use crate::ipc::SendHandle;
-
 pub struct SharedImage {
     texture: ID3D11Texture2D,
     keyed: Option<IDXGIKeyedMutex>,
-    remote_handle: u64,
+    shared: Option<OwnedHandle>,
     pub width: u32,
     pub height: u32,
 }
@@ -40,20 +41,42 @@ impl SharedImage {
         self.texture.as_raw() as *mut c_void
     }
 
-    pub fn remote_handle(&self) -> u64 {
-        self.remote_handle
+    pub fn shared_handle(&self) -> Option<u64> {
+        self.shared
+            .as_ref()
+            .map(|handle| handle.as_raw_handle() as usize as u64)
     }
 
-    pub fn acquire(&self, timeout_ms: u32) -> bool {
-        let Some(keyed) = &self.keyed else {
-            return true;
+    /// The image's keyed mutex, for waiting on after the runtime lock is dropped.
+    pub fn waiter(&self) -> ImageWait {
+        ImageWait(self.keyed.clone())
+    }
+
+    pub fn release(&self) -> windows::core::Result<()> {
+        match &self.keyed {
+            Some(keyed) => unsafe { keyed.ReleaseSync(0) },
+            None => Ok(()),
+        }
+    }
+}
+
+pub struct ImageWait(Option<IDXGIKeyedMutex>);
+
+impl ImageWait {
+    /// Both the game and compositor acquire and release key 0. An image the compositor
+    /// never reads is just as reusable as an image that was submitted.
+    pub fn acquire(&self, timeout_ms: u32) -> Result<bool, ()> {
+        let Some(keyed) = &self.0 else {
+            return Ok(true);
         };
-        unsafe { keyed.AcquireSync(0, timeout_ms).is_ok() }
-    }
-
-    pub fn release_for_compositor(&self) {
-        if let Some(keyed) = &self.keyed {
-            unsafe { keyed.ReleaseSync(1).ok() };
+        // AcquireSync reports WAIT_TIMEOUT and WAIT_ABANDONED as success HRESULTs.
+        let result = unsafe { (keyed.vtable().AcquireSync)(keyed.as_raw(), 0, timeout_ms) };
+        if result == S_OK {
+            Ok(true)
+        } else if result.0 == WAIT_TIMEOUT.0 as i32 {
+            Ok(false)
+        } else {
+            Err(())
         }
     }
 }
@@ -92,7 +115,6 @@ impl GpuDevice {
         array_size: u32,
         mip_count: u32,
         depth: bool,
-        compositor: &SendHandle,
     ) -> Result<Vec<SharedImage>, String> {
         let sample_count = sample_count.max(1);
         let array_size = array_size.max(1);
@@ -115,47 +137,49 @@ impl GpuDevice {
             Usage: D3D11_USAGE_DEFAULT,
             BindFlags: bind,
             CPUAccessFlags: 0,
-            MiscFlags: D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0 as u32
-                | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0 as u32,
+            MiscFlags: if depth {
+                0
+            } else {
+                D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0 as u32
+                    | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0 as u32
+            },
         };
 
-        let mut images = Vec::with_capacity(3);
-        for _ in 0..3 {
-            images.push(self.create_one(&desc, compositor)?);
-        }
-        Ok(images)
+        (0..3).map(|_| self.create_one(&desc, !depth)).collect()
     }
 
-    fn create_one(
-        &self,
-        desc: &D3D11_TEXTURE2D_DESC,
-        compositor: &SendHandle,
-    ) -> Result<SharedImage, String> {
+    fn create_one(&self, desc: &D3D11_TEXTURE2D_DESC, share: bool) -> Result<SharedImage, String> {
         let mut texture = None;
         unsafe { self.device.CreateTexture2D(desc, None, Some(&mut texture)) }
             .map_err(|error| format!("CreateTexture2D failed: {error}"))?;
         let texture = texture.ok_or("CreateTexture2D returned null")?;
 
-        let resource1: IDXGIResource1 = texture
-            .cast()
-            .map_err(|error| format!("IDXGIResource1: {error}"))?;
-        let local = unsafe {
-            resource1.CreateSharedHandle(
-                None,
-                DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0,
-                None,
+        let (shared, keyed) = if share {
+            let resource: IDXGIResource1 = texture
+                .cast()
+                .map_err(|error| format!("IDXGIResource1: {error}"))?;
+            let keyed: IDXGIKeyedMutex = texture
+                .cast()
+                .map_err(|error| format!("IDXGIKeyedMutex: {error}"))?;
+            let handle = unsafe {
+                resource.CreateSharedHandle(
+                    None,
+                    DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0,
+                    None,
+                )
+            }
+            .map_err(|error| format!("CreateSharedHandle failed: {error}"))?;
+            (
+                Some(unsafe { OwnedHandle::from_raw_handle(handle.0) }),
+                Some(keyed),
             )
-        }
-        .map_err(|error| format!("CreateSharedHandle failed: {error}"))?;
-
-        let remote_handle = duplicate_to_process(local, compositor)?;
-        drop(resource1);
-
-        let keyed = texture.cast::<IDXGIKeyedMutex>().ok();
+        } else {
+            (None, None)
+        };
         Ok(SharedImage {
             texture,
             keyed,
-            remote_handle,
+            shared,
             width: desc.Width,
             height: desc.Height,
         })
@@ -167,26 +191,5 @@ impl GpuDevice {
                 context.Flush();
             }
         }
-    }
-}
-
-fn duplicate_to_process(local: HANDLE, compositor: &SendHandle) -> Result<u64, String> {
-    unsafe {
-        let process = OpenProcess(PROCESS_DUP_HANDLE, false, compositor.pid)
-            .map_err(|error| format!("OpenProcess({}) failed: {error}", compositor.pid))?;
-        let mut remote = HANDLE(std::ptr::null_mut());
-        let duplicated = DuplicateHandle(
-            GetCurrentProcess(),
-            local,
-            process,
-            &mut remote,
-            0,
-            false,
-            DUPLICATE_SAME_ACCESS,
-        );
-        let _ = CloseHandle(local);
-        let _ = CloseHandle(process);
-        duplicated.map_err(|error| format!("DuplicateHandle failed: {error}"))?;
-        Ok(remote.0 as usize as u64)
     }
 }

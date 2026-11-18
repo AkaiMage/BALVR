@@ -109,10 +109,6 @@ bool Hmd::activate() {
 
     vr::VRDriverInput()->CreateBooleanComponent(this->prop_container, "/proximity", &m_proximity);
 
-    float originalIPD
-        = vr::VRSettings()->GetFloat(vr::k_pch_SteamVR_Section, vr::k_pch_SteamVR_IPD_Float);
-    vr::VRSettings()->SetFloat(vr::k_pch_SteamVR_Section, vr::k_pch_SteamVR_IPD_Float, 0.063);
-
     HmdMatrix_SetIdentity(&m_eyeToHeadLeft);
     HmdMatrix_SetIdentity(&m_eyeToHeadRight);
 
@@ -132,8 +128,7 @@ bool Hmd::activate() {
             // 0 on the dashboard.
             if (!m_D3DRender->Initialize(Settings_Instance()->m_nAdapterIndex)) {
                 Error(
-                    "Could not create graphics device for adapter %d.  Requires a minimum of two "
-                    "graphics cards.\n",
+                    "Could not create graphics device for adapter %d.",
                     Settings_Instance()->m_nAdapterIndex
                 );
                 return false;
@@ -365,7 +360,7 @@ void Hmd::RebuildEncoderForStreamSettings() {
 #endif
 }
 
-void Hmd::StartStreaming() {
+bool Hmd::StartStreaming() {
     Debug("Hmd::StartStreaming");
 
     // The refresh rate is negotiated per connection and is not part of the SteamVR restart hash,
@@ -381,16 +376,28 @@ void Hmd::StartStreaming() {
         // A later connection can carry new encoder settings. The first connection builds them
         // below and records the generations there.
         RebuildEncoderForStreamSettings();
-        return;
+#ifdef _WIN32
+        if (m_encoder) {
+            m_encoder->OnStreamStart();
+        }
+#endif
+        return true;
     }
 
     // Spin up a separate thread to handle the overlapped encoding/transmit step.
     if (this->device_class == vr::TrackedDeviceClass_HMD) {
 #ifdef _WIN32
+        if (!m_D3DRender || !m_D3DRender->GetDevice() || !m_directModeComponent) {
+            Error("Cannot start streaming before the HMD D3D11 device is activated.\n");
+            vr::VRDriverInput()->UpdateBooleanComponent(m_proximity, false, 0.0);
+            return false;
+        }
         m_encoder = std::make_shared<CEncoder>();
         try {
             m_encoder->Initialize(m_D3DRender);
-        } catch (Exception e) {
+            m_encoder->OnStreamStart();
+            m_encoder->Start();
+        } catch (const std::exception& e) {
             Error(
                 "Your GPU does not meet the requirements for video encoding. %s %s\n%s %s\n",
                 "If you get this error after changing some settings, you can revert them by",
@@ -398,11 +405,11 @@ void Hmd::StartStreaming() {
                 "Failed to initialize CEncoder:",
                 e.what()
             );
+            m_encoder.reset();
+            vr::VRDriverInput()->UpdateBooleanComponent(m_proximity, false, 0.0);
+            return false;
         }
-        m_encoder->Start();
-
         m_directModeComponent->SetEncoder(m_encoder);
-        m_encoder->OnStreamStart();
         m_encoderRefreshRate = Settings_Instance()->m_refreshRate;
         m_builtStreamGeneration = Settings_Instance()->m_streamGeneration;
         m_builtFramePipelineGeneration = Settings_Instance()->m_framePipelineGeneration;
@@ -416,6 +423,7 @@ void Hmd::StartStreaming() {
     m_builtStreamGeneration = Settings_Instance()->m_streamGeneration;
     m_builtFramePipelineGeneration = Settings_Instance()->m_framePipelineGeneration;
     m_streamComponentsInitialized = true;
+    return true;
 }
 
 void Hmd::StopStreaming() {

@@ -129,12 +129,17 @@ if (Test-Path -LiteralPath (Join-Path $sdk 'ndk')) {
 }
 
 Write-Host '=== toolchain ==='
+$clangOnPath = Get-Command clang -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
+$clangDir = if ($clangOnPath) { Split-Path -Parent $clangOnPath }
 Set-EnvDefault 'LIBCLANG_PATH' @(
     # This external toolchain directory was not renamed with the BALVR source tree.
-    (Join-Path $env:LOCALAPPDATA 'alvr-build\llvm\bin')
+    (Join-Path $env:LOCALAPPDATA 'alvr-build\llvm\bin'),
+    'C:\Program Files\LLVM\bin',
+    $(if ($clangDir -and (Test-Path -LiteralPath (Join-Path $clangDir 'libclang.dll'))) { $clangDir })
 )
 Set-EnvDefault 'JAVA_HOME' @(
-    'C:\Program Files (x86)\openjdk-22.0.2_windows-x64_bin\jdk-22.0.2'
+    'C:\Program Files (x86)\openjdk-22.0.2_windows-x64_bin\jdk-22.0.2',
+    'C:\Program Files\Android\Android Studio\jbr'
 )
 Set-EnvDefault 'ANDROID_HOME' @($sdk)
 if (-not $env:ANDROID_SDK_ROOT) { $env:ANDROID_SDK_ROOT = $env:ANDROID_HOME }

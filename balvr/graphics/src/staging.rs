@@ -421,7 +421,8 @@ impl StagingRenderer {
                 },
             );
         }
-        if check_colors {
+        // Re-arm only when something was drawn and checked.
+        if check_colors && !inset.buffer.is_null() {
             self.last_inset_color_check.set(Some(Instant::now()));
         }
     }

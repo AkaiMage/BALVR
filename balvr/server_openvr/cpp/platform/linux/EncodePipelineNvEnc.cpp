@@ -65,10 +65,10 @@ void set_hwframe_ctx(AVCodecContext* ctx, AVBufferRef* hw_device_ctx, AVPixelFor
         throw balvr::AvException("Failed to initialize CUDA frame context:", err);
     }
     ctx->hw_frames_ctx = av_buffer_ref(hw_frames_ref);
-    if (!ctx->hw_frames_ctx)
-        err = AVERROR(ENOMEM);
-
     av_buffer_unref(&hw_frames_ref);
+    if (!ctx->hw_frames_ctx) {
+        throw balvr::AvException("Failed to reference CUDA frame context:", AVERROR(ENOMEM));
+    }
 }
 
 // Last target the bitrate manager delivered; see initEncoding.

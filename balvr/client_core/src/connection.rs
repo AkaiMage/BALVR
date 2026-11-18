@@ -55,6 +55,8 @@ const SOCKET_INIT_RETRY_INTERVAL: Duration = Duration::from_millis(500);
 const CONNECTION_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const HANDSHAKE_ACTION_TIMEOUT: Duration = Duration::from_secs(2);
 const STREAMING_RECV_TIMEOUT: Duration = Duration::from_millis(500);
+/// Delay before reopening an audio stream that failed, so setup errors don't spin.
+const AUDIO_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 const MAX_UNREAD_PACKETS: usize = 10; // Applies per stream
 const VIDEO_FRAME_METADATA_HISTORY_SIZE: usize = 128;
@@ -128,23 +130,23 @@ fn request_desktop_idr(ctx: &ConnectionContext, stream: u8) {
     }
 }
 
-/// Minimum gap between repeated IDR requests for the same desktop stream while an IDR is already
-/// in flight or the decoder's input queue is draining, so saturation does not trigger an IDR storm.
-const DESKTOP_IDR_COOLDOWN: Duration = Duration::from_millis(250);
+/// Minimum gap between repeated IDR requests for the same stream while an IDR is already in
+/// flight or the decoder's input queue is draining, so saturation does not trigger an IDR storm.
+const IDR_REQUEST_COOLDOWN: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
-struct DesktopIdrGate {
+struct IdrGate {
     last_requested: Vec<Option<Instant>>,
 }
 
-impl DesktopIdrGate {
+impl IdrGate {
     fn request(&mut self, stream: u8, now: Instant) -> bool {
         let index = usize::from(stream);
         if self.last_requested.len() <= index {
             self.last_requested.resize(index + 1, None);
         }
         if self.last_requested[index]
-            .is_some_and(|last| now.saturating_duration_since(last) < DESKTOP_IDR_COOLDOWN)
+            .is_some_and(|last| now.saturating_duration_since(last) < IDR_REQUEST_COOLDOWN)
         {
             return false;
         }
@@ -194,6 +196,14 @@ impl SliceAssembler {
         self.corrupted = true;
         self.buffer.clear();
         self.timestamp = None;
+    }
+
+    /// Hands back a submitted frame's allocation so the next frame reuses its capacity.
+    fn recycle(&mut self, mut frame: Vec<u8>) {
+        if self.buffer.capacity() < frame.capacity() {
+            frame.clear();
+            self.buffer = frame;
+        }
     }
 
     fn push(
@@ -258,9 +268,8 @@ fn vr_video_receive_loop(
 ) {
     #[cfg(target_os = "android")]
     crate::raise_thread_priority();
-    let mut stream_corrupted = true;
-    let mut assembly_timestamp = [None; 2];
-    let mut assembly: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
+    let mut assemblers = [SliceAssembler::new(), SliceAssembler::new()];
+    let mut idr_gate = IdrGate::default();
     while is_streaming(&ctx) {
         let data = match video_receiver.recv(STREAMING_RECV_TIMEOUT) {
             Ok(data) => data,
@@ -281,9 +290,14 @@ fn vr_video_receive_loop(
             // A gap in the shared video stream may have been an H.264 packet. This
             // inset packet itself arrived whole and is still decoded.
             if data.had_packet_loss() {
-                stream_corrupted = true;
-                request_idr(&ctx);
-                warn!("Network dropped video packet");
+                let now = Instant::now();
+                for assembler in &mut assemblers {
+                    assembler.mark_corrupted();
+                }
+                if idr_gate.request(0, now) | idr_gate.request(1, now) {
+                    request_idr(&ctx);
+                    warn!("Network dropped video packet");
+                }
             }
             // The inset is optional and intra-only: it never takes part in IDR
             // recovery, frame metadata or statistics. One packet is one whole inset.
@@ -314,58 +328,45 @@ fn vr_video_receive_loop(
             continue;
         }
 
-        let eye = usize::from(header.eye_index.min(1));
-
-        if let Some(pending) = assembly_timestamp[eye]
-            && pending != header.timestamp
-            && !assembly[eye].is_empty()
-        {
-            assembly[eye].clear();
-            assembly_timestamp[eye] = None;
-            stream_corrupted = true;
-            request_idr(&ctx);
-            warn!("Dropped incomplete sliced frame");
-        }
-
         if data.had_packet_loss() {
-            stream_corrupted = true;
-            assembly[eye].clear();
-            assembly_timestamp[eye] = None;
-            request_idr(&ctx);
-            warn!("Network dropped video packet");
+            // Both eyes share one video stream, so a lost packet may belong to either eye.
+            let now = Instant::now();
+            for assembler in &mut assemblers {
+                assembler.mark_corrupted();
+            }
+            if idr_gate.request(0, now) | idr_gate.request(1, now) {
+                request_idr(&ctx);
+                warn!("Network dropped video packet");
+            }
             continue;
         }
 
-        if header.is_idr {
-            stream_corrupted = false;
-        }
-
-        if stream_corrupted && avoid_video_glitching && !header.is_idr {
+        let eye = usize::from(header.eye_index.min(1));
+        let outcome = assemblers[eye].push(
+            header.timestamp,
+            header.is_idr,
+            header.is_frame_complete,
+            nal,
+            avoid_video_glitching,
+        );
+        if outcome.request_idr && idr_gate.request(eye as u8, Instant::now()) {
             request_idr(&ctx);
             warn!("Dropped video packet. Reason: Waiting for IDR frame");
+        }
+        let Some(frame) = outcome.frame else {
             continue;
-        }
-
-        if assembly_timestamp[eye] != Some(header.timestamp) {
-            assembly_timestamp[eye] = Some(header.timestamp);
-            assembly[eye].clear();
-        }
-        assembly[eye].extend_from_slice(nal);
-        if !header.is_frame_complete {
-            continue;
-        }
+        };
 
         if let Some(stats) = &mut *ctx.statistics_manager.lock() {
-            stats.report_eye_frame_received(header.timestamp, eye, assembly[eye].len());
-        }
-
-        // Both eyes carry the same pose. Recording it twice would consume the
-        // metadata entry before the compositor reads it.
-        if header.eye_index == 0 {
-            if let Some(stats) = &mut *ctx.statistics_manager.lock() {
+            stats.report_eye_frame_received(header.timestamp, eye, frame.len());
+            // Both eyes carry the same pose. Recording it twice would consume the
+            // metadata entry before the compositor reads it.
+            if header.eye_index == 0 {
                 stats.report_video_packet_received(header.timestamp);
             }
+        }
 
+        if header.eye_index == 0 {
             // Metadata must be available before the decoder can return this frame.
             let queue_mut = &mut *ctx.video_frame_metadata_queue.lock();
             queue_mut.push_back((
@@ -381,18 +382,23 @@ fn vr_video_receive_loop(
             }
         }
 
-        let frame = std::mem::take(&mut assembly[eye]);
-        assembly_timestamp[eye] = None;
         let submitted = ctx
             .decoder_callback
             .lock()
             .as_mut()
             .is_some_and(|callback| callback(header.timestamp, header.eye_index, &frame));
+        assemblers[eye].recycle(frame);
 
-        if !submitted {
-            stream_corrupted = true;
-            request_idr(&ctx);
-            warn!("Dropped video packet. Reason: Decoder saturation")
+        if submitted {
+            if outcome.key_frame {
+                idr_gate.rearm(eye as u8);
+            }
+        } else {
+            assemblers[eye].mark_corrupted();
+            if idr_gate.request(eye as u8, Instant::now()) {
+                request_idr(&ctx);
+                warn!("Dropped video packet. Reason: Decoder saturation");
+            }
         }
     }
 }
@@ -406,7 +412,7 @@ fn desktop_video_receive_loop(
     #[cfg(target_os = "android")]
     crate::raise_thread_priority();
     let mut assemblers: Vec<SliceAssembler> = Vec::new();
-    let mut idr_gate = DesktopIdrGate::default();
+    let mut idr_gate = IdrGate::default();
     while is_streaming(&ctx) {
         let data = match video_receiver.recv(STREAMING_RECV_TIMEOUT) {
             Ok(data) => data,
@@ -476,6 +482,7 @@ fn desktop_video_receive_loop(
             if outcome.key_frame {
                 idr_gate.rearm(header.stream);
             }
+            assembler.recycle(frame);
         } else {
             assembler.mark_corrupted();
             if idr_gate.request(header.stream, Instant::now()) {
@@ -732,14 +739,19 @@ fn connection_pipeline(
                 #[cfg(target_os = "android")]
                 crate::raise_audio_thread_priority();
                 while is_streaming(&ctx) {
-                    balvr_common::show_err(audio::play_audio_loop(
+                    if balvr_common::show_err(audio::play_audio_loop(
                         || is_streaming(&ctx),
                         &device,
                         2,
                         game_audio_sample_rate,
                         config.buffering.clone(),
                         &mut game_audio_receiver,
-                    ));
+                    ))
+                    .is_none()
+                    {
+                        // Setup failures return at once; don't spin on them
+                        thread::sleep(AUDIO_RETRY_DELAY);
+                    }
                 }
             }
         })
@@ -767,6 +779,7 @@ fn connection_pipeline(
                         Ok(()) => break,
                         Err(e) => {
                             error!("Audio record error: {e}");
+                            thread::sleep(AUDIO_RETRY_DELAY);
 
                             continue;
                         }
@@ -1148,7 +1161,7 @@ mod tests {
 
     #[test]
     fn desktop_idr_gate_isolates_streams_coalesces_bursts_and_rearms_on_key_frame() {
-        let mut gate = DesktopIdrGate::default();
+        let mut gate = IdrGate::default();
         let start = Instant::now();
 
         assert!(gate.request(1, start));
@@ -1158,9 +1171,42 @@ mod tests {
         // Stream 0 is independent of stream 1's cooldown.
         assert!(gate.request(0, start + Duration::from_millis(20)));
         // Sustained saturation retries once the cooldown passes.
-        assert!(gate.request(1, start + DESKTOP_IDR_COOLDOWN));
+        assert!(gate.request(1, start + IDR_REQUEST_COOLDOWN));
         // Once a key frame is accepted by the decoder, a later drop requests immediately.
         gate.rearm(1);
-        assert!(gate.request(1, start + DESKTOP_IDR_COOLDOWN + Duration::from_millis(10)));
+        assert!(gate.request(1, start + IDR_REQUEST_COOLDOWN + Duration::from_millis(10)));
+    }
+
+    #[test]
+    fn per_eye_idr_recovery_keeps_saturated_eye_gated_when_other_eye_recovers() {
+        let mut assemblers = [SliceAssembler::new(), SliceAssembler::new()];
+        let mut gate = IdrGate::default();
+        let start = Instant::now();
+
+        // Eye 0 saturates on initial IDR at t=0, requesting an IDR on slot 0.
+        let out0 = assemblers[0].push(T0, true, true, &[1], true);
+        assert!(out0.key_frame);
+        assemblers[0].mark_corrupted();
+        assert!(gate.request(0, start));
+
+        // Server responds at t=20ms with an IDR pair; Eye 0 is still saturated while Eye 1 accepts.
+        let t_idr = start + Duration::from_millis(20);
+        let _ = assemblers[0].push(T1, true, true, &[2], true);
+        assemblers[0].mark_corrupted();
+        assert!(!gate.request(0, t_idr));
+
+        let out1 = assemblers[1].push(T1, true, true, &[3], true);
+        assert!(out1.key_frame);
+        gate.rearm(1);
+
+        // Subsequent P-frames on Eye 0 must still be dropped while Eye 1 decodes normally.
+        let p0 = assemblers[0].push(Duration::from_millis(30), false, true, &[4], true);
+        assert_eq!(p0.frame, None);
+        assert!(p0.request_idr);
+        let p1 = assemblers[1].push(Duration::from_millis(30), false, true, &[5], true);
+        assert_eq!(p1.frame, Some(vec![5]));
+
+        // Once Eye 0's cooldown expires, it requests a fresh IDR until Eye 0 itself accepts one.
+        assert!(gate.request(0, start + IDR_REQUEST_COOLDOWN));
     }
 }

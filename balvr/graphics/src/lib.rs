@@ -42,12 +42,18 @@ pub struct HandData {
     pub skeleton_joints: Option<[Pose; 26]>,
 }
 
-pub fn check_error(gl: &gl::Context, message_context: &str) {
+/// Logs a pending GL error and returns whether there was none. Debug builds abort on errors so
+/// they surface immediately; release builds keep running.
+pub fn check_error(gl: &gl::Context, message_context: &str) -> bool {
     let err = unsafe { gl.get_error() };
     if err != glow::NO_ERROR {
         balvr_common::error!("gl error {message_context} -> {err}");
-        std::process::abort();
+        if cfg!(debug_assertions) {
+            std::process::abort();
+        }
+        return false;
     }
+    true
 }
 
 macro_rules! ck {
@@ -302,7 +308,11 @@ impl GraphicsContext {
             ..Default::default()
         });
 
-        let adapter = instance.enumerate_adapters(Backends::GL).remove(0);
+        let adapter = instance
+            .enumerate_adapters(Backends::GL)
+            .into_iter()
+            .next()
+            .expect("No OpenGL ES adapter available");
         let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
             label: None,
             required_features: Features::PUSH_CONSTANTS,
@@ -356,9 +366,15 @@ impl GraphicsContext {
                 });
 
                 let get_fn_ptr = |fn_name| {
-                    egl_instance
+                    let ptr = egl_instance
                         .get_proc_address(fn_name)
-                        .map_or(ptr::null(), |f| f as *const c_void)
+                        .map_or(ptr::null(), |f| f as *const c_void);
+                    // Transmuting a null pointer into a function pointer is undefined behavior.
+                    assert!(
+                        !ptr.is_null(),
+                        "Missing EGL/GL extension function {fn_name}"
+                    );
+                    ptr
                 };
 
                 let create_image: CreateImageFn = mem::transmute(get_fn_ptr(CREATE_IMAGE_FN_STR));
@@ -449,7 +465,10 @@ impl GraphicsContext {
 
         if !buffer.is_null() {
             let client_buffer = unsafe { (self.get_native_client_buffer)(buffer) };
-            check_error(&self.gl_context, "get_native_client_buffer");
+            if client_buffer.is_null() {
+                balvr_common::warn!("eglGetNativeClientBufferANDROID failed, skipping frame");
+                return;
+            }
 
             let image = unsafe {
                 (self.create_image)(
@@ -460,21 +479,32 @@ impl GraphicsContext {
                     ptr::null(),
                 )
             };
-            check_error(&self.gl_context, "create_image");
+            if image.is_null() {
+                balvr_common::warn!("eglCreateImageKHR failed, skipping frame");
+                return;
+            }
+
+            // Drain any unrelated pending GL error before checking texture binding below.
+            while unsafe { self.gl_context.get_error() } != glow::NO_ERROR {}
 
             unsafe {
                 self.gl_context
                     .bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(texture))
             };
-            check_error(&self.gl_context, "bind texture OES");
+            let mut ok = check_error(&self.gl_context, "bind texture OES");
 
-            unsafe { (self.image_target_texture_2d)(GL_TEXTURE_EXTERNAL_OES, image) };
-            check_error(&self.gl_context, "image_target_texture_2d");
+            if ok {
+                unsafe { (self.image_target_texture_2d)(GL_TEXTURE_EXTERNAL_OES, image) };
+                ok = check_error(&self.gl_context, "image_target_texture_2d");
+            }
 
-            render_cb();
+            if ok {
+                render_cb();
+            } else {
+                balvr_common::warn!("Failed to bind decoder image, skipping frame");
+            }
 
             unsafe { (self.destroy_image)(self.egl_display.as_ptr(), image) };
-            check_error(&self.gl_context, "destroy_image");
         }
     }
 }

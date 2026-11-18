@@ -2,7 +2,7 @@ use balvr_client_core::{ClientCapabilities, ClientCoreContext, ClientCoreEvent};
 use balvr_common::{
     DeviceMotion, HEAD_ID, Pose, RelaxedAtomic, ViewParams,
     glam::{Quat, UVec2, Vec3},
-    parking_lot::RwLock,
+    parking_lot::{Mutex, RwLock},
 };
 use balvr_packets::{ClientStreamConfig, FaceData, TrackingData};
 use balvr_session::CodecType;
@@ -314,6 +314,18 @@ fn client_thread(
 
     client_core_context.resume();
 
+    // Timestamp of the latest frame handed to the (emulated) decoder.
+    let received_frame_timestamp = Arc::new(Mutex::new(None::<Duration>));
+    client_core_context.set_decoder_input_callback(Box::new({
+        let received_frame_timestamp = Arc::clone(&received_frame_timestamp);
+        move |timestamp, eye_index, _| {
+            if eye_index != balvr_packets::FOVEAL_INSET_INDEX {
+                *received_frame_timestamp.lock() = Some(timestamp);
+            }
+            true
+        }
+    }));
+
     let streaming = Arc::new(RelaxedAtomic::new(false));
     let got_decoder_config = Arc::new(RelaxedAtomic::new(false));
     let mut maybe_tracking_thread = None;
@@ -385,6 +397,14 @@ fn client_thread(
         }
 
         thread::sleep(Duration::from_millis(3));
+
+        let new_frame_timestamp = received_frame_timestamp.lock().take();
+        if let Some(timestamp) = new_frame_timestamp {
+            thread::sleep(Duration::from_millis(input_lock.emulated_decode_ms));
+            client_core_context.report_frame_decoded(timestamp);
+            window_output.current_frame_timestamp = timestamp;
+            output_sender.send(window_output.clone()).ok();
+        }
 
         client_core_context.report_compositor_start(window_output.current_frame_timestamp);
 

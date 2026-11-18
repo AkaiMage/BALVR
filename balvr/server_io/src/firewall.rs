@@ -1,21 +1,17 @@
 use crate::openvrpaths;
 use balvr_packets::FirewallRulesAction;
-use std::{
-    env, fs,
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::{env, fs, path::Path, process::Command};
 
 fn netsh_add_rule_command_string(rule_name: &str, program_path: &Path) -> String {
     format!(
-        "netsh advfirewall firewall add rule name=\"{}\" dir=in program=\"{}\" action=allow",
+        "advfirewall firewall add rule name=\"{}\" dir=in program=\"{}\" action=allow",
         rule_name,
         program_path.to_string_lossy()
     )
 }
 
 fn netsh_delete_rule_command_string(rule_name: &str) -> String {
-    format!("netsh advfirewall firewall delete rule name=\"{rule_name}\"")
+    format!("advfirewall firewall delete rule name=\"{rule_name}\"")
 }
 
 // Errors:
@@ -34,18 +30,13 @@ pub fn firewall_rules(
         };
         // run as normal user since we use pkexec to sudo
         Command::new("bash")
-            .arg(
-                PathBuf::from("../").join(
-                    filesystem_layout
-                        .firewall_script_dir
-                        .join("balvr_fw_config.sh"),
-                ),
-            )
+            .arg(filesystem_layout.firewall_script())
             .arg(action)
             .status()
             .map_err(|_| -1)?
     } else {
-        let script_path = env::temp_dir().join("balvr_firewall_rules.bat");
+        let script_dir = tempfile::tempdir().map_err(|_| -1)?;
+        let script_path = script_dir.path().join("firewall.txt");
         let firewall_rules_script_content = if matches!(action, FirewallRulesAction::Add) {
             format!(
                 "{}\n{}",
@@ -67,16 +58,17 @@ pub fn firewall_rules(
                 ),
             )
         } else {
-            format!(
-                "{}\n{}",
-                netsh_delete_rule_command_string("SteamVR BALVR vrserver"),
-                netsh_delete_rule_command_string("SteamVR BALVR vrserver"),
-            )
+            // netsh deletes every rule with this name, which covers both the win64 and win32 rules
+            netsh_delete_rule_command_string("SteamVR BALVR vrserver")
         };
         fs::write(&script_path, firewall_rules_script_content).map_err(|_| -1)?;
 
-        // run with admin privileges
-        runas::Command::new(script_path)
+        // Elevate netsh directly; application paths in the script are not shell commands.
+        let netsh = env::var_os("SystemRoot").ok_or(-1)?;
+        let netsh = Path::new(&netsh).join("System32").join("netsh.exe");
+        runas::Command::new(netsh)
+            .arg("-f")
+            .arg(&script_path)
             .gui(true) // UAC, if available
             .status()
             .map_err(|_| -1)?
@@ -85,6 +77,7 @@ pub fn firewall_rules(
     if exit_status.success() {
         Ok(())
     } else {
-        Err(exit_status.code().unwrap())
+        // No exit code when the process was killed by a signal
+        Err(exit_status.code().unwrap_or(-1))
     }
 }

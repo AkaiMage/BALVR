@@ -3,7 +3,7 @@ use jni::{
     Env, JavaVM,
     errors::Result as JniResult,
     jni_sig, jni_str,
-    objects::{JObject, JObjectArray, JString},
+    objects::{Global, JObject, JObjectArray, JString},
     refs::Reference,
     strings::JNIStr,
     sys::jobject,
@@ -11,6 +11,7 @@ use jni::{
 use std::{
     ffi::CStr,
     net::{IpAddr, Ipv4Addr},
+    sync::Mutex,
 };
 
 pub const MICROPHONE_PERMISSION: &str = "android.permission.RECORD_AUDIO";
@@ -147,75 +148,110 @@ pub fn local_ip() -> IpAddr {
     .unwrap()
 }
 
+/// Wifi and multicast locks acquired by `set_wifi_lock(true)`, kept so the disable call releases
+/// the same objects instead of fresh, never-held ones.
+static WIFI_LOCKS: Mutex<Option<(Global<JObject<'static>>, Global<JObject<'static>>)>> =
+    Mutex::new(None);
+
 // This is needed to avoid wifi scans that disrupt streaming.
 // Code inspired from https://github.com/Meumeu/WiVRn/blob/master/client/application.cpp
 pub fn set_wifi_lock(enabled: bool) {
-    vm().attach_current_thread(|env| {
-        let wifi_manager = get_system_service(env, "wifi")?;
+    let mut locks = WIFI_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
 
-        fn set_lock<'a>(env: &mut Env<'a>, lock: &JObject, enabled: bool) -> JniResult<()> {
-            env.call_method(
-                lock,
-                jni_str!("setReferenceCounted"),
-                jni_sig!("(Z)V"),
-                &[false.into()],
-            )?;
-            env.call_method(
-                &lock,
-                if enabled {
-                    jni_str!("acquire")
-                } else {
-                    jni_str!("release")
-                },
-                jni_sig!("()V"),
-                &[],
-            )?;
+    if let Err(error) = vm().attach_current_thread(|env| {
+        fn set_lock(env: &mut Env<'_>, lock: &JObject<'_>, enabled: bool) -> JniResult<()> {
+            let result = (|| {
+                let held = env
+                    .call_method(lock, jni_str!("isHeld"), jni_sig!("()Z"), &[])?
+                    .z()?;
+                if held != enabled {
+                    env.call_method(
+                        lock,
+                        if enabled {
+                            jni_str!("acquire")
+                        } else {
+                            jni_str!("release")
+                        },
+                        jni_sig!("()V"),
+                        &[],
+                    )?;
+                }
 
-            let lock_is_aquired = env
-                .call_method(lock, jni_str!("isHeld"), jni_sig!("()Z"), &[])?
-                .z()?;
+                JniResult::Ok(())
+            })();
+            if env.exception_check() {
+                env.exception_clear();
+            }
+            result
+        }
 
-            if lock_is_aquired != enabled {
-                warn!("Failed to set wifi lock: expected {enabled}, got {lock_is_aquired}");
+        let result = (|| {
+            if enabled && locks.is_none() {
+                let wifi_manager = get_system_service(env, "wifi")?;
+
+                let wifi_lock_jstring = env.new_string("balvr_wifi_lock")?;
+                let wifi_lock = env
+                    .call_method(
+                        &wifi_manager,
+                        jni_str!("createWifiLock"),
+                        jni_sig!("(ILjava/lang/String;)Landroid/net/wifi/WifiManager$WifiLock;"),
+                        &[
+                            if get_api_level() >= 29 {
+                                // Recommended for virtual reality since it disables WIFI scans
+                                4 // WIFI_MODE_FULL_LOW_LATENCY
+                            } else {
+                                3 // WIFI_MODE_FULL_HIGH_PERF
+                            }
+                            .into(),
+                            (&wifi_lock_jstring).into(),
+                        ],
+                    )?
+                    .l()?;
+
+                let multicast_lock_jstring = env.new_string("balvr_multicast_lock")?;
+                let multicast_lock = env
+                    .call_method(
+                        &wifi_manager,
+                        jni_str!("createMulticastLock"),
+                        jni_sig!(
+                            "(Ljava/lang/String;)Landroid/net/wifi/WifiManager$MulticastLock;"
+                        ),
+                        &[(&multicast_lock_jstring).into()],
+                    )?
+                    .l()?;
+
+                for lock in [&wifi_lock, &multicast_lock] {
+                    env.call_method(
+                        lock,
+                        jni_str!("setReferenceCounted"),
+                        jni_sig!("(Z)V"),
+                        &[false.into()],
+                    )?;
+                }
+
+                *locks = Some((
+                    env.new_global_ref(wifi_lock)?,
+                    env.new_global_ref(multicast_lock)?,
+                ));
+            }
+
+            if let Some((wifi_lock, multicast_lock)) = &*locks {
+                let wifi = set_lock(env, wifi_lock, enabled);
+                let multicast = set_lock(env, multicast_lock, enabled);
+                wifi?;
+                multicast?;
             }
 
             JniResult::Ok(())
+        })();
+        // Never leave a pending Java exception on a caller thread that stays attached.
+        if env.exception_check() {
+            env.exception_clear();
         }
-
-        let wifi_lock_jstring = env.new_string("balvr_wifi_lock")?;
-        let wifi_lock = env
-            .call_method(
-                &wifi_manager,
-                jni_str!("createWifiLock"),
-                jni_sig!("(ILjava/lang/String;)Landroid/net/wifi/WifiManager$WifiLock;"),
-                &[
-                    if get_api_level() >= 29 {
-                        // Recommended for virtual reality since it disables WIFI scans
-                        4 // WIFI_MODE_FULL_LOW_LATENCY
-                    } else {
-                        3 // WIFI_MODE_FULL_HIGH_PERF
-                    }
-                    .into(),
-                    (&wifi_lock_jstring).into(),
-                ],
-            )?
-            .l()?;
-        set_lock(env, &wifi_lock, enabled)?;
-
-        let multicast_lock_jstring = env.new_string("balvr_multicast_lock")?;
-        let multicast_lock = env
-            .call_method(
-                wifi_manager,
-                jni_str!("createMulticastLock"),
-                jni_sig!("(Ljava/lang/String;)Landroid/net/wifi/WifiManager$MulticastLock;"),
-                &[(&multicast_lock_jstring).into()],
-            )?
-            .l()?;
-        set_lock(env, &multicast_lock, enabled)?;
-
-        JniResult::Ok(())
-    })
-    .unwrap();
+        result
+    }) {
+        warn!("Could not set Android Wi-Fi and multicast locks: {error}");
+    }
 }
 
 pub fn get_battery_status() -> (f32, bool) {

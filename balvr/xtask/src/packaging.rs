@@ -54,11 +54,6 @@ pub fn include_licenses(root_path: &Path, gpl: bool) {
 
     let licenses_dir = root_path.join("licenses");
     sh.copy_file(
-        afs::workspace_dir().join("LICENSE"),
-        licenses_dir.join("BALVR.txt"),
-    )
-    .unwrap();
-    sh.copy_file(
         afs::crate_dir("server_openvr").join("LICENSE-Valve"),
         licenses_dir.join("Valve.txt"),
     )
@@ -119,13 +114,42 @@ pub fn package_launcher() {
     }
 }
 
-pub fn replace_client_openxr_manifest(from_pattern: &str, to: &str) {
-    let manifest_path = afs::crate_dir("client_openxr").join("Cargo.toml");
-    let manifest_string = fs::read_to_string(&manifest_path)
-        .unwrap()
-        .replace(from_pattern, to);
+fn replace_manifest_field(manifest: &str, from: &str, to: &str) -> String {
+    assert_eq!(
+        manifest.matches(from).count(),
+        1,
+        "client_openxr/Cargo.toml must contain exactly one {from}"
+    );
+    manifest.replacen(from, to, 1)
+}
 
-    fs::write(manifest_path, manifest_string).unwrap();
+fn store_manifest(original: &str, meta_store: bool) -> String {
+    let manifest = replace_manifest_field(
+        original,
+        r#"package = "balvr.client.dev""#,
+        r#"package = "balvr.client""#,
+    );
+    if meta_store {
+        replace_manifest_field(
+            &manifest,
+            r#"value = "all""#,
+            r#"value = "quest2|questpro|quest3""#,
+        )
+    } else {
+        manifest
+    }
+}
+
+fn with_store_manifest(path: &Path, meta_store: bool, build: impl FnOnce()) {
+    let original = fs::read_to_string(path).expect("Could not read the Android client manifest");
+    let manifest = store_manifest(&original, meta_store);
+    fs::write(path, manifest).expect("Could not write the store client manifest");
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(build));
+    fs::write(path, original).expect("Could not restore the development client manifest");
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
 }
 
 pub fn package_client_openxr(flavor: ReleaseFlavor, skip_admin_priv: bool) {
@@ -139,18 +163,16 @@ pub fn package_client_openxr(flavor: ReleaseFlavor, skip_admin_priv: bool) {
 
     dependencies::build_android_deps(skip_admin_priv, false, openxr_selection);
 
-    if !matches!(flavor, ReleaseFlavor::GitHub) {
-        replace_client_openxr_manifest(
-            r#"package = "balvr.client.stable""#,
-            r#"package = "balvr.client""#,
+    let build = || build::build_android_client(Profile::Distribution);
+    if matches!(flavor, ReleaseFlavor::GitHub) {
+        build();
+    } else {
+        with_store_manifest(
+            &afs::crate_dir("client_openxr").join("Cargo.toml"),
+            matches!(flavor, ReleaseFlavor::MetaStore),
+            build,
         );
     }
-
-    if matches!(flavor, ReleaseFlavor::MetaStore) {
-        replace_client_openxr_manifest(r#"value = "all""#, r#"value = "quest2|questpro|quest3""#);
-    }
-
-    build::build_android_client(Profile::Distribution);
 }
 
 pub fn package_client_lib(link_stdcpp: bool, all_targets: bool) {
@@ -159,4 +181,22 @@ pub fn package_client_lib(link_stdcpp: bool, all_targets: bool) {
     build::build_android_client_core_lib(Profile::Distribution, link_stdcpp, all_targets);
 
     command::zip(&sh, &afs::build_dir().join("balvr_client_core")).unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn store_variants_have_the_release_package_and_meta_limits_its_devices() {
+        let dev = include_str!("../../client_openxr/Cargo.toml");
+        let pico = store_manifest(dev, false);
+        let meta = store_manifest(dev, true);
+        for manifest in [&pico, &meta] {
+            assert!(manifest.contains(r#"package = "balvr.client""#));
+            assert!(!manifest.contains("balvr.client.dev"));
+        }
+        assert!(pico.contains(r#"value = "all""#));
+        assert!(meta.contains(r#"value = "quest2|questpro|quest3""#));
+    }
 }

@@ -39,7 +39,7 @@ If you are on Linux, install these additional packages:
 * **Debian 12 / Ubuntu 20.04 / Pop!\_OS 20.04**
   
   ```bash
-  sudo apt install pulseaudio-utils build-essential pkg-config libclang-dev libssl-dev libasound2-dev libjack-dev libvulkan-dev libunwind-dev gcc yasm nasm curl libx264-dev libx265-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libspeechd-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libwayland-dev libfontconfig-dev libzstd-dev libdrm-dev libva-dev libvulkan-dev vulkan-headers libpipewire-0.3-dev libspa-0.3-dev git
+  sudo apt install pulseaudio-utils build-essential pkg-config libclang-dev libssl-dev libasound2-dev libjack-dev libvulkan-dev libunwind-dev gcc yasm nasm curl libx264-dev libx265-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libspeechd-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libwayland-dev libfontconfig-dev libzstd-dev libdrm-dev libva-dev libvulkan-dev vulkan-headers libpipewire-0.3-dev libspa-0.2-dev git
   ```
 
   * Note: Libpipewire/libspa must be at least 0.3.49 version - make sure to use upstream pipewire <https://github.com/pipewire-debian/pipewire-debian>
@@ -50,17 +50,15 @@ If you are on Linux, install these additional packages:
   sudo dnf groupinstall 'Development Tools' | For c++ and build tools
   sudo dnf install nasm yasm libdrm-devel vulkan-headers pipewire-jack-audio-connection-kit-devel atk-devel gdk-pixbuf2-devel cairo-devel rust-gdk0.15-devel x264-devel vulkan-devel libunwind-devel clang openssl-devel alsa-lib-devel libva-devel pipewire-devel git
   ```
-  
-  If you are using Nvidia, see [Fedora cuda installation](https://github.com/alvr-org/ALVR/wiki/Building-From-Source#fedora-cuda-installation)
 
 Move to the root directory of the project, then run this command (paying attention to the bullet points below):
 
 ```bash
-cargo xtask prepare-deps --platform [your platform] [--gpl] [--no-nvidia]
+cargo xtask prepare-deps --platform [your platform] [--no-nvidia]
 ```
 
 * Replace `[your platform]` with your computer OS, either `windows` or `linux`
-* **Windows only:** Use the `--gpl` flag if you want to download, build and bundle FFmpeg inside the BALVR streamer. Keep in mind that this is only needed for software encoding. As the name suggests, if you use this flag you can only redistribute the final package as GPLv2.0 licensed; because of the x264 encoder.
+* **Windows only:** `prepare-deps` always downloads FFmpeg (GPL build) and builds x264; they are only bundled into the streamer when you pass `--gpl` to `build-streamer` (see below).
 * **Linux only:** Use the `--no-nvidia` flag if you have a AMD gpu.
 
 Next up is the proper build of the streamer. Run the following:
@@ -75,83 +73,6 @@ You can find the resulting package in `build/balvr_streamer_[your platform]`
 
 If you want to edit and rebuild the code, you can skip the `prepare-deps` command and run only the `build-streamer` command.
 
-## Fedora CUDA installation
-
-If you are here for CUDA installation on Fedora you're at the right place! Else continue down to [Android App Building](https://github.com/alvr-org/ALVR/wiki/Building-From-Source#android-app-building)
-
-### 1. Install Nvidia drivers and Fedora CUDA driver
-
-```bash
-sudo dnf update -y
-```
-
-(Reboot if you have a new kernel)
-
-```bash
-sudo dnf install akmod-nvidia
-sudo dnf install xorg-x11-drv-nvidia-cuda
-```
-
-Wait until ```modinfo -F version nvidia``` doesn't report ```"ERROR: Module nvidia not found"``` anymore
-
-### 2. Install Nvidia's CUDA
-
-In the previous step, we installed Fedora's CUDA that doesn't work with BALVR, installing Nvidia's CUDA works and creates directories instead
-
-```bash
-sudo dnf config-manager --add-repo https://developer.download.nvidia.com/compute/cuda/repos/fedora37/x86_64/cuda-fedora37.repo
-```
-
-Change the Fedora version if you are on a different version. You should check if your version is supported by inspecting the repo
-
-```bash
-sudo dnf clean all
-sudo dnf module disable nvidia-driver
-sudo dnf -y install cuda
-export PATH=/usr/local/cuda-12.3/bin${PATH:+:${PATH}}
-```
-
-If your cuda version is different, change it to the version that is installed. You can check installed versions by doing ```ls /usr/local/ | grep "cuda"``` in your terminal
-
-#### Note about Nvidia's CUDA
-
-* Disabling the nvidia-driver doesn't disable Nvidia drivers but prevents nvidia dkms from installing over the akmod driver
-
-### 3. Install gcc11 install with homebrew
-
-Becuase cuda cannot be ran without a gcc version lower than or equal to gcc12, you will need to install a gcc version on homebrew. The fedora gcc11 package got removed so this is the only way sadly
-To install homebrew, run this command:
-
-```bash
-/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-```
-
-Then install gcc11
-
-```bash
-brew install gcc@11
-```
-
-#### Notes on installing gcc11 with homebrew
-
-* If brew is not found in your path, run the following separately to add brew to your path:
-  
-  ```bash
-  test -d ~/.linuxbrew && eval "$(~/.linuxbrew/bin/brew shellenv)" 
-  test -d /home/linuxbrew/.linuxbrew && eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
-  echo "eval \"\$($(brew --prefix)/bin/brew shellenv)\"" >> ~/.bashrc
-  ```
-
-### 4. Modify dependencies.rs to use correct cuda path and gcc version
-
-Because CURA installs as a symlink by default, we need to change the dependencies.rs to use the directory
-From the BALVR directory edit the ./balvr/xtask/src/dependencies.rs, and change two lines:
-
-* Line 159, change ```cuda``` -> ```cuda-12.3``` (or whatever version you have)
-* Line 179, replace that line with ```--nvccflags=\"-ccbin /home/linuxbrew/.linuxbrew/bin/g++-11 -gencode arch=compute_52,code=sm_52 -O2\"``` (Change homebrew path if needed, default is used)
-
-You should be good to go! Refer to [Streamer Building](https://github.com/alvr-org/ALVR/wiki/Building-From-Source#streamer-building) for the commands to build BALVR
-
 # Android App Building
 
 ## 1. Installing necessary packages
@@ -160,7 +81,7 @@ For the app you need install:
 
 * [Android Studio](https://developer.android.com/studio) or the [sdkmanager](https://developer.android.com/studio/command-line/sdkmanager)
 * Android SDK Platform-Tools 29 (Android 10)
-* Latest Android NDK (currently v25.1.8937393)
+* Android NDK r26b (26.1.10909125, the version used by CI)
 
 On Linux, the specific package names for the android tools can differ from distro to distro, see up on the wiki for more information:
 
@@ -182,7 +103,7 @@ The three mentioned developer applications can be installed from upstream; altho
 * **Gentoo**
   * `dev-util/android-studio`
   * `dev-util/android-sdk-update-manager`
-  * `dev-util/android-ndk >= 25.1`
+  * `dev-util/android-ndk >= 26.1`
 
 For Debian, it requires to have the `non-free` repository to be enabled:
 
@@ -201,7 +122,7 @@ For Windows, set the environment variables:
 * `ANDROID_HOME`:
   * Example: `%LOCALAPPDATA%\Android\Sdk`
 * `ANDROID_NDK_HOME`:
-  * Example: `%LOCALAPPDATA%\Android\Sdk\ndk\25.1.8937393`
+  * Example: `%LOCALAPPDATA%\Android\Sdk\ndk\26.1.10909125`
 
 For Linux, the correct directories for the environment variables can greatly differ depending on the type of install. See the wiki page of your distro for more information:
 

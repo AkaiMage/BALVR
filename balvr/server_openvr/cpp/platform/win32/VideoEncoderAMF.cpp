@@ -910,7 +910,11 @@ VideoEncoderAMF::VideoEncoderAMF(std::shared_ptr<CD3DRender> d3dRender, int widt
     }
 }
 
-VideoEncoderAMF::~VideoEncoderAMF() { }
+VideoEncoderAMF::~VideoEncoderAMF() {
+    if (m_factoryInitialized) {
+        Shutdown();
+    }
+}
 
 void VideoEncoderAMF::UpdateMaxBitrate(const amf::AMFComponentPtr& encoder, int codec) {
     const auto* settings = Settings_Instance();
@@ -1622,6 +1626,7 @@ VideoEncoderAMF::MakePreprocessor(amf::AMF_SURFACE_FORMAT inputFormat, int width
 void VideoEncoderAMF::Initialize() {
     Debug("Initializing VideoEncoderAMF.\n");
     AMF_THROW_IF(g_AMFFactory.Init());
+    m_factoryInitialized = true;
 
     AMF_THROW_IF(g_AMFFactory.GetFactory()->CreateContext(&m_amfContext));
     AMF_THROW_IF(m_amfContext->InitDX11(m_d3dRender->GetDevice()));
@@ -1708,19 +1713,20 @@ void VideoEncoderAMF::Shutdown() {
     m_hasCenterRoi = false;
 
     delete m_pipeline;
+    m_pipeline = nullptr;
 
     for (auto& component : m_amfComponents) {
         component->Terminate();
     }
     m_amfComponents.clear();
 
-    m_amfContext->Terminate();
-    m_amfContext = NULL;
-
-    g_AMFFactory.Terminate();
-
-    if (fpOut) {
-        fpOut.close();
+    if (m_amfContext) {
+        m_amfContext->Terminate();
+        m_amfContext = nullptr;
+    }
+    if (m_factoryInitialized) {
+        g_AMFFactory.Terminate();
+        m_factoryInitialized = false;
     }
     Debug("Successfully shutdown VideoEncoderAMF.\n");
 }
@@ -1912,8 +1918,12 @@ void VideoEncoderAMF::Submit(
     // Surface is cached by AMF.
 
     auto params = GetDynamicEncoderParams();
-    if (params.updated) {
-        amf_int64 bitRateIn = params.bitrate_bps / params.framerate * m_refreshRate; // in bps
+    if (params.updated && std::isfinite(params.framerate) && params.framerate > 0) {
+        const auto scaledBitrate = [&](amf_int64 bitrate) {
+            const double scaled = double(bitrate) * m_refreshRate / params.framerate;
+            return scaled >= double(INT64_MAX) ? amf_int64(INT64_MAX) : amf_int64(scaled);
+        };
+        amf_int64 bitRateIn = scaledBitrate(params.bitrate_bps);
         // The bitrate is for the whole frame. One eye of a per-eye pair carries one of its two
         // pictures, so it gets half.
         if (Picture() == EncodedPicture::OneEye) {
@@ -1938,14 +1948,13 @@ void VideoEncoderAMF::Submit(
         // what the GPU accepts.
         m_bitrateLimit = m_maxBitrate;
         if (m_maxBitrate > 0 && params.framerate > 0.f && params.framerate < m_refreshRate) {
-            m_bitrateLimit = static_cast<amf_int64>(
-                static_cast<double>(m_maxBitrate) * m_refreshRate / params.framerate
-            );
+            m_bitrateLimit = scaledBitrate(m_maxBitrate);
             if (m_encoderMaxBitrate > 0) {
                 m_bitrateLimit = (std::min)(m_bitrateLimit, m_encoderMaxBitrate);
             }
         }
-        if (m_bitrateLimit > 0 && bitRateIn > m_bitrateLimit + m_bitrateLimit / 100) {
+        if (m_bitrateLimit > 0 && bitRateIn > m_bitrateLimit
+            && bitRateIn - m_bitrateLimit > m_bitrateLimit / 100) {
             // Within 1% is rounding of a request at the limit, clamp without warning.
             Warn(
                 "Requested %lld Mbps exceeds this stream's %lld Mbps limit; clamping\n",
@@ -2236,7 +2245,7 @@ static void SendAnnexBAsSlices(
     Nal nals[64];
     int nalCount = 0;
     int vclCount = 0;
-    for (int i = 0; i + 3 < len && nalCount < 64;) {
+    for (int i = 0; i + 3 < len;) {
         int prefix = 0;
         if (buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1) {
             prefix = 3;
@@ -2248,6 +2257,10 @@ static void SendAnnexBAsSlices(
         if (prefix == 0) {
             i++;
             continue;
+        }
+        if (nalCount == 64) {
+            ParseFrameNals(codec, buf, len, timestamp, isIdr, true, eyeIndex);
+            return;
         }
         int payload = i + prefix;
         int next = payload;
@@ -2290,14 +2303,8 @@ static void SendAnnexBAsSlices(
         if (!nals[idx].vcl) {
             continue;
         }
-        int chunkEnd = nals[idx].start + nals[idx].size;
-        bool last = true;
-        for (int later = idx + 1; later < nalCount; ++later) {
-            if (nals[later].vcl) {
-                last = false;
-                break;
-            }
-        }
+        const bool last = --vclCount == 0;
+        const int chunkEnd = last ? len : nals[idx].start + nals[idx].size;
         ParseFrameNals(
             codec, buf + chunkStart, chunkEnd - chunkStart, timestamp, isIdr, last, eyeIndex
         );
@@ -2329,13 +2336,12 @@ void VideoEncoderAMF::Receive(AMFDataPtr data) {
         return;
     }
 
-    if (fpOut) {
-        fpOut.write(p, length);
-    }
-
     uint64_t type = 0;
     bool isIdr = false;
-    if (m_codec == BALVR_CODEC_H264) {
+    if (m_codec == BALVR_CODEC_AV1) {
+        isIdr = data->GetProperty(AMF_VIDEO_ENCODER_AV1_OUTPUT_FRAME_TYPE, &type) == AMF_OK
+            && type == AMF_VIDEO_ENCODER_AV1_OUTPUT_FRAME_TYPE_KEY;
+    } else if (m_codec == BALVR_CODEC_H264) {
         if (data->GetProperty(AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE, &type) == AMF_OK) {
             isIdr = type == AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE_IDR;
         }

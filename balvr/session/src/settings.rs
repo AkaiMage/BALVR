@@ -2334,9 +2334,10 @@ This could happen on TCP. A IDR frame is requested in this case."#
 #[repr(u8)]
 #[schema(gui = "button_group")]
 pub enum DropProbability {
-    Low = 0x01,
-    Medium = 0x10,
-    High = 0x11,
+    // AF drop precedence, placed at DSCP bits 1-2. Serialized by variant name, not value.
+    Low = 1,
+    Medium = 2,
+    High = 3,
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone, Copy)]

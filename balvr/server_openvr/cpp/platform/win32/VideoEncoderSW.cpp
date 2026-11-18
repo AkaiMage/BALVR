@@ -13,7 +13,7 @@
 
 VideoEncoderSW::VideoEncoderSW(std::shared_ptr<CD3DRender> d3dRender, int width, int height)
     : m_d3dRender(d3dRender)
-    , m_codec(BALVR_CODEC_H264)
+    , m_codec(static_cast<BALVR_CODEC>(Settings_Instance()->m_codec))
     , m_refreshRate(Settings_Instance()->m_refreshRate)
     , m_renderWidth(width)
     , m_renderHeight(height)
@@ -25,7 +25,11 @@ VideoEncoderSW::VideoEncoderSW(std::shared_ptr<CD3DRender> d3dRender, int width,
     // #endif
 }
 
-VideoEncoderSW::~VideoEncoderSW() { }
+VideoEncoderSW::~VideoEncoderSW() {
+    if (m_codecContext) {
+        Shutdown();
+    }
+}
 
 void VideoEncoderSW::LibVALog(void* v, int level, const char* data, va_list va) {
     const char* prefix = "[libav]: ";
@@ -56,28 +60,24 @@ void VideoEncoderSW::Initialize() {
 
     // Set codec settings
     AVDictionary* opt = NULL;
+    av_dict_set(&opt, "forced-idr", "1", 0);
     av_dict_set(&opt, "preset", "ultrafast", 0);
     av_dict_set(&opt, "tune", "zerolatency", 0);
 
-    switch (settings->m_h264Profile) {
-    case BALVR_H264_PROFILE_BASELINE:
-        m_codecContext->profile = AV_PROFILE_H264_BASELINE;
-        break;
-    case BALVR_H264_PROFILE_MAIN:
-        m_codecContext->profile = AV_PROFILE_H264_MAIN;
-        break;
-    default:
-    case BALVR_H264_PROFILE_HIGH:
-        m_codecContext->profile = AV_PROFILE_H264_HIGH;
-        break;
-    }
-    switch (settings->m_entropyCoding) {
-    case BALVR_CABAC:
-        av_dict_set(&opt, "coder", "ac", 0);
-        break;
-    case BALVR_CAVLC:
-        av_dict_set(&opt, "coder", "vlc", 0);
-        break;
+    if (m_codec == BALVR_CODEC_H264) {
+        switch (settings->m_h264Profile) {
+        case BALVR_H264_PROFILE_BASELINE:
+            m_codecContext->profile = AV_PROFILE_H264_BASELINE;
+            break;
+        case BALVR_H264_PROFILE_MAIN:
+            m_codecContext->profile = AV_PROFILE_H264_MAIN;
+            break;
+        default:
+            m_codecContext->profile =
+                settings->m_use10bitEncoder ? AV_PROFILE_H264_HIGH_10 : AV_PROFILE_H264_HIGH;
+            break;
+        }
+        av_dict_set(&opt, "coder", settings->m_entropyCoding == BALVR_CABAC ? "ac" : "vlc", 0);
     }
 
     m_codecContext->width = m_renderWidth;
@@ -98,7 +98,7 @@ void VideoEncoderSW::Initialize() {
         m_codecContext->colorspace = AVCOL_SPC_BT709;
     }
     m_codecContext->max_b_frames = 0;
-    m_codecContext->gop_size = 0;
+    m_codecContext->gop_size = INT_MAX;
     m_codecContext->bit_rate = m_bitrateInMBits * 1'000'000L;
     m_codecContext->rc_buffer_size = m_codecContext->bit_rate / settings->m_refreshRate * 1.1;
     switch (settings->m_rateControlMode) {
@@ -114,13 +114,16 @@ void VideoEncoderSW::Initialize() {
     m_codecContext->rc_max_rate = m_codecContext->bit_rate;
     m_codecContext->thread_count = settings->m_swThreadCount;
 
-    if ((err = avcodec_open2(m_codecContext, codec, &opt)))
+    err = avcodec_open2(m_codecContext, codec, &opt);
+    av_dict_free(&opt);
+    if (err)
         throw MakeException("Cannot open video encoder codec: %d", err);
 
-    // Config transfer/encode frames
-    m_transferredFrame = av_frame_alloc();
-    m_transferredFrame->buf[0] = av_buffer_alloc(1);
+    m_packet = av_packet_alloc();
     m_encoderFrame = av_frame_alloc();
+    if (!m_packet || !m_encoderFrame) {
+        throw MakeException("Failed to allocate software encoding buffers");
+    }
     m_encoderFrame->width = m_codecContext->width;
     m_encoderFrame->height = m_codecContext->height;
     m_encoderFrame->format = m_codecContext->pix_fmt;
@@ -133,7 +136,7 @@ void VideoEncoderSW::Initialize() {
 void VideoEncoderSW::Shutdown() {
     Debug("Shutting down VideoEncoderSW.\n");
 
-    av_frame_free(&m_transferredFrame);
+    av_packet_free(&m_packet);
     av_frame_free(&m_encoderFrame);
 
     avcodec_free_context(&m_codecContext);
@@ -178,9 +181,10 @@ void VideoEncoderSW::Transmit(
     // Debug("Success in mapping staging texture");
 
     AVPixelFormat inputFormat = AV_PIX_FMT_RGBA;
-    if (Settings_Instance()->m_enableHdr) {
-        inputFormat
-            = Settings_Instance()->m_use10bitEncoder ? AV_PIX_FMT_YUV420P10 : AV_PIX_FMT_YUV420P;
+    if (m_stagingTexDesc.Format == DXGI_FORMAT_NV12) {
+        inputFormat = AV_PIX_FMT_NV12;
+    } else if (m_stagingTexDesc.Format == DXGI_FORMAT_P010) {
+        inputFormat = AV_PIX_FMT_P010LE;
     }
 
     // Setup software scaler if not defined yet; we can only define it here as we now have the
@@ -206,63 +210,52 @@ void VideoEncoderSW::Transmit(
         Debug("Successfully initialized SWScaler.");
     }
 
-    // We got the texture, populate tansferredFrame with data
-    m_transferredFrame->width = m_stagingTexDesc.Width;
-    m_transferredFrame->height = m_stagingTexDesc.Height;
-    m_transferredFrame->data[0] = (uint8_t*)m_stagingTexMap.pData;
-    m_transferredFrame->linesize[0] = m_stagingTexMap.RowPitch;
-    m_transferredFrame->format = inputFormat;
-    m_transferredFrame->pts = targetTimestampNs;
-
-    // Use SWScaler for scaling
-    if (sws_scale(
-            m_scalerContext,
-            m_transferredFrame->data,
-            m_transferredFrame->linesize,
-            0,
-            m_transferredFrame->height,
-            m_encoderFrame->data,
-            m_encoderFrame->linesize
-        )
-        == 0) {
-        Error("SWScale failed.");
+    int err = av_frame_make_writable(m_encoderFrame);
+    if (err < 0) {
         m_d3dRender->GetContext()->Unmap(m_stagingTex.Get(), 0);
+        Error("Failed to make software encoder frame writable: %d", err);
         return;
     }
-    // Debug("SWScale succeeded.");
+
+    const auto* luma = static_cast<const uint8_t*>(m_stagingTexMap.pData);
+    const int pitch = static_cast<int>(m_stagingTexMap.RowPitch);
+    const uint8_t* planes[4] = { luma };
+    int strides[4] = { pitch };
+    if (inputFormat == AV_PIX_FMT_NV12 || inputFormat == AV_PIX_FMT_P010LE) {
+        planes[1] = luma + size_t(pitch) * m_stagingTexDesc.Height;
+        strides[1] = pitch;
+    }
+    const int rows = sws_scale(
+        m_scalerContext, planes, strides, 0, m_stagingTexDesc.Height,
+        m_encoderFrame->data, m_encoderFrame->linesize
+    );
+    m_d3dRender->GetContext()->Unmap(m_stagingTex.Get(), 0);
+    if (rows != m_encoderFrame->height) {
+        Error("SWScale did not produce a complete frame: %d rows", rows);
+        return;
+    }
 
     // Send frame for encoding
     m_encoderFrame->pict_type = insertIDR ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
     m_encoderFrame->pts = targetTimestampNs;
 
-    int err;
     if ((err = avcodec_send_frame(m_codecContext, m_encoderFrame)) < 0) {
         Error("Encoding frame failed: err code %d", err);
-        m_d3dRender->GetContext()->Unmap(m_stagingTex.Get(), 0);
         return;
     }
     // Debug("Send frame succeeded.");
 
     // Retrieve frames from encoding and send them until buffer is emptied
-    while (true) {
-        AVPacket* packet = av_packet_alloc();
-        err = avcodec_receive_packet(m_codecContext, packet);
-        if (err != 0) {
-            av_packet_free(&packet);
-            break;
-        }
-        // Send encoded frame to client
-        bool isIdr = (packet->flags & AV_PKT_FLAG_KEY) != 0;
-        ParseFrameNals(m_codec, packet->data, packet->size, packet->pts, isIdr, true, EyeIndex());
-        // Debug("Sent encoded packet to client");
-        av_packet_free(&packet);
+    while ((err = avcodec_receive_packet(m_codecContext, m_packet)) == 0) {
+        bool isIdr = (m_packet->flags & AV_PKT_FLAG_KEY) != 0;
+        ParseFrameNals(
+            m_codec, m_packet->data, m_packet->size, m_packet->pts, isIdr, true, EyeIndex()
+        );
+        av_packet_unref(m_packet);
     }
     if (err == AVERROR(EINVAL)) {
         Error("Received encoded frame failed: err code %d", err);
     }
-
-    // Unmap the copied texture and delete it
-    m_d3dRender->GetContext()->Unmap(m_stagingTex.Get(), 0);
 }
 
 HRESULT VideoEncoderSW::SetupStagingTexture(ID3D11Texture2D* pTexture) {
@@ -296,8 +289,7 @@ AVCodecID VideoEncoderSW::ToFFMPEGCodec(BALVR_CODEC codec) {
     case BALVR_CODEC_HEVC:
         return AV_CODEC_ID_HEVC;
     case BALVR_CODEC_AV1:
-        Warn("AV1 is not supported. Using HEVC instead.");
-        return AV_CODEC_ID_HEVC;
+        return AV_CODEC_ID_AV1;
     default:
         return AV_CODEC_ID_NONE;
     }

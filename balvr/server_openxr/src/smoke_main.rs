@@ -183,8 +183,10 @@ fn run_frame(exe_dir: &std::path::Path) -> Result<(), String> {
     println!("loader negotiation succeeded");
 
     let create_instance = proc::<CreateInstance>(get, xr::Instance::NULL, "xrCreateInstance")?;
-    let extension = CString::new("XR_KHR_D3D11_enable").unwrap();
-    let extensions = [extension.as_ptr()];
+    let extensions = [
+        c"XR_KHR_D3D11_enable".as_ptr(),
+        c"XR_KHR_composition_layer_depth".as_ptr(),
+    ];
     let mut app_name = [0i8; 128];
     write_name(&mut app_name, "BALVR OpenXR smoke");
     let info = xr::InstanceCreateInfo {
@@ -200,7 +202,7 @@ fn run_frame(exe_dir: &std::path::Path) -> Result<(), String> {
         },
         enabled_api_layer_count: 0,
         enabled_api_layer_names: std::ptr::null(),
-        enabled_extension_count: 1,
+        enabled_extension_count: extensions.len() as u32,
         enabled_extension_names: extensions.as_ptr(),
     };
     let mut instance = xr::Instance::NULL;
@@ -295,6 +297,8 @@ fn run_frame(exe_dir: &std::path::Path) -> Result<(), String> {
             &mut space,
         )
     })?;
+
+    check_depth_swapchain(get, instance, session)?;
 
     let mut swapchains = [xr::Swapchain::NULL, xr::Swapchain::NULL];
     let mut images = [Vec::new(), Vec::new()];
@@ -423,7 +427,59 @@ fn run_frame(exe_dir: &std::path::Path) -> Result<(), String> {
     check("xrEndFrame", unsafe {
         proc::<EndFrame>(get, instance, "xrEndFrame")?(session, &end)
     })?;
+    let destroy = proc::<DestroySwapchain>(get, instance, "xrDestroySwapchain")?;
+    for swapchain in swapchains {
+        check("xrDestroySwapchain", unsafe { destroy(swapchain) })?;
+    }
     Ok(())
+}
+
+fn check_depth_swapchain(
+    get: unsafe extern "system" fn(
+        xr::Instance,
+        *const c_char,
+        *mut Option<xr::pfn::VoidFunction>,
+    ) -> xr::Result,
+    instance: xr::Instance,
+    session: xr::Session,
+) -> Result<(), String> {
+    let mut info: xr::SwapchainCreateInfo = unsafe { zeroed() };
+    info.ty = xr::StructureType::SWAPCHAIN_CREATE_INFO;
+    info.usage_flags = xr::SwapchainUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+    info.format = 40; // DXGI_FORMAT_D32_FLOAT
+    info.width = 64;
+    info.height = 64;
+    info.sample_count = 1;
+    info.face_count = 1;
+    info.array_size = 1;
+    info.mip_count = 1;
+    let mut chain = xr::Swapchain::NULL;
+    check("create depth swapchain", unsafe {
+        proc::<CreateSwapchain>(get, instance, "xrCreateSwapchain")?(session, &info, &mut chain)
+    })?;
+    let acquire = proc::<AcquireImage>(get, instance, "xrAcquireSwapchainImage")?;
+    let wait = proc::<WaitImage>(get, instance, "xrWaitSwapchainImage")?;
+    let release = proc::<ReleaseImage>(get, instance, "xrReleaseSwapchainImage")?;
+    let wait_info = xr::SwapchainImageWaitInfo {
+        ty: xr::StructureType::SWAPCHAIN_IMAGE_WAIT_INFO,
+        next: std::ptr::null(),
+        timeout: xr::Duration::from_nanos(100_000_000),
+    };
+    // There are three images. Releasing depth to the color compositor's mutex key makes the
+    // fourth wait time out because the compositor never consumes those depth images.
+    for _ in 0..4 {
+        let mut index = 0;
+        check("acquire depth image", unsafe {
+            acquire(chain, std::ptr::null(), &mut index)
+        })?;
+        check("wait for depth image", unsafe { wait(chain, &wait_info) })?;
+        check("release depth image", unsafe {
+            release(chain, std::ptr::null())
+        })?;
+    }
+    check("destroy depth swapchain", unsafe {
+        proc::<DestroySwapchain>(get, instance, "xrDestroySwapchain")?(chain)
+    })
 }
 
 fn poll_until_ready(
@@ -611,6 +667,7 @@ type CreateSwapchain = unsafe extern "system" fn(
     *const xr::SwapchainCreateInfo,
     *mut xr::Swapchain,
 ) -> xr::Result;
+type DestroySwapchain = unsafe extern "system" fn(xr::Swapchain) -> xr::Result;
 type EnumerateImages = unsafe extern "system" fn(
     xr::Swapchain,
     u32,

@@ -7,7 +7,7 @@ precision highp float;
 // PyroWave output is already full-range RGB: no limited-range expansion here.
 uniform samplerExternalOES tex;
 // Fraction of the inset's radius over which it fades into the picture below. 0 draws the
-// whole square at full strength. Mirrored by `inset_weight` in staging.rs.
+// whole square at full strength. Mirrored by `inset_full_strength` in staging.rs.
 uniform float edge_fade;
 
 in vec2 uv;

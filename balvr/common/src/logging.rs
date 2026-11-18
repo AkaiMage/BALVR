@@ -235,24 +235,26 @@ fn show_e_block<E: Display>(e: E, blocking: bool) {
     static LAST_MESSAGEBOX_ERROR: Mutex<String> = Mutex::new(String::new());
 
     let err_string = e.to_string();
-    let last_messagebox_error_ref = &mut *LAST_MESSAGEBOX_ERROR.lock();
-    if *last_messagebox_error_ref != err_string {
-        let show_msgbox = {
-            let err_string = err_string.clone();
-            move || {
-                if let Some(callback) = POPUP_CALLBACK.get() {
-                    callback("BALVR error", &err_string, LogSeverity::Error);
-                }
-            }
-        };
-
-        if blocking {
-            show_msgbox();
-        } else {
-            std::thread::spawn(show_msgbox);
+    {
+        // Update the dedup state and release the lock before showing: a blocking popup must not
+        // stall other threads reporting errors.
+        let mut last_messagebox_error_ref = LAST_MESSAGEBOX_ERROR.lock();
+        if *last_messagebox_error_ref == err_string {
+            return;
         }
+        last_messagebox_error_ref.clone_from(&err_string);
+    }
 
-        *last_messagebox_error_ref = err_string;
+    let show_msgbox = move || {
+        if let Some(callback) = POPUP_CALLBACK.get() {
+            callback("BALVR error", &err_string, LogSeverity::Error);
+        }
+    };
+
+    if blocking {
+        show_msgbox();
+    } else {
+        std::thread::spawn(show_msgbox);
     }
 }
 

@@ -4,9 +4,7 @@ use balvr_common::{
     BODY_RIGHT_ELBOW_ID, BODY_RIGHT_FOOT_ID, BODY_RIGHT_KNEE_ID, DeviceMotion, Fov, HAND_LEFT_ID,
     HAND_RIGHT_ID, Pose, ViewParams,
     glam::{EulerRot, Quat, Vec3},
-    settings_schema::Switch,
 };
-use balvr_session::{ControllersConfig, HeadsetConfig};
 use std::{
     f32::consts::{FRAC_PI_2, PI},
     sync::LazyLock,
@@ -70,14 +68,9 @@ pub fn to_ffi_view_params(params: ViewParams) -> FfiViewParams {
     }
 }
 
-fn get_hand_skeleton_offsets(config: &HeadsetConfig) -> (Pose, Pose) {
-    let left_offset;
-    let right_offset;
-    if let Switch::Enabled(controllers) = &config.controllers {
-        let t = controllers.left_hand_tracking_position_offset;
-        let r = controllers.left_hand_tracking_rotation_offset;
-
-        left_offset = Pose {
+fn mirrored_offsets(t: [f32; 3], r: [f32; 3]) -> (Pose, Pose) {
+    (
+        Pose {
             orientation: Quat::from_euler(
                 EulerRot::XYZ,
                 r[0] * DEG_TO_RAD,
@@ -85,8 +78,8 @@ fn get_hand_skeleton_offsets(config: &HeadsetConfig) -> (Pose, Pose) {
                 r[2] * DEG_TO_RAD,
             ),
             position: Vec3::new(t[0], t[1], t[2]),
-        };
-        right_offset = Pose {
+        },
+        Pose {
             orientation: Quat::from_euler(
                 EulerRot::XYZ,
                 r[0] * DEG_TO_RAD,
@@ -94,13 +87,8 @@ fn get_hand_skeleton_offsets(config: &HeadsetConfig) -> (Pose, Pose) {
                 -r[2] * DEG_TO_RAD,
             ),
             position: Vec3::new(-t[0], t[1], t[2]),
-        };
-    } else {
-        left_offset = Pose::IDENTITY;
-        right_offset = Pose::IDENTITY;
-    }
-
-    (left_offset, right_offset)
+        },
+    )
 }
 
 fn to_ffi_skeleton(skeleton: &[Pose; 31]) -> FfiHandSkeleton {
@@ -121,11 +109,12 @@ fn to_ffi_skeleton(skeleton: &[Pose; 31]) -> FfiHandSkeleton {
 }
 
 pub fn to_openvr_ffi_hand_skeleton(
-    config: &HeadsetConfig,
+    offsets: ([f32; 3], [f32; 3]),
     device_id: u64,
     hand_skeleton: &[Pose; 26],
 ) -> FfiHandSkeleton {
-    let (left_hand_skeleton_offset, right_hand_skeleton_offset) = get_hand_skeleton_offsets(config);
+    let (left_hand_skeleton_offset, right_hand_skeleton_offset) =
+        mirrored_offsets(offsets.0, offsets.1);
     let id = device_id;
 
     let pose_offset = if id == *HAND_LEFT_ID {
@@ -265,13 +254,11 @@ pub fn to_openvr_ffi_hand_skeleton(
 
 // Apply controller offsets workarounds for SteamVR
 pub fn offset_controller_motion(
-    config: &ControllersConfig,
+    offsets: ([f32; 3], [f32; 3]),
     device_id: u64,
     motion: DeviceMotion,
 ) -> DeviceMotion {
-    let t = config.left_controller_position_offset;
-    let r = config.left_controller_rotation_offset;
-
+    let (t, r) = offsets;
     let pose_offset = if device_id == *HAND_LEFT_ID {
         Pose {
             orientation: Quat::from_euler(

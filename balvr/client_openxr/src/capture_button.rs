@@ -62,8 +62,7 @@ impl CaptureButton {
 
     /// While the capture button is held, the right trigger toggles the hand flashlight, or the
     /// virtual keyboard in a desktop session.
-    pub fn poll(&mut self, now: Instant, trigger_down: bool) -> Option<CaptureGesture> {
-        let _ = now;
+    pub fn poll(&mut self, trigger_down: bool) -> Option<CaptureGesture> {
         if self.down_at.is_none() {
             return None;
         }
@@ -195,10 +194,10 @@ mod tests {
             button.on_up(start + Duration::from_millis(200)),
             Some(CaptureGesture::Recenter)
         );
-        assert_eq!(button.poll(start + Duration::from_millis(700), false), None);
+        assert_eq!(button.poll(false), None);
 
         button.on_down(start, false);
-        assert_eq!(button.poll(start + Duration::from_millis(500), false), None);
+        assert_eq!(button.poll(false), None);
         assert_eq!(button.on_up(start + Duration::from_millis(600)), None);
     }
 
@@ -207,14 +206,11 @@ mod tests {
         let start = Instant::now();
         let mut button = CaptureButton::new();
 
-        assert_eq!(button.poll(start, true), None);
+        assert_eq!(button.poll(true), None);
 
         button.on_down(start, false);
-        assert_eq!(
-            button.poll(start + Duration::from_millis(20), true),
-            Some(CaptureGesture::ToggleFlashlight)
-        );
-        assert_eq!(button.poll(start + Duration::from_millis(500), true), None);
+        assert_eq!(button.poll(true), Some(CaptureGesture::ToggleFlashlight));
+        assert_eq!(button.poll(true), None);
         assert_eq!(button.on_up(start + Duration::from_millis(600)), None);
     }
 

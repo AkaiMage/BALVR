@@ -78,7 +78,7 @@ The expandable **Advanced** menu contains **Settings & tools**, **Performance**,
 - Windows 10 or 11, SteamVR, and a GPU with a hardware encoder.
 - A USB data cable, developer mode, and USB debugging. The dashboard uses the bundled `adb` for automatic preparation. For optional Wi-Fi, use 5 GHz on the headset and Ethernet on the PC.
 
-Firewall rules, driver registration, and the rest of the SteamVR setup are unchanged from upstream: [Installation guide](https://github.com/alvr-org/ALVR/wiki/Installation-guide), [Troubleshooting](https://github.com/alvr-org/ALVR/wiki/Troubleshooting).
+Firewall rules, driver registration, and the rest of the SteamVR setup are unchanged from upstream: [Installation guide](wiki/Installation-guide.md), [Troubleshooting](wiki/Troubleshooting.md).
 
 ## Build
 

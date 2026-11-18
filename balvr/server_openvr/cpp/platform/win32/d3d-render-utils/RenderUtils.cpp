@@ -96,7 +96,7 @@ ID3D11Device* CreateDevice(uint32_t adapterIndex) {
     return CreateDevice(adapter.Get());
 }
 
-ID3D11Texture2D* CreateTexture(
+ComPtr<ID3D11Texture2D> CreateTexture(
     ID3D11Device* device,
     uint32_t width,
     uint32_t height,
@@ -121,12 +121,12 @@ ID3D11Texture2D* CreateTexture(
     desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
     desc.CPUAccessFlags = 0;
 
-    ID3D11Texture2D* texture;
+    ComPtr<ID3D11Texture2D> texture;
     OK_OR_THROW(device->CreateTexture2D(&desc, nullptr, &texture), "Failed to create texture.");
     return texture;
 }
 
-ID3D11Buffer*
+ComPtr<ID3D11Buffer>
 _CreateBuffer(ID3D11Device* device, const void* bufferData, size_t bufferSize, D3D11_USAGE usage) {
     D3D11_BUFFER_DESC bufferDesc = { 0 };
     bufferDesc.Usage = usage;
@@ -137,7 +137,7 @@ _CreateBuffer(ID3D11Device* device, const void* bufferData, size_t bufferSize, D
     D3D11_SUBRESOURCE_DATA dataDesc = { 0 };
     dataDesc.pSysMem = bufferData;
 
-    ID3D11Buffer* buffer;
+    ComPtr<ID3D11Buffer> buffer;
     OK_OR_THROW(
         device->CreateBuffer(&bufferDesc, bufferData != nullptr ? &dataDesc : nullptr, &buffer),
         "Failed to create D3D11 buffer."
@@ -149,9 +149,9 @@ void UpdateBuffer(ID3D11DeviceContext* context, ID3D11Buffer* buffer, const void
     context->UpdateSubresource(buffer, 0, nullptr, bufferData, 0, 0);
 }
 
-ID3D11VertexShader*
+ComPtr<ID3D11VertexShader>
 CreateVertexShader(ID3D11Device* device, std::vector<uint8_t>& vertexShaderCSO) {
-    ID3D11VertexShader* vertexShader;
+    ComPtr<ID3D11VertexShader> vertexShader;
     OK_OR_THROW(
         device->CreateVertexShader(
             &vertexShaderCSO[0], vertexShaderCSO.size(), nullptr, &vertexShader
@@ -161,8 +161,9 @@ CreateVertexShader(ID3D11Device* device, std::vector<uint8_t>& vertexShaderCSO) 
     return vertexShader;
 }
 
-ID3D11PixelShader* CreatePixelShader(ID3D11Device* device, std::vector<uint8_t>& pixelShaderCSO) {
-    ID3D11PixelShader* pixelShader;
+ComPtr<ID3D11PixelShader>
+CreatePixelShader(ID3D11Device* device, std::vector<uint8_t>& pixelShaderCSO) {
+    ComPtr<ID3D11PixelShader> pixelShader;
     OK_OR_THROW(
         device->CreatePixelShader(&pixelShaderCSO[0], pixelShaderCSO.size(), nullptr, &pixelShader),
         "Failed to create pixel shader."
@@ -170,10 +171,12 @@ ID3D11PixelShader* CreatePixelShader(ID3D11Device* device, std::vector<uint8_t>&
     return pixelShader;
 }
 
-ID3D11Texture2D* GetTextureFromHandle(ID3D11Device* device, HANDLE handle) {
-    ID3D11Texture2D* texture;
+ComPtr<ID3D11Texture2D> GetTextureFromHandle(ID3D11Device* device, HANDLE handle) {
+    ComPtr<ID3D11Texture2D> texture;
     OK_OR_THROW(
-        device->OpenSharedResource(handle, __uuidof(ID3D11Texture2D), (void**)&texture),
+        device->OpenSharedResource(
+            handle, __uuidof(ID3D11Texture2D), (void**)texture.GetAddressOf()
+        ),
         "[VDispDvr] SyncTexture is NULL!"
     );
     return texture;

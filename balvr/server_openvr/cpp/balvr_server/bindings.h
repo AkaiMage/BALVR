@@ -363,7 +363,9 @@ extern "C" FfiFoveationCenters GetEyeTrackedFoveationCenters(unsigned long long 
 extern "C" void ReportEncoderFoveationCenters(
     unsigned long long targetTimestampNs, float leftX, float leftY, float rightX, float rightY
 );
-extern "C" unsigned long long GetSerialNumber(unsigned long long deviceID, char* outString);
+// Returns the buffer size the serial number needs, NUL included. Writes at most outCapacity bytes.
+extern "C" unsigned long long
+GetSerialNumber(unsigned long long deviceID, char* outString, unsigned long long outCapacity);
 extern "C" void SetOpenvrProps(void* instancePtr, unsigned long long deviceID);
 extern "C" void RegisterButtons(void* instancePtr, unsigned long long deviceID);
 extern "C" void WaitForVSync();
@@ -394,7 +396,8 @@ extern "C" void RequestIDR();
 extern "C" void SetTracking(
     unsigned long long targetTimestampNs,
     float controllerPoseTimeOffsetS,
-    FfiDeviceMotion headMotion,
+    // Null when the headset pose is unknown.
+    const FfiDeviceMotion* headMotion,
     FfiHandData leftHandData,
     FfiHandData rightHandData,
     const FfiDeviceMotion* bodyTrackerMotions,

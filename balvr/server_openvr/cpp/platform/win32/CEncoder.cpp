@@ -23,7 +23,9 @@ CEncoder::~CEncoder() {
 
 void CEncoder::Initialize(std::shared_ptr<CD3DRender> d3dRender) {
     m_FrameRender = std::make_shared<FrameRender>(d3dRender);
-    m_FrameRender->Startup();
+    if (!m_FrameRender->Startup()) {
+        throw MakeException("Failed to set up the frame renderer");
+    }
     CreateVideoEncoder(d3dRender);
 }
 
@@ -57,13 +59,25 @@ bool CEncoder::RecreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender, bool 
 
     if (resetFrameRender) {
         m_FrameRender->Reset();
+    }
+    try {
         if (!m_FrameRender->Startup()) {
             Error("CEncoder: failed to rebuild the frame renderer\n");
             return false;
         }
+    } catch (const std::exception& e) {
+        Error("CEncoder: failed to rebuild the frame renderer: %s\n", e.what());
+        return false;
     }
 
     ShutdownInsetEncoder();
+    if (m_rightEncoder) {
+        m_rightEncoder->Shutdown();
+        m_rightEncoder.reset();
+    }
+    m_eyeTexture[0].Reset();
+    m_eyeTexture[1].Reset();
+    m_perEye = false;
     if (m_videoEncoder) {
         m_videoEncoder->Shutdown();
         m_videoEncoder.reset();
@@ -71,7 +85,7 @@ bool CEncoder::RecreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender, bool 
 
     try {
         CreateVideoEncoder(d3dRender);
-    } catch (Exception e) {
+    } catch (const std::exception& e) {
         // Run() skips frames while there is no encoder.
         Error("CEncoder: failed to recreate the video encoder: %s\n", e.what());
         m_videoEncoder.reset();
@@ -86,22 +100,19 @@ void CEncoder::CreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender) {
     uint32_t encoderWidth, encoderHeight;
     m_FrameRender->GetEncodingResolution(&encoderWidth, &encoderHeight);
 
-    const bool wantPerEye = Settings_Instance()->m_codec != BALVR_CODEC_PYROWAVE
+    const bool wantPerEye = !Settings_Instance()->m_forceSwEncoding
+        && Settings_Instance()->m_codec != BALVR_CODEC_PYROWAVE
         && encoderWidth >= 2 && encoderWidth % 2 == 0;
     if (wantPerEye) {
         const uint32_t eyeWidth = encoderWidth / 2;
         std::shared_ptr<VideoEncoderAMF> left;
         std::shared_ptr<VideoEncoderAMF> right;
-        bool leftReady = false;
-        bool rightReady = false;
         try {
             left = std::make_shared<VideoEncoderAMF>(d3dRender, eyeWidth, encoderHeight);
             left->Initialize();
-            leftReady = true;
             right = std::make_shared<VideoEncoderAMF>(d3dRender, eyeWidth, encoderHeight);
             right->SetEyeIndex(1);
             right->Initialize();
-            rightReady = true;
 
             D3D11_TEXTURE2D_DESC desc;
             m_FrameRender->GetTexture()->GetDesc(&desc);
@@ -136,16 +147,8 @@ void CEncoder::CreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender) {
             );
             CreateInsetEncoder(d3dRender);
             return;
-        } catch (Exception e) {
+        } catch (const std::exception& e) {
             Warn("Per-eye AMF init failed (%s). Using one side-by-side frame.\n", e.what());
-            if (rightReady && right) {
-                right->Shutdown();
-            }
-            if (leftReady && left) {
-                left->Shutdown();
-            }
-            right.reset();
-            left.reset();
             m_videoEncoder.reset();
             m_rightEncoder.reset();
             m_eyeTexture[0].Reset();
@@ -266,12 +269,14 @@ bool CEncoder::CopyToStaging(
     std::shared_lock<std::shared_timed_mutex> composite(m_compositeMutex);
     m_presentationTime = presentationTime;
     m_targetTimestampNs = targetTimestampNs;
-    m_FrameRender->Startup();
-
-    m_FrameRender->RenderFrame(
-        pTexture, bounds, poses, layerCount, recentering, targetTimestampNs, message, debugText
-    );
-    return true;
+    try {
+        return m_FrameRender->Startup() && m_FrameRender->RenderFrame(
+            pTexture, bounds, poses, layerCount, recentering, targetTimestampNs, message, debugText
+        );
+    } catch (const std::exception& e) {
+        Error("CEncoder: failed to render frame: %s\n", e.what());
+        return false;
+    }
 }
 
 void CEncoder::Run() {
@@ -289,77 +294,98 @@ void CEncoder::Run() {
             // PyroWave signals this after the shared-texture copy, before the
             // GPU encode. Setting it again afterwards would race the next frame.
             bool released = false;
-            if (!m_perEye) {
-                m_videoEncoder->SetContextReleased([&] {
-                    released = true;
-                    m_encodeFinished.Set();
-                });
-            }
-            if (m_perEye && m_rightEncoder) {
-                D3D11_TEXTURE2D_DESC eyeDesc;
-                m_eyeTexture[0]->GetDesc(&eyeDesc);
-                D3D11_BOX leftBox = { 0, 0, 0, eyeDesc.Width, eyeDesc.Height, 1 };
-                D3D11_BOX rightBox = { eyeDesc.Width, 0, 0, eyeDesc.Width * 2, eyeDesc.Height, 1 };
-                ComPtr<ID3D11Device> device;
-                m_eyeTexture[0]->GetDevice(device.GetAddressOf());
-                ComPtr<ID3D11DeviceContext> deviceContext;
-                device->GetImmediateContext(deviceContext.GetAddressOf());
-                deviceContext->CopySubresourceRegion(
-                    m_eyeTexture[0].Get(), 0, 0, 0, 0, m_FrameRender->GetTexture().Get(), 0, &leftBox
-                );
-                deviceContext->CopySubresourceRegion(
-                    m_eyeTexture[1].Get(),
-                    0,
-                    0,
-                    0,
-                    0,
-                    m_FrameRender->GetTexture().Get(),
-                    0,
-                    &rightBox
-                );
-                // Per-eye streams are AMF only (CreateVideoEncoder). Submit both inputs before
-                // querying either output; no CPU thread or wait is added to overlap GPU work.
-                // The inset copy and encode run while AMF encodes, so they do not delay the
-                // submits. This thread keeps the context until both Finish calls return.
-                D3D11_BOX insetBoxes[2];
-                uint16_t insetOrigins[2][2];
-                const bool sendInset = m_insetEncoder
-                    && ComputeInsetRects(m_targetTimestampNs, insetBoxes, insetOrigins);
-                auto& left = static_cast<VideoEncoderAMF&>(*m_videoEncoder);
-                const auto leftStart = std::chrono::steady_clock::now();
-                left.Submit(
-                    m_eyeTexture[0].Get(), m_presentationTime, m_targetTimestampNs, insertIdr
-                );
-                m_rightEncoder->Submit(
-                    m_eyeTexture[1].Get(), m_presentationTime, m_targetTimestampNs, insertIdr
-                );
-                std::chrono::steady_clock::duration insetDuration {};
-                if (sendInset) {
-                    const auto insetStart = std::chrono::steady_clock::now();
-                    m_insetEncoder->TransmitInset(
-                        m_FrameRender->GetTexture().Get(),
-                        m_targetTimestampNs,
-                        insetBoxes,
-                        insetOrigins
-                    );
-                    insetDuration = std::chrono::steady_clock::now() - insetStart;
+            // Run is the start function of a bare std::thread: an exception escaping it is
+            // std::terminate, which takes vrserver with it. Encoders throw on routine failures
+            // (surface allocation, reconfigure), so log, request an IDR and keep going.
+            try {
+                if (!m_perEye) {
+                    m_videoEncoder->SetContextReleased([&] {
+                        released = true;
+                        m_encodeFinished.Set();
+                    });
                 }
-                left.Finish();
-                const auto rightStart = std::chrono::steady_clock::now();
-                m_rightEncoder->Finish();
-                ReportPerEyeEncode(
-                    rightStart - leftStart - insetDuration,
-                    std::chrono::steady_clock::now() - rightStart
-                );
-            } else {
-                m_videoEncoder->Transmit(
-                    m_FrameRender->GetTexture().Get(),
-                    m_presentationTime,
-                    m_targetTimestampNs,
-                    insertIdr
-                );
+                if (m_perEye && m_rightEncoder) {
+                    D3D11_TEXTURE2D_DESC eyeDesc;
+                    m_eyeTexture[0]->GetDesc(&eyeDesc);
+                    D3D11_BOX leftBox = { 0, 0, 0, eyeDesc.Width, eyeDesc.Height, 1 };
+                    D3D11_BOX rightBox
+                        = { eyeDesc.Width, 0, 0, eyeDesc.Width * 2, eyeDesc.Height, 1 };
+                    ComPtr<ID3D11Device> device;
+                    m_eyeTexture[0]->GetDevice(device.GetAddressOf());
+                    ComPtr<ID3D11DeviceContext> deviceContext;
+                    device->GetImmediateContext(deviceContext.GetAddressOf());
+                    deviceContext->CopySubresourceRegion(
+                        m_eyeTexture[0].Get(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        m_FrameRender->GetTexture().Get(),
+                        0,
+                        &leftBox
+                    );
+                    deviceContext->CopySubresourceRegion(
+                        m_eyeTexture[1].Get(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        m_FrameRender->GetTexture().Get(),
+                        0,
+                        &rightBox
+                    );
+                    // Per-eye streams are AMF only (CreateVideoEncoder). Submit both inputs
+                    // before querying either output; no CPU thread or wait is added to overlap
+                    // GPU work. The inset copy and encode run while AMF encodes, so they do not
+                    // delay the submits. This thread keeps the context until both Finish calls
+                    // return.
+                    D3D11_BOX insetBoxes[2];
+                    uint16_t insetOrigins[2][2];
+                    const bool sendInset = m_insetEncoder
+                        && ComputeInsetRects(m_targetTimestampNs, insetBoxes, insetOrigins);
+                    auto& left = static_cast<VideoEncoderAMF&>(*m_videoEncoder);
+                    const auto leftStart = std::chrono::steady_clock::now();
+                    left.Submit(
+                        m_eyeTexture[0].Get(), m_presentationTime, m_targetTimestampNs, insertIdr
+                    );
+                    m_rightEncoder->Submit(
+                        m_eyeTexture[1].Get(), m_presentationTime, m_targetTimestampNs, insertIdr
+                    );
+                    std::chrono::steady_clock::duration insetDuration {};
+                    if (sendInset) {
+                        const auto insetStart = std::chrono::steady_clock::now();
+                        m_insetEncoder->TransmitInset(
+                            m_FrameRender->GetTexture().Get(),
+                            m_targetTimestampNs,
+                            insetBoxes,
+                            insetOrigins
+                        );
+                        insetDuration = std::chrono::steady_clock::now() - insetStart;
+                    }
+                    left.Finish();
+                    const auto rightStart = std::chrono::steady_clock::now();
+                    m_rightEncoder->Finish();
+                    ReportPerEyeEncode(
+                        rightStart - leftStart - insetDuration,
+                        std::chrono::steady_clock::now() - rightStart
+                    );
+                } else {
+                    m_videoEncoder->Transmit(
+                        m_FrameRender->GetTexture().Get(),
+                        m_presentationTime,
+                        m_targetTimestampNs,
+                        insertIdr
+                    );
+                }
+            } catch (std::exception const& e) {
+                Error("CEncoder: failed to encode a frame: %s\n", e.what());
+                m_scheduler.InsertIDR();
+            } catch (...) {
+                Error("CEncoder: failed to encode a frame (unknown exception)\n");
+                m_scheduler.InsertIDR();
             }
             if (!released) {
+                m_videoEncoder->SetContextReleased({});
                 m_encodeFinished.Set();
             }
         } else {

@@ -101,6 +101,17 @@ pub fn set_mute_windows_device(device: &Device, mute: bool) -> Result<()> {
     Ok(())
 }
 
+// device must be an output device
+pub fn is_windows_device_muted(device: &Device) -> Result<bool> {
+    unsafe {
+        let imm_device = get_windows_device(device)?;
+
+        let endpoint_volume = imm_device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)?;
+
+        Ok(endpoint_volume.GetMute()?.as_bool())
+    }
+}
+
 pub fn is_same_device(device1: &Device, device2: &Device) -> bool {
     let DeviceInner::Wasapi(dev1) = device1.as_inner();
     let DeviceInner::Wasapi(dev2) = device2.as_inner();

@@ -66,12 +66,35 @@ pub enum ConnectionState {
     Disconnecting,
 }
 
-pub fn wait_rwlock<T>(condvar: &Condvar, guard: &mut RwLockWriteGuard<'_, T>) {
-    let staging_mutex = Mutex::<()>::new(());
-    let mut inner_guard = staging_mutex.lock();
-    RwLockWriteGuard::unlocked(guard, move || {
-        condvar.wait(&mut inner_guard);
-    });
+/// A one-shot signal. Once `notify` is called, every current and later `wait` returns, so a
+/// notification sent before the waiter blocks is never lost and spurious wakeups are ignored.
+#[derive(Default)]
+pub struct OneShotNotifier {
+    fired: Mutex<bool>,
+    condvar: Condvar,
+}
+
+impl OneShotNotifier {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn notify(&self) {
+        *self.fired.lock() = true;
+        self.condvar.notify_all();
+    }
+
+    pub fn wait(&self) {
+        let mut fired = self.fired.lock();
+        while !*fired {
+            self.condvar.wait(&mut fired);
+        }
+    }
+}
+
+/// Releases `guard` until `notifier` fires, then takes the write lock again.
+pub fn wait_rwlock<T>(notifier: &OneShotNotifier, guard: &mut RwLockWriteGuard<'_, T>) {
+    RwLockWriteGuard::unlocked(guard, || notifier.wait());
 }
 
 /// Join `handle` until `timeout`. A thread that is still running keeps the
@@ -90,5 +113,25 @@ pub fn join_or_detach(
     });
     if receiver.recv_timeout(timeout).is_err() {
         error!("{label} did not stop within {timeout:?}; detaching it so rendering can continue");
+    }
+}
+
+#[cfg(test)]
+mod notifier_tests {
+    use super::*;
+    use std::{sync::mpsc, thread, time::Duration};
+
+    #[test]
+    fn notification_before_wait_is_not_lost() {
+        let notifier = OneShotNotifier::new();
+        notifier.notify();
+        let (done, received) = mpsc::channel();
+        let waiter = thread::spawn(move || {
+            notifier.wait();
+            done.send(()).unwrap();
+        });
+
+        received.recv_timeout(Duration::from_secs(2)).unwrap();
+        waiter.join().unwrap();
     }
 }

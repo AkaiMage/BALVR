@@ -16,7 +16,6 @@ use std::{
     ffi::{CStr, CString, c_char},
     path::PathBuf,
     ptr,
-    str::FromStr,
     sync::{LazyLock, mpsc},
     time::{Duration, Instant},
 };
@@ -137,7 +136,7 @@ pub extern "C" fn balvr_get_time_ns() -> u64 {
 // device/input/output identifiers obtained using this function
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn balvr_path_to_id(path_string: *const c_char) -> u64 {
-    balvr_common::hash_string(unsafe { CStr::from_ptr(path_string) }.to_str().unwrap())
+    balvr_common::hash_string(&unsafe { CStr::from_ptr(path_string) }.to_string_lossy())
 }
 
 #[unsafe(no_mangle)]
@@ -222,9 +221,16 @@ pub unsafe extern "C" fn balvr_initialize_environment(
     config_dir: *const c_char,
     log_dir: *const c_char,
 ) {
-    let config_dir =
-        PathBuf::from_str(unsafe { CStr::from_ptr(config_dir) }.to_str().unwrap()).unwrap();
-    let log_dir = PathBuf::from_str(unsafe { CStr::from_ptr(log_dir) }.to_str().unwrap()).unwrap();
+    let config_dir = PathBuf::from(
+        unsafe { CStr::from_ptr(config_dir) }
+            .to_string_lossy()
+            .into_owned(),
+    );
+    let log_dir = PathBuf::from(
+        unsafe { CStr::from_ptr(log_dir) }
+            .to_string_lossy()
+            .into_owned(),
+    );
 
     crate::initialize_environment(balvr_filesystem::Layout {
         config_dir,
@@ -241,15 +247,18 @@ pub unsafe extern "C" fn balvr_initialize_logging(
     crash_log_path: *const c_char,
 ) {
     let session_log_path = (!session_log_path.is_null()).then(|| {
-        PathBuf::from_str(
+        PathBuf::from(
             unsafe { CStr::from_ptr(session_log_path) }
-                .to_str()
-                .unwrap(),
+                .to_string_lossy()
+                .into_owned(),
         )
-        .unwrap()
     });
     let crash_log_path = (!crash_log_path.is_null()).then(|| {
-        PathBuf::from_str(unsafe { CStr::from_ptr(crash_log_path) }.to_str().unwrap()).unwrap()
+        PathBuf::from(
+            unsafe { CStr::from_ptr(crash_log_path) }
+                .to_string_lossy()
+                .into_owned(),
+        )
     });
 
     logging_backend::init_logging(session_log_path, crash_log_path);
@@ -521,9 +530,13 @@ pub unsafe extern "C" fn balvr_set_video_config_nals(
         BalvrCodecType::Pyrowave => CodecType::Pyrowave,
     };
 
-    let mut config_buffer = vec![0; len as usize];
-
-    unsafe { ptr::copy_nonoverlapping(buffer_ptr, config_buffer.as_mut_ptr(), len as usize) };
+    let config_buffer = if len <= 0 {
+        Vec::new()
+    } else if buffer_ptr.is_null() {
+        return;
+    } else {
+        unsafe { std::slice::from_raw_parts(buffer_ptr, len as usize) }.to_vec()
+    };
 
     if let Some(context) = &*SERVER_CORE_CONTEXT.read() {
         context.set_video_config_nals(config_buffer, codec);

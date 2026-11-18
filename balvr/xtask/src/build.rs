@@ -265,7 +265,13 @@ pub fn build_streamer(
                 .read_dir(afs::deps_dir().join("windows/ffmpeg/bin"))
                 .unwrap()
                 .into_iter()
-                .filter(|path| path.file_name().unwrap().to_string_lossy().contains(".dll"))
+                .filter(|path| {
+                    path.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .ends_with(".dll")
+                })
             {
                 sh.copy_file(lib_path.clone(), bin_dir).unwrap();
             }

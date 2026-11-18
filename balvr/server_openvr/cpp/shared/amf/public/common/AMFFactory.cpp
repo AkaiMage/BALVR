@@ -96,25 +96,31 @@ AMF_RESULT AMFFactoryHelper::Init(const wchar_t* dllName)
         return AMF_FAIL;
     }
 
+    auto fail = [this](AMF_RESULT result) {
+        amf_free_library(m_hDLLHandle);
+        m_hDLLHandle = NULL;
+        m_pFactory = NULL;
+        return result;
+    };
     AMFInit_Fn initFun = (AMFInit_Fn)::amf_get_proc_address(m_hDLLHandle, AMF_INIT_FUNCTION_NAME);
     if(initFun == NULL)
     {
-        return AMF_FAIL;
+        return fail(AMF_FAIL);
     }
     AMF_RESULT res = initFun(AMF_FULL_VERSION, &m_pFactory);
     if(res != AMF_OK)
     {
-        return res;
+        return fail(res);
     }
     AMFQueryVersion_Fn versionFun = (AMFQueryVersion_Fn)::amf_get_proc_address(m_hDLLHandle, AMF_QUERY_VERSION_FUNCTION_NAME);
     if(versionFun == NULL)
     {
-        return AMF_FAIL;
+        return fail(AMF_FAIL);
     }
     res = versionFun(&m_AMFRuntimeVersion);
     if(res != AMF_OK)
     {
-        return res;
+        return fail(res);
     }
 #else
     AMF_RESULT res = AMFInit(AMF_FULL_VERSION, &m_pFactory);

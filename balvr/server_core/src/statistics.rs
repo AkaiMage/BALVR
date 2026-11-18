@@ -258,10 +258,13 @@ impl StatisticsManager {
             let server_fps =
                 1.0 / Duration::max(self.last_frame_present_interval, EPS_INTERVAL).as_secs_f32();
 
-            if self.last_full_report_instant + FULL_REPORT_INTERVAL < Instant::now() {
-                self.last_full_report_instant += FULL_REPORT_INTERVAL;
+            // The partial sums cover the time since the last report, which runs past the interval
+            // when frames stall.
+            let since_last_report = now.saturating_duration_since(self.last_full_report_instant);
+            if since_last_report > FULL_REPORT_INTERVAL {
+                self.last_full_report_instant = now;
 
-                let interval_secs = FULL_REPORT_INTERVAL.as_secs_f32();
+                let interval_secs = since_last_report.as_secs_f32();
 
                 balvr_events::send_event(EventType::StatisticsSummary(StatisticsSummary {
                     video_packets_total: self.video_packets_total,

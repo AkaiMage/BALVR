@@ -32,16 +32,13 @@ use windows::{
 
 use crate::protocol::{
     self, CONTROLLERS, CONTROLLERS_RESULT, ControllersMsg, HAPTICS, HAPTICS_ACK, HELLO, HELLO_ACK,
-    HapticsMsg, HelloAck, LOCATE_HEAD, POSE, SHUTDOWN, SUBMIT, SUBMIT_ACK, Submit, WAIT_FRAME,
-    WAIT_FRAME_RESULT, WaitFrameResult,
+    HapticsMsg, HelloAck, IMAGES_RELEASED, IMAGES_SHARED, IMAGES_SHARED_ACK, SHUTDOWN, SUBMIT,
+    SUBMIT_ACK, Submit, WAIT_FRAME, WAIT_FRAME_RESULT, WaitFrameResult,
 };
-
-pub struct SendHandle {
-    pub pid: u32,
-}
 
 pub struct CompositorLink {
     file: File,
+    response: Vec<u8>,
     pub ack: HelloAck,
 }
 
@@ -204,11 +201,12 @@ impl CompositorLink {
         };
         let mut file = unsafe { File::from_raw_handle(handle.0 as *mut c_void) };
         protocol::write_packet(&mut file, HELLO, &protocol::encode_hello())?;
-        let (tag, payload) = protocol::read_packet(&mut file)?;
+        let mut response = Vec::new();
+        let tag = protocol::read_packet(&mut file, &mut response)?;
         if tag != HELLO_ACK {
             return Err(io::Error::other("compositor hello ack missing"));
         }
-        let ack = protocol::decode_hello_ack(&payload)?;
+        let ack = protocol::decode_hello_ack(&response)?;
         if ack.version != protocol::PROTOCOL_VERSION {
             return Err(io::Error::other(format!(
                 "compositor protocol {} != {}",
@@ -216,52 +214,69 @@ impl CompositorLink {
                 protocol::PROTOCOL_VERSION
             )));
         }
-        Ok(Self { file, ack })
+        Ok(Self {
+            file,
+            response,
+            ack,
+        })
     }
 
     pub fn wait_frame(&mut self) -> io::Result<WaitFrameResult> {
         protocol::write_packet(&mut self.file, WAIT_FRAME, &[])?;
-        let (tag, payload) = protocol::read_packet(&mut self.file)?;
+        let tag = protocol::read_packet(&mut self.file, &mut self.response)?;
         if tag != WAIT_FRAME_RESULT {
             return Err(io::Error::other("unexpected wait-frame reply"));
         }
-        protocol::decode_wait_frame_result(&payload)
-    }
-
-    pub fn locate_head(&mut self) -> io::Result<protocol::EyeViews> {
-        protocol::write_packet(&mut self.file, LOCATE_HEAD, &[])?;
-        let (tag, payload) = protocol::read_packet(&mut self.file)?;
-        if tag != POSE {
-            return Err(io::Error::other("unexpected pose reply"));
-        }
-        protocol::decode_eye_views(&payload)
+        protocol::decode_wait_frame_result(&self.response)
     }
 
     pub fn submit(&mut self, submit: &Submit) -> io::Result<bool> {
         protocol::write_packet(&mut self.file, SUBMIT, &protocol::encode_submit(submit))?;
-        let (tag, payload) = protocol::read_packet(&mut self.file)?;
-        if tag != SUBMIT_ACK || payload.is_empty() {
+        let tag = protocol::read_packet(&mut self.file, &mut self.response)?;
+        if tag != SUBMIT_ACK || self.response.len() != 1 {
             return Err(io::Error::other("unexpected submit reply"));
         }
-        Ok(payload[0] != 0)
+        Ok(self.response[0] != 0)
     }
 
     pub fn controllers(&mut self) -> io::Result<ControllersMsg> {
         protocol::write_packet(&mut self.file, CONTROLLERS, &[])?;
-        let (tag, payload) = protocol::read_packet(&mut self.file)?;
+        let tag = protocol::read_packet(&mut self.file, &mut self.response)?;
         if tag != CONTROLLERS_RESULT {
             return Err(io::Error::other("unexpected controller reply"));
         }
-        protocol::decode_controllers(&payload)
+        protocol::decode_controllers(&self.response)
     }
 
     pub fn haptics(&mut self, msg: &HapticsMsg) -> io::Result<()> {
         protocol::write_packet(&mut self.file, HAPTICS, &protocol::encode_haptics(msg))?;
-        let (tag, _) = protocol::read_packet(&mut self.file)?;
+        let tag = protocol::read_packet(&mut self.file, &mut self.response)?;
         if tag != HAPTICS_ACK {
             return Err(io::Error::other("unexpected haptics reply"));
         }
         Ok(())
+    }
+
+    /// The game retains its original handles; the compositor owns duplicates for this connection.
+    pub fn share_images(&mut self, handles: &[u64]) -> io::Result<()> {
+        protocol::write_packet(
+            &mut self.file,
+            IMAGES_SHARED,
+            &protocol::encode_handles(handles),
+        )?;
+        let tag = protocol::read_packet(&mut self.file, &mut self.response)?;
+        if tag != IMAGES_SHARED_ACK {
+            return Err(io::Error::other("unexpected image registration reply"));
+        }
+        Ok(())
+    }
+
+    pub fn release_images(&mut self, handles: &[u64]) -> io::Result<()> {
+        protocol::write_packet(
+            &mut self.file,
+            IMAGES_RELEASED,
+            &protocol::encode_handles(handles),
+        )
     }
 
     pub fn shutdown(&mut self) -> io::Result<()> {

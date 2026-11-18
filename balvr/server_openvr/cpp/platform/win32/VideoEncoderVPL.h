@@ -55,6 +55,8 @@ private:
     mfxU32 m_vplRateControlMode;
     DXGI_FORMAT m_dxColorFormat;
     mfxVideoParam m_vplEncodeParams = {};
+    uint64_t m_initBufferSizeKB = 0;
+    uint64_t m_initInitialDelayKB = 0;
 
     mfxLoader m_vplLoader = nullptr;
     mfxSession m_vplSession = nullptr;

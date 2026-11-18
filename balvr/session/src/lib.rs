@@ -202,8 +202,8 @@ impl SessionConfig {
             &session_settings_json,
             &schema,
         ))
-        .map_err(|e| dbg!(e))
-        .unwrap()
+        // Both sides derive from the same schema, so this only fails on a schema bug
+        .expect("Session settings must convert to settings")
     }
 
     pub fn to_desktop_settings(&self) -> DesktopSettings {
@@ -211,8 +211,7 @@ impl SessionConfig {
         let schema = DesktopSettings::schema(settings::desktop_settings_default());
 
         json::from_value::<DesktopSettings>(json_session_settings_to_settings(&json, &schema))
-            .map_err(|e| dbg!(e))
-            .unwrap()
+            .expect("Desktop session settings must convert to desktop settings")
     }
 }
 
@@ -331,7 +330,8 @@ fn extrapolate_session_settings_from_session_settings(
         SchemaNode::Number { ty, .. } => {
             if let Some(value) = new_session_settings.as_f64() {
                 match ty {
-                    NumberType::UnsignedInteger => json::Value::from(value.abs() as u64),
+                    NumberType::UnsignedInteger if value >= 0.0 => json::Value::from(value as u64),
+                    NumberType::UnsignedInteger => old_session_settings.clone(),
                     NumberType::SignedInteger => json::Value::from(value as i64),
                     NumberType::Float => new_session_settings.clone(),
                 }

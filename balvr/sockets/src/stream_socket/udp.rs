@@ -2,7 +2,10 @@ use super::{
     MultiplexedSocketReader, MultiplexedSocketWriter, ReconstructedPacket, StreamRecvQueues,
 };
 use crate::LOCAL_IP;
-use balvr_common::{ConResult, HandleTryAgain, ToCon, anyhow::Result};
+use balvr_common::{
+    ConResult, HandleTryAgain, ToCon,
+    anyhow::{Result, ensure},
+};
 use balvr_session::{DscpTos, SocketBufferConfig};
 use socket2::{MaybeUninitSlice, Socket};
 use std::ffi::c_int;
@@ -134,7 +137,7 @@ impl MultiplexedSocketReader for MultiplexedUdpReader {
 
         let mut prefix_bytes = [0; SHARD_PREFIX_SIZE];
         let peek_size = socket_peek(&mut self.inner, &mut prefix_bytes)?;
-        if peek_size < SHARD_PREFIX_SIZE {
+        if !(SHARD_PREFIX_SIZE..=self.max_packet_size).contains(&peek_size) {
             return discard_and_try_again(&self.inner);
         }
 
@@ -147,7 +150,10 @@ impl MultiplexedSocketReader for MultiplexedUdpReader {
             u32::from_le_bytes(prefix_bytes[6..10].try_into().unwrap()) as usize;
         let shard_index = u32::from_le_bytes(prefix_bytes[10..14].try_into().unwrap()) as usize;
 
-        if maybe_shards_count == 0 {
+        if maybe_shards_count == 0
+            || maybe_shards_count > super::MAX_PACKET_BYTES.div_ceil(max_shard_data_size)
+            || shard_index >= maybe_shards_count
+        {
             return discard_and_try_again(&self.inner);
         }
 
@@ -159,10 +165,13 @@ impl MultiplexedSocketReader for MultiplexedUdpReader {
         let in_progress_packet = if let Some(packet) = in_progress_packets.get_mut(&packet_index) {
             packet
         } else if let Some(mut buffer) = queues.used_buffer_receiver.try_recv().ok().or_else(|| {
-            // By default, try to dequeue a used buffer. In case none were found, recycle one of the
-            // in progress packets, chances are these buffers are "dead" because one of their shards
-            // has been dropped by the network.
-            let idx = *in_progress_packets.iter().next()?.0;
+            // By default, try to dequeue a used buffer. In case none were found, recycle the oldest
+            // in progress packet, chances are its buffer is "dead" because one of its shards has
+            // been dropped by the network.
+            let idx = in_progress_packets
+                .keys()
+                .copied()
+                .min_by(|lhs, rhs| super::wrapping_cmp(*lhs, *rhs))?;
             Some(in_progress_packets.remove(&idx).unwrap().buffer)
         }) {
             // The first shard prefix will dictate the actual number of shards of the packet. The
@@ -185,7 +194,7 @@ impl MultiplexedSocketReader for MultiplexedUdpReader {
             return discard_and_try_again(&self.inner);
         };
 
-        if shard_index >= in_progress_packet.shards_count
+        if maybe_shards_count != in_progress_packet.shards_count
             || in_progress_packet
                 .received_shard_indices
                 .contains(&shard_index)
@@ -197,7 +206,8 @@ impl MultiplexedSocketReader for MultiplexedUdpReader {
         let packet_start_index = shard_index * max_shard_data_size;
 
         // Note: this is a MaybeUninit slice
-        let sub_buffer = &mut in_progress_packet.buffer.spare_capacity_mut()[packet_start_index..];
+        let sub_buffer = &mut in_progress_packet.buffer.spare_capacity_mut()
+            [packet_start_index..packet_start_index + self.max_packet_size];
 
         // Safety: bound checks lead from the previous code
         let overwritten_data_backup: [_; SHARD_PREFIX_SIZE] =
@@ -207,10 +217,28 @@ impl MultiplexedSocketReader for MultiplexedUdpReader {
         // Note: in unexpected circumstances, here .to_con() is used not to emit TryAgain, which
         // would mess with the state of the code. The connection would need to be closed instead.
         // NB: the received_size contains the prefix
-        let received_size = self.inner.recv(sub_buffer).to_con()?;
+        let received_size = self.inner.recv(sub_buffer);
 
         // Restore backed up bytes
         sub_buffer[..SHARD_PREFIX_SIZE].copy_from_slice(&overwritten_data_backup);
+        // Windows reports WSAEMSGSIZE when a datagram was truncated (and consumes it).
+        #[cfg(windows)]
+        if received_size
+            .as_ref()
+            .is_err_and(|error| error.raw_os_error() == Some(10040))
+        {
+            return balvr_common::try_again();
+        }
+        let received_size = received_size.to_con()?;
+
+        // Every shard but the last is full. A short one would leave uninitialized bytes inside
+        // the packet, so it is dropped and the packet never completes.
+        if received_size < SHARD_PREFIX_SIZE
+            || (shard_index + 1 < in_progress_packet.shards_count
+                && received_size != self.max_packet_size)
+        {
+            return balvr_common::try_again();
+        }
 
         in_progress_packet.buffer_size = usize::max(
             in_progress_packet.buffer_size,
@@ -224,6 +252,10 @@ impl MultiplexedSocketReader for MultiplexedUdpReader {
         // Check if packet is complete (and not dummy) and send
         if in_progress_packet.received_shard_indices.len() == in_progress_packet.shards_count {
             if let Some(mut packet) = in_progress_packets.remove(&packet_index) {
+                // The overlap trick restores the previous bytes, including the previously unwritten
+                // packet prefix for shard zero. Initialize that skipped prefix before setting len.
+                packet.buffer.spare_capacity_mut()[..SHARD_PREFIX_SIZE]
+                    .copy_from_slice(&prefix_bytes.map(MaybeUninit::new));
                 // All writing was done to uninit capacity, here we set the final buffer length
                 unsafe { packet.buffer.set_len(packet.buffer_size) };
 
@@ -260,6 +292,10 @@ pub fn split_multiplexed(
     Box<dyn MultiplexedSocketWriter + Send>,
     Box<dyn MultiplexedSocketReader + Send>,
 )> {
+    ensure!(
+        (SHARD_PREFIX_SIZE + 1..=65_507).contains(&max_packet_size),
+        "Invalid UDP packet size: {max_packet_size}"
+    );
     let writer = MultiplexedUdpWriter {
         inner: socket.try_clone()?,
         max_packet_size,

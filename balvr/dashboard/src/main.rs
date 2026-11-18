@@ -24,7 +24,9 @@ fn main() {
 
     // Kill any other dashboard instance
     let self_path = std::env::current_exe().unwrap().canonicalize().unwrap();
-    for proc in sysinfo::System::new_all().processes_by_name(OsStr::new(&afs::dashboard_fname())) {
+    for proc in
+        steamvr_launcher::process_snapshot().processes_by_name(OsStr::new(&afs::dashboard_fname()))
+    {
         // According to implementation notes, on linux the returned path can be empty due to
         // privileges, so canonicalize can fail
         if let Some(other_path) = proc.exe().and_then(|path| path.canonicalize().ok())
@@ -43,17 +45,20 @@ fn main() {
 
     data_sources::clean_session();
 
-    #[cfg(windows)]
-    openxr_runtime::ensure_system_runtime(&get_filesystem_layout());
-
-    if data_sources::get_read_only_local_session()
+    let launch_steamvr = data_sources::get_read_only_local_session()
         .settings()
         .extra
         .steamvr_launcher
-        .open_close_steamvr_with_dashboard
-    {
-        steamvr_launcher::LAUNCHER.lock().launch_steamvr()
-    }
+        .open_close_steamvr_with_dashboard;
+    // Registry queries and a possible UAC prompt must not delay the dashboard window.
+    std::thread::spawn(move || {
+        if launch_steamvr {
+            steamvr_launcher::LAUNCHER.lock().launch_steamvr();
+        } else {
+            #[cfg(windows)]
+            openxr_runtime::ensure_system_runtime(&get_filesystem_layout());
+        }
+    });
 
     ui::run(server_events_sender, server_events_receiver);
 }

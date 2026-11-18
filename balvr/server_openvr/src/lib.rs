@@ -32,9 +32,7 @@ use balvr_server_core::{
 };
 
 static LAST_NEGOTIATED: Mutex<Option<ServerNegotiatedStreamingConfig>> = Mutex::new(None);
-use balvr_session::{
-    BodyTrackingSinkConfig, CodecType, ControllersConfig, ControllersEmulationMode,
-};
+use balvr_session::{BodyTrackingSinkConfig, CodecType, ControllersEmulationMode};
 use foveated_encoding::EyeTrackedFoveation;
 use std::{
     collections::{HashMap, VecDeque},
@@ -397,10 +395,8 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
 
         let mut last_resync = Instant::now();
         loop {
-            let event = match events_receiver.recv_timeout(Duration::from_millis(5)) {
-                Ok(event) => event,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            let Ok(event) = events_receiver.recv() else {
+                break;
             };
 
             match event {
@@ -484,16 +480,33 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                     SetLocalViewParams(ffi_params.as_ptr());
                 },
                 ServerCoreEvent::Tracking { poll_timestamp } => {
-                    let headset_config = &balvr_server_core::settings().headset;
-
-                    let controllers_config = headset_config.controllers.clone().into_option();
-                    let track_body = headset_config.body_tracking.enabled();
-
-                    let tracked = controllers_config.as_ref().is_some_and(|c| c.tracked);
-                    let detached_controllers = headset_config
-                        .multimodal_tracking
-                        .as_option()
-                        .is_some_and(|c| c.detached_controllers_steamvr_sink);
+                    let (track_body, detached_controllers, controller_offsets, hand_settings) =
+                        balvr_server_core::with_settings(|settings| {
+                            let headset = &settings.headset;
+                            let controllers = headset.controllers.as_option().filter(|c| c.tracked);
+                            (
+                                headset.body_tracking.enabled(),
+                                headset
+                                    .multimodal_tracking
+                                    .as_option()
+                                    .is_some_and(|c| c.detached_controllers_steamvr_sink),
+                                controllers.map(|c| {
+                                    (
+                                        c.left_controller_position_offset,
+                                        c.left_controller_rotation_offset,
+                                    )
+                                }),
+                                controllers.and_then(|c| {
+                                    c.hand_skeleton.as_option().map(|h| {
+                                        let offsets = (
+                                            c.left_hand_tracking_position_offset,
+                                            c.left_hand_tracking_rotation_offset,
+                                        );
+                                        (offsets, h.steamvr_input_2_0, h.predict)
+                                    })
+                                }),
+                            )
+                        });
 
                     if let Some(context) = &*SERVER_CORE_CONTEXT.read() {
                         if let Some(foveation) = &mut *EYE_TRACKED_FOVEATION.lock() {
@@ -511,31 +524,29 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                         let target_controller_timestamp =
                             target_timestamp.saturating_sub(controllers_pose_time_offset);
 
-                        let ffi_head_motion = if let Some(motion) =
-                            context.get_device_motion(*HEAD_ID, poll_timestamp)
-                        {
-                            let motion = motion.predict(poll_timestamp, target_timestamp);
+                        let ffi_head_motion = context
+                            .get_device_motion(*HEAD_ID, poll_timestamp)
+                            .map(|motion| {
+                                let motion = motion.predict(poll_timestamp, target_timestamp);
 
-                            let mut head_pose_queue_lock = HEAD_POSE_QUEUE.lock();
-                            head_pose_queue_lock.push_back((poll_timestamp, motion.pose));
-                            while head_pose_queue_lock.len() > 360 {
-                                head_pose_queue_lock.pop_front();
-                            }
+                                let mut head_pose_queue_lock = HEAD_POSE_QUEUE.lock();
+                                head_pose_queue_lock.push_back((poll_timestamp, motion.pose));
+                                while head_pose_queue_lock.len() > 360 {
+                                    head_pose_queue_lock.pop_front();
+                                }
 
-                            tracking::to_ffi_motion(*HEAD_ID, motion)
-                        } else {
-                            FfiDeviceMotion::default()
-                        };
+                                tracking::to_ffi_motion(*HEAD_ID, motion)
+                            });
 
                         let (ffi_left_controller_motion, ffi_right_controller_motion) =
-                            if tracked && let Some(config) = &controllers_config {
+                            if let Some(offsets) = controller_offsets {
                                 let ffi_left_controller_motion = context
                                     .get_device_motion(*HAND_LEFT_ID, poll_timestamp)
                                     .map(|motion| {
                                         let motion = motion
                                             .predict(poll_timestamp, target_controller_timestamp);
                                         let motion = tracking::offset_controller_motion(
-                                            config,
+                                            offsets,
                                             *HAND_LEFT_ID,
                                             motion,
                                         );
@@ -547,7 +558,7 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                                         let motion = motion
                                             .predict(poll_timestamp, target_controller_timestamp);
                                         let motion = tracking::offset_controller_motion(
-                                            config,
+                                            offsets,
                                             *HAND_RIGHT_ID,
                                             motion,
                                         );
@@ -564,16 +575,12 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                             ffi_right_hand_skeleton,
                             use_separate_hand_trackers,
                             predict_hand_skeleton,
-                        ) = if let Some(ControllersConfig {
-                            hand_skeleton: Switch::Enabled(hand_skeleton_config),
-                            ..
-                        }) = controllers_config
-                        {
+                        ) = if let Some((offsets, separate, predict)) = hand_settings {
                             let left_hand_skeleton = context
                                 .get_hand_skeleton(HandType::Left, poll_timestamp)
                                 .map(|s| {
                                     tracking::to_openvr_ffi_hand_skeleton(
-                                        headset_config,
+                                        offsets,
                                         *HAND_LEFT_ID,
                                         &s,
                                     )
@@ -582,18 +589,13 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                                 .get_hand_skeleton(HandType::Right, poll_timestamp)
                                 .map(|s| {
                                     tracking::to_openvr_ffi_hand_skeleton(
-                                        headset_config,
+                                        offsets,
                                         *HAND_RIGHT_ID,
                                         &s,
                                     )
                                 });
 
-                            (
-                                tracked.then_some(left_hand_skeleton).flatten(),
-                                tracked.then_some(right_hand_skeleton).flatten(),
-                                hand_skeleton_config.steamvr_input_2_0,
-                                hand_skeleton_config.predict,
-                            )
+                            (left_hand_skeleton, right_hand_skeleton, separate, predict)
                         } else {
                             (None, None, false, false)
                         };
@@ -653,7 +655,9 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                             SetTracking(
                                 poll_timestamp.as_nanos() as _,
                                 controllers_pose_time_offset.as_secs_f32(),
-                                ffi_head_motion,
+                                ffi_head_motion
+                                    .as_ref()
+                                    .map_or(ptr::null(), |motion| motion),
                                 ffi_left_hand_data,
                                 ffi_right_hand_data,
                                 ffi_body_tracker_motions.as_ptr(),
@@ -796,9 +800,13 @@ extern "C" fn set_video_config_nals(buffer_ptr: *const u8, len: i32, codec: i32)
         _ => CodecType::AV1,
     };
 
-    let mut config_buffer = vec![0; len as usize];
-
-    unsafe { ptr::copy_nonoverlapping(buffer_ptr, config_buffer.as_mut_ptr(), len as usize) };
+    let config_buffer = if len == 0 {
+        Vec::new()
+    } else if len > 0 && !buffer_ptr.is_null() {
+        unsafe { std::slice::from_raw_parts(buffer_ptr, len as usize) }.to_vec()
+    } else {
+        return;
+    };
 
     if let Some(context) = &*SERVER_CORE_CONTEXT.read() {
         context.set_video_config_nals(config_buffer, codec);
@@ -1072,10 +1080,7 @@ extern "C" fn wait_for_vsync() {
         .and_then(|ctx| ctx.duration_until_next_vsync());
 
     if let Some(duration) = sleep_duration {
-        if balvr_server_core::settings()
-            .video
-            .enforce_server_frame_pacing
-        {
+        if balvr_server_core::with_settings(|settings| settings.video.enforce_server_frame_pacing) {
             thread::sleep(duration);
         } else {
             thread::yield_now();
@@ -1116,7 +1121,13 @@ pub unsafe extern "C" fn HmdDriverFactory(
         return ptr::null_mut();
     };
 
-    let system = sysinfo::System::new_all();
+    // Process names only: new_all would also load CPU and per-process details.
+    let mut system = sysinfo::System::new();
+    system.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::All,
+        true,
+        sysinfo::ProcessRefreshKind::nothing(),
+    );
     let dashboard_processes = system
         .processes_by_name(OsStr::new(&afs::dashboard_fname()))
         .collect::<Vec<_>>();
@@ -1169,8 +1180,8 @@ unsafe extern "C" fn path_string_to_hash(path: *const c_char) -> u64 {
 }
 
 #[unsafe(export_name = "GetSerialNumber")]
-extern "C" fn get_serial_number(device_id: u64, out_str: *mut c_char) -> u64 {
-    props::get_serial_number(device_id, out_str)
+extern "C" fn get_serial_number(device_id: u64, out_str: *mut c_char, out_capacity: u64) -> u64 {
+    props::get_serial_number(device_id, out_str, out_capacity)
 }
 
 #[unsafe(export_name = "SetOpenvrProps")]

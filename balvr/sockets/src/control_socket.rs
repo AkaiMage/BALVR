@@ -1,5 +1,9 @@
 use crate::{CONTROL_PORT, LOCAL_IP};
-use balvr_common::{ConResult, HandleTryAgain, ToCon, anyhow::Result, con_bail};
+use balvr_common::{
+    ConResult, HandleTryAgain, ToCon,
+    anyhow::{Result, ensure},
+    con_bail,
+};
 use balvr_session::{DscpTos, SocketBufferConfig};
 use bincode::config;
 use serde::{Serialize, de::DeserializeOwned};
@@ -13,6 +17,8 @@ use std::{
 
 // This corresponds to the length of the payload
 const FRAMED_PREFIX_LENGTH: usize = mem::size_of::<u32>();
+// Control packets are a few KB at most. A larger length prefix is a corrupt or hostile stream.
+const MAX_FRAMED_PAYLOAD_LENGTH: usize = 16 * 1024 * 1024;
 
 pub fn bind(
     timeout: Duration,
@@ -60,7 +66,7 @@ pub fn connect_to_client(
     port: u16,
     buffer_config: SocketBufferConfig,
 ) -> ConResult<(TcpStream, TcpStream)> {
-    let split_timeout = timeout / client_ips.len() as u32;
+    let split_timeout = timeout / client_ips.len().max(1) as u32;
 
     let mut res = balvr_common::try_again();
     for ip in client_ips {
@@ -91,6 +97,10 @@ fn framed_send<S: Serialize>(
     buffer.resize(FRAMED_PREFIX_LENGTH, 0);
 
     let encoded_size = bincode::serde::encode_into_std_write(packet, buffer, config::standard())?;
+    ensure!(
+        encoded_size <= MAX_FRAMED_PAYLOAD_LENGTH,
+        "Control packet too large: {encoded_size} bytes"
+    );
 
     buffer[0..FRAMED_PREFIX_LENGTH].copy_from_slice(&(encoded_size as u32).to_le_bytes());
 
@@ -102,48 +112,51 @@ fn framed_send<S: Serialize>(
 fn framed_recv<R: DeserializeOwned>(
     socket: &mut TcpStream,
     buffer: &mut Vec<u8>,
-    recv_cursor: &mut Option<usize>,
+    recv_cursor: &mut usize,
     timeout: Duration,
 ) -> ConResult<R> {
     let deadline = Instant::now() + timeout;
 
-    let recv_cursor_ref = if let Some(cursor) = recv_cursor {
-        cursor
-    } else {
-        let mut payload_size_bytes = [0; FRAMED_PREFIX_LENGTH];
+    if *recv_cursor == 0 {
+        buffer.resize(FRAMED_PREFIX_LENGTH, 0);
+    }
 
-        loop {
-            let count = socket.peek(&mut payload_size_bytes).handle_try_again()?;
-            if count == FRAMED_PREFIX_LENGTH {
-                break;
-            } else if Instant::now() > deadline {
+    loop {
+        while *recv_cursor < buffer.len() {
+            let count = socket
+                .read(&mut buffer[*recv_cursor..])
+                .handle_try_again()?;
+            if count == 0 {
+                con_bail!("Control socket closed by peer");
+            }
+            *recv_cursor += count;
+            if *recv_cursor < buffer.len() && Instant::now() >= deadline {
                 return balvr_common::try_again();
             }
         }
 
-        let size = FRAMED_PREFIX_LENGTH + u32::from_le_bytes(payload_size_bytes) as usize;
-        buffer.resize(size, 0);
-
-        recv_cursor.insert(0)
-    };
-
-    loop {
-        *recv_cursor_ref += socket
-            .read(&mut buffer[*recv_cursor_ref..])
-            .handle_try_again()?;
-
-        if *recv_cursor_ref == buffer.len() {
+        if *recv_cursor != FRAMED_PREFIX_LENGTH {
             break;
-        } else if Instant::now() > deadline {
-            return balvr_common::try_again();
+        }
+
+        let payload_size =
+            u32::from_le_bytes(buffer[..FRAMED_PREFIX_LENGTH].try_into().unwrap()) as usize;
+        if payload_size > MAX_FRAMED_PAYLOAD_LENGTH {
+            con_bail!("Control packet too large: {payload_size} bytes");
+        }
+        buffer.resize(FRAMED_PREFIX_LENGTH + payload_size, 0);
+        if payload_size == 0 {
+            break;
         }
     }
 
-    let (packet, _) =
-        bincode::serde::decode_from_slice(&buffer[FRAMED_PREFIX_LENGTH..], config::standard())
-            .to_con()?;
+    let (packet, _) = bincode::serde::decode_from_slice(
+        &buffer[FRAMED_PREFIX_LENGTH..],
+        config::standard().with_limit::<MAX_FRAMED_PAYLOAD_LENGTH>(),
+    )
+    .to_con()?;
 
-    *recv_cursor = None;
+    *recv_cursor = 0;
 
     Ok(packet)
 }
@@ -163,7 +176,7 @@ impl<S: Serialize> ControlSocketSender<S> {
 pub struct ControlSocketReceiver<T> {
     pub(crate) inner: TcpStream,
     pub(crate) buffer: Vec<u8>,
-    pub(crate) recv_cursor: Option<usize>,
+    pub(crate) recv_cursor: usize,
     pub(crate) _phantom: PhantomData<T>,
 }
 
@@ -188,6 +201,8 @@ pub fn get_server_listener(timeout: Duration) -> Result<TcpListener> {
 // the specified types can be exchanged
 pub struct ProtoControlSocket {
     pub(crate) inner: TcpStream,
+    recv_buffer: Vec<u8>,
+    recv_cursor: usize,
 }
 
 pub enum PeerType<'a> {
@@ -206,7 +221,14 @@ impl ProtoControlSocket {
 
         let peer_ip = socket.peer_addr().to_con()?.ip();
 
-        Ok((Self { inner: socket }, peer_ip))
+        Ok((
+            Self {
+                inner: socket,
+                recv_buffer: vec![],
+                recv_cursor: 0,
+            },
+            peer_ip,
+        ))
     }
 
     pub fn send<S: Serialize>(&mut self, packet: &S) -> Result<()> {
@@ -214,7 +236,12 @@ impl ProtoControlSocket {
     }
 
     pub fn recv<R: DeserializeOwned>(&mut self, timeout: Duration) -> ConResult<R> {
-        framed_recv(&mut self.inner, &mut vec![], &mut None, timeout)
+        framed_recv(
+            &mut self.inner,
+            &mut self.recv_buffer,
+            &mut self.recv_cursor,
+            timeout,
+        )
     }
 
     pub fn split<S: Serialize, R: DeserializeOwned>(
@@ -231,10 +258,45 @@ impl ProtoControlSocket {
             },
             ControlSocketReceiver {
                 inner: self.inner,
-                buffer: vec![0; FRAMED_PREFIX_LENGTH],
-                recv_cursor: None,
+                buffer: self.recv_buffer,
+                recv_cursor: self.recv_cursor,
                 _phantom: PhantomData,
             },
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use balvr_common::ConnectionError;
+
+    #[test]
+    fn partial_prefix_resumes_and_eof_ends_receive() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut socket, _) = listener.accept().unwrap();
+        let timeout = Duration::from_secs(1);
+        socket.set_read_timeout(Some(timeout)).unwrap();
+        let mut buffer = Vec::new();
+        let mut cursor = 0;
+
+        peer.write_all(&[1, 0]).unwrap();
+        assert!(matches!(
+            framed_recv::<u8>(&mut socket, &mut buffer, &mut cursor, Duration::ZERO),
+            Err(ConnectionError::TryAgain(_))
+        ));
+        peer.write_all(&[0, 0, 42]).unwrap();
+        assert_eq!(
+            framed_recv::<u8>(&mut socket, &mut buffer, &mut cursor, timeout)
+                .unwrap_or_else(|error| panic!("{error}")),
+            42,
+        );
+
+        drop(peer);
+        assert!(matches!(
+            framed_recv::<u8>(&mut socket, &mut buffer, &mut cursor, timeout),
+            Err(ConnectionError::Other(_))
+        ));
     }
 }

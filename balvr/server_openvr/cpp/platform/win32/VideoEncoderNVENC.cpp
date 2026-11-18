@@ -75,21 +75,12 @@ void VideoEncoderNVENC::Shutdown() {
     if (m_NvNecoder)
         m_NvNecoder->EndEncode(vPacket);
 
-    for (std::vector<uint8_t>& packet : vPacket) {
-        if (fpOut) {
-            fpOut.write(reinterpret_cast<char*>(packet.data()), packet.size());
-        }
-    }
     if (m_NvNecoder) {
         m_NvNecoder->DestroyEncoder();
         m_NvNecoder.reset();
     }
 
     Debug("CNvEncoder::Shutdown\n");
-
-    if (fpOut) {
-        fpOut.close();
-    }
 }
 
 void VideoEncoderNVENC::Transmit(
@@ -149,10 +140,6 @@ void VideoEncoderNVENC::Transmit(
 
         if (len <= 0) {
             continue;
-        }
-
-        if (fpOut) {
-            fpOut.write(reinterpret_cast<char*>(buf), len);
         }
 
         ParseFrameNals(m_codec, buf, len, targetTimestampNs, insertIDR, true, EyeIndex());

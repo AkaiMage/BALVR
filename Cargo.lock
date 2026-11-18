@@ -1006,6 +1006,7 @@ dependencies = [
  "encoding_rs_io",
  "runas",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

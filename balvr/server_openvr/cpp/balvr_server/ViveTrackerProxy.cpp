@@ -13,12 +13,13 @@ vr::DriverPose_t ViveTrackerProxy::GetPose() {
     return m_HMDOwner->last_pose;
 }
 
-vr::EVRInitError ViveTrackerProxy::Activate(vr::TrackedDeviceIndex_t unObjectId) {
+void SetViveTrackerProperties(
+    vr::PropertyContainerHandle_t propertyContainer,
+    const char* trackingSystem,
+    const char* serialNumber,
+    const char* deviceType
+) {
     auto vr_properties = vr::VRProperties();
-
-    m_unObjectId = unObjectId;
-    assert(m_unObjectId != vr::k_unTrackedDeviceIndexInvalid);
-    const auto propertyContainer = vr_properties->TrackedDeviceToPropertyContainer(m_unObjectId);
 
     // Normally a vive tracker emulator would (logically) always set the tracking system to
     // "lighthouse" but in order to do space calibration with existing tools such as OpenVR Space
@@ -27,14 +28,14 @@ vr::EVRInitError ViveTrackerProxy::Activate(vr::TrackedDeviceIndex_t unObjectId)
     // proxy tracker needs to be in a different tracking system to treat them differently and
     // prevent those tools doing the same space transform to the proxy tracker.
     vr_properties->SetStringProperty(
-        propertyContainer, vr::Prop_TrackingSystemName_String, "HeadTrackerCustom"
-    ); //"lighthouse");
+        propertyContainer, vr::Prop_TrackingSystemName_String, trackingSystem
+    );
     vr_properties->SetStringProperty(
         propertyContainer, vr::Prop_ModelNumber_String, "Vive Tracker Pro MV"
     );
     vr_properties->SetStringProperty(
-        propertyContainer, vr::Prop_SerialNumber_String, GetSerialNumber()
-    ); // Changed
+        propertyContainer, vr::Prop_SerialNumber_String, serialNumber
+    );
     vr_properties->SetStringProperty(
         propertyContainer, vr::Prop_RenderModelName_String, "{htc}vr_tracker_vive_1_0"
     );
@@ -100,7 +101,7 @@ vr::EVRInitError ViveTrackerProxy::Activate(vr::TrackedDeviceIndex_t unObjectId)
     );
     vr_properties->SetBoolProperty(propertyContainer, vr::Prop_DeviceCanPowerOff_Bool, true);
     vr_properties->SetStringProperty(
-        propertyContainer, vr::Prop_Firmware_ProgrammingTarget_String, GetSerialNumber()
+        propertyContainer, vr::Prop_Firmware_ProgrammingTarget_String, serialNumber
     );
     vr_properties->SetInt32Property(
         propertyContainer, vr::Prop_DeviceClass_Int32, vr::TrackedDeviceClass_GenericTracker
@@ -110,7 +111,7 @@ vr::EVRInitError ViveTrackerProxy::Activate(vr::TrackedDeviceIndex_t unObjectId)
     );
     vr_properties->SetStringProperty(propertyContainer, vr::Prop_ResourceRoot_String, "htc");
     vr_properties->SetStringProperty(
-        propertyContainer, vr::Prop_RegisteredDeviceType_String, "BALVR/tracker/hmd_proxy"
+        propertyContainer, vr::Prop_RegisteredDeviceType_String, deviceType
     );
     vr_properties->SetStringProperty(
         propertyContainer, vr::Prop_InputProfilePath_String, "{htc}/input/vive_tracker_profile.json"
@@ -173,6 +174,17 @@ vr::EVRInitError ViveTrackerProxy::Activate(vr::TrackedDeviceIndex_t unObjectId)
     );
     vr_properties->SetBoolProperty(
         propertyContainer, vr::Prop_HasVirtualDisplayComponent_Bool, false
+    );
+}
+
+vr::EVRInitError ViveTrackerProxy::Activate(vr::TrackedDeviceIndex_t unObjectId) {
+    m_unObjectId = unObjectId;
+    assert(m_unObjectId != vr::k_unTrackedDeviceIndexInvalid);
+    SetViveTrackerProperties(
+        vr::VRProperties()->TrackedDeviceToPropertyContainer(m_unObjectId),
+        "HeadTrackerCustom",
+        GetSerialNumber(),
+        "BALVR/tracker/hmd_proxy"
     );
     return vr::VRInitError_None;
 }

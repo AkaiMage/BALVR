@@ -177,7 +177,12 @@ void VideoEncoderPyrowave::Initialize() {
     imageInfo.handle_type = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT;
     imageInfo.image_create_info = &imageCreateInfo;
     pyrowave_image image = nullptr;
-    check_pyrowave(pyrowave_image_create(&imageInfo, &image), "image_create");
+    auto imageResult = pyrowave_image_create(&imageInfo, &image);
+    // PyroWave takes ownership of and closes imported Win32 NT handles on success.
+    if (imageResult != PYROWAVE_SUCCESS) {
+        CloseHandle(textureHandle);
+    }
+    check_pyrowave(imageResult, "image_create");
     m_image = image;
 
     hr = device5->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(&m_fence));
@@ -196,7 +201,11 @@ void VideoEncoderPyrowave::Initialize() {
     syncInfo.handle_type = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D11_FENCE_BIT;
     syncInfo.semaphore_type = VK_SEMAPHORE_TYPE_TIMELINE;
     pyrowave_sync_object sync = nullptr;
-    check_pyrowave(pyrowave_sync_object_create(&syncInfo, &sync), "sync_object_create");
+    auto syncResult = pyrowave_sync_object_create(&syncInfo, &sync);
+    if (syncResult != PYROWAVE_SUCCESS) {
+        CloseHandle(fenceHandle);
+    }
+    check_pyrowave(syncResult, "sync_object_create");
     m_sync = sync;
 
     // The client builds the inset's decoder config itself; this config is for the main stream.
