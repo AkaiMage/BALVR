@@ -1,4 +1,4 @@
-use balvr_common::SlidingWindowAverage;
+use balvr_common::{SlidingWindowAverage, info};
 use balvr_events::{BitrateDirectives, EventType, GraphStatistics, StatisticsSummary};
 use balvr_packets::ClientStatistics;
 use std::{
@@ -7,7 +7,137 @@ use std::{
 };
 
 const FULL_REPORT_INTERVAL: Duration = Duration::from_millis(500);
+const LATENCY_LOG_INTERVAL: Duration = Duration::from_secs(5);
 const EPS_INTERVAL: Duration = Duration::from_micros(1);
+
+struct LatencyLogWindow {
+    window_start: Instant,
+    count: u32,
+    unmatched: u32,
+    unmatched_total_ms: f64,
+    total_ms: f64,
+    total_max_ms: f32,
+    game_ms: f64,
+    comp_ms: f64,
+    enc_ms: f64,
+    net_ms: f64,
+    dec_ms: f64,
+    dec_q_ms: f64,
+    render_ms: f64,
+    vsync_ms: f64,
+    server_fps: f64,
+    client_fps: f64,
+}
+
+impl LatencyLogWindow {
+    fn new(now: Instant) -> Self {
+        Self {
+            window_start: now,
+            count: 0,
+            unmatched: 0,
+            unmatched_total_ms: 0.0,
+            total_ms: 0.0,
+            total_max_ms: 0.0,
+            game_ms: 0.0,
+            comp_ms: 0.0,
+            enc_ms: 0.0,
+            net_ms: 0.0,
+            dec_ms: 0.0,
+            dec_q_ms: 0.0,
+            render_ms: 0.0,
+            vsync_ms: 0.0,
+            server_fps: 0.0,
+            client_fps: 0.0,
+        }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn record_matched(
+        &mut self,
+        now: Instant,
+        total: Duration,
+        game: Duration,
+        comp: Duration,
+        enc: Duration,
+        net: Duration,
+        dec: Duration,
+        dec_q: Duration,
+        render: Duration,
+        vsync: Duration,
+        server_fps: f32,
+        client_fps: f32,
+    ) {
+        let total_ms = total.as_secs_f64() * 1000.0;
+        self.count += 1;
+        self.total_ms += total_ms;
+        self.total_max_ms = self.total_max_ms.max(total_ms as f32);
+        self.game_ms += game.as_secs_f64() * 1000.0;
+        self.comp_ms += comp.as_secs_f64() * 1000.0;
+        self.enc_ms += enc.as_secs_f64() * 1000.0;
+        self.net_ms += net.as_secs_f64() * 1000.0;
+        self.dec_ms += dec.as_secs_f64() * 1000.0;
+        self.dec_q_ms += dec_q.as_secs_f64() * 1000.0;
+        self.render_ms += render.as_secs_f64() * 1000.0;
+        self.vsync_ms += vsync.as_secs_f64() * 1000.0;
+        self.server_fps += server_fps as f64;
+        self.client_fps += client_fps as f64;
+        self.maybe_flush(now);
+    }
+
+    fn record_unmatched(&mut self, now: Instant, total: Duration) {
+        self.unmatched += 1;
+        self.unmatched_total_ms += total.as_secs_f64() * 1000.0;
+        self.maybe_flush(now);
+    }
+
+    fn maybe_flush(&mut self, now: Instant) -> Option<String> {
+        let elapsed = now.saturating_duration_since(self.window_start);
+        if elapsed < LATENCY_LOG_INTERVAL || (self.count == 0 && self.unmatched == 0) {
+            return None;
+        }
+        let line = self.format_summary(elapsed);
+        info!("{line}");
+        *self = Self::new(now);
+        Some(line)
+    }
+
+    fn format_summary(&self, elapsed: Duration) -> String {
+        let secs = elapsed.as_secs_f32();
+        if self.count == 0 {
+            return format!(
+                "Latency over {secs:.1} s: 0 matched frames, {} unmatched (total {:.1} ms avg)",
+                self.unmatched,
+                self.unmatched_total_ms / self.unmatched.max(1) as f64
+            );
+        }
+        let n = self.count as f64;
+        let unmatched_suffix = if self.unmatched > 0 {
+            format!(
+                "; unmatched {} ({:.1} ms avg)",
+                self.unmatched,
+                self.unmatched_total_ms / self.unmatched as f64
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            "Latency over {secs:.1} s ({} frames): total {:.1} ms (max {:.1}) | game {:.1}, comp {:.1}, enc {:.1}, net {:.1}, dec {:.1}, dec_q {:.1}, render {:.1}, vsync {:.1} ms | fps srv {:.1} / cli {:.1}{unmatched_suffix}",
+            self.count,
+            self.total_ms / n,
+            self.total_max_ms,
+            self.game_ms / n,
+            self.comp_ms / n,
+            self.enc_ms / n,
+            self.net_ms / n,
+            self.dec_ms / n,
+            self.dec_q_ms / n,
+            self.render_ms / n,
+            self.vsync_ms / n,
+            self.server_fps / n,
+            self.client_fps / n,
+        )
+    }
+}
 
 pub struct HistoryFrame {
     target_timestamp: Duration,
@@ -52,6 +182,7 @@ pub struct StatisticsManager {
     last_vsync_time: Instant,
     frame_interval: Duration,
     last_throughput_directives: BitrateDirectives,
+    latency_log: LatencyLogWindow,
 }
 
 impl StatisticsManager {
@@ -61,11 +192,12 @@ impl StatisticsManager {
         nominal_server_frame_interval: Duration,
         steamvr_pipeline_frames: f32,
     ) -> Self {
+        let now = Instant::now();
         Self {
             history_buffer: VecDeque::new(),
             max_history_size,
-            last_full_report_instant: Instant::now(),
-            last_frame_present_instant: Instant::now(),
+            last_full_report_instant: now,
+            last_frame_present_instant: now,
             last_frame_present_interval: Duration::ZERO,
             video_packets_total: 0,
             video_packets_partial_sum: 0,
@@ -79,9 +211,10 @@ impl StatisticsManager {
                 Duration::ZERO,
                 max_history_size,
             ),
-            last_vsync_time: Instant::now(),
+            last_vsync_time: now,
             frame_interval: nominal_server_frame_interval,
             last_throughput_directives: BitrateDirectives::default(),
+            latency_log: LatencyLogWindow::new(now),
         }
     }
 
@@ -250,6 +383,7 @@ impl StatisticsManager {
                 (net, total)
             };
 
+            let is_desktop = frame.is_desktop;
             frame.total_pipeline_latency = total_pipeline_latency;
             self.motion_to_photon_latency_average
                 .submit_sample(total_pipeline_latency);
@@ -292,6 +426,23 @@ impl StatisticsManager {
             let bitrate_bps = packet_bits
                 / Duration::max(self.last_frame_present_interval, EPS_INTERVAL).as_secs_f32();
 
+            if !is_desktop {
+                self.latency_log.record_matched(
+                    now,
+                    total_pipeline_latency,
+                    game_time_latency,
+                    server_compositor_latency,
+                    encoder_latency,
+                    network_latency,
+                    client_stats.video_decode,
+                    client_stats.video_decoder_queue,
+                    client_stats.rendering,
+                    client_stats.vsync_queue,
+                    server_fps,
+                    client_fps,
+                );
+            }
+
             // todo: use target timestamp in nanoseconds. the dashboard needs to use the first
             // timestamp as the graph time origin.
             balvr_events::send_event(EventType::GraphStatistics(GraphStatistics {
@@ -315,6 +466,8 @@ impl StatisticsManager {
         } else {
             self.motion_to_photon_latency_average
                 .submit_sample(client_stats.total_pipeline_latency);
+            self.latency_log
+                .record_unmatched(now, client_stats.total_pipeline_latency);
             (Duration::ZERO, Duration::ZERO)
         }
     }
@@ -368,5 +521,45 @@ mod tests {
             net >= Duration::from_millis(8),
             "expected round-trip minus 5 ms client dwell >= 8 ms, got {net:?}"
         );
+    }
+
+    #[test]
+    fn latency_log_window_formats_stage_averages_and_resets() {
+        let start = Instant::now();
+        let mut window = LatencyLogWindow::new(start);
+        window.record_matched(
+            start + Duration::from_secs(1),
+            Duration::from_millis(40),
+            Duration::from_millis(6),
+            Duration::from_millis(1),
+            Duration::from_millis(5),
+            Duration::from_millis(3),
+            Duration::from_millis(8),
+            Duration::from_millis(1),
+            Duration::from_millis(4),
+            Duration::from_millis(12),
+            90.0,
+            90.0,
+        );
+        window.record_matched(
+            start + Duration::from_secs(2),
+            Duration::from_millis(44),
+            Duration::from_millis(8),
+            Duration::from_millis(1),
+            Duration::from_millis(5),
+            Duration::from_millis(3),
+            Duration::from_millis(8),
+            Duration::from_millis(1),
+            Duration::from_millis(4),
+            Duration::from_millis(14),
+            90.0,
+            90.0,
+        );
+        let summary = window.maybe_flush(start + LATENCY_LOG_INTERVAL).unwrap();
+        assert!(summary.contains("total 42.0 ms (max 44.0)"));
+        assert!(summary.contains(
+            "game 7.0, comp 1.0, enc 5.0, net 3.0, dec 8.0, dec_q 1.0, render 4.0, vsync 13.0 ms"
+        ));
+        assert_eq!(window.count, 0);
     }
 }

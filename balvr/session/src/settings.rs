@@ -2445,6 +2445,13 @@ pub struct LoggingConfig {
     pub log_tracking: bool,
 
     #[schema(flag = "real-time")]
+    #[schema(strings(
+        display_name = "Record controller tracking trace",
+        help = "Records raw 270 Hz controller poses, velocities, and motion-to-photon latency to tracking_trace.csv in the BALVR log directory for offline prediction tuning. Toggle on before a Beat Saber song and off right after."
+    ))]
+    pub record_tracking_trace: bool,
+
+    #[schema(flag = "real-time")]
     pub log_button_presses: bool,
 
     #[schema(flag = "real-time")]
@@ -3214,6 +3221,7 @@ pub fn session_settings_default() -> SettingsDefault {
                 log_to_disk: cfg!(debug_assertions),
                 log_button_presses: false,
                 log_tracking: false,
+                record_tracking_trace: false,
                 log_haptics: false,
                 notification_level: LogSeverityDefault {
                     variant: if cfg!(debug_assertions) {

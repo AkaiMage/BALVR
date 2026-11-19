@@ -8,7 +8,7 @@ pub use face::*;
 pub use vmc::*;
 
 use crate::{
-    ConnectionContext, SESSION_MANAGER, ServerCoreEvent,
+    ConnectionContext, FILESYSTEM_LAYOUT, SESSION_MANAGER, ServerCoreEvent,
     connection::STREAMING_RECV_TIMEOUT,
     device_status::{PresenceDebouncer, TrackedPresence},
     hand_gestures::{self, HAND_GESTURE_BUTTON_SET, HandGestureManager},
@@ -17,7 +17,7 @@ use crate::{
 use balvr_common::{
     ConnectionError, DEVICE_ID_TO_PATH, DeviceMotion, Pose, ViewParams,
     glam::{Quat, Vec3},
-    inputs as inp, warn,
+    info, inputs as inp, warn,
 };
 use balvr_events::{EventType, TrackingEvent};
 use balvr_packets::{FaceData, TrackingData};
@@ -31,6 +31,9 @@ use std::{
     cmp::Ordering,
     collections::{HashMap, VecDeque},
     f32::consts::PI,
+    fs::File,
+    io::{BufWriter, Write},
+    path::PathBuf,
     time::{Duration, Instant},
 };
 
@@ -359,6 +362,124 @@ impl TrackingManager {
     }
 }
 
+#[derive(Default)]
+struct TrackingTraceRecorder {
+    writer: Option<(PathBuf, BufWriter<File>, u64)>,
+    failed: bool,
+}
+
+impl TrackingTraceRecorder {
+    fn trace_path() -> Option<PathBuf> {
+        if let Some(custom) = std::env::var_os("BALVR_TRACKING_TRACE_PATH")
+            && !custom.is_empty()
+        {
+            return Some(PathBuf::from(custom));
+        }
+        FILESYSTEM_LAYOUT
+            .get()
+            .map(|layout| layout.log_dir.join("tracking_trace.csv"))
+    }
+
+    fn set_enabled(&mut self, enabled: bool) {
+        if enabled && self.writer.is_none() && !self.failed {
+            let Some(path) = Self::trace_path() else {
+                self.failed = true;
+                return;
+            };
+            self.start_at_path(path);
+        } else if !enabled {
+            self.failed = false;
+            self.finish();
+        }
+    }
+
+    fn start_at_path(&mut self, path: PathBuf) {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(error) = std::fs::create_dir_all(parent)
+        {
+            warn!(
+                "Failed to create tracking trace directory {}: {error}",
+                parent.display()
+            );
+            self.failed = true;
+            return;
+        }
+        match File::create(&path) {
+            Ok(file) => {
+                let mut writer = BufWriter::with_capacity(64 * 1024, file);
+                if let Err(error) = writeln!(
+                    writer,
+                    "ts_ns,mtp_ns,hand,px,py,pz,qx,qy,qz,qw,vx,vy,vz,wx,wy,wz"
+                ) {
+                    warn!("Failed to write tracking trace header: {error}");
+                    self.failed = true;
+                    return;
+                }
+                info!("Recording controller tracking trace to {}", path.display());
+                self.writer = Some((path, writer, 0));
+            }
+            Err(error) => {
+                warn!(
+                    "Failed to create tracking trace {}: {error}",
+                    path.display()
+                );
+                self.failed = true;
+            }
+        }
+    }
+
+    fn record(
+        &mut self,
+        timestamp: Duration,
+        mtp: Duration,
+        left: Option<DeviceMotion>,
+        right: Option<DeviceMotion>,
+    ) {
+        let Some((path, writer, samples)) = &mut self.writer else {
+            return;
+        };
+        let ts_ns = timestamp.as_nanos() as u64;
+        let mtp_ns = mtp.as_nanos() as u64;
+        for (hand, motion) in [("L", left), ("R", right)] {
+            let Some(m) = motion else {
+                continue;
+            };
+            let p = m.pose.position;
+            let q = m.pose.orientation;
+            let v = m.linear_velocity;
+            let w = m.angular_velocity;
+            if let Err(error) = writeln!(
+                writer,
+                "{ts_ns},{mtp_ns},{hand},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                p.x, p.y, p.z, q.x, q.y, q.z, q.w, v.x, v.y, v.z, w.x, w.y, w.z
+            ) {
+                warn!("Stopping tracking trace {}: {error}", path.display());
+                self.writer = None;
+                self.failed = true;
+                return;
+            }
+            *samples += 1;
+        }
+    }
+
+    fn finish(&mut self) {
+        if let Some((path, mut writer, samples)) = self.writer.take() {
+            let _ = writer.flush();
+            info!(
+                "Saved controller tracking trace ({samples} samples) to {}",
+                path.display()
+            );
+        }
+    }
+}
+
+impl Drop for TrackingTraceRecorder {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
 pub fn tracking_loop(
     ctx: &ConnectionContext,
     initial_settings: Settings,
@@ -417,6 +538,7 @@ pub fn tracking_loop(
         .and_then(|config| VMCSink::new(config).ok());
 
     let mut presence_debouncer = PresenceDebouncer::new();
+    let mut trace_recorder = TrackingTraceRecorder::default();
 
     while is_streaming() {
         let data = match tracking_receiver.recv(STREAMING_RECV_TIMEOUT) {
@@ -481,11 +603,18 @@ pub fn tracking_loop(
         }
 
         let device_motion_keys;
+        let record_trace;
+        let mut trace_hands = (None, None);
         {
             // Session first, then tracking: the control thread recenters in this order.
             let session_manager_lock = SESSION_MANAGER.read();
             let mut tracking_manager_lock = ctx.tracking_manager.write();
             let headset_config = &session_manager_lock.settings().headset;
+            record_trace = session_manager_lock
+                .settings()
+                .extra
+                .logging
+                .record_tracking_trace;
 
             tracking.device_motions.extend_from_slice(
                 &body::get_default_body_trackers_from_detached_controllers(
@@ -529,6 +658,21 @@ pub fn tracking_loop(
             tracking_manager_lock
                 .report_eye_sample(timestamp, EyeSample::from_face(&tracking.face));
 
+            if record_trace {
+                trace_hands = (
+                    tracking_manager_lock
+                        .get_device_motion(*inp::HAND_LEFT_OPENXR_GRIP_ID, timestamp)
+                        .or_else(|| {
+                            tracking_manager_lock.get_device_motion(*inp::HAND_LEFT_ID, timestamp)
+                        }),
+                    tracking_manager_lock
+                        .get_device_motion(*inp::HAND_RIGHT_OPENXR_GRIP_ID, timestamp)
+                        .or_else(|| {
+                            tracking_manager_lock.get_device_motion(*inp::HAND_RIGHT_ID, timestamp)
+                        }),
+                );
+            }
+
             if session_manager_lock.settings().extra.logging.log_tracking {
                 let device_motions = device_motion_keys
                     .iter()
@@ -549,6 +693,17 @@ pub fn tracking_loop(
                 })))
             }
         };
+
+        trace_recorder.set_enabled(record_trace);
+        if record_trace {
+            let mtp = ctx
+                .statistics_manager
+                .read()
+                .as_ref()
+                .map(|stats| stats.motion_to_photon_latency_average())
+                .unwrap_or_default();
+            trace_recorder.record(timestamp, mtp, trace_hands.0, trace_hands.1);
+        }
 
         // Handle hand gestures
         if let (Some(gestures_config), Some(gestures_button_mapping_manager)) = (
@@ -713,5 +868,45 @@ mod tests {
         let (latest_ts, latest_motion) = mgr.get_latest_device_motion(device_id).unwrap();
         assert_eq!(latest_ts, Duration::from_millis(116));
         assert_eq!(latest_motion.linear_velocity.x, 100.0);
+    }
+
+    #[test]
+    fn tracking_trace_recorder_writes_csv_header_and_hand_rows() {
+        let path = std::env::temp_dir().join(format!(
+            "balvr_tracking_trace_test_{}.csv",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        let mut recorder = TrackingTraceRecorder::default();
+        recorder.start_at_path(path.clone());
+        recorder.record(
+            Duration::from_nanos(1_000_000_000),
+            Duration::from_millis(38),
+            Some(DeviceMotion {
+                pose: Pose {
+                    position: Vec3::new(-0.2, 1.1, -0.3),
+                    orientation: Quat::IDENTITY,
+                },
+                linear_velocity: Vec3::new(1.0, 2.0, 3.0),
+                angular_velocity: Vec3::new(4.0, 5.0, 6.0),
+            }),
+            None,
+        );
+        recorder.finish();
+
+        let contents = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        let lines: Vec<&str> = contents.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            lines[0],
+            "ts_ns,mtp_ns,hand,px,py,pz,qx,qy,qz,qw,vx,vy,vz,wx,wy,wz"
+        );
+        assert_eq!(
+            lines[1],
+            "1000000000,38000000,L,-0.2,1.1,-0.3,0,0,0,1,1,2,3,4,5,6"
+        );
     }
 }
