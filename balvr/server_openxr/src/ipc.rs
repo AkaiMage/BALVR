@@ -175,9 +175,9 @@ impl CompositorLink {
         let wide = pipe_name();
         let name = PCWSTR(wide.as_ptr());
         let started = std::time::Instant::now();
-        let handle = loop {
+        loop {
             let _ = unsafe { WaitNamedPipeW(name, 500) };
-            match unsafe {
+            let handle = match unsafe {
                 CreateFileW(
                     name,
                     GENERIC_READ.0 | GENERIC_WRITE.0,
@@ -188,37 +188,65 @@ impl CompositorLink {
                     None,
                 )
             } {
-                Ok(handle) => break handle,
+                Ok(handle) => handle,
                 Err(error) => {
                     if started.elapsed() > Duration::from_secs(10) {
                         return Err(io::Error::other(format!(
                             "BALVR OpenXR compositor did not start ({error})"
                         )));
                     }
+                    // The previous compositor may have hit its idle exit right after our initial
+                    // check; respawn it if it is now gone.
+                    if !compositor_pipe_present() && !compositor_already_running() {
+                        ensure_compositor();
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+            };
+            let mut file = unsafe { File::from_raw_handle(handle.0 as *mut c_void) };
+            let mut response = Vec::new();
+            let handshake = (|| -> io::Result<HelloAck> {
+                protocol::write_packet(&mut file, HELLO, &protocol::encode_hello())?;
+                let tag = protocol::read_packet(&mut file, &mut response)?;
+                if tag != HELLO_ACK {
+                    return Err(io::Error::other("compositor hello ack missing"));
+                }
+                let ack = protocol::decode_hello_ack(&response)?;
+                if ack.version != protocol::PROTOCOL_VERSION {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "compositor protocol {} != {}",
+                            ack.version,
+                            protocol::PROTOCOL_VERSION
+                        ),
+                    ));
+                }
+                Ok(ack)
+            })();
+            match handshake {
+                Ok(ack) => {
+                    return Ok(Self {
+                        file,
+                        response,
+                        ack,
+                    });
+                }
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => return Err(error),
+                Err(error) => {
+                    // Retry if the compositor closed the pipe mid-handshake during idle shutdown.
+                    if started.elapsed() > Duration::from_secs(10) {
+                        return Err(error);
+                    }
+                    drop(file);
+                    if !compositor_pipe_present() && !compositor_already_running() {
+                        ensure_compositor();
+                    }
                     std::thread::sleep(Duration::from_millis(50));
                 }
             }
-        };
-        let mut file = unsafe { File::from_raw_handle(handle.0 as *mut c_void) };
-        protocol::write_packet(&mut file, HELLO, &protocol::encode_hello())?;
-        let mut response = Vec::new();
-        let tag = protocol::read_packet(&mut file, &mut response)?;
-        if tag != HELLO_ACK {
-            return Err(io::Error::other("compositor hello ack missing"));
         }
-        let ack = protocol::decode_hello_ack(&response)?;
-        if ack.version != protocol::PROTOCOL_VERSION {
-            return Err(io::Error::other(format!(
-                "compositor protocol {} != {}",
-                ack.version,
-                protocol::PROTOCOL_VERSION
-            )));
-        }
-        Ok(Self {
-            file,
-            response,
-            ack,
-        })
     }
 
     pub fn wait_frame(&mut self) -> io::Result<WaitFrameResult> {

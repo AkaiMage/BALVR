@@ -41,6 +41,8 @@ pub fn snapshot() -> Option<SessionSnapshot> {
 
 pub fn send_video(
     timestamp_ns: u64,
+    present_offset_ns: u64,
+    composed_offset_ns: u64,
     is_idr: bool,
     is_frame_complete: bool,
     eye_index: u8,
@@ -50,6 +52,8 @@ pub fn send_video(
 ) -> bool {
     let frame = VideoFrame {
         timestamp_ns,
+        present_offset_ns,
+        composed_offset_ns,
         is_idr,
         is_frame_complete,
         eye_index,

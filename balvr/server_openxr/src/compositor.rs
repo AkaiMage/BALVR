@@ -21,8 +21,8 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{
-            CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_PIPE_CONNECTED,
-            GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+            CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ALREADY_EXISTS,
+            ERROR_PIPE_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
         },
         Storage::FileSystem::PIPE_ACCESS_DUPLEX,
         System::{
@@ -81,9 +81,19 @@ static HAD_CLIENT: AtomicBool = AtomicBool::new(false);
 static HAND_BACK: AtomicBool = AtomicBool::new(false);
 static SESSION_INIT: Mutex<()> = Mutex::new(());
 
-fn hand_headset_to_steamvr() {
-    if HAND_BACK.swap(true, Ordering::Relaxed) {
-        return;
+fn hand_headset_to_steamvr() -> bool {
+    let _init = SESSION_INIT
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if CLIENTS.load(Ordering::Acquire) > 0 {
+        return false;
+    }
+    if HAND_BACK.swap(true, Ordering::AcqRel) {
+        return true;
+    }
+    {
+        let _encoder = ENCODER.lock().unwrap_or_else(|error| error.into_inner());
+        compositor_encoder::stop_encoder();
     }
     set_session_active(false);
     eprintln!("BALVR OpenXR: game left, SteamVR is the headset session again");
@@ -95,18 +105,18 @@ fn watch_for_game_exit() {
         let mut idle: Option<Instant> = None;
         loop {
             thread::sleep(Duration::from_millis(200));
-            if HAND_BACK.load(Ordering::Relaxed) {
+            if HAND_BACK.load(Ordering::Acquire) {
                 break;
             }
-            if !HAD_CLIENT.load(Ordering::Relaxed) || CLIENTS.load(Ordering::Relaxed) > 0 {
+            if !HAD_CLIENT.load(Ordering::Acquire) || CLIENTS.load(Ordering::Acquire) > 0 {
                 idle = None;
                 continue;
             }
             let start = idle.get_or_insert_with(Instant::now);
             // Beat Saber opens the runtime twice at startup. Wait so a reconnect is not treated
             // as the game quitting.
-            if start.elapsed() >= Duration::from_secs(3) {
-                hand_headset_to_steamvr();
+            if start.elapsed() >= Duration::from_secs(3) && !hand_headset_to_steamvr() {
+                idle = None;
             }
         }
     });
@@ -122,14 +132,24 @@ static HANDS: LazyLock<Mutex<Hands>> = LazyLock::new(|| {
 });
 
 pub fn run() {
-    // Never closed, so it is held for the life of this process and a game cannot start a second
-    // compositor.
-    unsafe {
+    // Held for the life of this process so a second compositor cannot start and contend for the
+    // single-instance driver session pipe.
+    let _alive_mutex = unsafe {
         let name: Vec<u16> = "Local\\BALVROpenXRCompositorAlive\0"
             .encode_utf16()
             .collect();
-        let _ = CreateMutexW(None, true, PCWSTR(name.as_ptr()));
-    }
+        let handle = CreateMutexW(None, true, PCWSTR(name.as_ptr()));
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            if let Ok(handle) = handle {
+                CloseHandle(handle).ok();
+            }
+            eprintln!("BALVR OpenXR: compositor already running, exiting duplicate instance");
+            return;
+        }
+        handle
+            .ok()
+            .map(|handle| OwnedHandle::from_raw_handle(handle.0))
+    };
     let exe = std::env::current_exe().unwrap_or_default();
     let layout = afs::filesystem_layout_from_dashboard_exe(&exe)
         .unwrap_or_else(|| afs::Layout::new(exe.parent().unwrap_or(std::path::Path::new("."))));
@@ -195,14 +215,20 @@ fn begin_openxr_session(state: &Mutex<SharedState>) {
     eprintln!("BALVR OpenXR: session begun on the driver headset connection");
 }
 
-/// What the running encoder was built for. The encoder copies the refresh rate and resolution when
-/// it starts, so a reconnect that negotiates different values needs a new one.
+/// What the running encoder was built for. The encoder copies the refresh rate, resolution, and
+/// picture format when it starts, so a change to any of these needs a rebuild.
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct EncoderKey {
     eye_w: u32,
     eye_h: u32,
+    emulated_w: u32,
+    emulated_h: u32,
     refresh_hz: i32,
     codec: i32,
+    h264_profile: i32,
+    use_10bit: bool,
+    enable_hdr: bool,
+    encoding_gamma_bits: u32,
     // A new client's decoder may accept a different level or bitrate.
     decoder_max_level: u32,
     decoder_high_tier: bool,
@@ -213,7 +239,31 @@ struct EncoderKey {
     foveal_inset_size: u32,
 }
 
-static STARTED_ENCODER: Mutex<Option<EncoderKey>> = Mutex::new(None);
+struct EncoderLifecycle {
+    active: Option<EncoderKey>,
+    failed: Option<(EncoderKey, Instant)>,
+}
+
+impl EncoderLifecycle {
+    fn should_skip(&self, key: EncoderKey, now: Instant) -> bool {
+        if self.active == Some(key) {
+            return true;
+        }
+        matches!(
+            self.failed,
+            Some((failed_key, failed_at))
+                if failed_key == key
+                    && now.saturating_duration_since(failed_at) < ENCODER_RETRY_BACKOFF
+        )
+    }
+}
+
+const ENCODER_RETRY_BACKOFF: Duration = Duration::from_secs(2);
+
+static STARTED_ENCODER: Mutex<EncoderLifecycle> = Mutex::new(EncoderLifecycle {
+    active: None,
+    failed: None,
+});
 
 fn ensure_encoder(
     state: &Mutex<SharedState>,
@@ -222,30 +272,6 @@ fn ensure_encoder(
     if snapshot.eye_w == 0 || snapshot.eye_h == 0 {
         return;
     }
-    let key = EncoderKey {
-        eye_w: snapshot.eye_w,
-        eye_h: snapshot.eye_h,
-        refresh_hz: snapshot.refresh_hz.max(1.0) as i32,
-        codec: snapshot.codec,
-        decoder_max_level: snapshot.decoder_max_level,
-        decoder_high_tier: snapshot.decoder_high_tier,
-        decoder_max_bitrate: snapshot.decoder_max_bitrate,
-        foveated: snapshot.foveated,
-        foveal_inset_size: snapshot.foveal_inset_size,
-    };
-    // Held across the restart so concurrent pipe clients cannot start two encoders.
-    let mut started = STARTED_ENCODER
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    if *started == Some(key) {
-        return;
-    }
-    if let Some(previous) = *started {
-        error!("OpenXR encoder restarting for new stream parameters: {previous:?} -> {key:?}");
-    }
-    let mut settings = compositor_encoder::make_settings(None);
-    settings.m_renderWidth = snapshot.eye_w * 2;
-    settings.m_renderHeight = snapshot.eye_h;
     let emulated_w = if snapshot.emulated_w > 0 {
         snapshot.emulated_w
     } else {
@@ -256,6 +282,41 @@ fn ensure_encoder(
     } else {
         snapshot.eye_h
     };
+    let encoding_gamma = if snapshot.encoding_gamma.is_finite() && snapshot.encoding_gamma >= 0.05 {
+        snapshot.encoding_gamma
+    } else {
+        1.0
+    };
+    let key = EncoderKey {
+        eye_w: snapshot.eye_w,
+        eye_h: snapshot.eye_h,
+        emulated_w,
+        emulated_h,
+        refresh_hz: snapshot.refresh_hz.max(1.0) as i32,
+        codec: snapshot.codec,
+        h264_profile: snapshot.h264_profile,
+        use_10bit: snapshot.use_10bit,
+        enable_hdr: snapshot.enable_hdr,
+        encoding_gamma_bits: encoding_gamma.to_bits(),
+        decoder_max_level: snapshot.decoder_max_level,
+        decoder_high_tier: snapshot.decoder_high_tier,
+        decoder_max_bitrate: snapshot.decoder_max_bitrate,
+        foveated: snapshot.foveated,
+        foveal_inset_size: snapshot.foveal_inset_size,
+    };
+    // Held across the restart so concurrent pipe clients cannot start two encoders.
+    let mut lifecycle = STARTED_ENCODER
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if lifecycle.should_skip(key, Instant::now()) {
+        return;
+    }
+    if let Some(previous) = lifecycle.active {
+        error!("OpenXR encoder restarting for new stream parameters: {previous:?} -> {key:?}");
+    }
+    let mut settings = compositor_encoder::make_settings(None);
+    settings.m_renderWidth = snapshot.eye_w * 2;
+    settings.m_renderHeight = snapshot.eye_h;
     settings.m_recommendedTargetWidth = (emulated_w * 2) as i32;
     settings.m_recommendedTargetHeight = emulated_h as i32;
     settings.m_refreshRate = key.refresh_hz;
@@ -266,7 +327,7 @@ fn ensure_encoder(
     settings.m_decoderMaxLevel = snapshot.decoder_max_level;
     settings.m_decoderHighTier = snapshot.decoder_high_tier;
     settings.m_decoderMaxBitrate = snapshot.decoder_max_bitrate;
-    settings.m_encodingGamma = f64::from(snapshot.encoding_gamma.max(0.05));
+    settings.m_encodingGamma = f64::from(encoding_gamma);
     settings.m_enableFoveatedEncoding = snapshot.foveated.is_some();
     if let Some(params) = snapshot.foveated {
         settings.m_foveatedEncoding = settings_bridge::bindings::FfiFoveatedEncodingParams {
@@ -282,10 +343,10 @@ fn ensure_encoder(
     settings.m_fovealInsetBitrateMbps =
         u32::try_from(snapshot.foveal_inset_bitrate_bps / 1_000_000).unwrap_or(u32::MAX);
     let _encoder = ENCODER.lock().unwrap_or_else(|error| error.into_inner());
-    *started = None;
-    compositor_encoder::stop_encoder();
+    lifecycle.active = None;
     if let Some(luid) = compositor_encoder::start_encoder(&settings) {
-        *started = Some(key);
+        lifecycle.active = Some(key);
+        lifecycle.failed = None;
         if let Ok(mut shared) = state.lock() {
             shared.luid = luid;
         }
@@ -302,6 +363,7 @@ fn ensure_encoder(
             snapshot.foveal_inset_size
         );
     } else {
+        lifecycle.failed = Some((key, Instant::now()));
         error!("OpenXR encoder failed to start");
     }
     encoder_ffi::request_idr();
@@ -495,9 +557,12 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
                     let _init = SESSION_INIT
                         .lock()
                         .unwrap_or_else(|error| error.into_inner());
+                    if HAND_BACK.load(Ordering::Acquire) {
+                        return Err(io::Error::other("compositor shutting down"));
+                    }
                     let previous = CLIENTS.fetch_add(1, Ordering::AcqRel);
                     client = Some(GameClient);
-                    HAD_CLIENT.store(true, Ordering::Relaxed);
+                    HAD_CLIENT.store(true, Ordering::Release);
                     if previous == 0 {
                         begin_openxr_session(state);
                     }
@@ -690,4 +755,49 @@ fn send_haptics(hand: u8, duration_ns: u64, frequency: f32, amplitude: f32) {
     payload[9..13].copy_from_slice(&frequency.to_le_bytes());
     payload[13..17].copy_from_slice(&amplitude.to_le_bytes());
     session_link::rpc(openxr_session::HAPTICS, &payload);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_key() -> EncoderKey {
+        EncoderKey {
+            eye_w: 1440,
+            eye_h: 1584,
+            emulated_w: 1440,
+            emulated_h: 1584,
+            refresh_hz: 90,
+            codec: 1,
+            h264_profile: 0,
+            use_10bit: false,
+            enable_hdr: false,
+            encoding_gamma_bits: 1.0f32.to_bits(),
+            decoder_max_level: 61,
+            decoder_high_tier: true,
+            decoder_max_bitrate: 0,
+            foveated: None,
+            foveal_inset_size: 0,
+        }
+    }
+
+    #[test]
+    fn encoder_lifecycle_backs_off_failed_key_but_retries_new_key_immediately() {
+        let now = Instant::now();
+        let key = sample_key();
+        let lifecycle = EncoderLifecycle {
+            active: None,
+            failed: Some((key, now)),
+        };
+        assert!(lifecycle.should_skip(key, now + Duration::from_millis(500)));
+        assert!(!lifecycle.should_skip(key, now + ENCODER_RETRY_BACKOFF));
+
+        let mut hdr_key = key;
+        hdr_key.enable_hdr = true;
+        assert!(!lifecycle.should_skip(hdr_key, now + Duration::from_millis(10)));
+
+        let mut ten_bit_key = key;
+        ten_bit_key.use_10bit = true;
+        assert!(!lifecycle.should_skip(ten_bit_key, now + Duration::from_millis(10)));
+    }
 }

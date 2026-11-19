@@ -65,6 +65,10 @@ pub struct SessionSnapshot {
 #[derive(Clone, Copy)]
 pub struct VideoFrame<'a> {
     pub timestamp_ns: u64,
+    /// Elapsed nanoseconds from frame present (submit arrival) until encode completion.
+    pub present_offset_ns: u64,
+    /// Elapsed nanoseconds from frame composition (`CopyToStaging`) until encode completion.
+    pub composed_offset_ns: u64,
     pub is_idr: bool,
     pub is_frame_complete: bool,
     /// 0 or 1 when each eye is its own encoded picture; 0 for one side-by-side picture.
@@ -230,7 +234,8 @@ pub fn decode_snapshot(bytes: &[u8]) -> io::Result<SessionSnapshot> {
     let left_hand = take_pose(&mut cursor)?;
     let right_hand = take_pose(&mut cursor)?;
     let button_count = take_u32(&mut cursor)? as usize;
-    if button_count > 64 {
+    const MAX_SNAPSHOT_BUTTONS: usize = 512;
+    if button_count > MAX_SNAPSHOT_BUTTONS || button_count > cursor.len() / 12 {
         return Err(io::Error::other("too many buttons"));
     }
     let mut buttons = Vec::with_capacity(button_count);
@@ -314,11 +319,13 @@ fn take_views(bytes: &mut &[u8]) -> io::Result<[ViewParams; 2]> {
 }
 
 pub fn write_video(writer: &mut impl Write, frame: VideoFrame<'_>) -> io::Result<()> {
-    // Timestamp and 3 flags ahead of the views.
-    const METADATA_LEN: usize = 8 + 3 + VIEWS_AND_CENTERS_LEN;
+    // Timestamp, present/composed elapsed offsets, and 3 flags ahead of the views.
+    const METADATA_LEN: usize = 8 + 8 + 8 + 3 + VIEWS_AND_CENTERS_LEN;
     let mut metadata = [0u8; METADATA_LEN];
     let mut out = &mut metadata[..];
     out.write_all(&frame.timestamp_ns.to_le_bytes())?;
+    out.write_all(&frame.present_offset_ns.to_le_bytes())?;
+    out.write_all(&frame.composed_offset_ns.to_le_bytes())?;
     out.write_all(&[
         frame.is_idr as u8,
         frame.is_frame_complete as u8,
@@ -332,6 +339,8 @@ pub fn write_video(writer: &mut impl Write, frame: VideoFrame<'_>) -> io::Result
 pub fn decode_video(bytes: &[u8]) -> io::Result<VideoFrame<'_>> {
     let mut cursor = bytes;
     let timestamp_ns = take_u64(&mut cursor)?;
+    let present_offset_ns = take_u64(&mut cursor)?;
+    let composed_offset_ns = take_u64(&mut cursor)?;
     let is_idr = take_u8(&mut cursor)? != 0;
     let is_frame_complete = take_u8(&mut cursor)? != 0;
     let eye_index = take_u8(&mut cursor)?;
@@ -339,6 +348,8 @@ pub fn decode_video(bytes: &[u8]) -> io::Result<VideoFrame<'_>> {
     let centers = take_centers(&mut cursor)?;
     Ok(VideoFrame {
         timestamp_ns,
+        present_offset_ns,
+        composed_offset_ns,
         is_idr,
         is_frame_complete,
         eye_index,
@@ -541,6 +552,8 @@ mod tests {
         let nal = [0x37; 512];
         let frame = VideoFrame {
             timestamp_ns: 123,
+            present_offset_ns: 4_500_000,
+            composed_offset_ns: 3_100_000,
             is_idr: true,
             is_frame_complete: true,
             eye_index: 1,
@@ -559,6 +572,8 @@ mod tests {
         );
         let decoded = decode_video(&buffer).unwrap();
         assert_eq!(decoded.timestamp_ns, frame.timestamp_ns);
+        assert_eq!(decoded.present_offset_ns, frame.present_offset_ns);
+        assert_eq!(decoded.composed_offset_ns, frame.composed_offset_ns);
         assert_eq!(decoded.is_idr, frame.is_idr);
         assert_eq!(decoded.is_frame_complete, frame.is_frame_complete);
         assert_eq!(decoded.eye_index, frame.eye_index);
@@ -653,5 +668,9 @@ mod tests {
                 .eye_gaze
                 .is_none()
         );
+
+        snapshot.buttons = (0..80).map(|i| (i as u64 + 1, i as f32 * 0.01)).collect();
+        let decoded = decode_snapshot(&encode_snapshot(&snapshot)).unwrap();
+        assert_eq!(decoded.buttons.len(), 80);
     }
 }

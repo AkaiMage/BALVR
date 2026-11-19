@@ -89,6 +89,13 @@ public:
 
     void InsertIDR();
 
+    // Drops any cached FrameRender shader view referencing `texture`.
+    void EvictInputView(ID3D11Texture2D* texture);
+
+    // Number of video encoders that consume GetDynamicEncoderParams() per frame (2 for per-eye
+    // AMF, 1 otherwise).
+    uint32_t ActiveEncoderCount() const { return (m_perEye && m_rightEncoder) ? 2 : 1; }
+
 private:
     // Throws if no video encoder is available.
     void CreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender);

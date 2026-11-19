@@ -220,10 +220,16 @@ fn deliver_video(payload: &[u8]) -> io::Result<()> {
     let Some(context) = &*SERVER_CORE_CONTEXT.read() else {
         return Ok(());
     };
-    // Both eyes of a per-eye frame share the timestamp. Report the frame once, on the left eye.
+    // Both eyes of a per-eye frame share the timestamp. Report present and composed before
+    // `send_video_nal` so `report_frame_encoded` measures actual encode latency (and feeds
+    // accurate encoder latency to Adaptive Bitrate) instead of game + compose + encode time.
     let reports_frame = frame.is_frame_complete && frame.eye_index == 0;
     if reports_frame {
-        context.report_present(timestamp, Duration::ZERO);
+        const MAX_TIMING_OFFSET: Duration = Duration::from_secs(10);
+        let present_offset = Duration::from_nanos(frame.present_offset_ns).min(MAX_TIMING_OFFSET);
+        let composed_offset = Duration::from_nanos(frame.composed_offset_ns).min(present_offset);
+        context.report_present(timestamp, present_offset);
+        context.report_composed(timestamp, composed_offset);
     }
     context.send_video_nal(
         timestamp,
@@ -234,9 +240,6 @@ fn deliver_video(payload: &[u8]) -> io::Result<()> {
         frame.eye_index,
         frame.nal.to_vec(),
     );
-    if reports_frame {
-        context.report_composed(timestamp, Duration::ZERO);
-    }
     Ok(())
 }
 

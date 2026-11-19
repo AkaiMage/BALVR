@@ -72,6 +72,8 @@ public:
     // foveated encoding or when the last rendered frame has another timestamp.
     bool GetFoveationCenterShifts(uint64_t targetTimestampNs, float shifts[2][2]);
 
+    // Drops any cached shader view for `texture` so a retired swapchain image is not kept alive.
+    void EvictInputView(ID3D11Texture2D* texture);
     ComPtr<ID3D11Texture2D> GetTexture();
 
 private:

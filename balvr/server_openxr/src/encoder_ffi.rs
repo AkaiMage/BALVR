@@ -8,7 +8,7 @@ use std::{
     ffi::{CStr, CString, c_char},
     sync::{
         Arc, LazyLock, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU8, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -27,9 +27,25 @@ pub static EYE_TRACKED_CENTERS: LazyLock<
     balvr_common::parking_lot::Mutex<VecDeque<(u64, [[f32; 2]; 2])>>,
 > = LazyLock::new(|| balvr_common::parking_lot::Mutex::new(VecDeque::new()));
 
+/// Present and compose instants recorded for each submitted frame timestamp so `VideoSend` can
+/// pass elapsed offsets to the driver session before `report_frame_encoded` runs.
+#[derive(Clone, Copy)]
+struct FrameTiming {
+    timestamp_ns: u64,
+    present_at: Option<Instant>,
+    composed_at: Option<Instant>,
+}
+
+static FRAME_TIMINGS: LazyLock<balvr_common::parking_lot::Mutex<VecDeque<FrameTiming>>> =
+    LazyLock::new(|| balvr_common::parking_lot::Mutex::new(VecDeque::with_capacity(360)));
+
 /// Adaptive bitrate's share for the foveal inset, or its setting, from the driver's latest
 /// snapshot. Zero keeps the bitrate the inset encoder started with.
 pub static FOVEAL_INSET_BITRATE_BPS: AtomicU64 = AtomicU64::new(0);
+
+/// Number of active VR video encoders consuming `GetDynamicEncoderParams` per frame (2 for
+/// per-eye AMF, 1 for single-picture encoders).
+pub static ACTIVE_ENCODERS_PER_FRAME: AtomicU8 = AtomicU8::new(1);
 
 static NATIVE_INIT: OnceLock<(CString, CString)> = OnceLock::new();
 
@@ -340,9 +356,12 @@ extern "C" fn VideoSend(
         eprintln!("BALVR OpenXR: dropping encoded frame without a pose");
         return;
     };
+    let (present_offset_ns, composed_offset_ns) = frame_timing_offsets(timestamp_ns);
 
     if !crate::session_link::send_video(
         timestamp_ns,
+        present_offset_ns,
+        composed_offset_ns,
         is_idr,
         is_frame_complete,
         eye_index,
@@ -352,6 +371,31 @@ extern "C" fn VideoSend(
     ) {
         eprintln!("BALVR OpenXR: driver session did not take the frame");
     }
+}
+
+fn frame_timing_offsets(timestamp_ns: u64) -> (u64, u64) {
+    let now = Instant::now();
+    let timings = FRAME_TIMINGS.lock();
+    let Some(timing) = timings
+        .iter()
+        .rev()
+        .find(|entry| entry.timestamp_ns == timestamp_ns)
+    else {
+        return (0, 0);
+    };
+    let composed_ns = timing
+        .composed_at
+        .map_or(0, |at| now.saturating_duration_since(at).as_nanos())
+        .min(u64::MAX as u128) as u64;
+    let present_ns = timing
+        .present_at
+        .map_or(composed_ns, |at| {
+            now.saturating_duration_since(at)
+                .as_nanos()
+                .min(u64::MAX as u128) as u64
+        })
+        .max(composed_ns);
+    (present_ns, composed_ns)
 }
 
 /// The views the frame with this timestamp was rendered for, and the centers it was packed
@@ -421,17 +465,42 @@ extern "C" fn PathStringToHash(path: *const c_char) -> u64 {
     balvr_common::hash_string(&c_string(path))
 }
 
-#[unsafe(no_mangle)]
-extern "C" fn ReportPresent(_timestamp_ns: u64, _offset_ns: u64) {}
-
-#[unsafe(no_mangle)]
-extern "C" fn ReportComposed(_timestamp_ns: u64, _offset_ns: u64) {
-    // The driver records composed time when it accepts the frame on the shared session.
+fn record_frame_timing(timestamp_ns: u64, offset_ns: u64, is_composed: bool) {
+    let at = Instant::now()
+        .checked_sub(Duration::from_nanos(offset_ns))
+        .unwrap_or_else(Instant::now);
+    let mut timings = FRAME_TIMINGS.lock();
+    if let Some(entry) = timings
+        .iter_mut()
+        .rev()
+        .find(|entry| entry.timestamp_ns == timestamp_ns)
+    {
+        if is_composed {
+            entry.composed_at = Some(at);
+        } else {
+            entry.present_at = Some(at);
+        }
+        return;
+    }
+    if timings.len() >= 360 {
+        timings.pop_front();
+    }
+    timings.push_back(FrameTiming {
+        timestamp_ns,
+        present_at: (!is_composed).then_some(at),
+        composed_at: is_composed.then_some(at),
+    });
 }
 
-/// Each eye's encoder asks for its parameters on every frame. Applying them reconfigures the
-/// encoder's rate control, so a change is handed out once per encoder, like the driver does.
-const ENCODERS_PER_FRAME: u8 = 2;
+#[unsafe(no_mangle)]
+extern "C" fn ReportPresent(timestamp_ns: u64, offset_ns: u64) {
+    record_frame_timing(timestamp_ns, offset_ns, false);
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn ReportComposed(timestamp_ns: u64, offset_ns: u64) {
+    record_frame_timing(timestamp_ns, offset_ns, true);
+}
 
 /// Both eye encoders ask every frame. Re-asking the driver this often only adds pipe round trips.
 const PARAMS_REFRESH: Duration = Duration::from_millis(100);
@@ -512,7 +581,7 @@ extern "C" fn GetDynamicEncoderParams() -> bindings::FfiDynamicEncoderParams {
     }
     if state.sent != Some(resolved) {
         state.sent = Some(resolved);
-        state.pending = ENCODERS_PER_FRAME;
+        state.pending = ACTIVE_ENCODERS_PER_FRAME.load(Ordering::Relaxed).max(1);
     }
     if state.pending == 0 {
         return bindings::FfiDynamicEncoderParams::default();
@@ -613,3 +682,52 @@ extern "C" fn SetOpenvrProps(_instance: *mut std::ffi::c_void, _device_id: u64) 
 extern "C" fn RegisterButtons(_instance: *mut std::ffi::c_void, _device_id: u64) {}
 #[unsafe(no_mangle)]
 extern "C" fn DriverReadyIdle(_set_default_chaperone: bool) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_timing_offsets_preserve_present_before_composed() {
+        FRAME_TIMINGS.lock().clear();
+        assert_eq!(frame_timing_offsets(999), (0, 0));
+
+        // Present 10ms ago, composed 4ms ago -> present_offset >= composed_offset.
+        record_frame_timing(42, 10_000_000, false);
+        record_frame_timing(42, 4_000_000, true);
+        let (present_ns, composed_ns) = frame_timing_offsets(42);
+        assert!(present_ns >= composed_ns);
+        assert!(present_ns >= 10_000_000);
+        assert!(composed_ns >= 4_000_000);
+        assert!(present_ns - composed_ns >= 5_000_000);
+    }
+
+    #[test]
+    fn dynamic_encoder_params_hands_out_once_per_active_encoder() {
+        // Test single-encoder mode (NVENC / VPL / PyroWave / SW).
+        ACTIVE_ENCODERS_PER_FRAME.store(1, Ordering::Relaxed);
+        {
+            let mut state = DYNAMIC_PARAMS.lock();
+            state.resolved = (150_000_000, 90.0);
+            state.resolved_at = Some(Instant::now());
+            state.sent = None;
+            state.pending = 0;
+        }
+        let first = GetDynamicEncoderParams();
+        assert_eq!(first.updated, 1);
+        assert_eq!(first.bitrate_bps, 150_000_000);
+        let second = GetDynamicEncoderParams();
+        assert_eq!(second.updated, 0);
+
+        // Test per-eye mode (2 AMF encoders).
+        ACTIVE_ENCODERS_PER_FRAME.store(2, Ordering::Relaxed);
+        {
+            let mut state = DYNAMIC_PARAMS.lock();
+            state.resolved = (200_000_000, 90.0);
+            state.resolved_at = Some(Instant::now());
+        }
+        assert_eq!(GetDynamicEncoderParams().updated, 1);
+        assert_eq!(GetDynamicEncoderParams().updated, 1);
+        assert_eq!(GetDynamicEncoderParams().updated, 0);
+    }
+}

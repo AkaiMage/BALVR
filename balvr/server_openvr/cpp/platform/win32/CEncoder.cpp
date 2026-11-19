@@ -551,3 +551,10 @@ void CEncoder::SignalEncodeFinished() { m_encodeFinished.Set(); }
 void CEncoder::OnStreamStart() { m_scheduler.OnStreamStart(); }
 
 void CEncoder::InsertIDR() { m_scheduler.InsertIDR(); }
+
+void CEncoder::EvictInputView(ID3D11Texture2D* texture) {
+    std::unique_lock<std::shared_timed_mutex> composite(m_compositeMutex);
+    if (m_FrameRender) {
+        m_FrameRender->EvictInputView(texture);
+    }
+}

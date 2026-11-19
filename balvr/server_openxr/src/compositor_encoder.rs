@@ -3,8 +3,8 @@
 
 use crate::{
     encoder_ffi::{
-        DYNAMIC_PARAMS, EYE_TRACKED_CENTERS, FOVEAL_INSET_BITRATE_BPS, FRAME_VIEWS,
-        settings_layout_matches,
+        ACTIVE_ENCODERS_PER_FRAME, DYNAMIC_PARAMS, EYE_TRACKED_CENTERS, FOVEAL_INSET_BITRATE_BPS,
+        FRAME_VIEWS, settings_layout_matches,
     },
     settings_bridge::{PictureFormat, bindings, encoder_settings},
 };
@@ -17,6 +17,7 @@ unsafe extern "C" {
     fn balvr_openxr_device_init(settings: *const bindings::Settings, out_luid: *mut u64) -> bool;
     fn balvr_openxr_encoder_init(settings: *const bindings::Settings, out_luid: *mut u64) -> bool;
     fn balvr_openxr_encoder_shutdown();
+    fn balvr_openxr_encoder_count() -> u32;
     pub fn balvr_openxr_release_image(handle: u64);
     pub fn balvr_openxr_encoder_submit(
         left_handle: u64,
@@ -57,14 +58,18 @@ pub fn start_encoder(settings: &bindings::Settings) -> Option<u64> {
     }
     let ok = unsafe { balvr_openxr_encoder_init(settings, &mut luid) };
     if !ok {
+        ACTIVE_ENCODERS_PER_FRAME.store(1, Ordering::Relaxed);
         eprintln!("BALVR OpenXR: encoder failed to start");
         return None;
     }
+    let count = unsafe { balvr_openxr_encoder_count() }.clamp(1, 2) as u8;
+    ACTIVE_ENCODERS_PER_FRAME.store(count, Ordering::Relaxed);
     Some(luid)
 }
 
 pub fn stop_encoder() {
     unsafe { balvr_openxr_encoder_shutdown() };
+    ACTIVE_ENCODERS_PER_FRAME.store(1, Ordering::Relaxed);
 }
 
 pub fn remember_views(timestamp: Duration, views: [ViewParams; 2]) {

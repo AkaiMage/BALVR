@@ -923,6 +923,10 @@ bool FrameRender::RenderFrame(
         );
     }
 
+    // Unbind input views so the immediate context does not retain a retired swapchain texture.
+    ID3D11ShaderResourceView* unbound[2] = { nullptr, nullptr };
+    m_pD3DRender->GetContext()->PSSetShaderResources(0, 2, unbound);
+
     // Restore full viewport/scissor rect for the rest
     m_pD3DRender->GetContext()->RSSetViewports(1, &m_viewport);
     m_pD3DRender->GetContext()->RSSetScissorRects(1, &m_scissor);
@@ -930,6 +934,17 @@ bool FrameRender::RenderFrame(
     RunPostPasses(targetTimestampNs);
 
     return true;
+}
+
+void FrameRender::EvictInputView(ID3D11Texture2D* texture) {
+    if (!texture) {
+        return;
+    }
+    for (auto& entry : m_inputViews) {
+        if (entry.texture == texture) {
+            entry = {};
+        }
+    }
 }
 
 ComPtr<ID3D11ShaderResourceView> FrameRender::GetInputView(

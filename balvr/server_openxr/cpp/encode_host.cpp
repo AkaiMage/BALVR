@@ -10,6 +10,7 @@
 #include <dxgi1_2.h>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <stdio.h>
 #include <string>
 #include <utility>
@@ -17,17 +18,47 @@
 
 static Settings g_settings{};
 static std::shared_ptr<CD3DRender> g_d3d;
+static int g_d3d_adapter = -1;
+static std::mutex g_encoder_mutex;
 static std::shared_ptr<CEncoder> g_encoder;
 static std::map<uint64_t, Microsoft::WRL::ComPtr<ID3D11Texture2D>> g_opened;
 static std::map<std::pair<uint64_t, uint32_t>, Microsoft::WRL::ComPtr<ID3D11Texture2D>> g_flat;
 static std::map<uint64_t, Microsoft::WRL::ComPtr<ID3D11Texture2D>> g_private;
 
+static std::shared_ptr<CEncoder> current_encoder() {
+    std::lock_guard<std::mutex> lock(g_encoder_mutex);
+    return g_encoder;
+}
+
+// Moves g_encoder out before joining its thread so callbacks on the encoder thread (such as
+// RequestIDR -> balvr_openxr_encoder_insert_idr) cannot deadlock on g_encoder_mutex.
+static void stop_current_encoder() {
+    std::shared_ptr<CEncoder> encoder;
+    {
+        std::lock_guard<std::mutex> lock(g_encoder_mutex);
+        encoder = std::move(g_encoder);
+    }
+    if (encoder) {
+        encoder->Stop();
+        encoder.reset();
+    }
+}
+
 extern "C" void balvr_openxr_release_image(uint64_t handle) {
-    g_opened.erase(handle);
+    auto encoder = current_encoder();
+    if (auto found = g_opened.find(handle); found != g_opened.end()) {
+        if (encoder) {
+            encoder->EvictInputView(found->second.Get());
+        }
+        g_opened.erase(found);
+    }
     g_private.erase(handle);
     auto first = g_flat.lower_bound({handle, 0});
     auto last = first;
     while (last != g_flat.end() && last->first.first == handle) {
+        if (encoder) {
+            encoder->EvictInputView(last->second.Get());
+        }
         ++last;
     }
     g_flat.erase(first, last);
@@ -176,6 +207,13 @@ static bool ensure_device(const Settings* settings, uint64_t* out_luid) {
     if (!settings) {
         return false;
     }
+    if (g_d3d && g_d3d_adapter != settings->m_nAdapterIndex) {
+        g_opened.clear();
+        g_flat.clear();
+        g_private.clear();
+        g_d3d.reset();
+        g_d3d_adapter = -1;
+    }
     g_settings = *settings;
     if (!g_d3d) {
         g_d3d = std::make_shared<CD3DRender>();
@@ -185,6 +223,7 @@ static bool ensure_device(const Settings* settings, uint64_t* out_luid) {
             g_d3d.reset();
             return false;
         }
+        g_d3d_adapter = g_settings.m_nAdapterIndex;
     }
     if (out_luid) {
         *out_luid = 0;
@@ -202,37 +241,46 @@ extern "C" bool balvr_openxr_device_init(const Settings* settings, uint64_t* out
 }
 
 extern "C" bool balvr_openxr_encoder_init(const Settings* settings, uint64_t* out_luid) {
+    // Stop any previous encoder before overwriting g_settings while keeping g_d3d and open
+    // shared swapchain textures alive.
+    stop_current_encoder();
     if (!ensure_device(settings, out_luid)) {
         return false;
     }
     try {
-        g_encoder = std::make_shared<CEncoder>();
-        g_encoder->Initialize(g_d3d);
-        g_encoder->Start();
-        g_encoder->OnStreamStart();
+        auto encoder = std::make_shared<CEncoder>();
+        encoder->Initialize(g_d3d);
+        encoder->Start();
+        encoder->OnStreamStart();
+        std::lock_guard<std::mutex> lock(g_encoder_mutex);
+        g_encoder = std::move(encoder);
     } catch (const std::exception& error) {
         fprintf(stderr, "BALVR OpenXR: encoder init failed: %s\n", error.what());
-        g_encoder.reset();
         return false;
     }
     return true;
 }
 
 extern "C" void balvr_openxr_encoder_shutdown() {
-    if (g_encoder) {
-        g_encoder->Stop();
-        g_encoder.reset();
-    }
+    stop_current_encoder();
     g_opened.clear();
     g_flat.clear();
     g_private.clear();
     g_d3d.reset();
+    g_d3d_adapter = -1;
 }
 
 extern "C" void balvr_openxr_encoder_insert_idr() {
-    if (g_encoder) {
-        g_encoder->InsertIDR();
+    if (auto encoder = current_encoder()) {
+        encoder->InsertIDR();
     }
+}
+
+extern "C" uint32_t balvr_openxr_encoder_count() {
+    if (auto encoder = current_encoder()) {
+        return encoder->ActiveEncoderCount();
+    }
+    return 1;
 }
 
 extern "C" bool balvr_openxr_encoder_submit(
@@ -254,7 +302,8 @@ extern "C" bool balvr_openxr_encoder_submit(
         fprintf(stderr, "BALVR OpenXR: failed to open shared eye textures\n");
         return false;
     }
-    if (!g_encoder) {
+    auto encoder = current_encoder();
+    if (!encoder) {
         IDXGIKeyedMutex* left_mutex = nullptr;
         IDXGIKeyedMutex* right_mutex = nullptr;
         bool left_ready = acquire_keyed(left, &left_mutex);
@@ -270,11 +319,13 @@ extern "C" bool balvr_openxr_encoder_submit(
         return left_ready && right_ready;
     }
 
+    ReportPresent(target_timestamp_ns, 0);
+
     // The encoder thread keeps the immediate context until the previous frame is encoded. Wait
     // for it, as SteamVR's Present does. Skipping instead dropped every other frame whenever the
     // game's GPU work plus the encode took longer than a refresh: the game ran at full rate and
     // the headset got half. The bound keeps a stuck encode from pinning the game's xrEndFrame.
-    if (!g_encoder->WaitForEncodeTimed(200)) {
+    if (!encoder->WaitForEncodeTimed(200)) {
         return false;
     }
 
@@ -299,14 +350,14 @@ extern "C" bool balvr_openxr_encoder_submit(
     if (!left_ready || !right_ready) {
         fprintf(stderr, "BALVR OpenXR: shared eye texture unavailable\n");
         release_to_game();
-        g_encoder->SignalEncodeFinished();
+        encoder->SignalEncodeFinished();
         return false;
     }
 
     // Stretch each eye across its half of the encoded frame. An identity pose keeps that
     // picture filling the lens.
     FfiFov full_fov{ -1.f, 1.f, 1.f, -1.f };
-    g_encoder->SetViewParams(
+    encoder->SetViewParams(
         fov_to_tangents(full_fov),
         eye_matrix(0.f),
         fov_to_tangents(full_fov),
@@ -371,7 +422,7 @@ extern "C" bool balvr_openxr_encoder_submit(
     if (!textures[0][0] || !textures[0][1]) {
         g_d3d->GetContext()->Flush();
         release_to_game();
-        g_encoder->SignalEncodeFinished();
+        encoder->SignalEncodeFinished();
         return false;
     }
     vr::VRTextureBounds_t bounds[1][2] = {};
@@ -384,7 +435,7 @@ extern "C" bool balvr_openxr_encoder_submit(
 
     bool ok = false;
     try {
-        ok = g_encoder->CopyToStaging(
+        ok = encoder->CopyToStaging(
             textures, bounds, poses, 1, false, presentation_time, target_timestamp_ns, "", ""
         );
     } catch (const std::exception& error) {
@@ -400,9 +451,10 @@ extern "C" bool balvr_openxr_encoder_submit(
     }
     release_to_game();
     if (ok) {
-        g_encoder->NewFrameReady();
+        ReportComposed(target_timestamp_ns, 0);
+        encoder->NewFrameReady();
     } else {
-        g_encoder->SignalEncodeFinished();
+        encoder->SignalEncodeFinished();
     }
     return ok;
 }
