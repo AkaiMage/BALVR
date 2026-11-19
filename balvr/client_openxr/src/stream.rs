@@ -9,7 +9,8 @@ use balvr_client_core::{
 };
 use balvr_common::{
     BalvrFoveatedEncodingParams, DETACHED_CONTROLLER_LEFT_ID, DETACHED_CONTROLLER_RIGHT_ID,
-    HAND_LEFT_ID, HAND_RIGHT_ID, HEAD_ID, Pose, RelaxedAtomic, ViewParams,
+    HAND_LEFT_ID, HAND_LEFT_OPENXR_AIM_ID, HAND_LEFT_OPENXR_GRIP_ID, HAND_RIGHT_ID,
+    HAND_RIGHT_OPENXR_AIM_ID, HAND_RIGHT_OPENXR_GRIP_ID, HEAD_ID, Pose, RelaxedAtomic, ViewParams,
     anyhow::{Result, anyhow},
     error,
     glam::{Mat4, UVec2, Vec2, Vec3},
@@ -1281,7 +1282,7 @@ fn stream_input_loop(
             last_view_params = views;
         }
 
-        let mut device_motions = Vec::with_capacity(3);
+        let mut device_motions = Vec::with_capacity(7);
 
         device_motions.push((*HEAD_ID, head_motion));
 
@@ -1319,11 +1320,23 @@ fn stream_input_loop(
             && let Some(motion) = left_hand_data.grip_motion
         {
             device_motions.push((*HAND_LEFT_ID, motion));
+            if let Some(raw_grip) = left_hand_data.raw_grip_motion {
+                device_motions.push((*HAND_LEFT_OPENXR_GRIP_ID, raw_grip));
+            }
+            if let Some(raw_aim) = left_hand_data.raw_aim_motion {
+                device_motions.push((*HAND_LEFT_OPENXR_AIM_ID, raw_aim));
+            }
         }
         if (int_ctx.multimodal_hands_enabled || right_hand_data.skeleton_joints.is_none())
             && let Some(motion) = right_hand_data.grip_motion
         {
             device_motions.push((*HAND_RIGHT_ID, motion));
+            if let Some(raw_grip) = right_hand_data.raw_grip_motion {
+                device_motions.push((*HAND_RIGHT_OPENXR_GRIP_ID, raw_grip));
+            }
+            if let Some(raw_aim) = right_hand_data.raw_aim_motion {
+                device_motions.push((*HAND_RIGHT_OPENXR_AIM_ID, raw_aim));
+            }
         }
 
         if int_ctx.multimodal_hands_enabled

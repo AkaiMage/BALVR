@@ -75,6 +75,8 @@ struct SharedState {
 struct Hands {
     left: Option<DeviceMotion>,
     right: Option<DeviceMotion>,
+    left_aim: Option<DeviceMotion>,
+    right_aim: Option<DeviceMotion>,
     left_skeleton: Option<[Pose; 26]>,
     right_skeleton: Option<[Pose; 26]>,
     gaze: Option<Pose>,
@@ -144,6 +146,8 @@ static HANDS: LazyLock<Mutex<Hands>> = LazyLock::new(|| {
     Mutex::new(Hands {
         left: None,
         right: None,
+        left_aim: None,
+        right_aim: None,
         left_skeleton: None,
         right_skeleton: None,
         gaze: None,
@@ -464,6 +468,8 @@ fn apply_snapshot(
     if let Ok(mut hands) = HANDS.lock() {
         hands.left = snapshot.left_hand;
         hands.right = snapshot.right_hand;
+        hands.left_aim = snapshot.left_hand_aim;
+        hands.right_aim = snapshot.right_hand_aim;
         hands.left_skeleton = snapshot.left_hand_skeleton;
         hands.right_skeleton = snapshot.right_hand_skeleton;
         hands.gaze = snapshot.eye_gaze;
@@ -918,26 +924,20 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
                 if clear_gaze {
                     hands.gaze = None;
                 }
-                let (left, left_linear_vel, left_angular_vel) =
-                    hands
-                        .left
-                        .map_or((PoseMsg::INVALID, [0.0; 3], [0.0; 3]), |motion| {
-                            (
-                                pose_msg(motion.pose),
-                                motion.linear_velocity.to_array(),
-                                motion.angular_velocity.to_array(),
-                            )
-                        });
-                let (right, right_linear_vel, right_angular_vel) =
-                    hands
-                        .right
-                        .map_or((PoseMsg::INVALID, [0.0; 3], [0.0; 3]), |motion| {
-                            (
-                                pose_msg(motion.pose),
-                                motion.linear_velocity.to_array(),
-                                motion.angular_velocity.to_array(),
-                            )
-                        });
+                let unpack = |motion: Option<DeviceMotion>| {
+                    motion.map_or((PoseMsg::INVALID, [0.0; 3], [0.0; 3]), |motion| {
+                        (
+                            pose_msg(motion.pose),
+                            motion.linear_velocity.to_array(),
+                            motion.angular_velocity.to_array(),
+                        )
+                    })
+                };
+                let (left, left_linear_vel, left_angular_vel) = unpack(hands.left);
+                let (right, right_linear_vel, right_angular_vel) = unpack(hands.right);
+                let (left_aim, left_aim_linear_vel, left_aim_angular_vel) = unpack(hands.left_aim);
+                let (right_aim, right_aim_linear_vel, right_aim_angular_vel) =
+                    unpack(hands.right_aim);
                 let msg = protocol::ControllersMsg {
                     left,
                     left_linear_vel,
@@ -945,6 +945,12 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
                     right,
                     right_linear_vel,
                     right_angular_vel,
+                    left_aim,
+                    left_aim_linear_vel,
+                    left_aim_angular_vel,
+                    right_aim,
+                    right_aim_linear_vel,
+                    right_aim_angular_vel,
                     left_skeleton: hands.left_skeleton.map(|s| s.map(pose_msg)),
                     right_skeleton: hands.right_skeleton.map(|s| s.map(pose_msg)),
                     gaze: hands.gaze.map_or(PoseMsg::INVALID, pose_msg),

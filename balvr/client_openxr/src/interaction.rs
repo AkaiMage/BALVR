@@ -871,7 +871,7 @@ pub fn get_hand_data(
     let xr_now = crate::xr_runtime_now(xr_session.instance()).unwrap_or(xr_time);
     let xr_probe_time = crate::to_xr_time(time + VELOCITY_PROBE_DT);
 
-    let grip_motion = if hand_source
+    let (grip_motion, raw_grip_motion, raw_aim_motion) = if hand_source
         .grip_action
         .is_active(xr_session, xr::Path::NULL)
         .unwrap_or(false)
@@ -908,16 +908,20 @@ pub fn get_hand_data(
                 finite_difference_velocity(*last_controller_pose, future_pose, VELOCITY_PROBE_DT);
         }
 
-        Some(apply_pose_offset(
-            DeviceMotion {
-                pose: *last_controller_pose,
-                linear_velocity,
-                angular_velocity,
-            },
-            hand_source.pose_offset,
-        ))
+        let raw_grip = DeviceMotion {
+            pose: *last_controller_pose,
+            linear_velocity,
+            angular_velocity,
+        };
+        let steamvr_grip = apply_pose_offset(raw_grip, hand_source.pose_offset);
+        let raw_aim = aim_pose(xr_session, hand_source, reference_space, time).map(|aim| {
+            let grip_to_aim = raw_grip.pose.inverse() * aim;
+            apply_pose_offset(raw_grip, grip_to_aim)
+        });
+
+        (Some(steamvr_grip), Some(raw_grip), raw_aim)
     } else {
-        None
+        (None, None, None)
     };
 
     let detached_grip_motion = if let Some(detached_grip_action) = &hand_source.detached_grip_action
@@ -1009,6 +1013,8 @@ pub fn get_hand_data(
 
     HandData {
         grip_motion,
+        raw_grip_motion,
+        raw_aim_motion,
         detached_grip_motion,
         skeleton_joints,
     }

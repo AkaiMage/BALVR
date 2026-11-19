@@ -43,7 +43,7 @@ pub enum HandType {
 }
 
 // todo: Move this struct to Settings and use it for every tracked device
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct MotionConfig {
     // Position offset applied after rotation offset
     pose_offset: Pose,
@@ -157,23 +157,21 @@ impl TrackingManager {
         ]);
 
         if let Switch::Enabled(controllers) = &headset_config.controllers {
-            device_motion_configs.insert(
+            let controller_config = MotionConfig {
+                pose_offset: Pose::IDENTITY,
+                linear_velocity_cutoff: controllers.linear_velocity_cutoff,
+                angular_velocity_cutoff: controllers.angular_velocity_cutoff * DEG_TO_RAD,
+            };
+            for device_id in [
                 *inp::HAND_LEFT_ID,
-                MotionConfig {
-                    pose_offset: Pose::IDENTITY,
-                    linear_velocity_cutoff: controllers.linear_velocity_cutoff,
-                    angular_velocity_cutoff: controllers.angular_velocity_cutoff * DEG_TO_RAD,
-                },
-            );
-
-            device_motion_configs.insert(
                 *inp::HAND_RIGHT_ID,
-                MotionConfig {
-                    pose_offset: Pose::IDENTITY,
-                    linear_velocity_cutoff: controllers.linear_velocity_cutoff,
-                    angular_velocity_cutoff: controllers.angular_velocity_cutoff * DEG_TO_RAD,
-                },
-            );
+                *inp::HAND_LEFT_OPENXR_GRIP_ID,
+                *inp::HAND_RIGHT_OPENXR_GRIP_ID,
+                *inp::HAND_LEFT_OPENXR_AIM_ID,
+                *inp::HAND_RIGHT_OPENXR_AIM_ID,
+            ] {
+                device_motion_configs.insert(device_id, controller_config);
+            }
         }
 
         for &(device_id, mut motion) in device_motions {

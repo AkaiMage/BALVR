@@ -38,6 +38,12 @@ type ImageTargetTexture2DFn = unsafe extern "C" fn(egl::Enum, egl::EGLImage);
 
 pub struct HandData {
     pub grip_motion: Option<DeviceMotion>,
+    /// Un-offset OpenXR `/input/grip/pose` straight from the headset runtime (without SteamVR's
+    /// controller pose offset workaround).
+    pub raw_grip_motion: Option<DeviceMotion>,
+    /// Un-offset OpenXR `/input/aim/pose` straight from the headset runtime, with rigid-body
+    /// lever-arm velocity derived from `raw_grip_motion`.
+    pub raw_aim_motion: Option<DeviceMotion>,
     pub detached_grip_motion: Option<DeviceMotion>,
     pub skeleton_joints: Option<[Pose; 26]>,
 }

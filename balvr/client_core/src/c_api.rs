@@ -797,11 +797,15 @@ pub extern "C" fn balvr_render_lobby_opengl(
                 [
                     HandData {
                         grip_motion: None,
+                        raw_grip_motion: None,
+                        raw_aim_motion: None,
                         detached_grip_motion: None,
                         skeleton_joints: None,
                     },
                     HandData {
                         grip_motion: None,
+                        raw_grip_motion: None,
+                        raw_aim_motion: None,
                         detached_grip_motion: None,
                         skeleton_joints: None,
                     },

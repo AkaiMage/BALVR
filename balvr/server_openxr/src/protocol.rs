@@ -6,9 +6,8 @@ use balvr_common::openxr_session;
 use std::io::{self, Read, Write};
 
 pub const PIPE_NAME: &str = r"\\.\pipe\balvr-openxr";
-/// 6: D3D12 shared fence handles on `IMAGES_SHARED` / `IMAGES_RELEASED` and fence wait/signal
-/// values on projection/quad submissions.
-pub const PROTOCOL_VERSION: u32 = 6;
+/// 7: separate hardware aim poses and velocities on `CONTROLLERS_RESULT`.
+pub const PROTOCOL_VERSION: u32 = 7;
 
 pub const HELLO: u32 = 1;
 pub const HELLO_ACK: u32 = 2;
@@ -148,6 +147,12 @@ pub struct ControllersMsg {
     pub right: PoseMsg,
     pub right_linear_vel: [f32; 3],
     pub right_angular_vel: [f32; 3],
+    pub left_aim: PoseMsg,
+    pub left_aim_linear_vel: [f32; 3],
+    pub left_aim_angular_vel: [f32; 3],
+    pub right_aim: PoseMsg,
+    pub right_aim_linear_vel: [f32; 3],
+    pub right_aim_angular_vel: [f32; 3],
     pub left_skeleton: Option<[PoseMsg; 26]>,
     pub right_skeleton: Option<[PoseMsg; 26]>,
     /// The gaze ray in the head's tracking space, -Z along the gaze. Not valid while the eyes
@@ -526,13 +531,19 @@ pub fn decode_handles(payload: &[u8]) -> io::Result<Vec<SharedImageHandle>> {
 }
 
 pub fn encode_controllers(msg: &ControllersMsg) -> Vec<u8> {
-    let mut out = Vec::with_capacity(144 + 12 * msg.buttons.len());
+    let mut out = Vec::with_capacity(256 + 12 * msg.buttons.len());
     push_pose(&mut out, msg.left);
     push_vec3(&mut out, msg.left_linear_vel);
     push_vec3(&mut out, msg.left_angular_vel);
     push_pose(&mut out, msg.right);
     push_vec3(&mut out, msg.right_linear_vel);
     push_vec3(&mut out, msg.right_angular_vel);
+    push_pose(&mut out, msg.left_aim);
+    push_vec3(&mut out, msg.left_aim_linear_vel);
+    push_vec3(&mut out, msg.left_aim_angular_vel);
+    push_pose(&mut out, msg.right_aim);
+    push_vec3(&mut out, msg.right_aim_linear_vel);
+    push_vec3(&mut out, msg.right_aim_angular_vel);
     push_opt_skeleton(&mut out, msg.left_skeleton.as_ref());
     push_opt_skeleton(&mut out, msg.right_skeleton.as_ref());
     push_pose(&mut out, msg.gaze);
@@ -552,6 +563,12 @@ pub fn decode_controllers(payload: &[u8]) -> io::Result<ControllersMsg> {
     let right = cursor.pose()?;
     let right_linear_vel = cursor.vec3()?;
     let right_angular_vel = cursor.vec3()?;
+    let left_aim = cursor.pose()?;
+    let left_aim_linear_vel = cursor.vec3()?;
+    let left_aim_angular_vel = cursor.vec3()?;
+    let right_aim = cursor.pose()?;
+    let right_aim_linear_vel = cursor.vec3()?;
+    let right_aim_angular_vel = cursor.vec3()?;
     let left_skeleton = cursor.opt_skeleton()?;
     let right_skeleton = cursor.opt_skeleton()?;
     let gaze = cursor.pose()?;
@@ -570,6 +587,12 @@ pub fn decode_controllers(payload: &[u8]) -> io::Result<ControllersMsg> {
         right,
         right_linear_vel,
         right_angular_vel,
+        left_aim,
+        left_aim_linear_vel,
+        left_aim_angular_vel,
+        right_aim,
+        right_aim_linear_vel,
+        right_aim_angular_vel,
         left_skeleton,
         right_skeleton,
         gaze,
@@ -628,6 +651,15 @@ mod tests {
             right: PoseMsg::INVALID,
             right_linear_vel: [0.0; 3],
             right_angular_vel: [0.0; 3],
+            left_aim: PoseMsg {
+                pz: -0.05,
+                ..PoseMsg::IDENTITY
+            },
+            left_aim_linear_vel: [1.5, 2.5, 3.5],
+            left_aim_angular_vel: [0.1, 0.2, 0.3],
+            right_aim: PoseMsg::INVALID,
+            right_aim_linear_vel: [0.0; 3],
+            right_aim_angular_vel: [0.0; 3],
             left_skeleton: Some([PoseMsg::IDENTITY; 26]),
             right_skeleton: None,
             gaze: PoseMsg {

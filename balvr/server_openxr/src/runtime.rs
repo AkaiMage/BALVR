@@ -431,6 +431,12 @@ struct Runtime {
     right_pose: PoseMsg,
     right_linear_vel: [f32; 3],
     right_angular_vel: [f32; 3],
+    left_aim_pose: PoseMsg,
+    left_aim_linear_vel: [f32; 3],
+    left_aim_angular_vel: [f32; 3],
+    right_aim_pose: PoseMsg,
+    right_aim_linear_vel: [f32; 3],
+    right_aim_angular_vel: [f32; 3],
     left_skeleton: Option<[PoseMsg; 26]>,
     right_skeleton: Option<[PoseMsg; 26]>,
     /// The game enabled XR_KHR_D3D12_enable.
@@ -830,6 +836,12 @@ unsafe extern "system" fn xr_create_instance(
         right_pose: PoseMsg::INVALID,
         right_linear_vel: [0.0; 3],
         right_angular_vel: [0.0; 3],
+        left_aim_pose: PoseMsg::INVALID,
+        left_aim_linear_vel: [0.0; 3],
+        left_aim_angular_vel: [0.0; 3],
+        right_aim_pose: PoseMsg::INVALID,
+        right_aim_linear_vel: [0.0; 3],
+        right_aim_angular_vel: [0.0; 3],
         left_skeleton: None,
         right_skeleton: None,
         d3d12_extension,
@@ -1312,6 +1324,12 @@ impl Runtime {
         self.right_pose = msg.right;
         self.right_linear_vel = msg.right_linear_vel;
         self.right_angular_vel = msg.right_angular_vel;
+        self.left_aim_pose = msg.left_aim;
+        self.left_aim_linear_vel = msg.left_aim_linear_vel;
+        self.left_aim_angular_vel = msg.left_aim_angular_vel;
+        self.right_aim_pose = msg.right_aim;
+        self.right_aim_linear_vel = msg.right_aim_linear_vel;
+        self.right_aim_angular_vel = msg.right_aim_angular_vel;
         self.left_skeleton = msg.left_skeleton;
         self.right_skeleton = msg.right_skeleton;
         if msg.gaze.valid {
@@ -1516,7 +1534,26 @@ impl Runtime {
             return Some((self.gaze, Vec3::ZERO, Vec3::ZERO))
                 .filter(|(gaze, _, _)| gaze.valid && self.gaze_available());
         }
-        let (pose, lin, ang) = if path.contains("/right") {
+        let is_right = path.contains("/right");
+        if path.contains("aim") {
+            let (aim, aim_lin, aim_ang) = if is_right {
+                (
+                    self.right_aim_pose,
+                    Vec3::from_array(self.right_aim_linear_vel),
+                    Vec3::from_array(self.right_aim_angular_vel),
+                )
+            } else {
+                (
+                    self.left_aim_pose,
+                    Vec3::from_array(self.left_aim_linear_vel),
+                    Vec3::from_array(self.left_aim_angular_vel),
+                )
+            };
+            if aim.valid {
+                return Some((aim, aim_lin, aim_ang));
+            }
+        }
+        let (pose, lin, ang) = if is_right {
             (
                 self.right_pose,
                 Vec3::from_array(self.right_linear_vel),
@@ -1533,7 +1570,7 @@ impl Runtime {
             return None;
         }
         if path.contains("aim") {
-            Some((aim_pose(pose), lin, ang))
+            Some(fallback_aim_pose_and_vel(pose, lin, ang))
         } else {
             Some((pose, lin, ang))
         }
@@ -1785,12 +1822,17 @@ fn msg_from_glam(pose: balvr_common::Pose) -> PoseMsg {
     }
 }
 
-fn aim_pose(pose: PoseMsg) -> PoseMsg {
+/// Fallback `grip -> aim` transform used only when an older headset client does not stream the
+/// hardware OpenXR `/input/aim/pose`. Shifts forward toward the trigger/pointer tip and pitches
+/// gently downward, updating linear velocity with the rigid-body lever-arm term.
+fn fallback_aim_pose_and_vel(pose: PoseMsg, lin: Vec3, ang: Vec3) -> (PoseMsg, Vec3, Vec3) {
     let offset = balvr_common::Pose {
-        orientation: balvr_common::glam::Quat::from_rotation_x(-40.0_f32.to_radians()),
-        position: balvr_common::glam::Vec3::ZERO,
+        orientation: balvr_common::glam::Quat::from_rotation_x(-15.0_f32.to_radians()),
+        position: balvr_common::glam::Vec3::new(0.0, 0.0, -0.055),
     };
-    msg_from_glam(glam_pose(pose) * offset)
+    let grip = glam_pose(pose);
+    let aim_lin = lin + ang.cross(grip.orientation * offset.position);
+    (msg_from_glam(grip * offset), aim_lin, ang)
 }
 
 fn pose_from_msg(pose: PoseMsg) -> xr::Posef {
@@ -3797,5 +3839,16 @@ mod tests {
             profile_priority("/interaction_profiles/bytedance/pico4_controller")
                 > profile_priority("/interaction_profiles/khr/simple_controller")
         );
+    }
+
+    #[test]
+    fn fallback_aim_pose_applies_offset_and_lever_arm_velocity() {
+        let (aim, lin, ang) =
+            fallback_aim_pose_and_vel(PoseMsg::IDENTITY, Vec3::ZERO, Vec3::new(0.0, 10.0, 0.0));
+        assert!(aim.valid);
+        assert!((aim.pz - (-0.055)).abs() < 1e-5);
+        // (0, 10, 0) x (0, 0, -0.055) = (-0.55, 0, 0)
+        assert!(lin.abs_diff_eq(Vec3::new(-0.55, 0.0, 0.0), 1e-4));
+        assert_eq!(ang, Vec3::new(0.0, 10.0, 0.0));
     }
 }

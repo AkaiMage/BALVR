@@ -187,6 +187,8 @@ fn fake_snapshot() -> SessionSnapshot {
         views: [ViewParams::DUMMY; 2],
         left_hand: None,
         right_hand: None,
+        left_hand_aim: None,
+        right_hand_aim: None,
         left_hand_skeleton: Some(fake_hand_skeleton()),
         right_hand_skeleton: None,
         buttons: Vec::new(),

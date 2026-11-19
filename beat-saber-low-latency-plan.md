@@ -29,6 +29,20 @@ Goal: bring Beat Saber tracking accuracy, swing-reversal stability, visual laten
     - Wired damped controller prediction consistently into both Native OpenXR (`predict_controller_for_horizon`) and SteamVR (`predict_controller_for_steamvr`, matching SteamVR's linear extrapolation over `steamvr_pipeline_latency` to the same damped target pose) while leaving head prediction untouched.
   - **Follow-up note:** Revisit and tune the Item #2 defaults (`prediction_scale`, `max_prediction_ms`, `swing_reversal_damping`, and damping curve constants) after in-headset Beat Saber testing on Expert+ / Faster Song.
 
+## 2b. Hardware-accurate Native OpenXR controller `grip/pose` and `aim/pose`
+
+- [x] **Stream un-offset OpenXR `grip/pose` and real `aim/pose` for Native OpenXR and strip SteamVR's `-11 cm` offset leak**
+  - **Where:** `balvr/common/src/inputs.rs`, `balvr/common/src/openxr_session.rs`, `balvr/graphics/src/lib.rs`, `balvr/client_openxr/src/{interaction.rs, stream.rs}`, `balvr/server_core/src/tracking/mod.rs`, `balvr/server_openvr/src/openxr_session.rs`, `balvr/server_openxr/src/{protocol.rs, compositor.rs, runtime.rs}`
+  - **Problems:**
+    - `openxr_session.rs` applied SteamVR's default `left_controller_position_offset = [0, 0, -0.11]` (`-11 cm`) directly onto OpenXR `grip/pose`, pushing Beat Saber sabers and wrist pivot points 11 cm forward.
+    - `client_openxr` only streamed `grip` after applying SteamVR's `get_controller_offset` (`RotY(+6°)*RotX(-6°)` + `(-1, -3.5, 0) cm` on Pico 4; `RotX(-15°)` on Quest), never streaming raw OpenXR `grip/pose` or `aim/pose`.
+    - `server_openxr/src/runtime.rs` synthesized `aim/pose` with a hardcoded `-40°` X-rotation and zero position offset, pitching Beat Saber's `aim/pose` ~27° too low.
+  - **Fix:**
+    - Emit raw OpenXR `/input/grip/pose` (`HAND_*_OPENXR_GRIP_ID`) and real hardware `/input/aim/pose` (`HAND_*_OPENXR_AIM_ID`, with rigid-body lever-arm velocity from `raw_grip`) alongside `HAND_*_ID` (leaving SteamVR untouched).
+    - Recenter and apply velocity cutoffs to all 4 new IDs in `TrackingManager`.
+    - Strip SteamVR's `[0, 0, -0.11]` baseline in `openxr_session.rs` so Native OpenXR has zero default offset while still honoring explicit user offset deltas.
+    - Forward hardware `aim` poses/velocities over `SessionSnapshot` + `ControllersMsg` (protocol v7) into `runtime.rs`, with a cleaner `-15°` / `-5.5 cm` fallback for older headset APKs.
+
 ## 3. Cut client video queue, wakeup & decode latency
 
 - [ ] **Add strict zero-buffer "drain-to-latest" decoder mode and event-driven per-eye wakeup**

@@ -42,6 +42,8 @@ pub struct SessionSnapshot {
     pub views: [ViewParams; 2],
     pub left_hand: Option<DeviceMotion>,
     pub right_hand: Option<DeviceMotion>,
+    pub left_hand_aim: Option<DeviceMotion>,
+    pub right_hand_aim: Option<DeviceMotion>,
     pub left_hand_skeleton: Option<[Pose; 26]>,
     pub right_hand_skeleton: Option<[Pose; 26]>,
     pub buttons: Vec<(u64, f32)>,
@@ -208,6 +210,8 @@ pub fn encode_snapshot(snapshot: &SessionSnapshot) -> Vec<u8> {
     }
     push_opt_motion(&mut out, snapshot.left_hand);
     push_opt_motion(&mut out, snapshot.right_hand);
+    push_opt_motion(&mut out, snapshot.left_hand_aim);
+    push_opt_motion(&mut out, snapshot.right_hand_aim);
     push_opt_skeleton(&mut out, snapshot.left_hand_skeleton.as_ref());
     push_opt_skeleton(&mut out, snapshot.right_hand_skeleton.as_ref());
     push_u32(&mut out, snapshot.buttons.len() as u32);
@@ -288,6 +292,8 @@ pub fn decode_snapshot(bytes: &[u8]) -> io::Result<SessionSnapshot> {
     }
     let left_hand = take_opt_motion(&mut cursor)?;
     let right_hand = take_opt_motion(&mut cursor)?;
+    let left_hand_aim = take_opt_motion(&mut cursor)?;
+    let right_hand_aim = take_opt_motion(&mut cursor)?;
     let left_hand_skeleton = take_opt_skeleton(&mut cursor)?;
     let right_hand_skeleton = take_opt_skeleton(&mut cursor)?;
     let button_count = take_u32(&mut cursor)? as usize;
@@ -319,6 +325,8 @@ pub fn decode_snapshot(bytes: &[u8]) -> io::Result<SessionSnapshot> {
         views,
         left_hand,
         right_hand,
+        left_hand_aim,
+        right_hand_aim,
         left_hand_skeleton,
         right_hand_skeleton,
         buttons,
@@ -767,6 +775,15 @@ mod tests {
             views: [ViewParams::DUMMY; 2],
             left_hand: Some(DeviceMotion::IDENTITY),
             right_hand: None,
+            left_hand_aim: Some(DeviceMotion {
+                pose: Pose {
+                    orientation: crate::glam::Quat::from_rotation_x(-0.2),
+                    position: crate::glam::Vec3::new(0.0, 0.01, -0.05),
+                },
+                linear_velocity: crate::glam::Vec3::new(0.1, 0.2, 0.3),
+                angular_velocity: crate::glam::Vec3::new(0.4, 0.5, 0.6),
+            }),
+            right_hand_aim: None,
             left_hand_skeleton: Some([Pose::IDENTITY; 26]),
             right_hand_skeleton: None,
             buttons: vec![(7, 0.5)],

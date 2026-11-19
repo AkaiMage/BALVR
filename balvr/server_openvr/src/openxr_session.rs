@@ -9,7 +9,8 @@ use crate::{
     SERVER_CORE_CONTEXT, tracking,
 };
 use balvr_common::{
-    DeviceMotion, HAND_LEFT_ID, HAND_RIGHT_ID, HEAD_ID, Pose,
+    DeviceMotion, HAND_LEFT_ID, HAND_LEFT_OPENXR_AIM_ID, HAND_LEFT_OPENXR_GRIP_ID, HAND_RIGHT_ID,
+    HAND_RIGHT_OPENXR_AIM_ID, HAND_RIGHT_OPENXR_GRIP_ID, HEAD_ID, Pose,
     glam::{EulerRot, Quat, Vec3},
     openxr_session::{self, SessionSnapshot},
     parking_lot::Mutex,
@@ -171,6 +172,8 @@ fn snapshot() -> SessionSnapshot {
     let mut head_angular_velocity = [0.0f32; 3];
     let mut left_hand = None;
     let mut right_hand = None;
+    let mut left_hand_aim = None;
+    let mut right_hand_aim = None;
     let mut left_hand_skeleton = None;
     let mut right_hand_skeleton = None;
     let mut eye_gaze = None;
@@ -213,34 +216,30 @@ fn snapshot() -> SessionSnapshot {
                     }),
                 )
             });
-        if let Some(motion) = context.get_device_motion(*HAND_LEFT_ID, stamp) {
-            let accel = context.get_device_acceleration(*HAND_LEFT_ID, stamp);
+        let predict_hand = |preferred_id: u64, fallback_id: Option<u64>, is_right: bool| {
+            let (device_id, motion) = context
+                .get_device_motion(preferred_id, stamp)
+                .map(|m| (preferred_id, m))
+                .or_else(|| {
+                    fallback_id.and_then(|id| context.get_device_motion(id, stamp).map(|m| (id, m)))
+                })?;
+            let accel = context.get_device_acceleration(device_id, stamp);
             let predicted = tracking::predict_controller_for_horizon(
                 motion,
                 accel,
                 latency,
                 controller_prediction,
             );
-            left_hand = Some(apply_openxr_controller_offset(
+            Some(apply_openxr_controller_offset(
                 controller_offsets,
-                false,
+                is_right,
                 predicted,
-            ));
-        }
-        if let Some(motion) = context.get_device_motion(*HAND_RIGHT_ID, stamp) {
-            let accel = context.get_device_acceleration(*HAND_RIGHT_ID, stamp);
-            let predicted = tracking::predict_controller_for_horizon(
-                motion,
-                accel,
-                latency,
-                controller_prediction,
-            );
-            right_hand = Some(apply_openxr_controller_offset(
-                controller_offsets,
-                true,
-                predicted,
-            ));
-        }
+            ))
+        };
+        left_hand = predict_hand(*HAND_LEFT_OPENXR_GRIP_ID, Some(*HAND_LEFT_ID), false);
+        right_hand = predict_hand(*HAND_RIGHT_OPENXR_GRIP_ID, Some(*HAND_RIGHT_ID), true);
+        left_hand_aim = predict_hand(*HAND_LEFT_OPENXR_AIM_ID, None, false);
+        right_hand_aim = predict_hand(*HAND_RIGHT_OPENXR_AIM_ID, None, true);
         left_hand_skeleton = context.get_hand_skeleton(HandType::Left, stamp);
         right_hand_skeleton = context.get_hand_skeleton(HandType::Right, stamp);
         // The gaze is taken with the head as it was sampled, not as predicted: the eyes hold on
@@ -306,6 +305,8 @@ fn snapshot() -> SessionSnapshot {
         views,
         left_hand,
         right_hand,
+        left_hand_aim,
+        right_hand_aim,
         left_hand_skeleton,
         right_hand_skeleton,
         buttons,
@@ -341,8 +342,15 @@ fn snapshot() -> SessionSnapshot {
     }
 }
 
-/// Applies user-configured controller position/rotation offsets while keeping velocities in
-/// world (STAGE) coordinates as required by OpenXR `XrSpaceVelocity`.
+/// SteamVR's OpenVR `oculus_touch` driver expects the raw controller origin 11 cm forward of
+/// OpenXR's palm grip center, so `left_controller_position_offset` defaults to `[0, 0, -0.11]`.
+/// Native OpenXR games already consume standard OpenXR grip/aim poses, so we strip this SteamVR
+/// baseline and apply only the user's explicit delta from it.
+const STEAMVR_DEFAULT_CONTROLLER_POS_OFFSET: [f32; 3] = [0.0, 0.0, -0.11];
+
+/// Applies user-configured controller position/rotation offsets (relative to SteamVR's default
+/// `[0, 0, -0.11]` baseline) while keeping velocities in world (STAGE) coordinates as required by
+/// OpenXR `XrSpaceVelocity`.
 fn apply_openxr_controller_offset(
     offsets: Option<([f32; 3], [f32; 3])>,
     is_right: bool,
@@ -351,7 +359,12 @@ fn apply_openxr_controller_offset(
     let Some((t, r)) = offsets else {
         return motion;
     };
-    if t == [0.0; 3] && r == [0.0; 3] {
+    let t = [
+        t[0] - STEAMVR_DEFAULT_CONTROLLER_POS_OFFSET[0],
+        t[1] - STEAMVR_DEFAULT_CONTROLLER_POS_OFFSET[1],
+        t[2] - STEAMVR_DEFAULT_CONTROLLER_POS_OFFSET[2],
+    ];
+    if t.iter().all(|v| v.abs() < 1e-6) && r.iter().all(|v| v.abs() < 1e-6) {
         return motion;
     }
     let deg_to_rad = std::f32::consts::PI / 180.0;
@@ -618,4 +631,57 @@ fn accept(first: bool) -> io::Result<File> {
         return Err(io::Error::other(error.to_string()));
     }
     Ok(unsafe { File::from_raw_handle(handle.0 as *mut _) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn openxr_controller_offset_strips_steamvr_default_and_preserves_user_delta() {
+        let motion = DeviceMotion {
+            pose: Pose {
+                orientation: Quat::IDENTITY,
+                position: Vec3::new(0.2, 1.0, -0.4),
+            },
+            linear_velocity: Vec3::new(0.5, 0.0, 0.0),
+            angular_velocity: Vec3::new(0.0, 10.0, 0.0),
+        };
+
+        // Default SteamVR workaround `[0, 0, -0.11]` must be a no-op in Native OpenXR.
+        let untouched = apply_openxr_controller_offset(
+            Some((STEAMVR_DEFAULT_CONTROLLER_POS_OFFSET, [0.0; 3])),
+            false,
+            motion,
+        );
+        assert!(
+            untouched
+                .pose
+                .position
+                .abs_diff_eq(motion.pose.position, 1e-6)
+        );
+        assert!(
+            untouched
+                .linear_velocity
+                .abs_diff_eq(motion.linear_velocity, 1e-6)
+        );
+
+        // User delta of +0.02 m X, +0.03 m Z relative to SteamVR default applies cleanly (and
+        // mirrors X for right hand) with lever-arm velocity.
+        let left =
+            apply_openxr_controller_offset(Some(([0.02, 0.0, -0.08], [0.0; 3])), false, motion);
+        assert!(
+            left.pose
+                .position
+                .abs_diff_eq(Vec3::new(0.22, 1.0, -0.37), 1e-5)
+        );
+        let right =
+            apply_openxr_controller_offset(Some(([0.02, 0.0, -0.08], [0.0; 3])), true, motion);
+        assert!(
+            right
+                .pose
+                .position
+                .abs_diff_eq(Vec3::new(0.18, 1.0, -0.37), 1e-5)
+        );
+    }
 }
