@@ -6,8 +6,9 @@ use balvr_common::openxr_session;
 use std::io::{self, Read, Write};
 
 pub const PIPE_NAME: &str = r"\\.\pipe\balvr-openxr";
-/// 7: separate hardware aim poses and velocities on `CONTROLLERS_RESULT`.
-pub const PROTOCOL_VERSION: u32 = 7;
+/// 8: `snapshot_age_ns` and `latency_ns` on `CONTROLLERS_RESULT` for exact `xrLocateSpace`
+/// `time`-based action extrapolation.
+pub const PROTOCOL_VERSION: u32 = 8;
 
 pub const HELLO: u32 = 1;
 pub const HELLO_ACK: u32 = 2;
@@ -159,6 +160,10 @@ pub struct ControllersMsg {
     /// are closed or untracked.
     pub gaze: PoseMsg,
     pub buttons: Vec<(u64, f32)>,
+    /// Elapsed nanoseconds since the compositor fetched the snapshot that produced these poses.
+    pub snapshot_age_ns: u64,
+    /// Motion-to-photon latency (nanoseconds) used as the prediction target of these poses.
+    pub latency_ns: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -552,6 +557,8 @@ pub fn encode_controllers(msg: &ControllersMsg) -> Vec<u8> {
         push_u64(&mut out, *id);
         push_f32(&mut out, *value);
     }
+    push_u64(&mut out, msg.snapshot_age_ns);
+    push_u64(&mut out, msg.latency_ns);
     out
 }
 
@@ -580,6 +587,8 @@ pub fn decode_controllers(payload: &[u8]) -> io::Result<ControllersMsg> {
     for _ in 0..count {
         buttons.push((cursor.u64()?, cursor.f32()?));
     }
+    let snapshot_age_ns = cursor.u64()?;
+    let latency_ns = cursor.u64()?;
     Ok(ControllersMsg {
         left,
         left_linear_vel,
@@ -597,6 +606,8 @@ pub fn decode_controllers(payload: &[u8]) -> io::Result<ControllersMsg> {
         right_skeleton,
         gaze,
         buttons,
+        snapshot_age_ns,
+        latency_ns,
     })
 }
 
@@ -668,6 +679,8 @@ mod tests {
                 ..PoseMsg::IDENTITY
             },
             buttons: vec![(3, 1.0)],
+            snapshot_age_ns: 250_000,
+            latency_ns: 38_000_000,
         };
         let decoded = decode_controllers(&encode_controllers(&msg)).unwrap();
         assert!(!decoded.right.valid);
@@ -677,6 +690,8 @@ mod tests {
         assert!(!decoded.gaze.valid);
         assert_eq!(decoded.gaze.pz, -0.5);
         assert_eq!(decoded.buttons, msg.buttons);
+        assert_eq!(decoded.snapshot_age_ns, 250_000);
+        assert_eq!(decoded.latency_ns, 38_000_000);
     }
 
     #[test]

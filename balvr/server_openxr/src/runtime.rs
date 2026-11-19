@@ -437,6 +437,8 @@ struct Runtime {
     right_aim_pose: PoseMsg,
     right_aim_linear_vel: [f32; 3],
     right_aim_angular_vel: [f32; 3],
+    /// OpenXR runtime time (nanoseconds) that the latest controller poses are already predicted to.
+    controllers_target_time: i64,
     left_skeleton: Option<[PoseMsg; 26]>,
     right_skeleton: Option<[PoseMsg; 26]>,
     /// The game enabled XR_KHR_D3D12_enable.
@@ -842,6 +844,7 @@ unsafe extern "system" fn xr_create_instance(
         right_aim_pose: PoseMsg::INVALID,
         right_aim_linear_vel: [0.0; 3],
         right_aim_angular_vel: [0.0; 3],
+        controllers_target_time: 0,
         left_skeleton: None,
         right_skeleton: None,
         d3d12_extension,
@@ -1318,6 +1321,7 @@ impl Runtime {
     }
 
     fn apply_controllers(&mut self, msg: crate::protocol::ControllersMsg) {
+        let now = self.qpc_to_time(qpc_now());
         self.left_pose = msg.left;
         self.left_linear_vel = msg.left_linear_vel;
         self.left_angular_vel = msg.left_angular_vel;
@@ -1330,10 +1334,17 @@ impl Runtime {
         self.right_aim_pose = msg.right_aim;
         self.right_aim_linear_vel = msg.right_aim_linear_vel;
         self.right_aim_angular_vel = msg.right_aim_angular_vel;
+        let age_ns = i64::try_from(msg.snapshot_age_ns)
+            .unwrap_or(0)
+            .clamp(0, 100_000_000);
+        let latency_ns = i64::try_from(msg.latency_ns)
+            .unwrap_or(0)
+            .clamp(0, 250_000_000);
+        self.controllers_target_time = now.saturating_sub(age_ns).saturating_add(latency_ns);
         self.left_skeleton = msg.left_skeleton;
         self.right_skeleton = msg.right_skeleton;
         if msg.gaze.valid {
-            self.gaze_time = self.qpc_to_time(qpc_now());
+            self.gaze_time = now;
         }
         self.gaze = msg.gaze;
         self.buttons = msg.buttons.into_iter().collect();
@@ -1627,7 +1638,16 @@ impl Runtime {
                 let Some((pose_msg, lin, ang)) = self.action_pose_and_vel(action, subaction) else {
                     return Ok(None);
                 };
-                let base = glam_pose(pose_msg);
+                let mut base = glam_pose(pose_msg);
+                if !is_gaze {
+                    base = extrapolate_action_pose(
+                        base,
+                        lin,
+                        ang,
+                        self.controllers_target_time,
+                        time.as_nanos(),
+                    );
+                }
                 let pose = base * rec.offset;
                 let offset_lin = lin + ang.cross(base.orientation * rec.offset.position);
                 let gaze_time = is_gaze.then_some(self.gaze_time);
@@ -1819,6 +1839,32 @@ fn msg_from_glam(pose: balvr_common::Pose) -> PoseMsg {
         qy: pose.orientation.y,
         qz: pose.orientation.z,
         qw: pose.orientation.w,
+    }
+}
+
+/// Shifts a controller pose from `target_time_ns` (the OpenXR time it was predicted to) to the
+/// exact `query_time_ns` requested by `xrLocateSpace`. Out-of-window or unset timestamps return
+/// `pose` unchanged, and deltas are clamped to +/-50 ms so bad timestamps cannot launch a hand.
+fn extrapolate_action_pose(
+    pose: balvr_common::Pose,
+    lin: Vec3,
+    ang: Vec3,
+    target_time_ns: i64,
+    query_time_ns: i64,
+) -> balvr_common::Pose {
+    const MAX_WINDOW_NS: i64 = 250_000_000;
+    const MAX_DELTA_S: f32 = 0.050;
+    if target_time_ns <= 0 || query_time_ns <= 0 {
+        return pose;
+    }
+    let delta_ns = query_time_ns.saturating_sub(target_time_ns);
+    if delta_ns == 0 || delta_ns.abs() > MAX_WINDOW_NS {
+        return pose;
+    }
+    let dt_s = (delta_ns as f32 * 1e-9).clamp(-MAX_DELTA_S, MAX_DELTA_S);
+    balvr_common::Pose {
+        orientation: (Quat::from_scaled_axis(ang * dt_s) * pose.orientation).normalize(),
+        position: pose.position + lin * dt_s,
     }
 }
 
@@ -3850,5 +3896,47 @@ mod tests {
         // (0, 10, 0) x (0, 0, -0.055) = (-0.55, 0, 0)
         assert!(lin.abs_diff_eq(Vec3::new(-0.55, 0.0, 0.0), 1e-4));
         assert_eq!(ang, Vec3::new(0.0, 10.0, 0.0));
+    }
+
+    #[test]
+    fn extrapolate_action_pose_shifts_to_requested_time_and_guards_outliers() {
+        let base = balvr_common::Pose {
+            orientation: Quat::IDENTITY,
+            position: Vec3::new(0.0, 1.0, 0.0),
+        };
+        let lin = Vec3::new(2.0, 0.0, 0.0);
+        let ang = Vec3::new(0.0, 10.0, 0.0);
+        let target = 1_000_000_000i64;
+
+        // Exact match: unchanged.
+        let same = extrapolate_action_pose(base, lin, ang, target, target);
+        assert!(same.position.abs_diff_eq(base.position, 1e-6));
+
+        // +10 ms forward: +0.02 m X, +0.1 rad Y.
+        let forward = extrapolate_action_pose(base, lin, ang, target, target + 10_000_000);
+        assert!(
+            forward
+                .position
+                .abs_diff_eq(Vec3::new(0.02, 1.0, 0.0), 1e-5)
+        );
+        let (axis, angle) = forward.orientation.to_axis_angle();
+        assert!(axis.abs_diff_eq(Vec3::Y, 1e-4));
+        assert!((angle - 0.1).abs() < 1e-4);
+
+        // -5 ms backward: -0.01 m X.
+        let back = extrapolate_action_pose(base, lin, ang, target, target - 5_000_000);
+        assert!(back.position.abs_diff_eq(Vec3::new(-0.01, 1.0, 0.0), 1e-5));
+
+        // +100 ms gets clamped to +50 ms (+0.10 m X).
+        let clamped = extrapolate_action_pose(base, lin, ang, target, target + 100_000_000);
+        assert!(
+            clamped
+                .position
+                .abs_diff_eq(Vec3::new(0.10, 1.0, 0.0), 1e-5)
+        );
+
+        // Out-of-window synthetic timestamp (e.g., 1 ns) returns base unchanged.
+        let outlier = extrapolate_action_pose(base, lin, ang, target, 1);
+        assert!(outlier.position.abs_diff_eq(base.position, 1e-6));
     }
 }

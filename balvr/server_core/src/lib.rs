@@ -677,6 +677,13 @@ impl ServerCoreContext {
             .get_device_motion(device_id, sample_timestamp)
     }
 
+    pub fn get_latest_device_motion(&self, device_id: u64) -> Option<(Duration, DeviceMotion)> {
+        self.connection_context
+            .tracking_manager
+            .read()
+            .get_latest_device_motion(device_id)
+    }
+
     pub fn get_device_acceleration(
         &self,
         device_id: u64,

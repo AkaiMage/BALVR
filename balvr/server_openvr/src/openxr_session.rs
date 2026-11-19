@@ -217,17 +217,25 @@ fn snapshot() -> SessionSnapshot {
                 )
             });
         let predict_hand = |preferred_id: u64, fallback_id: Option<u64>, is_right: bool| {
-            let (device_id, motion) = context
-                .get_device_motion(preferred_id, stamp)
-                .map(|m| (preferred_id, m))
+            // Pull the freshest 270 Hz controller sample directly from TrackingManager rather
+            // than pinning to HEAD_POSE_QUEUE's older `stamp`, shortening the needed prediction
+            // horizon whenever a newer controller packet has already arrived.
+            let (device_id, ctrl_stamp, motion) = context
+                .get_latest_device_motion(preferred_id)
+                .map(|(ts, m)| (preferred_id, ts, m))
                 .or_else(|| {
-                    fallback_id.and_then(|id| context.get_device_motion(id, stamp).map(|m| (id, m)))
+                    fallback_id.and_then(|id| {
+                        context
+                            .get_latest_device_motion(id)
+                            .map(|(ts, m)| (id, ts, m))
+                    })
                 })?;
-            let accel = context.get_device_acceleration(device_id, stamp);
+            let accel = context.get_device_acceleration(device_id, ctrl_stamp);
+            let effective_mtp = effective_controller_horizon(stamp, ctrl_stamp, latency);
             let predicted = tracking::predict_controller_for_horizon(
                 motion,
                 accel,
-                latency,
+                effective_mtp,
                 controller_prediction,
             );
             Some(apply_openxr_controller_offset(
@@ -339,6 +347,23 @@ fn snapshot() -> SessionSnapshot {
         color_correction,
         game_eye_gaze,
         settings_hash,
+    }
+}
+
+/// Computes the remaining prediction horizon for a controller sampled at `ctrl_stamp` to hit the
+/// frame's target display time (`head_stamp + latency`). A fresher 270 Hz controller sample needs
+/// less forward extrapolation than `latency`.
+fn effective_controller_horizon(
+    head_stamp: Duration,
+    ctrl_stamp: Duration,
+    latency: Duration,
+) -> Duration {
+    if head_stamp > Duration::ZERO {
+        head_stamp
+            .saturating_add(latency)
+            .saturating_sub(ctrl_stamp)
+    } else {
+        latency
     }
 }
 
@@ -682,6 +707,34 @@ mod tests {
                 .pose
                 .position
                 .abs_diff_eq(Vec3::new(0.18, 1.0, -0.37), 1e-5)
+        );
+    }
+
+    #[test]
+    fn effective_controller_horizon_shortens_for_fresher_270hz_samples() {
+        let latency = Duration::from_millis(40);
+        // Same timestamp: full latency.
+        assert_eq!(
+            effective_controller_horizon(
+                Duration::from_millis(1000),
+                Duration::from_millis(1000),
+                latency,
+            ),
+            Duration::from_millis(40)
+        );
+        // Controller sample 3 ms newer than head stamp: 3 ms less prediction needed.
+        assert_eq!(
+            effective_controller_horizon(
+                Duration::from_millis(1000),
+                Duration::from_millis(1003),
+                latency,
+            ),
+            Duration::from_millis(37)
+        );
+        // Missing head stamp falls back cleanly to latency.
+        assert_eq!(
+            effective_controller_horizon(Duration::ZERO, Duration::from_millis(1003), latency),
+            Duration::from_millis(40)
         );
     }
 }

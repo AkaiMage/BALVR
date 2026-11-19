@@ -248,6 +248,13 @@ impl TrackingManager {
             })
     }
 
+    /// Returns the newest `(timestamp, DeviceMotion)` sample recorded for `device_id`.
+    pub fn get_latest_device_motion(&self, device_id: u64) -> Option<(Duration, DeviceMotion)> {
+        self.device_motions_history
+            .get(&device_id)
+            .and_then(|motions| motions.front().copied())
+    }
+
     /// Estimates instantaneous `(linear_accel, angular_accel)` in STAGE space at `sample_timestamp`
     /// by differentiating against a recent sample in `device_motions_history` (~6-30 ms earlier).
     /// Returns `(ZERO, ZERO)` when history is insufficient.
@@ -702,5 +709,9 @@ mod tests {
             mgr.get_device_acceleration(device_id, Duration::from_millis(116));
         assert!((lin_clamped.length() - 200.0).abs() < 1e-3);
         assert!((ang_clamped.length() - 3000.0).abs() < 1e-2);
+
+        let (latest_ts, latest_motion) = mgr.get_latest_device_motion(device_id).unwrap();
+        assert_eq!(latest_ts, Duration::from_millis(116));
+        assert_eq!(latest_motion.linear_velocity.x, 100.0);
     }
 }

@@ -60,12 +60,13 @@ Goal: bring Beat Saber tracking accuracy, swing-reversal stability, visual laten
 
 ## 4. OpenXR latest-sample controller freshness & exact `time` prediction
 
-- [ ] **Use newest 270 Hz controller sample and predict to exact requested `xrLocateSpace` time**
-  - **Where:** `balvr/server_openvr/src/openxr_session.rs`, `balvr/server_openxr/src/compositor.rs`, `balvr/server_openxr/src/runtime.rs`
-  - **Problem:** `openxr_session::snapshot()` looks up controller motion at `HEAD_POSE_QUEUE`'s `stamp` instead of the latest 270 Hz controller sample, and `runtime.rs` ignores the `time` parameter in `xrLocateSpace` for action spaces.
-  - **Plan:**
-    - Read the newest available controller motion sample (with its exact timestamp) in `openxr_session::snapshot()`.
-    - Pass controller timestamp alongside pose/velocity so `runtime.rs` predicts to the exact `time` requested by Beat Saber in `xrLocateSpace`.
+- [x] **Use newest 270 Hz controller sample and predict to exact requested `xrLocateSpace` time**
+  - **Where:** `balvr/server_core/src/{tracking/mod.rs, lib.rs}`, `balvr/server_openvr/src/openxr_session.rs`, `balvr/server_openxr/src/{protocol.rs, compositor.rs, runtime.rs}`
+  - **Problem:** `openxr_session::snapshot()` looked up controller motion at `HEAD_POSE_QUEUE`'s `stamp` instead of the latest 270 Hz controller sample, and `runtime.rs` ignored the `time` parameter in `xrLocateSpace` for action spaces.
+  - **Fix:**
+    - Added `get_latest_device_motion` in `TrackingManager` / `ServerCoreContext` so `openxr_session::snapshot()` always pulls the newest 270 Hz controller sample (`ctrl_stamp`), looks up acceleration at `ctrl_stamp`, and shortens the needed prediction horizon (`effective_controller_horizon`) whenever `ctrl_stamp` is fresher than `HEAD_POSE_QUEUE`'s `stamp`.
+    - Added `snapshot_age_ns` and `latency_ns` to `ControllersMsg` (protocol v8) so `runtime.rs` tracks the exact OpenXR `controllers_target_time` each controller pose was predicted to.
+    - Added `extrapolate_action_pose` in `SpaceKind::Action` (non-gaze) so `xrLocateSpace` shifts controller poses along their damped velocities to the exact `time` requested by the game (clamped to `±50 ms`, with safe pass-through on out-of-window timestamps).
 
 ## 5. Audio latency & Beat Saber settings tuning
 

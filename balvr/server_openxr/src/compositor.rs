@@ -938,6 +938,12 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
                 let (left_aim, left_aim_linear_vel, left_aim_angular_vel) = unpack(hands.left_aim);
                 let (right_aim, right_aim_linear_vel, right_aim_angular_vel) =
                     unpack(hands.right_aim);
+                let (snapshot_age_ns, latency_ns) = state.lock().map_or((0, 0), |shared| {
+                    let age = shared
+                        .snapshot_at
+                        .map_or(0, |at| u64::try_from(at.elapsed().as_nanos()).unwrap_or(0));
+                    (age, shared.photon_ns)
+                });
                 let msg = protocol::ControllersMsg {
                     left,
                     left_linear_vel,
@@ -959,6 +965,8 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
                         .iter()
                         .map(|(id, value)| (*id, *value))
                         .collect(),
+                    snapshot_age_ns,
+                    latency_ns,
                 };
                 drop(hands);
                 protocol::write_packet(
