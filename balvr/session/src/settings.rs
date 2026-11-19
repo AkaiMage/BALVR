@@ -3640,7 +3640,7 @@ fn foveal_chroma_inset_default() -> FovealChromaInsetConfigDefault {
     FovealChromaInsetConfigDefault {
         gui_collapsed: false,
         size: 224,
-        bitrate_mbps: 600,
+        bitrate_mbps: 200,
         follow_adaptive_bitrate: true,
         edge_fade: 0.5,
     }
