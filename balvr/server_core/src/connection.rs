@@ -585,6 +585,12 @@ pub fn compute_frame_pipeline_hash(
     enable_hdr.hash(&mut h);
     use_10bit.hash(&mut h);
     enable_color_correction.hash(&mut h);
+    settings
+        .video
+        .grain_filter
+        .as_option()
+        .map(|filter| filter.threshold.to_bits())
+        .hash(&mut h);
     hash_foveation(&foveation, &mut h);
     h.finish()
 }
@@ -1808,7 +1814,11 @@ fn connection_pipeline(
                     0.0
                 },
                 settings.video.bitrate.history_size,
-                config.decoder_limits.map(|limits| limits.max_bitrate_bps),
+                // The picture bitrate is split between the eyes' pictures, and each eye has its
+                // own decoder with its own limit.
+                config.decoder_limits.map(|limits| {
+                    limits.max_bitrate_bps * if config.per_eye_streams { 2 } else { 1 }
+                }),
                 config
                     .foveal_inset_size
                     .and(settings.video.foveal_chroma_inset.as_option())
@@ -2950,6 +2960,7 @@ fn negotiate_vr(
         crate::DecoderLimits::pico_4_enterprise(codec)
     };
     info!("Client decoder limits for {codec:?}: {decoder_limits:?}");
+    let per_eye_streams = initial_settings.video.preferred_codec != CodecType::Pyrowave;
 
     let stream_config_packet = StreamConfigPacket::new(
         session_manager.session(),
@@ -2961,7 +2972,7 @@ fn negotiate_vr(
             encoding_gamma,
             enable_hdr,
             wired,
-            per_eye_streams: initial_settings.video.preferred_codec != CodecType::Pyrowave,
+            per_eye_streams,
             foveal_inset_size,
         }),
     )
@@ -3021,6 +3032,7 @@ fn negotiate_vr(
             encoding_gamma,
             enable_hdr,
             foveal_inset_size,
+            per_eye_streams,
             decoder_limits,
         },
         settings: initial_settings,

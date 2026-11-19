@@ -1429,6 +1429,12 @@ For eye-tracked foveation, enable Headset > Face tracking > Sink > Eye-tracked f
     #[schema(flag = "stream-restart")]
     pub color_correction: Switch<ColorCorrectionConfig>,
 
+    #[schema(strings(
+        help = "Removes a game's dither and film grain before the frame is encoded. Grain changes on every frame, and the encoder spends its bitrate on it: in grainy dark scenes, such as Beat Saber's, the picture then comes out soft. Each pixel is averaged with its neighbors that differ from it by no more than the threshold, and only where the area looks like grain, whose brightness steps are independent from pixel to pixel; faint real texture is smooth over a pixel or more and is left alone. Edges and anything with more contrast than the threshold are never averaged. Runs before color correction, whose sharpening would amplify the grain."
+    ))]
+    #[schema(flag = "stream-restart")]
+    pub grain_filter: Switch<GrainFilterConfig>,
+
     #[schema(
         strings(
             display_name = "Maximum buffering",
@@ -1520,6 +1526,17 @@ For eye-tracked foveation, enable Headset > Face tracking > Sink > Eye-tracked f
         help = "Used instead of the settings of the same name while the headset streams over Wi-Fi, including the Wi-Fi fallback after the cable is unplugged."
     ))]
     pub wireless: VideoLinkConfig,
+}
+
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
+#[schema(collapsible)]
+pub struct GrainFilterConfig {
+    #[schema(strings(
+        help = "Largest difference between a pixel and a neighbor that is averaged into it, in 8-bit levels of linear light, per channel. Beat Saber's grain is about one level."
+    ))]
+    #[schema(gui(slider(min = 0.5, max = 4.0, step = 0.25)))]
+    #[schema(flag = "stream-restart")]
+    pub threshold: f32,
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq)]
@@ -2867,6 +2884,13 @@ pub fn session_settings_default() -> SettingsDefault {
             },
             force_software_decoder: false,
             color_correction: color_correction_default(),
+            grain_filter: SwitchDefault {
+                enabled: true,
+                content: GrainFilterConfigDefault {
+                    gui_collapsed: true,
+                    threshold: 1.5,
+                },
+            },
         },
         audio: audio_config_default(),
         headset: HeadsetConfigDefault {

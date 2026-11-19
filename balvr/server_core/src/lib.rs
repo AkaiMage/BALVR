@@ -127,6 +127,8 @@ pub struct ServerNegotiatedStreamingConfig {
     pub encoding_gamma: f32,
     pub enable_hdr: bool,
     pub foveal_inset_size: Option<u32>,
+    /// Each eye is its own encoded picture with its own decoder on the client.
+    pub per_eye_streams: bool,
     /// The client's decoder limits for `codec`. None when not known or not applicable.
     pub decoder_limits: Option<DecoderLimits>,
 }

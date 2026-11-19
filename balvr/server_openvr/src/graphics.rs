@@ -5,6 +5,9 @@ static COMPRESS_AXIS_ALIGNED_CSO: &[u8] =
     include_bytes!("../cpp/platform/win32/CompressAxisAlignedPixelShader.cso");
 static COLOR_CORRECTION_CSO: &[u8] =
     include_bytes!("../cpp/platform/win32/ColorCorrectionPixelShader.cso");
+static GRAIN_FILTER_CSO: &[u8] = include_bytes!("../cpp/platform/win32/GrainFilterPixelShader.cso");
+static GRAIN_LUMA_CSO: &[u8] = include_bytes!("../cpp/platform/win32/GrainLumaPixelShader.cso");
+static GRAIN_MASK_CSO: &[u8] = include_bytes!("../cpp/platform/win32/GrainMaskPixelShader.cso");
 static RGBTOYUV420_CSO: &[u8] = include_bytes!("../cpp/platform/win32/rgbtoyuv420.cso");
 static RGB_TO_NV12_CSO: &[u8] = include_bytes!("../cpp/platform/win32/RgbToNv12PixelShader.cso");
 
@@ -26,6 +29,12 @@ pub fn initialize_shaders() {
         crate::COMPRESS_AXIS_ALIGNED_CSO_LEN = COMPRESS_AXIS_ALIGNED_CSO.len() as _;
         crate::COLOR_CORRECTION_CSO_PTR = COLOR_CORRECTION_CSO.as_ptr();
         crate::COLOR_CORRECTION_CSO_LEN = COLOR_CORRECTION_CSO.len() as _;
+        crate::GRAIN_FILTER_CSO_PTR = GRAIN_FILTER_CSO.as_ptr();
+        crate::GRAIN_FILTER_CSO_LEN = GRAIN_FILTER_CSO.len() as _;
+        crate::GRAIN_LUMA_CSO_PTR = GRAIN_LUMA_CSO.as_ptr();
+        crate::GRAIN_LUMA_CSO_LEN = GRAIN_LUMA_CSO.len() as _;
+        crate::GRAIN_MASK_CSO_PTR = GRAIN_MASK_CSO.as_ptr();
+        crate::GRAIN_MASK_CSO_LEN = GRAIN_MASK_CSO.len() as _;
         crate::RGBTOYUV420_CSO_PTR = RGBTOYUV420_CSO.as_ptr();
         crate::RGBTOYUV420_CSO_LEN = RGBTOYUV420_CSO.len() as _;
         crate::RGB_TO_NV12_CSO_PTR = RGB_TO_NV12_CSO.as_ptr();

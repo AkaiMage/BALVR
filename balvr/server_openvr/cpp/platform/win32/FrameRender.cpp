@@ -479,6 +479,62 @@ bool FrameRender::Initialize() {
     ComPtr<ID3D11VertexShader> quadVertexShader
         = CreateVertexShader(m_pD3DRender->GetDevice(), quadShaderCSO);
 
+    const float grainFilterThreshold = Settings_Instance()->m_grainFilterThreshold;
+    if (grainFilterThreshold > 0.f) {
+        std::vector<uint8_t> grainLumaShaderCSO(
+            GRAIN_LUMA_CSO_PTR, GRAIN_LUMA_CSO_PTR + GRAIN_LUMA_CSO_LEN
+        );
+        std::vector<uint8_t> grainMaskShaderCSO(
+            GRAIN_MASK_CSO_PTR, GRAIN_MASK_CSO_PTR + GRAIN_MASK_CSO_LEN
+        );
+        std::vector<uint8_t> grainFilterShaderCSO(
+            GRAIN_FILTER_CSO_PTR, GRAIN_FILTER_CSO_PTR + GRAIN_FILTER_CSO_LEN
+        );
+        const uint32_t width = Settings_Instance()->m_renderWidth;
+        const uint32_t height = Settings_Instance()->m_renderHeight;
+        ComPtr<ID3D11Texture2D> lumaTexture
+            = CreateTexture(m_pD3DRender->GetDevice(), width, height, DXGI_FORMAT_R16_FLOAT);
+        // One weight per 2x2 block.
+        ComPtr<ID3D11Texture2D> maskTexture = CreateTexture(
+            m_pD3DRender->GetDevice(), width / 2, height / 2, DXGI_FORMAT_R8_UNORM
+        );
+        ComPtr<ID3D11Texture2D> filteredTexture = CreateTexture(
+            m_pD3DRender->GetDevice(), width, height, compositionTextureDesc.Format
+        );
+        struct GrainFilterParams {
+            float threshold;
+            float _padding[3];
+        } grainFilterParams = { grainFilterThreshold / 255.f, { 0.f, 0.f, 0.f } };
+        ComPtr<ID3D11Buffer> grainFilterBuffer
+            = CreateBuffer(m_pD3DRender->GetDevice(), grainFilterParams);
+
+        m_grainLumaPipeline = std::make_unique<RenderPipeline>(m_pD3DRender->GetDevice());
+        m_grainLumaPipeline->Initialize(
+            { m_pStagingTexture.Get() },
+            quadVertexShader.Get(),
+            grainLumaShaderCSO,
+            lumaTexture.Get()
+        );
+        m_grainMaskPipeline = std::make_unique<RenderPipeline>(m_pD3DRender->GetDevice());
+        m_grainMaskPipeline->Initialize(
+            { lumaTexture.Get() },
+            quadVertexShader.Get(),
+            grainMaskShaderCSO,
+            maskTexture.Get(),
+            grainFilterBuffer.Get()
+        );
+        m_grainFilterPipeline = std::make_unique<RenderPipeline>(m_pD3DRender->GetDevice());
+        m_grainFilterPipeline->Initialize(
+            { m_pStagingTexture.Get(), maskTexture.Get() },
+            quadVertexShader.Get(),
+            grainFilterShaderCSO,
+            filteredTexture.Get(),
+            grainFilterBuffer.Get()
+        );
+
+        m_pStagingTexture = filteredTexture;
+    }
+
     enableColorCorrection = Settings_Instance()->m_enableColorCorrection;
     if (enableColorCorrection) {
         std::vector<uint8_t> colorCorrectionShaderCSO(
@@ -992,6 +1048,11 @@ uint32_t FrameRender::InputColorAdjust(DXGI_FORMAT format) const {
 }
 
 void FrameRender::RunPostPasses(uint64_t targetTimestampNs) {
+    if (m_grainFilterPipeline) {
+        m_grainLumaPipeline->Render();
+        m_grainMaskPipeline->Render();
+        m_grainFilterPipeline->Render();
+    }
     if (enableColorCorrection) {
         // enabled == 0 means the switch was turned off and SteamVR has not restarted yet.
         // Keep the constants already in the buffer so the picture does not jump backward.

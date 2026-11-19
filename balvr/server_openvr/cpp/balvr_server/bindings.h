@@ -238,6 +238,8 @@ struct Settings {
     float m_red;
     float m_green;
     float m_blue;
+    // Grain filter threshold in 8-bit levels of linear light. 0 turns the filter off.
+    float m_grainFilterThreshold;
 
     int m_codec;
     int m_h264Profile;
@@ -315,6 +317,12 @@ extern "C" const unsigned char* COMPRESS_AXIS_ALIGNED_CSO_PTR;
 extern "C" unsigned int COMPRESS_AXIS_ALIGNED_CSO_LEN;
 extern "C" const unsigned char* COLOR_CORRECTION_CSO_PTR;
 extern "C" unsigned int COLOR_CORRECTION_CSO_LEN;
+extern "C" const unsigned char* GRAIN_FILTER_CSO_PTR;
+extern "C" unsigned int GRAIN_FILTER_CSO_LEN;
+extern "C" const unsigned char* GRAIN_LUMA_CSO_PTR;
+extern "C" unsigned int GRAIN_LUMA_CSO_LEN;
+extern "C" const unsigned char* GRAIN_MASK_CSO_PTR;
+extern "C" unsigned int GRAIN_MASK_CSO_LEN;
 extern "C" const unsigned char* RGBTOYUV420_CSO_PTR;
 extern "C" unsigned int RGBTOYUV420_CSO_LEN;
 extern "C" const unsigned char* RGB_TO_NV12_CSO_PTR;

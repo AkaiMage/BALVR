@@ -2,13 +2,16 @@
 //! the settings their encoders start with.
 
 use crate::{
-    encoder_ffi::{DYNAMIC_PARAMS, EYE_TRACKED_CENTERS, FRAME_VIEWS, settings_layout_matches},
+    encoder_ffi::{
+        DYNAMIC_PARAMS, EYE_TRACKED_CENTERS, FOVEAL_INSET_BITRATE_BPS, FRAME_VIEWS,
+        settings_layout_matches,
+    },
     settings_bridge::{PictureFormat, bindings, encoder_settings},
 };
 use balvr_common::{ViewParams, settings_schema::Switch};
 use balvr_server_core::ServerNegotiatedStreamingConfig;
 use balvr_session::{BodyTrackingSinkConfig, ControllersEmulationMode};
-use std::time::Duration;
+use std::{sync::atomic::Ordering, time::Duration};
 
 unsafe extern "C" {
     fn balvr_openxr_device_init(settings: *const bindings::Settings, out_luid: *mut u64) -> bool;
@@ -86,6 +89,11 @@ pub fn remember_eye_tracked_centers(timestamp_ns: u64, centers: [[f32; 2]; 2]) {
     while queue.len() > 360 {
         queue.pop_front();
     }
+}
+
+/// The inset encoder asks for this on every frame. Zero keeps the bitrate it started with.
+pub fn remember_foveal_inset_bitrate(bitrate_bps: u64) {
+    FOVEAL_INSET_BITRATE_BPS.store(bitrate_bps, Ordering::Relaxed);
 }
 
 pub fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> bindings::Settings {
@@ -182,6 +190,10 @@ pub fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> bi
             centerShifts: foveation_params.center_shifts,
             edgeRatio: foveation_params.edge_ratio,
         },
+        m_grainFilterThreshold: video
+            .grain_filter
+            .as_option()
+            .map_or(0.0, |filter| filter.threshold),
         m_enableViveTrackerProxy: settings.headset.enable_vive_tracker_proxy,
         m_trackingRefOnly: settings.headset.tracking_ref_only,
         m_enableControllers: controllers_enabled,

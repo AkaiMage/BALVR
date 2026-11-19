@@ -6,7 +6,10 @@ use balvr_session::CodecType;
 use std::{
     collections::{BTreeMap, VecDeque},
     ffi::{CStr, CString, c_char},
-    sync::{Arc, LazyLock, OnceLock},
+    sync::{
+        Arc, LazyLock, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -23,6 +26,10 @@ static FOVEATION_CENTERS: LazyLock<
 pub static EYE_TRACKED_CENTERS: LazyLock<
     balvr_common::parking_lot::Mutex<VecDeque<(u64, [[f32; 2]; 2])>>,
 > = LazyLock::new(|| balvr_common::parking_lot::Mutex::new(VecDeque::new()));
+
+/// Adaptive bitrate's share for the foveal inset, or its setting, from the driver's latest
+/// snapshot. Zero keeps the bitrate the inset encoder started with.
+pub static FOVEAL_INSET_BITRATE_BPS: AtomicU64 = AtomicU64::new(0);
 
 static NATIVE_INIT: OnceLock<(CString, CString)> = OnceLock::new();
 
@@ -81,6 +88,12 @@ static COMPRESS_AXIS_ALIGNED_CSO: &[u8] =
     include_bytes!("../../server_openvr/cpp/platform/win32/CompressAxisAlignedPixelShader.cso");
 static COLOR_CORRECTION_CSO: &[u8] =
     include_bytes!("../../server_openvr/cpp/platform/win32/ColorCorrectionPixelShader.cso");
+static GRAIN_FILTER_CSO: &[u8] =
+    include_bytes!("../../server_openvr/cpp/platform/win32/GrainFilterPixelShader.cso");
+static GRAIN_LUMA_CSO: &[u8] =
+    include_bytes!("../../server_openvr/cpp/platform/win32/GrainLumaPixelShader.cso");
+static GRAIN_MASK_CSO: &[u8] =
+    include_bytes!("../../server_openvr/cpp/platform/win32/GrainMaskPixelShader.cso");
 static RGBTOYUV420_CSO: &[u8] =
     include_bytes!("../../server_openvr/cpp/platform/win32/rgbtoyuv420.cso");
 static RGB_TO_NV12_CSO: &[u8] =
@@ -106,6 +119,18 @@ pub static mut COMPRESS_AXIS_ALIGNED_CSO_LEN: u32 = 0;
 pub static mut COLOR_CORRECTION_CSO_PTR: *const u8 = std::ptr::null();
 #[unsafe(no_mangle)]
 pub static mut COLOR_CORRECTION_CSO_LEN: u32 = 0;
+#[unsafe(no_mangle)]
+pub static mut GRAIN_FILTER_CSO_PTR: *const u8 = std::ptr::null();
+#[unsafe(no_mangle)]
+pub static mut GRAIN_FILTER_CSO_LEN: u32 = 0;
+#[unsafe(no_mangle)]
+pub static mut GRAIN_LUMA_CSO_PTR: *const u8 = std::ptr::null();
+#[unsafe(no_mangle)]
+pub static mut GRAIN_LUMA_CSO_LEN: u32 = 0;
+#[unsafe(no_mangle)]
+pub static mut GRAIN_MASK_CSO_PTR: *const u8 = std::ptr::null();
+#[unsafe(no_mangle)]
+pub static mut GRAIN_MASK_CSO_LEN: u32 = 0;
 #[unsafe(no_mangle)]
 pub static mut RGBTOYUV420_CSO_PTR: *const u8 = std::ptr::null();
 #[unsafe(no_mangle)]
@@ -136,6 +161,12 @@ pub fn prepare_native(session_path: &str, driver_root: &str) {
         COMPRESS_AXIS_ALIGNED_CSO_LEN = COMPRESS_AXIS_ALIGNED_CSO.len() as u32;
         COLOR_CORRECTION_CSO_PTR = COLOR_CORRECTION_CSO.as_ptr();
         COLOR_CORRECTION_CSO_LEN = COLOR_CORRECTION_CSO.len() as u32;
+        GRAIN_FILTER_CSO_PTR = GRAIN_FILTER_CSO.as_ptr();
+        GRAIN_FILTER_CSO_LEN = GRAIN_FILTER_CSO.len() as u32;
+        GRAIN_LUMA_CSO_PTR = GRAIN_LUMA_CSO.as_ptr();
+        GRAIN_LUMA_CSO_LEN = GRAIN_LUMA_CSO.len() as u32;
+        GRAIN_MASK_CSO_PTR = GRAIN_MASK_CSO.as_ptr();
+        GRAIN_MASK_CSO_LEN = GRAIN_MASK_CSO.len() as u32;
         RGBTOYUV420_CSO_PTR = RGBTOYUV420_CSO.as_ptr();
         RGBTOYUV420_CSO_LEN = RGBTOYUV420_CSO.len() as u32;
         RGB_TO_NV12_CSO_PTR = RGB_TO_NV12_CSO.as_ptr();
@@ -305,21 +336,10 @@ extern "C" fn VideoSend(
         }
         return;
     }
-    let timestamp = Duration::from_nanos(timestamp_ns);
-    let views = FRAME_VIEWS
-        .lock()
-        .iter()
-        .rev()
-        .find_map(|(ts, views)| (*ts == timestamp).then_some(*views));
-    let Some(global_view_params) = views else {
+    let Some((global_view_params, centers)) = frame_views(timestamp_ns) else {
         eprintln!("BALVR OpenXR: dropping encoded frame without a pose");
         return;
     };
-    let centers = FOVEATION_CENTERS
-        .lock()
-        .iter()
-        .rev()
-        .find_map(|(ts, centers)| (*ts == timestamp_ns).then_some(*centers));
 
     if !crate::session_link::send_video(
         timestamp_ns,
@@ -334,24 +354,60 @@ extern "C" fn VideoSend(
     }
 }
 
+/// The views the frame with this timestamp was rendered for, and the centers it was packed
+/// around.
+fn frame_views(timestamp_ns: u64) -> Option<([ViewParams; 2], Option<[[f32; 2]; 2]>)> {
+    let timestamp = Duration::from_nanos(timestamp_ns);
+    let views = FRAME_VIEWS
+        .lock()
+        .iter()
+        .rev()
+        .find_map(|(ts, views)| (*ts == timestamp).then_some(*views))?;
+    let centers = FOVEATION_CENTERS
+        .lock()
+        .iter()
+        .rev()
+        .find_map(|(ts, centers)| (*ts == timestamp_ns).then_some(*centers));
+    Some((views, centers))
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn InsetVideoSend(
-    _timestamp_ns: u64,
-    _buffer_ptr: *mut u8,
-    _len: i32,
-    _left_x: u16,
-    _left_y: u16,
-    _right_x: u16,
-    _right_y: u16,
+    timestamp_ns: u64,
+    buffer_ptr: *mut u8,
+    len: i32,
+    left_x: u16,
+    left_y: u16,
+    right_x: u16,
+    right_y: u16,
 ) {
-    // The C++ encoder builds no inset here: Settings::m_fovealInsetSize is 0 in this runtime.
-    eprintln!("BALVR OpenXR error: dropping foveal inset, this runtime does not support it");
+    if buffer_ptr.is_null() && len != 0 || len < 0 {
+        return;
+    }
+    let nal = if len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(buffer_ptr, len as usize) }
+    };
+    let Some((views, centers)) = frame_views(timestamp_ns) else {
+        eprintln!("BALVR OpenXR: dropping foveal inset without a pose");
+        return;
+    };
+    let inset = balvr_common::openxr_session::InsetFrame {
+        timestamp_ns,
+        views,
+        centers,
+        origins: [[left_x, left_y], [right_x, right_y]],
+        nal,
+    };
+    if !crate::session_link::send_inset(inset) {
+        eprintln!("BALVR OpenXR: driver session did not take the foveal inset");
+    }
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn GetFovealInsetBitrateBps() -> u64 {
-    // No inset in this runtime, so it keeps its setting.
-    0
+    FOVEAL_INSET_BITRATE_BPS.load(Ordering::Relaxed)
 }
 
 #[unsafe(no_mangle)]

@@ -187,6 +187,8 @@ fn fake_snapshot() -> SessionSnapshot {
         foveated: None,
         foveation_centers: None,
         eye_gaze: Some(gaze_pose()),
+        foveal_inset_size: 0,
+        foveal_inset_bitrate_bps: 0,
     }
 }
 

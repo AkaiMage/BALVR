@@ -69,6 +69,8 @@ pub(crate) struct LiveStream {
     pub decoder_high_tier: bool,
     pub decoder_max_bitrate: u64,
     pub foveated: Option<balvr_common::BalvrFoveatedEncodingParams>,
+    /// Side of each eye's foveal inset square; 0 when the headset gets no inset.
+    pub foveal_inset_size: u32,
 }
 impl LiveStream {
     pub const fn empty() -> Self {
@@ -87,6 +89,7 @@ impl LiveStream {
             decoder_high_tier: false,
             decoder_max_bitrate: 0,
             foveated: None,
+            foveal_inset_size: 0,
         }
     }
 }
@@ -320,6 +323,10 @@ fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> Settin
         m_red: red,
         m_green: green,
         m_blue: blue,
+        m_grainFilterThreshold: video
+            .grain_filter
+            .as_option()
+            .map_or(0.0, |filter| filter.threshold),
         m_codec: codec,
         m_h264Profile: h264_profile,
         m_use10bitEncoder: use_10bit_encoder,
@@ -435,6 +442,7 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                         decoder_high_tier: config.decoder_limits.is_some_and(|l| l.high_tier),
                         decoder_max_bitrate: config.decoder_limits.map_or(0, |l| l.max_bitrate_bps),
                         foveated: config.foveated_encoding,
+                        foveal_inset_size: config.foveal_inset_size.unwrap_or(0),
                     };
                     if InitializeStreaming(make_settings(Some(&config))) {
                         RequestDriverResync();

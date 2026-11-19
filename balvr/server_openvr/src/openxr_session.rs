@@ -102,6 +102,10 @@ fn serve_one(file: &mut File) -> io::Result<()> {
                 deliver_config_nals(&payload);
                 vec![1]
             }
+            openxr_session::INSET => {
+                deliver_inset(&payload)?;
+                vec![1]
+            }
             openxr_session::ENCODER_PARAMS => encode_encoder_params(),
             _ => return Err(io::Error::other(format!("unknown session tag {tag}"))),
         };
@@ -135,6 +139,7 @@ fn snapshot() -> SessionSnapshot {
     let mut left_hand = Pose::IDENTITY;
     let mut right_hand = Pose::IDENTITY;
     let mut eye_gaze = None;
+    let mut foveal_inset_bitrate_bps = 0u64;
     let streaming = SERVER_CORE_CONTEXT.read().is_some();
     if let Some(context) = &*SERVER_CORE_CONTEXT.read() {
         let latency = context.get_motion_to_photon_latency();
@@ -163,6 +168,17 @@ fn snapshot() -> SessionSnapshot {
             framerate = cached_framerate;
             params_updated = true;
         }
+        // Adaptive bitrate's share for the inset, else its setting, as the SteamVR encoder gets
+        // from GetFovealInsetBitrateBps and m_fovealInsetBitrateMbps.
+        foveal_inset_bitrate_bps = context.foveal_inset_bitrate_bps().unwrap_or_else(|| {
+            balvr_server_core::with_settings(|settings| {
+                settings
+                    .video
+                    .foveal_chroma_inset
+                    .as_option()
+                    .map_or(0, |inset| u64::from(inset.bitrate_mbps) * 1_000_000)
+            })
+        });
     }
     SessionSnapshot {
         stamp_ns: u64::try_from(stamp.as_nanos()).unwrap_or(0),
@@ -193,6 +209,8 @@ fn snapshot() -> SessionSnapshot {
         params_updated,
         request_idr: REQUEST_IDR.swap(false, Ordering::Relaxed),
         streaming,
+        foveal_inset_size: live.foveal_inset_size,
+        foveal_inset_bitrate_bps,
     }
 }
 
@@ -218,6 +236,20 @@ fn deliver_video(payload: &[u8]) -> io::Result<()> {
     );
     if reports_frame {
         context.report_composed(timestamp, Duration::ZERO);
+    }
+    Ok(())
+}
+
+fn deliver_inset(payload: &[u8]) -> io::Result<()> {
+    let inset = openxr_session::decode_inset(payload)?;
+    if let Some(context) = &*SERVER_CORE_CONTEXT.read() {
+        context.send_foveal_inset(
+            Duration::from_nanos(inset.timestamp_ns),
+            inset.views,
+            inset.centers,
+            inset.origins,
+            inset.nal.to_vec(),
+        );
     }
     Ok(())
 }

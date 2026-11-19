@@ -209,6 +209,8 @@ struct EncoderKey {
     decoder_max_bitrate: u64,
     // FFR copies these when it starts. The client unwarps with the newly negotiated ones.
     foveated: Option<balvr_common::BalvrFoveatedEncodingParams>,
+    /// The inset encoder starts beside the eye encoders, so a new size needs new ones.
+    foveal_inset_size: u32,
 }
 
 static STARTED_ENCODER: Mutex<Option<EncoderKey>> = Mutex::new(None);
@@ -229,6 +231,7 @@ fn ensure_encoder(
         decoder_high_tier: snapshot.decoder_high_tier,
         decoder_max_bitrate: snapshot.decoder_max_bitrate,
         foveated: snapshot.foveated,
+        foveal_inset_size: snapshot.foveal_inset_size,
     };
     // Held across the restart so concurrent pipe clients cannot start two encoders.
     let mut started = STARTED_ENCODER
@@ -274,6 +277,10 @@ fn ensure_encoder(
             edgeRatio: params.edge_ratio,
         };
     }
+    // The headset pastes these squares over the eye pictures; 0 starts no inset encoder.
+    settings.m_fovealInsetSize = snapshot.foveal_inset_size;
+    settings.m_fovealInsetBitrateMbps =
+        u32::try_from(snapshot.foveal_inset_bitrate_bps / 1_000_000).unwrap_or(u32::MAX);
     let _encoder = ENCODER.lock().unwrap_or_else(|error| error.into_inner());
     *started = None;
     compositor_encoder::stop_encoder();
@@ -287,11 +294,12 @@ fn ensure_encoder(
             .map(|params| params.encoded_view_resolution)
             .unwrap_or([snapshot.eye_w, snapshot.eye_h]);
         error!(
-            "OpenXR encoder started {}x{} codec {} foveated {}",
+            "OpenXR encoder started {}x{} codec {} foveated {} foveal inset {}",
             encoded[0] * 2,
             encoded[1],
             snapshot.codec,
-            snapshot.foveated.is_some()
+            snapshot.foveated.is_some(),
+            snapshot.foveal_inset_size
         );
     } else {
         error!("OpenXR encoder failed to start");
@@ -309,6 +317,7 @@ fn apply_snapshot(
     if let Some(centers) = snapshot.foveation_centers {
         compositor_encoder::remember_eye_tracked_centers(snapshot.stamp_ns, centers);
     }
+    compositor_encoder::remember_foveal_inset_bitrate(snapshot.foveal_inset_bitrate_bps);
     if let Ok(mut queue) = POSE_QUEUE.lock() {
         if let Some(back) = queue.back_mut().filter(|sample| sample.stamp == stamp) {
             back.head = snapshot.head;

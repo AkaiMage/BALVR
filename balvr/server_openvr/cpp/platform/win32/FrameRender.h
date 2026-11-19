@@ -129,6 +129,12 @@ private:
     // Parameter for Draw method. 2-triangles for both eyes.
     static const int VERTEX_INDEX_COUNT = 12;
 
+    // Run first on the composed frame, before color correction can sharpen the grain: brightness,
+    // then where it looks like grain at half resolution, then the filter there.
+    std::unique_ptr<d3d_render_utils::RenderPipeline> m_grainLumaPipeline;
+    std::unique_ptr<d3d_render_utils::RenderPipeline> m_grainMaskPipeline;
+    std::unique_ptr<d3d_render_utils::RenderPipeline> m_grainFilterPipeline;
+
     std::unique_ptr<d3d_render_utils::RenderPipeline> m_colorCorrectionPipeline;
     ComPtr<ID3D11Buffer> m_colorCorrectionBuffer;
     bool enableColorCorrection;

@@ -15,6 +15,7 @@ pub const HAPTICS: u32 = 3;
 pub const SESSION: u32 = 4;
 pub const CONFIG_NALS: u32 = 5;
 pub const ENCODER_PARAMS: u32 = 6;
+pub const INSET: u32 = 7;
 
 pub const MAX_PAYLOAD: usize = 8 * 1024 * 1024;
 const HEADER_LEN: usize = 8;
@@ -54,6 +55,11 @@ pub struct SessionSnapshot {
     /// The gaze ray for `stamp_ns` in the head's tracking space, -Z along the gaze, when eye gaze
     /// for games is on and the eyes are open and tracked.
     pub eye_gaze: Option<Pose>,
+    /// Side of each eye's foveal 4:4:4 inset square in encoded pixels; 0 when the headset gets no
+    /// inset.
+    pub foveal_inset_size: u32,
+    /// What the inset is to be encoded at: Adaptive bitrate's share for it, or its setting.
+    pub foveal_inset_bitrate_bps: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -65,6 +71,18 @@ pub struct VideoFrame<'a> {
     pub eye_index: u8,
     pub views: [ViewParams; 2],
     pub centers: Option<[[f32; 2]; 2]>,
+    pub nal: &'a [u8],
+}
+
+/// One foveal 4:4:4 inset picture: both eyes' squares side by side, left eye first. It goes out
+/// before the eye pictures of its frame.
+#[derive(Clone, Copy)]
+pub struct InsetFrame<'a> {
+    pub timestamp_ns: u64,
+    pub views: [ViewParams; 2],
+    pub centers: Option<[[f32; 2]; 2]>,
+    /// Top-left of each eye's square in that eye's encoded picture.
+    pub origins: [[u16; 2]; 2],
     pub nal: &'a [u8],
 }
 
@@ -195,6 +213,8 @@ pub fn encode_snapshot(snapshot: &SessionSnapshot) -> Vec<u8> {
         }
         None => out.push(0),
     }
+    push_u32(&mut out, snapshot.foveal_inset_size);
+    push_u64(&mut out, snapshot.foveal_inset_bitrate_bps);
     out
 }
 
@@ -254,12 +274,48 @@ pub fn decode_snapshot(bytes: &[u8]) -> io::Result<SessionSnapshot> {
         } else {
             None
         },
+        foveal_inset_size: take_u32(&mut cursor)?,
+        foveal_inset_bitrate_bps: take_u64(&mut cursor)?,
     })
 }
 
+/// Two 11-float views, then a flag and up to 4 foveation center floats.
+const VIEWS_AND_CENTERS_LEN: usize = 2 * 11 * 4 + 1 + 4 * 4;
+
+fn write_views_and_centers(
+    out: &mut &mut [u8],
+    views: [ViewParams; 2],
+    centers: Option<[[f32; 2]; 2]>,
+) -> io::Result<()> {
+    for view in views {
+        for value in pose_values(view.pose)
+            .into_iter()
+            .chain(fov_values(view.fov))
+        {
+            out.write_all(&value.to_le_bytes())?;
+        }
+    }
+    out.write_all(&[centers.is_some() as u8])?;
+    if let Some(centers) = centers {
+        for value in centers.into_iter().flatten() {
+            out.write_all(&value.to_le_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+fn take_views(bytes: &mut &[u8]) -> io::Result<[ViewParams; 2]> {
+    let mut views = [ViewParams::DUMMY; 2];
+    for view in &mut views {
+        view.pose = take_pose(bytes)?;
+        view.fov = take_fov(bytes)?;
+    }
+    Ok(views)
+}
+
 pub fn write_video(writer: &mut impl Write, frame: VideoFrame<'_>) -> io::Result<()> {
-    // Timestamp, 3 flags, two 11-float views, and a flag plus up to 4 gaze floats.
-    const METADATA_LEN: usize = 8 + 3 + 2 * 11 * 4 + 1 + 4 * 4;
+    // Timestamp and 3 flags ahead of the views.
+    const METADATA_LEN: usize = 8 + 3 + VIEWS_AND_CENTERS_LEN;
     let mut metadata = [0u8; METADATA_LEN];
     let mut out = &mut metadata[..];
     out.write_all(&frame.timestamp_ns.to_le_bytes())?;
@@ -268,20 +324,7 @@ pub fn write_video(writer: &mut impl Write, frame: VideoFrame<'_>) -> io::Result
         frame.is_frame_complete as u8,
         frame.eye_index,
     ])?;
-    for view in frame.views {
-        for value in pose_values(view.pose)
-            .into_iter()
-            .chain(fov_values(view.fov))
-        {
-            out.write_all(&value.to_le_bytes())?;
-        }
-    }
-    out.write_all(&[frame.centers.is_some() as u8])?;
-    if let Some(centers) = frame.centers {
-        for value in centers.into_iter().flatten() {
-            out.write_all(&value.to_le_bytes())?;
-        }
-    }
+    write_views_and_centers(&mut out, frame.views, frame.centers)?;
     let used = METADATA_LEN - out.len();
     write_parts(writer, VIDEO, &metadata[..used], frame.nal, MAX_PAYLOAD)
 }
@@ -292,11 +335,7 @@ pub fn decode_video(bytes: &[u8]) -> io::Result<VideoFrame<'_>> {
     let is_idr = take_u8(&mut cursor)? != 0;
     let is_frame_complete = take_u8(&mut cursor)? != 0;
     let eye_index = take_u8(&mut cursor)?;
-    let mut views = [ViewParams::DUMMY; 2];
-    for view in &mut views {
-        view.pose = take_pose(&mut cursor)?;
-        view.fov = take_fov(&mut cursor)?;
-    }
+    let views = take_views(&mut cursor)?;
     let centers = take_centers(&mut cursor)?;
     Ok(VideoFrame {
         timestamp_ns,
@@ -305,6 +344,39 @@ pub fn decode_video(bytes: &[u8]) -> io::Result<VideoFrame<'_>> {
         eye_index,
         views,
         centers,
+        nal: cursor,
+    })
+}
+
+pub fn write_inset(writer: &mut impl Write, frame: InsetFrame<'_>) -> io::Result<()> {
+    // Timestamp and four 16-bit origin coordinates ahead of the views.
+    const METADATA_LEN: usize = 8 + 4 * 2 + VIEWS_AND_CENTERS_LEN;
+    let mut metadata = [0u8; METADATA_LEN];
+    let mut out = &mut metadata[..];
+    out.write_all(&frame.timestamp_ns.to_le_bytes())?;
+    for value in frame.origins.into_iter().flatten() {
+        out.write_all(&value.to_le_bytes())?;
+    }
+    write_views_and_centers(&mut out, frame.views, frame.centers)?;
+    let used = METADATA_LEN - out.len();
+    write_parts(writer, INSET, &metadata[..used], frame.nal, MAX_PAYLOAD)
+}
+
+pub fn decode_inset(bytes: &[u8]) -> io::Result<InsetFrame<'_>> {
+    let mut cursor = bytes;
+    let timestamp_ns = take_u64(&mut cursor)?;
+    let mut origins = [[0u16; 2]; 2];
+    for value in origins.iter_mut().flatten() {
+        let raw = take_exact(&mut cursor, 2)?;
+        *value = u16::from_le_bytes([raw[0], raw[1]]);
+    }
+    let views = take_views(&mut cursor)?;
+    let centers = take_centers(&mut cursor)?;
+    Ok(InsetFrame {
+        timestamp_ns,
+        views,
+        centers,
+        origins,
         nal: cursor,
     })
 }
@@ -502,6 +574,30 @@ mod tests {
     }
 
     #[test]
+    fn inset_packet_keeps_each_eyes_origin() {
+        let mut wire = Vec::new();
+        let nal = [0x5a; 300];
+        let frame = InsetFrame {
+            timestamp_ns: 9,
+            views: [ViewParams::DUMMY; 2],
+            centers: None,
+            origins: [[360, 312], [400, 1]],
+            nal: &nal,
+        };
+        write_inset(&mut wire, frame).unwrap();
+        let mut buffer = Vec::new();
+        assert_eq!(
+            read_framed(&mut wire.as_slice(), &mut buffer, MAX_PAYLOAD).unwrap(),
+            INSET
+        );
+        let decoded = decode_inset(&buffer).unwrap();
+        assert_eq!(decoded.timestamp_ns, frame.timestamp_ns);
+        assert_eq!(decoded.origins, frame.origins);
+        assert_eq!(decoded.centers, None);
+        assert_eq!(decoded.nal, frame.nal);
+    }
+
+    #[test]
     fn snapshot_carries_the_gaze_after_the_foveation_centers() {
         let gaze = Pose {
             orientation: crate::glam::Quat::from_rotation_y(0.2),
@@ -536,9 +632,16 @@ mod tests {
             foveated: None,
             foveation_centers: Some([[0.1, 0.2], [0.3, 0.4]]),
             eye_gaze: Some(gaze),
+            foveal_inset_size: 400,
+            foveal_inset_bitrate_bps: 600_000_000,
         };
         let decoded = decode_snapshot(&encode_snapshot(&snapshot)).unwrap();
         assert_eq!(decoded.foveation_centers, snapshot.foveation_centers);
+        assert_eq!(decoded.foveal_inset_size, snapshot.foveal_inset_size);
+        assert_eq!(
+            decoded.foveal_inset_bitrate_bps,
+            snapshot.foveal_inset_bitrate_bps
+        );
         let decoded_gaze = decoded.eye_gaze.unwrap();
         assert_eq!(decoded_gaze.position, gaze.position);
         assert_eq!(decoded_gaze.orientation, gaze.orientation);

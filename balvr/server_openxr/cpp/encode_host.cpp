@@ -270,9 +270,12 @@ extern "C" bool balvr_openxr_encoder_submit(
         return left_ready && right_ready;
     }
 
-    // Skip when the encoder still owns the immediate context.
-    if (!g_encoder->TryWaitForEncode()) {
-        return true;
+    // The encoder thread keeps the immediate context until the previous frame is encoded. Wait
+    // for it, as SteamVR's Present does. Skipping instead dropped every other frame whenever the
+    // game's GPU work plus the encode took longer than a refresh: the game ran at full rate and
+    // the headset got half. The bound keeps a stuck encode from pinning the game's xrEndFrame.
+    if (!g_encoder->WaitForEncodeTimed(200)) {
+        return false;
     }
 
     // Both sides hand the texture back at key 0. Do not wait on the pipe if the game

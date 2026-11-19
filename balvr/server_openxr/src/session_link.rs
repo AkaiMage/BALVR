@@ -3,7 +3,7 @@
 
 use balvr_common::{
     ViewParams,
-    openxr_session::{self, SessionSnapshot, VideoFrame},
+    openxr_session::{self, InsetFrame, SessionSnapshot, VideoFrame},
 };
 use std::{
     fs::File,
@@ -60,6 +60,15 @@ pub fn send_video(
     exchange(
         openxr_session::VIDEO,
         |file| openxr_session::write_video(file, frame),
+        |response| response == [1],
+    )
+    .unwrap_or(false)
+}
+
+pub fn send_inset(inset: InsetFrame<'_>) -> bool {
+    exchange(
+        openxr_session::INSET,
+        |file| openxr_session::write_inset(file, inset),
         |response| response == [1],
     )
     .unwrap_or(false)
