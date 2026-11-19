@@ -23,6 +23,60 @@ use xr::SpaceLocationFlags;
 
 const IPD_CHANGE_EPS: f32 = 0.001;
 
+/// Short forward probe used on runtimes whose `XrSpaceVelocity` uses the wrong coordinate frame
+/// (Pico, Vive, YVR). Probing 5 ms ahead stays well inside the runtime's un-clamped linear IMU
+/// extrapolation window instead of sampling its 40-80 ms clamped/damped prediction curve.
+const VELOCITY_PROBE_DT: Duration = Duration::from_millis(5);
+
+/// Computes STAGE-space `(linear_velocity, angular_velocity)` from two poses separated by `dt`,
+/// taking the shortest quaternion arc.
+fn finite_difference_velocity(current: Pose, future: Pose, dt: Duration) -> (Vec3, Vec3) {
+    let dt_s = dt.as_secs_f32();
+    if dt_s <= f32::EPSILON {
+        return (Vec3::ZERO, Vec3::ZERO);
+    }
+    let linear_velocity = (future.position - current.position) / dt_s;
+    let mut dq = (future.orientation * current.orientation.inverse()).normalize();
+    if dq.w < 0.0 {
+        dq = -dq;
+    }
+    let angular_velocity = dq.to_scaled_axis() / dt_s;
+    (linear_velocity, angular_velocity)
+}
+
+/// Applies a rigid-body local pose offset to `motion`, adding the tangential lever-arm velocity
+/// `ω × (R * offset.position)` so fast wrist flicks don't drop the offset point's linear velocity.
+fn apply_pose_offset(motion: DeviceMotion, offset: Pose) -> DeviceMotion {
+    DeviceMotion {
+        pose: motion.pose * offset,
+        linear_velocity: motion.linear_velocity
+            + motion
+                .angular_velocity
+                .cross(motion.pose.orientation * offset.position),
+        angular_velocity: motion.angular_velocity,
+    }
+}
+
+fn read_space_velocity(velocity: &xr::SpaceVelocity) -> (Vec3, Vec3) {
+    let linear = if velocity
+        .velocity_flags
+        .contains(xr::SpaceVelocityFlags::LINEAR_VALID)
+    {
+        crate::from_xr_vec3(velocity.linear_velocity)
+    } else {
+        Vec3::ZERO
+    };
+    let angular = if velocity
+        .velocity_flags
+        .contains(xr::SpaceVelocityFlags::ANGULAR_VALID)
+    {
+        crate::from_xr_vec3(velocity.angular_velocity)
+    } else {
+        Vec3::ZERO
+    };
+    (linear, angular)
+}
+
 // Most OpenXR runtime, including Meta's one, do not follow perfectly the specification regarding
 // controller pose. The Z axis should point down through the center of the controller grip, the X
 // axis should go out perpendicular from the palm, and the position should be aligned roughtly with
@@ -722,7 +776,6 @@ pub fn get_head_data(
     stage_reference_space: &xr::Space,
     view_reference_space: &xr::Space,
     time: Duration,
-    future_time: Duration,
     last_view_params: &[ViewParams; 2],
 ) -> Option<(DeviceMotion, Option<[ViewParams; 2]>)> {
     let xr_time = crate::to_xr_time(time);
@@ -752,32 +805,19 @@ pub fn get_head_data(
         return None;
     }
 
+    let (linear_velocity, angular_velocity) = read_space_velocity(&head_velocity);
     let mut motion = DeviceMotion {
         pose: crate::from_xr_pose(head_location.pose),
-        linear_velocity: if head_velocity
-            .velocity_flags
-            .contains(xr::SpaceVelocityFlags::LINEAR_VALID)
-        {
-            crate::from_xr_vec3(head_velocity.linear_velocity)
-        } else {
-            Vec3::ZERO
-        },
-        angular_velocity: if head_velocity
-            .velocity_flags
-            .contains(xr::SpaceVelocityFlags::ANGULAR_VALID)
-        {
-            crate::from_xr_vec3(head_velocity.angular_velocity)
-        } else {
-            Vec3::ZERO
-        },
+        linear_velocity,
+        angular_velocity,
     };
 
     // Some headsets use wrong frame of reference for linear and angular velocities.
     if platform.is_pico() || platform.is_vive() || platform.is_yvr() {
-        let xr_future_time = crate::to_xr_time(future_time);
+        let xr_probe_time = crate::to_xr_time(time + VELOCITY_PROBE_DT);
 
         let predicted_location = view_reference_space
-            .locate(stage_reference_space, xr_future_time)
+            .locate(stage_reference_space, xr_probe_time)
             .ok()?;
 
         if !predicted_location
@@ -787,19 +827,10 @@ pub fn get_head_data(
             return None;
         }
 
-        let time_offset = future_time.saturating_sub(time);
-
-        if !time_offset.is_zero() {
-            let time_offset_s = time_offset.as_secs_f32();
-
-            motion.linear_velocity = (crate::from_xr_vec3(predicted_location.pose.position)
-                - motion.pose.position)
-                / time_offset_s;
-            motion.angular_velocity = (crate::from_xr_quat(predicted_location.pose.orientation)
-                * motion.pose.orientation.inverse())
-            .to_scaled_axis()
-                / time_offset_s;
-        }
+        let future_pose = crate::from_xr_pose(predicted_location.pose);
+        let (lin, ang) = finite_difference_velocity(motion.pose, future_pose, VELOCITY_PROBE_DT);
+        motion.linear_velocity = lin;
+        motion.angular_velocity = ang;
     }
 
     let last_ipd_m = last_view_params[0]
@@ -832,13 +863,13 @@ pub fn get_hand_data(
     platform: Platform,
     reference_space: &xr::Space,
     time: Duration,
-    future_time: Duration,
     hand_source: &HandInteraction,
     last_controller_pose: &mut Pose,
     last_palm_pose: &mut Pose,
 ) -> HandData {
     let xr_time = crate::to_xr_time(time);
     let xr_now = crate::xr_runtime_now(xr_session.instance()).unwrap_or(xr_time);
+    let xr_probe_time = crate::to_xr_time(time + VELOCITY_PROBE_DT);
 
     let grip_motion = if hand_source
         .grip_action
@@ -861,39 +892,30 @@ pub fn get_hand_data(
             last_controller_pose.position = crate::from_xr_vec3(location.pose.position);
         }
 
-        let pose = *last_controller_pose * hand_source.pose_offset;
-
-        let mut linear_velocity = crate::from_xr_vec3(velocity.linear_velocity);
-        let mut angular_velocity = crate::from_xr_vec3(velocity.angular_velocity);
-
-        let time_offset = future_time.saturating_sub(time);
+        let (mut linear_velocity, mut angular_velocity) = read_space_velocity(&velocity);
 
         // Some headsets use wrong frame of reference for linear and angular velocities.
         if (platform.is_pico() || platform.is_vive())
-            && !time_offset.is_zero()
             && let Ok(future_location) = hand_source
                 .grip_space
-                .locate(reference_space, crate::to_xr_time(future_time))
+                .locate(reference_space, xr_probe_time)
             && future_location.location_flags.contains(
                 xr::SpaceLocationFlags::ORIENTATION_VALID | xr::SpaceLocationFlags::POSITION_VALID,
             )
         {
-            let time_offset_s = time_offset.as_secs_f32();
-
-            linear_velocity = (crate::from_xr_vec3(future_location.pose.position)
-                - last_controller_pose.position)
-                / time_offset_s;
-            angular_velocity = (crate::from_xr_quat(future_location.pose.orientation)
-                * last_controller_pose.orientation.inverse())
-            .to_scaled_axis()
-                / time_offset_s;
+            let future_pose = crate::from_xr_pose(future_location.pose);
+            (linear_velocity, angular_velocity) =
+                finite_difference_velocity(*last_controller_pose, future_pose, VELOCITY_PROBE_DT);
         }
 
-        Some(DeviceMotion {
-            pose,
-            linear_velocity,
-            angular_velocity,
-        })
+        Some(apply_pose_offset(
+            DeviceMotion {
+                pose: *last_controller_pose,
+                linear_velocity,
+                angular_velocity,
+            },
+            hand_source.pose_offset,
+        ))
     } else {
         None
     };
@@ -902,11 +924,8 @@ pub fn get_hand_data(
         && detached_grip_action
             .is_active(xr_session, xr::Path::NULL)
             .unwrap_or(false)
-        && let Ok((location, velocity)) = hand_source
-            .detached_grip_space
-            .as_ref()
-            .unwrap()
-            .relate(reference_space, xr_time)
+        && let Some(detached_space) = hand_source.detached_grip_space.as_ref()
+        && let Ok((location, velocity)) = detached_space.relate(reference_space, xr_time)
     {
         if location
             .location_flags
@@ -922,10 +941,22 @@ pub fn get_hand_data(
             last_controller_pose.position = crate::from_xr_vec3(location.pose.position);
         }
 
+        let (mut linear_velocity, mut angular_velocity) = read_space_velocity(&velocity);
+        if (platform.is_pico() || platform.is_vive())
+            && let Ok(future_location) = detached_space.locate(reference_space, xr_probe_time)
+            && future_location.location_flags.contains(
+                xr::SpaceLocationFlags::ORIENTATION_VALID | xr::SpaceLocationFlags::POSITION_VALID,
+            )
+        {
+            let future_pose = crate::from_xr_pose(future_location.pose);
+            (linear_velocity, angular_velocity) =
+                finite_difference_velocity(*last_controller_pose, future_pose, VELOCITY_PROBE_DT);
+        }
+
         Some(DeviceMotion {
             pose: *last_controller_pose,
-            linear_velocity: crate::from_xr_vec3(velocity.linear_velocity),
-            angular_velocity: crate::from_xr_vec3(velocity.angular_velocity),
+            linear_velocity,
+            angular_velocity,
         })
     } else {
         None
@@ -1473,4 +1504,64 @@ pub fn get_bd_motion_trackers(source: &BodyTracker, time: Duration) -> Vec<(u64,
     }
 
     Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finite_difference_velocity_recovers_fast_wrist_flick_and_handles_negated_quat() {
+        let dt = VELOCITY_PROBE_DT;
+        let dt_s = dt.as_secs_f32();
+        let lin_true = Vec3::new(1.5, -2.2, 0.8);
+        let ang_true = Vec3::new(25.0, -8.0, 4.0);
+        let current = Pose {
+            orientation: Quat::from_euler(balvr_common::glam::EulerRot::XYZ, 0.4, -0.7, 0.2),
+            position: Vec3::new(0.2, 1.1, -0.4),
+        };
+        let mut future = Pose {
+            orientation: (Quat::from_scaled_axis(ang_true * dt_s) * current.orientation)
+                .normalize(),
+            position: current.position + lin_true * dt_s,
+        };
+        // Negate the quaternion (same 3D rotation, opposite hemisphere) to test shortest-arc sign.
+        future.orientation = -future.orientation;
+
+        let (lin, ang) = finite_difference_velocity(current, future, dt);
+        assert!((lin - lin_true).length() < 1e-4, "lin={lin} vs {lin_true}");
+        assert!((ang - ang_true).length() < 1e-3, "ang={ang} vs {ang_true}");
+    }
+
+    #[test]
+    fn apply_pose_offset_includes_pico_lever_arm_velocity() {
+        let pico_offset = get_controller_offset(Platform::Pico4Enterprise, false);
+        let base_rot = Quat::from_rotation_y(0.6);
+        let ang = Vec3::new(20.0, 0.0, 0.0);
+        let raw = DeviceMotion {
+            pose: Pose {
+                orientation: base_rot,
+                position: Vec3::new(0.1, 1.0, -0.3),
+            },
+            linear_velocity: Vec3::new(0.5, -0.2, 0.1),
+            angular_velocity: ang,
+        };
+        let shifted = apply_pose_offset(raw, pico_offset);
+
+        // Over a tiny step `dt`, the shifted motion's linear velocity must match the true velocity
+        // of the offset point rotating rigidly with the controller.
+        let dt = 1e-4_f32;
+        let raw_next_pose = Pose {
+            orientation: Quat::from_scaled_axis(ang * dt) * raw.pose.orientation,
+            position: raw.pose.position + raw.linear_velocity * dt,
+        };
+        let true_shifted_next_pos = (raw_next_pose * pico_offset).position;
+        let true_vel = (true_shifted_next_pos - shifted.pose.position) / dt;
+        assert!(
+            (shifted.linear_velocity - true_vel).length() < 1e-2,
+            "shifted={} vs true={}",
+            shifted.linear_velocity,
+            true_vel
+        );
+    }
 }

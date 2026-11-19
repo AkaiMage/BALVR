@@ -1268,7 +1268,6 @@ fn stream_input_loop(
             stage_reference_space,
             view_reference_space,
             now,
-            target_time,
             &last_view_params,
         ) else {
             // Tracking is routinely invalid (headset off, tracking lost): keep pacing.
@@ -1291,7 +1290,6 @@ fn stream_input_loop(
             core_ctx.platform(),
             stage_reference_space,
             now,
-            target_time,
             &int_ctx.hands_interaction[0],
             &mut last_controller_poses[0],
             &mut last_palm_poses[0],
@@ -1301,7 +1299,6 @@ fn stream_input_loop(
             core_ctx.platform(),
             stage_reference_space,
             now,
-            target_time,
             &int_ctx.hands_interaction[1],
             &mut last_controller_poses[1],
             &mut last_palm_poses[1],

@@ -2001,7 +2001,6 @@ fn desktop_input_loop(
                 platform,
                 stage_reference_space,
                 now,
-                now,
                 &int_ctx.hands_interaction[hand],
                 &mut last_controller_poses[hand],
                 &mut last_palm_poses[hand],

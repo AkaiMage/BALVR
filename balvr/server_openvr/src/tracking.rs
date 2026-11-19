@@ -417,13 +417,14 @@ pub fn offset_controller_motion(
         panic!("device_id is not associated to a controller");
     };
 
+    let offset_pose = motion.pose * pose_offset;
     DeviceMotion {
-        pose: motion.pose * pose_offset,
+        pose: offset_pose,
         linear_velocity: motion.linear_velocity
             + motion
                 .angular_velocity
                 .cross(motion.pose.orientation * pose_offset.position),
-        angular_velocity: motion.pose.orientation.conjugate() * motion.angular_velocity,
+        angular_velocity: offset_pose.orientation.conjugate() * motion.angular_velocity,
     }
 }
 
@@ -470,5 +471,29 @@ mod tests {
         };
         assert!(eye_gaze_pose(&blink, Pose::IDENTITY, &eye_views()).is_none());
         assert!(eye_gaze_pose(&EyeSample::default(), Pose::IDENTITY, &eye_views()).is_none());
+    }
+
+    #[test]
+    fn offset_controller_motion_rotates_angular_velocity_into_offset_frame() {
+        let motion = DeviceMotion {
+            pose: Pose::IDENTITY,
+            linear_velocity: Vec3::ZERO,
+            angular_velocity: Vec3::new(0.0, 10.0, 0.0),
+        };
+        let offset =
+            offset_controller_motion(([0.0, 0.0, -0.05], [90.0, 0.0, 0.0]), *HAND_LEFT_ID, motion);
+        // Lever arm: (0, 10, 0) x (0, 0, -0.05) = (-0.5, 0, 0).
+        assert!(
+            offset
+                .linear_velocity
+                .abs_diff_eq(Vec3::new(-0.5, 0.0, 0.0), 1e-4)
+        );
+        // World +Y angular velocity viewed in a +90° X-rotated local frame points along -Z
+        // (since RotX(+90°) maps local -Z to world +Y).
+        assert!(
+            offset
+                .angular_velocity
+                .abs_diff_eq(Vec3::new(0.0, 0.0, -10.0), 1e-4)
+        );
     }
 }
