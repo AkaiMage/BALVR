@@ -33,8 +33,8 @@ use windows::{
 use crate::protocol::{
     self, CONTROLLERS, CONTROLLERS_RESULT, ControllersMsg, HAPTICS, HAPTICS_ACK, HELLO, HELLO_ACK,
     HapticsMsg, HelloAck, IMAGES_RELEASED, IMAGES_SHARED, IMAGES_SHARED_ACK, REQUEST_REFRESH_RATE,
-    REQUEST_REFRESH_RATE_ACK, SHUTDOWN, SUBMIT, SUBMIT_ACK, Submit, WAIT_FRAME, WAIT_FRAME_RESULT,
-    WaitFrameResult,
+    REQUEST_REFRESH_RATE_ACK, SHUTDOWN, SUBMIT, SUBMIT_ACK, SharedImageHandle, Submit, WAIT_FRAME,
+    WAIT_FRAME_RESULT, WaitFrameResult,
 };
 
 pub struct CompositorLink {
@@ -302,7 +302,7 @@ impl CompositorLink {
     }
 
     /// The game retains its original handles; the compositor owns duplicates for this connection.
-    pub fn share_images(&mut self, handles: &[u64]) -> io::Result<()> {
+    pub fn share_images(&mut self, handles: &[SharedImageHandle]) -> io::Result<()> {
         protocol::write_packet(
             &mut self.file,
             IMAGES_SHARED,
@@ -315,7 +315,7 @@ impl CompositorLink {
         Ok(())
     }
 
-    pub fn release_images(&mut self, handles: &[u64]) -> io::Result<()> {
+    pub fn release_images(&mut self, handles: &[SharedImageHandle]) -> io::Result<()> {
         protocol::write_packet(
             &mut self.file,
             IMAGES_RELEASED,

@@ -85,10 +85,9 @@ Audit of BALVR's native OpenXR path: game runtime DLL (`balvr_xr_runtime`), comp
   - **Where:** `balvr/server_openxr/src/runtime.rs`, `balvr/server_openxr/src/protocol.rs`, `balvr/server_openxr/src/compositor.rs`, `balvr/server_openxr/src/compositor_encoder.rs`, `balvr/server_openxr/cpp/encode_host.cpp`, `balvr/server_openvr/cpp/platform/win32/FrameRender.h`, `balvr/server_openvr/cpp/platform/win32/FrameRender.cpp`, `balvr/server_openvr/cpp/platform/win32/CEncoder.h`, `balvr/server_openvr/cpp/platform/win32/CEncoder.cpp`
   - **Fix:** Collected up to 16 `COMPOSITION_LAYER_PROJECTION` layers and 16 `COMPOSITION_LAYER_QUAD` layers (transformed into head space) in `xrEndFrame`, sent them over protocol v5 to `balvr_openxr_encoder_submit_layers` with deduplicated keyed-mutex locking and per-layer scratch textures, and rendered stereo perspective-projected quad overlays with premultiplied/unpremultiplied alpha blending in `FrameRender::RenderFrame`.
 
-- [ ] **Add high-value missing OpenXR extensions**
-  - **Where:** `balvr/server_openxr/src/runtime.rs`, `balvr/server_openxr/src/xr_api.rs`
-  - **Implemented:** `XR_EXT_local_floor`, `XR_BD_controller_interaction` (Pico 4 profile), `XR_KHR_visibility_mask`, `XR_FB_display_refresh_rate` (wired to `balvr_server_core::set_preferred_fps`), and `XR_EXT_hand_tracking` (26-joint OpenXR skeleton piped from `server_core`).
-  - **Remaining:** `XR_KHR_D3D12_enable` (D3D12 swapchain & shared fence interop for UE5 / DX12 games).
+- [x] **Add high-value missing OpenXR extensions**
+  - **Where:** `balvr/server_openxr/src/runtime.rs`, `balvr/server_openxr/src/xr_api.rs`, `balvr/server_openxr/src/d3d12.rs`, `balvr/server_openxr/cpp/encode_host.cpp`
+  - **Fix:** Implemented `XR_EXT_local_floor`, `XR_BD_controller_interaction` (Pico 4 profile), `XR_KHR_visibility_mask`, `XR_FB_display_refresh_rate` (wired to `balvr_server_core::set_preferred_fps`), `XR_EXT_hand_tracking` (26-joint OpenXR skeleton piped from `server_core`), and `XR_KHR_D3D12_enable` (full D3D12 session/swapchain/MSAA/depth support with cross-process `ID3D12Fence` ↔ `ID3D11Device5::OpenSharedFence` GPU synchronization and `RENDER_TARGET` ↔ `COMMON` resource barriers).
 
 ## 4. Live settings, security & operational polish
 

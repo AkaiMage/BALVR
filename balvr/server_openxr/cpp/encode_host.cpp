@@ -6,6 +6,7 @@
 #include <cstdarg>
 #include <cstdint>
 #include <d3d11_1.h>
+#include <d3d11_4.h>
 #include <dxgi.h>
 #include <dxgi1_2.h>
 #include <map>
@@ -24,6 +25,7 @@ static bool g_is_amd = false;
 static std::mutex g_encoder_mutex;
 static std::shared_ptr<CEncoder> g_encoder;
 static std::map<uint64_t, Microsoft::WRL::ComPtr<ID3D11Texture2D>> g_opened;
+static std::map<uint64_t, Microsoft::WRL::ComPtr<ID3D11Fence>> g_fences;
 
 struct ScratchTexture {
     Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
@@ -83,13 +85,16 @@ static void stop_current_encoder() {
     }
 }
 
-extern "C" void balvr_openxr_release_image(uint64_t handle) {
+extern "C" void balvr_openxr_release_image(uint64_t handle, uint64_t fence_handle) {
     auto encoder = current_encoder();
     if (auto found = g_opened.find(handle); found != g_opened.end()) {
         if (encoder) {
             encoder->EvictInputView(found->second.Get());
         }
         g_opened.erase(found);
+    }
+    if (fence_handle != 0) {
+        g_fences.erase(fence_handle);
     }
 }
 
@@ -230,6 +235,24 @@ static ID3D11Texture2D* open_shared(uint64_t handle_value) {
     return g_opened.emplace(handle_value, std::move(texture)).first->second.Get();
 }
 
+static ID3D11Fence* open_shared_fence(uint64_t handle_value) {
+    if (handle_value == 0 || !g_d3d || !g_d3d->GetDevice()) {
+        return nullptr;
+    }
+    auto found = g_fences.find(handle_value);
+    if (found != g_fences.end()) {
+        return found->second.Get();
+    }
+
+    Microsoft::WRL::ComPtr<ID3D11Device5> device5;
+    Microsoft::WRL::ComPtr<ID3D11Fence> fence;
+    if (FAILED(g_d3d->GetDevice()->QueryInterface(IID_PPV_ARGS(device5.GetAddressOf()))) ||
+        FAILED(device5->OpenSharedFence((HANDLE)handle_value, IID_PPV_ARGS(fence.GetAddressOf())))) {
+        return nullptr;
+    }
+    return g_fences.emplace(handle_value, std::move(fence)).first->second.Get();
+}
+
 // ReleaseSync is valid only after a successful acquire.
 static bool acquire_keyed(ID3D11Texture2D* texture, IDXGIKeyedMutex** mutex) {
     *mutex = nullptr;
@@ -271,6 +294,7 @@ static bool ensure_device(const Settings* settings, uint64_t* out_luid) {
     }
     if (g_d3d && g_d3d_adapter != settings->m_nAdapterIndex) {
         g_opened.clear();
+        g_fences.clear();
         reset_scratch_textures();
         g_d3d.reset();
         g_d3d_adapter = -1;
@@ -327,6 +351,7 @@ extern "C" bool balvr_openxr_encoder_init(const Settings* settings, uint64_t* ou
 extern "C" void balvr_openxr_encoder_shutdown() {
     stop_current_encoder();
     g_opened.clear();
+    g_fences.clear();
     reset_scratch_textures();
     g_d3d.reset();
     g_d3d_adapter = -1;
@@ -349,6 +374,12 @@ extern "C" uint32_t balvr_openxr_encoder_count() {
 struct FfiProjectionLayer {
     uint64_t left_handle;
     uint64_t right_handle;
+    uint64_t left_fence_handle;
+    uint64_t left_fence_wait;
+    uint64_t left_fence_signal;
+    uint64_t right_fence_handle;
+    uint64_t right_fence_wait;
+    uint64_t right_fence_signal;
     uint32_t left_slice;
     uint32_t right_slice;
     float left_bounds[4];
@@ -358,6 +389,9 @@ struct FfiProjectionLayer {
 
 struct FfiQuadLayer {
     uint64_t handle;
+    uint64_t fence_handle;
+    uint64_t fence_wait;
+    uint64_t fence_signal;
     uint32_t slice;
     float bounds[4];
     float position[3];
@@ -365,6 +399,12 @@ struct FfiQuadLayer {
     float size[2];
     uint8_t eye_visibility;
     uint64_t layer_flags;
+};
+
+struct FenceSyncEntry {
+    ID3D11Fence* fence;
+    uint64_t wait_value;
+    uint64_t signal_value;
 };
 
 extern "C" bool balvr_openxr_encoder_submit_layers(
@@ -392,16 +432,34 @@ extern "C" bool balvr_openxr_encoder_submit_layers(
         return false;
     }
 
-    // Open all referenced shared textures and collect unique pointers so each keyed mutex is
-    // acquired and released exactly once.
-    std::vector<ID3D11Texture2D*> unique_textures;
-    auto remember_unique = [&](ID3D11Texture2D* tex) {
-        for (auto* existing : unique_textures) {
+    // Open all referenced shared textures and collect unique keyed-mutex textures (D3D11) and
+    // unique shared fences (D3D12) so each synchronization primitive runs once per submit.
+    std::vector<ID3D11Texture2D*> unique_keyed_textures;
+    std::vector<FenceSyncEntry> unique_fences;
+    auto remember_sync = [&](ID3D11Texture2D* tex, uint64_t fence_handle, uint64_t wait_val, uint64_t signal_val) -> bool {
+        if (fence_handle != 0) {
+            ID3D11Fence* fence = open_shared_fence(fence_handle);
+            if (!fence) {
+                fprintf(stderr, "BALVR OpenXR: failed to open shared D3D12 fence\n");
+                return false;
+            }
+            for (auto& entry : unique_fences) {
+                if (entry.fence == fence) {
+                    if (wait_val > entry.wait_value) entry.wait_value = wait_val;
+                    if (signal_val > entry.signal_value) entry.signal_value = signal_val;
+                    return true;
+                }
+            }
+            unique_fences.push_back({ fence, wait_val, signal_val });
+            return true;
+        }
+        for (auto* existing : unique_keyed_textures) {
             if (existing == tex) {
-                return;
+                return true;
             }
         }
-        unique_textures.push_back(tex);
+        unique_keyed_textures.push_back(tex);
+        return true;
     };
     ID3D11Texture2D* proj_src[MAX_OPENXR_LAYERS][2] = {};
     for (uint32_t i = 0; i < projection_count; ++i) {
@@ -415,8 +473,20 @@ extern "C" bool balvr_openxr_encoder_submit_layers(
         }
         proj_src[i][0] = left;
         proj_src[i][1] = right;
-        remember_unique(left);
-        remember_unique(right);
+        if (!remember_sync(
+                left,
+                projections[i].left_fence_handle,
+                projections[i].left_fence_wait,
+                projections[i].left_fence_signal
+            )
+            || !remember_sync(
+                right,
+                projections[i].right_fence_handle,
+                projections[i].right_fence_wait,
+                projections[i].right_fence_signal
+            )) {
+            return false;
+        }
     }
     ID3D11Texture2D* quad_src[MAX_OPENXR_LAYERS] = {};
     for (uint32_t i = 0; i < quad_count; ++i) {
@@ -426,21 +496,36 @@ extern "C" bool balvr_openxr_encoder_submit_layers(
             return false;
         }
         quad_src[i] = tex;
-        remember_unique(tex);
+        if (!remember_sync(tex, quads[i].fence_handle, quads[i].fence_wait, quads[i].fence_signal)) {
+            return false;
+        }
+    }
+
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext4> context4;
+    if (!unique_fences.empty()) {
+        if (FAILED(g_d3d->GetContext()->QueryInterface(IID_PPV_ARGS(context4.GetAddressOf())))) {
+            fprintf(stderr, "BALVR OpenXR: ID3D11DeviceContext4 unavailable for D3D12 interop\n");
+            return false;
+        }
     }
 
     auto acquire_all = [&](std::vector<IDXGIKeyedMutex*>& acquired) -> bool {
-        acquired.reserve(unique_textures.size());
-        for (auto* tex : unique_textures) {
+        acquired.reserve(unique_keyed_textures.size());
+        for (auto* tex : unique_keyed_textures) {
             IDXGIKeyedMutex* mutex = nullptr;
             if (!acquire_keyed(tex, &mutex)) {
                 return false;
             }
             acquired.push_back(mutex);
         }
+        for (const auto& entry : unique_fences) {
+            if (entry.wait_value > 0 && FAILED(context4->Wait(entry.fence, entry.wait_value))) {
+                return false;
+            }
+        }
         return true;
     };
-    auto release_all = [](std::vector<IDXGIKeyedMutex*>& acquired) {
+    auto release_all = [&](std::vector<IDXGIKeyedMutex*>& acquired) {
         for (auto* mutex : acquired) {
             if (mutex) {
                 mutex->ReleaseSync(0);
@@ -448,6 +533,16 @@ extern "C" bool balvr_openxr_encoder_submit_layers(
             }
         }
         acquired.clear();
+        bool signaled = false;
+        for (const auto& entry : unique_fences) {
+            if (entry.signal_value > 0) {
+                context4->Signal(entry.fence, entry.signal_value);
+                signaled = true;
+            }
+        }
+        if (signaled) {
+            g_d3d->GetContext()->Flush();
+        }
     };
 
     auto encoder = current_encoder();

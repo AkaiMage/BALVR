@@ -7,7 +7,8 @@ use balvr_filesystem as afs;
 use balvr_xr_runtime::protocol::{
     self, CONTROLLERS, CONTROLLERS_RESULT, EyeViews, HAPTICS, HAPTICS_ACK, HELLO, HELLO_ACK,
     HelloAck, IMAGES_RELEASED, IMAGES_SHARED, IMAGES_SHARED_ACK, PoseMsg, REQUEST_REFRESH_RATE,
-    REQUEST_REFRESH_RATE_ACK, SHUTDOWN, SUBMIT, SUBMIT_ACK, WAIT_FRAME, WAIT_FRAME_RESULT,
+    REQUEST_REFRESH_RATE_ACK, SHUTDOWN, SUBMIT, SUBMIT_ACK, SharedImageHandle, WAIT_FRAME,
+    WAIT_FRAME_RESULT,
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -583,11 +584,16 @@ fn accept_client() -> io::Result<File> {
     Ok(unsafe { File::from_raw_handle(handle.0 as *mut _) })
 }
 
+struct DuplicatedImage {
+    texture: OwnedHandle,
+    fence: Option<OwnedHandle>,
+}
+
 #[derive(Default)]
-struct ClientImages(HashMap<u64, OwnedHandle>);
+struct ClientImages(HashMap<u64, DuplicatedImage>);
 
 impl ClientImages {
-    fn register(&mut self, file: &File, handles: &[u64]) -> io::Result<()> {
+    fn register(&mut self, file: &File, handles: &[SharedImageHandle]) -> io::Result<()> {
         let mut pid = 0;
         unsafe { GetNamedPipeClientProcessId(HANDLE(file.as_raw_handle()), &mut pid) }
             .map_err(io::Error::other)?;
@@ -598,20 +604,12 @@ impl ClientImages {
                 ))
             })?;
         let _owned_process = unsafe { OwnedHandle::from_raw_handle(process.0) };
-        for &key in handles {
-            // Only duplicate handles from the process on this pipe, never interpret an
-            // incoming value as a compositor handle.
-            if key == 0 || key > i32::MAX as u64 || self.0.contains_key(&key) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid shared image handle",
-                ));
-            }
+        let dup_one = |raw: u64| -> io::Result<OwnedHandle> {
             let mut duplicate = HANDLE::default();
             unsafe {
                 DuplicateHandle(
                     process,
-                    HANDLE(key as usize as *mut _),
+                    HANDLE(raw as usize as *mut _),
                     GetCurrentProcess(),
                     &mut duplicate,
                     0,
@@ -620,26 +618,55 @@ impl ClientImages {
                 )
             }
             .map_err(io::Error::other)?;
+            Ok(unsafe { OwnedHandle::from_raw_handle(duplicate.0) })
+        };
+        for &entry in handles {
+            // Only duplicate handles from the process on this pipe, never interpret an
+            // incoming value as a compositor handle.
+            if entry.texture == 0
+                || entry.texture > i32::MAX as u64
+                || entry.fence > i32::MAX as u64
+                || self.0.contains_key(&entry.texture)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid shared image handle",
+                ));
+            }
+            let texture = dup_one(entry.texture)?;
+            let fence = if entry.fence != 0 {
+                Some(dup_one(entry.fence)?)
+            } else {
+                None
+            };
             self.0
-                .insert(key, unsafe { OwnedHandle::from_raw_handle(duplicate.0) });
+                .insert(entry.texture, DuplicatedImage { texture, fence });
         }
         Ok(())
     }
 
-    fn lookup(&self, handle: u64) -> Option<u64> {
-        self.0
-            .get(&handle)
-            .map(|handle| handle.as_raw_handle() as usize as u64)
+    fn lookup(&self, handle: u64) -> Option<(u64, u64)> {
+        self.0.get(&handle).map(|dup| {
+            (
+                dup.texture.as_raw_handle() as usize as u64,
+                dup.fence
+                    .as_ref()
+                    .map_or(0, |f| f.as_raw_handle() as usize as u64),
+            )
+        })
     }
 
-    fn release(&mut self, handles: &[u64]) {
+    fn release(&mut self, handles: &[SharedImageHandle]) {
         let _encoder = ENCODER.lock().unwrap_or_else(|error| error.into_inner());
-        for &handle in handles {
-            if let Some(duplicate) = self.0.remove(&handle) {
+        for &entry in handles {
+            if let Some(dup) = self.0.remove(&entry.texture) {
+                let tex = dup.texture.as_raw_handle() as usize as u64;
+                let fence = dup
+                    .fence
+                    .as_ref()
+                    .map_or(0, |f| f.as_raw_handle() as usize as u64);
                 unsafe {
-                    compositor_encoder::balvr_openxr_release_image(duplicate.as_raw_handle()
-                        as usize
-                        as u64);
+                    compositor_encoder::balvr_openxr_release_image(tex, fence);
                 }
             }
         }
@@ -650,11 +677,14 @@ impl Drop for ClientImages {
     fn drop(&mut self) {
         if !self.0.is_empty() {
             let _encoder = ENCODER.lock().unwrap_or_else(|error| error.into_inner());
-            for duplicate in self.0.values() {
+            for dup in self.0.values() {
+                let tex = dup.texture.as_raw_handle() as usize as u64;
+                let fence = dup
+                    .fence
+                    .as_ref()
+                    .map_or(0, |f| f.as_raw_handle() as usize as u64);
                 unsafe {
-                    compositor_encoder::balvr_openxr_release_image(duplicate.as_raw_handle()
-                        as usize
-                        as u64);
+                    compositor_encoder::balvr_openxr_release_image(tex, fence);
                 }
             }
         }
@@ -751,7 +781,7 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
                 let mut ffi_projections = Vec::with_capacity(submit.projections.len());
                 let mut missing = false;
                 for layer in &submit.projections {
-                    let (Some(left), Some(right)) = (
+                    let (Some((left, left_fence)), Some((right, right_fence))) = (
                         images.lookup(layer.left_handle),
                         images.lookup(layer.right_handle),
                     ) else {
@@ -761,6 +791,12 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
                     ffi_projections.push(FfiProjectionLayer {
                         left_handle: left,
                         right_handle: right,
+                        left_fence_handle: left_fence,
+                        left_fence_wait: layer.left_fence_wait,
+                        left_fence_signal: layer.left_fence_signal,
+                        right_fence_handle: right_fence,
+                        right_fence_wait: layer.right_fence_wait,
+                        right_fence_signal: layer.right_fence_signal,
                         left_slice: layer.left_slice,
                         right_slice: layer.right_slice,
                         left_bounds: layer.left_bounds,
@@ -771,12 +807,15 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
                 let mut ffi_quads = Vec::with_capacity(submit.quads.len());
                 if !missing {
                     for quad in &submit.quads {
-                        let Some(handle) = images.lookup(quad.handle) else {
+                        let Some((handle, fence_handle)) = images.lookup(quad.handle) else {
                             missing = true;
                             break;
                         };
                         ffi_quads.push(FfiQuadLayer {
                             handle,
+                            fence_handle,
+                            fence_wait: quad.fence_wait,
+                            fence_signal: quad.fence_signal,
                             slice: quad.slice,
                             bounds: quad.bounds,
                             position: [

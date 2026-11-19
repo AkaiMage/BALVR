@@ -160,6 +160,9 @@ impl StructureType {
     pub const GRAPHICS_BINDING_D3D11_KHR: Self = Self(1000027000);
     pub const SWAPCHAIN_IMAGE_D3D11_KHR: Self = Self(1000027001);
     pub const GRAPHICS_REQUIREMENTS_D3D11_KHR: Self = Self(1000027002);
+    pub const GRAPHICS_BINDING_D3D12_KHR: Self = Self(1000028000);
+    pub const SWAPCHAIN_IMAGE_D3D12_KHR: Self = Self(1000028001);
+    pub const GRAPHICS_REQUIREMENTS_D3D12_KHR: Self = Self(1000028002);
     pub const EVENT_DATA_INTERACTION_PROFILE_CHANGED: Self = Self(52);
     pub const SYSTEM_EYE_GAZE_INTERACTION_PROPERTIES_EXT: Self = Self(1000030000);
     pub const EYE_GAZE_SAMPLE_TIME_EXT: Self = Self(1000030001);
@@ -503,6 +506,14 @@ pub struct SwapchainImageD3D11KHR {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SwapchainImageD3D12KHR {
+    pub ty: StructureType,
+    pub next: *mut c_void,
+    pub texture: *mut c_void,
+}
+
+#[repr(C)]
 pub struct SwapchainImageAcquireInfo {
     pub ty: StructureType,
     pub next: *const c_void,
@@ -530,6 +541,22 @@ pub struct GraphicsBindingD3D11KHR {
 
 #[repr(C)]
 pub struct GraphicsRequirementsD3D11KHR {
+    pub ty: StructureType,
+    pub next: *mut c_void,
+    pub adapter_luid: Luid,
+    pub min_feature_level: u32,
+}
+
+#[repr(C)]
+pub struct GraphicsBindingD3D12KHR {
+    pub ty: StructureType,
+    pub next: *const c_void,
+    pub device: *mut c_void,
+    pub queue: *mut c_void,
+}
+
+#[repr(C)]
+pub struct GraphicsRequirementsD3D12KHR {
     pub ty: StructureType,
     pub next: *mut c_void,
     pub adapter_luid: Luid,

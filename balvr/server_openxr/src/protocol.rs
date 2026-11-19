@@ -6,9 +6,9 @@ use balvr_common::openxr_session;
 use std::io::{self, Read, Write};
 
 pub const PIPE_NAME: &str = r"\\.\pipe\balvr-openxr";
-/// 5: velocities, hand skeletons, offered refresh rates, multi-layer/quad submission, and
-/// variable-length swapchain handle lists (for static 1-image swapchains).
-pub const PROTOCOL_VERSION: u32 = 5;
+/// 6: D3D12 shared fence handles on `IMAGES_SHARED` / `IMAGES_RELEASED` and fence wait/signal
+/// values on projection/quad submissions.
+pub const PROTOCOL_VERSION: u32 = 6;
 
 pub const HELLO: u32 = 1;
 pub const HELLO_ACK: u32 = 2;
@@ -94,10 +94,21 @@ pub struct EyeViews {
     pub stamp_ns: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SharedImageHandle {
+    pub texture: u64,
+    /// Optional shared fence NT handle (`0` for D3D11 keyed-mutex images; non-zero for D3D12).
+    pub fence: u64,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct ProjectionLayerMsg {
     pub left_handle: u64,
     pub right_handle: u64,
+    pub left_fence_wait: u64,
+    pub left_fence_signal: u64,
+    pub right_fence_wait: u64,
+    pub right_fence_signal: u64,
     pub left_slice: u32,
     pub right_slice: u32,
     pub left_bounds: [f32; 4],
@@ -108,6 +119,8 @@ pub struct ProjectionLayerMsg {
 #[derive(Clone, Copy, Debug)]
 pub struct QuadLayerMsg {
     pub handle: u64,
+    pub fence_wait: u64,
+    pub fence_signal: u64,
     pub slice: u32,
     pub bounds: [f32; 4],
     /// Quad center and orientation relative to the head (VIEW space).
@@ -395,13 +408,17 @@ fn decode_eye_views(cursor: &mut Cursor<'_>) -> io::Result<EyeViews> {
 }
 
 pub fn encode_submit(submit: &Submit) -> Vec<u8> {
-    let mut out = Vec::with_capacity(48 + submit.projections.len() * 64 + submit.quads.len() * 76);
+    let mut out = Vec::with_capacity(48 + submit.projections.len() * 96 + submit.quads.len() * 96);
     push_i64(&mut out, submit.time_ns);
     push_pose(&mut out, submit.pose);
     push_u32(&mut out, submit.projections.len() as u32);
     for layer in &submit.projections {
         push_u64(&mut out, layer.left_handle);
         push_u64(&mut out, layer.right_handle);
+        push_u64(&mut out, layer.left_fence_wait);
+        push_u64(&mut out, layer.left_fence_signal);
+        push_u64(&mut out, layer.right_fence_wait);
+        push_u64(&mut out, layer.right_fence_signal);
         push_u32(&mut out, layer.left_slice);
         push_u32(&mut out, layer.right_slice);
         push_fov(&mut out, layer.left_bounds);
@@ -411,6 +428,8 @@ pub fn encode_submit(submit: &Submit) -> Vec<u8> {
     push_u32(&mut out, submit.quads.len() as u32);
     for quad in &submit.quads {
         push_u64(&mut out, quad.handle);
+        push_u64(&mut out, quad.fence_wait);
+        push_u64(&mut out, quad.fence_signal);
         push_u32(&mut out, quad.slice);
         push_fov(&mut out, quad.bounds);
         push_pose(&mut out, quad.pose_in_head);
@@ -437,6 +456,10 @@ pub fn decode_submit(payload: &[u8]) -> io::Result<Submit> {
         projections.push(ProjectionLayerMsg {
             left_handle: cursor.u64()?,
             right_handle: cursor.u64()?,
+            left_fence_wait: cursor.u64()?,
+            left_fence_signal: cursor.u64()?,
+            right_fence_wait: cursor.u64()?,
+            right_fence_signal: cursor.u64()?,
             left_slice: cursor.u32()?,
             right_slice: cursor.u32()?,
             left_bounds: cursor.fov()?,
@@ -455,6 +478,8 @@ pub fn decode_submit(payload: &[u8]) -> io::Result<Submit> {
     for _ in 0..quad_count {
         quads.push(QuadLayerMsg {
             handle: cursor.u64()?,
+            fence_wait: cursor.u64()?,
+            fence_signal: cursor.u64()?,
             slice: cursor.u32()?,
             bounds: cursor.fov()?,
             pose_in_head: cursor.pose()?,
@@ -471,19 +496,20 @@ pub fn decode_submit(payload: &[u8]) -> io::Result<Submit> {
     })
 }
 
-pub fn encode_handles(handles: &[u64]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(4 + handles.len() * 8);
+pub fn encode_handles(handles: &[SharedImageHandle]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + handles.len() * 16);
     push_u32(&mut out, handles.len() as u32);
     for handle in handles {
-        push_u64(&mut out, *handle);
+        push_u64(&mut out, handle.texture);
+        push_u64(&mut out, handle.fence);
     }
     out
 }
 
-pub fn decode_handles(payload: &[u8]) -> io::Result<Vec<u64>> {
+pub fn decode_handles(payload: &[u8]) -> io::Result<Vec<SharedImageHandle>> {
     let mut cursor = Cursor::new(payload);
     let count = cursor.u32()? as usize;
-    if count == 0 || count > MAX_SWAPCHAIN_HANDLES || payload.len() != 4 + count * 8 {
+    if count == 0 || count > MAX_SWAPCHAIN_HANDLES || payload.len() != 4 + count * 16 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid handle list",
@@ -491,7 +517,10 @@ pub fn decode_handles(payload: &[u8]) -> io::Result<Vec<u64>> {
     }
     let mut handles = Vec::with_capacity(count);
     for _ in 0..count {
-        handles.push(cursor.u64()?);
+        handles.push(SharedImageHandle {
+            texture: cursor.u64()?,
+            fence: cursor.u64()?,
+        });
     }
     Ok(handles)
 }
@@ -671,6 +700,10 @@ mod tests {
             projections: vec![ProjectionLayerMsg {
                 left_handle: 7,
                 right_handle: 8,
+                left_fence_wait: 1,
+                left_fence_signal: 2,
+                right_fence_wait: 3,
+                right_fence_signal: 4,
                 left_slice: 0,
                 right_slice: 1,
                 left_bounds: [0.0, 0.0, 1.0, 1.0],
@@ -679,6 +712,8 @@ mod tests {
             }],
             quads: vec![QuadLayerMsg {
                 handle: 9,
+                fence_wait: 5,
+                fence_signal: 6,
                 slice: 0,
                 bounds: [0.0, 0.0, 1.0, 1.0],
                 pose_in_head: PoseMsg {
@@ -695,19 +730,38 @@ mod tests {
         assert_eq!(decoded.pose.py, 2.0);
         assert_eq!(decoded.projections.len(), 1);
         assert_eq!(decoded.projections[0].left_handle, 7);
+        assert_eq!(decoded.projections[0].left_fence_wait, 1);
+        assert_eq!(decoded.projections[0].right_fence_signal, 4);
         assert_eq!(decoded.projections[0].right_bounds, [0.0, 0.0, 0.5, 1.0]);
         assert_eq!(decoded.quads.len(), 1);
+        assert_eq!(decoded.quads[0].fence_wait, 5);
+        assert_eq!(decoded.quads[0].fence_signal, 6);
         assert_eq!(decoded.quads[0].size, [1.2, 0.8]);
         assert_eq!(decoded.quads[0].pose_in_head.pz, -1.5);
     }
 
     #[test]
     fn decode_handles_supports_static_and_triple_swapchains() {
-        assert_eq!(decode_handles(&encode_handles(&[42])).unwrap(), vec![42]);
-        assert_eq!(
-            decode_handles(&encode_handles(&[1, 2, 3])).unwrap(),
-            vec![1, 2, 3]
-        );
+        let single = [SharedImageHandle {
+            texture: 42,
+            fence: 99,
+        }];
+        assert_eq!(decode_handles(&encode_handles(&single)).unwrap(), single);
+        let triple = [
+            SharedImageHandle {
+                texture: 1,
+                fence: 0,
+            },
+            SharedImageHandle {
+                texture: 2,
+                fence: 0,
+            },
+            SharedImageHandle {
+                texture: 3,
+                fence: 0,
+            },
+        ];
+        assert_eq!(decode_handles(&encode_handles(&triple)).unwrap(), triple);
         assert!(decode_handles(&encode_handles(&[])).is_err());
     }
 }

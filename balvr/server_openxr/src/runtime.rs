@@ -25,9 +25,12 @@ use windows::{
 use crate::xr_api as xr;
 
 use crate::{
-    d3d11::{GpuDevice, SharedImage},
+    d3d11::{GpuDevice, ImageWait, SharedImage},
+    d3d12::{D3D12Device, D3D12Image, D3D12ImageWait},
     ipc::CompositorLink,
-    protocol::{EyeViews, HapticsMsg, PoseMsg, ProjectionLayerMsg, QuadLayerMsg, Submit},
+    protocol::{
+        EyeViews, HapticsMsg, PoseMsg, ProjectionLayerMsg, QuadLayerMsg, SharedImageHandle, Submit,
+    },
 };
 
 const INSTANCE_ID: u64 = 1;
@@ -89,8 +92,172 @@ struct SyncedInput {
     active: bool,
 }
 
+enum SessionDevice {
+    D3D11(GpuDevice),
+    D3D12(D3D12Device),
+}
+
+impl SessionDevice {
+    fn share(&self) -> Self {
+        match self {
+            Self::D3D11(dev) => Self::D3D11(dev.share()),
+            Self::D3D12(dev) => Self::D3D12(dev.share()),
+        }
+    }
+
+    fn adapter_luid(&self) -> Option<u64> {
+        match self {
+            Self::D3D11(dev) => dev.adapter_luid(),
+            Self::D3D12(dev) => Some(dev.adapter_luid()),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_images(
+        &self,
+        width: u32,
+        height: u32,
+        format: i64,
+        sample_count: u32,
+        array_size: u32,
+        mip_count: u32,
+        usage: xr::SwapchainUsageFlags,
+        static_image: bool,
+    ) -> Result<Vec<SwapchainImage>, String> {
+        match self {
+            Self::D3D11(dev) => dev
+                .create_images(
+                    width,
+                    height,
+                    format,
+                    sample_count,
+                    array_size,
+                    mip_count,
+                    usage,
+                    static_image,
+                )
+                .map(|v| v.into_iter().map(SwapchainImage::D3D11).collect()),
+            Self::D3D12(dev) => dev
+                .create_images(
+                    width,
+                    height,
+                    format,
+                    sample_count,
+                    array_size,
+                    mip_count,
+                    usage,
+                    static_image,
+                )
+                .map(|v| v.into_iter().map(SwapchainImage::D3D12).collect()),
+        }
+    }
+
+    fn flush_before_release(&self) {
+        if let Self::D3D11(dev) = self {
+            dev.flush();
+        }
+    }
+}
+
+enum SwapchainImage {
+    D3D11(SharedImage),
+    D3D12(D3D12Image),
+}
+
+impl SwapchainImage {
+    fn width(&self) -> u32 {
+        match self {
+            Self::D3D11(img) => img.width,
+            Self::D3D12(img) => img.width,
+        }
+    }
+
+    fn height(&self) -> u32 {
+        match self {
+            Self::D3D11(img) => img.height,
+            Self::D3D12(img) => img.height,
+        }
+    }
+
+    fn is_d3d12(&self) -> bool {
+        matches!(self, Self::D3D12(_))
+    }
+
+    fn texture_ptr(&self) -> *mut c_void {
+        match self {
+            Self::D3D11(img) => img.texture_ptr(),
+            Self::D3D12(img) => img.texture_ptr(),
+        }
+    }
+
+    fn shared_handle(&self) -> Option<u64> {
+        match self {
+            Self::D3D11(img) => img.shared_handle(),
+            Self::D3D12(img) => img.shared_handle(),
+        }
+    }
+
+    fn shared_entry(&self) -> Option<SharedImageHandle> {
+        Some(SharedImageHandle {
+            texture: self.shared_handle()?,
+            fence: match self {
+                Self::D3D11(_) => 0,
+                Self::D3D12(img) => img.fence_handle().unwrap_or(0),
+            },
+        })
+    }
+
+    fn waiter(&self) -> ImageWaiter {
+        match self {
+            Self::D3D11(img) => ImageWaiter::D3D11(img.waiter()),
+            Self::D3D12(img) => ImageWaiter::D3D12(img.waiter()),
+        }
+    }
+
+    fn on_wait_ready(&mut self) -> windows::core::Result<()> {
+        match self {
+            Self::D3D11(_) => Ok(()),
+            Self::D3D12(img) => img.on_wait_ready(),
+        }
+    }
+
+    fn release(&mut self) -> windows::core::Result<()> {
+        match self {
+            Self::D3D11(img) => img.release(),
+            Self::D3D12(img) => img.release(),
+        }
+    }
+
+    fn prepare_submit(&mut self, is_static: bool) -> (u64, u64, u64) {
+        match self {
+            Self::D3D11(_) => (0, 0, 0),
+            Self::D3D12(img) => img.prepare_submit(is_static),
+        }
+    }
+
+    fn rollback_submit(&mut self, prev_expected: u64) {
+        if let Self::D3D12(img) = self {
+            img.rollback_submit(prev_expected);
+        }
+    }
+}
+
+enum ImageWaiter {
+    D3D11(ImageWait),
+    D3D12(D3D12ImageWait),
+}
+
+impl ImageWaiter {
+    fn acquire(&self, timeout_ms: u32) -> Result<bool, ()> {
+        match self {
+            Self::D3D11(wait) => wait.acquire(timeout_ms),
+            Self::D3D12(wait) => wait.wait(timeout_ms),
+        }
+    }
+}
+
 struct SwapchainRec {
-    images: Vec<SharedImage>,
+    images: Vec<SwapchainImage>,
     acquired: VecDeque<u32>,
     next_index: u32,
     wait_state: ImageWaitState,
@@ -209,18 +376,18 @@ fn next_frame_deadline(
     }
 }
 
-fn shared_handles(images: &[SharedImage]) -> Option<Vec<u64>> {
+fn shared_handles(images: &[SwapchainImage]) -> Option<Vec<SharedImageHandle>> {
     if images.is_empty() {
         return None;
     }
     images
         .iter()
-        .map(SharedImage::shared_handle)
-        .collect::<Option<Vec<u64>>>()
+        .map(SwapchainImage::shared_entry)
+        .collect::<Option<Vec<SharedImageHandle>>>()
 }
 
 struct SessionRec {
-    device: GpuDevice,
+    device: SessionDevice,
     running: bool,
     exit_requested: bool,
     frame_period: Duration,
@@ -266,6 +433,8 @@ struct Runtime {
     right_angular_vel: [f32; 3],
     left_skeleton: Option<[PoseMsg; 26]>,
     right_skeleton: Option<[PoseMsg; 26]>,
+    /// The game enabled XR_KHR_D3D12_enable.
+    d3d12_extension: bool,
     /// The game enabled XR_EXT_eye_gaze_interaction.
     eye_gaze_extension: bool,
     /// The game enabled XR_EXT_hand_tracking.
@@ -442,6 +611,7 @@ fn lookup(name: &str) -> Option<xr::pfn::VoidFunction> {
         "xrApplyHapticFeedback" => xr_apply_haptic_feedback as *const (),
         "xrStopHapticFeedback" => xr_stop_haptic_feedback as *const (),
         "xrGetD3D11GraphicsRequirementsKHR" => xr_get_d3d11_graphics_requirements_khr as *const (),
+        "xrGetD3D12GraphicsRequirementsKHR" => xr_get_d3d12_graphics_requirements_khr as *const (),
         "xrConvertWin32PerformanceCounterToTimeKHR" => {
             xr_convert_win32_performance_counter_to_time_khr as *const ()
         }
@@ -499,6 +669,7 @@ fn write_array(dst: &mut [c_char], text: &str) {
 
 const EXTENSIONS: &[(&str, u32)] = &[
     ("XR_KHR_D3D11_enable", 9),
+    (D3D12_EXTENSION, 9),
     ("XR_KHR_win32_convert_performance_counter_time", 1),
     ("XR_KHR_composition_layer_depth", 6),
     ("XR_KHR_visibility_mask", 2),
@@ -509,6 +680,7 @@ const EXTENSIONS: &[(&str, u32)] = &[
     ("XR_BD_controller_interaction", 2),
 ];
 
+const D3D12_EXTENSION: &str = "XR_KHR_D3D12_enable";
 const EYE_GAZE_EXTENSION: &str = "XR_EXT_eye_gaze_interaction";
 const HAND_TRACKING_EXTENSION: &str = "XR_EXT_hand_tracking";
 const EYE_GAZE_PROFILE: &str = "/interaction_profiles/ext/eye_gaze_interaction";
@@ -574,6 +746,7 @@ unsafe extern "system" fn xr_create_instance(
     if requested.major() != 1 {
         return xr::Result::ERROR_API_VERSION_UNSUPPORTED;
     }
+    let mut d3d12_extension = false;
     let mut eye_gaze_extension = false;
     let mut hand_tracking_extension = false;
     if info.enabled_extension_count > 0 {
@@ -591,6 +764,7 @@ unsafe extern "system" fn xr_create_instance(
             if !extension_supported(name) {
                 return xr::Result::ERROR_EXTENSION_NOT_PRESENT;
             }
+            d3d12_extension |= name == D3D12_EXTENSION;
             eye_gaze_extension |= name == EYE_GAZE_EXTENSION;
             hand_tracking_extension |= name == HAND_TRACKING_EXTENSION;
         }
@@ -658,6 +832,7 @@ unsafe extern "system" fn xr_create_instance(
         right_angular_vel: [0.0; 3],
         left_skeleton: None,
         right_skeleton: None,
+        d3d12_extension,
         eye_gaze_extension,
         hand_tracking_extension,
         eye_gaze_supported: link_eye_gaze,
@@ -887,13 +1062,22 @@ unsafe extern "system" fn xr_enumerate_environment_blend_modes(
     xr::Result::SUCCESS
 }
 
-fn find_d3d11_device(next: *const c_void) -> Option<*mut c_void> {
+enum GraphicsBinding {
+    D3D11(*mut c_void),
+    D3D12(*mut c_void, *mut c_void),
+}
+
+fn find_graphics_binding(next: *const c_void) -> Option<GraphicsBinding> {
     let mut cursor = next;
     while !cursor.is_null() {
         let header = unsafe { &*(cursor as *const xr::BaseInStructure) };
         if header.ty == xr::StructureType::GRAPHICS_BINDING_D3D11_KHR {
             let binding = unsafe { &*(cursor as *const xr::GraphicsBindingD3D11KHR) };
-            return Some(binding.device);
+            return Some(GraphicsBinding::D3D11(binding.device));
+        }
+        if header.ty == xr::StructureType::GRAPHICS_BINDING_D3D12_KHR {
+            let binding = unsafe { &*(cursor as *const xr::GraphicsBindingD3D12KHR) };
+            return Some(GraphicsBinding::D3D12(binding.device, binding.queue));
         }
         cursor = header.next;
     }
@@ -912,10 +1096,17 @@ unsafe extern "system" fn xr_create_session(
     if info.system_id.into_raw() != 1 {
         return xr::Result::ERROR_SYSTEM_INVALID;
     }
-    let Some(device_ptr) = find_d3d11_device(info.next) else {
+    let Some(binding) = find_graphics_binding(info.next) else {
         return xr::Result::ERROR_GRAPHICS_DEVICE_INVALID;
     };
-    let Some(device) = GpuDevice::from_raw(device_ptr) else {
+    let is_d3d12 = matches!(binding, GraphicsBinding::D3D12(_, _));
+    let device = match binding {
+        GraphicsBinding::D3D11(dev) => GpuDevice::from_raw(dev).map(SessionDevice::D3D11),
+        GraphicsBinding::D3D12(dev, queue) => {
+            D3D12Device::from_raw(dev, queue).map(SessionDevice::D3D12)
+        }
+    };
+    let Some(device) = device else {
         return xr::Result::ERROR_GRAPHICS_DEVICE_INVALID;
     };
     let device_luid = device.adapter_luid();
@@ -923,12 +1114,16 @@ unsafe extern "system" fn xr_create_session(
         if runtime.session.is_some() {
             return xr::Result::ERROR_LIMIT_REACHED;
         }
+        if is_d3d12 && !runtime.d3d12_extension {
+            return xr::Result::ERROR_GRAPHICS_DEVICE_INVALID;
+        }
         if runtime.adapter_luid != 0
             && let Some(luid) = device_luid
             && luid != runtime.adapter_luid
         {
             eprintln!(
-                "BALVR OpenXR: D3D11 device adapter LUID {luid:#x} does not match compositor LUID {:#x}",
+                "BALVR OpenXR: {} device adapter LUID {luid:#x} does not match compositor LUID {:#x}",
+                if is_d3d12 { "D3D12" } else { "D3D11" },
                 runtime.adapter_luid
             );
             return xr::Result::ERROR_GRAPHICS_DEVICE_INVALID;
@@ -2004,11 +2199,11 @@ unsafe extern "system" fn xr_create_swapchain(
         let id = runtime.alloc_id();
         let width = images
             .first()
-            .map(|image| image.width)
+            .map(SwapchainImage::width)
             .unwrap_or(info.width);
         let height = images
             .first()
-            .map(|image| image.height)
+            .map(SwapchainImage::height)
             .unwrap_or(info.height);
         runtime.swapchains.insert(
             id,
@@ -2068,14 +2263,16 @@ unsafe extern "system" fn xr_enumerate_swapchain_images(
     }
     let textures = with_runtime(|runtime| {
         runtime.swapchains.get(&swapchain.into_raw()).map(|chain| {
-            chain
+            let is_d3d12 = chain.images.first().is_some_and(SwapchainImage::is_d3d12);
+            let ptrs = chain
                 .images
                 .iter()
                 .map(|image| image.texture_ptr())
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            (is_d3d12, ptrs)
         })
     });
-    let Ok(Some(textures)) = textures else {
+    let Ok(Some((is_d3d12, textures))) = textures else {
         return xr::Result::ERROR_HANDLE_INVALID;
     };
     unsafe { *count = textures.len() as u32 };
@@ -2085,13 +2282,24 @@ unsafe extern "system" fn xr_enumerate_swapchain_images(
     if capacity < textures.len() as u32 {
         return xr::Result::ERROR_SIZE_INSUFFICIENT;
     }
-    let stride = std::mem::size_of::<xr::SwapchainImageD3D11KHR>();
-    for (index, texture) in textures.iter().enumerate() {
-        let image = unsafe {
-            &mut *((images as *mut u8).add(index * stride) as *mut xr::SwapchainImageD3D11KHR)
-        };
-        image.ty = xr::StructureType::SWAPCHAIN_IMAGE_D3D11_KHR;
-        image.texture = *texture;
+    if is_d3d12 {
+        let stride = std::mem::size_of::<xr::SwapchainImageD3D12KHR>();
+        for (index, texture) in textures.iter().enumerate() {
+            let image = unsafe {
+                &mut *((images as *mut u8).add(index * stride) as *mut xr::SwapchainImageD3D12KHR)
+            };
+            image.ty = xr::StructureType::SWAPCHAIN_IMAGE_D3D12_KHR;
+            image.texture = *texture;
+        }
+    } else {
+        let stride = std::mem::size_of::<xr::SwapchainImageD3D11KHR>();
+        for (index, texture) in textures.iter().enumerate() {
+            let image = unsafe {
+                &mut *((images as *mut u8).add(index * stride) as *mut xr::SwapchainImageD3D11KHR)
+            };
+            image.ty = xr::StructureType::SWAPCHAIN_IMAGE_D3D11_KHR;
+            image.texture = *texture;
+        }
     }
     xr::Result::SUCCESS
 }
@@ -2174,6 +2382,10 @@ unsafe extern "system" fn xr_wait_swapchain_image(
         };
         match acquired {
             Ok(true) => {
+                if chain.images[index as usize].on_wait_ready().is_err() {
+                    chain.wait_state = ImageWaitState::Idle;
+                    return xr::Result::ERROR_RUNTIME_FAILURE;
+                }
                 chain.wait_state = ImageWaitState::Ready;
                 if chain.last_released == Some(index) {
                     chain.last_released = None;
@@ -2221,7 +2433,7 @@ unsafe extern "system" fn xr_release_swapchain_image(
     };
     // Publish the application's queued rendering before handing the keyed mutex to the reader.
     if let Some(device) = device {
-        device.flush();
+        device.flush_before_release();
     }
     with_runtime(|runtime| {
         let Some(chain) = runtime.swapchains.get_mut(&handle) else {
@@ -2378,12 +2590,32 @@ unsafe extern "system" fn xr_end_frame(
     };
     // Keep submissions ordered with image deregistration on the same pipe.
     let mut link = link.lock().unwrap_or_else(|error| error.into_inner());
-    let submit = with_runtime(|runtime| -> Result<Option<Submit>, xr::Result> {
+    let prepared = with_runtime(|runtime| -> Result<Option<(Submit, Vec<(u64, u32, u64)>)>, xr::Result> {
         let tracking = runtime.tracking_at(info.display_time);
         let head_inv = glam_pose(tracking.head).inverse();
         let mut projections = Vec::new();
         let mut quads = Vec::new();
         let mut skipped_unsupported = false;
+        // Deduplicate fence signal allocation when the same swapchain image appears multiple
+        // times in one xrEndFrame (e.g. single-pass stereo array or side-by-side texture).
+        let mut fence_alloc: HashMap<(u64, u32), (u64, u64, u64)> = HashMap::new();
+        let mut get_fence_sync = |swapchains: &mut HashMap<u64, SwapchainRec>,
+                                  chain_id: u64,
+                                  image_index: u32|
+         -> (u64, u64) {
+            if let Some(&(wait, signal, _)) = fence_alloc.get(&(chain_id, image_index)) {
+                return (wait, signal);
+            }
+            let Some(chain) = swapchains.get_mut(&chain_id) else {
+                return (0, 0);
+            };
+            let is_static = chain.static_image;
+            let (wait, signal, prev) = chain.images[image_index as usize].prepare_submit(is_static);
+            if signal > 0 {
+                fence_alloc.insert((chain_id, image_index), (wait, signal, prev));
+            }
+            (wait, signal)
+        };
 
         for index in 0..info.layer_count {
             let candidate = unsafe { *info.layers.add(index as usize) };
@@ -2405,34 +2637,38 @@ unsafe extern "system" fn xr_end_frame(
                 } else {
                     left
                 };
-                let left_chain = runtime
-                    .swapchains
-                    .get(&left.sub_image.swapchain.into_raw())
-                    .ok_or(xr::Result::ERROR_LAYER_INVALID)?;
-                let right_chain = runtime
-                    .swapchains
-                    .get(&right.sub_image.swapchain.into_raw())
-                    .ok_or(xr::Result::ERROR_LAYER_INVALID)?;
-                let left_index = left_chain
-                    .last_released
-                    .ok_or(xr::Result::ERROR_LAYER_INVALID)?;
-                let right_index = right_chain
-                    .last_released
-                    .ok_or(xr::Result::ERROR_LAYER_INVALID)?;
-                let left_image = left_chain
-                    .images
-                    .get(left_index as usize)
-                    .ok_or(xr::Result::ERROR_LAYER_INVALID)?;
-                let right_image = right_chain
-                    .images
-                    .get(right_index as usize)
-                    .ok_or(xr::Result::ERROR_LAYER_INVALID)?;
-                let left_handle = left_image
-                    .shared_handle()
-                    .ok_or(xr::Result::ERROR_LAYER_INVALID)?;
-                let right_handle = right_image
-                    .shared_handle()
-                    .ok_or(xr::Result::ERROR_LAYER_INVALID)?;
+                let left_chain_id = left.sub_image.swapchain.into_raw();
+                let right_chain_id = right.sub_image.swapchain.into_raw();
+                let (left_index, left_handle, left_w, left_h, left_arr) = {
+                    let chain = runtime
+                        .swapchains
+                        .get(&left_chain_id)
+                        .ok_or(xr::Result::ERROR_LAYER_INVALID)?;
+                    let idx = chain.last_released.ok_or(xr::Result::ERROR_LAYER_INVALID)?;
+                    let handle = chain
+                        .images
+                        .get(idx as usize)
+                        .and_then(SwapchainImage::shared_handle)
+                        .ok_or(xr::Result::ERROR_LAYER_INVALID)?;
+                    (idx, handle, chain.width, chain.height, chain.array_size)
+                };
+                let (right_index, right_handle, right_w, right_h, right_arr) = {
+                    let chain = runtime
+                        .swapchains
+                        .get(&right_chain_id)
+                        .ok_or(xr::Result::ERROR_LAYER_INVALID)?;
+                    let idx = chain.last_released.ok_or(xr::Result::ERROR_LAYER_INVALID)?;
+                    let handle = chain
+                        .images
+                        .get(idx as usize)
+                        .and_then(SwapchainImage::shared_handle)
+                        .ok_or(xr::Result::ERROR_LAYER_INVALID)?;
+                    (idx, handle, chain.width, chain.height, chain.array_size)
+                };
+                let (left_fence_wait, left_fence_signal) =
+                    get_fence_sync(&mut runtime.swapchains, left_chain_id, left_index);
+                let (right_fence_wait, right_fence_signal) =
+                    get_fence_sync(&mut runtime.swapchains, right_chain_id, right_index);
                 if projections.is_empty() {
                     static LOGGED_SUBMIT: std::sync::atomic::AtomicBool =
                         std::sync::atomic::AtomicBool::new(false);
@@ -2441,10 +2677,10 @@ unsafe extern "system" fn xr_end_frame(
                             "submit layers {} views {} swapchains {}/{} arrays {}/{} slices {}/{} rects {}x{} {}x{}",
                             info.layer_count,
                             projection.view_count,
-                            left.sub_image.swapchain.into_raw(),
-                            right.sub_image.swapchain.into_raw(),
-                            left_chain.array_size,
-                            right_chain.array_size,
+                            left_chain_id,
+                            right_chain_id,
+                            left_arr,
+                            right_arr,
                             left.sub_image.image_array_index,
                             right.sub_image.image_array_index,
                             left.sub_image.image_rect.extent.width,
@@ -2457,18 +2693,14 @@ unsafe extern "system" fn xr_end_frame(
                 projections.push(ProjectionLayerMsg {
                     left_handle,
                     right_handle,
+                    left_fence_wait,
+                    left_fence_signal,
+                    right_fence_wait,
+                    right_fence_signal,
                     left_slice: left.sub_image.image_array_index,
                     right_slice: right.sub_image.image_array_index,
-                    left_bounds: uv_bounds(
-                        left.sub_image.image_rect,
-                        left_chain.width,
-                        left_chain.height,
-                    ),
-                    right_bounds: uv_bounds(
-                        right.sub_image.image_rect,
-                        right_chain.width,
-                        right_chain.height,
-                    ),
+                    left_bounds: uv_bounds(left.sub_image.image_rect, left_w, left_h),
+                    right_bounds: uv_bounds(right.sub_image.image_rect, right_w, right_h),
                     layer_flags: projection.layer_flags,
                 });
             } else if ty == xr::StructureType::COMPOSITION_LAYER_QUAD {
@@ -2484,19 +2716,24 @@ unsafe extern "system" fn xr_end_frame(
                 else {
                     continue;
                 };
-                let chain = runtime
-                    .swapchains
-                    .get(&quad.sub_image.swapchain.into_raw())
-                    .ok_or(xr::Result::ERROR_LAYER_INVALID)?;
-                let Some(image_index) = chain.last_released else {
-                    continue;
+                let chain_id = quad.sub_image.swapchain.into_raw();
+                let (image_index, handle, chain_w, chain_h) = {
+                    let chain = runtime
+                        .swapchains
+                        .get(&chain_id)
+                        .ok_or(xr::Result::ERROR_LAYER_INVALID)?;
+                    let Some(idx) = chain.last_released else {
+                        continue;
+                    };
+                    let handle = chain
+                        .images
+                        .get(idx as usize)
+                        .and_then(SwapchainImage::shared_handle)
+                        .ok_or(xr::Result::ERROR_LAYER_INVALID)?;
+                    (idx, handle, chain.width, chain.height)
                 };
-                let Some(image) = chain.images.get(image_index as usize) else {
-                    return Err(xr::Result::ERROR_LAYER_INVALID);
-                };
-                let Some(handle) = image.shared_handle() else {
-                    return Err(xr::Result::ERROR_LAYER_INVALID);
-                };
+                let (fence_wait, fence_signal) =
+                    get_fence_sync(&mut runtime.swapchains, chain_id, image_index);
                 let quad_in_stage = space_stage * pose_from_xr(quad.pose);
                 let pose_in_head = msg_from_glam(head_inv * quad_in_stage);
                 let eye_visibility = match quad.eye_visibility {
@@ -2506,8 +2743,10 @@ unsafe extern "system" fn xr_end_frame(
                 };
                 quads.push(QuadLayerMsg {
                     handle,
+                    fence_wait,
+                    fence_signal,
                     slice: quad.sub_image.image_array_index,
-                    bounds: uv_bounds(quad.sub_image.image_rect, chain.width, chain.height),
+                    bounds: uv_bounds(quad.sub_image.image_rect, chain_w, chain_h),
                     pose_in_head,
                     size: [quad.size.width, quad.size.height],
                     eye_visibility,
@@ -2526,26 +2765,49 @@ unsafe extern "system" fn xr_end_frame(
         if projections.is_empty() && quads.is_empty() {
             return Ok(None);
         }
-        Ok(Some(Submit {
-            time_ns: i64::try_from(tracking.stamp_ns).unwrap_or(i64::MAX),
-            pose: tracking.head,
-            projections,
-            quads,
-        }))
+        let rollbacks = fence_alloc
+            .into_iter()
+            .map(|((chain_id, img_idx), (_, _, prev))| (chain_id, img_idx, prev))
+            .collect();
+        Ok(Some((
+            Submit {
+                time_ns: i64::try_from(tracking.stamp_ns).unwrap_or(i64::MAX),
+                pose: tracking.head,
+                projections,
+                quads,
+            },
+            rollbacks,
+        )))
     })
     .and_then(|result| result);
-    let submit = match submit {
-        Ok(Some(submit)) => submit,
+    let (submit, rollbacks) = match prepared {
+        Ok(Some(pair)) => pair,
         Ok(None) => return xr::Result::SUCCESS,
         Err(error) => return error,
+    };
+    let rollback_fences = |rollbacks: &[(u64, u32, u64)]| {
+        if rollbacks.is_empty() {
+            return;
+        }
+        let _ = with_runtime(|runtime| {
+            for &(chain_id, img_idx, prev) in rollbacks {
+                if let Some(chain) = runtime.swapchains.get_mut(&chain_id)
+                    && let Some(image) = chain.images.get_mut(img_idx as usize)
+                {
+                    image.rollback_submit(prev);
+                }
+            }
+        });
     };
     match link.submit(&submit) {
         Ok(true) => xr::Result::SUCCESS,
         Ok(false) => {
+            rollback_fences(&rollbacks);
             eprintln!("BALVR OpenXR: compositor dropped a frame");
             xr::Result::SUCCESS
         }
         Err(error) => {
+            rollback_fences(&rollbacks);
             eprintln!("BALVR OpenXR: submit failed: {error}");
             xr::Result::ERROR_RUNTIME_FAILURE
         }
@@ -3152,6 +3414,22 @@ unsafe extern "system" fn xr_get_d3d11_graphics_requirements_khr(
     let luid = with_runtime(|runtime| runtime.adapter_luid).unwrap_or(0);
     let requirements = unsafe { &mut *requirements };
     requirements.ty = xr::StructureType::GRAPHICS_REQUIREMENTS_D3D11_KHR;
+    requirements.adapter_luid = luid_from_u64(luid);
+    requirements.min_feature_level = 0xb000; // D3D_FEATURE_LEVEL_11_0
+    xr::Result::SUCCESS
+}
+
+unsafe extern "system" fn xr_get_d3d12_graphics_requirements_khr(
+    instance: xr::Instance,
+    system_id: xr::SystemId,
+    requirements: *mut xr::GraphicsRequirementsD3D12KHR,
+) -> xr::Result {
+    if instance.into_raw() != INSTANCE_ID || system_id.into_raw() != 1 || requirements.is_null() {
+        return xr::Result::ERROR_VALIDATION_FAILURE;
+    }
+    let luid = with_runtime(|runtime| runtime.adapter_luid).unwrap_or(0);
+    let requirements = unsafe { &mut *requirements };
+    requirements.ty = xr::StructureType::GRAPHICS_REQUIREMENTS_D3D12_KHR;
     requirements.adapter_luid = luid_from_u64(luid);
     requirements.min_feature_level = 0xb000; // D3D_FEATURE_LEVEL_11_0
     xr::Result::SUCCESS

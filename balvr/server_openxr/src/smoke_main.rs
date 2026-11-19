@@ -45,11 +45,18 @@ fn smoke() -> Result<(), String> {
     // With --live-gaze the compositor talks to the running driver, so the headset's real gaze
     // comes through, and the tool renders for a while and prints it.
     let live_gaze = std::env::args().any(|arg| arg == "--live-gaze");
+    let d3d12_only = std::env::args().any(|arg| arg == "--d3d12");
     if !live_gaze {
         start_fake_driver()?;
     }
     let mut compositor = Compositor::start(&exe_dir)?;
-    let outcome = run_frame(&exe_dir, live_gaze);
+    let outcome = if d3d12_only {
+        run_d3d12_frame(&exe_dir)
+    } else if live_gaze {
+        run_frame(&exe_dir, true)
+    } else {
+        run_frame(&exe_dir, false).and_then(|()| run_d3d12_frame(&exe_dir))
+    };
     if outcome.is_ok() {
         let started = Instant::now();
         while started.elapsed() < Duration::from_secs(3)
@@ -68,7 +75,14 @@ fn smoke() -> Result<(), String> {
                 ));
             }
             println!(
-                "BALVR OpenXR smoke test: D3D11 frames accepted and eye gaze located{}",
+                "BALVR OpenXR smoke test: {} frames accepted and eye gaze located{}",
+                if d3d12_only {
+                    "D3D12"
+                } else if live_gaze {
+                    "D3D11"
+                } else {
+                    "D3D11 + D3D12"
+                },
                 if live_gaze {
                     " from the headset"
                 } else {
@@ -703,6 +717,12 @@ fn run_frame(exe_dir: &std::path::Path, live_gaze: bool) -> Result<(), String> {
     if let Some(chain) = quad_chain {
         check("xrDestroySwapchain(quad)", unsafe { destroy(chain) })?;
     }
+    check("xrDestroySession", unsafe {
+        proc::<DestroySession>(get, instance, "xrDestroySession")?(session)
+    })?;
+    check("xrDestroyInstance", unsafe {
+        proc::<DestroyInstance>(get, instance, "xrDestroyInstance")?(instance)
+    })?;
     if live_gaze && !saw_gaze {
         return Err(format!(
             "no valid gaze in {} s: is the headset streaming with eye tracking and \"Eye gaze for \
@@ -710,6 +730,340 @@ fn run_frame(exe_dir: &std::path::Path, live_gaze: bool) -> Result<(), String> {
             LIVE_GAZE_DURATION.as_secs()
         ));
     }
+    Ok(())
+}
+
+fn create_d3d12_device(
+    luid: &xr::Luid,
+) -> Result<
+    (
+        windows::Win32::Graphics::Direct3D12::ID3D12Device,
+        windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue,
+    ),
+    String,
+> {
+    use windows::Win32::Graphics::{
+        Direct3D::D3D_FEATURE_LEVEL_11_0,
+        Direct3D12::{
+            D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC,
+            D3D12_COMMAND_QUEUE_FLAG_NONE, D3D12CreateDevice, ID3D12CommandQueue, ID3D12Device,
+        },
+        Dxgi::{CreateDXGIFactory1, IDXGIFactory1},
+    };
+    let factory: IDXGIFactory1 =
+        unsafe { CreateDXGIFactory1() }.map_err(|error| format!("CreateDXGIFactory1: {error}"))?;
+    let mut chosen = None;
+    let mut index = 0u32;
+    while let Ok(adapter) = unsafe { factory.EnumAdapters1(index) } {
+        index += 1;
+        if let Ok(desc) = unsafe { adapter.GetDesc1() }
+            && desc.AdapterLuid.LowPart == luid.low_part
+            && desc.AdapterLuid.HighPart == luid.high_part
+        {
+            chosen = Some(adapter);
+            break;
+        }
+    }
+    let mut device: Option<ID3D12Device> = None;
+    unsafe {
+        D3D12CreateDevice(
+            chosen.as_ref().map(|a| a.cast().unwrap()).as_ref(),
+            D3D_FEATURE_LEVEL_11_0,
+            &mut device,
+        )
+    }
+    .map_err(|error| format!("D3D12CreateDevice: {error}"))?;
+    let device = device.ok_or("D3D12CreateDevice returned null")?;
+    let queue_desc = D3D12_COMMAND_QUEUE_DESC {
+        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+        Priority: 0,
+        Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
+        NodeMask: 0,
+    };
+    let queue: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&queue_desc) }
+        .map_err(|error| format!("CreateCommandQueue: {error}"))?;
+    Ok((device, queue))
+}
+
+fn run_d3d12_frame(exe_dir: &std::path::Path) -> Result<(), String> {
+    let dll = exe_dir.join("balvr_xr_runtime.dll");
+    let wide: Vec<u16> = dll
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let module = unsafe {
+        windows::Win32::System::LibraryLoader::LoadLibraryW(windows::core::PCWSTR(wide.as_ptr()))
+    }
+    .map_err(|error| format!("LoadLibrary {}: {error}", dll.display()))?;
+    let negotiate = unsafe {
+        windows::Win32::System::LibraryLoader::GetProcAddress(
+            module,
+            windows::core::PCSTR(b"xrNegotiateLoaderRuntimeInterface\0".as_ptr()),
+        )
+    }
+    .ok_or("missing xrNegotiateLoaderRuntimeInterface")?;
+    type NegotiateFn =
+        unsafe extern "system" fn(*const NegotiateLoaderInfo, *mut NegotiateRuntimeRequest) -> i32;
+    let negotiate: NegotiateFn = unsafe { std::mem::transmute(negotiate) };
+    let loader = NegotiateLoaderInfo {
+        struct_type: 1,
+        struct_version: 1,
+        struct_size: size_of::<NegotiateLoaderInfo>(),
+        min_interface_version: 1,
+        max_interface_version: 1,
+        min_api_version: xr::CURRENT_API_VERSION,
+        max_api_version: xr::CURRENT_API_VERSION,
+    };
+    let mut request = NegotiateRuntimeRequest {
+        struct_type: 3,
+        struct_version: 1,
+        struct_size: size_of::<NegotiateRuntimeRequest>(),
+        runtime_interface_version: 0,
+        runtime_api_version: 0,
+        get_instance_proc_addr: None,
+    };
+    let code = unsafe { negotiate(&loader, &mut request) };
+    if code != 0 {
+        return Err(format!("D3D12 loader negotiation returned {code}"));
+    }
+    let get = request
+        .get_instance_proc_addr
+        .ok_or("runtime did not return xrGetInstanceProcAddr")?;
+
+    let create_instance = proc::<CreateInstance>(get, xr::Instance::NULL, "xrCreateInstance")?;
+    let extensions = [
+        c"XR_KHR_D3D12_enable".as_ptr(),
+        c"XR_KHR_composition_layer_depth".as_ptr(),
+    ];
+    let mut app_name = [0i8; 128];
+    write_name(&mut app_name, "BALVR OpenXR D3D12 smoke");
+    let info = xr::InstanceCreateInfo {
+        ty: xr::StructureType::INSTANCE_CREATE_INFO,
+        next: std::ptr::null(),
+        create_flags: 0,
+        application_info: xr::ApplicationInfo {
+            application_name: app_name,
+            application_version: 1,
+            engine_name: [0; 128],
+            engine_version: 0,
+            api_version: xr::Version::from_raw(xr::CURRENT_API_VERSION),
+        },
+        enabled_api_layer_count: 0,
+        enabled_api_layer_names: std::ptr::null(),
+        enabled_extension_count: extensions.len() as u32,
+        enabled_extension_names: extensions.as_ptr(),
+    };
+    let mut instance = xr::Instance::NULL;
+    check("D3D12 xrCreateInstance", unsafe {
+        create_instance(&info, &mut instance)
+    })?;
+
+    let mut get_info: xr::SystemGetInfo = unsafe { zeroed() };
+    get_info.ty = xr::StructureType::SYSTEM_GET_INFO;
+    get_info.form_factor = xr::FormFactor::HEAD_MOUNTED_DISPLAY;
+    let mut system = xr::SystemId::NULL;
+    check("D3D12 xrGetSystem", unsafe {
+        proc::<GetSystem>(get, instance, "xrGetSystem")?(instance, &get_info, &mut system)
+    })?;
+
+    let mut requirements: xr::GraphicsRequirementsD3D12KHR = unsafe { zeroed() };
+    requirements.ty = xr::StructureType::GRAPHICS_REQUIREMENTS_D3D12_KHR;
+    check("xrGetD3D12GraphicsRequirementsKHR", unsafe {
+        proc::<GetD3D12Requirements>(get, instance, "xrGetD3D12GraphicsRequirementsKHR")?(
+            instance,
+            system,
+            &mut requirements,
+        )
+    })?;
+
+    let (device, queue) = create_d3d12_device(&requirements.adapter_luid)?;
+    let mut binding = xr::GraphicsBindingD3D12KHR {
+        ty: xr::StructureType::GRAPHICS_BINDING_D3D12_KHR,
+        next: std::ptr::null(),
+        device: device.as_raw() as *mut c_void,
+        queue: queue.as_raw() as *mut c_void,
+    };
+    let mut session_info: xr::SessionCreateInfo = unsafe { zeroed() };
+    session_info.ty = xr::StructureType::SESSION_CREATE_INFO;
+    session_info.next = &mut binding as *mut _ as *const c_void;
+    session_info.system_id = system;
+    let mut session = xr::Session::NULL;
+    check("D3D12 xrCreateSession", unsafe {
+        proc::<CreateSession>(get, instance, "xrCreateSession")?(
+            instance,
+            &session_info,
+            &mut session,
+        )
+    })?;
+    poll_until_ready(get, instance)?;
+
+    let mut begin: xr::SessionBeginInfo = unsafe { zeroed() };
+    begin.ty = xr::StructureType::SESSION_BEGIN_INFO;
+    begin.primary_view_configuration_type = xr::ViewConfigurationType::PRIMARY_STEREO;
+    check("D3D12 xrBeginSession", unsafe {
+        proc::<BeginSession>(get, instance, "xrBeginSession")?(session, &begin)
+    })?;
+
+    let mut space_info: xr::ReferenceSpaceCreateInfo = unsafe { zeroed() };
+    space_info.ty = xr::StructureType::REFERENCE_SPACE_CREATE_INFO;
+    space_info.reference_space_type = xr::ReferenceSpaceType::LOCAL;
+    space_info.pose_in_reference_space.orientation.w = 1.0;
+    let mut space = xr::Space::NULL;
+    check("D3D12 xrCreateReferenceSpace", unsafe {
+        proc::<CreateReferenceSpace>(get, instance, "xrCreateReferenceSpace")?(
+            session,
+            &space_info,
+            &mut space,
+        )
+    })?;
+
+    // Verify D3D12 depth swapchain & 4x MSAA swapchain creation + acquire/wait/release.
+    check_depth_swapchain(get, instance, session)?;
+    let create = proc::<CreateSwapchain>(get, instance, "xrCreateSwapchain")?;
+    let destroy = proc::<DestroySwapchain>(get, instance, "xrDestroySwapchain")?;
+    let enumerate = proc::<EnumerateImages>(get, instance, "xrEnumerateSwapchainImages")?;
+    let acquire = proc::<AcquireImage>(get, instance, "xrAcquireSwapchainImage")?;
+    let wait = proc::<WaitImage>(get, instance, "xrWaitSwapchainImage")?;
+    let release = proc::<ReleaseImage>(get, instance, "xrReleaseSwapchainImage")?;
+
+    let mut msaa_info: xr::SwapchainCreateInfo = unsafe { zeroed() };
+    msaa_info.ty = xr::StructureType::SWAPCHAIN_CREATE_INFO;
+    msaa_info.usage_flags = xr::SwapchainUsageFlags::COLOR_ATTACHMENT;
+    msaa_info.format = 29; // R8G8B8A8_UNORM_SRGB
+    msaa_info.sample_count = 4;
+    msaa_info.width = 64;
+    msaa_info.height = 64;
+    msaa_info.face_count = 1;
+    msaa_info.array_size = 1;
+    msaa_info.mip_count = 1;
+    let mut msaa_chain = xr::Swapchain::NULL;
+    check("D3D12 create 4x MSAA swapchain", unsafe {
+        create(session, &msaa_info, &mut msaa_chain)
+    })?;
+    let mut msaa_idx = 0u32;
+    let wait_info = xr::SwapchainImageWaitInfo {
+        ty: xr::StructureType::SWAPCHAIN_IMAGE_WAIT_INFO,
+        next: std::ptr::null(),
+        timeout: xr::Duration::from_nanos(1_000_000_000),
+    };
+    check("D3D12 MSAA acquire", unsafe {
+        acquire(msaa_chain, std::ptr::null(), &mut msaa_idx)
+    })?;
+    check("D3D12 MSAA wait", unsafe { wait(msaa_chain, &wait_info) })?;
+    check("D3D12 MSAA release (resolve)", unsafe {
+        release(msaa_chain, std::ptr::null())
+    })?;
+    check("D3D12 destroy MSAA swapchain", unsafe {
+        destroy(msaa_chain)
+    })?;
+
+    // Create stereo D3D12 swapchains and submit 4 frames so image 0 wraps around and verifies
+    // cross-process D3D12->D3D11 shared fence signaling and COMMON->RENDER_TARGET re-transition.
+    let (width, height) = (128u32, 128u32);
+    let mut swapchains = [xr::Swapchain::NULL, xr::Swapchain::NULL];
+    for eye in 0..2 {
+        let mut sc_info: xr::SwapchainCreateInfo = unsafe { zeroed() };
+        sc_info.ty = xr::StructureType::SWAPCHAIN_CREATE_INFO;
+        sc_info.usage_flags = xr::SwapchainUsageFlags::COLOR_ATTACHMENT;
+        sc_info.format = 29; // R8G8B8A8_UNORM_SRGB
+        sc_info.sample_count = 1;
+        sc_info.width = width;
+        sc_info.height = height;
+        sc_info.face_count = 1;
+        sc_info.array_size = 1;
+        sc_info.mip_count = 1;
+        check("D3D12 xrCreateSwapchain", unsafe {
+            create(session, &sc_info, &mut swapchains[eye])
+        })?;
+        let mut count = 0u32;
+        check("D3D12 xrEnumerateSwapchainImages(count)", unsafe {
+            enumerate(swapchains[eye], 0, &mut count, std::ptr::null_mut())
+        })?;
+        let mut images = vec![unsafe { zeroed::<xr::SwapchainImageD3D12KHR>() }; count as usize];
+        for img in &mut images {
+            img.ty = xr::StructureType::SWAPCHAIN_IMAGE_D3D12_KHR;
+        }
+        check("D3D12 xrEnumerateSwapchainImages", unsafe {
+            enumerate(
+                swapchains[eye],
+                count,
+                &mut count,
+                images.as_mut_ptr() as *mut xr::SwapchainImageBaseHeader,
+            )
+        })?;
+        if images.iter().any(|img| img.texture.is_null()) {
+            return Err("D3D12 swapchain returned null ID3D12Resource".to_owned());
+        }
+    }
+
+    let mut wait_frame_info: xr::FrameWaitInfo = unsafe { zeroed() };
+    wait_frame_info.ty = xr::StructureType::FRAME_WAIT_INFO;
+    let mut begin_frame_info: xr::FrameBeginInfo = unsafe { zeroed() };
+    begin_frame_info.ty = xr::StructureType::FRAME_BEGIN_INFO;
+    for frame_idx in 0..4 {
+        let mut frame_state: xr::FrameState = unsafe { zeroed() };
+        check("D3D12 xrWaitFrame", unsafe {
+            proc::<WaitFrame>(get, instance, "xrWaitFrame")?(
+                session,
+                &wait_frame_info,
+                &mut frame_state,
+            )
+        })?;
+        check("D3D12 xrBeginFrame", unsafe {
+            proc::<BeginFrame>(get, instance, "xrBeginFrame")?(session, &begin_frame_info)
+        })?;
+        let mut projection_views = [unsafe { zeroed::<xr::CompositionLayerProjectionView>() }; 2];
+        for eye in 0..2 {
+            let mut idx = 0u32;
+            check("D3D12 xrAcquireSwapchainImage", unsafe {
+                acquire(swapchains[eye], std::ptr::null(), &mut idx)
+            })?;
+            check("D3D12 xrWaitSwapchainImage", unsafe {
+                wait(swapchains[eye], &wait_info)
+            })?;
+            check("D3D12 xrReleaseSwapchainImage", unsafe {
+                release(swapchains[eye], std::ptr::null())
+            })?;
+            projection_views[eye].ty = xr::StructureType::COMPOSITION_LAYER_PROJECTION_VIEW;
+            projection_views[eye].pose.orientation.w = 1.0;
+            projection_views[eye].sub_image.swapchain = swapchains[eye];
+            projection_views[eye].sub_image.image_rect.extent.width = width as i32;
+            projection_views[eye].sub_image.image_rect.extent.height = height as i32;
+        }
+        let layer = xr::CompositionLayerProjection {
+            ty: xr::StructureType::COMPOSITION_LAYER_PROJECTION,
+            next: std::ptr::null(),
+            layer_flags: 0,
+            space,
+            view_count: 2,
+            views: projection_views.as_ptr(),
+        };
+        let header = &layer as *const xr::CompositionLayerProjection
+            as *const xr::CompositionLayerBaseHeader;
+        let end = xr::FrameEndInfo {
+            ty: xr::StructureType::FRAME_END_INFO,
+            next: std::ptr::null(),
+            display_time: frame_state.predicted_display_time,
+            environment_blend_mode: xr::EnvironmentBlendMode::OPAQUE,
+            layer_count: 1,
+            layers: &header,
+        };
+        check(&format!("D3D12 xrEndFrame #{frame_idx}"), unsafe {
+            proc::<EndFrame>(get, instance, "xrEndFrame")?(session, &end)
+        })?;
+    }
+
+    for swapchain in swapchains {
+        check("D3D12 xrDestroySwapchain", unsafe { destroy(swapchain) })?;
+    }
+    check("D3D12 xrDestroySession", unsafe {
+        proc::<DestroySession>(get, instance, "xrDestroySession")?(session)
+    })?;
+    check("D3D12 xrDestroyInstance", unsafe {
+        proc::<DestroyInstance>(get, instance, "xrDestroyInstance")?(instance)
+    })?;
+    println!("D3D12 session submitted 4 stereo frames + 4x MSAA resolve via shared fence");
     Ok(())
 }
 
@@ -1409,6 +1763,13 @@ type GetD3D11Requirements = unsafe extern "system" fn(
     xr::SystemId,
     *mut xr::GraphicsRequirementsD3D11KHR,
 ) -> xr::Result;
+type GetD3D12Requirements = unsafe extern "system" fn(
+    xr::Instance,
+    xr::SystemId,
+    *mut xr::GraphicsRequirementsD3D12KHR,
+) -> xr::Result;
+type DestroyInstance = unsafe extern "system" fn(xr::Instance) -> xr::Result;
+type DestroySession = unsafe extern "system" fn(xr::Session) -> xr::Result;
 type CreateSession = unsafe extern "system" fn(
     xr::Instance,
     *const xr::SessionCreateInfo,

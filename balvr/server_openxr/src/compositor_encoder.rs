@@ -19,6 +19,12 @@ use std::{sync::atomic::Ordering, time::Duration};
 pub struct FfiProjectionLayer {
     pub left_handle: u64,
     pub right_handle: u64,
+    pub left_fence_handle: u64,
+    pub left_fence_wait: u64,
+    pub left_fence_signal: u64,
+    pub right_fence_handle: u64,
+    pub right_fence_wait: u64,
+    pub right_fence_signal: u64,
     pub left_slice: u32,
     pub right_slice: u32,
     pub left_bounds: [f32; 4],
@@ -29,6 +35,9 @@ pub struct FfiProjectionLayer {
 #[repr(C)]
 pub struct FfiQuadLayer {
     pub handle: u64,
+    pub fence_handle: u64,
+    pub fence_wait: u64,
+    pub fence_signal: u64,
     pub slice: u32,
     pub bounds: [f32; 4],
     pub position: [f32; 3],
@@ -50,7 +59,7 @@ unsafe extern "C" {
     fn balvr_openxr_encoder_init(settings: *const bindings::Settings, out_luid: *mut u64) -> bool;
     fn balvr_openxr_encoder_shutdown();
     fn balvr_openxr_encoder_count() -> u32;
-    pub fn balvr_openxr_release_image(handle: u64);
+    pub fn balvr_openxr_release_image(handle: u64, fence_handle: u64);
     pub fn balvr_openxr_encoder_submit_layers(
         projections: *const FfiProjectionLayer,
         projection_count: u32,
