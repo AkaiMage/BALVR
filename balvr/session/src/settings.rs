@@ -3122,8 +3122,8 @@ pub fn session_settings_default() -> SettingsDefault {
                     },
                     steamvr_pipeline_frames: 2.1,
                     prediction_scale: 1.0,
-                    max_prediction_ms: 50,
-                    swing_reversal_damping: 0.6,
+                    max_prediction_ms: 65,
+                    swing_reversal_damping: 0.9,
                     linear_velocity_cutoff: 0.0,
                     angular_velocity_cutoff: 0.0,
                     left_controller_position_offset: ArrayDefault {

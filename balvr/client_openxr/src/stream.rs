@@ -40,7 +40,19 @@ use std::{
 };
 
 const DECODER_MAX_TIMEOUT_MULTIPLIER: f32 = 0.8;
+/// Headroom reserved before the next VSync when late-latching in strict zero-buffer mode
+/// (`max_buffering_frames <= 0.0`). Client render takes ~1.2–2.0 ms on standalone headsets;
+/// reserving 7.0 ms leaves ~5.0 ms of compositor/skew margin while shifting submission ~4.1 ms
+/// closer to scanout at 90 Hz so fresher frames land in the same `predicted_display_time`.
+const LATE_LATCH_RENDER_HEADROOM: Duration = Duration::from_micros(7_000);
+const LATE_LATCH_MAX_FRACTION: f32 = 0.40;
 const PER_EYE_REPORT_INTERVAL: Duration = Duration::from_secs(5);
+
+fn late_latch_delay(frame_interval: Duration) -> Duration {
+    let headroom_budget = frame_interval.saturating_sub(LATE_LATCH_RENDER_HEADROOM);
+    let max_delay = Duration::from_secs_f32(frame_interval.as_secs_f32() * LATE_LATCH_MAX_FRACTION);
+    headroom_budget.min(max_delay)
+}
 /// With nothing decoded by the inset decoder for this long, pairs are presented without an
 /// inset instead of waiting.
 const FOVEAL_INSET_STALL_TIMEOUT: Duration = Duration::from_millis(500);
@@ -941,22 +953,66 @@ impl StreamContext {
         Some((verdict, inset, waited))
     }
 
+    fn peek_newer_complete_timestamp(&self, current: Duration) -> Option<Duration> {
+        if self.frame_gate.per_eye() {
+            let left = self.decoders[0]
+                .as_ref()
+                .and_then(|(_, source)| source.peek_latest_timestamp())?;
+            let right = self.decoders[1]
+                .as_ref()
+                .and_then(|(_, source)| source.peek_latest_timestamp())?;
+            (left == right && left > current).then_some(left)
+        } else {
+            self.decoders[0]
+                .as_ref()
+                .and_then(|(_, source)| source.peek_latest_timestamp())
+                .filter(|&ts| ts > current)
+        }
+    }
+
     pub fn render(
         &mut self,
         frame_interval: Duration,
         vsync_time: Duration,
     ) -> xr::Result<(ProjectionLayerBuilder<'_>, Duration)> {
         let xr_vsync_time = xr::Time::from_nanos(vsync_time.as_nanos() as _);
-        let frame_poll_deadline = Instant::now()
+        let render_start = Instant::now();
+        let frame_poll_deadline = render_start
             + Duration::from_secs_f32(
                 frame_interval.as_secs_f32() * DECODER_MAX_TIMEOUT_MULTIPLIER,
             );
+        let zero_buffer_mode = self.foveal_inset_decoder.is_none()
+            && self
+                .decoders
+                .iter()
+                .flatten()
+                .any(|(cfg, _)| cfg.max_buffering_frames <= 0.0);
+        let late_latch_deadline =
+            zero_buffer_mode.then(|| render_start + late_latch_delay(frame_interval));
         let mut next_frame = None;
         loop {
             // A pair completed at the deadline (or retained after an XR acquisition failure)
             // is still usable. Check readiness before checking whether more polling is allowed.
             if let Some(frame) = self.frame_gate.ready() {
                 if let Some(metadata) = self.core_context.video_frame_metadata(frame.timestamp) {
+                    if let Some(latch_deadline) = late_latch_deadline
+                        && Instant::now() < latch_deadline
+                    {
+                        // Strict zero-buffer late-latch: hold until `latch_deadline` so a fresher
+                        // complete pair arriving right before compositor handoff can supersede the
+                        // older ready pair (and let server VSync phase-lock target this later
+                        // render start, trimming `vsync_queue` + `dec_q` without missing VSync).
+                        let seen_generation = self.frame_wakeup.generation();
+                        if let Some(newer_ts) = self.peek_newer_complete_timestamp(frame.timestamp)
+                            && self.core_context.video_frame_metadata(newer_ts).is_some()
+                        {
+                            self.frame_gate.discard_pending();
+                            continue;
+                        }
+                        self.frame_wakeup
+                            .wait_since(seen_generation, latch_deadline);
+                        continue;
+                    }
                     next_frame = Some((frame, metadata));
                     break;
                 }
@@ -1570,5 +1626,17 @@ mod input_pacing_tests {
         wakeup.wait_since(seen, start + Duration::from_secs(1));
         handle.join().unwrap();
         assert!(start.elapsed() < Duration::from_millis(200));
+    }
+
+    #[test]
+    fn late_latch_delay_leaves_render_headroom_across_refresh_rates() {
+        let at_90 = late_latch_delay(Duration::from_micros(11_111));
+        assert!(at_90 >= Duration::from_millis(4) && at_90 <= Duration::from_micros(4_200));
+
+        let at_120 = late_latch_delay(Duration::from_micros(8_333));
+        assert!(at_120 >= Duration::from_micros(1_200) && at_120 <= Duration::from_micros(1_500));
+
+        let at_72 = late_latch_delay(Duration::from_micros(13_889));
+        assert!(at_72 >= Duration::from_micros(5_400) && at_72 <= Duration::from_micros(5_700));
     }
 }

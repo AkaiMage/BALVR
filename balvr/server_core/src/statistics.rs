@@ -9,6 +9,15 @@ use std::{
 const FULL_REPORT_INTERVAL: Duration = Duration::from_millis(500);
 const LATENCY_LOG_INTERVAL: Duration = Duration::from_secs(5);
 const EPS_INTERVAL: Duration = Duration::from_micros(1);
+/// Closed-loop VSync phase target: land decoded frames ~2.5 ms before the client starts rendering
+/// so we absorb encode/USB/decode jitter and per-eye skew (~1.5 ms) without dropping frames while
+/// eliminating excess idle wait.
+const VSYNC_PHASE_TARGET_QUEUE: Duration = Duration::from_micros(2_500);
+const VSYNC_PHASE_DEADBAND: Duration = Duration::from_micros(250);
+const VSYNC_PHASE_LATE_GAIN: f32 = 0.04;
+const VSYNC_PHASE_EARLY_GAIN: f32 = 0.08;
+const VSYNC_PHASE_MAX_LATE_STEP: Duration = Duration::from_micros(250);
+const VSYNC_PHASE_MAX_EARLY_STEP: Duration = Duration::from_micros(350);
 
 struct LatencyLogWindow {
     window_start: Instant,
@@ -427,6 +436,7 @@ impl StatisticsManager {
                 / Duration::max(self.last_frame_present_interval, EPS_INTERVAL).as_secs_f32();
 
             if !is_desktop {
+                self.steer_vsync_phase(now, client_stats.video_decoder_queue);
                 self.latency_log.record_matched(
                     now,
                     total_pipeline_latency,
@@ -491,6 +501,37 @@ impl StatisticsManager {
         }
 
         (self.last_vsync_time + self.frame_interval).saturating_duration_since(now)
+    }
+
+    /// Gently steers the server's VSync grid toward the client's actual refresh phase using
+    /// `video_decoder_queue` feedback. Frames sitting too long in the client's decoder queue
+    /// nudge the server later; frames arriving with tight margin nudge it earlier.
+    fn steer_vsync_phase(&mut self, now: Instant, decoder_queue: Duration) {
+        if self.frame_interval.is_zero() || decoder_queue > self.frame_interval {
+            return;
+        }
+        while self.last_vsync_time + self.frame_interval <= now {
+            self.last_vsync_time += self.frame_interval;
+        }
+        if decoder_queue > VSYNC_PHASE_TARGET_QUEUE + VSYNC_PHASE_DEADBAND {
+            let excess = decoder_queue - VSYNC_PHASE_TARGET_QUEUE;
+            let step = Duration::from_secs_f32(excess.as_secs_f32() * VSYNC_PHASE_LATE_GAIN)
+                .min(VSYNC_PHASE_MAX_LATE_STEP);
+            self.last_vsync_time += step;
+            if self.last_vsync_time > now {
+                self.last_vsync_time -= self.frame_interval;
+            }
+        } else if decoder_queue + VSYNC_PHASE_DEADBAND < VSYNC_PHASE_TARGET_QUEUE {
+            let deficit = VSYNC_PHASE_TARGET_QUEUE - decoder_queue;
+            let step = Duration::from_secs_f32(deficit.as_secs_f32() * VSYNC_PHASE_EARLY_GAIN)
+                .min(VSYNC_PHASE_MAX_EARLY_STEP);
+            if let Some(earlier) = self.last_vsync_time.checked_sub(step) {
+                self.last_vsync_time = earlier;
+            }
+            while self.last_vsync_time + self.frame_interval <= now {
+                self.last_vsync_time += self.frame_interval;
+            }
+        }
     }
 }
 
@@ -561,5 +602,32 @@ mod tests {
             "game 7.0, comp 1.0, enc 5.0, net 3.0, dec 8.0, dec_q 1.0, render 4.0, vsync 13.0 ms"
         ));
         assert_eq!(window.count, 0);
+    }
+
+    #[test]
+    fn steer_vsync_phase_shifts_later_on_excess_queue_and_earlier_on_tight_margin() {
+        let period = Duration::from_micros(11_111);
+        let mut stats = StatisticsManager::new(16, period, 0.0);
+        let base = stats.last_vsync_time;
+        let now = base + Duration::from_millis(5);
+
+        // Excess queue (5.0 ms > 1.5 ms target) shifts last_vsync_time later.
+        stats.steer_vsync_phase(now, Duration::from_millis(5));
+        let shifted_later = stats.last_vsync_time;
+        assert!(shifted_later > base);
+        assert!(shifted_later - base <= VSYNC_PHASE_MAX_LATE_STEP);
+
+        // Within deadband (1.5 ms) produces no shift.
+        stats.steer_vsync_phase(now, VSYNC_PHASE_TARGET_QUEUE);
+        assert_eq!(stats.last_vsync_time, shifted_later);
+
+        // Tight margin (0.2 ms < 1.5 ms target) shifts last_vsync_time earlier.
+        stats.steer_vsync_phase(now, Duration::from_micros(200));
+        assert!(stats.last_vsync_time < shifted_later);
+
+        // Outlier stall (> frame_interval) is ignored.
+        let before_stall = stats.last_vsync_time;
+        stats.steer_vsync_phase(now, Duration::from_millis(30));
+        assert_eq!(stats.last_vsync_time, before_stall);
     }
 }

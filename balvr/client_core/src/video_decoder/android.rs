@@ -151,6 +151,11 @@ impl VideoDecoderSource {
         )
     }
 
+    pub fn peek_latest_timestamp(&self) -> Option<Duration> {
+        let images = self.image_queue.lock();
+        images.queue.latest_pending().map(|image| image.timestamp)
+    }
+
     /// Blocks until a decoded frame is available or `timeout` elapses, waking immediately via
     /// condvar when MediaCodec delivers an image to the `ImageReader`.
     pub fn wait_frame(&mut self, timeout: Duration) -> Option<(Duration, *mut c_void)> {

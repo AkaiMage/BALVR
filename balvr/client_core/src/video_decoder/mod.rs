@@ -83,6 +83,20 @@ impl VideoDecoderSource {
         None
     }
 
+    /// Returns the timestamp of the newest unconsumed decoded frame without consuming or evicting
+    /// the currently held frame.
+    pub fn peek_latest_timestamp(&self) -> Option<Duration> {
+        #[cfg(target_os = "android")]
+        {
+            match &self.inner {
+                SourceInner::Media(source) => source.peek_latest_timestamp(),
+                SourceInner::Pyrowave(source) => source.peek_latest_timestamp(),
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        None
+    }
+
     /// Block until a frame is ready or `timeout` elapses, waking immediately via condvar when
     /// either MediaCodec or PyroWave delivers a decoded image.
     pub fn wait_frame(&mut self, timeout: Duration) -> Option<(Duration, *mut std::ffi::c_void)> {

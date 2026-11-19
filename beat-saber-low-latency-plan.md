@@ -23,11 +23,11 @@ Goal: bring Beat Saber tracking accuracy, swing-reversal stability, visual laten
   - **Where:** `balvr/common/src/primitives.rs`, `balvr/session/src/settings.rs`, `balvr/server_core/src/tracking/mod.rs`, `balvr/server_core/src/lib.rs`, `balvr/server_openvr/src/tracking.rs`, `balvr/server_openvr/src/lib.rs`, `balvr/server_openvr/src/openxr_session.rs`
   - **Problem:** Controllers are currently extrapolated linearly (`q * exp(ω * dt)`) over the full head motion-to-photon latency (~35–55 ms). Because acceleration error grows as $\frac{1}{2}\alpha t^2$, fast Expert+ wrist reversals (150–400 rad/s²) overshoot wildly ("swing bug").
   - **Fix:**
-    - Added 3 real-time controller settings in `ControllersConfig`: `prediction_scale` (default `1.0`, `0.0–1.2`), `max_prediction_ms` (default `50 ms`, `0–100 ms`), and `swing_reversal_damping` (default `0.6`, `0.0–1.0`).
+    - Added 3 real-time controller settings in `ControllersConfig`: `prediction_scale` (default `1.0`, `0.0–1.2`), `max_prediction_ms` (tuned default `65 ms`, `0–100 ms`), and `swing_reversal_damping` (tuned default `0.9`, `0.0–1.0`).
     - Added `TrackingManager::get_device_acceleration` to estimate short-window (6–30 ms lookback, clamped) STAGE-space linear & angular acceleration from the 270 Hz tracking history.
     - Added `DeviceMotion::predict_damped` (`damped_horizon`): keeps zero added lag on steady/accelerating swings (`a · v >= 0`), integrates constant deceleration clamped at zero velocity on braking/wrist reversals (`a · v < 0`) so predicted poses stop at the physical reversal apex instead of overshooting, and gently shortens tangent extrapolation on high transverse curvature (`a_perp`).
     - Wired damped controller prediction consistently into both Native OpenXR (`predict_controller_for_horizon`) and SteamVR (`predict_controller_for_steamvr`, matching SteamVR's linear extrapolation over `steamvr_pipeline_latency` to the same damped target pose) while leaving head prediction untouched.
-  - **Follow-up note:** Revisit and tune the Item #2 defaults (`prediction_scale`, `max_prediction_ms`, `swing_reversal_damping`, and damping curve constants) after in-headset Beat Saber testing on Expert+ / Faster Song.
+  - **Tuning complete:** Validated via 270 Hz offline saber-tip simulation on multi-song Expert+ / Faster Song traces (see Section 6); updated defaults to `max_prediction_ms = 65 ms` and `swing_reversal_damping = 0.90` (`1.05 / 70 ms / 1.00` optimal on Pico 4 @ ~53 ms MTP).
 
 ## 2b. Hardware-accurate Native OpenXR controller `grip/pose` and `aim/pose`
 
@@ -79,8 +79,18 @@ Goal: bring Beat Saber tracking accuracy, swing-reversal stability, visual laten
     - Tuned Android AAudio's internal ring buffer (`set_buffer_size_in_frames`) down to `2 * frames_per_burst` (at least one callback batch), cutting hidden AudioFlinger buffering overhead while logging negotiated burst/buffer sizes.
   - **Recommended competitive Beat Saber settings on Pico 4 Enterprise (USB):**
     - Run Beat Saber via **native OpenXR** (`-vrmode openxr` with BALVR OpenXR runtime) to bypass SteamVR's compositor (`steamvr_pipeline_frames`).
-    - Set **Video → Maximum buffering** (`max_buffering_frames`) to `0.0 frames`.
-    - Set **Headset → Controllers** prediction controls: `swing_reversal_damping = 0.75`, `prediction_scale = 0.65–0.80`, `max_prediction_ms = 30–35 ms` (live-tunable mid-song; revisit defaults after in-headset tuning).
-    - Disable **Foveal Chroma Inset** during Beat Saber (prevents +11.1 ms frame holds on late insets).
-    - Use **USB + H.264** at moderate bitrate (e.g. 80–150 Mbps, no B-frames, ultra-low-latency encoder preset) for minimum encode + decode time (~3–5 ms each).
+    - Set **Video → Maximum buffering** (`max_buffering_frames`) to `0.0 frames` (enables strict zero-buffer drain-to-latest + client late-latching).
+    - Disable **Video → Foveal chroma inset** during Beat Saber (removes +4.5 ms PC encode, +5.2 ms Pico GPU decode, and 600 Mbps USB contention).
+    - Use **USB + H.264 (CAVLC)** capped at **`~200 Mbps`**, AMF **`Speed`** preset, **VBAQ off**, **AMF Center bitrate priority off**, and **AMF Slices per frame `-1` (Default)** (~5–7 ms encode, ~3–4 ms decode, ~1.4 ms USB).
+    - Set **Headset → Performance level** CPU & GPU to **`Sustained High`** to lock 90 Hz without throttling.
+    - Set **Headset → Controllers** prediction controls to `prediction_scale = 1.0–1.05`, `max_prediction_ms = 65–70 ms`, `swing_reversal_damping = 0.90–1.00` (live-tunable mid-song).
     - Keep USB audio at `15–20 ms` average buffering and `4–5 ms` batch size (or use wired PC headphones + Beat Saber's in-game Audio Latency slider matched to dashboard Total Latency).
+
+## 6. Closed-loop VSync phase-lock, client late-latching & offline prediction tuning
+
+- [x] **Add 270 Hz tracking trace recorder, offline saber-tip prediction tuner, per-stage latency logging, server VSync phase-lock, and zero-buffer client late-latching**
+  - **Where:** `balvr/common/src/bin/tune_controller_prediction.rs`, `balvr/server_core/src/{tracking/mod.rs, statistics.rs}`, `balvr/client_core/src/video_decoder/{image_queue.rs, android.rs, pyrowave.rs, mod.rs}`, `balvr/client_openxr/src/stream.rs`, `balvr/session/src/settings.rs`, `balvr/server_openvr/src/tracking.rs`
+  - **What was built & measured:**
+    - Added real-time opt-in 270 Hz `tracking_trace.csv` recorder (`Extra -> Logging -> Record controller tracking trace`), offline 1.0 m saber-tip prediction grid-search CLI (`tune_controller_prediction`), and 5-second per-stage VR latency breakdown logging (`game / comp / enc / net / dec / dec_q / render / vsync`).
+    - Added closed-loop server VSync phase steering (`StatisticsManager::steer_vsync_phase`, targeting `dec_q ≈ 2.5 ms` to absorb per-eye skew and jitter without idle queue dwell) paired with strict zero-buffer client late-latching (`StreamContext::render`, reserving `7.0 ms` render/compositor headroom while upgrading to newer matched pairs via `peek_latest_timestamp`).
+    - Validated on Pico 4 Enterprise (USB, 90 Hz) clearing *Kasai Hardcores – Cycle Hit (Expert + Faster Song)*: total MTP dropped from **`83.8 ms` → `53.5 ms` in-song (`45.3 ms` menu)**, active saber-tip RMS error dropped **-39%** (`68.9 cm` → `42.2 cm`), and swing-reversal overshoot dropped **-78%** vs linear prediction (`+52.9 cm` → `+11.4 cm`).

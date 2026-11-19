@@ -26,6 +26,14 @@ impl<T> ImageQueue<T> {
         self.images.len() - usize::from(self.front_in_use)
     }
 
+    pub(super) fn latest_pending(&self) -> Option<&T> {
+        if self.pending_len() == 0 {
+            None
+        } else {
+            self.images.back()
+        }
+    }
+
     // Make room before acquiring another ImageReader buffer, including at its acquisition limit.
     pub(super) fn prepare_for_acquire(&mut self) -> bool {
         if self.images.len() == self.capacity {
@@ -253,5 +261,11 @@ mod tests {
         assert!(!stale_c_alive.get());
         assert!(newest_alive.get());
         assert_eq!(queue.pending_len(), 0);
+        assert!(queue.latest_pending().is_none());
+
+        let (next, _) = Image::new(6);
+        queue.push(next);
+        assert_eq!(*queue.latest_pending().unwrap().value, 6);
+        assert!(newest_alive.get());
     }
 }

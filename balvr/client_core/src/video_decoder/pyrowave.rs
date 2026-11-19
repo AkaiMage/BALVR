@@ -145,6 +145,11 @@ impl DecoderSource {
         take_ready(&mut frames)
     }
 
+    pub fn peek_latest_timestamp(&self) -> Option<Duration> {
+        let frames = self.frames.lock();
+        frames.ready.back().map(|(ts, _)| *ts)
+    }
+
     /// Sleep until the decode thread publishes a frame or `timeout` elapses.
     pub fn wait_frame(&mut self, timeout: Duration) -> Option<(Duration, *mut c_void)> {
         let deadline = Instant::now() + timeout;

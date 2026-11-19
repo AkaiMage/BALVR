@@ -398,8 +398,8 @@ impl Default for ControllerPredictionConfig {
     fn default() -> Self {
         Self {
             scale: 1.0,
-            max_prediction_ms: 50,
-            swing_reversal_damping: 0.6,
+            max_prediction_ms: 65,
+            swing_reversal_damping: 0.9,
         }
     }
 }
