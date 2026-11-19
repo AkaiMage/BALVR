@@ -2,7 +2,7 @@ use crate::{
     compositor_encoder::{self, FfiEyeView, FfiProjectionLayer, FfiQuadLayer},
     encoder_ffi, session_link, settings_bridge,
 };
-use balvr_common::{DeviceMotion, Pose, ViewParams, error, info, openxr_session};
+use balvr_common::{DeviceMotion, Pose, ViewParams, error, info, openxr_session, warn};
 use balvr_filesystem as afs;
 use balvr_xr_runtime::protocol::{
     self, CONTROLLERS, CONTROLLERS_RESULT, EyeViews, HAPTICS, HAPTICS_ACK, HELLO, HELLO_ACK,
@@ -16,7 +16,7 @@ use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     sync::{
         Arc, LazyLock, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -25,7 +25,15 @@ use windows::{
     Win32::{
         Foundation::{
             CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ALREADY_EXISTS,
-            ERROR_PIPE_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+            ERROR_PIPE_CONNECTED, GetLastError, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
+        },
+        Security::{
+            Authorization::{
+                ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+                SDDL_REVISION_1,
+            },
+            GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE,
+            TOKEN_QUERY, TOKEN_USER, TokenUser,
         },
         Storage::FileSystem::PIPE_ACCESS_DUPLEX,
         System::{
@@ -35,11 +43,11 @@ use windows::{
             },
             Threading::{
                 CreateMutexW, GetCurrentProcess, GetCurrentProcessId, OpenProcess,
-                PROCESS_DUP_HANDLE,
+                OpenProcessToken, PROCESS_DUP_HANDLE,
             },
         },
     },
-    core::PCWSTR,
+    core::{PCWSTR, PWSTR},
 };
 
 struct GameClient;
@@ -56,6 +64,7 @@ struct SharedState {
     offered_refresh_rates: Vec<f32>,
     eye_w: u32,
     eye_h: u32,
+    game_eye_gaze: bool,
     photon_ns: u64,
     next_vsync_ns: u64,
     snapshot_at: Option<Instant>,
@@ -183,6 +192,9 @@ pub fn run() {
         offered_refresh_rates: balvr_server_core::offered_refresh_rates(),
         eye_w,
         eye_h,
+        game_eye_gaze: balvr_server_core::with_settings(|settings| {
+            settings.headset.eye_tracking.game_eye_gaze
+        }),
         photon_ns: 20_000_000,
         next_vsync_ns: 0,
         snapshot_at: None,
@@ -211,13 +223,18 @@ pub fn run() {
                 let state = Arc::clone(&state);
                 thread::spawn(move || {
                     if let Err(error) = serve_connected(file, &state) {
-                        eprintln!("BALVR OpenXR pipe client ended: {error}");
-                        error!("OpenXR pipe client ended: {error}");
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
+                        ) {
+                            info!("OpenXR pipe client disconnected");
+                        } else {
+                            warn!("OpenXR pipe client ended: {error}");
+                        }
                     }
                 });
             }
             Err(error) => {
-                eprintln!("BALVR OpenXR pipe error: {error}");
                 error!("OpenXR pipe error: {error}");
                 thread::sleep(Duration::from_millis(200));
             }
@@ -256,6 +273,9 @@ struct EncoderKey {
     foveated: Option<balvr_common::BalvrFoveatedEncodingParams>,
     /// The inset encoder starts beside the eye encoders, so a new size needs new ones.
     foveal_inset_size: u32,
+    /// Live dashboard encoder/pipeline settings hash (AMF/NVENC presets, grain filter, color
+    /// correction enable, etc.).
+    settings_hash: u64,
 }
 
 struct EncoderLifecycle {
@@ -283,6 +303,20 @@ static STARTED_ENCODER: Mutex<EncoderLifecycle> = Mutex::new(EncoderLifecycle {
     active: None,
     failed: None,
 });
+
+/// Last non-zero `settings_hash` observed from `vrserver`, so we reload `session.json` once per
+/// dashboard edit.
+static LAST_SETTINGS_HASH: AtomicU64 = AtomicU64::new(0);
+
+fn sync_live_settings(settings_hash: u64) {
+    if settings_hash == 0 {
+        return;
+    }
+    let previous = LAST_SETTINGS_HASH.swap(settings_hash, Ordering::AcqRel);
+    if previous != settings_hash {
+        balvr_server_core::reload_session_from_disk();
+    }
+}
 
 fn ensure_encoder(
     state: &Mutex<SharedState>,
@@ -322,6 +356,7 @@ fn ensure_encoder(
         decoder_max_bitrate: snapshot.decoder_max_bitrate,
         foveated: snapshot.foveated,
         foveal_inset_size: snapshot.foveal_inset_size,
+        settings_hash: snapshot.settings_hash,
     };
     // Held across the restart so concurrent pipe clients cannot start two encoders.
     let mut lifecycle = STARTED_ENCODER
@@ -331,7 +366,7 @@ fn ensure_encoder(
         return;
     }
     if let Some(previous) = lifecycle.active {
-        error!("OpenXR encoder restarting for new stream parameters: {previous:?} -> {key:?}");
+        info!("OpenXR encoder restarting for new stream parameters: {previous:?} -> {key:?}");
     }
     let mut settings = compositor_encoder::make_settings(None);
     settings.m_renderWidth = snapshot.eye_w * 2;
@@ -373,7 +408,7 @@ fn ensure_encoder(
             .foveated
             .map(|params| params.encoded_view_resolution)
             .unwrap_or([snapshot.eye_w, snapshot.eye_h]);
-        error!(
+        info!(
             "OpenXR encoder started {}x{} codec {} foveated {} foveal inset {}",
             encoded[0] * 2,
             encoded[1],
@@ -392,6 +427,8 @@ fn apply_snapshot(
     state: &Mutex<SharedState>,
     snapshot: &balvr_common::openxr_session::SessionSnapshot,
 ) {
+    sync_live_settings(snapshot.settings_hash);
+    compositor_encoder::remember_color_correction(snapshot.color_correction);
     ensure_encoder(state, snapshot);
     let stamp = Duration::from_nanos(snapshot.stamp_ns);
     let views = eye_views(
@@ -436,6 +473,7 @@ fn apply_snapshot(
     }
     if let Ok(mut shared) = state.lock() {
         shared.views = views;
+        shared.game_eye_gaze = snapshot.game_eye_gaze;
         shared.next_vsync_ns = snapshot.next_vsync_ns;
         shared.snapshot_at = Some(Instant::now());
         if snapshot.refresh_hz > 1.0 {
@@ -458,11 +496,63 @@ fn apply_snapshot(
 }
 static ENCODER: Mutex<()> = Mutex::new(());
 
+fn current_user_security_descriptor() -> io::Result<PSECURITY_DESCRIPTOR> {
+    #[repr(C)]
+    struct TokenUserBuffer {
+        user: TOKEN_USER,
+        sid: [u8; SECURITY_MAX_SID_SIZE as usize],
+    }
+    let mut token = HANDLE::default();
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
+        .map_err(io::Error::other)?;
+    let mut user = TokenUserBuffer {
+        user: TOKEN_USER::default(),
+        sid: [0; SECURITY_MAX_SID_SIZE as usize],
+    };
+    let result = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            Some((&raw mut user).cast()),
+            size_of::<TokenUserBuffer>() as u32,
+            &mut 0,
+        )
+    };
+    let _ = unsafe { CloseHandle(token) };
+    result.map_err(io::Error::other)?;
+
+    let mut sid = PWSTR::null();
+    unsafe { ConvertSidToStringSidW(user.user.User.Sid, &mut sid) }.map_err(io::Error::other)?;
+    let sid_string = unsafe { sid.to_string() };
+    let _ = unsafe { LocalFree(Some(HLOCAL(sid.0.cast()))) };
+    let sddl: Vec<u16> = format!("D:P(A;;GA;;;{})", sid_string.map_err(io::Error::other)?)
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl.as_ptr()),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            None,
+        )
+    }
+    .map_err(io::Error::other)?;
+    Ok(descriptor)
+}
+
 fn accept_client() -> io::Result<File> {
     let name: Vec<u16> = protocol::PIPE_NAME
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
+    let descriptor = current_user_security_descriptor()?;
+    let security = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor.0,
+        bInheritHandle: false.into(),
+    };
     let handle = unsafe {
         CreateNamedPipeW(
             PCWSTR(name.as_ptr()),
@@ -472,12 +562,13 @@ fn accept_client() -> io::Result<File> {
             64 * 1024,
             64 * 1024,
             0,
-            None,
+            Some(&raw const security),
         )
     };
-    if handle == INVALID_HANDLE_VALUE {
-        let code = unsafe { GetLastError() }.0 as i32;
-        return Err(io::Error::from_raw_os_error(code));
+    let error = (handle == INVALID_HANDLE_VALUE).then(|| unsafe { GetLastError() });
+    let _ = unsafe { LocalFree(Some(HLOCAL(descriptor.0))) };
+    if let Some(code) = error {
+        return Err(io::Error::from_raw_os_error(code.0 as i32));
     }
 
     // ERROR_PIPE_CONNECTED means the client connected before ConnectNamedPipe returned.
@@ -608,15 +699,12 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
                         refresh_hz: snapshot.refresh_hz,
                         eye_w: snapshot.eye_w,
                         eye_h: snapshot.eye_h,
-                        eye_gaze: balvr_server_core::with_settings(|settings| {
-                            settings.headset.eye_tracking.game_eye_gaze
-                        }),
+                        eye_gaze: snapshot.game_eye_gaze,
                         offered_refresh_rates: snapshot.offered_refresh_rates.clone(),
                     }
                 };
                 protocol::write_packet(&mut file, HELLO_ACK, &protocol::encode_hello_ack(&ack))?;
-                eprintln!("BALVR OpenXR: game connected");
-                error!("OpenXR pipe client connected");
+                info!("OpenXR pipe client connected");
             }
             WAIT_FRAME => {
                 if let Some(snapshot) = session_link::snapshot() {
@@ -936,6 +1024,7 @@ mod tests {
             decoder_max_bitrate: 0,
             foveated: None,
             foveal_inset_size: 0,
+            settings_hash: 1,
         }
     }
 
@@ -957,5 +1046,9 @@ mod tests {
         let mut ten_bit_key = key;
         ten_bit_key.use_10bit = true;
         assert!(!lifecycle.should_skip(ten_bit_key, now + Duration::from_millis(10)));
+
+        let mut preset_key = key;
+        preset_key.settings_hash = 2;
+        assert!(!lifecycle.should_skip(preset_key, now + Duration::from_millis(10)));
     }
 }

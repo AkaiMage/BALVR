@@ -20,8 +20,9 @@ use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 
 const RUNTIME_NAME: &str = "BALVR";
 const PREVIOUS_SUFFIX: &str = "active_runtime.json.balvr-previous";
+const HKLM_SUBKEY: &str = r"SOFTWARE\Khronos\OpenXR\1";
 const HKLM_KEY: &str = r"HKLM\SOFTWARE\Khronos\OpenXR\1";
-const HKLM_KEY_WOW64: &str = r"HKLM\SOFTWARE\WOW6432Node\Khronos\OpenXR\1";
+const ACTIVE_RUNTIME_VALUE: &str = "ActiveRuntime";
 
 fn active_runtime_path() -> Option<PathBuf> {
     let local = std::env::var_os("LOCALAPPDATA")?;
@@ -197,49 +198,181 @@ pub fn launch_openxr(layout: &afs::Layout) {
     }
 }
 
-fn reg_query_active_runtime() -> Option<String> {
-    let output = Command::new("reg")
-        .args(["query", HKLM_KEY, "/v", "ActiveRuntime"])
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    for line in text.lines() {
-        let line = line.trim();
-        if let Some(rest) = line.strip_prefix("ActiveRuntime") {
-            let mut parts = rest.split_whitespace();
-            parts.next(); // REG_SZ
-            let path = parts.collect::<Vec<_>>().join(" ");
-            if !path.is_empty() {
-                return Some(path);
+#[cfg(windows)]
+fn to_wide(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Quotes one argument according to Win32 `CommandLineToArgvW` rules so `reg.exe` receives the
+/// exact string even when the install path contains spaces, `&`, `|`, or `%`.
+fn quote_win32_arg(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(ch);
             }
         }
     }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(windows)]
+fn reg_query_active_runtime() -> Option<String> {
+    use windows::{
+        Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW},
+        core::PCWSTR,
+    };
+    let subkey = to_wide(HKLM_SUBKEY);
+    let value_name = to_wide(ACTIVE_RUNTIME_VALUE);
+    let mut byte_len = 0u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(value_name.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut byte_len),
+        )
+    };
+    if status.is_err() || byte_len < 2 {
+        return None;
+    }
+    let mut wide = vec![0u16; (byte_len as usize).div_ceil(2)];
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(value_name.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            Some(wide.as_mut_ptr().cast()),
+            Some(&mut byte_len),
+        )
+    };
+    if status.is_err() {
+        return None;
+    }
+    let len = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
+    let path = String::from_utf16_lossy(&wide[..len]);
+    (!path.is_empty()).then_some(path)
+}
+
+#[cfg(not(windows))]
+fn reg_query_active_runtime() -> Option<String> {
     None
 }
 
-fn reg_add(key: &str, value: &str) -> bool {
-    Command::new("reg")
-        .args([
-            "add",
+#[cfg(windows)]
+fn reg_set_active_runtime(value: &str) -> bool {
+    use windows::{
+        Win32::System::Registry::{
+            HKEY, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, KEY_WOW64_64KEY, REG_OPTION_NON_VOLATILE,
+            REG_SZ, RegCloseKey, RegCreateKeyExW, RegSetValueExW,
+        },
+        core::PCWSTR,
+    };
+    let subkey = to_wide(HKLM_SUBKEY);
+    let value_name = to_wide(ACTIVE_RUNTIME_VALUE);
+    let data_wide = to_wide(value);
+    let data_bytes = unsafe {
+        std::slice::from_raw_parts(
+            data_wide.as_ptr().cast::<u8>(),
+            std::mem::size_of_val(data_wide.as_slice()),
+        )
+    };
+    let mut key = HKEY::default();
+    let open = unsafe {
+        RegCreateKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey.as_ptr()),
+            None,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE | KEY_WOW64_64KEY,
+            None,
+            &mut key,
+            None,
+        )
+    };
+    if open.is_err() {
+        return false;
+    }
+    let write = unsafe {
+        RegSetValueExW(
             key,
-            "/v",
-            "ActiveRuntime",
-            "/t",
-            "REG_SZ",
-            "/d",
-            value,
-            "/f",
-        ])
-        .status()
-        .is_ok_and(|status| status.success())
+            PCWSTR(value_name.as_ptr()),
+            None,
+            REG_SZ,
+            Some(data_bytes),
+        )
+    };
+    unsafe {
+        let _ = RegCloseKey(key);
+    }
+    write.is_ok()
 }
 
-#[cfg_attr(windows, allow(dead_code))]
-fn reg_delete_value(key: &str) -> bool {
-    Command::new("reg")
-        .args(["delete", key, "/v", "ActiveRuntime", "/f"])
-        .status()
-        .is_ok_and(|status| status.success())
+#[cfg(not(windows))]
+fn reg_set_active_runtime(_value: &str) -> bool {
+    false
+}
+
+#[cfg(windows)]
+#[allow(dead_code)]
+fn reg_delete_active_runtime() -> bool {
+    use windows::{
+        Win32::System::Registry::{
+            HKEY, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, KEY_WOW64_64KEY, RegCloseKey, RegDeleteValueW,
+            RegOpenKeyExW,
+        },
+        core::PCWSTR,
+    };
+    let subkey = to_wide(HKLM_SUBKEY);
+    let value_name = to_wide(ACTIVE_RUNTIME_VALUE);
+    let mut key = HKEY::default();
+    let open = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey.as_ptr()),
+            None,
+            KEY_SET_VALUE | KEY_WOW64_64KEY,
+            &mut key,
+        )
+    };
+    if open.is_err() {
+        return false;
+    }
+    let deleted = unsafe { RegDeleteValueW(key, PCWSTR(value_name.as_ptr())) };
+    unsafe {
+        let _ = RegCloseKey(key);
+    }
+    deleted.is_ok()
+}
+
+#[cfg(not(windows))]
+fn reg_delete_active_runtime() -> bool {
+    false
 }
 
 fn paths_equal(left: &str, right: &str) -> bool {
@@ -291,7 +424,8 @@ fn backup_previous_hklm_runtime(layout: &afs::Layout, target_manifest: &str) {
     }
 }
 
-/// Sets the machine-wide runtime for loaders that ignore LocalAppData. Fails without elevation.
+/// Sets the machine-wide 64-bit runtime for loaders that ignore LocalAppData. Fails without
+/// elevation.
 pub fn try_install_system_runtime(layout: &afs::Layout) -> bool {
     let manifest = layout.executables_dir.join("balvr_xr_runtime.json");
     if !manifest.exists() {
@@ -299,15 +433,16 @@ pub fn try_install_system_runtime(layout: &afs::Layout) -> bool {
     }
     let path = manifest.to_string_lossy().to_string();
     backup_previous_hklm_runtime(layout, &path);
-    let ok = reg_add(HKLM_KEY, &path) && reg_add(HKLM_KEY_WOW64, &path);
+    let ok = reg_set_active_runtime(&path);
     if ok {
         info!("Registered BALVR as the system OpenXR runtime");
     }
     ok
 }
 
-/// Prompts for elevation and writes the HKLM ActiveRuntime value. Callers try the unelevated
-/// `try_install_system_runtime` first.
+/// Prompts for elevation and writes the 64-bit HKLM ActiveRuntime value directly via `reg.exe`
+/// (no `cmd.exe` shell interpolation). Callers try the unelevated `try_install_system_runtime`
+/// first.
 pub fn install_system_runtime_elevated(layout: &afs::Layout) {
     #[cfg(not(windows))]
     {
@@ -316,24 +451,46 @@ pub fn install_system_runtime_elevated(layout: &afs::Layout) {
     }
     #[cfg(windows)]
     {
+        use windows::{
+            Win32::{
+                Foundation::CloseHandle,
+                System::Threading::{INFINITE, WaitForSingleObject},
+                UI::{
+                    Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW},
+                    WindowsAndMessaging::SW_HIDE,
+                },
+            },
+            core::PCWSTR,
+        };
         install_user_runtime(layout);
         let manifest = layout.executables_dir.join("balvr_xr_runtime.json");
-        let path = manifest.to_string_lossy().replace('"', "");
+        let path = manifest.to_string_lossy().to_string();
         backup_previous_hklm_runtime(layout, &path);
-        let command = format!(
-            "reg add \"{HKLM_KEY}\" /v ActiveRuntime /t REG_SZ /d \"{path}\" /f & reg add \"{HKLM_KEY_WOW64}\" /v ActiveRuntime /t REG_SZ /d \"{path}\" /f"
-        );
-        // cmd /c runs both registry writes. Start-Process -Verb RunAs shows the UAC prompt.
-        let status = Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                "Start-Process -FilePath cmd.exe -Verb RunAs -Wait -ArgumentList @('/c', $env:BALVR_OPENXR_REG)",
-            ])
-            .env("BALVR_OPENXR_REG", &command)
-            .status();
-        if let Err(error) = status {
+        let verb = to_wide("runas");
+        let file = to_wide("reg.exe");
+        let params = to_wide(&format!(
+            "add {} /v {ACTIVE_RUNTIME_VALUE} /t REG_SZ /d {} /f /reg:64",
+            quote_win32_arg(HKLM_KEY),
+            quote_win32_arg(&path),
+        ));
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS,
+            lpVerb: PCWSTR(verb.as_ptr()),
+            lpFile: PCWSTR(file.as_ptr()),
+            lpParameters: PCWSTR(params.as_ptr()),
+            nShow: SW_HIDE.0,
+            ..Default::default()
+        };
+        if let Err(error) = unsafe { ShellExecuteExW(&mut info) } {
             error!("Failed to request an elevated OpenXR install: {error}");
+            return;
+        }
+        if !info.hProcess.is_invalid() {
+            unsafe {
+                WaitForSingleObject(info.hProcess, INFINITE);
+                let _ = CloseHandle(info.hProcess);
+            }
         }
     }
 }
@@ -349,17 +506,41 @@ pub fn try_restore_system_runtime(layout: &afs::Layout) {
     let Some(current) = reg_query_active_runtime() else {
         return;
     };
-    if current != manifest {
+    if !paths_equal(&current, &manifest) {
         return;
     }
     if let Ok(previous) = fs::read_to_string(&previous_file) {
         let previous = previous.trim();
-        if !previous.is_empty() && reg_add(HKLM_KEY, previous) {
-            reg_add(HKLM_KEY_WOW64, previous);
+        if !previous.is_empty() && reg_set_active_runtime(previous) {
             fs::remove_file(&previous_file).ok();
             return;
         }
     }
-    reg_delete_value(HKLM_KEY);
-    reg_delete_value(HKLM_KEY_WOW64);
+    reg_delete_active_runtime();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_equal_is_case_and_separator_insensitive_while_preserving_spaces() {
+        assert!(paths_equal(
+            r"C:\Program Files\BALVR\balvr_xr_runtime.json",
+            r"c:/program files/balvr/balvr_xr_runtime.json\"
+        ));
+        assert!(!paths_equal(
+            r"C:\My  Games\BALVR\balvr_xr_runtime.json",
+            r"C:\My Games\BALVR\balvr_xr_runtime.json"
+        ));
+    }
+
+    #[test]
+    fn quote_win32_arg_handles_metacharacters_spaces_and_backslashes() {
+        assert_eq!(
+            quote_win32_arg(r"C:\My  Games & VR %TEMP% | Test\balvr_xr_runtime.json"),
+            r#""C:\My  Games & VR %TEMP% | Test\balvr_xr_runtime.json""#
+        );
+        assert_eq!(quote_win32_arg(r"C:\trailing\"), r#""C:\trailing\\""#);
+    }
 }

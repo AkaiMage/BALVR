@@ -57,22 +57,37 @@ fn compositor_pipe_present() -> bool {
     unsafe { WaitNamedPipeW(PCWSTR(wide.as_ptr()), 1) }.as_bool()
 }
 
+const MAX_CONNECT_LOG_BYTES: u64 = 256 * 1024;
+
+fn connect_log_path() -> PathBuf {
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let dir = PathBuf::from(local).join("BALVR").join("logs");
+        if std::fs::create_dir_all(&dir).is_ok() {
+            return dir.join("openxr_connect.log");
+        }
+    }
+    std::env::temp_dir().join("balvr_openxr_connect.log")
+}
+
 pub(crate) fn trace_runtime(message: &str) {
     let message = format!("pid {}: {message}", unsafe { GetCurrentProcessId() });
     eprintln!("BALVR OpenXR: {message}");
-    let Some(dir) = runtime_directory() else {
-        return;
-    };
-    let path = dir.join("openxr_connect.log");
+    let path = connect_log_path();
+    let truncate = std::fs::metadata(&path)
+        .map(|meta| meta.len() >= MAX_CONNECT_LOG_BYTES)
+        .unwrap_or(false);
     let line = format!("{message}\r\n");
-    let _ = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .and_then(|mut file| {
-            use std::io::Write;
-            file.write_all(line.as_bytes())
-        });
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true);
+    if truncate {
+        opts.truncate(true);
+    } else {
+        opts.append(true);
+    }
+    let _ = opts.open(path).and_then(|mut file| {
+        use std::io::Write;
+        file.write_all(line.as_bytes())
+    });
 }
 
 fn runtime_directory() -> Option<PathBuf> {

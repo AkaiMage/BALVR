@@ -203,6 +203,9 @@ fn fake_snapshot() -> SessionSnapshot {
         foveal_inset_size: 0,
         foveal_inset_bitrate_bps: 0,
         next_vsync_ns: 0,
+        color_correction: None,
+        game_eye_gaze: true,
+        settings_hash: 0,
     }
 }
 

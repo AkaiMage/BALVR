@@ -1,7 +1,7 @@
 #![cfg(windows)]
 
 use crate::settings_bridge::bindings;
-use balvr_common::ViewParams;
+use balvr_common::{ViewParams, debug, error, info, openxr_session::ColorCorrectionSnapshot, warn};
 use balvr_session::CodecType;
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -46,6 +46,17 @@ pub static FOVEAL_INSET_BITRATE_BPS: AtomicU64 = AtomicU64::new(0);
 /// Number of active VR video encoders consuming `GetDynamicEncoderParams` per frame (2 for
 /// per-eye AMF, 1 for single-picture encoders).
 pub static ACTIVE_ENCODERS_PER_FRAME: AtomicU8 = AtomicU8::new(1);
+
+/// Live color-correction sliders pushed from `vrserver`'s `SessionSnapshot`. `None` means no
+/// snapshot has arrived yet (fall back to local `balvr_server_core::color_correction_config()`).
+static LIVE_COLOR_CORRECTION: balvr_common::parking_lot::Mutex<
+    Option<Option<ColorCorrectionSnapshot>>,
+> = balvr_common::parking_lot::Mutex::new(None);
+
+#[allow(dead_code)]
+pub fn update_color_correction(config: Option<ColorCorrectionSnapshot>) {
+    *LIVE_COLOR_CORRECTION.lock() = Some(config);
+}
 
 static NATIVE_INIT: OnceLock<(CString, CString)> = OnceLock::new();
 
@@ -219,7 +230,7 @@ pub fn settings_layout_matches() -> bool {
     let native = unsafe { balvr_openxr_settings_size() } as usize;
     let rust = std::mem::size_of::<bindings::Settings>();
     if native != rust {
-        eprintln!(
+        error!(
             "BALVR OpenXR: Settings layout mismatch (C++ {native} bytes, Rust {rust} bytes); encoder disabled"
         );
     }
@@ -251,27 +262,27 @@ fn c_string(ptr: *const c_char) -> String {
 
 #[unsafe(no_mangle)]
 extern "C" fn LogError(string_ptr: *const c_char) {
-    eprintln!("BALVR OpenXR error: {}", c_string(string_ptr));
+    error!("OpenXR: {}", c_string(string_ptr));
 }
 #[unsafe(no_mangle)]
 extern "C" fn LogWarn(string_ptr: *const c_char) {
-    eprintln!("BALVR OpenXR warn: {}", c_string(string_ptr));
+    warn!("OpenXR: {}", c_string(string_ptr));
 }
 #[unsafe(no_mangle)]
 extern "C" fn LogInfo(string_ptr: *const c_char) {
-    eprintln!("BALVR OpenXR: {}", c_string(string_ptr));
+    info!("OpenXR: {}", c_string(string_ptr));
 }
 #[unsafe(no_mangle)]
 extern "C" fn LogDebug(string_ptr: *const c_char) {
-    eprintln!("BALVR OpenXR debug: {}", c_string(string_ptr));
+    debug!("OpenXR: {}", c_string(string_ptr));
 }
 #[unsafe(no_mangle)]
 extern "C" fn LogEncoder(string_ptr: *const c_char) {
-    eprintln!("BALVR OpenXR encoder: {}", c_string(string_ptr));
+    debug!("OpenXR encoder: {}", c_string(string_ptr));
 }
 #[unsafe(no_mangle)]
 extern "C" fn LogPeriodically(_tag: *const c_char, string_ptr: *const c_char) {
-    eprintln!("BALVR OpenXR: {}", c_string(string_ptr));
+    debug!("OpenXR: {}", c_string(string_ptr));
 }
 
 #[unsafe(no_mangle)]
@@ -353,7 +364,7 @@ extern "C" fn VideoSend(
         return;
     }
     let Some((global_view_params, centers)) = frame_views(timestamp_ns) else {
-        eprintln!("BALVR OpenXR: dropping encoded frame without a pose");
+        warn!("OpenXR: dropping encoded frame without a pose");
         return;
     };
     let (present_offset_ns, composed_offset_ns) = frame_timing_offsets(timestamp_ns);
@@ -369,7 +380,7 @@ extern "C" fn VideoSend(
         centers,
         buffer,
     ) {
-        eprintln!("BALVR OpenXR: driver session did not take the frame");
+        warn!("OpenXR: driver session did not take the frame");
     }
 }
 
@@ -434,7 +445,7 @@ extern "C" fn InsetVideoSend(
         unsafe { std::slice::from_raw_parts(buffer_ptr, len as usize) }
     };
     let Some((views, centers)) = frame_views(timestamp_ns) else {
-        eprintln!("BALVR OpenXR: dropping foveal inset without a pose");
+        warn!("OpenXR: dropping foveal inset without a pose");
         return;
     };
     let inset = balvr_common::openxr_session::InsetFrame {
@@ -445,7 +456,7 @@ extern "C" fn InsetVideoSend(
         nal,
     };
     if !crate::session_link::send_inset(inset) {
-        eprintln!("BALVR OpenXR: driver session did not take the foveal inset");
+        warn!("OpenXR: driver session did not take the foveal inset");
     }
 }
 
@@ -637,7 +648,27 @@ fn desktop_stream_params(stream: u8) -> bindings::FfiDynamicEncoderParams {
 
 #[unsafe(no_mangle)]
 extern "C" fn GetColorCorrection() -> bindings::FfiColorCorrection {
-    if let Some(config) = balvr_server_core::color_correction_config() {
+    // Desktop streams own their own `balvr_server_core` session; VR compositor frames prefer live
+    // dashboard sliders received from `vrserver` over the session pipe.
+    let live = if current_desktop_stream().is_none() {
+        *LIVE_COLOR_CORRECTION.lock()
+    } else {
+        None
+    };
+    let config = match live {
+        Some(cc) => cc,
+        None => balvr_server_core::color_correction_config().map(|c| ColorCorrectionSnapshot {
+            brightness: c.brightness,
+            contrast: c.contrast,
+            saturation: c.saturation,
+            gamma: c.gamma,
+            sharpening: c.sharpening,
+            red: c.red,
+            green: c.green,
+            blue: c.blue,
+        }),
+    };
+    if let Some(config) = config {
         bindings::FfiColorCorrection {
             enabled: 1,
             brightness: config.brightness,
@@ -753,5 +784,29 @@ mod tests {
         assert_eq!(GetDynamicEncoderParams().updated, 1);
         assert_eq!(GetDynamicEncoderParams().updated, 1);
         assert_eq!(GetDynamicEncoderParams().updated, 0);
+    }
+
+    #[test]
+    fn live_color_correction_updates_immediately() {
+        update_color_correction(Some(ColorCorrectionSnapshot {
+            brightness: 0.15,
+            contrast: 0.25,
+            saturation: 0.35,
+            gamma: 1.2,
+            sharpening: 0.5,
+            red: 1.0,
+            green: 0.9,
+            blue: 0.8,
+        }));
+        let cc = GetColorCorrection();
+        assert_eq!(cc.enabled, 1);
+        assert!((cc.brightness - 0.15).abs() < 1e-6);
+        assert!((cc.gamma - 1.2).abs() < 1e-6);
+        assert!((cc.blue - 0.8).abs() < 1e-6);
+
+        update_color_correction(None);
+        let disabled = GetColorCorrection();
+        assert_eq!(disabled.enabled, 0);
+        *LIVE_COLOR_CORRECTION.lock() = None;
     }
 }

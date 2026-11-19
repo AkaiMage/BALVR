@@ -38,6 +38,10 @@ pub fn note_bitrate(bitrate_bps: u64, framerate: f32) {
     }
 }
 
+pub fn clear_bitrate() {
+    *LAST_BITRATE.lock() = (0, 0.0);
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn OpenxrSessionActive() -> bool {
     SESSION_ACTIVE.load(Ordering::Relaxed)
@@ -245,6 +249,35 @@ fn snapshot() -> SessionSnapshot {
             })
         });
     }
+    let (color_correction, game_eye_gaze, settings_hash) =
+        balvr_server_core::with_settings(|settings| {
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let cc = settings.video.color_correction.as_option().map(|c| {
+                openxr_session::ColorCorrectionSnapshot {
+                    brightness: c.brightness,
+                    contrast: c.contrast,
+                    saturation: c.saturation,
+                    gamma: c.gamma,
+                    sharpening: c.sharpening,
+                    red: c.red,
+                    green: c.green,
+                    blue: c.blue,
+                }
+            });
+            let mut h = DefaultHasher::new();
+            balvr_server_core::compute_stream_settings_hash(settings).hash(&mut h);
+            settings
+                .video
+                .grain_filter
+                .as_option()
+                .map(|filter| filter.threshold.to_bits())
+                .hash(&mut h);
+            (
+                cc,
+                settings.headset.eye_tracking.game_eye_gaze,
+                h.finish().max(1),
+            )
+        });
     SessionSnapshot {
         stamp_ns: u64::try_from(stamp.as_nanos()).unwrap_or(0),
         head,
@@ -282,6 +315,9 @@ fn snapshot() -> SessionSnapshot {
         foveal_inset_size: live.foveal_inset_size,
         foveal_inset_bitrate_bps,
         next_vsync_ns,
+        color_correction,
+        game_eye_gaze,
+        settings_hash,
     }
 }
 

@@ -4,11 +4,13 @@
 use crate::{
     encoder_ffi::{
         ACTIVE_ENCODERS_PER_FRAME, DYNAMIC_PARAMS, EYE_TRACKED_CENTERS, FOVEAL_INSET_BITRATE_BPS,
-        FRAME_VIEWS, settings_layout_matches, update_dynamic_params,
+        FRAME_VIEWS, settings_layout_matches, update_color_correction, update_dynamic_params,
     },
     settings_bridge::{PictureFormat, bindings, encoder_settings},
 };
-use balvr_common::{ViewParams, settings_schema::Switch};
+use balvr_common::{
+    ViewParams, error, openxr_session::ColorCorrectionSnapshot, settings_schema::Switch,
+};
 use balvr_server_core::ServerNegotiatedStreamingConfig;
 use balvr_session::{BodyTrackingSinkConfig, ControllersEmulationMode};
 use std::{sync::atomic::Ordering, time::Duration};
@@ -67,7 +69,7 @@ pub fn prepare_device(settings: &bindings::Settings) -> Option<u64> {
     let mut luid = 0u64;
     let ok = unsafe { balvr_openxr_device_init(settings, &mut luid) };
     if !ok {
-        eprintln!("BALVR OpenXR: graphics device failed to start");
+        error!("OpenXR: graphics device failed to start");
         return None;
     }
     Some(luid)
@@ -88,7 +90,7 @@ pub fn start_encoder(settings: &bindings::Settings) -> Option<u64> {
     let ok = unsafe { balvr_openxr_encoder_init(settings, &mut luid) };
     if !ok {
         ACTIVE_ENCODERS_PER_FRAME.store(1, Ordering::Relaxed);
-        eprintln!("BALVR OpenXR: encoder failed to start");
+        error!("OpenXR: encoder failed to start");
         return None;
     }
     let count = unsafe { balvr_openxr_encoder_count() }.clamp(1, 2) as u8;
@@ -133,6 +135,11 @@ pub fn remember_foveal_inset_bitrate(bitrate_bps: u64) {
 /// Feeds the driver snapshot's bitrate and frame rate straight into `DYNAMIC_PARAMS`.
 pub fn remember_dynamic_params(bitrate_bps: u64, framerate: f32) {
     update_dynamic_params(bitrate_bps, framerate);
+}
+
+/// Feeds the driver snapshot's live dashboard color-correction sliders into `GetColorCorrection`.
+pub fn remember_color_correction(config: Option<ColorCorrectionSnapshot>) {
+    update_color_correction(config);
 }
 
 pub fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> bindings::Settings {

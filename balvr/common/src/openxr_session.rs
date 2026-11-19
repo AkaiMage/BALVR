@@ -21,6 +21,18 @@ pub const REFRESH_RATE: u32 = 8;
 pub const MAX_PAYLOAD: usize = 8 * 1024 * 1024;
 const HEADER_LEN: usize = 8;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ColorCorrectionSnapshot {
+    pub brightness: f32,
+    pub contrast: f32,
+    pub saturation: f32,
+    pub gamma: f32,
+    pub sharpening: f32,
+    pub red: f32,
+    pub green: f32,
+    pub blue: f32,
+}
+
 #[derive(Clone)]
 pub struct SessionSnapshot {
     pub stamp_ns: u64,
@@ -68,6 +80,14 @@ pub struct SessionSnapshot {
     pub foveal_inset_bitrate_bps: u64,
     /// Nanoseconds from snapshot time until the headset's next estimated VSync; 0 when unknown.
     pub next_vsync_ns: u64,
+    /// Live color-correction sliders from the dashboard, or `None` when disabled.
+    pub color_correction: Option<ColorCorrectionSnapshot>,
+    /// Live `headset.eye_tracking.game_eye_gaze` setting from `vrserver`.
+    pub game_eye_gaze: bool,
+    /// Non-zero hash of live encoder/pipeline settings (presets, grain filter, color-correction
+    /// enable, etc.). When this changes, the compositor reloads `session.json` and rebuilds its
+    /// encoder. Zero means unset (e.g., synthetic smoke snapshot).
+    pub settings_hash: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -236,6 +256,22 @@ pub fn encode_snapshot(snapshot: &SessionSnapshot) -> Vec<u8> {
     push_u32(&mut out, snapshot.foveal_inset_size);
     push_u64(&mut out, snapshot.foveal_inset_bitrate_bps);
     push_u64(&mut out, snapshot.next_vsync_ns);
+    match snapshot.color_correction {
+        Some(cc) => {
+            out.push(1);
+            push_f32(&mut out, cc.brightness);
+            push_f32(&mut out, cc.contrast);
+            push_f32(&mut out, cc.saturation);
+            push_f32(&mut out, cc.gamma);
+            push_f32(&mut out, cc.sharpening);
+            push_f32(&mut out, cc.red);
+            push_f32(&mut out, cc.green);
+            push_f32(&mut out, cc.blue);
+        }
+        None => out.push(0),
+    }
+    out.push(u8::from(snapshot.game_eye_gaze));
+    push_u64(&mut out, snapshot.settings_hash);
     out
 }
 
@@ -320,6 +356,22 @@ pub fn decode_snapshot(bytes: &[u8]) -> io::Result<SessionSnapshot> {
         foveal_inset_size: take_u32(&mut cursor)?,
         foveal_inset_bitrate_bps: take_u64(&mut cursor)?,
         next_vsync_ns: take_u64(&mut cursor)?,
+        color_correction: if take_u8(&mut cursor)? != 0 {
+            Some(ColorCorrectionSnapshot {
+                brightness: take_f32(&mut cursor)?,
+                contrast: take_f32(&mut cursor)?,
+                saturation: take_f32(&mut cursor)?,
+                gamma: take_f32(&mut cursor)?,
+                sharpening: take_f32(&mut cursor)?,
+                red: take_f32(&mut cursor)?,
+                green: take_f32(&mut cursor)?,
+                blue: take_f32(&mut cursor)?,
+            })
+        } else {
+            None
+        },
+        game_eye_gaze: take_u8(&mut cursor)? != 0,
+        settings_hash: take_u64(&mut cursor)?,
     })
 }
 
@@ -744,6 +796,18 @@ mod tests {
             foveal_inset_size: 400,
             foveal_inset_bitrate_bps: 600_000_000,
             next_vsync_ns: 6_500_000,
+            color_correction: Some(ColorCorrectionSnapshot {
+                brightness: 0.1,
+                contrast: 0.2,
+                saturation: 0.3,
+                gamma: 1.1,
+                sharpening: 0.4,
+                red: 1.0,
+                green: 0.95,
+                blue: 0.9,
+            }),
+            game_eye_gaze: true,
+            settings_hash: 0xdead_beef_cafe,
         };
         let decoded = decode_snapshot(&encode_snapshot(&snapshot)).unwrap();
         assert_eq!(decoded.foveation_centers, snapshot.foveation_centers);
@@ -753,6 +817,9 @@ mod tests {
             snapshot.foveal_inset_bitrate_bps
         );
         assert_eq!(decoded.next_vsync_ns, snapshot.next_vsync_ns);
+        assert_eq!(decoded.color_correction, snapshot.color_correction);
+        assert_eq!(decoded.game_eye_gaze, snapshot.game_eye_gaze);
+        assert_eq!(decoded.settings_hash, snapshot.settings_hash);
         let decoded_gaze = decoded.eye_gaze.unwrap();
         assert_eq!(decoded_gaze.position, gaze.position);
         assert_eq!(decoded_gaze.orientation, gaze.orientation);

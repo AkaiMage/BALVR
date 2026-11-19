@@ -455,6 +455,8 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
 
                 ServerCoreEvent::ClientDisconnected => unsafe {
                     *LIVE_STREAM.lock() = LiveStream::empty();
+                    #[cfg(windows)]
+                    openxr_session::clear_bitrate();
                     DeinitializeStreaming();
                     *EYE_TRACKED_FOVEATION.lock() = None;
                     FOVEATION_CENTER_QUEUE.lock().clear();

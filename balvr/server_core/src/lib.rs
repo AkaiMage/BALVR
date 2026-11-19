@@ -347,6 +347,18 @@ pub fn with_settings<R>(f: impl FnOnce(&Settings) -> R) -> R {
     f(SESSION_MANAGER.read().settings())
 }
 
+/// Reloads `session.json` from disk (read-only) so helper processes such as `balvr_xr_compositor`
+/// pick up dashboard setting changes without restarting.
+pub fn reload_session_from_disk() {
+    let Some(layout) = FILESYSTEM_LAYOUT.get() else {
+        return;
+    };
+    let mut reloaded = ServerSessionManager::read_only(&layout.session());
+    let mut manager = SESSION_MANAGER.write();
+    reloaded.set_link(manager.link());
+    *manager = reloaded;
+}
+
 /// Settings of a desktop session: picture, codec, layout, decoder, and audio.
 pub fn desktop_settings() -> DesktopSettings {
     SESSION_MANAGER.read().desktop_settings().clone()

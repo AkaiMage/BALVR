@@ -92,18 +92,14 @@ Audit of BALVR's native OpenXR path: game runtime DLL (`balvr_xr_runtime`), comp
 
 ## 4. Live settings, security & operational polish
 
-- [ ] **Propagate live dashboard settings to `balvr_xr_compositor`**
-  - **Where:** `balvr/server_openxr/src/encoder_ffi.rs:546-572`, `balvr/server_openxr/src/compositor.rs:136-141`, `balvr/server_openvr/src/openxr_session.rs:31-37`
-  - **Problem:** `balvr_xr_compositor.exe` loads `session.json` once at startup and never reloads it or receives live settings over the session pipe. Dashboard color-correction sliders (`GetColorCorrection`), grain filter, AMF/NVENC presets, and `game_eye_gaze` changes have no effect until restart. `LAST_BITRATE` in `server_openvr/src/openxr_session.rs` is also never cleared on `ClientDisconnected`.
+- [x] **Propagate live dashboard settings to `balvr_xr_compositor`**
+  - **Where:** `balvr/common/src/openxr_session.rs`, `balvr/server_core/src/lib.rs`, `balvr/server_openvr/src/openxr_session.rs`, `balvr/server_openvr/src/lib.rs`, `balvr/server_openxr/src/encoder_ffi.rs`, `balvr/server_openxr/src/compositor_encoder.rs`, `balvr/server_openxr/src/compositor.rs`
+  - **Fix:** Added live `color_correction`, `game_eye_gaze`, and `settings_hash` (stream settings + grain filter threshold) to `SessionSnapshot`; fed live color-correction sliders directly into `GetColorCorrection` without disk I/O; added `balvr_server_core::reload_session_from_disk()` and included `settings_hash` in `EncoderKey` so AMF/NVENC preset, grain filter, and color-correction toggle changes reload `session.json` and rebuild the encoder live; cleared `LAST_BITRATE` on `ServerCoreEvent::ClientDisconnected`.
 
-- [ ] **Route C++ encoder logs to `balvr_common` and fix log levels / connect log location**
-  - **Where:** `balvr/server_openxr/src/encoder_ffi.rs:236-259`, `balvr/server_openxr/src/compositor.rs:296, 518`, `balvr/server_openxr/src/ipc.rs:59-75`
-  - **Problem:** C++ `LogError`/`LogWarn`/`LogInfo` use `eprintln!` (lost when launched headless), while normal connect/start events in `compositor.rs` log at `error!`. `ipc.rs` appends unboundedly to `openxr_connect.log` inside the DLL install directory (which fails if installed in `Program Files`).
+- [x] **Route C++ encoder logs to `balvr_common` and fix log levels / connect log location**
+  - **Where:** `balvr/server_openxr/src/encoder_ffi.rs`, `balvr/server_openxr/src/compositor_encoder.rs`, `balvr/server_openxr/src/compositor.rs`, `balvr/server_openxr/src/ipc.rs`
+  - **Fix:** Routed C++ `LogError`/`LogWarn`/`LogInfo`/`LogDebug`/`LogEncoder`/`LogPeriodically` callbacks to `balvr_common::{error, warn, info, debug}`; changed normal compositor connect/start/restart/EOF lifecycle messages from `error!` to `info!` (and unexpected client errors to `warn!`); moved `openxr_connect.log` to `%LOCALAPPDATA%\BALVR\logs\openxr_connect.log` (with temp fallback) and capped it at 256 KiB.
 
-- [ ] **Harden compositor pipe ACL and registry installer**
-  - **Where:** `balvr/server_openxr/src/compositor.rs:369-379`, `balvr/dashboard/src/openxr_runtime.rs:200-365`
-  - **Problems:**
-    - `\\.\pipe\balvr-openxr` uses a default DACL (`None`) instead of the current-user SDDL used on `\\.\pipe\balvr-openxr-session`.
-    - `try_restore_system_runtime` (`L352`) uses case-sensitive `!=` instead of `paths_equal`.
-    - `reg_query_active_runtime` (`L208-215`) uses `split_whitespace().join(" ")`, corrupting paths with consecutive spaces.
-    - `install_system_runtime_elevated` (`L320-334`) builds a `cmd /c` command string vulnerable to `&`/`|`/`%` in install paths and writes the 64-bit DLL manifest to `WOW6432Node`. Prefer Win32 Registry APIs (`RegGetValueW` / `RegSetKeyValueW`).
+- [x] **Harden compositor pipe ACL and registry installer**
+  - **Where:** `balvr/server_openxr/src/compositor.rs`, `balvr/dashboard/src/openxr_runtime.rs`, `balvr/dashboard/Cargo.toml`
+  - **Fix:** Applied a current-user-only SDDL DACL (`D:P(A;;GA;;;<user_sid>)`) to `\\.\pipe\balvr-openxr`; replaced `reg query`/`reg add`/`reg delete` subprocesses in `openxr_runtime.rs` with Win32 Registry APIs (`RegGetValueW`, `RegCreateKeyExW`/`RegSetValueExW`, `RegDeleteValueW`) preserving consecutive spaces; replaced `cmd /c` elevated shell string with direct `ShellExecuteExW("runas", "reg.exe", ...)` using proper Win32 argument quoting (`quote_win32_arg`); stopped writing the 64-bit manifest to `WOW6432Node`; fixed `try_restore_system_runtime` to use `paths_equal`.
