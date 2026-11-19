@@ -156,19 +156,32 @@ fn gaze_pose() -> Pose {
     }
 }
 
+fn fake_hand_skeleton() -> [Pose; 26] {
+    let mut joints = [Pose::IDENTITY; 26];
+    for (i, joint) in joints.iter_mut().enumerate() {
+        joint.position = Vec3::new(-0.2 + i as f32 * 0.005, 1.1, -0.35);
+    }
+    joints
+}
+
 fn fake_snapshot() -> SessionSnapshot {
     SessionSnapshot {
         stamp_ns: 1,
         head: Pose::IDENTITY,
+        head_linear_velocity: [0.0; 3],
+        head_angular_velocity: [0.0; 3],
         views: [ViewParams::DUMMY; 2],
-        left_hand: Pose::IDENTITY,
-        right_hand: Pose::IDENTITY,
+        left_hand: None,
+        right_hand: None,
+        left_hand_skeleton: Some(fake_hand_skeleton()),
+        right_hand_skeleton: None,
         buttons: Vec::new(),
         photon_ns: 0,
         // No stream size, so the compositor keeps the encoder it started with.
         eye_w: 0,
         eye_h: 0,
         refresh_hz: 0.0,
+        offered_refresh_rates: vec![72.0, 90.0],
         codec: 0,
         bitrate_bps: 0,
         framerate: 0.0,
@@ -340,7 +353,12 @@ fn run_frame(exe_dir: &std::path::Path, live_gaze: bool) -> Result<(), String> {
     let extensions = [
         c"XR_KHR_D3D11_enable".as_ptr(),
         c"XR_KHR_composition_layer_depth".as_ptr(),
+        c"XR_EXT_local_floor".as_ptr(),
         c"XR_EXT_eye_gaze_interaction".as_ptr(),
+        c"XR_EXT_hand_tracking".as_ptr(),
+        c"XR_KHR_visibility_mask".as_ptr(),
+        c"XR_FB_display_refresh_rate".as_ptr(),
+        c"XR_BD_controller_interaction".as_ptr(),
     ];
     let mut app_name = [0i8; 128];
     write_name(&mut app_name, "BALVR OpenXR smoke");
@@ -455,6 +473,14 @@ fn run_frame(exe_dir: &std::path::Path, live_gaze: bool) -> Result<(), String> {
     })?;
 
     check_depth_swapchain(get, instance, session)?;
+    let quad_chain = if !live_gaze {
+        check_section3_extensions(get, instance, session)?;
+        Some(create_static_quad_swapchain(
+            get, instance, session, &device, &context,
+        )?)
+    } else {
+        None
+    };
 
     let mut swapchains = [xr::Swapchain::NULL, xr::Swapchain::NULL];
     let mut images = [Vec::new(), Vec::new()];
@@ -499,7 +525,7 @@ fn run_frame(exe_dir: &std::path::Path, live_gaze: bool) -> Result<(), String> {
         })?;
     }
 
-    let gaze_space = bind_eye_gaze(get, instance, session)?;
+    let (action_set, gaze_space) = bind_eye_gaze(get, instance, session)?;
     let view_space = if live_gaze {
         let mut view_info: xr::ReferenceSpaceCreateInfo = unsafe { zeroed() };
         view_info.ty = xr::StructureType::REFERENCE_SPACE_CREATE_INFO;
@@ -539,9 +565,12 @@ fn run_frame(exe_dir: &std::path::Path, live_gaze: bool) -> Result<(), String> {
         })?;
         let time = frame_state.predicted_display_time;
         if !live_gaze {
-            check_fake_gaze(get, instance, session, gaze_space, space, time)?;
+            check_fake_gaze(get, instance, session, action_set, gaze_space, space, time)?;
+            check_hand_tracking(get, instance, session, space, time)?;
         } else if last_print.is_none_or(|last| last.elapsed() >= LIVE_GAZE_PRINT_INTERVAL) {
-            saw_gaze |= print_live_gaze(get, instance, session, gaze_space, view_space, time)?;
+            saw_gaze |= print_live_gaze(
+                get, instance, session, action_set, gaze_space, view_space, time,
+            )?;
             last_print = Some(Instant::now());
         }
 
@@ -606,15 +635,55 @@ fn run_frame(exe_dir: &std::path::Path, live_gaze: bool) -> Result<(), String> {
             view_count: 2,
             views: projection_views.as_ptr(),
         };
+        let quad_layer = quad_chain.map(|chain| xr::CompositionLayerQuad {
+            ty: xr::StructureType::COMPOSITION_LAYER_QUAD,
+            next: std::ptr::null(),
+            layer_flags: xr::COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
+            space,
+            eye_visibility: 0,
+            sub_image: xr::SwapchainSubImage {
+                swapchain: chain,
+                image_rect: xr::Rect2Di {
+                    offset: xr::Offset2Di { x: 0, y: 0 },
+                    extent: xr::Extent2Di {
+                        width: 64,
+                        height: 64,
+                    },
+                },
+                image_array_index: 0,
+            },
+            pose: xr::Posef {
+                orientation: xr::Quaternionf {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                    w: 1.0,
+                },
+                position: xr::Vector3f {
+                    x: 0.0,
+                    y: 0.0,
+                    z: -1.5,
+                },
+            },
+            size: xr::Extent2Df {
+                width: 0.5,
+                height: 0.5,
+            },
+        });
         let header = &layer as *const xr::CompositionLayerProjection
             as *const xr::CompositionLayerBaseHeader;
-        let layers = [header];
+        let mut layers = vec![header];
+        if let Some(ref quad) = quad_layer {
+            layers.push(
+                quad as *const xr::CompositionLayerQuad as *const xr::CompositionLayerBaseHeader,
+            );
+        }
         let end = xr::FrameEndInfo {
             ty: xr::StructureType::FRAME_END_INFO,
             next: std::ptr::null(),
             display_time: frame_state.predicted_display_time,
             environment_blend_mode: xr::EnvironmentBlendMode::OPAQUE,
-            layer_count: 1,
+            layer_count: layers.len() as u32,
             layers: layers.as_ptr(),
         };
         check("xrEndFrame", unsafe {
@@ -627,6 +696,9 @@ fn run_frame(exe_dir: &std::path::Path, live_gaze: bool) -> Result<(), String> {
     let destroy = proc::<DestroySwapchain>(get, instance, "xrDestroySwapchain")?;
     for swapchain in swapchains {
         check("xrDestroySwapchain", unsafe { destroy(swapchain) })?;
+    }
+    if let Some(chain) = quad_chain {
+        check("xrDestroySwapchain(quad)", unsafe { destroy(chain) })?;
     }
     if live_gaze && !saw_gaze {
         return Err(format!(
@@ -686,6 +758,240 @@ fn check_depth_swapchain(
     })
 }
 
+fn check_section3_extensions(
+    get: GetProc,
+    instance: xr::Instance,
+    session: xr::Session,
+) -> Result<(), String> {
+    // 1. Visibility mask
+    let mut mask: xr::VisibilityMaskKHR = unsafe { zeroed() };
+    mask.ty = xr::StructureType::VISIBILITY_MASK_KHR;
+    check("xrGetVisibilityMaskKHR", unsafe {
+        proc::<GetVisibilityMask>(get, instance, "xrGetVisibilityMaskKHR")?(
+            session,
+            xr::ViewConfigurationType::PRIMARY_STEREO,
+            0,
+            1,
+            &mut mask,
+        )
+    })?;
+    if mask.vertex_count_output != 0 || mask.index_count_output != 0 {
+        return Err("expected empty visibility mask".to_owned());
+    }
+
+    // 2. Display refresh rate FB
+    let mut rate_count = 0u32;
+    check("xrEnumerateDisplayRefreshRatesFB(count)", unsafe {
+        proc::<EnumerateRefreshRates>(get, instance, "xrEnumerateDisplayRefreshRatesFB")?(
+            session,
+            0,
+            &mut rate_count,
+            std::ptr::null_mut(),
+        )
+    })?;
+    let mut rates = vec![0.0f32; rate_count as usize];
+    check("xrEnumerateDisplayRefreshRatesFB", unsafe {
+        proc::<EnumerateRefreshRates>(get, instance, "xrEnumerateDisplayRefreshRatesFB")?(
+            session,
+            rate_count,
+            &mut rate_count,
+            rates.as_mut_ptr(),
+        )
+    })?;
+    if rates.is_empty() {
+        return Err("expected at least one display refresh rate".to_owned());
+    }
+    let mut current_rate = 0.0f32;
+    check("xrGetDisplayRefreshRateFB", unsafe {
+        proc::<GetRefreshRate>(get, instance, "xrGetDisplayRefreshRateFB")?(
+            session,
+            &mut current_rate,
+        )
+    })?;
+    let request_rate = proc::<RequestRefreshRate>(get, instance, "xrRequestDisplayRefreshRateFB")?;
+    check("xrRequestDisplayRefreshRateFB(90)", unsafe {
+        request_rate(session, 90.0)
+    })?;
+    let bad = unsafe { request_rate(session, 144.0) };
+    if bad != xr::Result::ERROR_DISPLAY_REFRESH_RATE_UNSUPPORTED_FB {
+        return Err(format!(
+            "expected ERROR_DISPLAY_REFRESH_RATE_UNSUPPORTED_FB for 144Hz, got {}",
+            bad.into_raw()
+        ));
+    }
+
+    // 3. SAMPLED depth swapchain + 2D MSAA swapchain creation
+    let create = proc::<CreateSwapchain>(get, instance, "xrCreateSwapchain")?;
+    let destroy = proc::<DestroySwapchain>(get, instance, "xrDestroySwapchain")?;
+    let mut sampled_depth: xr::SwapchainCreateInfo = unsafe { zeroed() };
+    sampled_depth.ty = xr::StructureType::SWAPCHAIN_CREATE_INFO;
+    sampled_depth.usage_flags =
+        xr::SwapchainUsageFlags::DEPTH_STENCIL_ATTACHMENT | xr::SwapchainUsageFlags::SAMPLED;
+    sampled_depth.format = 40; // DXGI_FORMAT_D32_FLOAT -> R32_TYPELESS
+    sampled_depth.width = 64;
+    sampled_depth.height = 64;
+    sampled_depth.sample_count = 1;
+    sampled_depth.face_count = 1;
+    sampled_depth.array_size = 1;
+    sampled_depth.mip_count = 1;
+    let mut chain = xr::Swapchain::NULL;
+    check("create sampled depth swapchain", unsafe {
+        create(session, &sampled_depth, &mut chain)
+    })?;
+    check("destroy sampled depth swapchain", unsafe { destroy(chain) })?;
+
+    let mut msaa: xr::SwapchainCreateInfo = unsafe { zeroed() };
+    msaa.ty = xr::StructureType::SWAPCHAIN_CREATE_INFO;
+    msaa.usage_flags = xr::SwapchainUsageFlags::COLOR_ATTACHMENT | xr::SwapchainUsageFlags::SAMPLED;
+    msaa.format = 29; // R8G8B8A8_UNORM_SRGB
+    msaa.width = 64;
+    msaa.height = 64;
+    msaa.sample_count = 4;
+    msaa.face_count = 1;
+    msaa.array_size = 1;
+    msaa.mip_count = 1;
+    let mut msaa_chain = xr::Swapchain::NULL;
+    check("create 2D MSAA swapchain", unsafe {
+        create(session, &msaa, &mut msaa_chain)
+    })?;
+    check("destroy 2D MSAA swapchain", unsafe { destroy(msaa_chain) })?;
+
+    Ok(())
+}
+
+fn create_static_quad_swapchain(
+    get: GetProc,
+    instance: xr::Instance,
+    session: xr::Session,
+    device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
+    context: &windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+) -> Result<xr::Swapchain, String> {
+    let mut info: xr::SwapchainCreateInfo = unsafe { zeroed() };
+    info.ty = xr::StructureType::SWAPCHAIN_CREATE_INFO;
+    info.create_flags = xr::SWAPCHAIN_CREATE_STATIC_IMAGE_BIT;
+    info.usage_flags = xr::SwapchainUsageFlags::COLOR_ATTACHMENT | xr::SwapchainUsageFlags::SAMPLED;
+    info.format = 29; // DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+    info.width = 64;
+    info.height = 64;
+    info.sample_count = 1;
+    info.face_count = 1;
+    info.array_size = 1;
+    info.mip_count = 1;
+    let mut chain = xr::Swapchain::NULL;
+    check("create static quad swapchain", unsafe {
+        proc::<CreateSwapchain>(get, instance, "xrCreateSwapchain")?(session, &info, &mut chain)
+    })?;
+    let mut count = 0u32;
+    check("enumerate static swapchain count", unsafe {
+        proc::<EnumerateImages>(get, instance, "xrEnumerateSwapchainImages")?(
+            chain,
+            0,
+            &mut count,
+            std::ptr::null_mut(),
+        )
+    })?;
+    if count != 1 {
+        return Err(format!("expected 1 static swapchain image, got {count}"));
+    }
+    let mut image: xr::SwapchainImageD3D11KHR = unsafe { zeroed() };
+    image.ty = xr::StructureType::SWAPCHAIN_IMAGE_D3D11_KHR;
+    check("enumerate static swapchain image", unsafe {
+        proc::<EnumerateImages>(get, instance, "xrEnumerateSwapchainImages")?(
+            chain,
+            1,
+            &mut count,
+            (&raw mut image).cast(),
+        )
+    })?;
+    let acquire = proc::<AcquireImage>(get, instance, "xrAcquireSwapchainImage")?;
+    let wait = proc::<WaitImage>(get, instance, "xrWaitSwapchainImage")?;
+    let release = proc::<ReleaseImage>(get, instance, "xrReleaseSwapchainImage")?;
+    let mut index = 0u32;
+    check("acquire static quad image", unsafe {
+        acquire(chain, std::ptr::null(), &mut index)
+    })?;
+    let wait_info = xr::SwapchainImageWaitInfo {
+        ty: xr::StructureType::SWAPCHAIN_IMAGE_WAIT_INFO,
+        next: std::ptr::null(),
+        timeout: xr::Duration::from_nanos(1_000_000_000),
+    };
+    check("wait static quad image", unsafe { wait(chain, &wait_info) })?;
+    clear_magenta(device, context, image.texture)?;
+    check("release static quad image", unsafe {
+        release(chain, std::ptr::null())
+    })?;
+    // Second acquire on a static swapchain must fail with ERROR_CALL_ORDER_INVALID.
+    let second = unsafe { acquire(chain, std::ptr::null(), &mut index) };
+    if second != xr::Result::ERROR_CALL_ORDER_INVALID {
+        return Err(format!(
+            "expected ERROR_CALL_ORDER_INVALID on second static acquire, got {}",
+            second.into_raw()
+        ));
+    }
+    Ok(chain)
+}
+
+fn check_hand_tracking(
+    get: GetProc,
+    instance: xr::Instance,
+    session: xr::Session,
+    base: xr::Space,
+    time: xr::Time,
+) -> Result<(), String> {
+    let create_info = xr::HandTrackerCreateInfoEXT {
+        ty: xr::StructureType::HAND_TRACKER_CREATE_INFO_EXT,
+        next: std::ptr::null(),
+        hand: 1, // XR_HAND_LEFT_EXT
+        hand_joint_set: 0,
+    };
+    let mut tracker = xr::HandTrackerEXT::NULL;
+    check("xrCreateHandTrackerEXT", unsafe {
+        proc::<CreateHandTracker>(get, instance, "xrCreateHandTrackerEXT")?(
+            session,
+            &create_info,
+            &mut tracker,
+        )
+    })?;
+    let locate_info = xr::HandJointsLocateInfoEXT {
+        ty: xr::StructureType::HAND_JOINTS_LOCATE_INFO_EXT,
+        next: std::ptr::null(),
+        base_space: base,
+        time,
+    };
+    let mut joints = [unsafe { zeroed::<xr::HandJointLocationEXT>() }; 26];
+    let mut locations = xr::HandJointLocationsEXT {
+        ty: xr::StructureType::HAND_JOINT_LOCATIONS_EXT,
+        next: std::ptr::null_mut(),
+        is_active: xr::FALSE,
+        joint_count: 26,
+        joint_locations: joints.as_mut_ptr(),
+    };
+    check("xrLocateHandJointsEXT", unsafe {
+        proc::<LocateHandJoints>(get, instance, "xrLocateHandJointsEXT")?(
+            tracker,
+            &locate_info,
+            &mut locations,
+        )
+    })?;
+    check("xrDestroyHandTrackerEXT", unsafe {
+        proc::<DestroyHandTracker>(get, instance, "xrDestroyHandTrackerEXT")?(tracker)
+    })?;
+    if locations.is_active != xr::TRUE {
+        return Err("expected active left hand tracker".to_owned());
+    }
+    let expected = fake_hand_skeleton()[0].position;
+    let actual = Vec3::new(
+        joints[0].pose.position.x,
+        joints[0].pose.position.y,
+        joints[0].pose.position.z,
+    );
+    if !actual.abs_diff_eq(expected, 1e-4) {
+        return Err(format!("hand joint 0 at {actual}, expected {expected}"));
+    }
+    println!("hand tracking located 26 joints, palm at {actual}");
+    Ok(())
+}
+
 fn check_eye_gaze_support(
     get: GetProc,
     instance: xr::Instance,
@@ -718,7 +1024,7 @@ fn bind_eye_gaze(
     get: GetProc,
     instance: xr::Instance,
     session: xr::Session,
-) -> Result<xr::Space, String> {
+) -> Result<(xr::ActionSet, xr::Space), String> {
     let path = |text: &str| -> Result<xr::Path, String> {
         let text = CString::new(text).unwrap();
         let mut path = xr::Path::NULL;
@@ -735,10 +1041,10 @@ fn bind_eye_gaze(
     let eyes = path("/user/eyes_ext")?;
     let gaze_pose_path = path("/user/eyes_ext/input/gaze_ext/pose")?;
 
-    let set_info = xr::ActionSetCreateInfo {
-        ty: xr::StructureType(40),
-        next: std::ptr::null(),
-    };
+    let mut set_info: xr::ActionSetCreateInfo = unsafe { zeroed() };
+    set_info.ty = xr::StructureType(40);
+    write_name(&mut set_info.action_set_name, "smoke");
+    write_name(&mut set_info.localized_action_set_name, "Smoke");
     let mut action_set = xr::ActionSet::NULL;
     check("xrCreateActionSet", unsafe {
         proc::<CreateActionSet>(get, instance, "xrCreateActionSet")?(
@@ -779,6 +1085,8 @@ fn bind_eye_gaze(
     let attach = xr::SessionActionSetsAttachInfo {
         ty: xr::StructureType(60),
         next: std::ptr::null(),
+        count_action_sets: 1,
+        action_sets: &action_set,
     };
     check("xrAttachSessionActionSets", unsafe {
         proc::<AttachActionSets>(get, instance, "xrAttachSessionActionSets")?(session, &attach)
@@ -821,7 +1129,7 @@ fn bind_eye_gaze(
             &mut gaze_space,
         )
     })?;
-    Ok(gaze_space)
+    Ok((action_set, gaze_space))
 }
 
 /// The gaze pose in `base` and its sample time, or None while it is not valid.
@@ -829,13 +1137,20 @@ fn locate_gaze(
     get: GetProc,
     instance: xr::Instance,
     session: xr::Session,
+    action_set: xr::ActionSet,
     gaze_space: xr::Space,
     base: xr::Space,
     time: xr::Time,
 ) -> Result<Option<(Pose, i64)>, String> {
+    let active = xr::ActiveActionSet {
+        action_set,
+        subaction_path: xr::Path::from_raw(0),
+    };
     let sync = xr::ActionsSyncInfo {
         ty: xr::StructureType(61),
         next: std::ptr::null(),
+        count_active_action_sets: 1,
+        active_action_sets: &active,
     };
     check("xrSyncActions", unsafe {
         proc::<SyncActions>(get, instance, "xrSyncActions")?(session, &sync)
@@ -878,11 +1193,14 @@ fn check_fake_gaze(
     get: GetProc,
     instance: xr::Instance,
     session: xr::Session,
+    action_set: xr::ActionSet,
     gaze_space: xr::Space,
     base: xr::Space,
     time: xr::Time,
 ) -> Result<(), String> {
-    let Some((pose, sampled)) = locate_gaze(get, instance, session, gaze_space, base, time)? else {
+    let Some((pose, sampled)) =
+        locate_gaze(get, instance, session, action_set, gaze_space, base, time)?
+    else {
         return Err("gaze space is not valid".to_owned());
     };
     let expected = gaze_pose();
@@ -909,11 +1227,15 @@ fn print_live_gaze(
     get: GetProc,
     instance: xr::Instance,
     session: xr::Session,
+    action_set: xr::ActionSet,
     gaze_space: xr::Space,
     view_space: xr::Space,
     time: xr::Time,
 ) -> Result<bool, String> {
-    let Some((pose, _)) = locate_gaze(get, instance, session, gaze_space, view_space, time)? else {
+    let Some((pose, _)) = locate_gaze(
+        get, instance, session, action_set, gaze_space, view_space, time,
+    )?
+    else {
         println!("gaze not valid (eyes closed or not tracked)");
         return Ok(false);
     };
@@ -1173,6 +1495,28 @@ type GetCurrentInteractionProfile = unsafe extern "system" fn(
     xr::Session,
     xr::Path,
     *mut xr::InteractionProfileState,
+) -> xr::Result;
+type GetVisibilityMask = unsafe extern "system" fn(
+    xr::Session,
+    xr::ViewConfigurationType,
+    u32,
+    i32,
+    *mut xr::VisibilityMaskKHR,
+) -> xr::Result;
+type EnumerateRefreshRates =
+    unsafe extern "system" fn(xr::Session, u32, *mut u32, *mut f32) -> xr::Result;
+type GetRefreshRate = unsafe extern "system" fn(xr::Session, *mut f32) -> xr::Result;
+type RequestRefreshRate = unsafe extern "system" fn(xr::Session, f32) -> xr::Result;
+type CreateHandTracker = unsafe extern "system" fn(
+    xr::Session,
+    *const xr::HandTrackerCreateInfoEXT,
+    *mut xr::HandTrackerEXT,
+) -> xr::Result;
+type DestroyHandTracker = unsafe extern "system" fn(xr::HandTrackerEXT) -> xr::Result;
+type LocateHandJoints = unsafe extern "system" fn(
+    xr::HandTrackerEXT,
+    *const xr::HandJointsLocateInfoEXT,
+    *mut xr::HandJointLocationsEXT,
 ) -> xr::Result;
 
 trait EncodeWide {

@@ -13,19 +13,48 @@ use balvr_server_core::ServerNegotiatedStreamingConfig;
 use balvr_session::{BodyTrackingSinkConfig, ControllersEmulationMode};
 use std::{sync::atomic::Ordering, time::Duration};
 
+#[repr(C)]
+pub struct FfiProjectionLayer {
+    pub left_handle: u64,
+    pub right_handle: u64,
+    pub left_slice: u32,
+    pub right_slice: u32,
+    pub left_bounds: [f32; 4],
+    pub right_bounds: [f32; 4],
+    pub layer_flags: u64,
+}
+
+#[repr(C)]
+pub struct FfiQuadLayer {
+    pub handle: u64,
+    pub slice: u32,
+    pub bounds: [f32; 4],
+    pub position: [f32; 3],
+    pub orientation: [f32; 4],
+    pub size: [f32; 2],
+    pub eye_visibility: u8,
+    pub layer_flags: u64,
+}
+
+#[repr(C)]
+pub struct FfiEyeView {
+    pub position: [f32; 3],
+    pub orientation: [f32; 4],
+    pub fov: [f32; 4],
+}
+
 unsafe extern "C" {
     fn balvr_openxr_device_init(settings: *const bindings::Settings, out_luid: *mut u64) -> bool;
     fn balvr_openxr_encoder_init(settings: *const bindings::Settings, out_luid: *mut u64) -> bool;
     fn balvr_openxr_encoder_shutdown();
     fn balvr_openxr_encoder_count() -> u32;
     pub fn balvr_openxr_release_image(handle: u64);
-    pub fn balvr_openxr_encoder_submit(
-        left_handle: u64,
-        right_handle: u64,
-        left_slice: u32,
-        right_slice: u32,
-        left_bounds: *const f32,
-        right_bounds: *const f32,
+    pub fn balvr_openxr_encoder_submit_layers(
+        projections: *const FfiProjectionLayer,
+        projection_count: u32,
+        quads: *const FfiQuadLayer,
+        quad_count: u32,
+        eye_views: *const FfiEyeView,
         presentation_time: u64,
         target_timestamp_ns: u64,
     ) -> bool;

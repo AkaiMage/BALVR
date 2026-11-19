@@ -68,7 +68,10 @@ public:
         uint64_t presentationTime,
         uint64_t targetTimestampNs,
         const std::string& message,
-        const std::string& debugText
+        const std::string& debugText,
+        const FrameQuadOverlay* quads = nullptr,
+        int quadCount = 0,
+        const FrameEyeView* eyeViews = nullptr
     );
 
     virtual void Run();

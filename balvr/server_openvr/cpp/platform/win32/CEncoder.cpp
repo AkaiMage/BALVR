@@ -264,14 +264,27 @@ bool CEncoder::CopyToStaging(
     uint64_t presentationTime,
     uint64_t targetTimestampNs,
     const std::string& message,
-    const std::string& debugText
+    const std::string& debugText,
+    const FrameQuadOverlay* quads,
+    int quadCount,
+    const FrameEyeView* eyeViews
 ) {
     std::shared_lock<std::shared_timed_mutex> composite(m_compositeMutex);
     m_presentationTime = presentationTime;
     m_targetTimestampNs = targetTimestampNs;
     try {
         return m_FrameRender->Startup() && m_FrameRender->RenderFrame(
-            pTexture, bounds, poses, layerCount, recentering, targetTimestampNs, message, debugText
+            pTexture,
+            bounds,
+            poses,
+            layerCount,
+            recentering,
+            targetTimestampNs,
+            message,
+            debugText,
+            quads,
+            quadCount,
+            eyeViews
         );
     } catch (const std::exception& e) {
         Error("CEncoder: failed to render frame: %s\n", e.what());

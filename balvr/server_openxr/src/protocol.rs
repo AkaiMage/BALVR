@@ -6,8 +6,9 @@ use balvr_common::openxr_session;
 use std::io::{self, Read, Write};
 
 pub const PIPE_NAME: &str = r"\\.\pipe\balvr-openxr";
-/// 4: headset VSync phase (`next_vsync_ns`) in the wait-frame reply.
-pub const PROTOCOL_VERSION: u32 = 4;
+/// 5: velocities, hand skeletons, offered refresh rates, multi-layer/quad submission, and
+/// variable-length swapchain handle lists (for static 1-image swapchains).
+pub const PROTOCOL_VERSION: u32 = 5;
 
 pub const HELLO: u32 = 1;
 pub const HELLO_ACK: u32 = 2;
@@ -25,6 +26,8 @@ pub const IMAGES_SHARED: u32 = 14;
 /// The compositor drops the textures and duplicate handles. No reply.
 pub const IMAGES_RELEASED: u32 = 15;
 pub const IMAGES_SHARED_ACK: u32 = 16;
+pub const REQUEST_REFRESH_RATE: u32 = 17;
+pub const REQUEST_REFRESH_RATE_ACK: u32 = 18;
 
 #[derive(Clone, Debug)]
 pub struct HelloAck {
@@ -35,6 +38,7 @@ pub struct HelloAck {
     pub eye_h: u32,
     /// The game may get the headset's eye gaze (XR_EXT_eye_gaze_interaction).
     pub eye_gaze: bool,
+    pub offered_refresh_rates: Vec<f32>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -70,13 +74,20 @@ impl PoseMsg {
         qz: 0.0,
         qw: 1.0,
     };
+
+    pub const INVALID: Self = Self {
+        valid: false,
+        ..Self::IDENTITY
+    };
 }
 
-/// Head pose plus the headset's per-eye poses and tangents. The game renders from these,
-/// and the encoded frame is displayed with the same values.
+/// Head pose plus velocities and the headset's per-eye poses and tangents. The game renders from
+/// these, and the encoded frame is displayed with the same values.
 #[derive(Clone, Copy, Debug)]
 pub struct EyeViews {
     pub head: PoseMsg,
+    pub head_linear_vel: [f32; 3],
+    pub head_angular_vel: [f32; 3],
     pub eyes: [PoseMsg; 2],
     pub fov: [[f32; 4]; 2],
     /// Tracking poll time that produced `head`. The submitted frame must use this same value.
@@ -84,21 +95,48 @@ pub struct EyeViews {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct Submit {
-    pub time_ns: i64,
+pub struct ProjectionLayerMsg {
     pub left_handle: u64,
     pub right_handle: u64,
     pub left_slice: u32,
     pub right_slice: u32,
     pub left_bounds: [f32; 4],
     pub right_bounds: [f32; 4],
+    pub layer_flags: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct QuadLayerMsg {
+    pub handle: u64,
+    pub slice: u32,
+    pub bounds: [f32; 4],
+    /// Quad center and orientation relative to the head (VIEW space).
+    pub pose_in_head: PoseMsg,
+    /// Width and height in meters.
+    pub size: [f32; 2],
+    /// 0 = both eyes, 1 = left eye only, 2 = right eye only.
+    pub eye_visibility: u8,
+    pub layer_flags: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Submit {
+    pub time_ns: i64,
     pub pose: PoseMsg,
+    pub projections: Vec<ProjectionLayerMsg>,
+    pub quads: Vec<QuadLayerMsg>,
 }
 
 #[derive(Clone, Debug)]
 pub struct ControllersMsg {
     pub left: PoseMsg,
+    pub left_linear_vel: [f32; 3],
+    pub left_angular_vel: [f32; 3],
     pub right: PoseMsg,
+    pub right_linear_vel: [f32; 3],
+    pub right_angular_vel: [f32; 3],
+    pub left_skeleton: Option<[PoseMsg; 26]>,
+    pub right_skeleton: Option<[PoseMsg; 26]>,
     /// The gaze ray in the head's tracking space, -Z along the gaze. Not valid while the eyes
     /// are closed or untracked.
     pub gaze: PoseMsg,
@@ -115,6 +153,8 @@ pub struct HapticsMsg {
 
 /// Poses, timing, and handles only, so packets stay small.
 const MAX_PAYLOAD: usize = 1024 * 1024;
+const MAX_SWAPCHAIN_HANDLES: usize = 16;
+const MAX_COMPOSITION_LAYERS: usize = 16;
 
 pub fn write_packet(writer: &mut impl Write, tag: u32, payload: &[u8]) -> io::Result<()> {
     openxr_session::write_framed(writer, tag, payload, MAX_PAYLOAD)
@@ -132,6 +172,10 @@ struct Cursor<'a> {
 impl<'a> Cursor<'a> {
     fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, at: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.at)
     }
 
     fn take(&mut self, n: usize) -> io::Result<&'a [u8]> {
@@ -165,6 +209,14 @@ impl<'a> Cursor<'a> {
         Ok(self.take(1)?[0])
     }
 
+    fn vec2(&mut self) -> io::Result<[f32; 2]> {
+        Ok([self.f32()?, self.f32()?])
+    }
+
+    fn vec3(&mut self) -> io::Result<[f32; 3]> {
+        Ok([self.f32()?, self.f32()?, self.f32()?])
+    }
+
     fn fov(&mut self) -> io::Result<[f32; 4]> {
         Ok([self.f32()?, self.f32()?, self.f32()?, self.f32()?])
     }
@@ -181,6 +233,17 @@ impl<'a> Cursor<'a> {
             qw: self.f32()?,
         })
     }
+
+    fn opt_skeleton(&mut self) -> io::Result<Option<[PoseMsg; 26]>> {
+        if self.u8()? == 0 {
+            return Ok(None);
+        }
+        let mut joints = [PoseMsg::INVALID; 26];
+        for joint in &mut joints {
+            *joint = self.pose()?;
+        }
+        Ok(Some(joints))
+    }
 }
 
 fn push_u32(out: &mut Vec<u8>, value: u32) {
@@ -195,9 +258,29 @@ fn push_i64(out: &mut Vec<u8>, value: i64) {
 fn push_f32(out: &mut Vec<u8>, value: f32) {
     out.extend_from_slice(&value.to_le_bytes());
 }
+fn push_vec2(out: &mut Vec<u8>, v: [f32; 2]) {
+    push_f32(out, v[0]);
+    push_f32(out, v[1]);
+}
+fn push_vec3(out: &mut Vec<u8>, v: [f32; 3]) {
+    push_f32(out, v[0]);
+    push_f32(out, v[1]);
+    push_f32(out, v[2]);
+}
 fn push_fov(out: &mut Vec<u8>, fov: [f32; 4]) {
     for value in fov {
         push_f32(out, value);
+    }
+}
+fn push_opt_skeleton(out: &mut Vec<u8>, skeleton: Option<&[PoseMsg; 26]>) {
+    match skeleton {
+        Some(joints) => {
+            out.push(1);
+            for joint in joints {
+                push_pose(out, *joint);
+            }
+        }
+        None => out.push(0),
     }
 }
 
@@ -212,30 +295,52 @@ pub fn decode_hello(payload: &[u8]) -> io::Result<u32> {
 }
 
 pub fn encode_hello_ack(ack: &HelloAck) -> Vec<u8> {
-    let mut out = Vec::with_capacity(25);
+    let mut out = Vec::with_capacity(29 + ack.offered_refresh_rates.len() * 4);
     push_u32(&mut out, ack.version);
     push_u64(&mut out, ack.adapter_luid);
     push_f32(&mut out, ack.refresh_hz);
     push_u32(&mut out, ack.eye_w);
     push_u32(&mut out, ack.eye_h);
     out.push(u8::from(ack.eye_gaze));
+    push_u32(&mut out, ack.offered_refresh_rates.len() as u32);
+    for rate in &ack.offered_refresh_rates {
+        push_f32(&mut out, *rate);
+    }
     out
 }
 
 pub fn decode_hello_ack(payload: &[u8]) -> io::Result<HelloAck> {
     let mut cursor = Cursor::new(payload);
+    let version = cursor.u32()?;
+    let adapter_luid = cursor.u64()?;
+    let refresh_hz = cursor.f32()?;
+    let eye_w = cursor.u32()?;
+    let eye_h = cursor.u32()?;
+    let eye_gaze = cursor.u8()? != 0;
+    let rate_count = cursor.u32()? as usize;
+    if rate_count > 64 || rate_count > cursor.remaining() / 4 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid refresh rate count",
+        ));
+    }
+    let mut offered_refresh_rates = Vec::with_capacity(rate_count);
+    for _ in 0..rate_count {
+        offered_refresh_rates.push(cursor.f32()?);
+    }
     Ok(HelloAck {
-        version: cursor.u32()?,
-        adapter_luid: cursor.u64()?,
-        refresh_hz: cursor.f32()?,
-        eye_w: cursor.u32()?,
-        eye_h: cursor.u32()?,
-        eye_gaze: cursor.u8()? != 0,
+        version,
+        adapter_luid,
+        refresh_hz,
+        eye_w,
+        eye_h,
+        eye_gaze,
+        offered_refresh_rates,
     })
 }
 
 pub fn encode_wait_frame_result(result: WaitFrameResult) -> Vec<u8> {
-    let mut out = Vec::with_capacity(140);
+    let mut out = Vec::with_capacity(164);
     push_i64(&mut out, result.period_ns);
     push_i64(&mut out, result.latency_ns);
     push_i64(&mut out, result.next_vsync_ns);
@@ -268,6 +373,8 @@ fn push_pose(out: &mut Vec<u8>, pose: PoseMsg) {
 
 fn push_eye_views(out: &mut Vec<u8>, views: &EyeViews) {
     push_pose(out, views.head);
+    push_vec3(out, views.head_linear_vel);
+    push_vec3(out, views.head_angular_vel);
     push_pose(out, views.eyes[0]);
     push_pose(out, views.eyes[1]);
     for eye in views.fov {
@@ -279,6 +386,8 @@ fn push_eye_views(out: &mut Vec<u8>, views: &EyeViews) {
 fn decode_eye_views(cursor: &mut Cursor<'_>) -> io::Result<EyeViews> {
     Ok(EyeViews {
         head: cursor.pose()?,
+        head_linear_vel: cursor.vec3()?,
+        head_angular_vel: cursor.vec3()?,
         eyes: [cursor.pose()?, cursor.pose()?],
         fov: [cursor.fov()?, cursor.fov()?],
         stamp_ns: cursor.u64()?,
@@ -286,29 +395,79 @@ fn decode_eye_views(cursor: &mut Cursor<'_>) -> io::Result<EyeViews> {
 }
 
 pub fn encode_submit(submit: &Submit) -> Vec<u8> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(48 + submit.projections.len() * 64 + submit.quads.len() * 76);
     push_i64(&mut out, submit.time_ns);
-    push_u64(&mut out, submit.left_handle);
-    push_u64(&mut out, submit.right_handle);
-    push_u32(&mut out, submit.left_slice);
-    push_u32(&mut out, submit.right_slice);
-    push_fov(&mut out, submit.left_bounds);
-    push_fov(&mut out, submit.right_bounds);
     push_pose(&mut out, submit.pose);
+    push_u32(&mut out, submit.projections.len() as u32);
+    for layer in &submit.projections {
+        push_u64(&mut out, layer.left_handle);
+        push_u64(&mut out, layer.right_handle);
+        push_u32(&mut out, layer.left_slice);
+        push_u32(&mut out, layer.right_slice);
+        push_fov(&mut out, layer.left_bounds);
+        push_fov(&mut out, layer.right_bounds);
+        push_u64(&mut out, layer.layer_flags);
+    }
+    push_u32(&mut out, submit.quads.len() as u32);
+    for quad in &submit.quads {
+        push_u64(&mut out, quad.handle);
+        push_u32(&mut out, quad.slice);
+        push_fov(&mut out, quad.bounds);
+        push_pose(&mut out, quad.pose_in_head);
+        push_vec2(&mut out, quad.size);
+        out.push(quad.eye_visibility);
+        push_u64(&mut out, quad.layer_flags);
+    }
     out
 }
 
 pub fn decode_submit(payload: &[u8]) -> io::Result<Submit> {
     let mut cursor = Cursor::new(payload);
+    let time_ns = cursor.i64()?;
+    let pose = cursor.pose()?;
+    let proj_count = cursor.u32()? as usize;
+    if proj_count > MAX_COMPOSITION_LAYERS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "too many projection layers",
+        ));
+    }
+    let mut projections = Vec::with_capacity(proj_count);
+    for _ in 0..proj_count {
+        projections.push(ProjectionLayerMsg {
+            left_handle: cursor.u64()?,
+            right_handle: cursor.u64()?,
+            left_slice: cursor.u32()?,
+            right_slice: cursor.u32()?,
+            left_bounds: cursor.fov()?,
+            right_bounds: cursor.fov()?,
+            layer_flags: cursor.u64()?,
+        });
+    }
+    let quad_count = cursor.u32()? as usize;
+    if quad_count > MAX_COMPOSITION_LAYERS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "too many quad layers",
+        ));
+    }
+    let mut quads = Vec::with_capacity(quad_count);
+    for _ in 0..quad_count {
+        quads.push(QuadLayerMsg {
+            handle: cursor.u64()?,
+            slice: cursor.u32()?,
+            bounds: cursor.fov()?,
+            pose_in_head: cursor.pose()?,
+            size: cursor.vec2()?,
+            eye_visibility: cursor.u8()?,
+            layer_flags: cursor.u64()?,
+        });
+    }
     Ok(Submit {
-        time_ns: cursor.i64()?,
-        left_handle: cursor.u64()?,
-        right_handle: cursor.u64()?,
-        left_slice: cursor.u32()?,
-        right_slice: cursor.u32()?,
-        left_bounds: cursor.fov()?,
-        right_bounds: cursor.fov()?,
-        pose: cursor.pose()?,
+        time_ns,
+        pose,
+        projections,
+        quads,
     })
 }
 
@@ -321,22 +480,32 @@ pub fn encode_handles(handles: &[u64]) -> Vec<u8> {
     out
 }
 
-pub fn decode_handles(payload: &[u8]) -> io::Result<[u64; 3]> {
+pub fn decode_handles(payload: &[u8]) -> io::Result<Vec<u64>> {
     let mut cursor = Cursor::new(payload);
     let count = cursor.u32()? as usize;
-    if count != 3 || payload.len() != 4 + count * 8 {
+    if count == 0 || count > MAX_SWAPCHAIN_HANDLES || payload.len() != 4 + count * 8 {
         return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "short ipc payload",
+            io::ErrorKind::InvalidData,
+            "invalid handle list",
         ));
     }
-    Ok([cursor.u64()?, cursor.u64()?, cursor.u64()?])
+    let mut handles = Vec::with_capacity(count);
+    for _ in 0..count {
+        handles.push(cursor.u64()?);
+    }
+    Ok(handles)
 }
 
 pub fn encode_controllers(msg: &ControllersMsg) -> Vec<u8> {
-    let mut out = Vec::with_capacity(91 + 12 * msg.buttons.len());
+    let mut out = Vec::with_capacity(144 + 12 * msg.buttons.len());
     push_pose(&mut out, msg.left);
+    push_vec3(&mut out, msg.left_linear_vel);
+    push_vec3(&mut out, msg.left_angular_vel);
     push_pose(&mut out, msg.right);
+    push_vec3(&mut out, msg.right_linear_vel);
+    push_vec3(&mut out, msg.right_angular_vel);
+    push_opt_skeleton(&mut out, msg.left_skeleton.as_ref());
+    push_opt_skeleton(&mut out, msg.right_skeleton.as_ref());
     push_pose(&mut out, msg.gaze);
     push_u32(&mut out, msg.buttons.len() as u32);
     for (id, value) in &msg.buttons {
@@ -349,10 +518,16 @@ pub fn encode_controllers(msg: &ControllersMsg) -> Vec<u8> {
 pub fn decode_controllers(payload: &[u8]) -> io::Result<ControllersMsg> {
     let mut cursor = Cursor::new(payload);
     let left = cursor.pose()?;
+    let left_linear_vel = cursor.vec3()?;
+    let left_angular_vel = cursor.vec3()?;
     let right = cursor.pose()?;
+    let right_linear_vel = cursor.vec3()?;
+    let right_angular_vel = cursor.vec3()?;
+    let left_skeleton = cursor.opt_skeleton()?;
+    let right_skeleton = cursor.opt_skeleton()?;
     let gaze = cursor.pose()?;
     let count = cursor.u32()? as usize;
-    if count > payload.len().saturating_sub(cursor.at) / 12 {
+    if count > cursor.remaining() / 12 {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
     let mut buttons = Vec::with_capacity(count);
@@ -361,7 +536,13 @@ pub fn decode_controllers(payload: &[u8]) -> io::Result<ControllersMsg> {
     }
     Ok(ControllersMsg {
         left,
+        left_linear_vel,
+        left_angular_vel,
         right,
+        right_linear_vel,
+        right_angular_vel,
+        left_skeleton,
+        right_skeleton,
         gaze,
         buttons,
     })
@@ -399,19 +580,27 @@ mod tests {
             eye_w: 1440,
             eye_h: 1584,
             eye_gaze: true,
+            offered_refresh_rates: vec![72.0, 90.0],
         };
         let decoded = decode_hello_ack(&encode_hello_ack(&ack)).unwrap();
         assert_eq!(decoded.adapter_luid, ack.adapter_luid);
         assert_eq!(decoded.eye_w, 1440);
         assert!(decoded.eye_gaze);
+        assert_eq!(decoded.offered_refresh_rates, vec![72.0, 90.0]);
         assert!((decoded.refresh_hz - 90.0).abs() < f32::EPSILON);
     }
 
     #[test]
-    fn controllers_carry_the_gaze_before_the_buttons() {
+    fn controllers_carry_velocities_skeletons_and_gaze() {
         let msg = ControllersMsg {
             left: PoseMsg::IDENTITY,
-            right: PoseMsg::IDENTITY,
+            left_linear_vel: [1.0, 2.0, 3.0],
+            left_angular_vel: [0.1, 0.2, 0.3],
+            right: PoseMsg::INVALID,
+            right_linear_vel: [0.0; 3],
+            right_angular_vel: [0.0; 3],
+            left_skeleton: Some([PoseMsg::IDENTITY; 26]),
+            right_skeleton: None,
             gaze: PoseMsg {
                 valid: false,
                 pz: -0.5,
@@ -420,6 +609,10 @@ mod tests {
             buttons: vec![(3, 1.0)],
         };
         let decoded = decode_controllers(&encode_controllers(&msg)).unwrap();
+        assert!(!decoded.right.valid);
+        assert_eq!(decoded.left_linear_vel, [1.0, 2.0, 3.0]);
+        assert!(decoded.left_skeleton.is_some());
+        assert!(decoded.right_skeleton.is_none());
         assert!(!decoded.gaze.valid);
         assert_eq!(decoded.gaze.pz, -0.5);
         assert_eq!(decoded.buttons, msg.buttons);
@@ -434,6 +627,8 @@ mod tests {
             should_render: true,
             views: EyeViews {
                 head: PoseMsg::IDENTITY,
+                head_linear_vel: [0.2, 0.0, -0.1],
+                head_angular_vel: [0.0, 0.5, 0.0],
                 eyes: [
                     PoseMsg {
                         px: -0.032,
@@ -454,20 +649,15 @@ mod tests {
         assert_eq!(decoded.next_vsync_ns, result.next_vsync_ns);
         assert!(decoded.should_render);
         assert_eq!(decoded.views.stamp_ns, result.views.stamp_ns);
+        assert_eq!(decoded.views.head_angular_vel, [0.0, 0.5, 0.0]);
         assert_eq!(decoded.views.eyes[1].px, result.views.eyes[1].px);
         assert_eq!(decoded.views.fov, result.views.fov);
     }
 
     #[test]
-    fn submit_roundtrip() {
+    fn submit_roundtrip_with_projections_and_quads() {
         let submit = Submit {
             time_ns: 1234,
-            left_handle: 7,
-            right_handle: 8,
-            left_slice: 0,
-            right_slice: 1,
-            left_bounds: [0.0, 0.0, 1.0, 1.0],
-            right_bounds: [0.0, 0.0, 0.5, 1.0],
             pose: PoseMsg {
                 valid: true,
                 px: 1.0,
@@ -478,11 +668,46 @@ mod tests {
                 qz: 0.0,
                 qw: 1.0,
             },
+            projections: vec![ProjectionLayerMsg {
+                left_handle: 7,
+                right_handle: 8,
+                left_slice: 0,
+                right_slice: 1,
+                left_bounds: [0.0, 0.0, 1.0, 1.0],
+                right_bounds: [0.0, 0.0, 0.5, 1.0],
+                layer_flags: 2,
+            }],
+            quads: vec![QuadLayerMsg {
+                handle: 9,
+                slice: 0,
+                bounds: [0.0, 0.0, 1.0, 1.0],
+                pose_in_head: PoseMsg {
+                    pz: -1.5,
+                    ..PoseMsg::IDENTITY
+                },
+                size: [1.2, 0.8],
+                eye_visibility: 0,
+                layer_flags: 6,
+            }],
         };
         let decoded = decode_submit(&encode_submit(&submit)).unwrap();
         assert_eq!(decoded.time_ns, 1234);
-        assert_eq!(decoded.left_handle, 7);
-        assert_eq!(decoded.right_bounds, [0.0, 0.0, 0.5, 1.0]);
         assert_eq!(decoded.pose.py, 2.0);
+        assert_eq!(decoded.projections.len(), 1);
+        assert_eq!(decoded.projections[0].left_handle, 7);
+        assert_eq!(decoded.projections[0].right_bounds, [0.0, 0.0, 0.5, 1.0]);
+        assert_eq!(decoded.quads.len(), 1);
+        assert_eq!(decoded.quads[0].size, [1.2, 0.8]);
+        assert_eq!(decoded.quads[0].pose_in_head.pz, -1.5);
+    }
+
+    #[test]
+    fn decode_handles_supports_static_and_triple_swapchains() {
+        assert_eq!(decode_handles(&encode_handles(&[42])).unwrap(), vec![42]);
+        assert_eq!(
+            decode_handles(&encode_handles(&[1, 2, 3])).unwrap(),
+            vec![1, 2, 3]
+        );
+        assert!(decode_handles(&encode_handles(&[])).is_err());
     }
 }

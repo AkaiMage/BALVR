@@ -40,6 +40,26 @@ public:
     }
 };
 
+struct FrameQuadOverlay {
+    ID3D11Texture2D* texture;
+    vr::VRTextureBounds_t bounds;
+    // Quad pose relative to the head (VIEW space): position (x, y, z) and orientation (x, y, z, w).
+    float position[3];
+    float orientation[4];
+    float size[2];
+    // 0 = both eyes, 1 = left eye only, 2 = right eye only.
+    uint8_t eyeVisibility;
+    bool blendAlpha;
+    bool premultipliedAlpha;
+};
+
+struct FrameEyeView {
+    float position[3];
+    float orientation[4];
+    // OpenXR FOV angles in radians: left, right, up, down.
+    float fov[4];
+};
+
 class FrameRender {
 public:
     FrameRender(std::shared_ptr<CD3DRender> pD3DRender);
@@ -62,7 +82,10 @@ public:
         bool recentering,
         uint64_t targetTimestampNs,
         const std::string& message,
-        const std::string& debugText
+        const std::string& debugText,
+        const FrameQuadOverlay* quads = nullptr,
+        int quadCount = 0,
+        const FrameEyeView* eyeViews = nullptr
     );
     // Draws one texture over the whole target, then runs the same color, foveation, and HDR
     // passes as RenderFrame.
@@ -114,6 +137,7 @@ private:
 
     ComPtr<ID3D11BlendState> m_pBlendStateFirst;
     ComPtr<ID3D11BlendState> m_pBlendState;
+    ComPtr<ID3D11BlendState> m_pBlendStatePremultiplied;
 
     ComPtr<ID3D11Resource> m_recenterTexture;
     ComPtr<ID3D11ShaderResourceView> m_recenterResourceView;

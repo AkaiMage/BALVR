@@ -160,6 +160,7 @@ void FrameRender::Reset() {
     m_pStagingTexture.Reset();
     m_pRenderTargetView.Reset();
     m_pBlendState.Reset();
+    m_pBlendStatePremultiplied.Reset();
     m_pBlendStateFirst.Reset();
     m_depthStencilState.Reset();
     enableColorCorrection = false;
@@ -471,6 +472,17 @@ bool FrameRender::Initialize() {
         return false;
     }
 
+    // Premultiplied alpha blend state for OpenXR layers without UNPREMULTIPLIED_ALPHA_BIT.
+    for (int i = 0; i < 8; i++) {
+        BlendDesc.RenderTarget[i].SrcBlend = D3D11_BLEND_ONE;
+        BlendDesc.RenderTarget[i].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    }
+    hr = m_pD3DRender->GetDevice()->CreateBlendState(&BlendDesc, &m_pBlendStatePremultiplied);
+    if (FAILED(hr)) {
+        Error("CreateBlendState premultiplied %p %ls\n", hr, GetErrorStr(hr).c_str());
+        return false;
+    }
+
     m_pStagingTexture = compositionTexture;
 
     std::vector<uint8_t> quadShaderCSO(
@@ -668,7 +680,10 @@ bool FrameRender::RenderFrame(
     bool recentering,
     uint64_t targetTimestampNs,
     const std::string& message,
-    const std::string& debugText
+    const std::string& debugText,
+    const FrameQuadOverlay* quads,
+    int quadCount,
+    const FrameEyeView* eyeViews
 ) {
     // Set render target
     m_pD3DRender->GetContext()->OMSetRenderTargets(1, m_pRenderTargetView.GetAddressOf(), NULL);
@@ -923,6 +938,124 @@ bool FrameRender::RenderFrame(
         );
     }
 
+    // Render optional stereo quad overlays (HUDs, menus, splash screens) on top of projection
+    // layers before post-processing.
+    if (quads && quadCount > 0 && eyeViews) {
+        auto quat_rotate = [](const float q[4], const float v[3], float out[3]) {
+            const float tx = 2.0f * (q[1] * v[2] - q[2] * v[1]);
+            const float ty = 2.0f * (q[2] * v[0] - q[0] * v[2]);
+            const float tz = 2.0f * (q[0] * v[1] - q[1] * v[0]);
+            out[0] = v[0] + q[3] * tx + (q[1] * tz - q[2] * ty);
+            out[1] = v[1] + q[3] * ty + (q[2] * tx - q[0] * tz);
+            out[2] = v[2] + q[3] * tz + (q[0] * ty - q[1] * tx);
+        };
+        auto* ctx = m_pD3DRender->GetContext();
+        ctx->IASetInputLayout(m_pVertexLayout.Get());
+        UINT stride = sizeof(SimpleVertex);
+        UINT offset = 0;
+        ctx->IASetVertexBuffers(0, 1, m_pVertexBuffer.GetAddressOf(), &stride, &offset);
+        ctx->IASetIndexBuffer(m_pIndexBuffer.Get(), DXGI_FORMAT_R16_UINT, 0);
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->PSSetConstantBuffers(0, 1, m_pFrameRenderCBuffer.GetAddressOf());
+        ctx->VSSetShader(m_pVertexShader.Get(), nullptr, 0);
+        ctx->PSSetShader(m_pPixelShader.Get(), nullptr, 0);
+        ctx->PSSetSamplers(0, 1, m_pSamplerLinear.GetAddressOf());
+
+        for (int q = 0; q < quadCount; ++q) {
+            const auto& quad = quads[q];
+            if (!quad.texture || quad.size[0] <= 0.0f || quad.size[1] <= 0.0f) {
+                continue;
+            }
+            DXGI_FORMAT quadFormat;
+            auto quadView = GetInputView(quad.texture, quadFormat);
+            if (!quadView) {
+                continue;
+            }
+            ID3D11BlendState* blend = !quad.blendAlpha
+                ? m_pBlendStateFirst.Get()
+                : (quad.premultipliedAlpha ? m_pBlendStatePremultiplied.Get()
+                                           : m_pBlendState.Get());
+            ctx->OMSetBlendState(blend, NULL, 0xffffffff);
+            ID3D11ShaderResourceView* srvs[2] = { quadView.Get(), quadView.Get() };
+            ctx->PSSetShaderResources(0, 2, srvs);
+
+            const float hw = quad.size[0] * 0.5f;
+            const float hh = quad.size[1] * 0.5f;
+            // Matches FrameRender's index order (0=BL, 1=TR, 2=BR, 3=TL).
+            const float localCorners[4][3] = {
+                { -hw, -hh, 0.0f },
+                {  hw,  hh, 0.0f },
+                {  hw, -hh, 0.0f },
+                { -hw,  hh, 0.0f },
+            };
+            const DirectX::XMFLOAT2 uvs[4] = {
+                { quad.bounds.uMin, quad.bounds.vMax },
+                { quad.bounds.uMax, quad.bounds.vMin },
+                { quad.bounds.uMax, quad.bounds.vMax },
+                { quad.bounds.uMin, quad.bounds.vMin },
+            };
+            float headCorners[4][3];
+            for (int c = 0; c < 4; ++c) {
+                float rot[3];
+                quat_rotate(quad.orientation, localCorners[c], rot);
+                headCorners[c][0] = rot[0] + quad.position[0];
+                headCorners[c][1] = rot[1] + quad.position[1];
+                headCorners[c][2] = rot[2] + quad.position[2];
+            }
+
+            const uint32_t viewFlags = InputColorAdjust(quadFormat) * 2;
+            for (int eye = 0; eye < 2; ++eye) {
+                if ((quad.eyeVisibility == 1 && eye != 0)
+                    || (quad.eyeVisibility == 2 && eye != 1)) {
+                    continue;
+                }
+                const auto& ev = eyeViews[eye];
+                const float tanL = std::tan(ev.fov[0]);
+                const float tanR = std::tan(ev.fov[1]);
+                const float tanU = std::tan(ev.fov[2]);
+                const float tanD = std::tan(ev.fov[3]);
+                const float spanX = tanR - tanL;
+                const float spanY = tanU - tanD;
+                if (std::abs(spanX) < 1e-4f || std::abs(spanY) < 1e-4f) {
+                    continue;
+                }
+                const float invEyeQ[4]
+                    = { -ev.orientation[0], -ev.orientation[1], -ev.orientation[2], ev.orientation[3] };
+                SimpleVertex verts[4];
+                bool allInFront = true;
+                for (int c = 0; c < 4; ++c) {
+                    const float rel[3] = {
+                        headCorners[c][0] - ev.position[0],
+                        headCorners[c][1] - ev.position[1],
+                        headCorners[c][2] - ev.position[2],
+                    };
+                    float pEye[3];
+                    quat_rotate(invEyeQ, rel, pEye);
+                    const float w = -pEye[2];
+                    if (w <= 0.001f) {
+                        allInFront = false;
+                        break;
+                    }
+                    const float cx = (2.0f * pEye[0] - (tanR + tanL) * w) / spanX;
+                    const float cy = (2.0f * pEye[1] - (tanU + tanD) * w) / spanY;
+                    verts[c] = { DirectX::XMFLOAT4(cx, cy, 0.5f * w, w), uvs[c], viewFlags };
+                }
+                if (!allInFront) {
+                    continue;
+                }
+                D3D11_MAPPED_SUBRESOURCE mapped = { 0 };
+                if (FAILED(ctx->Map(m_pVertexBuffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+                    continue;
+                }
+                memcpy(mapped.pData, verts, sizeof(verts));
+                ctx->Unmap(m_pVertexBuffer.Get(), 0);
+                ctx->RSSetViewports(1, eye == 0 ? &m_viewportL : &m_viewportR);
+                ctx->RSSetScissorRects(1, eye == 0 ? &m_scissorL : &m_scissorR);
+                ctx->DrawIndexed(VERTEX_INDEX_COUNT / 2, 0, 0);
+            }
+        }
+    }
+
     // Unbind input views so the immediate context does not retain a retired swapchain texture.
     ID3D11ShaderResourceView* unbound[2] = { nullptr, nullptr };
     m_pD3DRender->GetContext()->PSSetShaderResources(0, 2, unbound);
@@ -959,8 +1092,28 @@ ComPtr<ID3D11ShaderResourceView> FrameRender::GetInputView(
 
     D3D11_TEXTURE2D_DESC textureDesc;
     texture->GetDesc(&textureDesc);
+    DXGI_FORMAT srvFormat = textureDesc.Format;
+    switch (srvFormat) {
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+        srvFormat = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+        break;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+        srvFormat = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+        break;
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+        srvFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        break;
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+        srvFormat = DXGI_FORMAT_R10G10B10A2_UNORM;
+        break;
+    case DXGI_FORMAT_R32_TYPELESS:
+        srvFormat = DXGI_FORMAT_R32_FLOAT;
+        break;
+    default:
+        break;
+    }
     D3D11_SHADER_RESOURCE_VIEW_DESC desc = {};
-    desc.Format = textureDesc.Format;
+    desc.Format = srvFormat;
     desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
     desc.Texture2D.MipLevels = 1;
     ComPtr<ID3D11ShaderResourceView> view;

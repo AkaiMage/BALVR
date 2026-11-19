@@ -9,13 +9,15 @@ use crate::{
     SERVER_CORE_CONTEXT, tracking,
 };
 use balvr_common::{
-    HAND_LEFT_ID, HAND_RIGHT_ID, HEAD_ID, Pose,
+    DeviceMotion, HAND_LEFT_ID, HAND_RIGHT_ID, HEAD_ID, Pose,
+    glam::{EulerRot, Quat, Vec3},
     openxr_session::{self, SessionSnapshot},
     parking_lot::Mutex,
     settings_schema::Switch,
     warn,
 };
 use balvr_packets::Haptics;
+use balvr_server_core::HandType;
 use std::{
     fs::File,
     io,
@@ -123,6 +125,15 @@ fn serve_one(file: &mut File, owned_session: &mut bool) -> io::Result<()> {
                 vec![1]
             }
             openxr_session::ENCODER_PARAMS => encode_encoder_params(),
+            openxr_session::REFRESH_RATE => {
+                if payload.len() >= 4 {
+                    let rate = f32::from_le_bytes(payload[..4].try_into().unwrap());
+                    if rate.is_finite() && rate > 1.0 {
+                        balvr_server_core::set_preferred_fps(rate);
+                    }
+                }
+                vec![1]
+            }
             _ => return Err(io::Error::other(format!("unknown session tag {tag}"))),
         };
         openxr_session::write_packet(file, tag, &response)?;
@@ -152,11 +163,16 @@ fn snapshot() -> SessionSnapshot {
     let mut bitrate_bps = 0u64;
     let mut framerate = live.refresh;
     let mut params_updated = false;
-    let mut left_hand = Pose::IDENTITY;
-    let mut right_hand = Pose::IDENTITY;
+    let mut head_linear_velocity = [0.0f32; 3];
+    let mut head_angular_velocity = [0.0f32; 3];
+    let mut left_hand = None;
+    let mut right_hand = None;
+    let mut left_hand_skeleton = None;
+    let mut right_hand_skeleton = None;
     let mut eye_gaze = None;
     let mut foveal_inset_bitrate_bps = 0u64;
     let mut next_vsync_ns = 0u64;
+    let offered_refresh_rates = balvr_server_core::offered_refresh_rates();
     let streaming = SERVER_CORE_CONTEXT.read().is_some();
     if let Some(context) = &*SERVER_CORE_CONTEXT.read() {
         let latency = context.get_motion_to_photon_latency();
@@ -164,16 +180,45 @@ fn snapshot() -> SessionSnapshot {
         if let Some(until_vsync) = context.duration_until_next_vsync() {
             next_vsync_ns = u64::try_from(until_vsync.as_nanos()).unwrap_or(0);
         }
+        if let Some(head_motion) = context.get_device_motion(*HEAD_ID, stamp) {
+            head_linear_velocity = head_motion.linear_velocity.to_array();
+            head_angular_velocity = head_motion.angular_velocity.to_array();
+        }
         // The head in HEAD_POSE_QUEUE is already predicted to stamp + latency. The game draws
         // the controllers into that same frame, so they need the same target. Raw samples
         // would trail the head by the whole motion-to-photon latency.
         let target = stamp + latency;
+        let controller_offsets = balvr_server_core::with_settings(|settings| {
+            settings
+                .headset
+                .controllers
+                .as_option()
+                .filter(|c| c.tracked)
+                .map(|c| {
+                    (
+                        c.left_controller_position_offset,
+                        c.left_controller_rotation_offset,
+                    )
+                })
+        });
         if let Some(motion) = context.get_device_motion(*HAND_LEFT_ID, stamp) {
-            left_hand = motion.predict(stamp, target).pose;
+            let predicted = motion.predict(stamp, target);
+            left_hand = Some(apply_openxr_controller_offset(
+                controller_offsets,
+                false,
+                predicted,
+            ));
         }
         if let Some(motion) = context.get_device_motion(*HAND_RIGHT_ID, stamp) {
-            right_hand = motion.predict(stamp, target).pose;
+            let predicted = motion.predict(stamp, target);
+            right_hand = Some(apply_openxr_controller_offset(
+                controller_offsets,
+                true,
+                predicted,
+            ));
         }
+        left_hand_skeleton = context.get_hand_skeleton(HandType::Left, stamp);
+        right_hand_skeleton = context.get_hand_skeleton(HandType::Right, stamp);
         // The gaze is taken with the head as it was sampled, not as predicted: the eyes hold on
         // what they look at while the head turns.
         if balvr_server_core::with_settings(|settings| settings.headset.eye_tracking.game_eye_gaze)
@@ -203,14 +248,19 @@ fn snapshot() -> SessionSnapshot {
     SessionSnapshot {
         stamp_ns: u64::try_from(stamp.as_nanos()).unwrap_or(0),
         head,
+        head_linear_velocity,
+        head_angular_velocity,
         views,
         left_hand,
         right_hand,
+        left_hand_skeleton,
+        right_hand_skeleton,
         buttons,
         photon_ns,
         eye_w: live.eye_w,
         eye_h: live.eye_h,
         refresh_hz: live.refresh,
+        offered_refresh_rates,
         codec: live.codec,
         emulated_w: live.emulated_w,
         emulated_h: live.emulated_h,
@@ -232,6 +282,51 @@ fn snapshot() -> SessionSnapshot {
         foveal_inset_size: live.foveal_inset_size,
         foveal_inset_bitrate_bps,
         next_vsync_ns,
+    }
+}
+
+/// Applies user-configured controller position/rotation offsets while keeping velocities in
+/// world (STAGE) coordinates as required by OpenXR `XrSpaceVelocity`.
+fn apply_openxr_controller_offset(
+    offsets: Option<([f32; 3], [f32; 3])>,
+    is_right: bool,
+    motion: DeviceMotion,
+) -> DeviceMotion {
+    let Some((t, r)) = offsets else {
+        return motion;
+    };
+    if t == [0.0; 3] && r == [0.0; 3] {
+        return motion;
+    }
+    let deg_to_rad = std::f32::consts::PI / 180.0;
+    let pose_offset = if !is_right {
+        Pose {
+            orientation: Quat::from_euler(
+                EulerRot::XYZ,
+                r[0] * deg_to_rad,
+                r[1] * deg_to_rad,
+                r[2] * deg_to_rad,
+            ),
+            position: Vec3::new(t[0], t[1], t[2]),
+        }
+    } else {
+        Pose {
+            orientation: Quat::from_euler(
+                EulerRot::XYZ,
+                r[0] * deg_to_rad,
+                -r[1] * deg_to_rad,
+                -r[2] * deg_to_rad,
+            ),
+            position: Vec3::new(-t[0], t[1], t[2]),
+        }
+    };
+    DeviceMotion {
+        pose: motion.pose * pose_offset,
+        linear_velocity: motion.linear_velocity
+            + motion
+                .angular_velocity
+                .cross(motion.pose.orientation * pose_offset.position),
+        angular_velocity: motion.angular_velocity,
     }
 }
 

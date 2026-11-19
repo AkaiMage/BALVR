@@ -1,10 +1,13 @@
-use crate::{compositor_encoder, encoder_ffi, session_link, settings_bridge};
-use balvr_common::{Pose, ViewParams, error, info, openxr_session};
+use crate::{
+    compositor_encoder::{self, FfiEyeView, FfiProjectionLayer, FfiQuadLayer},
+    encoder_ffi, session_link, settings_bridge,
+};
+use balvr_common::{DeviceMotion, Pose, ViewParams, error, info, openxr_session};
 use balvr_filesystem as afs;
 use balvr_xr_runtime::protocol::{
     self, CONTROLLERS, CONTROLLERS_RESULT, EyeViews, HAPTICS, HAPTICS_ACK, HELLO, HELLO_ACK,
-    HelloAck, IMAGES_RELEASED, IMAGES_SHARED, IMAGES_SHARED_ACK, PoseMsg, SHUTDOWN, SUBMIT,
-    SUBMIT_ACK, WAIT_FRAME, WAIT_FRAME_RESULT,
+    HelloAck, IMAGES_RELEASED, IMAGES_SHARED, IMAGES_SHARED_ACK, PoseMsg, REQUEST_REFRESH_RATE,
+    REQUEST_REFRESH_RATE_ACK, SHUTDOWN, SUBMIT, SUBMIT_ACK, WAIT_FRAME, WAIT_FRAME_RESULT,
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -50,6 +53,7 @@ impl Drop for GameClient {
 struct SharedState {
     luid: u64,
     refresh_hz: f32,
+    offered_refresh_rates: Vec<f32>,
     eye_w: u32,
     eye_h: u32,
     photon_ns: u64,
@@ -59,8 +63,10 @@ struct SharedState {
 }
 
 struct Hands {
-    left: Pose,
-    right: Pose,
+    left: Option<DeviceMotion>,
+    right: Option<DeviceMotion>,
+    left_skeleton: Option<[Pose; 26]>,
+    right_skeleton: Option<[Pose; 26]>,
     gaze: Option<Pose>,
     buttons: HashMap<u64, f32>,
 }
@@ -126,8 +132,10 @@ fn watch_for_game_exit() {
 
 static HANDS: LazyLock<Mutex<Hands>> = LazyLock::new(|| {
     Mutex::new(Hands {
-        left: Pose::IDENTITY,
-        right: Pose::IDENTITY,
+        left: None,
+        right: None,
+        left_skeleton: None,
+        right_skeleton: None,
         gaze: None,
         buttons: HashMap::new(),
     })
@@ -172,12 +180,19 @@ pub fn run() {
     let state = Arc::new(Mutex::new(SharedState {
         luid,
         refresh_hz,
+        offered_refresh_rates: balvr_server_core::offered_refresh_rates(),
         eye_w,
         eye_h,
         photon_ns: 20_000_000,
         next_vsync_ns: 0,
         snapshot_at: None,
-        views: eye_views(Pose::IDENTITY, [ViewParams::DUMMY; 2], 0),
+        views: eye_views(
+            Pose::IDENTITY,
+            [0.0; 3],
+            [0.0; 3],
+            [ViewParams::DUMMY; 2],
+            0,
+        ),
     }));
     info!("BALVR OpenXR compositor listening");
     eprintln!(
@@ -379,7 +394,13 @@ fn apply_snapshot(
 ) {
     ensure_encoder(state, snapshot);
     let stamp = Duration::from_nanos(snapshot.stamp_ns);
-    let views = eye_views(snapshot.head, snapshot.views, snapshot.stamp_ns);
+    let views = eye_views(
+        snapshot.head,
+        snapshot.head_linear_velocity,
+        snapshot.head_angular_velocity,
+        snapshot.views,
+        snapshot.stamp_ns,
+    );
     if let Some(centers) = snapshot.foveation_centers {
         compositor_encoder::remember_eye_tracked_centers(snapshot.stamp_ns, centers);
     }
@@ -405,6 +426,8 @@ fn apply_snapshot(
     if let Ok(mut hands) = HANDS.lock() {
         hands.left = snapshot.left_hand;
         hands.right = snapshot.right_hand;
+        hands.left_skeleton = snapshot.left_hand_skeleton;
+        hands.right_skeleton = snapshot.right_hand_skeleton;
         hands.gaze = snapshot.eye_gaze;
         hands.buttons.clear();
         for (id, value) in &snapshot.buttons {
@@ -417,6 +440,9 @@ fn apply_snapshot(
         shared.snapshot_at = Some(Instant::now());
         if snapshot.refresh_hz > 1.0 {
             shared.refresh_hz = snapshot.refresh_hz;
+        }
+        if !snapshot.offered_refresh_rates.is_empty() {
+            shared.offered_refresh_rates = snapshot.offered_refresh_rates.clone();
         }
         if snapshot.eye_w > 0 && snapshot.eye_h > 0 {
             shared.eye_w = snapshot.eye_w;
@@ -470,7 +496,7 @@ fn accept_client() -> io::Result<File> {
 struct ClientImages(HashMap<u64, OwnedHandle>);
 
 impl ClientImages {
-    fn register(&mut self, file: &File, handles: [u64; 3]) -> io::Result<()> {
+    fn register(&mut self, file: &File, handles: &[u64]) -> io::Result<()> {
         let mut pid = 0;
         unsafe { GetNamedPipeClientProcessId(HANDLE(file.as_raw_handle()), &mut pid) }
             .map_err(io::Error::other)?;
@@ -481,7 +507,7 @@ impl ClientImages {
                 ))
             })?;
         let _owned_process = unsafe { OwnedHandle::from_raw_handle(process.0) };
-        for key in handles {
+        for &key in handles {
             // Only duplicate handles from the process on this pipe, never interpret an
             // incoming value as a compositor handle.
             if key == 0 || key > i32::MAX as u64 || self.0.contains_key(&key) {
@@ -515,9 +541,9 @@ impl ClientImages {
             .map(|handle| handle.as_raw_handle() as usize as u64)
     }
 
-    fn release(&mut self, handles: [u64; 3]) {
+    fn release(&mut self, handles: &[u64]) {
         let _encoder = ENCODER.lock().unwrap_or_else(|error| error.into_inner());
-        for handle in handles {
+        for &handle in handles {
             if let Some(duplicate) = self.0.remove(&handle) {
                 unsafe {
                     compositor_encoder::balvr_openxr_release_image(duplicate.as_raw_handle()
@@ -585,6 +611,7 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
                         eye_gaze: balvr_server_core::with_settings(|settings| {
                             settings.headset.eye_tracking.game_eye_gaze
                         }),
+                        offered_refresh_rates: snapshot.offered_refresh_rates.clone(),
                     }
                 };
                 protocol::write_packet(&mut file, HELLO_ACK, &protocol::encode_hello_ack(&ack))?;
@@ -623,19 +650,68 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
                 )?;
             }
             IMAGES_SHARED => {
-                images.register(&file, protocol::decode_handles(&payload)?)?;
+                let handles = protocol::decode_handles(&payload)?;
+                images.register(&file, &handles)?;
                 protocol::write_packet(&mut file, IMAGES_SHARED_ACK, &[])?;
             }
-            IMAGES_RELEASED => images.release(protocol::decode_handles(&payload)?),
+            IMAGES_RELEASED => {
+                let handles = protocol::decode_handles(&payload)?;
+                images.release(&handles);
+            }
             SUBMIT => {
                 let submit = protocol::decode_submit(&payload)?;
-                let (Some(left), Some(right)) = (
-                    images.lookup(submit.left_handle),
-                    images.lookup(submit.right_handle),
-                ) else {
+                let mut ffi_projections = Vec::with_capacity(submit.projections.len());
+                let mut missing = false;
+                for layer in &submit.projections {
+                    let (Some(left), Some(right)) = (
+                        images.lookup(layer.left_handle),
+                        images.lookup(layer.right_handle),
+                    ) else {
+                        missing = true;
+                        break;
+                    };
+                    ffi_projections.push(FfiProjectionLayer {
+                        left_handle: left,
+                        right_handle: right,
+                        left_slice: layer.left_slice,
+                        right_slice: layer.right_slice,
+                        left_bounds: layer.left_bounds,
+                        right_bounds: layer.right_bounds,
+                        layer_flags: layer.layer_flags,
+                    });
+                }
+                let mut ffi_quads = Vec::with_capacity(submit.quads.len());
+                if !missing {
+                    for quad in &submit.quads {
+                        let Some(handle) = images.lookup(quad.handle) else {
+                            missing = true;
+                            break;
+                        };
+                        ffi_quads.push(FfiQuadLayer {
+                            handle,
+                            slice: quad.slice,
+                            bounds: quad.bounds,
+                            position: [
+                                quad.pose_in_head.px,
+                                quad.pose_in_head.py,
+                                quad.pose_in_head.pz,
+                            ],
+                            orientation: [
+                                quad.pose_in_head.qx,
+                                quad.pose_in_head.qy,
+                                quad.pose_in_head.qz,
+                                quad.pose_in_head.qw,
+                            ],
+                            size: quad.size,
+                            eye_visibility: quad.eye_visibility,
+                            layer_flags: quad.layer_flags,
+                        });
+                    }
+                }
+                if missing || (ffi_projections.is_empty() && ffi_quads.is_empty()) {
                     protocol::write_packet(&mut file, SUBMIT_ACK, &[0])?;
                     continue;
-                };
+                }
                 let timestamp_ns = submit.time_ns.max(0) as u64;
                 let requested = Duration::from_nanos(timestamp_ns);
                 let (head, local) = {
@@ -661,15 +737,19 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
                         fov: view.fov,
                     }),
                 );
+                let ffi_eyes: [FfiEyeView; 2] = local.map(|view| FfiEyeView {
+                    position: view.pose.position.to_array(),
+                    orientation: view.pose.orientation.to_array(),
+                    fov: [view.fov.left, view.fov.right, view.fov.up, view.fov.down],
+                });
                 let _encoder = ENCODER.lock().unwrap_or_else(|error| error.into_inner());
                 let ok = unsafe {
-                    compositor_encoder::balvr_openxr_encoder_submit(
-                        left,
-                        right,
-                        submit.left_slice,
-                        submit.right_slice,
-                        submit.left_bounds.as_ptr(),
-                        submit.right_bounds.as_ptr(),
+                    compositor_encoder::balvr_openxr_encoder_submit_layers(
+                        ffi_projections.as_ptr(),
+                        ffi_projections.len() as u32,
+                        ffi_quads.as_ptr(),
+                        ffi_quads.len() as u32,
+                        ffi_eyes.as_ptr(),
                         timestamp_ns,
                         timestamp_ns,
                     )
@@ -677,9 +757,13 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
                 if ok {
                     static LOGGED_FRAME: AtomicBool = AtomicBool::new(false);
                     if !LOGGED_FRAME.swap(true, Ordering::Relaxed) {
+                        let (ls, rs) = ffi_projections
+                            .first()
+                            .map_or((0, 0), |l| (l.left_slice, l.right_slice));
                         eprintln!(
-                            "BALVR OpenXR: accepted frame slices {}/{} stamp {}",
-                            submit.left_slice, submit.right_slice, timestamp_ns
+                            "BALVR OpenXR: accepted frame slices {ls}/{rs} layers {}/{} stamp {timestamp_ns}",
+                            ffi_projections.len(),
+                            ffi_quads.len(),
                         );
                     }
                 }
@@ -707,16 +791,36 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
                 if clear_gaze {
                     hands.gaze = None;
                 }
+                let (left, left_linear_vel, left_angular_vel) =
+                    hands
+                        .left
+                        .map_or((PoseMsg::INVALID, [0.0; 3], [0.0; 3]), |motion| {
+                            (
+                                pose_msg(motion.pose),
+                                motion.linear_velocity.to_array(),
+                                motion.angular_velocity.to_array(),
+                            )
+                        });
+                let (right, right_linear_vel, right_angular_vel) =
+                    hands
+                        .right
+                        .map_or((PoseMsg::INVALID, [0.0; 3], [0.0; 3]), |motion| {
+                            (
+                                pose_msg(motion.pose),
+                                motion.linear_velocity.to_array(),
+                                motion.angular_velocity.to_array(),
+                            )
+                        });
                 let msg = protocol::ControllersMsg {
-                    left: pose_msg(hands.left),
-                    right: pose_msg(hands.right),
-                    gaze: hands.gaze.map_or(
-                        PoseMsg {
-                            valid: false,
-                            ..PoseMsg::IDENTITY
-                        },
-                        pose_msg,
-                    ),
+                    left,
+                    left_linear_vel,
+                    left_angular_vel,
+                    right,
+                    right_linear_vel,
+                    right_angular_vel,
+                    left_skeleton: hands.left_skeleton.map(|s| s.map(pose_msg)),
+                    right_skeleton: hands.right_skeleton.map(|s| s.map(pose_msg)),
+                    gaze: hands.gaze.map_or(PoseMsg::INVALID, pose_msg),
                     buttons: hands
                         .buttons
                         .iter()
@@ -740,6 +844,20 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
                 );
                 protocol::write_packet(&mut file, HAPTICS_ACK, &[1])?;
             }
+            REQUEST_REFRESH_RATE => {
+                let ok = if payload.len() >= 4 {
+                    let rate = f32::from_le_bytes(payload[..4].try_into().unwrap());
+                    if rate.is_finite() && rate > 1.0 {
+                        session_link::rpc(openxr_session::REFRESH_RATE, &rate.to_le_bytes());
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                protocol::write_packet(&mut file, REQUEST_REFRESH_RATE_ACK, &[u8::from(ok)])?;
+            }
             SHUTDOWN => break,
             _ => return Err(io::Error::other(format!("unknown ipc tag {tag}"))),
         }
@@ -747,9 +865,17 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
     Ok(())
 }
 
-fn eye_views(head: Pose, local: [ViewParams; 2], stamp_ns: u64) -> EyeViews {
+fn eye_views(
+    head: Pose,
+    head_linear_vel: [f32; 3],
+    head_angular_vel: [f32; 3],
+    local: [ViewParams; 2],
+    stamp_ns: u64,
+) -> EyeViews {
     EyeViews {
         head: pose_msg(head),
+        head_linear_vel,
+        head_angular_vel,
         stamp_ns,
         eyes: local.map(|view| pose_msg(view.pose)),
         fov: local.map(|view| [view.fov.left, view.fov.right, view.fov.up, view.fov.down]),

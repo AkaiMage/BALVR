@@ -32,8 +32,9 @@ use windows::{
 
 use crate::protocol::{
     self, CONTROLLERS, CONTROLLERS_RESULT, ControllersMsg, HAPTICS, HAPTICS_ACK, HELLO, HELLO_ACK,
-    HapticsMsg, HelloAck, IMAGES_RELEASED, IMAGES_SHARED, IMAGES_SHARED_ACK, SHUTDOWN, SUBMIT,
-    SUBMIT_ACK, Submit, WAIT_FRAME, WAIT_FRAME_RESULT, WaitFrameResult,
+    HapticsMsg, HelloAck, IMAGES_RELEASED, IMAGES_SHARED, IMAGES_SHARED_ACK, REQUEST_REFRESH_RATE,
+    REQUEST_REFRESH_RATE_ACK, SHUTDOWN, SUBMIT, SUBMIT_ACK, Submit, WAIT_FRAME, WAIT_FRAME_RESULT,
+    WaitFrameResult,
 };
 
 pub struct CompositorLink {
@@ -309,6 +310,15 @@ impl CompositorLink {
 
     pub fn shutdown(&mut self) -> io::Result<()> {
         protocol::write_packet(&mut self.file, SHUTDOWN, &[])
+    }
+
+    pub fn request_refresh_rate(&mut self, rate: f32) -> io::Result<bool> {
+        protocol::write_packet(&mut self.file, REQUEST_REFRESH_RATE, &rate.to_le_bytes())?;
+        let tag = protocol::read_packet(&mut self.file, &mut self.response)?;
+        if tag != REQUEST_REFRESH_RATE_ACK || self.response.len() != 1 {
+            return Err(io::Error::other("unexpected refresh rate reply"));
+        }
+        Ok(self.response[0] != 0)
     }
 }
 

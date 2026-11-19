@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <string>
 #include <utility>
+#include <vector>
 #include <wrl/client.h>
 
 static Settings g_settings{};
@@ -29,10 +30,13 @@ struct ScratchTexture {
     D3D11_TEXTURE2D_DESC desc{};
 };
 
-// Submissions are serialized under the Rust ENCODER mutex, so one reusable scratch pair per eye
-// suffices instead of triplicating VRAM across every swapchain image handle.
-static ScratchTexture g_scratch_array[2];
-static ScratchTexture g_scratch_flat[2];
+static constexpr int MAX_OPENXR_LAYERS = 16;
+static constexpr int MAX_SCRATCH_SLOTS = MAX_OPENXR_LAYERS * 3; // 2 per projection + 1 per quad
+
+// Submissions are serialized under the Rust ENCODER mutex, so one lazily-allocated scratch slot
+// per active layer suffices instead of triplicating VRAM across every swapchain image handle.
+static ScratchTexture g_scratch_array[MAX_SCRATCH_SLOTS];
+static ScratchTexture g_scratch_flat[MAX_SCRATCH_SLOTS];
 
 static std::shared_ptr<CEncoder> current_encoder() {
     std::lock_guard<std::mutex> lock(g_encoder_mutex);
@@ -41,12 +45,27 @@ static std::shared_ptr<CEncoder> current_encoder() {
 
 static void reset_scratch_textures() {
     auto encoder = current_encoder();
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < MAX_SCRATCH_SLOTS; ++i) {
         if (encoder && g_scratch_flat[i].texture) {
             encoder->EvictInputView(g_scratch_flat[i].texture.Get());
         }
         g_scratch_flat[i] = {};
         g_scratch_array[i] = {};
+    }
+}
+
+static DXGI_FORMAT concrete_resolve_format(DXGI_FORMAT format) {
+    switch (format) {
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+        return DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+        return DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+        return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+        return DXGI_FORMAT_R10G10B10A2_UNORM;
+    default:
+        return format;
     }
 }
 
@@ -146,7 +165,9 @@ static ID3D11Texture2D* flatten_slice(
     ID3D11Texture2D* dest = scratch.texture.Get();
     UINT subresource = slice * desc.MipLevels;
     if (desc.SampleDesc.Count > 1) {
-        g_d3d->GetContext()->ResolveSubresource(dest, 0, copy_src, subresource, desc.Format);
+        g_d3d->GetContext()->ResolveSubresource(
+            dest, 0, copy_src, subresource, concrete_resolve_format(desc.Format)
+        );
     } else {
         g_d3d->GetContext()->CopySubresourceRegion(dest, 0, 0, 0, 0, copy_src, subresource, nullptr);
     }
@@ -325,73 +346,130 @@ extern "C" uint32_t balvr_openxr_encoder_count() {
     return 1;
 }
 
-extern "C" bool balvr_openxr_encoder_submit(
-    uint64_t left_handle,
-    uint64_t right_handle,
-    uint32_t left_slice,
-    uint32_t right_slice,
-    const float left_bounds[4],
-    const float right_bounds[4],
+struct FfiProjectionLayer {
+    uint64_t left_handle;
+    uint64_t right_handle;
+    uint32_t left_slice;
+    uint32_t right_slice;
+    float left_bounds[4];
+    float right_bounds[4];
+    uint64_t layer_flags;
+};
+
+struct FfiQuadLayer {
+    uint64_t handle;
+    uint32_t slice;
+    float bounds[4];
+    float position[3];
+    float orientation[4];
+    float size[2];
+    uint8_t eye_visibility;
+    uint64_t layer_flags;
+};
+
+extern "C" bool balvr_openxr_encoder_submit_layers(
+    const FfiProjectionLayer* projections,
+    uint32_t projection_count,
+    const FfiQuadLayer* quads,
+    uint32_t quad_count,
+    const FrameEyeView eye_views[2],
     uint64_t presentation_time,
     uint64_t target_timestamp_ns
 ) {
     if (!g_d3d) {
         return false;
     }
-    ID3D11Texture2D* left = open_shared(left_handle);
-    ID3D11Texture2D* right = right_handle == left_handle ? left : open_shared(right_handle);
-    if (!left || !right) {
-        fprintf(stderr, "BALVR OpenXR: failed to open shared eye textures\n");
+    if (projection_count > MAX_OPENXR_LAYERS) {
+        projection_count = MAX_OPENXR_LAYERS;
+    }
+    if (quad_count > MAX_OPENXR_LAYERS) {
+        quad_count = MAX_OPENXR_LAYERS;
+    }
+    if (projection_count == 0 && quad_count == 0) {
+        return true;
+    }
+    if ((projection_count > 0 && !projections) || (quad_count > 0 && !quads)) {
         return false;
     }
+
+    // Open all referenced shared textures and collect unique pointers so each keyed mutex is
+    // acquired and released exactly once.
+    std::vector<ID3D11Texture2D*> unique_textures;
+    auto remember_unique = [&](ID3D11Texture2D* tex) {
+        for (auto* existing : unique_textures) {
+            if (existing == tex) {
+                return;
+            }
+        }
+        unique_textures.push_back(tex);
+    };
+    ID3D11Texture2D* proj_src[MAX_OPENXR_LAYERS][2] = {};
+    for (uint32_t i = 0; i < projection_count; ++i) {
+        ID3D11Texture2D* left = open_shared(projections[i].left_handle);
+        ID3D11Texture2D* right = projections[i].right_handle == projections[i].left_handle
+            ? left
+            : open_shared(projections[i].right_handle);
+        if (!left || !right) {
+            fprintf(stderr, "BALVR OpenXR: failed to open shared eye textures\n");
+            return false;
+        }
+        proj_src[i][0] = left;
+        proj_src[i][1] = right;
+        remember_unique(left);
+        remember_unique(right);
+    }
+    ID3D11Texture2D* quad_src[MAX_OPENXR_LAYERS] = {};
+    for (uint32_t i = 0; i < quad_count; ++i) {
+        ID3D11Texture2D* tex = open_shared(quads[i].handle);
+        if (!tex) {
+            fprintf(stderr, "BALVR OpenXR: failed to open shared quad texture\n");
+            return false;
+        }
+        quad_src[i] = tex;
+        remember_unique(tex);
+    }
+
+    auto acquire_all = [&](std::vector<IDXGIKeyedMutex*>& acquired) -> bool {
+        acquired.reserve(unique_textures.size());
+        for (auto* tex : unique_textures) {
+            IDXGIKeyedMutex* mutex = nullptr;
+            if (!acquire_keyed(tex, &mutex)) {
+                return false;
+            }
+            acquired.push_back(mutex);
+        }
+        return true;
+    };
+    auto release_all = [](std::vector<IDXGIKeyedMutex*>& acquired) {
+        for (auto* mutex : acquired) {
+            if (mutex) {
+                mutex->ReleaseSync(0);
+                mutex->Release();
+            }
+        }
+        acquired.clear();
+    };
+
     auto encoder = current_encoder();
     if (!encoder) {
-        IDXGIKeyedMutex* left_mutex = nullptr;
-        IDXGIKeyedMutex* right_mutex = nullptr;
-        bool left_ready = acquire_keyed(left, &left_mutex);
-        bool right_ready = right == left || acquire_keyed(right, &right_mutex);
-        if (left_mutex) {
-            left_mutex->ReleaseSync(0);
-            left_mutex->Release();
-        }
-        if (right_mutex) {
-            right_mutex->ReleaseSync(0);
-            right_mutex->Release();
-        }
-        return left_ready && right_ready;
+        std::vector<IDXGIKeyedMutex*> held;
+        bool ready = acquire_all(held);
+        release_all(held);
+        return ready;
     }
 
     ReportPresent(target_timestamp_ns, 0);
 
-    // The encoder thread keeps the immediate context until the previous frame is encoded. Wait
-    // for it, as SteamVR's Present does. Skipping instead dropped every other frame whenever the
-    // game's GPU work plus the encode took longer than a refresh: the game ran at full rate and
-    // the headset got half. The bound keeps a stuck encode from pinning the game's xrEndFrame.
+    // Wait for the encoder thread to release the immediate context, bounded so a stuck encode
+    // cannot pin the game's xrEndFrame indefinitely.
     if (!encoder->WaitForEncodeTimed(200)) {
         return false;
     }
 
-    // Both sides hand the texture back at key 0. Do not wait on the pipe if the game
-    // already owns an image again.
-    IDXGIKeyedMutex* left_mutex = nullptr;
-    IDXGIKeyedMutex* right_mutex = nullptr;
-    bool left_ready = acquire_keyed(left, &left_mutex);
-    bool right_ready = right == left || acquire_keyed(right, &right_mutex);
-    auto release_to_game = [&] {
-        if (left_mutex) {
-            left_mutex->ReleaseSync(0);
-            left_mutex->Release();
-            left_mutex = nullptr;
-        }
-        if (right_mutex) {
-            right_mutex->ReleaseSync(0);
-            right_mutex->Release();
-            right_mutex = nullptr;
-        }
-    };
-    if (!left_ready || !right_ready) {
+    std::vector<IDXGIKeyedMutex*> held;
+    if (!acquire_all(held)) {
         fprintf(stderr, "BALVR OpenXR: shared eye texture unavailable\n");
-        release_to_game();
+        release_all(held);
         encoder->SignalEncodeFinished();
         return false;
     }
@@ -406,44 +484,6 @@ extern "C" bool balvr_openxr_encoder_submit(
         eye_matrix(0.f)
     );
 
-    D3D11_TEXTURE2D_DESC left_desc{};
-    left->GetDesc(&left_desc);
-    uint32_t slice_l = left_slice;
-    uint32_t slice_r = right_slice;
-    float bound_l[4] = { left_bounds[0], left_bounds[1], left_bounds[2], left_bounds[3] };
-    float bound_r[4] = { right_bounds[0], right_bounds[1], right_bounds[2], right_bounds[3] };
-    const bool same_texture = left == right;
-    auto covers_full = [](const float bound[4]) {
-        return bound[0] < 0.02f && bound[1] < 0.02f && bound[2] > 0.98f && bound[3] > 0.98f;
-    };
-    // Single Pass Instanced: one array, slice 0 and slice 1. Some apps submit index 0 twice.
-    if (same_texture && left_desc.ArraySize >= 2 && slice_l == slice_r) {
-        slice_l = 0;
-        slice_r = 1;
-    }
-    // Double-wide single pass: both eyes are side by side in one 2D texture.
-    if (same_texture && left_desc.ArraySize <= 1 && left_desc.Width > left_desc.Height * 3 / 2
-        && covers_full(bound_l) && covers_full(bound_r)) {
-        bound_l[0] = 0.f;
-        bound_l[2] = 0.5f;
-        bound_r[0] = 0.5f;
-        bound_r[2] = 1.f;
-    }
-    static bool logged_eyes = false;
-    if (!logged_eyes) {
-        logged_eyes = true;
-        fprintf(
-            stderr,
-            "BALVR OpenXR: eye textures %ux%u array %u slices %u,%u\n",
-            left_desc.Width,
-            left_desc.Height,
-            left_desc.ArraySize,
-            slice_l,
-            slice_r
-        );
-        fflush(stderr);
-    }
-
     auto copy_array = [&](int slot, ID3D11Texture2D* texture, const D3D11_TEXTURE2D_DESC& desc) {
         if (!g_is_amd || desc.ArraySize <= 1) {
             return static_cast<ID3D11Texture2D*>(nullptr);
@@ -454,34 +494,127 @@ extern "C" bool balvr_openxr_encoder_submit(
         }
         return local;
     };
-    D3D11_TEXTURE2D_DESC right_desc = left_desc;
-    if (!same_texture) {
-        right->GetDesc(&right_desc);
+    auto covers_full = [](const float bound[4]) {
+        return bound[0] < 0.02f && bound[1] < 0.02f && bound[2] > 0.98f && bound[3] > 0.98f;
+    };
+
+    ID3D11Texture2D* textures[MAX_OPENXR_LAYERS][2] = {};
+    vr::VRTextureBounds_t bounds[MAX_OPENXR_LAYERS][2] = {};
+    vr::HmdMatrix34_t poses[MAX_OPENXR_LAYERS] = {};
+
+    for (uint32_t i = 0; i < projection_count; ++i) {
+        const auto& layer = projections[i];
+        ID3D11Texture2D* left = proj_src[i][0];
+        ID3D11Texture2D* right = proj_src[i][1];
+        const bool same_texture = left == right;
+        D3D11_TEXTURE2D_DESC left_desc{};
+        left->GetDesc(&left_desc);
+        D3D11_TEXTURE2D_DESC right_desc = left_desc;
+        if (!same_texture) {
+            right->GetDesc(&right_desc);
+        }
+
+        float bound_l[4] = {
+            layer.left_bounds[0], layer.left_bounds[1], layer.left_bounds[2], layer.left_bounds[3]
+        };
+        float bound_r[4] = {
+            layer.right_bounds[0], layer.right_bounds[1], layer.right_bounds[2], layer.right_bounds[3]
+        };
+        // Double-wide single pass fallback: both eyes packed side-by-side into one 2:1 texture
+        // when the app left both sub-image rects covering the full texture.
+        if (same_texture && left_desc.ArraySize <= 1
+            && left_desc.Width + 64 >= left_desc.Height * 2
+            && covers_full(bound_l) && covers_full(bound_r)) {
+            bound_l[0] = 0.f;
+            bound_l[2] = 0.5f;
+            bound_r[0] = 0.5f;
+            bound_r[2] = 1.f;
+        }
+        if (i == 0) {
+            static bool logged_eyes = false;
+            if (!logged_eyes) {
+                logged_eyes = true;
+                fprintf(
+                    stderr,
+                    "BALVR OpenXR: eye textures %ux%u array %u slices %u,%u (layers %u, quads %u)\n",
+                    left_desc.Width,
+                    left_desc.Height,
+                    left_desc.ArraySize,
+                    layer.left_slice,
+                    layer.right_slice,
+                    projection_count,
+                    quad_count
+                );
+                fflush(stderr);
+            }
+        }
+
+        const int slot_l = static_cast<int>(i * 2);
+        const int slot_r = static_cast<int>(i * 2 + 1);
+        auto left_array = copy_array(slot_l, left, left_desc);
+        auto right_array = same_texture ? left_array : copy_array(slot_r, right, right_desc);
+        textures[i][0] = flatten_slice(slot_l, left, left_desc, left_array, layer.left_slice);
+        textures[i][1] = flatten_slice(slot_r, right, right_desc, right_array, layer.right_slice);
+        if (!textures[i][0] || !textures[i][1]) {
+            g_d3d->GetContext()->Flush();
+            release_all(held);
+            encoder->SignalEncodeFinished();
+            return false;
+        }
+        bounds[i][0] = { bound_l[0], bound_l[1], bound_l[2], bound_l[3] };
+        bounds[i][1] = { bound_r[0], bound_r[1], bound_r[2], bound_r[3] };
+        poses[i].m[0][0] = 1.f;
+        poses[i].m[1][1] = 1.f;
+        poses[i].m[2][2] = 1.f;
     }
-    auto left_array = copy_array(0, left, left_desc);
-    auto right_array = same_texture ? left_array : copy_array(1, right, right_desc);
-    ID3D11Texture2D* textures[1][2] = {{
-        flatten_slice(0, left, left_desc, left_array, slice_l),
-        flatten_slice(1, right, right_desc, right_array, slice_r),
-    }};
-    if (!textures[0][0] || !textures[0][1]) {
-        g_d3d->GetContext()->Flush();
-        release_to_game();
-        encoder->SignalEncodeFinished();
-        return false;
+
+    FrameQuadOverlay quad_overlays[MAX_OPENXR_LAYERS] = {};
+    for (uint32_t i = 0; i < quad_count; ++i) {
+        const auto& q = quads[i];
+        ID3D11Texture2D* tex = quad_src[i];
+        D3D11_TEXTURE2D_DESC desc{};
+        tex->GetDesc(&desc);
+        const int slot = MAX_OPENXR_LAYERS * 2 + static_cast<int>(i);
+        auto local = copy_array(slot, tex, desc);
+        ID3D11Texture2D* flat = flatten_slice(slot, tex, desc, local, q.slice);
+        if (!flat) {
+            g_d3d->GetContext()->Flush();
+            release_all(held);
+            encoder->SignalEncodeFinished();
+            return false;
+        }
+        constexpr uint64_t BLEND_ALPHA = 0x2;
+        constexpr uint64_t UNPREMULTIPLIED_ALPHA = 0x4;
+        quad_overlays[i].texture = flat;
+        quad_overlays[i].bounds = { q.bounds[0], q.bounds[1], q.bounds[2], q.bounds[3] };
+        for (int c = 0; c < 3; ++c) {
+            quad_overlays[i].position[c] = q.position[c];
+        }
+        for (int c = 0; c < 4; ++c) {
+            quad_overlays[i].orientation[c] = q.orientation[c];
+        }
+        quad_overlays[i].size[0] = q.size[0];
+        quad_overlays[i].size[1] = q.size[1];
+        quad_overlays[i].eyeVisibility = q.eye_visibility;
+        quad_overlays[i].blendAlpha = (q.layer_flags & BLEND_ALPHA) != 0;
+        quad_overlays[i].premultipliedAlpha = (q.layer_flags & UNPREMULTIPLIED_ALPHA) == 0;
     }
-    vr::VRTextureBounds_t bounds[1][2] = {};
-    bounds[0][0] = { bound_l[0], bound_l[1], bound_l[2], bound_l[3] };
-    bounds[0][1] = { bound_r[0], bound_r[1], bound_r[2], bound_r[3] };
-    vr::HmdMatrix34_t poses[1] = {};
-    poses[0].m[0][0] = 1.f;
-    poses[0].m[1][1] = 1.f;
-    poses[0].m[2][2] = 1.f;
 
     bool ok = false;
     try {
         ok = encoder->CopyToStaging(
-            textures, bounds, poses, 1, false, presentation_time, target_timestamp_ns, "", ""
+            textures,
+            bounds,
+            poses,
+            static_cast<int>(projection_count),
+            false,
+            presentation_time,
+            target_timestamp_ns,
+            "",
+            "",
+            quad_count > 0 ? quad_overlays : nullptr,
+            static_cast<int>(quad_count),
+            eye_views
         );
     } catch (const std::exception& error) {
         fprintf(stderr, "BALVR OpenXR: submit threw: %s\n", error.what());
@@ -494,7 +627,7 @@ extern "C" bool balvr_openxr_encoder_submit(
     if (!ok) {
         g_d3d->GetContext()->Flush();
     }
-    release_to_game();
+    release_all(held);
     if (ok) {
         ReportComposed(target_timestamp_ns, 0);
         encoder->NewFrameReady();

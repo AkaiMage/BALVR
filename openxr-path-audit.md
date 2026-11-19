@@ -69,43 +69,26 @@ Audit of BALVR's native OpenXR path: game runtime DLL (`balvr_xr_runtime`), comp
 
 ## 3. OpenXR spec compliance & game compatibility
 
-- [ ] **Respect `pose_in_reference_space` / `pose_in_action_space` and fix `xrLocateSpace` / `xrLocateViews`**
-  - **Where:** `balvr/server_openxr/src/runtime.rs:1158-1387`, `balvr/server_openxr/src/runtime.rs:335-340`
-  - **Problems:**
-    - `pose_in_reference_space` and `pose_in_action_space` are discarded at creation time (breaks recentering, seated height offsets, and custom grip/aim offsets).
-    - `xrLocateSpace` returns `XR_SUCCESS` + identity on invalid handles instead of `XR_ERROR_HANDLE_INVALID`.
-    - `(STAGE/LOCAL, VIEW)` returns identity instead of `head.inverse()`.
-    - `(Action, Action)` and `(VIEW, Action)` ignore `base` instead of computing `base.inverse() * space`.
-    - `XrSpaceVelocity` chained on `location.next` is never filled (even though `server_core` has linear & angular velocities in `DeviceMotion`).
-    - `LOCAL` is aliased to `STAGE` (spawning seated games ~1.6 m off the origin).
-    - `LOCAL_FLOOR` is enumerated in `xrEnumerateReferenceSpaces` without listing `"XR_EXT_local_floor"` in `EXTENSIONS`.
-    - `tracking` history deque is capped at 4 entries (increase to 16–32).
+- [x] **Respect `pose_in_reference_space` / `pose_in_action_space` and fix `xrLocateSpace` / `xrLocateViews`**
+  - **Where:** `balvr/server_openxr/src/runtime.rs`, `balvr/common/src/openxr_session.rs`, `balvr/server_openvr/src/openxr_session.rs`, `balvr/server_openxr/src/protocol.rs`, `balvr/server_openxr/src/compositor.rs`
+  - **Fix:** Stored `pose_in_reference_space` and `pose_in_action_space` offsets on `SpaceRec`; unified `xrLocateSpace` and `xrLocateViews` through `space_in_stage` + `relative_pose_and_velocity` (fixing `(STAGE/LOCAL, VIEW)`, `(Action, Action)`, `(VIEW, Action)`, and returning `XR_ERROR_HANDLE_INVALID` on unknown handles); piped head & controller linear/angular velocities from `server_core` into `XrSpaceVelocity`; captured a yaw-only eye-level `LOCAL` origin on the first valid head pose; added `"XR_EXT_local_floor"` to `EXTENSIONS`; expanded tracking history to 32 entries.
 
-- [ ] **Fix `xrSyncActions`, `changed_since_last_sync`, multi-binding, and controller profiles**
-  - **Where:** `balvr/server_openxr/src/runtime.rs:822-938`, `balvr/server_openxr/src/runtime.rs:2000-2371`, `balvr/server_openvr/src/openxr_session.rs:139-156`
-  - **Problems:**
-    - `note_input()` mutates `last_input` inside `xrGetActionState*` rather than `xrSyncActions`, so reading an action twice in one frame drops `changed_since_last_sync` on the second read.
-    - `xrSyncActions` ignores `info.activeActionSets`, allowing inactive action sets (e.g. gameplay while in pause menu) to fire simultaneously.
-    - `binding()` returns only one binding per action (ignoring multi-bound actions when `subaction_path == NULL`), hardcodes `oculus/touch` preference, and reports `QUEST_CONTROLLER_PROFILE_PATH` even when only other profiles were suggested.
-    - Quest/Pico emit `trigger/value` and `squeeze/value` rather than `/click`, so games binding `/click` read permanent `0.0`.
-    - `SessionSnapshot` lacks `tracked`/`valid` flags for left/right hands, leaving disconnected controllers marked `TRACKED` at `(0, 0, 0)` on the floor; user `controller_offsets` are not applied; `xrStopHapticFeedback` is a no-op.
+- [x] **Fix `xrSyncActions`, `changed_since_last_sync`, multi-binding, and controller profiles**
+  - **Where:** `balvr/server_openxr/src/runtime.rs`, `balvr/server_openvr/src/openxr_session.rs`, `balvr/server_openxr/src/compositor.rs`
+  - **Fix:** Tracked action sets, actions, attached sets, and `info.activeActionSets` in `xrSyncActions`; evaluated all action states once during `xrSyncActions` (with boolean quantization) so `changed_since_last_sync` is idempotent across repeated `xrGetActionState*` reads; supported multi-bound actions across active bindings and dynamic profile priority selection (`active_hand_profile`) in `xrGetCurrentInteractionProfile`; mapped `/click` ↔ `/value` and `select/click` → `trigger/value` aliases; propagated `Option<DeviceMotion>` validity flags and applied user `controller_offsets`; implemented `xrStopHapticFeedback`.
 
-- [ ] **Fix D3D11 swapchain creation, MSAA 2D, and validation edge cases**
-  - **Where:** `balvr/server_openxr/src/d3d11.rs:109-186`, `balvr/server_openxr/src/runtime.rs:407-418, 698-737, 1397-1518, 2305-2324`, `balvr/server_openxr/cpp/encode_host.cpp:57-97, 326-338`
-  - **Problems:**
-    - `d3d11.rs` ignores `usage_flags` (`UNORDERED_ACCESS`, `SAMPLED` on depth), does not create `_TYPELESS` textures for typed formats, and ignores `XR_SWAPCHAIN_CREATE_STATIC_IMAGE_BIT` (`decode_handles` hardcodes 3 images).
-    - 2D MSAA swapchains (`ArraySize == 1, SampleDesc.Count > 1`) skip `ResolveSubresource` in `flatten_slice` and fail `CreateShaderResourceView` in `FrameRender::GetInputView`.
-    - `xrCreateSession` does not verify the app's `ID3D11Device` adapter LUID matches the compositor LUID (silent failure on dual-GPU laptops).
-    - `xrCreateInstance` does not guard null `name_ptr` or null `enabled_extension_names` when `enabled_extension_count > 0`; `xrGetInputSourceLocalizedName` skips `ERROR_SIZE_INSUFFICIENT`.
-    - `encode_host.cpp:326-338` heuristics can override explicit `image_array_index` / `image_rect` on mono or wide-aspect submissions.
+- [x] **Fix D3D11 swapchain creation, MSAA 2D, and validation edge cases**
+  - **Where:** `balvr/server_openxr/src/d3d11.rs`, `balvr/server_openxr/src/runtime.rs`, `balvr/server_openxr/src/protocol.rs`, `balvr/server_openxr/cpp/encode_host.cpp`, `balvr/server_openvr/cpp/platform/win32/FrameRender.cpp`
+  - **Fix:** Honored full `SwapchainUsageFlags` (`COLOR_ATTACHMENT`, `DEPTH_STENCIL_ATTACHMENT`, `SAMPLED`, `UNORDERED_ACCESS`, `MUTABLE_FORMAT`), `_TYPELESS` underlying formats (with SRV mapping in `FrameRender::GetInputView`), and `XR_SWAPCHAIN_CREATE_STATIC_IMAGE_BIT` (1-image swapchains + single-acquire enforcement); supported 2D MSAA color swapchains via local MSAA render texture + `ResolveSubresource` into a 1x shared texture in `SharedImage::release` (plus concrete-format MSAA resolve in `encode_host.cpp`); verified `ID3D11Device` adapter LUID in `xrCreateSession`; guarded null extension/name pointers in `xrCreateInstance` and `ERROR_SIZE_INSUFFICIENT` in `xrGetInputSourceLocalizedName`; removed the `slice_l == slice_r` override heuristic and tightened the double-wide check in `encode_host.cpp`.
 
-- [ ] **Support quad & multi-layer composition in `xrEndFrame`**
-  - **Where:** `balvr/server_openxr/src/runtime.rs:1831-1859`, `balvr/server_openxr/cpp/encode_host.cpp`
-  - **Problem:** `xrEndFrame` silently drops all `XR_TYPE_COMPOSITION_LAYER_QUAD` layers (HUDs, menus, loading screens, subtitles) and all but the last projection layer, even though `FrameRender::RenderFrame` already supports multi-layer alpha compositing.
+- [x] **Support quad & multi-layer composition in `xrEndFrame`**
+  - **Where:** `balvr/server_openxr/src/runtime.rs`, `balvr/server_openxr/src/protocol.rs`, `balvr/server_openxr/src/compositor.rs`, `balvr/server_openxr/src/compositor_encoder.rs`, `balvr/server_openxr/cpp/encode_host.cpp`, `balvr/server_openvr/cpp/platform/win32/FrameRender.h`, `balvr/server_openvr/cpp/platform/win32/FrameRender.cpp`, `balvr/server_openvr/cpp/platform/win32/CEncoder.h`, `balvr/server_openvr/cpp/platform/win32/CEncoder.cpp`
+  - **Fix:** Collected up to 16 `COMPOSITION_LAYER_PROJECTION` layers and 16 `COMPOSITION_LAYER_QUAD` layers (transformed into head space) in `xrEndFrame`, sent them over protocol v5 to `balvr_openxr_encoder_submit_layers` with deduplicated keyed-mutex locking and per-layer scratch textures, and rendered stereo perspective-projected quad overlays with premultiplied/unpremultiplied alpha blending in `FrameRender::RenderFrame`.
 
 - [ ] **Add high-value missing OpenXR extensions**
-  - **Where:** `balvr/server_openxr/src/runtime.rs:335-340`
-  - **Candidates:** `XR_EXT_local_floor` (already implemented, just unlisted), `XR_KHR_D3D12_enable` (required by default UE5 / modern DX12 games), `XR_FB_display_refresh_rate`, `XR_EXT_hand_tracking` (26-joint OpenXR skeleton is already in `server_core`), `XR_KHR_visibility_mask`, and `XR_BD_controller_interaction` (Pico 4 profile).
+  - **Where:** `balvr/server_openxr/src/runtime.rs`, `balvr/server_openxr/src/xr_api.rs`
+  - **Implemented:** `XR_EXT_local_floor`, `XR_BD_controller_interaction` (Pico 4 profile), `XR_KHR_visibility_mask`, `XR_FB_display_refresh_rate` (wired to `balvr_server_core::set_preferred_fps`), and `XR_EXT_hand_tracking` (26-joint OpenXR skeleton piped from `server_core`).
+  - **Remaining:** `XR_KHR_D3D12_enable` (D3D12 swapchain & shared fence interop for UE5 / DX12 games).
 
 ## 4. Live settings, security & operational polish
 

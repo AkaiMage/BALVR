@@ -12,26 +12,49 @@ use windows::{
         Graphics::{
             Direct3D11::{
                 D3D11_BIND_DEPTH_STENCIL, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
-                D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, D3D11_RESOURCE_MISC_SHARED_NTHANDLE,
-                D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11Texture2D,
+                D3D11_BIND_UNORDERED_ACCESS, D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX,
+                D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+                ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
             },
             Dxgi::{
-                Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC},
-                DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE, IDXGIKeyedMutex,
-                IDXGIResource1,
+                Common::{
+                    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM,
+                    DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_D16_UNORM,
+                    DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT,
+                    DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R8G8B8A8_TYPELESS,
+                    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+                    DXGI_FORMAT_R10G10B10A2_TYPELESS, DXGI_FORMAT_R10G10B10A2_UNORM,
+                    DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                    DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R24G8_TYPELESS,
+                    DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_SAMPLE_DESC,
+                },
+                DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE, IDXGIDevice,
+                IDXGIKeyedMutex, IDXGIResource1,
             },
         },
     },
     core::Interface,
 };
 
+use crate::xr_api as xr;
+
+struct ResolveTarget {
+    context: ID3D11DeviceContext,
+    texture: ID3D11Texture2D,
+    format: DXGI_FORMAT,
+    array_size: u32,
+}
+
 pub struct SharedImage {
     texture: ID3D11Texture2D,
+    resolve: Option<ResolveTarget>,
     keyed: Option<IDXGIKeyedMutex>,
     shared: Option<OwnedHandle>,
     pub width: u32,
     pub height: u32,
 }
+
+unsafe impl Send for SharedImage {}
 
 impl SharedImage {
     pub fn texture_ptr(&self) -> *mut c_void {
@@ -53,6 +76,19 @@ impl SharedImage {
     }
 
     pub fn release(&self) -> windows::core::Result<()> {
+        if let Some(resolve) = &self.resolve {
+            for slice in 0..resolve.array_size {
+                unsafe {
+                    resolve.context.ResolveSubresource(
+                        &resolve.texture,
+                        slice,
+                        &self.texture,
+                        slice,
+                        resolve.format,
+                    );
+                }
+            }
+        }
         match &self.keyed {
             Some(keyed) => unsafe { keyed.ReleaseSync(0) },
             None => Ok(()),
@@ -81,6 +117,31 @@ impl ImageWait {
     }
 }
 
+fn typeless_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+    match format {
+        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => {
+            Some(DXGI_FORMAT_R8G8B8A8_TYPELESS)
+        }
+        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => {
+            Some(DXGI_FORMAT_B8G8R8A8_TYPELESS)
+        }
+        DXGI_FORMAT_R16G16B16A16_FLOAT => Some(DXGI_FORMAT_R16G16B16A16_TYPELESS),
+        DXGI_FORMAT_R10G10B10A2_UNORM => Some(DXGI_FORMAT_R10G10B10A2_TYPELESS),
+        DXGI_FORMAT_D32_FLOAT => Some(DXGI_FORMAT_R32_TYPELESS),
+        DXGI_FORMAT_D24_UNORM_S8_UINT => Some(DXGI_FORMAT_R24G8_TYPELESS),
+        DXGI_FORMAT_D32_FLOAT_S8X24_UINT => Some(DXGI_FORMAT_R32G8X24_TYPELESS),
+        DXGI_FORMAT_D16_UNORM => Some(DXGI_FORMAT_R16_TYPELESS),
+        _ => None,
+    }
+}
+
+fn is_srgb_format(format: DXGI_FORMAT) -> bool {
+    matches!(
+        format,
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+    )
+}
+
 pub struct GpuDevice {
     device: ID3D11Device,
 }
@@ -106,6 +167,16 @@ impl GpuDevice {
         }
     }
 
+    pub fn adapter_luid(&self) -> Option<u64> {
+        let dxgi: IDXGIDevice = self.device.cast().ok()?;
+        let adapter = unsafe { dxgi.GetAdapter() }.ok()?;
+        let desc = unsafe { adapter.GetDesc() }.ok()?;
+        let low = desc.AdapterLuid.LowPart as u64;
+        let high = (desc.AdapterLuid.HighPart as u32 as u64) << 32;
+        Some(low | high)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn create_images(
         &self,
         width: u32,
@@ -114,22 +185,61 @@ impl GpuDevice {
         sample_count: u32,
         array_size: u32,
         mip_count: u32,
-        depth: bool,
+        usage: xr::SwapchainUsageFlags,
+        static_image: bool,
     ) -> Result<Vec<SharedImage>, String> {
         let sample_count = sample_count.max(1);
         let array_size = array_size.max(1);
-        let mip_count = mip_count.max(1);
-        let bind = if depth {
-            D3D11_BIND_DEPTH_STENCIL.0 as u32
+        let mip_count = if sample_count > 1 {
+            1
         } else {
-            D3D11_BIND_SHADER_RESOURCE.0 as u32 | D3D11_BIND_RENDER_TARGET.0 as u32
+            mip_count.max(1)
         };
+        let depth = usage.contains(xr::SwapchainUsageFlags::DEPTH_STENCIL_ATTACHMENT)
+            && !usage.contains(xr::SwapchainUsageFlags::COLOR_ATTACHMENT);
+        let msaa_color = !depth && sample_count > 1;
+
+        let mut bind = 0u32;
+        if depth {
+            bind |= D3D11_BIND_DEPTH_STENCIL.0 as u32;
+            if usage.contains(xr::SwapchainUsageFlags::SAMPLED) {
+                bind |= D3D11_BIND_SHADER_RESOURCE.0 as u32;
+            }
+        } else {
+            // The compositor always samples color swapchains as SRVs; keep RTV unless the app
+            // exclusively requested non-RT usage such as pure UAV/sampled.
+            bind |= D3D11_BIND_SHADER_RESOURCE.0 as u32;
+            if usage.contains(xr::SwapchainUsageFlags::COLOR_ATTACHMENT) || usage.0 == 0 {
+                bind |= D3D11_BIND_RENDER_TARGET.0 as u32;
+            }
+            if usage.contains(xr::SwapchainUsageFlags::UNORDERED_ACCESS) && sample_count == 1 {
+                bind |= D3D11_BIND_UNORDERED_ACCESS.0 as u32;
+            }
+        }
+
+        let requested = DXGI_FORMAT(format as i32);
+        // Use a typeless underlying texture when the app requests mutable views, UAVs on sRGB
+        // formats (forbidden by D3D11 on typed sRGB), or sampled depth swapchains.
+        let need_typeless = usage.contains(xr::SwapchainUsageFlags::MUTABLE_FORMAT)
+            || (depth && usage.contains(xr::SwapchainUsageFlags::SAMPLED))
+            || (!depth
+                && usage.contains(xr::SwapchainUsageFlags::UNORDERED_ACCESS)
+                && is_srgb_format(requested));
+        let texture_format = if need_typeless {
+            typeless_format(requested).unwrap_or(requested)
+        } else {
+            requested
+        };
+
+        // D3D11 forbids SHARED_NTHANDLE / SHARED_KEYEDMUTEX on MSAA textures. For MSAA color
+        // swapchains we hand the app a local MSAA texture and resolve into a 1x shared texture
+        // in `release()`.
         let desc = D3D11_TEXTURE2D_DESC {
             Width: width.max(1),
             Height: height.max(1),
             MipLevels: mip_count,
             ArraySize: array_size,
-            Format: DXGI_FORMAT(format as i32),
+            Format: texture_format,
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: sample_count,
                 Quality: 0,
@@ -137,7 +247,7 @@ impl GpuDevice {
             Usage: D3D11_USAGE_DEFAULT,
             BindFlags: bind,
             CPUAccessFlags: 0,
-            MiscFlags: if depth {
+            MiscFlags: if depth || msaa_color {
                 0
             } else {
                 D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0 as u32
@@ -145,20 +255,64 @@ impl GpuDevice {
             },
         };
 
-        (0..3).map(|_| self.create_one(&desc, !depth)).collect()
+        let resolve_desc = msaa_color.then_some(D3D11_TEXTURE2D_DESC {
+            Width: width.max(1),
+            Height: height.max(1),
+            MipLevels: 1,
+            ArraySize: array_size,
+            Format: requested,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32 | D3D11_BIND_RENDER_TARGET.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0 as u32
+                | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0 as u32,
+        });
+
+        let image_count = if static_image { 1 } else { 3 };
+        (0..image_count)
+            .map(|_| self.create_one(&desc, resolve_desc.as_ref(), requested, !depth))
+            .collect()
     }
 
-    fn create_one(&self, desc: &D3D11_TEXTURE2D_DESC, share: bool) -> Result<SharedImage, String> {
+    fn create_one(
+        &self,
+        desc: &D3D11_TEXTURE2D_DESC,
+        resolve_desc: Option<&D3D11_TEXTURE2D_DESC>,
+        resolve_format: DXGI_FORMAT,
+        share: bool,
+    ) -> Result<SharedImage, String> {
         let mut texture = None;
         unsafe { self.device.CreateTexture2D(desc, None, Some(&mut texture)) }
             .map_err(|error| format!("CreateTexture2D failed: {error}"))?;
         let texture = texture.ok_or("CreateTexture2D returned null")?;
 
+        let resolve = if let Some(rdesc) = resolve_desc {
+            let mut rtex = None;
+            unsafe { self.device.CreateTexture2D(rdesc, None, Some(&mut rtex)) }
+                .map_err(|error| format!("CreateTexture2D (MSAA resolve) failed: {error}"))?;
+            let rtex = rtex.ok_or("CreateTexture2D (MSAA resolve) returned null")?;
+            let context = unsafe { self.device.GetImmediateContext() }
+                .map_err(|error| format!("GetImmediateContext failed: {error}"))?;
+            Some(ResolveTarget {
+                context,
+                texture: rtex,
+                format: resolve_format,
+                array_size: rdesc.ArraySize,
+            })
+        } else {
+            None
+        };
+
+        let shared_texture = resolve.as_ref().map_or(&texture, |r| &r.texture);
         let (shared, keyed) = if share {
-            let resource: IDXGIResource1 = texture
+            let resource: IDXGIResource1 = shared_texture
                 .cast()
                 .map_err(|error| format!("IDXGIResource1: {error}"))?;
-            let keyed: IDXGIKeyedMutex = texture
+            let keyed: IDXGIKeyedMutex = shared_texture
                 .cast()
                 .map_err(|error| format!("IDXGIKeyedMutex: {error}"))?;
             let handle = unsafe {
@@ -178,6 +332,7 @@ impl GpuDevice {
         };
         Ok(SharedImage {
             texture,
+            resolve,
             keyed,
             shared,
             width: desc.Width,

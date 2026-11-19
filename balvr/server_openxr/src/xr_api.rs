@@ -39,8 +39,10 @@ impl Result {
     pub const ERROR_CALL_ORDER_INVALID: Self = Self(-37);
     pub const ERROR_GRAPHICS_DEVICE_INVALID: Self = Self(-38);
     pub const ERROR_VIEW_CONFIGURATION_TYPE_UNSUPPORTED: Self = Self(-41);
+    pub const ERROR_ACTIONSET_NOT_ATTACHED: Self = Self(-46);
     pub const ERROR_ACTIONSETS_ALREADY_ATTACHED: Self = Self(-47);
     pub const ERROR_RUNTIME_UNAVAILABLE: Self = Self(-51);
+    pub const ERROR_DISPLAY_REFRESH_RATE_UNSUPPORTED_FB: Self = Self(-1000101000);
 
     pub fn into_raw(self) -> i32 {
         self.0
@@ -72,6 +74,7 @@ handle!(Action);
 handle!(ActionSet);
 handle!(Path);
 handle!(SystemId);
+handle!(HandTrackerEXT);
 
 #[repr(transparent)]
 #[derive(Clone, Copy)]
@@ -142,9 +145,11 @@ impl StructureType {
     pub const INSTANCE_PROPERTIES: Self = Self(32);
     pub const FRAME_WAIT_INFO: Self = Self(33);
     pub const COMPOSITION_LAYER_PROJECTION: Self = Self(35);
+    pub const COMPOSITION_LAYER_QUAD: Self = Self(36);
     pub const REFERENCE_SPACE_CREATE_INFO: Self = Self(37);
     pub const VIEW_CONFIGURATION_VIEW: Self = Self(41);
     pub const SPACE_LOCATION: Self = Self(42);
+    pub const SPACE_VELOCITY: Self = Self(43);
     pub const FRAME_STATE: Self = Self(44);
     pub const VIEW_CONFIGURATION_PROPERTIES: Self = Self(45);
     pub const FRAME_BEGIN_INFO: Self = Self(46);
@@ -158,6 +163,11 @@ impl StructureType {
     pub const EVENT_DATA_INTERACTION_PROFILE_CHANGED: Self = Self(52);
     pub const SYSTEM_EYE_GAZE_INTERACTION_PROPERTIES_EXT: Self = Self(1000030000);
     pub const EYE_GAZE_SAMPLE_TIME_EXT: Self = Self(1000030001);
+    pub const VISIBILITY_MASK_KHR: Self = Self(1000031000);
+    pub const SYSTEM_HAND_TRACKING_PROPERTIES_EXT: Self = Self(1000051000);
+    pub const HAND_TRACKER_CREATE_INFO_EXT: Self = Self(1000051001);
+    pub const HAND_JOINTS_LOCATE_INFO_EXT: Self = Self(1000051002);
+    pub const HAND_JOINT_LOCATIONS_EXT: Self = Self(1000051003);
 }
 
 #[repr(transparent)]
@@ -238,6 +248,13 @@ flags! {
     ORIENTATION_TRACKED = 0x4,
     POSITION_TRACKED = 0x8,
 }
+flags! {
+    SpaceVelocityFlags,
+    LINEAR_VALID = 0x1,
+    ANGULAR_VALID = 0x2,
+}
+
+pub const SWAPCHAIN_CREATE_STATIC_IMAGE_BIT: u64 = 0x2;
 
 #[repr(transparent)]
 #[derive(Clone, Copy)]
@@ -245,10 +262,24 @@ pub struct SwapchainUsageFlags(pub u64);
 impl SwapchainUsageFlags {
     pub const COLOR_ATTACHMENT: Self = Self(0x1);
     pub const DEPTH_STENCIL_ATTACHMENT: Self = Self(0x2);
+    pub const UNORDERED_ACCESS: Self = Self(0x4);
+    pub const TRANSFER_SRC: Self = Self(0x8);
+    pub const TRANSFER_DST: Self = Self(0x10);
+    pub const SAMPLED: Self = Self(0x20);
+    pub const MUTABLE_FORMAT: Self = Self(0x40);
     pub fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
     }
 }
+impl std::ops::BitOr for SwapchainUsageFlags {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+pub const COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT: u64 = 0x2;
+pub const COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT: u64 = 0x4;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -577,6 +608,14 @@ pub struct SpaceLocation {
     pub location_flags: SpaceLocationFlags,
     pub pose: Posef,
 }
+#[repr(C)]
+pub struct SpaceVelocity {
+    pub ty: StructureType,
+    pub next: *mut c_void,
+    pub velocity_flags: SpaceVelocityFlags,
+    pub linear_velocity: Vector3f,
+    pub angular_velocity: Vector3f,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -609,6 +648,17 @@ pub struct CompositionLayerProjection {
     pub space: Space,
     pub view_count: u32,
     pub views: *const CompositionLayerProjectionView,
+}
+#[repr(C)]
+pub struct CompositionLayerQuad {
+    pub ty: StructureType,
+    pub next: *const c_void,
+    pub layer_flags: u64,
+    pub space: Space,
+    pub eye_visibility: i32,
+    pub sub_image: SwapchainSubImage,
+    pub pose: Posef,
+    pub size: Extent2Df,
 }
 
 #[repr(C)]
@@ -646,9 +696,60 @@ pub struct EyeGazeSampleTimeEXT {
 }
 
 #[repr(C)]
+pub struct VisibilityMaskKHR {
+    pub ty: StructureType,
+    pub next: *mut c_void,
+    pub vertex_capacity_input: u32,
+    pub vertex_count_output: u32,
+    pub vertices: *mut Vector2f,
+    pub index_capacity_input: u32,
+    pub index_count_output: u32,
+    pub indices: *mut u32,
+}
+
+#[repr(C)]
+pub struct SystemHandTrackingPropertiesEXT {
+    pub ty: StructureType,
+    pub next: *mut c_void,
+    pub supports_hand_tracking: Bool32,
+}
+#[repr(C)]
+pub struct HandTrackerCreateInfoEXT {
+    pub ty: StructureType,
+    pub next: *const c_void,
+    pub hand: i32,
+    pub hand_joint_set: i32,
+}
+#[repr(C)]
+pub struct HandJointsLocateInfoEXT {
+    pub ty: StructureType,
+    pub next: *const c_void,
+    pub base_space: Space,
+    pub time: Time,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HandJointLocationEXT {
+    pub location_flags: SpaceLocationFlags,
+    pub pose: Posef,
+    pub radius: f32,
+}
+#[repr(C)]
+pub struct HandJointLocationsEXT {
+    pub ty: StructureType,
+    pub next: *mut c_void,
+    pub is_active: Bool32,
+    pub joint_count: u32,
+    pub joint_locations: *mut HandJointLocationEXT,
+}
+
+#[repr(C)]
 pub struct ActionSetCreateInfo {
     pub ty: StructureType,
     pub next: *const c_void,
+    pub action_set_name: [i8; 64],
+    pub localized_action_set_name: [i8; 128],
+    pub priority: u32,
 }
 #[repr(C)]
 pub struct ActionCreateInfo {
@@ -677,6 +778,8 @@ pub struct InteractionProfileSuggestedBinding {
 pub struct SessionActionSetsAttachInfo {
     pub ty: StructureType,
     pub next: *const c_void,
+    pub count_action_sets: u32,
+    pub action_sets: *const ActionSet,
 }
 #[repr(C)]
 pub struct InteractionProfileState {
@@ -685,9 +788,17 @@ pub struct InteractionProfileState {
     pub interaction_profile: Path,
 }
 #[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ActiveActionSet {
+    pub action_set: ActionSet,
+    pub subaction_path: Path,
+}
+#[repr(C)]
 pub struct ActionsSyncInfo {
     pub ty: StructureType,
     pub next: *const c_void,
+    pub count_active_action_sets: u32,
+    pub active_action_sets: *const ActiveActionSet,
 }
 #[repr(C)]
 pub struct ActionStateGetInfo {
@@ -739,6 +850,8 @@ pub struct BoundSourcesForActionEnumerateInfo {
 pub struct InputSourceLocalizedNameGetInfo {
     pub ty: StructureType,
     pub next: *const c_void,
+    pub source_path: Path,
+    pub which_components: u64,
 }
 #[repr(C)]
 pub struct HapticActionInfo {

@@ -4,7 +4,7 @@
 //! submits encoded frames into that session and leaves it when the game does. SteamVR keeps
 //! acquiring compositor textures either way, so its frame loop is never paused.
 
-use crate::{BalvrFoveatedEncodingParams, Fov, Pose, ViewParams};
+use crate::{BalvrFoveatedEncodingParams, DeviceMotion, Fov, Pose, ViewParams};
 use std::io::{self, Read, Write};
 
 pub const PIPE_NAME: &str = r"\\.\pipe\balvr-openxr-session";
@@ -16,6 +16,7 @@ pub const SESSION: u32 = 4;
 pub const CONFIG_NALS: u32 = 5;
 pub const ENCODER_PARAMS: u32 = 6;
 pub const INSET: u32 = 7;
+pub const REFRESH_RATE: u32 = 8;
 
 pub const MAX_PAYLOAD: usize = 8 * 1024 * 1024;
 const HEADER_LEN: usize = 8;
@@ -24,14 +25,19 @@ const HEADER_LEN: usize = 8;
 pub struct SessionSnapshot {
     pub stamp_ns: u64,
     pub head: Pose,
+    pub head_linear_velocity: [f32; 3],
+    pub head_angular_velocity: [f32; 3],
     pub views: [ViewParams; 2],
-    pub left_hand: Pose,
-    pub right_hand: Pose,
+    pub left_hand: Option<DeviceMotion>,
+    pub right_hand: Option<DeviceMotion>,
+    pub left_hand_skeleton: Option<[Pose; 26]>,
+    pub right_hand_skeleton: Option<[Pose; 26]>,
     pub buttons: Vec<(u64, f32)>,
     pub photon_ns: u64,
     pub eye_w: u32,
     pub eye_h: u32,
     pub refresh_hz: f32,
+    pub offered_refresh_rates: Vec<f32>,
     pub codec: i32,
     pub bitrate_bps: u64,
     pub framerate: f32,
@@ -171,15 +177,19 @@ pub fn write_packet(writer: &mut impl Write, tag: u32, payload: &[u8]) -> io::Re
 }
 
 pub fn encode_snapshot(snapshot: &SessionSnapshot) -> Vec<u8> {
-    let mut out = Vec::with_capacity(256 + snapshot.buttons.len() * 12);
+    let mut out = Vec::with_capacity(512 + snapshot.buttons.len() * 12);
     push_u64(&mut out, snapshot.stamp_ns);
     push_pose(&mut out, snapshot.head);
+    push_vec3(&mut out, snapshot.head_linear_velocity);
+    push_vec3(&mut out, snapshot.head_angular_velocity);
     for view in &snapshot.views {
         push_pose(&mut out, view.pose);
         push_fov(&mut out, view.fov);
     }
-    push_pose(&mut out, snapshot.left_hand);
-    push_pose(&mut out, snapshot.right_hand);
+    push_opt_motion(&mut out, snapshot.left_hand);
+    push_opt_motion(&mut out, snapshot.right_hand);
+    push_opt_skeleton(&mut out, snapshot.left_hand_skeleton.as_ref());
+    push_opt_skeleton(&mut out, snapshot.right_hand_skeleton.as_ref());
     push_u32(&mut out, snapshot.buttons.len() as u32);
     for (id, value) in &snapshot.buttons {
         push_u64(&mut out, *id);
@@ -189,6 +199,10 @@ pub fn encode_snapshot(snapshot: &SessionSnapshot) -> Vec<u8> {
     push_u32(&mut out, snapshot.eye_w);
     push_u32(&mut out, snapshot.eye_h);
     push_f32(&mut out, snapshot.refresh_hz);
+    push_u32(&mut out, snapshot.offered_refresh_rates.len() as u32);
+    for rate in &snapshot.offered_refresh_rates {
+        push_f32(&mut out, *rate);
+    }
     push_i32(&mut out, snapshot.codec);
     push_u64(&mut out, snapshot.bitrate_bps);
     push_f32(&mut out, snapshot.framerate);
@@ -229,13 +243,17 @@ pub fn decode_snapshot(bytes: &[u8]) -> io::Result<SessionSnapshot> {
     let mut cursor = bytes;
     let stamp_ns = take_u64(&mut cursor)?;
     let head = take_pose(&mut cursor)?;
+    let head_linear_velocity = take_vec3(&mut cursor)?;
+    let head_angular_velocity = take_vec3(&mut cursor)?;
     let mut views = [ViewParams::DUMMY; 2];
     for view in &mut views {
         view.pose = take_pose(&mut cursor)?;
         view.fov = take_fov(&mut cursor)?;
     }
-    let left_hand = take_pose(&mut cursor)?;
-    let right_hand = take_pose(&mut cursor)?;
+    let left_hand = take_opt_motion(&mut cursor)?;
+    let right_hand = take_opt_motion(&mut cursor)?;
+    let left_hand_skeleton = take_opt_skeleton(&mut cursor)?;
+    let right_hand_skeleton = take_opt_skeleton(&mut cursor)?;
     let button_count = take_u32(&mut cursor)? as usize;
     const MAX_SNAPSHOT_BUTTONS: usize = 512;
     if button_count > MAX_SNAPSHOT_BUTTONS || button_count > cursor.len() / 12 {
@@ -245,17 +263,34 @@ pub fn decode_snapshot(bytes: &[u8]) -> io::Result<SessionSnapshot> {
     for _ in 0..button_count {
         buttons.push((take_u64(&mut cursor)?, take_f32(&mut cursor)?));
     }
+    let photon_ns = take_u64(&mut cursor)?;
+    let eye_w = take_u32(&mut cursor)?;
+    let eye_h = take_u32(&mut cursor)?;
+    let refresh_hz = take_f32(&mut cursor)?;
+    let rate_count = take_u32(&mut cursor)? as usize;
+    if rate_count > 64 || rate_count > cursor.len() / 4 {
+        return Err(io::Error::other("too many refresh rates"));
+    }
+    let mut offered_refresh_rates = Vec::with_capacity(rate_count);
+    for _ in 0..rate_count {
+        offered_refresh_rates.push(take_f32(&mut cursor)?);
+    }
     Ok(SessionSnapshot {
         stamp_ns,
         head,
+        head_linear_velocity,
+        head_angular_velocity,
         views,
         left_hand,
         right_hand,
+        left_hand_skeleton,
+        right_hand_skeleton,
         buttons,
-        photon_ns: take_u64(&mut cursor)?,
-        eye_w: take_u32(&mut cursor)?,
-        eye_h: take_u32(&mut cursor)?,
-        refresh_hz: take_f32(&mut cursor)?,
+        photon_ns,
+        eye_w,
+        eye_h,
+        refresh_hz,
+        offered_refresh_rates,
         codec: take_i32(&mut cursor)?,
         bitrate_bps: take_u64(&mut cursor)?,
         framerate: take_f32(&mut cursor)?,
@@ -464,6 +499,33 @@ fn push_pose(out: &mut Vec<u8>, pose: Pose) {
         push_f32(out, value);
     }
 }
+fn push_vec3(out: &mut Vec<u8>, v: [f32; 3]) {
+    for value in v {
+        push_f32(out, value);
+    }
+}
+fn push_opt_motion(out: &mut Vec<u8>, motion: Option<DeviceMotion>) {
+    match motion {
+        Some(motion) => {
+            out.push(1);
+            push_pose(out, motion.pose);
+            push_vec3(out, motion.linear_velocity.to_array());
+            push_vec3(out, motion.angular_velocity.to_array());
+        }
+        None => out.push(0),
+    }
+}
+fn push_opt_skeleton(out: &mut Vec<u8>, skeleton: Option<&[Pose; 26]>) {
+    match skeleton {
+        Some(joints) => {
+            out.push(1);
+            for pose in joints {
+                push_pose(out, *pose);
+            }
+        }
+        None => out.push(0),
+    }
+}
 
 fn pose_values(pose: Pose) -> [f32; 7] {
     [
@@ -528,6 +590,29 @@ fn take_pose(bytes: &mut &[u8]) -> io::Result<Pose> {
             take_f32(bytes)?,
         ),
     })
+}
+fn take_vec3(bytes: &mut &[u8]) -> io::Result<[f32; 3]> {
+    Ok([take_f32(bytes)?, take_f32(bytes)?, take_f32(bytes)?])
+}
+fn take_opt_motion(bytes: &mut &[u8]) -> io::Result<Option<DeviceMotion>> {
+    if take_u8(bytes)? == 0 {
+        return Ok(None);
+    }
+    Ok(Some(DeviceMotion {
+        pose: take_pose(bytes)?,
+        linear_velocity: crate::glam::Vec3::from_array(take_vec3(bytes)?),
+        angular_velocity: crate::glam::Vec3::from_array(take_vec3(bytes)?),
+    }))
+}
+fn take_opt_skeleton(bytes: &mut &[u8]) -> io::Result<Option<[Pose; 26]>> {
+    if take_u8(bytes)? == 0 {
+        return Ok(None);
+    }
+    let mut joints = [Pose::IDENTITY; 26];
+    for joint in &mut joints {
+        *joint = take_pose(bytes)?;
+    }
+    Ok(Some(joints))
 }
 fn take_fov(bytes: &mut &[u8]) -> io::Result<Fov> {
     Ok(Fov {
@@ -625,14 +710,19 @@ mod tests {
         let mut snapshot = SessionSnapshot {
             stamp_ns: 42,
             head: Pose::IDENTITY,
+            head_linear_velocity: [0.1, 0.2, 0.3],
+            head_angular_velocity: [0.4, 0.5, 0.6],
             views: [ViewParams::DUMMY; 2],
-            left_hand: Pose::IDENTITY,
-            right_hand: Pose::IDENTITY,
+            left_hand: Some(DeviceMotion::IDENTITY),
+            right_hand: None,
+            left_hand_skeleton: Some([Pose::IDENTITY; 26]),
+            right_hand_skeleton: None,
             buttons: vec![(7, 0.5)],
             photon_ns: 1,
             eye_w: 2,
             eye_h: 3,
             refresh_hz: 90.0,
+            offered_refresh_rates: vec![72.0, 90.0],
             codec: 1,
             bitrate_bps: 4,
             framerate: 90.0,
