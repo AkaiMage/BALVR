@@ -883,5 +883,22 @@ mod tests {
         let desktop_wifi = session.to_desktop_settings().for_link(StreamLink::Wifi);
         assert_eq!(desktop_usb.picture.preferred_fps, 60.0);
         assert_eq!(desktop_wifi.picture.preferred_fps, 90.0);
+
+        let default_usb = SessionConfig::default()
+            .to_settings()
+            .for_link(StreamLink::Usb);
+        let default_wifi = SessionConfig::default()
+            .to_settings()
+            .for_link(StreamLink::Wifi);
+        let settings_schema::Switch::Enabled(usb_audio) = default_usb.audio.game_audio else {
+            panic!("expected USB game audio enabled by default");
+        };
+        let settings_schema::Switch::Enabled(wifi_audio) = default_wifi.audio.game_audio else {
+            panic!("expected Wi-Fi game audio enabled by default");
+        };
+        assert_eq!(usb_audio.buffering.average_buffering_ms, 20);
+        assert_eq!(usb_audio.buffering.batch_ms, 5);
+        assert_eq!(wifi_audio.buffering.average_buffering_ms, 50);
+        assert_eq!(wifi_audio.buffering.batch_ms, 10);
     }
 }

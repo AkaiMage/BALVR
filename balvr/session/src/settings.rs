@@ -1624,13 +1624,25 @@ pub enum CustomAudioDeviceConfig {
 #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
 #[schema(collapsible)]
 pub struct AudioBufferingConfig {
-    #[schema(strings(display_name = "Average buffering"))]
+    #[schema(strings(
+        display_name = "Average buffering",
+        help = "Target audio jitter buffer. Lower values (15-20 ms) cut audio lag for rhythm games over USB; higher values (40-60 ms) prevent crackles over Wi-Fi."
+    ))]
     #[schema(gui(slider(min = 0, max = 200)), suffix = "ms")]
     pub average_buffering_ms: u64,
 
-    #[schema(strings(display_name = "Batch size"))]
+    #[schema(strings(
+        display_name = "Batch size",
+        help = "Playback callback chunk and cross-fade duration. 4-5 ms works well over USB; 10 ms is safer over Wi-Fi."
+    ))]
     #[schema(gui(slider(min = 1, max = 20)), suffix = "ms")]
     pub batch_ms: u64,
+}
+
+#[derive(SettingsSchema, Serialize, Deserialize, Clone)]
+#[schema(collapsible)]
+pub struct GameAudioLinkConfig {
+    pub buffering: AudioBufferingConfig,
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
@@ -1644,6 +1656,9 @@ pub struct GameAudioConfig {
     pub mute_when_streaming: bool,
 
     pub buffering: AudioBufferingConfig,
+
+    #[schema(flag = "hidden")]
+    pub wireless: GameAudioLinkConfig,
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
@@ -2533,6 +2548,9 @@ impl Settings {
             self.video.foveated_encoding = wireless.foveated_encoding;
             self.video.encoder_config = wireless.encoder_config;
             self.video.foveal_chroma_inset = wireless.foveal_chroma_inset;
+            if let Switch::Enabled(audio) = &mut self.audio.game_audio {
+                audio.buffering = audio.wireless.buffering.clone();
+            }
         }
         self
     }
@@ -2776,6 +2794,9 @@ impl DesktopSettings {
             self.picture.focus_bitrate = wireless.focus_bitrate;
             self.picture.foveation = wireless.foveation;
             self.picture.encoder_config = wireless.encoder_config;
+            if let Switch::Enabled(audio) = &mut self.audio.game_audio {
+                audio.buffering = audio.wireless.buffering.clone();
+            }
         }
         self
     }
@@ -3573,8 +3594,16 @@ pub fn audio_config_default() -> AudioConfigDefault {
                 mute_when_streaming: true,
                 buffering: AudioBufferingConfigDefault {
                     gui_collapsed: true,
-                    average_buffering_ms: 50,
-                    batch_ms: 10,
+                    average_buffering_ms: 20,
+                    batch_ms: 5,
+                },
+                wireless: GameAudioLinkConfigDefault {
+                    gui_collapsed: true,
+                    buffering: AudioBufferingConfigDefault {
+                        gui_collapsed: true,
+                        average_buffering_ms: 50,
+                        batch_ms: 10,
+                    },
                 },
             },
         },

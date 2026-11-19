@@ -395,34 +395,59 @@ pub fn record_audio_blocking(
     })
 }
 
-// Audio callback. This is designed to be as less complex as possible. Still, when needed, this
-// callback can render a fade-out autonomously.
+// Audio callback. Writes directly into `out` with zero heap allocations so real-time callbacks
+// stay glitch-free even at tight low-latency buffer sizes. When this batch drains the buffer
+// below one remaining batch, renders a smooth fade-out inside `out`.
+#[inline]
+pub fn fill_next_frame_batch(
+    sample_buffer: &mut VecDeque<f32>,
+    channels_count: usize,
+    out: &mut [f32],
+) {
+    if channels_count == 0 {
+        out.fill(0.0);
+        return;
+    }
+    let batch_frames_count = out.len() / channels_count;
+    let needed_samples = batch_frames_count * channels_count;
+    if needed_samples == 0 {
+        out.fill(0.0);
+        return;
+    }
+
+    if sample_buffer.len() >= needed_samples {
+        for (dst, src) in out[..needed_samples]
+            .iter_mut()
+            .zip(sample_buffer.drain(0..needed_samples))
+        {
+            *dst = src;
+        }
+        out[needed_samples..].fill(0.0);
+
+        if sample_buffer.len() < needed_samples {
+            // Render fade-out. It is completely contained in the current batch.
+            for f in 0..batch_frames_count {
+                let volume = 1. - f as f32 / batch_frames_count as f32;
+                for c in 0..channels_count {
+                    out[f * channels_count + c] *= volume;
+                }
+            }
+        }
+        // fade-ins and cross-fades are rendered in the receive loop directly inside sample_buffer.
+    } else {
+        out.fill(0.0);
+    }
+}
+
 #[inline]
 pub fn get_next_frame_batch(
     sample_buffer: &mut VecDeque<f32>,
     channels_count: usize,
     batch_frames_count: usize,
 ) -> Vec<f32> {
-    if sample_buffer.len() / channels_count >= batch_frames_count {
-        let mut batch = sample_buffer
-            .drain(0..batch_frames_count * channels_count)
-            .collect::<Vec<_>>();
-
-        if sample_buffer.len() / channels_count < batch_frames_count {
-            // Render fade-out. It is completely contained in the current batch
-            for f in 0..batch_frames_count {
-                let volume = 1. - f as f32 / batch_frames_count as f32;
-                for c in 0..channels_count {
-                    batch[f * channels_count + c] *= volume;
-                }
-            }
-        }
-        // fade-ins and cross-fades are rendered in the receive loop directly inside sample_buffer.
-
-        batch
-    } else {
-        vec![0.; batch_frames_count * channels_count]
-    }
+    let mut batch = vec![0.0; batch_frames_count * channels_count];
+    fill_next_frame_batch(sample_buffer, channels_count, &mut batch);
+    batch
 }
 
 // The receive loop is resposible for ensuring smooth transitions in case of disruptions (buffer
@@ -619,4 +644,29 @@ pub fn play_audio_loop(
         batch_frames_count,
         average_buffer_frames_count,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fill_next_frame_batch_handles_steady_fadeout_and_underrun() {
+        let mut buf: VecDeque<f32> = vec![1.0; 16].into(); // 8 stereo frames
+        let mut out = [99.0f32; 8]; // 4 stereo frames
+
+        // First batch leaves 4 frames remaining -> steady playback (no fade-out).
+        fill_next_frame_batch(&mut buf, 2, &mut out);
+        assert_eq!(out, [1.0; 8]);
+        assert_eq!(buf.len(), 8);
+
+        // Second batch drains to 0 remaining -> fades out linearly across the 4 frames.
+        fill_next_frame_batch(&mut buf, 2, &mut out);
+        assert_eq!(out, [1.0, 1.0, 0.75, 0.75, 0.5, 0.5, 0.25, 0.25]);
+        assert!(buf.is_empty());
+
+        // Third batch underflows -> zero-filled cleanly.
+        fill_next_frame_batch(&mut buf, 2, &mut out);
+        assert_eq!(out, [0.0; 8]);
+    }
 }

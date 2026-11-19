@@ -70,12 +70,17 @@ Goal: bring Beat Saber tracking accuracy, swing-reversal stability, visual laten
 
 ## 5. Audio latency & Beat Saber settings tuning
 
-- [ ] **Lower USB audio latency defaults / add low-latency audio profile & document optimal Beat Saber settings**
-  - **Where:** `balvr/session/src/settings.rs`, `balvr/client_core/src/audio.rs`
-  - **Problem:** Default `average_buffering_ms: 50` + `batch_ms: 10` yields ~70–95 ms total audio latency (often 35–50 ms behind video).
+- [x] **Lower USB audio latency defaults / add low-latency audio profile & document optimal Beat Saber settings**
+  - **Where:** `balvr/session/src/{settings.rs, lib.rs}`, `balvr/audio/src/lib.rs`, `balvr/client_core/src/audio.rs`
+  - **Problem:** Default `average_buffering_ms: 50` + `batch_ms: 10` (shared across USB and Wi-Fi), default multi-burst AAudio internal buffering, and per-callback `Vec<f32>` heap allocations yielded ~70–95 ms total audio latency (often 35–50 ms behind video).
+  - **Fix:**
+    - Split `GameAudioConfig::buffering` into per-link USB vs Wi-Fi (`wireless`) settings: USB defaults to `average_buffering_ms: 20 ms` and `batch_ms: 5 ms` (~35 ms less lag), while Wi-Fi keeps `50 ms / 10 ms` for wireless jitter absorption (wired into `Settings::for_link`, `DesktopSettings::for_link`, and the dashboard's USB/Wi-Fi toggle automatically).
+    - Added zero-allocation `balvr_audio::fill_next_frame_batch` and used it directly inside Android AAudio's real-time `data_callback`.
+    - Tuned Android AAudio's internal ring buffer (`set_buffer_size_in_frames`) down to `2 * frames_per_burst` (at least one callback batch), cutting hidden AudioFlinger buffering overhead while logging negotiated burst/buffer sizes.
   - **Recommended competitive Beat Saber settings on Pico 4 Enterprise (USB):**
     - Run Beat Saber via **native OpenXR** (`-vrmode openxr` with BALVR OpenXR runtime) to bypass SteamVR's compositor (`steamvr_pipeline_frames`).
-    - Set `max_buffering_frames = 0.0`.
+    - Set **Video → Maximum buffering** (`max_buffering_frames`) to `0.0 frames`.
+    - Set **Headset → Controllers** prediction controls: `swing_reversal_damping = 0.75`, `prediction_scale = 0.65–0.80`, `max_prediction_ms = 30–35 ms` (live-tunable mid-song; revisit defaults after in-headset tuning).
     - Disable **Foveal Chroma Inset** during Beat Saber (prevents +11.1 ms frame holds on late insets).
     - Use **USB + H.264** at moderate bitrate (e.g. 80–150 Mbps, no B-frames, ultra-low-latency encoder preset) for minimum encode + decode time (~3–5 ms each).
-    - Drop audio `average_buffering_ms` to `15–20 ms` and `batch_ms` to `4–5 ms` (or use wired PC headphones + Beat Saber's in-game Audio Latency slider matched to dashboard Total Latency).
+    - Keep USB audio at `15–20 ms` average buffering and `4–5 ms` batch size (or use wired PC headphones + Beat Saber's in-game Audio Latency slider matched to dashboard Total Latency).

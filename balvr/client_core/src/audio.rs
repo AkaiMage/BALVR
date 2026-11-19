@@ -1,6 +1,7 @@
 use balvr_audio::Device;
 use balvr_common::{
     anyhow::{Result, bail},
+    info,
     parking_lot::Mutex,
 };
 use balvr_session::AudioBufferingConfig;
@@ -134,14 +135,11 @@ pub fn play_audio_loop(
                     return AudioCallbackResult::Continue;
                 }
 
-                let samples =
-                    balvr_audio::get_next_frame_batch(&mut *sample_buffer.lock(), 2, frames as _);
-
                 let out_frames = unsafe {
                     // 2 channels
                     slice::from_raw_parts_mut(data_ptr as *mut f32, frames * 2)
                 };
-                out_frames.copy_from_slice(&samples);
+                balvr_audio::fill_next_frame_batch(&mut *sample_buffer.lock(), 2, out_frames);
 
                 AudioCallbackResult::Continue
             })
@@ -160,6 +158,18 @@ pub fn play_audio_loop(
     {
         bail!("Invalid audio configuration");
     }
+
+    // Tune AAudio's internal ring buffer down to ~2 hardware bursts (at least one callback batch)
+    // to eliminate the default 4-8 burst AudioFlinger buffering overhead while staying glitch-free.
+    let burst = stream.frames_per_burst().max(1);
+    let capacity = stream.buffer_capacity_in_frames().max(burst);
+    let target_buffer = (burst * 2).max(batch_frames_count as i32).min(capacity);
+    let actual_buffer = stream
+        .set_buffer_size_in_frames(target_buffer)
+        .unwrap_or_else(|_| stream.buffer_size_in_frames());
+    info!(
+        "AAudio output: rate={sample_rate}Hz, batch={batch_frames_count}, burst={burst}, buffer={actual_buffer}/{capacity}"
+    );
 
     stream.request_start()?;
 
