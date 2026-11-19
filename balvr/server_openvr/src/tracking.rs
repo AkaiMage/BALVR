@@ -386,6 +386,89 @@ pub fn to_openvr_ffi_hand_skeleton(
     to_ffi_skeleton(&skeleton)
 }
 
+/// Real-time tunable controller prediction parameters. Head prediction is unaffected.
+#[derive(Clone, Copy, Debug)]
+pub struct ControllerPredictionConfig {
+    pub scale: f32,
+    pub max_prediction_ms: u64,
+    pub swing_reversal_damping: f32,
+}
+
+impl Default for ControllerPredictionConfig {
+    fn default() -> Self {
+        Self {
+            scale: 1.0,
+            max_prediction_ms: 50,
+            swing_reversal_damping: 0.6,
+        }
+    }
+}
+
+/// Computes the target controller prediction horizon from head motion-to-photon latency and
+/// the user's controller prediction settings.
+pub fn controller_prediction_horizon(mtp: Duration, cfg: ControllerPredictionConfig) -> Duration {
+    let scaled_s = (mtp.as_secs_f32() * cfg.scale.clamp(0.0, 1.5)).max(0.0);
+    let scaled = if scaled_s.is_finite() {
+        Duration::from_secs_f32(scaled_s)
+    } else {
+        Duration::ZERO
+    };
+    scaled.min(Duration::from_millis(cfg.max_prediction_ms))
+}
+
+/// Predicts controller motion directly to the configured damped horizon (used by Native OpenXR).
+pub fn predict_controller_for_horizon(
+    motion: DeviceMotion,
+    accel: (Vec3, Vec3),
+    mtp: Duration,
+    cfg: ControllerPredictionConfig,
+) -> DeviceMotion {
+    let dt_s = controller_prediction_horizon(mtp, cfg).as_secs_f32();
+    motion.predict_damped(dt_s, accel.0, accel.1, cfg.swing_reversal_damping)
+}
+
+/// Predicts controller motion for SteamVR, where SteamVR extrapolates linearly over
+/// `steamvr_pipeline_latency` using the submitted velocity.
+///
+/// The pose is predicted to `horizon.saturating_sub(steamvr_pipeline_latency)` and the velocity is
+/// chosen so SteamVR's linear extrapolation over `steamvr_pipeline_latency` lands on the exact
+/// damped target pose at `horizon` (matching Native OpenXR).
+pub fn predict_controller_for_steamvr(
+    motion: DeviceMotion,
+    accel: (Vec3, Vec3),
+    mtp: Duration,
+    steamvr_pipeline_latency: Duration,
+    cfg: ControllerPredictionConfig,
+) -> DeviceMotion {
+    let horizon = controller_prediction_horizon(mtp, cfg);
+    let rust_dt = horizon.saturating_sub(steamvr_pipeline_latency);
+    let mut at_rust = motion.predict_damped(
+        rust_dt.as_secs_f32(),
+        accel.0,
+        accel.1,
+        cfg.swing_reversal_damping,
+    );
+
+    if steamvr_pipeline_latency > Duration::ZERO {
+        let at_full = motion.predict_damped(
+            horizon.as_secs_f32(),
+            accel.0,
+            accel.1,
+            cfg.swing_reversal_damping,
+        );
+        let span_s = steamvr_pipeline_latency.as_secs_f32();
+        at_rust.linear_velocity = (at_full.pose.position - at_rust.pose.position) / span_s;
+
+        let mut dq = at_full.pose.orientation * at_rust.pose.orientation.conjugate();
+        if dq.w < 0.0 {
+            dq = -dq;
+        }
+        at_rust.angular_velocity = dq.normalize().to_scaled_axis() / span_s;
+    }
+
+    at_rust
+}
+
 // Apply controller offsets workarounds for SteamVR
 pub fn offset_controller_motion(
     offsets: ([f32; 3], [f32; 3]),
@@ -495,5 +578,93 @@ mod tests {
                 .angular_velocity
                 .abs_diff_eq(Vec3::new(0.0, 0.0, -10.0), 1e-4)
         );
+    }
+
+    #[test]
+    fn controller_prediction_horizon_scales_and_clamps() {
+        let cfg = ControllerPredictionConfig {
+            scale: 0.7,
+            max_prediction_ms: 30,
+            swing_reversal_damping: 0.75,
+        };
+        let scaled = controller_prediction_horizon(Duration::from_millis(40), cfg);
+        assert!(
+            scaled.abs_diff(Duration::from_millis(28)) < Duration::from_micros(5),
+            "expected ~28ms, got {scaled:?}"
+        );
+        assert_eq!(
+            controller_prediction_horizon(Duration::from_millis(60), cfg),
+            Duration::from_millis(30)
+        );
+        assert_eq!(
+            controller_prediction_horizon(
+                Duration::from_millis(45),
+                ControllerPredictionConfig { scale: 0.0, ..cfg }
+            ),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn steamvr_and_openxr_controller_prediction_land_on_same_damped_pose() {
+        let motion = DeviceMotion {
+            pose: Pose {
+                orientation: Quat::from_rotation_y(0.4),
+                position: Vec3::new(0.3, 1.2, -0.5),
+            },
+            linear_velocity: Vec3::new(1.2, -2.5, 0.4),
+            angular_velocity: Vec3::new(18.0, -4.0, 2.0),
+        };
+        let accel = (
+            Vec3::new(-30.0, 60.0, -10.0),
+            Vec3::new(-550.0, 80.0, -40.0),
+        );
+        let mtp = Duration::from_millis(45);
+        let steamvr_span = Duration::from_millis(23);
+
+        for cfg in [
+            // Horizon > steamvr_span (normal damped case)
+            ControllerPredictionConfig {
+                scale: 1.0,
+                max_prediction_ms: 50,
+                swing_reversal_damping: 0.75,
+            },
+            // Horizon < steamvr_span (capped below SteamVR pipeline)
+            ControllerPredictionConfig {
+                scale: 0.5,
+                max_prediction_ms: 15,
+                swing_reversal_damping: 0.75,
+            },
+            // Zero prediction
+            ControllerPredictionConfig {
+                scale: 0.0,
+                max_prediction_ms: 50,
+                swing_reversal_damping: 0.75,
+            },
+        ] {
+            let openxr_target = predict_controller_for_horizon(motion, accel, mtp, cfg);
+            let steamvr_submitted =
+                predict_controller_for_steamvr(motion, accel, mtp, steamvr_span, cfg);
+            let steamvr_final = steamvr_submitted.predict(Duration::ZERO, steamvr_span);
+
+            assert!(
+                steamvr_final
+                    .pose
+                    .position
+                    .abs_diff_eq(openxr_target.pose.position, 1e-4),
+                "position mismatch for {cfg:?}: {:?} vs {:?}",
+                steamvr_final.pose.position,
+                openxr_target.pose.position
+            );
+            let dot = steamvr_final
+                .pose
+                .orientation
+                .dot(openxr_target.pose.orientation)
+                .abs();
+            assert!(
+                (dot - 1.0).abs() < 1e-4,
+                "orientation mismatch for {cfg:?}: dot={dot}"
+            );
+        }
     }
 }

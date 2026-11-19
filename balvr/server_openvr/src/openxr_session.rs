@@ -188,25 +188,39 @@ fn snapshot() -> SessionSnapshot {
             head_linear_velocity = head_motion.linear_velocity.to_array();
             head_angular_velocity = head_motion.angular_velocity.to_array();
         }
-        // The head in HEAD_POSE_QUEUE is already predicted to stamp + latency. The game draws
-        // the controllers into that same frame, so they need the same target. Raw samples
-        // would trail the head by the whole motion-to-photon latency.
-        let target = stamp + latency;
-        let controller_offsets = balvr_server_core::with_settings(|settings| {
-            settings
-                .headset
-                .controllers
-                .as_option()
-                .filter(|c| c.tracked)
-                .map(|c| {
-                    (
-                        c.left_controller_position_offset,
-                        c.left_controller_rotation_offset,
-                    )
-                })
-        });
+        // The head in HEAD_POSE_QUEUE is already predicted to stamp + latency. Controllers use
+        // their own tunable horizon and reversal damping so fast wrist snaps don't overshoot.
+        let (controller_offsets, controller_prediction) =
+            balvr_server_core::with_settings(|settings| {
+                let controllers = settings
+                    .headset
+                    .controllers
+                    .as_option()
+                    .filter(|c| c.tracked);
+                (
+                    controllers.map(|c| {
+                        (
+                            c.left_controller_position_offset,
+                            c.left_controller_rotation_offset,
+                        )
+                    }),
+                    controllers.map_or_else(tracking::ControllerPredictionConfig::default, |c| {
+                        tracking::ControllerPredictionConfig {
+                            scale: c.prediction_scale,
+                            max_prediction_ms: c.max_prediction_ms,
+                            swing_reversal_damping: c.swing_reversal_damping,
+                        }
+                    }),
+                )
+            });
         if let Some(motion) = context.get_device_motion(*HAND_LEFT_ID, stamp) {
-            let predicted = motion.predict(stamp, target);
+            let accel = context.get_device_acceleration(*HAND_LEFT_ID, stamp);
+            let predicted = tracking::predict_controller_for_horizon(
+                motion,
+                accel,
+                latency,
+                controller_prediction,
+            );
             left_hand = Some(apply_openxr_controller_offset(
                 controller_offsets,
                 false,
@@ -214,7 +228,13 @@ fn snapshot() -> SessionSnapshot {
             ));
         }
         if let Some(motion) = context.get_device_motion(*HAND_RIGHT_ID, stamp) {
-            let predicted = motion.predict(stamp, target);
+            let accel = context.get_device_acceleration(*HAND_RIGHT_ID, stamp);
+            let predicted = tracking::predict_controller_for_horizon(
+                motion,
+                accel,
+                latency,
+                controller_prediction,
+            );
             right_hand = Some(apply_openxr_controller_offset(
                 controller_offsets,
                 true,

@@ -19,13 +19,15 @@ Goal: bring Beat Saber tracking accuracy, swing-reversal stability, visual laten
 
 ## 2. Damped / Beat-Saber-friendly controller prediction
 
-- [ ] **Add separate controller prediction scaling and acceleration/jerk-damped angular extrapolation**
-  - **Where:** `balvr/common/src/primitives.rs`, `balvr/session/src/settings.rs`, `balvr/server_core/src/tracking/mod.rs`, `balvr/server_openvr/src/lib.rs`, `balvr/server_openvr/src/openxr_session.rs`
+- [x] **Add separate controller prediction scaling and acceleration/jerk-damped angular extrapolation**
+  - **Where:** `balvr/common/src/primitives.rs`, `balvr/session/src/settings.rs`, `balvr/server_core/src/tracking/mod.rs`, `balvr/server_core/src/lib.rs`, `balvr/server_openvr/src/tracking.rs`, `balvr/server_openvr/src/lib.rs`, `balvr/server_openvr/src/openxr_session.rs`
   - **Problem:** Controllers are currently extrapolated linearly (`q * exp(ω * dt)`) over the full head motion-to-photon latency (~35–55 ms). Because acceleration error grows as $\frac{1}{2}\alpha t^2$, fast Expert+ wrist reversals (150–400 rad/s²) overshoot wildly ("swing bug").
-  - **Plan:**
-    - Expose real-time tunable controller prediction settings (e.g. controller prediction scale / max horizon in ms, plus optional swing-reversal / angular-acceleration damping).
-    - Estimate short-window angular acceleration from the 270 Hz controller history in `TrackingManager` and damp excessive angular extrapolation when angular velocity is rapidly decelerating or reversing, while keeping steady-swing prediction responsive.
-    - Keep head prediction unchanged so camera tracking stays rock-solid.
+  - **Fix:**
+    - Added 3 real-time controller settings in `ControllersConfig`: `prediction_scale` (default `1.0`, `0.0–1.2`), `max_prediction_ms` (default `50 ms`, `0–100 ms`), and `swing_reversal_damping` (default `0.6`, `0.0–1.0`).
+    - Added `TrackingManager::get_device_acceleration` to estimate short-window (6–30 ms lookback, clamped) STAGE-space linear & angular acceleration from the 270 Hz tracking history.
+    - Added `DeviceMotion::predict_damped` (`damped_horizon`): keeps zero added lag on steady/accelerating swings (`a · v >= 0`), integrates constant deceleration clamped at zero velocity on braking/wrist reversals (`a · v < 0`) so predicted poses stop at the physical reversal apex instead of overshooting, and gently shortens tangent extrapolation on high transverse curvature (`a_perp`).
+    - Wired damped controller prediction consistently into both Native OpenXR (`predict_controller_for_horizon`) and SteamVR (`predict_controller_for_steamvr`, matching SteamVR's linear extrapolation over `steamvr_pipeline_latency` to the same damped target pose) while leaving head prediction untouched.
+  - **Follow-up note:** Revisit and tune the Item #2 defaults (`prediction_scale`, `max_prediction_ms`, `swing_reversal_damping`, and damping curve constants) after in-headset Beat Saber testing on Expert+ / Faster Song.
 
 ## 3. Cut client video queue, wakeup & decode latency
 

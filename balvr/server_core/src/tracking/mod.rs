@@ -250,6 +250,57 @@ impl TrackingManager {
             })
     }
 
+    /// Estimates instantaneous `(linear_accel, angular_accel)` in STAGE space at `sample_timestamp`
+    /// by differentiating against a recent sample in `device_motions_history` (~6-30 ms earlier).
+    /// Returns `(ZERO, ZERO)` when history is insufficient.
+    pub fn get_device_acceleration(
+        &self,
+        device_id: u64,
+        sample_timestamp: Duration,
+    ) -> (Vec3, Vec3) {
+        const MIN_LOOKBACK: Duration = Duration::from_millis(6);
+        const MAX_LOOKBACK: Duration = Duration::from_millis(30);
+        const FALLBACK_MIN: Duration = Duration::from_millis(2);
+        const FALLBACK_MAX: Duration = Duration::from_millis(40);
+        const MAX_LINEAR_ACCEL: f32 = 200.0;
+        const MAX_ANGULAR_ACCEL: f32 = 3000.0;
+
+        let Some(motions) = self.device_motions_history.get(&device_id) else {
+            return (Vec3::ZERO, Vec3::ZERO);
+        };
+        let Some(current) = self.get_device_motion(device_id, sample_timestamp) else {
+            return (Vec3::ZERO, Vec3::ZERO);
+        };
+
+        let mut preferred = None;
+        let mut fallback = None;
+        // `motions` is ordered newest-first.
+        for &(ts, m) in motions {
+            let Some(dt) = sample_timestamp.checked_sub(ts) else {
+                continue;
+            };
+            if dt >= MIN_LOOKBACK && dt <= MAX_LOOKBACK {
+                preferred = Some((dt, m));
+                break;
+            }
+            if fallback.is_none() && dt >= FALLBACK_MIN && dt <= FALLBACK_MAX {
+                fallback = Some((dt, m));
+            }
+        }
+        let Some((dt, prev)) = preferred.or(fallback) else {
+            return (Vec3::ZERO, Vec3::ZERO);
+        };
+        let dt_s = dt.as_secs_f32();
+        if dt_s <= f32::EPSILON {
+            return (Vec3::ZERO, Vec3::ZERO);
+        }
+        let lin_acc = ((current.linear_velocity - prev.linear_velocity) / dt_s)
+            .clamp_length_max(MAX_LINEAR_ACCEL);
+        let ang_acc = ((current.angular_velocity - prev.angular_velocity) / dt_s)
+            .clamp_length_max(MAX_ANGULAR_ACCEL);
+        (lin_acc, ang_acc)
+    }
+
     pub fn report_hand_skeleton(
         &mut self,
         hand_type: HandType,
@@ -601,5 +652,57 @@ pub fn tracking_loop(
                 .collect::<Vec<_>>();
             sink.send_tracking(&device_motions);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use balvr_session::SessionConfig;
+
+    #[test]
+    fn get_device_acceleration_uses_preferred_lookback_and_clamps() {
+        let mut mgr = TrackingManager::new(100);
+        let headset = SessionConfig::default().to_settings().headset;
+        let device_id = *inp::HAND_RIGHT_ID;
+
+        let push = |mgr: &mut TrackingManager, ms: u64, lin_x: f32, ang_x: f32| {
+            mgr.report_device_motions(
+                &headset,
+                Duration::from_millis(ms),
+                &[(
+                    device_id,
+                    DeviceMotion {
+                        pose: Pose::IDENTITY,
+                        linear_velocity: Vec3::new(lin_x, 0.0, 0.0),
+                        angular_velocity: Vec3::new(ang_x, 0.0, 0.0),
+                    },
+                )],
+            );
+        };
+
+        // Single sample has no history -> zero acceleration.
+        push(&mut mgr, 100, 1.0, 20.0);
+        assert_eq!(
+            mgr.get_device_acceleration(device_id, Duration::from_millis(100)),
+            (Vec3::ZERO, Vec3::ZERO)
+        );
+
+        // Add samples at 104 ms (dt=4 ms, fallback) and 108 ms (dt=8 ms, preferred vs 100 ms).
+        push(&mut mgr, 104, 0.6, 17.6);
+        push(&mut mgr, 108, 0.2, 15.2);
+
+        // At t=108 ms, preferred lookback picks t=100 ms (dt=8 ms):
+        // lin_acc = (0.2 - 1.0) / 0.008 = -100 m/s², ang_acc = (15.2 - 20.0) / 0.008 = -600 rad/s².
+        let (lin_acc, ang_acc) = mgr.get_device_acceleration(device_id, Duration::from_millis(108));
+        assert!(lin_acc.abs_diff_eq(Vec3::new(-100.0, 0.0, 0.0), 1e-2));
+        assert!(ang_acc.abs_diff_eq(Vec3::new(-600.0, 0.0, 0.0), 1e-1));
+
+        // Extreme spike gets clamped to 200 m/s² and 3000 rad/s².
+        push(&mut mgr, 116, 100.0, -1000.0);
+        let (lin_clamped, ang_clamped) =
+            mgr.get_device_acceleration(device_id, Duration::from_millis(116));
+        assert!((lin_clamped.length() - 200.0).abs() < 1e-3);
+        assert!((ang_clamped.length() - 3000.0).abs() < 1e-2);
     }
 }

@@ -25,7 +25,7 @@ use crate::connection::VideoPacket;
 use balvr_common::{
     BalvrFoveatedEncodingParams, ConnectionState, DEVICE_ID_TO_PATH, DeviceMotion, LifecycleState,
     Pose, ViewParams, dbg_server_core, debug, error,
-    glam::{Quat, UVec2, Vec2},
+    glam::{Quat, UVec2, Vec2, Vec3},
     info,
     parking_lot::{Mutex, RwLock},
     settings_schema::Switch,
@@ -675,6 +675,17 @@ impl ServerCoreContext {
             .tracking_manager
             .read()
             .get_device_motion(device_id, sample_timestamp)
+    }
+
+    pub fn get_device_acceleration(
+        &self,
+        device_id: u64,
+        sample_timestamp: Duration,
+    ) -> (Vec3, Vec3) {
+        self.connection_context
+            .tracking_manager
+            .read()
+            .get_device_acceleration(device_id, sample_timestamp)
     }
 
     pub fn get_hand_skeleton(

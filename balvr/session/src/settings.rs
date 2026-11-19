@@ -2074,6 +2074,30 @@ Currently this cannot be reliably estimated automatically. The correct value sho
     pub extra_openvr_props: Vec<OpenvrProperty>,
 
     #[schema(flag = "real-time")]
+    #[schema(strings(
+        display_name = "Controller prediction scale",
+        help = "Multiplier on controller prediction relative to head motion-to-photon latency. Lowering to 0.5-0.8 reduces swing overshoot in fast rhythm games like Beat Saber."
+    ))]
+    #[schema(gui(slider(min = 0.0, max = 1.2, step = 0.05)))]
+    pub prediction_scale: f32,
+
+    #[schema(flag = "real-time")]
+    #[schema(strings(
+        display_name = "Max controller prediction",
+        help = "Upper bound on controller prediction horizon. Capping at 25-35 ms prevents saber wobble during latency spikes."
+    ))]
+    #[schema(gui(slider(min = 0, max = 100, step = 5)), suffix = "ms")]
+    pub max_prediction_ms: u64,
+
+    #[schema(flag = "real-time")]
+    #[schema(strings(
+        display_name = "Swing reversal damping",
+        help = "Damps controller extrapolation when decelerating or reversing direction during fast wrist snaps (cuts Beat Saber overshoot without adding lag on steady swings)."
+    ))]
+    #[schema(gui(slider(min = 0.0, max = 1.0, step = 0.05)))]
+    pub swing_reversal_damping: f32,
+
+    #[schema(flag = "real-time")]
     // note: logarithmic scale seems to be glitchy for this control
     #[schema(gui(slider(min = 0.0, max = 1.0, step = 0.01)), suffix = "m/s")]
     pub linear_velocity_cutoff: f32,
@@ -3069,6 +3093,9 @@ pub fn session_settings_default() -> SettingsDefault {
                         },
                     },
                     steamvr_pipeline_frames: 2.1,
+                    prediction_scale: 1.0,
+                    max_prediction_ms: 50,
+                    swing_reversal_damping: 0.6,
                     linear_velocity_cutoff: 0.0,
                     angular_velocity_cutoff: 0.0,
                     left_controller_position_offset: ArrayDefault {

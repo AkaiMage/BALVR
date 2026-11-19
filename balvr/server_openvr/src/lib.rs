@@ -492,7 +492,7 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                     SetLocalViewParams(ffi_params.as_ptr());
                 },
                 ServerCoreEvent::Tracking { poll_timestamp } => {
-                    let (track_body, detached_controllers, controller_offsets, hand_settings) =
+                    let (track_body, detached_controllers, controller_settings, hand_settings) =
                         balvr_server_core::with_settings(|settings| {
                             let headset = &settings.headset;
                             let controllers = headset.controllers.as_option().filter(|c| c.tracked);
@@ -504,8 +504,15 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                                     .is_some_and(|c| c.detached_controllers_steamvr_sink),
                                 controllers.map(|c| {
                                     (
-                                        c.left_controller_position_offset,
-                                        c.left_controller_rotation_offset,
+                                        (
+                                            c.left_controller_position_offset,
+                                            c.left_controller_rotation_offset,
+                                        ),
+                                        tracking::ControllerPredictionConfig {
+                                            scale: c.prediction_scale,
+                                            max_prediction_ms: c.max_prediction_ms,
+                                            swing_reversal_damping: c.swing_reversal_damping,
+                                        },
                                     )
                                 }),
                                 controllers.and_then(|c| {
@@ -521,12 +528,9 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                         });
 
                     if let Some(context) = &*SERVER_CORE_CONTEXT.read() {
-                        let target_timestamp =
-                            poll_timestamp + context.get_motion_to_photon_latency();
+                        let motion_to_photon = context.get_motion_to_photon_latency();
+                        let target_timestamp = poll_timestamp + motion_to_photon;
                         let controllers_pose_time_offset = context.get_tracker_pose_time_offset();
-                        // We need to remove the additional offset that SteamVR adds
-                        let target_controller_timestamp =
-                            target_timestamp.saturating_sub(controllers_pose_time_offset);
 
                         let head_motion = context.get_device_motion(*HEAD_ID, poll_timestamp);
                         let predicted_head_motion = head_motion
@@ -562,12 +566,19 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                         });
 
                         let (ffi_left_controller_motion, ffi_right_controller_motion) =
-                            if let Some(offsets) = controller_offsets {
+                            if let Some((offsets, prediction)) = controller_settings {
                                 let ffi_left_controller_motion = context
                                     .get_device_motion(*HAND_LEFT_ID, poll_timestamp)
                                     .map(|motion| {
-                                        let motion = motion
-                                            .predict(poll_timestamp, target_controller_timestamp);
+                                        let accel = context
+                                            .get_device_acceleration(*HAND_LEFT_ID, poll_timestamp);
+                                        let motion = tracking::predict_controller_for_steamvr(
+                                            motion,
+                                            accel,
+                                            motion_to_photon,
+                                            controllers_pose_time_offset,
+                                            prediction,
+                                        );
                                         let motion = tracking::offset_controller_motion(
                                             offsets,
                                             *HAND_LEFT_ID,
@@ -578,8 +589,17 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                                 let ffi_right_controller_motion = context
                                     .get_device_motion(*HAND_RIGHT_ID, poll_timestamp)
                                     .map(|motion| {
-                                        let motion = motion
-                                            .predict(poll_timestamp, target_controller_timestamp);
+                                        let accel = context.get_device_acceleration(
+                                            *HAND_RIGHT_ID,
+                                            poll_timestamp,
+                                        );
+                                        let motion = tracking::predict_controller_for_steamvr(
+                                            motion,
+                                            accel,
+                                            motion_to_photon,
+                                            controllers_pose_time_offset,
+                                            prediction,
+                                        );
                                         let motion = tracking::offset_controller_motion(
                                             offsets,
                                             *HAND_RIGHT_ID,
