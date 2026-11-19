@@ -92,6 +92,9 @@ public:
     // Queries the pipeline and forwards available output. Does nothing if Submit failed.
     void Finish();
     void Receive(AMFDataPtr data);
+    // Excludes the opaque core of this eye's active foveal 4:4:4 inset (in eye-local encoded
+    // pixels) from RgbToNv12's linear-luminance luma search. Pass size == 0 to disable.
+    void SetFovealInsetRect(uint32_t originX, uint32_t originY, uint32_t size);
 
     // Rewrites the center ROI map for the full-resolution region in each of `views` (across,
     // down), shifted by `centerShift` in -1..1 and filling `viewRatio` of its tile from the top
@@ -155,6 +158,7 @@ private:
     amf::AMF_SURFACE_FORMAT m_surfaceFormat;
     // RGB to NV12 for the encoder, set for SDR 8-bit H.264 and HEVC. Null when AMF converts.
     std::unique_ptr<RgbToNv12> m_rgbToNv12;
+    RgbToNv12::InsetDisc m_fovealInsetDisc;
 
     int m_codec;
     int m_refreshRate;

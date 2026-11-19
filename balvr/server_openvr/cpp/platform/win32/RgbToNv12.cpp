@@ -8,10 +8,16 @@ using Microsoft::WRL::ComPtr;
 
 namespace {
 
-// Refinement passes over the chroma. Through the AMF encoder at QP 1-4 (scripts/color-probe),
-// CIEDE2000 against the source fell 17% on small red details on dark foliage and 18% on random
-// 4 px patches with three passes; a fourth gained under 1%.
-constexpr int kChromaRefinePasses = 3;
+struct alignas(16) Nv12PassParams {
+    uint32_t nv12Pass;
+    uint32_t padding[3];
+    float insetCenterX;
+    float insetCenterY;
+    float insetRadiusSq;
+    float insetPadding;
+};
+
+static_assert(sizeof(Nv12PassParams) == 32, "Nv12PassParams must match HLSL cbuffer layout");
 
 void ThrowIfFailed(HRESULT hr, const char* what) {
     if (FAILED(hr)) {
@@ -53,21 +59,17 @@ RgbToNv12::RgbToNv12(
     D3D11_TEXTURE2D_DESC chromaDesc = sourceDesc;
     chromaDesc.Width = width / 2;
     chromaDesc.Height = height / 2;
-    chromaDesc.Format = DXGI_FORMAT_R32G32_FLOAT;
+    chromaDesc.Format = DXGI_FORMAT_R8G8_UNORM;
     chromaDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-    for (int i = 0; i < 2; i++) {
-        ThrowIfFailed(
-            device->CreateTexture2D(&chromaDesc, nullptr, &m_chroma[i]), "chroma texture"
-        );
-        ThrowIfFailed(
-            device->CreateRenderTargetView(m_chroma[i].Get(), nullptr, &m_chromaTargets[i]),
-            "chroma texture target"
-        );
-        ThrowIfFailed(
-            device->CreateShaderResourceView(m_chroma[i].Get(), nullptr, &m_chromaViews[i]),
-            "chroma texture view"
-        );
-    }
+    ThrowIfFailed(device->CreateTexture2D(&chromaDesc, nullptr, &m_chroma), "chroma texture");
+    ThrowIfFailed(
+        device->CreateRenderTargetView(m_chroma.Get(), nullptr, &m_chromaTarget),
+        "chroma texture target"
+    );
+    ThrowIfFailed(
+        device->CreateShaderResourceView(m_chroma.Get(), nullptr, &m_chromaView),
+        "chroma texture view"
+    );
 
     D3D11_TEXTURE2D_DESC nv12Desc = sourceDesc;
     nv12Desc.Format = DXGI_FORMAT_NV12;
@@ -98,22 +100,17 @@ RgbToNv12::RgbToNv12(
         "pixel shader"
     );
 
-    for (uint32_t pass = 0; pass < PassCount; pass++) {
-        const uint32_t constants[4] = { pass, 0, 0, 0 };
-        D3D11_BUFFER_DESC bufferDesc = {};
-        bufferDesc.ByteWidth = sizeof(constants);
-        bufferDesc.Usage = D3D11_USAGE_IMMUTABLE;
-        bufferDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-        D3D11_SUBRESOURCE_DATA data = { constants, 0, 0 };
-        ThrowIfFailed(
-            device->CreateBuffer(&bufferDesc, &data, &m_passConstants[pass]), "pass constants"
-        );
-    }
+    D3D11_BUFFER_DESC bufferDesc = {};
+    bufferDesc.ByteWidth = sizeof(Nv12PassParams);
+    bufferDesc.Usage = D3D11_USAGE_DEFAULT;
+    bufferDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    ThrowIfFailed(device->CreateBuffer(&bufferDesc, nullptr, &m_paramsBuffer), "params buffer");
 }
 
 void RgbToNv12::Draw(
     ID3D11DeviceContext* context,
     Pass pass,
+    const InsetDisc& insetDisc,
     ID3D11RenderTargetView* target,
     ID3D11ShaderResourceView* chroma
 ) {
@@ -122,6 +119,16 @@ void RgbToNv12::Draw(
     context->PSSetShaderResources(1, 1, &noView);
     context->OMSetRenderTargets(1, &target, nullptr);
     context->PSSetShaderResources(1, 1, &chroma);
+
+    const Nv12PassParams params = {
+        static_cast<uint32_t>(pass),
+        { 0, 0, 0 },
+        insetDisc.centerX,
+        insetDisc.centerY,
+        insetDisc.radiusSq,
+        0.0f,
+    };
+    context->UpdateSubresource(m_paramsBuffer.Get(), 0, nullptr, &params, 0, 0);
 
     const bool fullSize = pass == Luma;
     const D3D11_VIEWPORT viewport = {
@@ -133,11 +140,13 @@ void RgbToNv12::Draw(
         1.0f,
     };
     context->RSSetViewports(1, &viewport);
-    context->PSSetConstantBuffers(0, 1, m_passConstants[pass].GetAddressOf());
+    context->PSSetConstantBuffers(0, 1, m_paramsBuffer.GetAddressOf());
     context->Draw(4, 0);
 }
 
-void RgbToNv12::Convert(ID3D11DeviceContext* context, ID3D11Texture2D* source) {
+void RgbToNv12::Convert(
+    ID3D11DeviceContext* context, ID3D11Texture2D* source, InsetDisc insetDisc
+) {
     // Same-family copy: an sRGB-typed source keeps its encoded bytes.
     context->CopyResource(m_source.Get(), source);
 
@@ -149,14 +158,9 @@ void RgbToNv12::Convert(ID3D11DeviceContext* context, ID3D11Texture2D* source) {
     context->OMSetBlendState(nullptr, nullptr, 0xffffffff);
     context->RSSetState(nullptr);
 
-    Draw(context, ChromaAverage, m_chromaTargets[0].Get(), nullptr);
-    int current = 0;
-    for (int i = 0; i < kChromaRefinePasses; i++) {
-        Draw(context, ChromaRefine, m_chromaTargets[1 - current].Get(), m_chromaViews[current].Get());
-        current = 1 - current;
-    }
-    Draw(context, ChromaOutput, m_nv12ChromaTarget.Get(), m_chromaViews[current].Get());
-    Draw(context, Luma, m_lumaTarget.Get(), m_chromaViews[current].Get());
+    Draw(context, ChromaAverage, insetDisc, m_chromaTarget.Get(), nullptr);
+    Draw(context, ChromaOutput, insetDisc, m_nv12ChromaTarget.Get(), m_chromaView.Get());
+    Draw(context, Luma, insetDisc, m_lumaTarget.Get(), m_chromaView.Get());
 
     // Unbind so the NV12 texture can be copied and the source re-bound elsewhere.
     ID3D11RenderTargetView* noTarget = nullptr;

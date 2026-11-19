@@ -367,6 +367,15 @@ void CEncoder::Run() {
                     const bool sendInset = m_insetEncoder
                         && ComputeInsetRects(m_targetTimestampNs, insetBoxes, insetOrigins);
                     auto& left = static_cast<VideoEncoderAMF&>(*m_videoEncoder);
+                    if (sendInset) {
+                        left.SetFovealInsetRect(insetOrigins[0][0], insetOrigins[0][1], m_insetSize);
+                        m_rightEncoder->SetFovealInsetRect(
+                            insetOrigins[1][0], insetOrigins[1][1], m_insetSize
+                        );
+                    } else {
+                        left.SetFovealInsetRect(0, 0, 0);
+                        m_rightEncoder->SetFovealInsetRect(0, 0, 0);
+                    }
                     const auto leftStart = std::chrono::steady_clock::now();
                     left.Submit(
                         m_eyeTexture[0].Get(), m_presentationTime, m_targetTimestampNs, insertIdr

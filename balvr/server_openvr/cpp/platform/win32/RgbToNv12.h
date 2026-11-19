@@ -7,12 +7,20 @@
 #include <vector>
 
 // Converts gamma-encoded RGBA8 frames to full-range BT.709 NV12 with RgbToNv12PixelShader.
-// Chroma starts as the 2x2 block average, sited at the block center, and is refined so the
-// client's bilinear reconstruction keeps small saturated details; each luma sample is then chosen
-// so its reconstructed pixel keeps the source luminance. Every plane is rounded on write. AMF's
-// own conversions truncate, which leaves the encoded picture up to a level darker.
+// Chroma uses an unbiased, rounded 2x2 block average (no chroma overshoot/ringing); each luma
+// sample is then chosen so the client's bilinear 4:2:0 reconstruction preserves the source pixel's
+// linear luminance, except inside the opaque core of an active foveal 4:4:4 inset where plain
+// BT.709 luma is written directly. Every plane is rounded on write.
 class RgbToNv12 {
 public:
+    // Optional foveal inset exclusion disc in eye-local encoded pixels.
+    // radiusSq <= 0 disables exclusion.
+    struct InsetDisc {
+        float centerX = 0.0f;
+        float centerY = 0.0f;
+        float radiusSq = 0.0f;
+    };
+
     // width and height must be even. Throws std::runtime_error when a D3D11 object can't be made.
     RgbToNv12(
         ID3D11Device* device,
@@ -25,18 +33,21 @@ public:
     // Converts source (width x height, R8G8B8A8 UNORM or sRGB-typed; its bytes are used as
     // encoded) into Output(). Leaves the context's input assembler, shaders, render targets,
     // viewports and blend state changed.
-    void Convert(ID3D11DeviceContext* context, ID3D11Texture2D* source);
+    void Convert(
+        ID3D11DeviceContext* context, ID3D11Texture2D* source, InsetDisc insetDisc = {}
+    );
 
     // The NV12 picture of the last Convert.
     ID3D11Texture2D* Output() const { return m_nv12.Get(); }
 
 private:
     // The PASS_ constants of RgbToNv12PixelShader.
-    enum Pass : uint32_t { ChromaAverage, ChromaRefine, ChromaOutput, Luma, PassCount };
+    enum Pass : uint32_t { ChromaAverage, ChromaOutput, Luma, PassCount };
 
     void Draw(
         ID3D11DeviceContext* context,
         Pass pass,
+        const InsetDisc& insetDisc,
         ID3D11RenderTargetView* target,
         ID3D11ShaderResourceView* chroma
     );
@@ -46,15 +57,16 @@ private:
     // Source bytes reinterpreted as UNORM: an sRGB view would decode them to linear light.
     Microsoft::WRL::ComPtr<ID3D11Texture2D> m_source;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_sourceView;
-    // Half-size float Cb, Cr between passes, ping-ponged by the refinement.
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_chroma[2];
-    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> m_chromaTargets[2];
-    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_chromaViews[2];
+    // Half-size 8-bit UNORM Cb, Cr (with midpoint offset) readable by PASS_CHROMA_OUTPUT and
+    // PASS_LUMA without binding the NV12 texture as both SRV and RTV.
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> m_chroma;
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> m_chromaTarget;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_chromaView;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> m_nv12;
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> m_lumaTarget;
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> m_nv12ChromaTarget;
     Microsoft::WRL::ComPtr<ID3D11VertexShader> m_vertexShader;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> m_pixelShader;
-    // Selects the step in RgbToNv12PixelShader, indexed by Pass.
-    Microsoft::WRL::ComPtr<ID3D11Buffer> m_passConstants[PassCount];
+    // Per-draw constant buffer carrying Pass and InsetDisc.
+    Microsoft::WRL::ComPtr<ID3D11Buffer> m_paramsBuffer;
 };

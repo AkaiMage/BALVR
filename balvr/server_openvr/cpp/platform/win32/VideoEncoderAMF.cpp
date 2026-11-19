@@ -1889,6 +1889,22 @@ void VideoEncoderAMF::AttachCenterRoi(amf::AMFData* data) {
     data->SetProperty(name, m_roiSurface);
 }
 
+void VideoEncoderAMF::SetFovealInsetRect(uint32_t originX, uint32_t originY, uint32_t size) {
+    if (size == 0) {
+        m_fovealInsetDisc = {};
+        return;
+    }
+    const float halfSize = 0.5f * static_cast<float>(size);
+    // Conservative inner core (50% of radius, matching default edge_fade = 0.5 where PyroWave
+    // 4:4:4 is 100% opaque on the headset so skipping luma search produces zero seam).
+    const float opaqueRadius = 0.5f * halfSize;
+    m_fovealInsetDisc = {
+        static_cast<float>(originX) + halfSize,
+        static_cast<float>(originY) + halfSize,
+        opaqueRadius * opaqueRadius,
+    };
+}
+
 void VideoEncoderAMF::Transmit(
     ID3D11Texture2D* pTexture, uint64_t presentationTime, uint64_t targetTimestampNs, bool insertIDR
 ) {
@@ -1954,7 +1970,7 @@ void VideoEncoderAMF::Submit(
     ); // no reference counting - do not Release()
     auto* context = m_d3dRender->GetContext();
     if (m_rgbToNv12) {
-        m_rgbToNv12->Convert(context, pTexture);
+        m_rgbToNv12->Convert(context, pTexture, m_fovealInsetDisc);
         // AMF may pad its surfaces, so copy only the picture.
         const D3D11_BOX picture = { 0, 0, 0, (UINT)m_renderWidth, (UINT)m_renderHeight, 1 };
         context->CopySubresourceRegion(textureDX11, 0, 0, 0, 0, m_rgbToNv12->Output(), 0, &picture);
