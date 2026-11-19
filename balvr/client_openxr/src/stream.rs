@@ -46,12 +46,26 @@ const DECODER_MAX_TIMEOUT_MULTIPLIER: f32 = 0.8;
 /// closer to scanout at 90 Hz so fresher frames land in the same `predicted_display_time`.
 const LATE_LATCH_RENDER_HEADROOM: Duration = Duration::from_micros(7_000);
 const LATE_LATCH_MAX_FRACTION: f32 = 0.40;
+/// Small foveal 4:4:4 insets (<= 256 px) keep client render around ~2.0–2.5 ms, so they can still
+/// use a gentler late-latch window while reserving extra headroom for PyroWave GPU decode.
+const LATE_LATCH_MAX_INSET_SIZE: u32 = 256;
+const LATE_LATCH_INSET_RENDER_HEADROOM: Duration = Duration::from_micros(8_000);
+const LATE_LATCH_INSET_MAX_FRACTION: f32 = 0.30;
 const PER_EYE_REPORT_INTERVAL: Duration = Duration::from_secs(5);
 
-fn late_latch_delay(frame_interval: Duration) -> Duration {
-    let headroom_budget = frame_interval.saturating_sub(LATE_LATCH_RENDER_HEADROOM);
-    let max_delay = Duration::from_secs_f32(frame_interval.as_secs_f32() * LATE_LATCH_MAX_FRACTION);
-    headroom_budget.min(max_delay)
+fn late_latch_delay(frame_interval: Duration, foveal_inset_size: Option<u32>) -> Option<Duration> {
+    let (headroom, max_fraction) = match foveal_inset_size {
+        None => (LATE_LATCH_RENDER_HEADROOM, LATE_LATCH_MAX_FRACTION),
+        Some(size) if size <= LATE_LATCH_MAX_INSET_SIZE => (
+            LATE_LATCH_INSET_RENDER_HEADROOM,
+            LATE_LATCH_INSET_MAX_FRACTION,
+        ),
+        Some(_) => return None,
+    };
+    let headroom_budget = frame_interval.saturating_sub(headroom);
+    let max_delay = Duration::from_secs_f32(frame_interval.as_secs_f32() * max_fraction);
+    let delay = headroom_budget.min(max_delay);
+    (!delay.is_zero()).then_some(delay)
 }
 /// With nothing decoded by the inset decoder for this long, pairs are presented without an
 /// inset instead of waiting.
@@ -954,19 +968,25 @@ impl StreamContext {
     }
 
     fn peek_newer_complete_timestamp(&self, current: Duration) -> Option<Duration> {
-        if self.frame_gate.per_eye() {
+        let eye_ts = if self.frame_gate.per_eye() {
             let left = self.decoders[0]
                 .as_ref()
                 .and_then(|(_, source)| source.peek_latest_timestamp())?;
             let right = self.decoders[1]
                 .as_ref()
                 .and_then(|(_, source)| source.peek_latest_timestamp())?;
-            (left == right && left > current).then_some(left)
+            (left == right && left > current).then_some(left)?
         } else {
             self.decoders[0]
                 .as_ref()
                 .and_then(|(_, source)| source.peek_latest_timestamp())
-                .filter(|&ts| ts > current)
+                .filter(|&ts| ts > current)?
+        };
+        if let Some(inset_source) = &self.foveal_inset_decoder {
+            let inset_ts = inset_source.peek_latest_timestamp()?;
+            (inset_ts == eye_ts).then_some(eye_ts)
+        } else {
+            Some(eye_ts)
         }
     }
 
@@ -981,14 +1001,20 @@ impl StreamContext {
             + Duration::from_secs_f32(
                 frame_interval.as_secs_f32() * DECODER_MAX_TIMEOUT_MULTIPLIER,
             );
-        let zero_buffer_mode = self.foveal_inset_decoder.is_none()
-            && self
-                .decoders
-                .iter()
-                .flatten()
-                .any(|(cfg, _)| cfg.max_buffering_frames <= 0.0);
-        let late_latch_deadline =
-            zero_buffer_mode.then(|| render_start + late_latch_delay(frame_interval));
+        let zero_buffer_mode = self
+            .decoders
+            .iter()
+            .flatten()
+            .any(|(cfg, _)| cfg.max_buffering_frames <= 0.0);
+        let active_inset_size = self
+            .foveal_inset_decoder
+            .is_some()
+            .then_some(self.config.foveal_inset_size)
+            .flatten();
+        let late_latch_deadline = zero_buffer_mode
+            .then(|| late_latch_delay(frame_interval, active_inset_size))
+            .flatten()
+            .map(|delay| render_start + delay);
         let mut next_frame = None;
         loop {
             // A pair completed at the deadline (or retained after an XR acquisition failure)
@@ -1630,13 +1656,18 @@ mod input_pacing_tests {
 
     #[test]
     fn late_latch_delay_leaves_render_headroom_across_refresh_rates() {
-        let at_90 = late_latch_delay(Duration::from_micros(11_111));
+        let at_90 = late_latch_delay(Duration::from_micros(11_111), None).unwrap();
         assert!(at_90 >= Duration::from_millis(4) && at_90 <= Duration::from_micros(4_200));
 
-        let at_120 = late_latch_delay(Duration::from_micros(8_333));
+        let at_120 = late_latch_delay(Duration::from_micros(8_333), None).unwrap();
         assert!(at_120 >= Duration::from_micros(1_200) && at_120 <= Duration::from_micros(1_500));
 
-        let at_72 = late_latch_delay(Duration::from_micros(13_889));
+        let at_72 = late_latch_delay(Duration::from_micros(13_889), None).unwrap();
         assert!(at_72 >= Duration::from_micros(5_400) && at_72 <= Duration::from_micros(5_700));
+
+        // Small inset (<= 256 px) uses gentler late-latch; large inset (400 px) disables it.
+        let inset_90 = late_latch_delay(Duration::from_micros(11_111), Some(224)).unwrap();
+        assert!(inset_90 >= Duration::from_millis(3) && inset_90 <= Duration::from_micros(3_200));
+        assert!(late_latch_delay(Duration::from_micros(11_111), Some(400)).is_none());
     }
 }
