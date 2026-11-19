@@ -80,8 +80,8 @@ Goal: bring Beat Saber tracking accuracy, swing-reversal stability, visual laten
   - **Recommended competitive Beat Saber settings on Pico 4 Enterprise (USB):**
     - Run Beat Saber via **native OpenXR** (`-vrmode openxr` with BALVR OpenXR runtime) to bypass SteamVR's compositor (`steamvr_pipeline_frames`).
     - Set **Video → Maximum buffering** (`max_buffering_frames`) to `0.0 frames` (enables strict zero-buffer drain-to-latest + client late-latching).
-    - Disable **Video → Foveal chroma inset** during Beat Saber (removes +4.5 ms PC encode, +5.2 ms Pico GPU decode, and 600 Mbps USB contention).
-    - Use **USB + H.264 (CAVLC)** capped at **`~200 Mbps`**, AMF **`Speed`** preset, **VBAQ off**, **AMF Center bitrate priority off**, and **AMF Slices per frame `-1` (Default)** (~5–7 ms encode, ~3–4 ms decode, ~1.4 ms USB).
+    - Disable **Video → Foveal chroma inset** during Beat Saber (the single largest latency toggle: `+15–20 ms`, mostly from PyroWave GPU decode pushing Pico client `render` from `1.4 ms` to `8–9.8 ms`).
+    - Keep **USB + H.264 (CAVLC)** with **AMF Slices per frame `-1` (Default)** (`4` triggers AMF Error 4 and costs `+2.5–3 ms` encode). **VBAQ (`~0 ms`)**, **AMF Center bitrate priority (`~0–0.3 ms`)**, **AMF `Balanced` (`~0.5–1.5 ms`)**, and **`300–440 Mbps` (`+1.5–3 ms` vs 200 Mbps)** can stay ON permanently for VRChat quality without hurting Beat Saber.
     - Set **Headset → Performance level** CPU & GPU to **`Sustained High`** to lock 90 Hz without throttling.
     - Set **Headset → Controllers** prediction controls to `prediction_scale = 1.0–1.05`, `max_prediction_ms = 65–70 ms`, `swing_reversal_damping = 0.90–1.00` (live-tunable mid-song).
     - Keep USB audio at `15–20 ms` average buffering and `4–5 ms` batch size (or use wired PC headphones + Beat Saber's in-game Audio Latency slider matched to dashboard Total Latency).

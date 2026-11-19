@@ -2904,7 +2904,7 @@ pub fn session_settings_default() -> SettingsDefault {
             transcoding_view_resolution: view_resolution.clone(),
             emulated_headset_view_resolution: view_resolution,
             preferred_fps: 90.,
-            max_buffering_frames: 2.0,
+            max_buffering_frames: 0.0,
             buffering_history_weight: 0.90,
             enforce_server_frame_pacing: true,
             bitrate: bitrate_config_default(),
@@ -2954,15 +2954,15 @@ pub fn session_settings_default() -> SettingsDefault {
             },
             performance_level: PerformanceLevelConfigDefault {
                 cpu: SwitchDefault {
-                    enabled: false,
+                    enabled: true,
                     content: PerformanceLevelDefault {
-                        variant: PerformanceLevelDefaultVariant::PowerSavings,
+                        variant: PerformanceLevelDefaultVariant::SustainedHigh,
                     },
                 },
                 gpu: SwitchDefault {
-                    enabled: false,
+                    enabled: true,
                     content: PerformanceLevelDefault {
-                        variant: PerformanceLevelDefaultVariant::PowerSavings,
+                        variant: PerformanceLevelDefaultVariant::SustainedHigh,
                     },
                 },
             },
@@ -3438,7 +3438,7 @@ pub fn encoder_config_default() -> EncoderConfigDefault {
                 intra_period: -1,
                 max_ref_frames: -1,
                 intra_refresh_size: -1,
-                slices_per_frame: 4,
+                slices_per_frame: -1,
                 header_insertion_spacing: -1,
                 header_insertion_mode: AmfHeaderInsertionDefault {
                     variant: AmfHeaderInsertionDefaultVariant::Default,
