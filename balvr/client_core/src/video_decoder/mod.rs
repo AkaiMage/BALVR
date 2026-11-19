@@ -9,7 +9,7 @@ use balvr_common::anyhow::Result;
 use balvr_session::{CodecType, MediacodecProperty};
 use std::time::Duration;
 #[cfg(target_os = "android")]
-use std::{thread, time::Instant};
+use std::time::Instant;
 
 #[derive(Clone, Default, PartialEq)]
 pub struct VideoDecoderConfig {
@@ -83,29 +83,14 @@ impl VideoDecoderSource {
         None
     }
 
-    /// Block until a frame is ready or `timeout` elapses.
-    ///
-    /// PyroWave wakes the caller as soon as the GPU decode finishes. Other
-    /// codecs keep the old poll, but a frame that is already waiting is
-    /// returned without the extra sleep.
+    /// Block until a frame is ready or `timeout` elapses, waking immediately via condvar when
+    /// either MediaCodec or PyroWave delivers a decoded image.
     pub fn wait_frame(&mut self, timeout: Duration) -> Option<(Duration, *mut std::ffi::c_void)> {
         #[cfg(target_os = "android")]
         {
             match &mut self.inner {
                 SourceInner::Pyrowave(source) => source.wait_frame(timeout),
-                SourceInner::Media(source) => {
-                    let deadline = Instant::now() + timeout;
-                    loop {
-                        if let Some(frame) = source.dequeue_frame() {
-                            return Some(frame);
-                        }
-                        let now = Instant::now();
-                        if now >= deadline {
-                            return None;
-                        }
-                        thread::sleep((deadline - now).min(Duration::from_micros(500)));
-                    }
-                }
+                SourceInner::Media(source) => source.wait_frame(timeout),
             }
         }
         #[cfg(not(target_os = "android"))]

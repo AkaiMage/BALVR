@@ -3,7 +3,7 @@ use balvr_common::{
     RelaxedAtomic, ToAny,
     anyhow::{Context, Result, anyhow, bail},
     error, info,
-    parking_lot::Mutex,
+    parking_lot::{Condvar, Mutex},
     warn,
 };
 use balvr_session::{CodecType, MediacodecPropType};
@@ -23,7 +23,7 @@ use std::{
     ptr,
     sync::{Arc, Weak, mpsc},
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 struct FakeThreadSafe<T>(T);
@@ -105,38 +105,87 @@ pub struct VideoDecoderSource {
     running: Arc<RelaxedAtomic>,
     dequeue_thread: Option<JoinHandle<()>>,
     image_queue: Arc<Mutex<DecoderImages>>,
+    frame_notify: Arc<Condvar>,
     config: VideoDecoderConfig,
     buffering_running_average: f32,
 }
 
 unsafe impl Send for VideoDecoderSource {}
 
+fn dequeue_from_locked(
+    image_queue: &mut ImageQueue<QueuedImage>,
+    config: &VideoDecoderConfig,
+    buffering_running_average: &mut f32,
+) -> Option<(Duration, *mut c_void)> {
+    if image_queue.has_held_image() && image_queue.pending_len() == 0 {
+        return None;
+    }
+
+    // Strict zero-buffer mode: immediately drain to the single newest decoded picture
+    // instead of waiting for the slow buffering EMA to climb past 0.
+    if config.max_buffering_frames <= 0.0 {
+        *buffering_running_average = 0.0;
+        return image_queue
+            .dequeue_latest()
+            .map(|queued_image| (queued_image.timestamp, queued_image.buffer));
+    }
+
+    // use running average to give more weight to recent samples
+    *buffering_running_average = *buffering_running_average * config.buffering_history_weight
+        + image_queue.pending_len() as f32 * (1. - config.buffering_history_weight);
+    let discard_oldest = *buffering_running_average > config.max_buffering_frames;
+
+    image_queue
+        .dequeue(discard_oldest)
+        .map(|queued_image| (queued_image.timestamp, queued_image.buffer))
+}
+
 impl VideoDecoderSource {
     // The returned buffer stays valid until a later call returns a newer one.
     pub fn dequeue_frame(&mut self) -> Option<(Duration, *mut c_void)> {
         let mut images = self.image_queue.lock();
-        let image_queue = &mut images.queue;
+        dequeue_from_locked(
+            &mut images.queue,
+            &self.config,
+            &mut self.buffering_running_average,
+        )
+    }
 
-        if image_queue.has_held_image() && image_queue.pending_len() == 0 {
-            return None;
+    /// Blocks until a decoded frame is available or `timeout` elapses, waking immediately via
+    /// condvar when MediaCodec delivers an image to the `ImageReader`.
+    pub fn wait_frame(&mut self, timeout: Duration) -> Option<(Duration, *mut c_void)> {
+        let deadline = Instant::now() + timeout;
+        let mut images = self.image_queue.lock();
+        loop {
+            if let Some(frame) = dequeue_from_locked(
+                &mut images.queue,
+                &self.config,
+                &mut self.buffering_running_average,
+            ) {
+                return Some(frame);
+            }
+            if !self.running.value() || Instant::now() >= deadline {
+                return None;
+            }
+            if self
+                .frame_notify
+                .wait_until(&mut images, deadline)
+                .timed_out()
+            {
+                return dequeue_from_locked(
+                    &mut images.queue,
+                    &self.config,
+                    &mut self.buffering_running_average,
+                );
+            }
         }
-
-        // use running average to give more weight to recent samples
-        self.buffering_running_average = self.buffering_running_average
-            * self.config.buffering_history_weight
-            + image_queue.pending_len() as f32 * (1. - self.config.buffering_history_weight);
-        let discard_oldest =
-            self.buffering_running_average > self.config.max_buffering_frames as f32;
-
-        image_queue
-            .dequeue(discard_oldest)
-            .map(|queued_image| (queued_image.timestamp, queued_image.buffer))
     }
 }
 
 impl Drop for VideoDecoderSource {
     fn drop(&mut self) {
         self.running.set(false);
+        self.frame_notify.notify_all();
 
         // Destruction of decoder, buffered images and ImageReader. A codec
         // dequeue that never returns must not freeze the thread dropping this.
@@ -200,86 +249,22 @@ fn decoder_setup(
     Ok(decoder)
 }
 
-// The reader listener must not keep either the client context or its own queue alive.
-fn decoder_lifecycle(
-    config: VideoDecoderConfig,
-    csd_0: Vec<u8>,
-    frame_result_callback: Weak<impl Fn(Result<Duration>) + Send + Sync + 'static>,
-    running: Arc<RelaxedAtomic>,
-    decoder_sink: Arc<Mutex<Option<SharedMediaCodec>>>,
-    decoder_ready: mpsc::SyncSender<()>,
-    image_queue: Arc<Mutex<DecoderImages>>,
-    image_reader: &mut ImageReader,
-) -> Result<()> {
-    image_reader.set_image_listener(Box::new({
-        let image_queue = Arc::downgrade(&image_queue);
-        move |image_reader| {
-            let Some(image_queue) = image_queue.upgrade() else {
-                return;
-            };
-            let mut images = image_queue.lock();
-            if !images.source_alive {
-                return;
-            }
-            let image_queue = &mut images.queue;
-
-            if image_queue.prepare_for_acquire() {
-                warn!("Video frame queue overflow!");
-            }
-
-            match image_reader.acquire_next_image() {
-                Ok(AcquireResult::Image(image)) => {
-                    let timestamp = match image.timestamp() {
-                        Ok(timestamp) => Duration::from_nanos(timestamp as u64),
-                        Err(e) => {
-                            error!("ImageReader timestamp error: {e}");
-                            return;
-                        }
-                    };
-                    let buffer = match image.hardware_buffer() {
-                        Ok(buffer) => buffer.as_ptr().cast(),
-                        Err(e) => {
-                            error!("ImageReader hardware buffer error: {e}");
-                            return;
-                        }
-                    };
-
-                    if let Some(callback) = frame_result_callback.upgrade() {
-                        callback(Ok(timestamp));
-                    }
-
-                    image_queue.push(QueuedImage {
-                        timestamp,
-                        buffer,
-                        _image: image,
-                    });
-                }
-                Ok(e) => {
-                    error!("ImageReader error: {e:?}");
-
-                    image_queue.discard_oldest_unconsumed();
-                }
-                Err(e) => {
-                    error!("ImageReader error: {e}");
-
-                    image_queue.discard_unconsumed();
-                }
-            }
-        }
-    }))?;
-
-    // Documentation says that this call is necessary to properly dispose acquired buffers.
-    image_reader.set_buffer_removed_listener(Box::new(|_, _| ()))?;
-
+fn build_media_format(
+    config: &VideoDecoderConfig,
+    csd_0: &[u8],
+    inject_low_latency: bool,
+) -> MediaFormat {
     let mime = mime_for_codec(config.codec);
-
     let mut format = MediaFormat::new();
     format.set_str("mime", mime);
     // Given https://github.com/alvr-org/ALVR/pull/1933#discussion_r1431902906 - change at own risk.
     // It might be harmless, it might not be, but it's definitely a risk.
     format.set_i32("width", 512);
     format.set_i32("height", 1024);
-    format.set_buffer("csd-0", &csd_0);
+    format.set_buffer("csd-0", csd_0);
+    if inject_low_latency {
+        format.set_i32("low-latency", 1);
+    }
 
     for (key, prop) in &config.options {
         let maybe_error = match prop.ty {
@@ -306,20 +291,130 @@ fn decoder_lifecycle(
         }
     }
 
-    info!("Using AMediaCodec format:{} ", format);
+    format
+}
+
+// The reader listener must not keep either the client context or its own queue alive.
+#[expect(clippy::too_many_arguments)]
+fn decoder_lifecycle(
+    config: VideoDecoderConfig,
+    csd_0: Vec<u8>,
+    frame_result_callback: Weak<impl Fn(Result<Duration>) + Send + Sync + 'static>,
+    running: Arc<RelaxedAtomic>,
+    decoder_sink: Arc<Mutex<Option<SharedMediaCodec>>>,
+    decoder_ready: mpsc::SyncSender<()>,
+    image_queue: Arc<Mutex<DecoderImages>>,
+    frame_notify: Arc<Condvar>,
+    image_reader: &mut ImageReader,
+) -> Result<()> {
+    image_reader.set_image_listener(Box::new({
+        let image_queue = Arc::downgrade(&image_queue);
+        move |image_reader| {
+            let Some(image_queue) = image_queue.upgrade() else {
+                return;
+            };
+            let decoded_timestamp = {
+                let mut images = image_queue.lock();
+                if !images.source_alive {
+                    return;
+                }
+                let image_queue = &mut images.queue;
+
+                if image_queue.prepare_for_acquire() {
+                    warn!("Video frame queue overflow!");
+                }
+
+                match image_reader.acquire_next_image() {
+                    Ok(AcquireResult::Image(image)) => {
+                        let timestamp = match image.timestamp() {
+                            Ok(timestamp) => Duration::from_nanos(timestamp as u64),
+                            Err(e) => {
+                                error!("ImageReader timestamp error: {e}");
+                                return;
+                            }
+                        };
+                        let buffer = match image.hardware_buffer() {
+                            Ok(buffer) => buffer.as_ptr().cast(),
+                            Err(e) => {
+                                error!("ImageReader hardware buffer error: {e}");
+                                return;
+                            }
+                        };
+
+                        image_queue.push(QueuedImage {
+                            timestamp,
+                            buffer,
+                            _image: image,
+                        });
+                        frame_notify.notify_all();
+                        Some(timestamp)
+                    }
+                    Ok(e) => {
+                        error!("ImageReader error: {e:?}");
+
+                        image_queue.discard_oldest_unconsumed();
+                        None
+                    }
+                    Err(e) => {
+                        error!("ImageReader error: {e}");
+
+                        image_queue.discard_unconsumed();
+                        None
+                    }
+                }
+            };
+            // Invoke the callback after releasing `image_queue` so any consumer woken by the
+            // callback immediately sees the pushed image with zero lock contention.
+            if let Some(timestamp) = decoded_timestamp
+                && let Some(callback) = frame_result_callback.upgrade()
+            {
+                callback(Ok(timestamp));
+            }
+        }
+    }))?;
+
+    // Documentation says that this call is necessary to properly dispose acquired buffers.
+    image_reader.set_buffer_removed_listener(Box::new(|_, _| ()))?;
+
+    let user_set_low_latency = config.options.iter().any(|(key, _)| key == "low-latency");
+    let try_low_latency = !config.force_software_decoder
+        && !user_set_low_latency
+        && balvr_system_info::get_api_level() >= 30;
 
     let decoder = if config.force_software_decoder {
-        decoder_setup(config.codec, true, &format, &image_reader)?
+        let format = build_media_format(&config, &csd_0, false);
+        info!("Using AMediaCodec format:{format} ");
+        decoder_setup(config.codec, true, &format, image_reader)?
     } else {
+        // On Android 11+ (API 30+, e.g. Pico 4 / XR2, Quest 3), request standard KEY_LOW_LATENCY
+        // first and fall back to the plain format before software decoding if a vendor rejects it.
+        let hw_result = if try_low_latency {
+            let low_latency_format = build_media_format(&config, &csd_0, true);
+            info!("Using AMediaCodec format:{low_latency_format} ");
+            match decoder_setup(config.codec, false, &low_latency_format, image_reader) {
+                Ok(d) => Ok(d),
+                Err(e) => {
+                    warn!("Hardware decoder rejected low-latency=1 ({e:#}); retrying without it");
+                    let plain_format = build_media_format(&config, &csd_0, false);
+                    info!("Using AMediaCodec format:{plain_format} ");
+                    decoder_setup(config.codec, false, &plain_format, image_reader)
+                }
+            }
+        } else {
+            let plain_format = build_media_format(&config, &csd_0, false);
+            info!("Using AMediaCodec format:{plain_format} ");
+            decoder_setup(config.codec, false, &plain_format, image_reader)
+        };
+
         // Hardware decoders sometimes fail at the CSD-0.
         // May as well fall back if this occurs.
-        match decoder_setup(config.codec, false, &format, &image_reader) {
+        match hw_result {
             Ok(d) => d,
             Err(e) => {
                 // would be "warn!" but this is a severe caveat and a pretty major error.
                 error!("Attempting software fallback due to error in default decoder: {e:#}");
-
-                decoder_setup(config.codec, true, &format, &image_reader)?
+                let sw_format = build_media_format(&config, &csd_0, false);
+                decoder_setup(config.codec, true, &sw_format, image_reader)?
             }
         }
     };
@@ -389,13 +484,16 @@ pub fn video_decoder_split(
         retired_reader: None,
         source_alive: true,
     }));
+    let frame_notify = Arc::new(Condvar::new());
 
     let dequeue_thread = thread::spawn({
         let config = config.clone();
         let running = Arc::clone(&running);
         let decoder_sink = Arc::clone(&decoder_sink);
         let image_queue = Arc::clone(&image_queue);
+        let frame_notify = Arc::clone(&frame_notify);
         move || {
+            crate::raise_thread_priority();
             let mut image_reader = match ImageReader::new_with_usage(
                 1,
                 1,
@@ -406,6 +504,7 @@ pub fn video_decoder_split(
                 Ok(reader) => reader,
                 Err(e) => {
                     drop(decoder_ready);
+                    frame_notify.notify_all();
                     frame_result_callback(Err(anyhow!("{e}")));
                     return;
                 }
@@ -421,6 +520,7 @@ pub fn video_decoder_split(
                 decoder_sink,
                 decoder_ready,
                 Arc::clone(&image_queue),
+                Arc::clone(&frame_notify),
                 &mut image_reader,
             ) {
                 frame_result_callback(Err(e));
@@ -428,6 +528,7 @@ pub fn video_decoder_split(
 
             let mut images = image_queue.lock();
             images.queue.discard_unconsumed();
+            frame_notify.notify_all();
             if images.source_alive {
                 images.retired_reader = Some(FakeThreadSafe(image_reader));
             } else {
@@ -449,6 +550,7 @@ pub fn video_decoder_split(
         running,
         dequeue_thread: Some(dequeue_thread),
         image_queue,
+        frame_notify,
         config,
         buffering_running_average: 0.0,
     };

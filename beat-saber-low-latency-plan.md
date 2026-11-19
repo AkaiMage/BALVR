@@ -45,16 +45,18 @@ Goal: bring Beat Saber tracking accuracy, swing-reversal stability, visual laten
 
 ## 3. Cut client video queue, wakeup & decode latency
 
-- [ ] **Add strict zero-buffer "drain-to-latest" decoder mode and event-driven per-eye wakeup**
-  - **Where:** `balvr/client_core/src/video_decoder/android.rs`, `balvr/client_core/src/video_decoder/image_queue.rs`, `balvr/client_openxr/src/stream.rs`, `balvr/session/src/settings.rs`
+- [x] **Add strict zero-buffer "drain-to-latest" decoder mode and event-driven per-eye wakeup**
+  - **Where:** `balvr/client_core/src/video_decoder/{android.rs, image_queue.rs, mod.rs}`, `balvr/client_openxr/src/stream.rs`, `balvr/system_info/src/android.rs`, `balvr/session/src/settings.rs`
   - **Problems:**
-    - Default `max_buffering_frames: 2.0` with `buffering_history_weight: 0.90` lets 1–2 decoded frames (11–22 ms at 90 Hz) sit in `ImageQueue` before draining.
-    - In per-eye mode, `stream.rs` polls decoders in a `500 µs` sleep loop instead of waking immediately on a condvar when MediaCodec delivers an image.
-    - Verify Qualcomm XR2 (Pico 4 Enterprise) MediaCodec low-latency flags (`low-latency`, `vendor.qti-ext-dec-low-latency.enable`, `priority`, `operating-rate`).
-  - **Plan:**
-    - When `max_buffering_frames == 0.0`, immediately drain `ImageQueue` to the newest decoded image instead of waiting for the slow EMA (`0.90` weight).
-    - Add a condvar/notify wakeup when either eye decoder pushes a new frame so `stream.rs` wakes with ~0 µs delay instead of polling every 500 µs.
-    - Ensure Qualcomm XR2 low-latency MediaCodec defaults are applied on Pico 4 Enterprise.
+    - VR `max_buffering_frames` slider was clamped to `min = 1.0`, and even at `0.0` `android.rs` ran the slow `0.90`-weight EMA and `ImageQueue::dequeue` popped at most 1 stale frame.
+    - `VideoDecoderSource::wait_frame` (MediaCodec) and `StreamContext::render` (per-eye mode) both polled in `500 µs` sleep loops instead of waking via condvar when MediaCodec delivered an image.
+    - MediaCodec's dequeue thread did not raise thread priority, and Android 11+ (API 30+) standard `low-latency = 1` was commented out even though XR2 / Pico 4 Enterprise supports it.
+  - **Fix:**
+    - Lowered VR `max_buffering_frames` slider `min` to `0.0` in `settings.rs`.
+    - Added `ImageQueue::dequeue_latest` and wired `max_buffering_frames <= 0.0` in `android.rs` to drain directly to the single newest decoded frame immediately without EMA lag.
+    - Added condvar wakeup (`frame_notify`) to MediaCodec `VideoDecoderSource::wait_frame` (replacing `500 µs` sleep polling) and pushed `QueuedImage` before notifying + invoking the frame callback outside the lock.
+    - Added a shared generation-counted `FrameWakeup` condvar in `StreamContext::render` notified by both eye decoders so per-eye mode wakes with ~0 µs delay instead of polling every 500 µs.
+    - Raised MediaCodec dequeue thread priority (`raise_thread_priority()`) and auto-enabled Android API 30+ `low-latency = 1` (alongside existing `vendor.qti-ext-dec-low-latency.enable = 1`, `priority = 0`, `operating-rate = i32::MAX`) with automatic retry without `low-latency` if a device rejects it.
 
 ## 4. OpenXR latest-sample controller freshness & exact `time` prediction
 

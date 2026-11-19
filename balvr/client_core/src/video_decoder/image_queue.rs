@@ -63,6 +63,23 @@ impl<T> ImageQueue<T> {
         self.images.front()
     }
 
+    /// Strict zero-buffer dequeue: drops the previously held image (if any) and every older
+    /// unconsumed image so the consumer always receives the single newest decoded frame.
+    pub(super) fn dequeue_latest(&mut self) -> Option<&T> {
+        if self.pending_len() == 0 {
+            return None;
+        }
+
+        if self.front_in_use {
+            self.images.pop_front();
+        }
+        while self.images.len() > 1 {
+            self.images.pop_front();
+        }
+        self.front_in_use = true;
+        self.images.front()
+    }
+
     pub(super) fn release_all(&mut self) {
         self.images.clear();
         self.front_in_use = false;
@@ -204,5 +221,37 @@ mod tests {
         assert!(!queue.has_held_image());
         assert_eq!(queue.pending_len(), 0);
         assert!(queue.dequeue(false).is_none());
+    }
+
+    #[test]
+    fn dequeue_latest_drains_all_stale_frames_and_keeps_held_until_replacement() {
+        let mut queue = ImageQueue::new(5);
+        let (held, held_alive) = Image::new(1);
+        queue.push(held);
+        let ptr1 = queue.dequeue_latest().unwrap().value.as_ref() as *const u32;
+        assert_eq!(unsafe { *ptr1 }, 1);
+        assert!(held_alive.get());
+        // No pending replacement: held image stays alive and untouched.
+        assert!(queue.dequeue_latest().is_none());
+        assert!(held_alive.get());
+        assert_eq!(unsafe { *ptr1 }, 1);
+
+        let (stale_a, stale_a_alive) = Image::new(2);
+        let (stale_b, stale_b_alive) = Image::new(3);
+        let (stale_c, stale_c_alive) = Image::new(4);
+        let (newest, newest_alive) = Image::new(5);
+        queue.push(stale_a);
+        queue.push(stale_b);
+        queue.push(stale_c);
+        queue.push(newest);
+
+        let latest_val = *queue.dequeue_latest().unwrap().value;
+        assert_eq!(latest_val, 5);
+        assert!(!held_alive.get());
+        assert!(!stale_a_alive.get());
+        assert!(!stale_b_alive.get());
+        assert!(!stale_c_alive.get());
+        assert!(newest_alive.get());
+        assert_eq!(queue.pending_len(), 0);
     }
 }

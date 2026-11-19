@@ -24,7 +24,7 @@ pub fn context() -> jobject {
     ndk_context::android_context().context().cast()
 }
 
-fn get_api_level() -> i32 {
+pub fn get_api_level() -> i32 {
     vm().attach_current_thread(|env| {
         env.get_static_field(
             jni_str!("android/os/Build$VERSION"),

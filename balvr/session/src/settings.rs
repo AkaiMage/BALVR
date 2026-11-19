@@ -1438,9 +1438,9 @@ For eye-tracked foveation, enable Headset > Face tracking > Sink > Eye-tracked f
     #[schema(
         strings(
             display_name = "Maximum buffering",
-            help = "Increasing this value will help reduce stutter but it will increase latency"
+            help = "Increasing this value will help reduce stutter but it will increase latency. At 0, the decoder always drains to the newest picture immediately for minimum latency."
         ),
-        gui(slider(min = 1.0, max = 10.0, step = 0.1, logarithmic)),
+        gui(slider(min = 0.0, max = 10.0, step = 0.1, logarithmic)),
         suffix = " frames"
     )]
     pub max_buffering_frames: f32,

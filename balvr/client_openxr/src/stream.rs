@@ -15,7 +15,7 @@ use balvr_common::{
     error,
     glam::{Mat4, UVec2, Vec2, Vec3},
     info,
-    parking_lot::{Mutex, RwLock},
+    parking_lot::{Condvar, Mutex, RwLock},
     warn,
 };
 use balvr_graphics::{
@@ -345,6 +345,39 @@ impl ParsedStreamConfig {
     }
 }
 
+/// Shared event-driven wakeup notified whenever any eye decoder delivers a new decoded image,
+/// eliminating 500 us sleep polling in per-eye render waits.
+#[derive(Default)]
+struct FrameWakeup {
+    generation: Mutex<u64>,
+    condvar: Condvar,
+}
+
+impl FrameWakeup {
+    fn notify(&self) {
+        let mut generation = self.generation.lock();
+        *generation = generation.wrapping_add(1);
+        self.condvar.notify_all();
+    }
+
+    fn generation(&self) -> u64 {
+        *self.generation.lock()
+    }
+
+    fn wait_since(&self, seen: u64, deadline: Instant) {
+        let mut generation = self.generation.lock();
+        while *generation == seen {
+            if self
+                .condvar
+                .wait_until(&mut generation, deadline)
+                .timed_out()
+            {
+                break;
+            }
+        }
+    }
+}
+
 pub struct StreamContext {
     core_context: Arc<ClientCoreContext>,
     xr_session: xr::Session<xr::OpenGlEs>,
@@ -364,6 +397,7 @@ pub struct StreamContext {
     target_view_resolution: UVec2,
     renderer: StreamRenderer,
     decoders: [Option<(VideoDecoderConfig, VideoDecoderSource)>; 2],
+    frame_wakeup: Arc<FrameWakeup>,
     foveal_inset_decoder: Option<VideoDecoderSource>,
     use_custom_reprojection: bool,
     // Decoder candidates may differ; only complete pairs reach the persistent GPU staging image.
@@ -572,6 +606,7 @@ impl StreamContext {
             target_view_resolution,
             renderer,
             decoders: [None, None],
+            frame_wakeup: Arc::new(FrameWakeup::default()),
             foveal_inset_decoder: None,
             frame_gate,
             foveal_inset_slot: FovealInsetSlot::new(),
@@ -707,12 +742,16 @@ impl StreamContext {
         let core = Arc::clone(&self.core_context);
         let (mut sink, source) = video_decoder::create_decoder(new_config.clone(), {
             let ctx = Arc::clone(&core);
-            move |maybe_timestamp: Result<Duration>| match maybe_timestamp {
-                Ok(timestamp) => {
-                    ctx.report_frame_decoded(timestamp);
-                    ctx.report_eye_frame_decoded(timestamp, 0);
+            let wakeup = Arc::clone(&self.frame_wakeup);
+            move |maybe_timestamp: Result<Duration>| {
+                match maybe_timestamp {
+                    Ok(timestamp) => {
+                        ctx.report_frame_decoded(timestamp);
+                        ctx.report_eye_frame_decoded(timestamp, 0);
+                    }
+                    Err(e) => ctx.report_fatal_decoder_error(&e.to_string()),
                 }
-                Err(e) => ctx.report_fatal_decoder_error(&e.to_string()),
+                wakeup.notify();
             }
         });
         self.decoders[0] = Some((new_config.clone(), source));
@@ -765,9 +804,13 @@ impl StreamContext {
             let (mut sink_right, source_right) =
                 video_decoder::create_decoder(new_config.clone(), {
                     let ctx = Arc::clone(&core);
-                    move |maybe_timestamp: Result<Duration>| match maybe_timestamp {
-                        Ok(timestamp) => ctx.report_eye_frame_decoded(timestamp, 1),
-                        Err(e) => ctx.report_fatal_decoder_error(&e.to_string()),
+                    let wakeup = Arc::clone(&self.frame_wakeup);
+                    move |maybe_timestamp: Result<Duration>| {
+                        match maybe_timestamp {
+                            Ok(timestamp) => ctx.report_eye_frame_decoded(timestamp, 1),
+                            Err(e) => ctx.report_fatal_decoder_error(&e.to_string()),
+                        }
+                        wakeup.notify();
                     }
                 });
             self.decoders[1] = Some((new_config, source_right));
@@ -924,6 +967,7 @@ impl StreamContext {
                 break;
             }
 
+            let seen_generation = self.frame_wakeup.generation();
             let mut progressed = false;
             for eye in 0..2 {
                 if !self.frame_gate.needs_frame(eye) {
@@ -950,11 +994,8 @@ impl StreamContext {
                 }
             }
             if !progressed {
-                thread::sleep(
-                    frame_poll_deadline
-                        .saturating_duration_since(Instant::now())
-                        .min(Duration::from_micros(500)),
-                );
+                self.frame_wakeup
+                    .wait_since(seen_generation, frame_poll_deadline);
             }
         }
 
@@ -1504,5 +1545,30 @@ mod input_pacing_tests {
             assert_eq!(interval(rate), interval(72.0));
         }
         assert!(interval(120.0) < interval(72.0));
+    }
+
+    #[test]
+    fn frame_wakeup_returns_immediately_when_notified_before_wait() {
+        let wakeup = FrameWakeup::default();
+        let seen = wakeup.generation();
+        wakeup.notify();
+        let start = Instant::now();
+        wakeup.wait_since(seen, start + Duration::from_secs(1));
+        assert!(start.elapsed() < Duration::from_millis(50));
+    }
+
+    #[test]
+    fn frame_wakeup_wakes_blocked_waiter_promptly() {
+        let wakeup = Arc::new(FrameWakeup::default());
+        let seen = wakeup.generation();
+        let notifier = Arc::clone(&wakeup);
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(5));
+            notifier.notify();
+        });
+        let start = Instant::now();
+        wakeup.wait_since(seen, start + Duration::from_secs(1));
+        handle.join().unwrap();
+        assert!(start.elapsed() < Duration::from_millis(200));
     }
 }
