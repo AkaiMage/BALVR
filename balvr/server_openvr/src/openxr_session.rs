@@ -6,10 +6,10 @@
 
 use crate::{
     BUTTONS, EYE_TRACKED_FOVEATION, HEAD_POSE_QUEUE, LIVE_STREAM, LOCAL_VIEW_PARAMS,
-    SERVER_CORE_CONTEXT,
+    SERVER_CORE_CONTEXT, tracking,
 };
 use balvr_common::{
-    HAND_LEFT_ID, HAND_RIGHT_ID, Pose,
+    HAND_LEFT_ID, HAND_RIGHT_ID, HEAD_ID, Pose,
     openxr_session::{self, SessionSnapshot},
     parking_lot::Mutex,
     settings_schema::Switch,
@@ -45,6 +45,16 @@ pub fn note_idr() {
     REQUEST_IDR.store(true, Ordering::Relaxed);
 }
 
+/// When the compositor stops sending frames, SteamVR's encoder takes over on reference frames
+/// the headset never decoded: its pictures turn to blocks over the game's last frame until a key
+/// frame. So it starts with one, whether the compositor ended the session or its pipe dropped.
+fn set_session_active(active: bool) {
+    let was_active = SESSION_ACTIVE.swap(active, Ordering::Relaxed);
+    if was_active && !active {
+        unsafe { crate::RequestIDR() };
+    }
+}
+
 pub fn serve() {
     thread_priority();
     loop {
@@ -54,7 +64,7 @@ pub fn serve() {
                 if let Err(error) = serve_one(&mut file) {
                     warn!("OpenXR session client ended: {error}");
                 }
-                SESSION_ACTIVE.store(false, Ordering::Relaxed);
+                set_session_active(false);
             }
             Err(error) => {
                 warn!("OpenXR session pipe failed: {error}");
@@ -84,7 +94,7 @@ fn serve_one(file: &mut File) -> io::Result<()> {
             }
             openxr_session::SESSION => {
                 let active = payload.first().copied().unwrap_or(0) != 0;
-                SESSION_ACTIVE.store(active, Ordering::Relaxed);
+                set_session_active(active);
                 warn!("OpenXR session {}", if active { "begun" } else { "ended" });
                 vec![1]
             }
@@ -124,6 +134,7 @@ fn snapshot() -> SessionSnapshot {
     let mut params_updated = false;
     let mut left_hand = Pose::IDENTITY;
     let mut right_hand = Pose::IDENTITY;
+    let mut eye_gaze = None;
     let streaming = SERVER_CORE_CONTEXT.read().is_some();
     if let Some(context) = &*SERVER_CORE_CONTEXT.read() {
         let latency = context.get_motion_to_photon_latency();
@@ -137,6 +148,14 @@ fn snapshot() -> SessionSnapshot {
         }
         if let Some(motion) = context.get_device_motion(*HAND_RIGHT_ID, stamp) {
             right_hand = motion.predict(stamp, target).pose;
+        }
+        // The gaze is taken with the head as it was sampled, not as predicted: the eyes hold on
+        // what they look at while the head turns.
+        if balvr_server_core::with_settings(|settings| settings.headset.eye_tracking.game_eye_gaze)
+            && let Some(sample) = context.get_eye_sample(stamp)
+            && let Some(head) = context.get_device_motion(*HEAD_ID, stamp)
+        {
+            eye_gaze = tracking::eye_gaze_pose(&sample, head.pose, &views);
         }
         let (cached_bitrate, cached_framerate) = configured_bitrate();
         if cached_bitrate > 0 {
@@ -168,6 +187,7 @@ fn snapshot() -> SessionSnapshot {
         decoder_max_bitrate: live.decoder_max_bitrate,
         foveated: live.foveated,
         foveation_centers,
+        eye_gaze,
         bitrate_bps,
         framerate,
         params_updated,

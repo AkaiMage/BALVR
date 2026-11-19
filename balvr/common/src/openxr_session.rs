@@ -51,6 +51,9 @@ pub struct SessionSnapshot {
     /// Eye-tracked foveation centers for `stamp_ns`, already aligned, in left/right eye and X/Y
     /// order. Absent when eye-tracked foveation is off or no gaze was usable for that sample.
     pub foveation_centers: Option<[[f32; 2]; 2]>,
+    /// The gaze ray for `stamp_ns` in the head's tracking space, -Z along the gaze, when eye gaze
+    /// for games is on and the eyes are open and tracked.
+    pub eye_gaze: Option<Pose>,
 }
 
 #[derive(Clone, Copy)]
@@ -185,6 +188,13 @@ pub fn encode_snapshot(snapshot: &SessionSnapshot) -> Vec<u8> {
         None => out.push(0),
     }
     push_centers(&mut out, snapshot.foveation_centers);
+    match snapshot.eye_gaze {
+        Some(pose) => {
+            out.push(1);
+            push_pose(&mut out, pose);
+        }
+        None => out.push(0),
+    }
     out
 }
 
@@ -239,6 +249,11 @@ pub fn decode_snapshot(bytes: &[u8]) -> io::Result<SessionSnapshot> {
             None
         },
         foveation_centers: take_centers(&mut cursor)?,
+        eye_gaze: if take_u8(&mut cursor)? != 0 {
+            Some(take_pose(&mut cursor)?)
+        } else {
+            None
+        },
     })
 }
 
@@ -484,5 +499,56 @@ mod tests {
         );
         assert!(buffer.is_empty());
         assert_eq!(buffer.as_ptr(), expected_ptr);
+    }
+
+    #[test]
+    fn snapshot_carries_the_gaze_after_the_foveation_centers() {
+        let gaze = Pose {
+            orientation: crate::glam::Quat::from_rotation_y(0.2),
+            position: crate::glam::Vec3::new(0.1, 1.6, -0.3),
+        };
+        let mut snapshot = SessionSnapshot {
+            stamp_ns: 42,
+            head: Pose::IDENTITY,
+            views: [ViewParams::DUMMY; 2],
+            left_hand: Pose::IDENTITY,
+            right_hand: Pose::IDENTITY,
+            buttons: vec![(7, 0.5)],
+            photon_ns: 1,
+            eye_w: 2,
+            eye_h: 3,
+            refresh_hz: 90.0,
+            codec: 1,
+            bitrate_bps: 4,
+            framerate: 90.0,
+            params_updated: true,
+            request_idr: false,
+            streaming: true,
+            emulated_w: 5,
+            emulated_h: 6,
+            h264_profile: 0,
+            use_10bit: false,
+            encoding_gamma: 1.0,
+            enable_hdr: false,
+            decoder_max_level: 61,
+            decoder_high_tier: true,
+            decoder_max_bitrate: 7,
+            foveated: None,
+            foveation_centers: Some([[0.1, 0.2], [0.3, 0.4]]),
+            eye_gaze: Some(gaze),
+        };
+        let decoded = decode_snapshot(&encode_snapshot(&snapshot)).unwrap();
+        assert_eq!(decoded.foveation_centers, snapshot.foveation_centers);
+        let decoded_gaze = decoded.eye_gaze.unwrap();
+        assert_eq!(decoded_gaze.position, gaze.position);
+        assert_eq!(decoded_gaze.orientation, gaze.orientation);
+
+        snapshot.eye_gaze = None;
+        assert!(
+            decode_snapshot(&encode_snapshot(&snapshot))
+                .unwrap()
+                .eye_gaze
+                .is_none()
+        );
     }
 }

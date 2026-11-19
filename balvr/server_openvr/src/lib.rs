@@ -396,6 +396,7 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
 
         let mut last_resync = Instant::now();
         let mut steamvr_eye_gaze = tracking::SteamvrEyeGaze::default();
+        let mut eye_tracking_report = tracking::EyeTrackingReport::default();
         loop {
             let Ok(event) = events_receiver.recv() else {
                 break;
@@ -538,6 +539,7 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                             );
                         }
                         unsafe { SetEyeGaze(steamvr_eye_gaze.update(eye_sample, Instant::now())) };
+                        eye_tracking_report.note(&eye_sample, Instant::now());
 
                         let ffi_head_motion = predicted_head_motion.map(|motion| {
                             let mut head_pose_queue_lock = HEAD_POSE_QUEUE.lock();

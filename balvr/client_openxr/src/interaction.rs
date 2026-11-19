@@ -163,7 +163,7 @@ impl InteractionSourcesConfig {
                     || *sources == FaceTrackingSourcesConfig::PreferFullFaceTracking
             }),
             eye_tracking: eye_tracking.foveated_encoding
-                || eye_tracking.steamvr_eye_gaze
+                || eye_tracking.game_eye_gaze
                 || settings.headset.social_presence.enabled()
                 || face_tracking.is_some(),
             body_tracking: settings

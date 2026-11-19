@@ -59,6 +59,7 @@ struct SharedState {
 struct Hands {
     left: Pose,
     right: Pose,
+    gaze: Option<Pose>,
     buttons: HashMap<u64, f32>,
 }
 
@@ -115,6 +116,7 @@ static HANDS: LazyLock<Mutex<Hands>> = LazyLock::new(|| {
     Mutex::new(Hands {
         left: Pose::IDENTITY,
         right: Pose::IDENTITY,
+        gaze: None,
         buttons: HashMap::new(),
     })
 });
@@ -325,6 +327,7 @@ fn apply_snapshot(
     if let Ok(mut hands) = HANDS.lock() {
         hands.left = snapshot.left_hand;
         hands.right = snapshot.right_hand;
+        hands.gaze = snapshot.eye_gaze;
         hands.buttons.clear();
         for (id, value) in &snapshot.buttons {
             hands.buttons.insert(*id, *value);
@@ -496,6 +499,9 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
                         refresh_hz: snapshot.refresh_hz,
                         eye_w: snapshot.eye_w,
                         eye_h: snapshot.eye_h,
+                        eye_gaze: balvr_server_core::with_settings(|settings| {
+                            settings.headset.eye_tracking.game_eye_gaze
+                        }),
                     }
                 };
                 protocol::write_packet(&mut file, HELLO_ACK, &protocol::encode_hello_ack(&ack))?;
@@ -585,13 +591,26 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
                 protocol::write_packet(&mut file, SUBMIT_ACK, &[u8::from(ok)])?;
             }
             CONTROLLERS => {
-                if let Some(snapshot) = session_link::snapshot() {
-                    apply_snapshot(state, &snapshot);
+                let snapshot = session_link::snapshot();
+                if let Some(snapshot) = &snapshot {
+                    apply_snapshot(state, snapshot);
                 }
-                let hands = HANDS.lock().unwrap_or_else(|error| error.into_inner());
+                let mut hands = HANDS.lock().unwrap_or_else(|error| error.into_inner());
+                // The last pose of a hand is still a place to draw it. A gaze from a session that
+                // is gone is not where the eyes look.
+                if snapshot.is_none() {
+                    hands.gaze = None;
+                }
                 let msg = protocol::ControllersMsg {
                     left: pose_msg(hands.left),
                     right: pose_msg(hands.right),
+                    gaze: hands.gaze.map_or(
+                        PoseMsg {
+                            valid: false,
+                            ..PoseMsg::IDENTITY
+                        },
+                        pose_msg,
+                    ),
                     buttons: hands
                         .buttons
                         .iter()

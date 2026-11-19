@@ -1,15 +1,27 @@
 //! Khronos hello_xr-style D3D11 client. Loads `balvr_xr_runtime.dll`, drives one stereo frame, and
-//! checks that the compositor accepted the shared textures without SteamVR.
+//! checks that the compositor accepted the shared textures without SteamVR. A stand-in for the
+//! driver's headset session serves a fixed eye gaze, which the game must locate through
+//! XR_EXT_eye_gaze_interaction.
+//!
+//! `--live-gaze` skips the stand-in and talks to the running driver instead: with SteamVR up and
+//! the headset streaming, it shows a magenta view for 20 s and prints where the eyes look.
 
 use std::{
     ffi::{CString, c_char, c_void},
+    fs::File,
     mem::{ManuallyDrop, size_of, zeroed},
+    os::windows::io::{AsRawHandle, FromRawHandle},
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
+use balvr_common::{
+    Pose, ViewParams,
+    glam::{Quat, Vec3},
+    openxr_session::{self, SessionSnapshot},
+};
 use balvr_xr_runtime::{NegotiateLoaderInfo, NegotiateRuntimeRequest, xr_api as xr};
 use windows::core::Interface;
 
@@ -20,14 +32,24 @@ fn main() {
     }
 }
 
+/// How long `--live-gaze` prints the headset's gaze, and how often.
+const LIVE_GAZE_DURATION: Duration = Duration::from_secs(20);
+const LIVE_GAZE_PRINT_INTERVAL: Duration = Duration::from_millis(100);
+
 fn smoke() -> Result<(), String> {
     let exe_dir = std::env::current_exe()
         .map_err(|error| error.to_string())?
         .parent()
         .ok_or("missing exe directory")?
         .to_owned();
+    // With --live-gaze the compositor talks to the running driver, so the headset's real gaze
+    // comes through, and the tool renders for a while and prints it.
+    let live_gaze = std::env::args().any(|arg| arg == "--live-gaze");
+    if !live_gaze {
+        start_fake_driver()?;
+    }
     let mut compositor = Compositor::start(&exe_dir)?;
-    let outcome = run_frame(&exe_dir);
+    let outcome = run_frame(&exe_dir, live_gaze);
     if outcome.is_ok() {
         let started = Instant::now();
         while started.elapsed() < Duration::from_secs(3)
@@ -45,7 +67,14 @@ fn smoke() -> Result<(), String> {
                     "xrEndFrame returned, but the compositor did not accept a frame.\n{log}"
                 ));
             }
-            println!("BALVR OpenXR smoke test: D3D11 frame accepted without SteamVR");
+            println!(
+                "BALVR OpenXR smoke test: D3D11 frames accepted and eye gaze located{}",
+                if live_gaze {
+                    " from the headset"
+                } else {
+                    " without SteamVR"
+                }
+            );
             Ok(())
         }
         Err(error) => Err(format!("{error}\n{log}")),
@@ -120,6 +149,127 @@ impl Compositor {
     }
 }
 
+fn gaze_pose() -> Pose {
+    Pose {
+        orientation: Quat::from_rotation_y(0.3),
+        position: Vec3::new(0.01, 1.6, -0.02),
+    }
+}
+
+fn fake_snapshot() -> SessionSnapshot {
+    SessionSnapshot {
+        stamp_ns: 1,
+        head: Pose::IDENTITY,
+        views: [ViewParams::DUMMY; 2],
+        left_hand: Pose::IDENTITY,
+        right_hand: Pose::IDENTITY,
+        buttons: Vec::new(),
+        photon_ns: 0,
+        // No stream size, so the compositor keeps the encoder it started with.
+        eye_w: 0,
+        eye_h: 0,
+        refresh_hz: 0.0,
+        codec: 0,
+        bitrate_bps: 0,
+        framerate: 0.0,
+        params_updated: false,
+        request_idr: false,
+        streaming: true,
+        emulated_w: 0,
+        emulated_h: 0,
+        h264_profile: 0,
+        use_10bit: false,
+        encoding_gamma: 1.0,
+        enable_hdr: false,
+        decoder_max_level: 0,
+        decoder_high_tier: false,
+        decoder_max_bitrate: 0,
+        foveated: None,
+        foveation_centers: None,
+        eye_gaze: Some(gaze_pose()),
+    }
+}
+
+/// One instance of the driver's session pipe. The first one fails when a real driver owns it.
+fn create_session_pipe(first: bool) -> Result<File, String> {
+    use windows::{
+        Win32::{
+            Foundation::INVALID_HANDLE_VALUE,
+            Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX},
+            System::Pipes::{CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT},
+        },
+        core::PCWSTR,
+    };
+    let name: Vec<u16> = openxr_session::PIPE_NAME
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut mode = PIPE_ACCESS_DUPLEX;
+    if first {
+        mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+    }
+    let handle = unsafe {
+        CreateNamedPipeW(
+            PCWSTR(name.as_ptr()),
+            mode,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            1,
+            64 * 1024,
+            64 * 1024,
+            0,
+            None,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(format!(
+            "cannot own the driver session pipe (is SteamVR running?): {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(unsafe { File::from_raw_handle(handle.0 as *mut c_void) })
+}
+
+/// Answers the compositor the way the driver does: a snapshot with the gaze, and an
+/// acknowledgement for everything else.
+fn start_fake_driver() -> Result<(), String> {
+    let mut pipe = create_session_pipe(true)?;
+    std::thread::spawn(move || {
+        loop {
+            serve_fake_driver(pipe);
+            match create_session_pipe(false) {
+                Ok(next) => pipe = next,
+                Err(_) => return,
+            }
+        }
+    });
+    Ok(())
+}
+
+fn serve_fake_driver(mut pipe: File) {
+    use windows::Win32::{
+        Foundation::{ERROR_PIPE_CONNECTED, HANDLE},
+        System::Pipes::ConnectNamedPipe,
+    };
+    if let Err(error) = unsafe { ConnectNamedPipe(HANDLE(pipe.as_raw_handle()), None) }
+        && error.code() != ERROR_PIPE_CONNECTED.to_hresult()
+    {
+        return;
+    }
+    let mut payload = Vec::new();
+    while let Ok(tag) =
+        openxr_session::read_framed(&mut pipe, &mut payload, openxr_session::MAX_PAYLOAD)
+    {
+        let response = if tag == openxr_session::SNAPSHOT {
+            openxr_session::encode_snapshot(&fake_snapshot())
+        } else {
+            vec![1]
+        };
+        if openxr_session::write_packet(&mut pipe, tag, &response).is_err() {
+            return;
+        }
+    }
+}
+
 fn encoder_dll_path() -> String {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let deps = manifest.join("../../deps");
@@ -134,7 +284,7 @@ fn encoder_dll_path() -> String {
     path
 }
 
-fn run_frame(exe_dir: &std::path::Path) -> Result<(), String> {
+fn run_frame(exe_dir: &std::path::Path, live_gaze: bool) -> Result<(), String> {
     let dll = exe_dir.join("balvr_xr_runtime.dll");
     let wide: Vec<u16> = dll
         .as_os_str()
@@ -186,6 +336,7 @@ fn run_frame(exe_dir: &std::path::Path) -> Result<(), String> {
     let extensions = [
         c"XR_KHR_D3D11_enable".as_ptr(),
         c"XR_KHR_composition_layer_depth".as_ptr(),
+        c"XR_EXT_eye_gaze_interaction".as_ptr(),
     ];
     let mut app_name = [0i8; 128];
     write_name(&mut app_name, "BALVR OpenXR smoke");
@@ -217,6 +368,7 @@ fn run_frame(exe_dir: &std::path::Path) -> Result<(), String> {
     check("xrGetSystem", unsafe {
         proc::<GetSystem>(get, instance, "xrGetSystem")?(instance, &get_info, &mut system)
     })?;
+    check_eye_gaze_support(get, instance, system)?;
 
     let mut requirements: xr::GraphicsRequirementsD3D11KHR = unsafe { zeroed() };
     requirements.ty = xr::StructureType::GRAPHICS_REQUIREMENTS_D3D11_KHR;
@@ -343,93 +495,141 @@ fn run_frame(exe_dir: &std::path::Path) -> Result<(), String> {
         })?;
     }
 
+    let gaze_space = bind_eye_gaze(get, instance, session)?;
+    let view_space = if live_gaze {
+        let mut view_info: xr::ReferenceSpaceCreateInfo = unsafe { zeroed() };
+        view_info.ty = xr::StructureType::REFERENCE_SPACE_CREATE_INFO;
+        view_info.reference_space_type = xr::ReferenceSpaceType::VIEW;
+        view_info.pose_in_reference_space.orientation.w = 1.0;
+        let mut view_space = xr::Space::NULL;
+        check("xrCreateReferenceSpace", unsafe {
+            proc::<CreateReferenceSpace>(get, instance, "xrCreateReferenceSpace")?(
+                session,
+                &view_info,
+                &mut view_space,
+            )
+        })?;
+        println!(
+            "Printing the headset's gaze for {} s. Look around and blink.",
+            LIVE_GAZE_DURATION.as_secs()
+        );
+        view_space
+    } else {
+        xr::Space::NULL
+    };
+    let live_until = Instant::now() + LIVE_GAZE_DURATION;
+    let mut last_print = None::<Instant>;
+    let mut saw_gaze = false;
+
     let mut wait_info: xr::FrameWaitInfo = unsafe { zeroed() };
     wait_info.ty = xr::StructureType::FRAME_WAIT_INFO;
-    let mut frame_state: xr::FrameState = unsafe { zeroed() };
-    check("xrWaitFrame", unsafe {
-        proc::<WaitFrame>(get, instance, "xrWaitFrame")?(session, &wait_info, &mut frame_state)
-    })?;
     let mut begin_info: xr::FrameBeginInfo = unsafe { zeroed() };
     begin_info.ty = xr::StructureType::FRAME_BEGIN_INFO;
-    check("xrBeginFrame", unsafe {
-        proc::<BeginFrame>(get, instance, "xrBeginFrame")?(session, &begin_info)
-    })?;
+    loop {
+        let mut frame_state: xr::FrameState = unsafe { zeroed() };
+        check("xrWaitFrame", unsafe {
+            proc::<WaitFrame>(get, instance, "xrWaitFrame")?(session, &wait_info, &mut frame_state)
+        })?;
+        check("xrBeginFrame", unsafe {
+            proc::<BeginFrame>(get, instance, "xrBeginFrame")?(session, &begin_info)
+        })?;
+        let time = frame_state.predicted_display_time;
+        if !live_gaze {
+            check_fake_gaze(get, instance, session, gaze_space, space, time)?;
+        } else if last_print.is_none_or(|last| last.elapsed() >= LIVE_GAZE_PRINT_INTERVAL) {
+            saw_gaze |= print_live_gaze(get, instance, session, gaze_space, view_space, time)?;
+            last_print = Some(Instant::now());
+        }
 
-    let mut locate: xr::ViewLocateInfo = unsafe { zeroed() };
-    locate.ty = xr::StructureType::VIEW_LOCATE_INFO;
-    locate.view_configuration_type = xr::ViewConfigurationType::PRIMARY_STEREO;
-    locate.display_time = frame_state.predicted_display_time;
-    locate.space = space;
-    let mut view_state: xr::ViewState = unsafe { zeroed() };
-    let mut located = [unsafe { zeroed::<xr::View>() }, unsafe { zeroed() }];
-    let mut located_count = 0u32;
-    check("xrLocateViews", unsafe {
-        proc::<LocateViews>(get, instance, "xrLocateViews")?(
-            session,
-            &locate,
-            &mut view_state,
-            2,
-            &mut located_count,
-            located.as_mut_ptr(),
-        )
-    })?;
-
-    let mut projection_views = [unsafe { zeroed::<xr::CompositionLayerProjectionView>() }; 2];
-    for eye in 0..2 {
-        let mut index = 0u32;
-        check("xrAcquireSwapchainImage", unsafe {
-            proc::<AcquireImage>(get, instance, "xrAcquireSwapchainImage")?(
-                swapchains[eye],
-                std::ptr::null(),
-                &mut index,
+        let mut locate: xr::ViewLocateInfo = unsafe { zeroed() };
+        locate.ty = xr::StructureType::VIEW_LOCATE_INFO;
+        locate.view_configuration_type = xr::ViewConfigurationType::PRIMARY_STEREO;
+        locate.display_time = frame_state.predicted_display_time;
+        locate.space = space;
+        let mut view_state: xr::ViewState = unsafe { zeroed() };
+        let mut located = [unsafe { zeroed::<xr::View>() }, unsafe { zeroed() }];
+        let mut located_count = 0u32;
+        check("xrLocateViews", unsafe {
+            proc::<LocateViews>(get, instance, "xrLocateViews")?(
+                session,
+                &locate,
+                &mut view_state,
+                2,
+                &mut located_count,
+                located.as_mut_ptr(),
             )
         })?;
-        let mut image_wait: xr::SwapchainImageWaitInfo = unsafe { zeroed() };
-        image_wait.ty = xr::StructureType::SWAPCHAIN_IMAGE_WAIT_INFO;
-        image_wait.timeout = xr::Duration::from_nanos(1_000_000_000);
-        check("xrWaitSwapchainImage", unsafe {
-            proc::<WaitImage>(get, instance, "xrWaitSwapchainImage")?(swapchains[eye], &image_wait)
+
+        let mut projection_views = [unsafe { zeroed::<xr::CompositionLayerProjectionView>() }; 2];
+        for eye in 0..2 {
+            let mut index = 0u32;
+            check("xrAcquireSwapchainImage", unsafe {
+                proc::<AcquireImage>(get, instance, "xrAcquireSwapchainImage")?(
+                    swapchains[eye],
+                    std::ptr::null(),
+                    &mut index,
+                )
+            })?;
+            let mut image_wait: xr::SwapchainImageWaitInfo = unsafe { zeroed() };
+            image_wait.ty = xr::StructureType::SWAPCHAIN_IMAGE_WAIT_INFO;
+            image_wait.timeout = xr::Duration::from_nanos(1_000_000_000);
+            check("xrWaitSwapchainImage", unsafe {
+                proc::<WaitImage>(get, instance, "xrWaitSwapchainImage")?(
+                    swapchains[eye],
+                    &image_wait,
+                )
+            })?;
+            clear_magenta(&device, &context, images[eye][index as usize].texture)?;
+            check("xrReleaseSwapchainImage", unsafe {
+                proc::<ReleaseImage>(get, instance, "xrReleaseSwapchainImage")?(
+                    swapchains[eye],
+                    std::ptr::null(),
+                )
+            })?;
+            projection_views[eye].ty = xr::StructureType::COMPOSITION_LAYER_PROJECTION_VIEW;
+            projection_views[eye].pose = located[eye].pose;
+            projection_views[eye].fov = located[eye].fov;
+            projection_views[eye].sub_image.swapchain = swapchains[eye];
+            projection_views[eye].sub_image.image_rect.extent.width = width as i32;
+            projection_views[eye].sub_image.image_rect.extent.height = height as i32;
+        }
+
+        let layer = xr::CompositionLayerProjection {
+            ty: xr::StructureType::COMPOSITION_LAYER_PROJECTION,
+            next: std::ptr::null(),
+            layer_flags: 0,
+            space,
+            view_count: 2,
+            views: projection_views.as_ptr(),
+        };
+        let header = &layer as *const xr::CompositionLayerProjection
+            as *const xr::CompositionLayerBaseHeader;
+        let layers = [header];
+        let end = xr::FrameEndInfo {
+            ty: xr::StructureType::FRAME_END_INFO,
+            next: std::ptr::null(),
+            display_time: frame_state.predicted_display_time,
+            environment_blend_mode: xr::EnvironmentBlendMode::OPAQUE,
+            layer_count: 1,
+            layers: layers.as_ptr(),
+        };
+        check("xrEndFrame", unsafe {
+            proc::<EndFrame>(get, instance, "xrEndFrame")?(session, &end)
         })?;
-        clear_magenta(&device, &context, images[eye][index as usize].texture)?;
-        check("xrReleaseSwapchainImage", unsafe {
-            proc::<ReleaseImage>(get, instance, "xrReleaseSwapchainImage")?(
-                swapchains[eye],
-                std::ptr::null(),
-            )
-        })?;
-        projection_views[eye].ty = xr::StructureType::COMPOSITION_LAYER_PROJECTION_VIEW;
-        projection_views[eye].pose = located[eye].pose;
-        projection_views[eye].fov = located[eye].fov;
-        projection_views[eye].sub_image.swapchain = swapchains[eye];
-        projection_views[eye].sub_image.image_rect.extent.width = width as i32;
-        projection_views[eye].sub_image.image_rect.extent.height = height as i32;
+        if !live_gaze || Instant::now() >= live_until {
+            break;
+        }
     }
-
-    let layer = xr::CompositionLayerProjection {
-        ty: xr::StructureType::COMPOSITION_LAYER_PROJECTION,
-        next: std::ptr::null(),
-        layer_flags: 0,
-        space,
-        view_count: 2,
-        views: projection_views.as_ptr(),
-    };
-    let header =
-        &layer as *const xr::CompositionLayerProjection as *const xr::CompositionLayerBaseHeader;
-    let layers = [header];
-    let end = xr::FrameEndInfo {
-        ty: xr::StructureType::FRAME_END_INFO,
-        next: std::ptr::null(),
-        display_time: frame_state.predicted_display_time,
-        environment_blend_mode: xr::EnvironmentBlendMode::OPAQUE,
-        layer_count: 1,
-        layers: layers.as_ptr(),
-    };
-    check("xrEndFrame", unsafe {
-        proc::<EndFrame>(get, instance, "xrEndFrame")?(session, &end)
-    })?;
     let destroy = proc::<DestroySwapchain>(get, instance, "xrDestroySwapchain")?;
     for swapchain in swapchains {
         check("xrDestroySwapchain", unsafe { destroy(swapchain) })?;
+    }
+    if live_gaze && !saw_gaze {
+        return Err(format!(
+            "no valid gaze in {} s: is the headset streaming with eye tracking and \"Eye gaze for \
+             games\" on?",
+            LIVE_GAZE_DURATION.as_secs()
+        ));
     }
     Ok(())
 }
@@ -480,6 +680,244 @@ fn check_depth_swapchain(
     check("destroy depth swapchain", unsafe {
         proc::<DestroySwapchain>(get, instance, "xrDestroySwapchain")?(chain)
     })
+}
+
+fn check_eye_gaze_support(
+    get: GetProc,
+    instance: xr::Instance,
+    system: xr::SystemId,
+) -> Result<(), String> {
+    let mut gaze = xr::SystemEyeGazeInteractionPropertiesEXT {
+        ty: xr::StructureType::SYSTEM_EYE_GAZE_INTERACTION_PROPERTIES_EXT,
+        next: std::ptr::null_mut(),
+        supports_eye_gaze_interaction: xr::FALSE,
+    };
+    let mut properties: xr::SystemProperties = unsafe { zeroed() };
+    properties.ty = xr::StructureType::SYSTEM_PROPERTIES;
+    properties.next = (&raw mut gaze).cast();
+    check("xrGetSystemProperties", unsafe {
+        proc::<GetSystemProperties>(get, instance, "xrGetSystemProperties")?(
+            instance,
+            system,
+            &mut properties,
+        )
+    })?;
+    if gaze.supports_eye_gaze_interaction != xr::TRUE {
+        return Err("the runtime does not report eye gaze interaction".to_owned());
+    }
+    Ok(())
+}
+
+/// Binds a pose action to the gaze the way an engine's eye tracking plugin does and returns its
+/// action space.
+fn bind_eye_gaze(
+    get: GetProc,
+    instance: xr::Instance,
+    session: xr::Session,
+) -> Result<xr::Space, String> {
+    let path = |text: &str| -> Result<xr::Path, String> {
+        let text = CString::new(text).unwrap();
+        let mut path = xr::Path::NULL;
+        check("xrStringToPath", unsafe {
+            proc::<StringToPath>(get, instance, "xrStringToPath")?(
+                instance,
+                text.as_ptr(),
+                &mut path,
+            )
+        })?;
+        Ok(path)
+    };
+    let profile = path("/interaction_profiles/ext/eye_gaze_interaction")?;
+    let eyes = path("/user/eyes_ext")?;
+    let gaze_pose_path = path("/user/eyes_ext/input/gaze_ext/pose")?;
+
+    let set_info = xr::ActionSetCreateInfo {
+        ty: xr::StructureType(40),
+        next: std::ptr::null(),
+    };
+    let mut action_set = xr::ActionSet::NULL;
+    check("xrCreateActionSet", unsafe {
+        proc::<CreateActionSet>(get, instance, "xrCreateActionSet")?(
+            instance,
+            &set_info,
+            &mut action_set,
+        )
+    })?;
+    let mut action_info: xr::ActionCreateInfo = unsafe { zeroed() };
+    action_info.ty = xr::StructureType(39);
+    write_name(&mut action_info.action_name, "gaze");
+    // XR_ACTION_TYPE_POSE_INPUT
+    action_info.action_type = 4;
+    let mut action = xr::Action::NULL;
+    check("xrCreateAction", unsafe {
+        proc::<CreateAction>(get, instance, "xrCreateAction")?(
+            action_set,
+            &action_info,
+            &mut action,
+        )
+    })?;
+    let binding = xr::ActionSuggestedBinding {
+        action,
+        binding: gaze_pose_path,
+    };
+    let suggested = xr::InteractionProfileSuggestedBinding {
+        ty: xr::StructureType(51),
+        next: std::ptr::null(),
+        interaction_profile: profile,
+        count_suggested_bindings: 1,
+        suggested_bindings: &binding,
+    };
+    check("xrSuggestInteractionProfileBindings", unsafe {
+        proc::<SuggestBindings>(get, instance, "xrSuggestInteractionProfileBindings")?(
+            instance, &suggested,
+        )
+    })?;
+    let attach = xr::SessionActionSetsAttachInfo {
+        ty: xr::StructureType(60),
+        next: std::ptr::null(),
+    };
+    check("xrAttachSessionActionSets", unsafe {
+        proc::<AttachActionSets>(get, instance, "xrAttachSessionActionSets")?(session, &attach)
+    })?;
+
+    let poll = proc::<PollEvent>(get, instance, "xrPollEvent")?;
+    let mut profile_changed = false;
+    for _ in 0..8 {
+        let mut event: xr::EventDataBuffer = unsafe { zeroed() };
+        if unsafe { poll(instance, &mut event) } != xr::Result::SUCCESS {
+            break;
+        }
+        profile_changed |= event.ty == xr::StructureType::EVENT_DATA_INTERACTION_PROFILE_CHANGED;
+    }
+    if !profile_changed {
+        return Err("no interaction profile change after attaching the gaze binding".to_owned());
+    }
+    let mut current: xr::InteractionProfileState = unsafe { zeroed() };
+    current.ty = xr::StructureType::INTERACTION_PROFILE_STATE;
+    check("xrGetCurrentInteractionProfile", unsafe {
+        proc::<GetCurrentInteractionProfile>(get, instance, "xrGetCurrentInteractionProfile")?(
+            session,
+            eyes,
+            &mut current,
+        )
+    })?;
+    if current.interaction_profile != profile {
+        return Err("/user/eyes_ext has no eye gaze interaction profile".to_owned());
+    }
+
+    let mut space_info: xr::ActionSpaceCreateInfo = unsafe { zeroed() };
+    space_info.ty = xr::StructureType(38);
+    space_info.action = action;
+    space_info.pose_in_action_space.orientation.w = 1.0;
+    let mut gaze_space = xr::Space::NULL;
+    check("xrCreateActionSpace", unsafe {
+        proc::<CreateActionSpace>(get, instance, "xrCreateActionSpace")?(
+            session,
+            &space_info,
+            &mut gaze_space,
+        )
+    })?;
+    Ok(gaze_space)
+}
+
+/// The gaze pose in `base` and its sample time, or None while it is not valid.
+fn locate_gaze(
+    get: GetProc,
+    instance: xr::Instance,
+    session: xr::Session,
+    gaze_space: xr::Space,
+    base: xr::Space,
+    time: xr::Time,
+) -> Result<Option<(Pose, i64)>, String> {
+    let sync = xr::ActionsSyncInfo {
+        ty: xr::StructureType(61),
+        next: std::ptr::null(),
+    };
+    check("xrSyncActions", unsafe {
+        proc::<SyncActions>(get, instance, "xrSyncActions")?(session, &sync)
+    })?;
+
+    let mut sample_time = xr::EyeGazeSampleTimeEXT {
+        ty: xr::StructureType::EYE_GAZE_SAMPLE_TIME_EXT,
+        next: std::ptr::null_mut(),
+        time: xr::Time::from_nanos(0),
+    };
+    let mut location: xr::SpaceLocation = unsafe { zeroed() };
+    location.ty = xr::StructureType::SPACE_LOCATION;
+    location.next = (&raw mut sample_time).cast();
+    check("xrLocateSpace", unsafe {
+        proc::<LocateSpace>(get, instance, "xrLocateSpace")?(gaze_space, base, time, &mut location)
+    })?;
+    let valid =
+        (xr::SpaceLocationFlags::ORIENTATION_VALID | xr::SpaceLocationFlags::POSITION_VALID).0;
+    if location.location_flags.0 & valid != valid {
+        return Ok(None);
+    }
+    let pose = Pose {
+        position: Vec3::new(
+            location.pose.position.x,
+            location.pose.position.y,
+            location.pose.position.z,
+        ),
+        orientation: Quat::from_xyzw(
+            location.pose.orientation.x,
+            location.pose.orientation.y,
+            location.pose.orientation.z,
+            location.pose.orientation.w,
+        ),
+    };
+    Ok(Some((pose, sample_time.time.as_nanos())))
+}
+
+/// The stand-in driver's gaze must come out unchanged, with a sample time.
+fn check_fake_gaze(
+    get: GetProc,
+    instance: xr::Instance,
+    session: xr::Session,
+    gaze_space: xr::Space,
+    base: xr::Space,
+    time: xr::Time,
+) -> Result<(), String> {
+    let Some((pose, sampled)) = locate_gaze(get, instance, session, gaze_space, base, time)? else {
+        return Err("gaze space is not valid".to_owned());
+    };
+    let expected = gaze_pose();
+    if !pose.position.abs_diff_eq(expected.position, 1e-5)
+        || !pose.orientation.abs_diff_eq(expected.orientation, 1e-5)
+    {
+        return Err(format!(
+            "gaze located at {} {}, expected {} {}",
+            pose.position, pose.orientation, expected.position, expected.orientation
+        ));
+    }
+    if sampled <= 0 {
+        return Err("gaze has no sample time".to_owned());
+    }
+    println!(
+        "eye gaze located at {}, sampled {sampled} ns",
+        pose.position
+    );
+    Ok(())
+}
+
+/// Prints where the eyes look relative to the head, and returns whether the gaze was valid.
+fn print_live_gaze(
+    get: GetProc,
+    instance: xr::Instance,
+    session: xr::Session,
+    gaze_space: xr::Space,
+    view_space: xr::Space,
+    time: xr::Time,
+) -> Result<bool, String> {
+    let Some((pose, _)) = locate_gaze(get, instance, session, gaze_space, view_space, time)? else {
+        println!("gaze not valid (eyes closed or not tracked)");
+        return Ok(false);
+    };
+    let direction = pose.orientation * Vec3::NEG_Z;
+    let right = direction.x.atan2(-direction.z).to_degrees();
+    let up = direction.y.clamp(-1.0, 1.0).asin().to_degrees();
+    println!("gaze {right:+6.1}° right {up:+6.1}° up");
+    Ok(true)
 }
 
 fn poll_until_ready(
@@ -694,6 +1132,44 @@ type WaitImage =
 type ReleaseImage = unsafe extern "system" fn(xr::Swapchain, *const c_void) -> xr::Result;
 type EndFrame = unsafe extern "system" fn(xr::Session, *const xr::FrameEndInfo) -> xr::Result;
 type PollEvent = unsafe extern "system" fn(xr::Instance, *mut xr::EventDataBuffer) -> xr::Result;
+type GetProc = unsafe extern "system" fn(
+    xr::Instance,
+    *const c_char,
+    *mut Option<xr::pfn::VoidFunction>,
+) -> xr::Result;
+type GetSystemProperties =
+    unsafe extern "system" fn(xr::Instance, xr::SystemId, *mut xr::SystemProperties) -> xr::Result;
+type StringToPath =
+    unsafe extern "system" fn(xr::Instance, *const c_char, *mut xr::Path) -> xr::Result;
+type CreateActionSet = unsafe extern "system" fn(
+    xr::Instance,
+    *const xr::ActionSetCreateInfo,
+    *mut xr::ActionSet,
+) -> xr::Result;
+type CreateAction = unsafe extern "system" fn(
+    xr::ActionSet,
+    *const xr::ActionCreateInfo,
+    *mut xr::Action,
+) -> xr::Result;
+type SuggestBindings = unsafe extern "system" fn(
+    xr::Instance,
+    *const xr::InteractionProfileSuggestedBinding,
+) -> xr::Result;
+type AttachActionSets =
+    unsafe extern "system" fn(xr::Session, *const xr::SessionActionSetsAttachInfo) -> xr::Result;
+type CreateActionSpace = unsafe extern "system" fn(
+    xr::Session,
+    *const xr::ActionSpaceCreateInfo,
+    *mut xr::Space,
+) -> xr::Result;
+type SyncActions = unsafe extern "system" fn(xr::Session, *const xr::ActionsSyncInfo) -> xr::Result;
+type LocateSpace =
+    unsafe extern "system" fn(xr::Space, xr::Space, xr::Time, *mut xr::SpaceLocation) -> xr::Result;
+type GetCurrentInteractionProfile = unsafe extern "system" fn(
+    xr::Session,
+    xr::Path,
+    *mut xr::InteractionProfileState,
+) -> xr::Result;
 
 trait EncodeWide {
     fn encode_wide(&self) -> std::os::windows::ffi::EncodeWide<'_>;

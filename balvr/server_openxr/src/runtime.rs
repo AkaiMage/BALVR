@@ -111,6 +111,18 @@ struct Runtime {
     bindings: Vec<Binding>,
     left_pose: PoseMsg,
     right_pose: PoseMsg,
+    /// The game enabled XR_EXT_eye_gaze_interaction.
+    eye_gaze_extension: bool,
+    /// The compositor may give games the eye gaze.
+    eye_gaze_supported: bool,
+    /// In the head's tracking space, -Z along the gaze. Not valid while the eyes are closed or
+    /// untracked.
+    gaze: PoseMsg,
+    /// Runtime time the current gaze arrived. The pipe carries no sample time; the head pose that
+    /// comes with the gaze is treated as sampled now in the same way.
+    gaze_time: i64,
+    /// An interaction profile became current, which the game hears from xrPollEvent.
+    profile_changed: bool,
     buttons: HashMap<u64, f32>,
     last_input: HashMap<(u64, u64), (f32, f32, i64)>,
     logged_extra_layers: bool,
@@ -324,7 +336,16 @@ const EXTENSIONS: &[(&str, u32)] = &[
     ("XR_KHR_D3D11_enable", 9),
     ("XR_KHR_win32_convert_performance_counter_time", 1),
     ("XR_KHR_composition_layer_depth", 6),
+    (EYE_GAZE_EXTENSION, 2),
 ];
+
+const EYE_GAZE_EXTENSION: &str = "XR_EXT_eye_gaze_interaction";
+const EYE_GAZE_PROFILE: &str = "/interaction_profiles/ext/eye_gaze_interaction";
+const EYES_USER_PATH: &str = "/user/eyes_ext";
+
+fn is_gaze_path(path: &str) -> bool {
+    path.starts_with(EYES_USER_PATH)
+}
 
 fn extension_supported(name: &str) -> bool {
     EXTENSIONS.iter().any(|(supported, _)| *supported == name)
@@ -382,6 +403,7 @@ unsafe extern "system" fn xr_create_instance(
     if requested.major() != 1 {
         return xr::Result::ERROR_API_VERSION_UNSUPPORTED;
     }
+    let mut eye_gaze_extension = false;
     if info.enabled_extension_count > 0 && !info.enabled_extension_names.is_null() {
         for index in 0..info.enabled_extension_count {
             let name_ptr = unsafe { *info.enabled_extension_names.add(index as usize) };
@@ -391,6 +413,7 @@ unsafe extern "system" fn xr_create_instance(
             if !extension_supported(name) {
                 return xr::Result::ERROR_EXTENSION_NOT_PRESENT;
             }
+            eye_gaze_extension |= name == EYE_GAZE_EXTENSION;
         }
     }
     // Display and input startup both call xrCreateInstance. The second must not open another
@@ -413,6 +436,7 @@ unsafe extern "system" fn xr_create_instance(
             return xr::Result::ERROR_RUNTIME_UNAVAILABLE;
         }
     };
+    let link_eye_gaze = link.ack.eye_gaze;
     let mut guard = runtime().lock().unwrap_or_else(|error| error.into_inner());
     if guard.is_some() {
         return xr::Result::ERROR_LIMIT_REACHED;
@@ -437,6 +461,14 @@ unsafe extern "system" fn xr_create_instance(
         bindings: Vec::new(),
         left_pose: PoseMsg::IDENTITY,
         right_pose: PoseMsg::IDENTITY,
+        eye_gaze_extension,
+        eye_gaze_supported: link_eye_gaze,
+        gaze: PoseMsg {
+            valid: false,
+            ..PoseMsg::IDENTITY
+        },
+        gaze_time: 0,
+        profile_changed: false,
         buttons: HashMap::new(),
         last_input: HashMap::new(),
         logged_extra_layers: false,
@@ -542,6 +574,16 @@ unsafe extern "system" fn xr_get_system_properties(
     properties.graphics_properties.max_layer_count = 16;
     properties.tracking_properties.orientation_tracking = xr::TRUE;
     properties.tracking_properties.position_tracking = xr::TRUE;
+    let supports_gaze = with_runtime(|runtime| runtime.gaze_available()).unwrap_or(false);
+    let mut next = properties.next as *mut xr::BaseOutStructure;
+    while !next.is_null() {
+        let structure = unsafe { &mut *next };
+        if structure.ty == xr::StructureType::SYSTEM_EYE_GAZE_INTERACTION_PROPERTIES_EXT {
+            let gaze = unsafe { &mut *(next as *mut xr::SystemEyeGazeInteractionPropertiesEXT) };
+            gaze.supports_eye_gaze_interaction = if supports_gaze { xr::TRUE } else { xr::FALSE };
+        }
+        next = structure.next;
+    }
     xr::Result::SUCCESS
 }
 
@@ -756,7 +798,25 @@ impl Runtime {
     fn apply_controllers(&mut self, msg: crate::protocol::ControllersMsg) {
         self.left_pose = msg.left;
         self.right_pose = msg.right;
+        if msg.gaze.valid {
+            self.gaze_time = self.qpc_to_time(qpc_now());
+        }
+        self.gaze = msg.gaze;
         self.buttons = msg.buttons.into_iter().collect();
+    }
+
+    fn gaze_available(&self) -> bool {
+        self.eye_gaze_extension && self.eye_gaze_supported
+    }
+
+    fn intern_path(&mut self, path: &str) -> u64 {
+        if let Some(id) = self.path_by_string.get(path) {
+            return *id;
+        }
+        let id = self.alloc_id();
+        self.paths.insert(id, path.to_owned());
+        self.path_by_string.insert(path.to_owned(), id);
+        id
     }
 
     fn is_touch_profile(&self, profile: u64) -> bool {
@@ -818,8 +878,13 @@ impl Runtime {
         (changed, xr::Time::from_nanos(time))
     }
 
+    /// None while the action is unbound, or bound to the gaze and the eyes are closed or
+    /// untracked.
     fn action_pose(&self, action: u64, subaction: u64) -> Option<PoseMsg> {
         let path = &self.binding(action, subaction)?.path;
+        if is_gaze_path(path) {
+            return Some(self.gaze).filter(|gaze| gaze.valid && self.gaze_available());
+        }
         let pose = if path.contains("/right") {
             self.right_pose
         } else {
@@ -830,6 +895,11 @@ impl Runtime {
         } else {
             Some(pose)
         }
+    }
+
+    fn is_gaze_action(&self, action: u64, subaction: u64) -> bool {
+        self.binding(action, subaction)
+            .is_some_and(|binding| is_gaze_path(&binding.path))
     }
 
     fn bound_sources(&self, action: u64) -> Vec<u64> {
@@ -948,11 +1018,35 @@ unsafe extern "system" fn xr_poll_event(
     if instance.into_raw() != INSTANCE_ID || event.is_null() {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
-    let Some(state) = with_runtime(|runtime| runtime.events.pop_front())
-        .ok()
-        .flatten()
-    else {
+    enum Pending {
+        State(xr::SessionState),
+        ProfileChanged,
+    }
+    let Some(pending) = with_runtime(|runtime| {
+        runtime.events.pop_front().map(Pending::State).or_else(|| {
+            std::mem::take(&mut runtime.profile_changed).then_some(Pending::ProfileChanged)
+        })
+    })
+    .ok()
+    .flatten() else {
         return xr::Result::EVENT_UNAVAILABLE;
+    };
+    let state = match pending {
+        Pending::State(state) => state,
+        Pending::ProfileChanged => {
+            let data = xr::EventDataInteractionProfileChanged {
+                ty: xr::StructureType::EVENT_DATA_INTERACTION_PROFILE_CHANGED,
+                next: std::ptr::null(),
+                session: xr::Session::from_raw(SESSION_ID),
+            };
+            unsafe {
+                std::ptr::write_unaligned(
+                    event as *mut xr::EventDataInteractionProfileChanged,
+                    data,
+                );
+            }
+            return xr::Result::SUCCESS;
+        }
     };
     let time = with_runtime(|runtime| runtime.qpc_to_time(qpc_now())).unwrap_or(0);
     let data = xr::EventDataSessionStateChanged {
@@ -1237,13 +1331,19 @@ unsafe extern "system" fn xr_locate_space(
         let space_kind = runtime.spaces.get(&space.into_raw()).map(|s| s.kind);
         let base_kind = runtime.spaces.get(&base.into_raw()).map(|s| s.kind);
         let head = runtime.tracking_at(time).head;
-        let hand = match space_kind {
-            Some(SpaceKind::Action { action, subaction }) => runtime.action_pose(action, subaction),
-            _ => None,
+        let (hand, gaze_time) = match space_kind {
+            Some(SpaceKind::Action { action, subaction }) => {
+                let pose = runtime.action_pose(action, subaction);
+                let gaze_time = runtime
+                    .is_gaze_action(action, subaction)
+                    .then(|| pose.map_or(0, |_| runtime.gaze_time));
+                (pose, gaze_time)
+            }
+            _ => (None, None),
         };
-        (space_kind, base_kind, head, hand)
+        (space_kind, base_kind, head, hand, gaze_time)
     });
-    let Ok((space, base, head, hand)) = located else {
+    let Ok((space, base, head, hand, gaze_time)) = located else {
         return xr::Result::ERROR_HANDLE_INVALID;
     };
     let location = unsafe { &mut *location };
@@ -1272,6 +1372,17 @@ unsafe extern "system" fn xr_locate_space(
     };
     location.location_flags = flags;
     location.pose = pose;
+    if let Some(gaze_time) = gaze_time {
+        let mut next = location.next as *mut xr::BaseOutStructure;
+        while !next.is_null() {
+            let structure = unsafe { &mut *next };
+            if structure.ty == xr::StructureType::EYE_GAZE_SAMPLE_TIME_EXT {
+                let sample = unsafe { &mut *(next as *mut xr::EyeGazeSampleTimeEXT) };
+                sample.time = xr::Time::from_nanos(gaze_time);
+            }
+            next = structure.next;
+        }
+    }
     xr::Result::SUCCESS
 }
 
@@ -1939,6 +2050,13 @@ unsafe extern "system" fn xr_suggest_interaction_profile_bindings(
     }
     let profile = info.interaction_profile.into_raw();
     with_runtime(|runtime| {
+        let gaze_profile = runtime
+            .paths
+            .get(&profile)
+            .is_some_and(|path| path == EYE_GAZE_PROFILE);
+        if gaze_profile && !runtime.eye_gaze_extension {
+            return xr::Result::ERROR_PATH_UNSUPPORTED;
+        }
         runtime
             .bindings
             .retain(|binding| binding.profile != profile);
@@ -1983,6 +2101,8 @@ unsafe extern "system" fn xr_attach_session_action_sets(
             xr::Result::ERROR_ACTIONSETS_ALREADY_ATTACHED
         } else {
             runtime.attached = true;
+            // The suggested profiles are current from here on.
+            runtime.profile_changed = !runtime.bindings.is_empty();
             xr::Result::SUCCESS
         }
     })
@@ -2003,17 +2123,21 @@ unsafe extern "system" fn xr_get_current_interaction_profile(
             .get(&top_level.into_raw())
             .map(String::as_str)
             .unwrap_or("");
+        if top == EYES_USER_PATH {
+            let gaze_bound = runtime
+                .bindings
+                .iter()
+                .any(|binding| is_gaze_path(&binding.path));
+            return if gaze_bound && runtime.gaze_available() {
+                runtime.intern_path(EYE_GAZE_PROFILE)
+            } else {
+                0
+            };
+        }
         if !top.contains("hand") {
             return 0;
         }
-        let path = balvr_common::QUEST_CONTROLLER_PROFILE_PATH;
-        if let Some(id) = runtime.path_by_string.get(path) {
-            return *id;
-        }
-        let id = runtime.alloc_id();
-        runtime.paths.insert(id, path.to_owned());
-        runtime.path_by_string.insert(path.to_owned(), id);
-        id
+        runtime.intern_path(balvr_common::QUEST_CONTROLLER_PROFILE_PATH)
     })
     .unwrap_or(0);
     let state = unsafe { &mut *state };
@@ -2141,8 +2265,12 @@ unsafe extern "system" fn xr_get_action_state_pose(
     let Ok((action, subaction)) = action_query(info) else {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     };
-    let active =
-        with_runtime(|runtime| runtime.binding(action, subaction).is_some()).unwrap_or(false);
+    // The gaze stays active while the eyes are closed; only its pose is not valid then.
+    let active = with_runtime(|runtime| {
+        runtime.binding(action, subaction).is_some()
+            && (!runtime.is_gaze_action(action, subaction) || runtime.gaze_available())
+    })
+    .unwrap_or(false);
     let state = unsafe { &mut *state };
     state.ty = xr::StructureType::ACTION_STATE_POSE;
     state.is_active = if active { xr::TRUE } else { xr::FALSE };

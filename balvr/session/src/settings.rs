@@ -1761,14 +1761,14 @@ pub struct EyeTrackingConfig {
     #[schema(flag = "stream-restart")]
     pub foveated_encoding: bool,
     #[schema(strings(
-        display_name = "SteamVR eye gaze",
-        help = "Give SteamVR games the headset's eye gaze through XR_EXT_eye_gaze_interaction, for eye-tracked foveated rendering (for example Quad-Views-Foveated or OpenXR Toolkit) and gaze input. Needs SteamVR 2.12 or newer and a headset with eye tracking. Works with face tracking off."
+        display_name = "Eye gaze for games",
+        help = "Give games the headset's eye gaze through XR_EXT_eye_gaze_interaction, for eye-tracked foveated rendering (for example Quad-Views-Foveated or OpenXR Toolkit) and gaze input. Covers SteamVR games, which need SteamVR 2.12 or newer, and games on BALVR's own OpenXR runtime. Needs a headset with eye tracking. Works with face tracking off."
     ))]
     #[schema(flag = "steamvr-restart")]
-    pub steamvr_eye_gaze: bool,
+    pub game_eye_gaze: bool,
     #[schema(strings(
         display_name = "OSC override",
-        help = "Use external combined gaze received over OSC/UDP on localhost instead of headset eye directions. This input is shared by foveated encoding, SteamVR eye gaze and social output. Turn this off to use headset eye tracking."
+        help = "Use external combined gaze received over OSC/UDP on localhost instead of headset eye directions. This input is shared by foveated encoding, eye gaze for games and social output. Turn this off to use headset eye tracking."
     ))]
     pub osc_override: Switch<OscPort>,
 }
@@ -2896,7 +2896,7 @@ pub fn session_settings_default() -> SettingsDefault {
             eye_tracking: EyeTrackingConfigDefault {
                 gui_collapsed: false,
                 foveated_encoding: true,
-                steamvr_eye_gaze: true,
+                game_eye_gaze: true,
                 osc_override: SwitchDefault {
                     enabled: false,
                     content: OscPortDefault { port: 9945 },

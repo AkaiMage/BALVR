@@ -6,6 +6,7 @@ use balvr_common::{
     BODY_RIGHT_ELBOW_ID, BODY_RIGHT_FOOT_ID, BODY_RIGHT_KNEE_ID, DeviceMotion, Fov, HAND_LEFT_ID,
     HAND_RIGHT_ID, Pose, ViewParams, gaze,
     glam::{EulerRot, Quat, Vec3},
+    info,
 };
 use balvr_server_core::EyeSample;
 use std::{
@@ -19,6 +20,104 @@ const DEG_TO_RAD: f32 = PI / 180.0;
 // SteamVR reports the eye tracker inactive once no gaze has arrived for this long.
 const EYE_TRACKER_ACTIVE_TIMEOUT: Duration = Duration::from_secs(1);
 
+const EYE_REPORT_INTERVAL: Duration = Duration::from_secs(5);
+
+/// What the eye samples of the last few seconds were, logged every `EYE_REPORT_INTERVAL`: how
+/// many had no gaze and how many counted as closed, and where the eyes looked when they did.
+#[derive(Default)]
+pub struct EyeTrackingReport {
+    since: Option<Instant>,
+    samples: u32,
+    without_gaze: u32,
+    closed: u32,
+    closed_with_gaze: u32,
+    closed_pitch_sum: f32,
+    openness_count: u32,
+    openness_sum: f32,
+    openness_min: f32,
+    openness_max: f32,
+}
+
+impl EyeTrackingReport {
+    pub fn note(&mut self, sample: &EyeSample, now: Instant) {
+        let since = *self.since.get_or_insert(now);
+        self.samples += 1;
+        let gaze = gaze_rotation(sample);
+        if gaze.is_none() {
+            self.without_gaze += 1;
+        }
+        if eyes_closed(sample) {
+            self.closed += 1;
+            if let Some(gaze) = gaze {
+                self.closed_with_gaze += 1;
+                let direction = gaze * Vec3::NEG_Z;
+                self.closed_pitch_sum += direction.y.clamp(-1.0, 1.0).asin().to_degrees();
+            }
+        }
+        if let Some(openness) = sample.openness.filter(|openness| openness.is_finite()) {
+            if self.openness_count == 0 {
+                self.openness_min = openness;
+                self.openness_max = openness;
+            }
+            self.openness_count += 1;
+            self.openness_sum += openness;
+            self.openness_min = self.openness_min.min(openness);
+            self.openness_max = self.openness_max.max(openness);
+        }
+
+        let elapsed = now.saturating_duration_since(since);
+        if elapsed < EYE_REPORT_INTERVAL {
+            return;
+        }
+        // Nothing to say about a headset without eye tracking.
+        if self.without_gaze < self.samples || self.openness_count > 0 {
+            info!(
+                "Eye tracking over {:.0} s: {} samples, {} without a gaze, {} below the {} blink \
+                 openness ({} of them with a gaze, {:.0}° up on average); openness {:.2} to \
+                 {:.2}, {:.2} average",
+                elapsed.as_secs_f32(),
+                self.samples,
+                self.without_gaze,
+                self.closed,
+                gaze::BLINK_OPENNESS,
+                self.closed_with_gaze,
+                self.closed_pitch_sum / self.closed_with_gaze.max(1) as f32,
+                self.openness_min,
+                self.openness_max,
+                self.openness_sum / self.openness_count.max(1) as f32,
+            );
+        }
+        *self = Self::default();
+    }
+}
+
+/// The sample's combined gaze, -Z along it, when it has one.
+fn gaze_rotation(sample: &EyeSample) -> Option<Quat> {
+    sample
+        .gaze
+        .filter(|gaze| gaze.is_finite() && gaze.length_squared() > f32::EPSILON)
+        .map(Quat::normalize)
+}
+
+fn eyes_closed(sample: &EyeSample) -> bool {
+    sample
+        .openness
+        .is_some_and(|openness| openness < gaze::BLINK_OPENNESS)
+}
+
+/// The gaze ray of a sample as a pose in the head's tracking space: at the point between the
+/// eyes, -Z along the gaze. `head` is the head pose the sample was taken with and `views` the
+/// head-local eye poses. None while the eyes are closed or the sample has no gaze.
+pub fn eye_gaze_pose(sample: &EyeSample, head: Pose, views: &[ViewParams; 2]) -> Option<Pose> {
+    let gaze = gaze_rotation(sample).filter(|_| !eyes_closed(sample))?;
+    Some(
+        head * Pose {
+            orientation: gaze,
+            position: (views[0].pose.position + views[1].pose.position) / 2.0,
+        },
+    )
+}
+
 /// Turns the headset's eye samples into SteamVR eye tracking updates: the raw gaze, unfiltered,
 /// since games filter and predict for their own frames.
 #[derive(Default)]
@@ -28,22 +127,16 @@ pub struct SteamvrEyeGaze {
 
 impl SteamvrEyeGaze {
     pub fn update(&mut self, sample: EyeSample, now: Instant) -> FfiEyeGaze {
-        let direction = sample
-            .gaze
-            .filter(|gaze| gaze.is_finite() && gaze.length_squared() > f32::EPSILON)
-            .map(|gaze| gaze.normalize() * Vec3::NEG_Z);
+        let direction = gaze_rotation(&sample).map(|gaze| gaze * Vec3::NEG_Z);
         if direction.is_some() {
             self.last_gaze_at = Some(now);
         }
-        let blinking = sample
-            .openness
-            .is_some_and(|openness| openness < gaze::BLINK_OPENNESS);
 
         FfiEyeGaze {
             active: self
                 .last_gaze_at
                 .is_some_and(|at| now.saturating_duration_since(at) < EYE_TRACKER_ACTIVE_TIMEOUT),
-            valid: direction.is_some() && !blinking,
+            valid: direction.is_some() && !eyes_closed(&sample),
             direction: direction.unwrap_or(Vec3::NEG_Z).to_array(),
             fixationDistance: sample
                 .fixation_distance
@@ -331,5 +424,51 @@ pub fn offset_controller_motion(
                 .angular_velocity
                 .cross(motion.pose.orientation * pose_offset.position),
         angular_velocity: motion.pose.orientation.conjugate() * motion.angular_velocity,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn eye_views() -> [ViewParams; 2] {
+        [-0.032, 0.032].map(|x| ViewParams {
+            pose: Pose {
+                orientation: Quat::IDENTITY,
+                position: Vec3::new(x, 0.01, 0.0),
+            },
+            ..ViewParams::DUMMY
+        })
+    }
+
+    #[test]
+    fn gaze_pose_starts_between_the_eyes_and_turns_with_the_head() {
+        let head = Pose {
+            orientation: Quat::from_rotation_y(FRAC_PI_2),
+            position: Vec3::new(1.0, 1.6, -2.0),
+        };
+        let look_right = Quat::from_rotation_y(-10.0 * DEG_TO_RAD);
+        let sample = EyeSample {
+            gaze: Some(look_right),
+            openness: Some(1.0),
+            ..Default::default()
+        };
+
+        let pose = eye_gaze_pose(&sample, head, &eye_views()).unwrap();
+        assert!(pose.position.abs_diff_eq(Vec3::new(1.0, 1.61, -2.0), 1e-5));
+        let forward = pose.orientation * Vec3::NEG_Z;
+        let expected = head.orientation * look_right * Vec3::NEG_Z;
+        assert!(forward.abs_diff_eq(expected, 1e-5));
+    }
+
+    #[test]
+    fn no_gaze_pose_while_blinking_or_without_gaze() {
+        let blink = EyeSample {
+            gaze: Some(Quat::IDENTITY),
+            openness: Some(0.0),
+            ..Default::default()
+        };
+        assert!(eye_gaze_pose(&blink, Pose::IDENTITY, &eye_views()).is_none());
+        assert!(eye_gaze_pose(&EyeSample::default(), Pose::IDENTITY, &eye_views()).is_none());
     }
 }

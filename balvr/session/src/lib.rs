@@ -225,23 +225,26 @@ impl SessionConfig {
 }
 
 // Eye tracking settings used to live under face tracking, so turning face tracking off turned
-// them off too. A session saved before they moved keeps its choices.
+// them off too. "SteamVR eye gaze" became "Eye gaze for games" when BALVR's OpenXR runtime got
+// the gaze as well. A session saved before either change keeps its choices.
 fn carry_moved_eye_tracking_settings(saved: &json::Value, settings: &mut json::Value) {
     let headset = &saved["headset"];
-    if !headset["eye_tracking"].is_null() {
+    let eye_tracking = &mut settings["headset"]["eye_tracking"];
+    let saved_eye_tracking = &headset["eye_tracking"];
+    if !saved_eye_tracking.is_null() {
+        let renamed = &saved_eye_tracking["steamvr_eye_gaze"];
+        if saved_eye_tracking["game_eye_gaze"].is_null() && renamed.is_boolean() {
+            eye_tracking["game_eye_gaze"] = renamed.clone();
+        }
         return;
     }
     let face_tracking = &headset["face_tracking"]["content"];
-    let eye_tracking = &mut settings["headset"]["eye_tracking"];
     for (saved_value, name) in [
         (
             &face_tracking["sink"]["eye_tracked_foveated_encoding"],
             "foveated_encoding",
         ),
-        (
-            &face_tracking["sink"]["steamvr_eye_gaze"],
-            "steamvr_eye_gaze",
-        ),
+        (&face_tracking["sink"]["steamvr_eye_gaze"], "game_eye_gaze"),
     ] {
         if saved_value.is_boolean() {
             eye_tracking[name] = saved_value.clone();
@@ -735,11 +738,24 @@ mod tests {
         session.merge_from_json(&old).unwrap();
         let eye_tracking = session.to_settings().headset.eye_tracking;
         assert!(!eye_tracking.foveated_encoding);
-        assert!(!eye_tracking.steamvr_eye_gaze);
+        assert!(!eye_tracking.game_eye_gaze);
         assert_eq!(
             eye_tracking.osc_override.as_option().map(|osc| osc.port),
             Some(1234)
         );
+    }
+
+    #[test]
+    fn steamvr_eye_gaze_becomes_eye_gaze_for_games() {
+        let mut old = json::to_value(SessionConfig::default()).unwrap();
+        let eye_tracking = &mut old["session_settings"]["headset"]["eye_tracking"];
+        let eye_tracking = eye_tracking.as_object_mut().unwrap();
+        eye_tracking.remove("game_eye_gaze");
+        eye_tracking.insert("steamvr_eye_gaze".into(), false.into());
+
+        let mut session = SessionConfig::default();
+        session.merge_from_json(&old).unwrap();
+        assert!(!session.to_settings().headset.eye_tracking.game_eye_gaze);
     }
 
     #[test]

@@ -432,7 +432,7 @@ pub fn compute_restart_settings_hash(
     controller_profile.hash(&mut h);
     use_separate_hand_trackers.hash(&mut h);
     // The HMD declares eye gaze support once, when SteamVR activates it.
-    settings.headset.eye_tracking.steamvr_eye_gaze.hash(&mut h);
+    settings.headset.eye_tracking.game_eye_gaze.hash(&mut h);
     // Debug groups. The filter copies these once at startup, so they still restart SteamVR.
     dbg.server_impl.hash(&mut h);
     dbg.client_impl.hash(&mut h);

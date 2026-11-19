@@ -372,7 +372,7 @@ pub extern "C" fn set_device_openvr_props(instance_ptr: *mut c_void, device_id: 
         // /eyetracking input component only when the property is set.
         set_prop(
             SupportsXrEyeGazeInteractionBool,
-            if settings.headset.eye_tracking.steamvr_eye_gaze {
+            if settings.headset.eye_tracking.game_eye_gaze {
                 "true"
             } else {
                 "false"

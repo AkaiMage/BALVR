@@ -47,7 +47,7 @@ The dashboard lists graphics adapters in DXGI order, the same order the encoder 
 
 ## OpenXR runtime
 
-`balvr_xr_runtime.dll` and `balvr_xr_compositor.exe` let an OpenXR game talk to the headset without SteamVR. The same compositor can hand frames into a SteamVR headset session that stays up for the life of SteamVR. Those games get the same per-eye streams and the same eye-tracked foveation centers. Controller poses are predicted out to the head's motion-to-photon time, and `xrSyncActions` reads a fresh tracking sample.
+`balvr_xr_runtime.dll` and `balvr_xr_compositor.exe` let an OpenXR game talk to the headset without SteamVR. The same compositor can hand frames into a SteamVR headset session that stays up for the life of SteamVR. Those games get the same per-eye streams and the same eye-tracked foveation centers. Controller poses are predicted out to the head's motion-to-photon time, and `xrSyncActions` reads a fresh tracking sample. With "Eye gaze for games" on, the runtime offers `XR_EXT_eye_gaze_interaction`: `/user/eyes_ext/input/gaze_ext/pose` is the headset's combined gaze from the point between the eyes, refreshed by `xrSyncActions`, and not valid while the eyes are closed. `balvr_openxr_smoke.exe` checks it against a stand-in for the driver session. With SteamVR up and the headset streaming, `balvr_openxr_smoke.exe --live-gaze` shows a magenta view for 20 s and prints where the eyes look, in degrees right and up of straight ahead.
 
 ## Face tracking
 

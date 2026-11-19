@@ -6,8 +6,8 @@ use balvr_common::openxr_session;
 use std::io::{self, Read, Write};
 
 pub const PIPE_NAME: &str = r"\\.\pipe\balvr-openxr";
-/// 2: local frame pacing, batched frame timing and tracking, and connection-owned textures.
-pub const PROTOCOL_VERSION: u32 = 2;
+/// 3: eye gaze support in the hello reply and the gaze ray with the controllers.
+pub const PROTOCOL_VERSION: u32 = 3;
 
 pub const HELLO: u32 = 1;
 pub const HELLO_ACK: u32 = 2;
@@ -33,6 +33,8 @@ pub struct HelloAck {
     pub refresh_hz: f32,
     pub eye_w: u32,
     pub eye_h: u32,
+    /// The game may get the headset's eye gaze (XR_EXT_eye_gaze_interaction).
+    pub eye_gaze: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -95,6 +97,9 @@ pub struct Submit {
 pub struct ControllersMsg {
     pub left: PoseMsg,
     pub right: PoseMsg,
+    /// The gaze ray in the head's tracking space, -Z along the gaze. Not valid while the eyes
+    /// are closed or untracked.
+    pub gaze: PoseMsg,
     pub buttons: Vec<(u64, f32)>,
 }
 
@@ -205,12 +210,13 @@ pub fn decode_hello(payload: &[u8]) -> io::Result<u32> {
 }
 
 pub fn encode_hello_ack(ack: &HelloAck) -> Vec<u8> {
-    let mut out = Vec::with_capacity(24);
+    let mut out = Vec::with_capacity(25);
     push_u32(&mut out, ack.version);
     push_u64(&mut out, ack.adapter_luid);
     push_f32(&mut out, ack.refresh_hz);
     push_u32(&mut out, ack.eye_w);
     push_u32(&mut out, ack.eye_h);
+    out.push(u8::from(ack.eye_gaze));
     out
 }
 
@@ -222,6 +228,7 @@ pub fn decode_hello_ack(payload: &[u8]) -> io::Result<HelloAck> {
         refresh_hz: cursor.f32()?,
         eye_w: cursor.u32()?,
         eye_h: cursor.u32()?,
+        eye_gaze: cursor.u8()? != 0,
     })
 }
 
@@ -323,9 +330,10 @@ pub fn decode_handles(payload: &[u8]) -> io::Result<[u64; 3]> {
 }
 
 pub fn encode_controllers(msg: &ControllersMsg) -> Vec<u8> {
-    let mut out = Vec::with_capacity(54 + 12 * msg.buttons.len());
+    let mut out = Vec::with_capacity(91 + 12 * msg.buttons.len());
     push_pose(&mut out, msg.left);
     push_pose(&mut out, msg.right);
+    push_pose(&mut out, msg.gaze);
     push_u32(&mut out, msg.buttons.len() as u32);
     for (id, value) in &msg.buttons {
         push_u64(&mut out, *id);
@@ -338,6 +346,7 @@ pub fn decode_controllers(payload: &[u8]) -> io::Result<ControllersMsg> {
     let mut cursor = Cursor::new(payload);
     let left = cursor.pose()?;
     let right = cursor.pose()?;
+    let gaze = cursor.pose()?;
     let count = cursor.u32()? as usize;
     if count > payload.len().saturating_sub(cursor.at) / 12 {
         return Err(io::ErrorKind::UnexpectedEof.into());
@@ -349,6 +358,7 @@ pub fn decode_controllers(payload: &[u8]) -> io::Result<ControllersMsg> {
     Ok(ControllersMsg {
         left,
         right,
+        gaze,
         buttons,
     })
 }
@@ -384,11 +394,31 @@ mod tests {
             refresh_hz: 90.0,
             eye_w: 1440,
             eye_h: 1584,
+            eye_gaze: true,
         };
         let decoded = decode_hello_ack(&encode_hello_ack(&ack)).unwrap();
         assert_eq!(decoded.adapter_luid, ack.adapter_luid);
         assert_eq!(decoded.eye_w, 1440);
+        assert!(decoded.eye_gaze);
         assert!((decoded.refresh_hz - 90.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn controllers_carry_the_gaze_before_the_buttons() {
+        let msg = ControllersMsg {
+            left: PoseMsg::IDENTITY,
+            right: PoseMsg::IDENTITY,
+            gaze: PoseMsg {
+                valid: false,
+                pz: -0.5,
+                ..PoseMsg::IDENTITY
+            },
+            buttons: vec![(3, 1.0)],
+        };
+        let decoded = decode_controllers(&encode_controllers(&msg)).unwrap();
+        assert!(!decoded.gaze.valid);
+        assert_eq!(decoded.gaze.pz, -0.5);
+        assert_eq!(decoded.buttons, msg.buttons);
     }
 
     #[test]

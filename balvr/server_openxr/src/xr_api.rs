@@ -30,6 +30,7 @@ impl Result {
     pub const ERROR_SESSION_NOT_RUNNING: Self = Self(-16);
     pub const ERROR_SYSTEM_INVALID: Self = Self(-18);
     pub const ERROR_PATH_INVALID: Self = Self(-19);
+    pub const ERROR_PATH_UNSUPPORTED: Self = Self(-20);
     pub const ERROR_LAYER_INVALID: Self = Self(-23);
     pub const ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED: Self = Self(-26);
     pub const ERROR_SESSION_NOT_STOPPING: Self = Self(-29);
@@ -154,6 +155,9 @@ impl StructureType {
     pub const GRAPHICS_BINDING_D3D11_KHR: Self = Self(1000027000);
     pub const SWAPCHAIN_IMAGE_D3D11_KHR: Self = Self(1000027001);
     pub const GRAPHICS_REQUIREMENTS_D3D11_KHR: Self = Self(1000027002);
+    pub const EVENT_DATA_INTERACTION_PROFILE_CHANGED: Self = Self(52);
+    pub const SYSTEM_EYE_GAZE_INTERACTION_PROPERTIES_EXT: Self = Self(1000030000);
+    pub const EYE_GAZE_SAMPLE_TIME_EXT: Self = Self(1000030001);
 }
 
 #[repr(transparent)]
@@ -316,6 +320,12 @@ pub struct Luid {
 pub struct BaseInStructure {
     pub ty: StructureType,
     pub next: *const c_void,
+}
+
+#[repr(C)]
+pub struct BaseOutStructure {
+    pub ty: StructureType,
+    pub next: *mut BaseOutStructure,
 }
 
 #[repr(C)]
@@ -613,6 +623,25 @@ pub struct EventDataSessionStateChanged {
     pub next: *const c_void,
     pub session: Session,
     pub state: SessionState,
+    pub time: Time,
+}
+#[repr(C)]
+pub struct EventDataInteractionProfileChanged {
+    pub ty: StructureType,
+    pub next: *const c_void,
+    pub session: Session,
+}
+
+#[repr(C)]
+pub struct SystemEyeGazeInteractionPropertiesEXT {
+    pub ty: StructureType,
+    pub next: *mut c_void,
+    pub supports_eye_gaze_interaction: Bool32,
+}
+#[repr(C)]
+pub struct EyeGazeSampleTimeEXT {
+    pub ty: StructureType,
+    pub next: *mut c_void,
     pub time: Time,
 }
 
