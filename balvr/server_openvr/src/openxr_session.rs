@@ -56,15 +56,24 @@ fn set_session_active(active: bool) {
 }
 
 pub fn serve() {
-    thread_priority();
+    let mut first = true;
     loop {
-        match accept() {
+        match accept(first) {
             Ok(mut file) => {
-                warn!("OpenXR session client connected");
-                if let Err(error) = serve_one(&mut file) {
-                    warn!("OpenXR session client ended: {error}");
-                }
-                set_session_active(false);
+                first = false;
+                // Handle each pipe connection on its own thread so the compositor's bulk video
+                // writes never serialize behind or stall its tracking/control snapshots.
+                std::thread::spawn(move || {
+                    thread_priority();
+                    warn!("OpenXR session client connected");
+                    let mut owned_session = false;
+                    if let Err(error) = serve_one(&mut file, &mut owned_session) {
+                        warn!("OpenXR session client ended: {error}");
+                    }
+                    if owned_session {
+                        set_session_active(false);
+                    }
+                });
             }
             Err(error) => {
                 warn!("OpenXR session pipe failed: {error}");
@@ -75,10 +84,16 @@ pub fn serve() {
 }
 
 fn thread_priority() {
-    // The pipe thread is not a render thread. Leave the priority alone.
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    };
+    // Directly on the critical path for every video NAL forward and xrWaitFrame snapshot.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
 }
 
-fn serve_one(file: &mut File) -> io::Result<()> {
+fn serve_one(file: &mut File, owned_session: &mut bool) -> io::Result<()> {
     let mut payload = Vec::new();
     loop {
         let tag = openxr_session::read_framed(file, &mut payload, openxr_session::MAX_PAYLOAD)?;
@@ -94,6 +109,7 @@ fn serve_one(file: &mut File) -> io::Result<()> {
             }
             openxr_session::SESSION => {
                 let active = payload.first().copied().unwrap_or(0) != 0;
+                *owned_session = active;
                 set_session_active(active);
                 warn!("OpenXR session {}", if active { "begun" } else { "ended" });
                 vec![1]
@@ -140,10 +156,14 @@ fn snapshot() -> SessionSnapshot {
     let mut right_hand = Pose::IDENTITY;
     let mut eye_gaze = None;
     let mut foveal_inset_bitrate_bps = 0u64;
+    let mut next_vsync_ns = 0u64;
     let streaming = SERVER_CORE_CONTEXT.read().is_some();
     if let Some(context) = &*SERVER_CORE_CONTEXT.read() {
         let latency = context.get_motion_to_photon_latency();
         photon_ns = u64::try_from(latency.as_nanos()).unwrap_or(photon_ns);
+        if let Some(until_vsync) = context.duration_until_next_vsync() {
+            next_vsync_ns = u64::try_from(until_vsync.as_nanos()).unwrap_or(0);
+        }
         // The head in HEAD_POSE_QUEUE is already predicted to stamp + latency. The game draws
         // the controllers into that same frame, so they need the same target. Raw samples
         // would trail the head by the whole motion-to-photon latency.
@@ -211,6 +231,7 @@ fn snapshot() -> SessionSnapshot {
         streaming,
         foveal_inset_size: live.foveal_inset_size,
         foveal_inset_bitrate_bps,
+        next_vsync_ns,
     }
 }
 
@@ -337,7 +358,7 @@ fn encode_encoder_params() -> Vec<u8> {
     out
 }
 
-fn accept() -> io::Result<File> {
+fn accept(first: bool) -> io::Result<File> {
     use windows::{
         Win32::{
             Foundation::{
@@ -417,14 +438,18 @@ fn accept() -> io::Result<File> {
         lpSecurityDescriptor: descriptor.0,
         bInheritHandle: false.into(),
     };
+    let mut open_mode = PIPE_ACCESS_DUPLEX;
+    if first {
+        open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+    }
     let handle = unsafe {
         CreateNamedPipeW(
             PCWSTR(name.as_ptr()),
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            open_mode,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            1,
-            4 * 1024 * 1024,
+            4,
             64 * 1024,
+            4 * 1024 * 1024,
             0,
             Some(&raw const security),
         )

@@ -189,6 +189,7 @@ fn fake_snapshot() -> SessionSnapshot {
         eye_gaze: Some(gaze_pose()),
         foveal_inset_size: 0,
         foveal_inset_bitrate_bps: 0,
+        next_vsync_ns: 0,
     }
 }
 
@@ -215,7 +216,7 @@ fn create_session_pipe(first: bool) -> Result<File, String> {
             PCWSTR(name.as_ptr()),
             mode,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-            1,
+            4,
             64 * 1024,
             64 * 1024,
             0,
@@ -236,8 +237,18 @@ fn create_session_pipe(first: bool) -> Result<File, String> {
 fn start_fake_driver() -> Result<(), String> {
     let mut pipe = create_session_pipe(true)?;
     std::thread::spawn(move || {
+        use windows::Win32::{
+            Foundation::{ERROR_PIPE_CONNECTED, HANDLE},
+            System::Pipes::ConnectNamedPipe,
+        };
         loop {
-            serve_fake_driver(pipe);
+            if let Err(error) = unsafe { ConnectNamedPipe(HANDLE(pipe.as_raw_handle()), None) }
+                && error.code() != ERROR_PIPE_CONNECTED.to_hresult()
+            {
+                return;
+            }
+            let connected = pipe;
+            std::thread::spawn(move || serve_fake_driver(connected));
             match create_session_pipe(false) {
                 Ok(next) => pipe = next,
                 Err(_) => return,
@@ -248,15 +259,6 @@ fn start_fake_driver() -> Result<(), String> {
 }
 
 fn serve_fake_driver(mut pipe: File) {
-    use windows::Win32::{
-        Foundation::{ERROR_PIPE_CONNECTED, HANDLE},
-        System::Pipes::ConnectNamedPipe,
-    };
-    if let Err(error) = unsafe { ConnectNamedPipe(HANDLE(pipe.as_raw_handle()), None) }
-        && error.code() != ERROR_PIPE_CONNECTED.to_hresult()
-    {
-        return;
-    }
     let mut payload = Vec::new();
     while let Ok(tag) =
         openxr_session::read_framed(&mut pipe, &mut payload, openxr_session::MAX_PAYLOAD)

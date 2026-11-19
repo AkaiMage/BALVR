@@ -4,7 +4,7 @@
 use crate::{
     encoder_ffi::{
         ACTIVE_ENCODERS_PER_FRAME, DYNAMIC_PARAMS, EYE_TRACKED_CENTERS, FOVEAL_INSET_BITRATE_BPS,
-        FRAME_VIEWS, settings_layout_matches,
+        FRAME_VIEWS, settings_layout_matches, update_dynamic_params,
     },
     settings_bridge::{PictureFormat, bindings, encoder_settings},
 };
@@ -99,6 +99,11 @@ pub fn remember_eye_tracked_centers(timestamp_ns: u64, centers: [[f32; 2]; 2]) {
 /// The inset encoder asks for this on every frame. Zero keeps the bitrate it started with.
 pub fn remember_foveal_inset_bitrate(bitrate_bps: u64) {
     FOVEAL_INSET_BITRATE_BPS.store(bitrate_bps, Ordering::Relaxed);
+}
+
+/// Feeds the driver snapshot's bitrate and frame rate straight into `DYNAMIC_PARAMS`.
+pub fn remember_dynamic_params(bitrate_bps: u64, framerate: f32) {
+    update_dynamic_params(bitrate_bps, framerate);
 }
 
 pub fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> bindings::Settings {

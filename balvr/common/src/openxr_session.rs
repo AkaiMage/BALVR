@@ -60,6 +60,8 @@ pub struct SessionSnapshot {
     pub foveal_inset_size: u32,
     /// What the inset is to be encoded at: Adaptive bitrate's share for it, or its setting.
     pub foveal_inset_bitrate_bps: u64,
+    /// Nanoseconds from snapshot time until the headset's next estimated VSync; 0 when unknown.
+    pub next_vsync_ns: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -219,6 +221,7 @@ pub fn encode_snapshot(snapshot: &SessionSnapshot) -> Vec<u8> {
     }
     push_u32(&mut out, snapshot.foveal_inset_size);
     push_u64(&mut out, snapshot.foveal_inset_bitrate_bps);
+    push_u64(&mut out, snapshot.next_vsync_ns);
     out
 }
 
@@ -281,6 +284,7 @@ pub fn decode_snapshot(bytes: &[u8]) -> io::Result<SessionSnapshot> {
         },
         foveal_inset_size: take_u32(&mut cursor)?,
         foveal_inset_bitrate_bps: take_u64(&mut cursor)?,
+        next_vsync_ns: take_u64(&mut cursor)?,
     })
 }
 
@@ -649,6 +653,7 @@ mod tests {
             eye_gaze: Some(gaze),
             foveal_inset_size: 400,
             foveal_inset_bitrate_bps: 600_000_000,
+            next_vsync_ns: 6_500_000,
         };
         let decoded = decode_snapshot(&encode_snapshot(&snapshot)).unwrap();
         assert_eq!(decoded.foveation_centers, snapshot.foveation_centers);
@@ -657,6 +662,7 @@ mod tests {
             decoded.foveal_inset_bitrate_bps,
             snapshot.foveal_inset_bitrate_bps
         );
+        assert_eq!(decoded.next_vsync_ns, snapshot.next_vsync_ns);
         let decoded_gaze = decoded.eye_gaze.unwrap();
         assert_eq!(decoded_gaze.position, gaze.position);
         assert_eq!(decoded_gaze.orientation, gaze.orientation);

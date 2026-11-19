@@ -5,8 +5,20 @@
 use std::{
     collections::{HashMap, VecDeque},
     ffi::{CStr, c_char, c_void},
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
+};
+
+use windows::{
+    Win32::{
+        Foundation::HANDLE,
+        System::Threading::{
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE,
+            SetWaitableTimer, TIMER_ALL_ACCESS, WaitForSingleObject,
+        },
+    },
+    core::PCWSTR,
 };
 
 use crate::xr_api as xr;
@@ -56,6 +68,7 @@ struct Binding {
 struct SwapchainRec {
     images: Vec<SharedImage>,
     acquired: VecDeque<u32>,
+    next_index: u32,
     wait_state: ImageWaitState,
     last_released: Option<u32>,
     width: u32,
@@ -68,6 +81,106 @@ enum ImageWaitState {
     Idle,
     Waiting,
     Ready,
+}
+
+fn pick_swapchain_image(
+    len: u32,
+    next_index: &mut u32,
+    acquired: &VecDeque<u32>,
+    last_released: Option<u32>,
+) -> Option<u32> {
+    if len == 0 {
+        return None;
+    }
+    let start = *next_index % len;
+    let next = (0..len)
+        .map(|offset| (start + offset) % len)
+        .find(|candidate| !acquired.contains(candidate) && last_released != Some(*candidate))
+        .or_else(|| {
+            (0..len)
+                .map(|offset| (start + offset) % len)
+                .find(|candidate| !acquired.contains(candidate))
+        })?;
+    *next_index = (next + 1) % len;
+    Some(next)
+}
+
+/// High-resolution Windows waitable timer for frame pacing. Avoids the 15.6 ms default timer
+/// granularity of `std::thread::sleep` on games that never call `timeBeginPeriod`.
+struct WaitTimer(Option<OwnedHandle>);
+
+impl WaitTimer {
+    fn new() -> Self {
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                None,
+                PCWSTR::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS.0,
+            )
+            .or_else(|_| CreateWaitableTimerExW(None, PCWSTR::null(), 0, TIMER_ALL_ACCESS.0))
+            .ok()
+            .map(|handle| OwnedHandle::from_raw_handle(handle.0))
+        };
+        Self(handle)
+    }
+
+    fn sleep_for(&self, duration: Duration) {
+        if duration.is_zero() {
+            return;
+        }
+        let Some(handle) = &self.0 else {
+            std::thread::sleep(duration);
+            return;
+        };
+        // Negative due time specifies a relative wait in 100-nanosecond intervals.
+        let ticks_100ns = i64::try_from(duration.as_nanos() / 100)
+            .unwrap_or(i64::MAX)
+            .max(1);
+        let due_time = -ticks_100ns;
+        let ok = unsafe {
+            SetWaitableTimer(
+                HANDLE(handle.as_raw_handle()),
+                &due_time,
+                0,
+                None,
+                None,
+                false,
+            )
+        };
+        if ok.is_ok() {
+            unsafe { WaitForSingleObject(HANDLE(handle.as_raw_handle()), INFINITE) };
+        } else {
+            std::thread::sleep(duration);
+        }
+    }
+}
+
+/// Computes the deadline for the next `xrWaitFrame` call, phase-locked to the headset VSync grid
+/// when `next_vsync_ns` is known.
+fn next_frame_deadline(
+    now: Instant,
+    period: Duration,
+    next_vsync_ns: i64,
+    previous_deadline: Option<Instant>,
+) -> Instant {
+    if next_vsync_ns > 0 {
+        let mut offset = Duration::from_nanos(next_vsync_ns as u64);
+        if offset > period * 2 {
+            let period_ns = period.as_nanos().max(1);
+            offset = Duration::from_nanos((offset.as_nanos() % period_ns) as u64);
+        }
+        // Waking slightly before VSync leaves a tiny remainder; target the following VSync so we
+        // do not fire twice in the same frame slot.
+        if offset < period / 4 {
+            offset += period;
+        }
+        return now + offset;
+    }
+    match previous_deadline {
+        Some(last) if last + period > now => last + period,
+        _ => now + period,
+    }
 }
 
 fn shared_handles(images: &[SharedImage]) -> Option<[u64; 3]> {
@@ -87,6 +200,7 @@ struct SessionRec {
     exit_requested: bool,
     frame_period: Duration,
     frame_deadline: Option<Instant>,
+    wait_timer: Arc<WaitTimer>,
 }
 
 struct Runtime {
@@ -725,6 +839,7 @@ unsafe extern "system" fn xr_create_session(
                 (1_000_000_000.0 / runtime.refresh_hz.max(1.0)) as u64,
             ),
             frame_deadline: None,
+            wait_timer: Arc::new(WaitTimer::new()),
         });
         runtime.events.push_back(xr::SessionState::IDLE);
         runtime.events.push_back(xr::SessionState::READY);
@@ -1497,6 +1612,7 @@ unsafe extern "system" fn xr_create_swapchain(
             SwapchainRec {
                 images,
                 acquired: VecDeque::new(),
+                next_index: 0,
                 wait_state: ImageWaitState::Idle,
                 last_released: None,
                 width,
@@ -1587,12 +1703,12 @@ unsafe extern "system" fn xr_acquire_swapchain_image(
         let Some(chain) = runtime.swapchains.get_mut(&swapchain.into_raw()) else {
             return xr::Result::ERROR_HANDLE_INVALID;
         };
-        let next = (0..chain.images.len() as u32).find(|candidate| {
-            !chain.acquired.contains(candidate) && chain.last_released != Some(*candidate)
-        });
-        let Some(next) = next.or_else(|| {
-            (0..chain.images.len() as u32).find(|candidate| !chain.acquired.contains(candidate))
-        }) else {
+        let Some(next) = pick_swapchain_image(
+            chain.images.len() as u32,
+            &mut chain.next_index,
+            &chain.acquired,
+            chain.last_released,
+        ) else {
             return xr::Result::ERROR_CALL_ORDER_INVALID;
         };
         chain.acquired.push_back(next);
@@ -1725,7 +1841,7 @@ unsafe extern "system" fn xr_wait_frame(
     if session.into_raw() != SESSION_ID || state.is_null() {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
-    let deadline = match with_runtime(|runtime| {
+    let (deadline, wait_timer) = match with_runtime(|runtime| {
         let session = runtime
             .session
             .as_mut()
@@ -1733,31 +1849,34 @@ unsafe extern "system" fn xr_wait_frame(
         if !session.running {
             return Err(xr::Result::ERROR_SESSION_NOT_RUNNING);
         }
-        let now = Instant::now();
-        let deadline = session
-            .frame_deadline
-            .map_or(now, |last| (last + session.frame_period).max(now));
-        session.frame_deadline = Some(deadline);
-        Ok(deadline)
+        Ok((session.frame_deadline, Arc::clone(&session.wait_timer)))
     })
     .and_then(|result| result)
     {
-        Ok(deadline) => deadline,
+        Ok(pacing) => pacing,
         Err(error) => return error,
     };
-    if let Some(delay) = deadline.checked_duration_since(Instant::now()) {
-        std::thread::sleep(delay);
+    if let Some(delay) = deadline.and_then(|target| target.checked_duration_since(Instant::now())) {
+        wait_timer.sleep_for(delay);
     }
-    // No runtime or pipe lock was held while sleeping. Sample tracking after the deadline.
+    // No runtime or pipe lock was held while sleeping. Sample tracking right after the deadline.
     let Ok(Ok(paced)) = call_pipe(|link| link.wait_frame()) else {
         return xr::Result::ERROR_RUNTIME_FAILURE;
     };
+    let after_wait = Instant::now();
     let period_ns = paced.period_ns.clamp(1, 1_000_000_000);
     let Ok(Some((time, exit_requested))) = with_runtime(|runtime| {
         let now = runtime.qpc_to_time(qpc_now());
         let session = runtime.session.as_mut().filter(|session| session.running)?;
         let exit_requested = session.exit_requested;
-        session.frame_period = Duration::from_nanos(period_ns as u64);
+        let period = Duration::from_nanos(period_ns as u64);
+        session.frame_period = period;
+        session.frame_deadline = Some(next_frame_deadline(
+            after_wait,
+            period,
+            paced.next_vsync_ns,
+            deadline,
+        ));
         let mut views = paced.views;
         if !eyes_separated(views.eyes) {
             let last = runtime.tracking_at(xr::Time::from_nanos(0));
@@ -2418,4 +2537,47 @@ unsafe extern "system" fn xr_convert_time_to_win32_performance_counter_khr(
     let qpc = with_runtime(|runtime| runtime.time_to_qpc(time.as_nanos())).unwrap_or(0);
     unsafe { *counter = qpc };
     xr::Result::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swapchain_acquire_rotates_round_robin_across_all_three_images() {
+        let mut next_index = 0;
+        let mut acquired = VecDeque::new();
+        let mut last_released = None;
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            let idx = pick_swapchain_image(3, &mut next_index, &acquired, last_released).unwrap();
+            acquired.push_back(idx);
+            seen.push(idx);
+            let released = acquired.pop_front().unwrap();
+            last_released = Some(released);
+        }
+        assert_eq!(seen, vec![0, 1, 2, 0, 1, 2]);
+    }
+
+    #[test]
+    fn frame_deadline_phase_locks_to_headset_vsync() {
+        let now = Instant::now();
+        let period = Duration::from_nanos(11_111_111); // 90 Hz
+
+        // Normal wakeup just after VSync: ~10.8 ms until next VSync -> schedule at now + 10.8 ms.
+        let d = next_frame_deadline(now, period, 10_800_000, None);
+        assert_eq!(d.duration_since(now), Duration::from_nanos(10_800_000));
+
+        // Slightly early wakeup (0.3 ms before VSync): skip tiny remainder and target next VSync.
+        let d = next_frame_deadline(now, period, 300_000, None);
+        assert_eq!(
+            d.duration_since(now),
+            Duration::from_nanos(300_000) + period
+        );
+
+        // No headset VSync info: advance steadily by period from previous deadline.
+        let prev = now - Duration::from_millis(1);
+        let d = next_frame_deadline(now, period, 0, Some(prev));
+        assert_eq!(d, prev + period);
+    }
 }

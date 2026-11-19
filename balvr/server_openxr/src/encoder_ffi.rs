@@ -502,8 +502,9 @@ extern "C" fn ReportComposed(timestamp_ns: u64, offset_ns: u64) {
     record_frame_timing(timestamp_ns, offset_ns, true);
 }
 
-/// Both eye encoders ask every frame. Re-asking the driver this often only adds pipe round trips.
-const PARAMS_REFRESH: Duration = Duration::from_millis(100);
+/// Snapshots already push fresh bitrate and frame rate every frame. Only fall back to an
+/// explicit `ENCODER_PARAMS` pipe poll if no snapshot has updated `DYNAMIC_PARAMS` for this long.
+const PARAMS_REFRESH: Duration = Duration::from_millis(500);
 
 pub struct DynamicParams {
     /// Last bitrate and frame rate resolved, for when the driver cannot be asked.
@@ -523,6 +524,18 @@ pub static DYNAMIC_PARAMS: balvr_common::parking_lot::Mutex<DynamicParams> =
         sent: None,
         pending: 0,
     });
+
+/// Feeds the latest bitrate and frame rate from a `SessionSnapshot` into `DYNAMIC_PARAMS`,
+/// avoiding redundant `ENCODER_PARAMS` pipe round trips.
+#[allow(dead_code)]
+pub fn update_dynamic_params(bitrate_bps: u64, framerate: f32) {
+    if bitrate_bps == 0 || !framerate.is_finite() || framerate <= 0.0 {
+        return;
+    }
+    let mut state = DYNAMIC_PARAMS.lock();
+    state.resolved = (bitrate_bps, framerate);
+    state.resolved_at = Some(Instant::now());
+}
 
 fn session_bitrate() -> (u64, f32) {
     let settings = balvr_server_core::settings();
@@ -561,20 +574,31 @@ extern "C" fn GetDynamicEncoderParams() -> bindings::FfiDynamicEncoderParams {
     if let Some(stream) = current_desktop_stream() {
         return desktop_stream_params(stream);
     }
-    let mut state = DYNAMIC_PARAMS.lock();
-    if state
-        .resolved_at
-        .is_none_or(|at| at.elapsed() >= PARAMS_REFRESH)
-    {
-        state.resolved = crate::session_link::encoder_params().unwrap_or_else(|| {
-            if state.resolved.0 > 0 {
-                state.resolved
-            } else {
-                session_bitrate()
-            }
-        });
-        state.resolved_at = Some(Instant::now());
+    let needs_refresh = {
+        let state = DYNAMIC_PARAMS.lock();
+        state
+            .resolved_at
+            .is_none_or(|at| at.elapsed() >= PARAMS_REFRESH)
+    };
+    if needs_refresh {
+        // Perform fallback pipe I/O without holding `DYNAMIC_PARAMS`.
+        let fetched = crate::session_link::encoder_params();
+        let mut state = DYNAMIC_PARAMS.lock();
+        if state
+            .resolved_at
+            .is_none_or(|at| at.elapsed() >= PARAMS_REFRESH)
+        {
+            state.resolved = fetched.unwrap_or_else(|| {
+                if state.resolved.0 > 0 {
+                    state.resolved
+                } else {
+                    session_bitrate()
+                }
+            });
+            state.resolved_at = Some(Instant::now());
+        }
     }
+    let mut state = DYNAMIC_PARAMS.lock();
     let resolved = state.resolved;
     if resolved.0 == 0 {
         return bindings::FfiDynamicEncoderParams::default();

@@ -6,8 +6,8 @@ use balvr_common::openxr_session;
 use std::io::{self, Read, Write};
 
 pub const PIPE_NAME: &str = r"\\.\pipe\balvr-openxr";
-/// 3: eye gaze support in the hello reply and the gaze ray with the controllers.
-pub const PROTOCOL_VERSION: u32 = 3;
+/// 4: headset VSync phase (`next_vsync_ns`) in the wait-frame reply.
+pub const PROTOCOL_VERSION: u32 = 4;
 
 pub const HELLO: u32 = 1;
 pub const HELLO_ACK: u32 = 2;
@@ -41,6 +41,8 @@ pub struct HelloAck {
 pub struct WaitFrameResult {
     pub period_ns: i64,
     pub latency_ns: i64,
+    /// Nanoseconds from reply time until the headset's next estimated VSync; 0 when unknown.
+    pub next_vsync_ns: i64,
     pub should_render: bool,
     pub views: EyeViews,
 }
@@ -233,9 +235,10 @@ pub fn decode_hello_ack(payload: &[u8]) -> io::Result<HelloAck> {
 }
 
 pub fn encode_wait_frame_result(result: WaitFrameResult) -> Vec<u8> {
-    let mut out = Vec::with_capacity(132);
+    let mut out = Vec::with_capacity(140);
     push_i64(&mut out, result.period_ns);
     push_i64(&mut out, result.latency_ns);
+    push_i64(&mut out, result.next_vsync_ns);
     out.push(u8::from(result.should_render));
     push_eye_views(&mut out, &result.views);
     out
@@ -246,6 +249,7 @@ pub fn decode_wait_frame_result(payload: &[u8]) -> io::Result<WaitFrameResult> {
     Ok(WaitFrameResult {
         period_ns: cursor.i64()?,
         latency_ns: cursor.i64()?,
+        next_vsync_ns: cursor.i64()?,
         should_render: cursor.u8()? != 0,
         views: decode_eye_views(&mut cursor)?,
     })
@@ -426,6 +430,7 @@ mod tests {
         let result = WaitFrameResult {
             period_ns: 11_111_111,
             latency_ns: 22_000_000,
+            next_vsync_ns: 5_555_555,
             should_render: true,
             views: EyeViews {
                 head: PoseMsg::IDENTITY,
@@ -446,6 +451,7 @@ mod tests {
         let decoded = decode_wait_frame_result(&encode_wait_frame_result(result)).unwrap();
         assert_eq!(decoded.period_ns, result.period_ns);
         assert_eq!(decoded.latency_ns, result.latency_ns);
+        assert_eq!(decoded.next_vsync_ns, result.next_vsync_ns);
         assert!(decoded.should_render);
         assert_eq!(decoded.views.stamp_ns, result.views.stamp_ns);
         assert_eq!(decoded.views.eyes[1].px, result.views.eyes[1].px);

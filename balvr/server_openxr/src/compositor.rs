@@ -53,6 +53,8 @@ struct SharedState {
     eye_w: u32,
     eye_h: u32,
     photon_ns: u64,
+    next_vsync_ns: u64,
+    snapshot_at: Option<Instant>,
     views: EyeViews,
 }
 
@@ -173,6 +175,8 @@ pub fn run() {
         eye_w,
         eye_h,
         photon_ns: 20_000_000,
+        next_vsync_ns: 0,
+        snapshot_at: None,
         views: eye_views(Pose::IDENTITY, [ViewParams::DUMMY; 2], 0),
     }));
     info!("BALVR OpenXR compositor listening");
@@ -380,6 +384,9 @@ fn apply_snapshot(
         compositor_encoder::remember_eye_tracked_centers(snapshot.stamp_ns, centers);
     }
     compositor_encoder::remember_foveal_inset_bitrate(snapshot.foveal_inset_bitrate_bps);
+    if snapshot.bitrate_bps > 0 {
+        compositor_encoder::remember_dynamic_params(snapshot.bitrate_bps, snapshot.framerate);
+    }
     if let Ok(mut queue) = POSE_QUEUE.lock() {
         if let Some(back) = queue.back_mut().filter(|sample| sample.stamp == stamp) {
             back.head = snapshot.head;
@@ -406,6 +413,8 @@ fn apply_snapshot(
     }
     if let Ok(mut shared) = state.lock() {
         shared.views = views;
+        shared.next_vsync_ns = snapshot.next_vsync_ns;
+        shared.snapshot_at = Some(Instant::now());
         if snapshot.refresh_hz > 1.0 {
             shared.refresh_hz = snapshot.refresh_hz;
         }
@@ -588,9 +597,21 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
                 }
                 let result = {
                     let shared = state.lock().unwrap_or_else(|error| error.into_inner());
+                    let next_vsync_ns = if shared.next_vsync_ns > 0 {
+                        let elapsed = shared
+                            .snapshot_at
+                            .map_or(0, |at| at.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+                        shared
+                            .next_vsync_ns
+                            .saturating_sub(elapsed)
+                            .min(i64::MAX as u64) as i64
+                    } else {
+                        0
+                    };
                     protocol::WaitFrameResult {
                         period_ns: (1_000_000_000.0 / shared.refresh_hz.max(1.0)) as i64,
                         latency_ns: shared.photon_ns.min(i64::MAX as u64) as i64,
+                        next_vsync_ns,
                         should_render: true,
                         views: shared.views,
                     }
@@ -665,14 +686,25 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
                 protocol::write_packet(&mut file, SUBMIT_ACK, &[u8::from(ok)])?;
             }
             CONTROLLERS => {
-                let snapshot = session_link::snapshot();
-                if let Some(snapshot) = &snapshot {
-                    apply_snapshot(state, snapshot);
+                // `xrSyncActions` usually follows `xrWaitFrame` within fractions of a millisecond;
+                // reuse that snapshot instead of doing a second driver pipe round trip.
+                let fresh_snapshot = state
+                    .lock()
+                    .ok()
+                    .and_then(|shared| shared.snapshot_at)
+                    .is_some_and(|at| at.elapsed() < Duration::from_millis(1));
+                let mut clear_gaze = false;
+                if !fresh_snapshot {
+                    if let Some(snapshot) = session_link::snapshot() {
+                        apply_snapshot(state, &snapshot);
+                    } else {
+                        clear_gaze = true;
+                    }
                 }
                 let mut hands = HANDS.lock().unwrap_or_else(|error| error.into_inner());
                 // The last pose of a hand is still a place to draw it. A gaze from a session that
                 // is gone is not where the eyes look.
-                if snapshot.is_none() {
+                if clear_gaze {
                     hands.gaze = None;
                 }
                 let msg = protocol::ControllersMsg {

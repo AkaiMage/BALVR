@@ -47,25 +47,25 @@ Audit of BALVR's native OpenXR path: game runtime DLL (`balvr_xr_runtime`), comp
 
 ## 2. Performance, latency & frame pacing
 
-- [ ] **Phase-lock `xrWaitFrame` to headset VSync with a high-resolution waitable timer**
+- [x] **Phase-lock `xrWaitFrame` to headset VSync with a high-resolution waitable timer**
   - **Where:** `balvr/server_openxr/src/runtime.rs:1728-1755`, `balvr/server_core/src/statistics.rs:332-341`
   - **Problem:** `std::thread::sleep` has 15.6 ms default granularity on Windows (overshooting 90/120 Hz periods), and `frame_deadline` is free-running with arbitrary phase relative to `context.duration_until_next_vsync()`.
-  - **Fix:** Carry `next_vsync_ns` in `SessionSnapshot` / `WaitFrameResult` and sleep with `CreateWaitableTimerExW(..., CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, ...)`.
+  - **Fix:** Carried `next_vsync_ns` through `SessionSnapshot` and `WaitFrameResult` (protocol v4), phase-locked `next_frame_deadline` to the headset VSync grid, and replaced `std::thread::sleep` with a reusable `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` timer per session.
 
-- [ ] **Eliminate redundant GPU copy & 3× VRAM overhead for `Texture2DArray` swapchains**
+- [x] **Eliminate redundant GPU copy & 3× VRAM overhead for `Texture2DArray` swapchains**
   - **Where:** `balvr/server_openxr/cpp/encode_host.cpp:36-97`, `balvr/server_openxr/cpp/encode_host.cpp:354-370`, `balvr/server_openvr/cpp/platform/win32/FrameRender.cpp:935-961`
-  - **Problem:** Every Single-Pass Instanced frame copies the full 2-slice array into `g_private[handle]`, then copies each slice into `g_flat[{handle, slice}]`, then renders in `FrameRender`. Keying `g_private` and `g_flat` per handle also triplicates VRAM across a 3-image swapchain even though `ENCODER` serializes submissions.
-  - **Fix:** Support `D3D11_SRV_DIMENSION_TEXTURE2DARRAY` (`FirstArraySlice = slice, ArraySize = 1`) in `FrameRender::GetInputView` to drop `g_flat` and its copy completely (and keep at most a single reusable scratch texture where AMD's shared-array workaround is needed).
+  - **Problem:** Every Single-Pass Instanced frame copied the full 2-slice array into `g_private[handle]`, then copied each slice into `g_flat[{handle, slice}]`, triplicating scratch VRAM across a 3-image swapchain even though `ENCODER` serializes submissions.
+  - **Fix:** Replaced per-handle `g_private` and `g_flat` maps with single reusable per-eye scratch textures (cutting scratch VRAM 3× and keeping `FrameRender::m_inputViews` hot on the same 2 SRVs), gated the AMD shared-array `CopyResource` workaround to AMD adapters (`VendorId == 0x1002`) so non-AMD GPUs copy slices directly from the shared texture, and handled 2D MSAA (`ArraySize <= 1 && SampleDesc.Count > 1`) through the same resolve path. (Note: `FrameRender.fx` declares `Texture2D`, so the flat 2D target remains needed unless a `Texture2DArray` shader variant is added.)
 
-- [ ] **Use round-robin across all 3 swapchain images**
+- [x] **Use round-robin across all 3 swapchain images**
   - **Where:** `balvr/server_openxr/src/runtime.rs:1590-1598`, `balvr/server_openxr/cpp/encode_host.cpp:164`
-  - **Problem:** `xr_acquire_swapchain_image` always searches from index `0`, so single-acquire loops ping-pong between `0` and `1` and never use image `2`, increasing keyed-mutex contention against `acquire_keyed`'s 0 ms timeout.
-  - **Fix:** Advance a round-robin cursor across all swapchain images and consider a small non-zero timeout (e.g. 5–10 ms) in `acquire_keyed`.
+  - **Problem:** `xr_acquire_swapchain_image` always searched from index `0`, so single-acquire loops ping-ponged between `0` and `1` and never used image `2`, increasing keyed-mutex contention against `acquire_keyed`'s 0 ms timeout.
+  - **Fix:** Added a `next_index` round-robin cursor across all swapchain images and increased `acquire_keyed`'s timeout to 10 ms (matching `OvrDirectModeComponent::Present`).
 
-- [ ] **Decouple tracking/control IPC from bulk video NAL writes**
+- [x] **Decouple tracking/control IPC from bulk video NAL writes**
   - **Where:** `balvr/server_openxr/src/session_link.rs:22-27`, `balvr/server_openxr/src/encoder_ffi.rs:495-508`, `balvr/server_openvr/src/openxr_session.rs:77-114`
-  - **Problem:** One synchronous pipe & mutex serializes multi-megabyte `VIDEO`/`INSET` writes against `SNAPSHOT`/`CONTROLLERS`/`HAPTICS`/`ENCODER_PARAMS` on a normal-priority thread in `vrserver`. `SessionSnapshot` already carries `bitrate_bps`/`framerate`/`params_updated`, yet the compositor ignores them and does a separate `ENCODER_PARAMS` RPC every 100 ms while holding `DYNAMIC_PARAMS.lock()`. `xrWaitFrame` and `xrSyncActions` also trigger two separate `SNAPSHOT` round trips per frame.
-  - **Fix:** Apply `bitrate_bps`/`framerate` directly from `SessionSnapshot` (removing `ENCODER_PARAMS` polling), raise the driver session pipe thread priority, and consider separating tracking snapshots (e.g., shared memory / seqlock) from the video pipe.
+  - **Problem:** One synchronous pipe & mutex serialized multi-megabyte `VIDEO`/`INSET` writes against `SNAPSHOT`/`CONTROLLERS`/`HAPTICS`/`ENCODER_PARAMS` on a normal-priority thread in `vrserver`. `SessionSnapshot` already carried `bitrate_bps`/`framerate`/`params_updated`, yet the compositor ignored them and did a separate `ENCODER_PARAMS` RPC every 100 ms while holding `DYNAMIC_PARAMS.lock()`. `xrWaitFrame` and `xrSyncActions` also triggered two separate `SNAPSHOT` round trips per frame.
+  - **Fix:** Split `session_link` into dedicated `CONTROL` and `VIDEO` pipe connections served concurrently by `THREAD_PRIORITY_ABOVE_NORMAL` worker threads in `server_openvr` (with swapped 4 MiB inbound / 64 KiB outbound pipe buffers), fed `DYNAMIC_PARAMS` directly from `SessionSnapshot` (dropping `DYNAMIC_PARAMS` lock before any fallback poll), and reused sub-millisecond snapshots from `WAIT_FRAME` in `CONTROLLERS`.
 
 ## 3. OpenXR spec compliance & game compatibility
 
