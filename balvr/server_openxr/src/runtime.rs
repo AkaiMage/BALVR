@@ -358,14 +358,14 @@ fn next_frame_deadline(
     previous_deadline: Option<Instant>,
 ) -> Instant {
     if next_vsync_ns > 0 {
-        let mut offset = Duration::from_nanos(next_vsync_ns as u64);
-        if offset > period * 2 {
-            let period_ns = period.as_nanos().max(1);
-            offset = Duration::from_nanos((offset.as_nanos() % period_ns) as u64);
-        }
-        // Waking slightly before VSync leaves a tiny remainder; target the following VSync so we
-        // do not fire twice in the same frame slot.
-        if offset < period / 4 {
+        let period_ns = period.as_nanos().max(1);
+        let rem = (next_vsync_ns as u128) % period_ns;
+        let mut offset = Duration::from_nanos(if rem == 0 { period_ns } else { rem } as u64);
+        // Target the VSync grid tick nearest `now + period` (in `[period / 2, 1.5 * period)`).
+        // Keeping at least `period / 2` between wakeups prevents double-firing in the same frame
+        // slot (which can even read the same 270 Hz tracking stamp twice when < 3.7 ms apart)
+        // while staying cleanly locked to the headset VSync grid.
+        if offset < period / 2 {
             offset += period;
         }
         return now + offset;
@@ -3864,6 +3864,18 @@ mod tests {
             d.duration_since(now),
             Duration::from_nanos(300_000) + period
         );
+
+        // Offset < period / 2 (e.g. 3.0 ms after a stall): skip to nearest tick to now + period
+        // rather than firing two frames < 3.7 ms apart.
+        let d = next_frame_deadline(now, period, 3_000_000, None);
+        assert_eq!(
+            d.duration_since(now),
+            Duration::from_nanos(3_000_000) + period
+        );
+
+        // Offset > period normalizes modulo period before choosing the nearest tick.
+        let d = next_frame_deadline(now, period, 11_111_111 + 8_000_000, None);
+        assert_eq!(d.duration_since(now), Duration::from_nanos(8_000_000));
 
         // No headset VSync info: advance steadily by period from previous deadline.
         let prev = now - Duration::from_millis(1);

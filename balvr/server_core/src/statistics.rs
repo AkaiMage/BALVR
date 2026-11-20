@@ -495,8 +495,9 @@ impl StatisticsManager {
     pub fn duration_until_next_vsync(&mut self) -> Duration {
         let now = Instant::now();
 
-        // update the last vsync if it's too old
-        while self.last_vsync_time + self.frame_interval < now {
+        // update the last vsync if it's too old; use `<=` so an exact tick hit returns one full
+        // period rather than `Duration::ZERO` (which consumers treat as "no VSync info").
+        while self.last_vsync_time + self.frame_interval <= now {
             self.last_vsync_time += self.frame_interval;
         }
 

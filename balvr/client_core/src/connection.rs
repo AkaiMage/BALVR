@@ -372,11 +372,8 @@ fn vr_video_receive_loop(
 
         if let Some(stats) = &mut *ctx.statistics_manager.lock() {
             stats.report_eye_frame_received(header.timestamp, eye, frame.len());
-            // Both eyes carry the same pose. Recording it twice would consume the
-            // metadata entry before the compositor reads it.
-            if header.eye_index == 0 {
-                stats.report_video_packet_received(header.timestamp);
-            }
+            // Anchors video_packet_received to whichever eye arrives first (`get_or_insert`).
+            stats.report_video_packet_received(header.timestamp);
         }
 
         if header.eye_index == 0 {

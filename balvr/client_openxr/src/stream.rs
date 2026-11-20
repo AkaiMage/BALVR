@@ -65,6 +65,12 @@ const LATE_LATCH_MAX_FRACTION: f32 = 0.40;
 const LATE_LATCH_MAX_INSET_SIZE: u32 = 256;
 const LATE_LATCH_INSET_RENDER_HEADROOM: Duration = Duration::from_micros(8_000);
 const LATE_LATCH_INSET_MAX_FRACTION: f32 = 0.30;
+/// Medium foveal 4:4:4 insets (257..=320 px) add ~4 ms PyroWave GPU decode on standalone Adreno
+/// GPUs, pushing client render to ~3.5–7.5 ms; reserve 8.5 ms headroom (~2.6 ms late-latch at
+/// 90 Hz, disabled at 120 Hz) so late Right Eyes still land in the same VSync without overrun.
+const LATE_LATCH_MEDIUM_INSET_MAX_SIZE: u32 = 320;
+const LATE_LATCH_MEDIUM_INSET_RENDER_HEADROOM: Duration = Duration::from_micros(8_500);
+const LATE_LATCH_MEDIUM_INSET_MAX_FRACTION: f32 = 0.25;
 const PER_EYE_REPORT_INTERVAL: Duration = Duration::from_secs(5);
 
 fn late_latch_delay(frame_interval: Duration, foveal_inset_size: Option<u32>) -> Option<Duration> {
@@ -73,6 +79,10 @@ fn late_latch_delay(frame_interval: Duration, foveal_inset_size: Option<u32>) ->
         Some(size) if size <= LATE_LATCH_MAX_INSET_SIZE => (
             LATE_LATCH_INSET_RENDER_HEADROOM,
             LATE_LATCH_INSET_MAX_FRACTION,
+        ),
+        Some(size) if size <= LATE_LATCH_MEDIUM_INSET_MAX_SIZE => (
+            LATE_LATCH_MEDIUM_INSET_RENDER_HEADROOM,
+            LATE_LATCH_MEDIUM_INSET_MAX_FRACTION,
         ),
         Some(_) => return None,
     };
@@ -838,18 +848,23 @@ impl StreamContext {
             let (sink, source) = video_decoder::create_decoder(inset_config, {
                 let ctx = Arc::clone(&core);
                 let decodes = Arc::clone(&self.foveal_inset_decodes);
-                move |maybe_timestamp: Result<Duration>| match maybe_timestamp {
-                    Ok(timestamp) => {
-                        let latency = ctx.report_foveal_inset_decoded(timestamp);
-                        let mut decodes = decodes.lock();
-                        decodes.decoded += 1;
-                        if let Some(latency) = latency {
-                            decodes.latency_sum += latency;
-                            decodes.latency_count += 1;
+                let wakeup = Arc::clone(&self.frame_wakeup);
+                move |maybe_timestamp: Result<Duration>| {
+                    match maybe_timestamp {
+                        Ok(timestamp) => {
+                            ctx.report_frame_decoded(timestamp);
+                            let latency = ctx.report_foveal_inset_decoded(timestamp);
+                            let mut decodes = decodes.lock();
+                            decodes.decoded += 1;
+                            if let Some(latency) = latency {
+                                decodes.latency_sum += latency;
+                                decodes.latency_count += 1;
+                            }
                         }
+                        // The H.264 pair is complete without the inset; keep streaming.
+                        Err(e) => error!("Foveal inset decoder failed: {e}"),
                     }
-                    // The H.264 pair is complete without the inset; keep streaming.
-                    Err(e) => error!("Foveal inset decoder failed: {e}"),
+                    wakeup.notify();
                 }
             });
             self.foveal_inset_decoder = Some(source);
@@ -870,7 +885,10 @@ impl StreamContext {
                     let wakeup = Arc::clone(&self.frame_wakeup);
                     move |maybe_timestamp: Result<Duration>| {
                         match maybe_timestamp {
-                            Ok(timestamp) => ctx.report_eye_frame_decoded(timestamp, 1),
+                            Ok(timestamp) => {
+                                ctx.report_frame_decoded(timestamp);
+                                ctx.report_eye_frame_decoded(timestamp, 1);
+                            }
                             Err(e) => ctx.report_fatal_decoder_error(&e.to_string()),
                         }
                         wakeup.notify();
@@ -1059,23 +1077,26 @@ impl StreamContext {
             // is still usable. Check readiness before checking whether more polling is allowed.
             if let Some(frame) = self.frame_gate.ready() {
                 if let Some(metadata) = self.core_context.video_frame_metadata(frame.timestamp) {
-                    if let Some(latch_deadline) = late_latch_deadline
-                        && Instant::now() < latch_deadline
-                    {
+                    if let Some(latch_deadline) = late_latch_deadline {
                         // Strict zero-buffer late-latch: hold until `latch_deadline` so a fresher
                         // complete pair arriving right before compositor handoff can supersede the
                         // older ready pair (and let server VSync phase-lock target this later
                         // render start, trimming `vsync_queue` + `dec_q` without missing VSync).
                         let seen_generation = self.frame_wakeup.generation();
-                        if let Some(newer_ts) = self.peek_newer_complete_timestamp(frame.timestamp)
+                        let now = Instant::now();
+                        if now < frame_poll_deadline
+                            && let Some(newer_ts) =
+                                self.peek_newer_complete_timestamp(frame.timestamp)
                             && self.core_context.video_frame_metadata(newer_ts).is_some()
                         {
                             self.frame_gate.discard_pending();
                             continue;
                         }
-                        self.frame_wakeup
-                            .wait_since(seen_generation, latch_deadline);
-                        continue;
+                        if now < latch_deadline {
+                            self.frame_wakeup
+                                .wait_since(seen_generation, latch_deadline);
+                            continue;
+                        }
                     }
                     next_frame = Some((frame, metadata));
                     break;
@@ -1840,9 +1861,23 @@ mod input_pacing_tests {
         let at_72 = late_latch_delay(Duration::from_micros(13_889), None).unwrap();
         assert!(at_72 >= Duration::from_micros(5_400) && at_72 <= Duration::from_micros(5_700));
 
-        // Small inset (<= 256 px) uses gentler late-latch; large inset (400 px) disables it.
+        // Small inset (<= 256 px) uses gentler late-latch; 320 px uses conservative headroom;
+        // > 320 px (400 px) disables it.
         let inset_90 = late_latch_delay(Duration::from_micros(11_111), Some(224)).unwrap();
         assert!(inset_90 >= Duration::from_millis(3) && inset_90 <= Duration::from_micros(3_200));
+
+        let inset_320_90 = late_latch_delay(Duration::from_micros(11_111), Some(320)).unwrap();
+        assert!(
+            inset_320_90 >= Duration::from_micros(2_500)
+                && inset_320_90 <= Duration::from_micros(2_700)
+        );
+        assert!(late_latch_delay(Duration::from_micros(8_333), Some(320)).is_none());
+        let inset_320_72 = late_latch_delay(Duration::from_micros(13_889), Some(320)).unwrap();
+        assert!(
+            inset_320_72 >= Duration::from_micros(3_400)
+                && inset_320_72 <= Duration::from_micros(3_600)
+        );
+
         assert!(late_latch_delay(Duration::from_micros(11_111), Some(400)).is_none());
     }
 

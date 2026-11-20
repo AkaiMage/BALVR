@@ -7,7 +7,7 @@ use std::{
 
 struct HistoryFrame {
     input_acquired: Instant,
-    video_packet_received: Instant,
+    video_packet_received: Option<Instant>,
     // When each eye's picture finished arriving and decoding, and its encoded size. Only
     // per-eye streams set eye 1.
     eye_received: [Option<Instant>; 2],
@@ -54,8 +54,7 @@ impl StatisticsManager {
         {
             self.history_buffer.push_front(HistoryFrame {
                 input_acquired: Instant::now(),
-                // this is just a placeholder because Instant does not have a default value
-                video_packet_received: Instant::now(),
+                video_packet_received: None,
                 eye_received: [None; 2],
                 eye_decoded: [None; 2],
                 eye_bytes: [0; 2],
@@ -79,14 +78,14 @@ impl StatisticsManager {
             .iter_mut()
             .find(|frame| frame.client_stats.target_timestamp == target_timestamp)
         {
-            frame.video_packet_received = now;
+            frame.video_packet_received.get_or_insert(now);
         } else {
             // Desktop frames carry a server capture timestamp with no client tracking poll.
             // Recording arrival here measures client dwell (decode + queue + render) and lets
             // the server subtract it from round-trip time to get exact network latency.
             self.history_buffer.push_front(HistoryFrame {
                 input_acquired: now,
-                video_packet_received: now,
+                video_packet_received: Some(now),
                 eye_received: [None; 2],
                 eye_decoded: [None; 2],
                 eye_bytes: [0; 2],
@@ -107,8 +106,9 @@ impl StatisticsManager {
             .history_buffer
             .iter_mut()
             .find(|frame| frame.client_stats.target_timestamp == target_timestamp)
+            && let Some(received) = frame.video_packet_received
         {
-            let decode = Instant::now().saturating_duration_since(frame.video_packet_received);
+            let decode = Instant::now().saturating_duration_since(received);
             frame.client_stats.video_decode = frame.client_stats.video_decode.max(decode);
         }
     }
@@ -163,10 +163,10 @@ impl StatisticsManager {
             .history_buffer
             .iter_mut()
             .find(|frame| frame.client_stats.target_timestamp == target_timestamp)
+            && let Some(received) = frame.video_packet_received
         {
-            frame.client_stats.video_decoder_queue = Instant::now().saturating_duration_since(
-                frame.video_packet_received + frame.client_stats.video_decode,
-            );
+            frame.client_stats.video_decoder_queue = Instant::now()
+                .saturating_duration_since(received + frame.client_stats.video_decode);
         }
     }
 
@@ -186,11 +186,11 @@ impl StatisticsManager {
             return false;
         }
         frame.submitted = true;
-        frame.client_stats.rendering = now.saturating_duration_since(
-            frame.video_packet_received
-                + frame.client_stats.video_decode
-                + frame.client_stats.video_decoder_queue,
-        );
+        if let Some(received) = frame.video_packet_received {
+            frame.client_stats.rendering = now.saturating_duration_since(
+                received + frame.client_stats.video_decode + frame.client_stats.video_decoder_queue,
+            );
+        }
         frame.client_stats.vsync_queue = vsync_queue;
         frame.client_stats.total_pipeline_latency =
             now.saturating_duration_since(frame.input_acquired) + vsync_queue;
@@ -236,5 +236,33 @@ mod tests {
         assert!(summary.total_pipeline_latency >= summary.video_decode + Duration::from_millis(3));
         // Re-submitting the same timestamp returns false so duplicate packets are not sent.
         assert!(!stats.report_submit(ts, Duration::from_millis(3)));
+    }
+
+    #[test]
+    fn per_eye_decode_tracks_until_both_eyes_finish_without_inflating_decoder_queue() {
+        let mut stats = StatisticsManager::new(16);
+        let ts = Duration::from_millis(99);
+
+        stats.report_input_acquired(ts);
+        // Out-of-order decode before any video packet arrives must be ignored.
+        stats.report_frame_decoded(ts);
+        assert_eq!(stats.summary(ts).unwrap().video_decode, Duration::ZERO);
+
+        stats.report_video_packet_received(ts);
+        std::thread::sleep(Duration::from_millis(4));
+        // Eye 0 finishes first.
+        stats.report_frame_decoded(ts);
+        let eye0_decode = stats.summary(ts).unwrap().video_decode;
+
+        std::thread::sleep(Duration::from_millis(6));
+        // Eye 1 arrives and finishes later: video_packet_received stays anchored to Eye 0, while
+        // video_decode extends to Eye 1's completion so decoder_queue only counts post-pair idle.
+        stats.report_video_packet_received(ts);
+        stats.report_frame_decoded(ts);
+        stats.report_compositor_start(ts);
+
+        let summary = stats.summary(ts).unwrap();
+        assert!(summary.video_decode > eye0_decode + Duration::from_millis(4));
+        assert!(summary.video_decoder_queue < Duration::from_millis(4));
     }
 }

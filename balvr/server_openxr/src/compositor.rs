@@ -750,19 +750,14 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
                 }
                 let result = {
                     let shared = state.lock().unwrap_or_else(|error| error.into_inner());
-                    let next_vsync_ns = if shared.next_vsync_ns > 0 {
-                        let elapsed = shared
-                            .snapshot_at
-                            .map_or(0, |at| at.elapsed().as_nanos().min(u64::MAX as u128) as u64);
-                        shared
-                            .next_vsync_ns
-                            .saturating_sub(elapsed)
-                            .min(i64::MAX as u64) as i64
-                    } else {
-                        0
-                    };
+                    let period_ns = (1_000_000_000.0 / shared.refresh_hz.max(1.0)) as u64;
+                    let elapsed_ns = shared
+                        .snapshot_at
+                        .map_or(0, |at| at.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+                    let next_vsync_ns =
+                        project_next_vsync_ns(shared.next_vsync_ns, elapsed_ns, period_ns);
                     protocol::WaitFrameResult {
-                        period_ns: (1_000_000_000.0 / shared.refresh_hz.max(1.0)) as i64,
+                        period_ns: period_ns.min(i64::MAX as u64) as i64,
                         latency_ns: shared.photon_ns.min(i64::MAX as u64) as i64,
                         next_vsync_ns,
                         should_render: true,
@@ -1105,6 +1100,22 @@ fn send_haptics(hand: u8, duration_ns: u64, frequency: f32, amplitude: f32) {
     session_link::rpc(openxr_session::HAPTICS, &payload);
 }
 
+/// Projects a cached `next_vsync_ns` offset forward by `elapsed_ns`, wrapping modulo `period_ns`
+/// when a snapshot ages past its VSync tick instead of clamping to `0` and dropping out of
+/// closed-loop VSync steering.
+fn project_next_vsync_ns(next_vsync_ns: u64, elapsed_ns: u64, period_ns: u64) -> i64 {
+    if next_vsync_ns == 0 || period_ns == 0 {
+        return 0;
+    }
+    let remaining = if elapsed_ns < next_vsync_ns {
+        next_vsync_ns - elapsed_ns
+    } else {
+        let past = elapsed_ns - next_vsync_ns;
+        period_ns - (past % period_ns)
+    };
+    remaining.min(i64::MAX as u64) as i64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1152,5 +1163,31 @@ mod tests {
         let mut preset_key = key;
         preset_key.settings_hash = 2;
         assert!(!lifecycle.should_skip(preset_key, now + Duration::from_millis(10)));
+    }
+
+    #[test]
+    fn project_next_vsync_wraps_modulo_period_instead_of_clamping_to_zero() {
+        let period = 11_111_111u64;
+        assert_eq!(project_next_vsync_ns(0, 1_000_000, period), 0);
+        assert_eq!(project_next_vsync_ns(5_000_000, 0, 0), 0);
+        // Fresh snapshot before VSync tick.
+        assert_eq!(
+            project_next_vsync_ns(5_000_000, 2_000_000, period),
+            3_000_000
+        );
+        // Exact boundary lands on the following tick, never 0.
+        assert_eq!(
+            project_next_vsync_ns(5_000_000, 5_000_000, period),
+            period as i64
+        );
+        // Aged past VSync tick wraps cleanly onto the same phase grid.
+        assert_eq!(
+            project_next_vsync_ns(5_000_000, 6_000_000, period),
+            (period - 1_000_000) as i64
+        );
+        assert_eq!(
+            project_next_vsync_ns(5_000_000, 5_000_000 + 2 * period + 3_000_000, period),
+            (period - 3_000_000) as i64
+        );
     }
 }
