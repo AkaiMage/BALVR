@@ -2,6 +2,7 @@
 
 #include "VideoEncoder.h"
 #include "shared/d3drender.h"
+#include "shared/vk/VkContext.h"
 #include <d3d11_4.h>
 #include <chrono>
 #include <cstdint>
@@ -9,19 +10,22 @@
 #include <vector>
 #include <wrl/client.h>
 
-// Intra-only Vulkan encoder. The D3D11 frame is shared into PyroWave and each
-// frame is packetized on its own, so a lost packet never poisons the next one.
+// Intra-only Vulkan encoder. Supports zero-copy encoding directly on a shared VkContext (or
+// D3D11 shared-texture fallback for legacy callers).
 class VideoEncoderPyrowave : public VideoEncoder {
 public:
     VideoEncoderPyrowave(std::shared_ptr<CD3DRender> d3dRender, int width, int height);
+    VideoEncoderPyrowave(std::shared_ptr<balvr::vk::VkContext> vkCtx, int width, int height);
     ~VideoEncoderPyrowave();
 
+    bool IsVulkan() const { return m_vkCtx != nullptr; }
+
     // Foveal inset encoder: a (2*size) x size 4:4:4 picture holding one size x size square per
-    // eye, at m_fovealInsetBitrateMbps or the bitrate Adaptive bitrate sets for it. It sends no
-    // stream config and is never told to release the context early, so it only touches the
-    // context inside TransmitInset.
+    // eye, at m_fovealInsetBitrateMbps or the bitrate Adaptive bitrate sets for it.
     static std::shared_ptr<VideoEncoderPyrowave>
     CreateInset(std::shared_ptr<CD3DRender> d3dRender, int size);
+    static std::shared_ptr<VideoEncoderPyrowave>
+    CreateInsetVulkan(std::shared_ptr<balvr::vk::VkContext> vkCtx, int size);
 
     void Initialize() override;
     void Shutdown() override;
@@ -33,6 +37,16 @@ public:
         bool insertIDR
     ) override;
 
+    // Zero-copy shared-VkDevice whole-frame encode (reads srcImage directly in SHADER_READ_ONLY_OPTIMAL).
+    void TransmitVulkan(
+        VkImage srcImage,
+        VkSemaphore waitSem,
+        uint64_t waitVal,
+        uint64_t presentationTime,
+        uint64_t targetTimestampNs,
+        bool insertIDR
+    );
+
     // Inset mode only. packedTexture is the side-by-side foveated frame; boxes are each eye's
     // square in it and origins the same squares in eye-local coordinates [eye][x, y].
     void TransmitInset(
@@ -42,14 +56,64 @@ public:
         const uint16_t origins[2][2]
     );
 
+    // Zero-copy shared-VkDevice foveal inset encode. Split into Submit + Finish so CEncoder can
+    // submit left/right AMF + inset copy on Q0, immediately release CopyToStaging for the next
+    // frame, overlap PyroWave compute on Q1 with VCN, and finish left eye without waiting on inset.
+    bool SubmitInsetVulkan(
+        VkImage packedImage,
+        VkSemaphore waitSem,
+        uint64_t waitVal,
+        uint64_t targetTimestampNs,
+        const D3D11_BOX boxes[2],
+        const uint16_t origins[2][2]
+    );
+    void FinishInsetVulkan();
+
+    void TransmitInsetVulkan(
+        VkImage packedImage,
+        VkSemaphore waitSem,
+        uint64_t waitVal,
+        uint64_t targetTimestampNs,
+        const D3D11_BOX boxes[2],
+        const uint16_t origins[2][2]
+    );
+
 private:
-    // Copies the input into the shared texture (whole texture when boxes is null, else the two
-    // eye squares side by side), encodes it and leaves the framed packets in m_framed. Returns
-    // the framed size, 0 when nothing should be sent.
     size_t Encode(ID3D11Texture2D* texture, const D3D11_BOX* boxes, size_t targetBytes);
+    bool SubmitEncodeVulkan(
+        VkImage srcImage,
+        VkSemaphore waitSem,
+        uint64_t waitVal,
+        const D3D11_BOX* boxes,
+        size_t targetBytes,
+        uint64_t* outReleaseVal
+    );
+    size_t FinishEncodeVulkan(uint64_t releaseVal, size_t targetBytes);
+    size_t EncodeVulkan(
+        VkImage srcImage,
+        VkSemaphore waitSem,
+        uint64_t waitVal,
+        const D3D11_BOX* boxes,
+        size_t targetBytes
+    );
+    size_t PacketizeEncoded(size_t targetBytes);
     void ReportInset(size_t bytes, double encodeMs);
 
     std::shared_ptr<CD3DRender> m_d3dRender;
+    std::shared_ptr<balvr::vk::VkContext> m_vkCtx;
+    VkCommandPool m_vkCmdPool = VK_NULL_HANDLE;
+    VkCommandBuffer m_vkCmdBuf = VK_NULL_HANDLE;
+    VkSemaphore m_vkTimeline = VK_NULL_HANDLE;
+    uint64_t m_vkTimelineVal = 0;
+    balvr::vk::VkImageResource m_vkInsetImg{};
+    struct PendingVulkanInset {
+        bool active = false;
+        uint64_t releaseVal = 0;
+        size_t targetBytes = 0;
+        uint64_t targetTimestampNs = 0;
+        uint16_t origins[2][2]{};
+        std::chrono::steady_clock::time_point submitTime{};
+    } m_pendingVkInset;
     int m_width;
     int m_height;
     int m_refreshRate;

@@ -1,0 +1,84 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D sourceTex;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D outSdr;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D outHdr;
+
+layout(push_constant) uniform ColorCorrectionParams {
+    float renderWidth;
+    float renderHeight;
+    float brightness;
+    float contrast;
+    float saturation;
+    float gamma;
+    float sharpening;
+    float red;
+    float green;
+    float blue;
+    uint outputIsHdr;
+} params;
+
+const float SATURATION_KNEE = 0.5;
+
+float linearToSrgbCh(float c) {
+    c = max(c, 0.0);
+    return (c <= 0.0031308) ? (c * 12.92) : (1.055 * pow(c, 1.0 / 2.4) - 0.055);
+}
+
+vec3 linearToSrgb(vec3 c) {
+    return vec3(linearToSrgbCh(c.r), linearToSrgbCh(c.g), linearToSrgbCh(c.b));
+}
+
+vec3 saturateWithinGamut(vec3 pixel, vec3 gains) {
+    float luma = dot(pixel, vec3(0.299, 0.587, 0.114));
+    vec3 boost = max(mix(vec3(luma), pixel, params.saturation), pixel) - pixel;
+    vec3 headroom = max(vec3(1.0) - pixel * gains, vec3(1e-5));
+    vec3 share = boost * gains / headroom;
+    float demand = max(share.r, max(share.g, share.b));
+    if (demand > SATURATION_KNEE) {
+        float used = SATURATION_KNEE
+            + (1.0 - SATURATION_KNEE) * (1.0 - exp((SATURATION_KNEE - demand) / (1.0 - SATURATION_KNEE)));
+        boost *= used / demand;
+    }
+    return (pixel + boost) * gains;
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = (params.outputIsHdr != 0u) ? imageSize(outHdr) : imageSize(outSdr);
+    if (px.x >= size.x || px.y >= size.y) {
+        return;
+    }
+
+    vec2 uv = (vec2(px) + 0.5) / vec2(size);
+    vec3 pixel = textureLod(sourceTex, uv, 0.0).rgb;
+    if (params.sharpening != 0.0) {
+        float dx = 1.0 / params.renderWidth;
+        float dy = 1.0 / params.renderHeight;
+        float w = -params.sharpening / 8.0;
+        pixel *= (params.sharpening + 1.0);
+        pixel += textureLod(sourceTex, uv + vec2(-dx, -dy), 0.0).rgb * w;
+        pixel += textureLod(sourceTex, uv + vec2(0.0, -dy), 0.0).rgb * w;
+        pixel += textureLod(sourceTex, uv + vec2(+dx, -dy), 0.0).rgb * w;
+        pixel += textureLod(sourceTex, uv + vec2(+dx, 0.0), 0.0).rgb * w;
+        pixel += textureLod(sourceTex, uv + vec2(+dx, +dy), 0.0).rgb * w;
+        pixel += textureLod(sourceTex, uv + vec2(0.0, +dy), 0.0).rgb * w;
+        pixel += textureLod(sourceTex, uv + vec2(-dx, +dy), 0.0).rgb * w;
+        pixel += textureLod(sourceTex, uv + vec2(-dx, 0.0), 0.0).rgb * w;
+    }
+
+    pixel += params.brightness;
+    pixel = (pixel - 0.5) * params.contrast + 0.5;
+    pixel = saturateWithinGamut(pixel, vec3(params.red, params.green, params.blue));
+
+    pixel = clamp(pixel, 0.0, 1.0);
+    pixel = pow(pixel, vec3(1.0 / params.gamma));
+
+    if (params.outputIsHdr != 0u) {
+        imageStore(outHdr, px, vec4(pixel, 1.0));
+    } else {
+        imageStore(outSdr, px, vec4(clamp(linearToSrgb(pixel), 0.0, 1.0), 1.0));
+    }
+}

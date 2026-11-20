@@ -123,6 +123,11 @@ void OvrDirectModeComponent::DestroySwapTextureSet(vr::SharedTextureHandle_t sha
     if (it != m_handleMap.end()) {
         // Release all reference (a bit forcible)
         ProcessResource* p = it->second.first;
+        if (m_pEncoder) {
+            for (int j = 0; j < 3; ++j) {
+                m_pEncoder->EvictInputView(p->textures[j].Get());
+            }
+        }
         m_handleMap.erase(p->sharedHandles[0]);
         m_handleMap.erase(p->sharedHandles[1]);
         m_handleMap.erase(p->sharedHandles[2]);
@@ -149,6 +154,11 @@ void OvrDirectModeComponent::DestroyAllSwapTextureSets(uint32_t unPid) {
         }
     }
     for (ProcessResource* p : sets) {
+        if (m_pEncoder) {
+            for (int j = 0; j < 3; ++j) {
+                m_pEncoder->EvictInputView(p->textures[j].Get());
+            }
+        }
         m_swapchainIndices.erase(p);
         delete p;
     }

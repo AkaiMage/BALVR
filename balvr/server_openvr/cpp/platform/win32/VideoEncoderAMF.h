@@ -2,12 +2,15 @@
 #include "RgbToNv12.h"
 #include "VideoEncoder.h"
 #include "balvr_server/CenterRoiMap.h"
+#include "shared/vk/VkContext.h"
+#include "shared/vk/VkFrameRenderer.h"
 
 #include <memory>
 
 #include "../../shared/amf/public/common/AMFFactory.h"
 #include "../../shared/amf/public/common/AMFSTL.h"
 #include "../../shared/amf/public/common/Thread.h"
+#include "../../shared/amf/public/include/core/VulkanAMF.h"
 #include "../../shared/amf/public/include/components/ComponentCaps.h"
 #include "../../shared/amf/public/include/components/PreProcessing.h"
 #include "../../shared/amf/public/include/components/VideoConverter.h"
@@ -70,7 +73,10 @@ typedef AMFPipeline* AMFPipelinePtr;
 class VideoEncoderAMF : public VideoEncoder {
 public:
     VideoEncoderAMF(std::shared_ptr<CD3DRender> pD3DRender, int width, int height);
+    VideoEncoderAMF(std::shared_ptr<balvr::vk::VkContext> vkCtx, int width, int height);
     ~VideoEncoderAMF();
+
+    bool IsVulkan() const { return m_vkCtx != nullptr; }
 
     void Initialize();
     void Shutdown();
@@ -85,6 +91,16 @@ public:
     // either output. The driver can still return an older picture or no picture.
     void Submit(
         ID3D11Texture2D* pTexture,
+        uint64_t presentationTime,
+        uint64_t targetTimestampNs,
+        bool insertIDR
+    );
+    // Native Vulkan zero-copy submit: runs rgb_to_yuv directly into AMF's multi-planar VkImage on
+    // REALTIME Async Compute and hands it to AMF via CreateSurfaceFromVulkanNative + AMFVulkanSync.
+    void SubmitVulkan(
+        balvr::vk::VkFrameRenderer& renderer,
+        int srcOffsetX,
+        uint64_t waitRenderValue,
         uint64_t presentationTime,
         uint64_t targetTimestampNs,
         bool insertIDR
@@ -147,6 +163,7 @@ private:
         amf_int32 frameRate,
         bool startup
     );
+    void ApplyDynamicBitrate();
     amf::AMFContextPtr m_amfContext;
     AMFPipelinePtr m_pipeline = nullptr;
     std::vector<amf::AMFComponentPtr> m_amfComponents;
@@ -154,6 +171,20 @@ private:
     bool m_factoryInitialized = false;
 
     std::shared_ptr<CD3DRender> m_d3dRender;
+    std::shared_ptr<balvr::vk::VkContext> m_vkCtx;
+    // AMFContext1::InitVulkan stores the raw caller pointer without copying the struct, so
+    // m_amfVkDevice must outlive m_amfContext.
+    amf::AMFVulkanDevice m_amfVkDevice{};
+    static constexpr uint32_t kVkYuvRingSize = 4;
+    // VCN-native linear multi-planar surfaces allocated by AMFContext::AllocSurface so SubmitInput
+    // feeds VCN directly (~0.06 ms) with zero internal detile/copy pass. Our rgb_to_yuv.comp writes
+    // directly into their PLANE_0 / PLANE_1 storage views.
+    amf::AMFSurfacePtr m_vkAmfSurfaceObj[kVkYuvRingSize];
+    balvr::vk::VkYuvImageResource m_vkYuvRing[kVkYuvRingSize]{};
+    // Fallback ping-pong binary semaphores only used if an AMF AllocSurface doesn't provide its own.
+    VkSemaphore m_vkYuvSem[kVkYuvRingSize][2]{};
+    uint32_t m_vkYuvSemIdx[kVkYuvRingSize]{};
+    uint32_t m_vkYuvCursor = 0;
 
     bool m_use10bit;
     amf::AMF_SURFACE_FORMAT m_surfaceFormat;
@@ -183,6 +214,12 @@ private:
     bool m_hasPreAnalysis;
     bool m_hasCenterRoi;
     amf::AMFSurfacePtr m_roiSurface;
+    // Cached integer block map so micro-jitter in eye tracking doesn't reallocate and re-upload
+    // an identical GRAY32 ROI surface to the GPU every frame.
+    std::vector<uint32_t> m_roiScratch;
+    std::vector<uint32_t> m_roiLastValues;
+    int m_roiLastCols = 0;
+    int m_roiLastRows = 0;
     // Eye center shifts the ROI map was last written for.
     float m_roiEyeShifts[2][2] = {};
     RgbToNv12::InsetDisc m_roiInsetDisc;

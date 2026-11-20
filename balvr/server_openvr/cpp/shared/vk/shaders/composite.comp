@@ -1,0 +1,212 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D txLeft;
+layout(set = 0, binding = 1) uniform sampler2D txRight;
+layout(set = 0, binding = 2, rgba8) uniform image2D outSdr;
+layout(set = 0, binding = 3, rgba16f) uniform image2D outHdr;
+
+layout(std140, set = 0, binding = 4) uniform CompositeParams {
+    // mode: 0 = clear, 1 = stereo projection layer, 2 = stereo 3D quad overlay, 3 = full picture
+    uint mode;
+    // blendMode: 0 = replace (ignore src alpha), 1 = straight alpha, 2 = premultiplied alpha
+    uint blendMode;
+    uint inputColorAdjust;
+    uint outputIsHdr;
+
+    float encodingGamma;
+    uint useWarp;
+    uint eyeVisibility; // 0 = both, 1 = left only, 2 = right only
+    uint _pad0;
+
+    // uvBounds[eye]: (uMin, vMin, uMax, vMax)
+    vec4 uvBounds[2];
+
+    // Eye frustum tangents for warp / quad ray casting: (tanLeft, tanRight, tanUp, tanDown)
+    vec4 eyeTans[2];
+
+    // Rotation difference matrix for multi-layer pose mismatch (upper-left 3x3 used, col-major)
+    mat4 rotDiff;
+
+    // For mode == 2 (3D quad overlay), pre-transformed into each eye's local space:
+    // quadCenter[eye].xyz = quad center in eye space
+    // quadAxisU[eye].xyz  = right vector divided by width (so dot(hit, axisU) in [-0.5, 0.5])
+    // quadAxisV[eye].xyz  = up vector divided by height (so dot(hit, axisV) in [-0.5, 0.5])
+    // quadNormal[eye].xyz = plane normal in eye space
+    vec4 quadCenter[2];
+    vec4 quadAxisU[2];
+    vec4 quadAxisV[2];
+    vec4 quadNormal[2];
+} params;
+
+float linearToSrgbCh(float c) {
+    c = max(c, 0.0);
+    return (c <= 0.0031308) ? (c * 12.92) : (1.055 * pow(c, 1.0 / 2.4) - 0.055);
+}
+
+vec3 linearToSrgb(vec3 c) {
+    return vec3(linearToSrgbCh(c.r), linearToSrgbCh(c.g), linearToSrgbCh(c.b));
+}
+
+float srgbToLinearCh(float c) {
+    c = max(c, 0.0);
+    return (c <= 0.04045) ? (c / 12.92) : pow((c + 0.055) / 1.055, 2.4);
+}
+
+vec3 srgbToLinear(vec3 c) {
+    return vec3(srgbToLinearCh(c.r), srgbToLinearCh(c.g), srgbToLinearCh(c.b));
+}
+
+vec4 encodingLinearToNonlinearRGB(vec4 color, float gamma) {
+    return vec4(
+        (color.r <= 0.0) ? color.r : pow(color.r, gamma),
+        (color.g <= 0.0) ? color.g : pow(color.g, gamma),
+        (color.b <= 0.0) ? color.b : pow(color.b, gamma),
+        (color.a <= 0.0) ? color.a : pow(color.a, gamma)
+    );
+}
+
+vec4 linearToNonlinearRGB(vec4 color) {
+    return vec4(
+        (color.r <= 0.0031308) ? (color.r * 12.92) : (1.055 * pow(color.r, 1.0 / 2.4) - 0.055),
+        (color.g <= 0.0031308) ? (color.g * 12.92) : (1.055 * pow(color.g, 1.0 / 2.4) - 0.055),
+        (color.b <= 0.0031308) ? (color.b * 12.92) : (1.055 * pow(color.b, 1.0 / 2.4) - 0.055),
+        (color.a <= 0.0031308) ? (color.a * 12.92) : (1.055 * pow(color.a, 1.0 / 2.4) - 0.055)
+    );
+}
+
+vec4 nonlinearToLinearRGB(vec4 color) {
+    return vec4(
+        (color.r <= 0.04045) ? (color.r / 12.92) : pow((color.r + 0.055) / 1.055, 2.4),
+        (color.g <= 0.04045) ? (color.g / 12.92) : pow((color.g + 0.055) / 1.055, 2.4),
+        (color.b <= 0.04045) ? (color.b / 12.92) : pow((color.b + 0.055) / 1.055, 2.4),
+        (color.a <= 0.04045) ? (color.a / 12.92) : pow((color.a + 0.055) / 1.055, 2.4)
+    );
+}
+
+vec4 loadDstLinear(ivec2 px) {
+    if (params.outputIsHdr != 0u) {
+        return imageLoad(outHdr, px);
+    }
+    vec4 s = imageLoad(outSdr, px);
+    return vec4(srgbToLinear(s.rgb), s.a);
+}
+
+void storeDstLinear(ivec2 px, vec4 linearColor) {
+    if (params.outputIsHdr != 0u) {
+        imageStore(outHdr, px, linearColor);
+    } else {
+        imageStore(outSdr, px, vec4(clamp(linearToSrgb(linearColor.rgb), 0.0, 1.0), clamp(linearColor.a, 0.0, 1.0)));
+    }
+}
+
+vec4 applyInputAdjust(vec4 color) {
+    uint correctionType = params.inputColorAdjust & 0xFu;
+    uint shouldClamp = params.inputColorAdjust >> 4u;
+    if (shouldClamp == 1u) {
+        color = clamp(color, 0.0, 1.0);
+    }
+    color = encodingLinearToNonlinearRGB(color, params.encodingGamma);
+    if (correctionType == 1u) {
+        color = linearToNonlinearRGB(color);
+    } else if (correctionType == 2u) {
+        color = nonlinearToLinearRGB(color);
+    }
+    if (shouldClamp == 2u) {
+        color = clamp(color, 0.0, 1.0);
+    }
+    return color;
+}
+
+void blendAndStore(ivec2 px, vec4 src) {
+    if (params.blendMode == 0u) {
+        storeDstLinear(px, vec4(src.rgb, 1.0));
+        return;
+    }
+    vec4 dst = loadDstLinear(px);
+    vec3 rgb;
+    if (params.blendMode == 1u) {
+        rgb = src.rgb * src.a + dst.rgb * (1.0 - src.a);
+    } else {
+        rgb = src.rgb + dst.rgb * (1.0 - src.a);
+    }
+    storeDstLinear(px, vec4(rgb, src.a));
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 outSize = (params.outputIsHdr != 0u) ? imageSize(outHdr) : imageSize(outSdr);
+    if (px.x >= outSize.x || px.y >= outSize.y) {
+        return;
+    }
+
+    if (params.mode == 0u) {
+        // DirectX::Colors::MidnightBlue
+        storeDstLinear(px, vec4(0.098039225, 0.098039225, 0.43921572, 1.0));
+        return;
+    }
+
+    if (params.mode == 3u) {
+        vec2 uv = (vec2(px) + 0.5) / vec2(outSize);
+        vec4 src = applyInputAdjust(textureLod(txLeft, uv, 0.0));
+        blendAndStore(px, src);
+        return;
+    }
+
+    int eyeWidth = outSize.x >> 1;
+    uint eye = (px.x >= eyeWidth) ? 1u : 0u;
+    if ((params.eyeVisibility == 1u && eye != 0u) || (params.eyeVisibility == 2u && eye != 1u)) {
+        return;
+    }
+    vec2 eyeUV = vec2(float(px.x - int(eye) * eyeWidth) + 0.5, float(px.y) + 0.5)
+        / vec2(float(eyeWidth), float(outSize.y));
+
+    vec4 b = params.uvBounds[eye];
+    vec2 sampleUV;
+
+    if (params.mode == 1u) {
+        vec2 layerUV = eyeUV;
+        if (params.useWarp != 0u) {
+            vec4 t = params.eyeTans[eye];
+            // eyeUV.y = 0 is top (tanUp), eyeUV.y = 1 is bottom (tanDown)
+            vec3 ray = vec3(mix(t.x, t.y, eyeUV.x), mix(t.z, t.w, eyeUV.y), -1.0);
+            vec3 warped = (params.rotDiff * vec4(ray, 0.0)).xyz;
+            if (warped.z >= -1e-4) {
+                return;
+            }
+            vec2 proj = warped.xy / (-warped.z);
+            layerUV = vec2((proj.x - t.x) / (t.y - t.x), (proj.y - t.z) / (t.w - t.z));
+            if (layerUV.x < 0.0 || layerUV.x > 1.0 || layerUV.y < 0.0 || layerUV.y > 1.0) {
+                return;
+            }
+        }
+        sampleUV = vec2(mix(b.x, b.z, layerUV.x), mix(b.y, b.w, layerUV.y));
+        vec4 texel = (eye == 0u) ? textureLod(txLeft, sampleUV, 0.0) : textureLod(txRight, sampleUV, 0.0);
+        blendAndStore(px, applyInputAdjust(texel));
+        return;
+    }
+
+    // mode == 2u: 3D quad overlay in eye space
+    vec4 t = params.eyeTans[eye];
+    vec3 ray = vec3(mix(t.x, t.y, eyeUV.x), mix(t.z, t.w, eyeUV.y), -1.0);
+    vec3 n = params.quadNormal[eye].xyz;
+    float denom = dot(ray, n);
+    if (abs(denom) < 1e-6) {
+        return;
+    }
+    vec3 center = params.quadCenter[eye].xyz;
+    float dist = dot(center, n) / denom;
+    if (dist <= 0.001) {
+        return;
+    }
+    vec3 hit = ray * dist - center;
+    float u = dot(hit, params.quadAxisU[eye].xyz) + 0.5;
+    float v = 0.5 - dot(hit, params.quadAxisV[eye].xyz);
+    if (u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0) {
+        return;
+    }
+    sampleUV = vec2(mix(b.x, b.z, u), mix(b.y, b.w, v));
+    vec4 texel = textureLod(txLeft, sampleUV, 0.0);
+    blendAndStore(px, applyInputAdjust(texel));
+}

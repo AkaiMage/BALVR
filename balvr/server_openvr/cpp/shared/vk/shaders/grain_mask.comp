@@ -1,0 +1,76 @@
+#version 450
+
+// Fused luma + 6x6 grain-correlation mask pass using compact 8x8 workgroup LDS.
+// Each 8x8 workgroup (64 threads) computes 8x8 mask blocks (= 16x16 source pixels) from a 20x20
+// luma tile (1.6 KB LDS, high RDNA occupancy), eliminating the separate grain_luma pass and
+// cutting texture fetches per block by ~6x.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D sourceTex;
+layout(set = 0, binding = 1, r8) uniform writeonly image2D maskOut;
+
+layout(push_constant) uniform GrainParams {
+    float threshold;
+} params;
+
+const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
+const float GRAIN_CORRELATION = -0.35;
+const float TEXTURE_CORRELATION = -0.1;
+
+shared float lumaTile[20][20];
+
+void accumulateStep(float before, float center, float after, float limit, inout vec2 stats) {
+    float a = center - before;
+    float b = after - center;
+    if (abs(a) <= limit && abs(b) <= limit) {
+        stats += vec2(a * b, 0.5 * (a * a + b * b));
+    }
+}
+
+void main() {
+    ivec2 blk = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 maskSize = imageSize(maskOut);
+    ivec2 size = textureSize(sourceTex, 0);
+    int eyeWidth = size.x >> 1;
+
+    // 8x8 blocks = 16x16 source pixels per workgroup. For all eyeWidth % 16 == 0 (all standard
+    // VR resolutions), every workgroup stays strictly inside one eye.
+    ivec2 wgOrigin = ivec2(gl_WorkGroupID.xy) * 16;
+    int wgLeft = (wgOrigin.x < eyeWidth) ? 0 : eyeWidth;
+    int wgRight = wgLeft + eyeWidth - 1;
+    uint tid = gl_LocalInvocationIndex;
+    for (uint idx = tid; idx < 400u; idx += 64u) {
+        int ty = int(idx / 20u);
+        int tx = int(idx - uint(ty) * 20u);
+        ivec2 at = ivec2(
+            clamp(wgOrigin.x + tx - 2, wgLeft, wgRight),
+            clamp(wgOrigin.y + ty - 2, 0, size.y - 1)
+        );
+        lumaTile[ty][tx] = dot(texelFetch(sourceTex, at, 0).rgb, LUMA) * 255.0;
+    }
+    barrier();
+
+    if (blk.x >= maskSize.x || blk.y >= maskSize.y) {
+        return;
+    }
+
+    int baseX = int(gl_LocalInvocationID.x) * 2;
+    int baseY = int(gl_LocalInvocationID.y) * 2;
+    float limit = 2.0 * params.threshold * 255.0;
+    vec2 stats = vec2(0.0);
+    for (int y = 1; y <= 4; ++y) {
+        for (int x = 1; x <= 4; ++x) {
+            float c = lumaTile[baseY + y][baseX + x];
+            accumulateStep(lumaTile[baseY + y][baseX + x - 1], c, lumaTile[baseY + y][baseX + x + 1], limit, stats);
+            accumulateStep(lumaTile[baseY + y - 1][baseX + x], c, lumaTile[baseY + y + 1][baseX + x], limit, stats);
+        }
+    }
+
+    float correlation = (stats.y > 1e-4) ? (stats.x / stats.y) : 0.0;
+    float weight = clamp(
+        (TEXTURE_CORRELATION - correlation) / (TEXTURE_CORRELATION - GRAIN_CORRELATION),
+        0.0,
+        1.0
+    );
+    imageStore(maskOut, blk, vec4(weight, 0.0, 0.0, 0.0));
+}

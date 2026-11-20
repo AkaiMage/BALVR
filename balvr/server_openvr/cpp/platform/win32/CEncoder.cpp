@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <dxgi1_2.h>
+#include <vector>
 
 CEncoder::CEncoder()
     : m_bExiting(false)
@@ -19,14 +22,204 @@ CEncoder::~CEncoder() {
         m_videoEncoder->Shutdown();
         m_videoEncoder.reset();
     }
+    ShutdownVulkanBridge();
+}
+
+void CEncoder::InitializeVulkanBridge(std::shared_ptr<CD3DRender> d3dRender) {
+    ShutdownVulkanBridge();
+    if (!d3dRender || !d3dRender->GetDevice() || !d3dRender->GetContext()) {
+        return;
+    }
+    try {
+        auto* device = d3dRender->GetDevice();
+        auto* context = d3dRender->GetContext();
+
+        ComPtr<ID3D11Device5> dev5;
+        if (FAILED(device->QueryInterface(IID_PPV_ARGS(&dev5)))
+            || FAILED(context->QueryInterface(IID_PPV_ARGS(&m_d3dContext4)))) {
+            Warn("CEncoder: ID3D11Device5/Context4 unavailable; falling back to D3D11 pipeline.\n");
+            return;
+        }
+
+        uint64_t luid = 0;
+        ComPtr<IDXGIDevice> dxgiDev;
+        ComPtr<IDXGIAdapter> adapter;
+        DXGI_ADAPTER_DESC adapterDesc{};
+        if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dxgiDev)))
+            && SUCCEEDED(dxgiDev->GetAdapter(&adapter))
+            && SUCCEEDED(adapter->GetDesc(&adapterDesc))) {
+            std::memcpy(&luid, &adapterDesc.AdapterLuid, sizeof(luid));
+        }
+
+        m_vkCtx = std::make_shared<balvr::vk::VkContext>(luid);
+        m_vkRenderer = std::make_shared<balvr::vk::VkFrameRenderer>(m_vkCtx);
+        if (m_hasCachedViewParams) {
+            m_vkRenderer->SetViewParams(
+                m_cachedViewProj[0], m_cachedEyeToHead[0], m_cachedViewProj[1], m_cachedEyeToHead[1]
+            );
+        }
+
+        if (FAILED(dev5->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(&m_d3dToVkFence)))) {
+            throw MakeException("CreateFence(SHARED) failed");
+        }
+        HANDLE fenceHandle = nullptr;
+        if (FAILED(m_d3dToVkFence->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &fenceHandle))) {
+            throw MakeException("ID3D11Fence::CreateSharedHandle failed");
+        }
+        try {
+            m_vkSyncTimeline = m_vkCtx->ImportWin32TimelineSemaphore(fenceHandle);
+        } catch (...) {
+            CloseHandle(fenceHandle);
+            throw;
+        }
+        CloseHandle(fenceHandle);
+        m_syncFenceVal = 0;
+        m_lastRenderTimelineVal = 0;
+    } catch (const std::exception& e) {
+        Warn("CEncoder: Vulkan pipeline init failed (%s); falling back to D3D11.\n", e.what());
+        ShutdownVulkanBridge();
+    }
+}
+
+void CEncoder::ClearVkImportCache() {
+    if (!m_vkCtx) {
+        m_vkImportedTextures.clear();
+        return;
+    }
+    if (m_vkRenderer && m_lastRenderTimelineVal > 0) {
+        m_vkRenderer->WaitTimeline(m_lastRenderTimelineVal);
+    }
+    for (auto& kv : m_vkImportedTextures) {
+        m_vkCtx->DestroyImage(kv.second.resource);
+    }
+    m_vkImportedTextures.clear();
+}
+
+void CEncoder::ShutdownVulkanBridge() {
+    ClearVkImportCache();
+    m_externalNtHandles.clear();
+    if (m_vkRenderer) {
+        m_vkRenderer->Reset();
+        m_vkRenderer.reset();
+    }
+    if (m_vkCtx && m_vkSyncTimeline != VK_NULL_HANDLE) {
+        m_vkCtx->Fn().deviceWaitIdle(m_vkCtx->Device());
+        m_vkCtx->Fn().destroySemaphore(m_vkCtx->Device(), m_vkSyncTimeline, nullptr);
+        m_vkSyncTimeline = VK_NULL_HANDLE;
+    }
+    m_d3dToVkFence.Reset();
+    m_d3dContext4.Reset();
+    m_d3dTouchScratch.clear();
+    m_vkCtx.reset();
+    m_syncFenceVal = 0;
+    m_lastRenderTimelineVal = 0;
+    m_useVulkanPipeline = false;
+}
+
+const CEncoder::ImportedVkTexture* CEncoder::ImportD3DTextureToVulkan(ID3D11Texture2D* texture) {
+    if (!texture || !m_vkCtx) {
+        return nullptr;
+    }
+    auto it = m_vkImportedTextures.find(texture);
+    if (it != m_vkImportedTextures.end()) {
+        return &it->second;
+    }
+
+    D3D11_TEXTURE2D_DESC desc{};
+    texture->GetDesc(&desc);
+
+    HANDLE handle = nullptr;
+    bool isNtHandle = false;
+    bool closeHandle = false;
+
+    if (auto ntIt = m_externalNtHandles.find(texture); ntIt != m_externalNtHandles.end()) {
+        handle = ntIt->second;
+        isNtHandle = true;
+    } else if (desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE) {
+        ComPtr<IDXGIResource1> res1;
+        if (SUCCEEDED(texture->QueryInterface(IID_PPV_ARGS(&res1)))
+            && SUCCEEDED(res1->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &handle))) {
+            isNtHandle = true;
+            closeHandle = true;
+        }
+    } else if (desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED) {
+        ComPtr<IDXGIResource> res;
+        if (SUCCEEDED(texture->QueryInterface(IID_PPV_ARGS(&res)))
+            && SUCCEEDED(res->GetSharedHandle(&handle))) {
+            isNtHandle = false;
+        }
+    }
+
+    if (!handle) {
+        Error("CEncoder: texture %p has no Win32 shared handle for Vulkan import\n", texture);
+        return nullptr;
+    }
+
+    ImportedVkTexture entry{};
+    entry.dxgiFormat = desc.Format;
+    try {
+        entry.resource = m_vkCtx->ImportWin32Image(
+            handle,
+            isNtHandle,
+            desc.Width,
+            desc.Height,
+            desc.Format,
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+            desc.ArraySize,
+            desc.MipLevels
+        );
+    } catch (const std::exception& e) {
+        if (closeHandle) {
+            CloseHandle(handle);
+        }
+        Error("CEncoder: Vulkan import of D3D11 texture %p failed: %s\n", texture, e.what());
+        return nullptr;
+    }
+    if (closeHandle) {
+        CloseHandle(handle);
+    }
+
+    auto inserted = m_vkImportedTextures.emplace(texture, entry);
+    return &inserted.first->second;
+}
+
+void CEncoder::TouchD3DTextureForSync(ID3D11Texture2D* texture, DXGI_FORMAT format) {
+    if (!texture || !m_d3dRender || !m_d3dRender->GetDevice() || !m_d3dRender->GetContext()) {
+        return;
+    }
+    auto& scratch = m_d3dTouchScratch[format];
+    if (!scratch) {
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width = 1;
+        d.Height = 1;
+        d.MipLevels = 1;
+        d.ArraySize = 1;
+        d.Format = format;
+        d.SampleDesc.Count = 1;
+        d.Usage = D3D11_USAGE_DEFAULT;
+        if (FAILED(m_d3dRender->GetDevice()->CreateTexture2D(&d, nullptr, scratch.GetAddressOf()))) {
+            return;
+        }
+    }
+    const D3D11_BOX box{ 0, 0, 0, 1, 1, 1 };
+    m_d3dRender->GetContext()->CopySubresourceRegion(scratch.Get(), 0, 0, 0, 0, texture, 0, &box);
 }
 
 void CEncoder::Initialize(std::shared_ptr<CD3DRender> d3dRender) {
+    m_d3dRender = d3dRender;
     m_FrameRender = std::make_shared<FrameRender>(d3dRender);
-    if (!m_FrameRender->Startup()) {
-        throw MakeException("Failed to set up the frame renderer");
+    if (m_hasCachedViewParams) {
+        m_FrameRender->SetViewParams(
+            m_cachedViewProj[0], m_cachedEyeToHead[0], m_cachedViewProj[1], m_cachedEyeToHead[1]
+        );
     }
+    InitializeVulkanBridge(d3dRender);
     CreateVideoEncoder(d3dRender);
+    if (!m_useVulkanPipeline) {
+        if (!m_FrameRender->Startup()) {
+            throw MakeException("Failed to set up the frame renderer");
+        }
+    }
 }
 
 bool CEncoder::RecreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender, bool resetFrameRender) {
@@ -59,15 +252,9 @@ bool CEncoder::RecreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender, bool 
 
     if (resetFrameRender) {
         m_FrameRender->Reset();
-    }
-    try {
-        if (!m_FrameRender->Startup()) {
-            Error("CEncoder: failed to rebuild the frame renderer\n");
-            return false;
+        if (m_vkRenderer) {
+            m_vkRenderer->Reset();
         }
-    } catch (const std::exception& e) {
-        Error("CEncoder: failed to rebuild the frame renderer: %s\n", e.what());
-        return false;
     }
 
     ShutdownInsetEncoder();
@@ -85,6 +272,10 @@ bool CEncoder::RecreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender, bool 
 
     try {
         CreateVideoEncoder(d3dRender);
+        if (!m_useVulkanPipeline && !m_FrameRender->Startup()) {
+            Error("CEncoder: failed to rebuild the D3D11 frame renderer\n");
+            return false;
+        }
     } catch (const std::exception& e) {
         // Run() skips frames while there is no encoder.
         Error("CEncoder: failed to recreate the video encoder: %s\n", e.what());
@@ -97,6 +288,95 @@ bool CEncoder::RecreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender, bool 
 }
 
 void CEncoder::CreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender) {
+    m_useVulkanPipeline = false;
+
+    const bool wantPyrowave = Settings_Instance()->m_codec == BALVR_CODEC_PYROWAVE;
+    const bool wantAmfVulkan = m_vkCtx && m_vkRenderer && m_vkCtx->IsAmd()
+        && m_vkCtx->HasAmfExtensions() && !Settings_Instance()->m_forceSwEncoding && !wantPyrowave
+        && Settings_Instance()->m_codec != BALVR_CODEC_AV1;
+
+    if (m_vkCtx && m_vkRenderer && (wantPyrowave || wantAmfVulkan)) {
+        if (m_vkRenderer->Startup(false)) {
+            uint32_t encoderWidth = 0, encoderHeight = 0;
+            m_vkRenderer->GetEncodingResolution(&encoderWidth, &encoderHeight);
+
+            if (wantPyrowave) {
+                try {
+                    auto pyro = std::make_shared<VideoEncoderPyrowave>(
+                        m_vkCtx, static_cast<int>(encoderWidth), static_cast<int>(encoderHeight)
+                    );
+                    pyro->SetPicture(EncodedPicture::BothEyes);
+                    pyro->Initialize();
+                    m_videoEncoder = pyro;
+                    m_useVulkanPipeline = true;
+                    Info("Streamer pipeline: Vulkan REALTIME Async Compute + shared-VkDevice PyroWave\n");
+                    return;
+                } catch (const std::exception& e) {
+                    Warn("Shared-VkDevice PyroWave init failed (%s); falling back.\n", e.what());
+                }
+            }
+
+            if (wantAmfVulkan && encoderWidth >= 2 && encoderWidth % 2 == 0) {
+                const uint32_t eyeWidth = encoderWidth / 2;
+                try {
+                    auto left = std::make_shared<VideoEncoderAMF>(
+                        m_vkCtx, static_cast<int>(eyeWidth), static_cast<int>(encoderHeight)
+                    );
+                    left->Initialize();
+                    auto right = std::make_shared<VideoEncoderAMF>(
+                        m_vkCtx, static_cast<int>(eyeWidth), static_cast<int>(encoderHeight)
+                    );
+                    right->SetEyeIndex(1);
+                    right->Initialize();
+
+                    m_videoEncoder = left;
+                    m_rightEncoder = right;
+                    m_perEye = true;
+                    m_useVulkanPipeline = true;
+                    Info(
+                        "Streamer pipeline: Vulkan REALTIME Async Compute + per-eye AMF Vulkan "
+                        "(%ux%u per eye, zero-copy %s)\n",
+                        eyeWidth,
+                        encoderHeight,
+                        Settings_Instance()->m_use10bitEncoder ? "P010" : "NV12"
+                    );
+                    CreateInsetEncoder(d3dRender);
+                    return;
+                } catch (const std::exception& e) {
+                    Warn("Per-eye AMF Vulkan init failed (%s). Trying single-frame AMF Vulkan.\n", e.what());
+                    m_videoEncoder.reset();
+                    m_rightEncoder.reset();
+                    m_perEye = false;
+                }
+            }
+
+            if (wantAmfVulkan) {
+                try {
+                    auto amf = std::make_shared<VideoEncoderAMF>(
+                        m_vkCtx, static_cast<int>(encoderWidth), static_cast<int>(encoderHeight)
+                    );
+                    amf->SetPicture(EncodedPicture::BothEyes);
+                    amf->Initialize();
+                    m_videoEncoder = amf;
+                    m_useVulkanPipeline = true;
+                    Info(
+                        "Streamer pipeline: Vulkan REALTIME Async Compute + AMF Vulkan (%ux%u)\n",
+                        encoderWidth,
+                        encoderHeight
+                    );
+                    return;
+                } catch (const std::exception& e) {
+                    Warn("AMF Vulkan init failed (%s); falling back to D3D11.\n", e.what());
+                    m_videoEncoder.reset();
+                }
+            }
+        }
+    }
+
+    // D3D11 fallback path (NVIDIA NVENC, Intel VPL, AV1, software encoding, or Vulkan unavailable).
+    if (!m_FrameRender->Startup()) {
+        throw MakeException("Failed to set up the D3D11 frame renderer");
+    }
     uint32_t encoderWidth, encoderHeight;
     m_FrameRender->GetEncodingResolution(&encoderWidth, &encoderHeight);
 
@@ -252,7 +532,17 @@ void CEncoder::SetViewParams(
     vr::HmdRect2_t projRight,
     vr::HmdMatrix34_t eyeToHeadRight
 ) {
-    m_FrameRender->SetViewParams(projLeft, eyeToHeadLeft, projRight, eyeToHeadRight);
+    m_cachedViewProj[0] = projLeft;
+    m_cachedViewProj[1] = projRight;
+    m_cachedEyeToHead[0] = eyeToHeadLeft;
+    m_cachedEyeToHead[1] = eyeToHeadRight;
+    m_hasCachedViewParams = true;
+    if (m_FrameRender) {
+        m_FrameRender->SetViewParams(projLeft, eyeToHeadLeft, projRight, eyeToHeadRight);
+    }
+    if (m_vkRenderer) {
+        m_vkRenderer->SetViewParams(projLeft, eyeToHeadLeft, projRight, eyeToHeadRight);
+    }
 }
 
 bool CEncoder::CopyToStaging(
@@ -267,12 +557,122 @@ bool CEncoder::CopyToStaging(
     const std::string& debugText,
     const FrameQuadOverlay* quads,
     int quadCount,
-    const FrameEyeView* eyeViews
+    const FrameEyeView* eyeViews,
+    const uint32_t textureSlices[][2]
 ) {
     std::shared_lock<std::shared_timed_mutex> composite(m_compositeMutex);
     m_presentationTime = presentationTime;
     m_targetTimestampNs = targetTimestampNs;
     try {
+        if (m_useVulkanPipeline && m_vkRenderer && m_d3dContext4 && m_d3dToVkFence) {
+            std::vector<std::pair<ID3D11Texture2D*, DXGI_FORMAT>> uniqueInputTextures;
+            auto rememberInputTex = [&](ID3D11Texture2D* tex, DXGI_FORMAT fmt) {
+                for (const auto& kv : uniqueInputTextures) {
+                    if (kv.first == tex) {
+                        return;
+                    }
+                }
+                uniqueInputTextures.emplace_back(tex, fmt);
+            };
+            std::vector<balvr::vk::VkStereoLayer> vkLayers;
+            vkLayers.reserve(layerCount > 0 ? layerCount : 1);
+            for (int i = 0; i < layerCount; ++i) {
+                if (!pTexture[i][0] || !pTexture[i][1]) {
+                    continue;
+                }
+                const auto* leftImp = ImportD3DTextureToVulkan(pTexture[i][0]);
+                const auto* rightImp = ImportD3DTextureToVulkan(pTexture[i][1]);
+                if (!leftImp || !rightImp) {
+                    return false;
+                }
+                rememberInputTex(pTexture[i][0], leftImp->dxgiFormat);
+                rememberInputTex(pTexture[i][1], rightImp->dxgiFormat);
+                const uint32_t leftSlice = textureSlices ? textureSlices[i][0] : 0u;
+                const uint32_t rightSlice = textureSlices ? textureSlices[i][1] : 0u;
+                balvr::vk::VkStereoLayer layer{};
+                layer.leftView = leftImp->resource.SliceView(leftSlice);
+                layer.rightView = rightImp->resource.SliceView(rightSlice);
+                layer.leftImage = leftImp->resource.image;
+                layer.rightImage = rightImp->resource.image;
+                layer.bounds[0] = bounds[i][0];
+                layer.bounds[1] = bounds[i][1];
+                layer.pose = poses[i];
+                layer.inputColorAdjust = balvr::vk::VkFrameRenderer::InputColorAdjust(
+                    leftImp->dxgiFormat, m_vkRenderer->IsHdr()
+                );
+                vkLayers.push_back(layer);
+            }
+
+            std::vector<balvr::vk::VkQuadLayer> vkQuads;
+            balvr::vk::VkEyeView vkEyes[2]{};
+            if (quads && quadCount > 0 && eyeViews) {
+                for (int e = 0; e < 2; ++e) {
+                    std::memcpy(vkEyes[e].position, eyeViews[e].position, sizeof(vkEyes[e].position));
+                    std::memcpy(vkEyes[e].orientation, eyeViews[e].orientation, sizeof(vkEyes[e].orientation));
+                    std::memcpy(vkEyes[e].fov, eyeViews[e].fov, sizeof(vkEyes[e].fov));
+                }
+                vkQuads.reserve(quadCount);
+                for (int q = 0; q < quadCount; ++q) {
+                    const auto* qImp = ImportD3DTextureToVulkan(quads[q].texture);
+                    if (!qImp) {
+                        continue;
+                    }
+                    rememberInputTex(quads[q].texture, qImp->dxgiFormat);
+                    balvr::vk::VkQuadLayer ql{};
+                    ql.view = qImp->resource.sampleView;
+                    ql.image = qImp->resource.image;
+                    ql.bounds = quads[q].bounds;
+                    std::memcpy(ql.position, quads[q].position, sizeof(ql.position));
+                    std::memcpy(ql.orientation, quads[q].orientation, sizeof(ql.orientation));
+                    std::memcpy(ql.size, quads[q].size, sizeof(ql.size));
+                    ql.eyeVisibility = quads[q].eyeVisibility;
+                    ql.blendAlpha = quads[q].blendAlpha;
+                    ql.premultipliedAlpha = quads[q].premultipliedAlpha;
+                    ql.inputColorAdjust = balvr::vk::VkFrameRenderer::InputColorAdjust(
+                        qImp->dxgiFormat, m_vkRenderer->IsHdr()
+                    );
+                    vkQuads.push_back(ql);
+                }
+            }
+
+            // Touch each imported D3D11 texture with a 1x1 copy before Signal and after Wait so
+            // WDDM explicitly binds the resource's IDXGIKeyedMutex acquire/release fences around
+            // the Vulkan timeline fence even on zero-copy direct-imported swapchain arrays.
+            for (const auto& kv : uniqueInputTextures) {
+                TouchD3DTextureForSync(kv.first, kv.second);
+            }
+            const uint64_t waitVal = ++m_syncFenceVal;
+            const uint64_t doneVal = ++m_syncFenceVal;
+            m_d3dContext4->Signal(m_d3dToVkFence.Get(), waitVal);
+            m_d3dContext4->Flush();
+
+            balvr::vk::VkSemaphoreWait waitInfo{ m_vkSyncTimeline, waitVal };
+            balvr::vk::VkSemaphoreSignal sigInfo{ m_vkSyncTimeline, doneVal };
+            const uint64_t renderVal = m_vkRenderer->RenderFrame(
+                vkLayers.data(),
+                static_cast<uint32_t>(vkLayers.size()),
+                targetTimestampNs,
+                vkQuads.empty() ? nullptr : vkQuads.data(),
+                static_cast<uint32_t>(vkQuads.size()),
+                vkQuads.empty() ? nullptr : vkEyes,
+                &waitInfo,
+                1,
+                &sigInfo,
+                1
+            );
+            if (renderVal == 0) {
+                // Ensure D3D11 does not hang waiting on doneVal if RenderFrame failed to submit.
+                m_d3dContext4->Signal(m_d3dToVkFence.Get(), doneVal);
+                return false;
+            }
+            m_d3dContext4->Wait(m_d3dToVkFence.Get(), doneVal);
+            for (const auto& kv : uniqueInputTextures) {
+                TouchD3DTextureForSync(kv.first, kv.second);
+            }
+            m_lastRenderTimelineVal = renderVal;
+            return true;
+        }
+
         return m_FrameRender->Startup() && m_FrameRender->RenderFrame(
             pTexture,
             bounds,
@@ -302,7 +702,10 @@ void CEncoder::Run() {
             break;
 
         std::lock_guard<std::timed_mutex> lock(m_videoEncoderMutex);
-        if (m_videoEncoder && m_FrameRender->GetTexture()) {
+        const bool hasFrame = m_useVulkanPipeline
+            ? (m_videoEncoder && m_vkRenderer && m_lastRenderTimelineVal > 0)
+            : (m_videoEncoder && m_FrameRender && m_FrameRender->GetTexture());
+        if (hasFrame) {
             const bool insertIdr = m_scheduler.CheckIDRInsertion();
             // PyroWave signals this after the shared-texture copy, before the
             // GPU encode. Setting it again afterwards would race the next frame.
@@ -311,7 +714,7 @@ void CEncoder::Run() {
             // std::terminate, which takes vrserver with it. Encoders throw on routine failures
             // (surface allocation, reconfigure), so log, request an IDR and keep going.
             try {
-                if (!m_perEye) {
+                if (!m_perEye && !m_useVulkanPipeline) {
                     m_videoEncoder->SetContextReleased([&] {
                         released = true;
                         m_encodeFinished.Set();
@@ -335,9 +738,12 @@ void CEncoder::Run() {
                 }
 
                 // The center bitrate map follows the region this frame was packed around (and
-                // hollows out the opaque inset core set above so H.264 bits go to visible pixels).
+                // hollows out the opaque inset core set above so H.264/HEVC bits go to visible pixels).
                 float frameShifts[2][2];
-                if (m_FrameRender->GetFoveationCenterShifts(m_targetTimestampNs, frameShifts)) {
+                const bool gotShifts = m_useVulkanPipeline
+                    ? m_vkRenderer->GetFoveationCenterShifts(m_targetTimestampNs, frameShifts)
+                    : m_FrameRender->GetFoveationCenterShifts(m_targetTimestampNs, frameShifts);
+                if (gotShifts) {
                     if (auto* amf = dynamic_cast<VideoEncoderAMF*>(m_videoEncoder.get())) {
                         amf->UpdateEyeCenterRoi(frameShifts);
                     }
@@ -345,7 +751,88 @@ void CEncoder::Run() {
                         m_rightEncoder->UpdateEyeCenterRoi(frameShifts);
                     }
                 }
-                if (m_perEye && m_rightEncoder) {
+
+                if (m_useVulkanPipeline) {
+                    // Snapshot per-frame metadata before releasing m_encodeFinished early so
+                    // CopyToStaging can immediately pipeline the next frame's RenderFrame on Q0
+                    // while VCN encodes this frame.
+                    const uint64_t framePresTime = m_presentationTime;
+                    const uint64_t frameTargetTs = m_targetTimestampNs;
+                    const uint64_t frameRenderVal = m_lastRenderTimelineVal;
+
+                    if (m_perEye && m_rightEncoder) {
+                        uint32_t encW = 0, encH = 0;
+                        m_vkRenderer->GetEncodingResolution(&encW, &encH);
+                        const int eyeW = static_cast<int>(encW / 2);
+                        auto& left = static_cast<VideoEncoderAMF&>(*m_videoEncoder);
+                        const auto leftStart = std::chrono::steady_clock::now();
+                        left.SubmitVulkan(
+                            *m_vkRenderer,
+                            0,
+                            frameRenderVal,
+                            framePresTime,
+                            frameTargetTs,
+                            insertIdr
+                        );
+                        m_rightEncoder->SubmitVulkan(
+                            *m_vkRenderer,
+                            eyeW,
+                            frameRenderVal,
+                            framePresTime,
+                            frameTargetTs,
+                            insertIdr
+                        );
+                        bool insetSubmitted = false;
+                        if (sendInset) {
+                            insetSubmitted = m_insetEncoder->SubmitInsetVulkan(
+                                m_vkRenderer->OutputImage().image,
+                                m_vkRenderer->RenderTimeline(),
+                                frameRenderVal,
+                                frameTargetTs,
+                                insetBoxes,
+                                insetOrigins
+                            );
+                        }
+
+                        // Drain Left and Right back-to-back so the 250 KB foveal inset is never
+                        // queued between them on the USB pipe (keeping R-L arrival skew minimal).
+                        // PyroWave finishes in parallel on Q1 during VCN and still decodes faster
+                        // on the headset (~3.6 ms) than Right Eye HEVC (~6.6 ms).
+                        left.Finish();
+                        const auto rightStart = std::chrono::steady_clock::now();
+                        m_rightEncoder->Finish();
+                        ReportPerEyeEncode(
+                            rightStart - leftStart,
+                            std::chrono::steady_clock::now() - rightStart
+                        );
+
+                        if (insetSubmitted) {
+                            m_insetEncoder->FinishInsetVulkan();
+                        }
+                        released = true;
+                        m_encodeFinished.Set();
+                    } else if (auto* amf = dynamic_cast<VideoEncoderAMF*>(m_videoEncoder.get())) {
+                        amf->SubmitVulkan(
+                            *m_vkRenderer,
+                            0,
+                            frameRenderVal,
+                            framePresTime,
+                            frameTargetTs,
+                            insertIdr
+                        );
+                        amf->Finish();
+                    } else if (auto* pyro
+                               = dynamic_cast<VideoEncoderPyrowave*>(m_videoEncoder.get())) {
+                        pyro->TransmitVulkan(
+                            m_vkRenderer->OutputImage().image,
+                            m_vkRenderer->RenderTimeline(),
+                            frameRenderVal,
+                            framePresTime,
+                            frameTargetTs,
+                            insertIdr
+                        );
+                    }
+                } else if (m_perEye && m_rightEncoder) {
                     D3D11_TEXTURE2D_DESC eyeDesc;
                     m_eyeTexture[0]->GetDesc(&eyeDesc);
                     D3D11_BOX leftBox = { 0, 0, 0, eyeDesc.Width, eyeDesc.Height, 1 };
@@ -440,7 +927,11 @@ void CEncoder::CreateInsetEncoder(std::shared_ptr<CD3DRender> d3dRender) {
     }
 
     uint32_t encoderWidth, encoderHeight;
-    m_FrameRender->GetEncodingResolution(&encoderWidth, &encoderHeight);
+    if (m_useVulkanPipeline && m_vkRenderer) {
+        m_vkRenderer->GetEncodingResolution(&encoderWidth, &encoderHeight);
+    } else {
+        m_FrameRender->GetEncodingResolution(&encoderWidth, &encoderHeight);
+    }
     const auto& foveation = settings->m_foveatedEncoding;
     // The rects are computed in the foveated picture's coordinates, which must be the per-eye
     // pictures the client pastes into.
@@ -463,7 +954,9 @@ void CEncoder::CreateInsetEncoder(std::shared_ptr<CD3DRender> d3dRender) {
     }
 
     try {
-        auto inset = VideoEncoderPyrowave::CreateInset(d3dRender, size);
+        auto inset = (m_useVulkanPipeline && m_vkCtx)
+            ? VideoEncoderPyrowave::CreateInsetVulkan(m_vkCtx, size)
+            : VideoEncoderPyrowave::CreateInset(d3dRender, size);
         inset->Initialize();
         m_insetEncoder = inset;
         m_insetSize = size;
@@ -485,7 +978,10 @@ bool CEncoder::ComputeInsetRects(
     uint64_t targetTimestampNs, D3D11_BOX boxes[2], uint16_t origins[2][2]
 ) {
     float shifts[2][2];
-    if (!m_FrameRender->GetFoveationCenterShifts(targetTimestampNs, shifts)) {
+    const bool gotShifts = m_useVulkanPipeline && m_vkRenderer
+        ? m_vkRenderer->GetFoveationCenterShifts(targetTimestampNs, shifts)
+        : m_FrameRender->GetFoveationCenterShifts(targetTimestampNs, shifts);
+    if (!gotShifts) {
         if (!m_insetShiftsMissingLogged) {
             m_insetShiftsMissingLogged = true;
             Warn("Foveal inset skipped: no center shifts were rendered for the encoded frame\n");
@@ -559,6 +1055,16 @@ void CEncoder::Stop() {
     m_bExiting = true;
     m_newFrameReady.Set();
     Join();
+    ShutdownInsetEncoder();
+    if (m_rightEncoder) {
+        m_rightEncoder->Shutdown();
+        m_rightEncoder.reset();
+    }
+    if (m_videoEncoder) {
+        m_videoEncoder->Shutdown();
+        m_videoEncoder.reset();
+    }
+    ShutdownVulkanBridge();
     m_FrameRender.reset();
 }
 
@@ -579,9 +1085,27 @@ void CEncoder::OnStreamStart() { m_scheduler.OnStreamStart(); }
 
 void CEncoder::InsertIDR() { m_scheduler.InsertIDR(); }
 
+void CEncoder::RegisterExternalNtHandle(ID3D11Texture2D* texture, HANDLE ntHandle) {
+    if (!texture || !ntHandle) {
+        return;
+    }
+    std::unique_lock<std::shared_timed_mutex> composite(m_compositeMutex);
+    m_externalNtHandles[texture] = ntHandle;
+}
+
 void CEncoder::EvictInputView(ID3D11Texture2D* texture) {
     std::unique_lock<std::shared_timed_mutex> composite(m_compositeMutex);
     if (m_FrameRender) {
         m_FrameRender->EvictInputView(texture);
+    }
+    m_externalNtHandles.erase(texture);
+    if (auto it = m_vkImportedTextures.find(texture); it != m_vkImportedTextures.end()) {
+        if (m_vkRenderer && m_lastRenderTimelineVal > 0) {
+            m_vkRenderer->WaitTimeline(m_lastRenderTimelineVal);
+        }
+        if (m_vkCtx) {
+            m_vkCtx->DestroyImage(it->second.resource);
+        }
+        m_vkImportedTextures.erase(it);
     }
 }

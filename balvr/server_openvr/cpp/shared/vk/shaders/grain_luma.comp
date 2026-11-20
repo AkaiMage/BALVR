@@ -1,0 +1,19 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+// Sampled through an sRGB (or FP16) view: texelFetch returns linear light.
+layout(set = 0, binding = 0) uniform sampler2D sourceTex;
+layout(set = 0, binding = 1, r16f) uniform writeonly image2D lumaOut;
+
+const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = imageSize(lumaOut);
+    if (px.x >= sz.x || px.y >= sz.y) {
+        return;
+    }
+    vec3 rgb = texelFetch(sourceTex, px, 0).rgb;
+    imageStore(lumaOut, px, vec4(dot(rgb, LUMA) * 255.0, 0.0, 0.0, 0.0));
+}

@@ -1,0 +1,1467 @@
+#include "VkFrameRenderer.h"
+#include "VkShaders.h"
+
+#include "balvr_server/Logger.h"
+#include "balvr_server/Settings.h"
+#include "balvr_server/Utils.h"
+#include "balvr_server/bindings.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+namespace balvr::vk {
+
+namespace {
+
+struct CompositeParamsUbo {
+    uint32_t mode;
+    uint32_t blendMode;
+    uint32_t inputColorAdjust;
+    uint32_t outputIsHdr;
+
+    float encodingGamma;
+    uint32_t useWarp;
+    uint32_t eyeVisibility;
+    uint32_t _pad0;
+
+    float uvBounds[2][4];
+    float eyeTans[2][4];
+    float rotDiff[16]; // col-major mat4
+    float quadCenter[2][4];
+    float quadAxisU[2][4];
+    float quadAxisV[2][4];
+    float quadNormal[2][4];
+};
+static_assert(sizeof(CompositeParamsUbo) == 288);
+
+struct GrainMaskPush {
+    float threshold;
+};
+static_assert(sizeof(GrainMaskPush) == 4);
+
+struct GrainFilterPush {
+    float threshold;
+    uint32_t outputIsHdr;
+};
+static_assert(sizeof(GrainFilterPush) == 8);
+
+struct ColorCorrectionPush {
+    float renderWidth;
+    float renderHeight;
+    float brightness;
+    float contrast;
+    float saturation;
+    float gamma;
+    float sharpening;
+    float red;
+    float green;
+    float blue;
+    uint32_t outputIsHdr;
+};
+static_assert(sizeof(ColorCorrectionPush) == 44);
+
+struct FoveationPush {
+    uint32_t targetResolution[2];
+    uint32_t optimizedResolution[2];
+    float eyeSizeRatio[2];
+    float centerSize[2];
+    float centerShiftLeft[2];
+    float centerShiftRight[2];
+    float edgeRatio[2];
+    uint32_t outputIsHdr;
+    uint32_t applyColor;
+    float brightness;
+    float contrast;
+    float saturation;
+    float gamma;
+    float red;
+    float green;
+    float blue;
+    float _pad1;
+};
+static_assert(sizeof(FoveationPush) == 96);
+
+struct RgbToYuvPush {
+    uint32_t pass;
+    uint32_t tenBit;
+    uint32_t hdr;
+    int32_t srcOffsetX;
+    int32_t dstWidth;
+    int32_t dstHeight;
+    uint32_t _pad0;
+    uint32_t _pad1;
+    float insetDisc[4];
+};
+static_assert(sizeof(RgbToYuvPush) == 48);
+
+inline uint32_t divUp(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
+
+void quatRotate(const float q[4], const float v[3], float out[3]) {
+    const float tx = 2.0f * (q[1] * v[2] - q[2] * v[1]);
+    const float ty = 2.0f * (q[2] * v[0] - q[0] * v[2]);
+    const float tz = 2.0f * (q[0] * v[1] - q[1] * v[0]);
+    out[0] = v[0] + q[3] * tx + (q[1] * tz - q[2] * ty);
+    out[1] = v[1] + q[3] * ty + (q[2] * tx - q[0] * tz);
+    out[2] = v[2] + q[3] * tz + (q[0] * ty - q[1] * tx);
+}
+
+// Computes R_layer^T * R_ref (3x3 orthogonal rotation difference) into a column-major 4x4 matrix.
+// Returns true if the rotation differs meaningfully from identity.
+bool computeRotDiff(const vr::HmdMatrix34_t& refPose, const vr::HmdMatrix34_t& layerPose, float outColMajor[16]) {
+    std::memset(outColMajor, 0, sizeof(float) * 16);
+    outColMajor[15] = 1.0f;
+    float maxDiff = 0.0f;
+    for (int col = 0; col < 3; ++col) {
+        for (int row = 0; row < 3; ++row) {
+            // (R_layer^T * R_ref)[row][col] = sum_k layer[k][row] * ref[k][col]
+            float s = 0.0f;
+            for (int k = 0; k < 3; ++k) {
+                s += layerPose.m[k][row] * refPose.m[k][col];
+            }
+            outColMajor[col * 4 + row] = s;
+            const float expected = (row == col) ? 1.0f : 0.0f;
+            maxDiff = (std::max)(maxDiff, std::abs(s - expected));
+        }
+    }
+    return maxDiff > 1e-4f;
+}
+
+} // namespace
+
+VkFrameRenderer::VkFrameRenderer(std::shared_ptr<VkContext> ctx)
+    : m_ctx(std::move(ctx)) {
+    HmdMatrix_SetIdentity(&m_eyeToHead[0]);
+    HmdMatrix_SetIdentity(&m_eyeToHead[1]);
+    m_viewProj[0] = { -1.0f, 1.0f, 1.0f, -1.0f };
+    m_viewProj[1] = { -1.0f, 1.0f, 1.0f, -1.0f };
+}
+
+VkFrameRenderer::~VkFrameRenderer() { Reset(); }
+
+void VkFrameRenderer::SetViewParams(
+    vr::HmdRect2_t projLeft,
+    vr::HmdMatrix34_t eyeToHeadLeft,
+    vr::HmdRect2_t projRight,
+    vr::HmdMatrix34_t eyeToHeadRight
+) {
+    m_viewProj[0] = projLeft;
+    m_eyeToHead[0] = eyeToHeadLeft;
+    m_viewProj[1] = projRight;
+    m_eyeToHead[1] = eyeToHeadRight;
+}
+
+void VkFrameRenderer::Reset() {
+    if (!m_ctx) {
+        return;
+    }
+    const auto& fn = m_ctx->Fn();
+    VkDevice dev = m_ctx->Device();
+    if (m_timelineValue > 0 && m_renderTimeline != VK_NULL_HANDLE) {
+        WaitTimeline(m_timelineValue);
+    }
+
+    if (m_outputUnormSampleView != VK_NULL_HANDLE) {
+        fn.destroyImageView(dev, m_outputUnormSampleView, nullptr);
+        m_outputUnormSampleView = VK_NULL_HANDLE;
+    }
+    m_outputImg = nullptr;
+
+    m_ctx->DestroyImage(m_ffrOutImg);
+    m_ctx->DestroyImage(m_colorOutImg);
+    m_ctx->DestroyImage(m_grainOutImg);
+    m_ctx->DestroyImage(m_grainMaskImg);
+    m_ctx->DestroyImage(m_grainLumaImg);
+    m_ctx->DestroyImage(m_composedImg);
+
+    m_ctx->DestroyBuffer(m_compositeUbo);
+
+    m_ctx->DestroyImage(m_dummyRg16);
+    m_ctx->DestroyImage(m_dummyR16);
+    m_ctx->DestroyImage(m_dummyRg8);
+    m_ctx->DestroyImage(m_dummyR8);
+    m_ctx->DestroyImage(m_dummyRgba16f);
+    m_ctx->DestroyImage(m_dummyRgba8);
+
+    DestroyPipelines();
+
+    if (m_nearestClampSampler != VK_NULL_HANDLE) {
+        fn.destroySampler(dev, m_nearestClampSampler, nullptr);
+        m_nearestClampSampler = VK_NULL_HANDLE;
+    }
+    if (m_linearClampSampler != VK_NULL_HANDLE) {
+        fn.destroySampler(dev, m_linearClampSampler, nullptr);
+        m_linearClampSampler = VK_NULL_HANDLE;
+    }
+    if (m_renderTimeline != VK_NULL_HANDLE) {
+        fn.destroySemaphore(dev, m_renderTimeline, nullptr);
+        m_renderTimeline = VK_NULL_HANDLE;
+    }
+    if (m_cmdPool != VK_NULL_HANDLE) {
+        fn.destroyCommandPool(dev, m_cmdPool, nullptr);
+        m_cmdPool = VK_NULL_HANDLE;
+    }
+    for (uint32_t i = 0; i < kCmdRingSize; ++i) {
+        m_cmdBufs[i] = VK_NULL_HANDLE;
+        m_cmdValues[i] = 0;
+    }
+    m_cmdCursor = 0;
+    m_timelineValue = 0;
+    m_initialized = false;
+    {
+        std::lock_guard<std::mutex> lock(m_renderedMutex);
+        m_renderedValid = false;
+        m_renderedTimestampNs = 0;
+    }
+}
+
+bool VkFrameRenderer::Startup(bool exportOutputForD3D11) {
+    if (m_initialized) {
+        return true;
+    }
+    try {
+        const auto* settings = Settings_Instance();
+        m_enableHdr = settings->m_enableHdr;
+        m_grainThreshold = settings->m_grainFilterThreshold;
+        m_enableGrain = m_grainThreshold > 0.0f;
+        m_enableColorCorrection = settings->m_enableColorCorrection;
+        m_enableFfe = settings->m_enableFoveatedEncoding;
+        m_renderWidth = settings->m_renderWidth;
+        m_renderHeight = settings->m_renderHeight;
+        if (m_enableFfe) {
+            m_encodedWidth = settings->m_foveatedEncoding.encodedViewResolution[0] * 2;
+            m_encodedHeight = settings->m_foveatedEncoding.encodedViewResolution[1];
+        } else {
+            m_encodedWidth = m_renderWidth;
+            m_encodedHeight = m_renderHeight;
+        }
+
+        const auto& fn = m_ctx->Fn();
+        VkDevice dev = m_ctx->Device();
+
+        // Command pool + ring of command buffers on the async compute family.
+        VkCommandPoolCreateInfo cpci{};
+        cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        cpci.queueFamilyIndex = m_ctx->ComputeQueueFamily();
+        if (fn.createCommandPool(dev, &cpci, nullptr, &m_cmdPool) != VK_SUCCESS) {
+            throw MakeException("VkFrameRenderer: vkCreateCommandPool failed");
+        }
+        VkCommandBufferAllocateInfo cbai{};
+        cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cbai.commandPool = m_cmdPool;
+        cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cbai.commandBufferCount = kCmdRingSize;
+        if (fn.allocateCommandBuffers(dev, &cbai, m_cmdBufs) != VK_SUCCESS) {
+            throw MakeException("VkFrameRenderer: vkAllocateCommandBuffers failed");
+        }
+
+        m_renderTimeline = m_ctx->CreateTimelineSemaphore(0, false);
+
+        // Samplers
+        VkSamplerCreateInfo sci{};
+        sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+        sci.magFilter = VK_FILTER_LINEAR;
+        sci.minFilter = VK_FILTER_LINEAR;
+        sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.maxLod = 1.0f;
+        if (fn.createSampler(dev, &sci, nullptr, &m_linearClampSampler) != VK_SUCCESS) {
+            throw MakeException("VkFrameRenderer: linear sampler failed");
+        }
+        sci.magFilter = VK_FILTER_NEAREST;
+        sci.minFilter = VK_FILTER_NEAREST;
+        if (fn.createSampler(dev, &sci, nullptr, &m_nearestClampSampler) != VK_SUCCESS) {
+            throw MakeException("VkFrameRenderer: nearest sampler failed");
+        }
+
+        // UBO ring aligned to physical device minUniformBufferOffsetAlignment.
+        VkPhysicalDeviceProperties props{};
+        fn.getPhysicalDeviceProperties(m_ctx->PhysicalDevice(), &props);
+        const VkDeviceSize align = (std::max)(VkDeviceSize(256), props.limits.minUniformBufferOffsetAlignment);
+        m_compositeUboStride = ((sizeof(CompositeParamsUbo) + align - 1) / align) * align;
+        m_compositeUbo = m_ctx->CreateHostBuffer(
+            m_compositeUboStride * kMaxCompositeSlots, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT
+        );
+
+        // 1x1 dummy images for unused shader descriptor slots.
+        const VkImageUsageFlags dummyUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        m_dummyRgba8 = m_ctx->CreateImage2D(1, 1, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM, dummyUsage);
+        m_dummyRgba16f = m_ctx->CreateImage2D(1, 1, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_SFLOAT, dummyUsage);
+        m_dummyR8 = m_ctx->CreateImage2D(1, 1, VK_FORMAT_R8_UNORM, VK_FORMAT_R8_UNORM, dummyUsage);
+        m_dummyRg8 = m_ctx->CreateImage2D(1, 1, VK_FORMAT_R8G8_UNORM, VK_FORMAT_R8G8_UNORM, dummyUsage);
+        m_dummyR16 = m_ctx->CreateImage2D(1, 1, VK_FORMAT_R16_UNORM, VK_FORMAT_R16_UNORM, dummyUsage);
+        m_dummyRg16 = m_ctx->CreateImage2D(1, 1, VK_FORMAT_R16G16_UNORM, VK_FORMAT_R16G16_UNORM, dummyUsage);
+
+        // Working images.
+        const VkFormat workFmt = m_enableHdr ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
+        const VkFormat workSampleFmt = m_enableHdr ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_SRGB;
+        const VkImageUsageFlags workUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
+            | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+
+        const bool finalIsComposed = !m_enableGrain && !m_enableColorCorrection && !m_enableFfe;
+        const bool finalIsGrain = m_enableGrain && !m_enableColorCorrection && !m_enableFfe;
+        const bool finalIsColor = m_enableColorCorrection && !m_enableFfe;
+        const bool finalIsFfe = m_enableFfe;
+
+        m_composedImg = m_ctx->CreateImage2D(
+            m_renderWidth, m_renderHeight, workFmt, workSampleFmt, workUsage, true,
+            exportOutputForD3D11 && finalIsComposed
+        );
+        m_outputImg = &m_composedImg;
+
+        if (m_enableGrain) {
+            m_grainMaskImg = m_ctx->CreateImage2D(
+                m_renderWidth / 2, m_renderHeight / 2, VK_FORMAT_R8_UNORM, VK_FORMAT_R8_UNORM,
+                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
+            );
+            m_grainOutImg = m_ctx->CreateImage2D(
+                m_renderWidth, m_renderHeight, workFmt, workSampleFmt, workUsage, true,
+                exportOutputForD3D11 && finalIsGrain
+            );
+            m_outputImg = &m_grainOutImg;
+        }
+
+        if (m_enableColorCorrection) {
+            m_colorOutImg = m_ctx->CreateImage2D(
+                m_renderWidth, m_renderHeight, workFmt, workSampleFmt, workUsage, true,
+                exportOutputForD3D11 && finalIsColor
+            );
+            m_outputImg = &m_colorOutImg;
+        }
+
+        if (m_enableFfe) {
+            m_ffrOutImg = m_ctx->CreateImage2D(
+                m_encodedWidth, m_encodedHeight, workFmt, workSampleFmt, workUsage, true,
+                exportOutputForD3D11 && finalIsFfe
+            );
+            m_outputImg = &m_ffrOutImg;
+        }
+
+        // Create a raw UNORM (or FP16) sampled view of the final output image for rgb_to_yuv.comp.
+        VkImageViewUsageCreateInfo viewUsage{};
+        viewUsage.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO;
+        viewUsage.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+        VkImageViewCreateInfo vci{};
+        vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vci.pNext = &viewUsage;
+        vci.image = m_outputImg->image;
+        vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vci.format = workFmt;
+        vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+        if (fn.createImageView(dev, &vci, nullptr, &m_outputUnormSampleView) != VK_SUCCESS) {
+            throw MakeException("VkFrameRenderer: output UNORM sample view failed");
+        }
+
+        CreatePipelines();
+
+        // Transition dummy images to GENERAL once so validation and hardware stay happy.
+        VkCommandBuffer cmd = m_cmdBufs[0];
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        fn.beginCommandBuffer(cmd, &bi);
+        VkImageResource* dummies[] = {
+            &m_dummyRgba8, &m_dummyRgba16f, &m_dummyR8, &m_dummyRg8, &m_dummyR16, &m_dummyRg16
+        };
+        for (auto* d : dummies) {
+            TransitionImage(
+                cmd, d->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                VK_PIPELINE_STAGE_2_NONE, 0,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
+            );
+            d->layout = VK_IMAGE_LAYOUT_GENERAL;
+        }
+        fn.endCommandBuffer(cmd);
+        VkCommandBufferSubmitInfo cbsi{};
+        cbsi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+        cbsi.commandBuffer = cmd;
+        VkSemaphoreSubmitInfo sig{};
+        sig.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+        sig.semaphore = m_renderTimeline;
+        sig.value = ++m_timelineValue;
+        sig.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        VkSubmitInfo2 si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+        si.commandBufferInfoCount = 1;
+        si.pCommandBufferInfos = &cbsi;
+        si.signalSemaphoreInfoCount = 1;
+        si.pSignalSemaphoreInfos = &sig;
+        {
+            std::lock_guard<std::mutex> lock(m_ctx->QueueMutex());
+            fn.queueSubmit2(m_ctx->RenderComputeQueue(), 1, &si, VK_NULL_HANDLE);
+        }
+        m_cmdValues[0] = m_timelineValue;
+        m_cmdCursor = 1 % kCmdRingSize;
+
+        m_initialized = true;
+        Info(
+            "VkFrameRenderer initialized: render %ux%u -> encoded %ux%u (%s, grain=%s, color=%s, ffe=%s)\n",
+            m_renderWidth,
+            m_renderHeight,
+            m_encodedWidth,
+            m_encodedHeight,
+            m_enableHdr ? "HDR FP16" : "SDR RGBA8",
+            m_enableGrain ? "on" : "off",
+            m_enableColorCorrection ? "on" : "off",
+            m_enableFfe ? "on" : "off"
+        );
+        return true;
+    } catch (const std::exception& e) {
+        Error("VkFrameRenderer::Startup failed: %s\n", e.what());
+        Reset();
+        return false;
+    }
+}
+
+VkFrameRenderer::ComputePipeline VkFrameRenderer::BuildPipeline(
+    const uint32_t* spvWords,
+    size_t spvBytes,
+    const std::vector<VkDescriptorSetLayoutBinding>& bindings,
+    uint32_t pushConstantBytes
+) {
+    const auto& fn = m_ctx->Fn();
+    VkDevice dev = m_ctx->Device();
+    ComputePipeline p{};
+
+    VkDescriptorSetLayoutCreateInfo dslci{};
+    dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    dslci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+    dslci.bindingCount = static_cast<uint32_t>(bindings.size());
+    dslci.pBindings = bindings.data();
+    if (fn.createDescriptorSetLayout(dev, &dslci, nullptr, &p.dsl) != VK_SUCCESS) {
+        throw MakeException("VkFrameRenderer: createDescriptorSetLayout failed");
+    }
+
+    VkPushConstantRange pcr{};
+    pcr.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    pcr.offset = 0;
+    pcr.size = pushConstantBytes;
+
+    VkPipelineLayoutCreateInfo plci{};
+    plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    plci.setLayoutCount = 1;
+    plci.pSetLayouts = &p.dsl;
+    if (pushConstantBytes > 0) {
+        plci.pushConstantRangeCount = 1;
+        plci.pPushConstantRanges = &pcr;
+    }
+    if (fn.createPipelineLayout(dev, &plci, nullptr, &p.layout) != VK_SUCCESS) {
+        fn.destroyDescriptorSetLayout(dev, p.dsl, nullptr);
+        throw MakeException("VkFrameRenderer: createPipelineLayout failed");
+    }
+
+    VkShaderModuleCreateInfo smci{};
+    smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    smci.codeSize = spvBytes;
+    smci.pCode = spvWords;
+    VkShaderModule mod = VK_NULL_HANDLE;
+    if (fn.createShaderModule(dev, &smci, nullptr, &mod) != VK_SUCCESS) {
+        fn.destroyPipelineLayout(dev, p.layout, nullptr);
+        fn.destroyDescriptorSetLayout(dev, p.dsl, nullptr);
+        throw MakeException("VkFrameRenderer: createShaderModule failed");
+    }
+
+    VkComputePipelineCreateInfo cpci{};
+    cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cpci.stage.module = mod;
+    cpci.stage.pName = "main";
+    cpci.layout = p.layout;
+    VkResult vr = fn.createComputePipelines(dev, VK_NULL_HANDLE, 1, &cpci, nullptr, &p.pipeline);
+    fn.destroyShaderModule(dev, mod, nullptr);
+    if (vr != VK_SUCCESS) {
+        fn.destroyPipelineLayout(dev, p.layout, nullptr);
+        fn.destroyDescriptorSetLayout(dev, p.dsl, nullptr);
+        throw MakeException("VkFrameRenderer: createComputePipelines failed (%d)", (int)vr);
+    }
+    return p;
+}
+
+void VkFrameRenderer::CreatePipelines() {
+    auto b = [](uint32_t binding, VkDescriptorType type) {
+        return VkDescriptorSetLayoutBinding{ binding, type, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+    };
+
+    m_compositePipe = BuildPipeline(
+        shaders::kcomposite_spv,
+        shaders::kcomposite_spv_size,
+        {
+            b(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+            b(1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+            b(2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+            b(3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+            b(4, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER),
+        },
+        0
+    );
+
+    if (m_enableGrain) {
+        m_grainLumaPipe = BuildPipeline(
+            shaders::kgrain_luma_spv,
+            shaders::kgrain_luma_spv_size,
+            {
+                b(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+                b(1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+            },
+            0
+        );
+        m_grainMaskPipe = BuildPipeline(
+            shaders::kgrain_mask_spv,
+            shaders::kgrain_mask_spv_size,
+            {
+                b(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+                b(1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+            },
+            sizeof(GrainMaskPush)
+        );
+        m_grainFilterPipe = BuildPipeline(
+            shaders::kgrain_filter_spv,
+            shaders::kgrain_filter_spv_size,
+            {
+                b(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+                b(1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+                b(2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+                b(3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+            },
+            sizeof(GrainFilterPush)
+        );
+    }
+
+    if (m_enableColorCorrection) {
+        m_colorCorrectionPipe = BuildPipeline(
+            shaders::kcolor_correction_spv,
+            shaders::kcolor_correction_spv_size,
+            {
+                b(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+                b(1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+                b(2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+            },
+            sizeof(ColorCorrectionPush)
+        );
+    }
+
+    if (m_enableFfe) {
+        m_ffrPipe = BuildPipeline(
+            shaders::kffr_spv,
+            shaders::kffr_spv_size,
+            {
+                b(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+                b(1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+                b(2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+            },
+            sizeof(FoveationPush)
+        );
+    }
+
+    m_rgbToYuvPipe = BuildPipeline(
+        shaders::krgb_to_yuv_spv,
+        shaders::krgb_to_yuv_spv_size,
+        {
+            b(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+            b(1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+            b(2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+            b(3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+            b(4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+            b(5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+        },
+        sizeof(RgbToYuvPush)
+    );
+}
+
+void VkFrameRenderer::DestroyPipelines() {
+    const auto& fn = m_ctx->Fn();
+    VkDevice dev = m_ctx->Device();
+    auto destroy = [&](ComputePipeline& p) {
+        if (p.pipeline != VK_NULL_HANDLE) {
+            fn.destroyPipeline(dev, p.pipeline, nullptr);
+            p.pipeline = VK_NULL_HANDLE;
+        }
+        if (p.layout != VK_NULL_HANDLE) {
+            fn.destroyPipelineLayout(dev, p.layout, nullptr);
+            p.layout = VK_NULL_HANDLE;
+        }
+        if (p.dsl != VK_NULL_HANDLE) {
+            fn.destroyDescriptorSetLayout(dev, p.dsl, nullptr);
+            p.dsl = VK_NULL_HANDLE;
+        }
+    };
+    destroy(m_rgbToYuvPipe);
+    destroy(m_ffrPipe);
+    destroy(m_colorCorrectionPipe);
+    destroy(m_grainFilterPipe);
+    destroy(m_grainMaskPipe);
+    destroy(m_grainLumaPipe);
+    destroy(m_compositePipe);
+}
+
+void VkFrameRenderer::TransitionImage(
+    VkCommandBuffer cmd,
+    VkImage image,
+    VkImageLayout oldLayout,
+    VkImageLayout newLayout,
+    VkPipelineStageFlags2 srcStage,
+    VkAccessFlags2 srcAccess,
+    VkPipelineStageFlags2 dstStage,
+    VkAccessFlags2 dstAccess,
+    VkImageAspectFlags aspect
+) const {
+    VkImageMemoryBarrier2 barrier{};
+    barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+    barrier.srcStageMask = srcStage;
+    barrier.srcAccessMask = srcAccess;
+    barrier.dstStageMask = dstStage;
+    barrier.dstAccessMask = dstAccess;
+    barrier.oldLayout = oldLayout;
+    barrier.newLayout = newLayout;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = image;
+    barrier.subresourceRange = { aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS };
+
+    VkDependencyInfo dep{};
+    dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    dep.imageMemoryBarrierCount = 1;
+    dep.pImageMemoryBarriers = &barrier;
+    m_ctx->Fn().cmdPipelineBarrier2(cmd, &dep);
+}
+
+bool VkFrameRenderer::WaitTimeline(uint64_t timelineValue, uint64_t timeoutNs) const {
+    if (timelineValue == 0 || m_renderTimeline == VK_NULL_HANDLE) {
+        return true;
+    }
+    VkSemaphoreWaitInfo wi{};
+    wi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+    wi.semaphoreCount = 1;
+    wi.pSemaphores = &m_renderTimeline;
+    wi.pValues = &timelineValue;
+    return m_ctx->Fn().waitSemaphores(m_ctx->Device(), &wi, timeoutNs) == VK_SUCCESS;
+}
+
+uint64_t VkFrameRenderer::RenderFrame(
+    const VkStereoLayer* layers,
+    uint32_t layerCount,
+    uint64_t targetTimestampNs,
+    const VkQuadLayer* quads,
+    uint32_t quadCount,
+    const VkEyeView* eyeViews,
+    const VkSemaphoreWait* waits,
+    uint32_t waitCount,
+    const VkSemaphoreSignal* extraSignals,
+    uint32_t extraSignalCount
+) {
+    if (!m_initialized) {
+        return 0;
+    }
+
+    std::lock_guard<std::mutex> recordLock(m_recordMutex);
+    const uint32_t slot = m_cmdCursor;
+    m_cmdCursor = (m_cmdCursor + 1) % kCmdRingSize;
+    if (m_cmdValues[slot] > 0) {
+        WaitTimeline(m_cmdValues[slot]);
+    }
+
+    const auto& fn = m_ctx->Fn();
+    VkCommandBuffer cmd = m_cmdBufs[slot];
+    fn.resetCommandBuffer(cmd, 0);
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    fn.beginCommandBuffer(cmd, &bi);
+
+    // Transition composed target to GENERAL for compute read/write.
+    TransitionImage(
+        cmd,
+        m_composedImg.image,
+        m_composedImg.layout,
+        VK_IMAGE_LAYOUT_GENERAL,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
+    );
+    m_composedImg.layout = VK_IMAGE_LAYOUT_GENERAL;
+
+    const float encodingGamma = static_cast<float>(1.0 / Settings_Instance()->m_encodingGamma);
+    const uint32_t groupsX = divUp(m_renderWidth, 16);
+    const uint32_t groupsY = divUp(m_renderHeight, 16);
+
+    auto pushAndDispatchComposite = [&](const CompositeParamsUbo& ubo,
+                                        VkImageView leftView,
+                                        VkImageView rightView) {
+        const uint32_t uboSlot = m_compositeUboCursor;
+        m_compositeUboCursor = (m_compositeUboCursor + 1) % kMaxCompositeSlots;
+        const VkDeviceSize offset = static_cast<VkDeviceSize>(uboSlot) * m_compositeUboStride;
+        std::memcpy(static_cast<uint8_t*>(m_compositeUbo.mapped) + offset, &ubo, sizeof(ubo));
+
+        VkDescriptorImageInfo leftInfo{
+            m_linearClampSampler,
+            leftView != VK_NULL_HANDLE ? leftView : m_dummyRgba8.sampleView,
+            VK_IMAGE_LAYOUT_GENERAL
+        };
+        VkDescriptorImageInfo rightInfo{
+            m_linearClampSampler,
+            rightView != VK_NULL_HANDLE ? rightView : m_dummyRgba8.sampleView,
+            VK_IMAGE_LAYOUT_GENERAL
+        };
+        VkDescriptorImageInfo sdrOutInfo{
+            VK_NULL_HANDLE,
+            m_enableHdr ? m_dummyRgba8.storageView : m_composedImg.storageView,
+            VK_IMAGE_LAYOUT_GENERAL
+        };
+        VkDescriptorImageInfo hdrOutInfo{
+            VK_NULL_HANDLE,
+            m_enableHdr ? m_composedImg.storageView : m_dummyRgba16f.storageView,
+            VK_IMAGE_LAYOUT_GENERAL
+        };
+        VkDescriptorBufferInfo bufInfo{ m_compositeUbo.buffer, offset, sizeof(CompositeParamsUbo) };
+
+        VkWriteDescriptorSet writes[5]{};
+        writes[0] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1,
+                      VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &leftInfo, nullptr, nullptr };
+        writes[1] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1,
+                      VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &rightInfo, nullptr, nullptr };
+        writes[2] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1,
+                      VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &sdrOutInfo, nullptr, nullptr };
+        writes[3] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 3, 0, 1,
+                      VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &hdrOutInfo, nullptr, nullptr };
+        writes[4] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 4, 0, 1,
+                      VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bufInfo, nullptr };
+
+        fn.cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_compositePipe.pipeline);
+        fn.cmdPushDescriptorSetKHR(
+            cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_compositePipe.layout, 0, 5, writes
+        );
+        fn.cmdDispatch(cmd, groupsX, groupsY, 1);
+    };
+
+    // Determine if we need an initial clear (zero layers or first layer missing).
+    bool drewBase = false;
+    const bool hasValidFirst = (layerCount > 0 && layers && layers[0].leftView != VK_NULL_HANDLE
+                                && layers[0].rightView != VK_NULL_HANDLE);
+    if (!hasValidFirst) {
+        CompositeParamsUbo clearUbo{};
+        clearUbo.mode = 0;
+        clearUbo.outputIsHdr = m_enableHdr ? 1u : 0u;
+        pushAndDispatchComposite(clearUbo, VK_NULL_HANDLE, VK_NULL_HANDLE);
+        drewBase = true;
+    }
+
+    for (uint32_t i = 0; i < layerCount; ++i) {
+        const auto& layer = layers[i];
+        if (layer.leftView == VK_NULL_HANDLE || layer.rightView == VK_NULL_HANDLE) {
+            continue;
+        }
+        // External D3D11/D3D12/DMA-BUF images hold live pixels and must NEVER be transitioned from
+        // UNDEFINED (which may discard DCC metadata on AMD); keep them in GENERAL layout.
+        if (layer.leftImage != VK_NULL_HANDLE) {
+            TransitionImage(
+                cmd, layer.leftImage, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
+            );
+        }
+        if (layer.rightImage != VK_NULL_HANDLE && layer.rightImage != layer.leftImage) {
+            TransitionImage(
+                cmd, layer.rightImage, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
+            );
+        }
+
+        if (drewBase) {
+            TransitionImage(
+                cmd, m_composedImg.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
+            );
+        }
+
+        CompositeParamsUbo ubo{};
+        ubo.mode = 1;
+        ubo.blendMode = drewBase ? 1u : 0u;
+        ubo.inputColorAdjust = layer.inputColorAdjust;
+        ubo.outputIsHdr = m_enableHdr ? 1u : 0u;
+        ubo.encodingGamma = encodingGamma;
+        ubo.eyeVisibility = 0;
+        for (int e = 0; e < 2; ++e) {
+            ubo.uvBounds[e][0] = layer.bounds[e].uMin;
+            ubo.uvBounds[e][1] = layer.bounds[e].vMin;
+            ubo.uvBounds[e][2] = layer.bounds[e].uMax;
+            ubo.uvBounds[e][3] = layer.bounds[e].vMax;
+            ubo.eyeTans[e][0] = m_viewProj[e].vTopLeft.v[0];
+            ubo.eyeTans[e][1] = m_viewProj[e].vBottomRight.v[0];
+            ubo.eyeTans[e][2] = -m_viewProj[e].vTopLeft.v[1];
+            ubo.eyeTans[e][3] = -m_viewProj[e].vBottomRight.v[1];
+        }
+        if (i > 0) {
+            ubo.useWarp = computeRotDiff(layers[0].pose, layer.pose, ubo.rotDiff) ? 1u : 0u;
+        }
+        pushAndDispatchComposite(ubo, layer.leftView, layer.rightView);
+        drewBase = true;
+    }
+
+    // Optional OpenXR 3D quad overlays.
+    if (quads && quadCount > 0 && eyeViews) {
+        for (uint32_t q = 0; q < quadCount; ++q) {
+            const auto& quad = quads[q];
+            if (quad.view == VK_NULL_HANDLE || quad.size[0] <= 0.0f || quad.size[1] <= 0.0f) {
+                continue;
+            }
+            if (quad.image != VK_NULL_HANDLE) {
+                TransitionImage(
+                    cmd, quad.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
+                );
+            }
+            TransitionImage(
+                cmd, m_composedImg.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
+            );
+
+            CompositeParamsUbo ubo{};
+            ubo.mode = 2;
+            ubo.blendMode = !quad.blendAlpha ? 0u : (quad.premultipliedAlpha ? 2u : 1u);
+            ubo.inputColorAdjust = quad.inputColorAdjust;
+            ubo.outputIsHdr = m_enableHdr ? 1u : 0u;
+            ubo.encodingGamma = encodingGamma;
+            ubo.eyeVisibility = quad.eyeVisibility;
+
+            const float localU[3] = { 1.0f, 0.0f, 0.0f };
+            const float localV[3] = { 0.0f, 1.0f, 0.0f };
+            const float localN[3] = { 0.0f, 0.0f, 1.0f };
+            float headU[3], headV[3], headN[3];
+            quatRotate(quad.orientation, localU, headU);
+            quatRotate(quad.orientation, localV, headV);
+            quatRotate(quad.orientation, localN, headN);
+
+            for (int e = 0; e < 2; ++e) {
+                ubo.uvBounds[e][0] = quad.bounds.uMin;
+                ubo.uvBounds[e][1] = quad.bounds.vMin;
+                ubo.uvBounds[e][2] = quad.bounds.uMax;
+                ubo.uvBounds[e][3] = quad.bounds.vMax;
+
+                const auto& ev = eyeViews[e];
+                ubo.eyeTans[e][0] = std::tan(ev.fov[0]);
+                ubo.eyeTans[e][1] = std::tan(ev.fov[1]);
+                ubo.eyeTans[e][2] = std::tan(ev.fov[2]);
+                ubo.eyeTans[e][3] = std::tan(ev.fov[3]);
+
+                const float invEyeQ[4]
+                    = { -ev.orientation[0], -ev.orientation[1], -ev.orientation[2], ev.orientation[3] };
+                const float relCenter[3] = {
+                    quad.position[0] - ev.position[0],
+                    quad.position[1] - ev.position[1],
+                    quad.position[2] - ev.position[2],
+                };
+                float eyeC[3], eyeU[3], eyeV[3], eyeN[3];
+                quatRotate(invEyeQ, relCenter, eyeC);
+                quatRotate(invEyeQ, headU, eyeU);
+                quatRotate(invEyeQ, headV, eyeV);
+                quatRotate(invEyeQ, headN, eyeN);
+
+                for (int k = 0; k < 3; ++k) {
+                    ubo.quadCenter[e][k] = eyeC[k];
+                    ubo.quadAxisU[e][k] = eyeU[k] / quad.size[0];
+                    ubo.quadAxisV[e][k] = eyeV[k] / quad.size[1];
+                    ubo.quadNormal[e][k] = eyeN[k];
+                }
+            }
+            pushAndDispatchComposite(ubo, quad.view, quad.view);
+        }
+    }
+
+    RecordPostPasses(cmd, targetTimestampNs);
+    fn.endCommandBuffer(cmd);
+
+    // Build Vulkan 1.3 queueSubmit2 with all external waits + our timeline signal.
+    std::vector<VkSemaphoreSubmitInfo> waitInfos;
+    waitInfos.reserve(waitCount);
+    for (uint32_t i = 0; i < waitCount; ++i) {
+        if (waits[i].semaphore == VK_NULL_HANDLE) {
+            continue;
+        }
+        VkSemaphoreSubmitInfo wi{};
+        wi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+        wi.semaphore = waits[i].semaphore;
+        wi.value = waits[i].value;
+        wi.stageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        waitInfos.push_back(wi);
+    }
+
+    const uint64_t nextVal = ++m_timelineValue;
+    std::vector<VkSemaphoreSubmitInfo> sigInfos;
+    sigInfos.reserve(1 + extraSignalCount);
+    {
+        VkSemaphoreSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+        si.semaphore = m_renderTimeline;
+        si.value = nextVal;
+        si.stageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        sigInfos.push_back(si);
+    }
+    for (uint32_t i = 0; i < extraSignalCount; ++i) {
+        if (extraSignals[i].semaphore == VK_NULL_HANDLE) {
+            continue;
+        }
+        VkSemaphoreSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+        si.semaphore = extraSignals[i].semaphore;
+        si.value = extraSignals[i].value;
+        si.stageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        sigInfos.push_back(si);
+    }
+
+    VkCommandBufferSubmitInfo cbsi{};
+    cbsi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+    cbsi.commandBuffer = cmd;
+
+    VkSubmitInfo2 submitInfo{};
+    submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+    submitInfo.waitSemaphoreInfoCount = static_cast<uint32_t>(waitInfos.size());
+    submitInfo.pWaitSemaphoreInfos = waitInfos.data();
+    submitInfo.commandBufferInfoCount = 1;
+    submitInfo.pCommandBufferInfos = &cbsi;
+    submitInfo.signalSemaphoreInfoCount = static_cast<uint32_t>(sigInfos.size());
+    submitInfo.pSignalSemaphoreInfos = sigInfos.data();
+
+    VkResult vr;
+    {
+        std::lock_guard<std::mutex> lock(m_ctx->QueueMutex());
+        vr = fn.queueSubmit2(m_ctx->RenderComputeQueue(), 1, &submitInfo, VK_NULL_HANDLE);
+    }
+    if (vr != VK_SUCCESS) {
+        Error("VkFrameRenderer::RenderFrame queueSubmit2 failed (%d)\n", (int)vr);
+        return 0;
+    }
+    m_cmdValues[slot] = nextVal;
+    return nextVal;
+}
+
+uint64_t VkFrameRenderer::RenderPicture(
+    VkImage srcImage,
+    VkImageView srcView,
+    uint32_t inputColorAdjust,
+    uint64_t targetTimestampNs,
+    const VkSemaphoreWait* waits,
+    uint32_t waitCount,
+    const VkSemaphoreSignal* extraSignals,
+    uint32_t extraSignalCount
+) {
+    if (!m_initialized || srcView == VK_NULL_HANDLE) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> recordLock(m_recordMutex);
+    const uint32_t slot = m_cmdCursor;
+    m_cmdCursor = (m_cmdCursor + 1) % kCmdRingSize;
+    if (m_cmdValues[slot] > 0) {
+        WaitTimeline(m_cmdValues[slot]);
+    }
+
+    const auto& fn = m_ctx->Fn();
+    VkCommandBuffer cmd = m_cmdBufs[slot];
+    fn.resetCommandBuffer(cmd, 0);
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    fn.beginCommandBuffer(cmd, &bi);
+
+    if (srcImage != VK_NULL_HANDLE) {
+        TransitionImage(
+            cmd, srcImage, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL,
+            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
+        );
+    }
+    TransitionImage(
+        cmd, m_composedImg.image, m_composedImg.layout, VK_IMAGE_LAYOUT_GENERAL,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
+    );
+    m_composedImg.layout = VK_IMAGE_LAYOUT_GENERAL;
+
+    CompositeParamsUbo ubo{};
+    ubo.mode = 3;
+    ubo.blendMode = 0;
+    ubo.inputColorAdjust = inputColorAdjust;
+    ubo.outputIsHdr = m_enableHdr ? 1u : 0u;
+    ubo.encodingGamma = static_cast<float>(1.0 / Settings_Instance()->m_encodingGamma);
+
+    const uint32_t uboSlot = m_compositeUboCursor;
+    m_compositeUboCursor = (m_compositeUboCursor + 1) % kMaxCompositeSlots;
+    const VkDeviceSize offset = static_cast<VkDeviceSize>(uboSlot) * m_compositeUboStride;
+    std::memcpy(static_cast<uint8_t*>(m_compositeUbo.mapped) + offset, &ubo, sizeof(ubo));
+
+    VkDescriptorImageInfo srcInfo{ m_linearClampSampler, srcView, VK_IMAGE_LAYOUT_GENERAL };
+    VkDescriptorImageInfo sdrOut{ VK_NULL_HANDLE, m_enableHdr ? m_dummyRgba8.storageView : m_composedImg.storageView, VK_IMAGE_LAYOUT_GENERAL };
+    VkDescriptorImageInfo hdrOut{ VK_NULL_HANDLE, m_enableHdr ? m_composedImg.storageView : m_dummyRgba16f.storageView, VK_IMAGE_LAYOUT_GENERAL };
+    VkDescriptorBufferInfo bufInfo{ m_compositeUbo.buffer, offset, sizeof(CompositeParamsUbo) };
+    VkWriteDescriptorSet writes[5]{
+        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &srcInfo, nullptr, nullptr },
+        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &srcInfo, nullptr, nullptr },
+        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &sdrOut, nullptr, nullptr },
+        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &hdrOut, nullptr, nullptr },
+        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 4, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bufInfo, nullptr },
+    };
+    fn.cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_compositePipe.pipeline);
+    fn.cmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_compositePipe.layout, 0, 5, writes);
+    fn.cmdDispatch(cmd, divUp(m_renderWidth, 16), divUp(m_renderHeight, 16), 1);
+
+    RecordPostPasses(cmd, targetTimestampNs);
+    fn.endCommandBuffer(cmd);
+
+    std::vector<VkSemaphoreSubmitInfo> waitInfos;
+    for (uint32_t i = 0; i < waitCount; ++i) {
+        if (waits[i].semaphore != VK_NULL_HANDLE) {
+            waitInfos.push_back({ VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, waits[i].semaphore, waits[i].value, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0 });
+        }
+    }
+    const uint64_t nextVal = ++m_timelineValue;
+    std::vector<VkSemaphoreSubmitInfo> sigInfos;
+    sigInfos.push_back({ VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, m_renderTimeline, nextVal, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0 });
+    for (uint32_t i = 0; i < extraSignalCount; ++i) {
+        if (extraSignals[i].semaphore != VK_NULL_HANDLE) {
+            sigInfos.push_back({ VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, extraSignals[i].semaphore, extraSignals[i].value, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0 });
+        }
+    }
+    VkCommandBufferSubmitInfo cbsi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, cmd, 0 };
+    VkSubmitInfo2 submitInfo{};
+    submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+    submitInfo.waitSemaphoreInfoCount = static_cast<uint32_t>(waitInfos.size());
+    submitInfo.pWaitSemaphoreInfos = waitInfos.data();
+    submitInfo.commandBufferInfoCount = 1;
+    submitInfo.pCommandBufferInfos = &cbsi;
+    submitInfo.signalSemaphoreInfoCount = static_cast<uint32_t>(sigInfos.size());
+    submitInfo.pSignalSemaphoreInfos = sigInfos.data();
+    {
+        std::lock_guard<std::mutex> lock(m_ctx->QueueMutex());
+        if (fn.queueSubmit2(m_ctx->RenderComputeQueue(), 1, &submitInfo, VK_NULL_HANDLE) != VK_SUCCESS) {
+            return 0;
+        }
+    }
+    m_cmdValues[slot] = nextVal;
+    return nextVal;
+}
+
+void VkFrameRenderer::RecordPostPasses(VkCommandBuffer cmd, uint64_t targetTimestampNs) {
+    const auto& fn = m_ctx->Fn();
+    VkImageResource* current = &m_composedImg;
+
+    auto prepareForRead = [&](VkImageResource& img) {
+        TransitionImage(
+            cmd, img.image, img.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
+        );
+        img.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    };
+    auto prepareForWrite = [&](VkImageResource& img) {
+        TransitionImage(
+            cmd, img.image, img.layout, VK_IMAGE_LAYOUT_GENERAL,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+            VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT
+                | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
+        );
+        img.layout = VK_IMAGE_LAYOUT_GENERAL;
+    };
+
+    if (m_enableGrain) {
+        prepareForRead(*current);
+        prepareForWrite(m_grainMaskImg);
+        const float threshNorm = m_grainThreshold / 255.0f;
+        {
+            GrainMaskPush push{ threshNorm };
+            VkDescriptorImageInfo srcInfo{ m_nearestClampSampler, current->sampleView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+            VkDescriptorImageInfo dstInfo{ VK_NULL_HANDLE, m_grainMaskImg.storageView, VK_IMAGE_LAYOUT_GENERAL };
+            VkWriteDescriptorSet writes[2]{
+                { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &srcInfo, nullptr, nullptr },
+                { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &dstInfo, nullptr, nullptr },
+            };
+            fn.cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_grainMaskPipe.pipeline);
+            fn.cmdPushConstants(cmd, m_grainMaskPipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+            fn.cmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_grainMaskPipe.layout, 0, 2, writes);
+            fn.cmdDispatch(cmd, divUp(m_renderWidth / 2, 8), divUp(m_renderHeight / 2, 8), 1);
+        }
+
+        prepareForRead(m_grainMaskImg);
+        prepareForWrite(m_grainOutImg);
+        {
+            GrainFilterPush push{ threshNorm, m_enableHdr ? 1u : 0u };
+            VkDescriptorImageInfo srcInfo{ m_nearestClampSampler, current->sampleView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+            VkDescriptorImageInfo maskInfo{ m_nearestClampSampler, m_grainMaskImg.sampleView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+            VkDescriptorImageInfo sdrOut{ VK_NULL_HANDLE, m_enableHdr ? m_dummyRgba8.storageView : m_grainOutImg.storageView, VK_IMAGE_LAYOUT_GENERAL };
+            VkDescriptorImageInfo hdrOut{ VK_NULL_HANDLE, m_enableHdr ? m_grainOutImg.storageView : m_dummyRgba16f.storageView, VK_IMAGE_LAYOUT_GENERAL };
+            VkWriteDescriptorSet writes[4]{
+                { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &srcInfo, nullptr, nullptr },
+                { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &maskInfo, nullptr, nullptr },
+                { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &sdrOut, nullptr, nullptr },
+                { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &hdrOut, nullptr, nullptr },
+            };
+            fn.cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_grainFilterPipe.pipeline);
+            fn.cmdPushConstants(cmd, m_grainFilterPipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+            fn.cmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_grainFilterPipe.layout, 0, 4, writes);
+            fn.cmdDispatch(cmd, divUp(m_renderWidth, 16), divUp(m_renderHeight, 16), 1);
+        }
+        current = &m_grainOutImg;
+    }
+
+    // Gather live color-correction parameters once. When FFR is enabled and sharpening == 0,
+    // point color correction is fused directly into ffr.comp at encoded resolution (saving an
+    // entire 5120x2560 read+write pass and ~105 MB/frame of VRAM bandwidth).
+    bool fuseColorIntoFfr = false;
+    ColorCorrectionPush colorPush{};
+    if (m_enableColorCorrection) {
+        const auto* settings = Settings_Instance();
+        const auto live = GetColorCorrection();
+        colorPush.renderWidth = static_cast<float>(m_renderWidth);
+        colorPush.renderHeight = static_cast<float>(m_renderHeight);
+        if (live.enabled) {
+            colorPush.brightness = live.brightness;
+            colorPush.contrast = live.contrast + 1.0f;
+            colorPush.saturation = live.saturation + 1.0f;
+            colorPush.gamma = live.gamma;
+            colorPush.sharpening = live.sharpening;
+            colorPush.red = live.red;
+            colorPush.green = live.green;
+            colorPush.blue = live.blue;
+        } else {
+            colorPush.brightness = settings->m_brightness;
+            colorPush.contrast = settings->m_contrast + 1.0f;
+            colorPush.saturation = settings->m_saturation + 1.0f;
+            colorPush.gamma = settings->m_gamma;
+            colorPush.sharpening = settings->m_sharpening;
+            colorPush.red = settings->m_red;
+            colorPush.green = settings->m_green;
+            colorPush.blue = settings->m_blue;
+        }
+        colorPush.outputIsHdr = m_enableHdr ? 1u : 0u;
+        fuseColorIntoFfr = m_enableFfe && (colorPush.sharpening == 0.0f);
+    }
+
+    if (m_enableColorCorrection && !fuseColorIntoFfr) {
+        prepareForRead(*current);
+        prepareForWrite(m_colorOutImg);
+
+        VkDescriptorImageInfo srcInfo{ m_linearClampSampler, current->sampleView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+        VkDescriptorImageInfo sdrOut{ VK_NULL_HANDLE, m_enableHdr ? m_dummyRgba8.storageView : m_colorOutImg.storageView, VK_IMAGE_LAYOUT_GENERAL };
+        VkDescriptorImageInfo hdrOut{ VK_NULL_HANDLE, m_enableHdr ? m_colorOutImg.storageView : m_dummyRgba16f.storageView, VK_IMAGE_LAYOUT_GENERAL };
+        VkWriteDescriptorSet writes[3]{
+            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &srcInfo, nullptr, nullptr },
+            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &sdrOut, nullptr, nullptr },
+            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &hdrOut, nullptr, nullptr },
+        };
+        fn.cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_colorCorrectionPipe.pipeline);
+        fn.cmdPushConstants(cmd, m_colorCorrectionPipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(colorPush), &colorPush);
+        fn.cmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_colorCorrectionPipe.layout, 0, 3, writes);
+        fn.cmdDispatch(cmd, divUp(m_renderWidth, 16), divUp(m_renderHeight, 16), 1);
+        current = &m_colorOutImg;
+    }
+
+    if (m_enableFfe) {
+        prepareForRead(*current);
+        prepareForWrite(m_ffrOutImg);
+
+        const auto* settings = Settings_Instance();
+        const auto& foveation = settings->m_foveatedEncoding;
+        FoveationPush push{};
+        push.targetResolution[0] = m_renderWidth / 2;
+        push.targetResolution[1] = m_renderHeight;
+        push.optimizedResolution[0] = foveation.encodedViewResolution[0];
+        push.optimizedResolution[1] = foveation.encodedViewResolution[1];
+        push.eyeSizeRatio[0] = foveation.viewRatio[0];
+        push.eyeSizeRatio[1] = foveation.viewRatio[1];
+        push.centerSize[0] = foveation.centerSize[0];
+        push.centerSize[1] = foveation.centerSize[1];
+        push.centerShiftLeft[0] = foveation.centerShifts[0][0];
+        push.centerShiftLeft[1] = foveation.centerShifts[0][1];
+        push.centerShiftRight[0] = foveation.centerShifts[1][0];
+        push.centerShiftRight[1] = foveation.centerShifts[1][1];
+        push.edgeRatio[0] = foveation.edgeRatio[0];
+        push.edgeRatio[1] = foveation.edgeRatio[1];
+        push.outputIsHdr = m_enableHdr ? 1u : 0u;
+        if (fuseColorIntoFfr) {
+            push.applyColor = 1u;
+            push.brightness = colorPush.brightness;
+            push.contrast = colorPush.contrast;
+            push.saturation = colorPush.saturation;
+            push.gamma = colorPush.gamma;
+            push.red = colorPush.red;
+            push.green = colorPush.green;
+            push.blue = colorPush.blue;
+        }
+
+        const auto centers = GetEyeTrackedFoveationCenters(targetTimestampNs);
+        if (centers.valid) {
+            push.centerShiftLeft[0] = centers.centerShifts[0][0];
+            push.centerShiftLeft[1] = centers.centerShifts[0][1];
+            push.centerShiftRight[0] = centers.centerShifts[1][0];
+            push.centerShiftRight[1] = centers.centerShifts[1][1];
+        }
+        {
+            std::lock_guard<std::mutex> lock(m_renderedMutex);
+            m_renderedValid = true;
+            m_renderedTimestampNs = targetTimestampNs;
+            m_renderedShifts[0][0] = push.centerShiftLeft[0];
+            m_renderedShifts[0][1] = push.centerShiftLeft[1];
+            m_renderedShifts[1][0] = push.centerShiftRight[0];
+            m_renderedShifts[1][1] = push.centerShiftRight[1];
+        }
+        ReportEncoderFoveationCenters(
+            targetTimestampNs,
+            push.centerShiftLeft[0],
+            push.centerShiftLeft[1],
+            push.centerShiftRight[0],
+            push.centerShiftRight[1]
+        );
+
+        VkDescriptorImageInfo srcInfo{ m_linearClampSampler, current->sampleView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+        VkDescriptorImageInfo sdrOut{ VK_NULL_HANDLE, m_enableHdr ? m_dummyRgba8.storageView : m_ffrOutImg.storageView, VK_IMAGE_LAYOUT_GENERAL };
+        VkDescriptorImageInfo hdrOut{ VK_NULL_HANDLE, m_enableHdr ? m_ffrOutImg.storageView : m_dummyRgba16f.storageView, VK_IMAGE_LAYOUT_GENERAL };
+        VkWriteDescriptorSet writes[3]{
+            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &srcInfo, nullptr, nullptr },
+            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &sdrOut, nullptr, nullptr },
+            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &hdrOut, nullptr, nullptr },
+        };
+        fn.cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_ffrPipe.pipeline);
+        fn.cmdPushConstants(cmd, m_ffrPipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+        fn.cmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_ffrPipe.layout, 0, 3, writes);
+        fn.cmdDispatch(cmd, divUp(m_encodedWidth, 16), divUp(m_encodedHeight, 16), 1);
+        current = &m_ffrOutImg;
+    }
+
+    // Leave final output image in SHADER_READ_ONLY_OPTIMAL for rgb_to_yuv.comp and PyroWave.
+    TransitionImage(
+        cmd, current->image, current->layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT
+    );
+    current->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+}
+
+bool VkFrameRenderer::ConvertToYuv(
+    const VkYuvImageResource& dstYuv,
+    int srcOffsetX,
+    const VkInsetDisc& insetDisc,
+    uint64_t waitRenderValue,
+    VkSemaphore signalSem,
+    uint64_t signalValue,
+    VkSemaphore waitBinarySem
+) {
+    if (!m_initialized || dstYuv.image == VK_NULL_HANDLE) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> recordLock(m_recordMutex);
+    const uint32_t slot = m_cmdCursor;
+    m_cmdCursor = (m_cmdCursor + 1) % kCmdRingSize;
+    if (m_cmdValues[slot] > 0) {
+        WaitTimeline(m_cmdValues[slot]);
+    }
+
+    const auto& fn = m_ctx->Fn();
+    VkCommandBuffer cmd = m_cmdBufs[slot];
+    fn.resetCommandBuffer(cmd, 0);
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    fn.beginCommandBuffer(cmd, &bi);
+
+    // Transition multi-planar YUV target into GENERAL for direct plane writes.
+    TransitionImage(
+        cmd,
+        dstYuv.image,
+        VK_IMAGE_LAYOUT_UNDEFINED,
+        VK_IMAGE_LAYOUT_GENERAL,
+        VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+        0,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        VK_IMAGE_ASPECT_COLOR_BIT
+    );
+
+    VkDescriptorImageInfo srcInfo{ m_nearestClampSampler, m_outputUnormSampleView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    VkDescriptorImageInfo chromaReadInfo{ m_nearestClampSampler, dstYuv.uvSampleView, VK_IMAGE_LAYOUT_GENERAL };
+    VkDescriptorImageInfo y8Info{ VK_NULL_HANDLE, dstYuv.tenBit ? m_dummyR8.storageView : dstYuv.yStorageView, VK_IMAGE_LAYOUT_GENERAL };
+    VkDescriptorImageInfo uv8Info{ VK_NULL_HANDLE, dstYuv.tenBit ? m_dummyRg8.storageView : dstYuv.uvStorageView, VK_IMAGE_LAYOUT_GENERAL };
+    VkDescriptorImageInfo y16Info{ VK_NULL_HANDLE, dstYuv.tenBit ? dstYuv.yStorageView : m_dummyR16.storageView, VK_IMAGE_LAYOUT_GENERAL };
+    VkDescriptorImageInfo uv16Info{ VK_NULL_HANDLE, dstYuv.tenBit ? dstYuv.uvStorageView : m_dummyRg16.storageView, VK_IMAGE_LAYOUT_GENERAL };
+
+    VkWriteDescriptorSet writes[6]{
+        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &srcInfo, nullptr, nullptr },
+        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &chromaReadInfo, nullptr, nullptr },
+        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &y8Info, nullptr, nullptr },
+        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &uv8Info, nullptr, nullptr },
+        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &y16Info, nullptr, nullptr },
+        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &uv16Info, nullptr, nullptr },
+    };
+
+    fn.cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_rgbToYuvPipe.pipeline);
+    fn.cmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_rgbToYuvPipe.layout, 0, 6, writes);
+
+    RgbToYuvPush push{};
+    push.pass = 0; // PASS_CHROMA -> writes directly to PLANE_1
+    push.tenBit = dstYuv.tenBit ? 1u : 0u;
+    push.hdr = m_enableHdr ? 1u : 0u;
+    push.srcOffsetX = srcOffsetX;
+    push.dstWidth = static_cast<int32_t>(dstYuv.width);
+    push.dstHeight = static_cast<int32_t>(dstYuv.height);
+    push.insetDisc[0] = insetDisc.centerX;
+    push.insetDisc[1] = insetDisc.centerY;
+    push.insetDisc[2] = insetDisc.radiusSq;
+    push.insetDisc[3] = 0.0f;
+
+    fn.cmdPushConstants(cmd, m_rgbToYuvPipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+    fn.cmdDispatch(cmd, divUp(dstYuv.width / 2, 16), divUp(dstYuv.height / 2, 16), 1);
+
+    // Barrier PLANE_1 write -> PLANE_1 sampled read for luma bisection.
+    TransitionImage(
+        cmd,
+        dstYuv.image,
+        VK_IMAGE_LAYOUT_GENERAL,
+        VK_IMAGE_LAYOUT_GENERAL,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        VK_IMAGE_ASPECT_COLOR_BIT
+    );
+
+    push.pass = 1; // PASS_LUMA -> writes directly to PLANE_0
+    fn.cmdPushConstants(cmd, m_rgbToYuvPipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+    fn.cmdDispatch(cmd, divUp(dstYuv.width, 16), divUp(dstYuv.height, 16), 1);
+
+    // Flush compute writes so AMF / VCN sees the finished multi-planar image in GENERAL layout.
+    TransitionImage(
+        cmd,
+        dstYuv.image,
+        VK_IMAGE_LAYOUT_GENERAL,
+        VK_IMAGE_LAYOUT_GENERAL,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+        VK_ACCESS_2_MEMORY_READ_BIT,
+        VK_IMAGE_ASPECT_COLOR_BIT
+    );
+
+    fn.endCommandBuffer(cmd);
+
+    VkSemaphoreSubmitInfo waitInfos[2]{};
+    uint32_t waitCount = 0;
+    if (waitRenderValue > 0) {
+        waitInfos[waitCount].sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+        waitInfos[waitCount].semaphore = m_renderTimeline;
+        waitInfos[waitCount].value = waitRenderValue;
+        waitInfos[waitCount].stageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        ++waitCount;
+    }
+    if (waitBinarySem != VK_NULL_HANDLE) {
+        waitInfos[waitCount].sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+        waitInfos[waitCount].semaphore = waitBinarySem;
+        waitInfos[waitCount].value = 0;
+        waitInfos[waitCount].stageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        ++waitCount;
+    }
+
+    const uint64_t nextVal = ++m_timelineValue;
+    VkSemaphoreSubmitInfo sigInfos[2]{};
+    sigInfos[0].sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+    sigInfos[0].semaphore = m_renderTimeline;
+    sigInfos[0].value = nextVal;
+    sigInfos[0].stageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    uint32_t sigCount = 1;
+    if (signalSem != VK_NULL_HANDLE) {
+        sigInfos[1].sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+        sigInfos[1].semaphore = signalSem;
+        sigInfos[1].value = signalValue;
+        sigInfos[1].stageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        sigCount = 2;
+    }
+
+    VkCommandBufferSubmitInfo cbsi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, cmd, 0 };
+    VkSubmitInfo2 si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+    si.waitSemaphoreInfoCount = waitCount;
+    si.pWaitSemaphoreInfos = waitCount ? waitInfos : nullptr;
+    si.commandBufferInfoCount = 1;
+    si.pCommandBufferInfos = &cbsi;
+    si.signalSemaphoreInfoCount = sigCount;
+    si.pSignalSemaphoreInfos = sigInfos;
+
+    VkResult vr;
+    {
+        std::lock_guard<std::mutex> lock(m_ctx->QueueMutex());
+        vr = fn.queueSubmit2(m_ctx->RenderComputeQueue(), 1, &si, VK_NULL_HANDLE);
+    }
+    if (vr != VK_SUCCESS) {
+        Error("VkFrameRenderer::ConvertToYuv queueSubmit2 failed (%d)\n", (int)vr);
+        return false;
+    }
+    m_cmdValues[slot] = nextVal;
+    return true;
+}
+
+void VkFrameRenderer::GetEncodingResolution(uint32_t* width, uint32_t* height) const {
+    *width = m_encodedWidth;
+    *height = m_encodedHeight;
+}
+
+bool VkFrameRenderer::GetFoveationCenterShifts(uint64_t targetTimestampNs, float shifts[2][2]) const {
+    std::lock_guard<std::mutex> lock(m_renderedMutex);
+    if (!m_enableFfe || !m_renderedValid || m_renderedTimestampNs != targetTimestampNs) {
+        return false;
+    }
+    for (int eye = 0; eye < 2; ++eye) {
+        shifts[eye][0] = m_renderedShifts[eye][0];
+        shifts[eye][1] = m_renderedShifts[eye][1];
+    }
+    return true;
+}
+
+#ifdef _WIN32
+uint32_t VkFrameRenderer::InputColorAdjust(DXGI_FORMAT format, bool enableHdr) {
+    // Match FrameRender::GetInputView() / VkContext::DxgiToVkFormats(): TYPELESS 8-bit color
+    // targets are sampled through an sRGB view, so hardware already decodes sRGB -> linear.
+    const bool isSrgb = (format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+        || format == DXGI_FORMAT_R8G8B8A8_TYPELESS
+        || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+        || format == DXGI_FORMAT_B8G8R8A8_TYPELESS
+        || format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB
+        || format == DXGI_FORMAT_B8G8R8X8_TYPELESS);
+    uint32_t adjust = 0;
+    const auto* settings = Settings_Instance();
+    if (enableHdr) {
+        if (isSrgb) {
+            adjust = 1;
+        }
+        if (settings->m_forceHdrSrgbCorrection) {
+            adjust = 1;
+        }
+        if (settings->m_clampHdrExtendedRange) {
+            adjust |= 0x10;
+        }
+    } else {
+        if (!isSrgb) {
+            adjust = 2;
+            if (settings->m_forceHdrSrgbCorrection) {
+                adjust = 0;
+            }
+        }
+        if (settings->m_clampHdrExtendedRange) {
+            adjust |= 0x10;
+        }
+    }
+    return adjust;
+}
+#endif
+
+} // namespace balvr::vk
+

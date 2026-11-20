@@ -912,6 +912,34 @@ VideoEncoderAMF::VideoEncoderAMF(std::shared_ptr<CD3DRender> d3dRender, int widt
     }
 }
 
+VideoEncoderAMF::VideoEncoderAMF(
+    std::shared_ptr<balvr::vk::VkContext> vkCtx, int width, int height
+)
+    : m_vkCtx(std::move(vkCtx))
+    , m_codec(Settings_Instance()->m_codec)
+    , m_refreshRate(Settings_Instance()->m_refreshRate)
+    , m_renderWidth(width)
+    , m_renderHeight(height)
+    , m_bitrateInMBits(30)
+    , m_maxBitrate(0)
+    , m_surfaceFormat(
+          Settings_Instance()->m_use10bitEncoder ? amf::AMF_SURFACE_P010 : amf::AMF_SURFACE_NV12
+      )
+    , m_use10bit(Settings_Instance()->m_use10bitEncoder)
+    , m_hasQueryTimeout(false)
+    , m_hasPreAnalysis(false)
+    , m_hasCenterRoi(false)
+    , m_sliceOutput(false)
+    , m_slicesPerFrame(1)
+    , m_packetSlices(1)
+    , m_slicesSeen(0)
+    , m_buffersThisFrame(0)
+    , m_sawBufferType(false)
+    , m_frameComplete(true)
+    , m_frameIsIdr(false)
+    , m_activeTimestamp(0)
+    , m_loggedSlices(false) { }
+
 VideoEncoderAMF::~VideoEncoderAMF() {
     if (m_factoryInitialized) {
         Shutdown();
@@ -1237,7 +1265,7 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
             amfEncoder->SetProperty(
                 AMF_VIDEO_ENCODER_OUTPUT_COLOR_PRIMARIES, AMF_COLOR_PRIMARIES_BT709
             );
-            if (m_rgbToNv12) {
+            if (m_rgbToNv12 || m_vkCtx) {
                 // Already full-range BT.709: AMF must not convert it again.
                 amfEncoder->SetProperty(
                     AMF_VIDEO_ENCODER_INPUT_COLOR_PROFILE,
@@ -1399,7 +1427,7 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
             amfEncoder->SetProperty(
                 AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PRIMARIES, AMF_COLOR_PRIMARIES_BT709
             );
-            if (m_rgbToNv12) {
+            if (m_rgbToNv12 || m_vkCtx) {
                 // Already full-range BT.709 (NV12 or P010): AMF must not convert it again.
                 amfEncoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_INPUT_FULL_RANGE_COLOR, true);
                 amfEncoder->SetProperty(
@@ -1614,7 +1642,9 @@ VideoEncoderAMF::MakePreprocessor(amf::AMF_SURFACE_FORMAT inputFormat, int width
         g_AMFFactory.GetFactory()->CreateComponent(m_amfContext, AMFPreProcessing, &amfPreprocessor)
     );
 
-    AMF_THROW_IF(amfPreprocessor->SetProperty(AMF_PP_ENGINE_TYPE, amf::AMF_MEMORY_DX11));
+    AMF_THROW_IF(amfPreprocessor->SetProperty(
+        AMF_PP_ENGINE_TYPE, m_vkCtx ? amf::AMF_MEMORY_VULKAN : amf::AMF_MEMORY_DX11
+    ));
     AMF_THROW_IF(amfPreprocessor->SetProperty(
         AMF_PP_ADAPTIVE_FILTER_STRENGTH, Settings_Instance()->m_amfPreProcSigma
     ));
@@ -1636,56 +1666,103 @@ VideoEncoderAMF::MakePreprocessor(amf::AMF_SURFACE_FORMAT inputFormat, int width
 }
 
 void VideoEncoderAMF::Initialize() {
-    Debug("Initializing VideoEncoderAMF.\n");
+    Debug("Initializing VideoEncoderAMF (%s).\n", m_vkCtx ? "Vulkan" : "DX11");
     AMF_THROW_IF(g_AMFFactory.Init());
     m_factoryInitialized = true;
 
     AMF_THROW_IF(g_AMFFactory.GetFactory()->CreateContext(&m_amfContext));
-    AMF_THROW_IF(m_amfContext->InitDX11(m_d3dRender->GetDevice()));
-
     amf::AMF_SURFACE_FORMAT inFormat = m_surfaceFormat;
-    if (Settings_Instance()->m_enableHdr) {
-        // Bypass preprocessor and converters for HDR, since it will already be YUV
-        ;
-    } else if (m_codec != BALVR_CODEC_AV1) {
-        // AMF's RGB-to-YCbCr conversions truncate in 8-bit and apply an HDR/studio-range lift on
-        // R10G10B10A2 in 10-bit HEVC (scripts/color-probe). Convert here with rounding instead,
-        // and hand AMF full-range BT.709 NV12/P010 that its input profile leaves untouched.
-        std::vector<uint8_t> quadShader(
-            QUAD_SHADER_CSO_PTR, QUAD_SHADER_CSO_PTR + QUAD_SHADER_CSO_LEN
-        );
-        std::vector<uint8_t> nv12Shader(
-            RGB_TO_NV12_CSO_PTR, RGB_TO_NV12_CSO_PTR + RGB_TO_NV12_CSO_LEN
-        );
-        try {
-            m_rgbToNv12 = std::make_unique<RgbToNv12>(
-                m_d3dRender->GetDevice(),
-                quadShader,
-                nv12Shader,
-                m_renderWidth,
-                m_renderHeight,
-                m_use10bit
-            );
-        } catch (const std::runtime_error& e) {
-            throw MakeException("%s", e.what());
+
+    if (m_vkCtx) {
+        amf::AMFContext1Ptr ctx1(m_amfContext);
+        if (!ctx1) {
+            throw MakeException("VideoEncoderAMF: AMFContext1 unavailable for Vulkan");
         }
+        // Keep AMF's internal compute work off our render/PyroWave queues when the GPU exposes 3+.
+        ctx1->SetProperty(
+            AMF_CONTEXT_VULKAN_COMPUTE_QUEUE,
+            static_cast<amf_int64>(m_vkCtx->AmfComputeQueueIndex())
+        );
+        m_amfVkDevice = {};
+        m_amfVkDevice.cbSizeof = sizeof(m_amfVkDevice);
+        m_amfVkDevice.hInstance = m_vkCtx->Instance();
+        m_amfVkDevice.hPhysicalDevice = m_vkCtx->PhysicalDevice();
+        m_amfVkDevice.hDevice = m_vkCtx->Device();
+        AMF_THROW_IF(ctx1->InitVulkan(&m_amfVkDevice));
+
         m_surfaceFormat = m_use10bit ? amf::AMF_SURFACE_P010 : amf::AMF_SURFACE_NV12;
         inFormat = m_surfaceFormat;
-        if (!m_use10bit && Settings_Instance()->m_useAmfPreproc) {
+        for (uint32_t i = 0; i < kVkYuvRingSize; ++i) {
+            AMF_THROW_IF(m_amfContext->AllocSurface(
+                amf::AMF_MEMORY_VULKAN, m_surfaceFormat, m_renderWidth, m_renderHeight,
+                &m_vkAmfSurfaceObj[i]
+            ));
+            amf::AMFPlane* plane0 = m_vkAmfSurfaceObj[i]->GetPlaneAt(0);
+            auto* view0 = plane0 ? static_cast<amf::AMFVulkanView*>(plane0->GetNative()) : nullptr;
+            if (!view0 || !view0->pSurface || view0->pSurface->hImage == VK_NULL_HANDLE) {
+                throw MakeException("VideoEncoderAMF: AllocSurface(VULKAN) returned null VkImage");
+            }
+            m_vkYuvRing[i] = m_vkCtx->WrapExternalMultiplanarYuvImage(
+                view0->pSurface->hImage,
+                static_cast<uint32_t>(m_renderWidth),
+                static_cast<uint32_t>(m_renderHeight),
+                m_use10bit
+            );
+            m_vkYuvSem[i][0] = m_vkCtx->CreateBinarySemaphore();
+            m_vkYuvSem[i][1] = m_vkCtx->CreateBinarySemaphore();
+            m_vkYuvSemIdx[i] = 0;
+        }
+        m_vkYuvCursor = 0;
+
+        if (!Settings_Instance()->m_enableHdr && !m_use10bit && Settings_Instance()->m_useAmfPreproc) {
             m_amfComponents.emplace_back(MakePreprocessor(inFormat, m_renderWidth, m_renderHeight));
         }
-    } else if (m_use10bit) {
-        inFormat = amf::AMF_SURFACE_R10G10B10A2;
-        m_amfComponents.emplace_back(
-            MakeConverter(m_surfaceFormat, m_renderWidth, m_renderHeight, inFormat)
-        );
-    } else if (Settings_Instance()->m_useAmfPreproc) {
-        // AV1 is tagged with AMF's JPEG (BT.601) profile, so it keeps AMF's own conversion.
-        inFormat = amf::AMF_SURFACE_NV12;
-        m_amfComponents.emplace_back(
-            MakeConverter(m_surfaceFormat, m_renderWidth, m_renderHeight, inFormat)
-        );
-        m_amfComponents.emplace_back(MakePreprocessor(inFormat, m_renderWidth, m_renderHeight));
+    } else {
+        AMF_THROW_IF(m_amfContext->InitDX11(m_d3dRender->GetDevice()));
+
+        if (Settings_Instance()->m_enableHdr) {
+            // Bypass preprocessor and converters for HDR, since it will already be YUV
+            ;
+        } else if (m_codec != BALVR_CODEC_AV1) {
+            // AMF's RGB-to-YCbCr conversions truncate in 8-bit and apply an HDR/studio-range lift on
+            // R10G10B10A2 in 10-bit HEVC (scripts/color-probe). Convert here with rounding instead,
+            // and hand AMF full-range BT.709 NV12/P010 that its input profile leaves untouched.
+            std::vector<uint8_t> quadShader(
+                QUAD_SHADER_CSO_PTR, QUAD_SHADER_CSO_PTR + QUAD_SHADER_CSO_LEN
+            );
+            std::vector<uint8_t> nv12Shader(
+                RGB_TO_NV12_CSO_PTR, RGB_TO_NV12_CSO_PTR + RGB_TO_NV12_CSO_LEN
+            );
+            try {
+                m_rgbToNv12 = std::make_unique<RgbToNv12>(
+                    m_d3dRender->GetDevice(),
+                    quadShader,
+                    nv12Shader,
+                    m_renderWidth,
+                    m_renderHeight,
+                    m_use10bit
+                );
+            } catch (const std::runtime_error& e) {
+                throw MakeException("%s", e.what());
+            }
+            m_surfaceFormat = m_use10bit ? amf::AMF_SURFACE_P010 : amf::AMF_SURFACE_NV12;
+            inFormat = m_surfaceFormat;
+            if (!m_use10bit && Settings_Instance()->m_useAmfPreproc) {
+                m_amfComponents.emplace_back(MakePreprocessor(inFormat, m_renderWidth, m_renderHeight));
+            }
+        } else if (m_use10bit) {
+            inFormat = amf::AMF_SURFACE_R10G10B10A2;
+            m_amfComponents.emplace_back(
+                MakeConverter(m_surfaceFormat, m_renderWidth, m_renderHeight, inFormat)
+            );
+        } else if (Settings_Instance()->m_useAmfPreproc) {
+            // AV1 is tagged with AMF's JPEG (BT.601) profile, so it keeps AMF's own conversion.
+            inFormat = amf::AMF_SURFACE_NV12;
+            m_amfComponents.emplace_back(
+                MakeConverter(m_surfaceFormat, m_renderWidth, m_renderHeight, inFormat)
+            );
+            m_amfComponents.emplace_back(MakePreprocessor(inFormat, m_renderWidth, m_renderHeight));
+        }
     }
     amf::AMFComponentPtr encoder;
     try {
@@ -1711,7 +1788,11 @@ void VideoEncoderAMF::Initialize() {
     for (int i = 0; i < (int)m_amfComponents.size() - 1; i++) {
         auto* pipe = new AMFSolidPipe(m_amfComponents[i], m_amfComponents[i + 1]);
         if (i + 1 == (int)m_amfComponents.size() - 1) {
-            pipe->SetBeforeSubmit([this](amf::AMFData* data) { AttachCenterRoi(data); });
+            pipe->SetBeforeSubmit([this](amf::AMFData* data) {
+                if (!m_frameIsIdr) {
+                    AttachCenterRoi(data);
+                }
+            });
         }
         m_pipeline->Connect(pipe);
     }
@@ -1727,6 +1808,9 @@ void VideoEncoderAMF::Shutdown() {
     Debug("Shutting down VideoEncoderAMF.\n");
 
     m_roiSurface = nullptr;
+    m_roiLastValues.clear();
+    m_roiLastCols = 0;
+    m_roiLastRows = 0;
     m_hasCenterRoi = false;
 
     delete m_pipeline;
@@ -1737,6 +1821,19 @@ void VideoEncoderAMF::Shutdown() {
     }
     m_amfComponents.clear();
 
+    if (m_vkCtx) {
+        m_vkCtx->Fn().deviceWaitIdle(m_vkCtx->Device());
+        for (uint32_t i = 0; i < kVkYuvRingSize; ++i) {
+            m_vkCtx->DestroyYuvImageViews(m_vkYuvRing[i]);
+            m_vkAmfSurfaceObj[i] = nullptr;
+            for (int k = 0; k < 2; ++k) {
+                if (m_vkYuvSem[i][k] != VK_NULL_HANDLE) {
+                    m_vkCtx->Fn().destroySemaphore(m_vkCtx->Device(), m_vkYuvSem[i][k], nullptr);
+                    m_vkYuvSem[i][k] = VK_NULL_HANDLE;
+                }
+            }
+        }
+    }
     if (m_amfContext) {
         m_amfContext->Terminate();
         m_amfContext = nullptr;
@@ -1750,6 +1847,9 @@ void VideoEncoderAMF::Shutdown() {
 
 void VideoEncoderAMF::PrepareCenterRoi(amf::AMFComponentPtr encoder) {
     m_roiSurface = nullptr;
+    m_roiLastValues.clear();
+    m_roiLastCols = 0;
+    m_roiLastRows = 0;
     m_hasCenterRoi = false;
     const bool foveated = Settings_Instance()->m_enableFoveatedEncoding;
     if (!Settings_Instance()->m_amf.centerBitratePriority
@@ -1811,9 +1911,45 @@ bool VideoEncoderAMF::WriteCenterRoi(
     const int block = m_codec == BALVR_CODEC_HEVC ? 64 : 16;
     const int cols = (m_renderWidth + block - 1) / block;
     const int rows = (m_renderHeight + block - 1) / block;
-    // Allocate a fresh host surface on every map update: once a frame submits `m_roiSurface` to
-    // AMF, AMF converts that surface in place to GPU memory (`GetNative()` becomes the D3D11
-    // texture rather than a host byte pointer) and may still be reading the previous surface.
+
+    const bool foveated = Settings_Instance()->m_enableFoveatedEncoding;
+    const auto& fov = Settings_Instance()->m_foveatedEncoding;
+    const float edgeRatio[2]
+        = { foveated ? fov.edgeRatio[0] : 1.0f, foveated ? fov.edgeRatio[1] : 1.0f };
+    m_roiScratch.resize(static_cast<size_t>(cols) * static_cast<size_t>(rows));
+    FillCenterRoiMap(
+        m_renderWidth,
+        m_renderHeight,
+        block,
+        fov.centerSize,
+        edgeRatio,
+        viewRatio,
+        views,
+        tiles,
+        m_roiScratch.data(),
+        cols
+    );
+    if (m_fovealInsetDisc.radiusSq > 0.0f && Picture() != EncodedPicture::Flat) {
+        HollowCenterRoiInset(
+            m_renderWidth,
+            m_renderHeight,
+            block,
+            m_fovealInsetDisc.centerX,
+            m_fovealInsetDisc.centerY,
+            std::sqrt(m_fovealInsetDisc.radiusSq),
+            m_roiScratch.data(),
+            cols
+        );
+    }
+    // Skip surface allocation and host->GPU re-upload when the coarse block map did not change.
+    if (m_roiSurface && m_roiLastCols == cols && m_roiLastRows == rows
+        && m_roiLastValues == m_roiScratch) {
+        return true;
+    }
+
+    // Allocate a fresh host surface on every actual map change: once a frame submits m_roiSurface
+    // to AMF, AMF converts that surface in place to GPU memory (GetNative() becomes the D3D11 or
+    // Vulkan resource rather than a host byte pointer) and may still be reading the previous one.
     amf::AMFSurfacePtr roiSurface;
     AMF_RESULT allocRes = m_amfContext->AllocSurface(
         amf::AMF_MEMORY_HOST, amf::AMF_SURFACE_GRAY32, cols, rows, &roiSurface
@@ -1825,38 +1961,21 @@ bool VideoEncoderAMF::WriteCenterRoi(
     amf::AMFPlane* plane = roiSurface->GetPlaneAt(0);
     auto* bytes = plane ? static_cast<unsigned char*>(plane->GetNative()) : nullptr;
     const int pitch = plane ? plane->GetHPitch() : 0;
-    if (!bytes || pitch < cols * (int)sizeof(uint32_t)) {
+    const size_t rowBytes = static_cast<size_t>(cols) * sizeof(uint32_t);
+    if (!bytes || pitch < static_cast<int>(rowBytes)) {
         Warn("AMF center bitrate map surface is not writable.\n");
         return false;
     }
-    const bool foveated = Settings_Instance()->m_enableFoveatedEncoding;
-    const auto& fov = Settings_Instance()->m_foveatedEncoding;
-    const float edgeRatio[2]
-        = { foveated ? fov.edgeRatio[0] : 1.0f, foveated ? fov.edgeRatio[1] : 1.0f };
-    FillCenterRoiMap(
-        m_renderWidth,
-        m_renderHeight,
-        block,
-        fov.centerSize,
-        edgeRatio,
-        viewRatio,
-        views,
-        tiles,
-        reinterpret_cast<uint32_t*>(bytes),
-        pitch / (int)sizeof(uint32_t)
-    );
-    if (m_fovealInsetDisc.radiusSq > 0.0f && Picture() != EncodedPicture::Flat) {
-        HollowCenterRoiInset(
-            m_renderWidth,
-            m_renderHeight,
-            block,
-            m_fovealInsetDisc.centerX,
-            m_fovealInsetDisc.centerY,
-            std::sqrt(m_fovealInsetDisc.radiusSq),
-            reinterpret_cast<uint32_t*>(bytes),
-            pitch / (int)sizeof(uint32_t)
+    for (int r = 0; r < rows; ++r) {
+        std::memcpy(
+            bytes + static_cast<size_t>(r) * static_cast<size_t>(pitch),
+            m_roiScratch.data() + static_cast<size_t>(r) * static_cast<size_t>(cols),
+            rowBytes
         );
     }
+    m_roiLastValues = m_roiScratch;
+    m_roiLastCols = cols;
+    m_roiLastRows = rows;
     m_roiSurface = roiSurface;
     return true;
 }
@@ -1944,15 +2063,7 @@ void VideoEncoderAMF::Transmit(
     Finish();
 }
 
-void VideoEncoderAMF::Submit(
-    ID3D11Texture2D* pTexture, uint64_t presentationTime, uint64_t targetTimestampNs, bool insertIDR
-) {
-    m_submitted = false;
-    m_receivedCurrentFrame = false;
-    ++m_outputReport.submissions;
-    amf::AMFSurfacePtr surface;
-    // Surface is cached by AMF.
-
+void VideoEncoderAMF::ApplyDynamicBitrate() {
     auto params = GetDynamicEncoderParams();
     if (params.updated && std::isfinite(params.framerate) && params.framerate > 0) {
         const auto scaledBitrate = [&](amf_int64 bitrate) {
@@ -1990,11 +2101,26 @@ void VideoEncoderAMF::Submit(
             RequestIDR();
         }
     }
+}
+
+void VideoEncoderAMF::Submit(
+    ID3D11Texture2D* pTexture, uint64_t presentationTime, uint64_t targetTimestampNs, bool insertIDR
+) {
+    (void)presentationTime;
+    m_submitted = false;
+    m_receivedCurrentFrame = false;
+    ++m_outputReport.submissions;
+    amf::AMFSurfacePtr surface;
+    // Surface is cached by AMF.
+
+    ApplyDynamicBitrate();
 
     AMF_THROW_IF(m_amfContext->AllocSurface(
         amf::AMF_MEMORY_DX11, m_surfaceFormat, m_renderWidth, m_renderHeight, &surface
     ));
-    if (m_amfComponents.size() == 1) {
+    // Omit ROI on IDR frames: AMF HEVC ROI disables CTU-level VBV clamping and inflates
+    // recovery IDRs 4x (~600 KB vs ~140 KB), which can immediately re-saturate the decoder.
+    if (!insertIDR && m_amfComponents.size() == 1) {
         AttachCenterRoi(surface);
     }
     ID3D11Texture2D* textureDX11 = (ID3D11Texture2D*)surface->GetPlaneAt(0)->GetNative(
@@ -2029,6 +2155,117 @@ void VideoEncoderAMF::Submit(
     if (submitRes != AMF_OK && submitRes != AMF_INPUT_FULL) {
         ++m_outputReport.inputErrors;
         Warn("AMF SubmitInput failed (%d).\n", (int)submitRes);
+        RequestIDR();
+        ReportOutputTiming();
+        return;
+    }
+    m_submitted = true;
+}
+
+void VideoEncoderAMF::SubmitVulkan(
+    balvr::vk::VkFrameRenderer& renderer,
+    int srcOffsetX,
+    uint64_t waitRenderValue,
+    uint64_t presentationTime,
+    uint64_t targetTimestampNs,
+    bool insertIDR
+) {
+    (void)presentationTime;
+    m_submitted = false;
+    m_receivedCurrentFrame = false;
+    ++m_outputReport.submissions;
+    if (!m_vkCtx || !m_amfContext) {
+        return;
+    }
+
+    ApplyDynamicBitrate();
+
+    const uint32_t slot = m_vkYuvCursor++ % kVkYuvRingSize;
+    const auto& yuv = m_vkYuvRing[slot];
+    amf::AMFSurfacePtr surface = m_vkAmfSurfaceObj[slot];
+    if (!surface) {
+        return;
+    }
+    amf::AMFPlane* plane0 = surface->GetPlaneAt(0);
+    auto* view0 = plane0 ? static_cast<amf::AMFVulkanView*>(plane0->GetNative()) : nullptr;
+    amf::AMFVulkanSurface* ps = view0 ? view0->pSurface : nullptr;
+    if (!ps) {
+        return;
+    }
+
+    // Prefer AMF's own AllocSurface semaphore (AMF waits on it directly in VCN and resets
+    // bSubmitted=false upon completion). Fall back to our ping-pong pair only if missing or left
+    // signaled by a driver.
+    VkSemaphore waitAmfDoneSem = VK_NULL_HANDLE;
+    VkSemaphore readySem = VK_NULL_HANDLE;
+    if (ps->Sync.hSemaphore != VK_NULL_HANDLE && !ps->Sync.bSubmitted) {
+        readySem = ps->Sync.hSemaphore;
+    } else {
+        static bool loggedFallback = false;
+        if (!loggedFallback) {
+            loggedFallback = true;
+            Warn(
+                "AMF Vulkan eye %d: ring slot %u semaphore fallback (hSem=%p bSubmitted=%d)\n",
+                EyeIndex(),
+                slot,
+                (void*)ps->Sync.hSemaphore,
+                ps->Sync.bSubmitted ? 1 : 0
+            );
+        }
+        if (ps->Sync.bSubmitted && ps->Sync.hSemaphore != VK_NULL_HANDLE) {
+            waitAmfDoneSem = ps->Sync.hSemaphore;
+            m_vkYuvSemIdx[slot] ^= 1u;
+        }
+        readySem = m_vkYuvSem[slot][m_vkYuvSemIdx[slot]];
+        ps->Sync.hSemaphore = readySem;
+    }
+
+    const balvr::vk::VkInsetDisc insetDisc{
+        m_fovealInsetDisc.centerX,
+        m_fovealInsetDisc.centerY,
+        m_fovealInsetDisc.radiusSq,
+    };
+    if (!renderer.ConvertToYuv(
+            yuv, srcOffsetX, insetDisc, waitRenderValue, readySem, 0, waitAmfDoneSem
+        )) {
+        ++m_outputReport.inputErrors;
+        Warn("AMF Vulkan: ConvertToYuv failed.\n");
+        RequestIDR();
+        return;
+    }
+
+    ps->eCurrentLayout = VK_IMAGE_LAYOUT_GENERAL;
+    ps->Sync.bSubmitted = true;
+
+    // Wipe stale per-frame properties (e.g. FORCE_PICTURE_TYPE / INSERT_HEADER / old ROI_DATA)
+    // before reusing this ring slot's AMFSurface.
+    surface->Clear();
+    // Omit ROI on IDR frames: AMF HEVC ROI disables CTU-level VBV clamping and inflates
+    // recovery IDRs 4x (~600 KB vs ~140 KB), which can immediately re-saturate the decoder.
+    if (!insertIDR && m_amfComponents.size() == 1) {
+        AttachCenterRoi(surface);
+    }
+
+    amf_pts start_time = amf_high_precision_clock();
+    surface->SetProperty(START_TIME_PROPERTY, start_time);
+    surface->SetProperty(FRAME_INDEX_PROPERTY, targetTimestampNs);
+
+    ApplyFrameProperties(surface, insertIDR);
+
+    m_activeTimestamp = targetTimestampNs;
+    m_frameIsIdr = insertIDR;
+    m_slicesSeen = 0;
+    m_buffersThisFrame = 0;
+    m_sawBufferType = false;
+    m_frameComplete = !m_sliceOutput;
+
+    AMF_RESULT submitRes = m_amfComponents.front()->SubmitInput(surface);
+    if (submitRes == AMF_INPUT_FULL) {
+        ++m_outputReport.inputFull;
+    }
+    if (submitRes != AMF_OK && submitRes != AMF_INPUT_FULL) {
+        ++m_outputReport.inputErrors;
+        Warn("AMF Vulkan SubmitInput failed (%d).\n", (int)submitRes);
         RequestIDR();
         ReportOutputTiming();
         return;

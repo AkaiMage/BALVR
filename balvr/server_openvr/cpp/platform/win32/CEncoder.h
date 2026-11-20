@@ -9,10 +9,14 @@
 #include "VideoEncoderNVENC.h"
 #include "VideoEncoderVPL.h"
 #include "VideoEncoderPyrowave.h"
+#include "shared/vk/VkContext.h"
+#include "shared/vk/VkFrameRenderer.h"
 #include "balvr_server/Utils.h"
 #include <d3d11.h>
 #include <d3d11_1.h>
+#include <d3d11_4.h>
 #include <map>
+#include <unordered_map>
 #include <chrono>
 #include <mutex>
 #include <shared_mutex>
@@ -71,8 +75,11 @@ public:
         const std::string& debugText,
         const FrameQuadOverlay* quads = nullptr,
         int quadCount = 0,
-        const FrameEyeView* eyeViews = nullptr
+        const FrameEyeView* eyeViews = nullptr,
+        const uint32_t textureSlices[][2] = nullptr
     );
+
+    bool IsVulkanPipeline() const { return m_useVulkanPipeline; }
 
     virtual void Run();
 
@@ -92,14 +99,30 @@ public:
 
     void InsertIDR();
 
-    // Drops any cached FrameRender shader view referencing `texture`.
+    // Drops any cached FrameRender / Vulkan shader view referencing `texture`.
     void EvictInputView(ID3D11Texture2D* texture);
+
+    // Associates an already-opened Win32 NT shared texture handle (e.g. from OpenXR
+    // OpenSharedResource1) so Vulkan can import the texture zero-copy without calling
+    // IDXGIResource1::CreateSharedHandle on it.
+    void RegisterExternalNtHandle(ID3D11Texture2D* texture, HANDLE ntHandle);
+
+    bool IsUsingVulkanPipeline() const { return m_useVulkanPipeline; }
 
     // Number of video encoders that consume GetDynamicEncoderParams() per frame (2 for per-eye
     // AMF, 1 otherwise).
     uint32_t ActiveEncoderCount() const { return (m_perEye && m_rightEncoder) ? 2 : 1; }
 
 private:
+    struct ImportedVkTexture {
+        balvr::vk::VkImageResource resource{};
+        DXGI_FORMAT dxgiFormat = DXGI_FORMAT_UNKNOWN;
+    };
+    void InitializeVulkanBridge(std::shared_ptr<CD3DRender> d3dRender);
+    void ShutdownVulkanBridge();
+    void ClearVkImportCache();
+    const ImportedVkTexture* ImportD3DTextureToVulkan(ID3D11Texture2D* texture);
+    void TouchD3DTextureForSync(ID3D11Texture2D* texture, DXGI_FORMAT format);
     // Throws if no video encoder is available.
     void CreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender);
     // Per-eye streams only. Leaves m_insetEncoder null when the inset is off or fails to start.
@@ -144,6 +167,23 @@ private:
     } m_perEyeEncodeReport;
 
     std::shared_ptr<FrameRender> m_FrameRender;
+
+    // Shared Vulkan compute renderer + D3D11-to-Vulkan timeline fence bridge.
+    std::shared_ptr<CD3DRender> m_d3dRender;
+    std::shared_ptr<balvr::vk::VkContext> m_vkCtx;
+    std::shared_ptr<balvr::vk::VkFrameRenderer> m_vkRenderer;
+    ComPtr<ID3D11DeviceContext4> m_d3dContext4;
+    ComPtr<ID3D11Fence> m_d3dToVkFence;
+    VkSemaphore m_vkSyncTimeline = VK_NULL_HANDLE;
+    uint64_t m_syncFenceVal = 0;
+    uint64_t m_lastRenderTimelineVal = 0;
+    bool m_useVulkanPipeline = false;
+    std::unordered_map<ID3D11Texture2D*, ImportedVkTexture> m_vkImportedTextures;
+    std::unordered_map<DXGI_FORMAT, ComPtr<ID3D11Texture2D>> m_d3dTouchScratch;
+    std::unordered_map<ID3D11Texture2D*, HANDLE> m_externalNtHandles;
+    vr::HmdRect2_t m_cachedViewProj[2]{};
+    vr::HmdMatrix34_t m_cachedEyeToHead[2]{};
+    bool m_hasCachedViewParams = false;
 
     IDRScheduler m_scheduler;
 };

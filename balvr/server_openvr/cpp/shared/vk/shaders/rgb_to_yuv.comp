@@ -1,0 +1,192 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+// Gamma-encoded SDR RGBA (UNORM view) or HDR FP16 RGBA.
+layout(set = 0, binding = 0) uniform sampler2D sourceTex;
+// Quantized chroma plane read back during PASS_LUMA (same VkImage PLANE_1 view as uvOut).
+layout(set = 0, binding = 1) uniform sampler2D chromaTex;
+// Multi-planar NV12 (R8/R8G8) or P010 (R16/R16G16) output planes written directly to AMF's VkImage.
+layout(set = 0, binding = 2, r8) uniform writeonly image2D yOut8;
+layout(set = 0, binding = 3, rg8) uniform writeonly image2D uvOut8;
+layout(set = 0, binding = 4, r16) uniform writeonly image2D yOut16;
+layout(set = 0, binding = 5, rg16) uniform writeonly image2D uvOut16;
+
+layout(push_constant) uniform RgbToYuvParams {
+    // 0 = PASS_CHROMA (half-res), 1 = PASS_LUMA (full-res)
+    uint pass;
+    // 0 = 8-bit NV12, 1 = 10-bit P010
+    uint tenBit;
+    // 0 = SDR full-range BT.709 (with luminance-preserving luma bisection), 1 = HDR full-range BT.2020
+    uint hdr;
+    // Horizontal pixel offset into sourceTex (0 for left eye or side-by-side, eyeWidth for right eye).
+    int srcOffsetX;
+    // Output width and height (eyeWidth x eyeHeight, or fullWidth x fullHeight).
+    int dstWidth;
+    int dstHeight;
+    uint _pad0;
+    uint _pad1;
+    // Optional foveal inset exclusion disc in output-local pixels:
+    // xy = center (origin + 0.5 * size), z = opaque inner radius squared (0 disables).
+    vec4 insetDisc;
+} params;
+
+const vec3 Y_ROW_709 = vec3(0.2126, 0.7152, 0.0722);
+const vec3 CB_ROW_709 = vec3(-0.114572, -0.385428, 0.5);
+const vec3 CR_ROW_709 = vec3(0.5, -0.454153, -0.0458471);
+
+const vec3 CB_COLUMN_709 = vec3(0.0, -0.187324, 1.8556);
+const vec3 CR_COLUMN_709 = vec3(1.5748, -0.468124, 0.0);
+
+const vec3 Y_ROW_2020 = vec3(0.2627, 0.6780, 0.0593);
+const vec3 CB_ROW_2020_8 = vec3(-0.1390825, -0.3589567, 0.4980392);
+const vec3 CR_ROW_2020_8 = vec3(0.4980392, -0.4579826, -0.0400566);
+const vec3 CB_ROW_2020_10 = vec3(-0.1394936, -0.3600177, 0.4995112);
+const vec3 CR_ROW_2020_10 = vec3(0.4995112, -0.4593363, -0.0401750);
+
+const float CHROMA_MIDPOINT_8 = 128.0 / 255.0;
+const float CHROMA_MIDPOINT_10 = 512.0 / 1023.0;
+const float P010_UNSCALE = 65535.0 / 65472.0;
+const uint LUMA_SEARCH_STEPS = 16u;
+
+float chromaMidpoint() {
+    return (params.tenBit != 0u) ? CHROMA_MIDPOINT_10 : CHROMA_MIDPOINT_8;
+}
+
+float encodePlaneSample(float v) {
+    if (params.tenBit != 0u) {
+        return floor(clamp(v, 0.0, 1.0) * 1023.0 + 0.5) * (64.0 / 65535.0);
+    }
+    return clamp(v, 0.0, 1.0);
+}
+
+vec2 encodePlaneSample2(vec2 v) {
+    if (params.tenBit != 0u) {
+        return floor(clamp(v, 0.0, 1.0) * 1023.0 + 0.5) * (64.0 / 65535.0);
+    }
+    return clamp(v, 0.0, 1.0);
+}
+
+vec2 chromaOf709(vec3 rgb) {
+    return vec2(dot(rgb, CB_ROW_709), dot(rgb, CR_ROW_709));
+}
+
+vec2 loadChroma709(ivec2 block) {
+    ivec2 chromaSize = ivec2(params.dstWidth >> 1, params.dstHeight >> 1);
+    vec2 stored = texelFetch(chromaTex, clamp(block, ivec2(0), chromaSize - 1), 0).rg;
+    if (params.tenBit != 0u) {
+        return stored * P010_UNSCALE - CHROMA_MIDPOINT_10;
+    }
+    return stored - CHROMA_MIDPOINT_8;
+}
+
+vec2 upsampledChroma709(ivec2 pixel) {
+    ivec2 block = pixel >> 1;
+    ivec2 side = (pixel & 1) * 2 - 1;
+    return 0.5625 * loadChroma709(block)
+        + 0.1875 * (loadChroma709(block + ivec2(side.x, 0)) + loadChroma709(block + ivec2(0, side.y)))
+        + 0.0625 * loadChroma709(block + side);
+}
+
+float srgbToLinearCh(float c) {
+    return (c <= 0.04045) ? (c / 12.92) : pow(abs((c + 0.055) / 1.055), 2.4);
+}
+
+vec3 srgbToLinear(vec3 c) {
+    return vec3(srgbToLinearCh(c.r), srgbToLinearCh(c.g), srgbToLinearCh(c.b));
+}
+
+void storeY(ivec2 px, float yVal) {
+    float e = encodePlaneSample(yVal);
+    if (params.tenBit != 0u) {
+        imageStore(yOut16, px, vec4(e, 0.0, 0.0, 1.0));
+    } else {
+        imageStore(yOut8, px, vec4(e, 0.0, 0.0, 1.0));
+    }
+}
+
+void storeUV(ivec2 px, vec2 uvVal) {
+    vec2 e = encodePlaneSample2(uvVal);
+    if (params.tenBit != 0u) {
+        imageStore(uvOut16, px, vec4(e, 0.0, 1.0));
+    } else {
+        imageStore(uvOut8, px, vec4(e, 0.0, 1.0));
+    }
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+
+    if (params.pass == 0u) {
+        // PASS_CHROMA: half resolution, one 2x2 average per chroma sample written directly to PLANE_1.
+        ivec2 chromaSize = ivec2(params.dstWidth >> 1, params.dstHeight >> 1);
+        if (px.x >= chromaSize.x || px.y >= chromaSize.y) {
+            return;
+        }
+        ivec2 last = ivec2(params.srcOffsetX + params.dstWidth - 1, params.dstHeight - 1);
+        ivec2 base = ivec2(params.srcOffsetX + px.x * 2, px.y * 2);
+        vec3 avg = 0.25 * (
+            texelFetch(sourceTex, base, 0).rgb
+            + texelFetch(sourceTex, min(base + ivec2(1, 0), last), 0).rgb
+            + texelFetch(sourceTex, min(base + ivec2(0, 1), last), 0).rgb
+            + texelFetch(sourceTex, min(base + ivec2(1, 1), last), 0).rgb
+        );
+
+        vec2 uv;
+        if (params.hdr != 0u) {
+            if (params.tenBit != 0u) {
+                uv = vec2(dot(avg, CB_ROW_2020_10), dot(avg, CR_ROW_2020_10)) + CHROMA_MIDPOINT_10;
+            } else {
+                uv = vec2(dot(avg, CB_ROW_2020_8), dot(avg, CR_ROW_2020_8)) + CHROMA_MIDPOINT_8;
+            }
+        } else {
+            uv = chromaOf709(avg) + chromaMidpoint();
+        }
+        storeUV(px, uv);
+        return;
+    }
+
+    // PASS_LUMA: full resolution, written directly to PLANE_0.
+    if (px.x >= params.dstWidth || px.y >= params.dstHeight) {
+        return;
+    }
+
+    vec3 rgb = texelFetch(sourceTex, ivec2(params.srcOffsetX + px.x, px.y), 0).rgb;
+    if (params.hdr != 0u) {
+        storeY(px, dot(rgb, Y_ROW_2020));
+        return;
+    }
+
+    float plainY = dot(rgb, Y_ROW_709);
+
+    // Skip bisection inside the opaque core of an active foveal 4:4:4 inset.
+    if (params.insetDisc.z > 0.0) {
+        vec2 d = (vec2(px) + 0.5) - params.insetDisc.xy;
+        if (dot(d, d) <= params.insetDisc.z) {
+            storeY(px, plainY);
+            return;
+        }
+    }
+
+    vec2 c = upsampledChroma709(px);
+    float flatEps = (params.tenBit != 0u) ? (0.5 / 1023.0) : (0.5 / 255.0);
+    vec2 chromaDelta = abs(c - chromaOf709(rgb));
+    if (max(chromaDelta.x, chromaDelta.y) < flatEps) {
+        storeY(px, plainY);
+        return;
+    }
+
+    float target = dot(srgbToLinear(rgb), Y_ROW_709);
+    vec3 chromaRgb = c.x * CB_COLUMN_709 + c.y * CR_COLUMN_709;
+    float low = 0.0;
+    float high = 1.0;
+    for (uint i = 0u; i < LUMA_SEARCH_STEPS; ++i) {
+        float mid = 0.5 * (low + high);
+        if (dot(srgbToLinear(clamp(vec3(mid) + chromaRgb, 0.0, 1.0)), Y_ROW_709) < target) {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    storeY(px, 0.5 * (low + high));
+}

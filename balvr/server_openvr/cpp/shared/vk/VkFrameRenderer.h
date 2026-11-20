@@ -1,0 +1,245 @@
+#pragma once
+
+#include "VkContext.h"
+#include "balvr_server/openvr_driver_wrap.h"
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <vector>
+
+namespace balvr::vk {
+
+struct VkStereoLayer {
+    VkImageView leftView = VK_NULL_HANDLE;
+    VkImageView rightView = VK_NULL_HANDLE;
+    VkImage leftImage = VK_NULL_HANDLE;
+    VkImage rightImage = VK_NULL_HANDLE;
+    // Current layout of the imported external images (UNDEFINED if freshly written externally).
+    VkImageLayout leftLayout = VK_IMAGE_LAYOUT_GENERAL;
+    VkImageLayout rightLayout = VK_IMAGE_LAYOUT_GENERAL;
+    vr::VRTextureBounds_t bounds[2]{};
+    vr::HmdMatrix34_t pose{};
+    uint32_t inputColorAdjust = 0;
+};
+
+struct VkQuadLayer {
+    VkImageView view = VK_NULL_HANDLE;
+    VkImage image = VK_NULL_HANDLE;
+    VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL;
+    vr::VRTextureBounds_t bounds{};
+    float position[3]{};
+    float orientation[4]{};
+    float size[2]{};
+    uint8_t eyeVisibility = 0;
+    bool blendAlpha = false;
+    bool premultipliedAlpha = false;
+    uint32_t inputColorAdjust = 0;
+};
+
+struct VkEyeView {
+    float position[3]{};
+    float orientation[4]{};
+    float fov[4]{}; // left, right, up, down (radians)
+};
+
+struct VkInsetDisc {
+    float centerX = 0.0f;
+    float centerY = 0.0f;
+    float radiusSq = 0.0f; // 0 disables exclusion
+};
+
+struct VkSemaphoreWait {
+    VkSemaphore semaphore = VK_NULL_HANDLE;
+    uint64_t value = 0; // 0 for binary semaphore, >0 for timeline semaphore
+};
+
+struct VkSemaphoreSignal {
+    VkSemaphore semaphore = VK_NULL_HANDLE;
+    uint64_t value = 0; // 0 for binary semaphore, >0 for timeline semaphore
+};
+
+// Cross-platform Vulkan Compute renderer replacing D3D11 FrameRender + FFR + Grain + Color +
+// RgbToNv12. Runs entirely on VkContext's REALTIME/HIGH Async Compute queue so BALVR's pre-encode
+// shaders bypass the game's 3D graphics queue.
+class VkFrameRenderer {
+public:
+    explicit VkFrameRenderer(std::shared_ptr<VkContext> ctx);
+    ~VkFrameRenderer();
+
+    VkFrameRenderer(const VkFrameRenderer&) = delete;
+    VkFrameRenderer& operator=(const VkFrameRenderer&) = delete;
+
+    // Allocates images and pipelines from current Settings_Instance().
+    bool Startup(bool exportOutputForD3D11 = false);
+    void Reset();
+
+    void SetViewParams(
+        vr::HmdRect2_t projLeft,
+        vr::HmdMatrix34_t eyeToHeadLeft,
+        vr::HmdRect2_t projRight,
+        vr::HmdMatrix34_t eyeToHeadRight
+    );
+
+    // Executes composite -> grain -> color correction -> FFR on the async compute queue.
+    // Returns the timeline value signaled on RenderTimeline() when the composed/FFR output image
+    // is ready for PyroWave / YUV conversion / D3D11 bridge. Returns 0 on failure.
+    uint64_t RenderFrame(
+        const VkStereoLayer* layers,
+        uint32_t layerCount,
+        uint64_t targetTimestampNs,
+        const VkQuadLayer* quads = nullptr,
+        uint32_t quadCount = 0,
+        const VkEyeView* eyeViews = nullptr,
+        const VkSemaphoreWait* waits = nullptr,
+        uint32_t waitCount = 0,
+        const VkSemaphoreSignal* extraSignals = nullptr,
+        uint32_t extraSignalCount = 0
+    );
+
+    // Single full-frame picture pass (desktop streaming).
+    uint64_t RenderPicture(
+        VkImage srcImage,
+        VkImageView srcView,
+        uint32_t inputColorAdjust,
+        uint64_t targetTimestampNs,
+        const VkSemaphoreWait* waits = nullptr,
+        uint32_t waitCount = 0,
+        const VkSemaphoreSignal* extraSignals = nullptr,
+        uint32_t extraSignalCount = 0
+    );
+
+    // Converts a slice of the rendered output image (offsetX, dst.width x dst.height) directly
+    // into a multi-planar NV12 or P010 VkImage on the async compute queue.
+    // Waits on `waitRenderValue` on RenderTimeline() (plus optional `waitBinarySem`) and signals
+    // `signalSem` (binary or timeline).
+    bool ConvertToYuv(
+        const VkYuvImageResource& dstYuv,
+        int srcOffsetX,
+        const VkInsetDisc& insetDisc,
+        uint64_t waitRenderValue,
+        VkSemaphore signalSem = VK_NULL_HANDLE,
+        uint64_t signalValue = 0,
+        VkSemaphore waitBinarySem = VK_NULL_HANDLE
+    );
+
+    // Waits on CPU until `timelineValue` completes on RenderTimeline().
+    bool WaitTimeline(uint64_t timelineValue, uint64_t timeoutNs = 2'000'000'000ULL) const;
+
+    void GetEncodingResolution(uint32_t* width, uint32_t* height) const;
+    bool GetFoveationCenterShifts(uint64_t targetTimestampNs, float shifts[2][2]) const;
+
+    // Final RGBA output image (after grain, color correction, and FFR).
+    // Note: in SDR, `storageView` is R8G8B8A8_UNORM (gamma-encoded bytes, suitable for PyroWave
+    // and rgb_to_yuv.comp) while `sampleView` is R8G8B8A8_SRGB (linear light).
+    const VkImageResource& OutputImage() const { return *m_outputImg; }
+    VkImageView OutputUnormView() const { return m_outputUnormSampleView; }
+    VkSemaphore RenderTimeline() const { return m_renderTimeline; }
+    uint64_t LastRenderTimelineValue() const { return m_timelineValue; }
+    bool IsHdr() const { return m_enableHdr; }
+
+    // Helper matching FrameRender::InputColorAdjust() for Windows DXGI formats.
+#ifdef _WIN32
+    static uint32_t InputColorAdjust(DXGI_FORMAT format, bool enableHdr);
+#endif
+
+private:
+    struct ComputePipeline {
+        VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        VkPipeline pipeline = VK_NULL_HANDLE;
+    };
+
+    void CreatePipelines();
+    void DestroyPipelines();
+    ComputePipeline BuildPipeline(
+        const uint32_t* spvWords,
+        size_t spvBytes,
+        const std::vector<VkDescriptorSetLayoutBinding>& bindings,
+        uint32_t pushConstantBytes
+    );
+
+    void TransitionImage(
+        VkCommandBuffer cmd,
+        VkImage image,
+        VkImageLayout oldLayout,
+        VkImageLayout newLayout,
+        VkPipelineStageFlags2 srcStage,
+        VkAccessFlags2 srcAccess,
+        VkPipelineStageFlags2 dstStage,
+        VkAccessFlags2 dstAccess,
+        VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT
+    ) const;
+
+    void RecordPostPasses(VkCommandBuffer cmd, uint64_t targetTimestampNs);
+
+    std::shared_ptr<VkContext> m_ctx;
+    bool m_initialized = false;
+    bool m_enableHdr = false;
+    bool m_enableGrain = false;
+    bool m_enableColorCorrection = false;
+    bool m_enableFfe = false;
+    float m_grainThreshold = 0.0f;
+    uint32_t m_renderWidth = 0;
+    uint32_t m_renderHeight = 0;
+    uint32_t m_encodedWidth = 0;
+    uint32_t m_encodedHeight = 0;
+
+    vr::HmdRect2_t m_viewProj[2]{};
+    vr::HmdMatrix34_t m_eyeToHead[2]{};
+
+    std::mutex m_recordMutex;
+    VkCommandPool m_cmdPool = VK_NULL_HANDLE;
+    static constexpr uint32_t kCmdRingSize = 8;
+    VkCommandBuffer m_cmdBufs[kCmdRingSize]{};
+    uint64_t m_cmdValues[kCmdRingSize]{};
+    uint32_t m_cmdCursor = 0;
+
+    VkSemaphore m_renderTimeline = VK_NULL_HANDLE;
+    uint64_t m_timelineValue = 0;
+
+    VkSampler m_linearClampSampler = VK_NULL_HANDLE;
+    VkSampler m_nearestClampSampler = VK_NULL_HANDLE;
+
+    // 1x1 dummy images to bind unused SDR/HDR or 8-bit/16-bit shader descriptors cleanly.
+    VkImageResource m_dummyRgba8{};
+    VkImageResource m_dummyRgba16f{};
+    VkImageResource m_dummyR8{};
+    VkImageResource m_dummyRg8{};
+    VkImageResource m_dummyR16{};
+    VkImageResource m_dummyRg16{};
+
+    // Ring of CompositeParams UBO slots (enough for multi-layer + quads across kCmdRingSize).
+    static constexpr uint32_t kMaxCompositeSlots = 64;
+    VkDeviceSize m_compositeUboStride = 512;
+    VkBufferResource m_compositeUbo{};
+    uint32_t m_compositeUboCursor = 0;
+
+    // Working images.
+    VkImageResource m_composedImg{};
+    VkImageResource m_grainLumaImg{};
+    VkImageResource m_grainMaskImg{};
+    VkImageResource m_grainOutImg{};
+    VkImageResource m_colorOutImg{};
+    VkImageResource m_ffrOutImg{};
+
+    VkImageResource* m_outputImg = nullptr;
+    // UNORM sampled view of m_outputImg (gamma-encoded for SDR, FP16 for HDR) for rgb_to_yuv.
+    VkImageView m_outputUnormSampleView = VK_NULL_HANDLE;
+
+    ComputePipeline m_compositePipe{};
+    ComputePipeline m_grainLumaPipe{};
+    ComputePipeline m_grainMaskPipe{};
+    ComputePipeline m_grainFilterPipe{};
+    ComputePipeline m_colorCorrectionPipe{};
+    ComputePipeline m_ffrPipe{};
+    ComputePipeline m_rgbToYuvPipe{};
+
+    mutable std::mutex m_renderedMutex;
+    bool m_renderedValid = false;
+    uint64_t m_renderedTimestampNs = 0;
+    float m_renderedShifts[2][2]{};
+};
+
+} // namespace balvr::vk

@@ -45,11 +45,26 @@ VideoEncoderPyrowave::VideoEncoderPyrowave(
     , m_height(height)
     , m_refreshRate(Settings_Instance()->m_refreshRate) { }
 
+VideoEncoderPyrowave::VideoEncoderPyrowave(
+    std::shared_ptr<balvr::vk::VkContext> vkCtx, int width, int height
+)
+    : m_vkCtx(std::move(vkCtx))
+    , m_width(width)
+    , m_height(height)
+    , m_refreshRate(Settings_Instance()->m_refreshRate) { }
+
 VideoEncoderPyrowave::~VideoEncoderPyrowave() { Shutdown(); }
 
 std::shared_ptr<VideoEncoderPyrowave>
 VideoEncoderPyrowave::CreateInset(std::shared_ptr<CD3DRender> d3dRender, int size) {
     auto encoder = std::make_shared<VideoEncoderPyrowave>(std::move(d3dRender), size * 2, size);
+    encoder->m_inset = true;
+    return encoder;
+}
+
+std::shared_ptr<VideoEncoderPyrowave>
+VideoEncoderPyrowave::CreateInsetVulkan(std::shared_ptr<balvr::vk::VkContext> vkCtx, int size) {
+    auto encoder = std::make_shared<VideoEncoderPyrowave>(std::move(vkCtx), size * 2, size);
     encoder->m_inset = true;
     return encoder;
 }
@@ -63,6 +78,93 @@ void VideoEncoderPyrowave::Initialize() {
     }
     if (Settings_Instance()->m_enableHdr) {
         throw MakeException("PyroWave does not encode HDR frames");
+    }
+
+    const bool chroma444 = m_inset
+        || Settings_Instance()->m_pyrowaveChroma == PYROWAVE_CHROMA_SUBSAMPLING_444;
+    pyrowave_device pyroDevice = nullptr;
+
+    if (m_vkCtx) {
+        pyroDevice = m_vkCtx->CreatePyrowaveDevice();
+        if (!pyroDevice) {
+            throw MakeException("PyroWave create_device(shared VkDevice) failed");
+        }
+        m_device = pyroDevice;
+        check_pyrowave(
+            pyrowave_device_set_queue_type(pyroDevice, VK_QUEUE_COMPUTE_BIT), "set_queue_type"
+        );
+
+        pyrowave_encoder_create_info encoderInfo = {};
+        encoderInfo.device = pyroDevice;
+        encoderInfo.width = m_width;
+        encoderInfo.height = m_height;
+        encoderInfo.chroma
+            = chroma444 ? PYROWAVE_CHROMA_SUBSAMPLING_444 : PYROWAVE_CHROMA_SUBSAMPLING_420;
+        pyrowave_encoder encoder = nullptr;
+        check_pyrowave(pyrowave_encoder_create(&encoderInfo, &encoder), "encoder_create");
+        m_encoder = encoder;
+
+        m_vkTimeline = m_vkCtx->CreateTimelineSemaphore(0, false);
+        m_vkTimelineVal = 0;
+
+        if (m_inset) {
+            m_vkInsetImg = m_vkCtx->CreateImage2D(
+                static_cast<uint32_t>(m_width),
+                static_cast<uint32_t>(m_height),
+                VK_FORMAT_R8G8B8A8_UNORM,
+                VK_FORMAT_R8G8B8A8_UNORM,
+                VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+            );
+            VkCommandPoolCreateInfo cpci{};
+            cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+            cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+            cpci.queueFamilyIndex = m_vkCtx->ComputeQueueFamily();
+            if (m_vkCtx->Fn().createCommandPool(m_vkCtx->Device(), &cpci, nullptr, &m_vkCmdPool)
+                != VK_SUCCESS) {
+                throw MakeException("PyroWave Vulkan command pool failed");
+            }
+            VkCommandBufferAllocateInfo cbai{};
+            cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+            cbai.commandPool = m_vkCmdPool;
+            cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            cbai.commandBufferCount = 1;
+            if (m_vkCtx->Fn().allocateCommandBuffers(m_vkCtx->Device(), &cbai, &m_vkCmdBuf)
+                != VK_SUCCESS) {
+                throw MakeException("PyroWave Vulkan command buffer failed");
+            }
+        }
+
+        if (!m_inset) {
+            struct PyrowaveStreamConfig {
+                char magic[4];
+                uint32_t width;
+                uint32_t height;
+                uint32_t chroma;
+            } streamConfig = { { 'P', 'W', 'V', '1' },
+                               (uint32_t)m_width,
+                               (uint32_t)m_height,
+                               (uint32_t)encoderInfo.chroma };
+            SetVideoConfigNals(
+                reinterpret_cast<const unsigned char*>(&streamConfig),
+                (int)sizeof(streamConfig),
+                BALVR_CODEC_PYROWAVE
+            );
+            m_configSent = true;
+        } else {
+            m_insetBitrateBps
+                = (uint64_t)Settings_Instance()->m_fovealInsetBitrateMbps * 1'000'000ULL;
+            m_insetTargetBytes = InsetTargetBytes(m_insetBitrateBps, m_refreshRate);
+        }
+
+        Info(
+            "PyroWave %s ready (shared VkDevice): %dx%d %s, async compute, queue priority %s\n",
+            m_inset ? "foveal inset encoder" : "encoder",
+            m_width,
+            m_height,
+            chroma444 ? "4:4:4" : "4:2:0",
+            m_vkCtx->ComputeGlobalPriorityName()
+        );
+        return;
     }
 
     auto* device = m_d3dRender->GetDevice();
@@ -91,7 +193,6 @@ void VideoEncoderPyrowave::Initialize() {
     DXGI_ADAPTER_DESC adapterDesc = {};
     adapter->GetDesc(&adapterDesc);
 
-    pyrowave_device pyroDevice = nullptr;
     const auto* luid = reinterpret_cast<const pyrowave_luid*>(&adapterDesc.AdapterLuid);
     // Realtime asks the wavelet to jump ahead of the game's graphics work. Granite
     // drops to high, then medium, when the driver rejects the priority.
@@ -108,11 +209,6 @@ void VideoEncoderPyrowave::Initialize() {
         "create_device_by_compat"
     );
     m_device = pyroDevice;
-    // The compositor's D3D11 work owns the graphics engine. The wavelet encode runs
-    // on async compute so the next frame can composite while this one encodes.
-    // A realtime or high request already selects that queue. Set it again so a
-    // medium fallback still leaves the graphics engine to the compositor.
-    // Granite uses the graphics queue when the device has no compute queue.
     check_pyrowave(
         pyrowave_device_set_queue_type(pyroDevice, VK_QUEUE_COMPUTE_BIT), "set_queue_type"
     );
@@ -121,11 +217,6 @@ void VideoEncoderPyrowave::Initialize() {
     encoderInfo.device = pyroDevice;
     encoderInfo.width = m_width;
     encoderInfo.height = m_height;
-    // 4:2:0: full-size luma, half-size Cb and Cr. The client's fused RGBA target
-    // rejects this mode, so it expands the three planes after the wavelet.
-    // The inset exists to carry full chroma, so it ignores the whole-frame chroma setting.
-    const bool chroma444 = m_inset
-        || Settings_Instance()->m_pyrowaveChroma == PYROWAVE_CHROMA_SUBSAMPLING_444;
     encoderInfo.chroma
         = chroma444 ? PYROWAVE_CHROMA_SUBSAMPLING_444 : PYROWAVE_CHROMA_SUBSAMPLING_420;
     pyrowave_encoder encoder = nullptr;
@@ -255,6 +346,12 @@ void VideoEncoderPyrowave::Initialize() {
 }
 
 void VideoEncoderPyrowave::Shutdown() {
+    if (m_vkCtx && m_vkTimeline != VK_NULL_HANDLE && m_vkTimelineVal > 0) {
+        VkSemaphoreWaitInfo wi{
+            VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &m_vkTimeline, &m_vkTimelineVal
+        };
+        m_vkCtx->Fn().waitSemaphores(m_vkCtx->Device(), &wi, 2'000'000'000ULL);
+    }
     if (m_encoder) {
         pyrowave_encoder_destroy((pyrowave_encoder)m_encoder);
         m_encoder = nullptr;
@@ -270,6 +367,19 @@ void VideoEncoderPyrowave::Shutdown() {
     if (m_device) {
         pyrowave_device_destroy((pyrowave_device)m_device);
         m_device = nullptr;
+    }
+    if (m_vkCtx) {
+        m_vkCtx->DestroyImage(m_vkInsetImg);
+        if (m_vkCmdPool != VK_NULL_HANDLE) {
+            m_vkCtx->Fn().destroyCommandPool(m_vkCtx->Device(), m_vkCmdPool, nullptr);
+            m_vkCmdPool = VK_NULL_HANDLE;
+            m_vkCmdBuf = VK_NULL_HANDLE;
+        }
+        if (m_vkTimeline != VK_NULL_HANDLE) {
+            m_vkCtx->Fn().destroySemaphore(m_vkCtx->Device(), m_vkTimeline, nullptr);
+            m_vkTimeline = VK_NULL_HANDLE;
+        }
+        m_vkTimelineVal = 0;
     }
     m_context4.Reset();
     m_fence.Reset();
@@ -318,6 +428,138 @@ void VideoEncoderPyrowave::Transmit(
     const size_t size = Encode(texture, nullptr, targetBytes);
     if (size > 0) {
         VideoSend(targetTimestampNs, m_framed.data(), (int)size, true, true, 0);
+    }
+}
+
+void VideoEncoderPyrowave::TransmitVulkan(
+    VkImage srcImage,
+    VkSemaphore waitSem,
+    uint64_t waitVal,
+    uint64_t presentationTime,
+    uint64_t targetTimestampNs,
+    bool insertIDR
+) {
+    (void)presentationTime;
+    (void)insertIDR;
+    if (!m_encoder || !m_vkCtx || srcImage == VK_NULL_HANDLE || m_inset) {
+        return;
+    }
+
+    auto params = GetDynamicEncoderParams();
+    if (params.updated && params.bitrate_bps > 0) {
+        m_bitrateBps = params.bitrate_bps;
+        if (params.framerate > 1.0f) {
+            m_framerate = params.framerate;
+        }
+    }
+    float framerate = m_framerate > 1.0f ? m_framerate : (float)m_refreshRate;
+    uint64_t bitrate = m_bitrateBps != 0 ? m_bitrateBps : 30'000'000ULL;
+    size_t targetBytes = (size_t)((double)bitrate / (8.0 * (double)framerate));
+    targetBytes = (std::clamp)(targetBytes, size_t(64 * 1024), size_t(8 * 1024 * 1024));
+    if (targetBytes != m_loggedTarget) {
+        m_loggedTarget = targetBytes;
+        Info(
+            "PyroWave target %zu bytes (%.1f Mbps at %.1f fps)\n",
+            targetBytes,
+            (double)bitrate / 1e6,
+            (double)framerate
+        );
+    }
+
+    const size_t size = EncodeVulkan(srcImage, waitSem, waitVal, nullptr, targetBytes);
+    if (size > 0) {
+        VideoSend(targetTimestampNs, m_framed.data(), (int)size, true, true, 0);
+    }
+}
+
+bool VideoEncoderPyrowave::SubmitInsetVulkan(
+    VkImage packedImage,
+    VkSemaphore waitSem,
+    uint64_t waitVal,
+    uint64_t targetTimestampNs,
+    const D3D11_BOX boxes[2],
+    const uint16_t origins[2][2]
+) {
+    m_pendingVkInset.active = false;
+    if (!m_encoder || !m_vkCtx || packedImage == VK_NULL_HANDLE || !m_inset) {
+        return false;
+    }
+
+    const uint64_t adaptiveBps = GetFovealInsetBitrateBps();
+    if (adaptiveBps != 0 && adaptiveBps != m_insetBitrateBps) {
+        m_insetBitrateBps = adaptiveBps;
+        m_insetTargetBytes = InsetTargetBytes(m_insetBitrateBps, m_refreshRate);
+    }
+
+    const auto start = std::chrono::steady_clock::now();
+    uint64_t relVal = 0;
+    if (!SubmitEncodeVulkan(packedImage, waitSem, waitVal, boxes, m_insetTargetBytes, &relVal)) {
+        return false;
+    }
+
+    m_pendingVkInset.active = true;
+    m_pendingVkInset.releaseVal = relVal;
+    m_pendingVkInset.targetBytes = m_insetTargetBytes;
+    m_pendingVkInset.targetTimestampNs = targetTimestampNs;
+    memcpy(m_pendingVkInset.origins, origins, sizeof(m_pendingVkInset.origins));
+    m_pendingVkInset.submitTime = start;
+    return true;
+}
+
+void VideoEncoderPyrowave::FinishInsetVulkan() {
+    if (!m_pendingVkInset.active) {
+        return;
+    }
+    const PendingVulkanInset pending = m_pendingVkInset;
+    m_pendingVkInset.active = false;
+
+    const size_t size = FinishEncodeVulkan(pending.releaseVal, pending.targetBytes);
+    if (size == 0) {
+        return;
+    }
+    const double encodeMs = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - pending.submitTime
+                            )
+                                .count();
+
+    if (!m_insetFirstLogged) {
+        m_insetFirstLogged = true;
+        Info(
+            "Foveal inset (shared VkDevice): S=%d, target %zu bytes (%.0f Mbps at %d Hz), first "
+            "rects left (%u, %u) right (%u, %u) eye-local\n",
+            m_height,
+            m_insetTargetBytes,
+            (double)m_insetBitrateBps / 1e6,
+            m_refreshRate,
+            pending.origins[0][0],
+            pending.origins[0][1],
+            pending.origins[1][0],
+            pending.origins[1][1]
+        );
+    }
+
+    InsetVideoSend(
+        pending.targetTimestampNs,
+        m_framed.data(),
+        (int)size,
+        pending.origins[0][0],
+        pending.origins[0][1],
+        pending.origins[1][0],
+        pending.origins[1][1]
+    );
+    ReportInset(size, encodeMs);
+}
+
+void VideoEncoderPyrowave::TransmitInsetVulkan(
+    VkImage packedImage,
+    VkSemaphore waitSem,
+    uint64_t waitVal,
+    uint64_t targetTimestampNs,
+    const D3D11_BOX boxes[2],
+    const uint16_t origins[2][2]
+) {
+    if (SubmitInsetVulkan(packedImage, waitSem, waitVal, targetTimestampNs, boxes, origins)) {
+        FinishInsetVulkan();
     }
 }
 
@@ -494,6 +736,275 @@ size_t VideoEncoderPyrowave::Encode(
     // The compute queue signals releaseValue when the encode finishes.
     m_gpuReleaseArmed = false;
 
+    return PacketizeEncoded(targetBytes);
+    } catch (const std::exception& e) {
+        Error("PyroWave %s failed: %s\n", m_inset ? "foveal inset encode" : "encode", e.what());
+        if (!contextHeld) {
+            // The context may belong to the present thread. The next Encode publishes
+            // the armed release value before it waits.
+            return 0;
+        }
+        if (m_gpuReleaseArmed && m_fence && m_context4) {
+            m_context4->Signal(m_fence.Get(), m_timeline);
+            context->Flush();
+            m_gpuReleaseArmed = false;
+        }
+        ReleaseContext();
+        return 0;
+    }
+}
+
+bool VideoEncoderPyrowave::SubmitEncodeVulkan(
+    VkImage srcImage,
+    VkSemaphore waitSem,
+    uint64_t waitVal,
+    const D3D11_BOX* boxes,
+    size_t targetBytes,
+    uint64_t* outReleaseVal
+) {
+    try {
+        const auto& fn = m_vkCtx->Fn();
+        VkImage encodeImg = srcImage;
+        VkSemaphore acqSem = waitSem;
+        uint64_t acqVal = waitVal;
+
+        if (boxes) {
+            // Wait for any prior inset encode on m_vkInsetImg before overwriting it.
+            if (m_vkTimelineVal > 0) {
+                VkSemaphoreWaitInfo wi{
+                    VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &m_vkTimeline, &m_vkTimelineVal
+                };
+                fn.waitSemaphores(m_vkCtx->Device(), &wi, 2'000'000'000ULL);
+            }
+
+            fn.resetCommandBuffer(m_vkCmdBuf, 0);
+            VkCommandBufferBeginInfo bi{
+                VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                nullptr,
+                VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                nullptr
+            };
+            fn.beginCommandBuffer(m_vkCmdBuf, &bi);
+
+            VkImageMemoryBarrier2 preBarriers[2]{
+                {
+                    VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                    nullptr,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                    VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                    VK_ACCESS_2_TRANSFER_READ_BIT,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    VK_QUEUE_FAMILY_IGNORED,
+                    VK_QUEUE_FAMILY_IGNORED,
+                    srcImage,
+                    { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
+                },
+                {
+                    VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                    nullptr,
+                    VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+                    0,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                    VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                    VK_IMAGE_LAYOUT_UNDEFINED,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    VK_QUEUE_FAMILY_IGNORED,
+                    VK_QUEUE_FAMILY_IGNORED,
+                    m_vkInsetImg.image,
+                    { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
+                }
+            };
+            VkDependencyInfo dep1{
+                VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 0, nullptr, 0, nullptr, 2, preBarriers
+            };
+            fn.cmdPipelineBarrier2(m_vkCmdBuf, &dep1);
+
+            VkImageCopy regions[2]{};
+            for (int eye = 0; eye < 2; ++eye) {
+                regions[eye].srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+                regions[eye].srcOffset = {
+                    static_cast<int32_t>(boxes[eye].left),
+                    static_cast<int32_t>(boxes[eye].top),
+                    0
+                };
+                regions[eye].dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+                regions[eye].dstOffset = { eye * (m_width / 2), 0, 0 };
+                regions[eye].extent = {
+                    static_cast<uint32_t>(m_width / 2),
+                    static_cast<uint32_t>(m_height),
+                    1
+                };
+            }
+            fn.cmdCopyImage(
+                m_vkCmdBuf,
+                srcImage,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                m_vkInsetImg.image,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                2,
+                regions
+            );
+
+            VkImageMemoryBarrier2 postBarriers[2]{
+                {
+                    VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                    nullptr,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                    VK_ACCESS_2_TRANSFER_READ_BIT,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                    VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    VK_QUEUE_FAMILY_IGNORED,
+                    VK_QUEUE_FAMILY_IGNORED,
+                    srcImage,
+                    { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
+                },
+                {
+                    VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                    nullptr,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                    VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                    VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    VK_QUEUE_FAMILY_IGNORED,
+                    VK_QUEUE_FAMILY_IGNORED,
+                    m_vkInsetImg.image,
+                    { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 }
+                }
+            };
+            VkDependencyInfo dep2{
+                VK_STRUCTURE_TYPE_DEPENDENCY_INFO, nullptr, 0, 0, nullptr, 0, nullptr, 2, postBarriers
+            };
+            fn.cmdPipelineBarrier2(m_vkCmdBuf, &dep2);
+            fn.endCommandBuffer(m_vkCmdBuf);
+
+            VkSemaphoreSubmitInfo waitInfo{};
+            uint32_t waitCount = 0;
+            if (waitSem != VK_NULL_HANDLE) {
+                waitInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+                waitInfo.semaphore = waitSem;
+                waitInfo.value = waitVal;
+                waitInfo.stageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+                waitCount = 1;
+            }
+
+            acqSem = m_vkTimeline;
+            acqVal = ++m_vkTimelineVal;
+            VkSemaphoreSubmitInfo sigInfo{
+                VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+                nullptr,
+                m_vkTimeline,
+                acqVal,
+                VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                0
+            };
+            VkCommandBufferSubmitInfo cbsi{
+                VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, m_vkCmdBuf, 0
+            };
+            VkSubmitInfo2 si{};
+            si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+            si.waitSemaphoreInfoCount = waitCount;
+            si.pWaitSemaphoreInfos = waitCount ? &waitInfo : nullptr;
+            si.commandBufferInfoCount = 1;
+            si.pCommandBufferInfos = &cbsi;
+            si.signalSemaphoreInfoCount = 1;
+            si.pSignalSemaphoreInfos = &sigInfo;
+            // Submit the tiny 0.8 MB inset copy on RenderComputeQueue (Q0, same family as Q1) so
+            // it executes strictly before the next frame's RenderFrame can overwrite srcImage,
+            // allowing CopyToStaging to pipeline the next frame while VCN & PyroWave Q1 run.
+            {
+                std::lock_guard<std::mutex> lock(m_vkCtx->QueueMutex());
+                if (fn.queueSubmit2(m_vkCtx->RenderComputeQueue(), 1, &si, VK_NULL_HANDLE)
+                    != VK_SUCCESS) {
+                    throw MakeException("PyroWave inset vkQueueSubmit2 failed");
+                }
+            }
+            encodeImg = m_vkInsetImg.image;
+        }
+
+        const uint64_t relVal = ++m_vkTimelineVal;
+        pyrowave_gpu_sync_operation acquire{};
+        acquire.sync.semaphore = acqSem;
+        acquire.sync.value = acqVal;
+
+        pyrowave_gpu_sync_operation release{};
+        release.sync.semaphore = m_vkTimeline;
+        release.sync.value = relVal;
+
+        pyrowave_scaled_encode_info scaling{};
+        scaling.view.image = encodeImg;
+        scaling.view.width = static_cast<uint32_t>(m_width);
+        scaling.view.height = static_cast<uint32_t>(m_height);
+        scaling.view.image_format = VK_FORMAT_R8G8B8A8_UNORM;
+        scaling.view.view_format = VK_FORMAT_R8G8B8A8_UNORM;
+        scaling.view.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+        scaling.view.swizzle = VK_COMPONENT_SWIZZLE_IDENTITY;
+        scaling.view.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        scaling.input_color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+        scaling.output_color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+        scaling.intermediate_plane_format = VK_FORMAT_R8_UNORM;
+        scaling.ycbcr_chroma_midpoint = 128.0f / 255.0f;
+        scaling.skip_dither = true;
+
+        pyrowave_rate_control rateControl{};
+        rateControl.maximum_bitstream_size = targetBytes;
+
+        check_pyrowave(
+            pyrowave_encoder_encode_gpu_scaled(
+                (pyrowave_encoder)m_encoder, &acquire, &release, &scaling, &rateControl
+            ),
+            "encode_gpu_scaled"
+        );
+        *outReleaseVal = relVal;
+        return true;
+    } catch (const std::exception& e) {
+        Error(
+            "PyroWave %s (shared Vk) submit failed: %s\n",
+            m_inset ? "foveal inset encode" : "encode",
+            e.what()
+        );
+        return false;
+    }
+}
+
+size_t VideoEncoderPyrowave::FinishEncodeVulkan(uint64_t releaseVal, size_t targetBytes) {
+    try {
+        const auto& fn = m_vkCtx->Fn();
+        VkSemaphoreWaitInfo wi{
+            VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &m_vkTimeline, &releaseVal
+        };
+        fn.waitSemaphores(m_vkCtx->Device(), &wi, 2'000'000'000ULL);
+        return PacketizeEncoded(targetBytes);
+    } catch (const std::exception& e) {
+        Error(
+            "PyroWave %s (shared Vk) finish failed: %s\n",
+            m_inset ? "foveal inset encode" : "encode",
+            e.what()
+        );
+        return 0;
+    }
+}
+
+size_t VideoEncoderPyrowave::EncodeVulkan(
+    VkImage srcImage,
+    VkSemaphore waitSem,
+    uint64_t waitVal,
+    const D3D11_BOX* boxes,
+    size_t targetBytes
+) {
+    uint64_t relVal = 0;
+    if (!SubmitEncodeVulkan(srcImage, waitSem, waitVal, boxes, targetBytes, &relVal)) {
+        return 0;
+    }
+    return FinishEncodeVulkan(relVal, targetBytes);
+}
+
+size_t VideoEncoderPyrowave::PacketizeEncoded(size_t targetBytes) {
     size_t packetCount = 0;
     check_pyrowave(
         pyrowave_encoder_compute_num_packets((pyrowave_encoder)m_encoder, targetBytes, &packetCount),
@@ -504,9 +1015,6 @@ size_t VideoEncoderPyrowave::Encode(
         return 0;
     }
 
-    // The rate-control budget is also the packet boundary, so the frame is one
-    // packet. Write that packet straight into the send buffer, after the 4-byte
-    // size the client uses to split packets.
     if (packetCount == 1) {
         if (m_framed.size() < 4 + targetBytes) {
             m_framed.resize(4 + targetBytes);
@@ -569,19 +1077,4 @@ size_t VideoEncoderPyrowave::Encode(
         );
     }
     return m_framed.size();
-    } catch (const std::exception& e) {
-        Error("PyroWave %s failed: %s\n", m_inset ? "foveal inset encode" : "encode", e.what());
-        if (!contextHeld) {
-            // The context may belong to the present thread. The next Encode publishes
-            // the armed release value before it waits.
-            return 0;
-        }
-        if (m_gpuReleaseArmed && m_fence && m_context4) {
-            m_context4->Signal(m_fence.Get(), m_timeline);
-            context->Flush();
-            m_gpuReleaseArmed = false;
-        }
-        ReleaseContext();
-        return 0;
-    }
 }
