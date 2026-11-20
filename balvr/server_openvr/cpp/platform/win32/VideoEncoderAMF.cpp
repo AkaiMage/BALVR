@@ -1024,7 +1024,7 @@ void VideoEncoderAMF::UpdateMaxBitrate(const amf::AMFComponentPtr& encoder, int 
     Info("%s\n", description.c_str());
 }
 
-void VideoEncoderAMF::SetBitrate(
+bool VideoEncoderAMF::SetBitrate(
     const amf::AMFComponentPtr& encoder,
     int codec,
     amf_int64 bitRate,
@@ -1037,6 +1037,14 @@ void VideoEncoderAMF::SetBitrate(
         // The peak percentage can push the peak past the limit even when the target fits.
         peak = (std::min)(AmfPeakBitrate(bitRate), (amf_int64)m_bitrateLimit);
     }
+    const amf_int64 vbv = AmfVbvBufferSize(codec, bitRate, frameRate, startup);
+    if (!startup && bitRate == m_appliedBitrate && peak == m_appliedPeakBitrate
+        && vbv == m_appliedVbvBufferSize) {
+        return false;
+    }
+    m_appliedBitrate = bitRate;
+    m_appliedPeakBitrate = peak;
+    m_appliedVbvBufferSize = vbv;
     encoder->SetProperty(
         AmfProp(
             codec,
@@ -1062,8 +1070,9 @@ void VideoEncoderAMF::SetBitrate(
             AMF_VIDEO_ENCODER_HEVC_VBV_BUFFER_SIZE,
             AMF_VIDEO_ENCODER_AV1_VBV_BUFFER_SIZE
         ),
-        AmfVbvBufferSize(codec, bitRate, frameRate, startup)
+        vbv
     );
+    return true;
 }
 
 amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
@@ -1976,9 +1985,8 @@ void VideoEncoderAMF::Submit(
                 (long long)(m_bitrateLimit / 1'000'000)
             );
         }
-        SetBitrate(m_amfComponents.back(), m_codec, bitRateIn, m_refreshRate, false);
-
-        if (Settings_Instance()->m_amdBitrateCorruptionFix) {
+        if (SetBitrate(m_amfComponents.back(), m_codec, bitRateIn, m_refreshRate, false)
+            && Settings_Instance()->m_amdBitrateCorruptionFix) {
             RequestIDR();
         }
     }

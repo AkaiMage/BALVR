@@ -1814,11 +1814,12 @@ fn connection_pipeline(
                     0.0
                 },
                 settings.video.bitrate.history_size,
-                // The picture bitrate is split between the eyes' pictures, and each eye has its
-                // own decoder with its own limit.
-                config.decoder_limits.map(|limits| {
-                    limits.max_bitrate_bps * if config.per_eye_streams { 2 } else { 1 }
-                }),
+                // The picture bitrate is split between the eyes' pictures; per-eye streams use
+                // the headset's combined shared-VPU ceiling rather than doubling a single-stream
+                // HEVC rating.
+                config
+                    .decoder_limits
+                    .map(|limits| limits.total_bitrate_bps(config.per_eye_streams)),
                 config
                     .foveal_inset_size
                     .and(settings.video.foveal_chroma_inset.as_option())
@@ -2315,11 +2316,17 @@ fn connection_pipeline(
                     ClientControlPacket::RequestIdr => {
                         if desktop_session {
                             ctx.desktop_control.lock().send_decoder_configs();
-                        } else if let Some(config) = ctx.decoder_config.lock().clone() {
-                            control_sender
-                                .lock()
-                                .send(&ServerControlPacket::DecoderConfig(config))
-                                .ok();
+                        } else {
+                            if let Some(config) = ctx.decoder_config.lock().clone() {
+                                control_sender
+                                    .lock()
+                                    .send(&ServerControlPacket::DecoderConfig(config))
+                                    .ok();
+                            }
+                            let session_manager_lock = SESSION_MANAGER.read();
+                            ctx.bitrate_manager.lock().report_decoder_saturation(
+                                &crate::bitrate_config(&session_manager_lock).mode,
+                            );
                         }
                         ctx.events_sender.send(ServerCoreEvent::RequestIDR).ok();
                     }

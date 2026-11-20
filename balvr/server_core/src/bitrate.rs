@@ -15,6 +15,19 @@ const DEFAULT_INITIAL_BITRATE_BPS: f32 = 80_000_000.0;
 const MAX_STEP_UP_FACTOR: f32 = 1.25;
 const MAX_STEP_UP_ADD_BPS: f32 = 5_000_000.0;
 const DECODER_RECOVERY_FACTOR: f32 = 1.03;
+/// Minimum wait between decoder-saturation backoffs so a burst of IDR requests does not collapse
+/// bitrate multiple times before the reduced target reaches the client.
+const DECODER_SATURATION_COOLDOWN: Duration = Duration::from_secs(2);
+/// Hold upward decoder-cap recovery after a saturation IDR so the decoder drains cleanly.
+const DECODER_SATURATION_RECOVERY_HOLD: Duration = Duration::from_secs(5);
+/// Backoff applied to `dynamic_decoder_max_bps` when the client saturates its hardware decoder.
+const DECODER_SATURATION_BACKOFF: f32 = 0.85;
+/// Minimum recent average decode latency before an IDR request is attributed to decoder
+/// saturation rather than cold start or pure network packet loss.
+const DECODER_SATURATION_MIN_LATENCY: Duration = Duration::from_millis(10);
+/// Minimum ratio of actual sent bitrate to `dynamic_decoder_max_bps` required before probing the
+/// decoder cap upward, so low-FPS or static stretches do not falsely raise it back into saturation.
+const DECODER_RECOVERY_MIN_UTILIZATION: f32 = 0.75;
 const IDLE_UTILIZATION_RATIO: f32 = 0.65;
 /// The latency of the link without the stream's own queue is a low percentile of the samples
 /// over this window. A latency the bitrate cannot lower, such as a Wi-Fi route or another sender
@@ -102,6 +115,7 @@ pub struct BitrateManager {
     encoder_latency_average: SlidingWindowAverage<Duration>,
     decoder_latency_average: SlidingWindowAverage<Duration>,
     decoder_latency_overstep_count: usize,
+    last_decoder_saturation: Option<Instant>,
     last_frame_instant: Instant,
     last_update_instant: Instant,
     /// H.264 bytes only: the decoder limiter and the idle check are about the picture.
@@ -163,6 +177,7 @@ impl BitrateManager {
                 fast_window,
             ),
             decoder_latency_overstep_count: 0,
+            last_decoder_saturation: None,
             last_frame_instant: now,
             last_update_instant: now,
             sent_bytes_since_update: 0,
@@ -478,14 +493,22 @@ impl BitrateManager {
         {
             let max_decoder = Duration::from_millis(limiter.max_decoder_latency_ms);
             if decoder_latency > max_decoder {
-                self.decoder_latency_overstep_count += 1;
+                let max_decoder_s = max_decoder.as_secs_f32().max(1e-4);
+                let ratio = decoder_latency.as_secs_f32() / max_decoder_s;
+                let weight = if ratio >= 1.5 {
+                    5
+                } else if ratio >= 1.25 {
+                    2
+                } else {
+                    1
+                };
+                self.decoder_latency_overstep_count += weight;
 
                 if self.decoder_latency_overstep_count >= limiter.latency_overstep_frames.max(1) {
                     let active_bps = self.estimated_active_bps(now);
                     let base_bps = f32::min(self.dynamic_decoder_max_bps, active_bps);
-                    let severity = (max_decoder.as_secs_f32()
-                        / decoder_latency.as_secs_f32().max(1e-4))
-                    .clamp(0.70, 0.99);
+                    let severity =
+                        (max_decoder_s / decoder_latency.as_secs_f32().max(1e-4)).clamp(0.70, 0.99);
                     let factor =
                         f32::min(limiter.latency_overstep_multiplier, severity).clamp(0.70, 0.99);
                     self.dynamic_decoder_max_bps =
@@ -498,6 +521,50 @@ impl BitrateManager {
                     self.decoder_latency_overstep_count.saturating_sub(1);
             }
         }
+    }
+
+    /// Called when the client requests an IDR frame. On an uncongested link where the hardware
+    /// decoder is already under heavy load, treat the IDR request as decoder input-queue
+    /// saturation and back off `dynamic_decoder_max_bps` immediately instead of waiting for
+    /// decoder-latency averages to cross the threshold.
+    pub fn report_decoder_saturation(&mut self, config: &BitrateMode) {
+        self.report_decoder_saturation_at(Instant::now(), config);
+    }
+
+    fn report_decoder_saturation_at(&mut self, now: Instant, config: &BitrateMode) {
+        let BitrateMode::Adaptive {
+            decoder_latency_limiter: Switch::Enabled(_),
+            ..
+        } = config
+        else {
+            return;
+        };
+
+        if self
+            .last_decoder_saturation
+            .is_some_and(|at| now.saturating_duration_since(at) < DECODER_SATURATION_COOLDOWN)
+        {
+            return;
+        }
+
+        if self.is_network_congested(config, self.network_latency_average.get_average())
+            || self.decoder_latency_average.get_average() < DECODER_SATURATION_MIN_LATENCY
+        {
+            return;
+        }
+
+        let active_bps = self.estimated_active_bps(now);
+        let base_bps = f32::min(self.dynamic_decoder_max_bps, active_bps);
+        let new_max = (base_bps * DECODER_SATURATION_BACKOFF).max(MIN_ADAPTIVE_BITRATE_BPS);
+        self.dynamic_decoder_max_bps = new_max;
+        self.last_decoder_saturation = Some(now);
+        self.decoder_latency_overstep_count = 0;
+        self.update_needed = true;
+        info!(
+            "Decoder saturation IDR: capping adaptive bitrate at {:.0} Mbps (decode avg {:.1} ms)",
+            new_max / 1e6,
+            self.decoder_latency_average.get_average().as_secs_f32() * 1e3,
+        );
     }
 
     /// Splits `total_bps` of link between the picture and an inset that follows Adaptive bitrate.
@@ -708,17 +775,23 @@ impl BitrateManager {
 
                 if let Switch::Enabled(limiter) = decoder_latency_limiter {
                     let max_decoder_s = limiter.max_decoder_latency_ms as f32 / 1000.0;
+                    let recovery_held = self.last_decoder_saturation.is_some_and(|at| {
+                        now.saturating_duration_since(at) < DECODER_SATURATION_RECOVERY_HOLD
+                    });
                     if self.dynamic_decoder_max_bps < ceiling_bps
+                        && !recovery_held
                         && self.decoder_latency_overstep_count == 0
                         && self.decoder_latency_average.get_average().as_secs_f32()
                             < max_decoder_s * 0.6
                         && prev_bps >= self.dynamic_decoder_max_bps * 0.9
+                        && actual_sent_bps
+                            >= self.dynamic_decoder_max_bps * DECODER_RECOVERY_MIN_UTILIZATION
                     {
                         self.dynamic_decoder_max_bps = (self.dynamic_decoder_max_bps
                             * DECODER_RECOVERY_FACTOR)
                             .min(ceiling_bps);
                     }
-                    if self.dynamic_decoder_max_bps < throughput_bps {
+                    if self.dynamic_decoder_max_bps < throughput_bps.min(ceiling_bps) {
                         self.report.decoder_caps += 1;
                     }
                     throughput_bps = f32::min(throughput_bps, self.dynamic_decoder_max_bps);
@@ -1231,5 +1304,163 @@ mod tests {
             picture + inset_bps
         );
         assert!(wifi.backlog_s < 0.1, "the queue kept growing");
+    }
+
+    #[test]
+    fn decoder_saturation_idr_backs_off_immediately_and_ignores_idle_or_congested_links() {
+        let mut now = Instant::now();
+        let mut ts = Duration::ZERO;
+        let cfg = adaptive_config(Switch::Disabled);
+        let mut mgr = BitrateManager::new_at(now, 32, 90.0).with_decoder_limit(Some(200_000_000));
+        let mut usb = Link {
+            bps: 2000e6,
+            base: Duration::from_millis(2),
+            backlog_s: 0.0,
+        };
+        // Ramp to 200 Mbps with fast 5 ms decode latency (like H.264).
+        simulate(&mut mgr, &cfg, &mut now, &mut ts, &mut usb, 3.0, None);
+        assert!((mgr.last_requested_bps - 200e6).abs() < 1e6);
+
+        // An IDR request while decode latency is low (5 ms) must NOT cap the decoder.
+        mgr.report_decoder_saturation_at(now, &cfg.mode);
+        assert_eq!(mgr.dynamic_decoder_max_bps, f32::MAX);
+
+        // Push decode latency to 16 ms (heavy VPU load, still below 30 ms limiter) on uncongested USB.
+        for _ in 0..32 {
+            now += Duration::from_millis(11);
+            ts += Duration::from_millis(11);
+            mgr.report_frame_encoded(ts, Duration::from_millis(2), 275_000);
+            mgr.report_frame_latencies_at(
+                now,
+                &cfg.mode,
+                ts,
+                Duration::from_millis(3),
+                Duration::from_millis(16),
+            );
+        }
+
+        // IDR request now indicates decoder saturation: immediate 0.85x backoff with cooldown.
+        mgr.report_decoder_saturation_at(now, &cfg.mode);
+        let (capped, _) = mgr.get_encoder_params_at(now, &cfg).unwrap();
+        assert!(
+            (150e6..=180e6).contains(&capped.bitrate_bps),
+            "expected immediate ~170 Mbps cap after saturation IDR, got {}",
+            capped.bitrate_bps
+        );
+
+        // A second IDR inside the 2 s cooldown must not compound the backoff.
+        let first_cap = mgr.dynamic_decoder_max_bps;
+        mgr.report_decoder_saturation_at(now + Duration::from_millis(500), &cfg.mode);
+        assert_eq!(mgr.dynamic_decoder_max_bps, first_cap);
+
+        // Once cooldown passes, an IDR during network congestion must still be ignored.
+        now += DECODER_SATURATION_COOLDOWN + Duration::from_millis(100);
+        for _ in 0..32 {
+            now += Duration::from_millis(11);
+            ts += Duration::from_millis(11);
+            mgr.report_frame_encoded(ts, Duration::from_millis(2), 200_000);
+            mgr.report_frame_latencies_at(
+                now,
+                &cfg.mode,
+                ts,
+                Duration::from_millis(40),
+                Duration::from_millis(16),
+            );
+        }
+        mgr.report_decoder_saturation_at(now, &cfg.mode);
+        assert_eq!(mgr.dynamic_decoder_max_bps, first_cap);
+    }
+
+    #[test]
+    fn low_fps_stretch_does_not_falsely_raise_decoder_cap() {
+        let mut now = Instant::now();
+        let mut ts = Duration::ZERO;
+        let cfg = adaptive_config(Switch::Disabled);
+        let mut mgr = BitrateManager::new_at(now, 32, 90.0).with_decoder_limit(Some(200_000_000));
+        let mut usb = Link {
+            bps: 2000e6,
+            base: Duration::from_millis(2),
+            backlog_s: 0.0,
+        };
+        simulate(&mut mgr, &cfg, &mut now, &mut ts, &mut usb, 3.0, None);
+
+        // Trigger a decoder cap down from 200 Mbps to ~150 Mbps.
+        for _ in 0..6 {
+            now += Duration::from_millis(11);
+            ts += Duration::from_millis(11);
+            mgr.report_frame_encoded(ts, Duration::from_millis(2), 275_000);
+            mgr.report_frame_latencies_at(
+                now,
+                &cfg.mode,
+                ts,
+                Duration::from_millis(3),
+                Duration::from_millis(45),
+            );
+        }
+        let (capped, _) = mgr.get_encoder_params_at(now, &cfg).unwrap();
+        let cap_before_low_fps = mgr.dynamic_decoder_max_bps;
+        assert!(
+            cap_before_low_fps < 190e6,
+            "expected backoff, got {cap_before_low_fps}"
+        );
+        assert!(capped.bitrate_bps <= cap_before_low_fps + 1.0);
+
+        // Drop to 30 FPS (1/3 of 90 Hz -> actual sent bitrate is ~1/3 of requested) with cool 8 ms
+        // decode latency for 6 seconds: the decoder cap must NOT climb while underloaded.
+        let low_fps = Game {
+            frame_interval: Duration::from_micros(33_333),
+            encoder_latency: Duration::from_millis(2),
+        };
+        simulate_game(
+            &mut mgr, &cfg, &mut now, &mut ts, &mut usb, &low_fps, 6.0, None,
+        );
+        assert_eq!(
+            mgr.dynamic_decoder_max_bps, cap_before_low_fps,
+            "low-FPS stretch falsely raised dynamic_decoder_max_bps from {cap_before_low_fps} to {}",
+            mgr.dynamic_decoder_max_bps
+        );
+
+        // Once full 90 FPS returns and decodes comfortably fast (5 ms), the cap recovers.
+        simulate(&mut mgr, &cfg, &mut now, &mut ts, &mut usb, 3.0, None);
+        assert!(
+            mgr.dynamic_decoder_max_bps > cap_before_low_fps * 1.1,
+            "expected recovery at full 90 FPS above {cap_before_low_fps}, got {}",
+            mgr.dynamic_decoder_max_bps
+        );
+    }
+
+    #[test]
+    fn severe_decoder_latency_spike_backs_off_faster_than_nominal_overstep_count() {
+        let mut now = Instant::now();
+        let mut ts = Duration::ZERO;
+        let mut cfg = adaptive_config(Switch::Disabled);
+        if let BitrateMode::Adaptive {
+            decoder_latency_limiter: Switch::Enabled(limiter),
+            ..
+        } = &mut cfg.mode
+        {
+            limiter.latency_overstep_frames = 90;
+        }
+        let mut mgr = BitrateManager::new_at(now, 32, 90.0).with_decoder_limit(Some(200_000_000));
+        mgr.get_encoder_params_at(now, &cfg).unwrap();
+
+        // 48 ms (> 1.5x 30 ms) is weighted 5x, so 18 frames (~0.2 s) must trigger backoff
+        // instead of waiting all 90 frames (1.0 s).
+        for _ in 0..18 {
+            now += Duration::from_millis(11);
+            ts += Duration::from_millis(11);
+            mgr.report_frame_encoded(ts, Duration::from_millis(2), 200_000);
+            mgr.report_frame_latencies_at(
+                now,
+                &cfg.mode,
+                ts,
+                Duration::from_millis(2),
+                Duration::from_millis(48),
+            );
+        }
+        assert!(
+            mgr.dynamic_decoder_max_bps < f32::MAX,
+            "severe 48 ms decode spike should back off in 18 frames, not wait for 90"
+        );
     }
 }

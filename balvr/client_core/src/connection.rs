@@ -169,6 +169,10 @@ struct SliceAssembler {
     /// A slice of the frame being joined belongs to an IDR.
     key_frame: bool,
     corrupted: bool,
+    /// The decoder rejected a frame because its input queue was saturated; hold back dependent
+    /// P-frames until an IDR arrives even when `avoid_video_glitching` is false, so the decoder
+    /// drains instead of rendering corrupted frames and cascading drops.
+    saturated: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -188,6 +192,7 @@ impl SliceAssembler {
             buffer: Vec::new(),
             key_frame: false,
             corrupted: true,
+            saturated: false,
         }
     }
 
@@ -196,6 +201,13 @@ impl SliceAssembler {
         self.corrupted = true;
         self.buffer.clear();
         self.timestamp = None;
+    }
+
+    /// Drops the partial frame and holds back subsequent P-frames until the recovery IDR arrives,
+    /// letting the saturated hardware decoder drain its queue instead of decoding corrupted frames.
+    fn mark_saturated(&mut self) {
+        self.saturated = true;
+        self.mark_corrupted();
     }
 
     /// Hands back a submitted frame's allocation so the next frame reuses its capacity.
@@ -227,9 +239,10 @@ impl SliceAssembler {
 
         if is_idr {
             self.corrupted = false;
+            self.saturated = false;
         }
 
-        if self.corrupted && avoid_video_glitching && !is_idr {
+        if (self.saturated || (self.corrupted && avoid_video_glitching)) && !is_idr {
             return SliceOutcome {
                 frame: None,
                 key_frame: false,
@@ -394,7 +407,7 @@ fn vr_video_receive_loop(
                 idr_gate.rearm(eye as u8);
             }
         } else {
-            assemblers[eye].mark_corrupted();
+            assemblers[eye].mark_saturated();
             if idr_gate.request(eye as u8, Instant::now()) {
                 request_idr(&ctx);
                 warn!("Dropped video packet. Reason: Decoder saturation");
@@ -484,7 +497,7 @@ fn desktop_video_receive_loop(
             }
             assembler.recycle(frame);
         } else {
-            assembler.mark_corrupted();
+            assembler.mark_saturated();
             if idr_gate.request(header.stream, Instant::now()) {
                 request_desktop_idr(&ctx, header.stream);
             }
@@ -1208,5 +1221,27 @@ mod tests {
 
         // Once Eye 0's cooldown expires, it requests a fresh IDR until Eye 0 itself accepts one.
         assert!(gate.request(0, start + IDR_REQUEST_COOLDOWN));
+    }
+
+    #[test]
+    fn decoder_saturation_holds_back_p_frames_even_when_not_avoiding_glitches() {
+        let mut assembler = SliceAssembler::new();
+        assert_eq!(
+            assembler.push(T0, true, true, &[1], false).frame,
+            Some(vec![1])
+        );
+        assembler.mark_saturated();
+
+        // Even with avoid_video_glitching=false, P-frames must be dropped until the recovery IDR.
+        let dropped = assembler.push(T1, false, true, &[2], false);
+        assert_eq!(dropped.frame, None);
+        assert!(dropped.request_idr);
+
+        // Once the recovery IDR arrives, normal decoding resumes immediately.
+        let idr = assembler.push(Duration::from_millis(30), true, true, &[3], false);
+        assert_eq!(idr.frame, Some(vec![3]));
+        assert!(idr.key_frame);
+        let next_p = assembler.push(Duration::from_millis(40), false, true, &[4], false);
+        assert_eq!(next_p.frame, Some(vec![4]));
     }
 }

@@ -89,14 +89,19 @@ pub struct DecoderLimits {
     pub max_level: u32,
     /// HEVC: `max_level` holds in the high tier.
     pub high_tier: bool,
-    /// Highest bitrate the decoder declares, in bits per second.
+    /// Highest bitrate a single decoder instance declares, in bits per second.
     pub max_bitrate_bps: u64,
+    /// Highest combined bitrate across both per-eye decoders when they share one hardware VPU.
+    pub max_per_eye_total_bitrate_bps: u64,
 }
 
 impl DecoderLimits {
     /// The Pico 4 Enterprise, the headset this fork targets. Its `OMX.qcom.video.decoder.avc`
     /// lists level 6.1 for Baseline, Main and High with a 220 Mbps bitrate range, and
     /// `OMX.qcom.video.decoder.hevc` lists high tier 6.1 for Main and Main10 with 160 Mbps.
+    /// Per-eye H.264 runs cleanly at 2 x 220 = 440 Mbps, whereas both HEVC eye decoders share
+    /// the single Snapdragon XR2 Venus VPU and saturate above ~220-250 Mbps at 90 Hz (10-bit
+    /// CABAC reaches ~11 ms/frame by 320 Mbps), so per-eye HEVC is capped at 200 Mbps total.
     /// No hardware AV1 decoder.
     pub fn pico_4_enterprise(codec: CodecType) -> Option<Self> {
         match codec {
@@ -104,13 +109,23 @@ impl DecoderLimits {
                 max_level: 61,
                 high_tier: false,
                 max_bitrate_bps: 220_000_000,
+                max_per_eye_total_bitrate_bps: 440_000_000,
             }),
             CodecType::Hevc => Some(Self {
                 max_level: 61,
                 high_tier: true,
                 max_bitrate_bps: 160_000_000,
+                max_per_eye_total_bitrate_bps: 200_000_000,
             }),
             CodecType::AV1 | CodecType::Pyrowave => None,
+        }
+    }
+
+    pub fn total_bitrate_bps(self, per_eye_streams: bool) -> u64 {
+        if per_eye_streams {
+            self.max_per_eye_total_bitrate_bps
+        } else {
+            self.max_bitrate_bps
         }
     }
 }

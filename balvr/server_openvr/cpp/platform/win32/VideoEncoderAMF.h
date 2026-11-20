@@ -139,7 +139,8 @@ private:
     // client's decoder. Logs each term.
     void UpdateMaxBitrate(const amf::AMFComponentPtr& encoder, int codec);
     // Target, peak and VBV size for bitRate, with target and peak held to m_maxBitrate.
-    void SetBitrate(
+    // Returns true if the rate-control properties changed and were written to AMF.
+    bool SetBitrate(
         const amf::AMFComponentPtr& encoder,
         int codec,
         amf_int64 bitRate,
@@ -173,6 +174,10 @@ private:
     // The target SetBitrate holds to: m_maxBitrate, raised when fewer than m_refreshRate frames
     // a second are encoded, because the target is spread over m_refreshRate frames.
     amf_int64 m_bitrateLimit = 0;
+    // Last rate-control properties applied to AMF; skip redundant SetProperty calls when steady.
+    amf_int64 m_appliedBitrate = -1;
+    amf_int64 m_appliedPeakBitrate = -1;
+    amf_int64 m_appliedVbvBufferSize = -1;
 
     bool m_hasQueryTimeout;
     bool m_hasPreAnalysis;
