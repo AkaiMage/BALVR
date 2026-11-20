@@ -3668,7 +3668,7 @@ fn foveated_encoding_default() -> SwitchDefault<FoveatedEncodingConfigDefault> {
             force_enable: false,
             center_size: ArrayDefault {
                 gui_collapsed: false,
-                content: [0.25, 0.25],
+                content: [0.4, 0.4],
             },
             center_shift: ArrayDefault {
                 gui_collapsed: false,
@@ -3676,7 +3676,7 @@ fn foveated_encoding_default() -> SwitchDefault<FoveatedEncodingConfigDefault> {
             },
             edge_ratio: ArrayDefault {
                 gui_collapsed: false,
-                content: [4., 5.],
+                content: [3., 5.],
             },
         },
     }

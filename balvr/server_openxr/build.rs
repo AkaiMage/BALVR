@@ -119,6 +119,15 @@ fn main() {
     for path in sources {
         println!("cargo:rerun-if-changed={}", path.display());
     }
+    for entry in walkdir::WalkDir::new(openvr_cpp.join("shared/vk"))
+        .into_iter()
+        .filter_map(|entry| entry.ok())
+    {
+        let path = entry.into_path();
+        if path.extension().is_some_and(|ext| ext == "h") {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
 }
 
 fn windows_sdk_cppwinrt() -> PathBuf {

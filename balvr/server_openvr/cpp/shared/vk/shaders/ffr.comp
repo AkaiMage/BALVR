@@ -34,8 +34,6 @@ layout(push_constant) uniform FoveationParams {
     uint _pad0;
 } params;
 
-const int MAX_TAPS_PER_AXIS = 16;
-const float FOOTPRINT_TOLERANCE = 0.25;
 const float SATURATION_KNEE = 0.5;
 
 vec3 saturateWithinGamut(vec3 pixel, vec3 gains) {
@@ -129,24 +127,21 @@ void main() {
     vec2 csY = compressAxisAndSlope(eyeUV.y, params.centerSize.y, centerShift.y, params.edgeRatio.y);
     vec2 center = vec2(csX.x, csY.x);
     vec2 footprint = vec2(csX.y, csY.y) * pixelStep;
-    vec2 footPx = abs(footprint) * sourceEyeSize;
-    ivec2 taps = clamp(
-        ivec2(ceil(footPx - FOOTPRINT_TOLERANCE)),
-        ivec2(1),
-        ivec2(MAX_TAPS_PER_AXIS)
-    );
+    vec2 footPx = max(abs(footprint) * sourceEyeSize, vec2(1.0));
+    float maxFoot = max(footPx.x, footPx.y);
 
-    vec2 lo = 0.5 / sourceEyeSize;
+    vec2 invSrcSize = 1.0 / sourceEyeSize;
+    vec2 lo = 0.5 * invSrcSize;
     vec2 hi = 1.0 - lo;
+    vec2 cUV = clamp(center, lo, hi);
 
+    float grainWeight = 0.0;
+    bool isCenter1to1 = (footPx.x <= 1.001 && footPx.y <= 1.001);
     vec3 pixel;
-    if (taps.x == 1 && taps.y == 1) {
-        vec2 cUV = clamp(center, lo, hi);
+    if (isCenter1to1) {
         pixel = sampleSource(cUV, isRightEye).rgb;
 
-        // Fused 3x3 bilateral grain filter in the 1:1 foveal center (periphery box-averaging
-        // already cancels high-frequency film grain across 2x2..4x5 source pixels).
-        float grainWeight = 0.0;
+        // Exact 3x3 bilateral grain filter in the 1:1 foveal center.
         if (params.applyGrain != 0u) {
             vec2 localUV = isRightEye ? vec2(1.0 - cUV.x, cUV.y) : cUV;
             ivec2 eyeDim = ivec2(sourceEyeSize);
@@ -171,91 +166,78 @@ void main() {
                 pixel = mix(pixel, gSum / gCount, grainWeight);
             }
         }
-
-        // Fused 3x3 unsharp-mask sharpening in the 1:1 foveal center (preserves sharp edges while
-        // avoiding re-amplification of sub-threshold film grain, and fades smoothly to 0 at the
-        // exact taps==1 cutoff footPx = 1.25).
-        if (params.applyColor != 0u && params.sharpening != 0.0) {
-            float sharpEff = params.sharpening
-                * clamp((1.25 - max(footPx.x, footPx.y)) * 4.0, 0.0, 1.0);
-            if (sharpEff > 1e-4) {
-                vec2 dUV = 1.0 / sourceEyeSize;
-                vec3 nbSum =
-                      sampleSource(clamp(cUV + vec2(-dUV.x, -dUV.y), lo, hi), isRightEye).rgb
-                    + sampleSource(clamp(cUV + vec2(   0.0, -dUV.y), lo, hi), isRightEye).rgb
-                    + sampleSource(clamp(cUV + vec2(+dUV.x, -dUV.y), lo, hi), isRightEye).rgb
-                    + sampleSource(clamp(cUV + vec2(+dUV.x,    0.0), lo, hi), isRightEye).rgb
-                    + sampleSource(clamp(cUV + vec2(+dUV.x, +dUV.y), lo, hi), isRightEye).rgb
-                    + sampleSource(clamp(cUV + vec2(   0.0, +dUV.y), lo, hi), isRightEye).rgb
-                    + sampleSource(clamp(cUV + vec2(-dUV.x, +dUV.y), lo, hi), isRightEye).rgb
-                    + sampleSource(clamp(cUV + vec2(-dUV.x,    0.0), lo, hi), isRightEye).rgb;
-                vec3 detail = pixel - nbSum * 0.125;
-                if (grainWeight > 0.0) {
-                    vec3 edgeMask = smoothstep(
-                        vec3(params.grainThreshold * 0.5),
-                        vec3(params.grainThreshold * 2.0),
-                        abs(detail)
-                    );
-                    detail *= mix(vec3(1.0), edgeMask, grainWeight);
-                }
-                pixel += detail * sharpEff;
-            }
-        }
     } else {
-        // Keep film-grain suppression continuous across the 1:1 -> periphery transition (including
-        // the horizontal/vertical crosshairs where one axis stays 1:1) by smoothly expanding narrow
-        // axes up to a 3-texel footprint only on grain-masked blocks (zero blur on edges/UI where
-        // mask == 0). Two bilinear taps across a 3-texel footprint sit at +/-0.75 texels (4 fetches
-        // total, ~8.5-10 effective texels — matching the 3x3=9 texel interior smoothly).
-        vec2 effFoot = footprint;
-        ivec2 effTaps = taps;
-        if (params.applyGrain != 0u && (taps.x < 3 || taps.y < 3)) {
-            vec2 cUV = clamp(center, lo, hi);
+        // Exact continuous area-box filter with texel-aligned hardware bilinear pair folding:
+        // integrates the exact [center - W/2, center + W/2] texel footprint in ceil((W+1)/2)
+        // fetches per axis (e.g., 2x2 for W=3, 3x3 for W=5, 4x4 for W=7) with zero step/seam
+        // as footPx crosses any integer width. On grain-masked blocks, smoothly expands narrow
+        // axes up to W=3.0 (exact match to the 1:1 3x3 grain filter) with zero edge blur.
+        vec2 effFootPx = footPx;
+        if (params.applyGrain != 0u && (footPx.x < 3.0 || footPx.y < 3.0)) {
             vec2 localUV = isRightEye ? vec2(1.0 - cUV.x, cUV.y) : cUV;
             ivec2 eyeDim = ivec2(sourceEyeSize);
             ivec2 srcEyePx = clamp(ivec2(floor(localUV * sourceEyeSize)), ivec2(0), eyeDim - 1);
             ivec2 maskPx = ivec2((isRightEye ? (eyeDim.x >> 1) : 0) + (srcEyePx.x >> 1), srcEyePx.y >> 1);
-            float grainWeight = texelFetch(grainMaskTex, maskPx, 0).r;
+            grainWeight = texelFetch(grainMaskTex, maskPx, 0).r;
             if (grainWeight > 0.0) {
-                vec2 minFoot = vec2(mix(1.0, 3.0, grainWeight));
-                vec2 effFootPx = max(footPx, minFoot);
-                effFoot = effFootPx / sourceEyeSize;
-                if (taps.x < 3 && effFootPx.x > footPx.x) {
-                    effTaps.x = 2;
-                }
-                if (taps.y < 3 && effFootPx.y > footPx.y) {
-                    effTaps.y = 2;
-                }
+                effFootPx = max(effFootPx, vec2(mix(1.0, 3.0, grainWeight)));
             }
         }
 
-        // Fold consecutive tap pairs only when effTaps >= 4 (keeping exact 2- and 3-tap sampling
-        // around the 1:1 border so taps==2 never collapses to a single unfiltered center fetch).
-        int pairsX = (effTaps.x >= 4) ? (effTaps.x >> 1) : 0;
-        int remX = effTaps.x - (pairsX << 1);
-        int pairsY = (effTaps.y >= 4) ? (effTaps.y >> 1) : 0;
-        int remY = effTaps.y - (pairsY << 1);
-        int iterX = pairsX + remX;
-        int iterY = pairsY + remY;
-        vec2 invTaps = 1.0 / vec2(effTaps);
+        vec2 cx = clamp(center * sourceEyeSize, vec2(0.5), sourceEyeSize - vec2(0.5));
+        vec2 halfW = min(effFootPx, vec2(16.0)) * 0.5;
+        vec2 L = max(cx - halfW, vec2(0.0));
+        vec2 R = min(cx + halfW, sourceEyeSize);
+        ivec2 j0 = ivec2(floor(L));
+        ivec2 j1 = max(j0, ivec2(ceil(R)) - 1);
 
-        vec4 sum = vec4(0.0);
-        for (int py = 0; py < iterY; ++py) {
-            bool isPairY = py < pairsY;
-            float wy = isPairY ? 2.0 : 1.0;
-            float tapIdxY = isPairY ? (float(py * 2) + 1.0) : (float(pairsY * 2 + (py - pairsY)) + 0.5);
-            float offY = tapIdxY * invTaps.y - 0.5;
-            float uvY = clamp(center.y + effFoot.y * offY, lo.y, hi.y);
-            for (int px2 = 0; px2 < iterX; ++px2) {
-                bool isPairX = px2 < pairsX;
-                float w = wy * (isPairX ? 2.0 : 1.0);
-                float tapIdxX = isPairX ? (float(px2 * 2) + 1.0) : (float(pairsX * 2 + (px2 - pairsX)) + 0.5);
-                float offX = tapIdxX * invTaps.x - 0.5;
-                float uvX = clamp(center.x + effFoot.x * offX, lo.x, hi.x);
-                sum += w * sampleSource(vec2(uvX, uvY), isRightEye);
+        vec3 sum = vec3(0.0);
+        float wSum = 0.0;
+        for (int jy = j0.y; jy <= j1.y; jy += 2) {
+            float wy0 = min(R.y, float(jy + 1)) - max(L.y, float(jy));
+            float wy1 = (jy + 1 <= j1.y) ? (min(R.y, float(jy + 2)) - max(L.y, float(jy + 1))) : 0.0;
+            float wy = wy0 + wy1;
+            float uvY = (float(jy) + 0.5 + wy1 / max(wy, 1e-6)) * invSrcSize.y;
+            for (int jx = j0.x; jx <= j1.x; jx += 2) {
+                float wx0 = min(R.x, float(jx + 1)) - max(L.x, float(jx));
+                float wx1 = (jx + 1 <= j1.x) ? (min(R.x, float(jx + 2)) - max(L.x, float(jx + 1))) : 0.0;
+                float wx = wx0 + wx1;
+                float uvX = (float(jx) + 0.5 + wx1 / max(wx, 1e-6)) * invSrcSize.x;
+                float w = wx * wy;
+                sum += w * sampleSource(vec2(uvX, uvY), isRightEye).rgb;
+                wSum += w;
             }
         }
-        pixel = (sum / float(effTaps.x * effTaps.y)).rgb;
+        pixel = sum / wSum;
+    }
+
+    // Smoothly faded unsharp-mask sharpening: 100% across the 1:1 foveal center (maxFoot == 1.0),
+    // gliding C1-smoothly to 0% over maxFoot in [1.0, 3.0] (~13-20 deg) so there is zero vertical
+    // sharpening cliff on menu text.
+    if (params.applyColor != 0u && params.sharpening != 0.0) {
+        float sharpEff = params.sharpening * smoothstep(3.0, 1.0, maxFoot);
+        if (sharpEff > 1e-4) {
+            vec2 dUV = footPx * invSrcSize;
+            vec3 nbSum =
+                  sampleSource(clamp(cUV + vec2(-dUV.x, -dUV.y), lo, hi), isRightEye).rgb
+                + sampleSource(clamp(cUV + vec2(   0.0, -dUV.y), lo, hi), isRightEye).rgb
+                + sampleSource(clamp(cUV + vec2(+dUV.x, -dUV.y), lo, hi), isRightEye).rgb
+                + sampleSource(clamp(cUV + vec2(+dUV.x,    0.0), lo, hi), isRightEye).rgb
+                + sampleSource(clamp(cUV + vec2(+dUV.x, +dUV.y), lo, hi), isRightEye).rgb
+                + sampleSource(clamp(cUV + vec2(   0.0, +dUV.y), lo, hi), isRightEye).rgb
+                + sampleSource(clamp(cUV + vec2(-dUV.x, +dUV.y), lo, hi), isRightEye).rgb
+                + sampleSource(clamp(cUV + vec2(-dUV.x,    0.0), lo, hi), isRightEye).rgb;
+            vec3 detail = pixel - nbSum * 0.125;
+            if (grainWeight > 0.0) {
+                vec3 edgeMask = smoothstep(
+                    vec3(params.grainThreshold * 0.5),
+                    vec3(params.grainThreshold * 2.0),
+                    abs(detail)
+                );
+                detail *= mix(vec3(1.0), edgeMask, grainWeight);
+            }
+            pixel += detail * sharpEff;
+        }
     }
 
     if (params.applyColor != 0u) {

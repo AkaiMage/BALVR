@@ -269,6 +269,11 @@ bool CEncoder::RecreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender, bool 
         m_videoEncoder->Shutdown();
         m_videoEncoder.reset();
     }
+    // VkFrameRenderer::Startup() recreates the render timeline semaphore starting at 0;
+    // discard any pre-rebuild frame signal so Run() cannot wait on a stale timeline value.
+    m_lastRenderTimelineVal = 0;
+    m_newFrameReady.Reset();
+    m_encodeFinished.Set();
 
     try {
         CreateVideoEncoder(d3dRender);

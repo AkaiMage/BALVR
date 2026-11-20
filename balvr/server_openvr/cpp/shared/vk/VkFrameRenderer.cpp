@@ -1432,7 +1432,7 @@ void VkFrameRenderer::RecordPostPasses(
             const int32_t maskEyeW = static_cast<int32_t>(m_renderWidth / 4);
             const int32_t maskH = static_cast<int32_t>(m_renderHeight / 2);
             const int32_t padBlocks = 12;
-            constexpr float kMaxFootPx = 2.40f; // covers taps < 3 (footPx <= 2.25) with margin
+            constexpr float kMaxFootPx = 3.15f; // covers footPx < 3.0 in ffr.comp with margin
             for (int eye = 0; eye < 2; ++eye) {
                 const float shiftX = (eye == 0) ? ffrPush.centerShiftLeft[0] : ffrPush.centerShiftRight[0];
                 const float shiftY = (eye == 0) ? ffrPush.centerShiftLeft[1] : ffrPush.centerShiftRight[1];
