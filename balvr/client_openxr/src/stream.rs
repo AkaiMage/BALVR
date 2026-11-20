@@ -45,6 +45,11 @@ const DECODER_MAX_TIMEOUT_MULTIPLIER: f32 = 0.8;
 /// `FrmCpu + FrmGpu` past one refresh interval (`VsyncDelay = 2`, +11 ms latency at 90 Hz).
 const POLL_RENDER_HEADROOM: Duration = Duration::from_micros(6_000);
 const POLL_MIN_FRACTION: f32 = 0.25;
+/// Extra poll grace granted only when one eye of a per-eye pair is already decoded
+/// (`has_unpaired_candidate()`) and we are waiting for its matching eye to finish, while still
+/// keeping at least `POLL_UNPAIRED_MIN_RENDER_HEADROOM` for client staging/unpack.
+const POLL_UNPAIRED_GRACE: Duration = Duration::from_micros(2_000);
+const POLL_UNPAIRED_MIN_RENDER_HEADROOM: Duration = Duration::from_micros(4_000);
 
 fn frame_poll_timeout(frame_interval: Duration) -> Duration {
     let max_timeout =
@@ -53,6 +58,17 @@ fn frame_poll_timeout(frame_interval: Duration) -> Duration {
     frame_interval
         .saturating_sub(POLL_RENDER_HEADROOM)
         .clamp(min_timeout, max_timeout)
+}
+
+fn frame_poll_unpaired_timeout(frame_interval: Duration) -> Duration {
+    let base = frame_poll_timeout(frame_interval);
+    let max_timeout =
+        Duration::from_secs_f32(frame_interval.as_secs_f32() * DECODER_MAX_TIMEOUT_MULTIPLIER);
+    let headroom_cap = frame_interval.saturating_sub(POLL_UNPAIRED_MIN_RENDER_HEADROOM);
+    (base + POLL_UNPAIRED_GRACE)
+        .min(headroom_cap)
+        .min(max_timeout)
+        .max(base)
 }
 /// Headroom reserved before the next VSync when late-latching in strict zero-buffer mode
 /// (`max_buffering_frames <= 0.0`). Client render takes ~1.2–2.0 ms on standalone headsets;
@@ -1057,6 +1073,7 @@ impl StreamContext {
         let xr_vsync_time = xr::Time::from_nanos(vsync_time.as_nanos() as _);
         let render_start = Instant::now();
         let frame_poll_deadline = render_start + frame_poll_timeout(frame_interval);
+        let unpaired_poll_deadline = render_start + frame_poll_unpaired_timeout(frame_interval);
         let zero_buffer_mode = self
             .decoders
             .iter()
@@ -1104,7 +1121,12 @@ impl StreamContext {
                 // Never unpack a new image with another frame's gaze centers or pose.
                 self.frame_gate.discard_pending();
             }
-            if Instant::now() >= frame_poll_deadline || self.decoders.iter().all(Option::is_none) {
+            let active_poll_deadline = if self.frame_gate.has_unpaired_candidate() {
+                unpaired_poll_deadline
+            } else {
+                frame_poll_deadline
+            };
+            if Instant::now() >= active_poll_deadline || self.decoders.iter().all(Option::is_none) {
                 break;
             }
 
@@ -1120,7 +1142,7 @@ impl StreamContext {
                         source.get_frame()
                     } else {
                         source.wait_frame(
-                            frame_poll_deadline.saturating_duration_since(Instant::now()),
+                            active_poll_deadline.saturating_duration_since(Instant::now()),
                         )
                     }
                 });
@@ -1135,8 +1157,12 @@ impl StreamContext {
                 }
             }
             if !progressed {
-                self.frame_wakeup
-                    .wait_since(seen_generation, frame_poll_deadline);
+                let wait_deadline = if self.frame_gate.has_unpaired_candidate() {
+                    unpaired_poll_deadline
+                } else {
+                    frame_poll_deadline
+                };
+                self.frame_wakeup.wait_since(seen_generation, wait_deadline);
             }
         }
 
@@ -1146,7 +1172,7 @@ impl StreamContext {
         let mut foveal_inset_outcome = None;
         if let Some((frame, _)) = next_frame
             && let Some((verdict, inset, waited)) =
-                self.take_foveal_inset(frame.timestamp, frame_poll_deadline)
+                self.take_foveal_inset(frame.timestamp, unpaired_poll_deadline)
         {
             match verdict {
                 FovealInsetVerdict::Draw | FovealInsetVerdict::Stalled => foveal_inset = inset,
@@ -1900,5 +1926,25 @@ mod input_pacing_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn unpaired_poll_timeout_grants_grace_while_preserving_render_headroom() {
+        for interval_us in [13_889_u64, 11_111, 8_333, 6_944] {
+            let interval = Duration::from_micros(interval_us);
+            let base = frame_poll_timeout(interval);
+            let unpaired = frame_poll_unpaired_timeout(interval);
+            assert!(unpaired >= base);
+            assert!(unpaired <= base + POLL_UNPAIRED_GRACE);
+            assert!(
+                interval - unpaired >= POLL_UNPAIRED_MIN_RENDER_HEADROOM,
+                "unpaired headroom {:?} < {:?} at {interval:?}",
+                interval - unpaired,
+                POLL_UNPAIRED_MIN_RENDER_HEADROOM
+            );
+        }
+        // At 90 Hz (11.11 ms), full 2.0 ms grace applies (5.11 ms -> 7.11 ms, leaving 4.0 ms).
+        let at_90 = frame_poll_unpaired_timeout(Duration::from_micros(11_111));
+        assert_eq!(at_90, Duration::from_micros(7_111));
     }
 }
