@@ -37,6 +37,21 @@ std::shared_ptr<VideoEncoder> CreatePictureEncoder(
     std::shared_ptr<CD3DRender> d3dRender, uint32_t width, uint32_t height, EncodedPicture picture
 );
 
+// Direct Vulkan external fence synchronization descriptors for OpenXR zero-bridge submission.
+// When passed to CopyToStaging, CEncoder skips D3D11 TouchD3DTextureForSync + m_d3dToVkFence
+// and synchronizes directly on the Vulkan Async Compute queue via imported timeline semaphores.
+struct DirectVulkanFenceSync {
+    HANDLE fenceNtHandle = nullptr;
+    uint64_t waitValue = 0;
+    uint64_t signalValue = 0;
+};
+
+struct DirectVulkanSync {
+    // Unique shared D3D11.4 / D3D12 fences waited/signaled directly via Vulkan timeline semaphores.
+    const DirectVulkanFenceSync* fences = nullptr;
+    uint32_t fenceCount = 0;
+};
+
 //----------------------------------------------------------------------------
 // Blocks on reading backbuffer from gpu, so WaitForPresent can return
 // as soon as we know rendering made it this frame.  This step of the pipeline
@@ -76,10 +91,12 @@ public:
         const FrameQuadOverlay* quads = nullptr,
         int quadCount = 0,
         const FrameEyeView* eyeViews = nullptr,
-        const uint32_t textureSlices[][2] = nullptr
+        const uint32_t textureSlices[][2] = nullptr,
+        const DirectVulkanSync* directSync = nullptr
     );
 
     bool IsVulkanPipeline() const { return m_useVulkanPipeline; }
+    bool SupportsDirectVulkanFence() const { return m_useVulkanPipeline && m_vkCtx != nullptr; }
 
     virtual void Run();
 
@@ -101,6 +118,8 @@ public:
 
     // Drops any cached FrameRender / Vulkan shader view referencing `texture`.
     void EvictInputView(ID3D11Texture2D* texture);
+    // Drops a cached imported Vulkan timeline semaphore for a released OpenXR D3D12 fence.
+    void EvictExternalFence(HANDLE fenceNtHandle);
 
     // Associates an already-opened Win32 NT shared texture handle (e.g. from OpenXR
     // OpenSharedResource1) so Vulkan can import the texture zero-copy without calling
@@ -122,6 +141,7 @@ private:
     void ShutdownVulkanBridge();
     void ClearVkImportCache();
     const ImportedVkTexture* ImportD3DTextureToVulkan(ID3D11Texture2D* texture);
+    VkSemaphore ImportExternalFenceToVulkan(HANDLE fenceNtHandle);
     void TouchD3DTextureForSync(ID3D11Texture2D* texture, DXGI_FORMAT format);
     // Throws if no video encoder is available.
     void CreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender);
@@ -179,6 +199,7 @@ private:
     uint64_t m_lastRenderTimelineVal = 0;
     bool m_useVulkanPipeline = false;
     std::unordered_map<ID3D11Texture2D*, ImportedVkTexture> m_vkImportedTextures;
+    std::unordered_map<HANDLE, VkSemaphore> m_vkImportedFences;
     std::unordered_map<DXGI_FORMAT, ComPtr<ID3D11Texture2D>> m_d3dTouchScratch;
     std::unordered_map<ID3D11Texture2D*, HANDLE> m_externalNtHandles;
     vr::HmdRect2_t m_cachedViewProj[2]{};

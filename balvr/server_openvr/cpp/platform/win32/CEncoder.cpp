@@ -84,6 +84,7 @@ void CEncoder::InitializeVulkanBridge(std::shared_ptr<CD3DRender> d3dRender) {
 void CEncoder::ClearVkImportCache() {
     if (!m_vkCtx) {
         m_vkImportedTextures.clear();
+        m_vkImportedFences.clear();
         return;
     }
     if (m_vkRenderer && m_lastRenderTimelineVal > 0) {
@@ -93,6 +94,12 @@ void CEncoder::ClearVkImportCache() {
         m_vkCtx->DestroyImage(kv.second.resource);
     }
     m_vkImportedTextures.clear();
+    for (auto& kv : m_vkImportedFences) {
+        if (kv.second != VK_NULL_HANDLE) {
+            m_vkCtx->Fn().destroySemaphore(m_vkCtx->Device(), kv.second, nullptr);
+        }
+    }
+    m_vkImportedFences.clear();
 }
 
 void CEncoder::ShutdownVulkanBridge() {
@@ -181,6 +188,24 @@ const CEncoder::ImportedVkTexture* CEncoder::ImportD3DTextureToVulkan(ID3D11Text
 
     auto inserted = m_vkImportedTextures.emplace(texture, entry);
     return &inserted.first->second;
+}
+
+VkSemaphore CEncoder::ImportExternalFenceToVulkan(HANDLE fenceNtHandle) {
+    if (!fenceNtHandle || !m_vkCtx) {
+        return VK_NULL_HANDLE;
+    }
+    auto it = m_vkImportedFences.find(fenceNtHandle);
+    if (it != m_vkImportedFences.end()) {
+        return it->second;
+    }
+    try {
+        VkSemaphore sem = m_vkCtx->ImportWin32TimelineSemaphore(fenceNtHandle);
+        m_vkImportedFences.emplace(fenceNtHandle, sem);
+        return sem;
+    } catch (const std::exception& e) {
+        Error("CEncoder: Vulkan import of D3D12 fence %p failed: %s\n", fenceNtHandle, e.what());
+        return VK_NULL_HANDLE;
+    }
 }
 
 void CEncoder::TouchD3DTextureForSync(ID3D11Texture2D* texture, DXGI_FORMAT format) {
@@ -563,7 +588,8 @@ bool CEncoder::CopyToStaging(
     const FrameQuadOverlay* quads,
     int quadCount,
     const FrameEyeView* eyeViews,
-    const uint32_t textureSlices[][2]
+    const uint32_t textureSlices[][2],
+    const DirectVulkanSync* directSync
 ) {
     std::shared_lock<std::shared_timed_mutex> composite(m_compositeMutex);
     m_presentationTime = presentationTime;
@@ -665,6 +691,70 @@ bool CEncoder::CopyToStaging(
                 }
             }
 
+            const balvr::vk::VkStereoLayer* layerPtr = useLayerHeap ? vkLayerHeap.data() : vkLayerStack;
+            const uint32_t layerTotal = useLayerHeap ? static_cast<uint32_t>(vkLayerHeap.size()) : vkLayerCount;
+
+            if (directSync) {
+                // Direct zero-bridge Vulkan sync: bypass D3D11 TouchD3DTextureForSync,
+                // m_d3dToVkFence Signal/Wait, and D3D11 Flushes completely via hardware-async
+                // imported Vulkan timeline semaphores (D3D11.4 / D3D12 shared fences).
+                constexpr uint32_t kSyncInline = 16;
+                balvr::vk::VkSemaphoreWait waitStack[kSyncInline]{};
+                balvr::vk::VkSemaphoreSignal sigStack[kSyncInline]{};
+                std::vector<balvr::vk::VkSemaphoreWait> waitHeap;
+                std::vector<balvr::vk::VkSemaphoreSignal> sigHeap;
+                uint32_t waitCount = 0;
+                uint32_t sigCount = 0;
+                const bool useFenceHeap = directSync->fenceCount > kSyncInline;
+                if (useFenceHeap) {
+                    waitHeap.reserve(directSync->fenceCount);
+                    sigHeap.reserve(directSync->fenceCount);
+                }
+                for (uint32_t i = 0; i < directSync->fenceCount; ++i) {
+                    const auto& f = directSync->fences[i];
+                    VkSemaphore sem = ImportExternalFenceToVulkan(f.fenceNtHandle);
+                    if (sem == VK_NULL_HANDLE) {
+                        return false;
+                    }
+                    if (f.waitValue > 0) {
+                        if (useFenceHeap) {
+                            waitHeap.push_back({ sem, f.waitValue });
+                        } else {
+                            waitStack[waitCount++] = { sem, f.waitValue };
+                        }
+                    }
+                    if (f.signalValue > 0) {
+                        if (useFenceHeap) {
+                            sigHeap.push_back({ sem, f.signalValue });
+                        } else {
+                            sigStack[sigCount++] = { sem, f.signalValue };
+                        }
+                    }
+                }
+                if (useFenceHeap) {
+                    waitCount = static_cast<uint32_t>(waitHeap.size());
+                    sigCount = static_cast<uint32_t>(sigHeap.size());
+                }
+
+                const uint64_t renderVal = m_vkRenderer->RenderFrame(
+                    layerPtr,
+                    layerTotal,
+                    targetTimestampNs,
+                    vkQuads.empty() ? nullptr : vkQuads.data(),
+                    static_cast<uint32_t>(vkQuads.size()),
+                    vkQuads.empty() ? nullptr : vkEyes,
+                    waitCount ? (useFenceHeap ? waitHeap.data() : waitStack) : nullptr,
+                    waitCount,
+                    sigCount ? (useFenceHeap ? sigHeap.data() : sigStack) : nullptr,
+                    sigCount
+                );
+                if (renderVal == 0) {
+                    return false;
+                }
+                m_lastRenderTimelineVal = renderVal;
+                return true;
+            }
+
             // Touch each imported D3D11 texture with a 1x1 copy before Signal and after Wait so
             // WDDM explicitly binds the resource's IDXGIKeyedMutex acquire/release fences around
             // the Vulkan timeline fence even on zero-copy direct-imported swapchain arrays.
@@ -684,8 +774,6 @@ bool CEncoder::CopyToStaging(
 
             balvr::vk::VkSemaphoreWait waitInfo{ m_vkSyncTimeline, waitVal };
             balvr::vk::VkSemaphoreSignal sigInfo{ m_vkSyncTimeline, doneVal };
-            const balvr::vk::VkStereoLayer* layerPtr = useLayerHeap ? vkLayerHeap.data() : vkLayerStack;
-            const uint32_t layerTotal = useLayerHeap ? static_cast<uint32_t>(vkLayerHeap.size()) : vkLayerCount;
             const uint64_t renderVal = m_vkRenderer->RenderFrame(
                 layerPtr,
                 layerTotal,
@@ -1143,5 +1231,21 @@ void CEncoder::EvictInputView(ID3D11Texture2D* texture) {
             m_vkCtx->DestroyImage(it->second.resource);
         }
         m_vkImportedTextures.erase(it);
+    }
+}
+
+void CEncoder::EvictExternalFence(HANDLE fenceNtHandle) {
+    if (!fenceNtHandle) {
+        return;
+    }
+    std::unique_lock<std::shared_timed_mutex> composite(m_compositeMutex);
+    if (auto it = m_vkImportedFences.find(fenceNtHandle); it != m_vkImportedFences.end()) {
+        if (m_vkRenderer && m_lastRenderTimelineVal > 0) {
+            m_vkRenderer->WaitTimeline(m_lastRenderTimelineVal);
+        }
+        if (m_vkCtx && it->second != VK_NULL_HANDLE) {
+            m_vkCtx->Fn().destroySemaphore(m_vkCtx->Device(), it->second, nullptr);
+        }
+        m_vkImportedFences.erase(it);
     }
 }

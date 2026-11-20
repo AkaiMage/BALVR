@@ -94,6 +94,9 @@ extern "C" void balvr_openxr_release_image(uint64_t handle, uint64_t fence_handl
         g_opened.erase(found);
     }
     if (fence_handle != 0) {
+        if (encoder) {
+            encoder->EvictExternalFence((HANDLE)fence_handle);
+        }
         g_fences.erase(fence_handle);
     }
 }
@@ -409,6 +412,7 @@ struct FfiQuadLayer {
 };
 
 struct FenceSyncEntry {
+    uint64_t handle;
     ID3D11Fence* fence;
     uint64_t wait_value;
     uint64_t signal_value;
@@ -448,20 +452,15 @@ extern "C" bool balvr_openxr_encoder_submit_layers(
     size_t unique_fence_count = 0;
     auto remember_sync = [&](ID3D11Texture2D* tex, uint64_t fence_handle, uint64_t wait_val, uint64_t signal_val) -> bool {
         if (fence_handle != 0) {
-            ID3D11Fence* fence = open_shared_fence(fence_handle);
-            if (!fence) {
-                fprintf(stderr, "BALVR OpenXR: failed to open shared D3D12 fence\n");
-                return false;
-            }
             for (size_t i = 0; i < unique_fence_count; ++i) {
-                if (unique_fences[i].fence == fence) {
+                if (unique_fences[i].handle == fence_handle) {
                     if (wait_val > unique_fences[i].wait_value) unique_fences[i].wait_value = wait_val;
                     if (signal_val > unique_fences[i].signal_value) unique_fences[i].signal_value = signal_val;
                     return true;
                 }
             }
             if (unique_fence_count < MAX_SYNC_ITEMS) {
-                unique_fences[unique_fence_count++] = { fence, wait_val, signal_val };
+                unique_fences[unique_fence_count++] = { fence_handle, nullptr, wait_val, signal_val };
             }
             return true;
         }
@@ -516,18 +515,35 @@ extern "C" bool balvr_openxr_encoder_submit_layers(
     }
 
     Microsoft::WRL::ComPtr<ID3D11DeviceContext4> context4;
-    if (unique_fence_count > 0) {
-        if (FAILED(g_d3d->GetContext()->QueryInterface(IID_PPV_ARGS(context4.GetAddressOf())))) {
+    auto prepare_d3d_fences = [&]() -> bool {
+        if (unique_fence_count == 0) {
+            return true;
+        }
+        if (!context4
+            && FAILED(g_d3d->GetContext()->QueryInterface(IID_PPV_ARGS(context4.GetAddressOf())))) {
             fprintf(stderr, "BALVR OpenXR: ID3D11DeviceContext4 unavailable for D3D12 interop\n");
             return false;
         }
-    }
+        for (size_t i = 0; i < unique_fence_count; ++i) {
+            if (!unique_fences[i].fence) {
+                unique_fences[i].fence = open_shared_fence(unique_fences[i].handle);
+                if (!unique_fences[i].fence) {
+                    fprintf(stderr, "BALVR OpenXR: failed to open shared D3D12 fence\n");
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
 
     struct HeldMutexes {
         IDXGIKeyedMutex* items[MAX_SYNC_ITEMS]{};
         size_t count = 0;
     };
     auto acquire_all = [&](HeldMutexes& acquired) -> bool {
+        if (!prepare_d3d_fences()) {
+            return false;
+        }
         for (size_t i = 0; i < unique_keyed_count; ++i) {
             IDXGIKeyedMutex* mutex = nullptr;
             if (!acquire_keyed(unique_keyed_textures[i], &mutex)) {
@@ -554,10 +570,12 @@ extern "C" bool balvr_openxr_encoder_submit_layers(
         }
         acquired.count = 0;
         bool signaled = false;
-        for (size_t i = 0; i < unique_fence_count; ++i) {
-            if (unique_fences[i].signal_value > 0) {
-                context4->Signal(unique_fences[i].fence, unique_fences[i].signal_value);
-                signaled = true;
+        if (context4) {
+            for (size_t i = 0; i < unique_fence_count; ++i) {
+                if (unique_fences[i].fence && unique_fences[i].signal_value > 0) {
+                    context4->Signal(unique_fences[i].fence, unique_fences[i].signal_value);
+                    signaled = true;
+                }
             }
         }
         if (signaled || had_keyed) {
@@ -573,6 +591,40 @@ extern "C" bool balvr_openxr_encoder_submit_layers(
         return ready;
     }
 
+    const bool vk_pipeline = encoder->IsVulkanPipeline();
+    bool all_direct_vk = vk_pipeline;
+    if (all_direct_vk) {
+        for (uint32_t i = 0; i < projection_count; ++i) {
+            D3D11_TEXTURE2D_DESC ld{}, rd{};
+            proj_src[i][0]->GetDesc(&ld);
+            if (ld.SampleDesc.Count > 1) {
+                all_direct_vk = false;
+                break;
+            }
+            if (proj_src[i][1] != proj_src[i][0]) {
+                proj_src[i][1]->GetDesc(&rd);
+                if (rd.SampleDesc.Count > 1) {
+                    all_direct_vk = false;
+                    break;
+                }
+            }
+        }
+    }
+    if (all_direct_vk) {
+        for (uint32_t i = 0; i < quad_count; ++i) {
+            D3D11_TEXTURE2D_DESC qd{};
+            quad_src[i]->GetDesc(&qd);
+            if (qd.SampleDesc.Count > 1 || qd.ArraySize > 1) {
+                all_direct_vk = false;
+                break;
+            }
+        }
+    }
+    const bool use_direct_vk_sync = all_direct_vk
+        && unique_keyed_count == 0
+        && unique_fence_count > 0
+        && encoder->SupportsDirectVulkanFence();
+
     ReportPresent(target_timestamp_ns, 0);
 
     // Wait for the encoder thread to release the immediate context, bounded so a stuck encode
@@ -582,7 +634,7 @@ extern "C" bool balvr_openxr_encoder_submit_layers(
     }
 
     HeldMutexes held;
-    if (!acquire_all(held)) {
+    if (!use_direct_vk_sync && !acquire_all(held)) {
         fprintf(stderr, "BALVR OpenXR: shared eye texture unavailable\n");
         release_all(held);
         encoder->SignalEncodeFinished();
@@ -617,7 +669,6 @@ extern "C" bool balvr_openxr_encoder_submit_layers(
     uint32_t texture_slices[MAX_OPENXR_LAYERS][2] = {};
     vr::VRTextureBounds_t bounds[MAX_OPENXR_LAYERS][2] = {};
     vr::HmdMatrix34_t poses[MAX_OPENXR_LAYERS] = {};
-    const bool vk_pipeline = encoder->IsVulkanPipeline();
 
     for (uint32_t i = 0; i < projection_count; ++i) {
         const auto& layer = projections[i];
@@ -738,6 +789,30 @@ extern "C" bool balvr_openxr_encoder_submit_layers(
         quad_overlays[i].premultipliedAlpha = (q.layer_flags & UNPREMULTIPLIED_ALPHA) == 0;
     }
 
+    DirectVulkanFenceSync direct_fences[MAX_SYNC_ITEMS]{};
+    DirectVulkanSync direct_sync{};
+    if (use_direct_vk_sync) {
+        for (size_t i = 0; i < unique_fence_count; ++i) {
+            direct_fences[i] = {
+                (HANDLE)unique_fences[i].handle,
+                unique_fences[i].wait_value,
+                unique_fences[i].signal_value,
+            };
+        }
+        direct_sync.fences = direct_fences;
+        direct_sync.fenceCount = static_cast<uint32_t>(unique_fence_count);
+
+        static bool logged_direct_sync = false;
+        if (!logged_direct_sync) {
+            logged_direct_sync = true;
+            Info(
+                "Direct zero-bridge Vulkan external-fence sync active (%zu shared fence%s)\n",
+                unique_fence_count,
+                unique_fence_count == 1 ? "" : "s"
+            );
+        }
+    }
+
     bool ok = false;
     try {
         ok = encoder->CopyToStaging(
@@ -753,7 +828,8 @@ extern "C" bool balvr_openxr_encoder_submit_layers(
             quad_count > 0 ? quad_overlays : nullptr,
             static_cast<int>(quad_count),
             eye_views,
-            texture_slices
+            texture_slices,
+            use_direct_vk_sync ? &direct_sync : nullptr
         );
     } catch (const std::exception& error) {
         fprintf(stderr, "BALVR OpenXR: submit threw: %s\n", error.what());
@@ -764,12 +840,19 @@ extern "C" bool balvr_openxr_encoder_submit_layers(
     }
 
     if (!ok) {
-        g_d3d->GetContext()->Flush();
-        release_all(held);
+        if (!use_direct_vk_sync) {
+            g_d3d->GetContext()->Flush();
+            release_all(held);
+        }
         encoder->SignalEncodeFinished();
         return false;
     }
-    if (vk_pipeline) {
+    if (use_direct_vk_sync) {
+        // Zero D3D11 work on this frame: Vulkan Async Compute owns the keyed mutex / D3D12 fence
+        // directly, so wake the encoder thread immediately with no D3D11 ReleaseSync/Flush.
+        ReportComposed(target_timestamp_ns, 0);
+        encoder->NewFrameReady();
+    } else if (vk_pipeline) {
         // On Vulkan, CEncoder::Run never touches the D3D11 immediate context or input swapchains,
         // so wake it before ReleaseSync + Flush to overlap ConvertToYuv/AMF submit with WDDM flush.
         ReportComposed(target_timestamp_ns, 0);
