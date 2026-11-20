@@ -107,7 +107,9 @@ vec4 applyInputAdjust(vec4 color) {
     if (shouldClamp == 1u) {
         color = clamp(color, 0.0, 1.0);
     }
-    color = encodingLinearToNonlinearRGB(color, params.encodingGamma);
+    if (params.encodingGamma != 1.0) {
+        color = encodingLinearToNonlinearRGB(color, params.encodingGamma);
+    }
     if (correctionType == 1u) {
         color = linearToNonlinearRGB(color);
     } else if (correctionType == 2u) {

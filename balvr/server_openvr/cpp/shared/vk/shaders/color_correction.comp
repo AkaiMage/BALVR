@@ -74,7 +74,9 @@ void main() {
     pixel = saturateWithinGamut(pixel, vec3(params.red, params.green, params.blue));
 
     pixel = clamp(pixel, 0.0, 1.0);
-    pixel = pow(pixel, vec3(1.0 / params.gamma));
+    if (params.gamma != 1.0) {
+        pixel = pow(pixel, vec3(1.0 / params.gamma));
+    }
 
     if (params.outputIsHdr != 0u) {
         imageStore(outHdr, px, vec4(pixel, 1.0));

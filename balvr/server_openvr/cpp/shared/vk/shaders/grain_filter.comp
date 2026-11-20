@@ -6,10 +6,12 @@ layout(set = 0, binding = 0) uniform sampler2D sourceTex;
 layout(set = 0, binding = 1) uniform sampler2D grainMaskTex;
 layout(set = 0, binding = 2, rgba8) uniform writeonly image2D outSdr;
 layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D outHdr;
+layout(set = 0, binding = 4) uniform sampler2D sourceRightTex;
 
 layout(push_constant) uniform GrainFilterParams {
     float threshold;
     uint outputIsHdr;
+    uint srcIsSplit;
 } params;
 
 float linearToSrgbCh(float c) {
@@ -29,6 +31,13 @@ void storeResult(ivec2 px, vec3 rgb) {
     }
 }
 
+vec3 fetchSource(ivec2 eyePx, int eyeWidth, bool isRight) {
+    if (params.srcIsSplit != 0u) {
+        return isRight ? texelFetch(sourceRightTex, eyePx, 0).rgb : texelFetch(sourceTex, eyePx, 0).rgb;
+    }
+    return texelFetch(sourceTex, ivec2(isRight ? (eyeWidth + eyePx.x) : eyePx.x, eyePx.y), 0).rgb;
+}
+
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     ivec2 size = (params.outputIsHdr != 0u) ? imageSize(outHdr) : imageSize(outSdr);
@@ -36,23 +45,24 @@ void main() {
         return;
     }
 
-    vec3 center = texelFetch(sourceTex, px, 0).rgb;
+    int eyeWidth = size.x >> 1;
+    bool isRight = px.x >= eyeWidth;
+    ivec2 eyePx = ivec2(isRight ? (px.x - eyeWidth) : px.x, px.y);
+
+    vec3 center = fetchSource(eyePx, eyeWidth, isRight);
     float weight = texelFetch(grainMaskTex, px >> 1, 0).r;
     if (weight <= 0.0) {
         storeResult(px, center);
         return;
     }
 
-    int eyeWidth = size.x >> 1;
-    int left = (px.x < eyeWidth) ? 0 : eyeWidth;
-    int right = left + eyeWidth - 1;
-
     vec3 sum = vec3(0.0);
     float count = 0.0;
     for (int dy = -1; dy <= 1; ++dy) {
+        int sy = clamp(eyePx.y + dy, 0, size.y - 1);
         for (int dx = -1; dx <= 1; ++dx) {
-            ivec2 at = ivec2(clamp(px.x + dx, left, right), clamp(px.y + dy, 0, size.y - 1));
-            vec3 neighbor = texelFetch(sourceTex, at, 0).rgb;
+            int sx = clamp(eyePx.x + dx, 0, eyeWidth - 1);
+            vec3 neighbor = fetchSource(ivec2(sx, sy), eyeWidth, isRight);
             vec3 diff = abs(neighbor - center);
             float neighborWeight = (diff.r <= params.threshold && diff.g <= params.threshold && diff.b <= params.threshold) ? 1.0 : 0.0;
             sum += neighbor * neighborWeight;

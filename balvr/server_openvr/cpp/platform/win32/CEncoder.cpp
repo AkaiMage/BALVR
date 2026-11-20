@@ -565,17 +565,34 @@ bool CEncoder::CopyToStaging(
     m_targetTimestampNs = targetTimestampNs;
     try {
         if (m_useVulkanPipeline && m_vkRenderer && m_d3dContext4 && m_d3dToVkFence) {
-            std::vector<std::pair<ID3D11Texture2D*, DXGI_FORMAT>> uniqueInputTextures;
+            constexpr size_t kInlineMax = 16;
+            std::pair<ID3D11Texture2D*, DXGI_FORMAT> uniqueTexStack[kInlineMax];
+            size_t uniqueTexCount = 0;
+            std::vector<std::pair<ID3D11Texture2D*, DXGI_FORMAT>> uniqueTexHeap;
             auto rememberInputTex = [&](ID3D11Texture2D* tex, DXGI_FORMAT fmt) {
-                for (const auto& kv : uniqueInputTextures) {
+                for (size_t i = 0; i < uniqueTexCount; ++i) {
+                    if (uniqueTexStack[i].first == tex) {
+                        return;
+                    }
+                }
+                for (const auto& kv : uniqueTexHeap) {
                     if (kv.first == tex) {
                         return;
                     }
                 }
-                uniqueInputTextures.emplace_back(tex, fmt);
+                if (uniqueTexCount < kInlineMax) {
+                    uniqueTexStack[uniqueTexCount++] = { tex, fmt };
+                } else {
+                    uniqueTexHeap.emplace_back(tex, fmt);
+                }
             };
-            std::vector<balvr::vk::VkStereoLayer> vkLayers;
-            vkLayers.reserve(layerCount > 0 ? layerCount : 1);
+            balvr::vk::VkStereoLayer vkLayerStack[8]{};
+            uint32_t vkLayerCount = 0;
+            std::vector<balvr::vk::VkStereoLayer> vkLayerHeap;
+            const bool useLayerHeap = layerCount > 8;
+            if (useLayerHeap) {
+                vkLayerHeap.reserve(layerCount);
+            }
             for (int i = 0; i < layerCount; ++i) {
                 if (!pTexture[i][0] || !pTexture[i][1]) {
                     continue;
@@ -594,13 +611,21 @@ bool CEncoder::CopyToStaging(
                 layer.rightView = rightImp->resource.SliceView(rightSlice);
                 layer.leftImage = leftImp->resource.image;
                 layer.rightImage = rightImp->resource.image;
+                layer.leftWidth = leftImp->resource.width;
+                layer.leftHeight = leftImp->resource.height;
+                layer.rightWidth = rightImp->resource.width;
+                layer.rightHeight = rightImp->resource.height;
                 layer.bounds[0] = bounds[i][0];
                 layer.bounds[1] = bounds[i][1];
                 layer.pose = poses[i];
                 layer.inputColorAdjust = balvr::vk::VkFrameRenderer::InputColorAdjust(
                     leftImp->dxgiFormat, m_vkRenderer->IsHdr()
                 );
-                vkLayers.push_back(layer);
+                if (useLayerHeap) {
+                    vkLayerHeap.push_back(layer);
+                } else {
+                    vkLayerStack[vkLayerCount++] = layer;
+                }
             }
 
             std::vector<balvr::vk::VkQuadLayer> vkQuads;
@@ -638,9 +663,15 @@ bool CEncoder::CopyToStaging(
             // Touch each imported D3D11 texture with a 1x1 copy before Signal and after Wait so
             // WDDM explicitly binds the resource's IDXGIKeyedMutex acquire/release fences around
             // the Vulkan timeline fence even on zero-copy direct-imported swapchain arrays.
-            for (const auto& kv : uniqueInputTextures) {
-                TouchD3DTextureForSync(kv.first, kv.second);
-            }
+            auto touchAllInputs = [&]() {
+                for (size_t i = 0; i < uniqueTexCount; ++i) {
+                    TouchD3DTextureForSync(uniqueTexStack[i].first, uniqueTexStack[i].second);
+                }
+                for (const auto& kv : uniqueTexHeap) {
+                    TouchD3DTextureForSync(kv.first, kv.second);
+                }
+            };
+            touchAllInputs();
             const uint64_t waitVal = ++m_syncFenceVal;
             const uint64_t doneVal = ++m_syncFenceVal;
             m_d3dContext4->Signal(m_d3dToVkFence.Get(), waitVal);
@@ -648,9 +679,11 @@ bool CEncoder::CopyToStaging(
 
             balvr::vk::VkSemaphoreWait waitInfo{ m_vkSyncTimeline, waitVal };
             balvr::vk::VkSemaphoreSignal sigInfo{ m_vkSyncTimeline, doneVal };
+            const balvr::vk::VkStereoLayer* layerPtr = useLayerHeap ? vkLayerHeap.data() : vkLayerStack;
+            const uint32_t layerTotal = useLayerHeap ? static_cast<uint32_t>(vkLayerHeap.size()) : vkLayerCount;
             const uint64_t renderVal = m_vkRenderer->RenderFrame(
-                vkLayers.data(),
-                static_cast<uint32_t>(vkLayers.size()),
+                layerPtr,
+                layerTotal,
                 targetTimestampNs,
                 vkQuads.empty() ? nullptr : vkQuads.data(),
                 static_cast<uint32_t>(vkQuads.size()),
@@ -666,9 +699,7 @@ bool CEncoder::CopyToStaging(
                 return false;
             }
             m_d3dContext4->Wait(m_d3dToVkFence.Get(), doneVal);
-            for (const auto& kv : uniqueInputTextures) {
-                TouchD3DTextureForSync(kv.first, kv.second);
-            }
+            touchAllInputs();
             m_lastRenderTimelineVal = renderVal;
             return true;
         }

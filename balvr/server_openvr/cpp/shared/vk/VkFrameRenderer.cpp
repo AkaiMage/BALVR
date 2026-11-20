@@ -37,14 +37,20 @@ static_assert(sizeof(CompositeParamsUbo) == 288);
 
 struct GrainMaskPush {
     float threshold;
+    uint32_t srcIsSplit;
+    uint32_t blockOffsetX;
+    uint32_t blockOffsetY;
+    uint32_t blockEndX;
+    uint32_t blockEndY;
 };
-static_assert(sizeof(GrainMaskPush) == 4);
+static_assert(sizeof(GrainMaskPush) == 24);
 
 struct GrainFilterPush {
     float threshold;
     uint32_t outputIsHdr;
+    uint32_t srcIsSplit;
 };
-static_assert(sizeof(GrainFilterPush) == 8);
+static_assert(sizeof(GrainFilterPush) == 12);
 
 struct ColorCorrectionPush {
     float renderWidth;
@@ -78,9 +84,13 @@ struct FoveationPush {
     float red;
     float green;
     float blue;
-    float _pad1;
+    uint32_t srcIsSplit;
+    uint32_t applyGrain;
+    float grainThreshold;
+    float sharpening;
+    uint32_t _pad1;
 };
-static_assert(sizeof(FoveationPush) == 96);
+static_assert(sizeof(FoveationPush) == 112);
 
 struct RgbToYuvPush {
     uint32_t pass;
@@ -500,21 +510,13 @@ void VkFrameRenderer::CreatePipelines() {
     );
 
     if (m_enableGrain) {
-        m_grainLumaPipe = BuildPipeline(
-            shaders::kgrain_luma_spv,
-            shaders::kgrain_luma_spv_size,
-            {
-                b(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
-                b(1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
-            },
-            0
-        );
         m_grainMaskPipe = BuildPipeline(
             shaders::kgrain_mask_spv,
             shaders::kgrain_mask_spv_size,
             {
                 b(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
                 b(1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+                b(2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
             },
             sizeof(GrainMaskPush)
         );
@@ -526,6 +528,7 @@ void VkFrameRenderer::CreatePipelines() {
                 b(1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
                 b(2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
                 b(3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+                b(4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
             },
             sizeof(GrainFilterPush)
         );
@@ -552,6 +555,8 @@ void VkFrameRenderer::CreatePipelines() {
                 b(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
                 b(1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
                 b(2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+                b(3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+                b(4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
             },
             sizeof(FoveationPush)
         );
@@ -594,7 +599,6 @@ void VkFrameRenderer::DestroyPipelines() {
     destroy(m_colorCorrectionPipe);
     destroy(m_grainFilterPipe);
     destroy(m_grainMaskPipe);
-    destroy(m_grainLumaPipe);
     destroy(m_compositePipe);
 }
 
@@ -672,6 +676,79 @@ uint64_t VkFrameRenderer::RenderFrame(
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     fn.beginCommandBuffer(cmd, &bi);
 
+    const float encodingGamma = static_cast<float>(1.0 / Settings_Instance()->m_encodingGamma);
+
+    // Single-layer identity fast path: when there is exactly one full-FOV stereo layer with no
+    // quads, no color/gamma adjustment, and a downstream pass that directly consumes split-eye
+    // inputs (grain or FFR), skip composite.comp entirely (saving ~0.48 ms and ~105 MB/frame).
+    auto isUnitBounds = [](const vr::VRTextureBounds_t& b) {
+        return b.uMin == 0.0f && b.vMin == 0.0f && b.uMax == 1.0f && b.vMax == 1.0f;
+    };
+    const bool hasValidFirst = (layerCount > 0 && layers && layers[0].leftView != VK_NULL_HANDLE
+                                && layers[0].rightView != VK_NULL_HANDLE);
+    bool canSkipComposite = false;
+    if (hasValidFirst && layerCount == 1 && quadCount == 0 && layers[0].inputColorAdjust == 0
+        && std::abs(encodingGamma - 1.0f) < 1e-6f && isUnitBounds(layers[0].bounds[0])
+        && isUnitBounds(layers[0].bounds[1]) && (m_enableGrain || m_enableFfe)) {
+        const auto& l0 = layers[0];
+        if (m_enableGrain || !m_enableFfe) {
+            canSkipComposite = (l0.leftWidth == m_renderWidth / 2 && l0.leftHeight == m_renderHeight
+                                && l0.rightWidth == m_renderWidth / 2
+                                && l0.rightHeight == m_renderHeight);
+        } else {
+            canSkipComposite = (l0.leftWidth > 0 && l0.leftHeight > 0
+                                && l0.leftWidth == l0.rightWidth
+                                && l0.leftHeight == l0.rightHeight);
+        }
+    }
+
+    if (canSkipComposite) {
+        const auto& layer = layers[0];
+        VkImageMemoryBarrier2 extBarriers[2]{};
+        uint32_t extCount = 0;
+        if (layer.leftImage != VK_NULL_HANDLE) {
+            extBarriers[extCount++] = {
+                VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                nullptr,
+                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                VK_ACCESS_2_MEMORY_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                VK_IMAGE_LAYOUT_GENERAL,
+                VK_IMAGE_LAYOUT_GENERAL,
+                VK_QUEUE_FAMILY_IGNORED,
+                VK_QUEUE_FAMILY_IGNORED,
+                layer.leftImage,
+                { VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS }
+            };
+        }
+        if (layer.rightImage != VK_NULL_HANDLE && layer.rightImage != layer.leftImage) {
+            extBarriers[extCount++] = {
+                VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                nullptr,
+                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                VK_ACCESS_2_MEMORY_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                VK_IMAGE_LAYOUT_GENERAL,
+                VK_IMAGE_LAYOUT_GENERAL,
+                VK_QUEUE_FAMILY_IGNORED,
+                VK_QUEUE_FAMILY_IGNORED,
+                layer.rightImage,
+                { VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS }
+            };
+        }
+        if (extCount > 0) {
+            VkDependencyInfo dep{};
+            dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            dep.imageMemoryBarrierCount = extCount;
+            dep.pImageMemoryBarriers = extBarriers;
+            fn.cmdPipelineBarrier2(cmd, &dep);
+        }
+        RecordPostPasses(
+            cmd, targetTimestampNs, layer.leftView, layer.rightView, VK_IMAGE_LAYOUT_GENERAL
+        );
+    } else {
     // Transition composed target to GENERAL for compute read/write.
     TransitionImage(
         cmd,
@@ -685,7 +762,6 @@ uint64_t VkFrameRenderer::RenderFrame(
     );
     m_composedImg.layout = VK_IMAGE_LAYOUT_GENERAL;
 
-    const float encodingGamma = static_cast<float>(1.0 / Settings_Instance()->m_encodingGamma);
     const uint32_t groupsX = divUp(m_renderWidth, 16);
     const uint32_t groupsY = divUp(m_renderHeight, 16);
 
@@ -740,8 +816,6 @@ uint64_t VkFrameRenderer::RenderFrame(
 
     // Determine if we need an initial clear (zero layers or first layer missing).
     bool drewBase = false;
-    const bool hasValidFirst = (layerCount > 0 && layers && layers[0].leftView != VK_NULL_HANDLE
-                                && layers[0].rightView != VK_NULL_HANDLE);
     if (!hasValidFirst) {
         CompositeParamsUbo clearUbo{};
         clearUbo.mode = 0;
@@ -879,11 +953,17 @@ uint64_t VkFrameRenderer::RenderFrame(
     }
 
     RecordPostPasses(cmd, targetTimestampNs);
+    }
     fn.endCommandBuffer(cmd);
 
-    // Build Vulkan 1.3 queueSubmit2 with all external waits + our timeline signal.
-    std::vector<VkSemaphoreSubmitInfo> waitInfos;
-    waitInfos.reserve(waitCount);
+    // Build Vulkan 1.3 queueSubmit2 with all external waits + our timeline signal (stack fast path).
+    VkSemaphoreSubmitInfo waitStack[8]{};
+    std::vector<VkSemaphoreSubmitInfo> waitHeap;
+    VkSemaphoreSubmitInfo* waitPtr = waitStack;
+    uint32_t waitInfoCount = 0;
+    if (waitCount > 8) {
+        waitHeap.reserve(waitCount);
+    }
     for (uint32_t i = 0; i < waitCount; ++i) {
         if (waits[i].semaphore == VK_NULL_HANDLE) {
             continue;
@@ -893,19 +973,37 @@ uint64_t VkFrameRenderer::RenderFrame(
         wi.semaphore = waits[i].semaphore;
         wi.value = waits[i].value;
         wi.stageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-        waitInfos.push_back(wi);
+        if (waitCount > 8) {
+            waitHeap.push_back(wi);
+        } else {
+            waitStack[waitInfoCount++] = wi;
+        }
+    }
+    if (waitCount > 8) {
+        waitPtr = waitHeap.data();
+        waitInfoCount = static_cast<uint32_t>(waitHeap.size());
     }
 
     const uint64_t nextVal = ++m_timelineValue;
-    std::vector<VkSemaphoreSubmitInfo> sigInfos;
-    sigInfos.reserve(1 + extraSignalCount);
+    VkSemaphoreSubmitInfo sigStack[8]{};
+    std::vector<VkSemaphoreSubmitInfo> sigHeap;
+    VkSemaphoreSubmitInfo* sigPtr = sigStack;
+    uint32_t sigInfoCount = 0;
+    const bool useSigHeap = (1 + extraSignalCount) > 8;
+    if (useSigHeap) {
+        sigHeap.reserve(1 + extraSignalCount);
+    }
     {
         VkSemaphoreSubmitInfo si{};
         si.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
         si.semaphore = m_renderTimeline;
         si.value = nextVal;
         si.stageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-        sigInfos.push_back(si);
+        if (useSigHeap) {
+            sigHeap.push_back(si);
+        } else {
+            sigStack[sigInfoCount++] = si;
+        }
     }
     for (uint32_t i = 0; i < extraSignalCount; ++i) {
         if (extraSignals[i].semaphore == VK_NULL_HANDLE) {
@@ -916,7 +1014,15 @@ uint64_t VkFrameRenderer::RenderFrame(
         si.semaphore = extraSignals[i].semaphore;
         si.value = extraSignals[i].value;
         si.stageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-        sigInfos.push_back(si);
+        if (useSigHeap) {
+            sigHeap.push_back(si);
+        } else {
+            sigStack[sigInfoCount++] = si;
+        }
+    }
+    if (useSigHeap) {
+        sigPtr = sigHeap.data();
+        sigInfoCount = static_cast<uint32_t>(sigHeap.size());
     }
 
     VkCommandBufferSubmitInfo cbsi{};
@@ -925,12 +1031,12 @@ uint64_t VkFrameRenderer::RenderFrame(
 
     VkSubmitInfo2 submitInfo{};
     submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
-    submitInfo.waitSemaphoreInfoCount = static_cast<uint32_t>(waitInfos.size());
-    submitInfo.pWaitSemaphoreInfos = waitInfos.data();
+    submitInfo.waitSemaphoreInfoCount = waitInfoCount;
+    submitInfo.pWaitSemaphoreInfos = waitInfoCount ? waitPtr : nullptr;
     submitInfo.commandBufferInfoCount = 1;
     submitInfo.pCommandBufferInfos = &cbsi;
-    submitInfo.signalSemaphoreInfoCount = static_cast<uint32_t>(sigInfos.size());
-    submitInfo.pSignalSemaphoreInfos = sigInfos.data();
+    submitInfo.signalSemaphoreInfoCount = sigInfoCount;
+    submitInfo.pSignalSemaphoreInfos = sigPtr;
 
     VkResult vr;
     {
@@ -1050,74 +1156,66 @@ uint64_t VkFrameRenderer::RenderPicture(
     return nextVal;
 }
 
-void VkFrameRenderer::RecordPostPasses(VkCommandBuffer cmd, uint64_t targetTimestampNs) {
+void VkFrameRenderer::RecordPostPasses(
+    VkCommandBuffer cmd,
+    uint64_t targetTimestampNs,
+    VkImageView directLeftView,
+    VkImageView directRightView,
+    VkImageLayout directLayout
+) {
     const auto& fn = m_ctx->Fn();
+    bool directSplit = (directLeftView != VK_NULL_HANDLE && directRightView != VK_NULL_HANDLE);
     VkImageResource* current = &m_composedImg;
 
-    auto prepareForRead = [&](VkImageResource& img) {
-        TransitionImage(
-            cmd, img.image, img.layout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
-        );
+    auto makeReadBarrier = [](VkImageResource& img) {
+        VkImageMemoryBarrier2 b{};
+        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        b.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        b.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        b.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        b.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+        b.oldLayout = img.layout;
+        b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = img.image;
+        b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS };
         img.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        return b;
     };
-    auto prepareForWrite = [&](VkImageResource& img) {
-        TransitionImage(
-            cmd, img.image, img.layout, VK_IMAGE_LAYOUT_GENERAL,
-            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-            VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT
-                | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
-        );
+    auto makeWriteBarrier = [](VkImageResource& img) {
+        VkImageMemoryBarrier2 b{};
+        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        b.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        b.srcAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT
+            | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        b.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        b.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        b.oldLayout = img.layout;
+        b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = img.image;
+        b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS };
         img.layout = VK_IMAGE_LAYOUT_GENERAL;
+        return b;
+    };
+    auto submitBarriers = [&](const VkImageMemoryBarrier2* barriers, uint32_t count) {
+        if (count == 0) {
+            return;
+        }
+        VkDependencyInfo dep{};
+        dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        dep.imageMemoryBarrierCount = count;
+        dep.pImageMemoryBarriers = barriers;
+        fn.cmdPipelineBarrier2(cmd, &dep);
     };
 
-    if (m_enableGrain) {
-        prepareForRead(*current);
-        prepareForWrite(m_grainMaskImg);
-        const float threshNorm = m_grainThreshold / 255.0f;
-        {
-            GrainMaskPush push{ threshNorm };
-            VkDescriptorImageInfo srcInfo{ m_nearestClampSampler, current->sampleView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-            VkDescriptorImageInfo dstInfo{ VK_NULL_HANDLE, m_grainMaskImg.storageView, VK_IMAGE_LAYOUT_GENERAL };
-            VkWriteDescriptorSet writes[2]{
-                { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &srcInfo, nullptr, nullptr },
-                { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &dstInfo, nullptr, nullptr },
-            };
-            fn.cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_grainMaskPipe.pipeline);
-            fn.cmdPushConstants(cmd, m_grainMaskPipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-            fn.cmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_grainMaskPipe.layout, 0, 2, writes);
-            fn.cmdDispatch(cmd, divUp(m_renderWidth / 2, 8), divUp(m_renderHeight / 2, 8), 1);
-        }
-
-        prepareForRead(m_grainMaskImg);
-        prepareForWrite(m_grainOutImg);
-        {
-            GrainFilterPush push{ threshNorm, m_enableHdr ? 1u : 0u };
-            VkDescriptorImageInfo srcInfo{ m_nearestClampSampler, current->sampleView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-            VkDescriptorImageInfo maskInfo{ m_nearestClampSampler, m_grainMaskImg.sampleView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-            VkDescriptorImageInfo sdrOut{ VK_NULL_HANDLE, m_enableHdr ? m_dummyRgba8.storageView : m_grainOutImg.storageView, VK_IMAGE_LAYOUT_GENERAL };
-            VkDescriptorImageInfo hdrOut{ VK_NULL_HANDLE, m_enableHdr ? m_grainOutImg.storageView : m_dummyRgba16f.storageView, VK_IMAGE_LAYOUT_GENERAL };
-            VkWriteDescriptorSet writes[4]{
-                { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &srcInfo, nullptr, nullptr },
-                { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &maskInfo, nullptr, nullptr },
-                { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &sdrOut, nullptr, nullptr },
-                { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &hdrOut, nullptr, nullptr },
-            };
-            fn.cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_grainFilterPipe.pipeline);
-            fn.cmdPushConstants(cmd, m_grainFilterPipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-            fn.cmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_grainFilterPipe.layout, 0, 4, writes);
-            fn.cmdDispatch(cmd, divUp(m_renderWidth, 16), divUp(m_renderHeight, 16), 1);
-        }
-        current = &m_grainOutImg;
-    }
-
-    // Gather live color-correction parameters once. When FFR is enabled and sharpening == 0,
-    // point color correction is fused directly into ffr.comp at encoded resolution (saving an
-    // entire 5120x2560 read+write pass and ~105 MB/frame of VRAM bandwidth).
-    bool fuseColorIntoFfr = false;
+    // Gather live color-correction parameters up front. When FFR is enabled, both point color
+    // correction AND 1:1 foveal sharpening are fused into ffr.comp (eliminating a full 5120x2560
+    // pass and ~105 MB/frame of VRAM traffic).
     ColorCorrectionPush colorPush{};
+    bool colorIsIdentity = true;
     if (m_enableColorCorrection) {
         const auto* settings = Settings_Instance();
         const auto live = GetColorCorrection();
@@ -1143,97 +1241,367 @@ void VkFrameRenderer::RecordPostPasses(VkCommandBuffer cmd, uint64_t targetTimes
             colorPush.blue = settings->m_blue;
         }
         colorPush.outputIsHdr = m_enableHdr ? 1u : 0u;
-        fuseColorIntoFfr = m_enableFfe && (colorPush.sharpening == 0.0f);
+        colorIsIdentity = (colorPush.brightness == 0.0f && colorPush.contrast == 1.0f
+                           && colorPush.saturation == 1.0f && colorPush.gamma == 1.0f
+                           && colorPush.sharpening == 0.0f && colorPush.red == 1.0f
+                           && colorPush.green == 1.0f && colorPush.blue == 1.0f);
     }
 
-    if (m_enableColorCorrection && !fuseColorIntoFfr) {
-        prepareForRead(*current);
-        prepareForWrite(m_colorOutImg);
+    const bool fuseColorIntoFfr = m_enableFfe && m_enableColorCorrection;
+    const bool fuseGrainIntoFfr = m_enableFfe && m_enableGrain;
 
-        VkDescriptorImageInfo srcInfo{ m_linearClampSampler, current->sampleView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-        VkDescriptorImageInfo sdrOut{ VK_NULL_HANDLE, m_enableHdr ? m_dummyRgba8.storageView : m_colorOutImg.storageView, VK_IMAGE_LAYOUT_GENERAL };
-        VkDescriptorImageInfo hdrOut{ VK_NULL_HANDLE, m_enableHdr ? m_colorOutImg.storageView : m_dummyRgba16f.storageView, VK_IMAGE_LAYOUT_GENERAL };
-        VkWriteDescriptorSet writes[3]{
-            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &srcInfo, nullptr, nullptr },
-            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &sdrOut, nullptr, nullptr },
-            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &hdrOut, nullptr, nullptr },
-        };
-        fn.cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_colorCorrectionPipe.pipeline);
-        fn.cmdPushConstants(cmd, m_colorCorrectionPipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(colorPush), &colorPush);
-        fn.cmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_colorCorrectionPipe.layout, 0, 3, writes);
-        fn.cmdDispatch(cmd, divUp(m_renderWidth, 16), divUp(m_renderHeight, 16), 1);
-        current = &m_colorOutImg;
-    }
-
+    // Gather foveation parameters + eye-tracked centers up front so foveal-ROI grain_mask knows
+    // the exact 1:1 center bounding box for each eye.
+    FoveationPush ffrPush{};
     if (m_enableFfe) {
-        prepareForRead(*current);
-        prepareForWrite(m_ffrOutImg);
-
         const auto* settings = Settings_Instance();
         const auto& foveation = settings->m_foveatedEncoding;
-        FoveationPush push{};
-        push.targetResolution[0] = m_renderWidth / 2;
-        push.targetResolution[1] = m_renderHeight;
-        push.optimizedResolution[0] = foveation.encodedViewResolution[0];
-        push.optimizedResolution[1] = foveation.encodedViewResolution[1];
-        push.eyeSizeRatio[0] = foveation.viewRatio[0];
-        push.eyeSizeRatio[1] = foveation.viewRatio[1];
-        push.centerSize[0] = foveation.centerSize[0];
-        push.centerSize[1] = foveation.centerSize[1];
-        push.centerShiftLeft[0] = foveation.centerShifts[0][0];
-        push.centerShiftLeft[1] = foveation.centerShifts[0][1];
-        push.centerShiftRight[0] = foveation.centerShifts[1][0];
-        push.centerShiftRight[1] = foveation.centerShifts[1][1];
-        push.edgeRatio[0] = foveation.edgeRatio[0];
-        push.edgeRatio[1] = foveation.edgeRatio[1];
-        push.outputIsHdr = m_enableHdr ? 1u : 0u;
-        if (fuseColorIntoFfr) {
-            push.applyColor = 1u;
-            push.brightness = colorPush.brightness;
-            push.contrast = colorPush.contrast;
-            push.saturation = colorPush.saturation;
-            push.gamma = colorPush.gamma;
-            push.red = colorPush.red;
-            push.green = colorPush.green;
-            push.blue = colorPush.blue;
+        ffrPush.targetResolution[0] = m_renderWidth / 2;
+        ffrPush.targetResolution[1] = m_renderHeight;
+        ffrPush.optimizedResolution[0] = foveation.encodedViewResolution[0];
+        ffrPush.optimizedResolution[1] = foveation.encodedViewResolution[1];
+        ffrPush.eyeSizeRatio[0] = foveation.viewRatio[0];
+        ffrPush.eyeSizeRatio[1] = foveation.viewRatio[1];
+        ffrPush.centerSize[0] = foveation.centerSize[0];
+        ffrPush.centerSize[1] = foveation.centerSize[1];
+        ffrPush.centerShiftLeft[0] = foveation.centerShifts[0][0];
+        ffrPush.centerShiftLeft[1] = foveation.centerShifts[0][1];
+        ffrPush.centerShiftRight[0] = foveation.centerShifts[1][0];
+        ffrPush.centerShiftRight[1] = foveation.centerShifts[1][1];
+        ffrPush.edgeRatio[0] = foveation.edgeRatio[0];
+        ffrPush.edgeRatio[1] = foveation.edgeRatio[1];
+        ffrPush.outputIsHdr = m_enableHdr ? 1u : 0u;
+        if (fuseColorIntoFfr && !colorIsIdentity) {
+            ffrPush.applyColor = 1u;
+            ffrPush.brightness = colorPush.brightness;
+            ffrPush.contrast = colorPush.contrast;
+            ffrPush.saturation = colorPush.saturation;
+            ffrPush.gamma = colorPush.gamma;
+            ffrPush.red = colorPush.red;
+            ffrPush.green = colorPush.green;
+            ffrPush.blue = colorPush.blue;
+            ffrPush.sharpening = colorPush.sharpening;
         }
 
         const auto centers = GetEyeTrackedFoveationCenters(targetTimestampNs);
         if (centers.valid) {
-            push.centerShiftLeft[0] = centers.centerShifts[0][0];
-            push.centerShiftLeft[1] = centers.centerShifts[0][1];
-            push.centerShiftRight[0] = centers.centerShifts[1][0];
-            push.centerShiftRight[1] = centers.centerShifts[1][1];
+            ffrPush.centerShiftLeft[0] = centers.centerShifts[0][0];
+            ffrPush.centerShiftLeft[1] = centers.centerShifts[0][1];
+            ffrPush.centerShiftRight[0] = centers.centerShifts[1][0];
+            ffrPush.centerShiftRight[1] = centers.centerShifts[1][1];
         }
         {
             std::lock_guard<std::mutex> lock(m_renderedMutex);
             m_renderedValid = true;
             m_renderedTimestampNs = targetTimestampNs;
-            m_renderedShifts[0][0] = push.centerShiftLeft[0];
-            m_renderedShifts[0][1] = push.centerShiftLeft[1];
-            m_renderedShifts[1][0] = push.centerShiftRight[0];
-            m_renderedShifts[1][1] = push.centerShiftRight[1];
+            m_renderedShifts[0][0] = ffrPush.centerShiftLeft[0];
+            m_renderedShifts[0][1] = ffrPush.centerShiftLeft[1];
+            m_renderedShifts[1][0] = ffrPush.centerShiftRight[0];
+            m_renderedShifts[1][1] = ffrPush.centerShiftRight[1];
         }
         ReportEncoderFoveationCenters(
             targetTimestampNs,
-            push.centerShiftLeft[0],
-            push.centerShiftLeft[1],
-            push.centerShiftRight[0],
-            push.centerShiftRight[1]
+            ffrPush.centerShiftLeft[0],
+            ffrPush.centerShiftLeft[1],
+            ffrPush.centerShiftRight[0],
+            ffrPush.centerShiftRight[1]
+        );
+    }
+
+    const float threshNorm = m_grainThreshold / 255.0f;
+
+    if (m_enableGrain) {
+        VkImageMemoryBarrier2 barriers[2]{};
+        uint32_t bCount = 0;
+        if (!directSplit) {
+            barriers[bCount++] = makeReadBarrier(*current);
+        }
+        barriers[bCount++] = makeWriteBarrier(m_grainMaskImg);
+        submitBarriers(barriers, bCount);
+
+        VkDescriptorImageInfo srcLeftInfo{
+            m_nearestClampSampler,
+            directSplit ? directLeftView : current->sampleView,
+            directSplit ? directLayout : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+        };
+        VkDescriptorImageInfo dstMaskInfo{
+            VK_NULL_HANDLE, m_grainMaskImg.storageView, VK_IMAGE_LAYOUT_GENERAL
+        };
+        VkDescriptorImageInfo srcRightInfo{
+            m_nearestClampSampler,
+            directSplit ? directRightView : m_dummyRgba8.sampleView,
+            directSplit ? directLayout : VK_IMAGE_LAYOUT_GENERAL
+        };
+        VkWriteDescriptorSet writes[3]{
+            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1,
+              VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &srcLeftInfo, nullptr, nullptr },
+            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1,
+              VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &dstMaskInfo, nullptr, nullptr },
+            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1,
+              VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &srcRightInfo, nullptr, nullptr },
+        };
+        fn.cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_grainMaskPipe.pipeline);
+        fn.cmdPushDescriptorSetKHR(
+            cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_grainMaskPipe.layout, 0, 3, writes
         );
 
-        VkDescriptorImageInfo srcInfo{ m_linearClampSampler, current->sampleView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-        VkDescriptorImageInfo sdrOut{ VK_NULL_HANDLE, m_enableHdr ? m_dummyRgba8.storageView : m_ffrOutImg.storageView, VK_IMAGE_LAYOUT_GENERAL };
-        VkDescriptorImageInfo hdrOut{ VK_NULL_HANDLE, m_enableHdr ? m_ffrOutImg.storageView : m_dummyRgba16f.storageView, VK_IMAGE_LAYOUT_GENERAL };
+        if (fuseGrainIntoFfr) {
+            // Compute per-eye foveal 1:1 bounding boxes in m_grainMaskImg so grain_mask only runs
+            // where ffr.comp will sample it (~10-25% of the full frame).
+            auto computeAxisTaps1Range = [](float centerSize,
+                                            float centerShift,
+                                            float edgeRatio,
+                                            float eyeSizeRatio,
+                                            uint32_t targetDim,
+                                            uint32_t optDim,
+                                            float& outMin,
+                                            float& outMax) {
+                const float c0 = (1.0f - centerSize) * 0.5f;
+                const float c1 = (edgeRatio - 1.0f) * c0 * (centerShift + 1.0f) / edgeRatio;
+                const float c2 = (edgeRatio - 1.0f) * centerSize + 1.0f;
+                const float loBound = c0 * (centerShift + 1.0f) / c2;
+                const float hiBound = c0 * (centerShift - 1.0f) / c2 + 1.0f;
+                auto compress = [&](float u) {
+                    const float ctr = u * c2 / edgeRatio + c1;
+                    if (u < loBound) {
+                        const float d2 = u * c2;
+                        const float g1 = u / (std::max)(loBound, 1e-6f);
+                        return g1 * ctr + (1.0f - g1) * d2;
+                    }
+                    if (u > hiBound) {
+                        const float d3 = (u - 1.0f) * c2 + 1.0f;
+                        const float g2 = (1.0f - u) / (std::max)(1.0f - hiBound, 1e-6f);
+                        return g2 * ctr + (1.0f - g2) * d3;
+                    }
+                    return ctr;
+                };
+                const float maxSlope = 1.40f
+                    * (static_cast<float>(optDim) * eyeSizeRatio)
+                    / static_cast<float>(targetDim);
+                const float slopeCenter = c2 / edgeRatio;
+                const float slopeEdge = c2 * (2.0f - 1.0f / edgeRatio);
+                float t = 0.0f;
+                if (maxSlope > slopeCenter) {
+                    t = (std::clamp)(
+                        (maxSlope - slopeCenter) / (std::max)(slopeEdge - slopeCenter, 1e-6f),
+                        0.0f,
+                        1.0f
+                    );
+                }
+                const float uMin = (std::clamp)(loBound * (1.0f - t), 0.0f, 1.0f);
+                const float uMax = (std::clamp)(hiBound + (1.0f - hiBound) * t, 0.0f, 1.0f);
+                outMin = (std::clamp)(compress(uMin), 0.0f, 1.0f);
+                outMax = (std::clamp)(compress(uMax), 0.0f, 1.0f);
+                if (outMin > outMax) {
+                    std::swap(outMin, outMax);
+                }
+            };
+
+            const uint32_t maskEyeW = m_renderWidth / 4;
+            const uint32_t maskH = m_renderHeight / 2;
+            const int32_t padBlocks = 12;
+            for (int eye = 0; eye < 2; ++eye) {
+                const float shiftX = (eye == 0) ? ffrPush.centerShiftLeft[0] : ffrPush.centerShiftRight[0];
+                const float shiftY = (eye == 0) ? ffrPush.centerShiftLeft[1] : ffrPush.centerShiftRight[1];
+                float srcMinX = 0.0f, srcMaxX = 1.0f, srcMinY = 0.0f, srcMaxY = 1.0f;
+                computeAxisTaps1Range(
+                    ffrPush.centerSize[0], shiftX, ffrPush.edgeRatio[0], ffrPush.eyeSizeRatio[0],
+                    ffrPush.targetResolution[0], ffrPush.optimizedResolution[0], srcMinX, srcMaxX
+                );
+                computeAxisTaps1Range(
+                    ffrPush.centerSize[1], shiftY, ffrPush.edgeRatio[1], ffrPush.eyeSizeRatio[1],
+                    ffrPush.targetResolution[1], ffrPush.optimizedResolution[1], srcMinY, srcMaxY
+                );
+                // Right-eye ffr eyeUV is horizontally mirrored relative to texture X.
+                const float localMinX = (eye == 1) ? (1.0f - srcMaxX) : srcMinX;
+                const float localMaxX = (eye == 1) ? (1.0f - srcMinX) : srcMaxX;
+
+                const int32_t x0 = (std::max)(0, static_cast<int32_t>(std::floor(localMinX * maskEyeW)) - padBlocks);
+                const int32_t x1 = (std::min)(static_cast<int32_t>(maskEyeW), static_cast<int32_t>(std::ceil(localMaxX * maskEyeW)) + padBlocks);
+                const int32_t y0 = (std::max)(0, static_cast<int32_t>(std::floor(srcMinY * maskH)) - padBlocks);
+                const int32_t y1 = (std::min)(static_cast<int32_t>(maskH), static_cast<int32_t>(std::ceil(srcMaxY * maskH)) + padBlocks);
+                if (x1 <= x0 || y1 <= y0) {
+                    continue;
+                }
+                const uint32_t eyeBaseX = static_cast<uint32_t>(eye) * maskEyeW;
+                GrainMaskPush push{
+                    threshNorm,
+                    directSplit ? 1u : 0u,
+                    eyeBaseX + static_cast<uint32_t>(x0),
+                    static_cast<uint32_t>(y0),
+                    eyeBaseX + static_cast<uint32_t>(x1),
+                    static_cast<uint32_t>(y1)
+                };
+                fn.cmdPushConstants(
+                    cmd, m_grainMaskPipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push
+                );
+                fn.cmdDispatch(
+                    cmd,
+                    divUp(static_cast<uint32_t>(x1 - x0), 8),
+                    divUp(static_cast<uint32_t>(y1 - y0), 8),
+                    1
+                );
+            }
+        } else {
+            GrainMaskPush push{
+                threshNorm,
+                directSplit ? 1u : 0u,
+                0u,
+                0u,
+                m_renderWidth / 2,
+                m_renderHeight / 2
+            };
+            fn.cmdPushConstants(
+                cmd, m_grainMaskPipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push
+            );
+            fn.cmdDispatch(cmd, divUp(m_renderWidth / 2, 8), divUp(m_renderHeight / 2, 8), 1);
+
+            VkImageMemoryBarrier2 fBarriers[2] = {
+                makeReadBarrier(m_grainMaskImg),
+                makeWriteBarrier(m_grainOutImg)
+            };
+            submitBarriers(fBarriers, 2);
+
+            GrainFilterPush fPush{ threshNorm, m_enableHdr ? 1u : 0u, directSplit ? 1u : 0u };
+            VkDescriptorImageInfo maskInfo{
+                m_nearestClampSampler, m_grainMaskImg.sampleView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+            };
+            VkDescriptorImageInfo sdrOut{
+                VK_NULL_HANDLE,
+                m_enableHdr ? m_dummyRgba8.storageView : m_grainOutImg.storageView,
+                VK_IMAGE_LAYOUT_GENERAL
+            };
+            VkDescriptorImageInfo hdrOut{
+                VK_NULL_HANDLE,
+                m_enableHdr ? m_grainOutImg.storageView : m_dummyRgba16f.storageView,
+                VK_IMAGE_LAYOUT_GENERAL
+            };
+            VkWriteDescriptorSet fWrites[5]{
+                { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1,
+                  VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &srcLeftInfo, nullptr, nullptr },
+                { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1,
+                  VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &maskInfo, nullptr, nullptr },
+                { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1,
+                  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &sdrOut, nullptr, nullptr },
+                { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 3, 0, 1,
+                  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &hdrOut, nullptr, nullptr },
+                { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 4, 0, 1,
+                  VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &srcRightInfo, nullptr, nullptr },
+            };
+            fn.cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_grainFilterPipe.pipeline);
+            fn.cmdPushConstants(
+                cmd, m_grainFilterPipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fPush), &fPush
+            );
+            fn.cmdPushDescriptorSetKHR(
+                cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_grainFilterPipe.layout, 0, 5, fWrites
+            );
+            fn.cmdDispatch(cmd, divUp(m_renderWidth, 16), divUp(m_renderHeight, 16), 1);
+            current = &m_grainOutImg;
+            directSplit = false;
+        }
+    }
+
+    if (m_enableColorCorrection && !fuseColorIntoFfr) {
+        VkImageMemoryBarrier2 barriers[2] = {
+            makeReadBarrier(*current),
+            makeWriteBarrier(m_colorOutImg)
+        };
+        submitBarriers(barriers, 2);
+
+        VkDescriptorImageInfo srcInfo{
+            m_linearClampSampler, current->sampleView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+        };
+        VkDescriptorImageInfo sdrOut{
+            VK_NULL_HANDLE,
+            m_enableHdr ? m_dummyRgba8.storageView : m_colorOutImg.storageView,
+            VK_IMAGE_LAYOUT_GENERAL
+        };
+        VkDescriptorImageInfo hdrOut{
+            VK_NULL_HANDLE,
+            m_enableHdr ? m_colorOutImg.storageView : m_dummyRgba16f.storageView,
+            VK_IMAGE_LAYOUT_GENERAL
+        };
         VkWriteDescriptorSet writes[3]{
-            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &srcInfo, nullptr, nullptr },
-            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &sdrOut, nullptr, nullptr },
-            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &hdrOut, nullptr, nullptr },
+            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1,
+              VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &srcInfo, nullptr, nullptr },
+            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1,
+              VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &sdrOut, nullptr, nullptr },
+            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1,
+              VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &hdrOut, nullptr, nullptr },
+        };
+        fn.cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_colorCorrectionPipe.pipeline);
+        fn.cmdPushConstants(
+            cmd, m_colorCorrectionPipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(colorPush), &colorPush
+        );
+        fn.cmdPushDescriptorSetKHR(
+            cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_colorCorrectionPipe.layout, 0, 3, writes
+        );
+        fn.cmdDispatch(cmd, divUp(m_renderWidth, 16), divUp(m_renderHeight, 16), 1);
+        current = &m_colorOutImg;
+        directSplit = false;
+    }
+
+    if (m_enableFfe) {
+        VkImageMemoryBarrier2 barriers[3]{};
+        uint32_t bCount = 0;
+        if (!directSplit && current->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            barriers[bCount++] = makeReadBarrier(*current);
+        }
+        if (fuseGrainIntoFfr) {
+            barriers[bCount++] = makeReadBarrier(m_grainMaskImg);
+        }
+        barriers[bCount++] = makeWriteBarrier(m_ffrOutImg);
+        submitBarriers(barriers, bCount);
+
+        ffrPush.srcIsSplit = directSplit ? 1u : 0u;
+        ffrPush.applyGrain = fuseGrainIntoFfr ? 1u : 0u;
+        ffrPush.grainThreshold = threshNorm;
+
+        VkDescriptorImageInfo srcInfo{
+            m_linearClampSampler,
+            directSplit ? directLeftView : current->sampleView,
+            directSplit ? directLayout : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+        };
+        VkDescriptorImageInfo sdrOut{
+            VK_NULL_HANDLE,
+            m_enableHdr ? m_dummyRgba8.storageView : m_ffrOutImg.storageView,
+            VK_IMAGE_LAYOUT_GENERAL
+        };
+        VkDescriptorImageInfo hdrOut{
+            VK_NULL_HANDLE,
+            m_enableHdr ? m_ffrOutImg.storageView : m_dummyRgba16f.storageView,
+            VK_IMAGE_LAYOUT_GENERAL
+        };
+        VkDescriptorImageInfo srcRightInfo{
+            m_linearClampSampler,
+            directSplit ? directRightView : m_dummyRgba8.sampleView,
+            directSplit ? directLayout : VK_IMAGE_LAYOUT_GENERAL
+        };
+        VkDescriptorImageInfo maskInfo{
+            m_nearestClampSampler,
+            fuseGrainIntoFfr ? m_grainMaskImg.sampleView : m_dummyR8.sampleView,
+            fuseGrainIntoFfr ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL
+        };
+        VkWriteDescriptorSet writes[5]{
+            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1,
+              VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &srcInfo, nullptr, nullptr },
+            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1,
+              VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &sdrOut, nullptr, nullptr },
+            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1,
+              VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &hdrOut, nullptr, nullptr },
+            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 3, 0, 1,
+              VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &srcRightInfo, nullptr, nullptr },
+            { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 4, 0, 1,
+              VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &maskInfo, nullptr, nullptr },
         };
         fn.cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_ffrPipe.pipeline);
-        fn.cmdPushConstants(cmd, m_ffrPipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-        fn.cmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_ffrPipe.layout, 0, 3, writes);
-        fn.cmdDispatch(cmd, divUp(m_encodedWidth, 16), divUp(m_encodedHeight, 16), 1);
+        fn.cmdPushConstants(
+            cmd, m_ffrPipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ffrPush), &ffrPush
+        );
+        fn.cmdPushDescriptorSetKHR(
+            cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_ffrPipe.layout, 0, 5, writes
+        );
+        fn.cmdDispatch(cmd, divUp(m_encodedWidth, 8), divUp(m_encodedHeight, 8), 1);
         current = &m_ffrOutImg;
     }
 
@@ -1288,8 +1656,8 @@ bool VkFrameRenderer::ConvertToYuv(
         VK_IMAGE_ASPECT_COLOR_BIT
     );
 
-    VkDescriptorImageInfo srcInfo{ m_nearestClampSampler, m_outputUnormSampleView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-    VkDescriptorImageInfo chromaReadInfo{ m_nearestClampSampler, dstYuv.uvSampleView, VK_IMAGE_LAYOUT_GENERAL };
+    VkDescriptorImageInfo srcInfo{ m_linearClampSampler, m_outputUnormSampleView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    VkDescriptorImageInfo chromaReadInfo{ m_linearClampSampler, dstYuv.uvSampleView, VK_IMAGE_LAYOUT_GENERAL };
     VkDescriptorImageInfo y8Info{ VK_NULL_HANDLE, dstYuv.tenBit ? m_dummyR8.storageView : dstYuv.yStorageView, VK_IMAGE_LAYOUT_GENERAL };
     VkDescriptorImageInfo uv8Info{ VK_NULL_HANDLE, dstYuv.tenBit ? m_dummyRg8.storageView : dstYuv.uvStorageView, VK_IMAGE_LAYOUT_GENERAL };
     VkDescriptorImageInfo y16Info{ VK_NULL_HANDLE, dstYuv.tenBit ? dstYuv.yStorageView : m_dummyR16.storageView, VK_IMAGE_LAYOUT_GENERAL };

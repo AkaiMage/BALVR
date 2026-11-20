@@ -16,6 +16,10 @@ struct VkStereoLayer {
     VkImageView rightView = VK_NULL_HANDLE;
     VkImage leftImage = VK_NULL_HANDLE;
     VkImage rightImage = VK_NULL_HANDLE;
+    uint32_t leftWidth = 0;
+    uint32_t leftHeight = 0;
+    uint32_t rightWidth = 0;
+    uint32_t rightHeight = 0;
     // Current layout of the imported external images (UNDEFINED if freshly written externally).
     VkImageLayout leftLayout = VK_IMAGE_LAYOUT_GENERAL;
     VkImageLayout rightLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -172,7 +176,13 @@ private:
         VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT
     ) const;
 
-    void RecordPostPasses(VkCommandBuffer cmd, uint64_t targetTimestampNs);
+    void RecordPostPasses(
+        VkCommandBuffer cmd,
+        uint64_t targetTimestampNs,
+        VkImageView directLeftView = VK_NULL_HANDLE,
+        VkImageView directRightView = VK_NULL_HANDLE,
+        VkImageLayout directLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+    );
 
     std::shared_ptr<VkContext> m_ctx;
     bool m_initialized = false;
@@ -229,7 +239,6 @@ private:
     VkImageView m_outputUnormSampleView = VK_NULL_HANDLE;
 
     ComputePipeline m_compositePipe{};
-    ComputePipeline m_grainLumaPipe{};
     ComputePipeline m_grainMaskPipe{};
     ComputePipeline m_grainFilterPipe{};
     ComputePipeline m_colorCorrectionPipe{};
