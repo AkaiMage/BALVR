@@ -23,7 +23,7 @@ use bindings::*;
 use balvr_common::{
     BUTTON_INFO, HAND_LEFT_ID, HAND_RIGHT_ID, HAND_TRACKER_LEFT_ID, HAND_TRACKER_RIGHT_ID, HEAD_ID,
     Pose, ViewParams, error,
-    glam::Quat,
+    glam::{EulerRot, Quat},
     parking_lot::{Mutex, RwLock},
     settings_schema::Switch,
     warn,
@@ -404,6 +404,9 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
         let mut last_resync = Instant::now();
         let mut steamvr_eye_gaze = tracking::SteamvrEyeGaze::default();
         let mut eye_tracking_report = tracking::EyeTrackingReport::default();
+        let mut prev_sampled_head: Option<Quat> = None;
+        let mut prev_predicted_head: Option<Quat> = None;
+        let mut last_head_jump_log: Option<Instant> = None;
         loop {
             let Ok(event) = events_receiver.recv() else {
                 break;
@@ -480,6 +483,10 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                     SetChaperoneArea(bounds.x, bounds.y)
                 },
                 ServerCoreEvent::LocalViewParams(params) => unsafe {
+                    warn!(
+                        "[JUMP-DIAG] server LocalViewParams: L_fov={:?} R_fov={:?}",
+                        params[0].fov, params[1].fov
+                    );
                     *LOCAL_VIEW_PARAMS.write() = params;
                     if let Some(foveation) = &mut *EYE_TRACKED_FOVEATION.lock() {
                         foveation.view_params = Some(params);
@@ -535,6 +542,40 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                         let head_motion = context.get_device_motion(*HEAD_ID, poll_timestamp);
                         let predicted_head_motion = head_motion
                             .map(|motion| motion.predict(poll_timestamp, target_timestamp));
+                        if let (Some(sampled), Some(predicted)) =
+                            (head_motion, predicted_head_motion)
+                        {
+                            let sampled_step = prev_sampled_head.map_or(0.0, |prev| {
+                                prev.angle_between(sampled.pose.orientation).to_degrees()
+                            });
+                            let pred_step = prev_predicted_head.map_or(0.0, |prev| {
+                                prev.angle_between(predicted.pose.orientation).to_degrees()
+                            });
+                            if (sampled_step > 3.5 || (pred_step > 3.5 && sampled_step < 0.4))
+                                && last_head_jump_log
+                                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(50))
+                            {
+                                last_head_jump_log = Some(Instant::now());
+                                let dq = prev_predicted_head.map_or(Quat::IDENTITY, |prev| {
+                                    (prev.inverse() * predicted.pose.orientation).normalize()
+                                });
+                                let (yaw, pitch, roll) = dq.to_euler(EulerRot::YXZ);
+                                warn!(
+                                    "[JUMP-DIAG] server tracking: pred_step={:.2}deg (pitch={:+.2} yaw={:+.2} roll={:+.2}) sampled_step={:.2}deg mtp={:.1}ms ang_vel=({:+.1},{:+.1},{:+.1})deg/s",
+                                    pred_step,
+                                    pitch.to_degrees(),
+                                    yaw.to_degrees(),
+                                    roll.to_degrees(),
+                                    sampled_step,
+                                    motion_to_photon.as_secs_f64() * 1000.0,
+                                    sampled.angular_velocity.x.to_degrees(),
+                                    sampled.angular_velocity.y.to_degrees(),
+                                    sampled.angular_velocity.z.to_degrees(),
+                                );
+                            }
+                            prev_sampled_head = Some(sampled.pose.orientation);
+                            prev_predicted_head = Some(predicted.pose.orientation);
+                        }
 
                         let eye_sample = context.get_eye_sample(poll_timestamp).unwrap_or_default();
                         if let Some(foveation) = &mut *EYE_TRACKED_FOVEATION.lock() {

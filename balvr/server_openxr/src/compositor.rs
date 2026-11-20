@@ -2,7 +2,9 @@ use crate::{
     compositor_encoder::{self, FfiEyeView, FfiProjectionLayer, FfiQuadLayer},
     encoder_ffi, session_link, settings_bridge,
 };
-use balvr_common::{DeviceMotion, Pose, ViewParams, error, info, openxr_session, warn};
+use balvr_common::{
+    DeviceMotion, Pose, ViewParams, error, glam::EulerRot, info, openxr_session, warn,
+};
 use balvr_filesystem as afs;
 use balvr_xr_runtime::protocol::{
     self, CONTROLLERS, CONTROLLERS_RESULT, EyeViews, HAPTICS, HAPTICS_ACK, HELLO, HELLO_ACK,
@@ -847,6 +849,7 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
                 }
                 let timestamp_ns = submit.time_ns.max(0) as u64;
                 let requested = Duration::from_nanos(timestamp_ns);
+                let mut pose_queue_hit = true;
                 let (head, local) = {
                     let queue = POSE_QUEUE.lock().unwrap_or_else(|error| error.into_inner());
                     queue
@@ -855,6 +858,7 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
                         .find(|sample| sample.stamp == requested)
                         .map(|sample| (sample.head, sample.local))
                         .unwrap_or_else(|| {
+                            pose_queue_hit = false;
                             (
                                 pose_from_msg(submit.pose),
                                 queue
@@ -863,6 +867,51 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
                             )
                         })
                 };
+                {
+                    static LAST_SUBMIT: Mutex<Option<(u64, Pose, [ViewParams; 2])>> =
+                        Mutex::new(None);
+                    let mut last = LAST_SUBMIT
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    if !pose_queue_hit {
+                        warn!(
+                            "[JUMP-DIAG] compositor SUBMIT: POSE_QUEUE miss for ts={timestamp_ns}"
+                        );
+                    }
+                    if let Some((prev_ts, prev_head, prev_local)) = *last {
+                        if timestamp_ns <= prev_ts {
+                            warn!(
+                                "[JUMP-DIAG] compositor SUBMIT: non-monotonic ts={timestamp_ns} <= prev={prev_ts}"
+                            );
+                        }
+                        let dt_ms = timestamp_ns.saturating_sub(prev_ts) as f64 / 1e6;
+                        let jump_deg = prev_head
+                            .orientation
+                            .angle_between(head.orientation)
+                            .to_degrees();
+                        if jump_deg > 4.5 && dt_ms < 25.0 {
+                            let dq =
+                                (prev_head.orientation.inverse() * head.orientation).normalize();
+                            let (yaw, pitch, roll) = dq.to_euler(EulerRot::YXZ);
+                            warn!(
+                                "[JUMP-DIAG] compositor SUBMIT: head jump {:.2} deg (pitch={:+.2} yaw={:+.2} roll={:+.2}) dt={:.2}ms ts={}",
+                                jump_deg,
+                                pitch.to_degrees(),
+                                yaw.to_degrees(),
+                                roll.to_degrees(),
+                                dt_ms,
+                                timestamp_ns,
+                            );
+                        }
+                        if prev_local[0].fov != local[0].fov || prev_local[1].fov != local[1].fov {
+                            warn!(
+                                "[JUMP-DIAG] compositor SUBMIT: local FOV changed L={:?}->{:?} R={:?}->{:?}",
+                                prev_local[0].fov, local[0].fov, prev_local[1].fov, local[1].fov
+                            );
+                        }
+                    }
+                    *last = Some((timestamp_ns, head, local));
+                }
                 compositor_encoder::remember_views(
                     requested,
                     local.map(|view| ViewParams {

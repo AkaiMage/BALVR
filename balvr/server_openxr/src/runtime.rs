@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use balvr_common::glam::{Quat, Vec3};
+use balvr_common::glam::{EulerRot, Quat, Vec3};
 use windows::{
     Win32::{
         Foundation::HANDLE,
@@ -1948,6 +1948,19 @@ unsafe extern "system" fn xr_locate_views(
     unsafe { *count = 2 };
     let located = with_runtime(|runtime| {
         let base = runtime.space_in_stage(info.space.into_raw(), info.display_time)?;
+        if !runtime.tracking.is_empty()
+            && !runtime
+                .tracking
+                .iter()
+                .any(|(time, _)| *time == info.display_time.as_nanos())
+        {
+            crate::ipc::trace_runtime(&format!(
+                "[JUMP-DIAG] xrLocateViews missed display_time={} (tracking len={}, newest={})",
+                info.display_time.as_nanos(),
+                runtime.tracking.len(),
+                runtime.tracking.back().map_or(0, |(t, _)| *t),
+            ));
+        }
         let tracking = runtime.tracking_at(info.display_time);
         Ok((base, tracking.head, tracking.eyes, tracking.fov))
     })
@@ -2679,6 +2692,19 @@ unsafe extern "system" fn xr_end_frame(
     // Keep submissions ordered with image deregistration on the same pipe.
     let mut link = link.lock().unwrap_or_else(|error| error.into_inner());
     let prepared = with_runtime(|runtime| -> Result<Option<(Submit, Vec<(u64, u32, u64)>)>, xr::Result> {
+        if !runtime.tracking.is_empty()
+            && !runtime
+                .tracking
+                .iter()
+                .any(|(time, _)| *time == info.display_time.as_nanos())
+        {
+            crate::ipc::trace_runtime(&format!(
+                "[JUMP-DIAG] xrEndFrame missed display_time={} (tracking len={}, newest={})",
+                info.display_time.as_nanos(),
+                runtime.tracking.len(),
+                runtime.tracking.back().map_or(0, |(t, _)| *t),
+            ));
+        }
         let tracking = runtime.tracking_at(info.display_time);
         let head_inv = glam_pose(tracking.head).inverse();
         let mut projections = Vec::new();
@@ -2725,6 +2751,39 @@ unsafe extern "system" fn xr_end_frame(
                 } else {
                     left
                 };
+                if projections.is_empty()
+                    && let Ok(Some((proj_space_stage, _, _, _, _))) =
+                        runtime.space_in_stage(projection.space.into_raw(), info.display_time)
+                {
+                    let expected_l = glam_pose(tracking.head) * glam_pose(tracking.eyes[0]);
+                    let submitted_l = proj_space_stage * pose_from_xr(left.pose);
+                    let ang_deg = expected_l
+                        .orientation
+                        .angle_between(submitted_l.orientation)
+                        .to_degrees();
+                    let pos_m = expected_l.position.distance(submitted_l.position);
+                    let fov_diff = (left.fov.angle_left - tracking.fov[0][0])
+                        .abs()
+                        .max((left.fov.angle_right - tracking.fov[0][1]).abs())
+                        .max((left.fov.angle_up - tracking.fov[0][2]).abs())
+                        .max((left.fov.angle_down - tracking.fov[0][3]).abs());
+                    if ang_deg > 0.5 || pos_m > 0.01 || fov_diff > 0.005 {
+                        let dq = (expected_l.orientation.inverse() * submitted_l.orientation)
+                            .normalize();
+                        let (yaw, pitch, roll) = dq.to_euler(EulerRot::YXZ);
+                        crate::ipc::trace_runtime(&format!(
+                            "[JUMP-DIAG] xrEndFrame view mismatch: ang={:.2}deg (pitch={:+.2} yaw={:+.2} roll={:+.2}) pos={:.3}m fov_diff={:.4}rad display_time={} stamp_ns={}",
+                            ang_deg,
+                            pitch.to_degrees(),
+                            yaw.to_degrees(),
+                            roll.to_degrees(),
+                            pos_m,
+                            fov_diff,
+                            info.display_time.as_nanos(),
+                            tracking.stamp_ns,
+                        ));
+                    }
+                }
                 let left_chain_id = left.sub_image.swapchain.into_raw();
                 let right_chain_id = right.sub_image.swapchain.into_raw();
                 let (left_index, left_handle, left_w, left_h, left_arr) = {

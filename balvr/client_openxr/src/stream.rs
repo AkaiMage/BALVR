@@ -8,12 +8,12 @@ use balvr_client_core::{
     video_decoder::{self, FrameAt, VideoDecoderConfig, VideoDecoderSource},
 };
 use balvr_common::{
-    BalvrFoveatedEncodingParams, DETACHED_CONTROLLER_LEFT_ID, DETACHED_CONTROLLER_RIGHT_ID,
+    BalvrFoveatedEncodingParams, DETACHED_CONTROLLER_LEFT_ID, DETACHED_CONTROLLER_RIGHT_ID, Fov,
     HAND_LEFT_ID, HAND_LEFT_OPENXR_AIM_ID, HAND_LEFT_OPENXR_GRIP_ID, HAND_RIGHT_ID,
     HAND_RIGHT_OPENXR_AIM_ID, HAND_RIGHT_OPENXR_GRIP_ID, HEAD_ID, Pose, RelaxedAtomic, ViewParams,
     anyhow::{Result, anyhow},
     error,
-    glam::{Mat4, UVec2, Vec2, Vec3},
+    glam::{EulerRot, Mat4, Quat, UVec2, Vec2, Vec3},
     info,
     parking_lot::{Condvar, Mutex, RwLock},
     warn,
@@ -428,6 +428,16 @@ impl FrameWakeup {
     }
 }
 
+#[derive(Default)]
+struct JumpDiagState {
+    prev_output_orient: Option<Quat>,
+    prev_headset_orient: Option<Quat>,
+    prev_fov: Option<[Fov; 2]>,
+    prev_shifts: Option<[[f32; 2]; 2]>,
+    ever_had_shifts: bool,
+    last_atw_log: Option<Instant>,
+}
+
 pub struct StreamContext {
     core_context: Arc<ClientCoreContext>,
     xr_session: xr::Session<xr::OpenGlEs>,
@@ -458,6 +468,7 @@ pub struct StreamContext {
     foveal_inset_decodes: Arc<Mutex<FovealInsetDecodes>>,
     per_eye_report: PerEyeReport,
     foveal_inset_report: FovealInsetReport,
+    jump_diag: JumpDiagState,
 }
 
 impl StreamContext {
@@ -665,6 +676,7 @@ impl StreamContext {
             foveal_inset_decodes: Arc::new(Mutex::new(FovealInsetDecodes::default())),
             per_eye_report: PerEyeReport::new(),
             foveal_inset_report: FovealInsetReport::new(),
+            jump_diag: JumpDiagState::default(),
             flashlight: false,
             right_grip: Arc::new(Mutex::new(None)),
         };
@@ -1171,6 +1183,7 @@ impl StreamContext {
         let current_headset_views = if flags.contains(xr::ViewStateFlags::ORIENTATION_VALID) {
             maybe_views
         } else {
+            warn!("[JUMP-DIAG] client render: locate_views ORIENTATION_VALID=false");
             vec![crate::default_view(), crate::default_view()]
         };
 
@@ -1181,7 +1194,15 @@ impl StreamContext {
         // Reproject a retained pair at the current vsync, not its old presentation time.
         // New frame timestamps outside the valid XrTime range also fall back to vsync.
         let mut openxr_display_time = if next_frame.is_some() {
-            presentation_time(timestamp, vsync_time)
+            let pt = presentation_time(timestamp, vsync_time);
+            if pt != timestamp {
+                warn!(
+                    "[JUMP-DIAG] client render: presentation_time clamped ts={}ms vsync={}ms",
+                    timestamp.as_millis(),
+                    vsync_time.as_millis()
+                );
+            }
+            pt
         } else {
             vsync_time
         };
@@ -1202,6 +1223,100 @@ impl StreamContext {
             ];
 
             openxr_display_time = vsync_time;
+        }
+
+        if self.frame_gate.presented().is_some() || next_frame.is_some() {
+            let out_q = output_view_params[0].pose.orientation;
+            let hmd_q = crate::from_xr_quat(current_headset_views[0].pose.orientation);
+            let hmd_step_deg = self
+                .jump_diag
+                .prev_headset_orient
+                .map_or(0.0, |prev| prev.angle_between(hmd_q).to_degrees());
+            let atw_dq = (hmd_q.inverse() * out_q).normalize();
+            let atw_ang_deg = hmd_q.angle_between(out_q).to_degrees();
+            let (atw_yaw, atw_pitch, atw_roll) = atw_dq.to_euler(EulerRot::YXZ);
+            let vsync_minus_ts_ms =
+                (vsync_time.as_nanos() as i128 - timestamp.as_nanos() as i128) as f64 / 1e6;
+
+            if let Some(prev_out_q) = self.jump_diag.prev_output_orient {
+                let out_jump_deg = prev_out_q.angle_between(out_q).to_degrees();
+                if next_frame.is_some()
+                    && vsync_minus_ts_ms.abs() < 200.0
+                    && ((out_jump_deg > 3.5 && hmd_step_deg < 0.4)
+                        || (out_jump_deg > 4.0 && out_jump_deg > hmd_step_deg * 3.0))
+                {
+                    let dq = (prev_out_q.inverse() * out_q).normalize();
+                    let (yaw, pitch, roll) = dq.to_euler(EulerRot::YXZ);
+                    warn!(
+                        "[JUMP-DIAG] client render: output_pose jump {:.2} deg (pitch={:+.2} yaw={:+.2} roll={:+.2}) new_frame={} hmd_step={:.2}deg atw_pitch={:+.2}deg vsync-ts={:+.1}ms shifts={:?}",
+                        out_jump_deg,
+                        pitch.to_degrees(),
+                        yaw.to_degrees(),
+                        roll.to_degrees(),
+                        next_frame.is_some(),
+                        hmd_step_deg,
+                        atw_pitch.to_degrees(),
+                        vsync_minus_ts_ms,
+                        foveation_center_shifts,
+                    );
+                }
+            }
+            if atw_ang_deg > 4.0
+                && hmd_step_deg < 0.35
+                && next_frame.is_some()
+                && vsync_minus_ts_ms.abs() < 200.0
+                && self
+                    .jump_diag
+                    .last_atw_log
+                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(50))
+            {
+                self.jump_diag.last_atw_log = Some(Instant::now());
+                warn!(
+                    "[JUMP-DIAG] client render: ATW mismatch {:.2} deg while still (pitch={:+.2} yaw={:+.2} roll={:+.2}) new_frame={} hmd_step={:.2}deg vsync-ts={:+.1}ms",
+                    atw_ang_deg,
+                    atw_pitch.to_degrees(),
+                    atw_yaw.to_degrees(),
+                    atw_roll.to_degrees(),
+                    next_frame.is_some(),
+                    hmd_step_deg,
+                    vsync_minus_ts_ms,
+                );
+            }
+            let cur_fov = [output_view_params[0].fov, output_view_params[1].fov];
+            if let Some(prev_fov) = self.jump_diag.prev_fov
+                && prev_fov != cur_fov
+            {
+                warn!(
+                    "[JUMP-DIAG] client render: FOV changed L={:?}->{:?} R={:?}->{:?}",
+                    prev_fov[0], cur_fov[0], prev_fov[1], cur_fov[1]
+                );
+            }
+            match foveation_center_shifts {
+                Some(shifts) => {
+                    self.jump_diag.ever_had_shifts = true;
+                    if let Some(prev_shifts) = self.jump_diag.prev_shifts
+                        && (shifts[0][1] - prev_shifts[0][1]).abs() > 0.45
+                    {
+                        warn!(
+                            "[JUMP-DIAG] client render: foveation_shift_y jump {:.3} -> {:.3} new_frame={}",
+                            prev_shifts[0][1],
+                            shifts[0][1],
+                            next_frame.is_some()
+                        );
+                    }
+                    self.jump_diag.prev_shifts = Some(shifts);
+                }
+                None if self.jump_diag.ever_had_shifts => {
+                    warn!(
+                        "[JUMP-DIAG] client render: foveation_shifts became None (new_frame={})",
+                        next_frame.is_some()
+                    );
+                }
+                None => {}
+            }
+            self.jump_diag.prev_output_orient = Some(out_q);
+            self.jump_diag.prev_headset_orient = Some(hmd_q);
+            self.jump_diag.prev_fov = Some(cur_fov);
         }
 
         if next_frame.is_some() {
@@ -1385,6 +1500,8 @@ fn stream_input_loop(
     let mut last_palm_poses = [Pose::IDENTITY; 2];
     let mut last_view_params = [ViewParams::DUMMY; 2];
     let mut chord_gate = crate::capture_button::ChordGate::new();
+    let mut prev_head_orient: Option<(Duration, Quat)> = None;
+    let mut last_input_jump_log: Option<Instant> = None;
 
     let mut deadline = Instant::now();
     while running.value() {
@@ -1426,7 +1543,39 @@ fn stream_input_loop(
             continue;
         };
 
+        if let Some((prev_now, prev_q)) = prev_head_orient {
+            let ang_deg = prev_q
+                .angle_between(head_motion.pose.orientation)
+                .to_degrees();
+            let vel_deg_s = head_motion.angular_velocity.length().to_degrees();
+            let dt_ms = now.saturating_sub(prev_now).as_secs_f64() * 1000.0;
+            if dt_ms < 20.0
+                && (ang_deg > 3.5 || (vel_deg_s > 90.0 && ang_deg < 0.20))
+                && last_input_jump_log.is_none_or(|t| t.elapsed() >= Duration::from_millis(50))
+            {
+                last_input_jump_log = Some(Instant::now());
+                let dq = (prev_q.inverse() * head_motion.pose.orientation).normalize();
+                let (yaw, pitch, roll) = dq.to_euler(EulerRot::YXZ);
+                warn!(
+                    "[JUMP-DIAG] client input: head step={:.2}deg (pitch={:+.2} yaw={:+.2} roll={:+.2}) dt={:.1}ms ang_vel=({:+.1},{:+.1},{:+.1})deg/s",
+                    ang_deg,
+                    pitch.to_degrees(),
+                    yaw.to_degrees(),
+                    roll.to_degrees(),
+                    dt_ms,
+                    head_motion.angular_velocity.x.to_degrees(),
+                    head_motion.angular_velocity.y.to_degrees(),
+                    head_motion.angular_velocity.z.to_degrees(),
+                );
+            }
+        }
+        prev_head_orient = Some((now, head_motion.pose.orientation));
+
         if let Some(views) = local_views {
+            warn!(
+                "[JUMP-DIAG] client input: LocalViewParams updated L_fov={:?} R_fov={:?}",
+                views[0].fov, views[1].fov
+            );
             core_ctx.send_view_params(views);
             last_view_params = views;
         }
