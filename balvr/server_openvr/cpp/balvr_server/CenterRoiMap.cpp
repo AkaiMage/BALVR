@@ -100,3 +100,41 @@ void FillCenterRoiMap(
         }
     }
 }
+
+void HollowCenterRoiInset(
+    int width,
+    int height,
+    int block,
+    float centerX,
+    float centerY,
+    float opaqueRadius,
+    uint32_t* map,
+    int pitch
+) {
+    if (block <= 0 || opaqueRadius <= 0.0f || !map) {
+        return;
+    }
+    const int cols = (width + block - 1) / block;
+    const int rows = (height + block - 1) / block;
+    const float radiusSq = opaqueRadius * opaqueRadius;
+    const float blockSize = static_cast<float>(block);
+
+    for (int y = 0; y < rows; ++y) {
+        uint32_t* row = map + y * pitch;
+        const float y0 = static_cast<float>(y) * blockSize;
+        const float y1 = y0 + blockSize;
+        const float dy = (std::max)(std::fabs(y0 - centerY), std::fabs(y1 - centerY));
+        const float dySq = dy * dy;
+        if (dySq > radiusSq) {
+            continue;
+        }
+        for (int x = 0; x < cols; ++x) {
+            const float x0 = static_cast<float>(x) * blockSize;
+            const float x1 = x0 + blockSize;
+            const float dx = (std::max)(std::fabs(x0 - centerX), std::fabs(x1 - centerX));
+            if (dx * dx + dySq <= radiusSq) {
+                row[x] = 0;
+            }
+        }
+    }
+}

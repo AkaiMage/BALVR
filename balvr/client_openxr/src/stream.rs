@@ -40,6 +40,20 @@ use std::{
 };
 
 const DECODER_MAX_TIMEOUT_MULTIPLIER: f32 = 0.8;
+/// Minimum post-poll headroom reserved for staging/unpack GPU work (~4.2–5.5 ms at 2560x2560)
+/// so empty/repeated refreshes when server FPS < display Hz don't burn 8.9 ms polling and push
+/// `FrmCpu + FrmGpu` past one refresh interval (`VsyncDelay = 2`, +11 ms latency at 90 Hz).
+const POLL_RENDER_HEADROOM: Duration = Duration::from_micros(6_000);
+const POLL_MIN_FRACTION: f32 = 0.25;
+
+fn frame_poll_timeout(frame_interval: Duration) -> Duration {
+    let max_timeout =
+        Duration::from_secs_f32(frame_interval.as_secs_f32() * DECODER_MAX_TIMEOUT_MULTIPLIER);
+    let min_timeout = Duration::from_secs_f32(frame_interval.as_secs_f32() * POLL_MIN_FRACTION);
+    frame_interval
+        .saturating_sub(POLL_RENDER_HEADROOM)
+        .clamp(min_timeout, max_timeout)
+}
 /// Headroom reserved before the next VSync when late-latching in strict zero-buffer mode
 /// (`max_buffering_frames <= 0.0`). Client render takes ~1.2–2.0 ms on standalone headsets;
 /// reserving 7.0 ms leaves ~5.0 ms of compositor/skew margin while shifting submission ~4.1 ms
@@ -323,6 +337,7 @@ pub struct ParsedStreamConfig {
     pub decoder_options: Vec<(String, MediacodecProperty)>,
     pub interaction_sources: InteractionSourcesConfig,
     pub codec: CodecType,
+    pub use_10bit: bool,
     pub per_eye_streams: bool,
     /// Side of each eye's foveal inset square. None when the server sends no inset.
     pub foveal_inset_size: Option<u32>,
@@ -359,6 +374,15 @@ impl ParsedStreamConfig {
             decoder_options: config.settings.video.mediacodec_extra_options.clone(),
             interaction_sources: InteractionSourcesConfig::new(&config.settings),
             codec: config.settings.video.preferred_codec,
+            use_10bit: !matches!(
+                config.settings.video.preferred_codec,
+                CodecType::H264 | CodecType::Pyrowave
+            ) && config
+                .settings
+                .video
+                .encoder_config
+                .use_10bit
+                .unwrap_or(false),
             per_eye_streams: config.negotiated_config.per_eye_streams,
             foveal_inset_size: config.negotiated_config.foveal_inset_size,
             foveal_inset_edge_fade: config
@@ -582,6 +606,7 @@ impl StreamContext {
             core_ctx.platform() != Platform::SamsungGalaxyXR
                 && !config.enable_hdr
                 && config.codec != CodecType::Pyrowave,
+            config.use_10bit,
             config.encoding_gamma,
             config.upscaling.clone(),
             config.chroma_420_preview,
@@ -940,8 +965,12 @@ impl StreamContext {
                     self.foveal_inset_last_decoded = Instant::now();
                 }
                 FrameAt::Superseded => {
+                    // Do not refresh `foveal_inset_last_decoded` here: if the main decoder lags
+                    // the inset decoder by more than `READY_HOLD` frames continuously (e.g.
+                    // high-bitrate HEVC saturation), refreshing it would defeat the 500 ms
+                    // stall fallback, permanently freezing presentation and starving Adaptive
+                    // Bitrate of decoder-latency reports.
                     superseded = true;
-                    self.foveal_inset_last_decoded = Instant::now();
                 }
                 FrameAt::Pending => (),
             }
@@ -997,10 +1026,7 @@ impl StreamContext {
     ) -> xr::Result<(ProjectionLayerBuilder<'_>, Duration)> {
         let xr_vsync_time = xr::Time::from_nanos(vsync_time.as_nanos() as _);
         let render_start = Instant::now();
-        let frame_poll_deadline = render_start
-            + Duration::from_secs_f32(
-                frame_interval.as_secs_f32() * DECODER_MAX_TIMEOUT_MULTIPLIER,
-            );
+        let frame_poll_deadline = render_start + frame_poll_timeout(frame_interval);
         let zero_buffer_mode = self
             .decoders
             .iter()
@@ -1669,5 +1695,26 @@ mod input_pacing_tests {
         let inset_90 = late_latch_delay(Duration::from_micros(11_111), Some(224)).unwrap();
         assert!(inset_90 >= Duration::from_millis(3) && inset_90 <= Duration::from_micros(3_200));
         assert!(late_latch_delay(Duration::from_micros(11_111), Some(400)).is_none());
+    }
+
+    #[test]
+    fn frame_poll_timeout_preserves_single_vsync_headroom() {
+        for interval_us in [13_889_u64, 11_111, 8_333] {
+            let interval = Duration::from_micros(interval_us);
+            let poll = frame_poll_timeout(interval);
+            let latch = late_latch_delay(interval, None).unwrap();
+            assert!(
+                poll >= latch,
+                "poll ({poll:?}) must be >= late_latch ({latch:?}) at {interval:?}"
+            );
+            if interval >= Duration::from_millis(10) {
+                assert!(
+                    interval - poll >= POLL_RENDER_HEADROOM,
+                    "remaining headroom {:?} < {:?}",
+                    interval - poll,
+                    POLL_RENDER_HEADROOM
+                );
+            }
+        }
     }
 }

@@ -21,13 +21,15 @@ public:
         float radiusSq = 0.0f;
     };
 
-    // width and height must be even. Throws std::runtime_error when a D3D11 object can't be made.
+    // width and height must be even. When tenBit is true, writes full-range BT.709 P010 instead of
+    // NV12. Throws std::runtime_error when a D3D11 object can't be made.
     RgbToNv12(
         ID3D11Device* device,
         const std::vector<uint8_t>& quadVertexShader,
         const std::vector<uint8_t>& pixelShader,
         uint32_t width,
-        uint32_t height
+        uint32_t height,
+        bool tenBit = false
     );
 
     // Converts source (width x height, R8G8B8A8 UNORM or sRGB-typed; its bytes are used as
@@ -54,6 +56,7 @@ private:
 
     uint32_t m_width;
     uint32_t m_height;
+    bool m_tenBit;
     // Source bytes reinterpreted as UNORM: an sRGB view would decode them to linear light.
     Microsoft::WRL::ComPtr<ID3D11Texture2D> m_source;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_sourceView;

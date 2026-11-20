@@ -1799,6 +1799,18 @@ pub struct EyeTrackingConfig {
     #[schema(flag = "steamvr-restart")]
     pub game_eye_gaze: bool,
     #[schema(strings(
+        display_name = "Gaze pitch offset",
+        help = "Vertical trim applied to the reported eye gaze in degrees (positive shifts gaze upward). Use this if eye-tracked foveation or the foveal inset sits slightly above or below where you look even after headset calibration. Takes effect immediately."
+    ))]
+    #[schema(gui(slider(min = -10.0, max = 10.0, step = 0.5)), suffix = "°")]
+    pub gaze_pitch_offset_deg: f32,
+    #[schema(strings(
+        display_name = "Gaze yaw offset",
+        help = "Horizontal trim applied to the reported eye gaze in degrees (positive shifts gaze to the right). Takes effect immediately."
+    ))]
+    #[schema(gui(slider(min = -10.0, max = 10.0, step = 0.5)), suffix = "°")]
+    pub gaze_yaw_offset_deg: f32,
+    #[schema(strings(
         display_name = "OSC override",
         help = "Use external combined gaze received over OSC/UDP on localhost instead of headset eye directions. This input is shared by foveated encoding, eye gaze for games and social output. Turn this off to use headset eye tracking."
     ))]
@@ -2973,6 +2985,8 @@ pub fn session_settings_default() -> SettingsDefault {
                 gui_collapsed: false,
                 foveated_encoding: true,
                 game_eye_gaze: true,
+                gaze_pitch_offset_deg: 0.0,
+                gaze_yaw_offset_deg: 0.0,
                 osc_override: SwitchDefault {
                     enabled: false,
                     content: OscPortDefault { port: 9945 },
@@ -3642,7 +3656,7 @@ fn foveal_chroma_inset_default() -> FovealChromaInsetConfigDefault {
         size: 224,
         bitrate_mbps: 200,
         follow_adaptive_bitrate: true,
-        edge_fade: 0.5,
+        edge_fade: 0.3,
     }
 }
 

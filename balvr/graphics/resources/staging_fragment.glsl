@@ -94,7 +94,12 @@ void main() {
     vec2 sample_uv = uv;
 #endif
 #ifdef YUV_TARGET
-    vec3 ycbcr = texture(tex, sample_uv).rgb - vec3(0.0, 128.0 / 255.0, 128.0 / 255.0);
+#ifdef TEN_BIT_YUV
+    const float CHROMA_MIDPOINT = 512.0 / 1023.0;
+#else
+    const float CHROMA_MIDPOINT = 128.0 / 255.0;
+#endif
+    vec3 ycbcr = texture(tex, sample_uv).rgb - vec3(0.0, CHROMA_MIDPOINT, CHROMA_MIDPOINT);
     vec3 color = clamp(YCBCR_TO_RGB_FULL_BT709 * ycbcr, 0.0, 1.0);
 #else
     vec3 color = texture(tex, sample_uv).rgb;

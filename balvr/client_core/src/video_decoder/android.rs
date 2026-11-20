@@ -312,6 +312,7 @@ fn decoder_lifecycle(
     frame_notify: Arc<Condvar>,
     image_reader: &mut ImageReader,
 ) -> Result<()> {
+    let warn_on_overflow = config.max_buffering_frames > 0.0;
     image_reader.set_image_listener(Box::new({
         let image_queue = Arc::downgrade(&image_queue);
         move |image_reader| {
@@ -325,7 +326,7 @@ fn decoder_lifecycle(
                 }
                 let image_queue = &mut images.queue;
 
-                if image_queue.prepare_for_acquire() {
+                if image_queue.prepare_for_acquire() && warn_on_overflow {
                     warn!("Video frame queue overflow!");
                 }
 

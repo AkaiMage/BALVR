@@ -190,15 +190,20 @@ impl StagingRenderer {
         // The decoded picture is full-range BT.709 YCbCr that the driver converts to RGB as
         // limited range, clipping below 16 and above 235.
         fix_limited_range: bool,
+        ten_bit: bool,
         inset_color_check: bool,
     ) -> Self {
         let gl = &context.gl_context;
         context.make_current();
 
+        let mut extra_defines = Vec::new();
+        if ten_bit {
+            extra_defines.push("TEN_BIT_YUV".to_owned());
+        }
         let program = create_program(
             gl,
             include_str!("../resources/staging_vertex.glsl"),
-            &picture_fragment_shader(gl, "Staging", fix_limited_range, &[]),
+            &picture_fragment_shader(gl, "Staging", fix_limited_range, &extra_defines),
         );
         let inset_program = create_program(
             gl,

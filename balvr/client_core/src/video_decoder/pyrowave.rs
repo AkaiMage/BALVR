@@ -31,10 +31,11 @@ use std::{
 // Frames handed to GLES stay reserved for this many presents. The compositor
 // can still be sampling the previous image after the render thread has moved on.
 const SAMPLED_HOLD: usize = 2;
-// Decoded frames kept until taken. The foveal inset decodes ahead of the H.264
-// pair it belongs to, so its frame must still be there when that pair is ready.
-const READY_HOLD: usize = 3;
-// One more buffer for the frame being decoded.
+// Decoded frames kept until taken. The foveal inset decodes ahead of the H.264/HEVC
+// pair it belongs to, so holding 8 frames (~89 ms at 90 Hz) absorbs HEVC/H.264 decoder
+// pipeline latency and brief spikes without evicting the matching inset and dropping pairs.
+const READY_HOLD: usize = 8;
+// One more buffer for the frame being decoded. Must stay <= kMaxBuffers (12) in pyrowave_gpu.cpp.
 const POOL: usize = SAMPLED_HOLD + READY_HOLD + 1;
 const CHROMA_420: i32 = 0;
 const CHROMA_444: i32 = 1;

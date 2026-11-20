@@ -10,7 +10,8 @@ namespace {
 
 struct alignas(16) Nv12PassParams {
     uint32_t nv12Pass;
-    uint32_t padding[3];
+    uint32_t tenBit;
+    uint32_t padding[2];
     float insetCenterX;
     float insetCenterY;
     float insetRadiusSq;
@@ -34,12 +35,14 @@ RgbToNv12::RgbToNv12(
     const std::vector<uint8_t>& quadVertexShader,
     const std::vector<uint8_t>& pixelShader,
     uint32_t width,
-    uint32_t height
+    uint32_t height,
+    bool tenBit
 )
     : m_width(width)
-    , m_height(height) {
+    , m_height(height)
+    , m_tenBit(tenBit) {
     if (width % 2 != 0 || height % 2 != 0) {
-        throw std::runtime_error("RgbToNv12: NV12 needs an even width and height");
+        throw std::runtime_error("RgbToNv12: NV12/P010 needs an even width and height");
     }
 
     D3D11_TEXTURE2D_DESC sourceDesc = {};
@@ -56,10 +59,13 @@ RgbToNv12::RgbToNv12(
         device->CreateShaderResourceView(m_source.Get(), nullptr, &m_sourceView), "source view"
     );
 
+    const DXGI_FORMAT lumaFormat = tenBit ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
+    const DXGI_FORMAT chromaFormat = tenBit ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R8G8_UNORM;
+
     D3D11_TEXTURE2D_DESC chromaDesc = sourceDesc;
     chromaDesc.Width = width / 2;
     chromaDesc.Height = height / 2;
-    chromaDesc.Format = DXGI_FORMAT_R8G8_UNORM;
+    chromaDesc.Format = chromaFormat;
     chromaDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
     ThrowIfFailed(device->CreateTexture2D(&chromaDesc, nullptr, &m_chroma), "chroma texture");
     ThrowIfFailed(
@@ -72,18 +78,20 @@ RgbToNv12::RgbToNv12(
     );
 
     D3D11_TEXTURE2D_DESC nv12Desc = sourceDesc;
-    nv12Desc.Format = DXGI_FORMAT_NV12;
+    nv12Desc.Format = tenBit ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
     nv12Desc.BindFlags = D3D11_BIND_RENDER_TARGET;
-    ThrowIfFailed(device->CreateTexture2D(&nv12Desc, nullptr, &m_nv12), "NV12 texture");
+    ThrowIfFailed(
+        device->CreateTexture2D(&nv12Desc, nullptr, &m_nv12), tenBit ? "P010 texture" : "NV12 texture"
+    );
 
-    // For NV12, the view format picks the plane: R8 is luma, R8G8 the half-size CbCr plane.
+    // For NV12/P010, the view format picks the plane: R8/R16 is luma, R8G8/R16G16 the half-size CbCr plane.
     D3D11_RENDER_TARGET_VIEW_DESC targetDesc = {};
     targetDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
-    targetDesc.Format = DXGI_FORMAT_R8_UNORM;
+    targetDesc.Format = lumaFormat;
     ThrowIfFailed(
         device->CreateRenderTargetView(m_nv12.Get(), &targetDesc, &m_lumaTarget), "luma target"
     );
-    targetDesc.Format = DXGI_FORMAT_R8G8_UNORM;
+    targetDesc.Format = chromaFormat;
     ThrowIfFailed(
         device->CreateRenderTargetView(m_nv12.Get(), &targetDesc, &m_nv12ChromaTarget),
         "chroma target"
@@ -122,7 +130,8 @@ void RgbToNv12::Draw(
 
     const Nv12PassParams params = {
         static_cast<uint32_t>(pass),
-        { 0, 0, 0 },
+        m_tenBit ? 1u : 0u,
+        { 0, 0 },
         insetDisc.centerX,
         insetDisc.centerY,
         insetDisc.radiusSq,

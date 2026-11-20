@@ -21,6 +21,17 @@ unsafe extern "C" {
         map: *mut u32,
         pitch: i32,
     );
+
+    fn HollowCenterRoiInset(
+        width: i32,
+        height: i32,
+        block: i32,
+        center_x: f32,
+        center_y: f32,
+        opaque_radius: f32,
+        map: *mut u32,
+        pitch: i32,
+    );
 }
 
 const CENTER_SIZE: f32 = 0.25;
@@ -68,6 +79,7 @@ fn shift_for(gaze: f32) -> f32 {
 }
 
 struct Map {
+    width: usize,
     cols: usize,
     values: Vec<u32>,
 }
@@ -92,7 +104,26 @@ impl Map {
                 cols as i32,
             );
         }
-        Self { cols, values }
+        Self {
+            width,
+            cols,
+            values,
+        }
+    }
+
+    fn hollow_inset(&mut self, center_x: f32, center_y: f32, opaque_radius: f32) {
+        unsafe {
+            HollowCenterRoiInset(
+                self.width as i32,
+                HEIGHT as i32,
+                BLOCK as i32,
+                center_x,
+                center_y,
+                opaque_radius,
+                self.values.as_mut_ptr(),
+                self.cols as i32,
+            );
+        }
     }
 
     // Importance of the block holding picture position (x, y) in pixels.
@@ -172,4 +203,24 @@ fn side_by_side_map_covers_each_eye_and_skips_padding() {
     // Padding: past the left eye's view, and before the mirrored right eye's.
     assert_eq!(map.at(EYE_WIDTH as f32 - 1.0, MID_Y), 0);
     assert_eq!(map.at(EYE_WIDTH as f32 + 1.0, MID_Y), 0);
+}
+
+#[test]
+fn hollow_inset_clears_only_blocks_fully_inside_opaque_core() {
+    let mut map = Map::fill(EYE_WIDTH, [1.0; 2], &[left_tile(0.5)]);
+    let center_x = EYE_WIDTH as f32 / 2.0;
+    let opaque_radius = 56.0; // 0.25 * 224 px foveal inset
+
+    assert_eq!(map.at(center_x, MID_Y), 10);
+    map.hollow_inset(center_x, MID_Y, opaque_radius);
+
+    // Blocks wholly covered by the opaque inset core drop to lowest priority.
+    assert_eq!(map.at(center_x, MID_Y), 0);
+    assert_eq!(map.at(center_x + 24.0, MID_Y + 24.0), 0);
+
+    // Blocks straddling the opaque-core edge still contain visible blend pixels and keep priority.
+    assert_eq!(map.at(center_x + 48.0, MID_Y), 10);
+
+    // Blocks in the visible ring around the inset keep full center priority.
+    assert_eq!(map.at(center_x + 80.0, MID_Y), 10);
 }

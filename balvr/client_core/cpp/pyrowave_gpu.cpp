@@ -32,7 +32,8 @@
 
 namespace {
 
-constexpr int kMaxBuffers = 8;
+// Must stay >= POOL in balvr/client_core/src/video_decoder/pyrowave.rs (currently 11).
+constexpr int kMaxBuffers = 12;
 constexpr uint64_t kTimeoutNs = 1000000000ull;
 
 struct Plane {

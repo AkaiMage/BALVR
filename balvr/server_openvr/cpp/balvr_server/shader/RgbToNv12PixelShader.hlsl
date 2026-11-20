@@ -13,7 +13,9 @@
 cbuffer Nv12Pass : register(b0) {
 	// One of the PASS_ constants below, mirrored by RgbToNv12::Pass.
 	uint nv12Pass;
-	uint3 _padding;
+	// 0 = 8-bit NV12 (R8 / R8G8), nonzero = 10-bit P010 (upper 10 bits of R16 / R16G16).
+	uint tenBit;
+	uint2 _padding;
 	// Optional foveal inset exclusion disc in eye-local encoded pixels:
 	// xy = center (origin + 0.5 * size), z = opaque inner radius squared (0 disables).
 	float4 insetDisc;
@@ -38,21 +40,47 @@ static const float3 CR_ROW = float3(0.5, -0.454153, -0.0458471);
 // component. Its luma column is all ones.
 static const float3 CB_COLUMN = float3(0.0, -0.187324, 1.8556);
 static const float3 CR_COLUMN = float3(1.5748, -0.468124, 0.0);
-// 8-bit full-range chroma zero, as the client subtracts it.
-static const float CHROMA_MIDPOINT = 128.0 / 255.0;
-// Halves the luma search interval each step: 2^-16 is far below one 8-bit level.
+// Full-range chroma zero, as the client subtracts it.
+static const float CHROMA_MIDPOINT_8 = 128.0 / 255.0;
+static const float CHROMA_MIDPOINT_10 = 512.0 / 1023.0;
+// P010 packs 10-bit samples into the upper 10 bits of a 16-bit UNORM (0..65472 in steps of 64).
+static const float P010_MAX_OVER_65535 = 65472.0 / 65535.0;
+static const float P010_UNSCALE = 65535.0 / 65472.0;
+// Halves the luma search interval each step: 2^-16 is far below one 8-bit or 10-bit level.
 static const uint LUMA_SEARCH_STEPS = 16;
+
+float ChromaMidpoint() {
+	return tenBit != 0 ? CHROMA_MIDPOINT_10 : CHROMA_MIDPOINT_8;
+}
+
+float EncodePlaneSample(float v) {
+	if (tenBit != 0) {
+		return floor(saturate(v) * 1023.0 + 0.5) * (64.0 / 65535.0);
+	}
+	return v;
+}
+
+float2 EncodePlaneSample2(float2 v) {
+	if (tenBit != 0) {
+		return floor(saturate(v) * 1023.0 + 0.5) * (64.0 / 65535.0);
+	}
+	return v;
+}
 
 float2 ChromaOf(float3 rgb) {
 	return float2(dot(rgb, CB_ROW), dot(rgb, CR_ROW));
 }
 
-// Loads the already 8-bit-quantized chroma sample of `block`, clamped at picture edges like the
-// client's sampler, and removes CHROMA_MIDPOINT.
+// Loads the already quantized chroma sample of `block`, clamped at picture edges like the
+// client's sampler, and removes ChromaMidpoint().
 float2 LoadChroma(int2 block) {
 	int2 size;
 	chroma.GetDimensions(size.x, size.y);
-	return chroma.Load(int3(clamp(block, int2(0, 0), size - 1), 0)) - CHROMA_MIDPOINT;
+	float2 stored = chroma.Load(int3(clamp(block, int2(0, 0), size - 1), 0));
+	if (tenBit != 0) {
+		return stored * P010_UNSCALE - CHROMA_MIDPOINT_10;
+	}
+	return stored - CHROMA_MIDPOINT_8;
 }
 
 // The client's chroma at full-size `pixel`: bilinear between center-sited samples, so each pixel
@@ -85,16 +113,17 @@ float4 main(float2 uv : TEXCOORD0, float4 position : SV_Position) : SV_Target {
 		if (insetDisc.z > 0.0) {
 			float2 d = (float2(pixel) + 0.5) - insetDisc.xy;
 			if (dot(d, d) <= insetDisc.z) {
-				return float4(plainY, 0, 0, 1);
+				return float4(EncodePlaneSample(plainY), 0, 0, 1);
 			}
 		}
 
 		float2 c = UpsampledChroma(pixel);
-		// On flat regions where 4:2:0 chroma matches this pixel's own chroma within half an 8-bit
-		// step, plain BT.709 luma already reproduces the source pixel exactly.
+		// On flat regions where 4:2:0 chroma matches this pixel's own chroma within half a step,
+		// plain BT.709 luma already reproduces the source pixel exactly.
+		float flatEps = tenBit != 0 ? (0.5 / 1023.0) : (0.5 / 255.0);
 		float2 chromaDelta = abs(c - ChromaOf(rgb));
-		if (max(chromaDelta.x, chromaDelta.y) < (0.5 / 255.0)) {
-			return float4(plainY, 0, 0, 1);
+		if (max(chromaDelta.x, chromaDelta.y) < flatEps) {
+			return float4(EncodePlaneSample(plainY), 0, 0, 1);
 		}
 
 		float target = dot(SrgbToLinear(rgb), Y_ROW);
@@ -110,7 +139,7 @@ float4 main(float2 uv : TEXCOORD0, float4 position : SV_Position) : SV_Target {
 				high = mid;
 			}
 		}
-		return float4(0.5 * (low + high), 0, 0, 1);
+		return float4(EncodePlaneSample(0.5 * (low + high)), 0, 0, 1);
 	}
 
 	if (nv12Pass == PASS_CHROMA_OUTPUT) {
@@ -129,5 +158,5 @@ float4 main(float2 uv : TEXCOORD0, float4 position : SV_Position) : SV_Target {
 	[unroll] for (uint i = 0; i < 4; i++) {
 		avg += source.Load(int3(pixels[i], 0)).rgb;
 	}
-	return float4(ChromaOf(avg * 0.25) + CHROMA_MIDPOINT, 0, 1);
+	return float4(EncodePlaneSample2(ChromaOf(avg * 0.25) + ChromaMidpoint()), 0, 1);
 }

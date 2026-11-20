@@ -317,7 +317,25 @@ void CEncoder::Run() {
                         m_encodeFinished.Set();
                     });
                 }
-                // The center bitrate map follows the region this frame was packed around.
+                D3D11_BOX insetBoxes[2];
+                uint16_t insetOrigins[2][2];
+                const bool sendInset = m_perEye && m_rightEncoder && m_insetEncoder
+                    && ComputeInsetRects(m_targetTimestampNs, insetBoxes, insetOrigins);
+                if (m_perEye && m_rightEncoder) {
+                    auto& left = static_cast<VideoEncoderAMF&>(*m_videoEncoder);
+                    if (sendInset) {
+                        left.SetFovealInsetRect(insetOrigins[0][0], insetOrigins[0][1], m_insetSize);
+                        m_rightEncoder->SetFovealInsetRect(
+                            insetOrigins[1][0], insetOrigins[1][1], m_insetSize
+                        );
+                    } else {
+                        left.SetFovealInsetRect(0, 0, 0);
+                        m_rightEncoder->SetFovealInsetRect(0, 0, 0);
+                    }
+                }
+
+                // The center bitrate map follows the region this frame was packed around (and
+                // hollows out the opaque inset core set above so H.264 bits go to visible pixels).
                 float frameShifts[2][2];
                 if (m_FrameRender->GetFoveationCenterShifts(m_targetTimestampNs, frameShifts)) {
                     if (auto* amf = dynamic_cast<VideoEncoderAMF*>(m_videoEncoder.get())) {
@@ -362,20 +380,7 @@ void CEncoder::Run() {
                     // GPU work. The inset copy and encode run while AMF encodes, so they do not
                     // delay the submits. This thread keeps the context until both Finish calls
                     // return.
-                    D3D11_BOX insetBoxes[2];
-                    uint16_t insetOrigins[2][2];
-                    const bool sendInset = m_insetEncoder
-                        && ComputeInsetRects(m_targetTimestampNs, insetBoxes, insetOrigins);
                     auto& left = static_cast<VideoEncoderAMF&>(*m_videoEncoder);
-                    if (sendInset) {
-                        left.SetFovealInsetRect(insetOrigins[0][0], insetOrigins[0][1], m_insetSize);
-                        m_rightEncoder->SetFovealInsetRect(
-                            insetOrigins[1][0], insetOrigins[1][1], m_insetSize
-                        );
-                    } else {
-                        left.SetFovealInsetRect(0, 0, 0);
-                        m_rightEncoder->SetFovealInsetRect(0, 0, 0);
-                    }
                     const auto leftStart = std::chrono::steady_clock::now();
                     left.Submit(
                         m_eyeTexture[0].Get(), m_presentationTime, m_targetTimestampNs, insertIdr

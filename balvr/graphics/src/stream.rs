@@ -85,6 +85,7 @@ impl StreamRenderer {
         foveated_encoding: Option<BalvrFoveatedEncodingParams>,
         enable_srgb_correction: bool,
         fix_limited_range: bool,
+        ten_bit: bool,
         encoding_gamma: f32,
         upscaling: Option<UpscalingConfig>,
         chroma_420_preview: bool,
@@ -324,6 +325,7 @@ impl StreamRenderer {
             staging_textures_gl.try_into().unwrap(),
             staging_resolution,
             fix_limited_range,
+            ten_bit,
             // Diagnostic readback that stalls the GPU; debug builds only.
             cfg!(debug_assertions) && target_format != wgpu::TextureFormat::Rgba16Float,
         );

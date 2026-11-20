@@ -180,6 +180,7 @@ private:
     amf::AMFSurfacePtr m_roiSurface;
     // Eye center shifts the ROI map was last written for.
     float m_roiEyeShifts[2][2] = {};
+    RgbToNv12::InsetDisc m_roiInsetDisc;
 
     bool m_sliceOutput;
     int m_slicesPerFrame;

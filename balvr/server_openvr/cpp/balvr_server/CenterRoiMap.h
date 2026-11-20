@@ -26,3 +26,17 @@ extern "C" void FillCenterRoiMap(
     uint32_t* map,
     int pitch
 );
+
+// Clears ROI importance to 0 for blocks lying completely inside the opaque core of an active
+// foveal 4:4:4 inset (where PyroWave replaces the H.264/HEVC pixels), reallocating encoder bits
+// to the visible ring around the inset. Blocks straddling the boundary keep their importance.
+extern "C" void HollowCenterRoiInset(
+    int width,
+    int height,
+    int block,
+    float centerX,
+    float centerY,
+    float opaqueRadius,
+    uint32_t* map,
+    int pitch
+);

@@ -587,15 +587,21 @@ pub fn tracking_loop(
             stats.report_tracking_received(timestamp);
         }
 
-        let controllers_config = {
+        let (controllers_config, gaze_yaw_offset_deg, gaze_pitch_offset_deg) = {
             let data_lock = SESSION_MANAGER.read();
-            data_lock
-                .settings()
-                .headset
-                .controllers
-                .clone()
-                .into_option()
+            let headset = &data_lock.settings().headset;
+            (
+                headset.controllers.clone().into_option(),
+                headset.eye_tracking.gaze_yaw_offset_deg,
+                headset.eye_tracking.gaze_pitch_offset_deg,
+            )
         };
+
+        apply_face_gaze_offset(
+            &mut tracking.face,
+            gaze_yaw_offset_deg,
+            gaze_pitch_offset_deg,
+        );
 
         // The OSC send does not need the tracking or session locks.
         if let Some(sink) = &mut face_tracking_sink {
@@ -815,6 +821,28 @@ pub fn tracking_loop(
     }
 }
 
+/// Applies a head-local yaw/pitch trim (in degrees; +pitch = up, +yaw = right) to eye gaze
+/// orientations so static eye-tracker calibration/fit offsets can be corrected live.
+fn apply_face_gaze_offset(face: &mut balvr_packets::FaceData, yaw_deg: f32, pitch_deg: f32) {
+    if !yaw_deg.is_finite() || !pitch_deg.is_finite() || (yaw_deg == 0.0 && pitch_deg == 0.0) {
+        return;
+    }
+    let offset = Quat::from_euler(
+        balvr_common::glam::EulerRot::YXZ,
+        -yaw_deg.to_radians(),
+        pitch_deg.to_radians(),
+        0.0,
+    );
+    if let Some(gaze) = &mut face.eyes_combined {
+        *gaze = (offset * *gaze).normalize();
+    }
+    for eye in &mut face.eyes_social {
+        if let Some(gaze) = eye {
+            *gaze = (offset * *gaze).normalize();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -908,5 +936,21 @@ mod tests {
             lines[1],
             "1000000000,38000000,L,-0.2,1.1,-0.3,0,0,0,1,1,2,3,4,5,6"
         );
+    }
+
+    #[test]
+    fn gaze_offset_shifts_pitch_up_and_yaw_right() {
+        let mut face = balvr_packets::FaceData {
+            eyes_combined: Some(Quat::IDENTITY),
+            eyes_social: [Some(Quat::IDENTITY), None],
+            ..Default::default()
+        };
+        apply_face_gaze_offset(&mut face, 5.0, 4.0);
+        let dir = face.eyes_combined.unwrap() * Vec3::NEG_Z;
+        assert!(dir.x > 0.05, "+yaw should shift gaze right, got {dir:?}");
+        assert!(dir.y > 0.05, "+pitch should shift gaze up, got {dir:?}");
+        assert!(dir.z < -0.9, "gaze should stay forward, got {dir:?}");
+        assert_eq!(face.eyes_social[0], face.eyes_combined);
+        assert!(face.eyes_social[1].is_none());
     }
 }

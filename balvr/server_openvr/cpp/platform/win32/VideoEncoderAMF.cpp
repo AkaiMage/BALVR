@@ -1391,7 +1391,8 @@ amf::AMFComponentPtr VideoEncoderAMF::MakeEncoder(
                 AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PRIMARIES, AMF_COLOR_PRIMARIES_BT709
             );
             if (m_rgbToNv12) {
-                // Already full-range BT.709: AMF must not convert it again.
+                // Already full-range BT.709 (NV12 or P010): AMF must not convert it again.
+                amfEncoder->SetProperty(AMF_VIDEO_ENCODER_HEVC_INPUT_FULL_RANGE_COLOR, true);
                 amfEncoder->SetProperty(
                     AMF_VIDEO_ENCODER_HEVC_INPUT_COLOR_PROFILE,
                     AMF_VIDEO_CONVERTER_COLOR_PROFILE_FULL_709
@@ -1637,15 +1638,10 @@ void VideoEncoderAMF::Initialize() {
     if (Settings_Instance()->m_enableHdr) {
         // Bypass preprocessor and converters for HDR, since it will already be YUV
         ;
-    } else if (m_use10bit) {
-        inFormat = amf::AMF_SURFACE_R10G10B10A2;
-        m_amfComponents.emplace_back(
-            MakeConverter(m_surfaceFormat, m_renderWidth, m_renderHeight, inFormat)
-        );
     } else if (m_codec != BALVR_CODEC_AV1) {
-        // AMF's RGB-to-YCbCr conversions truncate: luma about 0.35 and chroma about 0.4 code
-        // values low on every frame (scripts/color-probe). Convert here with rounding instead,
-        // and hand AMF NV12 that its BT.709 full-range input profile leaves untouched.
+        // AMF's RGB-to-YCbCr conversions truncate in 8-bit and apply an HDR/studio-range lift on
+        // R10G10B10A2 in 10-bit HEVC (scripts/color-probe). Convert here with rounding instead,
+        // and hand AMF full-range BT.709 NV12/P010 that its input profile leaves untouched.
         std::vector<uint8_t> quadShader(
             QUAD_SHADER_CSO_PTR, QUAD_SHADER_CSO_PTR + QUAD_SHADER_CSO_LEN
         );
@@ -1654,16 +1650,26 @@ void VideoEncoderAMF::Initialize() {
         );
         try {
             m_rgbToNv12 = std::make_unique<RgbToNv12>(
-                m_d3dRender->GetDevice(), quadShader, nv12Shader, m_renderWidth, m_renderHeight
+                m_d3dRender->GetDevice(),
+                quadShader,
+                nv12Shader,
+                m_renderWidth,
+                m_renderHeight,
+                m_use10bit
             );
         } catch (const std::runtime_error& e) {
             throw MakeException("%s", e.what());
         }
-        m_surfaceFormat = amf::AMF_SURFACE_NV12;
-        inFormat = amf::AMF_SURFACE_NV12;
-        if (Settings_Instance()->m_useAmfPreproc) {
+        m_surfaceFormat = m_use10bit ? amf::AMF_SURFACE_P010 : amf::AMF_SURFACE_NV12;
+        inFormat = m_surfaceFormat;
+        if (!m_use10bit && Settings_Instance()->m_useAmfPreproc) {
             m_amfComponents.emplace_back(MakePreprocessor(inFormat, m_renderWidth, m_renderHeight));
         }
+    } else if (m_use10bit) {
+        inFormat = amf::AMF_SURFACE_R10G10B10A2;
+        m_amfComponents.emplace_back(
+            MakeConverter(m_surfaceFormat, m_renderWidth, m_renderHeight, inFormat)
+        );
     } else if (Settings_Instance()->m_useAmfPreproc) {
         // AV1 is tagged with AMF's JPEG (BT.601) profile, so it keeps AMF's own conversion.
         inFormat = amf::AMF_SURFACE_NV12;
@@ -1830,6 +1836,18 @@ bool VideoEncoderAMF::WriteCenterRoi(
         reinterpret_cast<uint32_t*>(bytes),
         pitch / (int)sizeof(uint32_t)
     );
+    if (m_fovealInsetDisc.radiusSq > 0.0f && Picture() != EncodedPicture::Flat) {
+        HollowCenterRoiInset(
+            m_renderWidth,
+            m_renderHeight,
+            block,
+            m_fovealInsetDisc.centerX,
+            m_fovealInsetDisc.centerY,
+            std::sqrt(m_fovealInsetDisc.radiusSq),
+            reinterpret_cast<uint32_t*>(bytes),
+            pitch / (int)sizeof(uint32_t)
+        );
+    }
     m_roiSurface = roiSurface;
     return true;
 }
@@ -1855,6 +1873,7 @@ bool VideoEncoderAMF::WriteEyeCenterRoi(const float shifts[2][2]) {
     }
     if (written) {
         std::memcpy(m_roiEyeShifts, shifts, sizeof(m_roiEyeShifts));
+        m_roiInsetDisc = m_fovealInsetDisc;
     }
     return written;
 }
@@ -1873,8 +1892,12 @@ void VideoEncoderAMF::UpdateCenterRoi(
 }
 
 void VideoEncoderAMF::UpdateEyeCenterRoi(const float shifts[2][2]) {
+    const bool shiftsUnchanged = std::memcmp(shifts, m_roiEyeShifts, sizeof(m_roiEyeShifts)) == 0;
+    const bool insetUnchanged = m_fovealInsetDisc.centerX == m_roiInsetDisc.centerX
+        && m_fovealInsetDisc.centerY == m_roiInsetDisc.centerY
+        && m_fovealInsetDisc.radiusSq == m_roiInsetDisc.radiusSq;
     if (!m_hasCenterRoi || Picture() == EncodedPicture::Flat
-        || std::memcmp(shifts, m_roiEyeShifts, sizeof(m_roiEyeShifts)) == 0) {
+        || (shiftsUnchanged && insetUnchanged)) {
         return;
     }
     WriteEyeCenterRoi(shifts);

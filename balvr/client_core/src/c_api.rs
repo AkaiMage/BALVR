@@ -763,6 +763,7 @@ pub extern "C" fn balvr_start_stream_opengl(config: BalvrStreamConfig) {
         foveated_encoding,
         true,
         false, // TODO: limited range fix config
+        false, // TODO: 10-bit config
         1.0,   // TODO: encoding gamma config
         upscaling,
         false,
