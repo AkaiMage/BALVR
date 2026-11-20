@@ -441,8 +441,11 @@ extern "C" bool balvr_openxr_encoder_submit_layers(
 
     // Open all referenced shared textures and collect unique keyed-mutex textures (D3D11) and
     // unique shared fences (D3D12) so each synchronization primitive runs once per submit.
-    std::vector<ID3D11Texture2D*> unique_keyed_textures;
-    std::vector<FenceSyncEntry> unique_fences;
+    constexpr size_t MAX_SYNC_ITEMS = MAX_OPENXR_LAYERS * 3;
+    ID3D11Texture2D* unique_keyed_textures[MAX_SYNC_ITEMS]{};
+    size_t unique_keyed_count = 0;
+    FenceSyncEntry unique_fences[MAX_SYNC_ITEMS]{};
+    size_t unique_fence_count = 0;
     auto remember_sync = [&](ID3D11Texture2D* tex, uint64_t fence_handle, uint64_t wait_val, uint64_t signal_val) -> bool {
         if (fence_handle != 0) {
             ID3D11Fence* fence = open_shared_fence(fence_handle);
@@ -450,22 +453,26 @@ extern "C" bool balvr_openxr_encoder_submit_layers(
                 fprintf(stderr, "BALVR OpenXR: failed to open shared D3D12 fence\n");
                 return false;
             }
-            for (auto& entry : unique_fences) {
-                if (entry.fence == fence) {
-                    if (wait_val > entry.wait_value) entry.wait_value = wait_val;
-                    if (signal_val > entry.signal_value) entry.signal_value = signal_val;
+            for (size_t i = 0; i < unique_fence_count; ++i) {
+                if (unique_fences[i].fence == fence) {
+                    if (wait_val > unique_fences[i].wait_value) unique_fences[i].wait_value = wait_val;
+                    if (signal_val > unique_fences[i].signal_value) unique_fences[i].signal_value = signal_val;
                     return true;
                 }
             }
-            unique_fences.push_back({ fence, wait_val, signal_val });
+            if (unique_fence_count < MAX_SYNC_ITEMS) {
+                unique_fences[unique_fence_count++] = { fence, wait_val, signal_val };
+            }
             return true;
         }
-        for (auto* existing : unique_keyed_textures) {
-            if (existing == tex) {
+        for (size_t i = 0; i < unique_keyed_count; ++i) {
+            if (unique_keyed_textures[i] == tex) {
                 return true;
             }
         }
-        unique_keyed_textures.push_back(tex);
+        if (unique_keyed_count < MAX_SYNC_ITEMS) {
+            unique_keyed_textures[unique_keyed_count++] = tex;
+        }
         return true;
     };
     ID3D11Texture2D* proj_src[MAX_OPENXR_LAYERS][2] = {};
@@ -509,42 +516,47 @@ extern "C" bool balvr_openxr_encoder_submit_layers(
     }
 
     Microsoft::WRL::ComPtr<ID3D11DeviceContext4> context4;
-    if (!unique_fences.empty()) {
+    if (unique_fence_count > 0) {
         if (FAILED(g_d3d->GetContext()->QueryInterface(IID_PPV_ARGS(context4.GetAddressOf())))) {
             fprintf(stderr, "BALVR OpenXR: ID3D11DeviceContext4 unavailable for D3D12 interop\n");
             return false;
         }
     }
 
-    auto acquire_all = [&](std::vector<IDXGIKeyedMutex*>& acquired) -> bool {
-        acquired.reserve(unique_keyed_textures.size());
-        for (auto* tex : unique_keyed_textures) {
+    struct HeldMutexes {
+        IDXGIKeyedMutex* items[MAX_SYNC_ITEMS]{};
+        size_t count = 0;
+    };
+    auto acquire_all = [&](HeldMutexes& acquired) -> bool {
+        for (size_t i = 0; i < unique_keyed_count; ++i) {
             IDXGIKeyedMutex* mutex = nullptr;
-            if (!acquire_keyed(tex, &mutex)) {
+            if (!acquire_keyed(unique_keyed_textures[i], &mutex)) {
                 return false;
             }
-            acquired.push_back(mutex);
+            acquired.items[acquired.count++] = mutex;
         }
-        for (const auto& entry : unique_fences) {
-            if (entry.wait_value > 0 && FAILED(context4->Wait(entry.fence, entry.wait_value))) {
+        for (size_t i = 0; i < unique_fence_count; ++i) {
+            if (unique_fences[i].wait_value > 0
+                && FAILED(context4->Wait(unique_fences[i].fence, unique_fences[i].wait_value))) {
                 return false;
             }
         }
         return true;
     };
-    auto release_all = [&](std::vector<IDXGIKeyedMutex*>& acquired) {
-        const bool had_keyed = !acquired.empty();
-        for (auto* mutex : acquired) {
-            if (mutex) {
-                mutex->ReleaseSync(0);
-                mutex->Release();
+    auto release_all = [&](HeldMutexes& acquired) {
+        const bool had_keyed = acquired.count > 0;
+        for (size_t i = 0; i < acquired.count; ++i) {
+            if (acquired.items[i]) {
+                acquired.items[i]->ReleaseSync(0);
+                acquired.items[i]->Release();
+                acquired.items[i] = nullptr;
             }
         }
-        acquired.clear();
+        acquired.count = 0;
         bool signaled = false;
-        for (const auto& entry : unique_fences) {
-            if (entry.signal_value > 0) {
-                context4->Signal(entry.fence, entry.signal_value);
+        for (size_t i = 0; i < unique_fence_count; ++i) {
+            if (unique_fences[i].signal_value > 0) {
+                context4->Signal(unique_fences[i].fence, unique_fences[i].signal_value);
                 signaled = true;
             }
         }
@@ -555,7 +567,7 @@ extern "C" bool balvr_openxr_encoder_submit_layers(
 
     auto encoder = current_encoder();
     if (!encoder) {
-        std::vector<IDXGIKeyedMutex*> held;
+        HeldMutexes held;
         bool ready = acquire_all(held);
         release_all(held);
         return ready;
@@ -569,7 +581,7 @@ extern "C" bool balvr_openxr_encoder_submit_layers(
         return false;
     }
 
-    std::vector<IDXGIKeyedMutex*> held;
+    HeldMutexes held;
     if (!acquire_all(held)) {
         fprintf(stderr, "BALVR OpenXR: shared eye texture unavailable\n");
         release_all(held);
@@ -753,13 +765,20 @@ extern "C" bool balvr_openxr_encoder_submit_layers(
 
     if (!ok) {
         g_d3d->GetContext()->Flush();
+        release_all(held);
+        encoder->SignalEncodeFinished();
+        return false;
     }
-    release_all(held);
-    if (ok) {
+    if (vk_pipeline) {
+        // On Vulkan, CEncoder::Run never touches the D3D11 immediate context or input swapchains,
+        // so wake it before ReleaseSync + Flush to overlap ConvertToYuv/AMF submit with WDDM flush.
         ReportComposed(target_timestamp_ns, 0);
         encoder->NewFrameReady();
+        release_all(held);
     } else {
-        encoder->SignalEncodeFinished();
+        release_all(held);
+        ReportComposed(target_timestamp_ns, 0);
+        encoder->NewFrameReady();
     }
-    return ok;
+    return true;
 }

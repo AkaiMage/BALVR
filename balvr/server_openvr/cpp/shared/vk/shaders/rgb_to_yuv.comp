@@ -1,20 +1,21 @@
 #version 450
 
+// Single-pass RGB -> multi-planar NV12 / P010 compute shader using a 10x10 LDS chroma tile.
+// Each 16x16 workgroup (256 threads) computes 8x8 chroma blocks + 1-block halo (10x10 = 100
+// hardware-bilinear 2x2 fetches), writes the inner 8x8 blocks directly to PLANE_1, shares the
+// quantized chroma via on-chip LDS (800 bytes), and computes all 16x16 luminance-preserving Y
+// samples into PLANE_0 with zero PLANE_1 VRAM readback and zero inter-pass pipeline barrier.
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 // Gamma-encoded SDR RGBA (UNORM view, linear clamp sampler) or HDR FP16 RGBA.
 layout(set = 0, binding = 0) uniform sampler2D sourceTex;
-// Quantized chroma plane read back during PASS_LUMA (linear clamp sampler on PLANE_1).
-layout(set = 0, binding = 1) uniform sampler2D chromaTex;
 // Multi-planar NV12 (R8/R8G8) or P010 (R16/R16G16) output planes written directly to AMF's VkImage.
-layout(set = 0, binding = 2, r8) uniform writeonly image2D yOut8;
-layout(set = 0, binding = 3, rg8) uniform writeonly image2D uvOut8;
-layout(set = 0, binding = 4, r16) uniform writeonly image2D yOut16;
-layout(set = 0, binding = 5, rg16) uniform writeonly image2D uvOut16;
+layout(set = 0, binding = 1, r8) uniform writeonly image2D yOut8;
+layout(set = 0, binding = 2, rg8) uniform writeonly image2D uvOut8;
+layout(set = 0, binding = 3, r16) uniform writeonly image2D yOut16;
+layout(set = 0, binding = 4, rg16) uniform writeonly image2D uvOut16;
 
 layout(push_constant) uniform RgbToYuvParams {
-    // 0 = PASS_CHROMA (half-res), 1 = PASS_LUMA (full-res)
-    uint pass;
     // 0 = 8-bit NV12, 1 = 10-bit P010
     uint tenBit;
     // 0 = SDR full-range BT.709 (with luminance-preserving luma solver), 1 = HDR full-range BT.2020
@@ -26,6 +27,7 @@ layout(push_constant) uniform RgbToYuvParams {
     int dstHeight;
     uint _pad0;
     uint _pad1;
+    uint _pad2;
     // Optional foveal inset exclusion disc in output-local pixels:
     // xy = center (origin + 0.5 * size), z = opaque inner radius squared (0 disables).
     vec4 insetDisc;
@@ -46,39 +48,15 @@ const vec3 CR_ROW_2020_10 = vec3(0.4995112, -0.4593363, -0.0401750);
 
 const float CHROMA_MIDPOINT_8 = 128.0 / 255.0;
 const float CHROMA_MIDPOINT_10 = 512.0 / 1023.0;
-const float P010_UNSCALE = 65535.0 / 65472.0;
+
+shared vec2 chromaTile[10][10];
 
 float chromaMidpoint() {
     return (params.tenBit != 0u) ? CHROMA_MIDPOINT_10 : CHROMA_MIDPOINT_8;
 }
 
-float encodePlaneSample(float v) {
-    if (params.tenBit != 0u) {
-        return floor(clamp(v, 0.0, 1.0) * 1023.0 + 0.5) * (64.0 / 65535.0);
-    }
-    return clamp(v, 0.0, 1.0);
-}
-
-vec2 encodePlaneSample2(vec2 v) {
-    if (params.tenBit != 0u) {
-        return floor(clamp(v, 0.0, 1.0) * 1023.0 + 0.5) * (64.0 / 65535.0);
-    }
-    return clamp(v, 0.0, 1.0);
-}
-
 vec2 chromaOf709(vec3 rgb) {
     return vec2(dot(rgb, CB_ROW_709), dot(rgb, CR_ROW_709));
-}
-
-// Hardware bilinear fetch at (pixel + 0.5) / dstSize reproduces the exact 0.5625 / 0.1875 / 0.0625
-// 4:2:0 centered chroma upsampling weights with CLAMP_TO_EDGE in 1 fetch instead of 4.
-vec2 upsampledChroma709(ivec2 pixel) {
-    vec2 uv = (vec2(pixel) + 0.5) / vec2(float(params.dstWidth), float(params.dstHeight));
-    vec2 stored = textureLod(chromaTex, uv, 0.0).rg;
-    if (params.tenBit != 0u) {
-        return stored * P010_UNSCALE - CHROMA_MIDPOINT_10;
-    }
-    return stored - CHROMA_MIDPOINT_8;
 }
 
 vec3 srgbToLinear(vec3 c) {
@@ -88,51 +66,67 @@ vec3 srgbToLinear(vec3 c) {
 }
 
 void storeY(ivec2 px, float yVal) {
-    float e = encodePlaneSample(yVal);
     if (params.tenBit != 0u) {
+        float e = floor(clamp(yVal, 0.0, 1.0) * 1023.0 + 0.5) * (64.0 / 65535.0);
         imageStore(yOut16, px, vec4(e, 0.0, 0.0, 1.0));
     } else {
-        imageStore(yOut8, px, vec4(e, 0.0, 0.0, 1.0));
-    }
-}
-
-void storeUV(ivec2 px, vec2 uvVal) {
-    vec2 e = encodePlaneSample2(uvVal);
-    if (params.tenBit != 0u) {
-        imageStore(uvOut16, px, vec4(e, 0.0, 1.0));
-    } else {
-        imageStore(uvOut8, px, vec4(e, 0.0, 1.0));
+        imageStore(yOut8, px, vec4(clamp(yVal, 0.0, 1.0), 0.0, 0.0, 1.0));
     }
 }
 
 void main() {
-    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 chromaSize = ivec2(params.dstWidth >> 1, params.dstHeight >> 1);
+    ivec2 wgBlk = ivec2(gl_WorkGroupID.xy) * 8;
+    uint tid = gl_LocalInvocationIndex;
 
-    if (params.pass == 0u) {
-        // PASS_CHROMA: half resolution, 1 hardware bilinear fetch at exact 2x2 quad center.
-        ivec2 chromaSize = ivec2(params.dstWidth >> 1, params.dstHeight >> 1);
-        if (px.x >= chromaSize.x || px.y >= chromaSize.y) {
-            return;
-        }
+    // Phase 1: first 100 threads compute the 10x10 quantized chroma neighborhood (inner 8x8 + 1-block
+    // halo) via 1 hardware-bilinear fetch per 2x2 block, write inner 8x8 to PLANE_1, and publish
+    // centered quantized chroma to LDS for Phase 2 luma solving.
+    if (tid < 100u) {
+        int cy = int(tid / 10u);
+        int cx = int(tid - uint(cy) * 10u);
+        ivec2 blk = wgBlk + ivec2(cx - 1, cy - 1);
+        ivec2 cBlk = clamp(blk, ivec2(0), chromaSize - 1);
         vec2 srcSize = vec2(textureSize(sourceTex, 0));
-        vec2 uv2x2 = (vec2(params.srcOffsetX + px.x * 2, px.y * 2) + 1.0) / srcSize;
+        vec2 uv2x2 = (vec2(params.srcOffsetX + cBlk.x * 2, cBlk.y * 2) + 1.0) / srcSize;
         vec3 avg = textureLod(sourceTex, uv2x2, 0.0).rgb;
 
-        vec2 uv;
+        bool isInner = (cx >= 1 && cx <= 8 && cy >= 1 && cy <= 8
+                        && blk.x < chromaSize.x && blk.y < chromaSize.y);
+
         if (params.hdr != 0u) {
-            if (params.tenBit != 0u) {
-                uv = vec2(dot(avg, CB_ROW_2020_10), dot(avg, CR_ROW_2020_10)) + CHROMA_MIDPOINT_10;
-            } else {
-                uv = vec2(dot(avg, CB_ROW_2020_8), dot(avg, CR_ROW_2020_8)) + CHROMA_MIDPOINT_8;
+            if (isInner) {
+                if (params.tenBit != 0u) {
+                    vec2 uv = vec2(dot(avg, CB_ROW_2020_10), dot(avg, CR_ROW_2020_10)) + CHROMA_MIDPOINT_10;
+                    vec2 e = floor(clamp(uv, 0.0, 1.0) * 1023.0 + 0.5) * (64.0 / 65535.0);
+                    imageStore(uvOut16, blk, vec4(e, 0.0, 1.0));
+                } else {
+                    vec2 uv = vec2(dot(avg, CB_ROW_2020_8), dot(avg, CR_ROW_2020_8)) + CHROMA_MIDPOINT_8;
+                    imageStore(uvOut8, blk, vec4(clamp(uv, 0.0, 1.0), 0.0, 1.0));
+                }
             }
         } else {
-            uv = chromaOf709(avg) + chromaMidpoint();
+            vec2 uv = chromaOf709(avg) + chromaMidpoint();
+            if (params.tenBit != 0u) {
+                vec2 q10 = floor(clamp(uv, 0.0, 1.0) * 1023.0 + 0.5);
+                chromaTile[cy][cx] = q10 * (1.0 / 1023.0) - CHROMA_MIDPOINT_10;
+                if (isInner) {
+                    imageStore(uvOut16, blk, vec4(q10 * (64.0 / 65535.0), 0.0, 1.0));
+                }
+            } else {
+                vec2 q8 = floor(clamp(uv, 0.0, 1.0) * 255.0 + 0.5);
+                vec2 norm8 = q8 * (1.0 / 255.0);
+                chromaTile[cy][cx] = norm8 - CHROMA_MIDPOINT_8;
+                if (isInner) {
+                    imageStore(uvOut8, blk, vec4(norm8, 0.0, 1.0));
+                }
+            }
         }
-        storeUV(px, uv);
-        return;
     }
+    barrier();
 
-    // PASS_LUMA: full resolution, written directly to PLANE_0.
+    // Phase 2: all 256 threads write PLANE_0 luma using on-chip LDS upsampled chroma.
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     if (px.x >= params.dstWidth || px.y >= params.dstHeight) {
         return;
     }
@@ -154,7 +148,14 @@ void main() {
         }
     }
 
-    vec2 c = upsampledChroma709(px);
+    int bx = (int(gl_LocalInvocationID.x) >> 1) + 1;
+    int by = (int(gl_LocalInvocationID.y) >> 1) + 1;
+    int sx = (int(gl_LocalInvocationID.x) & 1) * 2 - 1;
+    int sy = (int(gl_LocalInvocationID.y) & 1) * 2 - 1;
+    vec2 c = 0.5625 * chromaTile[by][bx]
+        + 0.1875 * (chromaTile[by][bx + sx] + chromaTile[by + sy][bx])
+        + 0.0625 * chromaTile[by + sy][bx + sx];
+
     float flatEps = (params.tenBit != 0u) ? (0.5 / 1023.0) : (0.5 / 255.0);
     vec2 chromaDelta = abs(c - chromaOf709(rgb));
     if (max(chromaDelta.x, chromaDelta.y) < flatEps) {
@@ -162,9 +163,7 @@ void main() {
         return;
     }
 
-    // Safeguarded Newton-Raphson solver: quadratic convergence from plainY reaches <1e-4 precision
-    // in 2-5 steps instead of 16 bisection steps (cutting pow() ALU by >3x with identical 10-bit
-    // output), with bracketed bisection fallback near RGB clamp boundaries.
+    // Safeguarded Newton-Raphson solver: converges in 2-5 steps from plainY with <1e-4 precision.
     float target = dot(srgbToLinear(rgb), Y_ROW_709);
     vec3 chromaRgb = c.x * CB_COLUMN_709 + c.y * CR_COLUMN_709;
     float lo = 0.0;

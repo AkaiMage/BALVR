@@ -80,7 +80,7 @@ struct FoveationPush {
     float brightness;
     float contrast;
     float saturation;
-    float gamma;
+    float invGamma;
     float red;
     float green;
     float blue;
@@ -88,12 +88,13 @@ struct FoveationPush {
     uint32_t applyGrain;
     float grainThreshold;
     float sharpening;
-    uint32_t _pad1;
+    float invGammaSrgb;
+    float srgbThresh;
+    uint32_t _pad0;
 };
-static_assert(sizeof(FoveationPush) == 112);
+static_assert(sizeof(FoveationPush) == 120);
 
 struct RgbToYuvPush {
-    uint32_t pass;
     uint32_t tenBit;
     uint32_t hdr;
     int32_t srcOffsetX;
@@ -101,6 +102,7 @@ struct RgbToYuvPush {
     int32_t dstHeight;
     uint32_t _pad0;
     uint32_t _pad1;
+    uint32_t _pad2;
     float insetDisc[4];
 };
 static_assert(sizeof(RgbToYuvPush) == 48);
@@ -567,11 +569,10 @@ void VkFrameRenderer::CreatePipelines() {
         shaders::krgb_to_yuv_spv_size,
         {
             b(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
-            b(1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+            b(1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
             b(2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
             b(3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
             b(4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
-            b(5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
         },
         sizeof(RgbToYuvPush)
     );
@@ -1271,12 +1272,18 @@ void VkFrameRenderer::RecordPostPasses(
         ffrPush.edgeRatio[0] = foveation.edgeRatio[0];
         ffrPush.edgeRatio[1] = foveation.edgeRatio[1];
         ffrPush.outputIsHdr = m_enableHdr ? 1u : 0u;
+        ffrPush.invGamma = 1.0f;
+        ffrPush.invGammaSrgb = 1.0f / 2.4f;
+        ffrPush.srgbThresh = 0.0031308f;
         if (fuseColorIntoFfr && !colorIsIdentity) {
             ffrPush.applyColor = 1u;
             ffrPush.brightness = colorPush.brightness;
             ffrPush.contrast = colorPush.contrast;
             ffrPush.saturation = colorPush.saturation;
-            ffrPush.gamma = colorPush.gamma;
+            const float g = (colorPush.gamma > 1e-4f) ? colorPush.gamma : 1.0f;
+            ffrPush.invGamma = 1.0f / g;
+            ffrPush.invGammaSrgb = ffrPush.invGamma / 2.4f;
+            ffrPush.srgbThresh = (g == 1.0f) ? 0.0031308f : std::pow(0.0031308f, g);
             ffrPush.red = colorPush.red;
             ffrPush.green = colorPush.green;
             ffrPush.blue = colorPush.blue;
@@ -1346,16 +1353,18 @@ void VkFrameRenderer::RecordPostPasses(
         );
 
         if (fuseGrainIntoFfr) {
-            // Compute per-eye foveal 1:1 bounding boxes in m_grainMaskImg so grain_mask only runs
-            // where ffr.comp will sample it (~10-25% of the full frame).
-            auto computeAxisTaps1Range = [](float centerSize,
-                                            float centerShift,
-                                            float edgeRatio,
-                                            float eyeSizeRatio,
-                                            uint32_t targetDim,
-                                            uint32_t optDim,
-                                            float& outMin,
-                                            float& outMax) {
+            // Dispatch grain_mask only on the "+" cross where ffr.comp samples it (taps.x < 3
+            // OR taps.y < 3): 1 horizontal strip + top/bottom vertical strips per eye, skipping
+            // the 4 large outer quadrants where box-averaging already spans >= 3x3 source pixels.
+            auto computeAxisRange = [](float centerSize,
+                                       float centerShift,
+                                       float edgeRatio,
+                                       float eyeSizeRatio,
+                                       uint32_t targetDim,
+                                       uint32_t optDim,
+                                       float maxFootPx,
+                                       float& outMin,
+                                       float& outMax) {
                 const float c0 = (1.0f - centerSize) * 0.5f;
                 const float c1 = (edgeRatio - 1.0f) * c0 * (centerShift + 1.0f) / edgeRatio;
                 const float c2 = (edgeRatio - 1.0f) * centerSize + 1.0f;
@@ -1375,7 +1384,7 @@ void VkFrameRenderer::RecordPostPasses(
                     }
                     return ctr;
                 };
-                const float maxSlope = 1.40f
+                const float maxSlope = maxFootPx
                     * (static_cast<float>(optDim) * eyeSizeRatio)
                     / static_cast<float>(targetDim);
                 const float slopeCenter = c2 / edgeRatio;
@@ -1397,50 +1406,58 @@ void VkFrameRenderer::RecordPostPasses(
                 }
             };
 
-            const uint32_t maskEyeW = m_renderWidth / 4;
-            const uint32_t maskH = m_renderHeight / 2;
-            const int32_t padBlocks = 12;
-            for (int eye = 0; eye < 2; ++eye) {
-                const float shiftX = (eye == 0) ? ffrPush.centerShiftLeft[0] : ffrPush.centerShiftRight[0];
-                const float shiftY = (eye == 0) ? ffrPush.centerShiftLeft[1] : ffrPush.centerShiftRight[1];
-                float srcMinX = 0.0f, srcMaxX = 1.0f, srcMinY = 0.0f, srcMaxY = 1.0f;
-                computeAxisTaps1Range(
-                    ffrPush.centerSize[0], shiftX, ffrPush.edgeRatio[0], ffrPush.eyeSizeRatio[0],
-                    ffrPush.targetResolution[0], ffrPush.optimizedResolution[0], srcMinX, srcMaxX
-                );
-                computeAxisTaps1Range(
-                    ffrPush.centerSize[1], shiftY, ffrPush.edgeRatio[1], ffrPush.eyeSizeRatio[1],
-                    ffrPush.targetResolution[1], ffrPush.optimizedResolution[1], srcMinY, srcMaxY
-                );
-                // Right-eye ffr eyeUV is horizontally mirrored relative to texture X.
-                const float localMinX = (eye == 1) ? (1.0f - srcMaxX) : srcMinX;
-                const float localMaxX = (eye == 1) ? (1.0f - srcMinX) : srcMaxX;
-
-                const int32_t x0 = (std::max)(0, static_cast<int32_t>(std::floor(localMinX * maskEyeW)) - padBlocks);
-                const int32_t x1 = (std::min)(static_cast<int32_t>(maskEyeW), static_cast<int32_t>(std::ceil(localMaxX * maskEyeW)) + padBlocks);
-                const int32_t y0 = (std::max)(0, static_cast<int32_t>(std::floor(srcMinY * maskH)) - padBlocks);
-                const int32_t y1 = (std::min)(static_cast<int32_t>(maskH), static_cast<int32_t>(std::ceil(srcMaxY * maskH)) + padBlocks);
-                if (x1 <= x0 || y1 <= y0) {
-                    continue;
+            auto dispatchRect = [&](uint32_t eyeBaseX, int32_t rx0, int32_t ry0, int32_t rx1, int32_t ry1) {
+                if (rx1 <= rx0 || ry1 <= ry0) {
+                    return;
                 }
-                const uint32_t eyeBaseX = static_cast<uint32_t>(eye) * maskEyeW;
                 GrainMaskPush push{
                     threshNorm,
                     directSplit ? 1u : 0u,
-                    eyeBaseX + static_cast<uint32_t>(x0),
-                    static_cast<uint32_t>(y0),
-                    eyeBaseX + static_cast<uint32_t>(x1),
-                    static_cast<uint32_t>(y1)
+                    eyeBaseX + static_cast<uint32_t>(rx0),
+                    static_cast<uint32_t>(ry0),
+                    eyeBaseX + static_cast<uint32_t>(rx1),
+                    static_cast<uint32_t>(ry1)
                 };
                 fn.cmdPushConstants(
                     cmd, m_grainMaskPipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push
                 );
                 fn.cmdDispatch(
                     cmd,
-                    divUp(static_cast<uint32_t>(x1 - x0), 8),
-                    divUp(static_cast<uint32_t>(y1 - y0), 8),
+                    divUp(static_cast<uint32_t>(rx1 - rx0), 8),
+                    divUp(static_cast<uint32_t>(ry1 - ry0), 8),
                     1
                 );
+            };
+
+            const int32_t maskEyeW = static_cast<int32_t>(m_renderWidth / 4);
+            const int32_t maskH = static_cast<int32_t>(m_renderHeight / 2);
+            const int32_t padBlocks = 12;
+            constexpr float kMaxFootPx = 2.40f; // covers taps < 3 (footPx <= 2.25) with margin
+            for (int eye = 0; eye < 2; ++eye) {
+                const float shiftX = (eye == 0) ? ffrPush.centerShiftLeft[0] : ffrPush.centerShiftRight[0];
+                const float shiftY = (eye == 0) ? ffrPush.centerShiftLeft[1] : ffrPush.centerShiftRight[1];
+                float srcMinX = 0.0f, srcMaxX = 1.0f, srcMinY = 0.0f, srcMaxY = 1.0f;
+                computeAxisRange(
+                    ffrPush.centerSize[0], shiftX, ffrPush.edgeRatio[0], ffrPush.eyeSizeRatio[0],
+                    ffrPush.targetResolution[0], ffrPush.optimizedResolution[0], kMaxFootPx, srcMinX, srcMaxX
+                );
+                computeAxisRange(
+                    ffrPush.centerSize[1], shiftY, ffrPush.edgeRatio[1], ffrPush.eyeSizeRatio[1],
+                    ffrPush.targetResolution[1], ffrPush.optimizedResolution[1], kMaxFootPx, srcMinY, srcMaxY
+                );
+                // Right-eye ffr eyeUV is horizontally mirrored relative to texture X.
+                const float localMinX = (eye == 1) ? (1.0f - srcMaxX) : srcMinX;
+                const float localMaxX = (eye == 1) ? (1.0f - srcMinX) : srcMaxX;
+
+                const int32_t x0 = (std::max)(0, static_cast<int32_t>(std::floor(localMinX * maskEyeW)) - padBlocks);
+                const int32_t x1 = (std::min)(maskEyeW, static_cast<int32_t>(std::ceil(localMaxX * maskEyeW)) + padBlocks);
+                const int32_t y0 = (std::max)(0, static_cast<int32_t>(std::floor(srcMinY * maskH)) - padBlocks);
+                const int32_t y1 = (std::min)(maskH, static_cast<int32_t>(std::ceil(srcMaxY * maskH)) + padBlocks);
+                const uint32_t eyeBaseX = static_cast<uint32_t>(eye * maskEyeW);
+                // 3 non-overlapping strips covering the exact "+" cross (taps.x < 3 || taps.y < 3).
+                dispatchRect(eyeBaseX, 0, y0, maskEyeW, y1);
+                dispatchRect(eyeBaseX, x0, 0, x1, y0);
+                dispatchRect(eyeBaseX, x0, y1, x1, maskH);
             }
         } else {
             GrainMaskPush push{
@@ -1657,26 +1674,23 @@ bool VkFrameRenderer::ConvertToYuv(
     );
 
     VkDescriptorImageInfo srcInfo{ m_linearClampSampler, m_outputUnormSampleView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-    VkDescriptorImageInfo chromaReadInfo{ m_linearClampSampler, dstYuv.uvSampleView, VK_IMAGE_LAYOUT_GENERAL };
     VkDescriptorImageInfo y8Info{ VK_NULL_HANDLE, dstYuv.tenBit ? m_dummyR8.storageView : dstYuv.yStorageView, VK_IMAGE_LAYOUT_GENERAL };
     VkDescriptorImageInfo uv8Info{ VK_NULL_HANDLE, dstYuv.tenBit ? m_dummyRg8.storageView : dstYuv.uvStorageView, VK_IMAGE_LAYOUT_GENERAL };
     VkDescriptorImageInfo y16Info{ VK_NULL_HANDLE, dstYuv.tenBit ? dstYuv.yStorageView : m_dummyR16.storageView, VK_IMAGE_LAYOUT_GENERAL };
     VkDescriptorImageInfo uv16Info{ VK_NULL_HANDLE, dstYuv.tenBit ? dstYuv.uvStorageView : m_dummyRg16.storageView, VK_IMAGE_LAYOUT_GENERAL };
 
-    VkWriteDescriptorSet writes[6]{
+    VkWriteDescriptorSet writes[5]{
         { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &srcInfo, nullptr, nullptr },
-        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &chromaReadInfo, nullptr, nullptr },
-        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &y8Info, nullptr, nullptr },
-        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &uv8Info, nullptr, nullptr },
-        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &y16Info, nullptr, nullptr },
-        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &uv16Info, nullptr, nullptr },
+        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &y8Info, nullptr, nullptr },
+        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &uv8Info, nullptr, nullptr },
+        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &y16Info, nullptr, nullptr },
+        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &uv16Info, nullptr, nullptr },
     };
 
     fn.cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_rgbToYuvPipe.pipeline);
-    fn.cmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_rgbToYuvPipe.layout, 0, 6, writes);
+    fn.cmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_rgbToYuvPipe.layout, 0, 5, writes);
 
     RgbToYuvPush push{};
-    push.pass = 0; // PASS_CHROMA -> writes directly to PLANE_1
     push.tenBit = dstYuv.tenBit ? 1u : 0u;
     push.hdr = m_enableHdr ? 1u : 0u;
     push.srcOffsetX = srcOffsetX;
@@ -1687,23 +1701,6 @@ bool VkFrameRenderer::ConvertToYuv(
     push.insetDisc[2] = insetDisc.radiusSq;
     push.insetDisc[3] = 0.0f;
 
-    fn.cmdPushConstants(cmd, m_rgbToYuvPipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-    fn.cmdDispatch(cmd, divUp(dstYuv.width / 2, 16), divUp(dstYuv.height / 2, 16), 1);
-
-    // Barrier PLANE_1 write -> PLANE_1 sampled read for luma bisection.
-    TransitionImage(
-        cmd,
-        dstYuv.image,
-        VK_IMAGE_LAYOUT_GENERAL,
-        VK_IMAGE_LAYOUT_GENERAL,
-        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-        VK_IMAGE_ASPECT_COLOR_BIT
-    );
-
-    push.pass = 1; // PASS_LUMA -> writes directly to PLANE_0
     fn.cmdPushConstants(cmd, m_rgbToYuvPipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
     fn.cmdDispatch(cmd, divUp(dstYuv.width, 16), divUp(dstYuv.height, 16), 1);
 
