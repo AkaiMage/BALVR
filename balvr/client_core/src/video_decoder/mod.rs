@@ -6,6 +6,7 @@ mod image_queue;
 mod pyrowave;
 
 use balvr_common::anyhow::Result;
+pub use balvr_graphics::DecodedFrame;
 use balvr_session::{CodecType, MediacodecProperty};
 use std::time::Duration;
 #[cfg(target_os = "android")]
@@ -23,7 +24,7 @@ pub struct VideoDecoderConfig {
 
 /// The decoded frame for one timestamp, taken by `VideoDecoderSource::wait_frame_at`.
 pub enum FrameAt {
-    Ready(*mut std::ffi::c_void),
+    Ready(DecodedFrame),
     /// A later frame is decoded instead: this one was skipped and never will be.
     Superseded,
     /// Neither this frame nor a later one is decoded yet.
@@ -70,8 +71,8 @@ pub struct VideoDecoderSource {
 }
 
 impl VideoDecoderSource {
-    /// If a frame is available, return the timestamp and the AHardwareBuffer.
-    pub fn get_frame(&mut self) -> Option<(Duration, *mut std::ffi::c_void)> {
+    /// If a frame is available, return the timestamp and its leased `DecodedFrame`.
+    pub fn get_frame(&mut self) -> Option<(Duration, DecodedFrame)> {
         #[cfg(target_os = "android")]
         {
             match &mut self.inner {
@@ -99,7 +100,7 @@ impl VideoDecoderSource {
 
     /// Block until a frame is ready or `timeout` elapses, waking immediately via condvar when
     /// either MediaCodec or PyroWave delivers a decoded image.
-    pub fn wait_frame(&mut self, timeout: Duration) -> Option<(Duration, *mut std::ffi::c_void)> {
+    pub fn wait_frame(&mut self, timeout: Duration) -> Option<(Duration, DecodedFrame)> {
         #[cfg(target_os = "android")]
         {
             match &mut self.inner {

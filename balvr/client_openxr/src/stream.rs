@@ -23,13 +23,13 @@ use balvr_graphics::{
 };
 use balvr_packets::{FOVEAL_INSET_INDEX, RealTimeConfig, TrackingData, VrStreamConfig};
 use balvr_session::{
-    ClientsideFoveationConfig, ClientsidePostProcessingConfig, CodecType, MediacodecProperty,
-    PassthroughMode, UpscalingConfig,
+    ClientsideFoveationConfig, ClientsideFoveationLevel, ClientsideFoveationMode,
+    ClientsidePostProcessingConfig, CodecType, MediacodecProperty, PassthroughMode,
+    UpscalingConfig,
 };
 use balvr_system_info::Platform;
 use openxr as xr;
 use std::{
-    ptr,
     rc::Rc,
     sync::{
         Arc,
@@ -520,12 +520,42 @@ impl StreamContext {
             error!("Failed to request display refresh rate: {error:?}");
         }
 
-        // Vulkan swapchain foveation requires attaching the fragment density map to the render
-        // pass (`VK_EXT_fragment_density_map`), which `wgpu` does not expose yet. Keep stream
-        // swapchains unfoveated in Phase 1 (server FFE already foveates the stream); Phase 2's
-        // native Vulkan stream pass will attach `XR_FB_foveation_vulkan` directly.
-        let _ = &config.clientside_foveation_config;
-        let foveation_profile: Option<xr::FoveationProfileFB> = None;
+        let use_direct_vulkan =
+            balvr_graphics::stream_uses_direct_vulkan(&config.upscaling, config.chroma_420_preview);
+        let foveation_profile = if use_direct_vulkan
+            && gfx_ctx.supports_fragment_density_map()
+            && let Some(fov_cfg) = &config.clientside_foveation_config
+            && xr_exts.fb_swapchain_update_state.is_some()
+            && xr_exts.fb_foveation.is_some()
+            && xr_exts.fb_foveation_configuration.is_some()
+            && xr_exts.fb_foveation_vulkan.is_some()
+        {
+            let (level, dynamic) = match fov_cfg.mode {
+                ClientsideFoveationMode::Static { level } => (level, false),
+                ClientsideFoveationMode::Dynamic { max_level } => (max_level, true),
+            };
+            let level = match level {
+                ClientsideFoveationLevel::Low => xr::FoveationLevelFB::LOW,
+                ClientsideFoveationLevel::Medium => xr::FoveationLevelFB::MEDIUM,
+                ClientsideFoveationLevel::High => xr::FoveationLevelFB::HIGH,
+            };
+            // Eye-tracked swapchain foveation moves the full-rate region with the gaze, matching
+            // the stream's own sharp region. Fixed foveation would shade the gaze at low rate
+            // whenever the eyes leave the lens center.
+            crate::graphics::create_eye_tracked_foveation_profile(&xr_session, level, dynamic)
+                .inspect(|_| info!("Stream swapchain Vulkan foveation follows the eyes"))
+                .or_else(|| {
+                    xr_session
+                        .create_foveation_profile(Some(xr::FoveationLevelProfile {
+                            level,
+                            vertical_offset: fov_cfg.vertical_offset_deg,
+                            dynamic: xr::FoveationDynamicFB::from_raw(dynamic as i32),
+                        }))
+                        .ok()
+                })
+        } else {
+            None
+        };
 
         let requested_view_resolution = balvr_graphics::compute_target_view_resolution(
             config.view_resolution,
@@ -566,37 +596,35 @@ impl StreamContext {
         let format = graphics::swapchain_format(&xr_session, config.enable_hdr)
             .map_err(|error| anyhow!("{error:?}"))?;
 
-        let swapchains = [
-            graphics::create_swapchain(
-                &xr_session,
-                &gfx_ctx,
-                target_view_resolution,
-                format,
-                foveation_profile.as_ref(),
-            )
-            .map_err(|error| anyhow!("{error:?}"))?,
-            graphics::create_swapchain(
-                &xr_session,
-                &gfx_ctx,
-                target_view_resolution,
-                format,
-                foveation_profile.as_ref(),
-            )
-            .map_err(|error| anyhow!("{error:?}"))?,
+        let (swapchain_left, foveated_left) = graphics::create_swapchain_foveated(
+            &xr_session,
+            &gfx_ctx,
+            target_view_resolution,
+            format,
+            foveation_profile.as_ref(),
+        )
+        .map_err(|error| anyhow!("{error:?}"))?;
+        let (swapchain_right, foveated_right) = graphics::create_swapchain_foveated(
+            &xr_session,
+            &gfx_ctx,
+            target_view_resolution,
+            format,
+            foveation_profile.as_ref(),
+        )
+        .map_err(|error| anyhow!("{error:?}"))?;
+        let swapchain_images = [
+            graphics::enumerate_panel_swapchain_images(&swapchain_left, foveated_left)
+                .map_err(|error| anyhow!("{error:?}"))?,
+            graphics::enumerate_panel_swapchain_images(&swapchain_right, foveated_right)
+                .map_err(|error| anyhow!("{error:?}"))?,
         ];
+        let swapchains = [swapchain_left, swapchain_right];
 
         let renderer = StreamRenderer::new(
             gfx_ctx,
             config.view_resolution,
             target_view_resolution,
-            [
-                swapchains[0]
-                    .enumerate_images()
-                    .map_err(|error| anyhow!("{error:?}"))?,
-                swapchains[1]
-                    .enumerate_images()
-                    .map_err(|error| anyhow!("{error:?}"))?,
-            ],
+            swapchain_images,
             format,
             config.foveated_encoding_config,
             !((core_ctx.platform().is_pico()
@@ -991,8 +1019,8 @@ impl StreamContext {
             self.foveal_inset_slot
                 .matching(timestamp)
                 .zip(origins)
-                .map(|(buffer, origins)| FovealInset {
-                    buffer,
+                .map(|(frame, origins)| FovealInset {
+                    frame,
                     origins: origins.map(|[x, y]| UVec2::new(x.into(), y.into())),
                     size,
                     edge_fade: self.config.foveal_inset_edge_fade,
@@ -1110,9 +1138,10 @@ impl StreamContext {
                         )
                     }
                 });
-                if let Some((timestamp, buffer)) = frame {
-                    self.frame_gate.push(eye, timestamp, buffer);
-                    if eye == 0 && per_eye && self.is_side_by_side(buffer) {
+                if let Some((timestamp, frame)) = frame {
+                    let is_sbs = eye == 0 && per_eye && self.is_side_by_side(frame.as_ptr());
+                    self.frame_gate.push(eye, timestamp, frame);
+                    if is_sbs {
                         // A side-by-side picture already contains both eyes; the right decoder
                         // is unused in the server's fallback mode.
                         self.frame_gate.use_side_by_side();
@@ -1134,7 +1163,7 @@ impl StreamContext {
         // Until it can, the last presented image is reprojected.
         let mut foveal_inset = None;
         let mut foveal_inset_outcome = None;
-        if let Some((frame, _)) = next_frame
+        if let Some((ref frame, _)) = next_frame
             && let Some((verdict, inset, waited)) =
                 self.take_foveal_inset(frame.timestamp, unpaired_poll_deadline)
         {
@@ -1150,22 +1179,26 @@ impl StreamContext {
         }
 
         let timestamp = next_frame
+            .as_ref()
             .map(|(frame, _)| frame.timestamp)
             .or(self.frame_gate.presented())
             .unwrap_or(vsync_time);
         let frame_metadata =
-            next_frame.map_or(self.last_good_video_frame_metadata, |(_, metadata)| {
-                VideoFrameMetadata {
-                    foveation_center_shifts: metadata
-                        .foveation_center_shifts
-                        .or(self.last_good_video_frame_metadata.foveation_center_shifts),
-                    ..metadata
-                }
-            });
-        // Null means reproject the retained GPU image. Never redraw a borrowed decoder buffer:
-        // dequeuing either candidate may already have released the previous decoder image.
-        let hardware_buffers = next_frame.map_or([ptr::null_mut(); 2], |(frame, _)| frame.buffers);
-        let per_eye = next_frame.map_or(self.frame_gate.per_eye(), |(frame, _)| frame.per_eye);
+            next_frame
+                .as_ref()
+                .map_or(self.last_good_video_frame_metadata, |(_, metadata)| {
+                    VideoFrameMetadata {
+                        foveation_center_shifts: metadata
+                            .foveation_center_shifts
+                            .or(self.last_good_video_frame_metadata.foveation_center_shifts),
+                        ..*metadata
+                    }
+                });
+        let per_eye = next_frame
+            .as_ref()
+            .map_or(self.frame_gate.per_eye(), |(frame, _)| frame.per_eye);
+        let has_next_frame = next_frame.is_some();
+        let frames = next_frame.map_or([None, None], |(frame, _)| frame.frames);
         let view_params = frame_metadata.view_params;
         let foveation_center_shifts = frame_metadata.foveation_center_shifts;
 
@@ -1204,7 +1237,7 @@ impl StreamContext {
         let mut output_view_params = input_view_params;
         // Reproject a retained pair at the current vsync, not its old presentation time.
         // New frame timestamps outside the valid XrTime range also fall back to vsync.
-        let mut openxr_display_time = if next_frame.is_some() {
+        let mut openxr_display_time = if has_next_frame {
             let pt = presentation_time(timestamp, vsync_time);
             if pt != timestamp {
                 warn!(
@@ -1236,7 +1269,7 @@ impl StreamContext {
             openxr_display_time = vsync_time;
         }
 
-        if self.frame_gate.presented().is_some() || next_frame.is_some() {
+        if self.frame_gate.presented().is_some() || has_next_frame {
             let out_q = output_view_params[0].pose.orientation;
             let hmd_q = crate::from_xr_quat(current_headset_views[0].pose.orientation);
             let hmd_step_deg = self
@@ -1251,7 +1284,7 @@ impl StreamContext {
 
             if let Some(prev_out_q) = self.jump_diag.prev_output_orient {
                 let out_jump_deg = prev_out_q.angle_between(out_q).to_degrees();
-                if next_frame.is_some()
+                if has_next_frame
                     && vsync_minus_ts_ms.abs() < 200.0
                     && ((out_jump_deg > 3.5 && hmd_step_deg < 0.4)
                         || (out_jump_deg > 4.0 && out_jump_deg > hmd_step_deg * 3.0))
@@ -1264,7 +1297,7 @@ impl StreamContext {
                         pitch.to_degrees(),
                         yaw.to_degrees(),
                         roll.to_degrees(),
-                        next_frame.is_some(),
+                        has_next_frame,
                         hmd_step_deg,
                         atw_pitch.to_degrees(),
                         vsync_minus_ts_ms,
@@ -1274,7 +1307,7 @@ impl StreamContext {
             }
             if atw_ang_deg > 4.0
                 && hmd_step_deg < 0.35
-                && next_frame.is_some()
+                && has_next_frame
                 && vsync_minus_ts_ms.abs() < 200.0
                 && self
                     .jump_diag
@@ -1288,7 +1321,7 @@ impl StreamContext {
                     atw_pitch.to_degrees(),
                     atw_yaw.to_degrees(),
                     atw_roll.to_degrees(),
-                    next_frame.is_some(),
+                    has_next_frame,
                     hmd_step_deg,
                     vsync_minus_ts_ms,
                 );
@@ -1310,9 +1343,7 @@ impl StreamContext {
                     {
                         warn!(
                             "[JUMP-DIAG] client render: foveation_shift_y jump {:.3} -> {:.3} new_frame={}",
-                            prev_shifts[0][1],
-                            shifts[0][1],
-                            next_frame.is_some()
+                            prev_shifts[0][1], shifts[0][1], has_next_frame
                         );
                     }
                     self.jump_diag.prev_shifts = Some(shifts);
@@ -1320,7 +1351,7 @@ impl StreamContext {
                 None if self.jump_diag.ever_had_shifts => {
                     warn!(
                         "[JUMP-DIAG] client render: foveation_shifts became None (new_frame={})",
-                        next_frame.is_some()
+                        has_next_frame
                     );
                 }
                 None => {}
@@ -1330,7 +1361,7 @@ impl StreamContext {
             self.jump_diag.prev_fov = Some(cur_fov);
         }
 
-        if next_frame.is_some() {
+        if has_next_frame {
             self.core_context.report_compositor_start(timestamp);
         }
         let passthrough = self.effective_passthrough();
@@ -1355,7 +1386,7 @@ impl StreamContext {
             [None, None]
         };
         self.renderer.render(
-            hardware_buffers,
+            frames,
             per_eye,
             foveal_inset,
             [
@@ -1374,7 +1405,7 @@ impl StreamContext {
             flashlight,
             foveation_center_shifts.map(|centers| centers.map(Vec2::from_array)),
         );
-        if next_frame.is_some() {
+        if has_next_frame {
             self.frame_gate.commit();
             self.foveal_inset_slot.discard_through(timestamp);
             self.last_good_video_frame_metadata = frame_metadata;
@@ -1383,7 +1414,7 @@ impl StreamContext {
             self.per_eye_report.record(
                 &self.core_context,
                 self.frame_gate.presented(),
-                next_frame.is_some(),
+                has_next_frame,
                 self.frame_gate.has_unpaired_candidate(),
             );
         }
@@ -1397,9 +1428,7 @@ impl StreamContext {
         left_release?;
         right_release?;
 
-        if next_frame.is_some()
-            && let Some(xr_now) = crate::xr_runtime_now(self.xr_session.instance())
-        {
+        if has_next_frame && let Some(xr_now) = crate::xr_runtime_now(self.xr_session.instance()) {
             self.core_context.report_submit(
                 timestamp,
                 vsync_time.saturating_sub(Duration::from_nanos(xr_now.as_nanos() as u64)),

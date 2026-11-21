@@ -75,9 +75,9 @@ pub(crate) unsafe fn picture_scale(
 /// Foveal 4:4:4 inset: one `2 * size` x `size` picture holding each eye's `size` x `size`
 /// square side by side, left eye first. `origins` are the top-left corners of those squares in
 /// each eye's decoded picture (origin top-left, in decoded pixels).
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct FovealInset {
-    pub buffer: *mut c_void,
+    pub frame: super::DecodedFrame,
     pub origins: [UVec2; 2],
     pub size: u32,
     /// Fraction of the radius over which the inset fades into the H.264 picture; 0 draws the
@@ -428,11 +428,12 @@ impl StagingRenderer {
 
         // Import optional PyroWave foveal inset buffer (NEAREST filter, full-range RGB).
         let inset_import = foveal_inset.and_then(|inset| {
-            if inset.buffer.is_null() || inset.size == 0 {
+            if inset.frame.is_null() || inset.size == 0 {
                 return None;
             }
+            inset.frame.wait_acquire_fence_cpu();
             let mut cache = self.context.ahb_cache.borrow_mut();
-            let imported = unsafe { cache.import(inset.buffer, false, true)? };
+            let imported = unsafe { cache.import(inset.frame.as_ptr(), false, true)? };
             let image = imported.image;
             let desc_set = imported.descriptor_set;
             let layout_key = imported.layout_key;
@@ -458,9 +459,11 @@ impl StagingRenderer {
                 self.get_or_create_pipeline(key, set_layout, false)
             })
         });
-        let inset_pipe = inset_import.map(|(_, _, _, key, set_layout, _, _)| {
-            self.get_or_create_pipeline(key, set_layout, true)
-        });
+        let inset_pipe = inset_import
+            .as_ref()
+            .map(|(_, _, _, key, set_layout, _, _)| {
+                self.get_or_create_pipeline(*key, *set_layout, true)
+            });
 
         let full_vp = [vk::Viewport {
             x: 0.0,
@@ -519,7 +522,7 @@ impl StagingRenderer {
                         &full_vp,
                         &full_scissor,
                         Some((
-                            inset,
+                            inset.clone(),
                             inset_img,
                             inset_set,
                             inset_is_ext,
@@ -710,7 +713,8 @@ impl StagingRenderer {
                 );
                 device.cmd_draw(cmd, 4, 1, 0, 0);
 
-                if let Some((inset, _, inset_set, _, _, inset_layout, inset_pipeline)) = inset_draw
+                if let Some((ref inset, _, inset_set, _, _, inset_layout, inset_pipeline)) =
+                    inset_draw
                 {
                     let origin = inset.origins[eye];
                     let inset_vp = [vk::Viewport {

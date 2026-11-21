@@ -22,6 +22,8 @@ pub(crate) struct VulkanCore {
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub supports_ycbcr_conversion: bool,
     pub supports_fragment_density_map: bool,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub supports_sync_fd_semaphore: bool,
     pub max_anisotropy: f32,
     pub timestamp_period_ns: f32,
     pub timestamp_valid_bits: u32,
@@ -127,6 +129,18 @@ impl CmdRing {
     /// `f` receives `(cmd, slot_index)` so callers with ring-indexed resources (like dynamic UBOs)
     /// can stay synchronized with the fence.
     pub fn record_and_submit<R>(&mut self, f: impl FnOnce(vk::CommandBuffer, usize) -> R) -> R {
+        self.record_and_submit_with_waits(&[], &[], f)
+    }
+
+    /// Like `record_and_submit`, but also waits on `wait_semaphores` at `wait_stages` on the GPU
+    /// (used for `VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT` async decoder acquire fences).
+    pub fn record_and_submit_with_waits<R>(
+        &mut self,
+        wait_semaphores: &[vk::Semaphore],
+        wait_stages: &[vk::PipelineStageFlags],
+        f: impl FnOnce(vk::CommandBuffer, usize) -> R,
+    ) -> R {
+        debug_assert_eq!(wait_semaphores.len(), wait_stages.len());
         let slot = self.cursor;
         self.cursor = (self.cursor + 1) % FRAME_RING;
         let cmd = self.cmds[slot];
@@ -158,7 +172,12 @@ impl CmdRing {
                 .end_command_buffer(cmd)
                 .expect("vkEndCommandBuffer failed");
             let cmds = [cmd];
-            let submit = vk::SubmitInfo::default().command_buffers(&cmds);
+            let mut submit = vk::SubmitInfo::default().command_buffers(&cmds);
+            if !wait_semaphores.is_empty() {
+                submit = submit
+                    .wait_semaphores(wait_semaphores)
+                    .wait_dst_stage_mask(wait_stages);
+            }
             self.device
                 .queue_submit(self.queue, &[submit], fence)
                 .expect("vkQueueSubmit failed");
@@ -690,4 +709,74 @@ pub(crate) unsafe fn cmd_generate_mipmaps(
             mip_h = next_h;
         }
     }
+}
+
+/// Imports an Android `SYNC_FD` (from `AImageReader_acquireNextImageAsync`) into a temporary
+/// Vulkan binary semaphore so the GPU waits on MediaCodec completion without blocking the CPU.
+///
+/// Ownership of `fd` is ALWAYS consumed: on success Vulkan takes ownership of the FD; on failure
+/// (or when `VK_KHR_external_semaphore_fd` is unavailable) we fall back to a brief CPU `poll` and
+/// close the FD.
+#[cfg(unix)]
+pub(crate) fn consume_sync_fd_as_semaphore(core: &VulkanCore, fd: i32) -> Option<vk::Semaphore> {
+    if fd < 0 {
+        return None;
+    }
+    if core.supports_sync_fd_semaphore {
+        let sem_fd_fn = ash::khr::external_semaphore_fd::Device::new(&core.instance, &core.device);
+        let sem = unsafe {
+            core.device
+                .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
+        };
+        if let Ok(semaphore) = sem {
+            let import_info = vk::ImportSemaphoreFdInfoKHR::default()
+                .semaphore(semaphore)
+                .flags(vk::SemaphoreImportFlags::TEMPORARY)
+                .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD)
+                .fd(fd);
+            if unsafe { sem_fd_fn.import_semaphore_fd(&import_info) }.is_ok() {
+                // Spec: successful SYNC_FD import transfers FD ownership to Vulkan.
+                return Some(semaphore);
+            }
+            unsafe {
+                core.device.destroy_semaphore(semaphore, None);
+            }
+        }
+    }
+    wait_and_close_sync_fd(fd);
+    None
+}
+
+#[cfg(unix)]
+pub(crate) fn wait_and_close_sync_fd(fd: i32) {
+    if fd < 0 {
+        return;
+    }
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+    const POLLIN: i16 = 0x0001;
+    unsafe extern "C" {
+        fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
+        fn close(fd: i32) -> i32;
+    }
+    let mut pfd = PollFd {
+        fd,
+        events: POLLIN,
+        revents: 0,
+    };
+    unsafe {
+        // Cap fallback CPU wait at 100 ms so a stuck decoder fence can never hang the render thread.
+        let _ = poll(&mut pfd, 1, 100);
+        let _ = close(fd);
+    }
+}
+
+#[cfg(not(unix))]
+#[allow(dead_code)]
+pub(crate) fn consume_sync_fd_as_semaphore(_core: &VulkanCore, _fd: i32) -> Option<vk::Semaphore> {
+    None
 }

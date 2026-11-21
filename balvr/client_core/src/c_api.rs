@@ -15,8 +15,8 @@ use balvr_common::{
     warn,
 };
 use balvr_graphics::{
-    GraphicsContext, HandData, LobbyRenderer, LobbyViewParams, SDR_FORMAT_VK, StreamRenderer,
-    StreamViewParams,
+    DecodedFrame, GraphicsContext, HandData, LobbyRenderer, LobbyViewParams, PanelSwapchainImage,
+    SDR_FORMAT_VK, StreamRenderer, StreamViewParams,
 };
 use balvr_packets::{ButtonEntry, ButtonValue, ClientStreamConfig, FaceData, TrackingData};
 use balvr_session::{CodecType, MediacodecPropType, MediacodecProperty, UpscalingConfig};
@@ -757,11 +757,20 @@ pub extern "C" fn balvr_start_stream_opengl(config: BalvrStreamConfig) {
         error!("balvr_start_stream_opengl called before balvr_initialize_opengl");
         return;
     };
+    let swapchain_images = swapchain_textures.map(|eye| {
+        eye.into_iter()
+            .map(|color_image| PanelSwapchainImage {
+                color_image,
+                foveation_image: 0,
+                foveation_size: UVec2::ZERO,
+            })
+            .collect()
+    });
     STREAM_RENDERER.set(Some(StreamRenderer::new(
         graphics_context,
         view_resolution,
         balvr_graphics::compute_target_view_resolution(view_resolution, &upscaling),
-        swapchain_textures,
+        swapchain_images,
         SDR_FORMAT_VK.as_raw() as i64,
         foveated_encoding,
         true,
@@ -840,8 +849,13 @@ pub extern "C" fn balvr_render_stream_opengl(
         if let Some(renderer) = renderer {
             let left_params = unsafe { &*view_params };
             let right_params = unsafe { &*view_params.offset(1) };
+            let frame = (!hardware_buffer.is_null()).then(|| {
+                let held = LAST_CAPI_FRAME.lock().clone();
+                held.filter(|f| f.as_ptr() == hardware_buffer)
+                    .unwrap_or_else(|| DecodedFrame::from_raw(hardware_buffer))
+            });
             renderer.render(
-                [hardware_buffer, std::ptr::null_mut()],
+                [frame, None],
                 false,
                 None,
                 [
@@ -891,6 +905,7 @@ pub extern "C" fn balvr_render_stream_opengl(
 // Decoder-related interface
 
 static DECODER_SOURCE: Mutex<Option<VideoDecoderSource>> = Mutex::new(None);
+static LAST_CAPI_FRAME: Mutex<Option<DecodedFrame>> = Mutex::new(None);
 
 #[repr(u8)]
 pub enum BalvrMediacodecPropType {
@@ -1001,6 +1016,7 @@ pub extern "C" fn balvr_create_decoder(config: BalvrDecoderConfig) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn balvr_destroy_decoder() {
+    *LAST_CAPI_FRAME.lock() = None;
     *DECODER_SOURCE.lock() = None;
 }
 
@@ -1011,8 +1027,11 @@ pub extern "C" fn balvr_get_frame(
     out_buffer_ptr: *mut *mut c_void,
 ) -> bool {
     if let Some(source) = &mut *DECODER_SOURCE.lock()
-        && let Some((timestamp, buffer_ptr)) = source.get_frame()
+        && let Some((timestamp, frame)) = source.get_frame()
     {
+        frame.wait_acquire_fence_cpu();
+        let buffer_ptr = frame.as_ptr();
+        *LAST_CAPI_FRAME.lock() = Some(frame);
         unsafe {
             *out_timestamp_ns = timestamp.as_nanos() as u64;
             *out_buffer_ptr = buffer_ptr;

@@ -1,4 +1,4 @@
-use super::{VideoDecoderConfig, image_queue::ImageQueue};
+use super::{DecodedFrame, VideoDecoderConfig, image_queue::ImageQueue};
 use balvr_common::{
     RelaxedAtomic, ToAny,
     anyhow::{Context, Result, anyhow, bail},
@@ -18,8 +18,8 @@ use ndk::{
     },
 };
 use std::{
-    ffi::c_void,
     ops::Deref,
+    os::fd::IntoRawFd,
     ptr,
     sync::{Arc, Weak, mpsc},
     thread::{self, JoinHandle},
@@ -83,20 +83,27 @@ impl VideoDecoderSink {
     }
 }
 
+type ReaderKeepAlive = Arc<Mutex<Option<FakeThreadSafe<ImageReader>>>>;
+
+/// Field drop order matters: `_image` is always dropped strictly before `_reader` so an `AImage`
+/// can never outlive its `AImageReader`, even when retained across decoder restart or in-flight
+/// Vulkan command buffers.
+struct ImageLease {
+    _image: Image,
+    _reader: ReaderKeepAlive,
+}
+unsafe impl Send for ImageLease {}
+unsafe impl Sync for ImageLease {}
+
 struct QueuedImage {
     timestamp: Duration,
-    buffer: *mut c_void,
-    _image: Image,
+    frame: DecodedFrame,
 }
-unsafe impl Send for QueuedImage {}
 
 const MAX_BUFFERING_FRAMES: usize = 10;
 
 struct DecoderImages {
     queue: ImageQueue<QueuedImage>,
-    // A stopped decoder may still have an image borrowed by the source. Keep its reader alive
-    // until source teardown, and drop queued images before the reader.
-    retired_reader: Option<FakeThreadSafe<ImageReader>>,
     source_alive: bool,
 }
 
@@ -105,6 +112,7 @@ pub struct VideoDecoderSource {
     running: Arc<RelaxedAtomic>,
     dequeue_thread: Option<JoinHandle<()>>,
     image_queue: Arc<Mutex<DecoderImages>>,
+    reader_keepalive: ReaderKeepAlive,
     frame_notify: Arc<Condvar>,
     config: VideoDecoderConfig,
     buffering_running_average: f32,
@@ -116,7 +124,7 @@ fn dequeue_from_locked(
     image_queue: &mut ImageQueue<QueuedImage>,
     config: &VideoDecoderConfig,
     buffering_running_average: &mut f32,
-) -> Option<(Duration, *mut c_void)> {
+) -> Option<(Duration, DecodedFrame)> {
     if image_queue.has_held_image() && image_queue.pending_len() == 0 {
         return None;
     }
@@ -127,7 +135,7 @@ fn dequeue_from_locked(
         *buffering_running_average = 0.0;
         return image_queue
             .dequeue_latest()
-            .map(|queued_image| (queued_image.timestamp, queued_image.buffer));
+            .map(|queued_image| (queued_image.timestamp, queued_image.frame.clone()));
     }
 
     // use running average to give more weight to recent samples
@@ -137,12 +145,12 @@ fn dequeue_from_locked(
 
     image_queue
         .dequeue(discard_oldest)
-        .map(|queued_image| (queued_image.timestamp, queued_image.buffer))
+        .map(|queued_image| (queued_image.timestamp, queued_image.frame.clone()))
 }
 
 impl VideoDecoderSource {
-    // The returned buffer stays valid until a later call returns a newer one.
-    pub fn dequeue_frame(&mut self) -> Option<(Duration, *mut c_void)> {
+    // The returned DecodedFrame owns an RAII lease keeping the AImage valid until dropped.
+    pub fn dequeue_frame(&mut self) -> Option<(Duration, DecodedFrame)> {
         let mut images = self.image_queue.lock();
         dequeue_from_locked(
             &mut images.queue,
@@ -158,7 +166,7 @@ impl VideoDecoderSource {
 
     /// Blocks until a decoded frame is available or `timeout` elapses, waking immediately via
     /// condvar when MediaCodec delivers an image to the `ImageReader`.
-    pub fn wait_frame(&mut self, timeout: Duration) -> Option<(Duration, *mut c_void)> {
+    pub fn wait_frame(&mut self, timeout: Duration) -> Option<(Duration, DecodedFrame)> {
         let deadline = Instant::now() + timeout;
         let mut images = self.image_queue.lock();
         loop {
@@ -198,14 +206,14 @@ impl Drop for VideoDecoderSource {
             balvr_common::join_or_detach(thread, Duration::from_secs(2), "media codec dequeue");
         }
 
-        let retired_reader = {
+        {
             let mut images = self.image_queue.lock();
             images.source_alive = false;
             images.queue.release_all();
-            images.retired_reader.take()
-        };
-        // Reader destruction may wait for a callback, so never hold the callback's queue lock.
-        drop(retired_reader);
+        }
+        // Any remaining ImageLease clones still in flight on the GPU also hold a clone of
+        // `reader_keepalive`; the final Arc drop destroys the ImageReader after every AImage.
+        let _ = &self.reader_keepalive;
     }
 }
 
@@ -309,6 +317,7 @@ fn decoder_lifecycle(
     decoder_sink: Arc<Mutex<Option<SharedMediaCodec>>>,
     decoder_ready: mpsc::SyncSender<()>,
     image_queue: Arc<Mutex<DecoderImages>>,
+    reader_keepalive: ReaderKeepAlive,
     frame_notify: Arc<Condvar>,
     image_reader: &mut ImageReader,
 ) -> Result<()> {
@@ -330,8 +339,11 @@ fn decoder_lifecycle(
                     warn!("Video frame queue overflow!");
                 }
 
-                match image_reader.acquire_next_image() {
-                    Ok(AcquireResult::Image(image)) => {
+                // Acquire asynchronously with Android SYNC_FD so the ImageReader callback thread
+                // never blocks CPU waiting for MediaCodec's DMA/decode fence; Vulkan imports the
+                // SYNC_FD as a GPU wait semaphore before fragment sampling.
+                match unsafe { image_reader.acquire_next_image_async() } {
+                    Ok(AcquireResult::Image((image, fence_fd))) => {
                         let timestamp = match image.timestamp() {
                             Ok(timestamp) => Duration::from_nanos(timestamp as u64),
                             Err(e) => {
@@ -346,12 +358,17 @@ fn decoder_lifecycle(
                                 return;
                             }
                         };
-
-                        image_queue.push(QueuedImage {
-                            timestamp,
+                        let raw_fd = fence_fd.map(IntoRawFd::into_raw_fd);
+                        let frame = DecodedFrame::with_lease(
                             buffer,
-                            _image: image,
-                        });
+                            Arc::new(ImageLease {
+                                _image: image,
+                                _reader: Arc::clone(&reader_keepalive),
+                            }),
+                            raw_fd,
+                        );
+
+                        image_queue.push(QueuedImage { timestamp, frame });
                         frame_notify.notify_all();
                         Some(timestamp)
                     }
@@ -480,16 +497,17 @@ pub fn video_decoder_split(
     let running = Arc::new(RelaxedAtomic::new(true));
     let decoder_sink = Arc::new(Mutex::new(None::<SharedMediaCodec>));
     let (decoder_ready, ready_receiver) = mpsc::sync_channel(1);
-    // Keep the target buffering in the middle of the queue, reserving room for a held image
-    // and its replacement even when buffering is disabled. Never exceed ImageReader's limit.
+    // Keep the target buffering in the middle of the queue, reserving room for a held image,
+    // its replacement, the currently presented zero-copy frame, and an in-flight GPU submit.
+    // Never exceed ImageReader's MAX_BUFFERING_FRAMES limit.
     let queue_capacity = ((2. * config.max_buffering_frames).ceil() as usize)
         .saturating_add(1)
-        .clamp(2, MAX_BUFFERING_FRAMES);
+        .clamp(2, MAX_BUFFERING_FRAMES.saturating_sub(3).max(2));
     let image_queue = Arc::new(Mutex::new(DecoderImages {
         queue: ImageQueue::new(queue_capacity),
-        retired_reader: None,
         source_alive: true,
     }));
+    let reader_keepalive: ReaderKeepAlive = Arc::new(Mutex::new(None));
     let frame_notify = Arc::new(Condvar::new());
 
     let dequeue_thread = thread::spawn({
@@ -497,6 +515,7 @@ pub fn video_decoder_split(
         let running = Arc::clone(&running);
         let decoder_sink = Arc::clone(&decoder_sink);
         let image_queue = Arc::clone(&image_queue);
+        let reader_keepalive = Arc::clone(&reader_keepalive);
         let frame_notify = Arc::clone(&frame_notify);
         move || {
             crate::raise_thread_priority();
@@ -526,23 +545,22 @@ pub fn video_decoder_split(
                 decoder_sink,
                 decoder_ready,
                 Arc::clone(&image_queue),
+                Arc::clone(&reader_keepalive),
                 Arc::clone(&frame_notify),
                 &mut image_reader,
             ) {
                 frame_result_callback(Err(e));
             }
 
-            let mut images = image_queue.lock();
-            images.queue.discard_unconsumed();
-            frame_notify.notify_all();
-            if images.source_alive {
-                images.retired_reader = Some(FakeThreadSafe(image_reader));
-            } else {
-                // A detached worker can finish after source teardown. Destroy the reader here,
-                // while this thread still owns the queue, never on the final callback's thread.
-                drop(images);
-                drop(image_reader);
+            {
+                let mut images = image_queue.lock();
+                images.queue.discard_unconsumed();
+                frame_notify.notify_all();
             }
+            // Move ImageReader into the shared keepalive so it stays alive until every leased
+            // AImage (including in-flight Vulkan submits) has been dropped, then destroys cleanly
+            // without holding `image_queue`'s lock.
+            *reader_keepalive.lock() = Some(FakeThreadSafe(image_reader));
         }
     });
 
@@ -556,6 +574,7 @@ pub fn video_decoder_split(
         running,
         dequeue_thread: Some(dequeue_thread),
         image_queue,
+        reader_keepalive,
         frame_notify,
         config,
         buffering_running_average: 0.0,

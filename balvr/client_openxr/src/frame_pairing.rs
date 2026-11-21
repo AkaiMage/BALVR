@@ -1,21 +1,22 @@
-use std::{ffi::c_void, time::Duration};
+use balvr_graphics::DecodedFrame;
+use std::time::Duration;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct FrameUpdate {
     pub timestamp: Duration,
-    pub buffers: [*mut c_void; 2],
+    pub frames: [Option<DecodedFrame>; 2],
     pub per_eye: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct PendingFrame {
     timestamp: Duration,
-    buffer: *mut c_void,
+    frame: DecodedFrame,
 }
 
 /// Pending decoder images are not presentation state. Only an equal-timestamp pair (or one
-/// side-by-side image) may replace the renderer's retained stereo image. Decoder pointers are
-/// borrowed until the next successful dequeue from that eye, never used to redraw old frames.
+/// side-by-side image) may replace the renderer's retained stereo image. Each `PendingFrame` holds
+/// an RAII `DecodedFrame` lease so `AImage` / PyroWave pool buffers stay pinned until released.
 pub(super) struct StereoFrameGate {
     pending: [Option<PendingFrame>; 2],
     presented: Option<Duration>,
@@ -25,7 +26,7 @@ pub(super) struct StereoFrameGate {
 impl StereoFrameGate {
     pub fn new(per_eye: bool) -> Self {
         Self {
-            pending: [None; 2],
+            pending: [None, None],
             presented: None,
             per_eye,
         }
@@ -45,7 +46,7 @@ impl StereoFrameGate {
         if eye == 1 && !self.per_eye {
             return false;
         }
-        match (self.pending[eye], self.pending[1 - eye]) {
+        match (&self.pending[eye], &self.pending[1 - eye]) {
             (None, _) => true,
             (Some(frame), Some(other)) if self.per_eye => frame.timestamp < other.timestamp,
             _ => false,
@@ -53,14 +54,14 @@ impl StereoFrameGate {
     }
 
     /// Call for every successful dequeue, even invalid/stale output: that dequeue invalidates
-    /// the previously borrowed pointer. A failed dequeue must not call this method.
-    pub fn push(&mut self, eye: usize, timestamp: Duration, buffer: *mut c_void) {
+    /// the previously queued candidate. A failed dequeue must not call this method.
+    pub fn push(&mut self, eye: usize, timestamp: Duration, frame: DecodedFrame) {
         let previous = self.pending[eye].take();
-        if !buffer.is_null()
+        if !frame.is_null()
             && self.presented.is_none_or(|presented| timestamp > presented)
             && previous.is_none_or(|previous| timestamp >= previous.timestamp)
         {
-            self.pending[eye] = Some(PendingFrame { timestamp, buffer });
+            self.pending[eye] = Some(PendingFrame { timestamp, frame });
         }
     }
 
@@ -71,25 +72,25 @@ impl StereoFrameGate {
     }
 
     pub fn ready(&self) -> Option<FrameUpdate> {
-        let left = self.pending[0]?;
+        let left = self.pending[0].as_ref()?;
         let right = if self.per_eye {
-            let right = self.pending[1]?;
+            let right = self.pending[1].as_ref()?;
             if left.timestamp != right.timestamp {
                 return None;
             }
-            right.buffer
+            Some(right.frame.clone())
         } else {
-            std::ptr::null_mut()
+            None
         };
         Some(FrameUpdate {
             timestamp: left.timestamp,
-            buffers: [left.buffer, right],
+            frames: [Some(left.frame.clone()), right],
             per_eye: self.per_eye,
         })
     }
 
-    /// Commit only after both staging textures were updated. Acquire/locate failures leave
-    /// candidates intact so the same complete pair can be retried without dangling pointers.
+    /// Commit only after the stereo frame was submitted. Acquire/locate failures leave
+    /// candidates intact so the same complete pair can be retried cleanly.
     pub fn commit(&mut self) {
         let frame = self
             .ready()
@@ -100,7 +101,7 @@ impl StereoFrameGate {
 
     /// A complete image whose frame metadata has expired cannot be correctly unpacked/reprojected.
     pub fn discard_pending(&mut self) {
-        self.pending = [None; 2];
+        self.pending = [None, None];
     }
 
     pub fn has_unpaired_candidate(&self) -> bool {
@@ -109,9 +110,8 @@ impl StereoFrameGate {
 }
 
 /// Holds the decoded foveal inset taken for a pair until that pair is presented, so a retried
-/// presentation draws the same buffer instead of taking it again: a taken buffer stays reserved
-/// only for the decoder's next `SAMPLED_HOLD` (2) takes, i.e. until the GPU is done sampling
-/// it. An inset is never drawn over a pair with another timestamp.
+/// presentation draws the same leased buffer instead of taking it again. An inset is never drawn
+/// over a pair with another timestamp.
 pub(super) struct FovealInsetSlot {
     pending: Option<PendingFrame>,
 }
@@ -121,20 +121,22 @@ impl FovealInsetSlot {
         Self { pending: None }
     }
 
-    pub fn push(&mut self, timestamp: Duration, buffer: *mut c_void) {
-        self.pending = (!buffer.is_null()).then_some(PendingFrame { timestamp, buffer });
+    pub fn push(&mut self, timestamp: Duration, frame: DecodedFrame) {
+        self.pending = (!frame.is_null()).then_some(PendingFrame { timestamp, frame });
     }
 
-    pub fn matching(&self, pair_timestamp: Duration) -> Option<*mut c_void> {
+    pub fn matching(&self, pair_timestamp: Duration) -> Option<DecodedFrame> {
         self.pending
+            .as_ref()
             .filter(|inset| inset.timestamp == pair_timestamp)
-            .map(|inset| inset.buffer)
+            .map(|inset| inset.frame.clone())
     }
 
     /// After a pair is committed, insets for it or older pairs can never be shown.
     pub fn discard_through(&mut self, presented: Duration) {
         if self
             .pending
+            .as_ref()
             .is_some_and(|inset| inset.timestamp <= presented)
         {
             self.pending = None;
@@ -181,8 +183,19 @@ mod tests {
     }
 
     // Opaque non-null tokens, never dereferenced by the gate.
-    fn buffer(id: usize) -> *mut c_void {
-        std::ptr::without_provenance_mut(id)
+    fn buffer(id: usize) -> DecodedFrame {
+        DecodedFrame::from_raw(std::ptr::without_provenance_mut(id))
+    }
+
+    fn ptrs(update: &FrameUpdate) -> [*mut std::ffi::c_void; 2] {
+        [
+            update.frames[0]
+                .as_ref()
+                .map_or(std::ptr::null_mut(), DecodedFrame::as_ptr),
+            update.frames[1]
+                .as_ref()
+                .map_or(std::ptr::null_mut(), DecodedFrame::as_ptr),
+        ]
     }
 
     #[test]
@@ -194,7 +207,10 @@ mod tests {
         assert!(!gate.needs_frame(0));
         assert!(gate.needs_frame(1));
         gate.push(1, ts(1), buffer(11));
-        assert_eq!(gate.ready().unwrap().buffers, [buffer(10), buffer(11)]);
+        assert_eq!(
+            ptrs(&gate.ready().unwrap()),
+            [buffer(10).as_ptr(), buffer(11).as_ptr()]
+        );
         gate.commit();
         gate.push(0, ts(2), buffer(20));
         for _ in 0..100 {
@@ -220,7 +236,10 @@ mod tests {
         assert!(!gate.needs_frame(0));
         assert!(gate.needs_frame(1));
         gate.push(1, ts(6), buffer(61));
-        assert_eq!(gate.ready().unwrap().buffers, [buffer(60), buffer(61)]);
+        assert_eq!(
+            ptrs(&gate.ready().unwrap()),
+            [buffer(60).as_ptr(), buffer(61).as_ptr()]
+        );
         gate.commit();
         assert_eq!(gate.presented(), Some(ts(6)));
     }
@@ -238,10 +257,13 @@ mod tests {
         gate.push(1, ts(7), buffer(71));
         assert!(gate.ready().is_none());
         assert!(gate.needs_frame(0));
-        gate.push(0, ts(7), std::ptr::null_mut());
+        gate.push(0, ts(7), DecodedFrame::from_raw(std::ptr::null_mut()));
         assert!(gate.ready().is_none());
         gate.push(0, ts(7), buffer(72));
-        assert_eq!(gate.ready().unwrap().buffers, [buffer(72), buffer(71)]);
+        assert_eq!(
+            ptrs(&gate.ready().unwrap()),
+            [buffer(72).as_ptr(), buffer(71).as_ptr()]
+        );
     }
 
     #[test]
@@ -252,7 +274,7 @@ mod tests {
         gate.use_side_by_side();
         let frame = gate.ready().unwrap();
         assert!(!frame.per_eye);
-        assert_eq!(frame.buffers, [buffer(10), std::ptr::null_mut()]);
+        assert_eq!(ptrs(&frame), [buffer(10).as_ptr(), std::ptr::null_mut()]);
         assert!(!gate.needs_frame(1));
         gate.commit();
         gate = StereoFrameGate::new(true);
@@ -284,12 +306,15 @@ mod tests {
     fn inset_is_shown_only_with_its_own_pair() {
         let mut slot = FovealInsetSlot::new();
         slot.push(ts(3), buffer(3));
-        assert_eq!(slot.matching(ts(2)), None);
+        assert!(slot.matching(ts(2)).is_none());
         // Presenting an older pair keeps the inset of a later one.
         slot.discard_through(ts(2));
-        assert_eq!(slot.matching(ts(3)), Some(buffer(3)));
+        assert_eq!(
+            slot.matching(ts(3)).map(|f| f.as_ptr()),
+            Some(buffer(3).as_ptr())
+        );
         slot.discard_through(ts(3));
-        assert_eq!(slot.matching(ts(3)), None);
+        assert!(slot.matching(ts(3)).is_none());
     }
 
     #[test]

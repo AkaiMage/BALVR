@@ -1,13 +1,25 @@
 use super::{
-    GraphicsContext, MAX_PUSH_CONSTANTS_SIZE,
-    staging::{FovealInset, StagingRenderer},
+    DecodedFrame, GraphicsContext, MAX_PUSH_CONSTANTS_SIZE, PanelSwapchainImage,
+    ahb::AhbLayoutKey,
+    staging::{FovealInset, StagingRenderer, picture_scale},
+    vk_util::{
+        DynamicUboRing, FRAME_RING, cmd_image_barrier, consume_sync_fd_as_semaphore,
+        create_image_view_2d, create_shader_module, main_entry_name,
+    },
 };
+use ash::vk::{self, Handle as _};
 use balvr_common::{
     BalvrFoveatedEncodingParams, ViewParams,
     glam::{Mat4, UVec2, Vec2, Vec3, Vec4},
 };
 use balvr_session::{PassthroughMode, UpscalingConfig};
-use std::{cell::Cell, ffi::c_void, iter, mem, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    iter, mem,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 use wgpu::{
     BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor,
     BindGroupLayoutEntry, BindingResource, BindingType, Buffer, BufferBindingType,
@@ -41,6 +53,71 @@ const _: () = assert!(
     "Push constants size exceeds the maximum size"
 );
 
+const STREAM_DIRECT_VERT_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/stream_direct_vertex.vert.spv"));
+const STREAM_DIRECT_FRAG_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/stream_direct_fragment.frag.spv"));
+const STREAM_DIRECT_INSET_FRAG_SPV: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/stream_direct_inset_fragment.frag.spv"
+));
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct DirectMainSpec {
+    per_eye: u32,
+    enable_ffe: u32,
+    srgb_to_linear: u32,
+    encoding_gamma: u32,
+    ycbcr_identity: u32,
+    ten_bit_yuv: u32,
+    fix_limited_range: u32,
+    passthrough_mode: u32,
+    flashlight: u32,
+    poly_transfer: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct DirectInsetSpec {
+    enable_ffe: u32,
+    srgb_to_linear: u32,
+    encoding_gamma: u32,
+    poly_transfer: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct DirectFfeEye {
+    bounds: [f32; 4],
+    center: [f32; 4],
+    left_arg: [f32; 4],
+    left_out: [f32; 4],
+    right_arg: [f32; 4],
+    right_out: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DirectStreamUniforms {
+    reprojection_transform: [f32; 16],
+    ffe_bounds: [f32; 4],
+    ffe_center: [f32; 4],
+    ffe_left_arg: [f32; 4],
+    ffe_left_out: [f32; 4],
+    ffe_right_arg: [f32; 4],
+    ffe_right_out: [f32; 4],
+    transfer_poly_0: [f32; 4],
+    transfer_poly_1: [f32; 4],
+    ck_channel0: [f32; 4],
+    ck_channel1: [f32; 4],
+    ck_channel2: [f32; 4],
+    main_and_inset_scale: [f32; 4],
+    inset_rect: [f32; 4],
+    inset_params: [f32; 4],
+    quad_uv_rect: [f32; 4],
+    meta: [u32; 4],
+}
+
+const _: () = assert!(mem::size_of::<DirectStreamUniforms>() == 320);
+
 pub struct StreamViewParams {
     pub swapchain_index: u32,
     pub input_view_params: ViewParams,
@@ -56,13 +133,1514 @@ pub struct FlashlightHole {
     pub feather_px: f32,
 }
 
+/// Returns true when `StreamRenderer` will use the single-pass zero-copy native Vulkan path
+/// (which supports `XR_FB_foveation_vulkan` fragment density map attachments). SGSR upscaling
+/// (`textureGather`) and Chroma 4:2:0 preview (`texelFetch`) cannot sample `VkSamplerYcbcrConversion`
+/// images directly under the Vulkan spec, so they stay on the staged `wgpu` path.
+pub fn stream_uses_direct_vulkan(
+    upscaling: &Option<UpscalingConfig>,
+    chroma_420_preview: bool,
+) -> bool {
+    upscaling.is_none() && !chroma_420_preview
+}
+
+pub struct StreamRenderer {
+    backend: StreamBackend,
+}
+
+enum StreamBackend {
+    Direct(Box<DirectStreamBackend>),
+    Staged(Box<StagedStreamBackend>),
+}
+
+impl StreamRenderer {
+    #[expect(clippy::too_many_arguments)]
+    pub fn new(
+        context: Rc<GraphicsContext>,
+        base_view_resolution: UVec2,
+        target_view_resolution: UVec2,
+        swapchain_images: [Vec<PanelSwapchainImage>; 2],
+        target_format: i64,
+        foveated_encoding: Option<BalvrFoveatedEncodingParams>,
+        enable_srgb_correction: bool,
+        fix_limited_range: bool,
+        ten_bit: bool,
+        encoding_gamma: f32,
+        upscaling: Option<UpscalingConfig>,
+        chroma_420_preview: bool,
+    ) -> Self {
+        if stream_uses_direct_vulkan(&upscaling, chroma_420_preview) {
+            Self {
+                backend: StreamBackend::Direct(Box::new(DirectStreamBackend::new(
+                    context,
+                    base_view_resolution,
+                    target_view_resolution,
+                    swapchain_images,
+                    target_format,
+                    foveated_encoding,
+                    enable_srgb_correction,
+                    fix_limited_range,
+                    ten_bit,
+                    encoding_gamma,
+                ))),
+            }
+        } else {
+            let swapchain_textures =
+                swapchain_images.map(|imgs| imgs.into_iter().map(|img| img.color_image).collect());
+            Self {
+                backend: StreamBackend::Staged(Box::new(StagedStreamBackend::new(
+                    context,
+                    base_view_resolution,
+                    target_view_resolution,
+                    swapchain_textures,
+                    target_format,
+                    foveated_encoding,
+                    enable_srgb_correction,
+                    fix_limited_range,
+                    ten_bit,
+                    encoding_gamma,
+                    upscaling,
+                    chroma_420_preview,
+                ))),
+            }
+        }
+    }
+
+    /// Hide the retained stereo image until the next complete frame arrives.
+    ///
+    /// Subsequent renders clear both output views black until a complete frame arrives.
+    pub fn reset_frame(&self) {
+        match &self.backend {
+            StreamBackend::Direct(d) => d.reset_frame(),
+            StreamBackend::Staged(s) => s.reset_frame(),
+        }
+    }
+
+    /// Runtime foveation centers must already be encoder-aligned. `None` uses the negotiated centers.
+    /// Only complete stereo input replaces the retained frame: both frames for `per_eye`, or frame 0
+    /// otherwise. Partial input and `[None, None]` reuse the previous complete image.
+    /// Until a complete image arrives (including after `reset_frame`), both views are black.
+    /// `foveal_inset` is drawn only together with a complete image of the same frame.
+    #[expect(clippy::too_many_arguments)]
+    pub fn render(
+        &self,
+        frames: [Option<DecodedFrame>; 2],
+        per_eye: bool,
+        foveal_inset: Option<FovealInset>,
+        view_params: [StreamViewParams; 2],
+        passthrough: Option<&PassthroughMode>,
+        flashlight: [Option<FlashlightHole>; 2],
+        foveation_center_shifts: Option<[Vec2; 2]>,
+    ) {
+        match &self.backend {
+            StreamBackend::Direct(d) => d.render(
+                frames,
+                per_eye,
+                foveal_inset,
+                view_params,
+                passthrough,
+                flashlight,
+                foveation_center_shifts,
+            ),
+            StreamBackend::Staged(s) => s.render(
+                frames,
+                per_eye,
+                foveal_inset,
+                view_params,
+                passthrough,
+                flashlight,
+                foveation_center_shifts,
+            ),
+        }
+    }
+}
+
+// ============================================================================
+// Single-pass zero-copy native Vulkan stream renderer (+ XR_FB_foveation_vulkan)
+// ============================================================================
+
+#[derive(Debug)]
+struct DirectEyeSlot {
+    color_view: vk::ImageView,
+    fdm_view: vk::ImageView,
+    framebuffer: vk::Framebuffer,
+    uses_fdm: bool,
+}
+
+#[derive(Debug)]
+struct DirectEyeTarget {
+    render_pass_plain: vk::RenderPass,
+    render_pass_plain_noclear: vk::RenderPass,
+    render_pass_fdm: Option<vk::RenderPass>,
+    render_pass_fdm_noclear: Option<vk::RenderPass>,
+    slots: Vec<DirectEyeSlot>,
+}
+
+struct DirectCachedPipeline {
+    layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+}
+
+#[derive(Clone)]
+struct RetainedDirectFrame {
+    frames: [Option<DecodedFrame>; 2],
+    per_eye: bool,
+    foveal_inset: Option<FovealInset>,
+}
+
+#[derive(Default)]
+struct DirectSlotResources {
+    frames: Vec<DecodedFrame>,
+    wait_semaphores: Vec<vk::Semaphore>,
+    has_timing: bool,
+}
+
+struct DirectGpuTimer {
+    pool: vk::QueryPool,
+    period_ms: f64,
+    mask: u64,
+    window_start: Instant,
+    samples: u32,
+    sum_ms: f64,
+    max_ms: f64,
+}
+
+struct DirectStreamBackend {
+    context: Rc<GraphicsContext>,
+    target_resolution: UVec2,
+    encoded_view_resolution: UVec2,
+    eyes: [DirectEyeTarget; 2],
+    vert_module: vk::ShaderModule,
+    frag_module: vk::ShaderModule,
+    inset_frag_module: vk::ShaderModule,
+    ubo_ring: DynamicUboRing,
+    main_pipelines: RefCell<HashMap<(AhbLayoutKey, DirectMainSpec, bool), DirectCachedPipeline>>,
+    inset_pipelines: RefCell<HashMap<(AhbLayoutKey, DirectInsetSpec, bool), DirectCachedPipeline>>,
+    foveated_encoding: Option<BalvrFoveatedEncodingParams>,
+    foveation_uniforms: RefCell<[Vec4; FOVEATION_UNIFORM_VEC4_COUNT]>,
+    precomputed_ffe: RefCell<[DirectFfeEye; 2]>,
+    last_foveation_center_shifts: Cell<Option<[Vec2; 2]>>,
+    enable_srgb_correction: bool,
+    fix_limited_range: bool,
+    ten_bit: bool,
+    encoding_gamma: f32,
+    transfer_poly: Option<([f32; 4], [f32; 4])>,
+    retained_frame: RefCell<Option<RetainedDirectFrame>>,
+    slot_resources: RefCell<[DirectSlotResources; FRAME_RING]>,
+    gpu_timer: Option<RefCell<DirectGpuTimer>>,
+    logged_padded_main: Cell<Option<UVec2>>,
+    logged_padded_inset: Cell<Option<UVec2>>,
+}
+
+fn create_direct_render_pass(
+    device: &ash::Device,
+    color_format: vk::Format,
+    with_fdm: bool,
+    load_op: vk::AttachmentLoadOp,
+) -> vk::RenderPass {
+    let color_att = vk::AttachmentDescription::default()
+        .format(color_format)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .load_op(load_op)
+        .store_op(vk::AttachmentStoreOp::STORE)
+        .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+        .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+        .initial_layout(vk::ImageLayout::UNDEFINED)
+        .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+    let fdm_att = vk::AttachmentDescription::default()
+        .format(vk::Format::R8G8_UNORM)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .load_op(vk::AttachmentLoadOp::DONT_CARE)
+        .store_op(vk::AttachmentStoreOp::DONT_CARE)
+        .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+        .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+        .initial_layout(vk::ImageLayout::FRAGMENT_DENSITY_MAP_OPTIMAL_EXT)
+        .final_layout(vk::ImageLayout::FRAGMENT_DENSITY_MAP_OPTIMAL_EXT);
+
+    let atts_plain = [color_att];
+    let atts_fdm = [color_att, fdm_att];
+    let color_refs = [vk::AttachmentReference {
+        attachment: 0,
+        layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+    }];
+    let subpasses = [vk::SubpassDescription::default()
+        .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+        .color_attachments(&color_refs)];
+    let dependencies = [vk::SubpassDependency::default()
+        .src_subpass(vk::SUBPASS_EXTERNAL)
+        .dst_subpass(0)
+        .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+        .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+        .src_access_mask(vk::AccessFlags::empty())
+        .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)];
+
+    let mut fdm_rp_info = vk::RenderPassFragmentDensityMapCreateInfoEXT::default()
+        .fragment_density_map_attachment(vk::AttachmentReference {
+            attachment: 1,
+            layout: vk::ImageLayout::FRAGMENT_DENSITY_MAP_OPTIMAL_EXT,
+        });
+    let mut rp_info = vk::RenderPassCreateInfo::default()
+        .attachments(if with_fdm { &atts_fdm } else { &atts_plain })
+        .subpasses(&subpasses)
+        .dependencies(&dependencies);
+    if with_fdm {
+        rp_info = rp_info.push_next(&mut fdm_rp_info);
+    }
+    unsafe {
+        device
+            .create_render_pass(&rp_info, None)
+            .expect("vkCreateRenderPass (DirectStreamBackend) failed")
+    }
+}
+
+impl DirectStreamBackend {
+    #[expect(clippy::too_many_arguments)]
+    fn new(
+        context: Rc<GraphicsContext>,
+        base_view_resolution: UVec2,
+        target_view_resolution: UVec2,
+        swapchain_images: [Vec<PanelSwapchainImage>; 2],
+        target_format: i64,
+        foveated_encoding: Option<BalvrFoveatedEncodingParams>,
+        enable_srgb_correction: bool,
+        fix_limited_range: bool,
+        ten_bit: bool,
+        encoding_gamma: f32,
+    ) -> Self {
+        let core = context.vk_core();
+        let device = &core.device;
+        let color_format = vk::Format::from_raw(target_format as i32);
+
+        let (encoded_view_resolution, initial_foveation_uniforms) =
+            if let Some(config) = &foveated_encoding {
+                (
+                    UVec2::from_array(config.encoded_view_resolution),
+                    foveated_encoding_data(config, config.center_shifts.map(Vec2::from_array)),
+                )
+            } else {
+                (
+                    base_view_resolution,
+                    [Vec4::ZERO; FOVEATION_UNIFORM_VEC4_COUNT],
+                )
+            };
+
+        let precomputed_ffe = precompute_ffe_eyes(&initial_foveation_uniforms);
+        let transfer_poly =
+            if enable_srgb_correction && color_format != vk::Format::R16G16B16A16_SFLOAT {
+                fit_srgb_gamma_polynomial(encoding_gamma)
+            } else {
+                None
+            };
+
+        let mut eyes = Vec::with_capacity(2);
+        let mut any_fdm = false;
+        for eye_images in swapchain_images {
+            let render_pass_plain =
+                create_direct_render_pass(device, color_format, false, vk::AttachmentLoadOp::CLEAR);
+            let render_pass_plain_noclear = create_direct_render_pass(
+                device,
+                color_format,
+                false,
+                vk::AttachmentLoadOp::DONT_CARE,
+            );
+            let has_fdm = core.supports_fragment_density_map
+                && eye_images.iter().any(|img| img.foveation_image != 0);
+            let render_pass_fdm = has_fdm.then(|| {
+                any_fdm = true;
+                create_direct_render_pass(device, color_format, true, vk::AttachmentLoadOp::CLEAR)
+            });
+            let render_pass_fdm_noclear = has_fdm.then(|| {
+                create_direct_render_pass(
+                    device,
+                    color_format,
+                    true,
+                    vk::AttachmentLoadOp::DONT_CARE,
+                )
+            });
+
+            let mut slots = Vec::with_capacity(eye_images.len());
+            for img in eye_images {
+                let color_view = create_image_view_2d(
+                    device,
+                    vk::Image::from_raw(img.color_image),
+                    color_format,
+                    vk::ImageAspectFlags::COLOR,
+                    0,
+                    1,
+                );
+                let uses_fdm = render_pass_fdm.is_some() && img.foveation_image != 0;
+                let fdm_view = if uses_fdm {
+                    create_image_view_2d(
+                        device,
+                        vk::Image::from_raw(img.foveation_image),
+                        vk::Format::R8G8_UNORM,
+                        vk::ImageAspectFlags::COLOR,
+                        0,
+                        1,
+                    )
+                } else {
+                    vk::ImageView::null()
+                };
+                let atts_plain = [color_view];
+                let atts_fdm = [color_view, fdm_view];
+                let fb_atts: &[vk::ImageView] = if uses_fdm { &atts_fdm } else { &atts_plain };
+                let rp = if uses_fdm {
+                    render_pass_fdm.unwrap()
+                } else {
+                    render_pass_plain
+                };
+                let framebuffer = unsafe {
+                    device
+                        .create_framebuffer(
+                            &vk::FramebufferCreateInfo::default()
+                                .render_pass(rp)
+                                .attachments(fb_atts)
+                                .width(target_view_resolution.x)
+                                .height(target_view_resolution.y)
+                                .layers(1),
+                            None,
+                        )
+                        .expect("vkCreateFramebuffer (DirectStreamBackend) failed")
+                };
+                slots.push(DirectEyeSlot {
+                    color_view,
+                    fdm_view,
+                    framebuffer,
+                    uses_fdm,
+                });
+            }
+            eyes.push(DirectEyeTarget {
+                render_pass_plain,
+                render_pass_plain_noclear,
+                render_pass_fdm,
+                render_pass_fdm_noclear,
+                slots,
+            });
+        }
+
+        let vert_module = create_shader_module(device, STREAM_DIRECT_VERT_SPV);
+        let frag_module = create_shader_module(device, STREAM_DIRECT_FRAG_SPV);
+        let inset_frag_module = create_shader_module(device, STREAM_DIRECT_INSET_FRAG_SPV);
+
+        // Up to 4 draws (2 eyes x (main + foveal inset)) per frame in the ring.
+        let ubo_ring = DynamicUboRing::new(core, 4, mem::size_of::<DirectStreamUniforms>() as u64);
+
+        let gpu_timer = if core.timestamp_valid_bits > 0 && core.timestamp_period_ns > 0.0 {
+            let pool = unsafe {
+                device.create_query_pool(
+                    &vk::QueryPoolCreateInfo::default()
+                        .query_type(vk::QueryType::TIMESTAMP)
+                        .query_count((FRAME_RING * 2) as u32),
+                    None,
+                )
+            }
+            .ok();
+            pool.map(|pool| {
+                let mask = if core.timestamp_valid_bits >= 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << core.timestamp_valid_bits) - 1
+                };
+                RefCell::new(DirectGpuTimer {
+                    pool,
+                    period_ms: core.timestamp_period_ns as f64 / 1_000_000.0,
+                    mask,
+                    window_start: Instant::now(),
+                    samples: 0,
+                    sum_ms: 0.0,
+                    max_ms: 0.0,
+                })
+            })
+        } else {
+            None
+        };
+
+        balvr_common::info!(
+            "Direct single-pass Vulkan StreamRenderer initialized ({}x{}, encoded={}x{}, FDM={}, SyncFD={}, polyTransfer={}, gpuTimer={})",
+            target_view_resolution.x,
+            target_view_resolution.y,
+            encoded_view_resolution.x,
+            encoded_view_resolution.y,
+            any_fdm,
+            core.supports_sync_fd_semaphore,
+            transfer_poly.is_some(),
+            gpu_timer.is_some(),
+        );
+
+        Self {
+            context,
+            target_resolution: target_view_resolution,
+            encoded_view_resolution,
+            eyes: eyes.try_into().unwrap(),
+            vert_module,
+            frag_module,
+            inset_frag_module,
+            ubo_ring,
+            main_pipelines: RefCell::new(HashMap::new()),
+            inset_pipelines: RefCell::new(HashMap::new()),
+            foveated_encoding,
+            foveation_uniforms: RefCell::new(initial_foveation_uniforms),
+            precomputed_ffe: RefCell::new(precomputed_ffe),
+            last_foveation_center_shifts: Cell::new(None),
+            enable_srgb_correction,
+            fix_limited_range,
+            ten_bit,
+            encoding_gamma,
+            transfer_poly,
+            retained_frame: RefCell::new(None),
+            slot_resources: RefCell::new(std::array::from_fn(|_| DirectSlotResources::default())),
+            gpu_timer,
+            logged_padded_main: Cell::new(None),
+            logged_padded_inset: Cell::new(None),
+        }
+    }
+
+    fn reset_frame(&self) {
+        *self.retained_frame.borrow_mut() = None;
+    }
+
+    fn get_or_create_main_pipeline(
+        &self,
+        main_key: AhbLayoutKey,
+        main_set_layout: vk::DescriptorSetLayout,
+        spec: DirectMainSpec,
+        render_pass: vk::RenderPass,
+        uses_fdm: bool,
+    ) -> (vk::PipelineLayout, vk::Pipeline) {
+        let cache_key = (main_key, spec, uses_fdm);
+        if let Some(existing) = self.main_pipelines.borrow().get(&cache_key) {
+            return (existing.layout, existing.pipeline);
+        }
+
+        let device = self.context.ash_device();
+        let set_layouts = [main_set_layout, self.ubo_ring.set_layout];
+        let layout = unsafe {
+            device
+                .create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts),
+                    None,
+                )
+                .expect("vkCreatePipelineLayout (DirectStreamBackend main) failed")
+        };
+
+        let spec_vals = [
+            spec.per_eye,
+            spec.enable_ffe,
+            spec.srgb_to_linear,
+            spec.encoding_gamma,
+            spec.ycbcr_identity,
+            spec.ten_bit_yuv,
+            spec.fix_limited_range,
+            spec.passthrough_mode,
+            spec.flashlight,
+            spec.poly_transfer,
+        ];
+        let spec_entries: [vk::SpecializationMapEntry; 10] =
+            std::array::from_fn(|i| vk::SpecializationMapEntry {
+                constant_id: i as u32,
+                offset: (i * mem::size_of::<u32>()) as u32,
+                size: mem::size_of::<u32>(),
+            });
+        let spec_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(
+                spec_vals.as_ptr().cast::<u8>(),
+                mem::size_of_val(&spec_vals),
+            )
+        };
+        let spec_info = vk::SpecializationInfo::default()
+            .map_entries(&spec_entries)
+            .data(spec_bytes);
+
+        let entry = main_entry_name();
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(self.vert_module)
+                .name(entry),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(self.frag_module)
+                .name(entry)
+                .specialization_info(&spec_info),
+        ];
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+        let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_STRIP);
+        let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+            .viewport_count(1)
+            .scissor_count(1);
+        let raster = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(vk::PolygonMode::FILL)
+            .cull_mode(vk::CullModeFlags::NONE)
+            .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+            .line_width(1.0);
+        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let blend_attachments = [vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(false)
+            .color_write_mask(vk::ColorComponentFlags::RGBA)];
+        let color_blend =
+            vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
+        let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+
+        let pipe_info = [vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&input_assembly)
+            .viewport_state(&viewport_state)
+            .rasterization_state(&raster)
+            .multisample_state(&multisample)
+            .color_blend_state(&color_blend)
+            .dynamic_state(&dynamic)
+            .layout(layout)
+            .render_pass(render_pass)
+            .subpass(0)];
+
+        let pipeline = unsafe {
+            device
+                .create_graphics_pipelines(vk::PipelineCache::null(), &pipe_info, None)
+                .expect("vkCreateGraphicsPipelines (DirectStreamBackend main) failed")[0]
+        };
+
+        self.main_pipelines
+            .borrow_mut()
+            .insert(cache_key, DirectCachedPipeline { layout, pipeline });
+        (layout, pipeline)
+    }
+
+    fn get_or_create_inset_pipeline(
+        &self,
+        inset_key: AhbLayoutKey,
+        inset_set_layout: vk::DescriptorSetLayout,
+        spec: DirectInsetSpec,
+        render_pass: vk::RenderPass,
+        uses_fdm: bool,
+    ) -> (vk::PipelineLayout, vk::Pipeline) {
+        let cache_key = (inset_key, spec, uses_fdm);
+        if let Some(existing) = self.inset_pipelines.borrow().get(&cache_key) {
+            return (existing.layout, existing.pipeline);
+        }
+
+        let device = self.context.ash_device();
+        let set_layouts = [inset_set_layout, self.ubo_ring.set_layout];
+        let layout = unsafe {
+            device
+                .create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts),
+                    None,
+                )
+                .expect("vkCreatePipelineLayout (DirectStreamBackend inset) failed")
+        };
+
+        let spec_vals = [
+            spec.enable_ffe,
+            spec.srgb_to_linear,
+            spec.encoding_gamma,
+            spec.poly_transfer,
+        ];
+        let spec_entries: [vk::SpecializationMapEntry; 4] =
+            std::array::from_fn(|i| vk::SpecializationMapEntry {
+                constant_id: i as u32,
+                offset: (i * mem::size_of::<u32>()) as u32,
+                size: mem::size_of::<u32>(),
+            });
+        let spec_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(
+                spec_vals.as_ptr().cast::<u8>(),
+                mem::size_of_val(&spec_vals),
+            )
+        };
+        let spec_info = vk::SpecializationInfo::default()
+            .map_entries(&spec_entries)
+            .data(spec_bytes);
+
+        let entry = main_entry_name();
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(self.vert_module)
+                .name(entry),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(self.inset_frag_module)
+                .name(entry)
+                .specialization_info(&spec_info),
+        ];
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+        let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_STRIP);
+        let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+            .viewport_count(1)
+            .scissor_count(1);
+        let raster = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(vk::PolygonMode::FILL)
+            .cull_mode(vk::CullModeFlags::NONE)
+            .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+            .line_width(1.0);
+        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let blend_attachments = [vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(true)
+            .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+            .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .color_blend_op(vk::BlendOp::ADD)
+            .src_alpha_blend_factor(vk::BlendFactor::ZERO)
+            .dst_alpha_blend_factor(vk::BlendFactor::ONE)
+            .alpha_blend_op(vk::BlendOp::ADD)
+            .color_write_mask(vk::ColorComponentFlags::RGBA)];
+        let color_blend =
+            vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
+        let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+
+        let pipe_info = [vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&input_assembly)
+            .viewport_state(&viewport_state)
+            .rasterization_state(&raster)
+            .multisample_state(&multisample)
+            .color_blend_state(&color_blend)
+            .dynamic_state(&dynamic)
+            .layout(layout)
+            .render_pass(render_pass)
+            .subpass(0)];
+
+        let pipeline = unsafe {
+            device
+                .create_graphics_pipelines(vk::PipelineCache::null(), &pipe_info, None)
+                .expect("vkCreateGraphicsPipelines (DirectStreamBackend inset) failed")[0]
+        };
+
+        self.inset_pipelines
+            .borrow_mut()
+            .insert(cache_key, DirectCachedPipeline { layout, pipeline });
+        (layout, pipeline)
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn render(
+        &self,
+        frames: [Option<DecodedFrame>; 2],
+        per_eye: bool,
+        foveal_inset: Option<FovealInset>,
+        view_params: [StreamViewParams; 2],
+        passthrough: Option<&PassthroughMode>,
+        flashlight: [Option<FlashlightHole>; 2],
+        foveation_center_shifts: Option<[Vec2; 2]>,
+    ) {
+        let complete_input = frames[0].as_ref().is_some_and(|f| !f.is_null())
+            && (!per_eye || frames[1].as_ref().is_some_and(|f| !f.is_null()));
+        if complete_input {
+            *self.retained_frame.borrow_mut() = Some(RetainedDirectFrame {
+                frames,
+                per_eye,
+                foveal_inset,
+            });
+        }
+
+        if let Some(config) = &self.foveated_encoding
+            && self.last_foveation_center_shifts.get() != foveation_center_shifts
+        {
+            let center_shifts = foveation_center_shifts
+                .unwrap_or_else(|| config.center_shifts.map(Vec2::from_array));
+            let uniforms = foveated_encoding_data(config, center_shifts);
+            *self.precomputed_ffe.borrow_mut() = precompute_ffe_eyes(&uniforms);
+            *self.foveation_uniforms.borrow_mut() = uniforms;
+            self.last_foveation_center_shifts
+                .set(foveation_center_shifts);
+        }
+
+        let active = self.retained_frame.borrow().clone();
+        let core = self.context.vk_core();
+        let device = &core.device;
+
+        // Collect async decoder acquire fences -> Vulkan binary wait semaphores (GPU-side wait,
+        // zero CPU blocking!) and pin all sampled DecodedFrames until this command buffer's fence
+        // signals.
+        let mut wait_semaphores: Vec<vk::Semaphore> = Vec::new();
+        let mut wait_stages: Vec<vk::PipelineStageFlags> = Vec::new();
+        let mut pinned_frames: Vec<DecodedFrame> = Vec::new();
+
+        #[allow(clippy::type_complexity)]
+        let mut eye_imports: [Option<(
+            vk::Image,
+            vk::DescriptorSet,
+            AhbLayoutKey,
+            vk::DescriptorSetLayout,
+            bool,
+            bool,
+            bool,
+            Vec2,
+        )>; 2] = [None, None];
+        #[allow(clippy::type_complexity)]
+        let mut inset_import: Option<(
+            FovealInset,
+            vk::Image,
+            vk::DescriptorSet,
+            AhbLayoutKey,
+            vk::DescriptorSetLayout,
+            bool,
+            bool,
+            Vec2,
+        )> = None;
+        let mut active_per_eye = per_eye;
+
+        if let Some(ref retained) = active {
+            active_per_eye = retained.per_eye;
+
+            let mut attach_frame_sync = |frame: &DecodedFrame| {
+                pinned_frames.push(frame.clone());
+                if let Some(fd) = frame.take_acquire_fence_fd()
+                    && let Some(sem) = consume_sync_fd_as_semaphore(core, fd)
+                {
+                    wait_semaphores.push(sem);
+                    wait_stages.push(vk::PipelineStageFlags::FRAGMENT_SHADER);
+                }
+            };
+
+            let mut cache = self.context.ahb_cache.borrow_mut();
+            if retained.per_eye {
+                for eye in 0..2 {
+                    let Some(ref frame) = retained.frames[eye] else {
+                        continue;
+                    };
+                    if frame.is_null() {
+                        continue;
+                    }
+                    attach_frame_sync(frame);
+                    let buffer = frame.as_ptr();
+                    let scale = unsafe {
+                        picture_scale(
+                            buffer,
+                            self.encoded_view_resolution,
+                            &self.logged_padded_main,
+                        )
+                    };
+                    if let Some(imported) =
+                        unsafe { cache.import(buffer, self.fix_limited_range, false) }
+                    {
+                        let image = imported.image;
+                        let desc_set = imported.descriptor_set;
+                        let layout_key = imported.layout_key;
+                        let shader_id = imported.shader_ycbcr_identity;
+                        let is_ext = imported.is_external_yuv;
+                        let first_use = !imported.transitioned;
+                        imported.transitioned = true;
+                        let set_layout = cache.get_profile(layout_key).unwrap().set_layout;
+                        eye_imports[eye] = Some((
+                            image, desc_set, layout_key, set_layout, shader_id, is_ext, first_use,
+                            scale,
+                        ));
+                    }
+                }
+            } else if let Some(ref frame) = retained.frames[0]
+                && !frame.is_null()
+            {
+                attach_frame_sync(frame);
+                let buffer = frame.as_ptr();
+                let picture = self.encoded_view_resolution * UVec2::new(2, 1);
+                let scale = unsafe { picture_scale(buffer, picture, &self.logged_padded_main) };
+                if let Some(imported) =
+                    unsafe { cache.import(buffer, self.fix_limited_range, false) }
+                {
+                    let image = imported.image;
+                    let desc_set = imported.descriptor_set;
+                    let layout_key = imported.layout_key;
+                    let shader_id = imported.shader_ycbcr_identity;
+                    let is_ext = imported.is_external_yuv;
+                    let first_use = !imported.transitioned;
+                    imported.transitioned = true;
+                    let set_layout = cache.get_profile(layout_key).unwrap().set_layout;
+                    for eye in 0..2 {
+                        eye_imports[eye] = Some((
+                            image,
+                            desc_set,
+                            layout_key,
+                            set_layout,
+                            shader_id,
+                            is_ext,
+                            first_use && eye == 0,
+                            scale,
+                        ));
+                    }
+                }
+            }
+
+            if let Some(ref inset) = retained.foveal_inset
+                && !inset.frame.is_null()
+                && inset.size > 0
+            {
+                attach_frame_sync(&inset.frame);
+                let inset_picture = UVec2::new(inset.size * 2, inset.size);
+                let inset_scale = unsafe {
+                    picture_scale(
+                        inset.frame.as_ptr(),
+                        inset_picture,
+                        &self.logged_padded_inset,
+                    )
+                };
+                // Direct eye pass samples the inset with LINEAR filtering (half-texel clamped in
+                // shader so the side-by-side seam never bleeds).
+                if let Some(imported) = unsafe { cache.import(inset.frame.as_ptr(), false, false) }
+                {
+                    let image = imported.image;
+                    let desc_set = imported.descriptor_set;
+                    let layout_key = imported.layout_key;
+                    let is_ext = imported.is_external_yuv;
+                    let first_use = !imported.transitioned;
+                    imported.transitioned = true;
+                    let set_layout = cache.get_profile(layout_key).unwrap().set_layout;
+                    inset_import = Some((
+                        inset.clone(),
+                        image,
+                        desc_set,
+                        layout_key,
+                        set_layout,
+                        is_ext,
+                        first_use,
+                        inset_scale,
+                    ));
+                }
+            }
+        }
+
+        let (base_passthrough_mode, base_blend_alpha, base_ck0, base_ck1, base_ck2) =
+            pack_passthrough_params(passthrough);
+
+        // Pre-resolve specialized pipelines before taking `cmd_ring` lock.
+        let mut eye_main_pipes: [Option<(vk::PipelineLayout, vk::Pipeline)>; 2] = [None, None];
+        let mut eye_inset_pipes: [Option<(vk::PipelineLayout, vk::Pipeline)>; 2] = [None, None];
+        let poly_transfer = u32::from(self.transfer_poly.is_some());
+        let inset_spec = DirectInsetSpec {
+            enable_ffe: u32::from(self.foveated_encoding.is_some()),
+            srgb_to_linear: u32::from(self.enable_srgb_correction),
+            encoding_gamma: u32::from(self.encoding_gamma != 0.0),
+            poly_transfer,
+        };
+        for view_idx in 0..2 {
+            let slot_idx = view_params[view_idx].swapchain_index as usize;
+            let eye_slot = &self.eyes[view_idx].slots[slot_idx];
+            let rp = if eye_slot.uses_fdm {
+                self.eyes[view_idx].render_pass_fdm.unwrap()
+            } else {
+                self.eyes[view_idx].render_pass_plain
+            };
+            if let Some((_, _, layout_key, set_layout, shader_ycbcr_id, is_ext_yuv, _, _)) =
+                eye_imports[view_idx]
+            {
+                let has_flashlight = flashlight[view_idx].is_some();
+                let main_spec = DirectMainSpec {
+                    per_eye: u32::from(active_per_eye),
+                    enable_ffe: u32::from(self.foveated_encoding.is_some()),
+                    srgb_to_linear: u32::from(self.enable_srgb_correction),
+                    encoding_gamma: u32::from(self.encoding_gamma != 0.0),
+                    ycbcr_identity: u32::from(shader_ycbcr_id),
+                    ten_bit_yuv: u32::from(shader_ycbcr_id && self.ten_bit),
+                    fix_limited_range: u32::from(
+                        !shader_ycbcr_id && !is_ext_yuv && self.fix_limited_range,
+                    ),
+                    passthrough_mode: if has_flashlight {
+                        0
+                    } else {
+                        base_passthrough_mode
+                    },
+                    flashlight: u32::from(has_flashlight),
+                    poly_transfer,
+                };
+                eye_main_pipes[view_idx] = Some(self.get_or_create_main_pipeline(
+                    layout_key,
+                    set_layout,
+                    main_spec,
+                    rp,
+                    eye_slot.uses_fdm,
+                ));
+            }
+            if let Some((_, _, _, inset_key, inset_set_layout, _, _, _)) = inset_import {
+                eye_inset_pipes[view_idx] = Some(self.get_or_create_inset_pipeline(
+                    inset_key,
+                    inset_set_layout,
+                    inset_spec,
+                    rp,
+                    eye_slot.uses_fdm,
+                ));
+            }
+        }
+
+        let foveation_data = *self.foveation_uniforms.borrow();
+        let viewport = [vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: self.target_resolution.x as f32,
+            height: self.target_resolution.y as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        }];
+        let scissor = [vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: vk::Extent2D {
+                width: self.target_resolution.x,
+                height: self.target_resolution.y,
+            },
+        }];
+        let clear_values = [vk::ClearValue {
+            color: vk::ClearColorValue {
+                float32: [0.0, 0.0, 0.0, 1.0],
+            },
+        }];
+
+        self.context
+            .cmd_ring
+            .borrow_mut()
+            .record_and_submit_with_waits(&wait_semaphores, &wait_stages, |cmd, ring_slot| {
+                // `record_and_submit_with_waits` has already waited on `fences[ring_slot]`, so all
+                // frames, semaphores, and GPU timestamps from `FRAME_RING` submits ago are ready.
+                self.ubo_ring.reset_slot(ring_slot);
+                let prev_had_timing = {
+                    let mut slots = self.slot_resources.borrow_mut();
+                    let old = mem::replace(
+                        &mut slots[ring_slot],
+                        DirectSlotResources {
+                            frames: pinned_frames,
+                            wait_semaphores: wait_semaphores.clone(),
+                            has_timing: self.gpu_timer.is_some(),
+                        },
+                    );
+                    unsafe {
+                        for sem in old.wait_semaphores {
+                            device.destroy_semaphore(sem, None);
+                        }
+                    }
+                    drop(old.frames);
+                    old.has_timing
+                };
+
+                if let Some(ref timer_cell) = self.gpu_timer {
+                    let mut timer = timer_cell.borrow_mut();
+                    let base_q = (ring_slot * 2) as u32;
+                    if prev_had_timing {
+                        let mut ts = [0u64; 2];
+                        let ok = unsafe {
+                            device.get_query_pool_results(
+                                timer.pool,
+                                base_q,
+                                &mut ts,
+                                vk::QueryResultFlags::TYPE_64,
+                            )
+                        }
+                        .is_ok();
+                        if ok {
+                            let ticks = ts[1].wrapping_sub(ts[0]) & timer.mask;
+                            let ms = ticks as f64 * timer.period_ms;
+                            if ms >= 0.0 && ms < 200.0 {
+                                timer.samples += 1;
+                                timer.sum_ms += ms;
+                                timer.max_ms = timer.max_ms.max(ms);
+                            }
+                        }
+                        if timer.window_start.elapsed() >= Duration::from_secs(5)
+                            && timer.samples > 0
+                        {
+                            balvr_common::info!(
+                                "Direct VR stream GPU over {} frames: {:.2} ms avg (max {:.2} ms)",
+                                timer.samples,
+                                timer.sum_ms / timer.samples as f64,
+                                timer.max_ms,
+                            );
+                            timer.window_start = Instant::now();
+                            timer.samples = 0;
+                            timer.sum_ms = 0.0;
+                            timer.max_ms = 0.0;
+                        }
+                    }
+                    unsafe {
+                        device.cmd_reset_query_pool(cmd, timer.pool, base_q, 2);
+                        device.cmd_write_timestamp(
+                            cmd,
+                            vk::PipelineStageFlags::TOP_OF_PIPE,
+                            timer.pool,
+                            base_q,
+                        );
+                    }
+                }
+
+                // Transition / make visible external AHB images before any render pass begins.
+                for (eye, imp) in eye_imports.iter().enumerate() {
+                    if let Some((img, _, _, _, _, is_ext, first_use, _)) = *imp {
+                        if !active_per_eye && eye == 1 {
+                            continue;
+                        }
+                        let dst_layout = if is_ext {
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                        } else {
+                            vk::ImageLayout::GENERAL
+                        };
+                        unsafe {
+                            cmd_image_barrier(
+                                device,
+                                cmd,
+                                img,
+                                vk::ImageAspectFlags::COLOR,
+                                0,
+                                1,
+                                if first_use {
+                                    vk::ImageLayout::UNDEFINED
+                                } else {
+                                    dst_layout
+                                },
+                                dst_layout,
+                                vk::AccessFlags::empty(),
+                                vk::AccessFlags::SHADER_READ,
+                                vk::PipelineStageFlags::TOP_OF_PIPE,
+                                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                            );
+                        }
+                    }
+                }
+                if let Some((_, inset_img, _, _, _, inset_is_ext, first_use, _)) = inset_import {
+                    let dst_layout = if inset_is_ext {
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                    } else {
+                        vk::ImageLayout::GENERAL
+                    };
+                    unsafe {
+                        cmd_image_barrier(
+                            device,
+                            cmd,
+                            inset_img,
+                            vk::ImageAspectFlags::COLOR,
+                            0,
+                            1,
+                            if first_use {
+                                vk::ImageLayout::UNDEFINED
+                            } else {
+                                dst_layout
+                            },
+                            dst_layout,
+                            vk::AccessFlags::empty(),
+                            vk::AccessFlags::SHADER_READ,
+                            vk::PipelineStageFlags::TOP_OF_PIPE,
+                            vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        );
+                    }
+                }
+
+                let precomputed_ffe = *self.precomputed_ffe.borrow();
+                let (transfer_poly_0, transfer_poly_1) = self.transfer_poly.unwrap_or_default();
+
+                for (view_idx, vp) in view_params.iter().enumerate() {
+                    let eye_slot = &self.eyes[view_idx].slots[vp.swapchain_index as usize];
+                    let is_identity_reproj =
+                        view_params_eq(vp.input_view_params, vp.output_view_params);
+                    let full_opaque_draw = eye_imports[view_idx].is_some()
+                        && eye_main_pipes[view_idx].is_some()
+                        && is_identity_reproj;
+                    let render_pass = match (eye_slot.uses_fdm, full_opaque_draw) {
+                        (true, true) => self.eyes[view_idx].render_pass_fdm_noclear.unwrap(),
+                        (true, false) => self.eyes[view_idx].render_pass_fdm.unwrap(),
+                        (false, true) => self.eyes[view_idx].render_pass_plain_noclear,
+                        (false, false) => self.eyes[view_idx].render_pass_plain,
+                    };
+                    let rp_clear_values: &[vk::ClearValue] =
+                        if full_opaque_draw { &[] } else { &clear_values };
+                    let rp_begin = vk::RenderPassBeginInfo::default()
+                        .render_pass(render_pass)
+                        .framebuffer(eye_slot.framebuffer)
+                        .render_area(scissor[0])
+                        .clear_values(rp_clear_values);
+
+                    unsafe {
+                        device.cmd_begin_render_pass(cmd, &rp_begin, vk::SubpassContents::INLINE);
+                    }
+
+                    if let (
+                        Some((_, main_set, _, _, _, _, _, main_scale)),
+                        Some((pipe_layout, pipeline)),
+                    ) = (eye_imports[view_idx], eye_main_pipes[view_idx])
+                    {
+                        let transform = if is_identity_reproj {
+                            Mat4::from_scale(Vec3::new(2.0, 2.0, 1.0))
+                        } else {
+                            compute_reprojection_transform(
+                                vp.input_view_params,
+                                vp.output_view_params,
+                            )
+                        };
+                        let ffe_eye = precomputed_ffe[view_idx];
+
+                        let (mut passthrough_mode, mut blend_alpha, mut ck0, ck1, ck2) = (
+                            base_passthrough_mode,
+                            base_blend_alpha,
+                            base_ck0,
+                            base_ck1,
+                            base_ck2,
+                        );
+                        if let Some(hole) = flashlight[view_idx] {
+                            passthrough_mode = 0;
+                            blend_alpha = match passthrough {
+                                Some(PassthroughMode::Blend { threshold, .. }) => 1.0 - threshold,
+                                _ => 1.0,
+                            };
+                            ck0 = Vec4::new(
+                                hole.center_px.x,
+                                hole.center_px.y,
+                                hole.radius_px,
+                                hole.feather_px,
+                            );
+                        }
+
+                        // Draw #1: Full-eye specialized main shader (zero inset overhead on 95%+ of tiles).
+                        let main_ubo = DirectStreamUniforms {
+                            reprojection_transform: transform.to_cols_array(),
+                            ffe_bounds: ffe_eye.bounds,
+                            ffe_center: ffe_eye.center,
+                            ffe_left_arg: ffe_eye.left_arg,
+                            ffe_left_out: ffe_eye.left_out,
+                            ffe_right_arg: ffe_eye.right_arg,
+                            ffe_right_out: ffe_eye.right_out,
+                            transfer_poly_0,
+                            transfer_poly_1,
+                            ck_channel0: ck0.to_array(),
+                            ck_channel1: ck1.to_array(),
+                            ck_channel2: ck2.to_array(),
+                            main_and_inset_scale: [main_scale.x, main_scale.y, 1.0, 1.0],
+                            inset_rect: [0.0, 0.0, 1.0, 1.0],
+                            inset_params: [0.0, 0.0, self.encoding_gamma, blend_alpha],
+                            quad_uv_rect: [0.0, 0.0, 1.0, 1.0],
+                            meta: [view_idx as u32, passthrough_mode, 0, 0],
+                        };
+                        let main_ubo_offset = self.ubo_ring.write(ring_slot, &main_ubo);
+
+                        unsafe {
+                            device.cmd_set_viewport(cmd, 0, &viewport);
+                            device.cmd_set_scissor(cmd, 0, &scissor);
+                            device.cmd_bind_pipeline(
+                                cmd,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                pipeline,
+                            );
+                            device.cmd_bind_descriptor_sets(
+                                cmd,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                pipe_layout,
+                                0,
+                                &[main_set, self.ubo_ring.descriptor_set],
+                                &[main_ubo_offset],
+                            );
+                            device.cmd_draw(cmd, 4, 1, 0, 0);
+                        }
+
+                        // Draw #2: Tightly bounded foveal 4:4:4 inset quad blended directly in GMEM
+                        // tile memory (skipped by tile binner on ~95% of tiles!).
+                        if let (
+                            Some((inset, _, inset_set, _, _, _, _, inset_scale)),
+                            Some((inset_pipe_layout, inset_pipeline)),
+                        ) = (&inset_import, eye_inset_pipes[view_idx])
+                        {
+                            let enc_size = self.encoded_view_resolution.as_vec2();
+                            let origin_uv = inset.origins[view_idx].as_vec2() / enc_size;
+                            let size_uv = Vec2::splat(inset.size as f32) / enc_size;
+                            let quad_uv = inset_output_uv_rect(
+                                self.foveated_encoding.is_some(),
+                                &foveation_data,
+                                view_idx,
+                                origin_uv,
+                                origin_uv + size_uv,
+                            );
+                            let inset_ubo = DirectStreamUniforms {
+                                reprojection_transform: transform.to_cols_array(),
+                                ffe_bounds: ffe_eye.bounds,
+                                ffe_center: ffe_eye.center,
+                                ffe_left_arg: ffe_eye.left_arg,
+                                ffe_left_out: ffe_eye.left_out,
+                                ffe_right_arg: ffe_eye.right_arg,
+                                ffe_right_out: ffe_eye.right_out,
+                                transfer_poly_0,
+                                transfer_poly_1,
+                                ck_channel0: [0.0; 4],
+                                ck_channel1: [0.0; 4],
+                                ck_channel2: [0.0; 4],
+                                main_and_inset_scale: [
+                                    main_scale.x,
+                                    main_scale.y,
+                                    inset_scale.x,
+                                    inset_scale.y,
+                                ],
+                                inset_rect: [origin_uv.x, origin_uv.y, size_uv.x, size_uv.y],
+                                inset_params: [
+                                    inset.edge_fade,
+                                    0.5 / inset.size as f32,
+                                    self.encoding_gamma,
+                                    blend_alpha,
+                                ],
+                                quad_uv_rect: quad_uv,
+                                meta: [view_idx as u32, 0, 0, 0],
+                            };
+                            let inset_ubo_offset = self.ubo_ring.write(ring_slot, &inset_ubo);
+                            unsafe {
+                                device.cmd_bind_pipeline(
+                                    cmd,
+                                    vk::PipelineBindPoint::GRAPHICS,
+                                    inset_pipeline,
+                                );
+                                device.cmd_bind_descriptor_sets(
+                                    cmd,
+                                    vk::PipelineBindPoint::GRAPHICS,
+                                    inset_pipe_layout,
+                                    0,
+                                    &[*inset_set, self.ubo_ring.descriptor_set],
+                                    &[inset_ubo_offset],
+                                );
+                                device.cmd_draw(cmd, 4, 1, 0, 0);
+                            }
+                        }
+                    }
+
+                    unsafe {
+                        device.cmd_end_render_pass(cmd);
+                    }
+                }
+
+                if let Some(ref timer_cell) = self.gpu_timer {
+                    let timer = timer_cell.borrow();
+                    let base_q = (ring_slot * 2) as u32;
+                    unsafe {
+                        device.cmd_write_timestamp(
+                            cmd,
+                            vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                            timer.pool,
+                            base_q + 1,
+                        );
+                    }
+                }
+            });
+    }
+}
+
+/// Evaluates the 1D FFE unsqueeze curve (output UV -> encoded UV, before `view_idx == 1` flip).
+fn ffe_unsqueeze_axis(
+    u: f32,
+    view_ratio: f32,
+    edge_ratio: f32,
+    c1: f32,
+    c2: f32,
+    lo_bound: f32,
+    hi_bound: f32,
+    a_left: f32,
+    b_left: f32,
+    a_right: f32,
+    b_right: f32,
+    c_right: f32,
+) -> f32 {
+    let squeezed = if u < lo_bound {
+        (-b_left + (b_left * b_left + 4.0 * a_left * u).max(0.0).sqrt()) / (2.0 * a_left)
+    } else if u > hi_bound {
+        (-b_right
+            + (b_right * b_right - 4.0 * (c_right - a_right * u))
+                .max(0.0)
+                .sqrt())
+            / (2.0 * a_right)
+    } else {
+        (u - c1) * edge_ratio / c2
+    };
+    squeezed * view_ratio
+}
+
+/// Inverts the monotonic 1D FFE unsqueeze curve via binary search so Draw #2's quad tightly bounds
+/// the foveal inset in output eye UV space.
+fn invert_ffe_axis(
+    target_enc: f32,
+    view_ratio: f32,
+    edge_ratio: f32,
+    c1: f32,
+    c2: f32,
+    lo_bound: f32,
+    hi_bound: f32,
+    a_left: f32,
+    b_left: f32,
+    a_right: f32,
+    b_right: f32,
+    c_right: f32,
+) -> f32 {
+    let mut lo = 0.0f32;
+    let mut hi = 1.0f32;
+    for _ in 0..14 {
+        let mid = 0.5 * (lo + hi);
+        let enc = ffe_unsqueeze_axis(
+            mid, view_ratio, edge_ratio, c1, c2, lo_bound, hi_bound, a_left, b_left, a_right,
+            b_right, c_right,
+        );
+        if enc < target_enc {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+fn inset_output_uv_rect(
+    ffe_enabled: bool,
+    foveation: &[Vec4; FOVEATION_UNIFORM_VEC4_COUNT],
+    view_idx: usize,
+    enc_min: Vec2,
+    enc_max: Vec2,
+) -> [f32; 4] {
+    const PAD: f32 = 0.004;
+    if !ffe_enabled {
+        return [
+            (enc_min.x - PAD).clamp(0.0, 1.0),
+            (enc_min.y - PAD).clamp(0.0, 1.0),
+            (enc_max.x + PAD).clamp(0.0, 1.0),
+            (enc_max.y + PAD).clamp(0.0, 1.0),
+        ];
+    }
+    let view_ratio = foveation[0].truncate(); // xy
+    let edge_ratio = Vec2::new(foveation[0].z, foveation[0].w);
+    let base = 1 + view_idx * FOVEATION_EYE_UNIFORM_VEC4_COUNT;
+    let c1 = Vec2::new(foveation[base].x, foveation[base].y);
+    let c2 = Vec2::new(foveation[base].z, foveation[base].w);
+    let lo_bound = Vec2::new(foveation[base + 1].x, foveation[base + 1].y);
+    let hi_bound = Vec2::new(foveation[base + 1].z, foveation[base + 1].w);
+    let a_left = Vec2::new(foveation[base + 2].x, foveation[base + 2].y);
+    let b_left = Vec2::new(foveation[base + 2].z, foveation[base + 2].w);
+    let a_right = Vec2::new(foveation[base + 3].x, foveation[base + 3].y);
+    let b_right = Vec2::new(foveation[base + 3].z, foveation[base + 3].w);
+    let c_right = Vec2::new(foveation[base + 4].x, foveation[base + 4].y);
+
+    // For eye 1, the shader flips both input uv.x and output corrected_uv.x around 0.5.
+    let (enc_x0, enc_x1) = if view_idx == 1 {
+        (1.0 - enc_max.x, 1.0 - enc_min.x)
+    } else {
+        (enc_min.x, enc_max.x)
+    };
+    let u_x0 = invert_ffe_axis(
+        enc_x0,
+        view_ratio.x,
+        edge_ratio.x,
+        c1.x,
+        c2.x,
+        lo_bound.x,
+        hi_bound.x,
+        a_left.x,
+        b_left.x,
+        a_right.x,
+        b_right.x,
+        c_right.x,
+    );
+    let u_x1 = invert_ffe_axis(
+        enc_x1,
+        view_ratio.x,
+        edge_ratio.x,
+        c1.x,
+        c2.x,
+        lo_bound.x,
+        hi_bound.x,
+        a_left.x,
+        b_left.x,
+        a_right.x,
+        b_right.x,
+        c_right.x,
+    );
+    let (out_x0, out_x1) = if view_idx == 1 {
+        (1.0 - u_x1, 1.0 - u_x0)
+    } else {
+        (u_x0, u_x1)
+    };
+    let out_y0 = invert_ffe_axis(
+        enc_min.y,
+        view_ratio.y,
+        edge_ratio.y,
+        c1.y,
+        c2.y,
+        lo_bound.y,
+        hi_bound.y,
+        a_left.y,
+        b_left.y,
+        a_right.y,
+        b_right.y,
+        c_right.y,
+    );
+    let out_y1 = invert_ffe_axis(
+        enc_max.y,
+        view_ratio.y,
+        edge_ratio.y,
+        c1.y,
+        c2.y,
+        lo_bound.y,
+        hi_bound.y,
+        a_left.y,
+        b_left.y,
+        a_right.y,
+        b_right.y,
+        c_right.y,
+    );
+    [
+        (out_x0 - PAD).clamp(0.0, 1.0),
+        (out_y0 - PAD).clamp(0.0, 1.0),
+        (out_x1 + PAD).clamp(0.0, 1.0),
+        (out_y1 + PAD).clamp(0.0, 1.0),
+    ]
+}
+
+impl Drop for DirectStreamBackend {
+    fn drop(&mut self) {
+        self.context.wait_idle();
+        let device = self.context.ash_device();
+        unsafe {
+            for slot in self.slot_resources.get_mut() {
+                for sem in slot.wait_semaphores.drain(..) {
+                    device.destroy_semaphore(sem, None);
+                }
+                slot.frames.clear();
+            }
+            if let Some(ref timer) = self.gpu_timer {
+                device.destroy_query_pool(timer.borrow().pool, None);
+            }
+            for (_, cached) in self.main_pipelines.get_mut().drain() {
+                device.destroy_pipeline(cached.pipeline, None);
+                device.destroy_pipeline_layout(cached.layout, None);
+            }
+            for (_, cached) in self.inset_pipelines.get_mut().drain() {
+                device.destroy_pipeline(cached.pipeline, None);
+                device.destroy_pipeline_layout(cached.layout, None);
+            }
+            for eye in &self.eyes {
+                for slot in &eye.slots {
+                    device.destroy_framebuffer(slot.framebuffer, None);
+                    device.destroy_image_view(slot.color_view, None);
+                    if slot.fdm_view != vk::ImageView::null() {
+                        device.destroy_image_view(slot.fdm_view, None);
+                    }
+                }
+                if let Some(rp) = eye.render_pass_fdm {
+                    device.destroy_render_pass(rp, None);
+                }
+                if let Some(rp) = eye.render_pass_fdm_noclear {
+                    device.destroy_render_pass(rp, None);
+                }
+                device.destroy_render_pass(eye.render_pass_plain, None);
+                device.destroy_render_pass(eye.render_pass_plain_noclear, None);
+            }
+            device.destroy_shader_module(self.vert_module, None);
+            device.destroy_shader_module(self.frag_module, None);
+            device.destroy_shader_module(self.inset_frag_module, None);
+        }
+    }
+}
+
+// ============================================================================
+// Staged wgpu fallback (SGSR upscaling / Chroma 4:2:0 preview)
+// ============================================================================
+
 #[derive(Debug)]
 struct ViewObjects {
     bind_group: BindGroup,
     render_target: Vec<TextureView>,
 }
 
-pub struct StreamRenderer {
+struct StagedStreamBackend {
     context: Rc<GraphicsContext>,
     staging_renderer: StagingRenderer,
     // Kept alive until after `staging_renderer` drops its VkImageViews/VkFramebuffers.
@@ -75,9 +1653,9 @@ pub struct StreamRenderer {
     has_staged_frame: Cell<bool>,
 }
 
-impl StreamRenderer {
+impl StagedStreamBackend {
     #[expect(clippy::too_many_arguments)]
-    pub fn new(
+    fn new(
         context: Rc<GraphicsContext>,
         base_view_resolution: UVec2,
         target_view_resolution: UVec2,
@@ -235,9 +1813,6 @@ impl StreamRenderer {
         let staging_format_wgpu = target_format.remove_srgb_suffix();
         let staging_format_vk = super::wgpu_format_to_vk(staging_format_wgpu);
 
-        // 1x1 dummy target used once during init to transition wgpu's internal layout tracker for
-        // both staging textures into `TextureUses::RESOURCE` (`SHADER_READ_ONLY_OPTIMAL`) before
-        // `StagingRenderer` starts writing them via raw Vulkan.
         let prime_dummy = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("stream staging prime dummy"),
             size: wgpu::Extent3d {
@@ -269,9 +1844,6 @@ impl StreamRenderer {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                // The decoded picture is already gamma-encoded RGB. An sRGB staging texture
-                // would encode it a second time in 8 bits and keep only 183 of 256 levels,
-                // 31 of 64 in the brightest quarter. The stream pass reads it as stored.
                 format: staging_format_wgpu,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::RENDER_ATTACHMENT
@@ -279,8 +1851,6 @@ impl StreamRenderer {
                 view_formats: &[],
             });
             let staging_view = staging_texture.create_view(&TextureViewDescriptor::default());
-            // Initialize through wgpu once, then bind in a 0-vertex pass so wgpu tracks the
-            // texture in `SHADER_READ_ONLY_OPTIMAL` on every subsequent frame.
             {
                 let _clear_pass = staging_init_encoder.begin_render_pass(&RenderPassDescriptor {
                     label: Some("initialize stream staging"),
@@ -362,7 +1932,6 @@ impl StreamRenderer {
             staging_resolution,
             fix_limited_range,
             ten_bit,
-            // Diagnostic readback that stalls the GPU; debug builds only.
             cfg!(debug_assertions) && target_format != wgpu::TextureFormat::Rgba16Float,
         );
 
@@ -379,27 +1948,14 @@ impl StreamRenderer {
         }
     }
 
-    /// Hide the staged stereo image until the next complete frame is uploaded.
-    ///
-    /// This only invalidates availability; it does not allocate or clear staging textures.
-    /// Subsequent renders clear both output views black until a complete frame arrives.
-    pub fn reset_frame(&self) {
+    fn reset_frame(&self) {
         self.has_staged_frame.set(false);
     }
 
-    /// Runtime foveation centers must already be encoder-aligned. `None` uses the negotiated centers.
-    /// Only complete stereo input is staged: both buffers for `per_eye`, or buffer 0 otherwise.
-    /// Partial input and `[null; 2]` reuse the previous complete image without another upload.
-    /// Repeated input must retain that image's input poses and foveation metadata.
-    /// Until a complete image is staged (including after `reset_frame`), both views are black.
-    /// `foveal_inset` is drawn only together with a complete image of the same frame.
-    ///
-    /// # Safety
-    /// Each non-null entry of `hardware_buffers` must point at an ANativeWindowBuffer.
-    /// `per_eye` uses one buffer per eye. Otherwise buffer 0 is a side-by-side frame.
-    pub fn render(
+    #[expect(clippy::too_many_arguments)]
+    fn render(
         &self,
-        hardware_buffers: [*mut c_void; 2],
+        frames: [Option<DecodedFrame>; 2],
         per_eye: bool,
         foveal_inset: Option<FovealInset>,
         view_params: [StreamViewParams; 2],
@@ -407,9 +1963,21 @@ impl StreamRenderer {
         flashlight: [Option<FlashlightHole>; 2],
         foveation_center_shifts: Option<[Vec2; 2]>,
     ) {
-        if !hardware_buffers[0].is_null() && (!per_eye || !hardware_buffers[1].is_null()) {
-            self.staging_renderer
-                .render(hardware_buffers, per_eye, foveal_inset);
+        let complete_input = frames[0].as_ref().is_some_and(|f| !f.is_null())
+            && (!per_eye || frames[1].as_ref().is_some_and(|f| !f.is_null()));
+        if complete_input {
+            for f in frames.iter().flatten() {
+                f.wait_acquire_fence_cpu();
+            }
+            let ptrs = [
+                frames[0]
+                    .as_ref()
+                    .map_or(std::ptr::null_mut(), DecodedFrame::as_ptr),
+                frames[1]
+                    .as_ref()
+                    .map_or(std::ptr::null_mut(), DecodedFrame::as_ptr),
+            ];
+            self.staging_renderer.render(ptrs, per_eye, foveal_inset);
             self.has_staged_frame.set(true);
         }
 
@@ -452,39 +2020,10 @@ impl StreamRenderer {
                 continue;
             }
 
-            let input_fov = view_params.input_view_params.fov;
-
-            let tanl = f32::tan(input_fov.left);
-            let tanr = f32::tan(input_fov.right);
-            let tanu = f32::tan(input_fov.up);
-            let tand = f32::tan(input_fov.down);
-
-            let width = tanr - tanl;
-            let height = tanu - tand;
-            let quad_depth = 1000.0;
-
-            let output_mat4 = Mat4::from_translation(view_params.output_view_params.pose.position)
-                * Mat4::from_quat(view_params.output_view_params.pose.orientation);
-            let input_mat4 = Mat4::from_translation(view_params.input_view_params.pose.position)
-                * Mat4::from_quat(view_params.input_view_params.pose.orientation);
-
-            // The image is at z = -1.0, so we use tangents for the size
-            let model_mat =
-                Mat4::from_translation(Vec3 {
-                    x: 0.0,
-                    y: 0.0,
-                    z: -quad_depth * 0.5,
-                }) * Mat4::from_scale(Vec3::new(quad_depth, quad_depth, quad_depth * 0.5))
-                    * Mat4::from_translation(Vec3::new(
-                        width / 2.0 + tanl,
-                        height / 2.0 + tand,
-                        -1.0,
-                    ))
-                    * Mat4::from_scale(Vec3::new(width, height, 1.));
-            let view_mat = output_mat4.inverse() * input_mat4;
-            let proj_mat = super::projection_from_fov(view_params.output_view_params.fov);
-
-            let transform = proj_mat * view_mat * model_mat;
+            let transform = compute_reprojection_transform(
+                view_params.input_view_params,
+                view_params.output_view_params,
+            );
 
             let mut transform_bytes = [0u8; 64];
             for (dst, v) in transform_bytes
@@ -515,6 +2054,85 @@ impl StreamRenderer {
     }
 }
 
+// ============================================================================
+// Shared math & parameter helpers
+// ============================================================================
+
+fn compute_reprojection_transform(input: ViewParams, output: ViewParams) -> Mat4 {
+    let input_fov = input.fov;
+
+    let tanl = f32::tan(input_fov.left);
+    let tanr = f32::tan(input_fov.right);
+    let tanu = f32::tan(input_fov.up);
+    let tand = f32::tan(input_fov.down);
+
+    let width = tanr - tanl;
+    let height = tanu - tand;
+    let quad_depth = 1000.0;
+
+    let output_mat4 =
+        Mat4::from_translation(output.pose.position) * Mat4::from_quat(output.pose.orientation);
+    let input_mat4 =
+        Mat4::from_translation(input.pose.position) * Mat4::from_quat(input.pose.orientation);
+
+    // The image is at z = -1.0, so we use tangents for the size
+    let model_mat = Mat4::from_translation(Vec3 {
+        x: 0.0,
+        y: 0.0,
+        z: -quad_depth * 0.5,
+    }) * Mat4::from_scale(Vec3::new(quad_depth, quad_depth, quad_depth * 0.5))
+        * Mat4::from_translation(Vec3::new(width / 2.0 + tanl, height / 2.0 + tand, -1.0))
+        * Mat4::from_scale(Vec3::new(width, height, 1.));
+    let view_mat = output_mat4.inverse() * input_mat4;
+    let proj_mat = super::projection_from_fov(output.fov);
+
+    proj_mat * view_mat * model_mat
+}
+
+fn pack_passthrough_params(config: Option<&PassthroughMode>) -> (u32, f32, Vec4, Vec4, Vec4) {
+    const DEG_TO_NORM: f32 = 1. / 360.;
+    match config {
+        None => (0, 1.0, Vec4::ZERO, Vec4::ZERO, Vec4::ZERO),
+        Some(PassthroughMode::Blend { threshold, .. }) => {
+            (0, 1.0 - threshold, Vec4::ZERO, Vec4::ZERO, Vec4::ZERO)
+        }
+        Some(PassthroughMode::RgbChromaKey(config)) => {
+            let norm = |v| v as f32 / 255.;
+            let red = norm(config.red);
+            let green = norm(config.green);
+            let blue = norm(config.blue);
+            let thresh = norm(config.distance_threshold);
+            let up_feather = 1. + config.feathering;
+            let down_feather = 1. - config.feathering;
+            let range_vec =
+                thresh * Vec4::new(-up_feather, -down_feather, down_feather, up_feather);
+            (1, 1.0, red + range_vec, green + range_vec, blue + range_vec)
+        }
+        Some(PassthroughMode::HsvChromaKey(config)) => (
+            2,
+            1.0,
+            Vec4::new(
+                config.hue_start_max_deg,
+                config.hue_start_min_deg,
+                config.hue_end_min_deg,
+                config.hue_end_max_deg,
+            ) * DEG_TO_NORM,
+            Vec4::new(
+                config.saturation_start_max,
+                config.saturation_start_min,
+                config.saturation_end_min,
+                config.saturation_end_max,
+            ),
+            Vec4::new(
+                config.value_start_max,
+                config.value_start_min,
+                config.value_end_min,
+                config.value_end_max,
+            ),
+        ),
+    }
+}
+
 fn set_flashlight_hole(
     render_pass: &mut RenderPass,
     hole: Option<FlashlightHole>,
@@ -528,7 +2146,6 @@ fn set_flashlight_hole(
         );
         return;
     };
-    // The hole reuses the chroma-key channel, so this draw cannot also chroma-key.
     render_pass.set_push_constants(
         ShaderStages::VERTEX_FRAGMENT,
         PASSTHROUGH_MODE_OFFSET,
@@ -577,8 +2194,6 @@ fn set_flashlight_hole(
 }
 
 fn set_passthrough_push_constants(render_pass: &mut RenderPass, config: Option<&PassthroughMode>) {
-    const DEG_TO_NORM: f32 = 1. / 360.;
-
     fn set_u32(render_pass: &mut RenderPass, offset: u32, value: u32) {
         render_pass.set_push_constants(ShaderStages::VERTEX_FRAGMENT, offset, &value.to_le_bytes());
     }
@@ -610,72 +2225,14 @@ fn set_passthrough_push_constants(render_pass: &mut RenderPass, config: Option<&
         );
     }
 
-    match config {
-        None => {
-            set_u32(render_pass, PASSTHROUGH_MODE_OFFSET, 0);
-            set_float(render_pass, ALPHA_CONST_OFFSET, 1.);
-        }
-        Some(PassthroughMode::Blend { threshold, .. }) => {
-            set_u32(render_pass, PASSTHROUGH_MODE_OFFSET, 0);
-            set_float(render_pass, ALPHA_CONST_OFFSET, 1. - threshold);
-        }
-        Some(PassthroughMode::RgbChromaKey(config)) => {
-            set_u32(render_pass, PASSTHROUGH_MODE_OFFSET, 1);
-
-            let norm = |v| v as f32 / 255.;
-
-            let red = norm(config.red);
-            let green = norm(config.green);
-            let blue = norm(config.blue);
-
-            let thresh = norm(config.distance_threshold);
-
-            let up_feather = 1. + config.feathering;
-            let down_feather = 1. - config.feathering;
-
-            let range_vec =
-                thresh * Vec4::new(-up_feather, -down_feather, down_feather, up_feather);
-
-            set_vec4(render_pass, CK_CHANNEL0_CONST_OFFSET, red + range_vec);
-            set_vec4(render_pass, CK_CHANNEL1_CONST_OFFSET, green + range_vec);
-            set_vec4(render_pass, CK_CHANNEL2_CONST_OFFSET, blue + range_vec);
-        }
-        Some(PassthroughMode::HsvChromaKey(config)) => {
-            set_u32(render_pass, PASSTHROUGH_MODE_OFFSET, 2);
-
-            set_vec4(
-                render_pass,
-                CK_CHANNEL0_CONST_OFFSET,
-                Vec4::new(
-                    config.hue_start_max_deg,
-                    config.hue_start_min_deg,
-                    config.hue_end_min_deg,
-                    config.hue_end_max_deg,
-                ) * DEG_TO_NORM,
-            );
-
-            set_vec4(
-                render_pass,
-                CK_CHANNEL1_CONST_OFFSET,
-                Vec4::new(
-                    config.saturation_start_max,
-                    config.saturation_start_min,
-                    config.saturation_end_min,
-                    config.saturation_end_max,
-                ),
-            );
-
-            set_vec4(
-                render_pass,
-                CK_CHANNEL2_CONST_OFFSET,
-                Vec4::new(
-                    config.value_start_max,
-                    config.value_start_min,
-                    config.value_end_min,
-                    config.value_end_max,
-                ),
-            );
-        }
+    let (mode, alpha, ck0, ck1, ck2) = pack_passthrough_params(config);
+    set_u32(render_pass, PASSTHROUGH_MODE_OFFSET, mode);
+    if mode == 0 {
+        set_float(render_pass, ALPHA_CONST_OFFSET, alpha);
+    } else {
+        set_vec4(render_pass, CK_CHANNEL0_CONST_OFFSET, ck0);
+        set_vec4(render_pass, CK_CHANNEL1_CONST_OFFSET, ck1);
+        set_vec4(render_pass, CK_CHANNEL2_CONST_OFFSET, ck2);
     }
 }
 
@@ -771,4 +2328,437 @@ pub fn fit_view_resolution(requested: UVec2, max: UVec2) -> UVec2 {
         max.y as f32 / requested.y as f32,
     );
     (requested.as_vec2() * scale).as_uvec2().min(max)
+}
+
+fn view_params_eq(a: ViewParams, b: ViewParams) -> bool {
+    a.pose.orientation == b.pose.orientation
+        && a.pose.position == b.pose.position
+        && a.fov.left == b.fov.left
+        && a.fov.right == b.fov.right
+        && a.fov.up == b.fov.up
+        && a.fov.down == b.fov.down
+}
+
+fn safe_div(num: f32, den: f32) -> f32 {
+    if den.abs() > 1e-12 { num / den } else { 0.0 }
+}
+
+/// Converts the canonical `foveated_encoding_data` vectors into division-free per-eye constants
+/// with `view_size_ratio` folded directly into the FMA coefficients.
+fn precompute_ffe_eyes(foveation: &[Vec4; FOVEATION_UNIFORM_VEC4_COUNT]) -> [DirectFfeEye; 2] {
+    let view_ratio = foveation[0].truncate();
+    let edge_ratio = Vec2::new(foveation[0].z, foveation[0].w);
+
+    std::array::from_fn(|view_idx| {
+        let base = 1 + view_idx * FOVEATION_EYE_UNIFORM_VEC4_COUNT;
+        let c1 = Vec2::new(foveation[base].x, foveation[base].y);
+        let c2 = Vec2::new(foveation[base].z, foveation[base].w);
+        let lo_bound = Vec2::new(foveation[base + 1].x, foveation[base + 1].y);
+        let hi_bound = Vec2::new(foveation[base + 1].z, foveation[base + 1].w);
+        let a_left = Vec2::new(foveation[base + 2].x, foveation[base + 2].y);
+        let b_left = Vec2::new(foveation[base + 2].z, foveation[base + 2].w);
+        let a_right = Vec2::new(foveation[base + 3].x, foveation[base + 3].y);
+        let b_right = Vec2::new(foveation[base + 3].z, foveation[base + 3].w);
+        let c_right = Vec2::new(foveation[base + 4].x, foveation[base + 4].y);
+
+        let center_scale_x = safe_div(edge_ratio.x * view_ratio.x, c2.x);
+        let center_scale_y = safe_div(edge_ratio.y * view_ratio.y, c2.y);
+        let left_scale_x = safe_div(view_ratio.x, 2.0 * a_left.x);
+        let left_scale_y = safe_div(view_ratio.y, 2.0 * a_left.y);
+        let right_scale_x = safe_div(view_ratio.x, 2.0 * a_right.x);
+        let right_scale_y = safe_div(view_ratio.y, 2.0 * a_right.y);
+
+        DirectFfeEye {
+            bounds: [lo_bound.x, lo_bound.y, hi_bound.x, hi_bound.y],
+            center: [
+                center_scale_x,
+                center_scale_y,
+                -c1.x * center_scale_x,
+                -c1.y * center_scale_y,
+            ],
+            left_arg: [
+                4.0 * a_left.x,
+                4.0 * a_left.y,
+                b_left.x * b_left.x,
+                b_left.y * b_left.y,
+            ],
+            left_out: [
+                left_scale_x,
+                left_scale_y,
+                -b_left.x * left_scale_x,
+                -b_left.y * left_scale_y,
+            ],
+            right_arg: [
+                4.0 * a_right.x,
+                4.0 * a_right.y,
+                b_right.x * b_right.x - 4.0 * c_right.x,
+                b_right.y * b_right.y - 4.0 * c_right.y,
+            ],
+            right_out: [
+                right_scale_x,
+                right_scale_y,
+                -b_right.x * right_scale_x,
+                -b_right.y * right_scale_y,
+            ],
+        }
+    })
+}
+
+fn solve_linear_system<const N: usize>(mut a: [[f64; N]; N], mut b: [f64; N]) -> [f64; N] {
+    for col in 0..N {
+        let mut pivot = col;
+        let mut max_val = a[col][col].abs();
+        for (row, a_row) in a.iter().enumerate().skip(col + 1) {
+            if a_row[col].abs() > max_val {
+                max_val = a_row[col].abs();
+                pivot = row;
+            }
+        }
+        a.swap(col, pivot);
+        b.swap(col, pivot);
+
+        let diag = a[col][col];
+        for row in (col + 1)..N {
+            let factor = a[row][col] / diag;
+            for k in col..N {
+                a[row][k] -= factor * a[col][k];
+            }
+            b[row] -= factor * b[col];
+        }
+    }
+
+    let mut x = [0.0f64; N];
+    for row in (0..N).rev() {
+        let mut sum = b[row];
+        for k in (row + 1)..N {
+            sum -= a[row][k] * x[k];
+        }
+        x[row] = sum / a[row][row];
+    }
+    x
+}
+
+fn linear_to_srgb_f64(y: f64) -> f64 {
+    let y = y.clamp(0.0, 1.0);
+    if y <= 0.0031308 {
+        12.92 * y
+    } else {
+        1.055 * y.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Fits a piecewise zero-SFU polynomial approximation for `srgb_to_linear(c)^gamma` weighted by
+/// the sRGB perceptual derivative, returning `Some((poly_0, poly_1))` only if the verified peak
+/// 8-bit sRGB error across all 256 input codes is strictly below `0.5 LSB`:
+/// - Bright (`c >= 0.04045`): degree-4 Horner polynomial `c0 + c*(c1 + c*(c2 + c*(c3 + c*c4)))`
+/// - Dark (`c < 0.04045`): `c*(d1 + c*d2)` (exact zero at `c = 0`)
+fn fit_srgb_gamma_polynomial(encoding_gamma: f32) -> Option<([f32; 4], [f32; 4])> {
+    const THRESHOLD: f64 = 0.04045;
+    if encoding_gamma < 0.0 || !encoding_gamma.is_finite() {
+        return None;
+    }
+    let g = if encoding_gamma != 0.0 {
+        encoding_gamma as f64
+    } else {
+        1.0
+    };
+
+    let d_srgb_dy = |y: f64| -> f64 {
+        if y <= 0.0031308 {
+            12.92
+        } else {
+            (1.055 / 2.4) * y.powf(1.0 / 2.4 - 1.0)
+        }
+    };
+
+    // Bright segment: weighted least squares over [0.04045, 1.0] with degree-4 polynomial.
+    let mut a5 = [[0.0f64; 5]; 5];
+    let mut b5 = [0.0f64; 5];
+    const BRIGHT_SAMPLES: usize = 256;
+    for i in 0..BRIGHT_SAMPLES {
+        let t = i as f64 / (BRIGHT_SAMPLES - 1) as f64;
+        let c = THRESHOLD + (1.0 - THRESHOLD) * t;
+        let y = ((c + 0.055) / 1.055).powf(2.4 * g);
+        let w = d_srgb_dy(y).powi(2);
+        let basis = [1.0, c, c * c, c * c * c, c * c * c * c];
+        for r in 0..5 {
+            b5[r] += w * basis[r] * y;
+            for k in 0..5 {
+                a5[r][k] += w * basis[r] * basis[k];
+            }
+        }
+    }
+    let bright = solve_linear_system(a5, b5);
+
+    // Dark segment: c*(d1 + c*d2) over (0, 0.04045]. Exact when gamma == 1.0.
+    let (d1, d2) = if (g - 1.0).abs() < 1e-6 {
+        (1.0 / 12.92, 0.0)
+    } else {
+        let mut a2 = [[0.0f64; 2]; 2];
+        let mut b2 = [0.0f64; 2];
+        const DARK_SAMPLES: usize = 64;
+        for i in 1..=DARK_SAMPLES {
+            let c = THRESHOLD * (i as f64 / DARK_SAMPLES as f64);
+            let y = (c / 12.92).powf(g);
+            let w = d_srgb_dy(y).powi(2);
+            let basis = [c, c * c];
+            for r in 0..2 {
+                b2[r] += w * basis[r] * y;
+                for k in 0..2 {
+                    a2[r][k] += w * basis[r] * basis[k];
+                }
+            }
+        }
+        let dark = solve_linear_system(a2, b2);
+        (dark[0], dark[1])
+    };
+
+    let p0 = [
+        bright[0] as f32,
+        bright[1] as f32,
+        bright[2] as f32,
+        bright[3] as f32,
+    ];
+    let p1 = [bright[4] as f32, d1 as f32, d2 as f32, 0.0];
+    if p0.iter().chain(p1.iter()).any(|v| !v.is_finite()) {
+        return None;
+    }
+
+    // Self-validate against all 256 8-bit sRGB input values; reject if peak error >= 0.5 LSB.
+    for code in 0..=255u32 {
+        let c = code as f32 / 255.0;
+        let c64 = c as f64;
+        let exact = if c64 < THRESHOLD {
+            (c64 / 12.92).powf(g)
+        } else {
+            ((c64 + 0.055) / 1.055).powf(2.4 * g)
+        };
+        let approx = if c < THRESHOLD as f32 {
+            c * c.mul_add(p1[2], p1[1])
+        } else {
+            let mut p = p1[0];
+            p = p.mul_add(c, p0[3]);
+            p = p.mul_add(c, p0[2]);
+            p = p.mul_add(c, p0[1]);
+            p = p.mul_add(c, p0[0]);
+            p
+        }
+        .max(0.0);
+        let err_lsb =
+            ((linear_to_srgb_f64(approx as f64) - linear_to_srgb_f64(exact)) * 255.0).abs();
+        if err_lsb >= 0.5 {
+            return None;
+        }
+    }
+
+    Some((p0, p1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn quantize_fp16(x: f32) -> f32 {
+        // Simulates IEEE 754 binary16 (mediump on Adreno) rounding for error verification.
+        if x == 0.0 {
+            return 0.0;
+        }
+        let bits = x.to_bits();
+        let sign = bits >> 31;
+        let exp = ((bits >> 23) & 0xff) as i32 - 127;
+        let mant = bits & 0x7fffff;
+        let (h_exp, h_mant) = if exp < -24 {
+            (0u32, 0u32)
+        } else if exp < -14 {
+            let shift = (-14 - exp) as u32;
+            let full = (1u32 << 23) | mant;
+            let shifted = (full + (1 << (12 + shift))) >> (13 + shift);
+            (0u32, shifted)
+        } else if exp > 15 {
+            (31u32, 0u32)
+        } else {
+            let rounded = mant + 0x1000;
+            if rounded >= 0x800000 {
+                ((exp + 16) as u32, 0)
+            } else {
+                ((exp + 15) as u32, rounded >> 13)
+            }
+        };
+        let f_bits = if h_exp == 0 {
+            if h_mant == 0 {
+                sign << 31
+            } else {
+                let lz = h_mant.leading_zeros() - 21;
+                let e = (127 - 14 - lz as i32) as u32;
+                let m = (h_mant << (lz + 13)) & 0x7fffff;
+                (sign << 31) | (e << 23) | m
+            }
+        } else if h_exp == 31 {
+            (sign << 31) | (0xff << 23)
+        } else {
+            (sign << 31) | (((h_exp as i32 - 15 + 127) as u32) << 23) | (h_mant << 13)
+        };
+        f32::from_bits(f_bits)
+    }
+
+    #[test]
+    fn transfer_polynomial_sub_half_lsb_across_gamma_range() {
+        for &gamma in &[0.0f32, 0.85, 0.95, 1.0, 1.1, 1.2, 1.4, 1.5, 1.8] {
+            let g = if gamma != 0.0 { gamma as f64 } else { 1.0 };
+            let (p0, p1) = fit_srgb_gamma_polynomial(gamma)
+                .unwrap_or_else(|| panic!("expected polynomial fit for gamma={gamma}"));
+            let mut max_err_f32 = 0.0f64;
+            let mut max_err_fp16 = 0.0f64;
+
+            for code in 0..=255u32 {
+                let c = code as f32 / 255.0;
+                let c64 = c as f64;
+                let exact = if c64 < 0.04045 {
+                    (c64 / 12.92).powf(g)
+                } else {
+                    ((c64 + 0.055) / 1.055).powf(2.4 * g)
+                };
+                let exact_srgb = linear_to_srgb_f64(exact) * 255.0;
+
+                let approx_f32 = if c < 0.04045 {
+                    c * c.mul_add(p1[2], p1[1])
+                } else {
+                    let mut p = p1[0];
+                    p = p.mul_add(c, p0[3]);
+                    p = p.mul_add(c, p0[2]);
+                    p = p.mul_add(c, p0[1]);
+                    p = p.mul_add(c, p0[0]);
+                    p
+                }
+                .max(0.0);
+                max_err_f32 = max_err_f32
+                    .max((linear_to_srgb_f64(approx_f32 as f64) * 255.0 - exact_srgb).abs());
+
+                let ch = quantize_fp16(c);
+                let approx_fp16 = if ch < quantize_fp16(0.04045) {
+                    quantize_fp16(
+                        ch * quantize_fp16(ch.mul_add(quantize_fp16(p1[2]), quantize_fp16(p1[1]))),
+                    )
+                } else {
+                    let mut p = quantize_fp16(p1[0]);
+                    p = quantize_fp16(p.mul_add(ch, quantize_fp16(p0[3])));
+                    p = quantize_fp16(p.mul_add(ch, quantize_fp16(p0[2])));
+                    p = quantize_fp16(p.mul_add(ch, quantize_fp16(p0[1])));
+                    p = quantize_fp16(p.mul_add(ch, quantize_fp16(p0[0])));
+                    p
+                }
+                .max(0.0);
+                max_err_fp16 = max_err_fp16
+                    .max((linear_to_srgb_f64(approx_fp16 as f64) * 255.0 - exact_srgb).abs());
+            }
+
+            assert!(
+                max_err_f32 < 0.5,
+                "gamma={gamma}: f32 max sRGB error {max_err_f32:.4} LSB >= 0.5"
+            );
+            assert!(
+                max_err_fp16 < 0.5,
+                "gamma={gamma}: fp16 max sRGB error {max_err_fp16:.4} LSB >= 0.5"
+            );
+        }
+
+        // Extreme low gamma falls back cleanly to exact pow() instead of introducing banding.
+        assert!(fit_srgb_gamma_polynomial(0.5).is_none());
+    }
+
+    #[test]
+    fn precomputed_ffe_matches_canonical_formula() {
+        let config = BalvrFoveatedEncodingParams {
+            encoded_view_resolution: [1536, 1344],
+            center_size: [0.4, 0.4],
+            center_shifts: [[0.15, -0.1], [-0.15, 0.05]],
+            edge_ratio: [3.0, 5.0],
+            view_ratio: [1.0, 1.0],
+        };
+        let uniforms = foveated_encoding_data(&config, config.center_shifts.map(Vec2::from_array));
+        let pre = precompute_ffe_eyes(&uniforms);
+        let view_ratio = uniforms[0].truncate();
+        let edge_ratio = Vec2::new(uniforms[0].z, uniforms[0].w);
+
+        for view_idx in 0..2 {
+            let base = 1 + view_idx * FOVEATION_EYE_UNIFORM_VEC4_COUNT;
+            let c1 = Vec2::new(uniforms[base].x, uniforms[base].y);
+            let c2 = Vec2::new(uniforms[base].z, uniforms[base].w);
+            let lo = Vec2::new(uniforms[base + 1].x, uniforms[base + 1].y);
+            let hi = Vec2::new(uniforms[base + 1].z, uniforms[base + 1].w);
+            let a_l = Vec2::new(uniforms[base + 2].x, uniforms[base + 2].y);
+            let b_l = Vec2::new(uniforms[base + 2].z, uniforms[base + 2].w);
+            let a_r = Vec2::new(uniforms[base + 3].x, uniforms[base + 3].y);
+            let b_r = Vec2::new(uniforms[base + 3].z, uniforms[base + 3].w);
+            let c_r = Vec2::new(uniforms[base + 4].x, uniforms[base + 4].y);
+            let eye = pre[view_idx];
+
+            for i in 0..=200 {
+                let u = i as f32 / 200.0;
+                let ref_x = ffe_unsqueeze_axis(
+                    u,
+                    view_ratio.x,
+                    edge_ratio.x,
+                    c1.x,
+                    c2.x,
+                    lo.x,
+                    hi.x,
+                    a_l.x,
+                    b_l.x,
+                    a_r.x,
+                    b_r.x,
+                    c_r.x,
+                );
+                let fast_x = if u < eye.bounds[0] {
+                    eye.left_arg[0]
+                        .mul_add(u, eye.left_arg[2])
+                        .sqrt()
+                        .mul_add(eye.left_out[0], eye.left_out[2])
+                } else if u > eye.bounds[2] {
+                    eye.right_arg[0]
+                        .mul_add(u, eye.right_arg[2])
+                        .sqrt()
+                        .mul_add(eye.right_out[0], eye.right_out[2])
+                } else {
+                    u.mul_add(eye.center[0], eye.center[2])
+                };
+                assert!(
+                    (ref_x - fast_x).abs() < 1e-5,
+                    "eye={view_idx} u={u}: ref_x={ref_x} fast_x={fast_x}"
+                );
+
+                let ref_y = ffe_unsqueeze_axis(
+                    u,
+                    view_ratio.y,
+                    edge_ratio.y,
+                    c1.y,
+                    c2.y,
+                    lo.y,
+                    hi.y,
+                    a_l.y,
+                    b_l.y,
+                    a_r.y,
+                    b_r.y,
+                    c_r.y,
+                );
+                let fast_y = if u < eye.bounds[1] {
+                    eye.left_arg[1]
+                        .mul_add(u, eye.left_arg[3])
+                        .sqrt()
+                        .mul_add(eye.left_out[1], eye.left_out[3])
+                } else if u > eye.bounds[3] {
+                    eye.right_arg[1]
+                        .mul_add(u, eye.right_arg[3])
+                        .sqrt()
+                        .mul_add(eye.right_out[1], eye.right_out[3])
+                } else {
+                    u.mul_add(eye.center[1], eye.center[3])
+                };
+                assert!(
+                    (ref_y - fast_y).abs() < 1e-5,
+                    "eye={view_idx} u={u}: ref_y={ref_y} fast_y={fast_y}"
+                );
+            }
+        }
+    }
 }

@@ -7,7 +7,7 @@
 //! in the wavelet. 4:2:0 writes full-size brightness and half-size color, then
 //! expands that into the `AHardwareBuffer` the GLES staging pass samples.
 
-use super::{FrameAt, VideoDecoderConfig};
+use super::{DecodedFrame, FrameAt, VideoDecoderConfig};
 use balvr_common::{
     anyhow::{Context, Result, bail},
     error, info,
@@ -28,15 +28,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-// Frames handed to GLES stay reserved for this many presents. The compositor
-// can still be sampling the previous image after the render thread has moved on.
-const SAMPLED_HOLD: usize = 2;
 // Decoded frames kept until taken. The foveal inset decodes ahead of the H.264/HEVC
 // pair it belongs to, so holding 8 frames (~89 ms at 90 Hz) absorbs HEVC/H.264 decoder
 // pipeline latency and brief spikes without evicting the matching inset and dropping pairs.
 const READY_HOLD: usize = 8;
-// One more buffer for the frame being decoded. Must stay <= kMaxBuffers (12) in pyrowave_gpu.cpp.
-const POOL: usize = SAMPLED_HOLD + READY_HOLD + 1;
+// Total AHardwareBuffer pool: 8 queued + 1 decoding + up to 3 pinned (presented / pending /
+// in-flight Vulkan submit). Must stay <= kMaxBuffers (12) in pyrowave_gpu.cpp.
+const POOL: usize = 12;
 const CHROMA_420: i32 = 0;
 const CHROMA_444: i32 = 1;
 
@@ -81,8 +79,22 @@ unsafe impl Send for SharedBuffer {}
 struct Frames {
     buffers: Vec<SharedBuffer>,
     ready: VecDeque<(Duration, usize)>,
-    // Newest at the back. These indices must not be decoded into again yet.
-    sampled: VecDeque<usize>,
+    // Per-slot active lease count. A buffer cannot be decoded into again while pinned > 0.
+    pinned: Vec<u32>,
+}
+
+struct PyroWaveLease {
+    frames: Arc<Mutex<Frames>>,
+    index: usize,
+}
+
+impl Drop for PyroWaveLease {
+    fn drop(&mut self) {
+        let mut frames = self.frames.lock();
+        if let Some(count) = frames.pinned.get_mut(self.index) {
+            *count = count.saturating_sub(1);
+        }
+    }
 }
 
 struct Job {
@@ -141,9 +153,9 @@ pub struct DecoderSource {
 }
 
 impl DecoderSource {
-    pub fn dequeue_frame(&mut self) -> Option<(Duration, *mut c_void)> {
+    pub fn dequeue_frame(&mut self) -> Option<(Duration, DecodedFrame)> {
         let mut frames = self.frames.lock();
-        take_ready(&mut frames)
+        take_ready(&self.frames, &mut frames)
     }
 
     pub fn peek_latest_timestamp(&self) -> Option<Duration> {
@@ -152,11 +164,11 @@ impl DecoderSource {
     }
 
     /// Sleep until the decode thread publishes a frame or `timeout` elapses.
-    pub fn wait_frame(&mut self, timeout: Duration) -> Option<(Duration, *mut c_void)> {
+    pub fn wait_frame(&mut self, timeout: Duration) -> Option<(Duration, DecodedFrame)> {
         let deadline = Instant::now() + timeout;
         let mut frames = self.frames.lock();
         loop {
-            if let Some(frame) = take_ready(&mut frames) {
+            if let Some(frame) = take_ready(&self.frames, &mut frames) {
                 return Some(frame);
             }
             if Instant::now() >= deadline {
@@ -172,7 +184,7 @@ impl DecoderSource {
         let deadline = Instant::now() + timeout;
         let mut frames = self.frames.lock();
         loop {
-            let frame = take_ready_at(&mut frames, timestamp);
+            let frame = take_ready_at(&self.frames, &mut frames, timestamp);
             if !matches!(frame, FrameAt::Pending) || Instant::now() >= deadline {
                 return frame;
             }
@@ -182,7 +194,11 @@ impl DecoderSource {
 }
 
 /// Ready frames are in decode order, which is arrival order, so frames are oldest first.
-fn take_ready_at(frames: &mut Frames, timestamp: Duration) -> FrameAt {
+fn take_ready_at(
+    frames_arc: &Arc<Mutex<Frames>>,
+    frames: &mut Frames,
+    timestamp: Duration,
+) -> FrameAt {
     while frames
         .ready
         .front()
@@ -193,25 +209,33 @@ fn take_ready_at(frames: &mut Frames, timestamp: Duration) -> FrameAt {
     match frames.ready.front() {
         Some(&(ready_timestamp, index)) if ready_timestamp == timestamp => {
             frames.ready.pop_front();
-            FrameAt::Ready(mark_sampled(frames, index))
+            FrameAt::Ready(pin_frame(frames_arc, frames, index))
         }
         Some(_) => FrameAt::Superseded,
         None => FrameAt::Pending,
     }
 }
 
-fn take_ready(frames: &mut Frames) -> Option<(Duration, *mut c_void)> {
+fn take_ready(
+    frames_arc: &Arc<Mutex<Frames>>,
+    frames: &mut Frames,
+) -> Option<(Duration, DecodedFrame)> {
     let (timestamp, index) = frames.ready.pop_back()?;
     frames.ready.clear();
-    Some((timestamp, mark_sampled(frames, index)))
+    Some((timestamp, pin_frame(frames_arc, frames, index)))
 }
 
-fn mark_sampled(frames: &mut Frames, index: usize) -> *mut c_void {
-    frames.sampled.push_back(index);
-    while frames.sampled.len() > SAMPLED_HOLD {
-        frames.sampled.pop_front();
-    }
-    frames.buffers[index].buffer.as_ptr().cast::<c_void>()
+fn pin_frame(frames_arc: &Arc<Mutex<Frames>>, frames: &mut Frames, index: usize) -> DecodedFrame {
+    frames.pinned[index] += 1;
+    let ptr = frames.buffers[index].buffer.as_ptr().cast::<c_void>();
+    DecodedFrame::with_lease(
+        ptr,
+        Arc::new(PyroWaveLease {
+            frames: Arc::clone(frames_arc),
+            index,
+        }),
+        None,
+    )
 }
 
 pub fn create(
@@ -224,7 +248,7 @@ pub fn create(
     let frames = Arc::new(Mutex::new(Frames {
         buffers: Vec::new(),
         ready: VecDeque::new(),
-        sampled: VecDeque::new(),
+        pinned: Vec::new(),
     }));
     let ready_notify = Arc::new(Condvar::new());
 
@@ -311,7 +335,11 @@ fn decode_loop(
         return;
     }
     let gpu = GpuDecoder(gpu);
-    frames.lock().buffers = buffers;
+    {
+        let mut locked = frames.lock();
+        locked.pinned = vec![0; buffers.len()];
+        locked.buffers = buffers;
+    }
 
     let mut decoded_frames = 0u32;
     let mut decode_time = Duration::ZERO;
@@ -452,7 +480,7 @@ fn decode_one(
     }
 
     let mut frames = frames.lock();
-    if frames.sampled.contains(&index) || frames.ready.iter().any(|frame| frame.1 == index) {
+    if frames.pinned[index] > 0 || frames.ready.iter().any(|frame| frame.1 == index) {
         bail!("hardware buffer {index} was reused while it was still queued");
     }
     frames.ready.push_back((job.timestamp, index));
@@ -465,7 +493,7 @@ fn decode_one(
 
 fn free_buffer(frames: &Frames) -> Option<usize> {
     (0..frames.buffers.len()).find(|index| {
-        !frames.sampled.contains(index) && frames.ready.iter().all(|frame| frame.1 != *index)
+        frames.pinned[*index] == 0 && frames.ready.iter().all(|frame| frame.1 != *index)
     })
 }
 

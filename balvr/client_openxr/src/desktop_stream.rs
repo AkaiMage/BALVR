@@ -1180,9 +1180,11 @@ impl DesktopStreamContext {
         // The picture being watched shows each frame as it arrives, however slow its content.
         let mut reported_timestamps: Vec<Duration> = Vec::new();
         for (stream, (_, source)) in &mut self.decoders {
-            let Some((timestamp, buffer)) = source.get_frame() else {
+            let Some((timestamp, frame)) = source.get_frame() else {
                 continue;
             };
+            frame.wait_acquire_fence_cpu();
+            let buffer = frame.as_ptr();
             if !reported_timestamps.contains(&timestamp) {
                 reported_timestamps.push(timestamp);
             }

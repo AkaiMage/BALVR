@@ -12,14 +12,17 @@ pub use stream::*;
 
 use ahb::AhbImportCache;
 use ash::vk;
+use balvr_common::parking_lot::Mutex;
 use balvr_common::{
     DeviceMotion, Fov, Pose,
     glam::{Mat4, UVec2, Vec4},
 };
 use std::{
+    any::Any,
     cell::RefCell,
     collections::HashSet,
     ffi::{CStr, CString, c_char, c_void},
+    fmt,
     sync::Arc,
 };
 use vk_util::{CmdRing, VulkanCore};
@@ -32,6 +35,101 @@ use wgpu::{
 pub const SDR_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
 pub const SDR_FORMAT_VK: vk::Format = vk::Format::R8G8B8A8_UNORM;
 pub const MAX_PUSH_CONSTANTS_SIZE: u32 = 128;
+
+struct SyncFdGuard(Mutex<Option<i32>>);
+
+impl Drop for SyncFdGuard {
+    fn drop(&mut self) {
+        if let Some(fd) = self.0.get_mut().take() {
+            #[cfg(unix)]
+            if fd >= 0 {
+                unsafe extern "C" {
+                    fn close(fd: i32) -> i32;
+                }
+                unsafe {
+                    let _ = close(fd);
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = fd;
+        }
+    }
+}
+
+/// A decoded video frame (`AHardwareBuffer*`) together with an optional RAII lease that keeps the
+/// backing `AImage` / PyroWave pool buffer pinned against decoder reuse, plus an optional Android
+/// `SYNC_FD` acquire fence from `AImageReader_acquireNextImageAsync`.
+#[derive(Clone)]
+pub struct DecodedFrame {
+    buffer: *mut c_void,
+    lease: Option<Arc<dyn Any + Send + Sync>>,
+    acquire_fence: Option<Arc<SyncFdGuard>>,
+}
+
+unsafe impl Send for DecodedFrame {}
+unsafe impl Sync for DecodedFrame {}
+
+impl fmt::Debug for DecodedFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DecodedFrame")
+            .field("buffer", &self.buffer)
+            .field("has_lease", &self.lease.is_some())
+            .field("has_fence", &self.acquire_fence.is_some())
+            .finish()
+    }
+}
+
+impl DecodedFrame {
+    /// Wraps a raw buffer pointer with no backing lease or fence (used in unit tests and C API).
+    pub fn from_raw(buffer: *mut c_void) -> Self {
+        Self {
+            buffer,
+            lease: None,
+            acquire_fence: None,
+        }
+    }
+
+    /// Wraps a decoded `AHardwareBuffer*` with a backing lease and optional Android `SYNC_FD`.
+    /// Ownership of `acquire_fence_fd` transfers to `DecodedFrame`, which closes it on drop if
+    /// never imported into Vulkan.
+    pub fn with_lease(
+        buffer: *mut c_void,
+        lease: Arc<dyn Any + Send + Sync>,
+        acquire_fence_fd: Option<i32>,
+    ) -> Self {
+        Self {
+            buffer,
+            lease: Some(lease),
+            acquire_fence: acquire_fence_fd
+                .filter(|&fd| fd >= 0)
+                .map(|fd| Arc::new(SyncFdGuard(Mutex::new(Some(fd))))),
+        }
+    }
+
+    pub fn as_ptr(&self) -> *mut c_void {
+        self.buffer
+    }
+
+    pub fn is_null(&self) -> bool {
+        self.buffer.is_null()
+    }
+
+    /// Atomically takes ownership of the acquire `SYNC_FD` (at most once across clones).
+    pub fn take_acquire_fence_fd(&self) -> Option<i32> {
+        self.acquire_fence.as_ref()?.0.lock().take()
+    }
+
+    /// Waits on and closes the acquire fence on the CPU (fallback for callers that don't import
+    /// it into a Vulkan wait semaphore).
+    pub fn wait_acquire_fence_cpu(&self) {
+        if let Some(fd) = self.take_acquire_fence_fd() {
+            #[cfg(unix)]
+            vk_util::wait_and_close_sync_fd(fd);
+            #[cfg(not(unix))]
+            let _ = fd;
+        }
+    }
+}
 
 pub struct HandData {
     pub grip_motion: Option<DeviceMotion>,
@@ -386,10 +484,11 @@ impl GraphicsContext {
             push_dev_ext(ext.as_c_str());
         }
 
-        // Android AHardwareBuffer + YCbCr + Fragment Density Map (XR_FB_foveation_vulkan) exts.
+        // Android AHardwareBuffer + YCbCr + Fragment Density Map + SyncFD semaphore exts.
         #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
         let mut supports_ahb = false;
         let mut supports_fdm = false;
+        let mut has_ext_sem_fd = false;
         #[cfg(target_os = "android")]
         {
             if has_dev_ext(ash::android::external_memory_android_hardware_buffer::NAME) {
@@ -400,6 +499,7 @@ impl GraphicsContext {
         for opt_ext in [
             ash::khr::sampler_ycbcr_conversion::NAME,
             ash::khr::external_memory::NAME,
+            ash::khr::external_semaphore::NAME,
             ash::khr::dedicated_allocation::NAME,
             ash::khr::get_memory_requirements2::NAME,
             ash::khr::bind_memory2::NAME,
@@ -410,6 +510,10 @@ impl GraphicsContext {
                 push_dev_ext(opt_ext);
             }
         }
+        if has_dev_ext(ash::khr::external_semaphore_fd::NAME) {
+            push_dev_ext(ash::khr::external_semaphore_fd::NAME);
+            has_ext_sem_fd = true;
+        }
         if has_dev_ext(ash::ext::fragment_density_map::NAME) {
             push_dev_ext(ash::ext::fragment_density_map::NAME);
             supports_fdm = true;
@@ -419,6 +523,23 @@ impl GraphicsContext {
         let phys_props = unsafe { vk_instance.get_physical_device_properties(physical_device) };
         let memory_properties =
             unsafe { vk_instance.get_physical_device_memory_properties(physical_device) };
+        let supports_sync_fd_semaphore = if has_ext_sem_fd {
+            let ext_sem_info = vk::PhysicalDeviceExternalSemaphoreInfo::default()
+                .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
+            let mut ext_sem_props = vk::ExternalSemaphoreProperties::default();
+            unsafe {
+                vk_instance.get_physical_device_external_semaphore_properties(
+                    physical_device,
+                    &ext_sem_info,
+                    &mut ext_sem_props,
+                );
+            }
+            ext_sem_props
+                .external_semaphore_features
+                .contains(vk::ExternalSemaphoreFeatureFlags::IMPORTABLE)
+        } else {
+            false
+        };
         let mut avail_ycbcr_feat = vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default();
         let mut avail_fdm_feat = vk::PhysicalDeviceFragmentDensityMapFeaturesEXT::default();
         let supports_anisotropy = {
@@ -495,6 +616,7 @@ impl GraphicsContext {
             supports_ahb,
             supports_ycbcr_conversion,
             supports_fragment_density_map,
+            supports_sync_fd_semaphore,
             max_anisotropy,
             timestamp_period_ns: phys_props.limits.timestamp_period,
             timestamp_valid_bits: queue_family_props.timestamp_valid_bits,
@@ -612,7 +734,7 @@ impl GraphicsContext {
             .to_string_lossy()
             .into_owned();
         balvr_common::info!(
-            "Vulkan initialized: {} (API {}.{}.{}, AHB={}, YCbCr={}, FDM={}, maxAniso={:.1})",
+            "Vulkan initialized: {} (API {}.{}.{}, AHB={}, YCbCr={}, FDM={}, SyncFD={}, maxAniso={:.1})",
             dev_name,
             vk::api_version_major(api_version),
             vk::api_version_minor(api_version),
@@ -620,6 +742,7 @@ impl GraphicsContext {
             supports_ahb,
             supports_ycbcr_conversion,
             supports_fragment_density_map,
+            supports_sync_fd_semaphore,
             max_anisotropy,
         );
 

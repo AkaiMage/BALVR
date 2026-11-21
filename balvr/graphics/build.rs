@@ -84,6 +84,24 @@ const SHADERS: &[ShaderSpec] = &[
         output: "pointer_geometry.frag.spv",
         defines: &[],
     },
+    ShaderSpec {
+        input: "resources/stream_direct_vertex.glsl",
+        stage: "vert",
+        output: "stream_direct_vertex.vert.spv",
+        defines: &[],
+    },
+    ShaderSpec {
+        input: "resources/stream_direct_fragment.glsl",
+        stage: "frag",
+        output: "stream_direct_fragment.frag.spv",
+        defines: &[],
+    },
+    ShaderSpec {
+        input: "resources/stream_direct_inset_fragment.glsl",
+        stage: "frag",
+        output: "stream_direct_inset_fragment.frag.spv",
+        defines: &[],
+    },
 ];
 
 fn find_glslc() -> Option<PathBuf> {
