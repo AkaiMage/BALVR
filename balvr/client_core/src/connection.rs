@@ -26,6 +26,7 @@ use balvr_sockets::{
 };
 use std::{
     collections::VecDeque,
+    ops::Deref,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -79,6 +80,8 @@ pub struct ReceivedFovealInset {
 #[derive(Default)]
 pub struct ConnectionContext {
     pub state: RwLock<ConnectionState>,
+    /// Lock-free mirror of `*state == ConnectionState::Streaming` for hot receive loops.
+    pub streaming: AtomicBool,
     pub disconnected_notif: Condvar,
     pub control_sender: Mutex<Option<ControlSocketSender<ClientControlPacket>>>,
     pub tracking_sender: Mutex<Option<StreamSender<TrackingData>>>,
@@ -95,6 +98,19 @@ pub struct ConnectionContext {
     pub disconnect_requested: AtomicBool,
 }
 
+impl ConnectionContext {
+    pub fn set_state(&self, state: ConnectionState) {
+        let mut guard = self.state.write();
+        self.set_state_locked(&mut guard, state);
+    }
+
+    pub fn set_state_locked(&self, guard: &mut ConnectionState, state: ConnectionState) {
+        let is_streaming = state == ConnectionState::Streaming;
+        *guard = state;
+        self.streaming.store(is_streaming, Ordering::Release);
+    }
+}
+
 fn set_hud_message(event_queue: &Mutex<VecDeque<ClientCoreEvent>>, message: &str) {
     let message = format!(
         "BALVR {BALVR_GIT_COMMIT}\nhostname: {}\nIP: {}\n\n{message}",
@@ -107,8 +123,9 @@ fn set_hud_message(event_queue: &Mutex<VecDeque<ClientCoreEvent>>, message: &str
         .push_back(ClientCoreEvent::UpdateHudMessage(message));
 }
 
+#[inline]
 fn is_streaming(ctx: &ConnectionContext) -> bool {
-    *ctx.state.read() == ConnectionState::Streaming
+    ctx.streaming.load(Ordering::Acquire)
 }
 
 fn request_disconnect(ctx: &ConnectionContext, notif: &Condvar) {
@@ -176,9 +193,28 @@ struct SliceAssembler {
 }
 
 #[derive(Debug, PartialEq)]
-struct SliceOutcome {
+enum AssembledFrame<'a> {
+    /// Single-packet complete frame borrowed directly from the socket buffer (zero-copy).
+    Borrowed(&'a [u8]),
+    /// Multi-slice frame joined into the assembler's reusable buffer.
+    Owned(Vec<u8>),
+}
+
+impl Deref for AssembledFrame<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(slice) => slice,
+            Self::Owned(vec) => vec,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct SliceOutcome<'a> {
     /// The whole frame, once its last slice arrived.
-    frame: Option<Vec<u8>>,
+    frame: Option<AssembledFrame<'a>>,
     /// `frame` holds an IDR, which a decoder can start on.
     key_frame: bool,
     /// The stream lost data and needs an IDR.
@@ -210,22 +246,24 @@ impl SliceAssembler {
         self.mark_corrupted();
     }
 
-    /// Hands back a submitted frame's allocation so the next frame reuses its capacity.
-    fn recycle(&mut self, mut frame: Vec<u8>) {
-        if self.buffer.capacity() < frame.capacity() {
+    /// Hands back a submitted frame's allocation so the next multi-slice frame reuses its capacity.
+    fn recycle(&mut self, frame: AssembledFrame<'_>) {
+        if let AssembledFrame::Owned(mut frame) = frame
+            && self.buffer.capacity() < frame.capacity()
+        {
             frame.clear();
             self.buffer = frame;
         }
     }
 
-    fn push(
+    fn push<'a>(
         &mut self,
         timestamp: Duration,
         is_idr: bool,
         is_frame_complete: bool,
-        slice: &[u8],
+        slice: &'a [u8],
         avoid_video_glitching: bool,
-    ) -> SliceOutcome {
+    ) -> SliceOutcome<'a> {
         let mut request_idr = false;
 
         if let Some(pending) = self.timestamp
@@ -250,6 +288,15 @@ impl SliceAssembler {
             };
         }
 
+        // Fast path: single-packet complete frames bypass the staging buffer completely.
+        if self.timestamp.is_none() && is_frame_complete {
+            return SliceOutcome {
+                frame: Some(AssembledFrame::Borrowed(slice)),
+                key_frame: is_idr,
+                request_idr,
+            };
+        }
+
         if self.timestamp != Some(timestamp) {
             self.timestamp = Some(timestamp);
             self.buffer.clear();
@@ -260,7 +307,7 @@ impl SliceAssembler {
 
         let frame = if is_frame_complete {
             self.timestamp = None;
-            Some(std::mem::take(&mut self.buffer))
+            Some(AssembledFrame::Owned(std::mem::take(&mut self.buffer)))
         } else {
             None
         };
@@ -487,12 +534,12 @@ fn desktop_video_receive_loop(
                     header.foveation_center,
                 )
             });
+        assembler.recycle(frame);
 
         if submitted {
             if outcome.key_frame {
                 idr_gate.rearm(header.stream);
             }
-            assembler.recycle(frame);
         } else {
             assembler.mark_saturated();
             if idr_gate.request(header.stream, Instant::now()) {
@@ -532,7 +579,7 @@ pub fn connection_lifecycle_loop(
             debug!("Skip try connection because the device is sleeping");
         }
 
-        *ctx.state.write() = ConnectionState::Disconnected;
+        ctx.set_state(ConnectionState::Disconnected);
         ctx.disconnected_notif.notify_all();
 
         thread::sleep(CONNECTION_RETRY_INTERVAL);
@@ -575,7 +622,7 @@ fn connection_pipeline(
     let mut connection_state_lock = ctx.state.write();
     let disconnect_notif = Arc::new(Condvar::new());
 
-    *connection_state_lock = ConnectionState::Connecting;
+    ctx.set_state_locked(&mut connection_state_lock, ConnectionState::Connecting);
 
     // TODO: Don't fetch cpal sample rate, get directly from AAudio
     let microphone_sample_rate =
@@ -707,11 +754,55 @@ fn connection_pipeline(
     ctx.video_frame_metadata_queue.lock().clear();
     ctx.foveal_inset_queue.lock().clear();
 
+    // Subscribe to all streams and open audio devices before publishing Streaming state, so every
+    // fallible setup step completes before worker threads start observing `ctx.streaming`.
+    let vr_video_receiver = is_vr.then(|| {
+        stream_socket.subscribe_to_stream::<VideoPacketHeader>(VIDEO, MAX_UNREAD_PACKETS * 8)
+    });
+    let desktop_video_receiver = (!is_vr).then(|| {
+        stream_socket
+            .subscribe_to_stream::<DesktopVideoPacketHeader>(DESKTOP_VIDEO, MAX_UNREAD_PACKETS * 8)
+    });
+    let mut game_audio_receiver = stream_socket.subscribe_to_stream(AUDIO, MAX_UNREAD_PACKETS);
+    let tracking_sender = stream_socket.request_stream(TRACKING);
+    let mut haptics_receiver =
+        stream_socket.subscribe_to_stream::<Haptics>(HAPTICS, MAX_UNREAD_PACKETS);
+    let statistics_sender = stream_socket.request_stream(STATISTICS);
+
+    let game_audio_setup = match audio_config.game_audio {
+        Switch::Enabled(config) => Some((config, balvr_audio::new_output(None).to_con()?)),
+        Switch::Disabled => None,
+    };
+    let microphone_setup = match audio_config.microphone {
+        Switch::Enabled(_) => Some((
+            balvr_audio::new_input(None).to_con()?,
+            stream_socket.request_priority_stream(AUDIO),
+        )),
+        Switch::Disabled => None,
+    };
+
+    let (log_channel_sender, log_channel_receiver) = mpsc::channel();
+
+    *ctx.control_sender.lock() = Some(control_sender);
+    *ctx.tracking_sender.lock() = Some(tracking_sender);
+    *ctx.statistics_sender.lock() = Some(statistics_sender);
+    if let Switch::Enabled(filter_level) = app.extra.logging.client_log_report_level {
+        *LOG_CHANNEL_SENDER.lock() = Some(LogMirrorData {
+            sender: log_channel_sender,
+            filter_level,
+            debug_groups_config: app.extra.logging.debug_groups,
+        });
+    }
+    event_queue.lock().push_back(streaming_start_event);
+
+    // Publish Streaming state before spawning threads so `is_streaming(&ctx)` is already true and
+    // no worker can race with `disconnect_requested` reset.
+    ctx.disconnect_requested.store(false, Ordering::Release);
+    ctx.set_state_locked(&mut connection_state_lock, ConnectionState::Streaming);
+
     // A sliced frame is several packets. The socket recycles a buffer only after the
     // receive thread drops it, so the pool has to cover a few frames of slices.
-    let video_receive_thread = if is_vr {
-        let video_receiver =
-            stream_socket.subscribe_to_stream::<VideoPacketHeader>(VIDEO, MAX_UNREAD_PACKETS * 8);
+    let video_receive_thread = if let Some(video_receiver) = vr_video_receiver {
         thread::spawn({
             let ctx = Arc::clone(&ctx);
             let disconnect_notif = Arc::clone(&disconnect_notif);
@@ -720,8 +811,7 @@ fn connection_pipeline(
             }
         })
     } else {
-        let video_receiver = stream_socket
-            .subscribe_to_stream::<DesktopVideoPacketHeader>(DESKTOP_VIDEO, MAX_UNREAD_PACKETS * 8);
+        let video_receiver = desktop_video_receiver.unwrap();
         thread::spawn({
             let ctx = Arc::clone(&ctx);
             let disconnect_notif = Arc::clone(&disconnect_notif);
@@ -735,14 +825,8 @@ fn connection_pipeline(
             }
         })
     };
-    let mut game_audio_receiver = stream_socket.subscribe_to_stream(AUDIO, MAX_UNREAD_PACKETS);
-    let tracking_sender = stream_socket.request_stream(TRACKING);
-    let mut haptics_receiver =
-        stream_socket.subscribe_to_stream::<Haptics>(HAPTICS, MAX_UNREAD_PACKETS);
-    let statistics_sender = stream_socket.request_stream(STATISTICS);
 
-    let game_audio_thread = if let Switch::Enabled(config) = audio_config.game_audio {
-        let device = balvr_audio::new_output(None).to_con()?;
+    let game_audio_thread = if let Some((config, device)) = game_audio_setup {
         thread::spawn({
             let ctx = Arc::clone(&ctx);
             move || {
@@ -769,11 +853,7 @@ fn connection_pipeline(
         thread::spawn(|| ())
     };
 
-    let microphone_thread = if matches!(audio_config.microphone, Switch::Enabled(_)) {
-        let device = balvr_audio::new_input(None).to_con()?;
-
-        let microphone_sender = stream_socket.request_priority_stream(AUDIO);
-
+    let microphone_thread = if let Some((device, microphone_sender)) = microphone_setup {
         thread::spawn({
             let ctx = Arc::clone(&ctx);
             move || {
@@ -824,8 +904,6 @@ fn connection_pipeline(
             }
         }
     });
-
-    let (log_channel_sender, log_channel_receiver) = mpsc::channel();
 
     let control_send_thread = thread::spawn({
         let ctx = Arc::clone(&ctx);
@@ -1005,22 +1083,6 @@ fn connection_pipeline(
         }
     });
 
-    *ctx.control_sender.lock() = Some(control_sender);
-    *ctx.tracking_sender.lock() = Some(tracking_sender);
-    *ctx.statistics_sender.lock() = Some(statistics_sender);
-    if let Switch::Enabled(filter_level) = app.extra.logging.client_log_report_level {
-        *LOG_CHANNEL_SENDER.lock() = Some(LogMirrorData {
-            sender: log_channel_sender,
-            filter_level,
-            debug_groups_config: app.extra.logging.debug_groups,
-        });
-    }
-    event_queue.lock().push_back(streaming_start_event);
-
-    // Threads blocked on the state lock cannot have requested a disconnect yet.
-    ctx.disconnect_requested.store(false, Ordering::Release);
-    *connection_state_lock = ConnectionState::Streaming;
-
     dbg_connection!("connection_pipeline: Unlock streams");
 
     // Unlock CONNECTION_STATE and block until a disconnect is requested.
@@ -1040,7 +1102,7 @@ fn connection_pipeline(
         });
     }
 
-    *connection_state_lock = ConnectionState::Disconnecting;
+    ctx.set_state_locked(&mut connection_state_lock, ConnectionState::Disconnecting);
 
     *ctx.control_sender.lock() = None;
     *ctx.tracking_sender.lock() = None;
@@ -1111,9 +1173,24 @@ mod tests {
             }
         );
         let last = assembler.push(T0, true, true, &[3], true);
-        assert_eq!(last.frame, Some(vec![1, 2, 3]));
+        assert_eq!(last.frame, Some(AssembledFrame::Owned(vec![1, 2, 3])));
         assert!(last.key_frame);
         assert!(!last.request_idr);
+    }
+
+    #[test]
+    fn single_slice_frame_borrows_without_copying() {
+        let mut assembler = SliceAssembler::new();
+        let payload = [9u8, 8, 7, 6];
+        let outcome = assembler.push(T0, true, true, &payload, true);
+        assert_eq!(outcome.frame, Some(AssembledFrame::Borrowed(&payload)));
+        assert!(outcome.key_frame);
+        assert!(!outcome.request_idr);
+        assert_eq!(assembler.buffer.capacity(), 0);
+        if let Some(frame) = outcome.frame {
+            assembler.recycle(frame);
+        }
+        assert_eq!(assembler.buffer.capacity(), 0);
     }
 
     #[test]
@@ -1131,7 +1208,7 @@ mod tests {
 
         let mut assembler = SliceAssembler::new();
         let frame = assembler.push(T0, false, true, &[1], false);
-        assert_eq!(frame.frame, Some(vec![1]));
+        assert_eq!(frame.frame, Some(AssembledFrame::Borrowed(&[1])));
         assert!(
             !frame.key_frame,
             "a frame of predicted slices is no key frame"
@@ -1153,7 +1230,7 @@ mod tests {
         );
         assert_eq!(
             assembler.push(T1, true, true, &[3], true).frame,
-            Some(vec![3])
+            Some(AssembledFrame::Borrowed(&[3]))
         );
     }
 
@@ -1165,7 +1242,7 @@ mod tests {
         assert!(assembler.push(T0, false, true, &[2], true).request_idr);
         assert_eq!(
             assembler.push(T1, true, true, &[4], true).frame,
-            Some(vec![4])
+            Some(AssembledFrame::Borrowed(&[4]))
         );
     }
 
@@ -1214,7 +1291,7 @@ mod tests {
         assert_eq!(p0.frame, None);
         assert!(p0.request_idr);
         let p1 = assemblers[1].push(Duration::from_millis(30), false, true, &[5], true);
-        assert_eq!(p1.frame, Some(vec![5]));
+        assert_eq!(p1.frame, Some(AssembledFrame::Borrowed(&[5])));
 
         // Once Eye 0's cooldown expires, it requests a fresh IDR until Eye 0 itself accepts one.
         assert!(gate.request(0, start + IDR_REQUEST_COOLDOWN));
@@ -1225,7 +1302,7 @@ mod tests {
         let mut assembler = SliceAssembler::new();
         assert_eq!(
             assembler.push(T0, true, true, &[1], false).frame,
-            Some(vec![1])
+            Some(AssembledFrame::Borrowed(&[1]))
         );
         assembler.mark_saturated();
 
@@ -1236,9 +1313,9 @@ mod tests {
 
         // Once the recovery IDR arrives, normal decoding resumes immediately.
         let idr = assembler.push(Duration::from_millis(30), true, true, &[3], false);
-        assert_eq!(idr.frame, Some(vec![3]));
+        assert_eq!(idr.frame, Some(AssembledFrame::Borrowed(&[3])));
         assert!(idr.key_frame);
         let next_p = assembler.push(Duration::from_millis(40), false, true, &[4], false);
-        assert_eq!(next_p.frame, Some(vec![4]));
+        assert_eq!(next_p.frame, Some(AssembledFrame::Borrowed(&[4])));
     }
 }

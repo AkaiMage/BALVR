@@ -2,7 +2,7 @@ use super::{DecodedFrame, VideoDecoderConfig, image_queue::ImageQueue};
 use balvr_common::{
     RelaxedAtomic, ToAny,
     anyhow::{Context, Result, anyhow, bail},
-    error, info,
+    debug, error, info,
     parking_lot::{Condvar, Mutex},
     warn,
 };
@@ -12,16 +12,21 @@ use ndk::{
     media::{
         image_reader::{AcquireResult, Image, ImageFormat, ImageReader},
         media_codec::{
-            DequeuedInputBufferResult, DequeuedOutputBufferInfoResult, MediaCodec,
-            MediaCodecDirection, MediaFormat,
+            AsyncNotifyCallback, DequeuedInputBufferResult, DequeuedOutputBufferInfoResult,
+            MediaCodec, MediaCodecDirection, MediaFormat,
         },
     },
 };
 use std::{
+    collections::VecDeque,
     ops::Deref,
     os::fd::IntoRawFd,
     ptr,
-    sync::{Arc, Weak, mpsc},
+    sync::{
+        Arc, Once, Weak,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -40,8 +45,160 @@ impl<T> Deref for FakeThreadSafe<T> {
 
 type SharedMediaCodec = Arc<FakeThreadSafe<MediaCodec>>;
 
+/// Maximum time `push_frame_nal` waits for an async MediaCodec input buffer index before
+/// reporting decoder saturation. Eliminates false `TryAgainLater` drops on transient backpressure.
+const ASYNC_INPUT_WAIT_TIMEOUT: Duration = Duration::from_millis(2);
+
+struct AsyncInputState {
+    available: VecDeque<usize>,
+    closed: bool,
+}
+
+struct AsyncInputQueue {
+    state: Mutex<AsyncInputState>,
+    notify: Condvar,
+}
+
+impl AsyncInputQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(AsyncInputState {
+                available: VecDeque::with_capacity(16),
+                closed: false,
+            }),
+            notify: Condvar::new(),
+        }
+    }
+
+    fn reset(&self) {
+        let mut state = self.state.lock();
+        state.available.clear();
+        state.closed = false;
+    }
+
+    fn push(&self, index: usize) {
+        let mut state = self.state.lock();
+        if !state.closed {
+            state.available.push_back(index);
+            self.notify.notify_one();
+        }
+    }
+
+    fn pop_wait(&self, timeout: Duration) -> Option<usize> {
+        let mut state = self.state.lock();
+        if let Some(index) = state.available.pop_front() {
+            return Some(index);
+        }
+        if state.closed {
+            return None;
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(index) = state.available.pop_front() {
+                return Some(index);
+            }
+            if state.closed || self.notify.wait_until(&mut state, deadline).timed_out() {
+                return state.available.pop_front();
+            }
+        }
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock();
+        state.closed = true;
+        state.available.clear();
+        self.notify.notify_all();
+    }
+}
+
+struct AsyncOutputState {
+    ready: VecDeque<(usize, i64)>,
+    stop_requested: bool,
+    fatal_error: Option<String>,
+}
+
+enum AsyncOutputEvent {
+    Output {
+        index: usize,
+        presentation_time_ns: i64,
+    },
+    Stopped,
+    FatalError(String),
+}
+
+/// Bridges `on_output_available` / `on_error` off `NDK MediaCodec_looper` onto `decoder_lifecycle`.
+/// Calling `AMediaCodec_releaseOutputBufferAtTime` directly from `NDK MediaCodec_looper` deadlocks
+/// Android 10's `AMediaCodec` because `MediaCodec` handles the release message on the same looper.
+struct AsyncOutputQueue {
+    state: Mutex<AsyncOutputState>,
+    notify: Condvar,
+}
+
+impl AsyncOutputQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(AsyncOutputState {
+                ready: VecDeque::with_capacity(16),
+                stop_requested: false,
+                fatal_error: None,
+            }),
+            notify: Condvar::new(),
+        }
+    }
+
+    fn reset(&self) {
+        let mut state = self.state.lock();
+        state.ready.clear();
+        state.stop_requested = false;
+        state.fatal_error = None;
+    }
+
+    fn push(&self, index: usize, presentation_time_ns: i64) {
+        let mut state = self.state.lock();
+        if !state.stop_requested {
+            state.ready.push_back((index, presentation_time_ns));
+            self.notify.notify_one();
+        }
+    }
+
+    fn request_stop(&self) {
+        let mut state = self.state.lock();
+        state.stop_requested = true;
+        self.notify.notify_all();
+    }
+
+    fn report_fatal_error(&self, message: String) {
+        let mut state = self.state.lock();
+        if state.fatal_error.is_none() {
+            state.fatal_error = Some(message);
+        }
+        self.notify.notify_all();
+    }
+
+    fn wait_next(&self, running: &RelaxedAtomic) -> AsyncOutputEvent {
+        let mut state = self.state.lock();
+        loop {
+            if let Some(err) = state.fatal_error.take() {
+                return AsyncOutputEvent::FatalError(err);
+            }
+            if !running.value() || state.stop_requested {
+                return AsyncOutputEvent::Stopped;
+            }
+            if let Some((index, presentation_time_ns)) = state.ready.pop_front() {
+                return AsyncOutputEvent::Output {
+                    index,
+                    presentation_time_ns,
+                };
+            }
+            self.notify.wait(&mut state);
+        }
+    }
+}
+
 pub struct VideoDecoderSink {
     inner: Arc<Mutex<Option<SharedMediaCodec>>>,
+    async_input: Arc<AsyncInputQueue>,
+    async_mode: Arc<AtomicBool>,
 }
 
 unsafe impl Send for VideoDecoderSink {}
@@ -49,6 +206,48 @@ unsafe impl Send for VideoDecoderSink {}
 impl VideoDecoderSink {
     // Block until the buffer has been written or timeout is reached. Returns false if timeout.
     pub fn push_frame_nal(&mut self, timestamp: Duration, data: &[u8]) -> Result<bool> {
+        if self.async_mode.load(Ordering::Acquire) {
+            // Wait for a free input buffer index without holding `self.inner` so teardown never
+            // blocks on input availability.
+            let Some(index) = self.async_input.pop_wait(ASYNC_INPUT_WAIT_TIMEOUT) else {
+                return Ok(false);
+            };
+
+            let Some(decoder) = &*self.inner.lock() else {
+                // This might happen only during destruction
+                return Ok(false);
+            };
+
+            let Some(input) = decoder.input_buffer(index) else {
+                bail!("AMediaCodec_getInputBuffer returned NULL for index {index}");
+            };
+            if data.len() > input.len() {
+                // Hand the buffer back empty; the caller treats the error as a lost frame.
+                let capacity = input.len();
+                decoder.queue_input_buffer_by_index(index, 0, 0, timestamp.as_nanos() as _, 0)?;
+                bail!(
+                    "Video frame of {} bytes exceeds decoder input buffer of {capacity} bytes",
+                    data.len()
+                );
+            }
+            unsafe {
+                ptr::copy_nonoverlapping(data.as_ptr(), input.as_mut_ptr().cast(), data.len())
+            };
+
+            // NB: the function expects the timestamp in micros, but nanos is used to have
+            // complete precision, so when converted back to Duration it can compare correctly
+            // to other Durations
+            decoder.queue_input_buffer_by_index(
+                index,
+                0,
+                data.len(),
+                timestamp.as_nanos() as _,
+                0,
+            )?;
+
+            return Ok(true);
+        }
+
         let Some(decoder) = &*self.inner.lock() else {
             // This might happen only during destruction
             return Ok(false);
@@ -110,6 +309,8 @@ struct DecoderImages {
 // Access the image queue synchronously.
 pub struct VideoDecoderSource {
     running: Arc<RelaxedAtomic>,
+    async_input: Arc<AsyncInputQueue>,
+    async_output: Arc<AsyncOutputQueue>,
     dequeue_thread: Option<JoinHandle<()>>,
     image_queue: Arc<Mutex<DecoderImages>>,
     reader_keepalive: ReaderKeepAlive,
@@ -198,6 +399,8 @@ impl VideoDecoderSource {
 impl Drop for VideoDecoderSource {
     fn drop(&mut self) {
         self.running.set(false);
+        self.async_input.close();
+        self.async_output.request_stop();
         self.frame_notify.notify_all();
 
         // Destruction of decoder, buffered images and ImageReader. A codec
@@ -226,46 +429,104 @@ fn mime_for_codec(codec: CodecType) -> &'static str {
     }
 }
 
-// Attempts to create a MediaCodec, and then configure and start it.
+// Attempts to create a MediaCodec, attach async callbacks when supported, and configure/start it.
 fn decoder_setup(
     codec_type: CodecType,
     is_software: bool,
     format: &MediaFormat,
     image_reader: &ImageReader,
-) -> Result<MediaCodec> {
-    let decoder = if is_software {
+    try_async: bool,
+    async_input: &Arc<AsyncInputQueue>,
+    async_output: &Arc<AsyncOutputQueue>,
+) -> Result<(SharedMediaCodec, bool)> {
+    let mut decoder = if is_software {
         let sw_codec_name = match codec_type {
             CodecType::H264 => "OMX.google.h264.decoder",
             CodecType::Hevc => "OMX.google.hevc.decoder",
             CodecType::AV1 => bail!("AV1 is not supported for software decoding"),
             CodecType::Pyrowave => bail!("Pyrowave does not use MediaCodec"),
         };
-        MediaCodec::from_codec_name(&sw_codec_name)
-            .ok_or(anyhow!("no such codec: {}", &sw_codec_name))?
+        MediaCodec::from_codec_name(sw_codec_name)
+            .ok_or(anyhow!("no such codec: {}", sw_codec_name))?
     } else {
         let mime = mime_for_codec(codec_type);
-        MediaCodec::from_decoder_type(&mime)
-            .ok_or(anyhow!("unable to find decoder for mime type: {}", &mime))?
+        MediaCodec::from_decoder_type(mime)
+            .ok_or(anyhow!("unable to find decoder for mime type: {}", mime))?
     };
+
+    let mut use_async = false;
+    if try_async {
+        async_input.reset();
+        async_output.reset();
+        let cb_prio_once = Arc::new(Once::new());
+        let callbacks = AsyncNotifyCallback {
+            on_input_available: Some(Box::new({
+                let async_input = Arc::clone(async_input);
+                let cb_prio_once = Arc::clone(&cb_prio_once);
+                move |index| {
+                    cb_prio_once.call_once(crate::raise_render_thread_priority);
+                    async_input.push(index);
+                }
+            })),
+            on_output_available: Some(Box::new({
+                let async_output = Arc::clone(async_output);
+                let cb_prio_once = Arc::clone(&cb_prio_once);
+                move |index, info| {
+                    cb_prio_once.call_once(crate::raise_render_thread_priority);
+                    // The buffer timestamp is actually nanoseconds; hand off to `decoder_lifecycle`
+                    // so we never call `AMediaCodec_releaseOutputBufferAtTime` on the NDK looper.
+                    async_output.push(index, info.presentation_time_us());
+                }
+            })),
+            on_format_changed: Some(Box::new(move |format| {
+                info!("Decoder output format changed: {format}");
+            })),
+            on_error: Some(Box::new({
+                let async_input = Arc::clone(async_input);
+                let async_output = Arc::clone(async_output);
+                move |err, action_code, detail| {
+                    let detail = detail.to_string_lossy();
+                    let transient = action_code.is_transient();
+                    let recoverable = action_code.is_recoverable();
+                    error!(
+                        "Async MediaCodec error: {err} (transient={transient}, recoverable={recoverable}, detail={detail})"
+                    );
+                    if !transient && !recoverable {
+                        async_input.close();
+                        async_output.report_fatal_error(format!("{err}: {detail}"));
+                    }
+                }
+            })),
+        };
+
+        match decoder.set_async_notify_callback(Some(callbacks)) {
+            Ok(()) => use_async = true,
+            Err(e) => {
+                warn!("MediaCodec rejected async notify callback ({e}); falling back to sync mode");
+            }
+        }
+    }
+
     decoder
         .configure(
-            &format,
+            format,
             Some(&image_reader.window()?),
             MediaCodecDirection::Decoder,
         )
-        .with_context(|| format!("failed to configure decoder"))?;
+        .with_context(|| "failed to configure decoder")?;
 
-    decoder
-        .start()
-        .with_context(|| format!("failed to start decoder"))?;
+    let decoder = Arc::new(FakeThreadSafe(decoder));
 
-    Ok(decoder)
+    decoder.start().with_context(|| "failed to start decoder")?;
+
+    Ok((decoder, use_async))
 }
 
 fn build_media_format(
     config: &VideoDecoderConfig,
     csd_0: &[u8],
     inject_low_latency: bool,
+    inject_qti_picture_order: bool,
 ) -> MediaFormat {
     let mime = mime_for_codec(config.codec);
     let mut format = MediaFormat::new();
@@ -277,6 +538,9 @@ fn build_media_format(
     format.set_buffer("csd-0", csd_0);
     if inject_low_latency {
         format.set_i32("low-latency", 1);
+    }
+    if inject_qti_picture_order {
+        format.set_i32("vendor.qti-ext-dec-picture-order.enable", 1);
     }
 
     for (key, prop) in &config.options {
@@ -315,6 +579,9 @@ fn decoder_lifecycle(
     frame_result_callback: Weak<impl Fn(Result<Duration>) + Send + Sync + 'static>,
     running: Arc<RelaxedAtomic>,
     decoder_sink: Arc<Mutex<Option<SharedMediaCodec>>>,
+    async_input: Arc<AsyncInputQueue>,
+    async_mode: Arc<AtomicBool>,
+    async_output: Arc<AsyncOutputQueue>,
     decoder_ready: mpsc::SyncSender<()>,
     image_queue: Arc<Mutex<DecoderImages>>,
     reader_keepalive: ReaderKeepAlive,
@@ -322,7 +589,7 @@ fn decoder_lifecycle(
     image_reader: &mut ImageReader,
 ) -> Result<()> {
     let warn_on_overflow = config.max_buffering_frames > 0.0;
-    let listener_prio_once = std::sync::Once::new();
+    let listener_prio_once = Once::new();
     image_reader.set_image_listener(Box::new({
         let image_queue = Arc::downgrade(&image_queue);
         move |image_reader| {
@@ -401,54 +668,148 @@ fn decoder_lifecycle(
     // Documentation says that this call is necessary to properly dispose acquired buffers.
     image_reader.set_buffer_removed_listener(Box::new(|_, _| ()))?;
 
+    let api_level = balvr_system_info::get_api_level();
+    let try_async = api_level >= 28;
     let user_set_low_latency = config.options.iter().any(|(key, _)| key == "low-latency");
-    let try_low_latency = !config.force_software_decoder
-        && !user_set_low_latency
-        && balvr_system_info::get_api_level() >= 30;
+    let user_set_qti_order = config
+        .options
+        .iter()
+        .any(|(key, _)| key == "vendor.qti-ext-dec-picture-order.enable");
+    let want_low_latency =
+        !config.force_software_decoder && !user_set_low_latency && api_level >= 30;
+    let want_qti_order = !config.force_software_decoder && !user_set_qti_order;
 
-    let decoder = if config.force_software_decoder {
-        let format = build_media_format(&config, &csd_0, false);
+    let mut used_low_latency = false;
+    let mut used_qti_order = false;
+    let (decoder, use_async) = if config.force_software_decoder {
+        let format = build_media_format(&config, &csd_0, false, false);
         info!("Using AMediaCodec format:{format} ");
-        decoder_setup(config.codec, true, &format, image_reader)?
+        decoder_setup(
+            config.codec,
+            true,
+            &format,
+            image_reader,
+            try_async,
+            &async_input,
+            &async_output,
+        )?
     } else {
-        // On Android 11+ (API 30+, e.g. Pico 4 / XR2, Quest 3), request standard KEY_LOW_LATENCY
-        // first and fall back to the plain format before software decoding if a vendor rejects it.
-        let hw_result = if try_low_latency {
-            let low_latency_format = build_media_format(&config, &csd_0, true);
-            info!("Using AMediaCodec format:{low_latency_format} ");
-            match decoder_setup(config.codec, false, &low_latency_format, image_reader) {
-                Ok(d) => Ok(d),
+        // Probe low-latency keys on hardware decoders (KEY_LOW_LATENCY on API 30+ and Qualcomm's
+        // decode-order picture output key on API 29+ XR2/Snapdragon), falling back cleanly before
+        // resorting to software decoding.
+        let mut candidates = Vec::with_capacity(4);
+        if want_low_latency && want_qti_order {
+            candidates.push((true, true));
+            candidates.push((true, false));
+            candidates.push((false, true));
+        } else if want_low_latency {
+            candidates.push((true, false));
+        } else if want_qti_order {
+            candidates.push((false, true));
+        }
+        candidates.push((false, false));
+
+        let mut hw_result = Err(anyhow!("no hardware decoder candidates"));
+        for &(low_latency, qti_order) in &candidates {
+            let format = build_media_format(&config, &csd_0, low_latency, qti_order);
+            info!("Using AMediaCodec format:{format} ");
+            match decoder_setup(
+                config.codec,
+                false,
+                &format,
+                image_reader,
+                try_async,
+                &async_input,
+                &async_output,
+            ) {
+                Ok(setup) => {
+                    used_low_latency = low_latency;
+                    used_qti_order = qti_order;
+                    hw_result = Ok(setup);
+                    break;
+                }
                 Err(e) => {
-                    warn!("Hardware decoder rejected low-latency=1 ({e:#}); retrying without it");
-                    let plain_format = build_media_format(&config, &csd_0, false);
-                    info!("Using AMediaCodec format:{plain_format} ");
-                    decoder_setup(config.codec, false, &plain_format, image_reader)
+                    if low_latency || qti_order {
+                        warn!(
+                            "Hardware decoder rejected low_latency={low_latency}, qti_picture_order={qti_order} ({e:#}); trying next fallback"
+                        );
+                    }
+                    hw_result = Err(e);
                 }
             }
-        } else {
-            let plain_format = build_media_format(&config, &csd_0, false);
-            info!("Using AMediaCodec format:{plain_format} ");
-            decoder_setup(config.codec, false, &plain_format, image_reader)
-        };
+        }
 
         // Hardware decoders sometimes fail at the CSD-0.
         // May as well fall back if this occurs.
         match hw_result {
-            Ok(d) => d,
+            Ok(setup) => setup,
             Err(e) => {
                 // would be "warn!" but this is a severe caveat and a pretty major error.
                 error!("Attempting software fallback due to error in default decoder: {e:#}");
-                let sw_format = build_media_format(&config, &csd_0, false);
-                decoder_setup(config.codec, true, &sw_format, image_reader)?
+                let sw_format = build_media_format(&config, &csd_0, false, false);
+                decoder_setup(
+                    config.codec,
+                    true,
+                    &sw_format,
+                    image_reader,
+                    try_async,
+                    &async_input,
+                    &async_output,
+                )?
             }
         }
     };
 
-    let decoder = Arc::new(FakeThreadSafe(decoder));
+    let codec_name = decoder.name().unwrap_or_else(|_| "unknown".to_owned());
+    info!(
+        "MediaCodec started: name={codec_name}, mode={}, low_latency={used_low_latency}, qti_picture_order={used_qti_order}",
+        if use_async { "async" } else { "sync" }
+    );
 
+    async_mode.store(use_async, Ordering::Release);
     *decoder_sink.lock() = Some(Arc::clone(&decoder));
     let _ = decoder_ready.send(());
     drop(decoder_ready);
+
+    if use_async {
+        crate::raise_render_thread_priority();
+        let mut fatal_error = None;
+        loop {
+            match async_output.wait_next(&running) {
+                AsyncOutputEvent::Output {
+                    index,
+                    presentation_time_ns,
+                } => {
+                    if let Err(e) =
+                        decoder.release_output_buffer_at_time_by_index(index, presentation_time_ns)
+                    {
+                        if running.value() {
+                            error!("Decoder async output release error: {e}");
+                        } else {
+                            debug!("Decoder async output release during shutdown: {e}");
+                        }
+                    }
+                }
+                AsyncOutputEvent::Stopped => break,
+                AsyncOutputEvent::FatalError(err) => {
+                    fatal_error = Some(err);
+                    break;
+                }
+            }
+        }
+
+        // Stop accepting new frames before stopping the codec so `push_frame_nal` finishes cleanly.
+        async_input.close();
+        decoder_sink.lock().take();
+        let stop_result = decoder.stop();
+        drop(decoder);
+
+        if let Some(err) = fatal_error {
+            bail!("Async MediaCodec fatal error: {err}");
+        }
+        stop_result?;
+        return Ok(());
+    }
 
     let mut error_counter = 0;
     while running.value() {
@@ -498,6 +859,9 @@ pub fn video_decoder_split(
 ) -> (VideoDecoderSink, VideoDecoderSource) {
     let running = Arc::new(RelaxedAtomic::new(true));
     let decoder_sink = Arc::new(Mutex::new(None::<SharedMediaCodec>));
+    let async_input = Arc::new(AsyncInputQueue::new());
+    let async_mode = Arc::new(AtomicBool::new(false));
+    let async_output = Arc::new(AsyncOutputQueue::new());
     let (decoder_ready, ready_receiver) = mpsc::sync_channel(1);
     // Keep the target buffering in the middle of the queue, reserving room for a held image,
     // its replacement, the currently presented zero-copy frame, and an in-flight GPU submit.
@@ -516,6 +880,9 @@ pub fn video_decoder_split(
         let config = config.clone();
         let running = Arc::clone(&running);
         let decoder_sink = Arc::clone(&decoder_sink);
+        let async_input = Arc::clone(&async_input);
+        let async_mode = Arc::clone(&async_mode);
+        let async_output = Arc::clone(&async_output);
         let image_queue = Arc::clone(&image_queue);
         let reader_keepalive = Arc::clone(&reader_keepalive);
         let frame_notify = Arc::clone(&frame_notify);
@@ -530,6 +897,7 @@ pub fn video_decoder_split(
             ) {
                 Ok(reader) => reader,
                 Err(e) => {
+                    async_input.close();
                     drop(decoder_ready);
                     frame_notify.notify_all();
                     frame_result_callback(Err(anyhow!("{e}")));
@@ -545,12 +913,16 @@ pub fn video_decoder_split(
                 Arc::downgrade(&frame_result_callback),
                 running,
                 decoder_sink,
+                Arc::clone(&async_input),
+                async_mode,
+                async_output,
                 decoder_ready,
                 Arc::clone(&image_queue),
                 Arc::clone(&reader_keepalive),
                 Arc::clone(&frame_notify),
                 &mut image_reader,
             ) {
+                async_input.close();
                 frame_result_callback(Err(e));
             }
 
@@ -571,9 +943,13 @@ pub fn video_decoder_split(
 
     let sink = VideoDecoderSink {
         inner: decoder_sink,
+        async_input: Arc::clone(&async_input),
+        async_mode,
     };
     let source = VideoDecoderSource {
         running,
+        async_input,
+        async_output,
         dequeue_thread: Some(dequeue_thread),
         image_queue,
         reader_keepalive,

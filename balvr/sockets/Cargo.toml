@@ -13,3 +13,6 @@ balvr_session.workspace = true
 bincode = { version = "2", features = ["serde"] }
 serde = "1"
 socket2 = "0.6"
+
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+libc = "0.2"

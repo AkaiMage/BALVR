@@ -98,16 +98,51 @@ struct ReconstructedPacket {
     buffer: Vec<u8>,
 }
 
+const INLINE_STREAMS: usize = 16;
+
 struct StreamRecvQueues {
     used_buffer_sender: mpsc::Sender<Vec<u8>>,
     used_buffer_receiver: mpsc::Receiver<Vec<u8>>,
     packet_queue: mpsc::Sender<ReconstructedPacket>,
 }
 
+struct StreamQueueTable {
+    inline: [Option<StreamRecvQueues>; INLINE_STREAMS],
+    overflow: HashMap<u16, StreamRecvQueues>,
+}
+
+impl StreamQueueTable {
+    fn new() -> Self {
+        Self {
+            inline: [const { None }; INLINE_STREAMS],
+            overflow: HashMap::new(),
+        }
+    }
+
+    fn insert(&mut self, stream_id: u16, queues: StreamRecvQueues) {
+        let index = usize::from(stream_id);
+        if let Some(slot) = self.inline.get_mut(index) {
+            *slot = Some(queues);
+        } else {
+            self.overflow.insert(stream_id, queues);
+        }
+    }
+
+    #[inline]
+    fn get(&self, stream_id: u16) -> Option<&StreamRecvQueues> {
+        let index = usize::from(stream_id);
+        if let Some(slot) = self.inline.get(index) {
+            slot.as_ref()
+        } else {
+            self.overflow.get(&stream_id)
+        }
+    }
+}
+
 trait MultiplexedSocketReader {
     fn payload_offset(&self) -> usize;
 
-    fn recv(&mut self, stream_queues: &HashMap<u16, StreamRecvQueues>) -> ConResult;
+    fn recv(&mut self, stream_queues: &StreamQueueTable) -> ConResult;
 }
 
 /// Memory buffer that contains a hidden prefix
@@ -373,7 +408,7 @@ impl StreamSocketBuilder {
         Ok(StreamSocket {
             send_socket: SharedWriter::new(send_socket),
             receive_socket,
-            queues: HashMap::new(),
+            queues: StreamQueueTable::new(),
         })
     }
 
@@ -402,7 +437,7 @@ impl StreamSocketBuilder {
         Ok(StreamSocket {
             send_socket: SharedWriter::new(send_socket),
             receive_socket,
-            queues: HashMap::new(),
+            queues: StreamQueueTable::new(),
         })
     }
 }
@@ -410,7 +445,7 @@ impl StreamSocketBuilder {
 pub struct StreamSocket {
     send_socket: Arc<SharedWriter>,
     receive_socket: Box<dyn MultiplexedSocketReader + Send>,
-    queues: HashMap<u16, StreamRecvQueues>,
+    queues: StreamQueueTable,
 }
 
 impl StreamSocket {
@@ -504,7 +539,7 @@ mod tests {
             StreamSocket {
                 send_socket: SharedWriter::new(writer),
                 receive_socket: reader,
-                queues: HashMap::new(),
+                queues: StreamQueueTable::new(),
             }
         };
         (socket(sending), socket(receiving))
@@ -533,7 +568,7 @@ mod tests {
             StreamSocket {
                 send_socket: SharedWriter::new(writer),
                 receive_socket: reader,
-                queues: HashMap::new(),
+                queues: StreamQueueTable::new(),
             }
         };
         let (sending, mut receiving) = (wrap(sending), wrap(receiving));
@@ -638,5 +673,90 @@ mod tests {
         priority.join().unwrap().unwrap();
 
         assert_eq!(order, vec![PRIORITY, BULK]);
+    }
+
+    #[test]
+    fn udp_reassembles_out_of_order_multi_word_shards_and_rejects_duplicates_and_short_shards() {
+        use std::net::UdpSocket;
+
+        const MAX_PACKET: usize = 64;
+        const MAX_SHARD: usize = MAX_PACKET - udp::SHARD_PREFIX_SIZE; // 50 bytes
+        const STREAM: u16 = 20; // exercises overflow table (>= INLINE_STREAMS)
+
+        let raw_sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let raw_receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        raw_sender
+            .connect(raw_receiver.local_addr().unwrap())
+            .unwrap();
+        raw_receiver
+            .connect(raw_sender.local_addr().unwrap())
+            .unwrap();
+        raw_receiver
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+
+        let (_writer, reader) = udp::split_multiplexed(raw_receiver, MAX_PACKET).unwrap();
+        let dummy = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (dummy_writer, _) = udp::split_multiplexed(dummy, MAX_PACKET).unwrap();
+        let mut receiving = StreamSocket {
+            send_socket: SharedWriter::new(dummy_writer),
+            receive_socket: reader,
+            queues: StreamQueueTable::new(),
+        };
+        let mut receiver = receiving.subscribe_to_stream::<u32>(STREAM, 2);
+
+        // 70 shards (> 64 bits so ShardBitset spans 2 u64 words), short final shard.
+        let header: u32 = 42;
+        let payload = pattern(69 * MAX_SHARD + 17, 3);
+        let mut full_payload = bincode::serde::encode_to_vec(header, config::standard()).unwrap();
+        full_payload.extend_from_slice(&payload);
+        let shards_count = full_payload.len().div_ceil(MAX_SHARD);
+        assert!(shards_count > 64);
+
+        let build_shard = |packet_index: u32, shard_index: usize, truncate_by: usize| {
+            let start = shard_index * MAX_SHARD;
+            let end = usize::min(start + MAX_SHARD, full_payload.len()) - truncate_by;
+            let mut datagram = Vec::with_capacity(udp::SHARD_PREFIX_SIZE + (end - start));
+            datagram.extend_from_slice(&STREAM.to_le_bytes());
+            datagram.extend_from_slice(&packet_index.to_le_bytes());
+            datagram.extend_from_slice(&(shards_count as u32).to_le_bytes());
+            datagram.extend_from_slice(&(shard_index as u32).to_le_bytes());
+            datagram.extend_from_slice(&full_payload[start..end]);
+            datagram
+        };
+
+        // Send a corrupted short non-final shard first; it must be rejected.
+        raw_sender.send(&build_shard(0, 5, 10)).unwrap();
+        // Send all valid shards in reverse order, plus a duplicate of shard 10.
+        for shard_index in (0..shards_count).rev() {
+            raw_sender.send(&build_shard(0, shard_index, 0)).unwrap();
+            if shard_index == 10 {
+                raw_sender.send(&build_shard(0, shard_index, 0)).unwrap();
+            }
+        }
+
+        let mut received = None;
+        pump(&mut receiving, || {
+            if let Ok(data) = receiver.recv(Duration::ZERO) {
+                let (h, p) = data.get().unwrap();
+                received = Some((h, p.to_vec()));
+            }
+            received.is_some()
+        });
+        assert_eq!(received, Some((header, payload.clone())));
+
+        // Send a second packet to confirm recycled buffer & bitset work cleanly.
+        for shard_index in 0..shards_count {
+            raw_sender.send(&build_shard(1, shard_index, 0)).unwrap();
+        }
+        let mut received2 = None;
+        pump(&mut receiving, || {
+            if let Ok(data) = receiver.recv(Duration::ZERO) {
+                let (h, p) = data.get().unwrap();
+                received2 = Some((h, p.to_vec()));
+            }
+            received2.is_some()
+        });
+        assert_eq!(received2, Some((header, payload)));
     }
 }

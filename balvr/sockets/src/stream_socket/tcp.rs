@@ -1,5 +1,6 @@
 use super::{
-    MultiplexedSocketReader, MultiplexedSocketWriter, ReconstructedPacket, StreamRecvQueues,
+    INLINE_STREAMS, MultiplexedSocketReader, MultiplexedSocketWriter, ReconstructedPacket,
+    StreamQueueTable,
 };
 use crate::LOCAL_IP;
 use balvr_common::{ConResult, HandleTryAgain, ToCon, anyhow::Result, con_bail, info};
@@ -10,6 +11,7 @@ use std::{
     io::Write,
     mem::{self, MaybeUninit},
     net::{IpAddr, SocketAddr, TcpListener, TcpStream},
+    ptr,
     time::Duration,
 };
 
@@ -23,6 +25,10 @@ pub const SHARD_PREFIX_SIZE: usize = mem::size_of::<u16>() // stream ID
 
 /// Most payload bytes in one shard: how far a small packet can wait behind a big one.
 pub const MAX_SHARD_PAYLOAD: usize = 16 * 1024;
+
+/// Read-ahead buffer size for `MultiplexedTcpReader`: amortizes prefix + shard reads across
+/// roughly 16 shards per `recv()` syscall over wired USB TCP.
+const TCP_READ_BUFFER_SIZE: usize = 256 * 1024;
 
 /// Most bytes the OS holds for sending. Sends block past it, so later shards still wait in the
 /// app, where small packets can go ahead of them, instead of in an OS queue they would join last.
@@ -175,27 +181,94 @@ struct ShardRead {
     cursor: usize,
 }
 
+struct TcpStreamInProgress {
+    inline: [Option<InProgressPacket>; INLINE_STREAMS],
+    overflow: HashMap<u16, InProgressPacket>,
+}
+
+impl TcpStreamInProgress {
+    fn new() -> Self {
+        Self {
+            inline: [const { None }; INLINE_STREAMS],
+            overflow: HashMap::new(),
+        }
+    }
+
+    #[inline]
+    fn get(&self, stream_id: u16) -> Option<&InProgressPacket> {
+        let index = usize::from(stream_id);
+        if let Some(slot) = self.inline.get(index) {
+            slot.as_ref()
+        } else {
+            self.overflow.get(&stream_id)
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self, stream_id: u16) -> Option<&mut InProgressPacket> {
+        let index = usize::from(stream_id);
+        if let Some(slot) = self.inline.get_mut(index) {
+            slot.as_mut()
+        } else {
+            self.overflow.get_mut(&stream_id)
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, stream_id: u16, packet: InProgressPacket) {
+        let index = usize::from(stream_id);
+        if let Some(slot) = self.inline.get_mut(index) {
+            *slot = Some(packet);
+        } else {
+            self.overflow.insert(stream_id, packet);
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, stream_id: u16) -> Option<InProgressPacket> {
+        let index = usize::from(stream_id);
+        if let Some(slot) = self.inline.get_mut(index) {
+            slot.take()
+        } else {
+            self.overflow.remove(&stream_id)
+        }
+    }
+}
+
 pub struct MultiplexedTcpReader {
     inner: Socket,
+    read_buf: Vec<u8>,
+    read_pos: usize,
+    read_len: usize,
     prefix: [u8; SHARD_PREFIX_SIZE],
     prefix_cursor: usize,
     shard: Option<ShardRead>,
-    in_progress_packets: HashMap<u16, InProgressPacket>,
-    discard_buffer: Vec<MaybeUninit<u8>>,
+    in_progress_packets: TcpStreamInProgress,
 }
 
-fn recv_into(socket: &Socket, buffer: &mut [MaybeUninit<u8>]) -> ConResult<usize> {
-    let read = socket.recv(buffer).handle_try_again()?;
+fn fill_read_buf(
+    socket: &Socket,
+    read_buf: &mut [u8],
+    read_pos: &mut usize,
+    read_len: &mut usize,
+) -> ConResult<usize> {
+    debug_assert_eq!(*read_pos, *read_len);
+    *read_pos = 0;
+    *read_len = 0;
+    // Safety: `socket.recv` only writes initialized bytes into the slice.
+    let dst = unsafe { &mut *(read_buf as *mut [u8] as *mut [MaybeUninit<u8>]) };
+    let read = socket.recv(dst).handle_try_again()?;
     if read == 0 {
         con_bail!("TCP connection closed");
     }
+    *read_len = read;
     Ok(read)
 }
 
 impl MultiplexedTcpReader {
     /// Starts reading the shard described by the prefix: continues its packet, or begins a new one
     /// with a free buffer of its stream, which a waiting old packet of the stream gives back.
-    fn start_shard(&mut self, stream_queues: &HashMap<u16, StreamRecvQueues>) -> ConResult {
+    fn start_shard(&mut self, stream_queues: &StreamQueueTable) -> ConResult {
         let prefix = &self.prefix;
         let stream_id = u16::from_le_bytes(prefix[0..2].try_into().unwrap());
         let packet_index = u32::from_le_bytes(prefix[2..6].try_into().unwrap());
@@ -218,15 +291,15 @@ impl MultiplexedTcpReader {
 
         let continues = self
             .in_progress_packets
-            .get(&stream_id)
+            .get(stream_id)
             .is_some_and(|packet| {
                 packet.packet_index == packet_index
                     && packet.shards_count == shards_count
                     && packet.next_shard == shard_index
             });
         if !continues {
-            if let Some(old) = self.in_progress_packets.remove(&stream_id)
-                && let (Some(buffer), Some(queues)) = (old.buffer, stream_queues.get(&stream_id))
+            if let Some(old) = self.in_progress_packets.remove(stream_id)
+                && let (Some(buffer), Some(queues)) = (old.buffer, stream_queues.get(stream_id))
             {
                 queues.used_buffer_sender.send(buffer).ok();
             }
@@ -236,7 +309,7 @@ impl MultiplexedTcpReader {
             let buffer = (shard_index == 0)
                 .then(|| {
                     stream_queues
-                        .get(&stream_id)?
+                        .get(stream_id)?
                         .used_buffer_receiver
                         .try_recv()
                         .ok()
@@ -282,13 +355,23 @@ impl MultiplexedSocketReader for MultiplexedTcpReader {
     }
 
     // Resumable: a timeout keeps the shard read so far, and the next call carries on from it.
-    fn recv(&mut self, stream_queues: &HashMap<u16, StreamRecvQueues>) -> ConResult {
+    fn recv(&mut self, stream_queues: &StreamQueueTable) -> ConResult {
         if self.shard.is_none() {
             while self.prefix_cursor < SHARD_PREFIX_SIZE {
-                let prefix = &mut self.prefix[self.prefix_cursor..];
-                // Safety: recv only writes initialized bytes into the slice
-                let prefix = unsafe { &mut *(prefix as *mut [u8] as *mut [MaybeUninit<u8>]) };
-                self.prefix_cursor += recv_into(&self.inner, prefix)?;
+                if self.read_pos == self.read_len {
+                    fill_read_buf(
+                        &self.inner,
+                        &mut self.read_buf,
+                        &mut self.read_pos,
+                        &mut self.read_len,
+                    )?;
+                }
+                let available = self.read_len - self.read_pos;
+                let take = available.min(SHARD_PREFIX_SIZE - self.prefix_cursor);
+                self.prefix[self.prefix_cursor..self.prefix_cursor + take]
+                    .copy_from_slice(&self.read_buf[self.read_pos..self.read_pos + take]);
+                self.read_pos += take;
+                self.prefix_cursor += take;
             }
             self.prefix_cursor = 0;
             self.start_shard(stream_queues)?;
@@ -296,24 +379,36 @@ impl MultiplexedSocketReader for MultiplexedTcpReader {
 
         let Self {
             inner,
+            read_buf,
+            read_pos,
+            read_len,
             shard: shard_slot,
             in_progress_packets,
-            discard_buffer,
             ..
         } = self;
         let shard = shard_slot.as_mut().unwrap();
-        let packet = in_progress_packets.get_mut(&shard.stream_id).unwrap();
+        let packet = in_progress_packets.get_mut(shard.stream_id).unwrap();
 
         while shard.cursor < shard.size {
-            let remaining = shard.size - shard.cursor;
-            let destination = match &mut packet.buffer {
-                Some(buffer) => {
-                    let start = shard.offset + shard.cursor;
-                    &mut buffer.spare_capacity_mut()[start..start + remaining]
+            if *read_pos == *read_len {
+                fill_read_buf(inner, read_buf, read_pos, read_len)?;
+            }
+            let available = *read_len - *read_pos;
+            let take = available.min(shard.size - shard.cursor);
+            if let Some(buffer) = &mut packet.buffer {
+                let start = shard.offset + shard.cursor;
+                let dest = &mut buffer.spare_capacity_mut()[start..start + take];
+                // Safety: `MaybeUninit<u8>` has the same layout as `u8`.
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        read_buf.as_ptr().add(*read_pos),
+                        dest.as_mut_ptr().cast(),
+                        take,
+                    );
                 }
-                None => &mut discard_buffer[..remaining],
-            };
-            shard.cursor += recv_into(inner, destination)?;
+            }
+            *read_pos += take;
+            shard.cursor += take;
         }
 
         packet.buffer_size = usize::max(packet.buffer_size, shard.offset + shard.size);
@@ -322,8 +417,8 @@ impl MultiplexedSocketReader for MultiplexedTcpReader {
         *shard_slot = None;
 
         if packet.next_shard == packet.shards_count {
-            let packet = in_progress_packets.remove(&stream_id).unwrap();
-            if let (Some(mut buffer), Some(queues)) = (packet.buffer, stream_queues.get(&stream_id))
+            let packet = in_progress_packets.remove(stream_id).unwrap();
+            if let (Some(mut buffer), Some(queues)) = (packet.buffer, stream_queues.get(stream_id))
             {
                 // Safety: the prefix and every shard up to buffer_size were written above
                 unsafe { buffer.set_len(packet.buffer_size) };
@@ -353,11 +448,13 @@ pub fn split_multiplexed(
 
     let reader = MultiplexedTcpReader {
         inner: socket.into(),
+        read_buf: vec![0u8; TCP_READ_BUFFER_SIZE],
+        read_pos: 0,
+        read_len: 0,
         prefix: [0; SHARD_PREFIX_SIZE],
         prefix_cursor: 0,
         shard: None,
-        in_progress_packets: HashMap::new(),
-        discard_buffer: vec![MaybeUninit::uninit(); MAX_SHARD_PAYLOAD],
+        in_progress_packets: TcpStreamInProgress::new(),
     };
 
     Ok((Box::new(writer), Box::new(reader)))

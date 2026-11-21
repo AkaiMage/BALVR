@@ -503,7 +503,8 @@ impl ClientCoreContext {
         error!("Fatal decoder error, restarting connection: {error}");
 
         // The connection loop observes changes on this value
-        *self.connection_context.state.write() = ConnectionState::Disconnecting;
+        self.connection_context
+            .set_state(ConnectionState::Disconnecting);
     }
 
     /// Records compositor start in statistics without scanning the metadata queue.
