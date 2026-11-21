@@ -7,8 +7,6 @@
 // `uv_rect` is [u0, v0, u1, v1] from the top left of the stream picture, for the eye being drawn:
 // a 3D panel shows each eye its own view of the picture.
 
-const int CURVE_COLUMNS = 32;
-
 layout(set = 0, binding = 0) uniform PanelUniforms {
     mat4 view_proj;
     vec4 center_curve; // xyz = center, w = curve
@@ -18,7 +16,7 @@ layout(set = 0, binding = 0) uniform PanelUniforms {
     vec4 uv_clamp;
     vec4 tone;
     vec4 fovea;
-    vec4 extra;        // x = sharpening
+    vec4 extra;        // x = sharpening, y = 1.0 / columns, zw = texture_size
 } u;
 
 layout(location = 0) out vec2 uv;
@@ -29,8 +27,9 @@ void main() {
     if (corner == 3) corner = 2;
     else if (corner == 4) corner = 1;
     else if (corner == 5) corner = 3;
-    float x0 = float(quad) / float(CURVE_COLUMNS) * 2.0 - 1.0;
-    float x1 = float(quad + 1) / float(CURVE_COLUMNS) * 2.0 - 1.0;
+    float inv_cols = u.extra.y;
+    float x0 = float(quad) * inv_cols * 2.0 - 1.0;
+    float x1 = float(quad + 1) * inv_cols * 2.0 - 1.0;
     float along = float(corner & 1);
     float up_side = float(corner >> 1);
     vec2 xy = vec2(mix(x0, x1, along), mix(-1.0, 1.0, up_side));

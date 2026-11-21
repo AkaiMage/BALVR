@@ -3,17 +3,19 @@
 //! panel menus and controller rays.
 
 use super::{
-    GraphicsContext,
+    DecodedFrame, GraphicsContext,
     ahb::AhbLayoutKey,
     staging::{
-        BlitPushConstants, FLAG_ENCODING_GAMMA, FLAG_FIX_LIMITED_RANGE, FLAG_SRGB_TO_LINEAR,
-        FLAG_YCBCR_IDENTITY, STAGING_FRAG_SPV, picture_scale,
+        BlitPushConstants, FLAG_ENCODING_GAMMA, FLAG_FIX_LIMITED_RANGE, FLAG_POLY_TRANSFER,
+        FLAG_SRGB_TO_LINEAR, FLAG_YCBCR_IDENTITY, STAGING_FRAG_SPV, picture_scale,
     },
-    stream::{FOVEATION_EYE_UNIFORM_VEC4_COUNT, foveated_encoding_data},
+    stream::{
+        fill_radial_fdm, fit_srgb_gamma_polynomial, foveated_encoding_data, precompute_ffe_eyes,
+    },
     vk_util::{
-        DynamicUboRing, FRAME_RING, as_bytes, cmd_generate_mipmaps, cmd_image_barrier,
-        create_image_2d, create_image_view_2d, create_shader_module, create_transient_image_2d,
-        main_entry_name,
+        DynamicUboRing, FRAME_RING, StagedOptimalFdmImage, as_bytes, cmd_generate_mipmaps,
+        cmd_image_barrier, consume_sync_fd_into_semaphore, create_fdm_image_view_2d,
+        create_image_2d, create_image_view_2d, create_shader_module, main_entry_name,
     },
 };
 use ash::vk::{self, Handle as _};
@@ -160,6 +162,26 @@ impl GpuPassTimer {
         if self.pool == vk::QueryPool::null() {
             return;
         }
+        let context = Rc::clone(&self.context);
+        context.cmd_ring.borrow_mut().record_and_submit(|cmd, _| {
+            self.cmd_begin(cmd, index);
+        });
+    }
+
+    pub fn end(&mut self, index: usize) {
+        if self.pool == vk::QueryPool::null() {
+            return;
+        }
+        let context = Rc::clone(&self.context);
+        context.cmd_ring.borrow_mut().record_and_submit(|cmd, _| {
+            self.cmd_end(cmd, index);
+        });
+    }
+
+    pub(crate) fn cmd_begin(&mut self, cmd: vk::CommandBuffer, index: usize) {
+        if self.pool == vk::QueryPool::null() {
+            return;
+        }
         let Some(pass) = self.passes.get_mut(index) else {
             return;
         };
@@ -192,20 +214,21 @@ impl GpuPassTimer {
             pass.in_flight[slot] = false;
         }
 
-        let pool = self.pool;
-        let device = self.context.ash_device();
-        self.context
-            .cmd_ring
-            .borrow_mut()
-            .record_and_submit(|cmd, _| unsafe {
-                device.cmd_reset_query_pool(cmd, pool, start_q, 2);
-                device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, pool, start_q);
-            });
+        let device = &core.device;
+        unsafe {
+            device.cmd_reset_query_pool(cmd, self.pool, start_q, 2);
+            device.cmd_write_timestamp(
+                cmd,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                self.pool,
+                start_q,
+            );
+        }
         pass.active_slot = Some(slot);
         pass.next = (slot + 1) % TIMER_DEPTH;
     }
 
-    pub fn end(&mut self, index: usize) {
+    pub(crate) fn cmd_end(&mut self, cmd: vk::CommandBuffer, index: usize) {
         if self.pool == vk::QueryPool::null() {
             return;
         }
@@ -216,19 +239,15 @@ impl GpuPassTimer {
             return;
         };
         let end_q = pass.base_query + (slot * 2 + 1) as u32;
-        let pool = self.pool;
         let device = self.context.ash_device();
-        self.context
-            .cmd_ring
-            .borrow_mut()
-            .record_and_submit(|cmd, _| unsafe {
-                device.cmd_write_timestamp(
-                    cmd,
-                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                    pool,
-                    end_q,
-                );
-            });
+        unsafe {
+            device.cmd_write_timestamp(
+                cmd,
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                self.pool,
+                end_q,
+            );
+        }
         pass.in_flight[slot] = true;
     }
 
@@ -403,6 +422,10 @@ impl DesktopPictureTarget {
         self.sample_view.as_raw()
     }
 
+    pub fn size(&self) -> UVec2 {
+        self.size
+    }
+
     pub fn mipmapped(&self) -> bool {
         self.mip_levels > 1
     }
@@ -443,52 +466,57 @@ impl DesktopPictureTarget {
     /// Transitions mip 0 from `COLOR_ATTACHMENT_OPTIMAL` (left by `wgpu`) to
     /// `SHADER_READ_ONLY_OPTIMAL` so `PanelGeometry` can sample it in the same frame.
     pub fn finish_wgpu_write(&self) {
+        let context = Rc::clone(&self.context);
+        context.cmd_ring.borrow_mut().record_and_submit(|cmd, _| {
+            self.record_finish_wgpu_write(cmd);
+        });
+    }
+
+    pub(crate) fn record_finish_wgpu_write(&self, cmd: vk::CommandBuffer) {
         self.wgpu_initialized.set(true);
-        let device = self.context.ash_device();
-        let image = self.image;
-        self.context
-            .cmd_ring
-            .borrow_mut()
-            .record_and_submit(|cmd, _| unsafe {
-                cmd_image_barrier(
-                    device,
-                    cmd,
-                    image,
-                    vk::ImageAspectFlags::COLOR,
-                    0,
-                    1,
-                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                    vk::AccessFlags::SHADER_READ,
-                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                    vk::PipelineStageFlags::FRAGMENT_SHADER,
-                );
-            });
+        unsafe {
+            cmd_image_barrier(
+                self.context.ash_device(),
+                cmd,
+                self.image,
+                vk::ImageAspectFlags::COLOR,
+                0,
+                1,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                vk::AccessFlags::SHADER_READ,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+            );
+        }
     }
 
     /// Rebuilds the mip chain via `vkCmdBlitImage` when level 0 has been written since the last build.
     pub fn ensure_mipmaps(&self) {
+        if self.mip_levels <= 1 || !self.mips_dirty.get() {
+            return;
+        }
+        let context = Rc::clone(&self.context);
+        context.cmd_ring.borrow_mut().record_and_submit(|cmd, _| {
+            self.record_ensure_mipmaps(cmd);
+        });
+    }
+
+    pub(crate) fn record_ensure_mipmaps(&self, cmd: vk::CommandBuffer) {
         if self.mip_levels <= 1 || !self.mips_dirty.replace(false) {
             return;
         }
-        let device = self.context.ash_device();
-        let image = self.image;
-        let size = self.size;
-        let levels = self.mip_levels;
-        self.context
-            .cmd_ring
-            .borrow_mut()
-            .record_and_submit(|cmd, _| unsafe {
-                cmd_generate_mipmaps(
-                    device,
-                    cmd,
-                    image,
-                    size,
-                    levels,
-                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                );
-            });
+        unsafe {
+            cmd_generate_mipmaps(
+                self.context.ash_device(),
+                cmd,
+                self.image,
+                self.size,
+                self.mip_levels,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            );
+        }
     }
 }
 
@@ -510,11 +538,14 @@ impl Drop for DesktopPictureTarget {
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct FoveatedBlitUbo {
-    foveation: [[f32; 4]; 6],
-    foveated_picture_scale: [f32; 2],
-    views: [f32; 2],
-    view_inset: [f32; 2],
-    _pad: [f32; 2],
+    ffe_bounds: [f32; 4],
+    ffe_center: [f32; 4],
+    ffe_left_arg: [f32; 4],
+    ffe_left_out: [f32; 4],
+    ffe_right_arg: [f32; 4],
+    ffe_right_out: [f32; 4],
+    clamp_bounds: [f32; 4],
+    grid_scale: [f32; 4],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -541,6 +572,7 @@ pub struct DesktopPictureBlitter {
     fix_limited_range: bool,
     srgb_correction: bool,
     encoding_gamma: f32,
+    transfer_poly: Option<([f32; 4], [f32; 4])>,
     logged_padded_buffer: Cell<Option<UVec2>>,
 }
 
@@ -569,9 +601,14 @@ impl DesktopPictureBlitter {
         let foveated_frag_module = create_shader_module(device, STAGING_FOVEATED_FRAG_SPV);
         let foveation_ubo = DynamicUboRing::new(
             context.vk_core(),
-            8,
+            16,
             std::mem::size_of::<FoveatedBlitUbo>() as u64,
         );
+        let transfer_poly = if srgb_correction {
+            fit_srgb_gamma_polynomial(encoding_gamma)
+        } else {
+            None
+        };
 
         Self {
             context,
@@ -583,6 +620,7 @@ impl DesktopPictureBlitter {
             fix_limited_range,
             srgb_correction,
             encoding_gamma,
+            transfer_poly,
             logged_padded_buffer: Cell::new(None),
         }
     }
@@ -698,6 +736,34 @@ impl DesktopPictureBlitter {
         target: &DesktopPictureTarget,
         foveation: Option<FoveatedFrame<'_>>,
     ) {
+        let context = Rc::clone(&self.context);
+        context
+            .cmd_ring
+            .borrow_mut()
+            .record_and_submit(|cmd, slot| unsafe {
+                self.record_blit(
+                    cmd,
+                    slot,
+                    true,
+                    buffer,
+                    target,
+                    foveation,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                );
+            });
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) unsafe fn record_blit(
+        &self,
+        cmd: vk::CommandBuffer,
+        slot: usize,
+        reset_ubo: bool,
+        buffer: *mut c_void,
+        target: &DesktopPictureTarget,
+        foveation: Option<FoveatedFrame<'_>>,
+        ahb_src_stage: vk::PipelineStageFlags,
+    ) {
         if buffer.is_null() {
             return;
         }
@@ -736,12 +802,20 @@ impl DesktopPictureBlitter {
         } else if self.fix_limited_range && !is_ext {
             flags |= FLAG_FIX_LIMITED_RANGE;
         }
-        if self.srgb_correction {
-            flags |= FLAG_SRGB_TO_LINEAR;
-        }
-        if self.encoding_gamma != 0.0 {
-            flags |= FLAG_ENCODING_GAMMA;
-        }
+        let use_poly =
+            self.transfer_poly.is_some() && target.format != vk::Format::R16G16B16A16_SFLOAT;
+        let (transfer_poly_0, transfer_poly_1) = if use_poly {
+            flags |= FLAG_POLY_TRANSFER;
+            self.transfer_poly.unwrap()
+        } else {
+            if self.srgb_correction {
+                flags |= FLAG_SRGB_TO_LINEAR;
+            }
+            if self.encoding_gamma != 0.0 {
+                flags |= FLAG_ENCODING_GAMMA;
+            }
+            ([0.0; 4], [0.0; 4])
+        };
 
         let fov_ubo_data = foveation.map(
             |FoveatedFrame {
@@ -750,25 +824,37 @@ impl DesktopPictureBlitter {
                  center,
              }| {
                 let uniforms = foveated_encoding_data(params, [center, center]);
-                let mut fov_arr = [[0.0f32; 4]; 6];
-                for (dst, src) in fov_arr
-                    .iter_mut()
-                    .zip(uniforms[..1 + FOVEATION_EYE_UNIFORM_VEC4_COUNT].iter())
-                {
-                    *dst = src.to_array();
-                }
-                let views_clamped = views.max(UVec2::ONE);
+                let ffe = precompute_ffe_eyes(&uniforms)[0];
+                let view_ratio = uniforms[0].truncate();
+                let views_clamped = views.max(UVec2::ONE).as_vec2();
                 let view_res = UVec2::from_array(params.encoded_view_resolution)
                     .max(UVec2::ONE)
                     .as_vec2();
-                let inset =
-                    Vec2::select(views_clamped.cmpgt(UVec2::ONE), 0.5 / view_res, Vec2::ZERO);
+                let inset = Vec2::select(
+                    views.max(UVec2::ONE).cmpgt(UVec2::ONE),
+                    0.5 / view_res,
+                    Vec2::ZERO,
+                );
+                let grid_inv_scale = scale / views_clamped;
                 FoveatedBlitUbo {
-                    foveation: fov_arr,
-                    foveated_picture_scale: [scale.x, scale.y],
-                    views: [views_clamped.x as f32, views_clamped.y as f32],
-                    view_inset: [inset.x, inset.y],
-                    _pad: [0.0; 2],
+                    ffe_bounds: ffe.bounds,
+                    ffe_center: ffe.center,
+                    ffe_left_arg: ffe.left_arg,
+                    ffe_left_out: ffe.left_out,
+                    ffe_right_arg: ffe.right_arg,
+                    ffe_right_out: ffe.right_out,
+                    clamp_bounds: [
+                        inset.x,
+                        inset.y,
+                        view_ratio.x - inset.x,
+                        view_ratio.y - inset.y,
+                    ],
+                    grid_scale: [
+                        views_clamped.x,
+                        views_clamped.y,
+                        grid_inv_scale.x,
+                        grid_inv_scale.y,
+                    ],
                 }
             },
         );
@@ -800,77 +886,79 @@ impl DesktopPictureBlitter {
             edge_fade: 0.0,
             encoding_gamma: self.encoding_gamma,
             flags,
+            _pad: 0,
+            transfer_poly_0,
+            transfer_poly_1,
         };
 
-        self.context
-            .cmd_ring
-            .borrow_mut()
-            .record_and_submit(|cmd, slot| unsafe {
-                let target_layout = if is_ext {
-                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+        unsafe {
+            let target_layout = if is_ext {
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+            } else {
+                vk::ImageLayout::GENERAL
+            };
+            cmd_image_barrier(
+                device,
+                cmd,
+                ahb_img,
+                vk::ImageAspectFlags::COLOR,
+                0,
+                1,
+                if first_use {
+                    vk::ImageLayout::UNDEFINED
                 } else {
-                    vk::ImageLayout::GENERAL
-                };
-                cmd_image_barrier(
-                    device,
-                    cmd,
-                    ahb_img,
-                    vk::ImageAspectFlags::COLOR,
-                    0,
-                    1,
-                    if first_use {
-                        vk::ImageLayout::UNDEFINED
-                    } else {
-                        target_layout
-                    },
-                    target_layout,
-                    vk::AccessFlags::empty(),
-                    vk::AccessFlags::SHADER_READ,
-                    vk::PipelineStageFlags::TOP_OF_PIPE,
-                    vk::PipelineStageFlags::FRAGMENT_SHADER,
-                );
+                    target_layout
+                },
+                target_layout,
+                vk::AccessFlags::empty(),
+                vk::AccessFlags::SHADER_READ,
+                ahb_src_stage,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+            );
 
-                device.cmd_begin_render_pass(
-                    cmd,
-                    &vk::RenderPassBeginInfo::default()
-                        .render_pass(target.render_pass)
-                        .framebuffer(target.framebuffer)
-                        .render_area(scissor[0]),
-                    vk::SubpassContents::INLINE,
-                );
-                device.cmd_set_viewport(cmd, 0, &vp);
-                device.cmd_set_scissor(cmd, 0, &scissor);
-                device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
+            device.cmd_begin_render_pass(
+                cmd,
+                &vk::RenderPassBeginInfo::default()
+                    .render_pass(target.render_pass)
+                    .framebuffer(target.framebuffer)
+                    .render_area(scissor[0]),
+                vk::SubpassContents::INLINE,
+            );
+            device.cmd_set_viewport(cmd, 0, &vp);
+            device.cmd_set_scissor(cmd, 0, &scissor);
+            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
+            device.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::GRAPHICS,
+                pipe_layout,
+                0,
+                &[ahb_set],
+                &[],
+            );
+            if let Some(ubo) = &fov_ubo_data {
+                if reset_ubo {
+                    self.foveation_ubo.reset_slot(slot);
+                }
+                let dyn_off = self.foveation_ubo.write(slot, ubo);
                 device.cmd_bind_descriptor_sets(
                     cmd,
                     vk::PipelineBindPoint::GRAPHICS,
                     pipe_layout,
-                    0,
-                    &[ahb_set],
-                    &[],
+                    1,
+                    &[self.foveation_ubo.descriptor_set],
+                    &[dyn_off],
                 );
-                if let Some(ubo) = &fov_ubo_data {
-                    self.foveation_ubo.reset_slot(slot);
-                    let dyn_off = self.foveation_ubo.write(slot, ubo);
-                    device.cmd_bind_descriptor_sets(
-                        cmd,
-                        vk::PipelineBindPoint::GRAPHICS,
-                        pipe_layout,
-                        1,
-                        &[self.foveation_ubo.descriptor_set],
-                        &[dyn_off],
-                    );
-                }
-                device.cmd_push_constants(
-                    cmd,
-                    pipe_layout,
-                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
-                    0,
-                    as_bytes(&pc),
-                );
-                device.cmd_draw(cmd, 4, 1, 0, 0);
-                device.cmd_end_render_pass(cmd);
-            });
+            }
+            device.cmd_push_constants(
+                cmd,
+                pipe_layout,
+                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                0,
+                as_bytes(&pc),
+            );
+            device.cmd_draw(cmd, 4, 1, 0, 0);
+            device.cmd_end_render_pass(cmd);
+        }
 
         if target.mip_levels > 1 {
             target.mips_dirty.set(true);
@@ -1161,6 +1249,8 @@ pub struct PanelSwapchainImage {
 pub struct PanelSurface {
     /// Per eye (0 left, 1 right): `VkImageView` (`sample_view()`) that eye samples.
     pub texture: [u64; 2],
+    /// Per eye (0 left, 1 right): pixel dimensions of `texture[eye]`.
+    pub texture_size: [UVec2; 2],
     /// Per eye, [u0, v0, u1, v1] of `texture[eye]` from its top left. Where the two differ,
     /// each eye's sampling stays inside its own rect, so a view never shows its neighbour's edge.
     pub uv: [[f32; 4]; 2],
@@ -1376,7 +1466,7 @@ impl CrtBaker {
         let vert_module = create_shader_module(device, CRT_BAKE_VERT_SPV);
         let frag_module = create_shader_module(device, CRT_BAKE_FRAG_SPV);
         let ubo_ring =
-            DynamicUboRing::new(context.vk_core(), 16, std::mem::size_of::<CrtUbo>() as u64);
+            DynamicUboRing::new(context.vk_core(), 32, std::mem::size_of::<CrtUbo>() as u64);
 
         let bindings = [vk::DescriptorSetLayoutBinding::default()
             .binding(0)
@@ -1435,13 +1525,13 @@ impl CrtBaker {
         let desc_pools = std::array::from_fn(|_| {
             let pool_sizes = [vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                descriptor_count: 16,
+                descriptor_count: 32,
             }];
             unsafe {
                 device
                     .create_descriptor_pool(
                         &vk::DescriptorPoolCreateInfo::default()
-                            .max_sets(16)
+                            .max_sets(32)
                             .pool_sizes(&pool_sizes),
                         None,
                     )
@@ -1532,7 +1622,28 @@ impl CrtBaker {
         color: &PanelColor,
         crt: &CrtEffect,
     ) {
-        picture.ensure_mipmaps();
+        let context = Rc::clone(&self.context);
+        context
+            .cmd_ring
+            .borrow_mut()
+            .record_and_submit(|cmd, slot| {
+                self.record_bake(cmd, slot, true, target, picture, uv, color, crt);
+            });
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn record_bake(
+        &self,
+        cmd: vk::CommandBuffer,
+        slot: usize,
+        reset_slot: bool,
+        target: &CrtTarget,
+        picture: &DesktopPictureTarget,
+        uv: [f32; 4],
+        color: &PanelColor,
+        crt: &CrtEffect,
+    ) {
+        picture.record_ensure_mipmaps(cmd);
         let pipeline = self.get_or_create_pipeline(target);
         let device = self.context.ash_device();
         let aspect = target.size.x as f32 / target.size.y.max(1) as f32;
@@ -1568,77 +1679,76 @@ impl CrtBaker {
             },
         }];
 
-        self.context
-            .cmd_ring
-            .borrow_mut()
-            .record_and_submit(|cmd, slot| unsafe {
-                let pool = self.desc_pools[slot];
+        unsafe {
+            let pool = self.desc_pools[slot];
+            if reset_slot {
                 device
                     .reset_descriptor_pool(pool, vk::DescriptorPoolResetFlags::empty())
                     .expect("vkResetDescriptorPool (CrtBaker) failed");
-                let layouts = [self.tex_set_layout];
-                let tex_set = device
-                    .allocate_descriptor_sets(
-                        &vk::DescriptorSetAllocateInfo::default()
-                            .descriptor_pool(pool)
-                            .set_layouts(&layouts),
-                    )
-                    .expect("vkAllocateDescriptorSets (CrtBaker) failed")[0];
-                let img_info = [vk::DescriptorImageInfo::default()
-                    .sampler(sampler)
-                    .image_view(picture.sample_view)
-                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-                let write = [vk::WriteDescriptorSet::default()
-                    .dst_set(tex_set)
-                    .dst_binding(0)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .image_info(&img_info)];
-                device.update_descriptor_sets(&write, &[]);
-
                 self.ubo_ring.reset_slot(slot);
-                let ubo_off = self.ubo_ring.write(slot, &ubo);
+            }
+            let layouts = [self.tex_set_layout];
+            let tex_set = device
+                .allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(pool)
+                        .set_layouts(&layouts),
+                )
+                .expect("vkAllocateDescriptorSets (CrtBaker) failed")[0];
+            let img_info = [vk::DescriptorImageInfo::default()
+                .sampler(sampler)
+                .image_view(picture.sample_view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            let write = [vk::WriteDescriptorSet::default()
+                .dst_set(tex_set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&img_info)];
+            device.update_descriptor_sets(&write, &[]);
 
-                device.cmd_begin_render_pass(
-                    cmd,
-                    &vk::RenderPassBeginInfo::default()
-                        .render_pass(target.render_pass)
-                        .framebuffer(target.framebuffer)
-                        .render_area(scissor[0]),
-                    vk::SubpassContents::INLINE,
-                );
-                device.cmd_set_viewport(cmd, 0, &vp);
-                device.cmd_set_scissor(cmd, 0, &scissor);
-                device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
-                device.cmd_bind_descriptor_sets(
-                    cmd,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    self.pipeline_layout,
-                    0,
-                    &[self.ubo_ring.descriptor_set],
-                    &[ubo_off],
-                );
-                device.cmd_bind_descriptor_sets(
-                    cmd,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    self.pipeline_layout,
-                    1,
-                    &[tex_set],
-                    &[],
-                );
-                device.cmd_draw(cmd, 3, 1, 0, 0);
-                device.cmd_end_render_pass(cmd);
+            let ubo_off = self.ubo_ring.write(slot, &ubo);
 
-                if target.mip_levels > 1 {
-                    cmd_generate_mipmaps(
-                        device,
-                        cmd,
-                        target.image,
-                        target.size,
-                        target.mip_levels,
-                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                    );
-                }
-            });
+            device.cmd_begin_render_pass(
+                cmd,
+                &vk::RenderPassBeginInfo::default()
+                    .render_pass(target.render_pass)
+                    .framebuffer(target.framebuffer)
+                    .render_area(scissor[0]),
+                vk::SubpassContents::INLINE,
+            );
+            device.cmd_set_viewport(cmd, 0, &vp);
+            device.cmd_set_scissor(cmd, 0, &scissor);
+            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
+            device.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.pipeline_layout,
+                0,
+                &[self.ubo_ring.descriptor_set],
+                &[ubo_off],
+            );
+            device.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.pipeline_layout,
+                1,
+                &[tex_set],
+                &[],
+            );
+            device.cmd_draw(cmd, 3, 1, 0, 0);
+            device.cmd_end_render_pass(cmd);
+
+            if target.mip_levels > 1 {
+                cmd_generate_mipmaps(
+                    device,
+                    cmd,
+                    target.image,
+                    target.size,
+                    target.mip_levels,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                );
+            }
+        }
     }
 }
 
@@ -1711,13 +1821,20 @@ struct CachedPanelFb {
     framebuffer: vk::Framebuffer,
 }
 
+struct PanelAppFdm {
+    swapchain_size: UVec2,
+    images: [[StagedOptimalFdmImage; FRAME_RING]; 2],
+}
+
 /// Draws curved panel rectangles into an eye Vulkan swapchain with a depth/stencil buffer and
-/// optional `XR_FB_foveation_vulkan` fragment density map, then draws controller rays over them.
+/// optional Vulkan fragment density map (runtime or app-driven eye-tracked), then draws controller
+/// rays over them.
 pub struct PanelGeometry {
     context: Rc<GraphicsContext>,
     color_format: vk::Format,
     depth_format: vk::Format,
     has_stencil: bool,
+    app_fdm_level: Option<u8>,
     panel_ubo: DynamicUboRing,
     pointer_ubo: DynamicUboRing,
     tex_set_layout: vk::DescriptorSetLayout,
@@ -1729,6 +1846,7 @@ pub struct PanelGeometry {
     plain_set: PanelPipelineSet,
     fdm_set: Option<PanelPipelineSet>,
     depth: RefCell<Option<DepthAttachment>>,
+    app_fdm: RefCell<Option<PanelAppFdm>>,
     framebuffers: RefCell<HashMap<PanelFbKey, CachedPanelFb>>,
 }
 
@@ -1820,7 +1938,8 @@ fn build_panel_pipeline_set(
         .dst_subpass(0)
         .src_stage_mask(
             vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
-                | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
+                | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
         )
         .dst_stage_mask(
             vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
@@ -2032,15 +2151,31 @@ fn build_panel_pipeline_set(
     }
 }
 
+fn gaze_to_fdm_uv(eye: &ViewParams, gaze: Vec3) -> Vec2 {
+    let clip = eye_view_projection(eye) * gaze.extend(1.0);
+    if clip.w <= 1e-4 {
+        return Vec2::splat(0.5);
+    }
+    let ndc = clip.truncate() / clip.w;
+    Vec2::new(
+        (ndc.x * 0.5 + 0.5).clamp(0.0, 1.0),
+        (ndc.y * 0.5 + 0.5).clamp(0.0, 1.0),
+    )
+}
+
 impl PanelGeometry {
-    pub fn new(context: Rc<GraphicsContext>, target_format: i64) -> Self {
+    pub fn new(
+        context: Rc<GraphicsContext>,
+        target_format: i64,
+        app_fdm_level: Option<u8>,
+    ) -> Self {
         let core = context.vk_core();
         let device = &core.device;
         let color_format = vk::Format::from_raw(target_format as i32);
         let (depth_format, has_stencil) = pick_depth_format(&core.instance, core.physical_device);
 
-        let panel_ubo = DynamicUboRing::new(core, 64, std::mem::size_of::<PanelUbo>() as u64);
-        let pointer_ubo = DynamicUboRing::new(core, 16, std::mem::size_of::<PointerUbo>() as u64);
+        let panel_ubo = DynamicUboRing::new(core, 128, std::mem::size_of::<PanelUbo>() as u64);
+        let pointer_ubo = DynamicUboRing::new(core, 32, std::mem::size_of::<PointerUbo>() as u64);
 
         let tex_bindings = [
             vk::DescriptorSetLayoutBinding::default()
@@ -2082,7 +2217,10 @@ impl PanelGeometry {
                 .expect("vkCreatePipelineLayout (PointerGeometry) failed")
         };
 
-        let aniso_enable = core.max_anisotropy > 1.0;
+        // Cap mipmapped anisotropy at 8x (halves worst-case texture taps on oblique panels vs 16x);
+        // keep non-mipmapped linear sampler anisotropy off (redundant without mip levels).
+        let max_aniso = core.max_anisotropy.min(8.0);
+        let aniso_enable = max_aniso > 1.0;
         let sampler_mip = unsafe {
             device
                 .create_sampler(
@@ -2094,7 +2232,7 @@ impl PanelGeometry {
                         .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
                         .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
                         .anisotropy_enable(aniso_enable)
-                        .max_anisotropy(core.max_anisotropy)
+                        .max_anisotropy(max_aniso)
                         .max_lod(vk::LOD_CLAMP_NONE),
                     None,
                 )
@@ -2110,8 +2248,7 @@ impl PanelGeometry {
                         .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
                         .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
                         .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                        .anisotropy_enable(aniso_enable)
-                        .max_anisotropy(core.max_anisotropy)
+                        .anisotropy_enable(false)
                         .max_lod(0.0),
                     None,
                 )
@@ -2121,13 +2258,13 @@ impl PanelGeometry {
         let desc_pools = std::array::from_fn(|_| {
             let pool_sizes = [vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                descriptor_count: 128,
+                descriptor_count: 256,
             }];
             unsafe {
                 device
                     .create_descriptor_pool(
                         &vk::DescriptorPoolCreateInfo::default()
-                            .max_sets(64)
+                            .max_sets(128)
                             .pool_sizes(&pool_sizes),
                         None,
                     )
@@ -2183,11 +2320,18 @@ impl PanelGeometry {
             device.destroy_shader_module(pointer_fs, None);
         }
 
+        let app_fdm_level = if core.supports_app_fdm {
+            app_fdm_level.filter(|&lvl| lvl > 0)
+        } else {
+            None
+        };
+
         Self {
             context,
             color_format,
             depth_format,
             has_stencil,
+            app_fdm_level,
             panel_ubo,
             pointer_ubo,
             tex_set_layout,
@@ -2199,6 +2343,7 @@ impl PanelGeometry {
             plain_set,
             fdm_set,
             depth: RefCell::new(None),
+            app_fdm: RefCell::new(None),
             framebuffers: RefCell::new(HashMap::new()),
         }
     }
@@ -2221,10 +2366,11 @@ impl PanelGeometry {
             }
         }
         let core = self.context.vk_core();
-        let (image, memory) = create_transient_image_2d(
+        let (image, memory) = create_image_2d(
             core,
             size,
             self.depth_format,
+            1,
             vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
         );
         let aspect = if self.has_stencil {
@@ -2281,13 +2427,9 @@ impl PanelGeometry {
             1,
         );
         let fdm_view = if use_fdm && target.foveation_image != 0 {
-            create_image_view_2d(
-                device,
+            create_fdm_image_view_2d(
+                self.context.vk_core(),
                 vk::Image::from_raw(target.foveation_image),
-                vk::Format::R8G8_UNORM,
-                vk::ImageAspectFlags::COLOR,
-                0,
-                1,
             )
         } else {
             vk::ImageView::null()
@@ -2323,6 +2465,43 @@ impl PanelGeometry {
         framebuffer
     }
 
+    fn ensure_app_fdm(&self, swapchain_size: UVec2) {
+        let mut slot = self.app_fdm.borrow_mut();
+        if slot
+            .as_ref()
+            .is_some_and(|fdm| fdm.swapchain_size == swapchain_size)
+        {
+            return;
+        }
+        if let Some(mut old) = slot.take() {
+            self.context.wait_idle();
+            self.clear_framebuffers();
+            let device = self.context.ash_device();
+            for eye in &mut old.images {
+                for img in eye {
+                    unsafe { img.destroy(device) };
+                }
+            }
+        }
+        let core = self.context.vk_core();
+        let fdm_w = swapchain_size
+            .x
+            .div_ceil(core.fdm_texel_size.width.max(1))
+            .max(1);
+        let fdm_h = swapchain_size
+            .y
+            .div_ceil(core.fdm_texel_size.height.max(1))
+            .max(1);
+        let fdm_size = UVec2::new(fdm_w, fdm_h);
+        let images = std::array::from_fn(|_| {
+            std::array::from_fn(|_| StagedOptimalFdmImage::new(core, fdm_size))
+        });
+        *slot = Some(PanelAppFdm {
+            swapchain_size,
+            images,
+        });
+    }
+
     /// Clears `target`, then draws `panels` and `pointers` over them from `eye`.
     #[expect(clippy::too_many_arguments)]
     pub fn draw(
@@ -2339,6 +2518,164 @@ impl PanelGeometry {
         if swapchain.x == 0 || swapchain.y == 0 || viewport.x == 0 || viewport.y == 0 {
             return;
         }
+        let context = Rc::clone(&self.context);
+        context
+            .cmd_ring
+            .borrow_mut()
+            .record_and_submit(|cmd, slot| {
+                self.record_draw_eye(
+                    cmd, slot, true, target, swapchain, viewport, eye, eye_index, gaze, panels,
+                    pointers,
+                );
+            });
+    }
+
+    /// Uploads per-eye app-driven eye-tracked FDM (when enabled) and records BOTH eye passes into
+    /// one command buffer without intermediate submits.
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn record_draw_eyes(
+        &self,
+        cmd: vk::CommandBuffer,
+        slot: usize,
+        mut targets: [PanelSwapchainImage; 2],
+        swapchain: UVec2,
+        viewport: UVec2,
+        eyes: &[ViewParams; 2],
+        gaze: Vec3,
+        panels: &[PanelSurface],
+        pointers: &[PointerRay],
+    ) {
+        if swapchain.x == 0 || swapchain.y == 0 || viewport.x == 0 || viewport.y == 0 {
+            return;
+        }
+        let device = self.context.ash_device();
+        if let Some(level) = self.app_fdm_level
+            && self.fdm_set.is_some()
+            && targets[0].foveation_image == 0
+            && targets[1].foveation_image == 0
+        {
+            self.ensure_app_fdm(swapchain);
+            let mut app_fdm_ref = self.app_fdm.borrow_mut();
+            let app_fdm = app_fdm_ref.as_mut().unwrap();
+            let subresource = vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            };
+            let mut pre_barriers = [vk::ImageMemoryBarrier::default(); 2];
+            let mut post_barriers = [vk::ImageMemoryBarrier::default(); 2];
+            let mut copy_pairs = [(vk::Buffer::null(), vk::Image::null(), UVec2::ZERO); 2];
+            for eye in 0..2 {
+                let center_uv = gaze_to_fdm_uv(&eyes[eye], gaze);
+                let fdm_img = &mut app_fdm.images[eye][slot];
+                let size = fdm_img.size;
+                unsafe {
+                    fill_radial_fdm(fdm_img.staging_slice_mut(), size, center_uv, level);
+                }
+                targets[eye].foveation_image = fdm_img.image.as_raw();
+                targets[eye].foveation_size = size;
+                copy_pairs[eye] = (fdm_img.staging_buffer, fdm_img.image, size);
+                pre_barriers[eye] = vk::ImageMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::empty())
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(fdm_img.image)
+                    .subresource_range(subresource);
+                post_barriers[eye] = vk::ImageMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::FRAGMENT_DENSITY_MAP_READ_EXT)
+                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .new_layout(vk::ImageLayout::FRAGMENT_DENSITY_MAP_OPTIMAL_EXT)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(fdm_img.image)
+                    .subresource_range(subresource);
+            }
+            unsafe {
+                device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &pre_barriers,
+                );
+                for (src_buf, dst_img, size) in copy_pairs {
+                    let region = [vk::BufferImageCopy {
+                        buffer_offset: 0,
+                        buffer_row_length: 0,
+                        buffer_image_height: 0,
+                        image_subresource: vk::ImageSubresourceLayers {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            mip_level: 0,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        },
+                        image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                        image_extent: vk::Extent3D {
+                            width: size.x,
+                            height: size.y,
+                            depth: 1,
+                        },
+                    }];
+                    device.cmd_copy_buffer_to_image(
+                        cmd,
+                        src_buf,
+                        dst_img,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &region,
+                    );
+                }
+                device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::FRAGMENT_DENSITY_PROCESS_EXT,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &post_barriers,
+                );
+            }
+        }
+
+        for eye in 0..2 {
+            self.record_draw_eye(
+                cmd,
+                slot,
+                eye == 0,
+                targets[eye],
+                swapchain,
+                viewport,
+                &eyes[eye],
+                eye,
+                gaze,
+                panels,
+                pointers,
+            );
+        }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn record_draw_eye(
+        &self,
+        cmd: vk::CommandBuffer,
+        slot: usize,
+        reset_slot: bool,
+        target: PanelSwapchainImage,
+        swapchain: UVec2,
+        viewport: UVec2,
+        eye: &ViewParams,
+        eye_index: usize,
+        gaze: Vec3,
+        panels: &[PanelSurface],
+        pointers: &[PointerRay],
+    ) {
         let use_fdm = target.foveation_image != 0 && self.fdm_set.is_some();
         let pipes = if use_fdm {
             self.fdm_set.as_ref().unwrap()
@@ -2389,186 +2726,199 @@ impl PanelGeometry {
         ];
 
         let device = self.context.ash_device();
-        self.context
-            .cmd_ring
-            .borrow_mut()
-            .record_and_submit(|cmd, slot| unsafe {
-                let desc_pool = self.desc_pools[slot];
+        unsafe {
+            let desc_pool = self.desc_pools[slot];
+            if reset_slot {
                 device
                     .reset_descriptor_pool(desc_pool, vk::DescriptorPoolResetFlags::empty())
                     .expect("vkResetDescriptorPool (PanelGeometry) failed");
                 self.panel_ubo.reset_slot(slot);
                 self.pointer_ubo.reset_slot(slot);
+            }
 
-                device.cmd_begin_render_pass(
-                    cmd,
-                    &vk::RenderPassBeginInfo::default()
-                        .render_pass(pipes.render_pass)
-                        .framebuffer(framebuffer)
-                        .render_area(scissor[0])
-                        .clear_values(&clear_values),
-                    vk::SubpassContents::INLINE,
-                );
-                device.cmd_set_viewport(cmd, 0, &vp);
-                device.cmd_set_scissor(cmd, 0, &scissor);
+            device.cmd_begin_render_pass(
+                cmd,
+                &vk::RenderPassBeginInfo::default()
+                    .render_pass(pipes.render_pass)
+                    .framebuffer(framebuffer)
+                    .render_area(scissor[0])
+                    .clear_values(&clear_values),
+                vk::SubpassContents::INLINE,
+            );
+            device.cmd_set_viewport(cmd, 0, &vp);
+            device.cmd_set_scissor(cmd, 0, &scissor);
 
-                let draw_one_panel = |panel: &PanelSurface, pipeline: vk::Pipeline| {
-                    let blended = panel.blend < 1.0 && panel.previous[eye_index] != 0;
-                    let pic_view = vk::ImageView::from_raw(panel.texture[eye_index]);
-                    let prev_view = if blended {
-                        vk::ImageView::from_raw(panel.previous[eye_index])
-                    } else {
-                        pic_view
-                    };
-                    let sampler = if panel.mipmapped {
-                        self.sampler_mip
-                    } else {
-                        self.sampler_linear
-                    };
-
-                    let layouts = [self.tex_set_layout];
-                    let tex_set = device
-                        .allocate_descriptor_sets(
-                            &vk::DescriptorSetAllocateInfo::default()
-                                .descriptor_pool(desc_pool)
-                                .set_layouts(&layouts),
-                        )
-                        .expect("vkAllocateDescriptorSets (PanelGeometry) failed")[0];
-                    let pic_info = [vk::DescriptorImageInfo::default()
-                        .sampler(sampler)
-                        .image_view(pic_view)
-                        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-                    let prev_info = [vk::DescriptorImageInfo::default()
-                        .sampler(sampler)
-                        .image_view(prev_view)
-                        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-                    let writes = [
-                        vk::WriteDescriptorSet::default()
-                            .dst_set(tex_set)
-                            .dst_binding(0)
-                            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                            .image_info(&pic_info),
-                        vk::WriteDescriptorSet::default()
-                            .dst_set(tex_set)
-                            .dst_binding(1)
-                            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                            .image_info(&prev_info),
-                    ];
-                    device.update_descriptor_sets(&writes, &[]);
-
-                    let [u0, v0, u1, v1] = panel.uv[eye_index];
-                    let uv_clamp =
-                        if panel.texture[0] == panel.texture[1] && panel.uv[0] == panel.uv[1] {
-                            [-1.0, -1.0, 2.0, 2.0]
-                        } else {
-                            [u0.min(u1), v0.min(v1), u0.max(u1), v0.max(v1)]
-                        };
-                    let ubo = PanelUbo {
-                        view_proj,
-                        center_curve: [panel.center.x, panel.center.y, panel.center.z, panel.curve],
-                        right_blend: [
-                            panel.right.x,
-                            panel.right.y,
-                            panel.right.z,
-                            if blended { panel.blend } else { 1.0 },
-                        ],
-                        up_shade: [panel.up.x, panel.up.y, panel.up.z, panel.shade],
-                        uv_rect: [u0, v0, u1, v1],
-                        uv_clamp,
-                        tone: [
-                            panel.color.brightness,
-                            panel.color.contrast,
-                            panel.color.saturation,
-                            panel.color.gamma,
-                        ],
-                        fovea,
-                        extra: [panel.color.sharpening, 0.0, 0.0, 0.0],
-                    };
-                    let dyn_off = self.panel_ubo.write(slot, &ubo);
-
-                    device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
-                    device.cmd_bind_descriptor_sets(
-                        cmd,
-                        vk::PipelineBindPoint::GRAPHICS,
-                        self.panel_layout,
-                        0,
-                        &[self.panel_ubo.descriptor_set],
-                        &[dyn_off],
-                    );
-                    device.cmd_bind_descriptor_sets(
-                        cmd,
-                        vk::PipelineBindPoint::GRAPHICS,
-                        self.panel_layout,
-                        1,
-                        &[tex_set],
-                        &[],
-                    );
-                    device.cmd_draw(cmd, 32 * 6, 1, 0, 0);
+            let draw_one_panel = |panel: &PanelSurface, pipeline: vk::Pipeline| {
+                let blended = panel.blend < 1.0 && panel.previous[eye_index] != 0;
+                let pic_view = vk::ImageView::from_raw(panel.texture[eye_index]);
+                let prev_view = if blended {
+                    vk::ImageView::from_raw(panel.previous[eye_index])
+                } else {
+                    pic_view
+                };
+                let sampler = if panel.mipmapped {
+                    self.sampler_mip
+                } else {
+                    self.sampler_linear
                 };
 
-                for panel in panels.iter().filter(|p| !p.blend_over) {
-                    let pipe = match (panel.cutout, use_stencil) {
-                        (false, false) => pipes.plain_no_stencil,
-                        (false, true) => pipes.plain_write_stencil,
-                        (true, false) => pipes.cutout_no_stencil,
-                        (true, true) => pipes.cutout_write_stencil,
-                    };
-                    draw_one_panel(panel, pipe);
-                }
+                let layouts = [self.tex_set_layout];
+                let tex_set = device
+                    .allocate_descriptor_sets(
+                        &vk::DescriptorSetAllocateInfo::default()
+                            .descriptor_pool(desc_pool)
+                            .set_layouts(&layouts),
+                    )
+                    .expect("vkAllocateDescriptorSets (PanelGeometry) failed")[0];
+                let pic_info = [vk::DescriptorImageInfo::default()
+                    .sampler(sampler)
+                    .image_view(pic_view)
+                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+                let prev_info = [vk::DescriptorImageInfo::default()
+                    .sampler(sampler)
+                    .image_view(prev_view)
+                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+                let writes = [
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(tex_set)
+                        .dst_binding(0)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .image_info(&pic_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(tex_set)
+                        .dst_binding(1)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .image_info(&prev_info),
+                ];
+                device.update_descriptor_sets(&writes, &[]);
 
-                if has_blend_over {
-                    if use_stencil {
-                        for panel in panels.iter().filter(|p| p.blend_over) {
-                            draw_one_panel(panel, pipes.cutout_blend_over_empty);
-                        }
-                        for panel in panels.iter().filter(|p| p.blend_over) {
-                            draw_one_panel(panel, pipes.cutout_blend_over_panel);
-                        }
+                let [u0, v0, u1, v1] = panel.uv[eye_index];
+                let tex_size = panel.texture_size[eye_index].max(UVec2::ONE).as_vec2();
+                let half_texel = Vec2::splat(0.5) / tex_size;
+                let (raw_lo, raw_hi) =
+                    if panel.texture[0] == panel.texture[1] && panel.uv[0] == panel.uv[1] {
+                        (Vec2::splat(-1.0), Vec2::splat(2.0))
                     } else {
-                        for panel in panels.iter().filter(|p| p.blend_over) {
-                            let pipe = if panel.cutout {
-                                pipes.cutout_no_stencil
-                            } else {
-                                pipes.plain_no_stencil
-                            };
-                            draw_one_panel(panel, pipe);
-                        }
+                        (
+                            Vec2::new(u0.min(u1), v0.min(v1)),
+                            Vec2::new(u0.max(u1), v0.max(v1)),
+                        )
+                    };
+                let mid = (raw_lo + raw_hi) * 0.5;
+                let lo = (raw_lo + half_texel).min(mid);
+                let hi = (raw_hi - half_texel).max(lo);
+                let columns = if panel.curve > 0.0001 { 32u32 } else { 1u32 };
+                let ubo = PanelUbo {
+                    view_proj,
+                    center_curve: [panel.center.x, panel.center.y, panel.center.z, panel.curve],
+                    right_blend: [
+                        panel.right.x,
+                        panel.right.y,
+                        panel.right.z,
+                        if blended { panel.blend } else { 1.0 },
+                    ],
+                    up_shade: [panel.up.x, panel.up.y, panel.up.z, panel.shade],
+                    uv_rect: [u0, v0, u1, v1],
+                    uv_clamp: [lo.x, lo.y, hi.x, hi.y],
+                    tone: [
+                        panel.color.brightness,
+                        panel.color.contrast,
+                        panel.color.saturation,
+                        panel.color.gamma,
+                    ],
+                    fovea,
+                    extra: [
+                        panel.color.sharpening,
+                        1.0 / columns as f32,
+                        tex_size.x,
+                        tex_size.y,
+                    ],
+                };
+                let dyn_off = self.panel_ubo.write(slot, &ubo);
+
+                device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
+                device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.panel_layout,
+                    0,
+                    &[self.panel_ubo.descriptor_set],
+                    &[dyn_off],
+                );
+                device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.panel_layout,
+                    1,
+                    &[tex_set],
+                    &[],
+                );
+                device.cmd_draw(cmd, columns * 6, 1, 0, 0);
+            };
+
+            for panel in panels.iter().filter(|p| !p.blend_over) {
+                let pipe = match (panel.cutout, use_stencil) {
+                    (false, false) => pipes.plain_no_stencil,
+                    (false, true) => pipes.plain_write_stencil,
+                    (true, false) => pipes.cutout_no_stencil,
+                    (true, true) => pipes.cutout_write_stencil,
+                };
+                draw_one_panel(panel, pipe);
+            }
+
+            if has_blend_over {
+                if use_stencil {
+                    for panel in panels.iter().filter(|p| p.blend_over) {
+                        draw_one_panel(panel, pipes.cutout_blend_over_empty);
+                    }
+                    for panel in panels.iter().filter(|p| p.blend_over) {
+                        draw_one_panel(panel, pipes.cutout_blend_over_panel);
+                    }
+                } else {
+                    for panel in panels.iter().filter(|p| p.blend_over) {
+                        let pipe = if panel.cutout {
+                            pipes.cutout_no_stencil
+                        } else {
+                            pipes.plain_no_stencil
+                        };
+                        draw_one_panel(panel, pipe);
                     }
                 }
+            }
 
-                if !pointers.is_empty() {
-                    for (pipeline, straight) in [
-                        (pipes.pointer_over_panels, 0u32),
-                        (pipes.pointer_over_empty, 1u32),
-                    ] {
-                        device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
-                        for ray in pointers {
-                            let (_, [start, end, eye_pos, color]) = pointer_params(eye, ray);
-                            let ubo = PointerUbo {
-                                view_proj,
-                                ray_start: start,
-                                ray_end: end,
-                                eye: eye_pos,
-                                color,
-                                straight_output: straight,
-                                _pad: [0; 3],
-                            };
-                            let dyn_off = self.pointer_ubo.write(slot, &ubo);
-                            device.cmd_bind_descriptor_sets(
-                                cmd,
-                                vk::PipelineBindPoint::GRAPHICS,
-                                self.pointer_layout,
-                                0,
-                                &[self.pointer_ubo.descriptor_set],
-                                &[dyn_off],
-                            );
-                            device.cmd_draw(cmd, pointer_vertex_count(ray), 1, 0, 0);
-                        }
+            if !pointers.is_empty() {
+                for (pipeline, straight) in [
+                    (pipes.pointer_over_panels, 0u32),
+                    (pipes.pointer_over_empty, 1u32),
+                ] {
+                    device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
+                    for ray in pointers {
+                        let (_, [start, end, eye_pos, color]) = pointer_params(eye, ray);
+                        let ubo = PointerUbo {
+                            view_proj,
+                            ray_start: start,
+                            ray_end: end,
+                            eye: eye_pos,
+                            color,
+                            straight_output: straight,
+                            _pad: [0; 3],
+                        };
+                        let dyn_off = self.pointer_ubo.write(slot, &ubo);
+                        device.cmd_bind_descriptor_sets(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.pointer_layout,
+                            0,
+                            &[self.pointer_ubo.descriptor_set],
+                            &[dyn_off],
+                        );
+                        device.cmd_draw(cmd, pointer_vertex_count(ray), 1, 0, 0);
                     }
                 }
+            }
 
-                device.cmd_end_render_pass(cmd);
-            });
+            device.cmd_end_render_pass(cmd);
+        }
     }
 }
 
@@ -2577,6 +2927,13 @@ impl Drop for PanelGeometry {
         self.context.wait_idle();
         self.clear_framebuffers();
         let device = self.context.ash_device();
+        if let Some(mut app_fdm) = self.app_fdm.borrow_mut().take() {
+            for eye in &mut app_fdm.images {
+                for img in eye {
+                    unsafe { img.destroy(device) };
+                }
+            }
+        }
         if let Some(depth) = self.depth.borrow_mut().take() {
             unsafe {
                 device.destroy_image_view(depth.view, None);
@@ -2598,6 +2955,180 @@ impl Drop for PanelGeometry {
             device.destroy_sampler(self.sampler_mip, None);
             device.destroy_sampler(self.sampler_linear, None);
         }
+    }
+}
+
+#[derive(Default)]
+struct DesktopSlotResources {
+    frames: Vec<DecodedFrame>,
+    wait_semaphores: Vec<vk::Semaphore>,
+}
+
+/// Records an entire desktop frame's native Vulkan passes (keyboard barrier, decoded picture
+/// blits, mipmap generation, CRT bakes, eye-tracked FDM upload, and both panel eye passes) into
+/// ONE command buffer and ONE `vkQueueSubmit`, waiting on decoder `SYNC_FD` fences on the GPU and
+/// pinning `DecodedFrame` leases until the ring slot's fence signals.
+pub struct DesktopFrameBatcher {
+    context: Rc<GraphicsContext>,
+    slot_resources: RefCell<[DesktopSlotResources; FRAME_RING]>,
+    semaphore_pool: RefCell<Vec<vk::Semaphore>>,
+}
+
+pub struct DesktopFrameRecorder {
+    cmd: vk::CommandBuffer,
+    slot: usize,
+    blitter_reset: bool,
+    crt_reset: bool,
+}
+
+impl DesktopFrameBatcher {
+    pub fn new(context: Rc<GraphicsContext>) -> Self {
+        Self {
+            context,
+            slot_resources: RefCell::new(std::array::from_fn(|_| DesktopSlotResources::default())),
+            semaphore_pool: RefCell::new(Vec::with_capacity(FRAME_RING * 4)),
+        }
+    }
+
+    pub fn submit_frame(
+        &self,
+        decoded_frames: Vec<DecodedFrame>,
+        f: impl FnOnce(&mut DesktopFrameRecorder),
+    ) {
+        let core = self.context.vk_core();
+        let mut wait_semaphores: Vec<vk::Semaphore> = Vec::new();
+        let mut wait_stages: Vec<vk::PipelineStageFlags> = Vec::new();
+        {
+            let mut sem_pool = self.semaphore_pool.borrow_mut();
+            for frame in &decoded_frames {
+                if let Some(fd) = frame.take_acquire_fence_fd()
+                    && let Some(sem) = consume_sync_fd_into_semaphore(core, fd, &mut sem_pool)
+                {
+                    wait_semaphores.push(sem);
+                    wait_stages.push(vk::PipelineStageFlags::FRAGMENT_SHADER);
+                }
+            }
+        }
+
+        self.context
+            .cmd_ring
+            .borrow_mut()
+            .record_and_submit_with_waits(&wait_semaphores, &wait_stages, |cmd, slot| {
+                // `record_and_submit_with_waits` waited on `fences[slot]`, so old frames and
+                // temporary SYNC_FD semaphores from `FRAME_RING` submits ago can be recycled.
+                {
+                    let mut slots = self.slot_resources.borrow_mut();
+                    let old = std::mem::replace(
+                        &mut slots[slot],
+                        DesktopSlotResources {
+                            frames: decoded_frames,
+                            wait_semaphores: wait_semaphores.clone(),
+                        },
+                    );
+                    self.semaphore_pool.borrow_mut().extend(old.wait_semaphores);
+                    drop(old.frames);
+                }
+                let mut rec = DesktopFrameRecorder {
+                    cmd,
+                    slot,
+                    blitter_reset: false,
+                    crt_reset: false,
+                };
+                f(&mut rec);
+            });
+    }
+}
+
+impl Drop for DesktopFrameBatcher {
+    fn drop(&mut self) {
+        self.context.wait_idle();
+        let device = self.context.ash_device();
+        unsafe {
+            for slot in self.slot_resources.get_mut() {
+                for sem in slot.wait_semaphores.drain(..) {
+                    device.destroy_semaphore(sem, None);
+                }
+                slot.frames.clear();
+            }
+            for sem in self.semaphore_pool.get_mut().drain(..) {
+                device.destroy_semaphore(sem, None);
+            }
+        }
+    }
+}
+
+impl DesktopFrameRecorder {
+    pub fn timer_begin(&mut self, timer: &mut GpuPassTimer, index: usize) {
+        timer.cmd_begin(self.cmd, index);
+    }
+
+    pub fn timer_end(&mut self, timer: &mut GpuPassTimer, index: usize) {
+        timer.cmd_end(self.cmd, index);
+    }
+
+    pub fn finish_wgpu_write(&mut self, target: &DesktopPictureTarget) {
+        target.record_finish_wgpu_write(self.cmd);
+    }
+
+    /// # Safety
+    /// `buffer` must be a valid decoded AHardwareBuffer pinned for this frame's `submit_frame`.
+    pub unsafe fn blit(
+        &mut self,
+        blitter: &DesktopPictureBlitter,
+        buffer: *mut c_void,
+        target: &DesktopPictureTarget,
+        foveation: Option<FoveatedFrame<'_>>,
+    ) {
+        let reset = foveation.is_some() && !self.blitter_reset;
+        if foveation.is_some() {
+            self.blitter_reset = true;
+        }
+        unsafe {
+            blitter.record_blit(
+                self.cmd,
+                self.slot,
+                reset,
+                buffer,
+                target,
+                foveation,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+            );
+        }
+    }
+
+    pub fn ensure_mipmaps(&mut self, target: &DesktopPictureTarget) {
+        target.record_ensure_mipmaps(self.cmd);
+    }
+
+    pub fn bake_crt(
+        &mut self,
+        baker: &CrtBaker,
+        target: &CrtTarget,
+        picture: &DesktopPictureTarget,
+        uv: [f32; 4],
+        color: &PanelColor,
+        crt: &CrtEffect,
+    ) {
+        let reset = !self.crt_reset;
+        self.crt_reset = true;
+        baker.record_bake(self.cmd, self.slot, reset, target, picture, uv, color, crt);
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub fn draw_panel_eyes(
+        &mut self,
+        geometry: &PanelGeometry,
+        targets: [PanelSwapchainImage; 2],
+        swapchain: UVec2,
+        viewport: UVec2,
+        eyes: &[ViewParams; 2],
+        gaze: Vec3,
+        panels: &[PanelSurface],
+        pointers: &[PointerRay],
+    ) {
+        geometry.record_draw_eyes(
+            self.cmd, self.slot, targets, swapchain, viewport, eyes, gaze, panels, pointers,
+        );
     }
 }
 
@@ -2823,6 +3354,7 @@ impl DesktopOverlayRenderer {
                 ..Default::default()
             });
             let label_bind_group = state.label_bind_group.borrow();
+            let view_proj = view_projection(view).to_cols_array();
             for quad in quads {
                 if quad.label {
                     pass.set_pipeline(&self.label_pipeline);
@@ -2830,7 +3362,7 @@ impl DesktopOverlayRenderer {
                 } else {
                     pass.set_pipeline(&self.menu_pipeline);
                 }
-                draw_menu(&mut pass, view, quad);
+                draw_menu(&mut pass, &view_proj, quad);
             }
         }
         if let Some((_, resolve)) = &framed.paint {
@@ -2883,6 +3415,7 @@ impl DesktopOverlayRenderer {
                     let label_bind_group = self.surfaces[OverlaySurface::Menu as usize]
                         .label_bind_group
                         .borrow();
+                    let view_proj = view_projection(&view.view_params).to_cols_array();
                     for quad in menu {
                         if quad.label {
                             pass.set_pipeline(&self.label_pipeline);
@@ -2890,7 +3423,7 @@ impl DesktopOverlayRenderer {
                         } else {
                             pass.set_pipeline(&self.menu_pipeline);
                         }
-                        draw_menu(&mut pass, &view.view_params, quad);
+                        draw_menu(&mut pass, &view_proj, quad);
                     }
                 }
                 if !pointers.is_empty() {
@@ -3263,10 +3796,10 @@ fn view_projection(eye: &ViewParams) -> Mat4 {
     super::projection_from_fov(eye.fov) * view
 }
 
-fn draw_menu(pass: &mut RenderPass, eye: &ViewParams, quad: &MenuQuad) {
+fn draw_menu(pass: &mut RenderPass, view_proj: &[f32; 16], quad: &MenuQuad) {
     let mut bytes = [0u8; 128];
     let alpha = quad.color[3];
-    let values = view_projection(eye).to_cols_array().into_iter().chain([
+    let values = view_proj.iter().copied().chain([
         quad.center.x,
         quad.center.y,
         quad.center.z,
@@ -3481,6 +4014,7 @@ mod tests {
         };
         let panel = PanelSurface {
             texture: [1; 2],
+            texture_size: [UVec2::new(1920, 1080); 2],
             uv: [[0.0, 0.0, 1.0, 1.0]; 2],
             previous: [1; 2],
             blend: 1.0,
@@ -3522,6 +4056,7 @@ mod tests {
         // The far corner is behind the eye. Skipping it used to shrink the frustum and clip the edge.
         let panel = PanelSurface {
             texture: [1; 2],
+            texture_size: [UVec2::new(1920, 1080); 2],
             uv: [[0.0, 0.0, 1.0, 1.0]; 2],
             previous: [1; 2],
             blend: 1.0,
@@ -3568,5 +4103,142 @@ mod tests {
             CrtTarget::size_for_capped(&crt, aspect, 960),
             UVec2::new(960, 540)
         );
+    }
+
+    #[test]
+    fn foveated_blit_ubo_matches_reference_squeezed_uv() {
+        let params = BalvrFoveatedEncodingParams {
+            encoded_view_resolution: [1472, 960],
+            view_ratio: [0.996, 0.992],
+            center_size: [0.357, 0.5],
+            center_shifts: [[0.0, 0.0]; 2],
+            edge_ratio: [3.0, 3.0],
+        };
+        let scale = Vec2::new(0.98, 0.99);
+        for views in [UVec2::new(1, 1), UVec2::new(2, 1)] {
+            for sx in [-1.0_f32, -0.75, -0.25, 0.0, 0.4, 0.9, 1.0] {
+                for sy in [-1.0_f32, -0.6, 0.0, 0.5, 1.0] {
+                    let center = Vec2::new(sx, sy);
+                    let uniforms = foveated_encoding_data(&params, [center, center]);
+                    let ffe = precompute_ffe_eyes(&uniforms)[0];
+                    let view_ratio = Vec2::new(uniforms[0].x, uniforms[0].y);
+                    let edge_ratio = Vec2::new(uniforms[0].z, uniforms[0].w);
+                    let c1 = Vec2::new(uniforms[1].x, uniforms[1].y);
+                    let c2 = Vec2::new(uniforms[1].z, uniforms[1].w);
+                    let lo_bound = Vec2::new(uniforms[2].x, uniforms[2].y);
+                    let hi_bound = Vec2::new(uniforms[2].z, uniforms[2].w);
+                    let a_left = Vec2::new(uniforms[3].x, uniforms[3].y);
+                    let b_left = Vec2::new(uniforms[3].z, uniforms[3].w);
+                    let a_right = Vec2::new(uniforms[4].x, uniforms[4].y);
+                    let b_right = Vec2::new(uniforms[4].z, uniforms[4].w);
+                    let c_right = Vec2::new(uniforms[5].x, uniforms[5].y);
+
+                    let view_res = UVec2::from_array(params.encoded_view_resolution).as_vec2();
+                    let inset = Vec2::select(views.cmpgt(UVec2::ONE), 0.5 / view_res, Vec2::ZERO);
+                    let views_f = views.as_vec2();
+                    let clamp_lo = inset;
+                    let clamp_hi = view_ratio - inset;
+                    let grid_inv_scale = scale / views_f;
+
+                    for ix in 0..=20 {
+                        for iy in 0..=20 {
+                            let puv = Vec2::new(ix as f32 / 20.0, iy as f32 / 20.0);
+                            let grid = puv * views_f;
+                            let tile = grid.floor().min(views_f - Vec2::ONE);
+                            let local = (grid - tile).clamp(Vec2::ZERO, Vec2::ONE);
+
+                            // Reference (pre-Tier-2B)
+                            let mut ref_sq = Vec2::ZERO;
+                            for axis in 0..2 {
+                                let u = local[axis];
+                                ref_sq[axis] = if u < lo_bound[axis] {
+                                    (-b_left[axis]
+                                        + (b_left[axis] * b_left[axis] + 4.0 * a_left[axis] * u)
+                                            .sqrt())
+                                        / (2.0 * a_left[axis])
+                                } else if u > hi_bound[axis] {
+                                    (-b_right[axis]
+                                        + (b_right[axis] * b_right[axis]
+                                            - 4.0 * (c_right[axis] - a_right[axis] * u))
+                                            .sqrt())
+                                        / (2.0 * a_right[axis])
+                                } else {
+                                    (u - c1[axis]) * edge_ratio[axis] / c2[axis]
+                                };
+                            }
+                            let ref_uv = (tile
+                                + (ref_sq * view_ratio).clamp(inset, view_ratio - inset))
+                                / views_f
+                                * scale;
+
+                            // New (FoveatedBlitUbo / staging_fragment.glsl)
+                            let eval = |u: f32,
+                                        lo_b: f32,
+                                        hi_b: f32,
+                                        cs: f32,
+                                        cb: f32,
+                                        la_m: f32,
+                                        la_a: f32,
+                                        lo_m: f32,
+                                        lo_a: f32,
+                                        ra_m: f32,
+                                        ra_a: f32,
+                                        ro_m: f32,
+                                        ro_a: f32| {
+                                if u < lo_b {
+                                    (la_m * u + la_a).sqrt() * lo_m + lo_a
+                                } else if u > hi_b {
+                                    (ra_m * u + ra_a).sqrt() * ro_m + ro_a
+                                } else {
+                                    u * cs + cb
+                                }
+                            };
+                            let sx_out = eval(
+                                local.x,
+                                ffe.bounds[0],
+                                ffe.bounds[2],
+                                ffe.center[0],
+                                ffe.center[2],
+                                ffe.left_arg[0],
+                                ffe.left_arg[2],
+                                ffe.left_out[0],
+                                ffe.left_out[2],
+                                ffe.right_arg[0],
+                                ffe.right_arg[2],
+                                ffe.right_out[0],
+                                ffe.right_out[2],
+                            );
+                            let sy_out = eval(
+                                local.y,
+                                ffe.bounds[1],
+                                ffe.bounds[3],
+                                ffe.center[1],
+                                ffe.center[3],
+                                ffe.left_arg[1],
+                                ffe.left_arg[3],
+                                ffe.left_out[1],
+                                ffe.left_out[3],
+                                ffe.right_arg[1],
+                                ffe.right_arg[3],
+                                ffe.right_out[1],
+                                ffe.right_out[3],
+                            );
+                            let new_uv = (tile
+                                + Vec2::new(sx_out, sy_out).clamp(clamp_lo, clamp_hi))
+                                * grid_inv_scale;
+
+                            assert!(
+                                ref_uv.is_finite() && new_uv.is_finite(),
+                                "NaN/inf at views={views:?} center={center:?} uv={puv:?}: ref={ref_uv:?} new={new_uv:?}"
+                            );
+                            assert!(
+                                (ref_uv - new_uv).abs().max_element() < 1e-5,
+                                "mismatch at views={views:?} center={center:?} uv={puv:?}: ref={ref_uv:?} new={new_uv:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

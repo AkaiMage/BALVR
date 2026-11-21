@@ -510,66 +510,6 @@ pub(crate) fn create_image_2d(
     }
 }
 
-/// Creates a GMEM-only transient image (e.g. depth attachment with `store_op = DONT_CARE`),
-/// preferring `LAZILY_ALLOCATED` memory so tile-based GPUs (Adreno) back it with zero DRAM bytes.
-pub(crate) fn create_transient_image_2d(
-    core: &VulkanCore,
-    size: UVec2,
-    format: vk::Format,
-    usage: vk::ImageUsageFlags,
-) -> (vk::Image, vk::DeviceMemory) {
-    let transient_usage = usage | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT;
-    unsafe {
-        let image = core
-            .device
-            .create_image(
-                &vk::ImageCreateInfo::default()
-                    .image_type(vk::ImageType::TYPE_2D)
-                    .format(format)
-                    .extent(vk::Extent3D {
-                        width: size.x,
-                        height: size.y,
-                        depth: 1,
-                    })
-                    .mip_levels(1)
-                    .array_layers(1)
-                    .samples(vk::SampleCountFlags::TYPE_1)
-                    .tiling(vk::ImageTiling::OPTIMAL)
-                    .usage(transient_usage)
-                    .sharing_mode(vk::SharingMode::EXCLUSIVE)
-                    .initial_layout(vk::ImageLayout::UNDEFINED),
-                None,
-            )
-            .expect("vkCreateImage (transient) failed");
-        let req = core.device.get_image_memory_requirements(image);
-        let mem_type = core
-            .find_memory_type(
-                req.memory_type_bits,
-                vk::MemoryPropertyFlags::LAZILY_ALLOCATED,
-            )
-            .or_else(|| {
-                core.find_memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
-            })
-            .or_else(|| {
-                core.find_memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::empty())
-            })
-            .expect("No suitable memory type for transient image");
-        let memory = core
-            .device
-            .allocate_memory(
-                &vk::MemoryAllocateInfo::default()
-                    .allocation_size(req.size)
-                    .memory_type_index(mem_type),
-                None,
-            )
-            .expect("vkAllocateMemory (transient image) failed");
-        core.device
-            .bind_image_memory(image, memory, 0)
-            .expect("vkBindImageMemory (transient) failed");
-        (image, memory)
-    }
-}
-
 pub(crate) fn create_image_view_2d(
     device: &ash::Device,
     image: vk::Image,
@@ -788,7 +728,7 @@ pub(crate) unsafe fn cmd_generate_mipmaps(
     }
 
     unsafe {
-        // Transition mip 0 -> TRANSFER_SRC_OPTIMAL.
+        // Initial batched barrier: mip 0 -> TRANSFER_SRC_OPTIMAL, mips 1..N -> TRANSFER_DST_OPTIMAL.
         let (src_access, src_stage) = if mip0_layout == vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL {
             (
                 vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
@@ -796,23 +736,51 @@ pub(crate) unsafe fn cmd_generate_mipmaps(
             )
         } else {
             (
-                vk::AccessFlags::SHADER_READ,
-                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::SHADER_READ,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                    | vk::PipelineStageFlags::FRAGMENT_SHADER,
             )
         };
-        cmd_image_barrier(
-            device,
+        let init_barriers = [
+            vk::ImageMemoryBarrier::default()
+                .old_layout(mip0_layout)
+                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .src_access_mask(src_access)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_READ),
+            vk::ImageMemoryBarrier::default()
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 1,
+                    level_count: mip_levels - 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .src_access_mask(vk::AccessFlags::empty())
+                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE),
+        ];
+        device.cmd_pipeline_barrier(
             cmd,
-            image,
-            vk::ImageAspectFlags::COLOR,
-            0,
-            1,
-            mip0_layout,
-            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-            src_access,
-            vk::AccessFlags::TRANSFER_READ,
             src_stage,
             vk::PipelineStageFlags::TRANSFER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &init_barriers,
         );
 
         let mut mip_w = size.x as i32;
@@ -821,21 +789,6 @@ pub(crate) unsafe fn cmd_generate_mipmaps(
         for level in 1..mip_levels {
             let next_w = (mip_w / 2).max(1);
             let next_h = (mip_h / 2).max(1);
-
-            cmd_image_barrier(
-                device,
-                cmd,
-                image,
-                vk::ImageAspectFlags::COLOR,
-                level,
-                1,
-                vk::ImageLayout::UNDEFINED,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                vk::AccessFlags::empty(),
-                vk::AccessFlags::TRANSFER_WRITE,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::TRANSFER,
-            );
 
             let blit = vk::ImageBlit {
                 src_subresource: vk::ImageSubresourceLayers {
@@ -877,57 +830,69 @@ pub(crate) unsafe fn cmd_generate_mipmaps(
                 vk::Filter::LINEAR,
             );
 
-            // Previous level is done being read as blit source; transition to SHADER_READ_ONLY.
-            cmd_image_barrier(
-                device,
-                cmd,
-                image,
-                vk::ImageAspectFlags::COLOR,
-                level - 1,
-                1,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                vk::AccessFlags::TRANSFER_READ,
-                vk::AccessFlags::SHADER_READ,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::FRAGMENT_SHADER,
-            );
-
-            // Current level becomes TRANSFER_SRC for next iteration (or SHADER_READ_ONLY if last).
-            let next_layout = if level + 1 < mip_levels {
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL
-            } else {
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-            };
-            let (dst_access, dst_stage) = if level + 1 < mip_levels {
-                (
+            if level + 1 < mip_levels {
+                cmd_image_barrier(
+                    device,
+                    cmd,
+                    image,
+                    vk::ImageAspectFlags::COLOR,
+                    level,
+                    1,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::AccessFlags::TRANSFER_WRITE,
                     vk::AccessFlags::TRANSFER_READ,
                     vk::PipelineStageFlags::TRANSFER,
-                )
-            } else {
-                (
-                    vk::AccessFlags::SHADER_READ,
-                    vk::PipelineStageFlags::FRAGMENT_SHADER,
-                )
-            };
-            cmd_image_barrier(
-                device,
-                cmd,
-                image,
-                vk::ImageAspectFlags::COLOR,
-                level,
-                1,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                next_layout,
-                vk::AccessFlags::TRANSFER_WRITE,
-                dst_access,
-                vk::PipelineStageFlags::TRANSFER,
-                dst_stage,
-            );
+                    vk::PipelineStageFlags::TRANSFER,
+                );
+            }
 
             mip_w = next_w;
             mip_h = next_h;
         }
+
+        // Final batched barrier: mips 0..N-1 (TRANSFER_SRC) + mip N-1 (TRANSFER_DST) -> SHADER_READ_ONLY.
+        let final_barriers = [
+            vk::ImageMemoryBarrier::default()
+                .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: mip_levels - 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .src_access_mask(vk::AccessFlags::TRANSFER_READ)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ),
+            vk::ImageMemoryBarrier::default()
+                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: mip_levels - 1,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ),
+        ];
+        device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &final_barriers,
+        );
     }
 }
 

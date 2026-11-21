@@ -1290,14 +1290,19 @@ impl DesktopPanel {
     }
 
     /// Where the eyes rest on a panel's source, with the radius they see sharply, for its
-    /// encoder. `None` when they are on no panel, and without eye tracking: the head direction
-    /// says little about where within a panel the eyes are.
+    /// encoder. `None` when they are away from every panel, and without eye tracking: the head
+    /// direction says little about where within a panel the eyes are.
+    ///
+    /// A gaze ray that misses a panel's strict 1 mm border by less than `FOVEA_DEG` (for example
+    /// from eye-tracker calibration droop when looking into the bottom-left/bottom-right corners,
+    /// or while the sharp fovea still covers that corner) clamps to the nearest edge/corner
+    /// instead of dropping to `None` and leaving that corner squeezed at peripheral resolution.
     pub fn gaze_focus(&self) -> Option<DesktopGaze> {
         if !self.placed {
             return None;
         }
         let gaze = self.gaze?;
-        let hit = self.raycast(gaze)?;
+        let hit = self.nearest_gaze_hit(gaze, FOVEA_DEG.to_radians())?;
         let (pose, width, height) = self.panel_geom(hit.panel)?;
         let span = long_edge_span(
             gaze.position,
@@ -3628,6 +3633,150 @@ impl DesktopPanel {
         // pointed forward, so its ray runs out past the picture. Use where the hand lines up
         // with the picture instead of that far point.
         self.raycast_from_face(aim).or(aimed)
+    }
+
+    /// Direct front-surface hit from `gaze`, or the nearest point on any panel within
+    /// `max_angle_rad` of the gaze ray so corners and edges stay sharp even when eye-tracking
+    /// droop puts the ray slightly past the border.
+    fn nearest_gaze_hit(&self, gaze: Pose, max_angle_rad: f32) -> Option<RayHit> {
+        if let Some(hit) = self.raycast(gaze) {
+            return Some(hit);
+        }
+        let mut best: Option<(f32, RayHit)> = None;
+        let mut consider = |panel: u64, pose: Pose, width: f32, height: f32, half_angle: f32| {
+            let Some((angle, hit)) =
+                self.nearest_panel_hit(panel, pose, width, height, half_angle, gaze, max_angle_rad)
+            else {
+                return;
+            };
+            if best
+                .as_ref()
+                .is_none_or(|(best_angle, _)| angle < *best_angle)
+            {
+                best = Some((angle, hit));
+            }
+        };
+        if !self.emptied {
+            consider(
+                PANEL_ID,
+                self.pose,
+                self.width,
+                self.height,
+                self.panel_half_angle(PANEL_ID),
+            );
+        }
+        for (order, copy) in self.copies.iter().enumerate() {
+            let pose = drawn_pose(copy.pose, (order + 1) as f32 * SURFACE_BIAS_M);
+            consider(
+                copy.id,
+                pose,
+                copy.width,
+                copy.height,
+                self.panel_half_angle(copy.id),
+            );
+        }
+        best.map(|(_, hit)| hit)
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn nearest_panel_hit(
+        &self,
+        panel: u64,
+        pose: Pose,
+        width: f32,
+        height: f32,
+        half_angle: f32,
+        gaze: Pose,
+        max_angle_rad: f32,
+    ) -> Option<(f32, RayHit)> {
+        let right = pose.orientation * Vec3::X;
+        let up = pose.orientation * Vec3::Y;
+        let normal = pose.orientation * Vec3::Z;
+        let direction = gaze.orientation * Vec3::NEG_Z;
+        let half_w = (width * 0.5).max(1e-6);
+        let half_h = (height * 0.5).max(1e-6);
+
+        let mut clamped_xy: Option<(f32, f32)> = None;
+        if half_angle >= 1e-4 {
+            let rel = gaze.position - pose.position;
+            let origin = Vec3::new(rel.dot(right), rel.dot(up), rel.dot(normal));
+            let delta = Vec3::new(
+                direction.dot(right),
+                direction.dot(up),
+                direction.dot(normal),
+            );
+            let radius = half_w / half_angle;
+            let a = delta.x * delta.x + delta.z * delta.z;
+            if a >= 1e-8 {
+                let b = 2.0 * (origin.x * delta.x + origin.z * delta.z - radius * delta.z);
+                let c = origin.x * origin.x + origin.z * origin.z - 2.0 * radius * origin.z;
+                let disc = b * b - 4.0 * a * c;
+                if disc >= 0.0 {
+                    let root = disc.sqrt();
+                    let head_on_front = (self.head.position - pose.position).dot(normal) > 0.0;
+                    let mut best_t = f32::MAX;
+                    for t in [(-b - root) / (2.0 * a), (-b + root) / (2.0 * a)] {
+                        if t <= 1e-4 || t >= best_t {
+                            continue;
+                        }
+                        let x = origin.x + t * delta.x;
+                        let y = origin.y + t * delta.y;
+                        let z = origin.z + t * delta.z;
+                        let from_front = delta.x * -x + delta.z * (radius - z) < 0.0;
+                        if !from_front && !head_on_front {
+                            continue;
+                        }
+                        let angle = x.atan2(radius - z);
+                        best_t = t;
+                        clamped_xy = Some((
+                            (angle / half_angle).clamp(-1.0, 1.0),
+                            (y / half_h).clamp(-1.0, 1.0),
+                        ));
+                    }
+                }
+            }
+        }
+
+        let (nx, ny) = clamped_xy.unwrap_or_else(|| {
+            let to_center = pose.position - gaze.position;
+            let denom = direction.dot(normal);
+            let target = if denom.abs() > 1e-4 {
+                let t = to_center.dot(normal) / denom;
+                if t > 0.0 {
+                    gaze.position + direction * t
+                } else {
+                    gaze.position + direction * to_center.length()
+                }
+            } else {
+                gaze.position + direction * to_center.length()
+            };
+            let offset = target - pose.position;
+            (
+                (offset.dot(right) / half_w).clamp(-1.0, 1.0),
+                (offset.dot(up) / half_h).clamp(-1.0, 1.0),
+            )
+        });
+
+        let point = surface_point(pose, width, height, half_angle, nx, ny);
+        let to_point = point - gaze.position;
+        let dist = to_point.length();
+        if dist < 1e-4 || to_point.dot(direction) <= 0.0 {
+            return None;
+        }
+        let angle = direction.angle_between(to_point);
+        if angle > max_angle_rad {
+            return None;
+        }
+        Some((
+            angle,
+            RayHit {
+                u: (nx * 0.5 + 0.5).clamp(0.0, 1.0),
+                v: (0.5 - ny * 0.5).clamp(0.0, 1.0),
+                point,
+                panel,
+                t: dist,
+            },
+        ))
     }
 
     /// `raycast`, except that the open menu's panel comes first. The menu is drawn over every
@@ -6410,5 +6559,56 @@ mod tests {
             }]
         );
         assert!(panel.copies.is_empty());
+    }
+
+    #[test]
+    fn gaze_just_past_a_panel_corner_clamps_to_that_corner() {
+        for curve_deg in [0.0_f32, 40.0] {
+            let mut panel = DesktopPanel::new(16.0 / 9.0);
+            panel.update(
+                Pose::IDENTITY,
+                [None, None],
+                [false, false],
+                [Vec2::ZERO; 2],
+                0.01,
+            );
+            panel.look.curve_deg = curve_deg;
+            let half = curve_half_angle(curve_deg);
+
+            // Gaze 3 degrees below and outside the bottom-left and bottom-right corners:
+            // strict raycast misses, but gaze_focus must still clamp to the corner so foveation
+            // moves there instead of leaving the corner stuck at peripheral resolution.
+            for (nx, expect_x) in [(-1.0_f32, 0.0_f32), (1.0, 1.0)] {
+                let corner = surface_point(panel.pose, panel.width, panel.height, half, nx, -1.0);
+                let to_corner = corner.normalize();
+                let overshoot = Quat::from_rotation_x(-3.0_f32.to_radians())
+                    * Quat::from_rotation_y((-nx * 2.0_f32).to_radians());
+                let dir = (overshoot * to_corner).normalize();
+                let gaze = Pose {
+                    position: Vec3::ZERO,
+                    orientation: Quat::from_rotation_arc(Vec3::NEG_Z, dir),
+                };
+                panel.set_gaze(Some(gaze));
+                assert!(
+                    panel.raycast(gaze).is_none(),
+                    "curve={curve_deg} expected strict raycast to miss outside corner"
+                );
+                let focus = panel
+                    .gaze_focus()
+                    .expect("corner within FOVEA_DEG must focus");
+                assert!(
+                    (focus.x - expect_x).abs() < 0.05 && focus.y > 0.95,
+                    "curve={curve_deg} nx={nx}: unexpected corner focus {focus:?}"
+                );
+            }
+
+            // Looking well away (> FOVEA_DEG) still returns None.
+            let away = Pose {
+                position: Vec3::ZERO,
+                orientation: Quat::from_rotation_x(-65.0_f32.to_radians()),
+            };
+            panel.set_gaze(Some(away));
+            assert!(panel.gaze_focus().is_none());
+        }
     }
 }

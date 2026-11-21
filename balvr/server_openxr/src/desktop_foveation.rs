@@ -70,13 +70,17 @@ pub fn region_move(
     shift: [f32; 2],
     focus: [f32; 4],
 ) -> Option<[f32; 2]> {
+    let moved = center_shift(params, size, [focus[0], focus[1]]);
     let leaves = (0..2).any(|axis| {
         let center_size = params.center_size[axis];
         let low = (1.0 - center_size) * 0.5 * (shift[axis] + 1.0);
         let margin = focus[axis + 2] * 0.5;
-        focus[axis] - margin < low || focus[axis] + margin > low + center_size
+        // Only an axis that can still shift further in the direction the eyes left triggers a move:
+        // when Y is already pinned at the top/bottom edge, looking slightly inside that edge must
+        // not force unnecessary horizontal re-centers while X is still comfortably in-region.
+        (focus[axis] - margin < low && moved[axis] < shift[axis])
+            || (focus[axis] + margin > low + center_size && moved[axis] > shift[axis])
     });
-    let moved = center_shift(params, size, [focus[0], focus[1]]);
     (leaves && moved != shift).then_some(moved)
 }
 
@@ -234,6 +238,13 @@ mod tests {
         let edge = region_move(&params, size, middle, [0.99, 0.5, 0.1, 0.18]).unwrap();
         assert_eq!(
             region_move(&params, size, edge, [0.995, 0.5, 0.1, 0.18]),
+            None
+        );
+        // When Y is already pinned at the bottom edge, looking near the bottom must not
+        // spuriously re-center X while X is still comfortably inside the region.
+        let bottom_right = region_move(&params, size, middle, [0.95, 0.95, 0.1, 0.18]).unwrap();
+        assert_eq!(
+            region_move(&params, size, bottom_right, [0.76, 0.92, 0.1, 0.18]),
             None
         );
     }

@@ -85,13 +85,13 @@ struct DirectInsetSpec {
 }
 
 #[derive(Clone, Copy, Default)]
-struct DirectFfeEye {
-    bounds: [f32; 4],
-    center: [f32; 4],
-    left_arg: [f32; 4],
-    left_out: [f32; 4],
-    right_arg: [f32; 4],
-    right_out: [f32; 4],
+pub(crate) struct DirectFfeEye {
+    pub(crate) bounds: [f32; 4],
+    pub(crate) center: [f32; 4],
+    pub(crate) left_arg: [f32; 4],
+    pub(crate) left_out: [f32; 4],
+    pub(crate) right_arg: [f32; 4],
+    pub(crate) right_out: [f32; 4],
 }
 
 #[repr(C)]
@@ -435,7 +435,7 @@ fn ndc_to_fdm_uv(center_ndc: Vec2) -> Vec2 {
 
 /// Fills a tightly packed `R8G8_UNORM` fragment density map with a circular eye-tracked
 /// `1x1 / 2x2 / 4x4` profile centered on `center_uv` (`(0,0)` top-left .. `(1,1)` bottom-right).
-fn fill_radial_fdm(dst: &mut [u8], size: UVec2, center_uv: Vec2, level: u8) {
+pub(crate) fn fill_radial_fdm(dst: &mut [u8], size: UVec2, center_uv: Vec2, level: u8) {
     let w = size.x as usize;
     let h = size.y as usize;
     let (r_full, r_half, outer_val) = match level {
@@ -2656,7 +2656,9 @@ fn safe_div(num: f32, den: f32) -> f32 {
 
 /// Converts the canonical `foveated_encoding_data` vectors into division-free per-eye constants
 /// with `view_size_ratio` folded directly into the FMA coefficients.
-fn precompute_ffe_eyes(foveation: &[Vec4; FOVEATION_UNIFORM_VEC4_COUNT]) -> [DirectFfeEye; 2] {
+pub(crate) fn precompute_ffe_eyes(
+    foveation: &[Vec4; FOVEATION_UNIFORM_VEC4_COUNT],
+) -> [DirectFfeEye; 2] {
     let view_ratio = foveation[0].truncate();
     let edge_ratio = Vec2::new(foveation[0].z, foveation[0].w);
 
@@ -2763,7 +2765,7 @@ fn linear_to_srgb_f64(y: f64) -> f64 {
 /// 8-bit sRGB error across all 256 input codes is strictly below `0.5 LSB`:
 /// - Bright (`c >= 0.04045`): degree-4 Horner polynomial `c0 + c*(c1 + c*(c2 + c*(c3 + c*c4)))`
 /// - Dark (`c < 0.04045`): `c*(d1 + c*d2)` (exact zero at `c = 0`)
-fn fit_srgb_gamma_polynomial(encoding_gamma: f32) -> Option<([f32; 4], [f32; 4])> {
+pub(crate) fn fit_srgb_gamma_polynomial(encoding_gamma: f32) -> Option<([f32; 4], [f32; 4])> {
     const THRESHOLD: f64 = 0.04045;
     if encoding_gamma < 0.0 || !encoding_gamma.is_finite() {
         return None;

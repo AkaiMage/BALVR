@@ -25,6 +25,7 @@ pub(crate) const FLAG_SRGB_TO_LINEAR: u32 = 1 << 1;
 pub(crate) const FLAG_ENCODING_GAMMA: u32 = 1 << 2;
 pub(crate) const FLAG_YCBCR_IDENTITY: u32 = 1 << 3;
 pub(crate) const FLAG_TEN_BIT_YUV: u32 = 1 << 4;
+pub(crate) const FLAG_POLY_TRANSFER: u32 = 1 << 5;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -35,6 +36,9 @@ pub(crate) struct BlitPushConstants {
     pub edge_fade: f32,
     pub encoding_gamma: f32,
     pub flags: u32,
+    pub _pad: u32,
+    pub transfer_poly_0: [f32; 4],
+    pub transfer_poly_1: [f32; 4],
 }
 
 pub(crate) const STAGING_VERT_SPV: &[u8] =
@@ -711,6 +715,9 @@ impl StagingRenderer {
                     edge_fade: 0.0,
                     encoding_gamma: 0.0,
                     flags,
+                    _pad: 0,
+                    transfer_poly_0: [0.0; 4],
+                    transfer_poly_1: [0.0; 4],
                 };
                 device.cmd_push_constants(
                     cmd,
@@ -761,6 +768,9 @@ impl StagingRenderer {
                         edge_fade: inset.edge_fade,
                         encoding_gamma: 0.0,
                         flags: 0,
+                        _pad: 0,
+                        transfer_poly_0: [0.0; 4],
+                        transfer_poly_1: [0.0; 4],
                     };
                     device.cmd_push_constants(
                         cmd,

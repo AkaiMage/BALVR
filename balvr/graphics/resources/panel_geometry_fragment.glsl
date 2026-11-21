@@ -30,21 +30,21 @@ layout(set = 0, binding = 0) uniform PanelUniforms {
     vec4 uv_clamp;
     vec4 tone;
     vec4 fovea;
-    vec4 extra;        // x = sharpening
+    vec4 extra;        // x = sharpening, y = 1.0 / columns, zw = texture_size
 } u;
-layout(set = 1, binding = 0) uniform sampler2D picture;
-layout(set = 1, binding = 1) uniform sampler2D previous;
-layout(location = 0) in vec2 uv;
+layout(set = 1, binding = 0) uniform mediump sampler2D picture;
+layout(set = 1, binding = 1) uniform mediump sampler2D previous;
+layout(location = 0) in highp vec2 uv;
 #endif
 
-layout(location = 0) out vec4 color;
+layout(location = 0) out mediump vec4 color;
 
-const vec4 NEUTRAL_TONE = vec4(0.0, 1.0, 1.0, 1.0);
-const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
+const mediump vec4 NEUTRAL_TONE = vec4(0.0, 1.0, 1.0, 1.0);
+const mediump vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
 
-vec3 apply_tone(vec3 linear, vec4 tone) {
+mediump vec3 apply_tone(mediump vec3 linear, mediump vec4 tone) {
     // The picture is linear light. The controls act in display space, where they look even.
-    vec3 display = pow(clamp(linear, 0.0, 1.0), vec3(1.0 / 2.2));
+    mediump vec3 display = pow(clamp(linear, 0.0, 1.0), vec3(1.0 / 2.2));
     display = (display - 0.5) * tone.y + 0.5 + tone.x;
     display = mix(vec3(dot(display, LUMA)), display, tone.z);
     display = pow(clamp(display, 0.0, 1.0), vec3(1.0 / tone.w));
@@ -52,18 +52,18 @@ vec3 apply_tone(vec3 linear, vec4 tone) {
 }
 
 #ifndef CRT
-vec4 picture_at(vec2 p) {
-    vec4 current = texture(picture, p);
-    float blend = u.right_blend.w;
+mediump vec4 picture_at(highp vec2 p) {
+    mediump vec4 current = texture(picture, p);
+    mediump float blend = u.right_blend.w;
     if (blend < 1.0) {
         current = mix(texture(previous, p), current, blend);
     }
     return current;
 }
 
-vec4 picture_lod(vec2 p, float lod) {
-    vec4 current = textureLod(picture, p, lod);
-    float blend = u.right_blend.w;
+mediump vec4 picture_lod(highp vec2 p, mediump float lod) {
+    mediump vec4 current = textureLod(picture, p, lod);
+    mediump float blend = u.right_blend.w;
     if (blend < 1.0) {
         current = mix(textureLod(previous, p, lod), current, blend);
     }
@@ -165,14 +165,13 @@ void main() {
 #elif defined(CUTOUT)
 
 void main() {
-    vec2 half_texel = 0.5 / vec2(textureSize(picture, 0));
-    vec2 lo = min(u.uv_clamp.xy + half_texel, (u.uv_clamp.xy + u.uv_clamp.zw) * 0.5);
-    vec2 hi = max(u.uv_clamp.zw - half_texel, lo);
-    vec4 sampled = picture_at(clamp(uv, lo, hi));
+    highp vec2 lo = u.uv_clamp.xy;
+    highp vec2 hi = u.uv_clamp.zw;
+    mediump vec4 sampled = picture_at(clamp(uv, lo, hi));
     if (sampled.a <= 1.0 / 255.0) {
         discard;
     }
-    vec3 straight = sampled.rgb / sampled.a;
+    mediump vec3 straight = sampled.rgb / sampled.a;
     if (u.tone != NEUTRAL_TONE) {
         straight = apply_tone(straight, u.tone);
     }
@@ -182,25 +181,28 @@ void main() {
 #else
 
 void main() {
-    vec2 texels = vec2(textureSize(picture, 0));
-    vec2 lo = min(u.uv_clamp.xy + 0.5 / texels, (u.uv_clamp.xy + u.uv_clamp.zw) * 0.5);
-    vec2 hi = max(u.uv_clamp.zw - 0.5 / texels, lo);
-    vec3 sampled = picture_at(clamp(uv, lo, hi)).rgb;
-    float sharpening = u.extra.x;
-    if (sharpening > 0.0) {
-        vec2 dx = dFdx(uv);
-        vec2 dy = dFdy(uv);
-        float fade = u.fovea.w > 0.0
-            ? 1.0 - smoothstep(u.fovea.z, u.fovea.w, distance(gl_FragCoord.xy, u.fovea.xy))
-            : 0.0;
-        if (fade > 0.0) {
-            float footprint = max(dot(dx * texels, dx * texels), dot(dy * texels, dy * texels));
-            float lod = max(0.5 * log2(footprint), 0.0);
-            vec3 around = picture_lod(clamp(uv + dx, lo, hi), lod).rgb
-                + picture_lod(clamp(uv - dx, lo, hi), lod).rgb
-                + picture_lod(clamp(uv + dy, lo, hi), lod).rgb
-                + picture_lod(clamp(uv - dy, lo, hi), lod).rgb;
-            sampled = max(sampled + sharpening * fade * (sampled - around * 0.25), 0.0);
+    highp vec2 lo = u.uv_clamp.xy;
+    highp vec2 hi = u.uv_clamp.zw;
+    mediump vec3 sampled = picture_at(clamp(uv, lo, hi)).rgb;
+    mediump float sharpening = u.extra.x;
+    if (sharpening > 0.0 && u.fovea.w > 0.0) {
+        highp vec2 df = gl_FragCoord.xy - u.fovea.xy;
+        highp float dist2 = dot(df, df);
+        if (dist2 < u.fovea.w * u.fovea.w) {
+            mediump float fade = 1.0 - smoothstep(u.fovea.z, u.fovea.w, sqrt(dist2));
+            if (fade > 0.0) {
+                highp vec2 dx = dFdx(uv);
+                highp vec2 dy = dFdy(uv);
+                highp vec2 texels = u.extra.zw;
+                highp float footprint =
+                    max(dot(dx * texels, dx * texels), dot(dy * texels, dy * texels));
+                mediump float lod = max(0.5 * log2(footprint), 0.0);
+                mediump vec3 around = picture_lod(clamp(uv + dx, lo, hi), lod).rgb
+                    + picture_lod(clamp(uv - dx, lo, hi), lod).rgb
+                    + picture_lod(clamp(uv + dy, lo, hi), lod).rgb
+                    + picture_lod(clamp(uv - dy, lo, hi), lod).rgb;
+                sampled = max(sampled + sharpening * fade * (sampled - around * 0.25), 0.0);
+            }
         }
     }
     if (u.tone != NEUTRAL_TONE) {

@@ -25,10 +25,10 @@ use balvr_common::{
     parking_lot::{Mutex, RwLock},
 };
 use balvr_graphics::{
-    CrtBaker, CrtEffect, CrtTarget, DesktopOverlayRenderer, DesktopOverlayView,
-    DesktopPictureBlitter, DesktopPictureTarget, FoveatedFrame, GpuPassTimer, GraphicsContext,
-    MenuQuad, OverlaySurface, PanelColor, PanelEffect, PanelGeometry, PanelSurface,
-    PanelSwapchainImage, PointerRay, view_params_for_panel,
+    CrtBaker, CrtEffect, CrtTarget, DecodedFrame, DesktopFrameBatcher, DesktopOverlayRenderer,
+    DesktopOverlayView, DesktopPictureBlitter, DesktopPictureTarget, FoveatedFrame, GpuPassTimer,
+    GraphicsContext, MenuQuad, OverlaySurface, PanelColor, PanelEffect, PanelGeometry,
+    PanelSurface, PanelSwapchainImage, PointerRay, view_params_for_panel,
 };
 use balvr_packets::{
     DesktopGaze, DesktopPlayerState, DesktopShowSource, DesktopSourceDetail, DesktopStreamConfig,
@@ -323,6 +323,15 @@ struct CrtBake {
     fades: bool,
 }
 
+struct PendingCrtBake {
+    key: (u64, usize),
+    stream: u8,
+    uv: [f32; 4],
+    color: PanelColor,
+    crt: CrtEffect,
+    bake_previous: bool,
+}
+
 /// Everything a CRT is drawn from. The same input draws the same CRT again.
 #[derive(PartialEq)]
 struct CrtInput {
@@ -599,6 +608,9 @@ pub struct DesktopStreamContext {
     /// When the streams that blend were last logged, and which they were.
     blend_report: (Instant, Vec<u8>),
     decoder_settings: DecoderSettings,
+    /// Declared before `decoders` so in-flight GPU work finishes and pinned `DecodedFrame` leases
+    /// are released before decoders tear down.
+    frame_batcher: DesktopFrameBatcher,
     /// Declared before `decoder_worker`, so these drop first, then the worker finishes the
     /// drops queued on it before the context is gone.
     decoders: HashMap<u8, (VideoDecoderConfig, VideoDecoderSource)>,
@@ -703,11 +715,20 @@ impl DesktopStreamContext {
                 .enumerate_images()
                 .map_err(|error| anyhow!("{error:?}"))
         };
-        let panel_foveation = graphics::create_eye_tracked_foveation_profile(
-            &xr_session,
-            xr::FoveationLevelFB::HIGH,
-            false,
-        );
+        // Adreno 650 (`vulkan.kona.so`) segfaults in `vkEndCommandBuffer` when combining
+        // non-subsampled `D24_UNORM_S8_UINT` depth/stencil with `VK_EXT_fragment_density_map`,
+        // while Pico's `XR_FB_foveation_vulkan` stays center-locked and blurs peripheral desktop
+        // text. Skip swapchain FDM on Pico so every desktop monitor stays crisp wherever you look;
+        // other headsets still use `XR_META_foveation_eye_tracked` when available.
+        let panel_foveation = (!platform.is_pico())
+            .then(|| {
+                graphics::create_eye_tracked_foveation_profile(
+                    &xr_session,
+                    xr::FoveationLevelFB::HIGH,
+                    false,
+                )
+            })
+            .flatten();
         let (left_panels, left_foveated) = AppSwapchain::create_foveated(
             &xr_session,
             &gfx_ctx,
@@ -730,8 +751,9 @@ impl DesktopStreamContext {
             graphics::enumerate_panel_swapchain_images(&panel_swapchains[1], right_foveated)
                 .map_err(|error| anyhow!("{error:?}"))?,
         ];
-        let panel_geometry = PanelGeometry::new(Rc::clone(&gfx_ctx), format);
+        let panel_geometry = PanelGeometry::new(Rc::clone(&gfx_ctx), format, None);
         let crt_baker = CrtBaker::new(Rc::clone(&gfx_ctx));
+        let frame_batcher = DesktopFrameBatcher::new(Rc::clone(&gfx_ctx));
         let gpu_timer = GpuPassTimer::new(
             Rc::clone(&gfx_ctx),
             &[
@@ -826,6 +848,7 @@ impl DesktopStreamContext {
                 buffering_history_weight: picture.buffering_history_weight,
                 options: picture.mediacodec_extra_options.clone(),
             },
+            frame_batcher,
             decoders: HashMap::new(),
             wanted_decoders: HashMap::new(),
             sinks,
@@ -1178,13 +1201,23 @@ impl DesktopStreamContext {
                 .iter()
                 .any(|picture| picture.in_view && picture.stream == id)
         };
+        struct PendingBlit {
+            stream: u8,
+            frame_idx: usize,
+            foveation: Option<(BalvrFoveatedEncodingParams, UVec2, Vec2)>,
+            visible: bool,
+        }
+        let mut pinned_frames: Vec<DecodedFrame> = Vec::new();
+        let mut pending_blits: Vec<PendingBlit> = Vec::new();
         // The picture being watched shows each frame as it arrives, however slow its content.
         let mut reported_timestamps: Vec<Duration> = Vec::new();
         for (stream, (_, source)) in &mut self.decoders {
             let Some((timestamp, frame)) = source.get_frame() else {
                 continue;
             };
-            frame.wait_acquire_fence_cpu();
+            // Do not wait on `frame`'s acquire fence on CPU: `DesktopFrameBatcher::submit_frame`
+            // imports the SYNC_FD into a pooled Vulkan semaphore waited on by the GPU before the
+            // blit's fragment shader runs, and pins `frame` until the ring slot's fence signals.
             let buffer = frame.as_ptr();
             if !reported_timestamps.contains(&timestamp) {
                 reported_timestamps.push(timestamp);
@@ -1198,8 +1231,7 @@ impl DesktopStreamContext {
             let shown = self.pictures.get(stream).map(StreamPicture::decoded_size);
             let takes_pending = self.pending_pictures.get(stream).is_some_and(|pending| {
                 shown.is_none_or(|shown| {
-                    // Safety: `buffer` is the decoder's AHardwareBuffer, valid until its next
-                    // frame.
+                    // Safety: `buffer` is the decoder's AHardwareBuffer, pinned in `pinned_frames`.
                     let size = unsafe { balvr_graphics::hardware_buffer_size(buffer) };
                     holds_pending(size, shown, pending.decoded_size())
                 })
@@ -1238,20 +1270,22 @@ impl DesktopStreamContext {
             }
             // A frame whose center never arrived, as one decoded before the first recorded,
             // takes the stream's starting center. Every view of it was squeezed around it.
-            let foveation = picture.foveation.as_ref().map(|params| FoveatedFrame {
-                params,
-                views: picture.views,
-                center: center.unwrap_or(Vec2::from_array(params.center_shifts[0])),
+            let foveation = picture.foveation.as_ref().map(|params| {
+                (
+                    *params,
+                    picture.views,
+                    center.unwrap_or(Vec2::from_array(params.center_shifts[0])),
+                )
             });
             let visible = stream_in_view(*stream);
-            // Safety: `buffer` is the decoder's AHardwareBuffer, valid until its next frame, and
-            // its size matches the picture's decoded size as far as `holds_pending` can tell.
-            self.gpu_timer.begin(TIMED_COPY_PASS);
-            unsafe { self.blitter.blit(buffer, &picture.target, foveation) };
-            if visible {
-                picture.target.ensure_mipmaps();
-            }
-            self.gpu_timer.end(TIMED_COPY_PASS);
+            let frame_idx = pinned_frames.len();
+            pinned_frames.push(frame);
+            pending_blits.push(PendingBlit {
+                stream: *stream,
+                frame_idx,
+                foveation,
+                visible,
+            });
             picture.ready = true;
             picture.copies += 1;
         }
@@ -1260,6 +1294,7 @@ impl DesktopStreamContext {
         }
         // A stream whose last frame arrived while all its panels were out of view builds its mips
         // when a panel comes back into view, even if the desktop is still and sends no new frame.
+        let mut extra_dirty_mips: Vec<(u8, bool)> = Vec::new();
         for (&stream, picture) in &self.pictures {
             if !stream_in_view(stream) {
                 continue;
@@ -1270,12 +1305,7 @@ impl DesktopStreamContext {
                 .filter(|_| picture.blend.fading)
                 .is_some_and(DesktopPictureTarget::has_dirty_mipmaps);
             if picture.target.has_dirty_mipmaps() || prev_dirty {
-                self.gpu_timer.begin(TIMED_COPY_PASS);
-                picture.target.ensure_mipmaps();
-                if prev_dirty && let Some(previous) = &picture.previous {
-                    previous.ensure_mipmaps();
-                }
-                self.gpu_timer.end(TIMED_COPY_PASS);
+                extra_dirty_mips.push((stream, prev_dirty));
             }
         }
         if self.frame_blending && self.blend_report.0.elapsed() >= BLEND_REPORT_INTERVAL {
@@ -1297,9 +1327,10 @@ impl DesktopStreamContext {
         } else {
             menu_frame.and_then(|frame| self.paint_menu(&menu, &labels, &frame))
         };
-        let keyboard_surface = keyboard
-            .as_ref()
-            .and_then(|keyboard| self.paint_keyboard(keyboard));
+        let (keyboard_surface, keyboard_repainted) = match keyboard.as_ref() {
+            Some(keyboard) => self.paint_keyboard(keyboard),
+            None => (None, false),
+        };
         // The rays go into the panel layer, which saves the compositor a full-view layer, unless
         // the menu or a video's control bar is shown: that quad layer sits above the panels, and
         // the rays must reach it. The keyboard is a panel surface, so those rays already cover it.
@@ -1344,7 +1375,7 @@ impl DesktopStreamContext {
 
         self.gpu_timer.end_frame();
         let now = Instant::now();
-        self.bake_crts(&pictures, now);
+        let pending_crts = self.prepare_crt_bakes(&pictures, now);
         let mut surfaces = pictures
             .iter()
             .filter(|picture| picture.in_view)
@@ -1375,10 +1406,132 @@ impl DesktopStreamContext {
                     .total_cmp(&b.center.distance_squared(head))
             })
         });
-        let panels = if surfaces.is_empty() && panel_pointers.is_empty() {
-            None
+
+        let has_panels = !surfaces.is_empty() || !panel_pointers.is_empty();
+        let acquired_panels = if has_panels {
+            let left = graphics::acquire_swapchain_image(&mut self.panel_swapchains[0])?;
+            let right = match graphics::acquire_swapchain_image(&mut self.panel_swapchains[1]) {
+                Ok(index) => index,
+                Err(error) => {
+                    self.panel_swapchains[0].release_image().ok();
+                    return Err(error);
+                }
+            };
+            Some([left, right])
         } else {
-            self.draw_panel_eyes(&views, gaze, &surfaces, panel_pointers)?;
+            None
+        };
+
+        // Record ALL native Vulkan desktop work for this frame into ONE command buffer and ONE
+        // `vkQueueSubmit` (zero mid-frame fence stalls, GPU-side SYNC_FD waits).
+        if keyboard_repainted
+            || !pending_blits.is_empty()
+            || !extra_dirty_mips.is_empty()
+            || !pending_crts.is_empty()
+            || acquired_panels.is_some()
+        {
+            let blit_ptrs: Vec<*mut std::ffi::c_void> =
+                pinned_frames.iter().map(DecodedFrame::as_ptr).collect();
+            let eye_views = [0, 1].map(|eye| ViewParams {
+                pose: crate::from_xr_pose(views[eye].pose),
+                fov: crate::from_xr_fov(views[eye].fov),
+            });
+            self.frame_batcher.submit_frame(pinned_frames, |rec| {
+                if keyboard_repainted && let Some(picture) = self.keyboard_picture.as_ref() {
+                    rec.finish_wgpu_write(&picture.target);
+                }
+                if !pending_blits.is_empty() || !extra_dirty_mips.is_empty() {
+                    rec.timer_begin(&mut self.gpu_timer, TIMED_COPY_PASS);
+                    for job in &pending_blits {
+                        if let Some(picture) = self.pictures.get(&job.stream) {
+                            let fov = job.foveation.as_ref().map(|(params, views, center)| {
+                                FoveatedFrame {
+                                    params,
+                                    views: *views,
+                                    center: *center,
+                                }
+                            });
+                            // Safety: `blit_ptrs[job.frame_idx]` is pinned inside `frame_batcher`
+                            // until this ring slot's fence signals.
+                            unsafe {
+                                rec.blit(
+                                    &self.blitter,
+                                    blit_ptrs[job.frame_idx],
+                                    &picture.target,
+                                    fov,
+                                );
+                            }
+                            if job.visible {
+                                rec.ensure_mipmaps(&picture.target);
+                            }
+                        }
+                    }
+                    for &(stream, prev_dirty) in &extra_dirty_mips {
+                        if let Some(picture) = self.pictures.get(&stream) {
+                            rec.ensure_mipmaps(&picture.target);
+                            if prev_dirty && let Some(previous) = &picture.previous {
+                                rec.ensure_mipmaps(previous);
+                            }
+                        }
+                    }
+                    rec.timer_end(&mut self.gpu_timer, TIMED_COPY_PASS);
+                }
+                if !pending_crts.is_empty() {
+                    rec.timer_begin(&mut self.gpu_timer, TIMED_CRT_PASS);
+                    for job in &pending_crts {
+                        if let (Some(bake), Some(stream)) =
+                            (self.crt_bakes.get(&job.key), self.pictures.get(&job.stream))
+                        {
+                            if job.bake_previous
+                                && let (Some(prev_crt), Some(prev_pic)) =
+                                    (&bake.previous, &stream.previous)
+                            {
+                                rec.bake_crt(
+                                    &self.crt_baker,
+                                    prev_crt,
+                                    prev_pic,
+                                    job.uv,
+                                    &job.color,
+                                    &job.crt,
+                                );
+                            }
+                            rec.bake_crt(
+                                &self.crt_baker,
+                                &bake.target,
+                                &stream.target,
+                                job.uv,
+                                &job.color,
+                                &job.crt,
+                            );
+                        }
+                    }
+                    rec.timer_end(&mut self.gpu_timer, TIMED_CRT_PASS);
+                }
+                if let Some([left_idx, right_idx]) = acquired_panels {
+                    rec.timer_begin(&mut self.gpu_timer, TIMED_PANELS_PASS);
+                    rec.draw_panel_eyes(
+                        &self.panel_geometry,
+                        [
+                            self.panel_images[0][left_idx as usize],
+                            self.panel_images[1][right_idx as usize],
+                        ],
+                        self.panel_resolution,
+                        self.panel_resolution,
+                        &eye_views,
+                        gaze,
+                        &surfaces,
+                        panel_pointers,
+                    );
+                    rec.timer_end(&mut self.gpu_timer, TIMED_PANELS_PASS);
+                }
+            });
+        }
+
+        let panels = if acquired_panels.is_some() {
+            let left_release = self.panel_swapchains[0].release_image();
+            let right_release = self.panel_swapchains[1].release_image();
+            left_release?;
+            right_release?;
             // Same pose, field, and flags as the ray overlay. A tighter field, or a composition
             // settings chain, is an opaque card on Pico and hides passthrough.
             Some(ProjectionLayerBuilder::new(
@@ -1405,6 +1558,8 @@ impl DesktopStreamContext {
                 }),
                 None,
             ))
+        } else {
+            None
         };
         let mut quads = Vec::new();
         if let Some(placement) = menu_placement {
@@ -1456,51 +1611,14 @@ impl DesktopStreamContext {
         })
     }
 
-    /// Draws the panels, and `pointers` over them, into both eye buffers at the located view.
-    /// Empty pixels stay alpha 0. Sharpening applies around `gaze`.
-    fn draw_panel_eyes(
+    /// Prepares each CRT panel that needs re-baking (updating targets and swap state on CPU) and
+    /// returns the bake jobs to record inside the single frame command buffer.
+    fn prepare_crt_bakes(
         &mut self,
-        views: &[xr::View],
-        gaze: Vec3,
-        surfaces: &[PanelSurface],
-        pointers: &[PointerRay],
-    ) -> xr::Result<()> {
-        let left = graphics::acquire_swapchain_image(&mut self.panel_swapchains[0])?;
-        let right = match graphics::acquire_swapchain_image(&mut self.panel_swapchains[1]) {
-            Ok(index) => index,
-            Err(error) => {
-                self.panel_swapchains[0].release_image().ok();
-                return Err(error);
-            }
-        };
-        // Timed after the acquires: acquiring can make the runtime's own GL context current.
-        self.gpu_timer.begin(TIMED_PANELS_PASS);
-        for (eye, index) in [left, right].into_iter().enumerate() {
-            let eye_view = ViewParams {
-                pose: crate::from_xr_pose(views[eye].pose),
-                fov: crate::from_xr_fov(views[eye].fov),
-            };
-            self.panel_geometry.draw(
-                self.panel_images[eye][index as usize],
-                self.panel_resolution,
-                self.panel_resolution,
-                &eye_view,
-                eye,
-                gaze,
-                surfaces,
-                pointers,
-            );
-        }
-        self.gpu_timer.end(TIMED_PANELS_PASS);
-        self.panel_swapchains[0].release_image()?;
-        self.panel_swapchains[1].release_image()?;
-        Ok(())
-    }
-
-    /// Brings each CRT panel's picture up to date. It is drawn again only when its stream has a
-    /// new picture or its settings change, never for a frame alone. A panel that stops showing a
-    /// CRT gives its picture up. A 3D panel has one per eye, each drawn from that eye's view.
-    fn bake_crts(&mut self, pictures: &[PanelPicture], now: Instant) {
+        pictures: &[PanelPicture],
+        now: Instant,
+    ) -> Vec<PendingCrtBake> {
+        let mut jobs = Vec::new();
         self.crt_bakes.retain(|&(id, eye), _| {
             pictures.iter().any(|picture| {
                 picture.id == id
@@ -1591,11 +1709,11 @@ impl DesktopStreamContext {
                 if bake.drawn.as_ref() == Some(&input) {
                     continue;
                 }
-                self.gpu_timer.begin(TIMED_CRT_PASS);
                 // A fading stream's panel fades between CRTs of its two pictures. The one
                 // drawn last is the previous picture's when only the picture moved on.
                 let previous_picture = stream.previous.as_ref().filter(|_| stream.blend.fading);
-                bake.fades = if let Some(previous_picture) = previous_picture {
+                let mut bake_previous = false;
+                bake.fades = if previous_picture.is_some() {
                     let follows = bake.drawn.as_ref().is_some_and(|drawn| {
                         drawn.copies + 1 == input.copies
                             && drawn.uv == input.uv
@@ -1608,19 +1726,24 @@ impl DesktopStreamContext {
                     if follows {
                         mem::swap(&mut bake.target, previous);
                     } else {
-                        self.crt_baker
-                            .bake(previous, previous_picture, uv, &picture.color, &crt);
+                        bake_previous = true;
                     }
                     true
                 } else {
                     false
                 };
-                self.crt_baker
-                    .bake(&bake.target, &stream.target, uv, &picture.color, &crt);
-                self.gpu_timer.end(TIMED_CRT_PASS);
                 bake.drawn = Some(input);
+                jobs.push(PendingCrtBake {
+                    key,
+                    stream: picture.stream,
+                    uv,
+                    color: picture.color,
+                    crt,
+                    bake_previous,
+                });
             }
         }
+        jobs
     }
 
     fn paint_menu(
@@ -1646,8 +1769,9 @@ impl DesktopStreamContext {
     }
 
     /// The keyboard's quads are in its own frame, so moving or resizing it paints nothing.
-    /// `None` when the picture cannot be drawn.
-    fn paint_keyboard(&mut self, keyboard: &KeyboardView) -> Option<PanelSurface> {
+    /// Returns `(surface, repainted)` so the caller can transition the target inside the frame's
+    /// single Vulkan command buffer when `repainted` is true.
+    fn paint_keyboard(&mut self, keyboard: &KeyboardView) -> (Option<PanelSurface>, bool) {
         let (texture_w, texture_h) = desktop_keyboard::texture_size();
         let size = UVec2::new(texture_w, texture_h);
         if self
@@ -1672,6 +1796,7 @@ impl DesktopStreamContext {
             .keyboard_picture
             .as_ref()
             .is_some_and(|picture| picture.painted.as_ref() == Some(&keyboard.quads));
+        let mut repainted = false;
         if !unchanged {
             let (canvas_w, canvas_h) = desktop_keyboard::canvas_size();
             let view = view_params_for_panel(Pose::IDENTITY, canvas_w, canvas_h);
@@ -1682,29 +1807,37 @@ impl DesktopStreamContext {
             self.overlay
                 .render_surface(OverlaySurface::Keyboard, 0, &view, &keyboard.quads);
             self.gpu_timer.end(TIMED_MENU_PASS);
-            if let Some(picture) = self.keyboard_picture.as_ref() {
-                picture.target.finish_wgpu_write();
+            repainted = true;
+            if let Some(picture) = self.keyboard_picture.as_mut() {
+                picture.painted = Some(keyboard.quads.clone());
+            } else {
+                return (None, false);
             }
-            self.keyboard_picture.as_mut()?.painted = Some(keyboard.quads.clone());
         }
-        let picture = self.keyboard_picture.as_ref()?;
+        let Some(picture) = self.keyboard_picture.as_ref() else {
+            return (None, false);
+        };
         let texture = picture.target.sample_view();
         let orientation = keyboard.pose.orientation.normalize();
-        Some(PanelSurface {
-            texture: [texture; 2],
-            uv: [[0.0, 0.0, 1.0, 1.0]; 2],
-            previous: [texture; 2],
-            blend: 1.0,
-            center: keyboard.pose.position,
-            right: orientation * Vec3::X * (keyboard.width_m * 0.5),
-            up: orientation * Vec3::Y * (keyboard.height_m * 0.5),
-            mipmapped: picture.target.mipmapped(),
-            color: PanelColor::default(),
-            cutout: true,
-            blend_over: true,
-            curve: 0.0,
-            shade: 1.0,
-        })
+        (
+            Some(PanelSurface {
+                texture: [texture; 2],
+                texture_size: [picture.size; 2],
+                uv: [[0.0, 0.0, 1.0, 1.0]; 2],
+                previous: [texture; 2],
+                blend: 1.0,
+                center: keyboard.pose.position,
+                right: orientation * Vec3::X * (keyboard.width_m * 0.5),
+                up: orientation * Vec3::Y * (keyboard.height_m * 0.5),
+                mipmapped: picture.target.mipmapped(),
+                color: PanelColor::default(),
+                cutout: true,
+                blend_over: true,
+                curve: 0.0,
+                shade: 1.0,
+            }),
+            repainted,
+        )
     }
 
     /// Draws `quads` into `surface`'s layer unless it already shows them. `None` when the layer
@@ -1848,54 +1981,59 @@ fn panel_surface(
         return None;
     }
     let weight = stream.blend.weight(now);
-    let (texture, previous, blend, uv, mipmapped, color, cutout) = match picture.effect {
-        PanelEffect::None => {
-            let current = stream.target.sample_view();
-            // Fading implies a previous picture; without one the current is never read twice.
-            let (previous, blend) = match &stream.previous {
-                Some(previous) => (previous.sample_view(), weight),
-                None => (current, 1.0),
-            };
-            (
-                [current; 2],
-                [previous; 2],
-                blend,
-                picture.uv,
-                stream.target.mipmapped(),
-                picture.color,
-                false,
-            )
-        }
-        // The whole CRT picture, with the panel's color correction already drawn into it.
-        PanelEffect::Crt(_) => {
-            let [left, right] = crt.map(|crt| crt.filter(|crt| crt.drawn.is_some()));
-            let (left, right) = (left?, right?);
-            let texture = [left.target.sample_view(), right.target.sample_view()];
-            let faded_from = |bake: &CrtBake| {
-                bake.previous
-                    .as_ref()
-                    .filter(|_| bake.fades)
-                    .map(CrtTarget::sample_view)
-            };
-            let (previous, blend) = match (faded_from(left), faded_from(right)) {
-                (Some(left), Some(right)) => ([left, right], weight),
-                _ => (texture, 1.0),
-            };
-            let uv = [[0.0, 0.0, 1.0, 1.0]; 2];
-            (
-                texture,
-                previous,
-                blend,
-                uv,
-                left.target.mipmapped(),
-                PanelColor::default(),
-                true,
-            )
-        }
-    };
+    let (texture, texture_size, previous, blend, uv, mipmapped, color, cutout) =
+        match picture.effect {
+            PanelEffect::None => {
+                let current = stream.target.sample_view();
+                // Fading implies a previous picture; without one the current is never read twice.
+                let (previous, blend) = match &stream.previous {
+                    Some(previous) => (previous.sample_view(), weight),
+                    None => (current, 1.0),
+                };
+                (
+                    [current; 2],
+                    [stream.target.size(); 2],
+                    [previous; 2],
+                    blend,
+                    picture.uv,
+                    stream.target.mipmapped(),
+                    picture.color,
+                    false,
+                )
+            }
+            // The whole CRT picture, with the panel's color correction already drawn into it.
+            PanelEffect::Crt(_) => {
+                let [left, right] = crt.map(|crt| crt.filter(|crt| crt.drawn.is_some()));
+                let (left, right) = (left?, right?);
+                let texture = [left.target.sample_view(), right.target.sample_view()];
+                let texture_size = [left.target.size(), right.target.size()];
+                let faded_from = |bake: &CrtBake| {
+                    bake.previous
+                        .as_ref()
+                        .filter(|_| bake.fades)
+                        .map(CrtTarget::sample_view)
+                };
+                let (previous, blend) = match (faded_from(left), faded_from(right)) {
+                    (Some(left), Some(right)) => ([left, right], weight),
+                    _ => (texture, 1.0),
+                };
+                let uv = [[0.0, 0.0, 1.0, 1.0]; 2];
+                (
+                    texture,
+                    texture_size,
+                    previous,
+                    blend,
+                    uv,
+                    left.target.mipmapped(),
+                    PanelColor::default(),
+                    true,
+                )
+            }
+        };
     let orientation = picture.pose.orientation.normalize();
     Some(PanelSurface {
         texture,
+        texture_size,
         uv,
         previous,
         blend,
