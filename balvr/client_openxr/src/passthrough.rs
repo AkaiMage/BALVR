@@ -11,7 +11,7 @@ pub struct PassthroughLayer<'a> {
 }
 
 impl PassthroughLayer<'_> {
-    pub fn new(session: &xr::Session<xr::OpenGlEs>, platform: Platform) -> Result<Self> {
+    pub fn new(session: &xr::Session<xr::Vulkan>, platform: Platform) -> Result<Self> {
         let mut handle_fb = None;
         let mut handle_htc = None;
 
@@ -32,14 +32,14 @@ impl PassthroughLayer<'_> {
     }
 
     /// The runtime has a passthrough extension this layer can use.
-    pub fn supported(session: &xr::Session<xr::OpenGlEs>) -> bool {
+    pub fn supported(session: &xr::Session<xr::Vulkan>) -> bool {
         let exts = session.instance().exts();
         exts.fb_passthrough.is_some() || exts.htc_passthrough.is_some()
     }
 }
 
 impl<'a> Deref for PassthroughLayer<'a> {
-    type Target = xr::CompositionLayerBase<'a, xr::OpenGlEs>;
+    type Target = xr::CompositionLayerBase<'a, xr::Vulkan>;
 
     fn deref(&self) -> &Self::Target {
         if let Some(handle) = &self.handle_fb {

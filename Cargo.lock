@@ -849,6 +849,7 @@ name = "balvr_client_openxr"
 version = "21.0.0-dev14"
 dependencies = [
  "android-activity",
+ "ash",
  "balvr_client_core",
  "balvr_common",
  "balvr_graphics",
@@ -927,11 +928,10 @@ dependencies = [
 name = "balvr_graphics"
 version = "21.0.0-dev14"
 dependencies = [
+ "ash",
  "balvr_common",
  "balvr_session",
- "glow 0.16.0",
  "glyph_brush_layout",
- "khronos-egl",
  "pollster",
  "wgpu 25.0.2",
 ]

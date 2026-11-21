@@ -1,0 +1,693 @@
+use ash::vk;
+use balvr_common::glam::UVec2;
+use std::{cell::RefCell, ffi::CStr, mem, slice};
+
+/// Number of in-flight command buffers / dynamic UBO slices in the ring.
+pub(crate) const FRAME_RING: usize = 4;
+
+/// Core Vulkan handles whose lifetime outlives `wgpu` via `Arc<VulkanCore>` stored in `wgpu-hal`'s
+/// drop callbacks. Destroying `device` and `instance` happens strictly after `wgpu` and all
+/// renderers have released their references.
+pub(crate) struct VulkanCore {
+    pub _entry: ash::Entry,
+    pub instance: ash::Instance,
+    pub physical_device: vk::PhysicalDevice,
+    pub device: ash::Device,
+    pub _queue: vk::Queue,
+    pub queue_family_index: u32,
+    pub queue_index: u32,
+    pub memory_properties: vk::PhysicalDeviceMemoryProperties,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub supports_ahb: bool,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub supports_ycbcr_conversion: bool,
+    pub supports_fragment_density_map: bool,
+    pub max_anisotropy: f32,
+    pub timestamp_period_ns: f32,
+    pub timestamp_valid_bits: u32,
+    pub min_ubo_alignment: u64,
+}
+
+impl VulkanCore {
+    pub fn find_memory_type(
+        &self,
+        type_bits: u32,
+        required_flags: vk::MemoryPropertyFlags,
+    ) -> Option<u32> {
+        let props = &self.memory_properties;
+        for i in 0..props.memory_type_count {
+            if (type_bits & (1 << i)) != 0
+                && props.memory_types[i as usize]
+                    .property_flags
+                    .contains(required_flags)
+            {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    pub fn align_ubo_offset(&self, size: u64) -> u64 {
+        let align = self.min_ubo_alignment.max(256);
+        (size + align - 1) & !(align - 1)
+    }
+
+    pub fn wait_idle(&self) {
+        unsafe {
+            let _ = self.device.device_wait_idle();
+        }
+    }
+}
+
+impl Drop for VulkanCore {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            self.device.destroy_device(None);
+            self.instance.destroy_instance(None);
+        }
+    }
+}
+
+/// Ring of reusable command buffers and fences for short raw-Vulkan submissions on the shared
+/// graphics queue. Waiting only on the slot from `FRAME_RING` submissions ago avoids CPU stalls in
+/// steady state while keeping all temporary/dynamic GPU resources safe to overwrite.
+pub(crate) struct CmdRing {
+    device: ash::Device,
+    queue: vk::Queue,
+    pool: vk::CommandPool,
+    cmds: [vk::CommandBuffer; FRAME_RING],
+    fences: [vk::Fence; FRAME_RING],
+    submitted: [bool; FRAME_RING],
+    cursor: usize,
+}
+
+impl CmdRing {
+    pub fn new(device: ash::Device, queue: vk::Queue, queue_family_index: u32) -> Self {
+        unsafe {
+            let pool = device
+                .create_command_pool(
+                    &vk::CommandPoolCreateInfo::default()
+                        .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
+                        .queue_family_index(queue_family_index),
+                    None,
+                )
+                .expect("vkCreateCommandPool failed");
+            let cmds_vec = device
+                .allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(pool)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(FRAME_RING as u32),
+                )
+                .expect("vkAllocateCommandBuffers failed");
+            let mut fences = Vec::with_capacity(FRAME_RING);
+            for _ in 0..FRAME_RING {
+                let fence = device
+                    .create_fence(
+                        &vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED),
+                        None,
+                    )
+                    .expect("vkCreateFence failed");
+                fences.push(fence);
+            }
+            Self {
+                device,
+                queue,
+                pool,
+                cmds: cmds_vec.try_into().unwrap(),
+                fences: fences.try_into().unwrap(),
+                submitted: [false; FRAME_RING],
+                cursor: 0,
+            }
+        }
+    }
+
+    /// Records commands into the next ring slot and submits to the shared graphics queue.
+    /// `f` receives `(cmd, slot_index)` so callers with ring-indexed resources (like dynamic UBOs)
+    /// can stay synchronized with the fence.
+    pub fn record_and_submit<R>(&mut self, f: impl FnOnce(vk::CommandBuffer, usize) -> R) -> R {
+        let slot = self.cursor;
+        self.cursor = (self.cursor + 1) % FRAME_RING;
+        let cmd = self.cmds[slot];
+        let fence = self.fences[slot];
+
+        unsafe {
+            if self.submitted[slot] {
+                self.device
+                    .wait_for_fences(&[fence], true, u64::MAX)
+                    .expect("vkWaitForFences failed");
+            }
+            self.device
+                .reset_fences(&[fence])
+                .expect("vkResetFences failed");
+            self.device
+                .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                .expect("vkResetCommandBuffer failed");
+            self.device
+                .begin_command_buffer(
+                    cmd,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .expect("vkBeginCommandBuffer failed");
+
+            let result = f(cmd, slot);
+
+            self.device
+                .end_command_buffer(cmd)
+                .expect("vkEndCommandBuffer failed");
+            let cmds = [cmd];
+            let submit = vk::SubmitInfo::default().command_buffers(&cmds);
+            self.device
+                .queue_submit(self.queue, &[submit], fence)
+                .expect("vkQueueSubmit failed");
+            self.submitted[slot] = true;
+            result
+        }
+    }
+
+    /// Submits and waits synchronously on the fence (used for debug readbacks or teardown).
+    pub fn record_submit_and_wait<R>(
+        &mut self,
+        f: impl FnOnce(vk::CommandBuffer, usize) -> R,
+    ) -> R {
+        let slot = self.cursor;
+        let result = self.record_and_submit(f);
+        unsafe {
+            self.device
+                .wait_for_fences(&[self.fences[slot]], true, u64::MAX)
+                .expect("vkWaitForFences failed");
+        }
+        result
+    }
+
+    pub fn wait_all(&self) {
+        let active: Vec<vk::Fence> = self
+            .fences
+            .iter()
+            .zip(self.submitted.iter())
+            .filter_map(|(&fence, &sub)| sub.then_some(fence))
+            .collect();
+        if !active.is_empty() {
+            unsafe {
+                let _ = self.device.wait_for_fences(&active, true, u64::MAX);
+            }
+        }
+    }
+}
+
+impl Drop for CmdRing {
+    fn drop(&mut self) {
+        self.wait_all();
+        unsafe {
+            for fence in self.fences {
+                self.device.destroy_fence(fence, None);
+            }
+            self.device.destroy_command_pool(self.pool, None);
+        }
+    }
+}
+
+/// Host-visible persistently mapped dynamic uniform buffer partitioned into `FRAME_RING` regions.
+pub(crate) struct DynamicUboRing {
+    device: ash::Device,
+    pub buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    mapped: *mut u8,
+    slot_size: u64,
+    stride: u64,
+    pub set_layout: vk::DescriptorSetLayout,
+    desc_pool: vk::DescriptorPool,
+    pub descriptor_set: vk::DescriptorSet,
+    cursors: RefCell<[u64; FRAME_RING]>,
+}
+
+impl DynamicUboRing {
+    pub fn new(core: &VulkanCore, max_draws_per_slot: u64, max_struct_bytes: u64) -> Self {
+        let stride = core.align_ubo_offset(max_struct_bytes);
+        let slot_size = stride * max_draws_per_slot;
+        let total_size = slot_size * FRAME_RING as u64;
+
+        unsafe {
+            let buffer = core
+                .device
+                .create_buffer(
+                    &vk::BufferCreateInfo::default()
+                        .size(total_size)
+                        .usage(vk::BufferUsageFlags::UNIFORM_BUFFER)
+                        .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                    None,
+                )
+                .expect("vkCreateBuffer (UBO ring) failed");
+            let req = core.device.get_buffer_memory_requirements(buffer);
+            let mem_type = core
+                .find_memory_type(
+                    req.memory_type_bits,
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                )
+                .expect("No HOST_VISIBLE|HOST_COHERENT memory type");
+            let memory = core
+                .device
+                .allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(req.size)
+                        .memory_type_index(mem_type),
+                    None,
+                )
+                .expect("vkAllocateMemory (UBO ring) failed");
+            core.device
+                .bind_buffer_memory(buffer, memory, 0)
+                .expect("vkBindBufferMemory failed");
+            let mapped = core
+                .device
+                .map_memory(memory, 0, total_size, vk::MemoryMapFlags::empty())
+                .expect("vkMapMemory failed") as *mut u8;
+
+            let bindings = [vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)];
+            let set_layout = core
+                .device
+                .create_descriptor_set_layout(
+                    &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                    None,
+                )
+                .expect("vkCreateDescriptorSetLayout (UBO) failed");
+            let pool_sizes = [vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC,
+                descriptor_count: 1,
+            }];
+            let desc_pool = core
+                .device
+                .create_descriptor_pool(
+                    &vk::DescriptorPoolCreateInfo::default()
+                        .max_sets(1)
+                        .pool_sizes(&pool_sizes),
+                    None,
+                )
+                .expect("vkCreateDescriptorPool (UBO) failed");
+            let layouts = [set_layout];
+            let descriptor_set = core
+                .device
+                .allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(desc_pool)
+                        .set_layouts(&layouts),
+                )
+                .expect("vkAllocateDescriptorSets (UBO) failed")[0];
+
+            let buf_info = [vk::DescriptorBufferInfo::default()
+                .buffer(buffer)
+                .offset(0)
+                .range(stride)];
+            let write = [vk::WriteDescriptorSet::default()
+                .dst_set(descriptor_set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
+                .buffer_info(&buf_info)];
+            core.device.update_descriptor_sets(&write, &[]);
+
+            Self {
+                device: core.device.clone(),
+                buffer,
+                memory,
+                mapped,
+                slot_size,
+                stride,
+                set_layout,
+                desc_pool,
+                descriptor_set,
+                cursors: RefCell::new([0; FRAME_RING]),
+            }
+        }
+    }
+
+    pub fn reset_slot(&self, slot: usize) {
+        self.cursors.borrow_mut()[slot] = 0;
+    }
+
+    /// Writes `value` into the next aligned slot for `frame_slot`, returning the dynamic offset.
+    pub fn write<T: Copy>(&self, frame_slot: usize, value: &T) -> u32 {
+        let size = mem::size_of::<T>() as u64;
+        assert!(size <= self.stride, "UBO struct exceeds ring stride");
+        let mut cursors = self.cursors.borrow_mut();
+        let local_off = cursors[frame_slot];
+        if local_off + self.stride > self.slot_size {
+            // Wrap safely if a single submission exceeds expected draw count.
+            cursors[frame_slot] = 0;
+        }
+        let local_off = cursors[frame_slot];
+        cursors[frame_slot] = local_off + self.stride;
+        let offset = frame_slot as u64 * self.slot_size + local_off;
+        unsafe {
+            let src = slice::from_raw_parts((value as *const T).cast::<u8>(), size as usize);
+            std::ptr::copy_nonoverlapping(
+                src.as_ptr(),
+                self.mapped.add(offset as usize),
+                src.len(),
+            );
+        }
+        offset as u32
+    }
+}
+
+impl Drop for DynamicUboRing {
+    fn drop(&mut self) {
+        unsafe {
+            self.device.unmap_memory(self.memory);
+            self.device.destroy_descriptor_pool(self.desc_pool, None);
+            self.device
+                .destroy_descriptor_set_layout(self.set_layout, None);
+            self.device.destroy_buffer(self.buffer, None);
+            self.device.free_memory(self.memory, None);
+        }
+    }
+}
+
+pub(crate) fn create_shader_module(device: &ash::Device, spv_bytes: &[u8]) -> vk::ShaderModule {
+    assert_eq!(
+        spv_bytes.len() % 4,
+        0,
+        "SPIR-V byte length must be a multiple of 4"
+    );
+    let words: Vec<u32> = spv_bytes
+        .chunks_exact(4)
+        .map(|chunk| u32::from_le_bytes(chunk.try_into().unwrap()))
+        .collect();
+    unsafe {
+        device
+            .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
+            .expect("vkCreateShaderModule failed")
+    }
+}
+
+pub(crate) fn main_entry_name() -> &'static CStr {
+    c"main"
+}
+
+pub(crate) fn as_bytes<T: Copy>(value: &T) -> &[u8] {
+    unsafe { slice::from_raw_parts((value as *const T).cast::<u8>(), mem::size_of::<T>()) }
+}
+
+pub(crate) fn create_image_2d(
+    core: &VulkanCore,
+    size: UVec2,
+    format: vk::Format,
+    mip_levels: u32,
+    usage: vk::ImageUsageFlags,
+) -> (vk::Image, vk::DeviceMemory) {
+    unsafe {
+        let image = core
+            .device
+            .create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(format)
+                    .extent(vk::Extent3D {
+                        width: size.x,
+                        height: size.y,
+                        depth: 1,
+                    })
+                    .mip_levels(mip_levels)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(usage)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                    .initial_layout(vk::ImageLayout::UNDEFINED),
+                None,
+            )
+            .expect("vkCreateImage failed");
+        let req = core.device.get_image_memory_requirements(image);
+        let mem_type = core
+            .find_memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            .or_else(|| {
+                core.find_memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::empty())
+            })
+            .expect("No suitable memory type for image");
+        let memory = core
+            .device
+            .allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(mem_type),
+                None,
+            )
+            .expect("vkAllocateMemory (image) failed");
+        core.device
+            .bind_image_memory(image, memory, 0)
+            .expect("vkBindImageMemory failed");
+        (image, memory)
+    }
+}
+
+pub(crate) fn create_image_view_2d(
+    device: &ash::Device,
+    image: vk::Image,
+    format: vk::Format,
+    aspect: vk::ImageAspectFlags,
+    base_mip: u32,
+    mip_count: u32,
+) -> vk::ImageView {
+    unsafe {
+        device
+            .create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(image)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(format)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: aspect,
+                        base_mip_level: base_mip,
+                        level_count: mip_count,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    }),
+                None,
+            )
+            .expect("vkCreateImageView failed")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn cmd_image_barrier(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    image: vk::Image,
+    aspect: vk::ImageAspectFlags,
+    base_mip: u32,
+    mip_count: u32,
+    old_layout: vk::ImageLayout,
+    new_layout: vk::ImageLayout,
+    src_access: vk::AccessFlags,
+    dst_access: vk::AccessFlags,
+    src_stage: vk::PipelineStageFlags,
+    dst_stage: vk::PipelineStageFlags,
+) {
+    let barrier = vk::ImageMemoryBarrier::default()
+        .old_layout(old_layout)
+        .new_layout(new_layout)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(vk::ImageSubresourceRange {
+            aspect_mask: aspect,
+            base_mip_level: base_mip,
+            level_count: mip_count,
+            base_array_layer: 0,
+            layer_count: 1,
+        })
+        .src_access_mask(src_access)
+        .dst_access_mask(dst_access);
+    unsafe {
+        device.cmd_pipeline_barrier(
+            cmd,
+            src_stage,
+            dst_stage,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &[barrier],
+        );
+    }
+}
+
+/// Generates mip levels `1..mip_levels` from mip 0 (which must currently be in
+/// `SHADER_READ_ONLY_OPTIMAL` or `COLOR_ATTACHMENT_OPTIMAL`, indicated by `mip0_layout`), and
+/// leaves ALL mip levels `0..mip_levels` in `SHADER_READ_ONLY_OPTIMAL`.
+pub(crate) unsafe fn cmd_generate_mipmaps(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    image: vk::Image,
+    size: UVec2,
+    mip_levels: u32,
+    mip0_layout: vk::ImageLayout,
+) {
+    if mip_levels <= 1 {
+        if mip0_layout != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL {
+            unsafe {
+                cmd_image_barrier(
+                    device,
+                    cmd,
+                    image,
+                    vk::ImageAspectFlags::COLOR,
+                    0,
+                    1,
+                    mip0_layout,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    vk::AccessFlags::SHADER_READ,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                );
+            }
+        }
+        return;
+    }
+
+    unsafe {
+        // Transition mip 0 -> TRANSFER_SRC_OPTIMAL.
+        let (src_access, src_stage) = if mip0_layout == vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL {
+            (
+                vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            )
+        } else {
+            (
+                vk::AccessFlags::SHADER_READ,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+            )
+        };
+        cmd_image_barrier(
+            device,
+            cmd,
+            image,
+            vk::ImageAspectFlags::COLOR,
+            0,
+            1,
+            mip0_layout,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            src_access,
+            vk::AccessFlags::TRANSFER_READ,
+            src_stage,
+            vk::PipelineStageFlags::TRANSFER,
+        );
+
+        let mut mip_w = size.x as i32;
+        let mut mip_h = size.y as i32;
+
+        for level in 1..mip_levels {
+            let next_w = (mip_w / 2).max(1);
+            let next_h = (mip_h / 2).max(1);
+
+            cmd_image_barrier(
+                device,
+                cmd,
+                image,
+                vk::ImageAspectFlags::COLOR,
+                level,
+                1,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::AccessFlags::empty(),
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::TRANSFER,
+            );
+
+            let blit = vk::ImageBlit {
+                src_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: level - 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                src_offsets: [
+                    vk::Offset3D { x: 0, y: 0, z: 0 },
+                    vk::Offset3D {
+                        x: mip_w,
+                        y: mip_h,
+                        z: 1,
+                    },
+                ],
+                dst_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: level,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                dst_offsets: [
+                    vk::Offset3D { x: 0, y: 0, z: 0 },
+                    vk::Offset3D {
+                        x: next_w,
+                        y: next_h,
+                        z: 1,
+                    },
+                ],
+            };
+            device.cmd_blit_image(
+                cmd,
+                image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[blit],
+                vk::Filter::LINEAR,
+            );
+
+            // Previous level is done being read as blit source; transition to SHADER_READ_ONLY.
+            cmd_image_barrier(
+                device,
+                cmd,
+                image,
+                vk::ImageAspectFlags::COLOR,
+                level - 1,
+                1,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::AccessFlags::TRANSFER_READ,
+                vk::AccessFlags::SHADER_READ,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+            );
+
+            // Current level becomes TRANSFER_SRC for next iteration (or SHADER_READ_ONLY if last).
+            let next_layout = if level + 1 < mip_levels {
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL
+            } else {
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+            };
+            let (dst_access, dst_stage) = if level + 1 < mip_levels {
+                (
+                    vk::AccessFlags::TRANSFER_READ,
+                    vk::PipelineStageFlags::TRANSFER,
+                )
+            } else {
+                (
+                    vk::AccessFlags::SHADER_READ,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                )
+            };
+            cmd_image_barrier(
+                device,
+                cmd,
+                image,
+                vk::ImageAspectFlags::COLOR,
+                level,
+                1,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                next_layout,
+                vk::AccessFlags::TRANSFER_WRITE,
+                dst_access,
+                vk::PipelineStageFlags::TRANSFER,
+                dst_stage,
+            );
+
+            mip_w = next_w;
+            mip_h = next_h;
+        }
+    }
+}

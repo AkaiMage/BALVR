@@ -15,7 +15,7 @@ use balvr_common::{
     warn,
 };
 use balvr_graphics::{
-    GraphicsContext, HandData, LobbyRenderer, LobbyViewParams, SDR_FORMAT_GL, StreamRenderer,
+    GraphicsContext, HandData, LobbyRenderer, LobbyViewParams, SDR_FORMAT_VK, StreamRenderer,
     StreamViewParams,
 };
 use balvr_packets::{ButtonEntry, ButtonValue, ClientStreamConfig, FaceData, TrackingData};
@@ -670,7 +670,7 @@ pub struct BalvrStreamConfig {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn balvr_initialize_opengl() {
-    GRAPHICS_CONTEXT.set(Some(Rc::new(GraphicsContext::new_gl())));
+    error!("balvr_initialize_opengl is unsupported: BALVR client now uses Vulkan");
 }
 
 #[unsafe(no_mangle)]
@@ -681,9 +681,9 @@ pub extern "C" fn balvr_destroy_opengl() {
 fn convert_swapchain_array(
     swapchain_textures: *mut *const u32,
     swapchain_length: u32,
-) -> [Vec<u32>; 2] {
+) -> [Vec<u64>; 2] {
     let swapchain_length = swapchain_length as usize;
-    let mut left_swapchain = vec![0; swapchain_length];
+    let mut left_swapchain = vec![0u32; swapchain_length];
     unsafe {
         ptr::copy_nonoverlapping(
             *swapchain_textures,
@@ -691,7 +691,7 @@ fn convert_swapchain_array(
             swapchain_length,
         )
     };
-    let mut right_swapchain = vec![0; swapchain_length];
+    let mut right_swapchain = vec![0u32; swapchain_length];
     unsafe {
         ptr::copy_nonoverlapping(
             *swapchain_textures.offset(1),
@@ -700,7 +700,10 @@ fn convert_swapchain_array(
         )
     };
 
-    [left_swapchain, right_swapchain]
+    [
+        left_swapchain.into_iter().map(u64::from).collect(),
+        right_swapchain.into_iter().map(u64::from).collect(),
+    ]
 }
 
 #[unsafe(no_mangle)]
@@ -759,7 +762,7 @@ pub extern "C" fn balvr_start_stream_opengl(config: BalvrStreamConfig) {
         view_resolution,
         balvr_graphics::compute_target_view_resolution(view_resolution, &upscaling),
         swapchain_textures,
-        SDR_FORMAT_GL,
+        SDR_FORMAT_VK.as_raw() as i64,
         foveated_encoding,
         true,
         false, // TODO: limited range fix config

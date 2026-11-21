@@ -3,18 +3,18 @@ use crate::{
     interaction::{self, InteractionContext},
 };
 use balvr_common::{Pose, ViewParams, error, glam::UVec2, parking_lot::RwLock};
-use balvr_graphics::{GraphicsContext, LobbyRenderer, LobbyViewParams, SDR_FORMAT_GL};
+use balvr_graphics::{GraphicsContext, LobbyRenderer, LobbyViewParams, SDR_FORMAT_VK};
 use balvr_system_info::Platform;
 use openxr as xr;
 use std::{rc::Rc, sync::Arc, time::Duration};
 
 // todo: add interaction?
 pub struct Lobby {
-    xr_session: xr::Session<xr::OpenGlEs>,
+    xr_session: xr::Session<xr::Vulkan>,
     interaction_ctx: Arc<RwLock<InteractionContext>>,
     platform: Platform,
     reference_space: xr::Space,
-    swapchains: [xr::Swapchain<xr::OpenGlEs>; 2],
+    swapchains: [xr::Swapchain<xr::Vulkan>; 2],
     view_resolution: UVec2,
     reference_space_type: xr::ReferenceSpaceType,
     renderer: LobbyRenderer,
@@ -22,7 +22,7 @@ pub struct Lobby {
 
 impl Lobby {
     pub fn new(
-        xr_session: xr::Session<xr::OpenGlEs>,
+        xr_session: xr::Session<xr::Vulkan>,
         gfx_ctx: Rc<GraphicsContext>,
         interaction_ctx: Arc<RwLock<InteractionContext>>,
         platform: Platform,
@@ -40,10 +40,11 @@ impl Lobby {
         let reference_space =
             interaction::get_reference_space(&xr_session, reference_space_type).unwrap();
 
+        let format = SDR_FORMAT_VK.as_raw() as i64;
         let swapchains = [
-            graphics::create_swapchain(&xr_session, &gfx_ctx, view_resolution, SDR_FORMAT_GL, None)
+            graphics::create_swapchain(&xr_session, &gfx_ctx, view_resolution, format, None)
                 .unwrap(),
-            graphics::create_swapchain(&xr_session, &gfx_ctx, view_resolution, SDR_FORMAT_GL, None)
+            graphics::create_swapchain(&xr_session, &gfx_ctx, view_resolution, format, None)
                 .unwrap(),
         ];
 
@@ -51,18 +52,8 @@ impl Lobby {
             gfx_ctx,
             view_resolution,
             [
-                swapchains[0]
-                    .enumerate_images()
-                    .unwrap()
-                    .iter()
-                    .map(|i| *i as _)
-                    .collect(),
-                swapchains[1]
-                    .enumerate_images()
-                    .unwrap()
-                    .iter()
-                    .map(|i| *i as _)
-                    .collect(),
+                swapchains[0].enumerate_images().unwrap(),
+                swapchains[1].enumerate_images().unwrap(),
             ],
             initial_hud_message,
         );

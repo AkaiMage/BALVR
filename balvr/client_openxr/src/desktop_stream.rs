@@ -27,8 +27,8 @@ use balvr_common::{
 use balvr_graphics::{
     CrtBaker, CrtEffect, CrtTarget, DesktopOverlayRenderer, DesktopOverlayView,
     DesktopPictureBlitter, DesktopPictureTarget, FoveatedFrame, GpuPassTimer, GraphicsContext,
-    MenuQuad, OverlaySurface, PanelColor, PanelEffect, PanelGeometry, PanelSurface, PointerRay,
-    view_params_for_panel,
+    MenuQuad, OverlaySurface, PanelColor, PanelEffect, PanelGeometry, PanelSurface,
+    PanelSwapchainImage, PointerRay, view_params_for_panel,
 };
 use balvr_packets::{
     DesktopGaze, DesktopPlayerState, DesktopShowSource, DesktopSourceDetail, DesktopStreamConfig,
@@ -326,7 +326,7 @@ struct CrtBake {
 /// Everything a CRT is drawn from. The same input draws the same CRT again.
 #[derive(PartialEq)]
 struct CrtInput {
-    picture: u32,
+    picture: u64,
     copies: u64,
     uv: [f32; 4],
     color: PanelColor,
@@ -501,31 +501,30 @@ struct KeyboardPicture {
     painted: Option<Vec<MenuQuad>>,
 }
 
-/// A swapchain whose GL textures are deleted in the app's context. Destroying a swapchain deletes
-/// them in whatever context is current, and acquiring an image, or destroying another swapchain,
-/// can leave the runtime's own one current. Deleted there, they stayed allocated: about 1.5 GB
-/// after two dozen menu sizes, and 150 MB of eye buffers each time a stream restarted.
+/// Thin wrapper around a Vulkan OpenXR swapchain so `gfx_context.wait_idle()` runs before the
+/// swapchain images are destroyed (avoiding destroying VkImages still referenced by in-flight
+/// command buffers).
 struct AppSwapchain {
-    swapchain: ManuallyDrop<xr::Swapchain<xr::OpenGlEs>>,
+    swapchain: ManuallyDrop<xr::Swapchain<xr::Vulkan>>,
     gfx_context: Rc<GraphicsContext>,
 }
 
 impl AppSwapchain {
     fn create(
-        xr_session: &xr::Session<xr::OpenGlEs>,
+        xr_session: &xr::Session<xr::Vulkan>,
         gfx_context: &Rc<GraphicsContext>,
         size: UVec2,
-        format: u32,
+        format: i64,
     ) -> Result<Self> {
         Self::create_foveated(xr_session, gfx_context, size, format, None)
             .map(|(swapchain, _)| swapchain)
     }
 
     fn create_foveated(
-        xr_session: &xr::Session<xr::OpenGlEs>,
+        xr_session: &xr::Session<xr::Vulkan>,
         gfx_context: &Rc<GraphicsContext>,
         size: UVec2,
-        format: u32,
+        format: i64,
         foveation: Option<&xr::FoveationProfileFB>,
     ) -> Result<(Self, bool)> {
         let (swapchain, foveated) =
@@ -542,7 +541,7 @@ impl AppSwapchain {
 }
 
 impl Deref for AppSwapchain {
-    type Target = xr::Swapchain<xr::OpenGlEs>;
+    type Target = xr::Swapchain<xr::Vulkan>;
 
     fn deref(&self) -> &Self::Target {
         &self.swapchain
@@ -557,7 +556,7 @@ impl DerefMut for AppSwapchain {
 
 impl Drop for AppSwapchain {
     fn drop(&mut self) {
-        self.gfx_context.make_current();
+        self.gfx_context.wait_idle();
         // Safety: dropped once, here, and never used after.
         unsafe { ManuallyDrop::drop(&mut self.swapchain) };
     }
@@ -581,19 +580,19 @@ pub struct DesktopFrame<'a> {
     /// Panels drawn as geometry, with a depth buffer, so a cross shows the nearer surface.
     pub panels: Option<ProjectionLayerBuilder<'a>>,
     /// The menu quad, when it is open.
-    pub quads: Vec<xr::CompositionLayerQuad<'a, xr::OpenGlEs>>,
+    pub quads: Vec<xr::CompositionLayerQuad<'a, xr::Vulkan>>,
     /// Controller rays, when there are any.
     pub overlay: Option<ProjectionLayerBuilder<'a>>,
 }
 
 pub struct DesktopStreamContext {
     core_context: Arc<ClientCoreContext>,
-    xr_session: xr::Session<xr::OpenGlEs>,
+    xr_session: xr::Session<xr::Vulkan>,
     gfx_context: Rc<GraphicsContext>,
     interaction_context: Arc<RwLock<InteractionContext>>,
     stage_reference_space: Arc<xr::Space>,
     view_reference_space: Arc<xr::Space>,
-    format: u32,
+    format: i64,
     antialiasing: bool,
     /// A stream arriving slower than the display fades between its last two pictures.
     frame_blending: bool,
@@ -626,7 +625,7 @@ pub struct DesktopStreamContext {
     overlay: DesktopOverlayRenderer,
     /// Eye buffers the panels are drawn into, at the runtime's maximum view size.
     panel_swapchains: [AppSwapchain; 2],
-    panel_images: [Vec<u32>; 2],
+    panel_images: [Vec<PanelSwapchainImage>; 2],
     panel_resolution: UVec2,
     panel_geometry: PanelGeometry,
     /// GPU time of the picture copies and the panel eye passes, logged every few seconds.
@@ -646,7 +645,7 @@ impl DesktopStreamContext {
     /// `overlay_resolution` is the per-eye size of the ray layer.
     pub fn new(
         core_ctx: Arc<ClientCoreContext>,
-        xr_session: xr::Session<xr::OpenGlEs>,
+        xr_session: xr::Session<xr::Vulkan>,
         gfx_ctx: Rc<GraphicsContext>,
         interaction_ctx: Arc<RwLock<InteractionContext>>,
         config: &DesktopStreamConfig,
@@ -674,7 +673,7 @@ impl DesktopStreamContext {
             error!("Failed to request display refresh rate: {error:?}");
         }
 
-        let format = graphics::swapchain_format(&gfx_ctx, &xr_session, negotiated.enable_hdr)
+        let format = graphics::swapchain_format(&xr_session, negotiated.enable_hdr)
             .map_err(|error| anyhow!("{error:?}"))?;
 
         let platform = core_ctx.platform();
@@ -699,13 +698,10 @@ impl DesktopStreamContext {
             AppSwapchain::create(&xr_session, &gfx_ctx, overlay_resolution, format)?,
             AppSwapchain::create(&xr_session, &gfx_ctx, overlay_resolution, format)?,
         ];
-        let overlay_images = |swapchain: &xr::Swapchain<xr::OpenGlEs>| -> Result<Vec<u32>> {
-            Ok(swapchain
+        let overlay_images = |swapchain: &xr::Swapchain<xr::Vulkan>| -> Result<Vec<u64>> {
+            swapchain
                 .enumerate_images()
-                .map_err(|error| anyhow!("{error:?}"))?
-                .iter()
-                .map(|image| *image as _)
-                .collect())
+                .map_err(|error| anyhow!("{error:?}"))
         };
         let panel_foveation = graphics::create_eye_tracked_foveation_profile(
             &xr_session,
@@ -729,10 +725,12 @@ impl DesktopStreamContext {
         let panel_swapchains = [left_panels, right_panels];
         let panels_foveated = left_foveated && right_foveated;
         let panel_images = [
-            overlay_images(&panel_swapchains[0])?,
-            overlay_images(&panel_swapchains[1])?,
+            graphics::enumerate_panel_swapchain_images(&panel_swapchains[0], left_foveated)
+                .map_err(|error| anyhow!("{error:?}"))?,
+            graphics::enumerate_panel_swapchain_images(&panel_swapchains[1], right_foveated)
+                .map_err(|error| anyhow!("{error:?}"))?,
         ];
-        let panel_geometry = PanelGeometry::new(Rc::clone(&gfx_ctx));
+        let panel_geometry = PanelGeometry::new(Rc::clone(&gfx_ctx), format);
         let crt_baker = CrtBaker::new(Rc::clone(&gfx_ctx));
         let gpu_timer = GpuPassTimer::new(
             Rc::clone(&gfx_ctx),
@@ -1581,7 +1579,7 @@ impl DesktopStreamContext {
                 };
                 let uv = picture.uv[eye];
                 let input = CrtInput {
-                    picture: stream.target.gl_texture(),
+                    picture: stream.target.sample_view(),
                     copies: stream.copies,
                     uv,
                     color: picture.color,
@@ -1659,7 +1657,7 @@ impl DesktopStreamContext {
             let target =
                 DesktopPictureTarget::new(Rc::clone(&self.gfx_context), size, self.format, 1);
             self.overlay
-                .set_targets(OverlaySurface::Keyboard, &[target.gl_texture()], size);
+                .set_targets(OverlaySurface::Keyboard, &[target.vk_image()], size);
             info!("Desktop keyboard is {texture_w}x{texture_h}");
             self.keyboard_picture = Some(KeyboardPicture {
                 target,
@@ -1674,15 +1672,20 @@ impl DesktopStreamContext {
         if !unchanged {
             let (canvas_w, canvas_h) = desktop_keyboard::canvas_size();
             let view = view_params_for_panel(Pose::IDENTITY, canvas_w, canvas_h);
+            if let Some(picture) = self.keyboard_picture.as_ref() {
+                picture.target.prepare_for_wgpu_write();
+            }
             self.gpu_timer.begin(TIMED_MENU_PASS);
             self.overlay
                 .render_surface(OverlaySurface::Keyboard, 0, &view, &keyboard.quads);
             self.gpu_timer.end(TIMED_MENU_PASS);
-            self.gfx_context.flush_gl();
+            if let Some(picture) = self.keyboard_picture.as_ref() {
+                picture.target.finish_wgpu_write();
+            }
             self.keyboard_picture.as_mut()?.painted = Some(keyboard.quads.clone());
         }
         let picture = self.keyboard_picture.as_ref()?;
-        let texture = picture.target.gl_texture();
+        let texture = picture.target.sample_view();
         let orientation = keyboard.pose.orientation.normalize();
         Some(PanelSurface {
             texture: [texture; 2],
@@ -1760,8 +1763,7 @@ impl DesktopStreamContext {
         let images = swapchain
             .enumerate_images()
             .map_err(|error| anyhow!("{error:?}"))?;
-        let textures = images.iter().map(|image| *image as u32).collect::<Vec<_>>();
-        self.overlay.set_targets(surface, &textures, size);
+        self.overlay.set_targets(surface, &images, size);
         info!("Desktop {surface:?} is {}x{}", size.x, size.y);
         self.layers[surface as usize] = Some(MenuLayer {
             size,
@@ -1775,7 +1777,7 @@ impl DesktopStreamContext {
         &'a self,
         surface: OverlaySurface,
         placement: &MenuPlacement,
-    ) -> xr::CompositionLayerQuad<'a, xr::OpenGlEs> {
+    ) -> xr::CompositionLayerQuad<'a, xr::Vulkan> {
         let layer = self.layers[surface as usize]
             .as_ref()
             .expect("a layer exists after it is painted");
@@ -1845,10 +1847,10 @@ fn panel_surface(
     let weight = stream.blend.weight(now);
     let (texture, previous, blend, uv, mipmapped, color, cutout) = match picture.effect {
         PanelEffect::None => {
-            let current = stream.target.gl_texture();
+            let current = stream.target.sample_view();
             // Fading implies a previous picture; without one the current is never read twice.
             let (previous, blend) = match &stream.previous {
-                Some(previous) => (previous.gl_texture(), weight),
+                Some(previous) => (previous.sample_view(), weight),
                 None => (current, 1.0),
             };
             (
@@ -1865,12 +1867,12 @@ fn panel_surface(
         PanelEffect::Crt(_) => {
             let [left, right] = crt.map(|crt| crt.filter(|crt| crt.drawn.is_some()));
             let (left, right) = (left?, right?);
-            let texture = [left.target.gl_texture(), right.target.gl_texture()];
+            let texture = [left.target.sample_view(), right.target.sample_view()];
             let faded_from = |bake: &CrtBake| {
                 bake.previous
                     .as_ref()
                     .filter(|_| bake.fades)
-                    .map(CrtTarget::gl_texture)
+                    .map(CrtTarget::sample_view)
             };
             let (previous, blend) = match (faded_from(left), faded_from(right)) {
                 (Some(left), Some(right)) => ([left, right], weight),
@@ -1923,7 +1925,7 @@ fn side_name(hand: usize) -> &'static str {
 #[expect(clippy::too_many_arguments)]
 fn desktop_input_loop(
     core_ctx: &ClientCoreContext,
-    xr_session: xr::Session<xr::OpenGlEs>,
+    xr_session: xr::Session<xr::Vulkan>,
     interaction_ctx: &RwLock<InteractionContext>,
     stage_reference_space: &xr::Space,
     view_reference_space: &xr::Space,

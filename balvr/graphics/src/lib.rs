@@ -1,40 +1,37 @@
+mod ahb;
 mod desktop;
 mod lobby;
 mod staging;
 mod stream;
+mod vk_util;
 
 pub use desktop::*;
 pub use lobby::*;
 pub use staging::FovealInset;
 pub use stream::*;
 
+use ahb::AhbImportCache;
+use ash::vk;
 use balvr_common::{
     DeviceMotion, Fov, Pose,
     glam::{Mat4, UVec2, Vec4},
 };
-use glow::{self as gl, HasContext};
-use khronos_egl as egl;
-use std::{ffi::c_void, ptr};
+use std::{
+    cell::RefCell,
+    collections::HashSet,
+    ffi::{CStr, CString, c_char, c_void},
+    sync::Arc,
+};
+use vk_util::{CmdRing, VulkanCore};
 use wgpu::{
-    Device, Extent3d, Instance, Queue, Texture, TextureDescriptor, TextureDimension, TextureFormat,
-    TextureUsages, TextureView,
+    Device, DeviceDescriptor, Extent3d, Features, Instance, InstanceFlags, Limits, MemoryHints,
+    Queue, Texture, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, TextureView,
+    Trace,
 };
 
 pub const SDR_FORMAT: TextureFormat = TextureFormat::Rgba8Unorm;
-pub const SDR_FORMAT_GL: u32 = gl::RGBA8;
-pub const GL_TEXTURE_EXTERNAL_OES: u32 = 0x8D65;
+pub const SDR_FORMAT_VK: vk::Format = vk::Format::R8G8B8A8_UNORM;
 pub const MAX_PUSH_CONSTANTS_SIZE: u32 = 128;
-
-type CreateImageFn = unsafe extern "C" fn(
-    egl::EGLDisplay,
-    egl::EGLContext,
-    egl::Enum,
-    egl::EGLClientBuffer,
-    *const egl::Int,
-) -> egl::EGLImage;
-type DestroyImageFn = unsafe extern "C" fn(egl::EGLDisplay, egl::EGLImage) -> egl::Boolean;
-type GetNativeClientBufferFn = unsafe extern "C" fn(*const c_void) -> egl::EGLClientBuffer;
-type ImageTargetTexture2DFn = unsafe extern "C" fn(egl::Enum, egl::EGLImage);
 
 pub struct HandData {
     pub grip_motion: Option<DeviceMotion>,
@@ -48,31 +45,25 @@ pub struct HandData {
     pub skeleton_joints: Option<[Pose; 26]>,
 }
 
-/// Logs a pending GL error and returns whether there was none. Debug builds abort on errors so
-/// they surface immediately; release builds keep running.
-pub fn check_error(gl: &gl::Context, message_context: &str) -> bool {
-    let err = unsafe { gl.get_error() };
-    if err != glow::NO_ERROR {
-        balvr_common::error!("gl error {message_context} -> {err}");
-        if cfg!(debug_assertions) {
-            std::process::abort();
-        }
-        return false;
-    }
-    true
+/// Callbacks supplied by OpenXR (`XR_KHR_vulkan_enable2` or legacy `XR_KHR_vulkan_enable`) to
+/// create the shared Vulkan instance, physical device, and logical device.
+pub struct VulkanInitHooks<'a> {
+    /// Vulkan API version clamped to OpenXR's supported `[min, max]` range.
+    pub api_version: u32,
+    /// Extra Vulkan instance extensions required by legacy `XR_KHR_vulkan_enable`.
+    pub extra_instance_extensions: Vec<CString>,
+    /// Extra Vulkan device extensions required by legacy `XR_KHR_vulkan_enable`.
+    pub extra_device_extensions: Vec<CString>,
+    pub create_instance:
+        &'a mut dyn FnMut(&ash::Entry, &vk::InstanceCreateInfo<'_>) -> Result<vk::Instance, String>,
+    pub get_physical_device: &'a mut dyn FnMut(vk::Instance) -> Result<vk::PhysicalDevice, String>,
+    pub create_device: &'a mut dyn FnMut(
+        &ash::Entry,
+        &ash::Instance,
+        vk::PhysicalDevice,
+        &vk::DeviceCreateInfo<'_>,
+    ) -> Result<vk::Device, String>,
 }
-
-macro_rules! ck {
-    ($gl_ctx:ident.$($gl_cmd:tt)*) => {{
-        let res = $gl_ctx.$($gl_cmd)*;
-
-        #[cfg(debug_assertions)]
-        crate::check_error(&$gl_ctx, &format!("{}:{}: {}", file!(), line!(), stringify!($($gl_cmd)*)));
-
-        res
-    }};
-}
-pub(crate) use ck;
 
 /// Size in pixels of an AHardwareBuffer. A decoded buffer can be larger than the picture: the
 /// decoder allocates the coded size, and the stream's cropping (e.g. HEVC's conformance window)
@@ -122,6 +113,9 @@ pub unsafe fn hardware_buffer_size(buffer: *const c_void) -> Option<UVec2> {
     }
 }
 
+/// Standard right-handed WebGPU/WGSL infinite-far perspective projection from asymmetric OpenXR FOV.
+/// On Vulkan, `wgpu-hal` flips the viewport height so WGSL clip +Y lands at Vulkan row 0 (top),
+/// matching OpenXR's Vulkan swapchain orientation directly without an extra Y flip.
 fn projection_from_fov(fov: Fov) -> Mat4 {
     const NEAR: f32 = 0.1;
 
@@ -134,43 +128,51 @@ fn projection_from_fov(fov: Fov) -> Mat4 {
     let c = (tanr + tanl) / (tanr - tanl);
     let d = (tanu + tand) / (tanu - tand);
 
-    // note: for wgpu compatibility, the b and d components should be flipped. Maybe a bug in the
-    // viewport handling in wgpu?
     Mat4::from_cols(
         Vec4::new(a, 0.0, c, 0.0),
-        Vec4::new(0.0, -b, -d, 0.0),
+        Vec4::new(0.0, b, d, 0.0),
         Vec4::new(0.0, 0.0, -1.0, -NEAR),
         Vec4::new(0.0, 0.0, -1.0, 0.0),
     )
     .transpose()
 }
 
-pub fn choose_swapchain_format(supported_formats: &[u32], enable_hdr: bool) -> u32 {
-    // Priority-sorted list of swapchain formats we'll accept--
-    let mut app_supported_swapchain_formats = vec![gl::SRGB8_ALPHA8, gl::RGBA8];
+pub fn choose_swapchain_format(supported_formats: &[i64], enable_hdr: bool) -> i64 {
+    let mut preferred = vec![
+        vk::Format::R8G8B8A8_SRGB.as_raw() as i64,
+        vk::Format::R8G8B8A8_UNORM.as_raw() as i64,
+    ];
 
-    // float16 is required for HDR output. However, float16 swapchains
-    // have a high perf cost, so only use these if HDR is enabled.
+    // float16 is required for HDR output. However, float16 swapchains have a high perf cost, so
+    // only use these if HDR is enabled.
     if enable_hdr {
-        app_supported_swapchain_formats.insert(0, gl::RGBA16F);
+        preferred.insert(0, vk::Format::R16G16B16A16_SFLOAT.as_raw() as i64);
     }
 
-    for format in app_supported_swapchain_formats {
+    for format in preferred {
         if supported_formats.contains(&format) {
             return format;
         }
     }
 
-    // If we can't enumerate, default to a required format
-    gl::RGBA8
+    vk::Format::R8G8B8A8_UNORM.as_raw() as i64
 }
 
-pub fn gl_format_to_wgpu(format: u32) -> TextureFormat {
+pub fn vk_format_to_wgpu(format: i64) -> TextureFormat {
+    match vk::Format::from_raw(format as i32) {
+        vk::Format::R8G8B8A8_SRGB => TextureFormat::Rgba8UnormSrgb,
+        vk::Format::R8G8B8A8_UNORM => TextureFormat::Rgba8Unorm,
+        vk::Format::R16G16B16A16_SFLOAT => TextureFormat::Rgba16Float,
+        other => panic!("Unsupported Vulkan swapchain format: {other:?}"),
+    }
+}
+
+pub fn wgpu_format_to_vk(format: TextureFormat) -> vk::Format {
     match format {
-        gl::SRGB8_ALPHA8 => TextureFormat::Rgba8UnormSrgb,
-        gl::RGBA8 => TextureFormat::Rgba8Unorm,
-        gl::RGBA16F => TextureFormat::Rgba16Float,
-        _ => panic!("Unsupported GL format: {format}"),
+        TextureFormat::Rgba8UnormSrgb => vk::Format::R8G8B8A8_SRGB,
+        TextureFormat::Rgba8Unorm => vk::Format::R8G8B8A8_UNORM,
+        TextureFormat::Rgba16Float => vk::Format::R16G16B16A16_SFLOAT,
+        other => panic!("Unsupported wgpu format: {other:?}"),
     }
 }
 
@@ -191,14 +193,13 @@ pub fn create_texture(device: &Device, resolution: UVec2, format: TextureFormat)
     })
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
-fn create_texture_from_gles(
+fn create_texture_from_vk(
     device: &Device,
-    texture: u32,
+    vk_image: u64,
     resolution: UVec2,
     format: TextureFormat,
 ) -> Texture {
-    use std::num::NonZeroU32;
+    use ash::vk::Handle as _;
     use wgpu::{
         TextureUses,
         hal::{self, MemoryFlags, api},
@@ -211,25 +212,24 @@ fn create_texture_from_gles(
     };
 
     unsafe {
-        let hal_texture = device.as_hal::<api::Gles, _, _>(|device| {
-            device.unwrap().texture_from_raw(
-                NonZeroU32::new(texture).unwrap(),
-                &hal::TextureDescriptor {
-                    label: None,
-                    size,
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: TextureDimension::D2,
-                    format,
-                    usage: TextureUses::COLOR_TARGET,
-                    memory_flags: MemoryFlags::empty(),
-                    view_formats: vec![],
-                },
-                Some(Box::new(|| ())),
-            )
-        });
+        let hal_texture = hal::vulkan::Device::texture_from_raw(
+            vk::Image::from_raw(vk_image),
+            &hal::TextureDescriptor {
+                label: None,
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format,
+                usage: TextureUses::COLOR_TARGET,
+                memory_flags: MemoryFlags::empty(),
+                view_formats: vec![],
+            },
+            // OpenXR (or DesktopPictureTarget) owns the VkImage lifetime.
+            Some(Box::new(|| ())),
+        );
 
-        device.create_texture_from_hal::<api::Gles>(
+        device.create_texture_from_hal::<api::Vulkan>(
             hal_texture,
             &TextureDescriptor {
                 label: None,
@@ -245,62 +245,49 @@ fn create_texture_from_gles(
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-fn create_texture_from_gles(_: &Device, _: u32, _: UVec2, _: TextureFormat) -> Texture {
-    unimplemented!()
-}
-
-// This is used to convert OpenXR swapchains to wgpu
-pub fn create_gl_swapchain(
+/// Wraps OpenXR Vulkan swapchain `VkImage` handles (`u64`) into `wgpu::TextureView`s.
+pub fn create_vk_swapchain(
     device: &Device,
-    gl_textures: &[u32],
+    vk_images: &[u64],
     resolution: UVec2,
     format: TextureFormat,
 ) -> Vec<TextureView> {
-    gl_textures
+    vk_images
         .iter()
-        .map(|gl_tex| {
-            create_texture_from_gles(device, *gl_tex, resolution, format)
+        .map(|&vk_img| {
+            create_texture_from_vk(device, vk_img, resolution, format)
                 .create_view(&Default::default())
         })
         .collect()
 }
 
+/// Shared Vulkan + `wgpu` (Vulkan backend) graphics context.
+///
+/// Field declaration order is significant for Drop safety: `wgpu` handles and Vulkan sub-caches
+/// drop BEFORE `core: Arc<VulkanCore>` destroys the `VkDevice` and `VkInstance`.
 pub struct GraphicsContext {
-    _instance: Instance,
-
-    #[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
-    adapter: wgpu::Adapter,
-
-    device: Device,
     queue: Queue,
-    pub egl_display: egl::Display,
-    pub egl_config: egl::Config,
-    pub egl_context: egl::Context,
-    pub gl_context: gl::Context,
-
-    #[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
-    dummy_surface: egl::Surface,
-
-    create_image: CreateImageFn,
-    destroy_image: DestroyImageFn,
-    get_native_client_buffer: GetNativeClientBufferFn,
-    image_target_texture_2d: ImageTargetTexture2DFn,
+    device: Device,
+    _adapter: wgpu::Adapter,
+    _instance: Instance,
+    ahb_cache: RefCell<AhbImportCache>,
+    cmd_ring: RefCell<CmdRing>,
+    core: Arc<VulkanCore>,
 }
 
 impl GraphicsContext {
-    #[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
-    pub fn new_gl() -> Self {
-        use std::mem;
-        use wgpu::{
-            Backends, DeviceDescriptor, Features, InstanceDescriptor, InstanceFlags, Limits,
-            MemoryHints, Trace, hal::api,
-        };
+    pub fn new_vulkan(hooks: VulkanInitHooks<'_>) -> Result<Self, String> {
+        use wgpu::hal::{self, api};
 
-        const CREATE_IMAGE_FN_STR: &str = "eglCreateImageKHR";
-        const DESTROY_IMAGE_FN_STR: &str = "eglDestroyImageKHR";
-        const GET_NATIVE_CLIENT_BUFFER_FN_STR: &str = "eglGetNativeClientBufferANDROID";
-        const IMAGE_TARGET_TEXTURE_2D_FN_STR: &str = "glEGLImageTargetTexture2DOES";
+        let entry = unsafe { ash::Entry::load() }
+            .map_err(|e| format!("Failed to load Vulkan loader: {e}"))?;
+
+        let loader_version = unsafe { entry.try_enumerate_instance_version() }
+            .map_err(|e| format!("vkEnumerateInstanceVersion failed: {e:?}"))?
+            .unwrap_or(vk::API_VERSION_1_0);
+        let api_version = loader_version
+            .min(hooks.api_version)
+            .max(vk::API_VERSION_1_1);
 
         let flags = if cfg!(debug_assertions) {
             InstanceFlags::DEBUG | InstanceFlags::VALIDATION
@@ -308,216 +295,401 @@ impl GraphicsContext {
             InstanceFlags::empty()
         };
 
-        let instance = Instance::new(&InstanceDescriptor {
-            backends: Backends::GL,
-            flags,
-            ..Default::default()
+        let wgpu_inst_exts = hal::vulkan::Instance::desired_extensions(&entry, api_version, flags)
+            .map_err(|e| format!("wgpu desired_extensions failed: {e}"))?;
+
+        // Merge wgpu-desired + OpenXR-required instance extensions without duplicates.
+        let mut seen_inst_exts = HashSet::<CString>::new();
+        let mut all_inst_exts = Vec::<CString>::new();
+        for &ext in &wgpu_inst_exts {
+            let owned = ext.to_owned();
+            if seen_inst_exts.insert(owned.clone()) {
+                all_inst_exts.push(owned);
+            }
+        }
+        for ext in hooks.extra_instance_extensions {
+            if seen_inst_exts.insert(ext.clone()) {
+                all_inst_exts.push(ext);
+            }
+        }
+        let inst_ext_ptrs: Vec<*const c_char> = all_inst_exts.iter().map(|s| s.as_ptr()).collect();
+
+        let app_info = vk::ApplicationInfo::default()
+            .application_name(c"BALVR Client")
+            .application_version(0)
+            .engine_name(c"BALVR")
+            .engine_version(0)
+            .api_version(api_version);
+        let instance_create_info = vk::InstanceCreateInfo::default()
+            .application_info(&app_info)
+            .enabled_extension_names(&inst_ext_ptrs);
+
+        let raw_vk_instance = (hooks.create_instance)(&entry, &instance_create_info)?;
+        let vk_instance = unsafe { ash::Instance::load(entry.static_fn(), raw_vk_instance) };
+
+        let physical_device = (hooks.get_physical_device)(raw_vk_instance)?;
+
+        let android_sdk_version = android_api_level();
+
+        // Wrap the externally created VkInstance in wgpu-hal (ownership remains with VulkanCore).
+        let hal_instance = unsafe {
+            hal::vulkan::Instance::from_raw(
+                entry.clone(),
+                vk_instance.clone(),
+                api_version,
+                android_sdk_version,
+                None,
+                wgpu_inst_exts.clone(),
+                flags,
+                false,
+                Some(Box::new(|| ())),
+            )
+            .map_err(|e| format!("wgpu hal::vulkan::Instance::from_raw failed: {e}"))?
+        };
+
+        let exposed_adapter = hal_instance
+            .expose_adapter(physical_device)
+            .ok_or_else(|| "wgpu rejected the OpenXR Vulkan physical device".to_owned())?;
+
+        let required_features = Features::PUSH_CONSTANTS;
+        let wgpu_dev_exts = exposed_adapter
+            .adapter
+            .required_device_extensions(required_features);
+
+        let avail_dev_exts: HashSet<CString> = unsafe {
+            vk_instance
+                .enumerate_device_extension_properties(physical_device)
+                .map_err(|e| format!("vkEnumerateDeviceExtensionProperties failed: {e:?}"))?
+                .into_iter()
+                .filter_map(|prop| {
+                    CStr::from_ptr(prop.extension_name.as_ptr())
+                        .to_str()
+                        .ok()
+                        .and_then(|s| CString::new(s).ok())
+                })
+                .collect()
+        };
+        let has_dev_ext = |name: &CStr| avail_dev_exts.contains(name);
+
+        let mut seen_dev_exts = HashSet::<CString>::new();
+        let mut all_dev_exts = Vec::<CString>::new();
+        let mut push_dev_ext = |name: &CStr| {
+            let owned = name.to_owned();
+            if seen_dev_exts.insert(owned.clone()) {
+                all_dev_exts.push(owned);
+            }
+        };
+        for &ext in &wgpu_dev_exts {
+            push_dev_ext(ext);
+        }
+        for ext in &hooks.extra_device_extensions {
+            push_dev_ext(ext.as_c_str());
+        }
+
+        // Android AHardwareBuffer + YCbCr + Fragment Density Map (XR_FB_foveation_vulkan) exts.
+        #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
+        let mut supports_ahb = false;
+        let mut supports_fdm = false;
+        #[cfg(target_os = "android")]
+        {
+            if has_dev_ext(ash::android::external_memory_android_hardware_buffer::NAME) {
+                push_dev_ext(ash::android::external_memory_android_hardware_buffer::NAME);
+                supports_ahb = true;
+            }
+        }
+        for opt_ext in [
+            ash::khr::sampler_ycbcr_conversion::NAME,
+            ash::khr::external_memory::NAME,
+            ash::khr::dedicated_allocation::NAME,
+            ash::khr::get_memory_requirements2::NAME,
+            ash::khr::bind_memory2::NAME,
+            ash::khr::maintenance1::NAME,
+            ash::ext::queue_family_foreign::NAME,
+        ] {
+            if has_dev_ext(opt_ext) {
+                push_dev_ext(opt_ext);
+            }
+        }
+        if has_dev_ext(ash::ext::fragment_density_map::NAME) {
+            push_dev_ext(ash::ext::fragment_density_map::NAME);
+            supports_fdm = true;
+        }
+
+        // Query physical device features & properties.
+        let phys_props = unsafe { vk_instance.get_physical_device_properties(physical_device) };
+        let memory_properties =
+            unsafe { vk_instance.get_physical_device_memory_properties(physical_device) };
+        let mut avail_ycbcr_feat = vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default();
+        let mut avail_fdm_feat = vk::PhysicalDeviceFragmentDensityMapFeaturesEXT::default();
+        let supports_anisotropy = {
+            let mut avail_feats2 = vk::PhysicalDeviceFeatures2::default()
+                .push_next(&mut avail_ycbcr_feat)
+                .push_next(&mut avail_fdm_feat);
+            unsafe {
+                vk_instance.get_physical_device_features2(physical_device, &mut avail_feats2);
+            }
+            avail_feats2.features.sampler_anisotropy == vk::TRUE
+        };
+        let supports_ycbcr_conversion = avail_ycbcr_feat.sampler_ycbcr_conversion == vk::TRUE;
+        let supports_fragment_density_map =
+            supports_fdm && avail_fdm_feat.fragment_density_map == vk::TRUE;
+        let max_anisotropy = if supports_anisotropy {
+            phys_props.limits.max_sampler_anisotropy.clamp(1.0, 16.0)
+        } else {
+            1.0
+        };
+
+        // Select a graphics queue family.
+        let queue_families =
+            unsafe { vk_instance.get_physical_device_queue_family_properties(physical_device) };
+        let (queue_family_index, queue_family_props) = queue_families
+            .iter()
+            .enumerate()
+            .find(|(_, props)| props.queue_flags.contains(vk::QueueFlags::GRAPHICS))
+            .ok_or_else(|| "No Vulkan graphics queue family found".to_owned())?;
+        let queue_family_index = queue_family_index as u32;
+        let queue_index = 0u32;
+
+        let queue_priorities = [1.0f32];
+        let queue_create_infos = [vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(queue_family_index)
+            .queue_priorities(&queue_priorities)];
+        let dev_ext_ptrs: Vec<*const c_char> = all_dev_exts.iter().map(|s| s.as_ptr()).collect();
+
+        let mut enabled_features = exposed_adapter
+            .adapter
+            .physical_device_features(&wgpu_dev_exts, required_features);
+
+        let mut enable_ycbcr = vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default()
+            .sampler_ycbcr_conversion(supports_ycbcr_conversion);
+        let mut enable_fdm = vk::PhysicalDeviceFragmentDensityMapFeaturesEXT::default()
+            .fragment_density_map(supports_fragment_density_map);
+
+        let mut device_create_info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&queue_create_infos)
+            .enabled_extension_names(&dev_ext_ptrs);
+        device_create_info = enabled_features.add_to_device_create(device_create_info);
+        if supports_ycbcr_conversion {
+            device_create_info = device_create_info.push_next(&mut enable_ycbcr);
+        }
+        if supports_fragment_density_map {
+            device_create_info = device_create_info.push_next(&mut enable_fdm);
+        }
+
+        let raw_vk_device =
+            (hooks.create_device)(&entry, &vk_instance, physical_device, &device_create_info)?;
+        let vk_device = unsafe { ash::Device::load(vk_instance.fp_v1_0(), raw_vk_device) };
+        let vk_queue = unsafe { vk_device.get_device_queue(queue_family_index, queue_index) };
+
+        let entry_fallback = entry.clone();
+        let vk_instance_fallback = vk_instance.clone();
+        let core = Arc::new(VulkanCore {
+            _entry: entry,
+            instance: vk_instance,
+            physical_device,
+            device: vk_device.clone(),
+            _queue: vk_queue,
+            queue_family_index,
+            queue_index,
+            memory_properties,
+            supports_ahb,
+            supports_ycbcr_conversion,
+            supports_fragment_density_map,
+            max_anisotropy,
+            timestamp_period_ns: phys_props.limits.timestamp_period,
+            timestamp_valid_bits: queue_family_props.timestamp_valid_bits,
+            min_ubo_alignment: phys_props.limits.min_uniform_buffer_offset_alignment.max(1),
         });
 
-        let adapter = instance
-            .enumerate_adapters(Backends::GL)
-            .into_iter()
-            .next()
-            .expect("No OpenGL ES adapter available");
-        let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
-            label: None,
-            required_features: Features::PUSH_CONSTANTS,
-            required_limits: Limits {
-                max_push_constant_size: MAX_PUSH_CONSTANTS_SIZE,
-                ..adapter.limits()
-            },
-            memory_hints: MemoryHints::Performance,
-            trace: Trace::Off,
-        }))
-        .unwrap();
+        let open_device = unsafe {
+            let core_guard = Arc::clone(&core);
+            exposed_adapter
+                .adapter
+                .device_from_raw(
+                    vk_device.clone(),
+                    Some(Box::new(move || drop(core_guard))),
+                    &wgpu_dev_exts,
+                    required_features,
+                    &MemoryHints::Performance,
+                    queue_family_index,
+                    queue_index,
+                )
+                .map_err(|e| format!("wgpu device_from_raw failed: {e}"))?
+        };
 
-        let raw_instance = unsafe { instance.as_hal::<api::Gles>() }.unwrap();
-
-        let egl_display = raw_instance.raw_display();
-        let egl_config = raw_instance.egl_config();
-
-        let (
-            egl_context,
-            gl_context,
-            dummy_surface,
-            create_image,
-            destroy_image,
-            get_native_client_buffer,
-            image_target_texture_2d,
-        ) = unsafe {
-            adapter.as_hal::<api::Gles, _, _>(|raw_adapter| {
-                let adapter_context = raw_adapter.unwrap().adapter_context();
-                let egl_instance = adapter_context.egl_instance().unwrap();
-
-                let egl_context = egl::Context::from_ptr(adapter_context.raw_context());
-
-                const PBUFFER_ATTRIBS: [i32; 5] = [egl::WIDTH, 16, egl::HEIGHT, 16, egl::NONE];
-                let dummy_surface = egl_instance
-                    .create_pbuffer_surface(egl_display, egl_config, &PBUFFER_ATTRIBS)
-                    .unwrap();
-
-                egl_instance
-                    .make_current(
-                        egl_display,
-                        Some(dummy_surface),
-                        Some(dummy_surface),
-                        Some(egl_context),
-                    )
-                    .unwrap();
-
-                let gl_context = gl::Context::from_loader_function(|fn_name| {
-                    egl_instance
-                        .get_proc_address(fn_name)
-                        .map_or(ptr::null(), |f| f as *const c_void)
-                });
-
-                let get_fn_ptr = |fn_name| {
-                    let ptr = egl_instance
-                        .get_proc_address(fn_name)
-                        .map_or(ptr::null(), |f| f as *const c_void);
-                    // Transmuting a null pointer into a function pointer is undefined behavior.
-                    assert!(
-                        !ptr.is_null(),
-                        "Missing EGL/GL extension function {fn_name}"
+        // Some mobile Vulkan 1.1 drivers (e.g. Adreno 650 driver 0682.0 on Android 10)
+        // advertise VK_KHR_timeline_semaphore and report timelineSemaphore=VK_TRUE, yet
+        // fail vkCreateSemaphore(TIMELINE) with VK_INCOMPLETE. Probe fence creation and,
+        // if it fails, re-wrap the same VkInstance/VkDevice without
+        // VK_KHR_get_physical_device_properties2 so wgpu-hal cleanly falls back to FencePool.
+        let fence_ok = unsafe {
+            use wgpu::hal::Device as _;
+            match open_device.device.create_fence() {
+                Ok(fence) => {
+                    open_device.device.destroy_fence(fence);
+                    true
+                }
+                Err(e) => {
+                    balvr_common::warn!(
+                        "Vulkan wgpu fence probe failed ({e:?}; driver likely advertises broken VK_KHR_timeline_semaphore); falling back to FencePool"
                     );
-                    ptr
-                };
+                    false
+                }
+            }
+        };
+        let (hal_instance, exposed_adapter, open_device) = if fence_ok {
+            (hal_instance, exposed_adapter, open_device)
+        } else {
+            drop(open_device);
+            drop(exposed_adapter);
+            drop(hal_instance);
 
-                let create_image: CreateImageFn = mem::transmute(get_fn_ptr(CREATE_IMAGE_FN_STR));
-                let destroy_image: DestroyImageFn =
-                    mem::transmute(get_fn_ptr(DESTROY_IMAGE_FN_STR));
-                let get_native_client_buffer: GetNativeClientBufferFn =
-                    mem::transmute(get_fn_ptr(GET_NATIVE_CLIENT_BUFFER_FN_STR));
-                let image_target_texture_2d: ImageTargetTexture2DFn =
-                    mem::transmute(get_fn_ptr(IMAGE_TARGET_TEXTURE_2D_FN_STR));
-
-                (
-                    egl_context,
-                    gl_context,
-                    dummy_surface,
-                    create_image,
-                    destroy_image,
-                    get_native_client_buffer,
-                    image_target_texture_2d,
+            let mut fallback_inst_exts = wgpu_inst_exts;
+            fallback_inst_exts
+                .retain(|&ext| ext != ash::khr::get_physical_device_properties2::NAME);
+            let hal_instance = unsafe {
+                hal::vulkan::Instance::from_raw(
+                    entry_fallback,
+                    vk_instance_fallback,
+                    api_version,
+                    android_sdk_version,
+                    None,
+                    fallback_inst_exts,
+                    flags,
+                    false,
+                    Some(Box::new(|| ())),
                 )
-            })
+                .map_err(|e| format!("wgpu fallback hal::vulkan::Instance::from_raw failed: {e}"))?
+            };
+            let exposed_adapter =
+                hal_instance
+                    .expose_adapter(physical_device)
+                    .ok_or_else(|| {
+                        "wgpu fallback rejected the OpenXR Vulkan physical device".to_owned()
+                    })?;
+            let fallback_dev_exts = exposed_adapter
+                .adapter
+                .required_device_extensions(required_features);
+            let core_guard = Arc::clone(&core);
+            let open_device = unsafe {
+                exposed_adapter
+                    .adapter
+                    .device_from_raw(
+                        vk_device.clone(),
+                        Some(Box::new(move || drop(core_guard))),
+                        &fallback_dev_exts,
+                        required_features,
+                        &MemoryHints::Performance,
+                        queue_family_index,
+                        queue_index,
+                    )
+                    .map_err(|e| format!("wgpu fallback device_from_raw failed: {e}"))?
+            };
+            (hal_instance, exposed_adapter, open_device)
         };
 
-        Self {
-            _instance: instance,
-            adapter,
-            device,
+        let wgpu_instance = unsafe { Instance::from_hal::<api::Vulkan>(hal_instance) };
+        let wgpu_adapter = unsafe { wgpu_instance.create_adapter_from_hal(exposed_adapter) };
+        let (device, queue) = unsafe {
+            wgpu_adapter
+                .create_device_from_hal(
+                    open_device,
+                    &DeviceDescriptor {
+                        label: Some("BALVR Vulkan"),
+                        required_features,
+                        required_limits: Limits {
+                            max_push_constant_size: MAX_PUSH_CONSTANTS_SIZE,
+                            ..wgpu_adapter.limits()
+                        },
+                        memory_hints: MemoryHints::Performance,
+                        trace: Trace::Off,
+                    },
+                )
+                .map_err(|e| format!("wgpu create_device_from_hal failed: {e}"))?
+        };
+
+        let dev_name = unsafe { CStr::from_ptr(phys_props.device_name.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        balvr_common::info!(
+            "Vulkan initialized: {} (API {}.{}.{}, AHB={}, YCbCr={}, FDM={}, maxAniso={:.1})",
+            dev_name,
+            vk::api_version_major(api_version),
+            vk::api_version_minor(api_version),
+            vk::api_version_patch(api_version),
+            supports_ahb,
+            supports_ycbcr_conversion,
+            supports_fragment_density_map,
+            max_anisotropy,
+        );
+
+        let cmd_ring = CmdRing::new(vk_device, vk_queue, queue_family_index);
+        let ahb_cache = AhbImportCache::new(Arc::clone(&core));
+
+        Ok(Self {
             queue,
-            egl_display,
-            egl_config,
-            egl_context,
-            gl_context,
-            dummy_surface,
-            create_image,
-            destroy_image,
-            get_native_client_buffer,
-            image_target_texture_2d,
-        }
+            device,
+            _adapter: wgpu_adapter,
+            _instance: wgpu_instance,
+            ahb_cache: RefCell::new(ahb_cache),
+            cmd_ring: RefCell::new(cmd_ring),
+            core,
+        })
     }
 
-    #[cfg(any(windows, target_os = "macos", target_os = "ios"))]
-    pub fn new_gl() -> Self {
-        unimplemented!()
+    pub fn vk_instance(&self) -> vk::Instance {
+        self.core.instance.handle()
     }
 
-    pub fn make_current(&self) {
-        #[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
-        unsafe {
-            self.adapter
-                .as_hal::<wgpu::hal::api::Gles, _, _>(|raw_adapter| {
-                    let egl_instance = raw_adapter
-                        .unwrap()
-                        .adapter_context()
-                        .egl_instance()
-                        .unwrap();
-
-                    egl_instance
-                        .make_current(
-                            self.egl_display,
-                            Some(self.dummy_surface),
-                            Some(self.dummy_surface),
-                            Some(self.egl_context),
-                        )
-                        .unwrap();
-                })
-        };
+    pub fn vk_physical_device(&self) -> vk::PhysicalDevice {
+        self.core.physical_device
     }
 
-    /// Makes this context current and flushes its GL commands. wgpu draws on this context; a
-    /// later read of the same texture has to follow them.
-    pub fn flush_gl(&self) {
-        self.make_current();
-        #[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
-        unsafe {
-            self.gl_context.flush();
-        }
+    pub fn vk_device(&self) -> vk::Device {
+        self.core.device.handle()
     }
 
-    /// # Safety
-    /// `buffer` must be a valid AHardwareBuffer.
-    /// `texture` must be a valid GL texture.
-    pub unsafe fn render_ahardwarebuffer_using_texture(
-        &self,
-        buffer: *const c_void,
-        texture: gl::Texture,
-        render_cb: impl FnOnce(),
-    ) {
-        const EGL_NATIVE_BUFFER_ANDROID: u32 = 0x3140;
+    pub fn vk_queue_family_index(&self) -> u32 {
+        self.core.queue_family_index
+    }
 
-        if !buffer.is_null() {
-            let client_buffer = unsafe { (self.get_native_client_buffer)(buffer) };
-            if client_buffer.is_null() {
-                balvr_common::warn!("eglGetNativeClientBufferANDROID failed, skipping frame");
-                return;
-            }
+    pub fn vk_queue_index(&self) -> u32 {
+        self.core.queue_index
+    }
 
-            let image = unsafe {
-                (self.create_image)(
-                    self.egl_display.as_ptr(),
-                    egl::NO_CONTEXT,
-                    EGL_NATIVE_BUFFER_ANDROID,
-                    client_buffer,
-                    ptr::null(),
-                )
-            };
-            if image.is_null() {
-                balvr_common::warn!("eglCreateImageKHR failed, skipping frame");
-                return;
-            }
+    pub fn supports_fragment_density_map(&self) -> bool {
+        self.core.supports_fragment_density_map
+    }
 
-            // Drain any unrelated pending GL error before checking texture binding below.
-            while unsafe { self.gl_context.get_error() } != glow::NO_ERROR {}
+    /// Waits for all in-flight Vulkan work on this device to finish.
+    pub fn wait_idle(&self) {
+        self.core.wait_idle();
+    }
 
-            unsafe {
-                self.gl_context
-                    .bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(texture))
-            };
-            let mut ok = check_error(&self.gl_context, "bind texture OES");
+    /// Releases cached AHardwareBuffer imports (e.g. when a stream/decoder tears down).
+    pub fn clear_ahb_cache(&self) {
+        self.ahb_cache.borrow_mut().clear_entries();
+    }
 
-            if ok {
-                unsafe { (self.image_target_texture_2d)(GL_TEXTURE_EXTERNAL_OES, image) };
-                ok = check_error(&self.gl_context, "image_target_texture_2d");
-            }
+    pub(crate) fn vk_core(&self) -> &Arc<VulkanCore> {
+        &self.core
+    }
 
-            if ok {
-                render_cb();
-            } else {
-                balvr_common::warn!("Failed to bind decoder image, skipping frame");
-            }
-
-            unsafe { (self.destroy_image)(self.egl_display.as_ptr(), image) };
-        }
+    pub(crate) fn ash_device(&self) -> &ash::Device {
+        &self.core.device
     }
 }
 
-#[cfg(not(windows))]
-impl Default for GraphicsContext {
-    fn default() -> Self {
-        Self::new_gl()
+fn android_api_level() -> u32 {
+    #[cfg(target_os = "android")]
+    {
+        unsafe extern "C" {
+            fn android_get_device_api_level() -> i32;
+        }
+        unsafe { android_get_device_api_level().max(28) as u32 }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        0
     }
 }

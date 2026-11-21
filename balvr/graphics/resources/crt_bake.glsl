@@ -1,14 +1,11 @@
-#version 300 es
-precision highp float;
+#version 450
 
 // One triangle over the whole CrtTarget.
-
-// 0..1 across the panel, from its top left. The target stores the panel's top row at GL v = 1,
-// as stream pictures do.
-out highp vec2 local;
+// 0..1 across the panel, from its top left. In Vulkan, row 0 is the top of the image.
+layout(location = 0) out vec2 local;
 
 void main() {
-    vec2 corner = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+    vec2 corner = vec2(float((gl_VertexIndex << 1) & 2), float(gl_VertexIndex & 2));
     gl_Position = vec4(corner * 2.0 - 1.0, 0.0, 1.0);
-    local = vec2(corner.x, 1.0 - corner.y);
+    local = corner;
 }

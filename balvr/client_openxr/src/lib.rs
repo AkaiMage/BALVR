@@ -133,7 +133,7 @@ fn to_perf_settings_level(level: PerformanceLevel) -> xr::PerfSettingsLevelEXT {
 
 fn set_performance_level(
     xr_instance: &xr::Instance,
-    xr_session: &xr::Session<xr::OpenGlEs>,
+    xr_session: &xr::Session<xr::Vulkan>,
     domain: xr::PerfSettingsDomainEXT,
     level: PerformanceLevel,
 ) {
@@ -167,10 +167,10 @@ fn composition_time(presentation: Duration, predicted: xr::Time) -> xr::Time {
 }
 
 fn submit_frame(
-    frame_stream: &mut xr::FrameStream<xr::OpenGlEs>,
+    frame_stream: &mut xr::FrameStream<xr::Vulkan>,
     display_time: xr::Time,
     predicted_time: xr::Time,
-    layers: &[&xr::CompositionLayerBase<xr::OpenGlEs>],
+    layers: &[&xr::CompositionLayerBase<xr::Vulkan>],
     allow_empty_retry: bool,
 ) {
     let display_time = if display_time.as_nanos() > 0 {
@@ -238,7 +238,7 @@ enum FrameLayers<'a> {
 #[expect(clippy::too_many_arguments)]
 fn try_start_stream<'a>(
     core_context: &Arc<ClientCoreContext>,
-    xr_session: &'a xr::Session<xr::OpenGlEs>,
+    xr_session: &'a xr::Session<xr::Vulkan>,
     graphics_context: &Rc<GraphicsContext>,
     interaction_context: &Arc<RwLock<InteractionContext>>,
     config: Box<ClientStreamConfig>,
@@ -331,7 +331,7 @@ fn openxr_loss(error: xr::sys::Result) -> Option<bool> {
 }
 
 fn stop_xr_session(
-    xr_session: &xr::Session<xr::OpenGlEs>,
+    xr_session: &xr::Session<xr::Vulkan>,
     session_running: &mut bool,
     passthrough_layer: &mut Option<PassthroughLayer<'_>>,
     core_context: &ClientCoreContext,
@@ -355,9 +355,9 @@ fn create_session(
     xr_system: xr::SystemId,
     graphics_context: &GraphicsContext,
 ) -> xr::Result<(
-    xr::Session<xr::OpenGlEs>,
+    xr::Session<xr::Vulkan>,
     xr::FrameWaiter,
-    xr::FrameStream<xr::OpenGlEs>,
+    xr::FrameStream<xr::Vulkan>,
 )> {
     #[allow(unreachable_code)]
     unsafe {
@@ -400,8 +400,10 @@ pub fn entry_point() {
             .collect::<Vec<_>>()
     );
 
-    // todo: switch to vulkan
-    assert!(available_exts.khr_opengl_es_enable);
+    assert!(
+        available_exts.khr_vulkan_enable2 || available_exts.khr_vulkan_enable,
+        "OpenXR runtime supports neither XR_KHR_vulkan_enable2 nor XR_KHR_vulkan_enable"
+    );
 
     let mut selected_exts = xr::ExtensionSet::default();
     selected_exts.bd_body_tracking = true;
@@ -420,8 +422,10 @@ pub fn entry_point() {
     selected_exts.fb_face_tracking2 = true;
     selected_exts.fb_foveation = true;
     selected_exts.fb_foveation_configuration = true;
+    selected_exts.fb_foveation_vulkan = true;
     selected_exts.fb_passthrough = true;
     selected_exts.fb_swapchain_update_state = true;
+    selected_exts.fb_swapchain_update_state_vulkan = true;
     selected_exts.meta_foveation_eye_tracked = true;
     selected_exts.htc_facial_tracking = true;
     selected_exts.htc_passthrough = true;
@@ -431,7 +435,11 @@ pub fn entry_point() {
         selected_exts.khr_android_create_instance = true;
     }
     selected_exts.khr_convert_timespec_time = true;
-    selected_exts.khr_opengl_es_enable = true;
+    if available_exts.khr_vulkan_enable2 {
+        selected_exts.khr_vulkan_enable2 = true;
+    } else {
+        selected_exts.khr_vulkan_enable = true;
+    }
     selected_exts.meta_body_tracking_full_body = true;
     selected_exts.meta_simultaneous_hands_and_controllers = true;
     selected_exts.meta_detached_controllers = true;
@@ -461,8 +469,6 @@ pub fn entry_point() {
         })
         .collect::<Vec<_>>();
 
-    let mut graphics_context = None;
-
     let mut last_lobby_message = String::new();
 
     let application_info = xr::ApplicationInfo {
@@ -484,10 +490,6 @@ pub fn entry_point() {
             thread::sleep(Duration::from_millis(200));
             continue;
         }
-        if graphics_context.is_none() {
-            graphics_context = Some(Rc::new(GraphicsContext::new_gl()));
-        }
-        let graphics_context = Rc::clone(graphics_context.as_ref().unwrap());
 
         let xr_instance = match xr_entry.create_instance(&application_info, &selected_exts, &[]) {
             Ok(instance) => instance,
@@ -510,6 +512,8 @@ pub fn entry_point() {
                 .map(|s| s.runtime_version.into_raw()),
         );
 
+        let mut graphics_context: Option<Rc<GraphicsContext>> = None;
+
         loop {
             if APP_QUITTING.load(Ordering::Relaxed) {
                 break;
@@ -523,11 +527,16 @@ pub fn entry_point() {
                 }
             };
 
-            // mandatory call
-            if let Err(error) = xr_instance.graphics_requirements::<xr::OpenGlEs>(xr_system) {
-                error!("OpenXR graphics requirements failed: {error}");
-                break;
+            if graphics_context.is_none() {
+                match graphics::create_graphics_context(&xr_instance, xr_system) {
+                    Ok(ctx) => graphics_context = Some(Rc::new(ctx)),
+                    Err(error) => {
+                        error!("Vulkan graphics context creation failed: {error}");
+                        break;
+                    }
+                }
             }
+            let graphics_context = Rc::clone(graphics_context.as_ref().unwrap());
 
             let (xr_session, mut xr_frame_waiter, mut xr_frame_stream) =
                 match create_session(&xr_instance, xr_system, &graphics_context) {
@@ -1148,7 +1157,7 @@ pub fn entry_point() {
 
                 // Even a frame that renders nothing carries the passthrough layer, so no frame
                 // reaches Pico without it.
-                let passthrough_only: Vec<&xr::CompositionLayerBase<xr::OpenGlEs>> =
+                let passthrough_only: Vec<&xr::CompositionLayerBase<xr::Vulkan>> =
                     passthrough_layer.iter().map(|layer| &**layer).collect();
                 if !frame_state.should_render {
                     if let Err(error) = xr_frame_stream.end(
@@ -1177,12 +1186,11 @@ pub fn entry_point() {
                         .map(|layer| (FrameLayers::Projection(layer), vsync_time)),
                 };
 
-                graphics_context.make_current();
                 let allow_empty_retry = !platform.is_vive();
                 match rendered {
                     Ok((frame_layers, display_time)) => {
                         // Passthrough, then the panels as geometry, then the menu and rays.
-                        let mut layers = Vec::<&xr::CompositionLayerBase<xr::OpenGlEs>>::new();
+                        let mut layers = Vec::<&xr::CompositionLayerBase<xr::Vulkan>>::new();
                         if let Some(passthrough_layer) = &passthrough_layer {
                             layers.push(passthrough_layer);
                         }
@@ -1277,7 +1285,7 @@ fn spawn_openxr_thread() -> thread::JoinHandle<()> {
 }
 
 fn sync_passthrough_layer<'a>(
-    xr_session: &'a xr::Session<xr::OpenGlEs>,
+    xr_session: &'a xr::Session<xr::Vulkan>,
     platform: Platform,
     want_layer: bool,
     passthrough_layer: &mut Option<PassthroughLayer<'a>>,
@@ -1290,7 +1298,7 @@ fn sync_passthrough_layer<'a>(
 }
 
 fn create_passthrough_layer<'a>(
-    xr_session: &'a xr::Session<xr::OpenGlEs>,
+    xr_session: &'a xr::Session<xr::Vulkan>,
     platform: Platform,
 ) -> Option<PassthroughLayer<'a>> {
     PassthroughLayer::new(xr_session, platform)
@@ -1300,7 +1308,7 @@ fn create_passthrough_layer<'a>(
 
 fn apply_capture_actions<'a>(
     core_context: &ClientCoreContext,
-    xr_session: &'a xr::Session<xr::OpenGlEs>,
+    xr_session: &'a xr::Session<xr::Vulkan>,
     platform: Platform,
     stream_context: &mut Option<ActiveStream>,
     passthrough_layer: &mut Option<PassthroughLayer<'a>>,
@@ -1345,7 +1353,7 @@ fn apply_capture_actions<'a>(
 }
 
 fn finish_passthrough_toggle<'a>(
-    xr_session: &'a xr::Session<xr::OpenGlEs>,
+    xr_session: &'a xr::Session<xr::Vulkan>,
     platform: Platform,
     stream: &mut StreamContext,
     passthrough_layer: &mut Option<PassthroughLayer<'a>>,

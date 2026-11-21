@@ -1,32 +1,132 @@
+use ash::vk::{self, Handle as _};
 use balvr_common::glam::UVec2;
-use balvr_graphics::GraphicsContext;
+use balvr_graphics::{GraphicsContext, PanelSwapchainImage, VulkanInitHooks};
 use balvr_session::ClientsidePostProcessingConfig;
 use openxr as xr;
 use openxr::sys::Handle as _;
-use std::ptr;
+use std::{ffi::CString, ptr};
 
-#[allow(unused)]
-pub fn session_create_info(ctx: &GraphicsContext) -> xr::opengles::SessionCreateInfo {
-    #[cfg(target_os = "android")]
-    {
-        xr::opengles::SessionCreateInfo::Android {
-            display: ctx.egl_display.as_ptr(),
-            config: ctx.egl_config.as_ptr(),
-            context: ctx.egl_context.as_ptr(),
+/// Creates the shared Vulkan + `wgpu` graphics context bound to `xr_instance` and `xr_system`,
+/// using `XR_KHR_vulkan_enable2` when available and falling back to legacy `XR_KHR_vulkan_enable`.
+pub fn create_graphics_context(
+    xr_instance: &xr::Instance,
+    xr_system: xr::SystemId,
+) -> Result<GraphicsContext, String> {
+    let reqs = xr_instance
+        .graphics_requirements::<xr::Vulkan>(xr_system)
+        .map_err(|e| format!("OpenXR Vulkan graphics requirements failed: {e}"))?;
+
+    // Target Vulkan 1.1+ clamped within the runtime's supported range.
+    let min_ver = vk::make_api_version(
+        0,
+        reqs.min_api_version_supported.major() as u32,
+        reqs.min_api_version_supported.minor() as u32,
+        0,
+    );
+    let max_ver = vk::make_api_version(
+        0,
+        reqs.max_api_version_supported.major() as u32,
+        reqs.max_api_version_supported.minor() as u32,
+        0,
+    );
+    let api_version = vk::API_VERSION_1_3.min(max_ver).max(min_ver);
+
+    let use_enable2 = xr_instance.exts().khr_vulkan_enable2.is_some();
+    let (extra_instance_extensions, extra_device_extensions) = if use_enable2 {
+        (Vec::new(), Vec::new())
+    } else {
+        let inst_str = xr_instance
+            .vulkan_legacy_instance_extensions(xr_system)
+            .map_err(|e| format!("vulkan_legacy_instance_extensions failed: {e}"))?;
+        let dev_str = xr_instance
+            .vulkan_legacy_device_extensions(xr_system)
+            .map_err(|e| format!("vulkan_legacy_device_extensions failed: {e}"))?;
+        let parse = |s: &str| {
+            s.split_whitespace()
+                .filter_map(|name| CString::new(name).ok())
+                .collect::<Vec<_>>()
+        };
+        (parse(&inst_str), parse(&dev_str))
+    };
+
+    let mut create_instance = |entry: &ash::Entry,
+                               info: &vk::InstanceCreateInfo<'_>|
+     -> Result<vk::Instance, String> {
+        if use_enable2 {
+            let get_proc = unsafe { std::mem::transmute(entry.static_fn().get_instance_proc_addr) };
+            let raw = unsafe {
+                xr_instance.create_vulkan_instance(xr_system, get_proc, ptr::from_ref(info).cast())
+            }
+            .map_err(|e| format!("xrCreateVulkanInstanceKHR failed: {e}"))?
+            .map_err(|vk_res| format!("xrCreateVulkanInstanceKHR returned VkResult {vk_res}"))?;
+            Ok(vk::Instance::from_raw(raw as u64))
+        } else {
+            let instance = unsafe { entry.create_instance(info, None) }
+                .map_err(|e| format!("vkCreateInstance failed: {e:?}"))?;
+            Ok(instance.handle())
         }
-    }
-    #[cfg(not(target_os = "android"))]
-    unimplemented!()
+    };
+
+    let mut get_physical_device =
+        |vk_instance: vk::Instance| -> Result<vk::PhysicalDevice, String> {
+            let raw = unsafe {
+                xr_instance.vulkan_graphics_device(xr_system, vk_instance.as_raw() as *const _)
+            }
+            .map_err(|e| format!("xrGetVulkanGraphicsDevice failed: {e}"))?;
+            Ok(vk::PhysicalDevice::from_raw(raw as u64))
+        };
+
+    let mut create_device = |entry: &ash::Entry,
+                             vk_instance: &ash::Instance,
+                             phys: vk::PhysicalDevice,
+                             info: &vk::DeviceCreateInfo<'_>|
+     -> Result<vk::Device, String> {
+        if use_enable2 {
+            let get_proc = unsafe { std::mem::transmute(entry.static_fn().get_instance_proc_addr) };
+            let raw = unsafe {
+                xr_instance.create_vulkan_device(
+                    xr_system,
+                    get_proc,
+                    phys.as_raw() as *const _,
+                    ptr::from_ref(info).cast(),
+                )
+            }
+            .map_err(|e| format!("xrCreateVulkanDeviceKHR failed: {e}"))?
+            .map_err(|vk_res| format!("xrCreateVulkanDeviceKHR returned VkResult {vk_res}"))?;
+            Ok(vk::Device::from_raw(raw as u64))
+        } else {
+            let device = unsafe { vk_instance.create_device(phys, info, None) }
+                .map_err(|e| format!("vkCreateDevice failed: {e:?}"))?;
+            Ok(device.handle())
+        }
+    };
+
+    GraphicsContext::new_vulkan(VulkanInitHooks {
+        api_version,
+        extra_instance_extensions,
+        extra_device_extensions,
+        create_instance: &mut create_instance,
+        get_physical_device: &mut get_physical_device,
+        create_device: &mut create_device,
+    })
 }
 
-pub fn swapchain_format(
-    gfx_ctx: &GraphicsContext,
-    session: &xr::Session<xr::OpenGlEs>,
-    enable_hdr: bool,
-) -> xr::Result<u32> {
-    gfx_ctx.make_current();
+pub fn session_create_info(ctx: &GraphicsContext) -> xr::vulkan::SessionCreateInfo {
+    xr::vulkan::SessionCreateInfo {
+        instance: ctx.vk_instance().as_raw() as *const _,
+        physical_device: ctx.vk_physical_device().as_raw() as *const _,
+        device: ctx.vk_device().as_raw() as *const _,
+        queue_family_index: ctx.vk_queue_family_index(),
+        queue_index: ctx.vk_queue_index(),
+    }
+}
 
-    let formats = session.enumerate_swapchain_formats()?;
+pub fn swapchain_format(session: &xr::Session<xr::Vulkan>, enable_hdr: bool) -> xr::Result<i64> {
+    let formats: Vec<i64> = session
+        .enumerate_swapchain_formats()?
+        .into_iter()
+        .map(i64::from)
+        .collect();
     Ok(balvr_graphics::choose_swapchain_format(
         &formats, enable_hdr,
     ))
@@ -35,9 +135,8 @@ pub fn swapchain_format(
 /// Creates a foveation profile whose full-resolution region follows the runtime's eye tracker.
 /// Returns `None` without `XR_META_foveation_eye_tracked` or on a system whose eye tracker cannot
 /// drive swapchain foveation, so callers never fall back to fixed center-locked blur by accident.
-/// `dynamic` is tried first, then the other mode, since runtimes accept only some.
 pub fn create_eye_tracked_foveation_profile(
-    session: &xr::Session<xr::OpenGlEs>,
+    session: &xr::Session<xr::Vulkan>,
     level: xr::FoveationLevelFB,
     dynamic: bool,
 ) -> Option<xr::FoveationProfileFB> {
@@ -47,6 +146,7 @@ pub fn create_eye_tracked_foveation_profile(
     if exts.fb_foveation_configuration.is_none()
         || exts.fb_swapchain_update_state.is_none()
         || exts.meta_foveation_eye_tracked.is_none()
+        || exts.fb_foveation_vulkan.is_none()
     {
         return None;
     }
@@ -98,28 +198,27 @@ pub fn create_eye_tracked_foveation_profile(
 }
 
 pub fn create_swapchain(
-    session: &xr::Session<xr::OpenGlEs>,
+    session: &xr::Session<xr::Vulkan>,
     gfx_ctx: &GraphicsContext,
     resolution: UVec2,
-    format: u32,
+    format: i64,
     foveation: Option<&xr::FoveationProfileFB>,
-) -> xr::Result<xr::Swapchain<xr::OpenGlEs>> {
+) -> xr::Result<xr::Swapchain<xr::Vulkan>> {
     create_swapchain_foveated(session, gfx_ctx, resolution, format, foveation)
         .map(|(swapchain, _)| swapchain)
 }
 
 pub fn create_swapchain_foveated(
-    session: &xr::Session<xr::OpenGlEs>,
+    session: &xr::Session<xr::Vulkan>,
     gfx_ctx: &GraphicsContext,
     resolution: UVec2,
-    format: u32,
+    format: i64,
     foveation: Option<&xr::FoveationProfileFB>,
-) -> xr::Result<(xr::Swapchain<xr::OpenGlEs>, bool)> {
-    gfx_ctx.make_current();
-
-    // The runtime only shades the sampled region when the swapchain is created with foveation
-    // support and then given a profile. Creating the profile and dropping it shades every pixel.
+) -> xr::Result<(xr::Swapchain<xr::Vulkan>, bool)> {
+    // Vulkan foveated swapchains require XR_FB_foveation_vulkan + VK_EXT_fragment_density_map.
     if let Some(profile) = foveation
+        && gfx_ctx.supports_fragment_density_map()
+        && session.instance().exts().fb_foveation_vulkan.is_some()
         && let Some(update) = session.instance().exts().fb_swapchain_update_state
         && let Ok(swapchain) = create_swapchain_with_foveation(session, resolution, format)
     {
@@ -139,16 +238,14 @@ pub fn create_swapchain_foveated(
         if xr_ok(code).is_ok() {
             return Ok((swapchain, true));
         }
-        balvr_common::error!("Failed to apply the foveation profile ({code:?})");
-        gfx_ctx.make_current();
+        balvr_common::error!("Failed to apply the Vulkan foveation profile ({code:?})");
         drop(swapchain);
-        gfx_ctx.make_current();
     }
 
     let swapchain_info = xr::SwapchainCreateInfo {
         create_flags: xr::SwapchainCreateFlags::EMPTY,
         usage_flags: xr::SwapchainUsageFlags::COLOR_ATTACHMENT | xr::SwapchainUsageFlags::SAMPLED,
-        format,
+        format: format as u32,
         sample_count: 1,
         width: resolution.x,
         height: resolution.y,
@@ -162,6 +259,69 @@ pub fn create_swapchain_foveated(
         .map(|swapchain| (swapchain, false))
 }
 
+/// Enumerates Vulkan swapchain images together with their optional `XR_FB_foveation_vulkan`
+/// fragment density map images.
+pub fn enumerate_panel_swapchain_images(
+    swapchain: &xr::Swapchain<xr::Vulkan>,
+    foveated: bool,
+) -> xr::Result<Vec<PanelSwapchainImage>> {
+    if !foveated {
+        return Ok(swapchain
+            .enumerate_images()?
+            .into_iter()
+            .map(|color_image| PanelSwapchainImage {
+                color_image,
+                foveation_image: 0,
+                foveation_size: UVec2::ZERO,
+            })
+            .collect());
+    }
+
+    let fp = swapchain.instance().fp().enumerate_swapchain_images;
+    let mut count = 0u32;
+    let code = unsafe { fp(swapchain.as_raw(), 0, &mut count, ptr::null_mut()) };
+    xr_ok(code)?;
+
+    let mut fdm_images = vec![
+        xr::sys::SwapchainImageFoveationVulkanFB {
+            ty: xr::sys::SwapchainImageFoveationVulkanFB::TYPE,
+            next: ptr::null_mut(),
+            image: 0,
+            width: 0,
+            height: 0,
+        };
+        count as usize
+    ];
+    let mut vk_images: Vec<xr::sys::SwapchainImageVulkanKHR> = fdm_images
+        .iter_mut()
+        .map(|fdm| xr::sys::SwapchainImageVulkanKHR {
+            ty: xr::sys::SwapchainImageVulkanKHR::TYPE,
+            next: (fdm as *mut xr::sys::SwapchainImageFoveationVulkanFB).cast(),
+            image: 0,
+        })
+        .collect();
+
+    let code = unsafe {
+        fp(
+            swapchain.as_raw(),
+            count,
+            &mut count,
+            vk_images.as_mut_ptr().cast(),
+        )
+    };
+    xr_ok(code)?;
+
+    Ok(vk_images
+        .into_iter()
+        .zip(fdm_images)
+        .map(|(color, fdm)| PanelSwapchainImage {
+            color_image: color.image,
+            foveation_image: fdm.image,
+            foveation_size: UVec2::new(fdm.width, fdm.height),
+        })
+        .collect())
+}
+
 fn xr_ok(result: xr::sys::Result) -> xr::Result<()> {
     if result.into_raw() >= 0 {
         Ok(())
@@ -171,22 +331,21 @@ fn xr_ok(result: xr::sys::Result) -> xr::Result<()> {
 }
 
 fn create_swapchain_with_foveation(
-    session: &xr::Session<xr::OpenGlEs>,
+    session: &xr::Session<xr::Vulkan>,
     resolution: UVec2,
-    format: u32,
-) -> xr::Result<xr::Swapchain<xr::OpenGlEs>> {
+    format: i64,
+) -> xr::Result<xr::Swapchain<xr::Vulkan>> {
     let mut foveation_info = xr::sys::SwapchainCreateInfoFoveationFB {
         ty: xr::sys::SwapchainCreateInfoFoveationFB::TYPE,
         next: ptr::null_mut(),
-        flags: xr::sys::SwapchainCreateFoveationFlagsFB::SCALED_BIN,
+        flags: xr::sys::SwapchainCreateFoveationFlagsFB::FRAGMENT_DENSITY_MAP,
     };
     let info = xr::sys::SwapchainCreateInfo {
         ty: xr::sys::SwapchainCreateInfo::TYPE,
         next: &mut foveation_info as *mut _ as *mut _,
         create_flags: xr::sys::SwapchainCreateFlags::EMPTY,
-        usage_flags: xr::sys::SwapchainUsageFlags::COLOR_ATTACHMENT
-            | xr::sys::SwapchainUsageFlags::SAMPLED,
-        format: format as i64,
+        usage_flags: xr::SwapchainUsageFlags::COLOR_ATTACHMENT | xr::SwapchainUsageFlags::SAMPLED,
+        format,
         sample_count: 1,
         width: resolution.x,
         height: resolution.y,
@@ -203,7 +362,7 @@ fn create_swapchain_with_foveation(
 
 /// Acquires a swapchain image and waits up to 100 ms. On a wait failure the
 /// image is released so the render thread can end the frame and keep going.
-pub fn acquire_swapchain_image(swapchain: &mut xr::Swapchain<xr::OpenGlEs>) -> xr::Result<u32> {
+pub fn acquire_swapchain_image(swapchain: &mut xr::Swapchain<xr::Vulkan>) -> xr::Result<u32> {
     let index = swapchain.acquire_image()?;
     if let Err(error) = swapchain.wait_image(xr::Duration::from_nanos(100_000_000)) {
         swapchain.release_image().ok();
@@ -216,12 +375,9 @@ pub struct ProjectionLayerAlphaConfig {
     pub premultiplied: bool,
 }
 
-// This is needed to work around lifetime limitations. Deref cannot be implemented because there are
-// nested references, and in a way or the other I would get `cannot return reference to temporary
-// value`
 pub struct ProjectionLayerBuilder<'a> {
     reference_space: &'a xr::Space,
-    layers: [xr::CompositionLayerProjectionView<'a, xr::OpenGlEs>; 2],
+    layers: [xr::CompositionLayerProjectionView<'a, xr::Vulkan>; 2],
     alpha: Option<ProjectionLayerAlphaConfig>,
     composition_layer_settings: Option<xr::sys::CompositionLayerSettingsFB>,
 }
@@ -229,7 +385,7 @@ pub struct ProjectionLayerBuilder<'a> {
 impl<'a> ProjectionLayerBuilder<'a> {
     pub fn new(
         reference_space: &'a xr::Space,
-        layers: [xr::CompositionLayerProjectionView<'a, xr::OpenGlEs>; 2],
+        layers: [xr::CompositionLayerProjectionView<'a, xr::Vulkan>; 2],
         alpha: Option<ProjectionLayerAlphaConfig>,
         clientside_post_processing_config: Option<ClientsidePostProcessingConfig>,
     ) -> Self {
@@ -253,7 +409,7 @@ impl<'a> ProjectionLayerBuilder<'a> {
         }
     }
 
-    pub fn build(&self) -> xr::CompositionLayerProjection<'_, xr::OpenGlEs> {
+    pub fn build(&self) -> xr::CompositionLayerProjection<'_, xr::Vulkan> {
         let mut flags = xr::CompositionLayerFlags::EMPTY;
 
         if let Some(alpha) = &self.alpha {

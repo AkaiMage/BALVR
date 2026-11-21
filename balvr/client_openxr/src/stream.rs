@@ -23,8 +23,8 @@ use balvr_graphics::{
 };
 use balvr_packets::{FOVEAL_INSET_INDEX, RealTimeConfig, TrackingData, VrStreamConfig};
 use balvr_session::{
-    ClientsideFoveationConfig, ClientsideFoveationMode, ClientsidePostProcessingConfig, CodecType,
-    MediacodecProperty, PassthroughMode, UpscalingConfig,
+    ClientsideFoveationConfig, ClientsidePostProcessingConfig, CodecType, MediacodecProperty,
+    PassthroughMode, UpscalingConfig,
 };
 use balvr_system_info::Platform;
 use openxr as xr;
@@ -466,11 +466,11 @@ struct JumpDiagState {
 
 pub struct StreamContext {
     core_context: Arc<ClientCoreContext>,
-    xr_session: xr::Session<xr::OpenGlEs>,
+    xr_session: xr::Session<xr::Vulkan>,
     interaction_context: Arc<RwLock<InteractionContext>>,
     stage_reference_space: Arc<xr::Space>,
     view_reference_space: Arc<xr::Space>,
-    swapchains: [xr::Swapchain<xr::OpenGlEs>; 2],
+    swapchains: [xr::Swapchain<xr::Vulkan>; 2],
     last_good_video_frame_metadata: VideoFrameMetadata,
     input_thread: Option<JoinHandle<()>>,
     input_thread_running: Arc<RelaxedAtomic>,
@@ -500,7 +500,7 @@ pub struct StreamContext {
 impl StreamContext {
     pub fn new(
         core_ctx: Arc<ClientCoreContext>,
-        xr_session: xr::Session<xr::OpenGlEs>,
+        xr_session: xr::Session<xr::Vulkan>,
         gfx_ctx: Rc<GraphicsContext>,
         interaction_ctx: Arc<RwLock<InteractionContext>>,
         config: ParsedStreamConfig,
@@ -520,42 +520,12 @@ impl StreamContext {
             error!("Failed to request display refresh rate: {error:?}");
         }
 
-        let foveation_profile = if let Some(config) = &config.clientside_foveation_config
-            && xr_exts.fb_swapchain_update_state.is_some()
-            && xr_exts.fb_foveation.is_some()
-            && xr_exts.fb_foveation_configuration.is_some()
-        {
-            let level;
-            let dynamic;
-            match config.mode {
-                ClientsideFoveationMode::Static { level: lvl } => {
-                    level = lvl;
-                    dynamic = false;
-                }
-                ClientsideFoveationMode::Dynamic { max_level } => {
-                    level = max_level;
-                    dynamic = true;
-                }
-            };
-
-            let level = xr::FoveationLevelFB::from_raw(level as i32);
-            // Where the eye tracker can drive it, the full-resolution region follows the eyes, as
-            // the stream's own sharp region does. Fixed foveation would shade the gaze at low rate
-            // whenever the eyes leave the lens center.
-            crate::graphics::create_eye_tracked_foveation_profile(&xr_session, level, dynamic)
-                .inspect(|_| info!("Stream swapchain foveation follows the eyes"))
-                .or_else(|| {
-                    xr_session
-                        .create_foveation_profile(Some(xr::FoveationLevelProfile {
-                            level,
-                            vertical_offset: config.vertical_offset_deg,
-                            dynamic: xr::FoveationDynamicFB::from_raw(dynamic as i32),
-                        }))
-                        .ok()
-                })
-        } else {
-            None
-        };
+        // Vulkan swapchain foveation requires attaching the fragment density map to the render
+        // pass (`VK_EXT_fragment_density_map`), which `wgpu` does not expose yet. Keep stream
+        // swapchains unfoveated in Phase 1 (server FFE already foveates the stream); Phase 2's
+        // native Vulkan stream pass will attach `XR_FB_foveation_vulkan` directly.
+        let _ = &config.clientside_foveation_config;
+        let foveation_profile: Option<xr::FoveationProfileFB> = None;
 
         let requested_view_resolution = balvr_graphics::compute_target_view_resolution(
             config.view_resolution,
@@ -593,7 +563,7 @@ impl StreamContext {
                 config.view_resolution.y,
             );
         }
-        let format = graphics::swapchain_format(&gfx_ctx, &xr_session, config.enable_hdr)
+        let format = graphics::swapchain_format(&xr_session, config.enable_hdr)
             .map_err(|error| anyhow!("{error:?}"))?;
 
         let swapchains = [
@@ -622,16 +592,10 @@ impl StreamContext {
             [
                 swapchains[0]
                     .enumerate_images()
-                    .map_err(|error| anyhow!("{error:?}"))?
-                    .iter()
-                    .map(|i| *i as _)
-                    .collect(),
+                    .map_err(|error| anyhow!("{error:?}"))?,
                 swapchains[1]
                     .enumerate_images()
-                    .map_err(|error| anyhow!("{error:?}"))?
-                    .iter()
-                    .map(|i| *i as _)
-                    .collect(),
+                    .map_err(|error| anyhow!("{error:?}"))?,
             ],
             format,
             config.foveated_encoding_config,
@@ -1535,7 +1499,7 @@ pub(crate) fn sleep_until_next_input_poll(deadline: &mut Instant, frame_interval
 
 fn stream_input_loop(
     core_ctx: &ClientCoreContext,
-    xr_session: xr::Session<xr::OpenGlEs>,
+    xr_session: xr::Session<xr::Vulkan>,
     interaction_ctx: &RwLock<InteractionContext>,
     stage_reference_space: &xr::Space,
     view_reference_space: &xr::Space,
@@ -1791,10 +1755,9 @@ fn user_facing_circle(eye: ViewParams, hand: Vec3, view_size: UVec2) -> Option<F
     let width = view_size.x as f32;
     let height = view_size.y as f32;
     let focal_y = height / y_span;
-    // The stream viewport is already Y-flipped for wgpu, so a second `1 - y` puts the hole on the
-    // opposite side of the hand.
+    // On Vulkan, `@builtin(position).y` is 0 at the top of the eye (`ndc_y = +1`).
     Some(FlashlightHole {
-        center_px: Vec2::new((ndc_x * 0.5 + 0.5) * width, (ndc_y * 0.5 + 0.5) * height),
+        center_px: Vec2::new((ndc_x * 0.5 + 0.5) * width, (0.5 - ndc_y * 0.5) * height),
         radius_px: focal_y * (FLASHLIGHT_RADIUS_M / forward),
         feather_px: focal_y * (FLASHLIGHT_FEATHER_M / forward),
     })
@@ -1829,7 +1792,7 @@ mod flashlight_tests {
         assert!(right.center_px.x > ahead.center_px.x);
 
         let above = user_facing_circle(eye_at_origin(), Vec3::new(0.0, 0.25, -1.0), size).unwrap();
-        assert!(above.center_px.y > ahead.center_px.y);
+        assert!(above.center_px.y < ahead.center_px.y);
 
         let far = user_facing_circle(eye_at_origin(), Vec3::new(0.0, 0.0, -2.0), size).unwrap();
         assert!(far.radius_px < ahead.radius_px);

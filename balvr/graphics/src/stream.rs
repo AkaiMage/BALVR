@@ -65,6 +65,8 @@ struct ViewObjects {
 pub struct StreamRenderer {
     context: Rc<GraphicsContext>,
     staging_renderer: StagingRenderer,
+    // Kept alive until after `staging_renderer` drops its VkImageViews/VkFramebuffers.
+    _staging_textures: [wgpu::Texture; 2],
     pipeline: RenderPipeline,
     views_objects: [ViewObjects; 2],
     foveated_encoding: Option<BalvrFoveatedEncodingParams>,
@@ -75,13 +77,12 @@ pub struct StreamRenderer {
 
 impl StreamRenderer {
     #[expect(clippy::too_many_arguments)]
-    #[cfg_attr(any(target_os = "macos", target_os = "ios"), expect(unused))]
     pub fn new(
         context: Rc<GraphicsContext>,
         base_view_resolution: UVec2,
         target_view_resolution: UVec2,
-        swapchain_textures: [Vec<u32>; 2],
-        target_format: u32,
+        swapchain_textures: [Vec<u64>; 2],
+        target_format: i64,
         foveated_encoding: Option<BalvrFoveatedEncodingParams>,
         enable_srgb_correction: bool,
         fix_limited_range: bool,
@@ -92,7 +93,7 @@ impl StreamRenderer {
     ) -> Self {
         let device = &context.device;
 
-        let target_format = super::gl_format_to_wgpu(target_format);
+        let target_format = super::vk_format_to_wgpu(target_format);
 
         let bind_group_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
             label: None,
@@ -231,8 +232,31 @@ impl StreamRenderer {
             ..Default::default()
         });
 
+        let staging_format_wgpu = target_format.remove_srgb_suffix();
+        let staging_format_vk = super::wgpu_format_to_vk(staging_format_wgpu);
+
+        // 1x1 dummy target used once during init to transition wgpu's internal layout tracker for
+        // both staging textures into `TextureUses::RESOURCE` (`SHADER_READ_ONLY_OPTIMAL`) before
+        // `StagingRenderer` starts writing them via raw Vulkan.
+        let prime_dummy = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("stream staging prime dummy"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: target_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let prime_dummy_view = prime_dummy.create_view(&TextureViewDescriptor::default());
+
         let mut view_objects = vec![];
-        let mut staging_textures_gl = vec![];
+        let mut staging_textures_vk = vec![];
+        let mut staging_textures = vec![];
         let mut staging_init_encoder = device.create_command_encoder(&Default::default());
         for target_swapchain in &swapchain_textures {
             let staging_texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -248,14 +272,15 @@ impl StreamRenderer {
                 // The decoded picture is already gamma-encoded RGB. An sRGB staging texture
                 // would encode it a second time in 8 bits and keep only 183 of 256 levels,
                 // 31 of 64 in the brightest quarter. The stream pass reads it as stored.
-                format: target_format.remove_srgb_suffix(),
+                format: staging_format_wgpu,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
             });
             let staging_view = staging_texture.create_view(&TextureViewDescriptor::default());
-            // Initialize through wgpu once, before raw GLES uploads. Otherwise its first
-            // sampling operation lazily zeroes the texture and erases the first stereo pair.
+            // Initialize through wgpu once, then bind in a 0-vertex pass so wgpu tracks the
+            // texture in `SHADER_READ_ONLY_OPTIMAL` on every subsequent frame.
             {
                 let _clear_pass = staging_init_encoder.begin_render_pass(&RenderPassDescriptor {
                     label: Some("initialize stream staging"),
@@ -289,8 +314,25 @@ impl StreamRenderer {
                     },
                 ],
             });
+            {
+                let mut prime_pass =
+                    staging_init_encoder.begin_render_pass(&RenderPassDescriptor {
+                        label: Some("prime stream staging layout"),
+                        color_attachments: &[Some(RenderPassColorAttachment {
+                            view: &prime_dummy_view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: LoadOp::Clear(Color::BLACK),
+                                store: StoreOp::Discard,
+                            },
+                        })],
+                        ..Default::default()
+                    });
+                prime_pass.set_pipeline(&pipeline);
+                prime_pass.set_bind_group(0, &bind_group, &[]);
+            }
 
-            let render_target = super::create_gl_swapchain(
+            let render_target = super::create_vk_swapchain(
                 device,
                 target_swapchain,
                 target_view_resolution,
@@ -302,19 +344,12 @@ impl StreamRenderer {
                 render_target,
             });
 
-            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-            {
-                let staging_texture_gl = unsafe {
-                    staging_texture.as_hal::<wgpu::hal::api::Gles, _, _>(|tex| {
-                        let wgpu::hal::gles::TextureInner::Texture { raw, .. } = tex.unwrap().inner
-                        else {
-                            panic!("invalid texture type");
-                        };
-                        raw
-                    })
-                };
-                staging_textures_gl.push(staging_texture_gl);
-            }
+            let staging_image_vk = unsafe {
+                staging_texture
+                    .as_hal::<wgpu::hal::api::Vulkan, _, _>(|tex| tex.unwrap().raw_handle())
+            };
+            staging_textures_vk.push(staging_image_vk);
+            staging_textures.push(staging_texture);
         }
         context
             .queue
@@ -322,7 +357,8 @@ impl StreamRenderer {
 
         let staging_renderer = StagingRenderer::new(
             Rc::clone(&context),
-            staging_textures_gl.try_into().unwrap(),
+            staging_textures_vk.try_into().unwrap(),
+            staging_format_vk,
             staging_resolution,
             fix_limited_range,
             ten_bit,
@@ -333,6 +369,7 @@ impl StreamRenderer {
         Self {
             context,
             staging_renderer,
+            _staging_textures: staging_textures.try_into().unwrap(),
             pipeline,
             views_objects: view_objects.try_into().unwrap(),
             foveated_encoding,

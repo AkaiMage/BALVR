@@ -1,12 +1,18 @@
-use super::{GraphicsContext, ck};
-use crate::GL_TEXTURE_EXTERNAL_OES;
+use super::GraphicsContext;
+use crate::{
+    ahb::AhbLayoutKey,
+    vk_util::{
+        as_bytes, cmd_image_barrier, create_image_view_2d, create_shader_module, main_entry_name,
+    },
+};
+use ash::vk;
 use balvr_common::{
     glam::{IVec2, UVec2, Vec2},
     info, warn,
 };
-use glow::{self as gl, HasContext};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
+    collections::HashMap,
     ffi::c_void,
     rc::Rc,
     time::{Duration, Instant},
@@ -14,97 +20,29 @@ use std::{
 
 const INSET_COLOR_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
-pub(crate) fn create_program(
-    gl: &gl::Context,
-    vertex_shader_source: &str,
-    fragment_shader_source: &str,
-) -> gl::Program {
-    unsafe {
-        let vertex_shader = ck!(gl.create_shader(gl::VERTEX_SHADER).unwrap());
-        ck!(gl.shader_source(vertex_shader, vertex_shader_source));
-        ck!(gl.compile_shader(vertex_shader));
-        if !gl.get_shader_compile_status(vertex_shader) {
-            panic!(
-                "Failed to compile vertex shader: {}",
-                gl.get_shader_info_log(vertex_shader)
-            );
-        }
+pub(crate) const FLAG_FIX_LIMITED_RANGE: u32 = 1 << 0;
+pub(crate) const FLAG_SRGB_TO_LINEAR: u32 = 1 << 1;
+pub(crate) const FLAG_ENCODING_GAMMA: u32 = 1 << 2;
+pub(crate) const FLAG_YCBCR_IDENTITY: u32 = 1 << 3;
+pub(crate) const FLAG_TEN_BIT_YUV: u32 = 1 << 4;
 
-        let fragment_shader = ck!(gl.create_shader(gl::FRAGMENT_SHADER).unwrap());
-        ck!(gl.shader_source(fragment_shader, fragment_shader_source));
-        ck!(gl.compile_shader(fragment_shader));
-        if !gl.get_shader_compile_status(fragment_shader) {
-            panic!(
-                "Failed to compile fragment shader: {}",
-                gl.get_shader_info_log(fragment_shader)
-            );
-        }
-
-        let program = ck!(gl.create_program().unwrap());
-        ck!(gl.attach_shader(program, vertex_shader));
-        ck!(gl.attach_shader(program, fragment_shader));
-        ck!(gl.link_program(program));
-        if !gl.get_program_link_status(program) {
-            panic!(
-                "Failed to link program: {}",
-                gl.get_program_info_log(program)
-            );
-        }
-
-        ck!(gl.delete_shader(vertex_shader));
-        ck!(gl.delete_shader(fragment_shader));
-
-        program
-    }
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct BlitPushConstants {
+    pub view_idx: i32,
+    pub per_eye: i32,
+    pub picture_scale: [f32; 2],
+    pub edge_fade: f32,
+    pub encoding_gamma: f32,
+    pub flags: u32,
 }
 
-/// The staging fragment shader with the YCbCr conversion defines and `extra_defines` added after
-/// its first line. Logs how `label` converts the decoded YCbCr.
-pub(crate) fn picture_fragment_shader(
-    gl: &gl::Context,
-    label: &str,
-    // The decoded picture is full-range BT.709 YCbCr that the driver converts to RGB as
-    // limited range, clipping below 16 and above 235.
-    fix_limited_range: bool,
-    extra_defines: &[String],
-) -> String {
-    // Measured on the Pico 4 Enterprise (Adreno 650): sampled as RGB, even with the
-    // limited-range fix, shadows below 16 and highlights above 235 clip and saturated colors
-    // lose up to 20 of 255 levels. Sampling the raw YCbCr and converting it here is exact.
-    let yuv_target = fix_limited_range && gl.supported_extensions().contains("GL_EXT_YUV_target");
-    if fix_limited_range {
-        info!(
-            "{label} converts the decoded YCbCr {}",
-            if yuv_target {
-                "itself (GL_EXT_YUV_target)"
-            } else {
-                "through the driver with the limited-range fix"
-            }
-        );
-    }
-
-    let mut defines = Vec::new();
-    if yuv_target {
-        defines.push("#define YUV_TARGET".to_owned());
-    } else if fix_limited_range {
-        defines.push("#define FIX_LIMITED_RANGE".to_owned());
-    }
-    defines.extend(
-        extra_defines
-            .iter()
-            .map(|define| format!("#define {define}")),
-    );
-
-    let mut lines: Vec<&str> = include_str!("../resources/staging_fragment.glsl")
-        .lines()
-        .collect();
-    let header;
-    if !defines.is_empty() {
-        header = format!("#line 0 1\n{}", defines.join("\n"));
-        lines.insert(1, &header);
-    }
-    lines.join("\n")
-}
+pub(crate) const STAGING_VERT_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/staging_vertex.vert.spv"));
+pub(crate) const STAGING_FRAG_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/staging_fragment.frag.spv"));
+pub(crate) const STAGING_INSET_FRAG_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/staging_inset_fragment.frag.spv"));
 
 /// Part of `buffer` covered by a decoded picture of size `picture`, which starts at the buffer's
 /// top-left corner: encoders pad the coded size on the right and bottom. 1 on each axis when the
@@ -160,22 +98,28 @@ fn inset_full_strength(index: usize, size: usize, edge_fade: f32) -> bool {
     (local - 0.5).length() * 2.0 <= 1.0 - edge_fade
 }
 
+struct CachedPipeline {
+    layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+}
+
 pub struct StagingRenderer {
     context: Rc<GraphicsContext>,
-    program: gl::Program,
-    view_idx_uloc: gl::UniformLocation,
-    per_eye_uloc: gl::UniformLocation,
-    picture_scale_uloc: gl::UniformLocation,
-    surface_texture: gl::Texture,
-    inset_program: gl::Program,
-    inset_view_idx_uloc: gl::UniformLocation,
-    inset_per_eye_uloc: gl::UniformLocation,
-    inset_picture_scale_uloc: gl::UniformLocation,
-    inset_edge_fade_uloc: gl::UniformLocation,
-    inset_texture: gl::Texture,
-    framebuffers: [gl::Framebuffer; 2],
-    viewport_size: IVec2,
-    /// The staging textures are 8-bit, so their pixels can be read back as RGBA bytes.
+    staging_images: [vk::Image; 2],
+    staging_views: [vk::ImageView; 2],
+    framebuffers: [vk::Framebuffer; 2],
+    render_pass: vk::RenderPass,
+    vert_module: vk::ShaderModule,
+    frag_module: vk::ShaderModule,
+    inset_frag_module: vk::ShaderModule,
+    /// Full-frame pipelines keyed by `AhbLayoutKey` (external YCbCr profiles vs standard RGBA).
+    pipelines: RefCell<HashMap<AhbLayoutKey, CachedPipeline>>,
+    /// Foveal inset pipelines keyed by `AhbLayoutKey`.
+    inset_pipelines: RefCell<HashMap<AhbLayoutKey, CachedPipeline>>,
+    viewport_size: UVec2,
+    fix_limited_range: bool,
+    ten_bit: bool,
+    /// Diagnostic readback that compares H.264/HEVC pixels against PyroWave 4:4:4 inset pixels.
     inset_color_check: bool,
     last_inset_color_check: Cell<Option<Instant>>,
     /// Buffer size last reported as larger than the picture, so it is logged once.
@@ -185,275 +129,742 @@ pub struct StagingRenderer {
 impl StagingRenderer {
     pub fn new(
         context: Rc<GraphicsContext>,
-        staging_textures: [gl::Texture; 2],
+        staging_images: [vk::Image; 2],
+        staging_format: vk::Format,
         view_resolution: UVec2,
-        // The decoded picture is full-range BT.709 YCbCr that the driver converts to RGB as
-        // limited range, clipping below 16 and above 235.
         fix_limited_range: bool,
         ten_bit: bool,
         inset_color_check: bool,
     ) -> Self {
-        let gl = &context.gl_context;
-        context.make_current();
+        let device = context.ash_device();
 
-        let mut extra_defines = Vec::new();
-        if ten_bit {
-            extra_defines.push("TEN_BIT_YUV".to_owned());
+        let attachments = [vk::AttachmentDescription::default()
+            .format(staging_format)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .final_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let color_refs = [vk::AttachmentReference {
+            attachment: 0,
+            layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        }];
+        let subpasses = [vk::SubpassDescription::default()
+            .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+            .color_attachments(&color_refs)];
+        let dependencies = [
+            vk::SubpassDependency::default()
+                .src_subpass(vk::SUBPASS_EXTERNAL)
+                .dst_subpass(0)
+                .src_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
+                .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+                .src_access_mask(vk::AccessFlags::SHADER_READ)
+                .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE),
+            vk::SubpassDependency::default()
+                .src_subpass(0)
+                .dst_subpass(vk::SUBPASS_EXTERNAL)
+                .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+                .dst_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
+                .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ),
+        ];
+        let render_pass = unsafe {
+            device
+                .create_render_pass(
+                    &vk::RenderPassCreateInfo::default()
+                        .attachments(&attachments)
+                        .subpasses(&subpasses)
+                        .dependencies(&dependencies),
+                    None,
+                )
+                .expect("vkCreateRenderPass (staging) failed")
+        };
+
+        let mut staging_views = Vec::with_capacity(2);
+        let mut framebuffers = Vec::with_capacity(2);
+        for &image in &staging_images {
+            let view = create_image_view_2d(
+                device,
+                image,
+                staging_format,
+                vk::ImageAspectFlags::COLOR,
+                0,
+                1,
+            );
+            let view_slice = [view];
+            let fb = unsafe {
+                device
+                    .create_framebuffer(
+                        &vk::FramebufferCreateInfo::default()
+                            .render_pass(render_pass)
+                            .attachments(&view_slice)
+                            .width(view_resolution.x)
+                            .height(view_resolution.y)
+                            .layers(1),
+                        None,
+                    )
+                    .expect("vkCreateFramebuffer (staging) failed")
+            };
+            staging_views.push(view);
+            framebuffers.push(fb);
         }
-        let program = create_program(
-            gl,
-            include_str!("../resources/staging_vertex.glsl"),
-            &picture_fragment_shader(gl, "Staging", fix_limited_range, &extra_defines),
-        );
-        let inset_program = create_program(
-            gl,
-            include_str!("../resources/staging_vertex.glsl"),
-            include_str!("../resources/staging_inset_fragment.glsl"),
-        );
 
-        unsafe {
-            // This is an external surface and storage should not be initialized
-            let surface_texture = ck!(gl.create_texture().unwrap());
-            let inset_texture = ck!(gl.create_texture().unwrap());
+        let vert_module = create_shader_module(device, STAGING_VERT_SPV);
+        let frag_module = create_shader_module(device, STAGING_FRAG_SPV);
+        let inset_frag_module = create_shader_module(device, STAGING_INSET_FRAG_SPV);
 
-            let mut framebuffers = vec![];
-            for tex in staging_textures {
-                let framebuffer = ck!(gl.create_framebuffer().unwrap());
-                ck!(gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, Some(framebuffer)));
-                ck!(gl.framebuffer_texture_2d(
-                    gl::DRAW_FRAMEBUFFER,
-                    gl::COLOR_ATTACHMENT0,
-                    gl::TEXTURE_2D,
-                    Some(tex),
-                    0,
-                ));
-
-                framebuffers.push(framebuffer);
-            }
-
-            ck!(gl.bind_framebuffer(gl::FRAMEBUFFER, None));
-
-            let view_idx_uloc = ck!(gl.get_uniform_location(program, "view_idx")).unwrap();
-            let per_eye_uloc = ck!(gl.get_uniform_location(program, "per_eye")).unwrap();
-            let picture_scale_uloc =
-                ck!(gl.get_uniform_location(program, "picture_scale")).unwrap();
-            let inset_view_idx_uloc =
-                ck!(gl.get_uniform_location(inset_program, "view_idx")).unwrap();
-            let inset_per_eye_uloc =
-                ck!(gl.get_uniform_location(inset_program, "per_eye")).unwrap();
-            let inset_picture_scale_uloc =
-                ck!(gl.get_uniform_location(inset_program, "picture_scale")).unwrap();
-            let inset_edge_fade_uloc =
-                ck!(gl.get_uniform_location(inset_program, "edge_fade")).unwrap();
-
-            Self {
-                context,
-                program,
-                surface_texture,
-                view_idx_uloc,
-                per_eye_uloc,
-                picture_scale_uloc,
-                inset_program,
-                inset_view_idx_uloc,
-                inset_per_eye_uloc,
-                inset_picture_scale_uloc,
-                inset_edge_fade_uloc,
-                inset_texture,
-                framebuffers: framebuffers.try_into().unwrap(),
-                viewport_size: view_resolution.as_ivec2(),
-                inset_color_check,
-                last_inset_color_check: Cell::new(None),
-                logged_padded_buffer: Cell::new(None),
-            }
+        Self {
+            context,
+            staging_images,
+            staging_views: staging_views.try_into().unwrap(),
+            framebuffers: framebuffers.try_into().unwrap(),
+            render_pass,
+            vert_module,
+            frag_module,
+            inset_frag_module,
+            pipelines: RefCell::new(HashMap::new()),
+            inset_pipelines: RefCell::new(HashMap::new()),
+            viewport_size: view_resolution,
+            fix_limited_range,
+            ten_bit,
+            inset_color_check,
+            last_inset_color_check: Cell::new(None),
+            logged_padded_buffer: Cell::new(None),
         }
     }
 
-    /// `foveal_inset` is drawn over both eyes after the full pictures are copied.
-    #[allow(unused_variables)]
+    fn get_or_create_pipeline(
+        &self,
+        key: AhbLayoutKey,
+        set_layout: vk::DescriptorSetLayout,
+        inset: bool,
+    ) -> (vk::PipelineLayout, vk::Pipeline) {
+        let cache = if inset {
+            &self.inset_pipelines
+        } else {
+            &self.pipelines
+        };
+        if let Some(existing) = cache.borrow().get(&key) {
+            return (existing.layout, existing.pipeline);
+        }
+
+        let device = self.context.ash_device();
+        let set_layouts = [set_layout];
+        let push_ranges = [vk::PushConstantRange {
+            stage_flags: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+            offset: 0,
+            size: std::mem::size_of::<BlitPushConstants>() as u32,
+        }];
+        let layout = unsafe {
+            device
+                .create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo::default()
+                        .set_layouts(&set_layouts)
+                        .push_constant_ranges(&push_ranges),
+                    None,
+                )
+                .expect("vkCreatePipelineLayout (staging) failed")
+        };
+
+        let entry = main_entry_name();
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(self.vert_module)
+                .name(entry),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(if inset {
+                    self.inset_frag_module
+                } else {
+                    self.frag_module
+                })
+                .name(entry),
+        ];
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+        let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_STRIP);
+        let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+            .viewport_count(1)
+            .scissor_count(1);
+        let raster = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(vk::PolygonMode::FILL)
+            .cull_mode(vk::CullModeFlags::NONE)
+            .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+            .line_width(1.0);
+        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let blend_attachment = if inset {
+            vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+                .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ZERO)
+                .dst_alpha_blend_factor(vk::BlendFactor::ONE)
+                .alpha_blend_op(vk::BlendOp::ADD)
+                .color_write_mask(vk::ColorComponentFlags::RGBA)
+        } else {
+            vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(false)
+                .color_write_mask(vk::ColorComponentFlags::RGBA)
+        };
+        let blend_attachments = [blend_attachment];
+        let color_blend =
+            vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
+        let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+
+        let pipe_info = [vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&input_assembly)
+            .viewport_state(&viewport_state)
+            .rasterization_state(&raster)
+            .multisample_state(&multisample)
+            .color_blend_state(&color_blend)
+            .dynamic_state(&dynamic)
+            .layout(layout)
+            .render_pass(self.render_pass)
+            .subpass(0)];
+
+        let pipeline = unsafe {
+            device
+                .create_graphics_pipelines(vk::PipelineCache::null(), &pipe_info, None)
+                .expect("vkCreateGraphicsPipelines (staging) failed")[0]
+        };
+        cache
+            .borrow_mut()
+            .insert(key, CachedPipeline { layout, pipeline });
+        (layout, pipeline)
+    }
+
+    /// Stages the decoded picture(s) and optional PyroWave foveal inset into both staging images
+    /// in a single Vulkan submission (blending the inset in tile memory before leaving the pass!).
     pub fn render(
         &self,
         hardware_buffers: [*mut c_void; 2],
         per_eye: bool,
         foveal_inset: Option<FovealInset>,
     ) {
-        let gl = &self.context.gl_context;
-        self.context.make_current();
+        let device = self.context.ash_device();
 
-        unsafe {
+        // Import main picture buffer(s).
+        let mut eye_imports: [Option<(
+            vk::Image,
+            vk::DescriptorSet,
+            AhbLayoutKey,
+            vk::DescriptorSetLayout,
+            bool,
+            bool,
+            bool,
+            Vec2,
+        )>; 2] = [None, None];
+
+        {
+            let mut cache = self.context.ahb_cache.borrow_mut();
             if per_eye {
                 for eye in 0..2 {
                     let buffer = hardware_buffers[eye];
                     if buffer.is_null() {
                         continue;
                     }
-                    let framebuffer = self.framebuffers[eye];
-                    let picture_scale = picture_scale(
-                        buffer,
-                        self.viewport_size.as_uvec2(),
-                        &self.logged_padded_buffer,
-                    );
-                    self.context.render_ahardwarebuffer_using_texture(
-                        buffer,
-                        self.surface_texture,
-                        || {
-                            ck!(gl.use_program(Some(self.program)));
-                            ck!(gl.viewport(0, 0, self.viewport_size.x, self.viewport_size.y));
-                            ck!(gl.disable(gl::SCISSOR_TEST));
-                            ck!(gl.disable(gl::STENCIL_TEST));
-                            ck!(gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, Some(framebuffer)));
-                            ck!(gl.active_texture(gl::TEXTURE0));
-                            ck!(gl
-                                .bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(self.surface_texture)));
-                            ck!(gl.bind_sampler(0, None));
-                            ck!(gl.uniform_1_i32(Some(&self.view_idx_uloc), eye as i32));
-                            ck!(gl.uniform_1_i32(Some(&self.per_eye_uloc), 1));
-                            ck!(gl.uniform_2_f32(
-                                Some(&self.picture_scale_uloc),
-                                picture_scale.x,
-                                picture_scale.y
-                            ));
-                            ck!(gl.draw_arrays(gl::TRIANGLE_STRIP, 0, 4));
-                        },
-                    );
+                    let scale = unsafe {
+                        picture_scale(buffer, self.viewport_size, &self.logged_padded_buffer)
+                    };
+                    if let Some(imported) =
+                        unsafe { cache.import(buffer, self.fix_limited_range, false) }
+                    {
+                        let image = imported.image;
+                        let desc_set = imported.descriptor_set;
+                        let layout_key = imported.layout_key;
+                        let shader_id = imported.shader_ycbcr_identity;
+                        let is_ext = imported.is_external_yuv;
+                        let first_use = !imported.transitioned;
+                        imported.transitioned = true;
+                        let set_layout = cache.get_profile(layout_key).unwrap().set_layout;
+                        eye_imports[eye] = Some((
+                            image, desc_set, layout_key, set_layout, shader_id, is_ext, first_use,
+                            scale,
+                        ));
+                    }
                 }
             } else if !hardware_buffers[0].is_null() {
-                let picture = self.viewport_size.as_uvec2() * UVec2::new(2, 1);
-                let picture_scale =
-                    picture_scale(hardware_buffers[0], picture, &self.logged_padded_buffer);
-                self.context.render_ahardwarebuffer_using_texture(
-                    hardware_buffers[0],
-                    self.surface_texture,
-                    || {
-                        ck!(gl.use_program(Some(self.program)));
-
-                        ck!(gl.viewport(0, 0, self.viewport_size.x, self.viewport_size.y));
-                        ck!(gl.disable(gl::SCISSOR_TEST));
-                        ck!(gl.disable(gl::STENCIL_TEST));
-                        ck!(gl.uniform_1_i32(Some(&self.per_eye_uloc), 0));
-                        ck!(gl.uniform_2_f32(
-                            Some(&self.picture_scale_uloc),
-                            picture_scale.x,
-                            picture_scale.y
+                let buffer = hardware_buffers[0];
+                let picture = self.viewport_size * UVec2::new(2, 1);
+                let scale = unsafe { picture_scale(buffer, picture, &self.logged_padded_buffer) };
+                if let Some(imported) =
+                    unsafe { cache.import(buffer, self.fix_limited_range, false) }
+                {
+                    let image = imported.image;
+                    let desc_set = imported.descriptor_set;
+                    let layout_key = imported.layout_key;
+                    let shader_id = imported.shader_ycbcr_identity;
+                    let is_ext = imported.is_external_yuv;
+                    let first_use = !imported.transitioned;
+                    imported.transitioned = true;
+                    let set_layout = cache.get_profile(layout_key).unwrap().set_layout;
+                    for eye in 0..2 {
+                        eye_imports[eye] = Some((
+                            image,
+                            desc_set,
+                            layout_key,
+                            set_layout,
+                            shader_id,
+                            is_ext,
+                            first_use && eye == 0,
+                            scale,
                         ));
-
-                        for (i, framebuffer) in self.framebuffers.iter().enumerate() {
-                            ck!(gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, Some(*framebuffer)));
-
-                            ck!(gl.active_texture(gl::TEXTURE0));
-                            ck!(gl
-                                .bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(self.surface_texture)));
-                            ck!(gl.bind_sampler(0, None));
-                            ck!(gl.uniform_1_i32(Some(&self.view_idx_uloc), i as i32));
-                            ck!(gl.draw_arrays(gl::TRIANGLE_STRIP, 0, 4));
-                        }
-                    },
-                )
+                    }
+                }
             }
-        };
-
-        if let Some(inset) = foveal_inset {
-            self.render_foveal_inset(inset);
         }
-    }
 
-    // The full copy draws a quad with uv = screen_uv * picture_scale, so FBO row r (GL window
-    // coordinates, counted from the bottom) samples image row r of the decoded buffer, whose
-    // row 0 is the top of the encoded picture. The staging texture therefore
-    // stores encoded row y at FBO row y. The inset buffer has the same top-row-first layout,
-    // so inset row j goes to FBO row origin.y + j: the viewport starts at the received
-    // top-left origin unflipped. Its side-by-side uv mapping (per_eye = 0) selects the eye's
-    // half, and with a size x size viewport every fragment lands on a texel center.
-    #[allow(unused_variables)]
-    fn render_foveal_inset(&self, inset: FovealInset) {
-        let gl = &self.context.gl_context;
-        let size = inset.size as i32;
+        if eye_imports[0].is_none() && eye_imports[1].is_none() {
+            return;
+        }
+
+        // Import optional PyroWave foveal inset buffer (NEAREST filter, full-range RGB).
+        let inset_import = foveal_inset.and_then(|inset| {
+            if inset.buffer.is_null() || inset.size == 0 {
+                return None;
+            }
+            let mut cache = self.context.ahb_cache.borrow_mut();
+            let imported = unsafe { cache.import(inset.buffer, false, true)? };
+            let image = imported.image;
+            let desc_set = imported.descriptor_set;
+            let layout_key = imported.layout_key;
+            let is_ext = imported.is_external_yuv;
+            let first_use = !imported.transitioned;
+            imported.transitioned = true;
+            let set_layout = cache.get_profile(layout_key).unwrap().set_layout;
+            Some((
+                inset, image, desc_set, layout_key, set_layout, is_ext, first_use,
+            ))
+        });
+
         let check_colors = self.inset_color_check
+            && inset_import.is_some()
             && self
                 .last_inset_color_check
                 .get()
                 .is_none_or(|last| last.elapsed() >= INSET_COLOR_CHECK_INTERVAL);
 
-        unsafe {
-            self.context.render_ahardwarebuffer_using_texture(
-                inset.buffer,
-                self.inset_texture,
-                || {
-                    ck!(gl.use_program(Some(self.inset_program)));
-                    ck!(gl.disable(gl::SCISSOR_TEST));
-                    ck!(gl.disable(gl::STENCIL_TEST));
-                    ck!(gl.active_texture(gl::TEXTURE0));
-                    ck!(gl.bind_texture(GL_TEXTURE_EXTERNAL_OES, Some(self.inset_texture)));
-                    ck!(gl.bind_sampler(0, None));
-                    // Copied pixels must not blend with their neighbors.
-                    ck!(gl.tex_parameter_i32(
-                        GL_TEXTURE_EXTERNAL_OES,
-                        gl::TEXTURE_MIN_FILTER,
-                        gl::NEAREST as i32
-                    ));
-                    ck!(gl.tex_parameter_i32(
-                        GL_TEXTURE_EXTERNAL_OES,
-                        gl::TEXTURE_MAG_FILTER,
-                        gl::NEAREST as i32
-                    ));
-                    ck!(gl.uniform_1_i32(Some(&self.inset_per_eye_uloc), 0));
-                    // The inset buffer is exactly the inset picture.
-                    ck!(gl.uniform_2_f32(Some(&self.inset_picture_scale_uloc), 1.0, 1.0));
-                    ck!(gl.uniform_1_f32(Some(&self.inset_edge_fade_uloc), inset.edge_fade));
-                    // The faded rim mixes with the H.264 picture; staging alpha stays 1.
-                    ck!(gl.enable(gl::BLEND));
-                    ck!(gl.blend_func_separate(
-                        gl::SRC_ALPHA,
-                        gl::ONE_MINUS_SRC_ALPHA,
-                        gl::ZERO,
-                        gl::ONE
-                    ));
-                    for (eye, framebuffer) in self.framebuffers.iter().enumerate() {
-                        let origin = inset.origins[eye].as_ivec2();
-                        let check = check_colors && eye == 0;
-                        let h264 = check.then(|| read_rgba(gl, *framebuffer, origin, size));
-                        ck!(gl.bind_framebuffer(gl::DRAW_FRAMEBUFFER, Some(*framebuffer)));
-                        ck!(gl.viewport(origin.x, origin.y, size, size));
-                        ck!(gl.uniform_1_i32(Some(&self.inset_view_idx_uloc), eye as i32));
-                        ck!(gl.draw_arrays(gl::TRIANGLE_STRIP, 0, 4));
-                        if let Some(h264) = h264 {
-                            let drawn = read_rgba(gl, *framebuffer, origin, size);
-                            log_inset_color_check(&h264, &drawn, size as usize, |index| {
-                                inset_full_strength(index, size as usize, inset.edge_fade)
-                            });
-                        }
-                    }
-                    ck!(gl.disable(gl::BLEND));
-                },
-            );
-        }
-        // Re-arm only when something was drawn and checked.
-        if check_colors && !inset.buffer.is_null() {
-            self.last_inset_color_check.set(Some(Instant::now()));
-        }
-    }
-}
+        // Prepare pipelines before opening the command buffer.
+        let eye_pipes: [Option<(vk::PipelineLayout, vk::Pipeline)>; 2] = [0, 1].map(|eye| {
+            eye_imports[eye].map(|(_, _, key, set_layout, _, _, _, _)| {
+                self.get_or_create_pipeline(key, set_layout, false)
+            })
+        });
+        let inset_pipe = inset_import.map(|(_, _, _, key, set_layout, _, _)| {
+            self.get_or_create_pipeline(key, set_layout, true)
+        });
 
-/// Reads a `size` x `size` square of RGBA bytes from a staging framebuffer.
-unsafe fn read_rgba(
-    gl: &gl::Context,
-    framebuffer: gl::Framebuffer,
-    origin: IVec2,
-    size: i32,
-) -> Vec<u8> {
-    let mut pixels = vec![0; (size * size * 4) as usize];
-    unsafe {
-        ck!(gl.bind_framebuffer(gl::READ_FRAMEBUFFER, Some(framebuffer)));
-        ck!(gl.read_pixels(
-            origin.x,
-            origin.y,
-            size,
-            size,
-            gl::RGBA,
-            gl::UNSIGNED_BYTE,
-            gl::PixelPackData::Slice(Some(&mut pixels)),
-        ));
+        let full_vp = [vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: self.viewport_size.x as f32,
+            height: self.viewport_size.y as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        }];
+        let full_scissor = [vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: vk::Extent2D {
+                width: self.viewport_size.x,
+                height: self.viewport_size.y,
+            },
+        }];
+
+        // When debug inset color check triggers (once every 5s in debug builds), draw main picture
+        // first, read back eye 0's inset square, then draw the inset and read back again.
+        if check_colors {
+            let (inset, inset_img, inset_set, _, _, inset_is_ext, inset_first) =
+                inset_import.unwrap();
+            let (inset_layout, inset_pipeline) = inset_pipe.unwrap();
+            let h264 = {
+                self.context
+                    .cmd_ring
+                    .borrow_mut()
+                    .record_and_submit(|cmd, _| {
+                        self.record_main_eyes(
+                            device,
+                            cmd,
+                            &eye_imports,
+                            &eye_pipes,
+                            per_eye,
+                            &full_vp,
+                            &full_scissor,
+                            None,
+                        );
+                    });
+                self.read_rgba(
+                    self.staging_images[0],
+                    inset.origins[0].as_ivec2(),
+                    inset.size,
+                )
+            };
+            self.context
+                .cmd_ring
+                .borrow_mut()
+                .record_and_submit(|cmd, _| {
+                    self.record_main_eyes(
+                        device,
+                        cmd,
+                        &eye_imports,
+                        &eye_pipes,
+                        per_eye,
+                        &full_vp,
+                        &full_scissor,
+                        Some((
+                            inset,
+                            inset_img,
+                            inset_set,
+                            inset_is_ext,
+                            inset_first,
+                            inset_layout,
+                            inset_pipeline,
+                        )),
+                    );
+                });
+            let drawn = self.read_rgba(
+                self.staging_images[0],
+                inset.origins[0].as_ivec2(),
+                inset.size,
+            );
+            log_inset_color_check(&h264, &drawn, inset.size as usize, |index| {
+                inset_full_strength(index, inset.size as usize, inset.edge_fade)
+            });
+            self.last_inset_color_check.set(Some(Instant::now()));
+            return;
+        }
+
+        let inset_draw = inset_import.zip(inset_pipe).map(
+            |((inset, img, set, _, _, is_ext, first), (layout, pipe))| {
+                (inset, img, set, is_ext, first, layout, pipe)
+            },
+        );
+        self.context
+            .cmd_ring
+            .borrow_mut()
+            .record_and_submit(|cmd, _| {
+                self.record_main_eyes(
+                    device,
+                    cmd,
+                    &eye_imports,
+                    &eye_pipes,
+                    per_eye,
+                    &full_vp,
+                    &full_scissor,
+                    inset_draw,
+                );
+            });
     }
-    pixels
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn record_main_eyes(
+        &self,
+        device: &ash::Device,
+        cmd: vk::CommandBuffer,
+        eye_imports: &[Option<(
+            vk::Image,
+            vk::DescriptorSet,
+            AhbLayoutKey,
+            vk::DescriptorSetLayout,
+            bool,
+            bool,
+            bool,
+            Vec2,
+        )>; 2],
+        eye_pipes: &[Option<(vk::PipelineLayout, vk::Pipeline)>; 2],
+        per_eye: bool,
+        full_vp: &[vk::Viewport; 1],
+        full_scissor: &[vk::Rect2D; 1],
+        inset_draw: Option<(
+            FovealInset,
+            vk::Image,
+            vk::DescriptorSet,
+            bool,
+            bool,
+            vk::PipelineLayout,
+            vk::Pipeline,
+        )>,
+    ) {
+        unsafe {
+            // Barrier imported main AHB image(s) for fragment sampling.
+            for eye in 0..2 {
+                if let Some((img, _, _, _, _, is_ext, first_use, _)) = eye_imports[eye] {
+                    if !per_eye && eye == 1 {
+                        continue;
+                    }
+                    let target_layout = if is_ext {
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                    } else {
+                        vk::ImageLayout::GENERAL
+                    };
+                    let old_layout = if first_use {
+                        vk::ImageLayout::UNDEFINED
+                    } else {
+                        target_layout
+                    };
+                    cmd_image_barrier(
+                        device,
+                        cmd,
+                        img,
+                        vk::ImageAspectFlags::COLOR,
+                        0,
+                        1,
+                        old_layout,
+                        target_layout,
+                        vk::AccessFlags::empty(),
+                        vk::AccessFlags::SHADER_READ,
+                        vk::PipelineStageFlags::TOP_OF_PIPE,
+                        vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    );
+                }
+            }
+            if let Some((_, inset_img, _, is_ext, first_use, _, _)) = inset_draw {
+                let target_layout = if is_ext {
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                } else {
+                    vk::ImageLayout::GENERAL
+                };
+                let old_layout = if first_use {
+                    vk::ImageLayout::UNDEFINED
+                } else {
+                    target_layout
+                };
+                cmd_image_barrier(
+                    device,
+                    cmd,
+                    inset_img,
+                    vk::ImageAspectFlags::COLOR,
+                    0,
+                    1,
+                    old_layout,
+                    target_layout,
+                    vk::AccessFlags::empty(),
+                    vk::AccessFlags::SHADER_READ,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                );
+            }
+
+            // Render each eye in one render pass (full picture + foveal inset blended in tile memory).
+            for eye in 0..2 {
+                let Some((_, desc_set, _, _, shader_id, is_ext, _, scale)) = eye_imports[eye]
+                else {
+                    continue;
+                };
+                let Some((pipe_layout, pipeline)) = eye_pipes[eye] else {
+                    continue;
+                };
+
+                device.cmd_begin_render_pass(
+                    cmd,
+                    &vk::RenderPassBeginInfo::default()
+                        .render_pass(self.render_pass)
+                        .framebuffer(self.framebuffers[eye])
+                        .render_area(full_scissor[0]),
+                    vk::SubpassContents::INLINE,
+                );
+
+                device.cmd_set_viewport(cmd, 0, full_vp);
+                device.cmd_set_scissor(cmd, 0, full_scissor);
+                device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
+                device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    pipe_layout,
+                    0,
+                    &[desc_set],
+                    &[],
+                );
+
+                let mut flags = 0u32;
+                if shader_id {
+                    flags |= FLAG_YCBCR_IDENTITY;
+                    if self.ten_bit {
+                        flags |= FLAG_TEN_BIT_YUV;
+                    }
+                } else if self.fix_limited_range && !is_ext {
+                    // External YUV uses hardware YCBCR_709 + ITU_FULL directly.
+                    flags |= FLAG_FIX_LIMITED_RANGE;
+                }
+                let pc = BlitPushConstants {
+                    view_idx: eye as i32,
+                    per_eye: i32::from(per_eye),
+                    picture_scale: [scale.x, scale.y],
+                    edge_fade: 0.0,
+                    encoding_gamma: 0.0,
+                    flags,
+                };
+                device.cmd_push_constants(
+                    cmd,
+                    pipe_layout,
+                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                    as_bytes(&pc),
+                );
+                device.cmd_draw(cmd, 4, 1, 0, 0);
+
+                if let Some((inset, _, inset_set, _, _, inset_layout, inset_pipeline)) = inset_draw
+                {
+                    let origin = inset.origins[eye];
+                    let inset_vp = [vk::Viewport {
+                        x: origin.x as f32,
+                        y: origin.y as f32,
+                        width: inset.size as f32,
+                        height: inset.size as f32,
+                        min_depth: 0.0,
+                        max_depth: 1.0,
+                    }];
+                    let inset_scissor = [vk::Rect2D {
+                        offset: vk::Offset2D {
+                            x: origin.x as i32,
+                            y: origin.y as i32,
+                        },
+                        extent: vk::Extent2D {
+                            width: inset.size,
+                            height: inset.size,
+                        },
+                    }];
+                    device.cmd_set_viewport(cmd, 0, &inset_vp);
+                    device.cmd_set_scissor(cmd, 0, &inset_scissor);
+                    device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, inset_pipeline);
+                    device.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        inset_layout,
+                        0,
+                        &[inset_set],
+                        &[],
+                    );
+                    let inset_pc = BlitPushConstants {
+                        view_idx: eye as i32,
+                        per_eye: 0,
+                        picture_scale: [1.0, 1.0],
+                        edge_fade: inset.edge_fade,
+                        encoding_gamma: 0.0,
+                        flags: 0,
+                    };
+                    device.cmd_push_constants(
+                        cmd,
+                        inset_layout,
+                        vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                        0,
+                        as_bytes(&inset_pc),
+                    );
+                    device.cmd_draw(cmd, 4, 1, 0, 0);
+                }
+
+                device.cmd_end_render_pass(cmd);
+            }
+        }
+    }
+
+    /// Debug-only synchronous readback of a `size x size` RGBA8 square from a staging image.
+    fn read_rgba(&self, image: vk::Image, origin: IVec2, size: u32) -> Vec<u8> {
+        let core = self.context.vk_core();
+        let device = &core.device;
+        let byte_len = (size as u64) * (size as u64) * 4;
+        unsafe {
+            let buf = device
+                .create_buffer(
+                    &vk::BufferCreateInfo::default()
+                        .size(byte_len)
+                        .usage(vk::BufferUsageFlags::TRANSFER_DST)
+                        .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                    None,
+                )
+                .expect("vkCreateBuffer (readback) failed");
+            let req = device.get_buffer_memory_requirements(buf);
+            let mem_type = core
+                .find_memory_type(
+                    req.memory_type_bits,
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                )
+                .expect("No HOST_VISIBLE memory for readback");
+            let mem = device
+                .allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(req.size)
+                        .memory_type_index(mem_type),
+                    None,
+                )
+                .expect("vkAllocateMemory (readback) failed");
+            device.bind_buffer_memory(buf, mem, 0).unwrap();
+
+            self.context
+                .cmd_ring
+                .borrow_mut()
+                .record_submit_and_wait(|cmd, _| {
+                    cmd_image_barrier(
+                        device,
+                        cmd,
+                        image,
+                        vk::ImageAspectFlags::COLOR,
+                        0,
+                        1,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        vk::AccessFlags::SHADER_READ,
+                        vk::AccessFlags::TRANSFER_READ,
+                        vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        vk::PipelineStageFlags::TRANSFER,
+                    );
+                    let copy = vk::BufferImageCopy::default()
+                        .image_subresource(vk::ImageSubresourceLayers {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            mip_level: 0,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        })
+                        .image_offset(vk::Offset3D {
+                            x: origin.x,
+                            y: origin.y,
+                            z: 0,
+                        })
+                        .image_extent(vk::Extent3D {
+                            width: size,
+                            height: size,
+                            depth: 1,
+                        });
+                    device.cmd_copy_image_to_buffer(
+                        cmd,
+                        image,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        buf,
+                        &[copy],
+                    );
+                    cmd_image_barrier(
+                        device,
+                        cmd,
+                        image,
+                        vk::ImageAspectFlags::COLOR,
+                        0,
+                        1,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        vk::AccessFlags::TRANSFER_READ,
+                        vk::AccessFlags::SHADER_READ,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    );
+                });
+
+            let ptr = device
+                .map_memory(mem, 0, byte_len, vk::MemoryMapFlags::empty())
+                .unwrap() as *const u8;
+            let pixels = std::slice::from_raw_parts(ptr, byte_len as usize).to_vec();
+            device.unmap_memory(mem);
+            device.destroy_buffer(buf, None);
+            device.free_memory(mem, None);
+            pixels
+        }
+    }
 }
 
 /// Least-squares fit `h264 = matrix * inset + offset` with the mean and RMS of `h264 - inset`.
@@ -512,12 +923,6 @@ impl ColorFit {
 /// Side of the blocks whose means are compared as well as single pixels.
 const COLOR_CHECK_BLOCK: usize = 8;
 
-/// Compares the H.264 pixels under the inset with the inset pixels that replace them, per pixel
-/// and per 8x8 block mean, and logs both affine fits `h264 = matrix * inset + offset`. A wrong
-/// range or matrix in the H.264 path moves both fits off identity. Chroma detail lost to 4:2:0
-/// moves only the per-pixel fit (gains below 1, cross terms), because block means keep it.
-/// Pixels with a clipped channel and pixels where the inset is faded (`full_strength` false)
-/// are left out, and so are blocks containing any of them. `size` is the square's side.
 fn log_inset_color_check(
     h264: &[u8],
     inset: &[u8],
@@ -585,8 +990,6 @@ fn log_inset_color_check(
     );
 }
 
-/// Solves `a * x = b` for three right-hand sides with Gauss-Jordan elimination and partial
-/// pivoting. None when `a` is singular.
 fn solve_normal_equations(mut a: [[f64; 4]; 4], mut b: [[f64; 3]; 4]) -> Option<[[f64; 3]; 4]> {
     for col in 0..4 {
         let pivot = (col..4).max_by(|&r, &s| a[r][col].abs().total_cmp(&a[s][col].abs()))?;
@@ -618,17 +1021,28 @@ fn solve_normal_equations(mut a: [[f64; 4]; 4], mut b: [[f64; 3]; 4]) -> Option<
 
 impl Drop for StagingRenderer {
     fn drop(&mut self) {
-        let gl = &self.context.gl_context;
-        self.context.make_current();
-
+        self.context.wait_idle();
+        let device = self.context.ash_device();
         unsafe {
-            ck!(gl.delete_program(self.program));
-            ck!(gl.delete_program(self.inset_program));
-            ck!(gl.delete_texture(self.surface_texture));
-            ck!(gl.delete_texture(self.inset_texture));
-            for framebuffer in &self.framebuffers {
-                ck!(gl.delete_framebuffer(*framebuffer));
+            for (_, p) in self.pipelines.borrow_mut().drain() {
+                device.destroy_pipeline(p.pipeline, None);
+                device.destroy_pipeline_layout(p.layout, None);
             }
+            for (_, p) in self.inset_pipelines.borrow_mut().drain() {
+                device.destroy_pipeline(p.pipeline, None);
+                device.destroy_pipeline_layout(p.layout, None);
+            }
+            device.destroy_shader_module(self.vert_module, None);
+            device.destroy_shader_module(self.frag_module, None);
+            device.destroy_shader_module(self.inset_frag_module, None);
+            for fb in self.framebuffers {
+                device.destroy_framebuffer(fb, None);
+            }
+            for view in self.staging_views {
+                device.destroy_image_view(view, None);
+            }
+            device.destroy_render_pass(self.render_pass, None);
         }
+        self.context.clear_ahb_cache();
     }
 }

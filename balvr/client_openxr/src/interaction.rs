@@ -235,7 +235,7 @@ impl InteractionSourcesConfig {
 }
 
 pub struct InteractionContext {
-    xr_session: xr::Session<xr::OpenGlEs>,
+    xr_session: xr::Session<xr::Vulkan>,
     xr_system: xr::SystemId,
     extra_extensions: Vec<String>,
     platform: Platform,
@@ -250,7 +250,7 @@ pub struct InteractionContext {
 
 impl InteractionContext {
     pub fn new(
-        xr_session: xr::Session<xr::OpenGlEs>,
+        xr_session: xr::Session<xr::Vulkan>,
         extra_extensions: Vec<String>,
         xr_system: xr::SystemId,
         platform: Platform,
@@ -764,14 +764,14 @@ impl InteractionContext {
 }
 
 pub fn get_reference_space(
-    xr_session: &xr::Session<xr::OpenGlEs>,
+    xr_session: &xr::Session<xr::Vulkan>,
     ty: xr::ReferenceSpaceType,
 ) -> xr::Result<xr::Space> {
     xr_session.create_reference_space(ty, xr::Posef::IDENTITY)
 }
 
 pub fn get_head_data(
-    xr_session: &xr::Session<xr::OpenGlEs>,
+    xr_session: &xr::Session<xr::Vulkan>,
     platform: Platform,
     stage_reference_space: &xr::Space,
     view_reference_space: &xr::Space,
@@ -859,7 +859,7 @@ pub fn get_head_data(
 
 #[expect(clippy::too_many_arguments)]
 pub fn get_hand_data(
-    xr_session: &xr::Session<xr::OpenGlEs>,
+    xr_session: &xr::Session<xr::Vulkan>,
     platform: Platform,
     reference_space: &xr::Space,
     time: Duration,
@@ -1021,7 +1021,7 @@ pub fn get_hand_data(
 }
 
 pub fn update_buttons(
-    xr_session: &xr::Session<xr::OpenGlEs>,
+    xr_session: &xr::Session<xr::Vulkan>,
     button_actions: &HashMap<u64, ButtonAction>,
 ) -> Vec<ButtonEntry> {
     let mut button_entries = Vec::with_capacity(2);
@@ -1061,7 +1061,7 @@ const RIGHT_TRIGGER_PULL: f32 = 0.65;
 const SQUEEZE_PULL: f32 = 0.65;
 
 pub fn squeeze_held(
-    xr_session: &xr::Session<xr::OpenGlEs>,
+    xr_session: &xr::Session<xr::Vulkan>,
     button_actions: &HashMap<u64, ButtonAction>,
     right: bool,
 ) -> bool {
@@ -1082,7 +1082,7 @@ pub fn squeeze_held(
 }
 
 pub fn thumbstick(
-    xr_session: &xr::Session<xr::OpenGlEs>,
+    xr_session: &xr::Session<xr::Vulkan>,
     button_actions: &HashMap<u64, ButtonAction>,
     right: bool,
 ) -> Vec2 {
@@ -1098,7 +1098,7 @@ pub fn thumbstick(
 }
 
 fn binary_held(
-    xr_session: &xr::Session<xr::OpenGlEs>,
+    xr_session: &xr::Session<xr::Vulkan>,
     button_actions: &HashMap<u64, ButtonAction>,
     id: u64,
 ) -> Option<bool> {
@@ -1112,7 +1112,7 @@ fn binary_held(
 }
 
 fn scalar_value(
-    xr_session: &xr::Session<xr::OpenGlEs>,
+    xr_session: &xr::Session<xr::Vulkan>,
     button_actions: &HashMap<u64, ButtonAction>,
     id: u64,
 ) -> f32 {
@@ -1126,14 +1126,14 @@ fn scalar_value(
 }
 
 pub fn right_trigger_pulled(
-    xr_session: &xr::Session<xr::OpenGlEs>,
+    xr_session: &xr::Session<xr::Vulkan>,
     button_actions: &HashMap<u64, ButtonAction>,
 ) -> bool {
     trigger_pulled(xr_session, button_actions, true)
 }
 
 pub fn trigger_pulled(
-    xr_session: &xr::Session<xr::OpenGlEs>,
+    xr_session: &xr::Session<xr::Vulkan>,
     button_actions: &HashMap<u64, ButtonAction>,
     right: bool,
 ) -> bool {
@@ -1156,7 +1156,7 @@ pub fn trigger_pulled(
 /// The thumb is on that hand's face buttons. The thumbstick and the thumbrest do not count:
 /// resting there is the usual grip, and a lifted thumb is a left click.
 pub fn thumb_on_buttons(
-    xr_session: &xr::Session<xr::OpenGlEs>,
+    xr_session: &xr::Session<xr::Vulkan>,
     button_actions: &HashMap<u64, ButtonAction>,
     right: bool,
 ) -> bool {
@@ -1171,7 +1171,7 @@ pub fn thumb_on_buttons(
 
 /// OpenXR aim pose. -Z is the direction the controller is pointing.
 pub fn aim_pose(
-    xr_session: &xr::Session<xr::OpenGlEs>,
+    xr_session: &xr::Session<xr::Vulkan>,
     hand: &HandInteraction,
     reference_space: &xr::Space,
     time: Duration,
@@ -1201,7 +1201,7 @@ pub fn aim_pose(
 /// Combined eye gaze in stage space. -Z is where the user is looking.
 /// Pico reports that pose in stage space; other runtimes report it relative to the head.
 pub fn eye_gaze_pose(
-    xr_session: &xr::Session<xr::OpenGlEs>,
+    xr_session: &xr::Session<xr::Vulkan>,
     platform: Platform,
     sources: &FaceSources,
     stage_reference_space: &xr::Space,
@@ -1258,7 +1258,7 @@ pub fn eye_gaze_pose(
 }
 
 fn open_pico_face_tracker(
-    session: &xr::Session<xr::OpenGlEs>,
+    session: &xr::Session<xr::Vulkan>,
     system: xr::SystemId,
     legacy_first: bool,
 ) -> Option<FaceExpressionsTracker> {
@@ -1287,7 +1287,7 @@ fn open_pico_face_tracker(
 // from the combined gaze and the vergence distance.
 #[expect(clippy::too_many_arguments)]
 pub fn get_face_data(
-    xr_session: &xr::Session<xr::OpenGlEs>,
+    xr_session: &xr::Session<xr::Vulkan>,
     platform: Platform,
     sources: &FaceSources,
     stage_reference_space: &xr::Space,
