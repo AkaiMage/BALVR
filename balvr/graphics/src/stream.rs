@@ -701,7 +701,7 @@ impl DirectStreamBackend {
 
         let pipeline = unsafe {
             device
-                .create_graphics_pipelines(vk::PipelineCache::null(), &pipe_info, None)
+                .create_graphics_pipelines(self.context.vk_core().pipeline_cache, &pipe_info, None)
                 .expect("vkCreateGraphicsPipelines (DirectStreamBackend main) failed")[0]
         };
 
@@ -811,7 +811,7 @@ impl DirectStreamBackend {
 
         let pipeline = unsafe {
             device
-                .create_graphics_pipelines(vk::PipelineCache::null(), &pipe_info, None)
+                .create_graphics_pipelines(self.context.vk_core().pipeline_cache, &pipe_info, None)
                 .expect("vkCreateGraphicsPipelines (DirectStreamBackend inset) failed")[0]
         };
 
@@ -1580,6 +1580,7 @@ fn inset_output_uv_rect(
 
 impl Drop for DirectStreamBackend {
     fn drop(&mut self) {
+        self.context.save_pipeline_cache();
         self.context.wait_idle();
         let device = self.context.ash_device();
         unsafe {

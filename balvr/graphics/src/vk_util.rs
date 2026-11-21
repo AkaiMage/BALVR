@@ -1,6 +1,6 @@
 use ash::vk;
 use balvr_common::glam::UVec2;
-use std::{cell::RefCell, ffi::CStr, mem, slice};
+use std::{cell::RefCell, ffi::CStr, mem, path::PathBuf, slice, sync::Mutex};
 
 /// Number of in-flight command buffers / dynamic UBO slices in the ring.
 pub(crate) const FRAME_RING: usize = 4;
@@ -30,6 +30,8 @@ pub(crate) struct VulkanCore {
     pub timestamp_period_ns: f32,
     pub timestamp_valid_bits: u32,
     pub min_ubo_alignment: u64,
+    pub pipeline_cache: vk::PipelineCache,
+    pub pipeline_cache_path: Mutex<Option<PathBuf>>,
 }
 
 impl VulkanCore {
@@ -61,12 +63,53 @@ impl VulkanCore {
             let _ = self.device.device_wait_idle();
         }
     }
+
+    pub fn load_pipeline_cache(&self, path: PathBuf) {
+        if let Ok(bytes) = std::fs::read(&path)
+            && !bytes.is_empty()
+            && self.pipeline_cache != vk::PipelineCache::null()
+        {
+            let info = vk::PipelineCacheCreateInfo::default().initial_data(&bytes);
+            if let Ok(loaded) = unsafe { self.device.create_pipeline_cache(&info, None) } {
+                let _ = unsafe {
+                    self.device
+                        .merge_pipeline_caches(self.pipeline_cache, &[loaded])
+                };
+                unsafe {
+                    self.device.destroy_pipeline_cache(loaded, None);
+                }
+            }
+        }
+        *self.pipeline_cache_path.lock().unwrap() = Some(path);
+    }
+
+    pub fn save_pipeline_cache(&self) {
+        let Some(path) = self.pipeline_cache_path.lock().unwrap().clone() else {
+            return;
+        };
+        if self.pipeline_cache == vk::PipelineCache::null() {
+            return;
+        }
+        if let Ok(data) = unsafe { self.device.get_pipeline_cache_data(self.pipeline_cache) }
+            && !data.is_empty()
+        {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&path, data);
+        }
+    }
 }
 
 impl Drop for VulkanCore {
     fn drop(&mut self) {
+        self.save_pipeline_cache();
         unsafe {
             let _ = self.device.device_wait_idle();
+            if self.pipeline_cache != vk::PipelineCache::null() {
+                self.device
+                    .destroy_pipeline_cache(self.pipeline_cache, None);
+            }
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
         }
@@ -461,6 +504,66 @@ pub(crate) fn create_image_2d(
         core.device
             .bind_image_memory(image, memory, 0)
             .expect("vkBindImageMemory failed");
+        (image, memory)
+    }
+}
+
+/// Creates a GMEM-only transient image (e.g. depth attachment with `store_op = DONT_CARE`),
+/// preferring `LAZILY_ALLOCATED` memory so tile-based GPUs (Adreno) back it with zero DRAM bytes.
+pub(crate) fn create_transient_image_2d(
+    core: &VulkanCore,
+    size: UVec2,
+    format: vk::Format,
+    usage: vk::ImageUsageFlags,
+) -> (vk::Image, vk::DeviceMemory) {
+    let transient_usage = usage | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT;
+    unsafe {
+        let image = core
+            .device
+            .create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(format)
+                    .extent(vk::Extent3D {
+                        width: size.x,
+                        height: size.y,
+                        depth: 1,
+                    })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(transient_usage)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                    .initial_layout(vk::ImageLayout::UNDEFINED),
+                None,
+            )
+            .expect("vkCreateImage (transient) failed");
+        let req = core.device.get_image_memory_requirements(image);
+        let mem_type = core
+            .find_memory_type(
+                req.memory_type_bits,
+                vk::MemoryPropertyFlags::LAZILY_ALLOCATED,
+            )
+            .or_else(|| {
+                core.find_memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            })
+            .or_else(|| {
+                core.find_memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::empty())
+            })
+            .expect("No suitable memory type for transient image");
+        let memory = core
+            .device
+            .allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(mem_type),
+                None,
+            )
+            .expect("vkAllocateMemory (transient image) failed");
+        core.device
+            .bind_image_memory(image, memory, 0)
+            .expect("vkBindImageMemory (transient) failed");
         (image, memory)
     }
 }

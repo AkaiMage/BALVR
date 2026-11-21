@@ -16,6 +16,18 @@ fn config_path() -> PathBuf {
     .join("session.json")
 }
 
+pub fn pipeline_cache_path() -> Option<PathBuf> {
+    app_dirs2::app_root(
+        AppDataType::UserCache,
+        &AppInfo {
+            name: "BALVR Client",
+            author: "BALVR",
+        },
+    )
+    .ok()
+    .map(|dir| dir.join("vk_pipeline_cache.bin"))
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Config {
     pub hostname: String,

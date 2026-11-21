@@ -12,7 +12,8 @@ use super::{
     stream::{FOVEATION_EYE_UNIFORM_VEC4_COUNT, foveated_encoding_data},
     vk_util::{
         DynamicUboRing, FRAME_RING, as_bytes, cmd_generate_mipmaps, cmd_image_barrier,
-        create_image_2d, create_image_view_2d, create_shader_module, main_entry_name,
+        create_image_2d, create_image_view_2d, create_shader_module, create_transient_image_2d,
+        main_entry_name,
     },
 };
 use ash::vk::{self, Handle as _};
@@ -677,7 +678,7 @@ impl DesktopPictureBlitter {
 
         let pipeline = unsafe {
             device
-                .create_graphics_pipelines(vk::PipelineCache::null(), &pipe_info, None)
+                .create_graphics_pipelines(self.context.vk_core().pipeline_cache, &pipe_info, None)
                 .expect("vkCreateGraphicsPipelines (DesktopPictureBlitter) failed")[0]
         };
         self.pipelines
@@ -1514,7 +1515,7 @@ impl CrtBaker {
 
         let pipeline = unsafe {
             device
-                .create_graphics_pipelines(vk::PipelineCache::null(), &pipe_info, None)
+                .create_graphics_pipelines(self.context.vk_core().pipeline_cache, &pipe_info, None)
                 .expect("vkCreateGraphicsPipelines (CrtBaker) failed")[0]
         };
         self.pipelines.borrow_mut().insert(target.format, pipeline);
@@ -1755,6 +1756,7 @@ fn pick_depth_format(instance: &ash::Instance, phys: vk::PhysicalDevice) -> (vk:
 #[allow(clippy::too_many_arguments)]
 fn build_panel_pipeline_set(
     device: &ash::Device,
+    pipeline_cache: vk::PipelineCache,
     color_format: vk::Format,
     depth_format: vk::Format,
     has_stencil: bool,
@@ -1898,7 +1900,7 @@ fn build_panel_pipeline_set(
             .subpass(0)];
         unsafe {
             device
-                .create_graphics_pipelines(vk::PipelineCache::null(), &pipe_info, None)
+                .create_graphics_pipelines(pipeline_cache, &pipe_info, None)
                 .expect("vkCreateGraphicsPipelines (PanelGeometry) failed")[0]
         }
     };
@@ -2141,6 +2143,7 @@ impl PanelGeometry {
 
         let plain_set = build_panel_pipeline_set(
             device,
+            core.pipeline_cache,
             color_format,
             depth_format,
             has_stencil,
@@ -2156,6 +2159,7 @@ impl PanelGeometry {
         let fdm_set = core.supports_fragment_density_map.then(|| {
             build_panel_pipeline_set(
                 device,
+                core.pipeline_cache,
                 color_format,
                 depth_format,
                 has_stencil,
@@ -2169,6 +2173,7 @@ impl PanelGeometry {
                 pointer_fs,
             )
         });
+        core.save_pipeline_cache();
 
         unsafe {
             device.destroy_shader_module(panel_vs, None);
@@ -2216,11 +2221,10 @@ impl PanelGeometry {
             }
         }
         let core = self.context.vk_core();
-        let (image, memory) = create_image_2d(
+        let (image, memory) = create_transient_image_2d(
             core,
             size,
             self.depth_format,
-            1,
             vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
         );
         let aspect = if self.has_stencil {

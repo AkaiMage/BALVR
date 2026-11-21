@@ -529,7 +529,12 @@ pub fn entry_point() {
 
             if graphics_context.is_none() {
                 match graphics::create_graphics_context(&xr_instance, xr_system) {
-                    Ok(ctx) => graphics_context = Some(Rc::new(ctx)),
+                    Ok(ctx) => {
+                        if let Some(path) = balvr_client_core::pipeline_cache_path() {
+                            ctx.load_pipeline_cache(path);
+                        }
+                        graphics_context = Some(Rc::new(ctx));
+                    }
                     Err(error) => {
                         error!("Vulkan graphics context creation failed: {error}");
                         break;

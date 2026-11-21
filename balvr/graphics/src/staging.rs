@@ -340,7 +340,7 @@ impl StagingRenderer {
 
         let pipeline = unsafe {
             device
-                .create_graphics_pipelines(vk::PipelineCache::null(), &pipe_info, None)
+                .create_graphics_pipelines(self.context.vk_core().pipeline_cache, &pipe_info, None)
                 .expect("vkCreateGraphicsPipelines (staging) failed")[0]
         };
         cache

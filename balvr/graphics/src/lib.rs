@@ -607,6 +607,11 @@ impl GraphicsContext {
         #[cfg(unix)]
         let sem_fd_fn = supports_sync_fd_semaphore
             .then(|| ash::khr::external_semaphore_fd::Device::new(&vk_instance, &vk_device));
+        let pipeline_cache = unsafe {
+            vk_device
+                .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
+                .unwrap_or(vk::PipelineCache::null())
+        };
         let core = Arc::new(VulkanCore {
             _entry: entry,
             instance: vk_instance,
@@ -626,6 +631,8 @@ impl GraphicsContext {
             timestamp_period_ns: phys_props.limits.timestamp_period,
             timestamp_valid_bits: queue_family_props.timestamp_valid_bits,
             min_ubo_alignment: phys_props.limits.min_uniform_buffer_offset_alignment.max(1),
+            pipeline_cache,
+            pipeline_cache_path: std::sync::Mutex::new(None),
         });
 
         let open_device = unsafe {
@@ -787,6 +794,14 @@ impl GraphicsContext {
 
     pub fn supports_fragment_density_map(&self) -> bool {
         self.core.supports_fragment_density_map
+    }
+
+    pub fn load_pipeline_cache(&self, path: std::path::PathBuf) {
+        self.core.load_pipeline_cache(path);
+    }
+
+    pub fn save_pipeline_cache(&self) {
+        self.core.save_pipeline_cache();
     }
 
     /// Waits for all in-flight Vulkan work on this device to finish.

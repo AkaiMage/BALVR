@@ -38,6 +38,7 @@ use storage::Config;
 
 pub use logging_backend::init_logging;
 pub use statistics::EyeSkew;
+pub use storage::pipeline_cache_path;
 
 /// Set Linux/Android nice value for the current thread (no-op off Android).
 #[cfg(target_os = "android")]
