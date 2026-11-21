@@ -1166,6 +1166,9 @@ impl DirectStreamBackend {
                 }
 
                 // Transition / make visible external AHB images before any render pass begins.
+                // `src_stage = FRAGMENT_SHADER` chains after the `FRAGMENT_SHADER` external
+                // `SYNC_FD` semaphore waits so texture cache invalidation happens after writes
+                // complete on the producer queue.
                 for (eye, imp) in eye_imports.iter().enumerate() {
                     if let Some((img, _, _, _, _, is_ext, first_use, _)) = *imp {
                         if !active_per_eye && eye == 1 {
@@ -1192,7 +1195,7 @@ impl DirectStreamBackend {
                                 dst_layout,
                                 vk::AccessFlags::empty(),
                                 vk::AccessFlags::SHADER_READ,
-                                vk::PipelineStageFlags::TOP_OF_PIPE,
+                                vk::PipelineStageFlags::FRAGMENT_SHADER,
                                 vk::PipelineStageFlags::FRAGMENT_SHADER,
                             );
                         }
@@ -1220,7 +1223,7 @@ impl DirectStreamBackend {
                             dst_layout,
                             vk::AccessFlags::empty(),
                             vk::AccessFlags::SHADER_READ,
-                            vk::PipelineStageFlags::TOP_OF_PIPE,
+                            vk::PipelineStageFlags::FRAGMENT_SHADER,
                             vk::PipelineStageFlags::FRAGMENT_SHADER,
                         );
                     }

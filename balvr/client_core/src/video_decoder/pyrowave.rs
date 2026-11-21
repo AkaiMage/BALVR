@@ -20,6 +20,7 @@ use ndk::hardware_buffer_format::HardwareBufferFormat;
 use std::{
     collections::VecDeque,
     ffi::c_void,
+    os::fd::{FromRawFd, IntoRawFd, OwnedFd},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -65,6 +66,7 @@ unsafe extern "C" {
         sizes: *const usize,
         packet_count: i32,
         buffer_index: i32,
+        out_sync_fd: *mut i32,
         error: *mut u8,
         error_len: usize,
     ) -> i32;
@@ -76,9 +78,15 @@ struct SharedBuffer {
 
 unsafe impl Send for SharedBuffer {}
 
+struct ReadyFrame {
+    timestamp: Duration,
+    index: usize,
+    acquire_fence_fd: Option<OwnedFd>,
+}
+
 struct Frames {
     buffers: Vec<SharedBuffer>,
-    ready: VecDeque<(Duration, usize)>,
+    ready: VecDeque<ReadyFrame>,
     // Per-slot active lease count. A buffer cannot be decoded into again while pinned > 0.
     pinned: Vec<u32>,
 }
@@ -160,7 +168,7 @@ impl DecoderSource {
 
     pub fn peek_latest_timestamp(&self) -> Option<Duration> {
         let frames = self.frames.lock();
-        frames.ready.back().map(|(ts, _)| *ts)
+        frames.ready.back().map(|entry| entry.timestamp)
     }
 
     /// Sleep until the decode thread publishes a frame or `timeout` elapses.
@@ -202,14 +210,19 @@ fn take_ready_at(
     while frames
         .ready
         .front()
-        .is_some_and(|&(ready_timestamp, _)| ready_timestamp < timestamp)
+        .is_some_and(|entry| entry.timestamp < timestamp)
     {
         frames.ready.pop_front();
     }
     match frames.ready.front() {
-        Some(&(ready_timestamp, index)) if ready_timestamp == timestamp => {
-            frames.ready.pop_front();
-            FrameAt::Ready(pin_frame(frames_arc, frames, index))
+        Some(entry) if entry.timestamp == timestamp => {
+            let entry = frames.ready.pop_front().unwrap();
+            FrameAt::Ready(pin_frame(
+                frames_arc,
+                frames,
+                entry.index,
+                entry.acquire_fence_fd,
+            ))
         }
         Some(_) => FrameAt::Superseded,
         None => FrameAt::Pending,
@@ -220,12 +233,20 @@ fn take_ready(
     frames_arc: &Arc<Mutex<Frames>>,
     frames: &mut Frames,
 ) -> Option<(Duration, DecodedFrame)> {
-    let (timestamp, index) = frames.ready.pop_back()?;
+    let entry = frames.ready.pop_back()?;
     frames.ready.clear();
-    Some((timestamp, pin_frame(frames_arc, frames, index)))
+    Some((
+        entry.timestamp,
+        pin_frame(frames_arc, frames, entry.index, entry.acquire_fence_fd),
+    ))
 }
 
-fn pin_frame(frames_arc: &Arc<Mutex<Frames>>, frames: &mut Frames, index: usize) -> DecodedFrame {
+fn pin_frame(
+    frames_arc: &Arc<Mutex<Frames>>,
+    frames: &mut Frames,
+    index: usize,
+    acquire_fence_fd: Option<OwnedFd>,
+) -> DecodedFrame {
     frames.pinned[index] += 1;
     let ptr = frames.buffers[index].buffer.as_ptr().cast::<c_void>();
     DecodedFrame::with_lease(
@@ -234,7 +255,7 @@ fn pin_frame(frames_arc: &Arc<Mutex<Frames>>, frames: &mut Frames, index: usize)
             frames: Arc::clone(frames_arc),
             index,
         }),
-        None,
+        acquire_fence_fd.map(IntoRawFd::into_raw_fd),
     )
 }
 
@@ -463,6 +484,7 @@ fn decode_one(
         free_buffer(&frames).context("no free hardware buffer")?
     };
 
+    let mut sync_fd: i32 = -1;
     let mut error_bytes = [0u8; 512];
     let result = unsafe {
         pyro_gpu_decode(
@@ -471,19 +493,25 @@ fn decode_one(
             sizes.as_ptr(),
             pointers.len() as i32,
             index as i32,
+            &mut sync_fd,
             error_bytes.as_mut_ptr(),
             error_bytes.len(),
         )
     };
+    let acquire_fence_fd = (sync_fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(sync_fd) });
     if result != 0 {
         bail!("{}", c_message(&error_bytes));
     }
 
     let mut frames = frames.lock();
-    if frames.pinned[index] > 0 || frames.ready.iter().any(|frame| frame.1 == index) {
+    if frames.pinned[index] > 0 || frames.ready.iter().any(|frame| frame.index == index) {
         bail!("hardware buffer {index} was reused while it was still queued");
     }
-    frames.ready.push_back((job.timestamp, index));
+    frames.ready.push_back(ReadyFrame {
+        timestamp: job.timestamp,
+        index,
+        acquire_fence_fd,
+    });
     while frames.ready.len() > READY_HOLD {
         frames.ready.pop_front();
     }
@@ -493,7 +521,7 @@ fn decode_one(
 
 fn free_buffer(frames: &Frames) -> Option<usize> {
     (0..frames.buffers.len()).find(|index| {
-        frames.pinned[*index] == 0 && frames.ready.iter().all(|frame| frame.1 != *index)
+        frames.pinned[*index] == 0 && frames.ready.iter().all(|frame| frame.index != *index)
     })
 }
 

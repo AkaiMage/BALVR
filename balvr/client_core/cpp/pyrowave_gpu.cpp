@@ -1,11 +1,15 @@
-// GPU PyroWave decode for the Quest.
+// GPU PyroWave decode for standalone Android headsets.
 //
 // 4:4:4 fragment: the final inverse-wavelet pass writes RGBA into the
 // AHardwareBuffer. That fused target rejects 4:2:0. 4:2:0 fragment writes a
 // full-size Y plane and half-size Cb/Cr planes, then record_rgb expands them
 // into the same buffer. The compute path's iDWT writes three R8 planes, then
-// a compute conversion writes that buffer. GLES samples it after the submit
-// fence. Nothing is read back to the CPU.
+// a compute conversion writes that buffer. When VK_KHR_external_semaphore_fd
+// supports SYNC_FD export, each submit signals an exportable semaphore and
+// hands the sync_file FD straight to the Vulkan stream renderer for GPU-side
+// synchronization without blocking the decode thread. Otherwise it falls back
+// to waiting on the submit fence before publishing. Nothing is read back to
+// the CPU.
 //
 // Queue-family ownership stays with this device. A release to
 // VK_QUEUE_FAMILY_IGNORED deadlocks the next acquire when a decoded frame is
@@ -54,6 +58,7 @@ struct OutputTarget {
 struct PyroGpu {
     pyrowave_device pyro = nullptr;
     pyrowave_decoder decoder = nullptr;
+    VkInstance instance = VK_NULL_HANDLE;
     VkPhysicalDevice physical = VK_NULL_HANDLE;
     VkDevice device = VK_NULL_HANDLE;
     VkQueue queue = VK_NULL_HANDLE;
@@ -71,9 +76,15 @@ struct PyroGpu {
     VkCommandPool command_pool = VK_NULL_HANDLE;
     VkCommandBuffer command = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;
+    VkSemaphore export_semaphore = VK_NULL_HANDLE;
+    bool async_sync_fd = false;
     // The command buffer is still queued. Resetting it, or waiting for the device
     // to go idle, sticks the decode thread until the process is killed.
     bool submit_pending = false;
+    bool pending_has_stats = false;
+    double pending_push_ms = 0;
+    double pending_record_ms = 0;
+    double pending_submit_ms = 0;
     // Output written by the pending submit, or -1 for the one-time YUV prepare.
     int pending_output = -1;
     double acc_push_ms = 0;
@@ -103,6 +114,7 @@ struct PyroGpu {
     int output_count = 0;
 
     PFN_vkGetAndroidHardwareBufferPropertiesANDROID get_ahb_props = nullptr;
+    PFN_vkGetSemaphoreFdKHR get_semaphore_fd = nullptr;
 };
 
 void log_queue_caps(VkPhysicalDevice physical, const VkQueueFamilyProperties* families, uint32_t family_count, uint32_t decode_family) {
@@ -207,6 +219,67 @@ bool begin_command(PyroGpu* gpu, char* error, size_t error_len) {
     return true;
 }
 
+void collect_completed_stats(PyroGpu* gpu, double wait_ms) {
+    if (!gpu->pending_has_stats) {
+        return;
+    }
+    gpu->pending_has_stats = false;
+    gpu->acc_push_ms += gpu->pending_push_ms;
+    gpu->acc_record_ms += gpu->pending_record_ms;
+    gpu->acc_submit_ms += gpu->pending_submit_ms;
+    gpu->acc_wait_ms += wait_ms;
+    if (gpu->timestamps) {
+        uint64_t samples[3] = {};
+        VkResult stamped = vkGetQueryPoolResults(
+            gpu->device,
+            gpu->timestamps,
+            0,
+            3,
+            sizeof(samples),
+            samples,
+            sizeof(uint64_t),
+            VK_QUERY_RESULT_64_BIT
+        );
+        uint64_t mask = gpu->timestamp_bits >= 64
+            ? ~uint64_t{0}
+            : (uint64_t{1} << gpu->timestamp_bits) - 1;
+        if (stamped == VK_SUCCESS) {
+            uint64_t start = samples[0] & mask;
+            uint64_t wavelet_end = samples[1] & mask;
+            uint64_t color_end = samples[2] & mask;
+            double wavelet_ms = double((wavelet_end - start) & mask) * double(gpu->timestamp_period) / 1.0e6;
+            double color_ms = double((color_end - wavelet_end) & mask) * double(gpu->timestamp_period) / 1.0e6;
+            if (wavelet_ms >= 0.0 && wavelet_ms < 100.0 && color_ms >= 0.0 && color_ms < 100.0) {
+                gpu->acc_wavelet_ms += wavelet_ms;
+                gpu->acc_color_ms += color_ms;
+            }
+        }
+    }
+    gpu->acc_frames += 1;
+    if (gpu->acc_frames >= 120) {
+        double frames = gpu->acc_frames;
+        __android_log_print(
+            ANDROID_LOG_INFO,
+            "balvr",
+            "PyroWave decode split: push %.2f ms, record %.2f ms, submit %.2f ms, fence %.2f ms, wavelet %.2f ms, color %.2f ms%s",
+            gpu->acc_push_ms / frames,
+            gpu->acc_record_ms / frames,
+            gpu->acc_submit_ms / frames,
+            gpu->acc_wait_ms / frames,
+            gpu->acc_wavelet_ms / frames,
+            gpu->acc_color_ms / frames,
+            gpu->async_sync_fd ? " (async SyncFD)" : ""
+        );
+        gpu->acc_push_ms = 0;
+        gpu->acc_record_ms = 0;
+        gpu->acc_submit_ms = 0;
+        gpu->acc_wait_ms = 0;
+        gpu->acc_wavelet_ms = 0;
+        gpu->acc_color_ms = 0;
+        gpu->acc_frames = 0;
+    }
+}
+
 void note_submit_finished(PyroGpu* gpu) {
     gpu->submit_pending = false;
     if (gpu->pending_output >= 0) {
@@ -217,21 +290,28 @@ void note_submit_finished(PyroGpu* gpu) {
     }
 }
 
-// Returns false when a previous submit is still on the GPU. The command buffer
-// stays pending so the next frame can try again without resetting it.
+// Reclaims the single command buffer from a previous submit. In async SyncFD
+// mode the previous decode normally finished several milliseconds ago, so the
+// wait returns immediately and harvests its GPU timestamps.
 bool reclaim_command(PyroGpu* gpu, char* error, size_t error_len) {
     if (!gpu->submit_pending) {
         return true;
     }
-    VkResult result = vkWaitForFences(gpu->device, 1, &gpu->fence, VK_TRUE, 0);
+    auto wait_started = std::chrono::steady_clock::now();
+    uint64_t timeout = gpu->async_sync_fd ? kTimeoutNs : 0;
+    VkResult result = vkWaitForFences(gpu->device, 1, &gpu->fence, VK_TRUE, timeout);
+    double wait_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - wait_started
+    ).count();
     if (result == VK_TIMEOUT) {
-        set_error(error, error_len, "decode is still running");
+        set_error(error, error_len, gpu->async_sync_fd ? "decode timed out" : "decode is still running");
         return false;
     }
     if (result != VK_SUCCESS) {
         set_error(error, error_len, "vkWaitForFences failed");
         return false;
     }
+    collect_completed_stats(gpu, wait_ms);
     vkResetCommandBuffer(gpu->command, 0);
     note_submit_finished(gpu);
     return true;
@@ -242,6 +322,7 @@ bool submit_and_wait(PyroGpu* gpu, char* error, size_t error_len) {
     if (result != VK_SUCCESS) {
         vkResetCommandBuffer(gpu->command, 0);
         gpu->pending_output = -1;
+        gpu->pending_has_stats = false;
         set_error(error, error_len, "vkEndCommandBuffer failed");
         return false;
     }
@@ -257,9 +338,11 @@ bool submit_and_wait(PyroGpu* gpu, char* error, size_t error_len) {
     if (result != VK_SUCCESS) {
         vkResetCommandBuffer(gpu->command, 0);
         gpu->pending_output = -1;
+        gpu->pending_has_stats = false;
         set_error(error, error_len, "vkQueueSubmit failed");
         return false;
     }
+    gpu->pending_submit_ms = gpu->last_submit_ms;
     gpu->submit_pending = true;
     auto wait_started = std::chrono::steady_clock::now();
     result = vkWaitForFences(gpu->device, 1, &gpu->fence, VK_TRUE, kTimeoutNs);
@@ -273,8 +356,79 @@ bool submit_and_wait(PyroGpu* gpu, char* error, size_t error_len) {
         set_error(error, error_len, "decode timed out");
         return false;
     }
+    collect_completed_stats(gpu, gpu->last_wait_ms);
     vkResetCommandBuffer(gpu->command, 0);
     note_submit_finished(gpu);
+    return true;
+}
+
+bool submit_async_sync_fd(PyroGpu* gpu, int* out_sync_fd, char* error, size_t error_len) {
+    VkResult result = vkEndCommandBuffer(gpu->command);
+    if (result != VK_SUCCESS) {
+        vkResetCommandBuffer(gpu->command, 0);
+        gpu->pending_output = -1;
+        gpu->pending_has_stats = false;
+        set_error(error, error_len, "vkEndCommandBuffer failed");
+        return false;
+    }
+    vkResetFences(gpu->device, 1, &gpu->fence);
+    VkSubmitInfo submit = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &gpu->command;
+    submit.signalSemaphoreCount = 1;
+    submit.pSignalSemaphores = &gpu->export_semaphore;
+
+    auto submit_started = std::chrono::steady_clock::now();
+    result = vkQueueSubmit(gpu->queue, 1, &submit, gpu->fence);
+    if (result != VK_SUCCESS) {
+        vkResetCommandBuffer(gpu->command, 0);
+        gpu->pending_output = -1;
+        gpu->pending_has_stats = false;
+        set_error(error, error_len, "vkQueueSubmit failed");
+        return false;
+    }
+    gpu->submit_pending = true;
+
+    VkSemaphoreGetFdInfoKHR get_fd = { VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR };
+    get_fd.semaphore = gpu->export_semaphore;
+    get_fd.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+    int fd = -1;
+    VkResult fd_res = gpu->get_semaphore_fd(gpu->device, &get_fd, &fd);
+    gpu->last_submit_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - submit_started
+    ).count();
+    gpu->pending_submit_ms = gpu->last_submit_ms;
+
+    if (fd_res == VK_SUCCESS) {
+        if (out_sync_fd) {
+            *out_sync_fd = fd;
+        }
+        return true;
+    }
+
+    // Export failed at runtime; fall back to synchronous fence wait and disable async export.
+    __android_log_print(
+        ANDROID_LOG_WARN,
+        "balvr",
+        "PyroWave vkGetSemaphoreFdKHR(SYNC_FD) failed (%d); falling back to CPU fence wait",
+        (int)fd_res
+    );
+    gpu->async_sync_fd = false;
+    auto wait_started = std::chrono::steady_clock::now();
+    result = vkWaitForFences(gpu->device, 1, &gpu->fence, VK_TRUE, kTimeoutNs);
+    gpu->last_wait_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - wait_started
+    ).count();
+    if (result != VK_SUCCESS) {
+        set_error(error, error_len, "decode timed out");
+        return false;
+    }
+    collect_completed_stats(gpu, gpu->last_wait_ms);
+    vkResetCommandBuffer(gpu->command, 0);
+    note_submit_finished(gpu);
+    if (out_sync_fd) {
+        *out_sync_fd = -1;
+    }
     return true;
 }
 
@@ -1143,6 +1297,9 @@ void pyro_gpu_destroy(void* opaque) {
     if (gpu->fence) {
         vkDestroyFence(gpu->device, gpu->fence, nullptr);
     }
+    if (gpu->export_semaphore) {
+        vkDestroySemaphore(gpu->device, gpu->export_semaphore, nullptr);
+    }
     if (gpu->timestamps) {
         vkDestroyQueryPool(gpu->device, gpu->timestamps, nullptr);
     }
@@ -1202,7 +1359,7 @@ void* pyro_gpu_create(
         pyro_gpu_destroy(gpu);
         return nullptr;
     }
-    pyrowave_device_get_vk_device_handles(gpu->pyro, nullptr, &gpu->physical, &gpu->device);
+    pyrowave_device_get_vk_device_handles(gpu->pyro, &gpu->instance, &gpu->physical, &gpu->device);
     gpu->attachment_layout = pyrowave_device_get_attachment_layout(gpu->pyro);
     gpu->get_ahb_props = reinterpret_cast<PFN_vkGetAndroidHardwareBufferPropertiesANDROID>(
         vkGetDeviceProcAddr(gpu->device, "vkGetAndroidHardwareBufferPropertiesANDROID")
@@ -1212,6 +1369,9 @@ void* pyro_gpu_create(
         pyro_gpu_destroy(gpu);
         return nullptr;
     }
+    gpu->get_semaphore_fd = reinterpret_cast<PFN_vkGetSemaphoreFdKHR>(
+        vkGetDeviceProcAddr(gpu->device, "vkGetSemaphoreFdKHR")
+    );
 
     uint32_t family_count = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(gpu->physical, &family_count, nullptr);
@@ -1334,6 +1494,40 @@ void* pyro_gpu_create(
         pyro_gpu_destroy(gpu);
         return nullptr;
     }
+
+    if (gpu->get_semaphore_fd && gpu->instance != VK_NULL_HANDLE) {
+        auto get_ext_sem_props = reinterpret_cast<PFN_vkGetPhysicalDeviceExternalSemaphoreProperties>(
+            vkGetInstanceProcAddr(gpu->instance, "vkGetPhysicalDeviceExternalSemaphoreProperties")
+        );
+        if (!get_ext_sem_props) {
+            get_ext_sem_props = reinterpret_cast<PFN_vkGetPhysicalDeviceExternalSemaphoreProperties>(
+                vkGetInstanceProcAddr(gpu->instance, "vkGetPhysicalDeviceExternalSemaphorePropertiesKHR")
+            );
+        }
+        bool exportable = false;
+        if (get_ext_sem_props) {
+            VkPhysicalDeviceExternalSemaphoreInfo ext_info = {
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO
+            };
+            ext_info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+            VkExternalSemaphoreProperties ext_props = {
+                VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES
+            };
+            get_ext_sem_props(gpu->physical, &ext_info, &ext_props);
+            exportable =
+                (ext_props.externalSemaphoreFeatures & VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT) != 0;
+        }
+        if (exportable) {
+            VkExportSemaphoreCreateInfo export_info = { VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO };
+            export_info.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+            VkSemaphoreCreateInfo sem_info = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+            sem_info.pNext = &export_info;
+            if (vkCreateSemaphore(gpu->device, &sem_info, nullptr, &gpu->export_semaphore) == VK_SUCCESS) {
+                gpu->async_sync_fd = true;
+            }
+        }
+    }
+
     if (gpu->timestamp_bits >= 36 && gpu->timestamp_period > 0.0f) {
         VkQueryPoolCreateInfo query_info = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
         query_info.queryType = VK_QUERY_TYPE_TIMESTAMP;
@@ -1346,7 +1540,7 @@ void* pyro_gpu_create(
     __android_log_print(
         ANDROID_LOG_INFO,
         "balvr",
-        "PyroWave GPU decoder ready: %dx%d %s, %s path, family %u, phase gate off, queue priority %d, fused color %d, synchronization2 %d",
+        "PyroWave GPU decoder ready: %dx%d %s, %s path, family %u, phase gate off, queue priority %d, fused color %d, synchronization2 %d, syncFdExport %d",
         width,
         height,
         gpu->chroma == PYROWAVE_CHROMA_SUBSAMPLING_420 ? "4:2:0" : "4:4:4",
@@ -1354,7 +1548,8 @@ void* pyro_gpu_create(
         gpu->family,
         (int)pyrowave_device_get_global_priority(gpu->pyro),
         gpu->fragment && gpu->chroma == PYROWAVE_CHROMA_SUBSAMPLING_444 ? 1 : 0,
-        gpu->attachment_layout == VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL ? 1 : 0
+        gpu->attachment_layout == VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL ? 1 : 0,
+        gpu->async_sync_fd ? 1 : 0
     );
     return gpu;
 }
@@ -1365,9 +1560,13 @@ int pyro_gpu_decode(
     const size_t* sizes,
     int packet_count,
     int buffer_index,
+    int* out_sync_fd,
     char* error,
     size_t error_len
 ) {
+    if (out_sync_fd) {
+        *out_sync_fd = -1;
+    }
     auto* gpu = static_cast<PyroGpu*>(opaque);
     if (!gpu || buffer_index < 0 || buffer_index >= gpu->output_count || packet_count <= 0) {
         set_error(error, error_len, "decode arguments are invalid");
@@ -1441,13 +1640,13 @@ int pyro_gpu_decode(
         vkCmdWriteTimestamp(gpu->command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, gpu->timestamps, 1);
     }
     if (gpu->fragment && gpu->chroma == PYROWAVE_CHROMA_SUBSAMPLING_420) {
-        // record_rgb leaves the hardware buffer in GENERAL for GLES.
+        // record_rgb leaves the hardware buffer in GENERAL.
         record_rgb(gpu, buffer_index);
     } else if (!gpu->fragment) {
         record_compute_color(gpu, buffer_index);
     }
 
-    // Hand the buffer to GLES in GENERAL. The CPU fence is the only acquire.
+    // Hand the buffer to the Vulkan stream renderer in GENERAL.
     // record_rgb already did this transition.
     if (fused || !gpu->fragment) {
         barrier_output_for_sample(gpu, buffer_index);
@@ -1456,66 +1655,20 @@ int pyro_gpu_decode(
         vkCmdWriteTimestamp(gpu->command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, gpu->timestamps, 2);
     }
     auto recorded = clock::now();
-    gpu->pending_output = buffer_index;
-    if (!submit_and_wait(gpu, error, error_len)) {
-        return -1;
-    }
-
     auto millis = [](clock::duration span) {
         return std::chrono::duration<double, std::milli>(span).count();
     };
-    gpu->acc_push_ms += millis(pushed - started);
-    gpu->acc_record_ms += millis(recorded - pushed);
-    gpu->acc_submit_ms += gpu->last_submit_ms;
-    gpu->acc_wait_ms += gpu->last_wait_ms;
-    if (gpu->timestamps) {
-        uint64_t samples[3] = {};
-        VkResult stamped = vkGetQueryPoolResults(
-            gpu->device,
-            gpu->timestamps,
-            0,
-            3,
-            sizeof(samples),
-            samples,
-            sizeof(uint64_t),
-            VK_QUERY_RESULT_64_BIT
-        );
-        uint64_t mask = gpu->timestamp_bits >= 64
-            ? ~uint64_t{0}
-            : (uint64_t{1} << gpu->timestamp_bits) - 1;
-        if (stamped == VK_SUCCESS) {
-            uint64_t start = samples[0] & mask;
-            uint64_t wavelet_end = samples[1] & mask;
-            uint64_t color_end = samples[2] & mask;
-            double wavelet_ms = double(wavelet_end - start) * double(gpu->timestamp_period) / 1.0e6;
-            double color_ms = double(color_end - wavelet_end) * double(gpu->timestamp_period) / 1.0e6;
-            if (wavelet_ms >= 0.0 && wavelet_ms < 100.0 && color_ms >= 0.0 && color_ms < 100.0) {
-                gpu->acc_wavelet_ms += wavelet_ms;
-                gpu->acc_color_ms += color_ms;
-            }
+    gpu->pending_output = buffer_index;
+    gpu->pending_push_ms = millis(pushed - started);
+    gpu->pending_record_ms = millis(recorded - pushed);
+    gpu->pending_has_stats = true;
+
+    if (gpu->async_sync_fd) {
+        if (!submit_async_sync_fd(gpu, out_sync_fd, error, error_len)) {
+            return -1;
         }
-    }
-    gpu->acc_frames += 1;
-    if (gpu->acc_frames >= 120) {
-        double frames = gpu->acc_frames;
-        __android_log_print(
-            ANDROID_LOG_INFO,
-            "balvr",
-            "PyroWave decode split: push %.2f ms, record %.2f ms, submit %.2f ms, fence %.2f ms, wavelet %.2f ms, color %.2f ms",
-            gpu->acc_push_ms / frames,
-            gpu->acc_record_ms / frames,
-            gpu->acc_submit_ms / frames,
-            gpu->acc_wait_ms / frames,
-            gpu->acc_wavelet_ms / frames,
-            gpu->acc_color_ms / frames
-        );
-        gpu->acc_push_ms = 0;
-        gpu->acc_record_ms = 0;
-        gpu->acc_submit_ms = 0;
-        gpu->acc_wait_ms = 0;
-        gpu->acc_wavelet_ms = 0;
-        gpu->acc_color_ms = 0;
-        gpu->acc_frames = 0;
+    } else if (!submit_and_wait(gpu, error, error_len)) {
+        return -1;
     }
     return 0;
 }
