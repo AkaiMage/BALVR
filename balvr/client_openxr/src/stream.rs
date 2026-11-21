@@ -81,11 +81,11 @@ const LATE_LATCH_MAX_FRACTION: f32 = 0.40;
 const LATE_LATCH_MAX_INSET_SIZE: u32 = 256;
 const LATE_LATCH_INSET_RENDER_HEADROOM: Duration = Duration::from_micros(7_000);
 const LATE_LATCH_INSET_MAX_FRACTION: f32 = 0.35;
-/// Medium foveal 4:4:4 insets (257..=320 px) with Direct Vulkan + FDM + async PyroWave SyncFD
-/// take ~4.1–5.5 ms post-latch; reserve 7.5 ms headroom (~3.6 ms late-latch at 90 Hz, ~0.8 ms at
-/// 120 Hz) leaving ~2.0+ ms margin for ATW and GPU spikes.
+/// Medium foveal 4:4:4 insets (257..=320 px) with Direct Vulkan + eye-tracked non-subsampled FDM
+/// + async PyroWave SyncFD take ~5.5–7.2 ms post-latch; reserve 8.2 ms headroom (~2.9 ms
+/// late-latch at 90 Hz, ~0.1 ms at 120 Hz) to prevent occasional late frames on GPU spikes.
 const LATE_LATCH_MEDIUM_INSET_MAX_SIZE: u32 = 320;
-const LATE_LATCH_MEDIUM_INSET_RENDER_HEADROOM: Duration = Duration::from_micros(7_500);
+const LATE_LATCH_MEDIUM_INSET_RENDER_HEADROOM: Duration = Duration::from_micros(8_200);
 const LATE_LATCH_MEDIUM_INSET_MAX_FRACTION: f32 = 0.33;
 const PER_EYE_REPORT_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -496,6 +496,8 @@ pub struct StreamContext {
     foveal_inset_report: FovealInsetReport,
     jump_diag: JumpDiagState,
     side_by_side_checked: bool,
+    eye_tracked_fdm: bool,
+    last_fdm_centers_ndc: [Vec2; 2],
 }
 
 /// Decoded stereo frame + matched foveal inset prepared between `xrWaitFrame` and `xrBeginFrame`
@@ -536,39 +538,90 @@ impl StreamContext {
 
         let use_direct_vulkan =
             balvr_graphics::stream_uses_direct_vulkan(&config.upscaling, config.chroma_420_preview);
-        let foveation_profile = if use_direct_vulkan
-            && gfx_ctx.supports_fragment_density_map()
+        let (foveation_profile, app_fdm_level, eye_tracked_fdm) = if use_direct_vulkan
             && let Some(fov_cfg) = &config.clientside_foveation_config
-            && xr_exts.fb_swapchain_update_state.is_some()
-            && xr_exts.fb_foveation.is_some()
-            && xr_exts.fb_foveation_configuration.is_some()
-            && xr_exts.fb_foveation_vulkan.is_some()
         {
-            let (level, dynamic) = match fov_cfg.mode {
+            let (cfg_level, dynamic) = match fov_cfg.mode {
                 ClientsideFoveationMode::Static { level } => (level, false),
                 ClientsideFoveationMode::Dynamic { max_level } => (max_level, true),
             };
-            let level = match level {
-                ClientsideFoveationLevel::Low => xr::FoveationLevelFB::LOW,
-                ClientsideFoveationLevel::Medium => xr::FoveationLevelFB::MEDIUM,
-                ClientsideFoveationLevel::High => xr::FoveationLevelFB::HIGH,
+            let (app_level, level_name) = match cfg_level {
+                ClientsideFoveationLevel::Low => (1u8, "Low"),
+                ClientsideFoveationLevel::Medium => (2u8, "Medium"),
+                ClientsideFoveationLevel::High => (3u8, "High"),
             };
-            // Eye-tracked swapchain foveation moves the full-rate region with the gaze, matching
-            // the stream's own sharp region. Fixed foveation would shade the gaze at low rate
-            // whenever the eyes leave the lens center.
-            crate::graphics::create_eye_tracked_foveation_profile(&xr_session, level, dynamic)
-                .inspect(|_| info!("Stream swapchain Vulkan foveation follows the eyes"))
-                .or_else(|| {
-                    xr_session
+            // Prefer app-driven linear Vulkan FDM on plain swapchains when the GPU supports
+            // `fragmentDensityMapNonSubsampledImages` + `LINEAR` FDM tiling: it locks the 1x1
+            // full-rate region frame-for-frame to dynamic FFE / eye gaze without subsampling
+            // artifacts or runtime center-locked FDM bugs.
+            if gfx_ctx.supports_app_fdm()
+                && (config.foveated_encoding_config.is_some()
+                    || xr_exts.meta_foveation_eye_tracked.is_some())
+            {
+                info!(
+                    "Stream using app-driven eye-tracked Vulkan FDM (level={level_name}, \
+                     source={})",
+                    if config.foveated_encoding_config.is_some() {
+                        "dynamic-FFE"
+                    } else {
+                        "XR_META_foveation_eye_tracked"
+                    }
+                );
+                (
+                    None,
+                    Some(app_level),
+                    xr_exts.meta_foveation_eye_tracked.is_some(),
+                )
+            } else if gfx_ctx.supports_fragment_density_map()
+                && xr_exts.fb_swapchain_update_state.is_some()
+                && xr_exts.fb_foveation.is_some()
+                && xr_exts.fb_foveation_configuration.is_some()
+                && xr_exts.fb_foveation_vulkan.is_some()
+            {
+                let level = match cfg_level {
+                    ClientsideFoveationLevel::Low => xr::FoveationLevelFB::LOW,
+                    ClientsideFoveationLevel::Medium => xr::FoveationLevelFB::MEDIUM,
+                    ClientsideFoveationLevel::High => xr::FoveationLevelFB::HIGH,
+                };
+                // Eye-tracked swapchain foveation moves the full-rate region with the gaze, matching
+                // the stream's own sharp region. Fixed foveation would shade the gaze at low rate
+                // whenever the eyes leave the lens center.
+                if let Some(profile) = crate::graphics::create_eye_tracked_foveation_profile(
+                    &xr_session,
+                    level,
+                    dynamic,
+                ) {
+                    info!("Stream swapchain Vulkan foveation follows the eyes");
+                    (Some(profile), None, true)
+                } else {
+                    let profile = xr_session
                         .create_foveation_profile(Some(xr::FoveationLevelProfile {
                             level,
                             vertical_offset: fov_cfg.vertical_offset_deg,
                             dynamic: xr::FoveationDynamicFB::from_raw(dynamic as i32),
                         }))
-                        .ok()
-                })
+                        .ok();
+                    if profile.is_some() {
+                        warn!(
+                            "Stream swapchain Vulkan foveation fell back to FIXED center-locked \
+                             foveation (level={level:?}, dynamic={dynamic}); peripheral shading \
+                             will not follow eye gaze"
+                        );
+                    }
+                    (profile, None, false)
+                }
+            } else if gfx_ctx.supports_app_fdm() {
+                warn!(
+                    "Stream app-driven Vulkan FDM fell back to FIXED center-locked radial \
+                     foveation (level={level_name}): neither FFE nor XR_META_foveation_eye_tracked \
+                     is available"
+                );
+                (None, Some(app_level), false)
+            } else {
+                (None, None, false)
+            }
         } else {
-            None
+            (None, None, false)
         };
 
         let requested_view_resolution = balvr_graphics::compute_target_view_resolution(
@@ -653,6 +706,7 @@ impl StreamContext {
             config.encoding_gamma,
             config.upscaling.clone(),
             config.chroma_420_preview,
+            app_fdm_level,
         );
 
         {
@@ -680,6 +734,8 @@ impl StreamContext {
                 .map_err(|error| anyhow!("{error:?}"))?,
         );
 
+        let query_eye_tracked_fdm =
+            eye_tracked_fdm && app_fdm_level.is_some() && config.foveated_encoding_config.is_none();
         let frame_gate = StereoFrameGate::new(config.per_eye_streams);
         let mut this = StreamContext {
             use_custom_reprojection: core_ctx.platform().is_yvr(),
@@ -710,6 +766,8 @@ impl StreamContext {
             foveal_inset_report: FovealInsetReport::new(),
             jump_diag: JumpDiagState::default(),
             side_by_side_checked: false,
+            eye_tracked_fdm: query_eye_tracked_fdm,
+            last_fdm_centers_ndc: [Vec2::ZERO; 2],
             flashlight: false,
             right_grip: Arc::new(Mutex::new(None)),
         };
@@ -1430,6 +1488,14 @@ impl StreamContext {
         } else {
             [None, None]
         };
+        let fdm_centers_ndc = if self.eye_tracked_fdm {
+            if let Some(centers) = graphics::get_eye_tracked_foveation_centers(&self.xr_session) {
+                self.last_fdm_centers_ndc = centers;
+            }
+            Some(self.last_fdm_centers_ndc)
+        } else {
+            None
+        };
         self.renderer.render(
             frames,
             per_eye,
@@ -1449,6 +1515,7 @@ impl StreamContext {
             passthrough.as_ref(),
             flashlight,
             foveation_center_shifts.map(|centers| centers.map(Vec2::from_array)),
+            fdm_centers_ndc,
         );
         if has_next_frame {
             self.frame_gate.commit();
@@ -1932,8 +1999,8 @@ mod input_pacing_tests {
         let at_72 = late_latch_delay(Duration::from_micros(13_889), None).unwrap();
         assert!(at_72 >= Duration::from_micros(5_400) && at_72 <= Duration::from_micros(5_700));
 
-        // Small inset (<= 256 px) uses 7.0 ms headroom (~3.9 ms at 90 Hz); 320 px uses 7.5 ms
-        // headroom (~3.6 ms at 90 Hz, ~0.8 ms at 120 Hz); > 320 px (400 px) disables it.
+        // Small inset (<= 256 px) uses 7.0 ms headroom (~3.9 ms at 90 Hz); 320 px uses 8.2 ms
+        // headroom (~2.9 ms at 90 Hz, ~0.1 ms at 120 Hz); > 320 px (400 px) disables it.
         let inset_90 = late_latch_delay(Duration::from_micros(11_111), Some(224)).unwrap();
         assert!(
             inset_90 >= Duration::from_micros(3_800) && inset_90 <= Duration::from_micros(4_000)
@@ -1941,13 +2008,13 @@ mod input_pacing_tests {
 
         let inset_320_90 = late_latch_delay(Duration::from_micros(11_111), Some(320)).unwrap();
         assert!(
-            inset_320_90 >= Duration::from_micros(3_500)
-                && inset_320_90 <= Duration::from_micros(3_700)
+            inset_320_90 >= Duration::from_micros(2_850)
+                && inset_320_90 <= Duration::from_micros(3_000)
         );
         let inset_320_120 = late_latch_delay(Duration::from_micros(8_333), Some(320)).unwrap();
         assert!(
-            inset_320_120 >= Duration::from_micros(800)
-                && inset_320_120 <= Duration::from_micros(900)
+            inset_320_120 >= Duration::from_micros(100)
+                && inset_320_120 <= Duration::from_micros(200)
         );
         let inset_320_72 = late_latch_delay(Duration::from_micros(13_889), Some(320)).unwrap();
         assert!(

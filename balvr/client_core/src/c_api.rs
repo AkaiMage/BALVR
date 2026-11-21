@@ -779,6 +779,7 @@ pub extern "C" fn balvr_start_stream_opengl(config: BalvrStreamConfig) {
         1.0,   // TODO: encoding gamma config
         upscaling,
         false,
+        None,
     )));
 }
 
@@ -897,6 +898,7 @@ pub extern "C" fn balvr_render_stream_opengl(
                 // # Safety: the caller provides either null or a valid 2x2 centers array.
                 unsafe { foveation_center_shifts.as_ref() }
                     .map(|centers| centers.map(Vec2::from_array)),
+                None,
             );
         }
     });

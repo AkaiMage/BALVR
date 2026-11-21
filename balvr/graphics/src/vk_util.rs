@@ -22,6 +22,8 @@ pub(crate) struct VulkanCore {
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub supports_ycbcr_conversion: bool,
     pub supports_fragment_density_map: bool,
+    pub supports_app_fdm: bool,
+    pub fdm_texel_size: vk::Extent2D,
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub supports_sync_fd_semaphore: bool,
     #[cfg(unix)]
@@ -593,6 +595,119 @@ pub(crate) fn create_image_view_2d(
                 None,
             )
             .expect("vkCreateImageView failed")
+    }
+}
+
+/// Creates a `VkImageView` for a `VK_EXT_fragment_density_map` attachment with static
+/// binning-time flags (`empty()`).
+pub(crate) fn create_fdm_image_view_2d(core: &VulkanCore, image: vk::Image) -> vk::ImageView {
+    unsafe {
+        core.device
+            .create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(image)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(vk::Format::R8G8_UNORM)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    }),
+                None,
+            )
+            .expect("vkCreateImageView (FDM) failed")
+    }
+}
+
+/// App-owned `OPTIMAL` `R8G8_UNORM` `VK_EXT_fragment_density_map` image paired with a persistently
+/// mapped `HOST_VISIBLE | HOST_COHERENT` staging buffer (`12.8 KB` at `80x80`).
+/// Used on GPUs supporting `fragmentDensityMapNonSubsampledImages` to drive exact eye-tracked
+/// hardware foveation directly in `FRAGMENT_DENSITY_MAP_OPTIMAL_EXT` layout on plain OpenXR
+/// swapchains without runtime subsampling or `VK_QCOM_fragment_density_map_offset` driver bugs.
+pub(crate) struct StagedOptimalFdmImage {
+    pub image: vk::Image,
+    pub image_memory: vk::DeviceMemory,
+    pub view: vk::ImageView,
+    pub staging_buffer: vk::Buffer,
+    pub staging_memory: vk::DeviceMemory,
+    pub mapped: *mut u8,
+    pub size: UVec2,
+}
+
+impl StagedOptimalFdmImage {
+    pub fn new(core: &VulkanCore, size: UVec2) -> Self {
+        let byte_len = (size.x as usize) * (size.y as usize) * 2;
+        let (image, image_memory) = create_image_2d(
+            core,
+            size,
+            vk::Format::R8G8_UNORM,
+            1,
+            vk::ImageUsageFlags::FRAGMENT_DENSITY_MAP_EXT | vk::ImageUsageFlags::TRANSFER_DST,
+        );
+        let view = create_fdm_image_view_2d(core, image);
+        let (staging_buffer, staging_memory, mapped) = unsafe {
+            let buffer = core
+                .device
+                .create_buffer(
+                    &vk::BufferCreateInfo::default()
+                        .size(byte_len as u64)
+                        .usage(vk::BufferUsageFlags::TRANSFER_SRC)
+                        .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                    None,
+                )
+                .expect("vkCreateBuffer (FDM staging) failed");
+            let req = core.device.get_buffer_memory_requirements(buffer);
+            let mem_type = core
+                .find_memory_type(
+                    req.memory_type_bits,
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                )
+                .expect("No HOST_VISIBLE|HOST_COHERENT memory type for FDM staging buffer");
+            let memory = core
+                .device
+                .allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(req.size)
+                        .memory_type_index(mem_type),
+                    None,
+                )
+                .expect("vkAllocateMemory (FDM staging) failed");
+            core.device
+                .bind_buffer_memory(buffer, memory, 0)
+                .expect("vkBindBufferMemory (FDM staging) failed");
+            let ptr = core
+                .device
+                .map_memory(memory, 0, byte_len as u64, vk::MemoryMapFlags::empty())
+                .expect("vkMapMemory (FDM staging) failed") as *mut u8;
+            slice::from_raw_parts_mut(ptr, byte_len).fill(255);
+            (buffer, memory, ptr)
+        };
+        Self {
+            image,
+            image_memory,
+            view,
+            staging_buffer,
+            staging_memory,
+            mapped,
+            size,
+        }
+    }
+
+    pub unsafe fn staging_slice_mut(&mut self) -> &mut [u8] {
+        unsafe { slice::from_raw_parts_mut(self.mapped, (self.size.x * self.size.y * 2) as usize) }
+    }
+
+    pub unsafe fn destroy(&mut self, device: &ash::Device) {
+        unsafe {
+            device.unmap_memory(self.staging_memory);
+            device.destroy_buffer(self.staging_buffer, None);
+            device.free_memory(self.staging_memory, None);
+            device.destroy_image_view(self.view, None);
+            device.destroy_image(self.image, None);
+            device.free_memory(self.image_memory, None);
+        }
     }
 }
 

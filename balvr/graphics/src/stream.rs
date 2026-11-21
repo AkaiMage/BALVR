@@ -3,8 +3,8 @@ use super::{
     ahb::AhbLayoutKey,
     staging::{FovealInset, StagingRenderer, picture_scale_from_size},
     vk_util::{
-        DynamicUboRing, FRAME_RING, consume_sync_fd_into_semaphore, create_image_view_2d,
-        create_shader_module, main_entry_name,
+        DynamicUboRing, FRAME_RING, StagedOptimalFdmImage, consume_sync_fd_into_semaphore,
+        create_fdm_image_view_2d, create_image_view_2d, create_shader_module, main_entry_name,
     },
 };
 use ash::vk::{self, Handle as _};
@@ -168,6 +168,7 @@ impl StreamRenderer {
         encoding_gamma: f32,
         upscaling: Option<UpscalingConfig>,
         chroma_420_preview: bool,
+        app_fdm_level: Option<u8>,
     ) -> Self {
         if stream_uses_direct_vulkan(&upscaling, chroma_420_preview) {
             Self {
@@ -182,6 +183,7 @@ impl StreamRenderer {
                     fix_limited_range,
                     ten_bit,
                     encoding_gamma,
+                    app_fdm_level,
                 ))),
             }
         } else {
@@ -231,6 +233,7 @@ impl StreamRenderer {
         passthrough: Option<&PassthroughMode>,
         flashlight: [Option<FlashlightHole>; 2],
         foveation_center_shifts: Option<[Vec2; 2]>,
+        fdm_centers_ndc: Option<[Vec2; 2]>,
     ) {
         match &self.backend {
             StreamBackend::Direct(d) => d.render(
@@ -241,6 +244,7 @@ impl StreamRenderer {
                 passthrough,
                 flashlight,
                 foveation_center_shifts,
+                fdm_centers_ndc,
             ),
             StreamBackend::Staged(s) => s.render(
                 frames,
@@ -250,6 +254,7 @@ impl StreamRenderer {
                 passthrough,
                 flashlight,
                 foveation_center_shifts,
+                fdm_centers_ndc,
             ),
         }
     }
@@ -305,11 +310,19 @@ struct DirectGpuTimer {
     max_ms: f64,
 }
 
+struct AppFdmState {
+    level: u8,
+    images: [[StagedOptimalFdmImage; FRAME_RING]; 2],
+    framebuffers: [Vec<[vk::Framebuffer; FRAME_RING]>; 2],
+    logged_dynamic_update: bool,
+}
+
 struct DirectStreamBackend {
     context: Rc<GraphicsContext>,
     target_resolution: UVec2,
     encoded_view_resolution: UVec2,
     eyes: [DirectEyeTarget; 2],
+    app_fdm: Option<RefCell<AppFdmState>>,
     vert_module: vk::ShaderModule,
     frag_module: vk::ShaderModule,
     inset_frag_module: vk::ShaderModule,
@@ -336,7 +349,7 @@ struct DirectStreamBackend {
 fn create_direct_render_pass(
     device: &ash::Device,
     color_format: vk::Format,
-    with_fdm: bool,
+    fdm_layout: Option<vk::ImageLayout>,
     load_op: vk::AttachmentLoadOp,
 ) -> vk::RenderPass {
     let color_att = vk::AttachmentDescription::default()
@@ -348,6 +361,7 @@ fn create_direct_render_pass(
         .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
         .initial_layout(vk::ImageLayout::UNDEFINED)
         .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+    let fdm_img_layout = fdm_layout.unwrap_or(vk::ImageLayout::FRAGMENT_DENSITY_MAP_OPTIMAL_EXT);
     let fdm_att = vk::AttachmentDescription::default()
         .format(vk::Format::R8G8_UNORM)
         .samples(vk::SampleCountFlags::TYPE_1)
@@ -355,8 +369,8 @@ fn create_direct_render_pass(
         .store_op(vk::AttachmentStoreOp::DONT_CARE)
         .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
         .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
-        .initial_layout(vk::ImageLayout::FRAGMENT_DENSITY_MAP_OPTIMAL_EXT)
-        .final_layout(vk::ImageLayout::FRAGMENT_DENSITY_MAP_OPTIMAL_EXT);
+        .initial_layout(fdm_img_layout)
+        .final_layout(fdm_img_layout);
 
     let atts_plain = [color_att];
     let atts_fdm = [color_att, fdm_att];
@@ -378,19 +392,82 @@ fn create_direct_render_pass(
     let mut fdm_rp_info = vk::RenderPassFragmentDensityMapCreateInfoEXT::default()
         .fragment_density_map_attachment(vk::AttachmentReference {
             attachment: 1,
-            layout: vk::ImageLayout::FRAGMENT_DENSITY_MAP_OPTIMAL_EXT,
+            layout: fdm_img_layout,
         });
     let mut rp_info = vk::RenderPassCreateInfo::default()
-        .attachments(if with_fdm { &atts_fdm } else { &atts_plain })
+        .attachments(if fdm_layout.is_some() {
+            &atts_fdm
+        } else {
+            &atts_plain
+        })
         .subpasses(&subpasses)
         .dependencies(&dependencies);
-    if with_fdm {
+    if fdm_layout.is_some() {
         rp_info = rp_info.push_next(&mut fdm_rp_info);
     }
     unsafe {
         device
             .create_render_pass(&rp_info, None)
             .expect("vkCreateRenderPass (DirectStreamBackend) failed")
+    }
+}
+
+/// Exact `R8G8_UNORM` density values guaranteed to satisfy `d <= 1/rate` under strict Vulkan
+/// fragment density map quantization (`128/255 = 0.502 > 0.5` and `64/255 = 0.251 > 0.25` can
+/// round up to finer rates on mobile drivers).
+const FDM_DENSITY_1X1: u8 = 255;
+const FDM_DENSITY_2X2: u8 = 127;
+const FDM_DENSITY_4X4: u8 = 63;
+
+fn ffe_eye_center_uv(eye: &DirectFfeEye, view_idx: usize) -> Vec2 {
+    let cx_raw = 0.5 * (eye.bounds[0] + eye.bounds[2]);
+    let cx = if view_idx == 1 { 1.0 - cx_raw } else { cx_raw };
+    let cy = 0.5 * (eye.bounds[1] + eye.bounds[3]);
+    Vec2::new(cx.clamp(0.0, 1.0), cy.clamp(0.0, 1.0))
+}
+
+fn ndc_to_fdm_uv(center_ndc: Vec2) -> Vec2 {
+    Vec2::new(
+        0.5 + 0.5 * center_ndc.x.clamp(-1.0, 1.0),
+        0.5 - 0.5 * center_ndc.y.clamp(-1.0, 1.0),
+    )
+}
+
+/// Fills a tightly packed `R8G8_UNORM` fragment density map with a circular eye-tracked
+/// `1x1 / 2x2 / 4x4` profile centered on `center_uv` (`(0,0)` top-left .. `(1,1)` bottom-right).
+fn fill_radial_fdm(dst: &mut [u8], size: UVec2, center_uv: Vec2, level: u8) {
+    let w = size.x as usize;
+    let h = size.y as usize;
+    let (r_full, r_half, outer_val) = match level {
+        // Low: ~32% 1x1, rest 2x2 (~49% shaded fragments).
+        1 => (0.32f32, 2.0f32, FDM_DENSITY_2X2),
+        // Medium: ~21% 1x1, ~40% 2x2, ~39% 4x4 (~34% shaded fragments).
+        2 => (0.26f32, 0.44f32, FDM_DENSITY_4X4),
+        // High: ~15% 1x1 (~46 deg circle centered on pupil, wider than the 320px foveal inset),
+        // ~26% 2x2, ~59% 4x4 (~25% shaded fragments).
+        _ => (0.22f32, 0.36f32, FDM_DENSITY_4X4),
+    };
+    let r_full_sq = r_full * r_full;
+    let r_half_sq = r_half * r_half;
+    let inv_w = 1.0 / w.max(1) as f32;
+    let inv_h = 1.0 / h.max(1) as f32;
+    for y in 0..h {
+        let dy = (y as f32 + 0.5) * inv_h - center_uv.y;
+        let dy2 = dy * dy;
+        let row = &mut dst[y * w * 2..(y + 1) * w * 2];
+        for x in 0..w {
+            let dx = (x as f32 + 0.5) * inv_w - center_uv.x;
+            let dist2 = dx * dx + dy2;
+            let val = if dist2 <= r_full_sq {
+                FDM_DENSITY_1X1
+            } else if dist2 <= r_half_sq {
+                FDM_DENSITY_2X2
+            } else {
+                outer_val
+            };
+            row[x * 2] = val;
+            row[x * 2 + 1] = val;
+        }
     }
 }
 
@@ -407,6 +484,7 @@ impl DirectStreamBackend {
         fix_limited_range: bool,
         ten_bit: bool,
         encoding_gamma: f32,
+        app_fdm_level: Option<u8>,
     ) -> Self {
         let core = context.vk_core();
         let device = &core.device;
@@ -433,28 +511,73 @@ impl DirectStreamBackend {
                 None
             };
 
+        let has_runtime_fdm = core.supports_fragment_density_map
+            && swapchain_images
+                .iter()
+                .any(|eye| eye.iter().any(|img| img.foveation_image != 0));
+        let use_app_fdm_level = if !has_runtime_fdm && core.supports_app_fdm {
+            app_fdm_level.filter(|&lvl| lvl > 0)
+        } else {
+            None
+        };
+
+        let mut app_fdm_images: Option<[[StagedOptimalFdmImage; FRAME_RING]; 2]> =
+            use_app_fdm_level.map(|_| {
+                let fdm_w = target_view_resolution
+                    .x
+                    .div_ceil(core.fdm_texel_size.width.max(1));
+                let fdm_h = target_view_resolution
+                    .y
+                    .div_ceil(core.fdm_texel_size.height.max(1));
+                let size = UVec2::new(fdm_w.max(1), fdm_h.max(1));
+                std::array::from_fn(|_| {
+                    std::array::from_fn(|_| StagedOptimalFdmImage::new(core, size))
+                })
+            });
+
         let mut eyes = Vec::with_capacity(2);
+        let mut app_fdm_framebuffers: [Vec<[vk::Framebuffer; FRAME_RING]>; 2] =
+            [Vec::new(), Vec::new()];
         let mut any_fdm = false;
-        for eye_images in swapchain_images {
+        let mut fdm_size = UVec2::ZERO;
+        for (eye_idx, eye_images) in swapchain_images.into_iter().enumerate() {
             let render_pass_plain =
-                create_direct_render_pass(device, color_format, false, vk::AttachmentLoadOp::CLEAR);
+                create_direct_render_pass(device, color_format, None, vk::AttachmentLoadOp::CLEAR);
             let render_pass_plain_noclear = create_direct_render_pass(
                 device,
                 color_format,
-                false,
+                None,
                 vk::AttachmentLoadOp::DONT_CARE,
             );
-            let has_fdm = core.supports_fragment_density_map
+            let eye_has_runtime_fdm = core.supports_fragment_density_map
                 && eye_images.iter().any(|img| img.foveation_image != 0);
-            let render_pass_fdm = has_fdm.then(|| {
+            let fdm_layout = if use_app_fdm_level.is_some() || eye_has_runtime_fdm {
+                Some(vk::ImageLayout::FRAGMENT_DENSITY_MAP_OPTIMAL_EXT)
+            } else {
+                None
+            };
+            let render_pass_fdm = fdm_layout.map(|layout| {
                 any_fdm = true;
-                create_direct_render_pass(device, color_format, true, vk::AttachmentLoadOp::CLEAR)
-            });
-            let render_pass_fdm_noclear = has_fdm.then(|| {
+                if fdm_size == UVec2::ZERO {
+                    if let Some(ref imgs) = app_fdm_images {
+                        fdm_size = imgs[0][0].size;
+                    } else if let Some(img) = eye_images.iter().find(|img| img.foveation_image != 0)
+                    {
+                        fdm_size = img.foveation_size;
+                    }
+                }
                 create_direct_render_pass(
                     device,
                     color_format,
-                    true,
+                    Some(layout),
+                    vk::AttachmentLoadOp::CLEAR,
+                )
+            });
+            let render_pass_fdm_noclear = fdm_layout.map(|layout| {
+                create_direct_render_pass(
+                    device,
+                    color_format,
+                    Some(layout),
                     vk::AttachmentLoadOp::DONT_CARE,
                 )
             });
@@ -469,46 +592,66 @@ impl DirectStreamBackend {
                     0,
                     1,
                 );
-                let uses_fdm = render_pass_fdm.is_some() && img.foveation_image != 0;
-                let fdm_view = if uses_fdm {
-                    create_image_view_2d(
-                        device,
-                        vk::Image::from_raw(img.foveation_image),
-                        vk::Format::R8G8_UNORM,
-                        vk::ImageAspectFlags::COLOR,
-                        0,
-                        1,
-                    )
+                if let Some(ref fdm_imgs) = app_fdm_images {
+                    let rp = render_pass_fdm.unwrap();
+                    let ring_fbs = std::array::from_fn(|ring_slot| {
+                        let atts = [color_view, fdm_imgs[eye_idx][ring_slot].view];
+                        unsafe {
+                            device
+                                .create_framebuffer(
+                                    &vk::FramebufferCreateInfo::default()
+                                        .render_pass(rp)
+                                        .attachments(&atts)
+                                        .width(target_view_resolution.x)
+                                        .height(target_view_resolution.y)
+                                        .layers(1),
+                                    None,
+                                )
+                                .expect("vkCreateFramebuffer (DirectStreamBackend app FDM) failed")
+                        }
+                    });
+                    app_fdm_framebuffers[eye_idx].push(ring_fbs);
+                    slots.push(DirectEyeSlot {
+                        color_view,
+                        fdm_view: vk::ImageView::null(),
+                        framebuffer: vk::Framebuffer::null(),
+                        uses_fdm: true,
+                    });
                 } else {
-                    vk::ImageView::null()
-                };
-                let atts_plain = [color_view];
-                let atts_fdm = [color_view, fdm_view];
-                let fb_atts: &[vk::ImageView] = if uses_fdm { &atts_fdm } else { &atts_plain };
-                let rp = if uses_fdm {
-                    render_pass_fdm.unwrap()
-                } else {
-                    render_pass_plain
-                };
-                let framebuffer = unsafe {
-                    device
-                        .create_framebuffer(
-                            &vk::FramebufferCreateInfo::default()
-                                .render_pass(rp)
-                                .attachments(fb_atts)
-                                .width(target_view_resolution.x)
-                                .height(target_view_resolution.y)
-                                .layers(1),
-                            None,
-                        )
-                        .expect("vkCreateFramebuffer (DirectStreamBackend) failed")
-                };
-                slots.push(DirectEyeSlot {
-                    color_view,
-                    fdm_view,
-                    framebuffer,
-                    uses_fdm,
-                });
+                    let uses_fdm = render_pass_fdm.is_some() && img.foveation_image != 0;
+                    let fdm_view = if uses_fdm {
+                        create_fdm_image_view_2d(core, vk::Image::from_raw(img.foveation_image))
+                    } else {
+                        vk::ImageView::null()
+                    };
+                    let atts_plain = [color_view];
+                    let atts_fdm = [color_view, fdm_view];
+                    let fb_atts: &[vk::ImageView] = if uses_fdm { &atts_fdm } else { &atts_plain };
+                    let rp = if uses_fdm {
+                        render_pass_fdm.unwrap()
+                    } else {
+                        render_pass_plain
+                    };
+                    let framebuffer = unsafe {
+                        device
+                            .create_framebuffer(
+                                &vk::FramebufferCreateInfo::default()
+                                    .render_pass(rp)
+                                    .attachments(fb_atts)
+                                    .width(target_view_resolution.x)
+                                    .height(target_view_resolution.y)
+                                    .layers(1),
+                                None,
+                            )
+                            .expect("vkCreateFramebuffer (DirectStreamBackend) failed")
+                    };
+                    slots.push(DirectEyeSlot {
+                        color_view,
+                        fdm_view,
+                        framebuffer,
+                        uses_fdm,
+                    });
+                }
             }
             eyes.push(DirectEyeTarget {
                 render_pass_plain,
@@ -518,6 +661,16 @@ impl DirectStreamBackend {
                 slots,
             });
         }
+
+        let app_fdm = match (use_app_fdm_level, app_fdm_images.take()) {
+            (Some(level), Some(images)) => Some(RefCell::new(AppFdmState {
+                level,
+                images,
+                framebuffers: app_fdm_framebuffers,
+                logged_dynamic_update: false,
+            })),
+            _ => None,
+        };
 
         let vert_module = create_shader_module(device, STREAM_DIRECT_VERT_SPV);
         let frag_module = create_shader_module(device, STREAM_DIRECT_FRAG_SPV);
@@ -556,13 +709,22 @@ impl DirectStreamBackend {
             None
         };
 
+        let fdm_mode = if let Some(lvl) = use_app_fdm_level {
+            format!("app-optimal-L{lvl}")
+        } else if any_fdm {
+            "runtime".to_owned()
+        } else {
+            "off".to_owned()
+        };
         balvr_common::info!(
-            "Direct single-pass Vulkan StreamRenderer initialized ({}x{}, encoded={}x{}, FDM={}, SyncFD={}, polyTransfer={}, gpuTimer={})",
+            "Direct single-pass Vulkan StreamRenderer initialized ({}x{}, encoded={}x{}, FDM={} ({}x{}), SyncFD={}, polyTransfer={}, gpuTimer={})",
             target_view_resolution.x,
             target_view_resolution.y,
             encoded_view_resolution.x,
             encoded_view_resolution.y,
-            any_fdm,
+            fdm_mode,
+            fdm_size.x,
+            fdm_size.y,
             core.supports_sync_fd_semaphore,
             transfer_poly.is_some(),
             gpu_timer.is_some(),
@@ -573,6 +735,7 @@ impl DirectStreamBackend {
             target_resolution: target_view_resolution,
             encoded_view_resolution,
             eyes: eyes.try_into().unwrap(),
+            app_fdm,
             vert_module,
             frag_module,
             inset_frag_module,
@@ -831,6 +994,7 @@ impl DirectStreamBackend {
         passthrough: Option<&PassthroughMode>,
         flashlight: [Option<FlashlightHole>; 2],
         foveation_center_shifts: Option<[Vec2; 2]>,
+        fdm_centers_ndc: Option<[Vec2; 2]>,
     ) {
         let complete_input = frames[0].as_ref().is_some_and(|f| !f.is_null())
             && (!per_eye || frames[1].as_ref().is_some_and(|f| !f.is_null()));
@@ -1224,6 +1388,131 @@ impl DirectStreamBackend {
                 let precomputed_ffe = *self.precomputed_ffe.borrow();
                 let (transfer_poly_0, transfer_poly_1) = self.transfer_poly.unwrap_or_default();
 
+                // Update per-eye app-driven OPTIMAL FDM images for this `ring_slot` (whose fence
+                // has already signaled) via a tiny 12.8 KB staging copy into
+                // `FRAGMENT_DENSITY_MAP_OPTIMAL_EXT` layout before binning/rasterization.
+                let mut app_fdm_fbs = [vk::Framebuffer::null(); 2];
+                if let Some(ref app_fdm_cell) = self.app_fdm {
+                    let mut app_fdm = app_fdm_cell.borrow_mut();
+                    let level = app_fdm.level;
+                    let mut centers_uv = [Vec2::splat(0.5); 2];
+                    for (view_idx, center_uv) in centers_uv.iter_mut().enumerate() {
+                        *center_uv = if self.foveated_encoding.is_some() {
+                            ffe_eye_center_uv(&precomputed_ffe[view_idx], view_idx)
+                        } else {
+                            ndc_to_fdm_uv(fdm_centers_ndc.unwrap_or([Vec2::ZERO; 2])[view_idx])
+                        };
+                    }
+                    if !app_fdm.logged_dynamic_update
+                        && let Some(shifts) = foveation_center_shifts
+                        && (shifts[0].length_squared() > 1e-4 || shifts[1].length_squared() > 1e-4)
+                    {
+                        app_fdm.logged_dynamic_update = true;
+                        balvr_common::info!(
+                            "App-driven eye-tracked FDM updated to dynamic gaze: \
+                             L shift=({:.2},{:.2}) center_uv=({:.2},{:.2}), \
+                             R shift=({:.2},{:.2}) center_uv=({:.2},{:.2})",
+                            shifts[0].x,
+                            shifts[0].y,
+                            centers_uv[0].x,
+                            centers_uv[0].y,
+                            shifts[1].x,
+                            shifts[1].y,
+                            centers_uv[1].x,
+                            centers_uv[1].y,
+                        );
+                    }
+                    let mut pre_barriers = [vk::ImageMemoryBarrier::default(); 2];
+                    let mut post_barriers = [vk::ImageMemoryBarrier::default(); 2];
+                    let mut copy_pairs = [(vk::Buffer::null(), vk::Image::null(), UVec2::ZERO); 2];
+                    let subresource = vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    };
+                    for (view_idx, vp) in view_params.iter().enumerate() {
+                        app_fdm_fbs[view_idx] =
+                            app_fdm.framebuffers[view_idx][vp.swapchain_index as usize][ring_slot];
+                        let fdm_img = &mut app_fdm.images[view_idx][ring_slot];
+                        let size = fdm_img.size;
+                        unsafe {
+                            fill_radial_fdm(
+                                fdm_img.staging_slice_mut(),
+                                size,
+                                centers_uv[view_idx],
+                                level,
+                            );
+                        }
+                        copy_pairs[view_idx] = (fdm_img.staging_buffer, fdm_img.image, size);
+                        pre_barriers[view_idx] = vk::ImageMemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::empty())
+                            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                            .old_layout(vk::ImageLayout::UNDEFINED)
+                            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .image(fdm_img.image)
+                            .subresource_range(subresource);
+                        post_barriers[view_idx] = vk::ImageMemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                            .dst_access_mask(vk::AccessFlags::FRAGMENT_DENSITY_MAP_READ_EXT)
+                            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                            .new_layout(vk::ImageLayout::FRAGMENT_DENSITY_MAP_OPTIMAL_EXT)
+                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .image(fdm_img.image)
+                            .subresource_range(subresource);
+                    }
+                    unsafe {
+                        device.cmd_pipeline_barrier(
+                            cmd,
+                            vk::PipelineStageFlags::TOP_OF_PIPE,
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::DependencyFlags::empty(),
+                            &[],
+                            &[],
+                            &pre_barriers,
+                        );
+                        for (src_buf, dst_img, size) in copy_pairs {
+                            let region = [vk::BufferImageCopy {
+                                buffer_offset: 0,
+                                buffer_row_length: 0,
+                                buffer_image_height: 0,
+                                image_subresource: vk::ImageSubresourceLayers {
+                                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                                    mip_level: 0,
+                                    base_array_layer: 0,
+                                    layer_count: 1,
+                                },
+                                image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                                image_extent: vk::Extent3D {
+                                    width: size.x,
+                                    height: size.y,
+                                    depth: 1,
+                                },
+                            }];
+                            device.cmd_copy_buffer_to_image(
+                                cmd,
+                                src_buf,
+                                dst_img,
+                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                &region,
+                            );
+                        }
+                        device.cmd_pipeline_barrier(
+                            cmd,
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::PipelineStageFlags::FRAGMENT_DENSITY_PROCESS_EXT,
+                            vk::DependencyFlags::empty(),
+                            &[],
+                            &[],
+                            &post_barriers,
+                        );
+                    }
+                }
+
                 for (view_idx, vp) in view_params.iter().enumerate() {
                     let eye_slot = &self.eyes[view_idx].slots[vp.swapchain_index as usize];
                     let is_identity_reproj =
@@ -1237,11 +1526,16 @@ impl DirectStreamBackend {
                         (false, true) => self.eyes[view_idx].render_pass_plain_noclear,
                         (false, false) => self.eyes[view_idx].render_pass_plain,
                     };
+                    let framebuffer = if app_fdm_fbs[view_idx] != vk::Framebuffer::null() {
+                        app_fdm_fbs[view_idx]
+                    } else {
+                        eye_slot.framebuffer
+                    };
                     let rp_clear_values: &[vk::ClearValue] =
                         if full_opaque_draw { &[] } else { &clear_values };
                     let rp_begin = vk::RenderPassBeginInfo::default()
                         .render_pass(render_pass)
-                        .framebuffer(eye_slot.framebuffer)
+                        .framebuffer(framebuffer)
                         .render_area(scissor[0])
                         .clear_values(rp_clear_values);
 
@@ -1604,9 +1898,26 @@ impl Drop for DirectStreamBackend {
                 device.destroy_pipeline(cached.pipeline, None);
                 device.destroy_pipeline_layout(cached.layout, None);
             }
+            if let Some(ref mut app_fdm_cell) = self.app_fdm {
+                let app_fdm = app_fdm_cell.get_mut();
+                for eye_fbs in &app_fdm.framebuffers {
+                    for ring_fbs in eye_fbs {
+                        for &fb in ring_fbs {
+                            device.destroy_framebuffer(fb, None);
+                        }
+                    }
+                }
+                for eye_imgs in &mut app_fdm.images {
+                    for img in eye_imgs {
+                        img.destroy(device);
+                    }
+                }
+            }
             for eye in &self.eyes {
                 for slot in &eye.slots {
-                    device.destroy_framebuffer(slot.framebuffer, None);
+                    if slot.framebuffer != vk::Framebuffer::null() {
+                        device.destroy_framebuffer(slot.framebuffer, None);
+                    }
                     device.destroy_image_view(slot.color_view, None);
                     if slot.fdm_view != vk::ImageView::null() {
                         device.destroy_image_view(slot.fdm_view, None);
@@ -1961,6 +2272,7 @@ impl StagedStreamBackend {
         passthrough: Option<&PassthroughMode>,
         flashlight: [Option<FlashlightHole>; 2],
         foveation_center_shifts: Option<[Vec2; 2]>,
+        _fdm_centers_ndc: Option<[Vec2; 2]>,
     ) {
         let complete_input = frames[0].as_ref().is_some_and(|f| !f.is_null())
             && (!per_eye || frames[1].as_ref().is_some_and(|f| !f.is_null()));
@@ -2795,5 +3107,59 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn radial_fdm_tracks_gaze_and_hits_hardware_power_of_two_rates() {
+        let base_config = BalvrFoveatedEncodingParams {
+            encoded_view_resolution: [1536, 1344],
+            center_size: [0.4, 0.4],
+            center_shifts: [[0.0, 0.0], [0.0, 0.0]],
+            edge_ratio: [3.0, 5.0],
+            view_ratio: [1.0, 1.0],
+        };
+        let shifted = [Vec2::new(0.45, -0.35), Vec2::new(-0.45, 0.35)];
+        let uniforms = foveated_encoding_data(&base_config, shifted);
+        let pre = precompute_ffe_eyes(&uniforms);
+        let size = UVec2::new(80, 80);
+
+        for view_idx in 0..2 {
+            let center = ffe_eye_center_uv(&pre[view_idx], view_idx);
+            let mut buf = vec![0u8; (size.x * size.y * 2) as usize];
+            fill_radial_fdm(&mut buf, size, center, 3);
+
+            // Exact gaze center must be 1x1 (255).
+            let cx = ((center.x * size.x as f32) as usize).min(79);
+            let cy = ((center.y * size.y as f32) as usize).min(79);
+            assert_eq!(buf[(cy * 80 + cx) * 2], FDM_DENSITY_1X1);
+
+            // Must produce all three strict hardware density tiers (1x1, 2x2 <= 0.5, 4x4 <= 0.25)
+            // and keep effective fragment rate around ~25% at level 3.
+            let mut c1 = 0usize;
+            let mut c2 = 0usize;
+            let mut c4 = 0usize;
+            for px in buf.chunks_exact(2) {
+                assert_eq!(px[0], px[1]);
+                match px[0] {
+                    FDM_DENSITY_1X1 => c1 += 1,
+                    FDM_DENSITY_2X2 => c2 += 1,
+                    FDM_DENSITY_4X4 => c4 += 1,
+                    other => panic!("unexpected FDM density {other}"),
+                }
+            }
+            assert!(c1 > 500 && c2 > 500 && c4 > 2000, "c1={c1} c2={c2} c4={c4}");
+            let eff_rate = (c1 as f32 + c2 as f32 * 0.25 + c4 as f32 * 0.0625) / 6400.0;
+            assert!(
+                (0.18..=0.35).contains(&eff_rate),
+                "unexpected effective fragment rate {eff_rate:.3}"
+            );
+        }
+
+        // Shifting gaze moves the 1x1 center across the map.
+        let c_a = ffe_eye_center_uv(&pre[0], 0);
+        let uniforms_b = foveated_encoding_data(&base_config, [Vec2::new(-0.45, 0.35); 2]);
+        let c_b = ffe_eye_center_uv(&precompute_ffe_eyes(&uniforms_b)[0], 0);
+        assert!((c_a.x - c_b.x).abs() > 0.2);
+        assert!((c_a.y - c_b.y).abs() > 0.2);
     }
 }

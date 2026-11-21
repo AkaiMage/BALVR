@@ -554,6 +554,51 @@ impl GraphicsContext {
         let supports_ycbcr_conversion = avail_ycbcr_feat.sampler_ycbcr_conversion == vk::TRUE;
         let supports_fragment_density_map =
             supports_fdm && avail_fdm_feat.fragment_density_map == vk::TRUE;
+        let supports_fdm_non_subsampled = supports_fragment_density_map
+            && avail_fdm_feat.fragment_density_map_non_subsampled_images == vk::TRUE;
+        let (supports_app_fdm, fdm_texel_size) = if supports_fdm_non_subsampled {
+            let fmt_props = unsafe {
+                vk_instance
+                    .get_physical_device_format_properties(physical_device, vk::Format::R8G8_UNORM)
+            };
+            let optimal_ok = fmt_props.optimal_tiling_features.contains(
+                vk::FormatFeatureFlags::FRAGMENT_DENSITY_MAP_EXT
+                    | vk::FormatFeatureFlags::TRANSFER_DST,
+            ) && unsafe {
+                vk_instance.get_physical_device_image_format_properties(
+                    physical_device,
+                    vk::Format::R8G8_UNORM,
+                    vk::ImageType::TYPE_2D,
+                    vk::ImageTiling::OPTIMAL,
+                    vk::ImageUsageFlags::FRAGMENT_DENSITY_MAP_EXT
+                        | vk::ImageUsageFlags::TRANSFER_DST,
+                    vk::ImageCreateFlags::empty(),
+                )
+            }
+            .is_ok();
+            let mut fdm_props = vk::PhysicalDeviceFragmentDensityMapPropertiesEXT::default();
+            let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut fdm_props);
+            unsafe {
+                vk_instance.get_physical_device_properties2(physical_device, &mut props2);
+            }
+            let min_w = fdm_props.min_fragment_density_texel_size.width.max(1);
+            let max_w = fdm_props.max_fragment_density_texel_size.width.max(min_w);
+            let min_h = fdm_props.min_fragment_density_texel_size.height.max(1);
+            let max_h = fdm_props.max_fragment_density_texel_size.height.max(min_h);
+            let texel = vk::Extent2D {
+                width: 32u32.clamp(min_w, max_w),
+                height: 32u32.clamp(min_h, max_h),
+            };
+            (optimal_ok, texel)
+        } else {
+            (
+                false,
+                vk::Extent2D {
+                    width: 32,
+                    height: 32,
+                },
+            )
+        };
         let max_anisotropy = if supports_anisotropy {
             phys_props.limits.max_sampler_anisotropy.clamp(1.0, 16.0)
         } else {
@@ -584,7 +629,8 @@ impl GraphicsContext {
         let mut enable_ycbcr = vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default()
             .sampler_ycbcr_conversion(supports_ycbcr_conversion);
         let mut enable_fdm = vk::PhysicalDeviceFragmentDensityMapFeaturesEXT::default()
-            .fragment_density_map(supports_fragment_density_map);
+            .fragment_density_map(supports_fragment_density_map)
+            .fragment_density_map_non_subsampled_images(supports_fdm_non_subsampled);
 
         let mut device_create_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_create_infos)
@@ -624,6 +670,8 @@ impl GraphicsContext {
             supports_ahb,
             supports_ycbcr_conversion,
             supports_fragment_density_map,
+            supports_app_fdm,
+            fdm_texel_size,
             supports_sync_fd_semaphore,
             #[cfg(unix)]
             sem_fd_fn,
@@ -746,7 +794,7 @@ impl GraphicsContext {
             .to_string_lossy()
             .into_owned();
         balvr_common::info!(
-            "Vulkan initialized: {} (API {}.{}.{}, AHB={}, YCbCr={}, FDM={}, SyncFD={}, maxAniso={:.1})",
+            "Vulkan initialized: {} (API {}.{}.{}, AHB={}, YCbCr={}, FDM={}, appFDM={} ({}x{}), SyncFD={}, maxAniso={:.1})",
             dev_name,
             vk::api_version_major(api_version),
             vk::api_version_minor(api_version),
@@ -754,6 +802,9 @@ impl GraphicsContext {
             supports_ahb,
             supports_ycbcr_conversion,
             supports_fragment_density_map,
+            supports_app_fdm,
+            fdm_texel_size.width,
+            fdm_texel_size.height,
             supports_sync_fd_semaphore,
             max_anisotropy,
         );
@@ -794,6 +845,10 @@ impl GraphicsContext {
 
     pub fn supports_fragment_density_map(&self) -> bool {
         self.core.supports_fragment_density_map
+    }
+
+    pub fn supports_app_fdm(&self) -> bool {
+        self.core.supports_app_fdm
     }
 
     pub fn load_pipeline_cache(&self, path: std::path::PathBuf) {

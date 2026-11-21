@@ -1,10 +1,14 @@
 use ash::vk::{self, Handle as _};
-use balvr_common::glam::UVec2;
+use balvr_common::glam::{UVec2, Vec2};
 use balvr_graphics::{GraphicsContext, PanelSwapchainImage, VulkanInitHooks};
 use balvr_session::ClientsidePostProcessingConfig;
 use openxr as xr;
 use openxr::sys::Handle as _;
-use std::{ffi::CString, ptr};
+use std::{
+    ffi::CString,
+    ptr,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 /// Creates the shared Vulkan + `wgpu` graphics context bound to `xr_instance` and `xr_system`,
 /// using `XR_KHR_vulkan_enable2` when available and falling back to legacy `XR_KHR_vulkan_enable`.
@@ -142,12 +146,23 @@ pub fn create_eye_tracked_foveation_profile(
 ) -> Option<xr::FoveationProfileFB> {
     let instance = session.instance();
     let exts = instance.exts();
-    let fp = exts.fb_foveation.as_ref()?;
+    let Some(fp) = exts.fb_foveation.as_ref() else {
+        balvr_common::warn!("Eye-tracked foveation unavailable: XR_FB_foveation not enabled");
+        return None;
+    };
     if exts.fb_foveation_configuration.is_none()
         || exts.fb_swapchain_update_state.is_none()
         || exts.meta_foveation_eye_tracked.is_none()
         || exts.fb_foveation_vulkan.is_none()
     {
+        balvr_common::warn!(
+            "Eye-tracked foveation unavailable: missing OpenXR extension \
+             (config={}, update_state={}, meta_eye_tracked={}, fb_vulkan={})",
+            exts.fb_foveation_configuration.is_some(),
+            exts.fb_swapchain_update_state.is_some(),
+            exts.meta_foveation_eye_tracked.is_some(),
+            exts.fb_foveation_vulkan.is_some(),
+        );
         return None;
     }
 
@@ -162,6 +177,11 @@ pub fn create_eye_tracked_foveation_profile(
         (instance.fp().get_system_properties)(instance.as_raw(), system, system_props.as_mut_ptr())
     };
     if xr_ok(code).is_err() || eye_tracked_props.supports_foveation_eye_tracked == xr::sys::FALSE {
+        balvr_common::warn!(
+            "Eye-tracked foveation unavailable: xrGetSystemProperties returned {code:?}, \
+             supports_foveation_eye_tracked={}",
+            eye_tracked_props.supports_foveation_eye_tracked != xr::sys::FALSE,
+        );
         return None;
     }
 
@@ -174,6 +194,7 @@ pub fn create_eye_tracked_foveation_profile(
         xr::FoveationDynamicFB::DISABLED,
         xr::FoveationDynamicFB::LEVEL_ENABLED,
     ];
+    let mut last_err = None;
     for dynamic in if dynamic { [modes[1], modes[0]] } else { modes } {
         let mut level_profile = xr::sys::FoveationLevelProfileCreateInfoFB {
             ty: xr::sys::FoveationLevelProfileCreateInfoFB::TYPE,
@@ -191,10 +212,70 @@ pub fn create_eye_tracked_foveation_profile(
             (fp.create_foveation_profile)(session.as_raw(), &mut create_info, &mut handle)
         };
         if xr_ok(code).is_ok() {
+            balvr_common::info!(
+                "Created eye-tracked Vulkan foveation profile (level={level:?}, dynamic={dynamic:?})"
+            );
             return Some(unsafe { xr::FoveationProfileFB::from_raw(instance.clone(), handle) });
         }
+        last_err = Some((dynamic, code));
     }
+    balvr_common::warn!(
+        "Eye-tracked foveation unavailable: xrCreateFoveationProfileFB failed (last={last_err:?})"
+    );
     None
+}
+
+/// Queries the runtime's per-eye gaze centers (`[-1, 1]` OpenXR NDC) for eye-tracked app-driven
+/// Vulkan fragment density maps when FFE center shifts are not driving the map.
+pub fn get_eye_tracked_foveation_centers(session: &xr::Session<xr::Vulkan>) -> Option<[Vec2; 2]> {
+    static LOGGED_FIRST_QUERY: AtomicBool = AtomicBool::new(false);
+    static LOGGED_FIRST_NONZERO: AtomicBool = AtomicBool::new(false);
+
+    let ext = session
+        .instance()
+        .exts()
+        .meta_foveation_eye_tracked
+        .as_ref()?;
+    let mut state = xr::sys::FoveationEyeTrackedStateMETA {
+        ty: xr::sys::FoveationEyeTrackedStateMETA::TYPE,
+        next: ptr::null_mut(),
+        foveation_center: [xr::Vector2f { x: 0.0, y: 0.0 }; 2],
+        flags: xr::sys::FoveationEyeTrackedStateFlagsMETA::EMPTY,
+    };
+    let code = unsafe { (ext.get_foveation_eye_tracked_state)(session.as_raw(), &mut state) };
+    let valid = xr_ok(code).is_ok()
+        && state
+            .flags
+            .contains(xr::sys::FoveationEyeTrackedStateFlagsMETA::VALID);
+    let centers = [
+        Vec2::new(state.foveation_center[0].x, state.foveation_center[0].y),
+        Vec2::new(state.foveation_center[1].x, state.foveation_center[1].y),
+    ];
+
+    if !LOGGED_FIRST_QUERY.swap(true, Ordering::Relaxed) {
+        balvr_common::info!(
+            "First xrGetFoveationEyeTrackedStateMETA: code={code:?}, valid={valid}, \
+             L=({:.3}, {:.3}), R=({:.3}, {:.3})",
+            centers[0].x,
+            centers[0].y,
+            centers[1].x,
+            centers[1].y,
+        );
+    }
+    if valid
+        && (centers[0].length_squared() > 1e-4 || centers[1].length_squared() > 1e-4)
+        && !LOGGED_FIRST_NONZERO.swap(true, Ordering::Relaxed)
+    {
+        balvr_common::info!(
+            "First non-zero eye-tracked FDM center: L=({:.3}, {:.3}), R=({:.3}, {:.3})",
+            centers[0].x,
+            centers[0].y,
+            centers[1].x,
+            centers[1].y,
+        );
+    }
+
+    valid.then_some(centers)
 }
 
 pub fn create_swapchain(
