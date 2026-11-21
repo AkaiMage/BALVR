@@ -1112,6 +1112,17 @@ pub fn entry_point() {
                 let vsync_time =
                     Duration::from_nanos(frame_state.predicted_display_time.as_nanos() as _);
 
+                // Run VR frame polling + late-latch sleep between `xrWaitFrame` and `xrBeginFrame`
+                // so the runtime's `[xrBeginFrame, xrEndFrame]` CPU frame timer reflects actual
+                // swapchain/Vulkan submission time (~0.5 ms) rather than late-latch sleep (~3.5 ms).
+                let prepared_vr = if frame_state.should_render
+                    && let Some(ActiveStream::Vr(stream)) = &mut stream_context
+                {
+                    Some(stream.prepare_frame(frame_interval, vsync_time))
+                } else {
+                    None
+                };
+
                 if let Err(error) = xr_frame_stream.begin() {
                     error!("Begin frame failed: {error}");
                     if let Some(lost_instance) = openxr_loss(error) {
@@ -1157,13 +1168,17 @@ pub fn entry_point() {
 
                 // Even a frame that renders nothing carries the passthrough layer, so no frame
                 // reaches Pico without it.
-                let passthrough_only: Vec<&xr::CompositionLayerBase<xr::Vulkan>> =
-                    passthrough_layer.iter().map(|layer| &**layer).collect();
+                let passthrough_only_arr = passthrough_layer.as_deref();
+                let passthrough_only: &[&xr::CompositionLayerBase<xr::Vulkan>] =
+                    match &passthrough_only_arr {
+                        Some(layer) => std::slice::from_ref(layer),
+                        None => &[],
+                    };
                 if !frame_state.should_render {
                     if let Err(error) = xr_frame_stream.end(
                         frame_state.predicted_display_time,
                         xr::EnvironmentBlendMode::OPAQUE,
-                        &passthrough_only,
+                        passthrough_only,
                     ) {
                         error!("End frame failed while the runtime is not rendering: {error}");
                     }
@@ -1174,7 +1189,7 @@ pub fn entry_point() {
                 // todo: allow rendering lobby and stream layers at the same time and add cross fade
                 let rendered = match &mut stream_context {
                     Some(ActiveStream::Vr(stream)) => stream
-                        .render(frame_interval, vsync_time)
+                        .render_prepared(prepared_vr.unwrap(), vsync_time)
                         .map(|(layer, display_time)| {
                             (FrameLayers::Projection(layer), display_time)
                         }),
@@ -1231,7 +1246,7 @@ pub fn entry_point() {
                         if let Err(error) = xr_frame_stream.end(
                             frame_state.predicted_display_time,
                             xr::EnvironmentBlendMode::OPAQUE,
-                            &passthrough_only,
+                            passthrough_only,
                         ) {
                             error!("End frame failed after a render error: {error}");
                         }
@@ -1273,6 +1288,7 @@ fn spawn_openxr_thread() -> thread::JoinHandle<()> {
         // Quest shell. Keep the thread alive from android_main's point of view
         // so headset sleep can retry instead of closing the app.
         match vm.attach_current_thread(|_env| {
+            balvr_client_core::raise_render_thread_priority();
             if std::panic::catch_unwind(entry_point).is_err() {
                 error!("OpenXR render thread panicked");
             }

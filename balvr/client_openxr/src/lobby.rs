@@ -108,6 +108,7 @@ impl Lobby {
             &self.interaction_ctx.read().hands_interaction[0],
             &mut Pose::default(),
             &mut Pose::default(),
+            false,
         );
         let right_hand_data = interaction::get_hand_data(
             &self.xr_session,
@@ -117,6 +118,7 @@ impl Lobby {
             &self.interaction_ctx.read().hands_interaction[1],
             &mut Pose::default(),
             &mut Pose::default(),
+            false,
         );
 
         let mut additional_motions = vec![];

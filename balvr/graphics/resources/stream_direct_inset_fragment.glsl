@@ -5,7 +5,7 @@ layout(constant_id = 1) const uint SPEC_SRGB_TO_LINEAR = 0u;
 layout(constant_id = 2) const uint SPEC_ENCODING_GAMMA = 0u;
 layout(constant_id = 3) const uint SPEC_POLY_TRANSFER = 0u;
 
-layout(set = 0, binding = 0) uniform sampler2D inset_tex;
+layout(set = 0, binding = 0) uniform mediump sampler2D inset_tex;
 
 layout(set = 1, binding = 0, std140) uniform StreamUniforms {
     mat4 reprojection_transform;
@@ -15,11 +15,11 @@ layout(set = 1, binding = 0, std140) uniform StreamUniforms {
     vec4 ffe_left_out;
     vec4 ffe_right_arg;
     vec4 ffe_right_out;
-    vec4 transfer_poly_0;
-    vec4 transfer_poly_1;
+    mediump vec4 transfer_poly_0;
+    mediump vec4 transfer_poly_1;
     vec4 ck_channel0;
-    vec4 ck_channel1;
-    vec4 ck_channel2;
+    mediump vec4 ck_channel1;
+    mediump vec4 ck_channel2;
     vec4 main_and_inset_scale;
     vec4 inset_rect;
     vec4 inset_params;
@@ -114,6 +114,6 @@ void main() {
     highp vec2 clamped = clamp(inset_local, vec2(half_texel), vec2(1.0 - half_texel));
     highp vec2 inset_uv = vec2((float(view_idx) + clamped.x) * 0.5, clamped.y)
         * u.main_and_inset_scale.zw;
-    mediump vec3 color = apply_color_transfer(texture(inset_tex, inset_uv).rgb);
+    mediump vec3 color = apply_color_transfer(textureLod(inset_tex, inset_uv, 0.0).rgb);
     out_color = vec4(color, weight);
 }

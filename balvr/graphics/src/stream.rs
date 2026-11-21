@@ -1,10 +1,10 @@
 use super::{
     DecodedFrame, GraphicsContext, MAX_PUSH_CONSTANTS_SIZE, PanelSwapchainImage,
     ahb::AhbLayoutKey,
-    staging::{FovealInset, StagingRenderer, picture_scale},
+    staging::{FovealInset, StagingRenderer, picture_scale_from_size},
     vk_util::{
-        DynamicUboRing, FRAME_RING, cmd_image_barrier, consume_sync_fd_as_semaphore,
-        create_image_view_2d, create_shader_module, main_entry_name,
+        DynamicUboRing, FRAME_RING, consume_sync_fd_into_semaphore, create_image_view_2d,
+        create_shader_module, main_entry_name,
     },
 };
 use ash::vk::{self, Handle as _};
@@ -327,6 +327,7 @@ struct DirectStreamBackend {
     transfer_poly: Option<([f32; 4], [f32; 4])>,
     retained_frame: RefCell<Option<RetainedDirectFrame>>,
     slot_resources: RefCell<[DirectSlotResources; FRAME_RING]>,
+    semaphore_pool: RefCell<Vec<vk::Semaphore>>,
     gpu_timer: Option<RefCell<DirectGpuTimer>>,
     logged_padded_main: Cell<Option<UVec2>>,
     logged_padded_inset: Cell<Option<UVec2>>,
@@ -350,7 +351,7 @@ fn create_direct_render_pass(
     let fdm_att = vk::AttachmentDescription::default()
         .format(vk::Format::R8G8_UNORM)
         .samples(vk::SampleCountFlags::TYPE_1)
-        .load_op(vk::AttachmentLoadOp::DONT_CARE)
+        .load_op(vk::AttachmentLoadOp::LOAD)
         .store_op(vk::AttachmentStoreOp::DONT_CARE)
         .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
         .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
@@ -589,6 +590,7 @@ impl DirectStreamBackend {
             transfer_poly,
             retained_frame: RefCell::new(None),
             slot_resources: RefCell::new(std::array::from_fn(|_| DirectSlotResources::default())),
+            semaphore_pool: RefCell::new(Vec::with_capacity(FRAME_RING * 3)),
             gpu_timer,
             logged_padded_main: Cell::new(None),
             logged_padded_inset: Cell::new(None),
@@ -890,10 +892,11 @@ impl DirectStreamBackend {
         if let Some(ref retained) = active {
             active_per_eye = retained.per_eye;
 
+            let mut sem_pool = self.semaphore_pool.borrow_mut();
             let mut attach_frame_sync = |frame: &DecodedFrame| {
                 pinned_frames.push(frame.clone());
                 if let Some(fd) = frame.take_acquire_fence_fd()
-                    && let Some(sem) = consume_sync_fd_as_semaphore(core, fd)
+                    && let Some(sem) = consume_sync_fd_into_semaphore(core, fd, &mut sem_pool)
                 {
                     wait_semaphores.push(sem);
                     wait_stages.push(vk::PipelineStageFlags::FRAGMENT_SHADER);
@@ -911,16 +914,14 @@ impl DirectStreamBackend {
                     }
                     attach_frame_sync(frame);
                     let buffer = frame.as_ptr();
-                    let scale = unsafe {
-                        picture_scale(
-                            buffer,
-                            self.encoded_view_resolution,
-                            &self.logged_padded_main,
-                        )
-                    };
                     if let Some(imported) =
                         unsafe { cache.import(buffer, self.fix_limited_range, false) }
                     {
+                        let scale = picture_scale_from_size(
+                            imported.size,
+                            self.encoded_view_resolution,
+                            &self.logged_padded_main,
+                        );
                         let image = imported.image;
                         let desc_set = imported.descriptor_set;
                         let layout_key = imported.layout_key;
@@ -941,10 +942,11 @@ impl DirectStreamBackend {
                 attach_frame_sync(frame);
                 let buffer = frame.as_ptr();
                 let picture = self.encoded_view_resolution * UVec2::new(2, 1);
-                let scale = unsafe { picture_scale(buffer, picture, &self.logged_padded_main) };
                 if let Some(imported) =
                     unsafe { cache.import(buffer, self.fix_limited_range, false) }
                 {
+                    let scale =
+                        picture_scale_from_size(imported.size, picture, &self.logged_padded_main);
                     let image = imported.image;
                     let desc_set = imported.descriptor_set;
                     let layout_key = imported.layout_key;
@@ -974,17 +976,15 @@ impl DirectStreamBackend {
             {
                 attach_frame_sync(&inset.frame);
                 let inset_picture = UVec2::new(inset.size * 2, inset.size);
-                let inset_scale = unsafe {
-                    picture_scale(
-                        inset.frame.as_ptr(),
-                        inset_picture,
-                        &self.logged_padded_inset,
-                    )
-                };
                 // Direct eye pass samples the inset with LINEAR filtering (half-texel clamped in
                 // shader so the side-by-side seam never bleeds).
                 if let Some(imported) = unsafe { cache.import(inset.frame.as_ptr(), false, false) }
                 {
+                    let inset_scale = picture_scale_from_size(
+                        imported.size,
+                        inset_picture,
+                        &self.logged_padded_inset,
+                    );
                     let image = imported.image;
                     let desc_set = imported.descriptor_set;
                     let layout_key = imported.layout_key;
@@ -1107,11 +1107,9 @@ impl DirectStreamBackend {
                             has_timing: self.gpu_timer.is_some(),
                         },
                     );
-                    unsafe {
-                        for sem in old.wait_semaphores {
-                            device.destroy_semaphore(sem, None);
-                        }
-                    }
+                    // Fence for `ring_slot` has signaled, so temporary SYNC_FD payloads are
+                    // automatically discarded and the VkSemaphores are clean to recycle.
+                    self.semaphore_pool.borrow_mut().extend(old.wait_semaphores);
                     drop(old.frames);
                     old.has_timing
                 };
@@ -1165,66 +1163,60 @@ impl DirectStreamBackend {
                     }
                 }
 
-                // Transition / make visible external AHB images before any render pass begins.
-                // `src_stage = FRAGMENT_SHADER` chains after the `FRAGMENT_SHADER` external
-                // `SYNC_FD` semaphore waits so texture cache invalidation happens after writes
-                // complete on the producer queue.
+                // Transition / make visible external AHB images in one batched barrier before any
+                // render pass begins. `src_stage = FRAGMENT_SHADER` chains after the
+                // `FRAGMENT_SHADER` external `SYNC_FD` semaphore waits so texture cache
+                // invalidation happens after writes complete on the producer queue.
+                let mut image_barriers = [vk::ImageMemoryBarrier::default(); 3];
+                let mut barrier_count = 0usize;
+                let mut push_ahb_barrier = |img: vk::Image, is_ext: bool, first_use: bool| {
+                    let dst_layout = if is_ext {
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                    } else {
+                        vk::ImageLayout::GENERAL
+                    };
+                    image_barriers[barrier_count] = vk::ImageMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::empty())
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                        .old_layout(if first_use {
+                            vk::ImageLayout::UNDEFINED
+                        } else {
+                            dst_layout
+                        })
+                        .new_layout(dst_layout)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(img)
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            base_mip_level: 0,
+                            level_count: 1,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        });
+                    barrier_count += 1;
+                };
                 for (eye, imp) in eye_imports.iter().enumerate() {
                     if let Some((img, _, _, _, _, is_ext, first_use, _)) = *imp {
                         if !active_per_eye && eye == 1 {
                             continue;
                         }
-                        let dst_layout = if is_ext {
-                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-                        } else {
-                            vk::ImageLayout::GENERAL
-                        };
-                        unsafe {
-                            cmd_image_barrier(
-                                device,
-                                cmd,
-                                img,
-                                vk::ImageAspectFlags::COLOR,
-                                0,
-                                1,
-                                if first_use {
-                                    vk::ImageLayout::UNDEFINED
-                                } else {
-                                    dst_layout
-                                },
-                                dst_layout,
-                                vk::AccessFlags::empty(),
-                                vk::AccessFlags::SHADER_READ,
-                                vk::PipelineStageFlags::FRAGMENT_SHADER,
-                                vk::PipelineStageFlags::FRAGMENT_SHADER,
-                            );
-                        }
+                        push_ahb_barrier(img, is_ext, first_use);
                     }
                 }
                 if let Some((_, inset_img, _, _, _, inset_is_ext, first_use, _)) = inset_import {
-                    let dst_layout = if inset_is_ext {
-                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-                    } else {
-                        vk::ImageLayout::GENERAL
-                    };
+                    push_ahb_barrier(inset_img, inset_is_ext, first_use);
+                }
+                if barrier_count > 0 {
                     unsafe {
-                        cmd_image_barrier(
-                            device,
+                        device.cmd_pipeline_barrier(
                             cmd,
-                            inset_img,
-                            vk::ImageAspectFlags::COLOR,
-                            0,
-                            1,
-                            if first_use {
-                                vk::ImageLayout::UNDEFINED
-                            } else {
-                                dst_layout
-                            },
-                            dst_layout,
-                            vk::AccessFlags::empty(),
-                            vk::AccessFlags::SHADER_READ,
                             vk::PipelineStageFlags::FRAGMENT_SHADER,
                             vk::PipelineStageFlags::FRAGMENT_SHADER,
+                            vk::DependencyFlags::empty(),
+                            &[],
+                            &[],
+                            &image_barriers[..barrier_count],
                         );
                     }
                 }
@@ -1422,6 +1414,8 @@ impl DirectStreamBackend {
 }
 
 /// Evaluates the 1D FFE unsqueeze curve (output UV -> encoded UV, before `view_idx == 1` flip).
+#[cfg(test)]
+#[expect(clippy::too_many_arguments)]
 fn ffe_unsqueeze_axis(
     u: f32,
     view_ratio: f32,
@@ -1450,8 +1444,9 @@ fn ffe_unsqueeze_axis(
     squeezed * view_ratio
 }
 
-/// Inverts the monotonic 1D FFE unsqueeze curve via binary search so Draw #2's quad tightly bounds
-/// the foveal inset in output eye UV space.
+/// Exact O(1) inverse of the 1D FFE unsqueeze curve (encoded UV -> output eye UV, before
+/// `view_idx == 1` flip) so Draw #2's quad tightly bounds the foveal inset without CPU `sqrt()`s.
+#[expect(clippy::too_many_arguments)]
 fn invert_ffe_axis(
     target_enc: f32,
     view_ratio: f32,
@@ -1466,21 +1461,17 @@ fn invert_ffe_axis(
     b_right: f32,
     c_right: f32,
 ) -> f32 {
-    let mut lo = 0.0f32;
-    let mut hi = 1.0f32;
-    for _ in 0..14 {
-        let mid = 0.5 * (lo + hi);
-        let enc = ffe_unsqueeze_axis(
-            mid, view_ratio, edge_ratio, c1, c2, lo_bound, hi_bound, a_left, b_left, a_right,
-            b_right, c_right,
-        );
-        if enc < target_enc {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    0.5 * (lo + hi)
+    let s = safe_div(target_enc, view_ratio).clamp(0.0, 1.0);
+    let s_lo = safe_div((lo_bound - c1) * edge_ratio, c2);
+    let s_hi = safe_div((hi_bound - c1) * edge_ratio, c2);
+    let u = if s < s_lo {
+        a_left * s * s + b_left * s
+    } else if s > s_hi {
+        a_right * s * s + b_right * s + safe_div(c_right, a_right)
+    } else {
+        c1 + safe_div(s * c2, edge_ratio)
+    };
+    u.clamp(0.0, 1.0)
 }
 
 fn inset_output_uv_rect(
@@ -1598,6 +1589,9 @@ impl Drop for DirectStreamBackend {
                 }
                 slot.frames.clear();
             }
+            for sem in self.semaphore_pool.get_mut().drain(..) {
+                device.destroy_semaphore(sem, None);
+            }
             if let Some(ref timer) = self.gpu_timer {
                 device.destroy_query_pool(timer.borrow().pool, None);
             }
@@ -1630,6 +1624,7 @@ impl Drop for DirectStreamBackend {
             device.destroy_shader_module(self.frag_module, None);
             device.destroy_shader_module(self.inset_frag_module, None);
         }
+        self.context.clear_ahb_cache();
     }
 }
 
@@ -2729,6 +2724,24 @@ mod tests {
                     (ref_x - fast_x).abs() < 1e-5,
                     "eye={view_idx} u={u}: ref_x={ref_x} fast_x={fast_x}"
                 );
+                let inv_x = invert_ffe_axis(
+                    ref_x,
+                    view_ratio.x,
+                    edge_ratio.x,
+                    c1.x,
+                    c2.x,
+                    lo.x,
+                    hi.x,
+                    a_l.x,
+                    b_l.x,
+                    a_r.x,
+                    b_r.x,
+                    c_r.x,
+                );
+                assert!(
+                    (inv_x - u).abs() < 1e-5,
+                    "eye={view_idx} u={u} enc={ref_x}: inv_x={inv_x}"
+                );
 
                 let ref_y = ffe_unsqueeze_axis(
                     u,
@@ -2760,6 +2773,24 @@ mod tests {
                 assert!(
                     (ref_y - fast_y).abs() < 1e-5,
                     "eye={view_idx} u={u}: ref_y={ref_y} fast_y={fast_y}"
+                );
+                let inv_y = invert_ffe_axis(
+                    ref_y,
+                    view_ratio.y,
+                    edge_ratio.y,
+                    c1.y,
+                    c2.y,
+                    lo.y,
+                    hi.y,
+                    a_l.y,
+                    b_l.y,
+                    a_r.y,
+                    b_r.y,
+                    c_r.y,
+                );
+                assert!(
+                    (inv_y - u).abs() < 1e-5,
+                    "eye={view_idx} u={u} enc={ref_y}: inv_y={inv_y}"
                 );
             }
         }

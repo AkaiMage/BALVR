@@ -777,6 +777,7 @@ pub fn get_head_data(
     view_reference_space: &xr::Space,
     time: Duration,
     last_view_params: &[ViewParams; 2],
+    check_ipd: bool,
 ) -> Option<(DeviceMotion, Option<[ViewParams; 2]>)> {
     let xr_time = crate::to_xr_time(time);
 
@@ -787,20 +788,6 @@ pub fn get_head_data(
     if !head_location
         .location_flags
         .contains(xr::SpaceLocationFlags::ORIENTATION_VALID)
-    {
-        return None;
-    }
-
-    let (view_flags, views) = xr_session
-        .locate_views(
-            xr::ViewConfigurationType::PRIMARY_STEREO,
-            xr_time,
-            stage_reference_space,
-        )
-        .ok()?;
-
-    if !view_flags.contains(xr::ViewStateFlags::POSITION_VALID)
-        || !view_flags.contains(xr::ViewStateFlags::ORIENTATION_VALID)
     {
         return None;
     }
@@ -833,23 +820,42 @@ pub fn get_head_data(
         motion.angular_velocity = ang;
     }
 
-    let last_ipd_m = last_view_params[0]
-        .pose
-        .position
-        .distance(last_view_params[1].pose.position);
-    let current_ipd_m = crate::from_xr_vec3(views[1].pose.position)
-        .distance(crate::from_xr_vec3(views[0].pose.position));
-    let view_params = if f32::abs(current_ipd_m - last_ipd_m) > IPD_CHANGE_EPS {
-        Some([
-            ViewParams {
-                pose: motion.pose.inverse() * crate::from_xr_pose(views[0].pose),
-                fov: crate::from_xr_fov(views[0].fov),
-            },
-            ViewParams {
-                pose: motion.pose.inverse() * crate::from_xr_pose(views[1].pose),
-                fov: crate::from_xr_fov(views[1].fov),
-            },
-        ])
+    // Only poll `xrLocateViews` for IPD changes at a throttled cadence (~10 Hz) instead of 270 Hz.
+    let view_params = if check_ipd {
+        let (view_flags, views) = xr_session
+            .locate_views(
+                xr::ViewConfigurationType::PRIMARY_STEREO,
+                xr_time,
+                stage_reference_space,
+            )
+            .ok()?;
+
+        if !view_flags.contains(xr::ViewStateFlags::POSITION_VALID)
+            || !view_flags.contains(xr::ViewStateFlags::ORIENTATION_VALID)
+        {
+            return None;
+        }
+
+        let last_ipd_m = last_view_params[0]
+            .pose
+            .position
+            .distance(last_view_params[1].pose.position);
+        let current_ipd_m = crate::from_xr_vec3(views[1].pose.position)
+            .distance(crate::from_xr_vec3(views[0].pose.position));
+        if f32::abs(current_ipd_m - last_ipd_m) > IPD_CHANGE_EPS {
+            Some([
+                ViewParams {
+                    pose: motion.pose.inverse() * crate::from_xr_pose(views[0].pose),
+                    fov: crate::from_xr_fov(views[0].fov),
+                },
+                ViewParams {
+                    pose: motion.pose.inverse() * crate::from_xr_pose(views[1].pose),
+                    fov: crate::from_xr_fov(views[1].fov),
+                },
+            ])
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -866,9 +872,9 @@ pub fn get_hand_data(
     hand_source: &HandInteraction,
     last_controller_pose: &mut Pose,
     last_palm_pose: &mut Pose,
+    skip_skeleton_if_grip: bool,
 ) -> HandData {
     let xr_time = crate::to_xr_time(time);
-    let xr_now = crate::xr_runtime_now(xr_session.instance()).unwrap_or(xr_time);
     let xr_probe_time = crate::to_xr_time(time + VELOCITY_PROBE_DT);
 
     let (grip_motion, raw_grip_motion, raw_aim_motion) = if hand_source
@@ -966,9 +972,10 @@ pub fn get_hand_data(
         None
     };
 
-    let skeleton_joints = if let Some(tracker) = &hand_source.skeleton_tracker
+    let skeleton_joints = if (!skip_skeleton_if_grip || grip_motion.is_none())
+        && let Some(tracker) = &hand_source.skeleton_tracker
         && let Some(joint_locations) = reference_space
-            .locate_hand_joints(tracker, xr_now)
+            .locate_hand_joints(tracker, xr_time)
             .ok()
             .flatten()
     {
@@ -998,12 +1005,7 @@ pub fn get_hand_data(
             {
                 last_palm_pose.position = crate::from_xr_vec3(joint_locations[0].pose.position);
             }
-            let mut joints: [_; 26] = joint_locations
-                .iter()
-                .map(|j| crate::from_xr_pose(j.pose))
-                .collect::<Vec<_>>()
-                .try_into()
-                .unwrap();
+            let mut joints = std::array::from_fn(|i| crate::from_xr_pose(joint_locations[i].pose));
             joints[0] = *last_palm_pose;
             Some(joints)
         }
@@ -1024,7 +1026,7 @@ pub fn update_buttons(
     xr_session: &xr::Session<xr::Vulkan>,
     button_actions: &HashMap<u64, ButtonAction>,
 ) -> Vec<ButtonEntry> {
-    let mut button_entries = Vec::with_capacity(2);
+    let mut button_entries = Vec::new();
     for (id, action) in button_actions {
         match action {
             ButtonAction::Binary(action) => {

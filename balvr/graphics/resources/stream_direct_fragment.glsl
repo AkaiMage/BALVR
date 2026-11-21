@@ -11,7 +11,7 @@ layout(constant_id = 7) const uint SPEC_PASSTHROUGH_MODE = 0u; // 0: none/blend,
 layout(constant_id = 8) const uint SPEC_FLASHLIGHT = 0u;
 layout(constant_id = 9) const uint SPEC_POLY_TRANSFER = 0u;
 
-layout(set = 0, binding = 0) uniform sampler2D main_tex;
+layout(set = 0, binding = 0) uniform mediump sampler2D main_tex;
 
 layout(set = 1, binding = 0, std140) uniform StreamUniforms {
     mat4 reprojection_transform;
@@ -25,11 +25,11 @@ layout(set = 1, binding = 0, std140) uniform StreamUniforms {
     // Precomputed zero-SFU transfer polynomial for SDR sRGB + encoding_gamma:
     //   bright (c >= 0.04045): c0 + c*(c1 + c*(c2 + c*(c3 + c*c4)))
     //   dark   (c <  0.04045): c*(d1 + c*d2)
-    vec4 transfer_poly_0; // (c0, c1, c2, c3)
-    vec4 transfer_poly_1; // (c4, d1, d2, 0)
+    mediump vec4 transfer_poly_0; // (c0, c1, c2, c3)
+    mediump vec4 transfer_poly_1; // (c4, d1, d2, 0)
     vec4 ck_channel0;
-    vec4 ck_channel1;
-    vec4 ck_channel2;
+    mediump vec4 ck_channel1;
+    mediump vec4 ck_channel2;
     vec4 main_and_inset_scale;
     vec4 inset_rect;
     vec4 inset_params;
@@ -162,7 +162,7 @@ void main() {
         ? (corrected_uv * u.main_and_inset_scale.xy)
         : (vec2((float(view_idx) + corrected_uv.x) * 0.5, corrected_uv.y) * u.main_and_inset_scale.xy);
 
-    mediump vec3 color = texture(main_tex, main_uv).rgb;
+    mediump vec3 color = textureLod(main_tex, main_uv, 0.0).rgb;
     if (SPEC_YCBCR_IDENTITY != 0u) {
         mediump float midpoint = (SPEC_TEN_BIT_YUV != 0u)
             ? (512.0 / 1023.0)

@@ -13,10 +13,11 @@
 
 use crate::vk_util::VulkanCore;
 use ash::vk;
+use balvr_common::glam::UVec2;
 use std::{collections::HashMap, ffi::c_void, sync::Arc};
 
 #[cfg(target_os = "android")]
-const MAX_CACHE_ENTRIES: usize = 32;
+const MAX_CACHE_ENTRIES: usize = 128;
 
 /// Key identifying a distinct immutable-sampler descriptor-set layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -44,6 +45,7 @@ pub(crate) struct AhbSamplerProfile {
 pub(crate) struct ImportedAhb {
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub buffer_ptr: usize,
+    pub size: UVec2,
     pub image: vk::Image,
     pub memory: vk::DeviceMemory,
     pub view: vk::ImageView,
@@ -408,6 +410,7 @@ impl AhbImportCache {
                 key,
                 ImportedAhb {
                     buffer_ptr: buffer as usize,
+                    size,
                     image,
                     memory,
                     view,

@@ -219,6 +219,10 @@ bool begin_command(PyroGpu* gpu, char* error, size_t error_len) {
     return true;
 }
 
+bool is_fused_444(const PyroGpu* gpu) {
+    return gpu->fragment && gpu->chroma == PYROWAVE_CHROMA_SUBSAMPLING_444;
+}
+
 void collect_completed_stats(PyroGpu* gpu, double wait_ms) {
     if (!gpu->pending_has_stats) {
         return;
@@ -229,13 +233,15 @@ void collect_completed_stats(PyroGpu* gpu, double wait_ms) {
     gpu->acc_submit_ms += gpu->pending_submit_ms;
     gpu->acc_wait_ms += wait_ms;
     if (gpu->timestamps) {
+        const bool fused = is_fused_444(gpu);
+        const uint32_t query_count = fused ? 2u : 3u;
         uint64_t samples[3] = {};
         VkResult stamped = vkGetQueryPoolResults(
             gpu->device,
             gpu->timestamps,
             0,
-            3,
-            sizeof(samples),
+            query_count,
+            query_count * sizeof(uint64_t),
             samples,
             sizeof(uint64_t),
             VK_QUERY_RESULT_64_BIT
@@ -246,9 +252,12 @@ void collect_completed_stats(PyroGpu* gpu, double wait_ms) {
         if (stamped == VK_SUCCESS) {
             uint64_t start = samples[0] & mask;
             uint64_t wavelet_end = samples[1] & mask;
-            uint64_t color_end = samples[2] & mask;
             double wavelet_ms = double((wavelet_end - start) & mask) * double(gpu->timestamp_period) / 1.0e6;
-            double color_ms = double((color_end - wavelet_end) & mask) * double(gpu->timestamp_period) / 1.0e6;
+            double color_ms = 0.0;
+            if (!fused) {
+                uint64_t color_end = samples[2] & mask;
+                color_ms = double((color_end - wavelet_end) & mask) * double(gpu->timestamp_period) / 1.0e6;
+            }
             if (wavelet_ms >= 0.0 && wavelet_ms < 100.0 && color_ms >= 0.0 && color_ms < 100.0) {
                 gpu->acc_wavelet_ms += wavelet_ms;
                 gpu->acc_color_ms += color_ms;
@@ -1206,6 +1215,12 @@ bool assemble_decoder(
         set_error(error, error_len, "decoder_create failed");
         return false;
     }
+    // Fused 4:4:4 fragment writes directly to the RGBA AHardwareBuffer; skip allocating unused
+    // intermediate YUV planes, framebuffers, color-conversion pipeline, and frame-0 YUV flush.
+    if (is_fused_444(gpu)) {
+        gpu->yuv_ready = true;
+        return true;
+    }
     for (int index = 0; index < 3; ++index) {
         int plane_width = gpu->width;
         int plane_height = gpu->height;
@@ -1600,13 +1615,13 @@ int pyro_gpu_decode(
     if (!begin_command(gpu, error, error_len)) {
         return -1;
     }
+    const bool fused = is_fused_444(gpu);
     if (gpu->timestamps) {
-        vkCmdResetQueryPool(gpu->command, gpu->timestamps, 0, 3);
+        vkCmdResetQueryPool(gpu->command, gpu->timestamps, 0, fused ? 2 : 3);
         vkCmdWriteTimestamp(gpu->command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, gpu->timestamps, 0);
     }
 
     pyrowave_gpu_buffers planes = {};
-    const bool fused = gpu->fragment && gpu->chroma == PYROWAVE_CHROMA_SUBSAMPLING_444;
     if (fused) {
         // The final fragment pass writes this buffer. It must already be in the attachment
         // layout, which is the layout Granite's render pass uses for a non-GENERAL target.
@@ -1636,7 +1651,7 @@ int pyro_gpu_decode(
         set_error(error, error_len, "decode_gpu_buffer failed");
         return -1;
     }
-    if (gpu->timestamps) {
+    if (gpu->timestamps && !fused) {
         vkCmdWriteTimestamp(gpu->command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, gpu->timestamps, 1);
     }
     if (gpu->fragment && gpu->chroma == PYROWAVE_CHROMA_SUBSAMPLING_420) {
@@ -1652,7 +1667,12 @@ int pyro_gpu_decode(
         barrier_output_for_sample(gpu, buffer_index);
     }
     if (gpu->timestamps) {
-        vkCmdWriteTimestamp(gpu->command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, gpu->timestamps, 2);
+        vkCmdWriteTimestamp(
+            gpu->command,
+            VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+            gpu->timestamps,
+            fused ? 1 : 2
+        );
     }
     auto recorded = clock::now();
     auto millis = [](clock::duration span) {

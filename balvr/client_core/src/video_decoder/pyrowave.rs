@@ -110,8 +110,16 @@ struct Job {
     payload: Vec<u8>,
 }
 
+#[derive(Default)]
+struct JobQueue {
+    pending: VecDeque<Job>,
+    /// Recycled payload buffer returned by `decode_loop` so `push_frame` avoids a 150 KB–1.4 MB
+    /// heap allocation on `vr_video_receive_loop` every frame.
+    recycle: Option<Vec<u8>>,
+}
+
 pub struct DecoderSink {
-    queue: Arc<Mutex<VecDeque<Job>>>,
+    queue: Arc<Mutex<JobQueue>>,
     notify: Arc<Condvar>,
     running: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -122,19 +130,27 @@ impl DecoderSink {
         if payload.is_empty() || !self.running.load(Ordering::Relaxed) {
             return false;
         }
-        // Keep one allocation. A 1000 Mbps frame is about 1.4 MB, and this copy
-        // sits inside the measured decode interval.
+        // Keep one allocation across frames: take the recycled buffer (or overwrite an unconsumed
+        // pending job's buffer) in a single lock acquisition, copy outside the lock, then publish.
         let mut buffer = {
             let mut queue = self.queue.lock();
-            let buffer = queue.pop_front().map(|job| job.payload).unwrap_or_default();
-            queue.clear();
-            buffer
+            let buf = queue
+                .pending
+                .pop_front()
+                .map(|job| job.payload)
+                .or_else(|| queue.recycle.take())
+                .unwrap_or_default();
+            queue.pending.clear();
+            buf
         };
         buffer.clear();
         buffer.extend_from_slice(payload);
         let mut queue = self.queue.lock();
-        queue.clear();
-        queue.push_back(Job {
+        if let Some(old) = queue.pending.pop_front() {
+            queue.recycle = Some(old.payload);
+        }
+        queue.pending.clear();
+        queue.pending.push_back(Job {
             timestamp,
             payload: buffer,
         });
@@ -263,7 +279,7 @@ pub fn create(
     config: VideoDecoderConfig,
     report_frame_decoded: impl Fn(Result<Duration>) + Send + Sync + 'static,
 ) -> (DecoderSink, DecoderSource) {
-    let queue = Arc::new(Mutex::new(VecDeque::new()));
+    let queue = Arc::new(Mutex::new(JobQueue::default()));
     let notify = Arc::new(Condvar::new());
     let running = Arc::new(AtomicBool::new(true));
     let frames = Arc::new(Mutex::new(Frames {
@@ -309,7 +325,7 @@ pub fn create(
 fn decode_loop(
     config: VideoDecoderConfig,
     report_frame_decoded: impl Fn(Result<Duration>),
-    queue: Arc<Mutex<VecDeque<Job>>>,
+    queue: Arc<Mutex<JobQueue>>,
     notify: Arc<Condvar>,
     running: Arc<AtomicBool>,
     frames: Arc<Mutex<Frames>>,
@@ -364,24 +380,41 @@ fn decode_loop(
 
     let mut decoded_frames = 0u32;
     let mut decode_time = Duration::ZERO;
+    let mut scratch_pointers: Vec<*const u8> = Vec::with_capacity(64);
+    let mut scratch_sizes: Vec<usize> = Vec::with_capacity(64);
 
     loop {
         let job = {
             let mut queue = queue.lock();
-            while queue.is_empty() && running.load(Ordering::Relaxed) {
+            while queue.pending.is_empty() && running.load(Ordering::Relaxed) {
                 notify.wait(&mut queue);
             }
-            if queue.is_empty() {
+            if queue.pending.is_empty() {
                 break;
             }
-            queue.pop_front()
+            queue.pending.pop_front()
         };
         let Some(job) = job else {
             break;
         };
 
         let started = Instant::now();
-        match decode_one(&gpu, &frames, &ready_notify, &job) {
+        let result = decode_one(
+            &gpu,
+            &frames,
+            &ready_notify,
+            &job,
+            &mut scratch_pointers,
+            &mut scratch_sizes,
+        );
+        // Return the payload Vec to the sink so `push_frame` can reuse its backing allocation.
+        {
+            let mut queue = queue.lock();
+            if queue.recycle.is_none() {
+                queue.recycle = Some(job.payload);
+            }
+        }
+        match result {
             Ok(()) => {
                 decode_time += started.elapsed();
                 decoded_frames += 1;
@@ -475,10 +508,10 @@ fn decode_one(
     frames: &Mutex<Frames>,
     ready_notify: &Condvar,
     job: &Job,
+    pointers: &mut Vec<*const u8>,
+    sizes: &mut Vec<usize>,
 ) -> Result<()> {
-    let packets = split_packets(&job.payload)?;
-    let pointers: Vec<*const u8> = packets.iter().map(|packet| packet.as_ptr()).collect();
-    let sizes: Vec<usize> = packets.iter().map(|packet| packet.len()).collect();
+    fill_packets(&job.payload, pointers, sizes)?;
     let index = {
         let frames = frames.lock();
         free_buffer(&frames).context("no free hardware buffer")?
@@ -533,8 +566,13 @@ fn c_message(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
-fn split_packets(payload: &[u8]) -> Result<Vec<&[u8]>> {
-    let mut packets = Vec::new();
+fn fill_packets(
+    payload: &[u8],
+    pointers: &mut Vec<*const u8>,
+    sizes: &mut Vec<usize>,
+) -> Result<()> {
+    pointers.clear();
+    sizes.clear();
     let mut offset = 0;
     while offset + 4 <= payload.len() {
         let size = u32::from_le_bytes(payload[offset..offset + 4].try_into().unwrap()) as usize;
@@ -542,11 +580,12 @@ fn split_packets(payload: &[u8]) -> Result<Vec<&[u8]>> {
         if size == 0 || offset + size > payload.len() {
             bail!("packet framing is truncated");
         }
-        packets.push(&payload[offset..offset + size]);
+        pointers.push(payload[offset..offset + size].as_ptr());
+        sizes.push(size);
         offset += size;
     }
-    if offset != payload.len() || packets.is_empty() {
+    if offset != payload.len() || pointers.is_empty() {
         bail!("packet framing has trailing bytes");
     }
-    Ok(packets)
+    Ok(())
 }

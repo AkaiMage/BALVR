@@ -604,6 +604,9 @@ impl GraphicsContext {
 
         let entry_fallback = entry.clone();
         let vk_instance_fallback = vk_instance.clone();
+        #[cfg(unix)]
+        let sem_fd_fn = supports_sync_fd_semaphore
+            .then(|| ash::khr::external_semaphore_fd::Device::new(&vk_instance, &vk_device));
         let core = Arc::new(VulkanCore {
             _entry: entry,
             instance: vk_instance,
@@ -617,6 +620,8 @@ impl GraphicsContext {
             supports_ycbcr_conversion,
             supports_fragment_density_map,
             supports_sync_fd_semaphore,
+            #[cfg(unix)]
+            sem_fd_fn,
             max_anisotropy,
             timestamp_period_ns: phys_props.limits.timestamp_period,
             timestamp_valid_bits: queue_family_props.timestamp_valid_bits,

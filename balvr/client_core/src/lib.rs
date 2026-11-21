@@ -39,26 +39,43 @@ use storage::Config;
 pub use logging_backend::init_logging;
 pub use statistics::EyeSkew;
 
-/// Ask the scheduler to run this thread ahead of ordinary app work.
-/// Decode and video receive sit on the motion-to-photon path.
+/// Set Linux/Android nice value for the current thread (no-op off Android).
 #[cfg(target_os = "android")]
-pub(crate) fn raise_thread_priority() {
+pub fn set_thread_nice(nice: i32) {
     unsafe {
         let tid = libc::gettid();
-        // Android THREAD_PRIORITY_AUDIO. Urgent-display is only -8.
-        let _ = libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, -16);
+        let _ = libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, nice);
     }
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn set_thread_nice(_nice: i32) {}
+
+/// Highest video-path priority (-16, Android THREAD_PRIORITY_AUDIO): OpenXR render thread and
+/// `AImageReader` completion listener that wakes it, so background decode workers never preempt
+/// swapchain acquisition or Vulkan submission.
+pub fn raise_render_thread_priority() {
+    set_thread_nice(-16);
+}
+
+/// Elevated priority (-12) for the OpenXR input/tracking polling thread.
+pub fn raise_input_thread_priority() {
+    set_thread_nice(-12);
+}
+
+/// Ask the scheduler to run decode / video receive workers ahead of ordinary app work (-14),
+/// while staying strictly below the -16 OpenXR render thread.
+#[cfg(target_os = "android")]
+pub(crate) fn raise_thread_priority() {
+    set_thread_nice(-14);
 }
 
 /// Ask the scheduler to run this thread ahead of video too. Audio gaps are more jarring than a
 /// late frame.
 #[cfg(target_os = "android")]
 pub(crate) fn raise_audio_thread_priority() {
-    unsafe {
-        let tid = libc::gettid();
-        // Android THREAD_PRIORITY_URGENT_AUDIO.
-        let _ = libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, -19);
-    }
+    // Android THREAD_PRIORITY_URGENT_AUDIO.
+    set_thread_nice(-19);
 }
 
 pub enum ClientCoreEvent {
@@ -463,9 +480,10 @@ impl ClientCoreContext {
         }
     }
 
-    /// Per-eye streams: record when this eye's picture finished decoding.
+    /// Per-eye streams: record both frame decode and per-eye skew under a single lock.
     pub fn report_eye_frame_decoded(&self, timestamp: Duration, eye: usize) {
         if let Some(stats) = &mut *self.connection_context.statistics_manager.lock() {
+            stats.report_frame_decoded(timestamp);
             stats.report_eye_frame_decoded(timestamp, eye);
         }
     }
@@ -485,6 +503,15 @@ impl ClientCoreContext {
 
         // The connection loop observes changes on this value
         *self.connection_context.state.write() = ConnectionState::Disconnecting;
+    }
+
+    /// Records compositor start in statistics without scanning the metadata queue.
+    pub fn record_compositor_start(&self, timestamp: Duration) {
+        dbg_client_core!("record_compositor_start");
+
+        if let Some(stats) = &mut *self.connection_context.statistics_manager.lock() {
+            stats.report_compositor_start(timestamp);
+        }
     }
 
     /// Returns metadata matching this decoded frame, if available.

@@ -51,14 +51,11 @@ pub(crate) const STAGING_INSET_FRAG_SPV: &[u8] =
 ///
 /// # Safety
 /// `buffer` must be a decoded AHardwareBuffer.
-pub(crate) unsafe fn picture_scale(
-    buffer: *mut c_void,
+pub(crate) fn picture_scale_from_size(
+    buffer_size: UVec2,
     picture: UVec2,
     logged: &Cell<Option<UVec2>>,
 ) -> Vec2 {
-    let Some(buffer_size) = (unsafe { crate::hardware_buffer_size(buffer) }) else {
-        return Vec2::ONE;
-    };
     if buffer_size == picture || buffer_size.x < picture.x || buffer_size.y < picture.y {
         return Vec2::ONE;
     }
@@ -70,6 +67,17 @@ pub(crate) unsafe fn picture_scale(
         );
     }
     picture.as_vec2() / buffer_size.as_vec2()
+}
+
+pub(crate) unsafe fn picture_scale(
+    buffer: *mut c_void,
+    picture: UVec2,
+    logged: &Cell<Option<UVec2>>,
+) -> Vec2 {
+    let Some(buffer_size) = (unsafe { crate::hardware_buffer_size(buffer) }) else {
+        return Vec2::ONE;
+    };
+    picture_scale_from_size(buffer_size, picture, logged)
 }
 
 /// Foveal 4:4:4 inset: one `2 * size` x `size` picture holding each eye's `size` x `size`

@@ -24,6 +24,8 @@ pub(crate) struct VulkanCore {
     pub supports_fragment_density_map: bool,
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub supports_sync_fd_semaphore: bool,
+    #[cfg(unix)]
+    pub sem_fd_fn: Option<ash::khr::external_semaphore_fd::Device>,
     pub max_anisotropy: f32,
     pub timestamp_period_ns: f32,
     pub timestamp_valid_bits: u32,
@@ -711,24 +713,31 @@ pub(crate) unsafe fn cmd_generate_mipmaps(
     }
 }
 
-/// Imports an Android `SYNC_FD` (from `AImageReader_acquireNextImageAsync`) into a temporary
-/// Vulkan binary semaphore so the GPU waits on MediaCodec completion without blocking the CPU.
+/// Imports an Android `SYNC_FD` (from `AImageReader_acquireNextImageAsync` or PyroWave) into a
+/// temporary Vulkan binary semaphore (reusing one from `pool` when available) so the GPU waits on
+/// decoder completion without blocking the CPU or churning `vkCreateSemaphore`/`vkDestroySemaphore`.
 ///
 /// Ownership of `fd` is ALWAYS consumed: on success Vulkan takes ownership of the FD; on failure
 /// (or when `VK_KHR_external_semaphore_fd` is unavailable) we fall back to a brief CPU `poll` and
 /// close the FD.
 #[cfg(unix)]
-pub(crate) fn consume_sync_fd_as_semaphore(core: &VulkanCore, fd: i32) -> Option<vk::Semaphore> {
+pub(crate) fn consume_sync_fd_into_semaphore(
+    core: &VulkanCore,
+    fd: i32,
+    pool: &mut Vec<vk::Semaphore>,
+) -> Option<vk::Semaphore> {
     if fd < 0 {
         return None;
     }
-    if core.supports_sync_fd_semaphore {
-        let sem_fd_fn = ash::khr::external_semaphore_fd::Device::new(&core.instance, &core.device);
-        let sem = unsafe {
-            core.device
-                .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
-        };
-        if let Ok(semaphore) = sem {
+    if let Some(sem_fd_fn) = core.sem_fd_fn.as_ref() {
+        let semaphore = pool.pop().or_else(|| {
+            unsafe {
+                core.device
+                    .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
+            }
+            .ok()
+        });
+        if let Some(semaphore) = semaphore {
             let import_info = vk::ImportSemaphoreFdInfoKHR::default()
                 .semaphore(semaphore)
                 .flags(vk::SemaphoreImportFlags::TEMPORARY)
@@ -738,9 +747,7 @@ pub(crate) fn consume_sync_fd_as_semaphore(core: &VulkanCore, fd: i32) -> Option
                 // Spec: successful SYNC_FD import transfers FD ownership to Vulkan.
                 return Some(semaphore);
             }
-            unsafe {
-                core.device.destroy_semaphore(semaphore, None);
-            }
+            pool.push(semaphore);
         }
     }
     wait_and_close_sync_fd(fd);
@@ -777,6 +784,10 @@ pub(crate) fn wait_and_close_sync_fd(fd: i32) {
 
 #[cfg(not(unix))]
 #[allow(dead_code)]
-pub(crate) fn consume_sync_fd_as_semaphore(_core: &VulkanCore, _fd: i32) -> Option<vk::Semaphore> {
+pub(crate) fn consume_sync_fd_into_semaphore(
+    _core: &VulkanCore,
+    _fd: i32,
+    _pool: &mut Vec<vk::Semaphore>,
+) -> Option<vk::Semaphore> {
     None
 }

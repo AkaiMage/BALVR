@@ -905,6 +905,7 @@ impl DesktopStreamContext {
             let running = Arc::clone(&self.input_thread_running);
             let panel = Arc::clone(&self.panel);
             move || {
+                balvr_client_core::raise_input_thread_priority();
                 desktop_input_loop(
                     &core_ctx,
                     xr_session,
@@ -2008,13 +2009,16 @@ fn desktop_input_loop(
                 &int_ctx.hands_interaction[hand],
                 &mut last_controller_poses[hand],
                 &mut last_palm_poses[hand],
+                false,
             );
-            let controller_aim = interaction::aim_pose(
-                &xr_session,
-                &int_ctx.hands_interaction[hand],
-                stage_reference_space,
-                now,
-            );
+            let controller_aim = data.raw_aim_motion.map(|m| m.pose).or_else(|| {
+                interaction::aim_pose(
+                    &xr_session,
+                    &int_ctx.hands_interaction[hand],
+                    stage_reference_space,
+                    now,
+                )
+            });
             let right = hand == 1;
             let gesture = if controller_aim.is_some() {
                 gestures[hand].lost();

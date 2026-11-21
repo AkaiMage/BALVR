@@ -39,6 +39,11 @@ pub fn record_audio_blocking(
 
     let (samples_sender, samples_receiver) =
         mpsc::sync_channel::<Vec<u8>>(INPUT_SAMPLES_MAX_BUFFER_COUNT);
+    let (recycle_sender, recycle_receiver) =
+        mpsc::sync_channel::<Vec<u8>>(INPUT_SAMPLES_MAX_BUFFER_COUNT);
+    for _ in 0..INPUT_SAMPLES_MAX_BUFFER_COUNT {
+        let _ = recycle_sender.try_send(Vec::with_capacity(4096));
+    }
 
     let stream = AudioStreamBuilder::new()?
         .direction(AudioDirection::Input)
@@ -50,9 +55,15 @@ pub fn record_audio_blocking(
         .sharing_mode(AudioSharingMode::Shared)
         .data_callback(Box::new(move |_, data_ptr, frames_count| {
             let buffer_size = frames_count as usize * mem::size_of::<i16>();
-
-            let sample_buffer =
-                unsafe { slice::from_raw_parts(data_ptr as *mut u8, buffer_size) }.to_vec();
+            let raw = unsafe { slice::from_raw_parts(data_ptr as *const u8, buffer_size) };
+            let mut sample_buffer = match recycle_receiver.try_recv() {
+                Ok(mut buf) => {
+                    buf.clear();
+                    buf
+                }
+                Err(_) => return AudioCallbackResult::Continue,
+            };
+            sample_buffer.extend_from_slice(raw);
 
             // Never block the real-time callback: drop the buffer if the sender is behind
             samples_sender.try_send(sample_buffer).ok();
@@ -78,6 +89,7 @@ pub fn record_audio_blocking(
     while is_running() && error.lock().is_none() {
         if let Ok(sample_buffer) = samples_receiver.recv_timeout(INPUT_RECV_TIMEOUT) {
             sender.send_header_with_payload(&(), &sample_buffer).ok();
+            let _ = recycle_sender.try_send(sample_buffer);
         }
     }
 

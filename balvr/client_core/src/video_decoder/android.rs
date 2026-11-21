@@ -322,9 +322,11 @@ fn decoder_lifecycle(
     image_reader: &mut ImageReader,
 ) -> Result<()> {
     let warn_on_overflow = config.max_buffering_frames > 0.0;
+    let listener_prio_once = std::sync::Once::new();
     image_reader.set_image_listener(Box::new({
         let image_queue = Arc::downgrade(&image_queue);
         move |image_reader| {
+            listener_prio_once.call_once(crate::raise_render_thread_priority);
             let Some(image_queue) = image_queue.upgrade() else {
                 return;
             };
