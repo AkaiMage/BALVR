@@ -1327,10 +1327,9 @@ impl DesktopStreamContext {
         } else {
             menu_frame.and_then(|frame| self.paint_menu(&menu, &labels, &frame))
         };
-        let (keyboard_surface, keyboard_repainted) = match keyboard.as_ref() {
-            Some(keyboard) => self.paint_keyboard(keyboard),
-            None => (None, false),
-        };
+        let keyboard_surface = keyboard
+            .as_ref()
+            .and_then(|keyboard| self.paint_keyboard(keyboard));
         // The rays go into the panel layer, which saves the compositor a full-view layer, unless
         // the menu or a video's control bar is shown: that quad layer sits above the panels, and
         // the rays must reach it. The keyboard is a panel surface, so those rays already cover it.
@@ -1424,8 +1423,7 @@ impl DesktopStreamContext {
 
         // Record ALL native Vulkan desktop work for this frame into ONE command buffer and ONE
         // `vkQueueSubmit` (zero mid-frame fence stalls, GPU-side SYNC_FD waits).
-        if keyboard_repainted
-            || !pending_blits.is_empty()
+        if !pending_blits.is_empty()
             || !extra_dirty_mips.is_empty()
             || !pending_crts.is_empty()
             || acquired_panels.is_some()
@@ -1437,9 +1435,6 @@ impl DesktopStreamContext {
                 fov: crate::from_xr_fov(views[eye].fov),
             });
             self.frame_batcher.submit_frame(pinned_frames, |rec| {
-                if keyboard_repainted && let Some(picture) = self.keyboard_picture.as_ref() {
-                    rec.finish_wgpu_write(&picture.target);
-                }
                 if !pending_blits.is_empty() || !extra_dirty_mips.is_empty() {
                     rec.timer_begin(&mut self.gpu_timer, TIMED_COPY_PASS);
                     for job in &pending_blits {
@@ -1769,9 +1764,7 @@ impl DesktopStreamContext {
     }
 
     /// The keyboard's quads are in its own frame, so moving or resizing it paints nothing.
-    /// Returns `(surface, repainted)` so the caller can transition the target inside the frame's
-    /// single Vulkan command buffer when `repainted` is true.
-    fn paint_keyboard(&mut self, keyboard: &KeyboardView) -> (Option<PanelSurface>, bool) {
+    fn paint_keyboard(&mut self, keyboard: &KeyboardView) -> Option<PanelSurface> {
         let (texture_w, texture_h) = desktop_keyboard::texture_size();
         let size = UVec2::new(texture_w, texture_h);
         if self
@@ -1779,8 +1772,8 @@ impl DesktopStreamContext {
             .as_ref()
             .is_none_or(|picture| picture.size != size)
         {
-            // One level. wgpu imports the texture as a single mip, and a chain it did not
-            // allocate samples black.
+            // Single mip level; the keyboard texture is rendered directly into mip 0 and
+            // transitioned to SHADER_READ_ONLY_OPTIMAL by the overlay render pass.
             let target =
                 DesktopPictureTarget::new(Rc::clone(&self.gfx_context), size, self.format, 1);
             self.overlay
@@ -1796,48 +1789,38 @@ impl DesktopStreamContext {
             .keyboard_picture
             .as_ref()
             .is_some_and(|picture| picture.painted.as_ref() == Some(&keyboard.quads));
-        let mut repainted = false;
         if !unchanged {
             let (canvas_w, canvas_h) = desktop_keyboard::canvas_size();
             let view = view_params_for_panel(Pose::IDENTITY, canvas_w, canvas_h);
-            if let Some(picture) = self.keyboard_picture.as_ref() {
-                picture.target.prepare_for_wgpu_write();
-            }
             self.gpu_timer.begin(TIMED_MENU_PASS);
             self.overlay
                 .render_surface(OverlaySurface::Keyboard, 0, &view, &keyboard.quads);
             self.gpu_timer.end(TIMED_MENU_PASS);
-            repainted = true;
             if let Some(picture) = self.keyboard_picture.as_mut() {
                 picture.painted = Some(keyboard.quads.clone());
             } else {
-                return (None, false);
+                return None;
             }
         }
-        let Some(picture) = self.keyboard_picture.as_ref() else {
-            return (None, false);
-        };
+        let picture = self.keyboard_picture.as_ref()?;
         let texture = picture.target.sample_view();
         let orientation = keyboard.pose.orientation.normalize();
-        (
-            Some(PanelSurface {
-                texture: [texture; 2],
-                texture_size: [picture.size; 2],
-                uv: [[0.0, 0.0, 1.0, 1.0]; 2],
-                previous: [texture; 2],
-                blend: 1.0,
-                center: keyboard.pose.position,
-                right: orientation * Vec3::X * (keyboard.width_m * 0.5),
-                up: orientation * Vec3::Y * (keyboard.height_m * 0.5),
-                mipmapped: picture.target.mipmapped(),
-                color: PanelColor::default(),
-                cutout: true,
-                blend_over: true,
-                curve: 0.0,
-                shade: 1.0,
-            }),
-            repainted,
-        )
+        Some(PanelSurface {
+            texture: [texture; 2],
+            texture_size: [picture.size; 2],
+            uv: [[0.0, 0.0, 1.0, 1.0]; 2],
+            previous: [texture; 2],
+            blend: 1.0,
+            center: keyboard.pose.position,
+            right: orientation * Vec3::X * (keyboard.width_m * 0.5),
+            up: orientation * Vec3::Y * (keyboard.height_m * 0.5),
+            mipmapped: picture.target.mipmapped(),
+            color: PanelColor::default(),
+            cutout: true,
+            blend_over: true,
+            curve: 0.0,
+            shade: 1.0,
+        })
     }
 
     /// Draws `quads` into `surface`'s layer unless it already shows them. `None` when the layer

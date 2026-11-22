@@ -3,8 +3,9 @@ use super::{
     ahb::AhbLayoutKey,
     staging::{FovealInset, StagingRenderer, picture_scale_from_size},
     vk_util::{
-        DynamicUboRing, FRAME_RING, StagedOptimalFdmImage, consume_sync_fd_into_semaphore,
-        create_fdm_image_view_2d, create_image_view_2d, create_shader_module, main_entry_name,
+        DynamicUboRing, FRAME_RING, StagedOptimalFdmImage, as_bytes, cmd_image_barrier,
+        consume_sync_fd_into_semaphore, create_fdm_image_view_2d, create_image_2d,
+        create_image_view_2d, create_linear_clamp_sampler, create_shader_module, main_entry_name,
     },
 };
 use ash::vk::{self, Handle as _};
@@ -16,42 +17,14 @@ use balvr_session::{PassthroughMode, UpscalingConfig};
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
-    iter, mem,
+    mem,
     rc::Rc,
     time::{Duration, Instant},
 };
-use wgpu::{
-    BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor,
-    BindGroupLayoutEntry, BindingResource, BindingType, Buffer, BufferBindingType,
-    BufferDescriptor, BufferUsages, Color, ColorTargetState, ColorWrites, FragmentState, LoadOp,
-    PipelineCompilationOptions, PipelineLayoutDescriptor, PrimitiveState, PrimitiveTopology,
-    PushConstantRange, RenderPass, RenderPassColorAttachment, RenderPassDescriptor, RenderPipeline,
-    RenderPipelineDescriptor, SamplerBindingType, SamplerDescriptor, ShaderStages, StoreOp,
-    TextureSampleType, TextureView, TextureViewDescriptor, TextureViewDimension, VertexState,
-    include_wgsl,
-};
 
-const FLOAT_SIZE: u32 = mem::size_of::<f32>() as u32;
-const U32_SIZE: u32 = mem::size_of::<u32>() as u32;
-const VEC4_SIZE: u32 = mem::size_of::<Vec4>() as u32;
-const TRANSFORM_SIZE: u32 = mem::size_of::<Mat4>() as u32;
-
-const TRANSFORM_CONST_OFFSET: u32 = 0;
-const VIEW_INDEX_CONST_OFFSET: u32 = TRANSFORM_SIZE;
-const PASSTHROUGH_MODE_OFFSET: u32 = VIEW_INDEX_CONST_OFFSET + U32_SIZE;
-const ALPHA_CONST_OFFSET: u32 = PASSTHROUGH_MODE_OFFSET + U32_SIZE;
-const FLASHLIGHT_FLAG_OFFSET: u32 = ALPHA_CONST_OFFSET + FLOAT_SIZE;
-const CK_CHANNEL0_CONST_OFFSET: u32 = FLASHLIGHT_FLAG_OFFSET + U32_SIZE;
-const CK_CHANNEL1_CONST_OFFSET: u32 = CK_CHANNEL0_CONST_OFFSET + VEC4_SIZE;
-const CK_CHANNEL2_CONST_OFFSET: u32 = CK_CHANNEL1_CONST_OFFSET + VEC4_SIZE;
-const PUSH_CONSTANTS_SIZE: u32 = CK_CHANNEL2_CONST_OFFSET + VEC4_SIZE;
 pub(crate) const FOVEATION_EYE_UNIFORM_VEC4_COUNT: usize = 5;
 pub(crate) const FOVEATION_UNIFORM_VEC4_COUNT: usize = 1 + FOVEATION_EYE_UNIFORM_VEC4_COUNT * 2;
 const FOVEATION_UNIFORM_SIZE: usize = FOVEATION_UNIFORM_VEC4_COUNT * mem::size_of::<Vec4>();
-const _: () = assert!(
-    PUSH_CONSTANTS_SIZE <= MAX_PUSH_CONSTANTS_SIZE,
-    "Push constants size exceeds the maximum size"
-);
 
 const STREAM_DIRECT_VERT_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/stream_direct_vertex.vert.spv"));
@@ -61,6 +34,10 @@ const STREAM_DIRECT_INSET_FRAG_SPV: &[u8] = include_bytes!(concat!(
     env!("OUT_DIR"),
     "/stream_direct_inset_fragment.frag.spv"
 ));
+const STREAM_STAGED_VERT_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/stream_staged_vertex.vert.spv"));
+const STREAM_STAGED_FRAG_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/stream_staged_fragment.frag.spv"));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct DirectMainSpec {
@@ -136,7 +113,7 @@ pub struct FlashlightHole {
 /// Returns true when `StreamRenderer` will use the single-pass zero-copy native Vulkan path
 /// (which supports `XR_FB_foveation_vulkan` fragment density map attachments). SGSR upscaling
 /// (`textureGather`) and Chroma 4:2:0 preview (`texelFetch`) cannot sample `VkSamplerYcbcrConversion`
-/// images directly under the Vulkan spec, so they stay on the staged `wgpu` path.
+/// images directly under the Vulkan spec, so they use the two-pass staged native Vulkan path.
 pub fn stream_uses_direct_vulkan(
     upscaling: &Option<UpscalingConfig>,
     chroma_420_preview: bool,
@@ -1941,24 +1918,67 @@ impl Drop for DirectStreamBackend {
 }
 
 // ============================================================================
-// Staged wgpu fallback (SGSR upscaling / Chroma 4:2:0 preview)
+// Staged native Vulkan backend (SGSR upscaling / Chroma 4:2:0 preview)
 // ============================================================================
 
-#[derive(Debug)]
-struct ViewObjects {
-    bind_group: BindGroup,
-    render_target: Vec<TextureView>,
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct StagedPushConstants {
+    reprojection_transform: [f32; 16],
+    view_idx: u32,
+    passthrough_mode: u32,
+    blend_alpha: f32,
+    flashlight: u32,
+    ck_channel0: [f32; 4],
+    ck_channel1: [f32; 4],
+    ck_channel2: [f32; 4],
+}
+
+const _: () = assert!(
+    mem::size_of::<StagedPushConstants>() as u32 <= MAX_PUSH_CONSTANTS_SIZE,
+    "Staged push constants size exceeds the maximum size"
+);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct StagedSpecData {
+    enable_srgb_correction: vk::Bool32,
+    encoding_gamma: f32,
+    enable_upscaling: vk::Bool32,
+    upscale_use_edge_direction: vk::Bool32,
+    upscale_edge_threshold: f32,
+    upscale_edge_sharpness: f32,
+    enable_ffe: vk::Bool32,
+    chroma_420_preview: vk::Bool32,
+}
+
+struct StagedViewObjects {
+    staging_image: vk::Image,
+    staging_memory: vk::DeviceMemory,
+    staging_view: vk::ImageView,
+    desc_set: vk::DescriptorSet,
+    swapchain_views: Vec<vk::ImageView>,
+    framebuffers: Vec<vk::Framebuffer>,
 }
 
 struct StagedStreamBackend {
     context: Rc<GraphicsContext>,
-    staging_renderer: StagingRenderer,
-    // Kept alive until after `staging_renderer` drops its VkImageViews/VkFramebuffers.
-    _staging_textures: [wgpu::Texture; 2],
-    pipeline: RenderPipeline,
-    views_objects: [ViewObjects; 2],
+    target_resolution: UVec2,
+    // Dropped first in `Drop` so `StagingRenderer` destroys its views/framebuffers before
+    // `views_objects`'s `staging_image` handles are freed.
+    staging_renderer: Option<StagingRenderer>,
+    render_pass: vk::RenderPass,
+    vert_module: vk::ShaderModule,
+    frag_module: vk::ShaderModule,
+    tex_set_layout: vk::DescriptorSetLayout,
+    desc_pool: vk::DescriptorPool,
+    sampler: vk::Sampler,
+    pipeline_layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+    foveation_ring: DynamicUboRing,
+    views_objects: [StagedViewObjects; 2],
     foveated_encoding: Option<BalvrFoveatedEncodingParams>,
-    foveation_buffer: Buffer,
+    foveation_bytes: RefCell<[u8; FOVEATION_UNIFORM_SIZE]>,
     last_foveation_center_shifts: Cell<Option<[Vec2; 2]>>,
     has_staged_frame: Cell<bool>,
 }
@@ -1979,50 +1999,13 @@ impl StagedStreamBackend {
         upscaling: Option<UpscalingConfig>,
         chroma_420_preview: bool,
     ) -> Self {
-        let device = &context.device;
-
-        let target_format = super::vk_format_to_wgpu(target_format);
-
-        let bind_group_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-            label: None,
-            entries: &[
-                BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Texture {
-                        sample_type: TextureSampleType::Float { filterable: true },
-                        view_dimension: TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
-                    count: None,
-                },
-                BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Buffer {
-                        ty: BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
-
-        let shader_module = device.create_shader_module(include_wgsl!("../resources/stream.wgsl"));
-
-        let mut constants = vec![];
-
-        constants.extend([
-            ("ENABLE_SRGB_CORRECTION", enable_srgb_correction.into()),
-            ("ENCODING_GAMMA", encoding_gamma.into()),
-        ]);
+        let core = context.vk_core();
+        let device = &core.device;
+        let target_vk_format = vk::Format::from_raw(target_format as i32);
+        let staging_format_vk = match target_vk_format {
+            vk::Format::R8G8B8A8_SRGB => vk::Format::R8G8B8A8_UNORM,
+            other => other,
+        };
 
         let (staging_resolution, initial_foveation_uniforms) =
             if let Some(config) = &foveated_encoding {
@@ -2036,223 +2019,375 @@ impl StagedStreamBackend {
                     [Vec4::ZERO; FOVEATION_UNIFORM_VEC4_COUNT],
                 )
             };
-
-        constants.push(("ENABLE_FFE", foveated_encoding.is_some().into()));
-        constants.push(("CHROMA_420_PREVIEW", chroma_420_preview.into()));
-
-        let foveation_buffer = device.create_buffer(&BufferDescriptor {
-            label: Some("stream foveation uniforms"),
-            size: FOVEATION_UNIFORM_SIZE as u64,
-            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        context.queue.write_buffer(
-            &foveation_buffer,
-            0,
-            &foveation_uniform_bytes(&initial_foveation_uniforms),
-        );
-
         if foveated_encoding.is_none() {
             debug_assert_eq!(staging_resolution, base_view_resolution);
         }
 
-        if let Some(upscaling) = upscaling {
-            constants.extend([
-                ("ENABLE_UPSCALING", true.into()),
-                (
-                    "UPSCALE_USE_EDGE_DIRECTION",
-                    upscaling.edge_direction.into(),
-                ),
-                (
-                    "UPSCALE_EDGE_THRESHOLD",
-                    (upscaling.edge_threshold / 255.0).into(),
-                ),
-                ("UPSCALE_EDGE_SHARPNESS", upscaling.edge_sharpness.into()),
-            ]);
+        let foveation_bytes = foveation_uniform_bytes(&initial_foveation_uniforms);
+        let foveation_ring = DynamicUboRing::new(core, 2, FOVEATION_UNIFORM_SIZE as u64);
+
+        let attachments = [vk::AttachmentDescription::default()
+            .format(target_vk_format)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
+        let color_refs = [vk::AttachmentReference {
+            attachment: 0,
+            layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        }];
+        let subpasses = [vk::SubpassDescription::default()
+            .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+            .color_attachments(&color_refs)];
+        let dependencies = [vk::SubpassDependency::default()
+            .src_subpass(vk::SUBPASS_EXTERNAL)
+            .dst_subpass(0)
+            .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+            .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+            .src_access_mask(vk::AccessFlags::empty())
+            .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)];
+        let render_pass = unsafe {
+            device
+                .create_render_pass(
+                    &vk::RenderPassCreateInfo::default()
+                        .attachments(&attachments)
+                        .subpasses(&subpasses)
+                        .dependencies(&dependencies),
+                    None,
+                )
+                .expect("vkCreateRenderPass (staged stream) failed")
         };
 
-        let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
-            label: None,
-            // Note: Layout cannot be inferred because of a bug with push constants
-            layout: Some(&device.create_pipeline_layout(&PipelineLayoutDescriptor {
-                label: None,
-                bind_group_layouts: &[&bind_group_layout],
-                push_constant_ranges: &[PushConstantRange {
-                    stages: ShaderStages::VERTEX_FRAGMENT,
-                    range: 0..PUSH_CONSTANTS_SIZE,
-                }],
-            })),
-            vertex: VertexState {
-                module: &shader_module,
-                entry_point: None,
-                compilation_options: PipelineCompilationOptions {
-                    constants: &constants,
-                    zero_initialize_workgroup_memory: false,
-                },
-                buffers: &[],
+        let bindings = [vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+        let tex_set_layout = unsafe {
+            device
+                .create_descriptor_set_layout(
+                    &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                    None,
+                )
+                .expect("vkCreateDescriptorSetLayout (staged stream) failed")
+        };
+        let pool_sizes = [vk::DescriptorPoolSize {
+            ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+            descriptor_count: 2,
+        }];
+        let desc_pool = unsafe {
+            device
+                .create_descriptor_pool(
+                    &vk::DescriptorPoolCreateInfo::default()
+                        .max_sets(2)
+                        .pool_sizes(&pool_sizes),
+                    None,
+                )
+                .expect("vkCreateDescriptorPool (staged stream) failed")
+        };
+        let sampler = create_linear_clamp_sampler(device);
+
+        let set_layouts = [tex_set_layout, foveation_ring.set_layout];
+        let push_ranges = [vk::PushConstantRange {
+            stage_flags: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+            offset: 0,
+            size: mem::size_of::<StagedPushConstants>() as u32,
+        }];
+        let pipeline_layout = unsafe {
+            device
+                .create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo::default()
+                        .set_layouts(&set_layouts)
+                        .push_constant_ranges(&push_ranges),
+                    None,
+                )
+                .expect("vkCreatePipelineLayout (staged stream) failed")
+        };
+
+        let vert_module = create_shader_module(device, STREAM_STAGED_VERT_SPV);
+        let frag_module = create_shader_module(device, STREAM_STAGED_FRAG_SPV);
+
+        let spec_data = StagedSpecData {
+            enable_srgb_correction: vk::Bool32::from(enable_srgb_correction),
+            encoding_gamma,
+            enable_upscaling: vk::Bool32::from(upscaling.is_some()),
+            upscale_use_edge_direction: vk::Bool32::from(
+                upscaling.as_ref().map_or(true, |u| u.edge_direction),
+            ),
+            upscale_edge_threshold: upscaling
+                .as_ref()
+                .map_or(4.0 / 255.0, |u| u.edge_threshold / 255.0),
+            upscale_edge_sharpness: upscaling.as_ref().map_or(2.0, |u| u.edge_sharpness),
+            enable_ffe: vk::Bool32::from(foveated_encoding.is_some()),
+            chroma_420_preview: vk::Bool32::from(chroma_420_preview),
+        };
+        let spec_entries = [
+            vk::SpecializationMapEntry {
+                constant_id: 0,
+                offset: 0,
+                size: 4,
             },
-            primitive: PrimitiveState {
-                topology: PrimitiveTopology::TriangleStrip,
-                ..Default::default()
+            vk::SpecializationMapEntry {
+                constant_id: 1,
+                offset: 4,
+                size: 4,
             },
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(FragmentState {
-                module: &shader_module,
-                entry_point: None,
-                compilation_options: PipelineCompilationOptions {
-                    constants: &constants,
-                    zero_initialize_workgroup_memory: false,
-                },
-                targets: &[Some(ColorTargetState {
-                    format: target_format,
-                    blend: None,
-                    write_mask: ColorWrites::ALL,
-                })],
-            }),
-            multiview: None,
-            cache: None,
-        });
-
-        let sampler = device.create_sampler(&SamplerDescriptor {
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
-
-        let staging_format_wgpu = target_format.remove_srgb_suffix();
-        let staging_format_vk = super::wgpu_format_to_vk(staging_format_wgpu);
-
-        let prime_dummy = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("stream staging prime dummy"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
+            vk::SpecializationMapEntry {
+                constant_id: 2,
+                offset: 8,
+                size: 4,
             },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: target_format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
-        let prime_dummy_view = prime_dummy.create_view(&TextureViewDescriptor::default());
+            vk::SpecializationMapEntry {
+                constant_id: 3,
+                offset: 12,
+                size: 4,
+            },
+            vk::SpecializationMapEntry {
+                constant_id: 4,
+                offset: 16,
+                size: 4,
+            },
+            vk::SpecializationMapEntry {
+                constant_id: 5,
+                offset: 20,
+                size: 4,
+            },
+            vk::SpecializationMapEntry {
+                constant_id: 6,
+                offset: 24,
+                size: 4,
+            },
+            vk::SpecializationMapEntry {
+                constant_id: 7,
+                offset: 28,
+                size: 4,
+            },
+        ];
+        let spec_info = vk::SpecializationInfo::default()
+            .map_entries(&spec_entries)
+            .data(as_bytes(&spec_data));
 
-        let mut view_objects = vec![];
-        let mut staging_textures_vk = vec![];
-        let mut staging_textures = vec![];
-        let mut staging_init_encoder = device.create_command_encoder(&Default::default());
-        for target_swapchain in &swapchain_textures {
-            let staging_texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: None,
-                size: wgpu::Extent3d {
-                    width: staging_resolution.x,
-                    height: staging_resolution.y,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: staging_format_wgpu,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            });
-            let staging_view = staging_texture.create_view(&TextureViewDescriptor::default());
-            {
-                let _clear_pass = staging_init_encoder.begin_render_pass(&RenderPassDescriptor {
-                    label: Some("initialize stream staging"),
-                    color_attachments: &[Some(RenderPassColorAttachment {
-                        view: &staging_view,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: LoadOp::Clear(Color::BLACK),
-                            store: StoreOp::Store,
-                        },
-                    })],
-                    ..Default::default()
-                });
-            }
+        let entry = main_entry_name();
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(vert_module)
+                .name(entry),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(frag_module)
+                .name(entry)
+                .specialization_info(&spec_info),
+        ];
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+        let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_STRIP);
+        let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+            .viewport_count(1)
+            .scissor_count(1);
+        let raster = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(vk::PolygonMode::FILL)
+            .cull_mode(vk::CullModeFlags::NONE)
+            .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+            .line_width(1.0);
+        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let blend_attachments = [vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(false)
+            .color_write_mask(vk::ColorComponentFlags::RGBA)];
+        let color_blend =
+            vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
+        let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
 
-            let bind_group = device.create_bind_group(&BindGroupDescriptor {
-                label: None,
-                layout: &bind_group_layout,
-                entries: &[
-                    BindGroupEntry {
-                        binding: 0,
-                        resource: BindingResource::TextureView(&staging_view),
-                    },
-                    BindGroupEntry {
-                        binding: 1,
-                        resource: BindingResource::Sampler(&sampler),
-                    },
-                    BindGroupEntry {
-                        binding: 2,
-                        resource: foveation_buffer.as_entire_binding(),
-                    },
-                ],
-            });
-            {
-                let mut prime_pass =
-                    staging_init_encoder.begin_render_pass(&RenderPassDescriptor {
-                        label: Some("prime stream staging layout"),
-                        color_attachments: &[Some(RenderPassColorAttachment {
-                            view: &prime_dummy_view,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: LoadOp::Clear(Color::BLACK),
-                                store: StoreOp::Discard,
-                            },
-                        })],
-                        ..Default::default()
-                    });
-                prime_pass.set_pipeline(&pipeline);
-                prime_pass.set_bind_group(0, &bind_group, &[]);
-            }
+        let pipe_info = [vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&input_assembly)
+            .viewport_state(&viewport_state)
+            .rasterization_state(&raster)
+            .multisample_state(&multisample)
+            .color_blend_state(&color_blend)
+            .dynamic_state(&dynamic)
+            .layout(pipeline_layout)
+            .render_pass(render_pass)
+            .subpass(0)];
+        let pipeline = unsafe {
+            device
+                .create_graphics_pipelines(core.pipeline_cache, &pipe_info, None)
+                .expect("vkCreateGraphicsPipelines (staged stream) failed")[0]
+        };
 
-            let render_target = super::create_vk_swapchain(
-                device,
-                target_swapchain,
-                target_view_resolution,
-                target_format,
+        let alloc_layouts = [tex_set_layout, tex_set_layout];
+        let desc_sets = unsafe {
+            device
+                .allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(desc_pool)
+                        .set_layouts(&alloc_layouts),
+                )
+                .expect("vkAllocateDescriptorSets (staged stream) failed")
+        };
+
+        let mut views_objects = Vec::with_capacity(2);
+        let mut staging_images = [vk::Image::null(); 2];
+        for (eye, target_swapchain) in swapchain_textures.iter().enumerate() {
+            let (staging_image, staging_memory) = create_image_2d(
+                core,
+                staging_resolution,
+                staging_format_vk,
+                1,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT
+                    | vk::ImageUsageFlags::SAMPLED
+                    | vk::ImageUsageFlags::TRANSFER_SRC
+                    | vk::ImageUsageFlags::TRANSFER_DST,
             );
+            let staging_view = create_image_view_2d(
+                device,
+                staging_image,
+                staging_format_vk,
+                vk::ImageAspectFlags::COLOR,
+                0,
+                1,
+            );
+            staging_images[eye] = staging_image;
 
-            view_objects.push(ViewObjects {
-                bind_group,
-                render_target,
+            let img_info = [vk::DescriptorImageInfo {
+                sampler,
+                image_view: staging_view,
+                image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            }];
+            let write = [vk::WriteDescriptorSet::default()
+                .dst_set(desc_sets[eye])
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&img_info)];
+            unsafe {
+                device.update_descriptor_sets(&write, &[]);
+            }
+
+            let mut swapchain_views = Vec::with_capacity(target_swapchain.len());
+            let mut framebuffers = Vec::with_capacity(target_swapchain.len());
+            for &raw_img in target_swapchain {
+                let view = create_image_view_2d(
+                    device,
+                    vk::Image::from_raw(raw_img),
+                    target_vk_format,
+                    vk::ImageAspectFlags::COLOR,
+                    0,
+                    1,
+                );
+                let att = [view];
+                let fb = unsafe {
+                    device
+                        .create_framebuffer(
+                            &vk::FramebufferCreateInfo::default()
+                                .render_pass(render_pass)
+                                .attachments(&att)
+                                .width(target_view_resolution.x)
+                                .height(target_view_resolution.y)
+                                .layers(1),
+                            None,
+                        )
+                        .expect("vkCreateFramebuffer (staged stream) failed")
+                };
+                swapchain_views.push(view);
+                framebuffers.push(fb);
+            }
+
+            views_objects.push(StagedViewObjects {
+                staging_image,
+                staging_memory,
+                staging_view,
+                desc_set: desc_sets[eye],
+                swapchain_views,
+                framebuffers,
             });
-
-            let staging_image_vk = unsafe {
-                staging_texture
-                    .as_hal::<wgpu::hal::api::Vulkan, _, _>(|tex| tex.unwrap().raw_handle())
-            };
-            staging_textures_vk.push(staging_image_vk);
-            staging_textures.push(staging_texture);
         }
+
+        // Clear both staging images to black and place them in SHADER_READ_ONLY_OPTIMAL.
         context
-            .queue
-            .submit(iter::once(staging_init_encoder.finish()));
+            .cmd_ring
+            .borrow_mut()
+            .record_and_submit(|cmd, _| unsafe {
+                let clear = vk::ClearColorValue {
+                    float32: [0.0, 0.0, 0.0, 1.0],
+                };
+                let range = vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                };
+                for &img in &staging_images {
+                    cmd_image_barrier(
+                        device,
+                        cmd,
+                        img,
+                        vk::ImageAspectFlags::COLOR,
+                        0,
+                        1,
+                        vk::ImageLayout::UNDEFINED,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::AccessFlags::empty(),
+                        vk::AccessFlags::TRANSFER_WRITE,
+                        vk::PipelineStageFlags::TOP_OF_PIPE,
+                        vk::PipelineStageFlags::TRANSFER,
+                    );
+                    device.cmd_clear_color_image(
+                        cmd,
+                        img,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &clear,
+                        &[range],
+                    );
+                    cmd_image_barrier(
+                        device,
+                        cmd,
+                        img,
+                        vk::ImageAspectFlags::COLOR,
+                        0,
+                        1,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        vk::AccessFlags::TRANSFER_WRITE,
+                        vk::AccessFlags::SHADER_READ,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    );
+                }
+            });
 
         let staging_renderer = StagingRenderer::new(
             Rc::clone(&context),
-            staging_textures_vk.try_into().unwrap(),
+            staging_images,
             staging_format_vk,
             staging_resolution,
             fix_limited_range,
             ten_bit,
-            cfg!(debug_assertions) && target_format != wgpu::TextureFormat::Rgba16Float,
+            cfg!(debug_assertions) && target_vk_format != vk::Format::R16G16B16A16_SFLOAT,
         );
 
         Self {
             context,
-            staging_renderer,
-            _staging_textures: staging_textures.try_into().unwrap(),
+            target_resolution: target_view_resolution,
+            staging_renderer: Some(staging_renderer),
+            render_pass,
+            vert_module,
+            frag_module,
+            tex_set_layout,
+            desc_pool,
+            sampler,
+            pipeline_layout,
             pipeline,
-            views_objects: view_objects.try_into().unwrap(),
+            foveation_ring,
+            views_objects: views_objects.try_into().ok().unwrap(),
             foveated_encoding,
-            foveation_buffer,
+            foveation_bytes: RefCell::new(foveation_bytes),
             last_foveation_center_shifts: Cell::new(None),
             has_staged_frame: Cell::new(false),
         }
@@ -2288,7 +2423,9 @@ impl StagedStreamBackend {
                     .as_ref()
                     .map_or(std::ptr::null_mut(), DecodedFrame::as_ptr),
             ];
-            self.staging_renderer.render(ptrs, per_eye, foveal_inset);
+            if let Some(staging) = self.staging_renderer.as_ref() {
+                staging.render(ptrs, per_eye, foveal_inset);
+            }
             self.has_staged_frame.set(true);
         }
 
@@ -2298,70 +2435,158 @@ impl StagedStreamBackend {
             let center_shifts = foveation_center_shifts
                 .unwrap_or_else(|| config.center_shifts.map(Vec2::from_array));
             let uniforms = foveated_encoding_data(config, center_shifts);
-            self.context.queue.write_buffer(
-                &self.foveation_buffer,
-                0,
-                &foveation_uniform_bytes(&uniforms),
-            );
+            *self.foveation_bytes.borrow_mut() = foveation_uniform_bytes(&uniforms);
             self.last_foveation_center_shifts
                 .set(foveation_center_shifts);
         }
 
-        let mut encoder = self
-            .context
-            .device
-            .create_command_encoder(&Default::default());
+        let device = self.context.ash_device();
+        let viewport = [vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: self.target_resolution.x as f32,
+            height: self.target_resolution.y as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        }];
+        let scissor = [vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: vk::Extent2D {
+                width: self.target_resolution.x,
+                height: self.target_resolution.y,
+            },
+        }];
+        let clear_values = [vk::ClearValue {
+            color: vk::ClearColorValue {
+                float32: [0.0, 0.0, 0.0, 1.0],
+            },
+        }];
+        let has_frame = self.has_staged_frame.get();
+        let (base_mode, base_alpha, base_ck0, base_ck1, base_ck2) =
+            pack_passthrough_params(passthrough);
+        let foveation_data = *self.foveation_bytes.borrow();
 
-        for (view_idx, view_params) in view_params.iter().enumerate() {
-            let mut render_pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                label: None,
-                color_attachments: &[Some(RenderPassColorAttachment {
-                    view: &self.views_objects[view_idx].render_target
-                        [view_params.swapchain_index as usize],
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: LoadOp::Clear(Color::BLACK),
-                        store: StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
+        self.context
+            .cmd_ring
+            .borrow_mut()
+            .record_and_submit(|cmd, slot| unsafe {
+                self.foveation_ring.reset_slot(slot);
+                let ubo_offset = self.foveation_ring.write(slot, &foveation_data);
+
+                for (view_idx, vp) in view_params.iter().enumerate() {
+                    device.cmd_begin_render_pass(
+                        cmd,
+                        &vk::RenderPassBeginInfo::default()
+                            .render_pass(self.render_pass)
+                            .framebuffer(
+                                self.views_objects[view_idx].framebuffers
+                                    [vp.swapchain_index as usize],
+                            )
+                            .render_area(scissor[0])
+                            .clear_values(&clear_values),
+                        vk::SubpassContents::INLINE,
+                    );
+
+                    if has_frame {
+                        let transform = compute_reprojection_transform(
+                            vp.input_view_params,
+                            vp.output_view_params,
+                        );
+                        let (passthrough_mode, blend_alpha, flashlight_flag, ck0) =
+                            if let Some(hole) = flashlight[view_idx] {
+                                let alpha = match passthrough {
+                                    Some(PassthroughMode::Blend { threshold, .. }) => {
+                                        1.0 - threshold
+                                    }
+                                    _ => 1.0,
+                                };
+                                (
+                                    0u32,
+                                    alpha,
+                                    1u32,
+                                    Vec4::new(
+                                        hole.center_px.x,
+                                        hole.center_px.y,
+                                        hole.radius_px,
+                                        hole.feather_px,
+                                    ),
+                                )
+                            } else {
+                                (base_mode, base_alpha, 0u32, base_ck0)
+                            };
+                        let pc = StagedPushConstants {
+                            reprojection_transform: transform.to_cols_array(),
+                            view_idx: view_idx as u32,
+                            passthrough_mode,
+                            blend_alpha,
+                            flashlight: flashlight_flag,
+                            ck_channel0: ck0.to_array(),
+                            ck_channel1: base_ck1.to_array(),
+                            ck_channel2: base_ck2.to_array(),
+                        };
+
+                        device.cmd_set_viewport(cmd, 0, &viewport);
+                        device.cmd_set_scissor(cmd, 0, &scissor);
+                        device.cmd_bind_pipeline(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.pipeline,
+                        );
+                        device.cmd_bind_descriptor_sets(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.pipeline_layout,
+                            0,
+                            &[
+                                self.views_objects[view_idx].desc_set,
+                                self.foveation_ring.descriptor_set,
+                            ],
+                            &[ubo_offset],
+                        );
+                        device.cmd_push_constants(
+                            cmd,
+                            self.pipeline_layout,
+                            vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                            0,
+                            as_bytes(&pc),
+                        );
+                        device.cmd_draw(cmd, 4, 1, 0, 0);
+                    }
+
+                    device.cmd_end_render_pass(cmd);
+                }
             });
+    }
+}
 
-            if !self.has_staged_frame.get() {
-                continue;
+impl Drop for StagedStreamBackend {
+    fn drop(&mut self) {
+        self.context.wait_idle();
+        // Drop `StagingRenderer` first so its views/framebuffers referencing `staging_image` are
+        // destroyed before we destroy the staging images themselves.
+        drop(self.staging_renderer.take());
+        let device = self.context.ash_device();
+        unsafe {
+            for view_obj in &self.views_objects {
+                for &fb in &view_obj.framebuffers {
+                    device.destroy_framebuffer(fb, None);
+                }
+                for &view in &view_obj.swapchain_views {
+                    device.destroy_image_view(view, None);
+                }
+                device.destroy_image_view(view_obj.staging_view, None);
+                device.destroy_image(view_obj.staging_image, None);
+                device.free_memory(view_obj.staging_memory, None);
             }
-
-            let transform = compute_reprojection_transform(
-                view_params.input_view_params,
-                view_params.output_view_params,
-            );
-
-            let mut transform_bytes = [0u8; 64];
-            for (dst, v) in transform_bytes
-                .chunks_exact_mut(4)
-                .zip(transform.to_cols_array())
-            {
-                dst.copy_from_slice(&v.to_le_bytes());
-            }
-
-            render_pass.set_pipeline(&self.pipeline);
-            render_pass.set_push_constants(
-                ShaderStages::VERTEX_FRAGMENT,
-                TRANSFORM_CONST_OFFSET,
-                &transform_bytes,
-            );
-            render_pass.set_push_constants(
-                ShaderStages::VERTEX_FRAGMENT,
-                VIEW_INDEX_CONST_OFFSET,
-                &(view_idx as u32).to_le_bytes(),
-            );
-            render_pass.set_bind_group(0, &self.views_objects[view_idx].bind_group, &[]);
-            set_passthrough_push_constants(&mut render_pass, passthrough);
-            set_flashlight_hole(&mut render_pass, flashlight[view_idx], passthrough);
-            render_pass.draw(0..4, 0..1);
+            device.destroy_pipeline(self.pipeline, None);
+            device.destroy_pipeline_layout(self.pipeline_layout, None);
+            device.destroy_descriptor_pool(self.desc_pool, None);
+            device.destroy_descriptor_set_layout(self.tex_set_layout, None);
+            device.destroy_sampler(self.sampler, None);
+            device.destroy_shader_module(self.vert_module, None);
+            device.destroy_shader_module(self.frag_module, None);
+            device.destroy_render_pass(self.render_pass, None);
         }
-
-        self.context.queue.submit(iter::once(encoder.finish()));
     }
 }
 
@@ -2441,109 +2666,6 @@ fn pack_passthrough_params(config: Option<&PassthroughMode>) -> (u32, f32, Vec4,
                 config.value_end_max,
             ),
         ),
-    }
-}
-
-fn set_flashlight_hole(
-    render_pass: &mut RenderPass,
-    hole: Option<FlashlightHole>,
-    passthrough: Option<&PassthroughMode>,
-) {
-    let Some(hole) = hole else {
-        render_pass.set_push_constants(
-            ShaderStages::VERTEX_FRAGMENT,
-            FLASHLIGHT_FLAG_OFFSET,
-            &0u32.to_le_bytes(),
-        );
-        return;
-    };
-    render_pass.set_push_constants(
-        ShaderStages::VERTEX_FRAGMENT,
-        PASSTHROUGH_MODE_OFFSET,
-        &0u32.to_le_bytes(),
-    );
-    let alpha = match passthrough {
-        Some(PassthroughMode::Blend { threshold, .. }) => 1.0 - threshold,
-        _ => 1.0,
-    };
-    render_pass.set_push_constants(
-        ShaderStages::VERTEX_FRAGMENT,
-        ALPHA_CONST_OFFSET,
-        &alpha.to_le_bytes(),
-    );
-    render_pass.set_push_constants(
-        ShaderStages::VERTEX_FRAGMENT,
-        FLASHLIGHT_FLAG_OFFSET,
-        &1u32.to_le_bytes(),
-    );
-    let packed = Vec4::new(
-        hole.center_px.x,
-        hole.center_px.y,
-        hole.radius_px,
-        hole.feather_px,
-    );
-    render_pass.set_push_constants(
-        ShaderStages::VERTEX_FRAGMENT,
-        CK_CHANNEL0_CONST_OFFSET,
-        &packed.x.to_le_bytes(),
-    );
-    render_pass.set_push_constants(
-        ShaderStages::VERTEX_FRAGMENT,
-        CK_CHANNEL0_CONST_OFFSET + FLOAT_SIZE,
-        &packed.y.to_le_bytes(),
-    );
-    render_pass.set_push_constants(
-        ShaderStages::VERTEX_FRAGMENT,
-        CK_CHANNEL0_CONST_OFFSET + 2 * FLOAT_SIZE,
-        &packed.z.to_le_bytes(),
-    );
-    render_pass.set_push_constants(
-        ShaderStages::VERTEX_FRAGMENT,
-        CK_CHANNEL0_CONST_OFFSET + 3 * FLOAT_SIZE,
-        &packed.w.to_le_bytes(),
-    );
-}
-
-fn set_passthrough_push_constants(render_pass: &mut RenderPass, config: Option<&PassthroughMode>) {
-    fn set_u32(render_pass: &mut RenderPass, offset: u32, value: u32) {
-        render_pass.set_push_constants(ShaderStages::VERTEX_FRAGMENT, offset, &value.to_le_bytes());
-    }
-
-    fn set_float(render_pass: &mut RenderPass, offset: u32, value: f32) {
-        render_pass.set_push_constants(ShaderStages::VERTEX_FRAGMENT, offset, &value.to_le_bytes());
-    }
-
-    fn set_vec4(render_pass: &mut RenderPass, offset: u32, value: Vec4) {
-        render_pass.set_push_constants(
-            ShaderStages::VERTEX_FRAGMENT,
-            offset,
-            &value.x.to_le_bytes(),
-        );
-        render_pass.set_push_constants(
-            ShaderStages::VERTEX_FRAGMENT,
-            offset + FLOAT_SIZE,
-            &value.y.to_le_bytes(),
-        );
-        render_pass.set_push_constants(
-            ShaderStages::VERTEX_FRAGMENT,
-            offset + 2 * FLOAT_SIZE,
-            &value.z.to_le_bytes(),
-        );
-        render_pass.set_push_constants(
-            ShaderStages::VERTEX_FRAGMENT,
-            offset + 3 * FLOAT_SIZE,
-            &value.w.to_le_bytes(),
-        );
-    }
-
-    let (mode, alpha, ck0, ck1, ck2) = pack_passthrough_params(config);
-    set_u32(render_pass, PASSTHROUGH_MODE_OFFSET, mode);
-    if mode == 0 {
-        set_float(render_pass, ALPHA_CONST_OFFSET, alpha);
-    } else {
-        set_vec4(render_pass, CK_CHANNEL0_CONST_OFFSET, ck0);
-        set_vec4(render_pass, CK_CHANNEL1_CONST_OFFSET, ck1);
-        set_vec4(render_pass, CK_CHANNEL2_CONST_OFFSET, ck2);
     }
 }
 

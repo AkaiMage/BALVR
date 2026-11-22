@@ -10,7 +10,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-/// Creates the shared Vulkan + `wgpu` graphics context bound to `xr_instance` and `xr_system`,
+/// Creates the shared native Vulkan graphics context bound to `xr_instance` and `xr_system`,
 /// using `XR_KHR_vulkan_enable2` when available and falling back to legacy `XR_KHR_vulkan_enable`.
 pub fn create_graphics_context(
     xr_instance: &xr::Instance,

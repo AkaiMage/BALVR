@@ -5,9 +5,9 @@ use std::{cell::RefCell, ffi::CStr, mem, path::PathBuf, slice, sync::Mutex};
 /// Number of in-flight command buffers / dynamic UBO slices in the ring.
 pub(crate) const FRAME_RING: usize = 4;
 
-/// Core Vulkan handles whose lifetime outlives `wgpu` via `Arc<VulkanCore>` stored in `wgpu-hal`'s
-/// drop callbacks. Destroying `device` and `instance` happens strictly after `wgpu` and all
-/// renderers have released their references.
+/// Core Vulkan handles shared across all native Vulkan renderers via `Arc<VulkanCore>`.
+/// Destroying `device` and `instance` happens strictly after all renderers and caches have
+/// released their references.
 pub(crate) struct VulkanCore {
     pub _entry: ash::Entry,
     pub instance: ash::Instance,
@@ -507,6 +507,188 @@ pub(crate) fn create_image_2d(
             .bind_image_memory(image, memory, 0)
             .expect("vkBindImageMemory failed");
         (image, memory)
+    }
+}
+
+/// Allocates a tile-transient 2D image preferring `LAZILY_ALLOCATED` memory (0 DRAM bytes on
+/// tile-based mobile GPUs like Adreno GMEM), falling back to `DEVICE_LOCAL` if unavailable.
+pub(crate) fn create_transient_image_2d(
+    core: &VulkanCore,
+    size: UVec2,
+    format: vk::Format,
+    usage: vk::ImageUsageFlags,
+) -> (vk::Image, vk::DeviceMemory) {
+    unsafe {
+        let image = core
+            .device
+            .create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(format)
+                    .extent(vk::Extent3D {
+                        width: size.x,
+                        height: size.y,
+                        depth: 1,
+                    })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(usage | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                    .initial_layout(vk::ImageLayout::UNDEFINED),
+                None,
+            )
+            .expect("vkCreateImage (transient) failed");
+        let req = core.device.get_image_memory_requirements(image);
+        let mem_type = core
+            .find_memory_type(
+                req.memory_type_bits,
+                vk::MemoryPropertyFlags::LAZILY_ALLOCATED,
+            )
+            .or_else(|| {
+                core.find_memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            })
+            .or_else(|| {
+                core.find_memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::empty())
+            })
+            .expect("No suitable memory type for transient image");
+        let memory = core
+            .device
+            .allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(mem_type),
+                None,
+            )
+            .expect("vkAllocateMemory (transient image) failed");
+        core.device
+            .bind_image_memory(image, memory, 0)
+            .expect("vkBindImageMemory (transient image) failed");
+        (image, memory)
+    }
+}
+
+/// Uploads tightly packed RGBA8 pixels into mip 0 of `image` via a short-lived staging buffer,
+/// transitioning `UNDEFINED -> TRANSFER_DST_OPTIMAL -> SHADER_READ_ONLY_OPTIMAL`.
+pub(crate) fn upload_rgba8_image_2d(
+    core: &VulkanCore,
+    cmd_ring: &mut CmdRing,
+    image: vk::Image,
+    size: UVec2,
+    pixels: &[u8],
+) {
+    let byte_len = (size.x as u64) * (size.y as u64) * 4;
+    debug_assert_eq!(pixels.len() as u64, byte_len);
+    let device = &core.device;
+    unsafe {
+        let staging_buf = device
+            .create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(byte_len)
+                    .usage(vk::BufferUsageFlags::TRANSFER_SRC)
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                None,
+            )
+            .expect("vkCreateBuffer (upload staging) failed");
+        let req = device.get_buffer_memory_requirements(staging_buf);
+        let mem_type = core
+            .find_memory_type(
+                req.memory_type_bits,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )
+            .expect("No HOST_VISIBLE|HOST_COHERENT memory type for upload staging");
+        let staging_mem = device
+            .allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(mem_type),
+                None,
+            )
+            .expect("vkAllocateMemory (upload staging) failed");
+        device
+            .bind_buffer_memory(staging_buf, staging_mem, 0)
+            .expect("vkBindBufferMemory (upload staging) failed");
+        let ptr = device
+            .map_memory(staging_mem, 0, byte_len, vk::MemoryMapFlags::empty())
+            .expect("vkMapMemory (upload staging) failed") as *mut u8;
+        std::ptr::copy_nonoverlapping(pixels.as_ptr(), ptr, pixels.len());
+        device.unmap_memory(staging_mem);
+
+        cmd_ring.record_submit_and_wait(|cmd, _| {
+            cmd_image_barrier(
+                device,
+                cmd,
+                image,
+                vk::ImageAspectFlags::COLOR,
+                0,
+                1,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::AccessFlags::empty(),
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::TRANSFER,
+            );
+            let region = vk::BufferImageCopy {
+                buffer_offset: 0,
+                buffer_row_length: 0,
+                buffer_image_height: 0,
+                image_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                image_extent: vk::Extent3D {
+                    width: size.x,
+                    height: size.y,
+                    depth: 1,
+                },
+            };
+            device.cmd_copy_buffer_to_image(
+                cmd,
+                staging_buf,
+                image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[region],
+            );
+            cmd_image_barrier(
+                device,
+                cmd,
+                image,
+                vk::ImageAspectFlags::COLOR,
+                0,
+                1,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::AccessFlags::SHADER_READ,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+            );
+        });
+
+        device.destroy_buffer(staging_buf, None);
+        device.free_memory(staging_mem, None);
+    }
+}
+
+pub(crate) fn create_linear_clamp_sampler(device: &ash::Device) -> vk::Sampler {
+    unsafe {
+        device
+            .create_sampler(
+                &vk::SamplerCreateInfo::default()
+                    .mag_filter(vk::Filter::LINEAR)
+                    .min_filter(vk::Filter::LINEAR)
+                    .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+                    .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE),
+                None,
+            )
+            .expect("vkCreateSampler failed")
     }
 }
 

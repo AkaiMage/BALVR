@@ -102,6 +102,90 @@ const SHADERS: &[ShaderSpec] = &[
         output: "stream_direct_inset_fragment.frag.spv",
         defines: &[],
     },
+    ShaderSpec {
+        input: "resources/stream_staged_vertex.glsl",
+        stage: "vert",
+        output: "stream_staged_vertex.vert.spv",
+        defines: &[],
+    },
+    ShaderSpec {
+        input: "resources/stream_staged_fragment.glsl",
+        stage: "frag",
+        output: "stream_staged_fragment.frag.spv",
+        defines: &[],
+    },
+    ShaderSpec {
+        input: "resources/lobby_quad_vertex.glsl",
+        stage: "vert",
+        output: "lobby_quad_vertex.vert.spv",
+        defines: &[],
+    },
+    ShaderSpec {
+        input: "resources/lobby_quad_fragment.glsl",
+        stage: "frag",
+        output: "lobby_quad_fragment.frag.spv",
+        defines: &[],
+    },
+    ShaderSpec {
+        input: "resources/lobby_line_vertex.glsl",
+        stage: "vert",
+        output: "lobby_line_vertex.vert.spv",
+        defines: &[],
+    },
+    ShaderSpec {
+        input: "resources/lobby_line_fragment.glsl",
+        stage: "frag",
+        output: "lobby_line_fragment.frag.spv",
+        defines: &[],
+    },
+    ShaderSpec {
+        input: "resources/overlay_menu_vertex.glsl",
+        stage: "vert",
+        output: "overlay_menu_vertex.vert.spv",
+        defines: &[],
+    },
+    ShaderSpec {
+        input: "resources/overlay_menu_fragment.glsl",
+        stage: "frag",
+        output: "overlay_menu_fragment.frag.spv",
+        defines: &[],
+    },
+    ShaderSpec {
+        input: "resources/overlay_label_vertex.glsl",
+        stage: "vert",
+        output: "overlay_label_vertex.vert.spv",
+        defines: &[],
+    },
+    ShaderSpec {
+        input: "resources/overlay_label_fragment.glsl",
+        stage: "frag",
+        output: "overlay_label_fragment.frag.spv",
+        defines: &[],
+    },
+    ShaderSpec {
+        input: "resources/overlay_pointer_vertex.glsl",
+        stage: "vert",
+        output: "overlay_pointer_vertex.vert.spv",
+        defines: &[],
+    },
+    ShaderSpec {
+        input: "resources/overlay_pointer_fragment.glsl",
+        stage: "frag",
+        output: "overlay_pointer_fragment.frag.spv",
+        defines: &[],
+    },
+    ShaderSpec {
+        input: "resources/overlay_resolve_vertex.glsl",
+        stage: "vert",
+        output: "overlay_resolve_vertex.vert.spv",
+        defines: &[],
+    },
+    ShaderSpec {
+        input: "resources/overlay_resolve_fragment.glsl",
+        stage: "frag",
+        output: "overlay_resolve_fragment.frag.spv",
+        defines: &[],
+    },
 ];
 
 fn find_glslc() -> Option<PathBuf> {

@@ -932,8 +932,6 @@ dependencies = [
  "balvr_common",
  "balvr_session",
  "glyph_brush_layout",
- "pollster",
- "wgpu 25.0.2",
 ]
 
 [[package]]

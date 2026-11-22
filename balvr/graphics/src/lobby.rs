@@ -1,5 +1,11 @@
-use super::{GraphicsContext, MAX_PUSH_CONSTANTS_SIZE, SDR_FORMAT};
-use crate::HandData;
+use super::{
+    GraphicsContext, HandData, MAX_PUSH_CONSTANTS_SIZE, SDR_FORMAT_VK,
+    vk_util::{
+        as_bytes, create_image_2d, create_image_view_2d, create_linear_clamp_sampler,
+        create_shader_module, main_entry_name, upload_rgba8_image_2d,
+    },
+};
+use ash::vk::{self, Handle as _};
 use balvr_common::{
     BodySkeleton, DeviceMotion, ViewParams,
     glam::{IVec2, Mat4, Quat, UVec2, Vec3},
@@ -9,36 +15,38 @@ use glyph_brush_layout::{
     ab_glyph::{Font, FontRef, ScaleFont},
 };
 use std::{f32::consts::FRAC_PI_2, mem, rc::Rc};
-use wgpu::{
-    BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BindGroupLayoutDescriptor,
-    BindGroupLayoutEntry, BindingResource, BindingType, BlendComponent, BlendFactor,
-    BlendOperation, BlendState, Color, ColorTargetState, ColorWrites, CommandEncoderDescriptor,
-    Device, Extent3d, FilterMode, FragmentState, LoadOp, Operations, Origin3d,
-    PipelineLayoutDescriptor, PrimitiveState, PrimitiveTopology, PushConstantRange, RenderPass,
-    RenderPassColorAttachment, RenderPassDescriptor, RenderPipeline, RenderPipelineDescriptor,
-    SamplerBindingType, SamplerDescriptor, ShaderModuleDescriptor, ShaderStages, StoreOp,
-    TexelCopyBufferLayout, TexelCopyTextureInfo, Texture, TextureAspect, TextureSampleType,
-    TextureView, TextureViewDimension, VertexState, include_wgsl,
-};
 
-const TRANSFORM_CONST_SIZE: u32 = mem::size_of::<Mat4>() as u32;
-const OBJECT_TYPE_CONST_SIZE: u32 = mem::size_of::<u32>() as u32;
-const FLOOR_SIDE_CONST_SIZE: u32 = mem::size_of::<f32>() as u32;
-const COLOR_CONST_SIZE: u32 = mem::size_of::<u32>() as u32;
+const LOBBY_QUAD_VERT_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/lobby_quad_vertex.vert.spv"));
+const LOBBY_QUAD_FRAG_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/lobby_quad_fragment.frag.spv"));
+const LOBBY_LINE_VERT_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/lobby_line_vertex.vert.spv"));
+const LOBBY_LINE_FRAG_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/lobby_line_fragment.frag.spv"));
 
-const QUAD_PUSH_CONTANTS_SIZE: u32 =
-    TRANSFORM_CONST_SIZE + OBJECT_TYPE_CONST_SIZE + FLOOR_SIDE_CONST_SIZE;
-const LINE_PUSH_CONTANTS_SIZE: u32 = TRANSFORM_CONST_SIZE + COLOR_CONST_SIZE;
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct QuadPushConstants {
+    transform: [f32; 16],
+    object_type: u32,
+    floor_side: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct LinePushConstants {
+    transform: [f32; 16],
+    color: u32,
+}
+
+const QUAD_PUSH_CONSTANTS_SIZE: u32 = mem::size_of::<QuadPushConstants>() as u32;
+const LINE_PUSH_CONSTANTS_SIZE: u32 = mem::size_of::<LinePushConstants>() as u32;
 const _: () = assert!(
-    QUAD_PUSH_CONTANTS_SIZE <= MAX_PUSH_CONSTANTS_SIZE
-        && LINE_PUSH_CONTANTS_SIZE <= MAX_PUSH_CONSTANTS_SIZE,
+    QUAD_PUSH_CONSTANTS_SIZE <= MAX_PUSH_CONSTANTS_SIZE
+        && LINE_PUSH_CONSTANTS_SIZE <= MAX_PUSH_CONSTANTS_SIZE,
     "Push constants size exceeds the maximum size"
 );
-
-const TRANSFORM_CONST_OFFSET: u32 = 0;
-const OBJECT_TYPE_CONST_OFFSET: u32 = TRANSFORM_CONST_SIZE;
-const FLOOR_SIDE_CONST_OFFSET: u32 = OBJECT_TYPE_CONST_OFFSET + OBJECT_TYPE_CONST_SIZE;
-const COLOR_CONST_OFFSET: u32 = TRANSFORM_CONST_SIZE;
 
 const FLOOR_SIDE: f32 = 300.0;
 const HUD_DIST: f32 = 5.0;
@@ -154,62 +162,90 @@ const BODY_JOINT_RELATIONS_BD: [(usize, usize); 23] = [
     (21, 23),
 ];
 
-fn create_pipeline(
-    device: &Device,
-    label: &str,
-    bind_group_layouts: &[&BindGroupLayout],
-    push_constants_len: u32,
-    shader: ShaderModuleDescriptor,
-    topology: PrimitiveTopology,
-) -> RenderPipeline {
-    let shader_module = device.create_shader_module(shader);
-    device.create_render_pipeline(&RenderPipelineDescriptor {
-        label: Some(label),
-        // Note: Layout cannot be inferred because of a bug with push constants
-        layout: Some(&device.create_pipeline_layout(&PipelineLayoutDescriptor {
-            label: Some(label),
-            bind_group_layouts,
-            push_constant_ranges: &[PushConstantRange {
-                stages: ShaderStages::VERTEX_FRAGMENT,
-                range: 0..push_constants_len,
-            }],
-        })),
-        vertex: VertexState {
-            module: &shader_module,
-            entry_point: None,
-            compilation_options: Default::default(),
-            buffers: &[],
-        },
-        primitive: PrimitiveState {
-            topology,
-            ..Default::default()
-        },
-        depth_stencil: None,
-        multisample: Default::default(),
-        fragment: Some(FragmentState {
-            module: &shader_module,
-            entry_point: None,
-            compilation_options: Default::default(),
-            targets: &[Some(ColorTargetState {
-                format: SDR_FORMAT,
-                blend: Some(BlendState {
-                    color: BlendComponent {
-                        src_factor: BlendFactor::SrcAlpha,
-                        dst_factor: BlendFactor::OneMinusSrcAlpha,
-                        operation: BlendOperation::Add,
-                    },
-                    alpha: BlendComponent {
-                        src_factor: BlendFactor::One,
-                        dst_factor: BlendFactor::OneMinusSrcAlpha,
-                        operation: BlendOperation::Add,
-                    },
-                }),
-                write_mask: ColorWrites::ALL,
-            })],
-        }),
-        multiview: None,
-        cache: None,
-    })
+#[allow(clippy::too_many_arguments)]
+fn create_lobby_pipeline(
+    device: &ash::Device,
+    pipeline_cache: vk::PipelineCache,
+    render_pass: vk::RenderPass,
+    set_layouts: &[vk::DescriptorSetLayout],
+    push_constants_size: u32,
+    vert_module: vk::ShaderModule,
+    frag_module: vk::ShaderModule,
+    topology: vk::PrimitiveTopology,
+) -> (vk::PipelineLayout, vk::Pipeline) {
+    let push_ranges = [vk::PushConstantRange {
+        stage_flags: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+        offset: 0,
+        size: push_constants_size,
+    }];
+    let layout = unsafe {
+        device
+            .create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(set_layouts)
+                    .push_constant_ranges(&push_ranges),
+                None,
+            )
+            .expect("vkCreatePipelineLayout (lobby) failed")
+    };
+
+    let entry = main_entry_name();
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(vert_module)
+            .name(entry),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(frag_module)
+            .name(entry),
+    ];
+    let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+    let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(topology);
+    let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1)
+        .scissor_count(1);
+    let raster = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(vk::CullModeFlags::NONE)
+        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+        .line_width(1.0);
+    let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let blend_attachments = [vk::PipelineColorBlendAttachmentState::default()
+        .blend_enable(true)
+        .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+        .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+        .color_blend_op(vk::BlendOp::ADD)
+        .src_alpha_blend_factor(vk::BlendFactor::ONE)
+        .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+        .alpha_blend_op(vk::BlendOp::ADD)
+        .color_write_mask(vk::ColorComponentFlags::RGBA)];
+    let color_blend =
+        vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
+    let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+    let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+
+    let pipe_info = [vk::GraphicsPipelineCreateInfo::default()
+        .stages(&stages)
+        .vertex_input_state(&vertex_input)
+        .input_assembly_state(&input_assembly)
+        .viewport_state(&viewport_state)
+        .rasterization_state(&raster)
+        .multisample_state(&multisample)
+        .color_blend_state(&color_blend)
+        .dynamic_state(&dynamic)
+        .layout(layout)
+        .render_pass(render_pass)
+        .subpass(0)];
+
+    let pipeline = unsafe {
+        device
+            .create_graphics_pipelines(pipeline_cache, &pipe_info, None)
+            .expect("vkCreateGraphicsPipelines (lobby) failed")[0]
+    };
+
+    (layout, pipeline)
 }
 
 pub struct LobbyViewParams {
@@ -219,11 +255,25 @@ pub struct LobbyViewParams {
 
 pub struct LobbyRenderer {
     context: Rc<GraphicsContext>,
-    quad_pipeline: RenderPipeline,
-    line_pipeline: RenderPipeline,
-    hud_texture: Texture,
-    bind_group: BindGroup,
-    render_targets: [Vec<TextureView>; 2],
+    view_resolution: UVec2,
+    render_pass: vk::RenderPass,
+    quad_vert: vk::ShaderModule,
+    quad_frag: vk::ShaderModule,
+    line_vert: vk::ShaderModule,
+    line_frag: vk::ShaderModule,
+    hud_set_layout: vk::DescriptorSetLayout,
+    hud_desc_pool: vk::DescriptorPool,
+    hud_desc_set: vk::DescriptorSet,
+    hud_sampler: vk::Sampler,
+    hud_image: vk::Image,
+    hud_memory: vk::DeviceMemory,
+    hud_view: vk::ImageView,
+    quad_layout: vk::PipelineLayout,
+    quad_pipeline: vk::Pipeline,
+    line_layout: vk::PipelineLayout,
+    line_pipeline: vk::Pipeline,
+    swapchain_views: [Vec<vk::ImageView>; 2],
+    framebuffers: [Vec<vk::Framebuffer>; 2],
 }
 
 impl LobbyRenderer {
@@ -233,86 +283,190 @@ impl LobbyRenderer {
         swapchain_textures: [Vec<u64>; 2],
         initial_hud_message: &str,
     ) -> Self {
-        let device = &context.device;
+        let core = context.vk_core();
+        let device = &core.device;
 
-        let hud_texture =
-            super::create_texture(device, UVec2::ONE * HUD_TEXTURE_SIDE as u32, SDR_FORMAT);
+        let attachments = [vk::AttachmentDescription::default()
+            .format(SDR_FORMAT_VK)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
+        let color_refs = [vk::AttachmentReference {
+            attachment: 0,
+            layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        }];
+        let subpasses = [vk::SubpassDescription::default()
+            .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+            .color_attachments(&color_refs)];
+        let dependencies = [vk::SubpassDependency::default()
+            .src_subpass(vk::SUBPASS_EXTERNAL)
+            .dst_subpass(0)
+            .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+            .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+            .src_access_mask(vk::AccessFlags::empty())
+            .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)];
+        let render_pass = unsafe {
+            device
+                .create_render_pass(
+                    &vk::RenderPassCreateInfo::default()
+                        .attachments(&attachments)
+                        .subpasses(&subpasses)
+                        .dependencies(&dependencies),
+                    None,
+                )
+                .expect("vkCreateRenderPass (lobby) failed")
+        };
 
-        let bind_group_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-            label: None,
-            entries: &[
-                BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Texture {
-                        sample_type: TextureSampleType::Float { filterable: true },
-                        view_dimension: TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: ShaderStages::FRAGMENT,
-                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-
-        let quad_pipeline = create_pipeline(
-            device,
-            "lobby_quad",
-            &[&bind_group_layout],
-            QUAD_PUSH_CONTANTS_SIZE,
-            include_wgsl!("../resources/lobby_quad.wgsl"),
-            PrimitiveTopology::TriangleStrip,
+        let (hud_image, hud_memory) = create_image_2d(
+            core,
+            UVec2::splat(HUD_TEXTURE_SIDE as u32),
+            SDR_FORMAT_VK,
+            1,
+            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
         );
-
-        let line_pipeline = create_pipeline(
+        let hud_view = create_image_view_2d(
             device,
-            "lobby_line",
+            hud_image,
+            SDR_FORMAT_VK,
+            vk::ImageAspectFlags::COLOR,
+            0,
+            1,
+        );
+        let hud_sampler = create_linear_clamp_sampler(device);
+
+        let bindings = [vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+        let hud_set_layout = unsafe {
+            device
+                .create_descriptor_set_layout(
+                    &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                    None,
+                )
+                .expect("vkCreateDescriptorSetLayout (lobby) failed")
+        };
+        let pool_sizes = [vk::DescriptorPoolSize {
+            ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+            descriptor_count: 1,
+        }];
+        let hud_desc_pool = unsafe {
+            device
+                .create_descriptor_pool(
+                    &vk::DescriptorPoolCreateInfo::default()
+                        .max_sets(1)
+                        .pool_sizes(&pool_sizes),
+                    None,
+                )
+                .expect("vkCreateDescriptorPool (lobby) failed")
+        };
+        let set_layouts = [hud_set_layout];
+        let hud_desc_set = unsafe {
+            device
+                .allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(hud_desc_pool)
+                        .set_layouts(&set_layouts),
+                )
+                .expect("vkAllocateDescriptorSets (lobby) failed")[0]
+        };
+        let img_info = [vk::DescriptorImageInfo {
+            sampler: hud_sampler,
+            image_view: hud_view,
+            image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        }];
+        let writes = [vk::WriteDescriptorSet::default()
+            .dst_set(hud_desc_set)
+            .dst_binding(0)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(&img_info)];
+        unsafe {
+            device.update_descriptor_sets(&writes, &[]);
+        }
+
+        let quad_vert = create_shader_module(device, LOBBY_QUAD_VERT_SPV);
+        let quad_frag = create_shader_module(device, LOBBY_QUAD_FRAG_SPV);
+        let line_vert = create_shader_module(device, LOBBY_LINE_VERT_SPV);
+        let line_frag = create_shader_module(device, LOBBY_LINE_FRAG_SPV);
+
+        let (quad_layout, quad_pipeline) = create_lobby_pipeline(
+            device,
+            core.pipeline_cache,
+            render_pass,
+            &[hud_set_layout],
+            QUAD_PUSH_CONSTANTS_SIZE,
+            quad_vert,
+            quad_frag,
+            vk::PrimitiveTopology::TRIANGLE_STRIP,
+        );
+        let (line_layout, line_pipeline) = create_lobby_pipeline(
+            device,
+            core.pipeline_cache,
+            render_pass,
             &[],
-            LINE_PUSH_CONTANTS_SIZE,
-            include_wgsl!("../resources/lobby_line.wgsl"),
-            PrimitiveTopology::LineList,
+            LINE_PUSH_CONSTANTS_SIZE,
+            line_vert,
+            line_frag,
+            vk::PrimitiveTopology::LINE_LIST,
         );
 
-        let bind_group = device.create_bind_group(&BindGroupDescriptor {
-            label: None,
-            layout: &bind_group_layout,
-            entries: &[
-                BindGroupEntry {
-                    binding: 0,
-                    resource: BindingResource::TextureView(
-                        &hud_texture.create_view(&Default::default()),
-                    ),
-                },
-                BindGroupEntry {
-                    binding: 1,
-                    resource: BindingResource::Sampler(&device.create_sampler(
-                        &SamplerDescriptor {
-                            mag_filter: FilterMode::Linear,
-                            min_filter: FilterMode::Linear,
-                            ..Default::default()
-                        },
-                    )),
-                },
-            ],
-        });
-
-        let render_targets = [
-            super::create_vk_swapchain(device, &swapchain_textures[0], view_resolution, SDR_FORMAT),
-            super::create_vk_swapchain(device, &swapchain_textures[1], view_resolution, SDR_FORMAT),
-        ];
+        let mut swapchain_views: [Vec<vk::ImageView>; 2] = [Vec::new(), Vec::new()];
+        let mut framebuffers: [Vec<vk::Framebuffer>; 2] = [Vec::new(), Vec::new()];
+        for eye in 0..2 {
+            for &raw_img in &swapchain_textures[eye] {
+                let view = create_image_view_2d(
+                    device,
+                    vk::Image::from_raw(raw_img),
+                    SDR_FORMAT_VK,
+                    vk::ImageAspectFlags::COLOR,
+                    0,
+                    1,
+                );
+                let att = [view];
+                let fb = unsafe {
+                    device
+                        .create_framebuffer(
+                            &vk::FramebufferCreateInfo::default()
+                                .render_pass(render_pass)
+                                .attachments(&att)
+                                .width(view_resolution.x)
+                                .height(view_resolution.y)
+                                .layers(1),
+                            None,
+                        )
+                        .expect("vkCreateFramebuffer (lobby) failed")
+                };
+                swapchain_views[eye].push(view);
+                framebuffers[eye].push(fb);
+            }
+        }
 
         let this = Self {
             context,
+            view_resolution,
+            render_pass,
+            quad_vert,
+            quad_frag,
+            line_vert,
+            line_frag,
+            hud_set_layout,
+            hud_desc_pool,
+            hud_desc_set,
+            hud_sampler,
+            hud_image,
+            hud_memory,
+            hud_view,
+            quad_layout,
             quad_pipeline,
+            line_layout,
             line_pipeline,
-            hud_texture,
-            bind_group,
-            render_targets,
+            swapchain_views,
+            framebuffers,
         };
 
         this.update_hud_message(initial_hud_message);
@@ -379,24 +533,12 @@ impl LobbyRenderer {
             }
         }
 
-        self.context.queue.write_texture(
-            TexelCopyTextureInfo {
-                texture: &self.hud_texture,
-                mip_level: 0,
-                origin: Origin3d::ZERO,
-                aspect: TextureAspect::All,
-            },
+        upload_rgba8_image_2d(
+            self.context.vk_core(),
+            &mut self.context.cmd_ring.borrow_mut(),
+            self.hud_image,
+            UVec2::splat(HUD_TEXTURE_SIDE as u32),
             &buffer,
-            TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(HUD_TEXTURE_SIDE as u32 * 4),
-                rows_per_image: Some(HUD_TEXTURE_SIDE as u32),
-            },
-            Extent3d {
-                width: HUD_TEXTURE_SIDE as u32,
-                height: HUD_TEXTURE_SIDE as u32,
-                depth_or_array_layers: 1,
-            },
         );
     }
 
@@ -409,241 +551,262 @@ impl LobbyRenderer {
         render_background: bool,
         show_velocities: bool,
     ) {
-        let mut encoder = self
-            .context
-            .device
-            .create_command_encoder(&CommandEncoderDescriptor {
-                label: Some("lobby_command_encoder"),
-            });
+        let device = self.context.ash_device();
+        let viewport = [vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: self.view_resolution.x as f32,
+            height: self.view_resolution.y as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        }];
+        let scissor = [vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: vk::Extent2D {
+                width: self.view_resolution.x,
+                height: self.view_resolution.y,
+            },
+        }];
+        let clear_values = [vk::ClearValue {
+            color: vk::ClearColorValue {
+                float32: if render_background {
+                    [0.0, 0.0, 0.02, 1.0]
+                } else {
+                    [0.0, 0.0, 0.0, 0.0]
+                },
+            },
+        }];
 
-        for (view_idx, view_input) in view_params.iter().enumerate() {
-            let view = Mat4::from_rotation_translation(
-                view_input.view_params.pose.orientation,
-                view_input.view_params.pose.position,
-            )
-            .inverse();
-            let view_proj = super::projection_from_fov(view_input.view_params.fov) * view;
+        self.context
+            .cmd_ring
+            .borrow_mut()
+            .record_and_submit(|cmd, _| unsafe {
+                for (view_idx, view_input) in view_params.iter().enumerate() {
+                    let view = Mat4::from_rotation_translation(
+                        view_input.view_params.pose.orientation,
+                        view_input.view_params.pose.position,
+                    )
+                    .inverse();
+                    let view_proj = super::projection_from_fov(view_input.view_params.fov) * view;
 
-            let clear_color = if render_background {
-                Color {
-                    r: 0.0,
-                    g: 0.0,
-                    b: 0.02,
-                    a: 1.0,
-                }
-            } else {
-                Color::TRANSPARENT
-            };
-
-            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                label: Some(&format!("lobby_view_{view_idx}")),
-                color_attachments: &[Some(RenderPassColorAttachment {
-                    view: &self.render_targets[view_idx][view_input.swapchain_index as usize],
-                    resolve_target: None,
-                    ops: Operations {
-                        load: LoadOp::Clear(clear_color),
-                        store: StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-
-            fn transform_draw(pass: &mut RenderPass, transform: Mat4, vertices_count: u32) {
-                let mut data = [0u8; 64];
-                for (dst, v) in data.chunks_exact_mut(4).zip(transform.to_cols_array()) {
-                    dst.copy_from_slice(&v.to_le_bytes());
-                }
-                pass.set_push_constants(
-                    ShaderStages::VERTEX_FRAGMENT,
-                    TRANSFORM_CONST_OFFSET,
-                    &data,
-                );
-                pass.draw(0..vertices_count, 0..1);
-            }
-
-            // Draw the following geometry in the correct order (depth buffer is disabled)
-
-            // Bind quad pipeline
-            pass.set_pipeline(&self.quad_pipeline);
-            pass.set_bind_group(0, &self.bind_group, &[]);
-
-            if render_background {
-                // Render ground
-                pass.set_push_constants(
-                    ShaderStages::VERTEX_FRAGMENT,
-                    OBJECT_TYPE_CONST_OFFSET,
-                    &0_u32.to_le_bytes(),
-                );
-                pass.set_push_constants(
-                    ShaderStages::VERTEX_FRAGMENT,
-                    FLOOR_SIDE_CONST_OFFSET,
-                    &FLOOR_SIDE.to_le_bytes(),
-                );
-                let transform = view_proj
-                    * Mat4::from_rotation_x(-FRAC_PI_2)
-                    * Mat4::from_scale(Vec3::ONE * FLOOR_SIDE);
-                transform_draw(&mut pass, transform, 4);
-            }
-
-            // Render HUD
-            pass.set_push_constants(
-                ShaderStages::VERTEX_FRAGMENT,
-                OBJECT_TYPE_CONST_OFFSET,
-                &1_u32.to_le_bytes(),
-            );
-            for i in 0..4 {
-                let transform = Mat4::from_rotation_y(FRAC_PI_2 * i as f32)
-                    * Mat4::from_translation(Vec3::new(0.0, HUD_SIDE / 2.0, -HUD_DIST))
-                    * Mat4::from_scale(Vec3::ONE * HUD_SIDE);
-                transform_draw(&mut pass, view_proj * transform, 4);
-            }
-
-            fn draw_crosshair(
-                pass: &mut RenderPass,
-                motion: &DeviceMotion,
-                view_proj: Mat4,
-                show_velocities: bool,
-                color: &[u8; 4],
-            ) {
-                let hand_transform = Mat4::from_scale_rotation_translation(
-                    Vec3::ONE * 0.2,
-                    motion.pose.orientation,
-                    motion.pose.position,
-                );
-
-                // Draw crosshair
-                let segment_rotations = [
-                    Mat4::IDENTITY,
-                    Mat4::from_rotation_y(FRAC_PI_2),
-                    Mat4::from_rotation_x(FRAC_PI_2),
-                ];
-                pass.set_push_constants(ShaderStages::VERTEX_FRAGMENT, COLOR_CONST_OFFSET, color);
-                for rot in &segment_rotations {
-                    let transform = hand_transform
-                        * *rot
-                        * Mat4::from_scale(Vec3::ONE * 0.5)
-                        * Mat4::from_translation(Vec3::Z * 0.5);
-                    transform_draw(pass, view_proj * transform, 2);
-                }
-
-                if show_velocities {
-                    // Draw linear velocity
-                    let transform = Mat4::from_scale_rotation_translation(
-                        Vec3::ONE * motion.linear_velocity.length() * 0.2,
-                        Quat::from_rotation_arc(-Vec3::Z, motion.linear_velocity.normalize()),
-                        motion.pose.position,
+                    device.cmd_begin_render_pass(
+                        cmd,
+                        &vk::RenderPassBeginInfo::default()
+                            .render_pass(self.render_pass)
+                            .framebuffer(
+                                self.framebuffers[view_idx][view_input.swapchain_index as usize],
+                            )
+                            .render_area(scissor[0])
+                            .clear_values(&clear_values),
+                        vk::SubpassContents::INLINE,
                     );
-                    pass.set_push_constants(
-                        ShaderStages::VERTEX_FRAGMENT,
-                        COLOR_CONST_OFFSET,
-                        &[255, 0, 0, 255],
-                    );
-                    transform_draw(pass, view_proj * transform, 2);
+                    device.cmd_set_viewport(cmd, 0, &viewport);
+                    device.cmd_set_scissor(cmd, 0, &scissor);
 
-                    // Draw angular velocity
-                    let transform = Mat4::from_scale_rotation_translation(
-                        Vec3::ONE * motion.angular_velocity.length() * 0.01,
-                        Quat::from_rotation_arc(-Vec3::Z, motion.angular_velocity.normalize()),
-                        motion.pose.position,
-                    );
-                    pass.set_push_constants(
-                        ShaderStages::VERTEX_FRAGMENT,
-                        COLOR_CONST_OFFSET,
-                        &[0, 255, 0, 255],
-                    );
-                    transform_draw(pass, view_proj * transform, 2);
-                }
-            }
-
-            // Render hands and body skeleton
-            pass.set_pipeline(&self.line_pipeline);
-            for data in &hand_data {
-                if let Some(skeleton) = data.skeleton_joints {
-                    pass.set_push_constants(
-                        ShaderStages::VERTEX_FRAGMENT,
-                        COLOR_CONST_OFFSET,
-                        &[255, 255, 255, 255],
-                    );
-
-                    for (joint1_idx, joint2_idx) in HAND_SKELETON_BONES {
-                        let j1_pose = skeleton[joint1_idx];
-                        let j2_pose = skeleton[joint2_idx];
-
-                        let transform = Mat4::from_scale_rotation_translation(
-                            Vec3::ONE * Vec3::distance(j1_pose.position, j2_pose.position),
-                            j1_pose.orientation,
-                            j1_pose.position,
+                    let draw_quad = |transform: Mat4, object_type: u32, floor_side: f32| {
+                        let pc = QuadPushConstants {
+                            transform: transform.to_cols_array(),
+                            object_type,
+                            floor_side,
+                        };
+                        device.cmd_push_constants(
+                            cmd,
+                            self.quad_layout,
+                            vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                            0,
+                            as_bytes(&pc),
                         );
-                        transform_draw(&mut pass, view_proj * transform, 2);
+                        device.cmd_draw(cmd, 4, 1, 0, 0);
+                    };
+
+                    let draw_line = |transform: Mat4, color: [u8; 4]| {
+                        let pc = LinePushConstants {
+                            transform: transform.to_cols_array(),
+                            color: u32::from_le_bytes(color),
+                        };
+                        device.cmd_push_constants(
+                            cmd,
+                            self.line_layout,
+                            vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                            0,
+                            as_bytes(&pc),
+                        );
+                        device.cmd_draw(cmd, 2, 1, 0, 0);
+                    };
+
+                    // Draw geometry in back-to-front order (depth buffer is disabled).
+                    device.cmd_bind_pipeline(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.quad_pipeline,
+                    );
+                    device.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.quad_layout,
+                        0,
+                        &[self.hud_desc_set],
+                        &[],
+                    );
+
+                    if render_background {
+                        let transform = view_proj
+                            * Mat4::from_rotation_x(-FRAC_PI_2)
+                            * Mat4::from_scale(Vec3::ONE * FLOOR_SIDE);
+                        draw_quad(transform, 0, FLOOR_SIDE);
                     }
-                }
 
-                if let Some(motion) = data.grip_motion {
-                    draw_crosshair(
-                        &mut pass,
-                        &motion,
-                        view_proj,
-                        show_velocities,
-                        &[255, 255, 255, 255],
-                    );
-                }
+                    // Render HUD panels
+                    for i in 0..4 {
+                        let transform = Mat4::from_rotation_y(FRAC_PI_2 * i as f32)
+                            * Mat4::from_translation(Vec3::new(0.0, HUD_SIDE / 2.0, -HUD_DIST))
+                            * Mat4::from_scale(Vec3::ONE * HUD_SIDE);
+                        draw_quad(view_proj * transform, 1, FLOOR_SIDE);
+                    }
 
-                if let Some(motion) = data.detached_grip_motion {
-                    draw_crosshair(
-                        &mut pass,
-                        &motion,
-                        view_proj,
-                        show_velocities,
-                        &[50, 50, 50, 255],
-                    );
-                }
-            }
-
-            for motion in &additional_motions {
-                draw_crosshair(
-                    &mut pass,
-                    motion,
-                    view_proj,
-                    show_velocities,
-                    &[255, 255, 255, 255],
-                );
-            }
-
-            if let Some(skeleton) = &body_skeleton {
-                let (joints, relations) = match skeleton {
-                    BodySkeleton::Fb(skeleton) => {
-                        let mut joints = skeleton.upper_body.to_vec();
-                        if let Some(lower_body) = skeleton.lower_body {
-                            joints.extend(lower_body);
+                    let draw_crosshair = |motion: &DeviceMotion, color: [u8; 4]| {
+                        let hand_transform = Mat4::from_scale_rotation_translation(
+                            Vec3::ONE * 0.2,
+                            motion.pose.orientation,
+                            motion.pose.position,
+                        );
+                        let segment_rotations = [
+                            Mat4::IDENTITY,
+                            Mat4::from_rotation_y(FRAC_PI_2),
+                            Mat4::from_rotation_x(FRAC_PI_2),
+                        ];
+                        for rot in &segment_rotations {
+                            let transform = hand_transform
+                                * *rot
+                                * Mat4::from_scale(Vec3::ONE * 0.5)
+                                * Mat4::from_translation(Vec3::Z * 0.5);
+                            draw_line(view_proj * transform, color);
                         }
 
-                        let relations = BODY_JOINT_RELATIONS_FB.as_slice();
+                        if show_velocities {
+                            let transform = Mat4::from_scale_rotation_translation(
+                                Vec3::ONE * motion.linear_velocity.length() * 0.2,
+                                Quat::from_rotation_arc(
+                                    -Vec3::Z,
+                                    motion.linear_velocity.normalize(),
+                                ),
+                                motion.pose.position,
+                            );
+                            draw_line(view_proj * transform, [255, 0, 0, 255]);
 
-                        (joints, relations)
-                    }
-                    BodySkeleton::Bd(joints) => {
-                        (joints.0.to_vec(), BODY_JOINT_RELATIONS_BD.as_slice())
-                    }
-                };
+                            let transform = Mat4::from_scale_rotation_translation(
+                                Vec3::ONE * motion.angular_velocity.length() * 0.01,
+                                Quat::from_rotation_arc(
+                                    -Vec3::Z,
+                                    motion.angular_velocity.normalize(),
+                                ),
+                                motion.pose.position,
+                            );
+                            draw_line(view_proj * transform, [0, 255, 0, 255]);
+                        }
+                    };
 
-                for (joint1_idx, joint2_idx) in relations {
-                    if let (Some(Some(j1_pose)), Some(Some(j2_pose))) =
-                        (joints.get(*joint1_idx), joints.get(*joint2_idx))
-                    {
-                        let transform = Mat4::from_scale_rotation_translation(
-                            Vec3::ONE * Vec3::distance(j1_pose.position, j2_pose.position),
-                            Quat::from_rotation_arc(
-                                -Vec3::Z,
-                                (j2_pose.position - j1_pose.position).normalize(),
-                            ),
-                            j1_pose.position,
-                        );
-                        transform_draw(&mut pass, view_proj * transform, 2);
+                    // Render hands and body skeleton
+                    device.cmd_bind_pipeline(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.line_pipeline,
+                    );
+                    for data in &hand_data {
+                        if let Some(skeleton) = data.skeleton_joints {
+                            for (joint1_idx, joint2_idx) in HAND_SKELETON_BONES {
+                                let j1_pose = skeleton[joint1_idx];
+                                let j2_pose = skeleton[joint2_idx];
+
+                                let transform = Mat4::from_scale_rotation_translation(
+                                    Vec3::ONE * Vec3::distance(j1_pose.position, j2_pose.position),
+                                    j1_pose.orientation,
+                                    j1_pose.position,
+                                );
+                                draw_line(view_proj * transform, [255, 255, 255, 255]);
+                            }
+                        }
+
+                        if let Some(motion) = data.grip_motion {
+                            draw_crosshair(&motion, [255, 255, 255, 255]);
+                        }
+
+                        if let Some(motion) = data.detached_grip_motion {
+                            draw_crosshair(&motion, [50, 50, 50, 255]);
+                        }
                     }
+
+                    for motion in &additional_motions {
+                        draw_crosshair(motion, [255, 255, 255, 255]);
+                    }
+
+                    if let Some(skeleton) = &body_skeleton {
+                        let (joints, relations) = match skeleton {
+                            BodySkeleton::Fb(skeleton) => {
+                                let mut joints = skeleton.upper_body.to_vec();
+                                if let Some(lower_body) = skeleton.lower_body {
+                                    joints.extend(lower_body);
+                                }
+                                (joints, BODY_JOINT_RELATIONS_FB.as_slice())
+                            }
+                            BodySkeleton::Bd(joints) => {
+                                (joints.0.to_vec(), BODY_JOINT_RELATIONS_BD.as_slice())
+                            }
+                        };
+
+                        for (joint1_idx, joint2_idx) in relations {
+                            if let (Some(Some(j1_pose)), Some(Some(j2_pose))) =
+                                (joints.get(*joint1_idx), joints.get(*joint2_idx))
+                            {
+                                let transform = Mat4::from_scale_rotation_translation(
+                                    Vec3::ONE * Vec3::distance(j1_pose.position, j2_pose.position),
+                                    Quat::from_rotation_arc(
+                                        -Vec3::Z,
+                                        (j2_pose.position - j1_pose.position).normalize(),
+                                    ),
+                                    j1_pose.position,
+                                );
+                                draw_line(view_proj * transform, [255, 255, 255, 255]);
+                            }
+                        }
+                    }
+
+                    device.cmd_end_render_pass(cmd);
+                }
+            });
+    }
+}
+
+impl Drop for LobbyRenderer {
+    fn drop(&mut self) {
+        self.context.wait_idle();
+        let device = self.context.ash_device();
+        unsafe {
+            for fbs in &self.framebuffers {
+                for &fb in fbs {
+                    device.destroy_framebuffer(fb, None);
                 }
             }
+            for views in &self.swapchain_views {
+                for &view in views {
+                    device.destroy_image_view(view, None);
+                }
+            }
+            device.destroy_pipeline(self.quad_pipeline, None);
+            device.destroy_pipeline_layout(self.quad_layout, None);
+            device.destroy_pipeline(self.line_pipeline, None);
+            device.destroy_pipeline_layout(self.line_layout, None);
+            device.destroy_descriptor_pool(self.hud_desc_pool, None);
+            device.destroy_descriptor_set_layout(self.hud_set_layout, None);
+            device.destroy_sampler(self.hud_sampler, None);
+            device.destroy_image_view(self.hud_view, None);
+            device.destroy_image(self.hud_image, None);
+            device.free_memory(self.hud_memory, None);
+            device.destroy_shader_module(self.quad_vert, None);
+            device.destroy_shader_module(self.quad_frag, None);
+            device.destroy_shader_module(self.line_vert, None);
+            device.destroy_shader_module(self.line_frag, None);
+            device.destroy_render_pass(self.render_pass, None);
         }
-
-        self.context.queue.submit(Some(encoder.finish()));
     }
 }

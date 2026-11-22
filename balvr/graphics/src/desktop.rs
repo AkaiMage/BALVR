@@ -1,6 +1,6 @@
 //! Desktop sessions: decoded pictures copied into stream textures, CRT baking, curved panel
-//! geometry with optional Vulkan fragment-density-map foveation, and the `wgpu` overlay with
-//! panel menus and controller rays.
+//! geometry with optional Vulkan fragment-density-map foveation, and the native Vulkan overlay
+//! with panel menus and controller rays.
 
 use super::{
     DecodedFrame, GraphicsContext,
@@ -15,7 +15,8 @@ use super::{
     vk_util::{
         DynamicUboRing, FRAME_RING, StagedOptimalFdmImage, as_bytes, cmd_generate_mipmaps,
         cmd_image_barrier, consume_sync_fd_into_semaphore, create_fdm_image_view_2d,
-        create_image_2d, create_image_view_2d, create_shader_module, main_entry_name,
+        create_image_2d, create_image_view_2d, create_linear_clamp_sampler, create_shader_module,
+        create_transient_image_2d, main_entry_name, upload_rgba8_image_2d,
     },
 };
 use ash::vk::{self, Handle as _};
@@ -27,17 +28,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     ffi::c_void,
-    iter,
     rc::Rc,
-};
-use wgpu::{
-    BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout, BindGroupLayoutDescriptor,
-    BindGroupLayoutEntry, BindingResource, BindingType, BlendState, Color, ColorTargetState,
-    ColorWrites, Device, FragmentState, LoadOp, PipelineCompilationOptions,
-    PipelineLayoutDescriptor, PrimitiveState, PrimitiveTopology, PushConstantRange, Queue,
-    RenderPass, RenderPassColorAttachment, RenderPassDescriptor, RenderPipeline,
-    RenderPipelineDescriptor, SamplerBindingType, ShaderStages, StoreOp, Texture, TextureFormat,
-    TextureSampleType, TextureView, TextureViewDimension, VertexState, include_wgsl,
 };
 
 const DESKTOP_BLIT_VERT_SPV: &[u8] =
@@ -57,6 +48,26 @@ const POINTER_VERT_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/pointer_geometry.vert.spv"));
 const POINTER_FRAG_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/pointer_geometry.frag.spv"));
+const OVERLAY_MENU_VERT_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/overlay_menu_vertex.vert.spv"));
+const OVERLAY_MENU_FRAG_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/overlay_menu_fragment.frag.spv"));
+const OVERLAY_LABEL_VERT_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/overlay_label_vertex.vert.spv"));
+const OVERLAY_LABEL_FRAG_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/overlay_label_fragment.frag.spv"));
+const OVERLAY_POINTER_VERT_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/overlay_pointer_vertex.vert.spv"));
+const OVERLAY_POINTER_FRAG_SPV: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/overlay_pointer_fragment.frag.spv"
+));
+const OVERLAY_RESOLVE_VERT_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/overlay_resolve_vertex.vert.spv"));
+const OVERLAY_RESOLVE_FRAG_SPV: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/overlay_resolve_fragment.frag.spv"
+));
 
 /// A flat rectangle in the room, such as a dimmed desktop or a menu control.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -343,8 +354,6 @@ pub struct DesktopPictureTarget {
     size: UVec2,
     mip_levels: u32,
     mips_dirty: Cell<bool>,
-    /// True once `wgpu` (`DesktopOverlayRenderer`) has rendered into this target as `Keyboard`.
-    wgpu_initialized: Cell<bool>,
 }
 
 impl DesktopPictureTarget {
@@ -408,11 +417,10 @@ impl DesktopPictureTarget {
             size,
             mip_levels: levels,
             mips_dirty: Cell::new(false),
-            wgpu_initialized: Cell::new(false),
         }
     }
 
-    /// Raw `VkImage` handle (`u64`) for wrapping into `wgpu` (`DesktopOverlayRenderer::set_targets`).
+    /// Raw `VkImage` handle (`u64`) for passing to `DesktopOverlayRenderer::set_targets`.
     pub fn vk_image(&self) -> u64 {
         self.image.as_raw()
     }
@@ -432,64 +440,6 @@ impl DesktopPictureTarget {
 
     pub fn has_dirty_mipmaps(&self) -> bool {
         self.mip_levels > 1 && self.mips_dirty.get()
-    }
-
-    /// Transitions mip 0 back to `COLOR_ATTACHMENT_OPTIMAL` before `wgpu` (`DesktopOverlayRenderer`)
-    /// draws the virtual keyboard into it again.
-    pub fn prepare_for_wgpu_write(&self) {
-        if !self.wgpu_initialized.get() {
-            return;
-        }
-        let device = self.context.ash_device();
-        let image = self.image;
-        self.context
-            .cmd_ring
-            .borrow_mut()
-            .record_and_submit(|cmd, _| unsafe {
-                cmd_image_barrier(
-                    device,
-                    cmd,
-                    image,
-                    vk::ImageAspectFlags::COLOR,
-                    0,
-                    1,
-                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                    vk::AccessFlags::SHADER_READ,
-                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                    vk::PipelineStageFlags::FRAGMENT_SHADER,
-                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                );
-            });
-    }
-
-    /// Transitions mip 0 from `COLOR_ATTACHMENT_OPTIMAL` (left by `wgpu`) to
-    /// `SHADER_READ_ONLY_OPTIMAL` so `PanelGeometry` can sample it in the same frame.
-    pub fn finish_wgpu_write(&self) {
-        let context = Rc::clone(&self.context);
-        context.cmd_ring.borrow_mut().record_and_submit(|cmd, _| {
-            self.record_finish_wgpu_write(cmd);
-        });
-    }
-
-    pub(crate) fn record_finish_wgpu_write(&self, cmd: vk::CommandBuffer) {
-        self.wgpu_initialized.set(true);
-        unsafe {
-            cmd_image_barrier(
-                self.context.ash_device(),
-                cmd,
-                self.image,
-                vk::ImageAspectFlags::COLOR,
-                0,
-                1,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                vk::AccessFlags::SHADER_READ,
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                vk::PipelineStageFlags::FRAGMENT_SHADER,
-            );
-        }
     }
 
     /// Rebuilds the mip chain via `vkCmdBlitImage` when level 0 has been written since the last build.
@@ -3066,10 +3016,6 @@ impl DesktopFrameRecorder {
         timer.cmd_end(self.cmd, index);
     }
 
-    pub fn finish_wgpu_write(&mut self, target: &DesktopPictureTarget) {
-        target.record_finish_wgpu_write(self.cmd);
-    }
-
     /// # Safety
     /// `buffer` must be a valid decoded AHardwareBuffer pinned for this frame's `submit_frame`.
     pub unsafe fn blit(
@@ -3142,19 +3088,41 @@ pub struct DesktopOverlayView {
 /// The virtual keyboard is drawn premultiplied into a texture the panel pass samples, so it
 /// shares the panels' depth. Quad-layer swapchains get straight alpha: Pico composites a
 /// premultiplied layer as if it were straight.
+///
+/// Straight-alpha targets use a single 2-subpass Vulkan render pass with a tile-transient
+/// `LAZILY_ALLOCATED` premultiplied attachment (0 DRAM bytes on Adreno GMEM): Subpass 0 renders
+/// premultiplied quads/labels/pointers and Subpass 1 resolves to straight alpha via `subpassLoad`.
 pub struct DesktopOverlayRenderer {
     context: Rc<GraphicsContext>,
-    format: TextureFormat,
-    render_targets: [Vec<TextureView>; 2],
-    /// Premultiplied drawing target for the eye overlay, resolved to straight alpha.
-    premultiplied_view: TextureView,
-    resolve_pipeline: RenderPipeline,
-    resolve_layout: BindGroupLayout,
-    resolve_bind_group: BindGroup,
-    pointer_pipeline: RenderPipeline,
-    menu_pipeline: RenderPipeline,
-    label_pipeline: RenderPipeline,
-    label_layout: BindGroupLayout,
+    format: vk::Format,
+    view_resolution: UVec2,
+    render_pass_resolved: vk::RenderPass,
+    render_pass_premultiplied: vk::RenderPass,
+    menu_vert: vk::ShaderModule,
+    menu_frag: vk::ShaderModule,
+    label_vert: vk::ShaderModule,
+    label_frag: vk::ShaderModule,
+    pointer_vert: vk::ShaderModule,
+    pointer_frag: vk::ShaderModule,
+    resolve_vert: vk::ShaderModule,
+    resolve_frag: vk::ShaderModule,
+    label_set_layout: vk::DescriptorSetLayout,
+    resolve_set_layout: vk::DescriptorSetLayout,
+    label_sampler: vk::Sampler,
+    menu_pipeline_layout: vk::PipelineLayout,
+    menu_pipeline_resolved: vk::Pipeline,
+    menu_pipeline_premul: vk::Pipeline,
+    label_pipeline_layout: vk::PipelineLayout,
+    label_pipeline_resolved: vk::Pipeline,
+    label_pipeline_premul: vk::Pipeline,
+    pointer_pipeline_layout: vk::PipelineLayout,
+    pointer_pipeline: vk::Pipeline,
+    resolve_pipeline_layout: vk::PipelineLayout,
+    resolve_pipeline: vk::Pipeline,
+    /// Shared tile-transient premultiplied scratch attachment for the eye overlay (2-subpass GMEM).
+    eye_transient: TransientResolveAttachment,
+    eye_views: [Vec<vk::ImageView>; 2],
+    eye_framebuffers: [Vec<vk::Framebuffer>; 2],
     /// Indexed by `OverlaySurface`.
     surfaces: [SurfaceState; 2],
 }
@@ -3168,23 +3136,432 @@ pub enum OverlaySurface {
     Keyboard = 1,
 }
 
+/// Tile-transient `LAZILY_ALLOCATED` premultiplied color attachment + input-attachment descriptor
+/// set for Subpass 1 `subpassLoad` straight-alpha resolve.
+struct TransientResolveAttachment {
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    view: vk::ImageView,
+    desc_pool: vk::DescriptorPool,
+    desc_set: vk::DescriptorSet,
+}
+
+impl TransientResolveAttachment {
+    fn new(
+        core: &super::vk_util::VulkanCore,
+        resolution: UVec2,
+        format: vk::Format,
+        resolve_set_layout: vk::DescriptorSetLayout,
+    ) -> Self {
+        let device = &core.device;
+        let (image, memory) = create_transient_image_2d(
+            core,
+            resolution,
+            format,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::INPUT_ATTACHMENT,
+        );
+        let view = create_image_view_2d(device, image, format, vk::ImageAspectFlags::COLOR, 0, 1);
+        let pool_sizes = [vk::DescriptorPoolSize {
+            ty: vk::DescriptorType::INPUT_ATTACHMENT,
+            descriptor_count: 1,
+        }];
+        let desc_pool = unsafe {
+            device
+                .create_descriptor_pool(
+                    &vk::DescriptorPoolCreateInfo::default()
+                        .max_sets(1)
+                        .pool_sizes(&pool_sizes),
+                    None,
+                )
+                .expect("vkCreateDescriptorPool (overlay resolve) failed")
+        };
+        let layouts = [resolve_set_layout];
+        let desc_set = unsafe {
+            device
+                .allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(desc_pool)
+                        .set_layouts(&layouts),
+                )
+                .expect("vkAllocateDescriptorSets (overlay resolve) failed")[0]
+        };
+        let img_info = [vk::DescriptorImageInfo {
+            sampler: vk::Sampler::null(),
+            image_view: view,
+            image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        }];
+        let writes = [vk::WriteDescriptorSet::default()
+            .dst_set(desc_set)
+            .dst_binding(0)
+            .descriptor_type(vk::DescriptorType::INPUT_ATTACHMENT)
+            .image_info(&img_info)];
+        unsafe {
+            device.update_descriptor_sets(&writes, &[]);
+        }
+        Self {
+            image,
+            memory,
+            view,
+            desc_pool,
+            desc_set,
+        }
+    }
+
+    unsafe fn destroy(&self, device: &ash::Device) {
+        unsafe {
+            device.destroy_descriptor_pool(self.desc_pool, None);
+            device.destroy_image_view(self.view, None);
+            device.destroy_image(self.image, None);
+            device.free_memory(self.memory, None);
+        }
+    }
+}
+
+struct LabelAtlas {
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    view: vk::ImageView,
+    desc_pool: vk::DescriptorPool,
+    desc_set: vk::DescriptorSet,
+}
+
+impl LabelAtlas {
+    fn new(
+        context: &GraphicsContext,
+        set_layout: vk::DescriptorSetLayout,
+        sampler: vk::Sampler,
+        lines: &[String],
+        style: LabelStyle,
+    ) -> Self {
+        let (pixels, width, height) = label_atlas(lines, style);
+        let size = UVec2::new(width, height);
+        let core = context.vk_core();
+        let device = &core.device;
+        let (image, memory) = create_image_2d(
+            core,
+            size,
+            vk::Format::R8G8B8A8_UNORM,
+            1,
+            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+        );
+        upload_rgba8_image_2d(
+            core,
+            &mut context.cmd_ring.borrow_mut(),
+            image,
+            size,
+            &pixels,
+        );
+        let view = create_image_view_2d(
+            device,
+            image,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageAspectFlags::COLOR,
+            0,
+            1,
+        );
+        let pool_sizes = [vk::DescriptorPoolSize {
+            ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+            descriptor_count: 1,
+        }];
+        let desc_pool = unsafe {
+            device
+                .create_descriptor_pool(
+                    &vk::DescriptorPoolCreateInfo::default()
+                        .max_sets(1)
+                        .pool_sizes(&pool_sizes),
+                    None,
+                )
+                .expect("vkCreateDescriptorPool (overlay label) failed")
+        };
+        let layouts = [set_layout];
+        let desc_set = unsafe {
+            device
+                .allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(desc_pool)
+                        .set_layouts(&layouts),
+                )
+                .expect("vkAllocateDescriptorSets (overlay label) failed")[0]
+        };
+        let img_info = [vk::DescriptorImageInfo {
+            sampler,
+            image_view: view,
+            image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        }];
+        let writes = [vk::WriteDescriptorSet::default()
+            .dst_set(desc_set)
+            .dst_binding(0)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(&img_info)];
+        unsafe {
+            device.update_descriptor_sets(&writes, &[]);
+        }
+        Self {
+            image,
+            memory,
+            view,
+            desc_pool,
+            desc_set,
+        }
+    }
+
+    unsafe fn destroy(&self, device: &ash::Device) {
+        unsafe {
+            device.destroy_descriptor_pool(self.desc_pool, None);
+            device.destroy_image_view(self.view, None);
+            device.destroy_image(self.image, None);
+            device.free_memory(self.memory, None);
+        }
+    }
+}
+
 /// One surface's text and the images it is drawn into.
 struct SurfaceState {
     style: LabelStyle,
     /// Drawn premultiplied straight into its target, for the panel pass's cutout program,
     /// instead of resolved to straight alpha for a quad layer.
     premultiplied: bool,
-    label_bind_group: RefCell<BindGroup>,
+    label_atlas: RefCell<LabelAtlas>,
     label_lines: RefCell<Vec<String>>,
-    /// Texture views, recreated when the surface's pixel size changes.
+    /// Target views and framebuffers, recreated when the surface's pixel size changes.
     views: RefCell<Option<MenuViews>>,
 }
 
 struct MenuViews {
-    targets: Vec<TextureView>,
-    /// The premultiplied texture drawn first and its resolve bind group, for a straight-alpha
-    /// target. `None` for a surface drawn premultiplied straight into its target.
-    paint: Option<(TextureView, BindGroup)>,
+    resolution: UVec2,
+    target_views: Vec<vk::ImageView>,
+    framebuffers: Vec<vk::Framebuffer>,
+    /// Tile-transient premultiplied attachment for straight-alpha surfaces (`None` for
+    /// premultiplied surfaces like `Keyboard`).
+    transient: Option<TransientResolveAttachment>,
+}
+
+impl MenuViews {
+    unsafe fn destroy(&self, device: &ash::Device) {
+        unsafe {
+            for &fb in &self.framebuffers {
+                device.destroy_framebuffer(fb, None);
+            }
+            for &view in &self.target_views {
+                device.destroy_image_view(view, None);
+            }
+            if let Some(transient) = &self.transient {
+                transient.destroy(device);
+            }
+        }
+    }
+}
+
+fn create_overlay_resolved_render_pass(device: &ash::Device, format: vk::Format) -> vk::RenderPass {
+    let attachments = [
+        // Attachment 0: tile-transient premultiplied scratch (cleared in GMEM, never stored).
+        vk::AttachmentDescription::default()
+            .format(format)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .final_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+        // Attachment 1: straight-alpha OpenXR swapchain target (overwritten by Subpass 1 resolve).
+        vk::AttachmentDescription::default()
+            .format(format)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
+    ];
+    let subpass0_color = [vk::AttachmentReference {
+        attachment: 0,
+        layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+    }];
+    let subpass1_input = [vk::AttachmentReference {
+        attachment: 0,
+        layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+    }];
+    let subpass1_color = [vk::AttachmentReference {
+        attachment: 1,
+        layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+    }];
+    let subpasses = [
+        vk::SubpassDescription::default()
+            .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+            .color_attachments(&subpass0_color),
+        vk::SubpassDescription::default()
+            .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+            .input_attachments(&subpass1_input)
+            .color_attachments(&subpass1_color),
+    ];
+    let dependencies = [
+        vk::SubpassDependency::default()
+            .src_subpass(vk::SUBPASS_EXTERNAL)
+            .dst_subpass(0)
+            .src_stage_mask(
+                vk::PipelineStageFlags::FRAGMENT_SHADER
+                    | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            )
+            .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+            .src_access_mask(
+                vk::AccessFlags::INPUT_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+            )
+            .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+            .dependency_flags(vk::DependencyFlags::BY_REGION),
+        vk::SubpassDependency::default()
+            .src_subpass(0)
+            .dst_subpass(1)
+            .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+            .dst_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
+            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+            .dst_access_mask(vk::AccessFlags::INPUT_ATTACHMENT_READ)
+            .dependency_flags(vk::DependencyFlags::BY_REGION),
+        vk::SubpassDependency::default()
+            .src_subpass(1)
+            .dst_subpass(vk::SUBPASS_EXTERNAL)
+            .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+            .dst_stage_mask(vk::PipelineStageFlags::BOTTOM_OF_PIPE)
+            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+            .dst_access_mask(vk::AccessFlags::empty())
+            .dependency_flags(vk::DependencyFlags::BY_REGION),
+    ];
+    unsafe {
+        device
+            .create_render_pass(
+                &vk::RenderPassCreateInfo::default()
+                    .attachments(&attachments)
+                    .subpasses(&subpasses)
+                    .dependencies(&dependencies),
+                None,
+            )
+            .expect("vkCreateRenderPass (overlay resolved) failed")
+    }
+}
+
+fn create_overlay_premultiplied_render_pass(
+    device: &ash::Device,
+    format: vk::Format,
+) -> vk::RenderPass {
+    let attachments = [vk::AttachmentDescription::default()
+        .format(format)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .load_op(vk::AttachmentLoadOp::CLEAR)
+        .store_op(vk::AttachmentStoreOp::STORE)
+        .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+        .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+        .initial_layout(vk::ImageLayout::UNDEFINED)
+        .final_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+    let color_refs = [vk::AttachmentReference {
+        attachment: 0,
+        layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+    }];
+    let subpasses = [vk::SubpassDescription::default()
+        .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+        .color_attachments(&color_refs)];
+    let dependencies = [
+        vk::SubpassDependency::default()
+            .src_subpass(vk::SUBPASS_EXTERNAL)
+            .dst_subpass(0)
+            .src_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
+            .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+            .src_access_mask(vk::AccessFlags::SHADER_READ)
+            .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE),
+        vk::SubpassDependency::default()
+            .src_subpass(0)
+            .dst_subpass(vk::SUBPASS_EXTERNAL)
+            .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+            .dst_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
+            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ),
+    ];
+    unsafe {
+        device
+            .create_render_pass(
+                &vk::RenderPassCreateInfo::default()
+                    .attachments(&attachments)
+                    .subpasses(&subpasses)
+                    .dependencies(&dependencies),
+                None,
+            )
+            .expect("vkCreateRenderPass (overlay premultiplied) failed")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_overlay_pipeline(
+    device: &ash::Device,
+    pipeline_cache: vk::PipelineCache,
+    render_pass: vk::RenderPass,
+    subpass: u32,
+    layout: vk::PipelineLayout,
+    vert: vk::ShaderModule,
+    frag: vk::ShaderModule,
+    premultiplied_blend: bool,
+) -> vk::Pipeline {
+    let entry = main_entry_name();
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(vert)
+            .name(entry),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(frag)
+            .name(entry),
+    ];
+    let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+    let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1)
+        .scissor_count(1);
+    let raster = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(vk::CullModeFlags::NONE)
+        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+        .line_width(1.0);
+    let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let blend_attachment = if premultiplied_blend {
+        vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(true)
+            .src_color_blend_factor(vk::BlendFactor::ONE)
+            .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .color_blend_op(vk::BlendOp::ADD)
+            .src_alpha_blend_factor(vk::BlendFactor::ONE)
+            .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .alpha_blend_op(vk::BlendOp::ADD)
+            .color_write_mask(vk::ColorComponentFlags::RGBA)
+    } else {
+        vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(false)
+            .color_write_mask(vk::ColorComponentFlags::RGBA)
+    };
+    let blend_attachments = [blend_attachment];
+    let color_blend =
+        vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
+    let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+    let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+
+    let pipe_info = [vk::GraphicsPipelineCreateInfo::default()
+        .stages(&stages)
+        .vertex_input_state(&vertex_input)
+        .input_assembly_state(&input_assembly)
+        .viewport_state(&viewport_state)
+        .rasterization_state(&raster)
+        .multisample_state(&multisample)
+        .color_blend_state(&color_blend)
+        .dynamic_state(&dynamic)
+        .layout(layout)
+        .render_pass(render_pass)
+        .subpass(subpass)];
+    unsafe {
+        device
+            .create_graphics_pipelines(pipeline_cache, &pipe_info, None)
+            .expect("vkCreateGraphicsPipelines (overlay) failed")[0]
+    }
 }
 
 impl DesktopOverlayRenderer {
@@ -3194,71 +3571,228 @@ impl DesktopOverlayRenderer {
         swapchain_textures: [Vec<u64>; 2],
         target_format: i64,
     ) -> Self {
-        let device = &context.device;
-        let target_format = super::vk_format_to_wgpu(target_format);
+        let core = context.vk_core();
+        let device = &core.device;
+        let format = vk::Format::from_raw(target_format as i32);
 
-        let render_targets = swapchain_textures.map(|textures| {
-            super::create_vk_swapchain(device, &textures, view_resolution, target_format)
-        });
+        let render_pass_resolved = create_overlay_resolved_render_pass(device, format);
+        let render_pass_premultiplied = create_overlay_premultiplied_render_pass(device, format);
 
-        let premultiplied = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("desktop overlay"),
-            size: wgpu::Extent3d {
-                width: view_resolution.x,
-                height: view_resolution.y,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: target_format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let premultiplied_view = premultiplied.create_view(&Default::default());
-        let (resolve_pipeline, resolve_layout) = resolve_pipeline(device, target_format);
-        let resolve_bind_group = device.create_bind_group(&BindGroupDescriptor {
-            label: Some("desktop overlay resolve"),
-            layout: &resolve_layout,
-            entries: &[BindGroupEntry {
-                binding: 0,
-                resource: BindingResource::TextureView(&premultiplied_view),
-            }],
-        });
+        let label_bindings = [vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+        let label_set_layout = unsafe {
+            device
+                .create_descriptor_set_layout(
+                    &vk::DescriptorSetLayoutCreateInfo::default().bindings(&label_bindings),
+                    None,
+                )
+                .expect("vkCreateDescriptorSetLayout (overlay label) failed")
+        };
+        let resolve_bindings = [vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::INPUT_ATTACHMENT)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+        let resolve_set_layout = unsafe {
+            device
+                .create_descriptor_set_layout(
+                    &vk::DescriptorSetLayoutCreateInfo::default().bindings(&resolve_bindings),
+                    None,
+                )
+                .expect("vkCreateDescriptorSetLayout (overlay resolve) failed")
+        };
+        let label_sampler = create_linear_clamp_sampler(device);
 
-        let label_layout = label_layout(device);
+        let push_128 = [vk::PushConstantRange {
+            stage_flags: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+            offset: 0,
+            size: 128,
+        }];
+        let menu_pipeline_layout = unsafe {
+            device
+                .create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&push_128),
+                    None,
+                )
+                .expect("vkCreatePipelineLayout (overlay menu) failed")
+        };
+        let label_set_layouts = [label_set_layout];
+        let label_pipeline_layout = unsafe {
+            device
+                .create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo::default()
+                        .set_layouts(&label_set_layouts)
+                        .push_constant_ranges(&push_128),
+                    None,
+                )
+                .expect("vkCreatePipelineLayout (overlay label) failed")
+        };
+        let pointer_pipeline_layout = unsafe {
+            device
+                .create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&push_128),
+                    None,
+                )
+                .expect("vkCreatePipelineLayout (overlay pointer) failed")
+        };
+        let resolve_set_layouts = [resolve_set_layout];
+        let resolve_pipeline_layout = unsafe {
+            device
+                .create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo::default().set_layouts(&resolve_set_layouts),
+                    None,
+                )
+                .expect("vkCreatePipelineLayout (overlay resolve) failed")
+        };
+
+        let menu_vert = create_shader_module(device, OVERLAY_MENU_VERT_SPV);
+        let menu_frag = create_shader_module(device, OVERLAY_MENU_FRAG_SPV);
+        let label_vert = create_shader_module(device, OVERLAY_LABEL_VERT_SPV);
+        let label_frag = create_shader_module(device, OVERLAY_LABEL_FRAG_SPV);
+        let pointer_vert = create_shader_module(device, OVERLAY_POINTER_VERT_SPV);
+        let pointer_frag = create_shader_module(device, OVERLAY_POINTER_FRAG_SPV);
+        let resolve_vert = create_shader_module(device, OVERLAY_RESOLVE_VERT_SPV);
+        let resolve_frag = create_shader_module(device, OVERLAY_RESOLVE_FRAG_SPV);
+
+        let menu_pipeline_resolved = create_overlay_pipeline(
+            device,
+            core.pipeline_cache,
+            render_pass_resolved,
+            0,
+            menu_pipeline_layout,
+            menu_vert,
+            menu_frag,
+            true,
+        );
+        let menu_pipeline_premul = create_overlay_pipeline(
+            device,
+            core.pipeline_cache,
+            render_pass_premultiplied,
+            0,
+            menu_pipeline_layout,
+            menu_vert,
+            menu_frag,
+            true,
+        );
+        let label_pipeline_resolved = create_overlay_pipeline(
+            device,
+            core.pipeline_cache,
+            render_pass_resolved,
+            0,
+            label_pipeline_layout,
+            label_vert,
+            label_frag,
+            true,
+        );
+        let label_pipeline_premul = create_overlay_pipeline(
+            device,
+            core.pipeline_cache,
+            render_pass_premultiplied,
+            0,
+            label_pipeline_layout,
+            label_vert,
+            label_frag,
+            true,
+        );
+        let pointer_pipeline = create_overlay_pipeline(
+            device,
+            core.pipeline_cache,
+            render_pass_resolved,
+            0,
+            pointer_pipeline_layout,
+            pointer_vert,
+            pointer_frag,
+            true,
+        );
+        let resolve_pipeline = create_overlay_pipeline(
+            device,
+            core.pipeline_cache,
+            render_pass_resolved,
+            1,
+            resolve_pipeline_layout,
+            resolve_vert,
+            resolve_frag,
+            false,
+        );
+
+        let eye_transient =
+            TransientResolveAttachment::new(core, view_resolution, format, resolve_set_layout);
+        let mut eye_views: [Vec<vk::ImageView>; 2] = [Vec::new(), Vec::new()];
+        let mut eye_framebuffers: [Vec<vk::Framebuffer>; 2] = [Vec::new(), Vec::new()];
+        for eye in 0..2 {
+            for &raw_img in &swapchain_textures[eye] {
+                let view = create_image_view_2d(
+                    device,
+                    vk::Image::from_raw(raw_img),
+                    format,
+                    vk::ImageAspectFlags::COLOR,
+                    0,
+                    1,
+                );
+                let atts = [eye_transient.view, view];
+                let fb = unsafe {
+                    device
+                        .create_framebuffer(
+                            &vk::FramebufferCreateInfo::default()
+                                .render_pass(render_pass_resolved)
+                                .attachments(&atts)
+                                .width(view_resolution.x)
+                                .height(view_resolution.y)
+                                .layers(1),
+                            None,
+                        )
+                        .expect("vkCreateFramebuffer (overlay eye) failed")
+                };
+                eye_views[eye].push(view);
+                eye_framebuffers[eye].push(fb);
+            }
+        }
+
         let surfaces = [(MENU_LABELS, false), (KEY_LABELS, true)].map(|(style, premultiplied)| {
             let lines = vec![" ".to_owned()];
+            let atlas = LabelAtlas::new(&context, label_set_layout, label_sampler, &lines, style);
             SurfaceState {
                 style,
                 premultiplied,
-                label_bind_group: RefCell::new(label_bind_group(
-                    device,
-                    &context.queue,
-                    &label_layout,
-                    &lines,
-                    style,
-                )),
+                label_atlas: RefCell::new(atlas),
                 label_lines: RefCell::new(lines),
                 views: RefCell::new(None),
             }
         });
 
-        let pointer_pipeline = pointer_pipeline(device, target_format);
-        let menu_pipeline = menu_pipeline(device, target_format);
-        let label_pipeline = label_pipeline(device, &label_layout, target_format);
         Self {
             context,
-            format: target_format,
-            render_targets,
-            premultiplied_view,
-            resolve_pipeline,
-            resolve_layout,
-            resolve_bind_group,
+            format,
+            view_resolution,
+            render_pass_resolved,
+            render_pass_premultiplied,
+            menu_vert,
+            menu_frag,
+            label_vert,
+            label_frag,
+            pointer_vert,
+            pointer_frag,
+            resolve_vert,
+            resolve_frag,
+            label_set_layout,
+            resolve_set_layout,
+            label_sampler,
+            menu_pipeline_layout,
+            menu_pipeline_resolved,
+            menu_pipeline_premul,
+            label_pipeline_layout,
+            label_pipeline_resolved,
+            label_pipeline_premul,
+            pointer_pipeline_layout,
             pointer_pipeline,
-            menu_pipeline,
-            label_pipeline,
-            label_layout,
+            resolve_pipeline_layout,
+            resolve_pipeline,
+            eye_transient,
+            eye_views,
+            eye_framebuffers,
             surfaces,
         }
     }
@@ -3270,13 +3804,19 @@ impl DesktopOverlayRenderer {
         if lines.is_empty() || *state.label_lines.borrow() == lines {
             return;
         }
-        *state.label_bind_group.borrow_mut() = label_bind_group(
-            &self.context.device,
-            &self.context.queue,
-            &self.label_layout,
+        // `LabelAtlas::new` submits and waits on the shared graphics queue, guaranteeing prior
+        // frames sampling the old atlas have completed before we destroy it.
+        let new_atlas = LabelAtlas::new(
+            &self.context,
+            self.label_set_layout,
+            self.label_sampler,
             lines,
             state.style,
         );
+        let old_atlas = state.label_atlas.replace(new_atlas);
+        unsafe {
+            old_atlas.destroy(self.context.ash_device());
+        }
         *state.label_lines.borrow_mut() = lines.to_vec();
     }
 
@@ -3286,37 +3826,69 @@ impl DesktopOverlayRenderer {
         if resolution.x == 0 || resolution.y == 0 || vk_images.is_empty() {
             return;
         }
-        let device = &self.context.device;
+        let core = self.context.vk_core();
+        let device = &core.device;
         let state = &self.surfaces[surface as usize];
-        let targets = super::create_vk_swapchain(device, vk_images, resolution, self.format);
-        let paint = (!state.premultiplied).then(|| {
-            let paint = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("desktop menu"),
-                size: wgpu::Extent3d {
-                    width: resolution.x,
-                    height: resolution.y,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: self.format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            });
-            let paint_view = paint.create_view(&Default::default());
-            let bind_group = device.create_bind_group(&BindGroupDescriptor {
-                label: Some("desktop menu resolve"),
-                layout: &self.resolve_layout,
-                entries: &[BindGroupEntry {
-                    binding: 0,
-                    resource: BindingResource::TextureView(&paint_view),
-                }],
-            });
-            (paint_view, bind_group)
+
+        let transient = (!state.premultiplied).then(|| {
+            TransientResolveAttachment::new(core, resolution, self.format, self.resolve_set_layout)
         });
-        *state.views.borrow_mut() = Some(MenuViews { targets, paint });
+        let mut target_views = Vec::with_capacity(vk_images.len());
+        let mut framebuffers = Vec::with_capacity(vk_images.len());
+        for &raw_img in vk_images {
+            let view = create_image_view_2d(
+                device,
+                vk::Image::from_raw(raw_img),
+                self.format,
+                vk::ImageAspectFlags::COLOR,
+                0,
+                1,
+            );
+            let fb = unsafe {
+                if let Some(tr) = transient.as_ref() {
+                    let atts = [tr.view, view];
+                    device
+                        .create_framebuffer(
+                            &vk::FramebufferCreateInfo::default()
+                                .render_pass(self.render_pass_resolved)
+                                .attachments(&atts)
+                                .width(resolution.x)
+                                .height(resolution.y)
+                                .layers(1),
+                            None,
+                        )
+                        .expect("vkCreateFramebuffer (overlay menu) failed")
+                } else {
+                    let atts = [view];
+                    device
+                        .create_framebuffer(
+                            &vk::FramebufferCreateInfo::default()
+                                .render_pass(self.render_pass_premultiplied)
+                                .attachments(&atts)
+                                .width(resolution.x)
+                                .height(resolution.y)
+                                .layers(1),
+                            None,
+                        )
+                        .expect("vkCreateFramebuffer (overlay keyboard) failed")
+                }
+            };
+            target_views.push(view);
+            framebuffers.push(fb);
+        }
+
+        let old_views = state.views.replace(Some(MenuViews {
+            resolution,
+            target_views,
+            framebuffers,
+            transient,
+        }));
+        if let Some(old) = old_views {
+            self.context.cmd_ring.borrow().wait_all();
+            unsafe {
+                old.destroy(device);
+            }
+        }
     }
 
     /// Draws `quads` on `surface` so `view` fills target image `image_index`.
@@ -3332,57 +3904,115 @@ impl DesktopOverlayRenderer {
         let Some(framed) = framed.as_ref() else {
             return;
         };
-        let Some(target) = framed.targets.get(image_index as usize) else {
+        let Some(&framebuffer) = framed.framebuffers.get(image_index as usize) else {
             return;
         };
 
-        let mut encoder = self
-            .context
-            .device
-            .create_command_encoder(&Default::default());
-        {
-            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                label: Some("desktop menu"),
-                color_attachments: &[Some(RenderPassColorAttachment {
-                    view: framed.paint.as_ref().map_or(target, |(paint, _)| paint),
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: LoadOp::Clear(Color::TRANSPARENT),
-                        store: StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            let label_bind_group = state.label_bind_group.borrow();
-            let view_proj = view_projection(view).to_cols_array();
-            for quad in quads {
-                if quad.label {
-                    pass.set_pipeline(&self.label_pipeline);
-                    pass.set_bind_group(0, &*label_bind_group, &[]);
-                } else {
-                    pass.set_pipeline(&self.menu_pipeline);
+        let device = self.context.ash_device();
+        let viewport = [vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: framed.resolution.x as f32,
+            height: framed.resolution.y as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        }];
+        let scissor = [vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: vk::Extent2D {
+                width: framed.resolution.x,
+                height: framed.resolution.y,
+            },
+        }];
+        let clear_transparent = vk::ClearValue {
+            color: vk::ClearColorValue {
+                float32: [0.0, 0.0, 0.0, 0.0],
+            },
+        };
+        let clear_values = [clear_transparent, clear_transparent];
+        let label_desc_set = state.label_atlas.borrow().desc_set;
+        let view_proj = view_projection(view).to_cols_array();
+        let (render_pass, menu_pipeline, label_pipeline, resolve_desc_set) =
+            if let Some(tr) = framed.transient.as_ref() {
+                (
+                    self.render_pass_resolved,
+                    self.menu_pipeline_resolved,
+                    self.label_pipeline_resolved,
+                    Some(tr.desc_set),
+                )
+            } else {
+                (
+                    self.render_pass_premultiplied,
+                    self.menu_pipeline_premul,
+                    self.label_pipeline_premul,
+                    None,
+                )
+            };
+
+        self.context
+            .cmd_ring
+            .borrow_mut()
+            .record_and_submit(|cmd, _| unsafe {
+                device.cmd_begin_render_pass(
+                    cmd,
+                    &vk::RenderPassBeginInfo::default()
+                        .render_pass(render_pass)
+                        .framebuffer(framebuffer)
+                        .render_area(scissor[0])
+                        .clear_values(
+                            &clear_values[..if resolve_desc_set.is_some() { 2 } else { 1 }],
+                        ),
+                    vk::SubpassContents::INLINE,
+                );
+                device.cmd_set_viewport(cmd, 0, &viewport);
+                device.cmd_set_scissor(cmd, 0, &scissor);
+
+                for quad in quads {
+                    if quad.label {
+                        device.cmd_bind_pipeline(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            label_pipeline,
+                        );
+                        device.cmd_bind_descriptor_sets(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.label_pipeline_layout,
+                            0,
+                            &[label_desc_set],
+                            &[],
+                        );
+                        draw_menu_vk(device, cmd, self.label_pipeline_layout, &view_proj, quad);
+                    } else {
+                        device.cmd_bind_pipeline(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            menu_pipeline,
+                        );
+                        draw_menu_vk(device, cmd, self.menu_pipeline_layout, &view_proj, quad);
+                    }
                 }
-                draw_menu(&mut pass, &view_proj, quad);
-            }
-        }
-        if let Some((_, resolve)) = &framed.paint {
-            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                label: Some("desktop menu resolve"),
-                color_attachments: &[Some(RenderPassColorAttachment {
-                    view: target,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: LoadOp::Clear(Color::TRANSPARENT),
-                        store: StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
+
+                if let Some(resolve_set) = resolve_desc_set {
+                    device.cmd_next_subpass(cmd, vk::SubpassContents::INLINE);
+                    device.cmd_bind_pipeline(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.resolve_pipeline,
+                    );
+                    device.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.resolve_pipeline_layout,
+                        0,
+                        &[resolve_set],
+                        &[],
+                    );
+                    device.cmd_draw(cmd, 3, 1, 0, 0);
+                }
+
+                device.cmd_end_render_pass(cmd);
             });
-            pass.set_pipeline(&self.resolve_pipeline);
-            pass.set_bind_group(0, resolve, &[]);
-            pass.draw(0..3, 0..1);
-        }
-        self.context.queue.submit(iter::once(encoder.finish()));
     }
 
     /// Draws `menu` and then `pointers` over a transparent background in each eye.
@@ -3392,66 +4022,178 @@ impl DesktopOverlayRenderer {
         menu: &[MenuQuad],
         pointers: &[PointerRay],
     ) {
-        let mut encoder = self
-            .context
-            .device
-            .create_command_encoder(&Default::default());
+        let device = self.context.ash_device();
+        let viewport = [vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: self.view_resolution.x as f32,
+            height: self.view_resolution.y as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        }];
+        let scissor = [vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: vk::Extent2D {
+                width: self.view_resolution.x,
+                height: self.view_resolution.y,
+            },
+        }];
+        let clear_transparent = vk::ClearValue {
+            color: vk::ClearColorValue {
+                float32: [0.0, 0.0, 0.0, 0.0],
+            },
+        };
+        let clear_values = [clear_transparent, clear_transparent];
+        let label_desc_set = self.surfaces[OverlaySurface::Menu as usize]
+            .label_atlas
+            .borrow()
+            .desc_set;
 
-        for (view_idx, view) in views.iter().enumerate() {
-            {
-                let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                    label: Some("desktop overlay"),
-                    color_attachments: &[Some(RenderPassColorAttachment {
-                        view: &self.premultiplied_view,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: LoadOp::Clear(Color::TRANSPARENT),
-                            store: StoreOp::Store,
-                        },
-                    })],
-                    ..Default::default()
-                });
-                if !menu.is_empty() {
-                    let label_bind_group = self.surfaces[OverlaySurface::Menu as usize]
-                        .label_bind_group
-                        .borrow();
-                    let view_proj = view_projection(&view.view_params).to_cols_array();
-                    for quad in menu {
-                        if quad.label {
-                            pass.set_pipeline(&self.label_pipeline);
-                            pass.set_bind_group(0, &*label_bind_group, &[]);
-                        } else {
-                            pass.set_pipeline(&self.menu_pipeline);
+        self.context
+            .cmd_ring
+            .borrow_mut()
+            .record_and_submit(|cmd, _| unsafe {
+                for (view_idx, view) in views.iter().enumerate() {
+                    device.cmd_begin_render_pass(
+                        cmd,
+                        &vk::RenderPassBeginInfo::default()
+                            .render_pass(self.render_pass_resolved)
+                            .framebuffer(
+                                self.eye_framebuffers[view_idx][view.swapchain_index as usize],
+                            )
+                            .render_area(scissor[0])
+                            .clear_values(&clear_values),
+                        vk::SubpassContents::INLINE,
+                    );
+                    device.cmd_set_viewport(cmd, 0, &viewport);
+                    device.cmd_set_scissor(cmd, 0, &scissor);
+
+                    if !menu.is_empty() {
+                        let view_proj = view_projection(&view.view_params).to_cols_array();
+                        for quad in menu {
+                            if quad.label {
+                                device.cmd_bind_pipeline(
+                                    cmd,
+                                    vk::PipelineBindPoint::GRAPHICS,
+                                    self.label_pipeline_resolved,
+                                );
+                                device.cmd_bind_descriptor_sets(
+                                    cmd,
+                                    vk::PipelineBindPoint::GRAPHICS,
+                                    self.label_pipeline_layout,
+                                    0,
+                                    &[label_desc_set],
+                                    &[],
+                                );
+                                draw_menu_vk(
+                                    device,
+                                    cmd,
+                                    self.label_pipeline_layout,
+                                    &view_proj,
+                                    quad,
+                                );
+                            } else {
+                                device.cmd_bind_pipeline(
+                                    cmd,
+                                    vk::PipelineBindPoint::GRAPHICS,
+                                    self.menu_pipeline_resolved,
+                                );
+                                draw_menu_vk(
+                                    device,
+                                    cmd,
+                                    self.menu_pipeline_layout,
+                                    &view_proj,
+                                    quad,
+                                );
+                            }
                         }
-                        draw_menu(&mut pass, &view_proj, quad);
                     }
+
+                    if !pointers.is_empty() {
+                        device.cmd_bind_pipeline(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.pointer_pipeline,
+                        );
+                        for ray in pointers {
+                            draw_pointer_vk(
+                                device,
+                                cmd,
+                                self.pointer_pipeline_layout,
+                                &view.view_params,
+                                ray,
+                            );
+                        }
+                    }
+
+                    device.cmd_next_subpass(cmd, vk::SubpassContents::INLINE);
+                    device.cmd_bind_pipeline(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.resolve_pipeline,
+                    );
+                    device.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.resolve_pipeline_layout,
+                        0,
+                        &[self.eye_transient.desc_set],
+                        &[],
+                    );
+                    device.cmd_draw(cmd, 3, 1, 0, 0);
+
+                    device.cmd_end_render_pass(cmd);
                 }
-                if !pointers.is_empty() {
-                    pass.set_pipeline(&self.pointer_pipeline);
-                    for ray in pointers {
-                        draw_pointer(&mut pass, &view.view_params, ray);
-                    }
+            });
+    }
+}
+
+impl Drop for DesktopOverlayRenderer {
+    fn drop(&mut self) {
+        self.context.wait_idle();
+        let device = self.context.ash_device();
+        unsafe {
+            for surface in &self.surfaces {
+                if let Some(views) = surface.views.borrow_mut().take() {
+                    views.destroy(device);
+                }
+                surface.label_atlas.borrow().destroy(device);
+            }
+            for fbs in &self.eye_framebuffers {
+                for &fb in fbs {
+                    device.destroy_framebuffer(fb, None);
                 }
             }
-
-            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                label: Some("desktop overlay resolve"),
-                color_attachments: &[Some(RenderPassColorAttachment {
-                    view: &self.render_targets[view_idx][view.swapchain_index as usize],
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: LoadOp::Clear(Color::TRANSPARENT),
-                        store: StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            pass.set_pipeline(&self.resolve_pipeline);
-            pass.set_bind_group(0, &self.resolve_bind_group, &[]);
-            pass.draw(0..3, 0..1);
+            for views in &self.eye_views {
+                for &view in views {
+                    device.destroy_image_view(view, None);
+                }
+            }
+            self.eye_transient.destroy(device);
+            device.destroy_pipeline(self.menu_pipeline_resolved, None);
+            device.destroy_pipeline(self.menu_pipeline_premul, None);
+            device.destroy_pipeline_layout(self.menu_pipeline_layout, None);
+            device.destroy_pipeline(self.label_pipeline_resolved, None);
+            device.destroy_pipeline(self.label_pipeline_premul, None);
+            device.destroy_pipeline_layout(self.label_pipeline_layout, None);
+            device.destroy_pipeline(self.pointer_pipeline, None);
+            device.destroy_pipeline_layout(self.pointer_pipeline_layout, None);
+            device.destroy_pipeline(self.resolve_pipeline, None);
+            device.destroy_pipeline_layout(self.resolve_pipeline_layout, None);
+            device.destroy_sampler(self.label_sampler, None);
+            device.destroy_descriptor_set_layout(self.label_set_layout, None);
+            device.destroy_descriptor_set_layout(self.resolve_set_layout, None);
+            device.destroy_shader_module(self.menu_vert, None);
+            device.destroy_shader_module(self.menu_frag, None);
+            device.destroy_shader_module(self.label_vert, None);
+            device.destroy_shader_module(self.label_frag, None);
+            device.destroy_shader_module(self.pointer_vert, None);
+            device.destroy_shader_module(self.pointer_frag, None);
+            device.destroy_shader_module(self.resolve_vert, None);
+            device.destroy_shader_module(self.resolve_frag, None);
+            device.destroy_render_pass(self.render_pass_resolved, None);
+            device.destroy_render_pass(self.render_pass_premultiplied, None);
         }
-
-        self.context.queue.submit(iter::once(encoder.finish()));
     }
 }
 
@@ -3574,229 +4316,18 @@ fn label_atlas(lines: &[String], style: LabelStyle) -> (Vec<u8>, u32, u32) {
     (buffer, width, height)
 }
 
-fn label_layout(device: &Device) -> BindGroupLayout {
-    device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-        label: Some("desktop menu labels"),
-        entries: &[
-            BindGroupLayoutEntry {
-                binding: 0,
-                visibility: ShaderStages::FRAGMENT,
-                ty: BindingType::Texture {
-                    sample_type: TextureSampleType::Float { filterable: true },
-                    view_dimension: TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            BindGroupLayoutEntry {
-                binding: 1,
-                visibility: ShaderStages::FRAGMENT,
-                ty: BindingType::Sampler(SamplerBindingType::Filtering),
-                count: None,
-            },
-        ],
-    })
-}
-
-/// The label atlas for `lines`, bound for the label pipeline. The bind group keeps the texture.
-fn label_bind_group(
-    device: &Device,
-    queue: &Queue,
-    layout: &BindGroupLayout,
-    lines: &[String],
-    style: LabelStyle,
-) -> BindGroup {
-    let (pixels, width, height) = label_atlas(lines, style);
-    let size = wgpu::Extent3d {
-        width,
-        height,
-        depth_or_array_layers: 1,
-    };
-    let texture: Texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("desktop menu labels"),
-        size,
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
-    queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture: &texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        &pixels,
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(width * 4),
-            rows_per_image: Some(height),
-        },
-        size,
-    );
-    let view = texture.create_view(&Default::default());
-    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-        label: Some("desktop menu labels"),
-        mag_filter: wgpu::FilterMode::Linear,
-        min_filter: wgpu::FilterMode::Linear,
-        ..Default::default()
-    });
-    device.create_bind_group(&BindGroupDescriptor {
-        label: Some("desktop menu labels"),
-        layout,
-        entries: &[
-            BindGroupEntry {
-                binding: 0,
-                resource: BindingResource::TextureView(&view),
-            },
-            BindGroupEntry {
-                binding: 1,
-                resource: BindingResource::Sampler(&sampler),
-            },
-        ],
-    })
-}
-
-/// A pipeline drawing one shape from 128 bytes of push constants, premultiplied over the target.
-fn overlay_pipeline(
-    device: &Device,
-    label: &str,
-    shader: wgpu::ShaderModuleDescriptor<'_>,
-    bind_group_layouts: &[&BindGroupLayout],
-    format: TextureFormat,
-) -> RenderPipeline {
-    let shader = device.create_shader_module(shader);
-    device.create_render_pipeline(&RenderPipelineDescriptor {
-        label: Some(label),
-        layout: Some(&device.create_pipeline_layout(&PipelineLayoutDescriptor {
-            label: None,
-            bind_group_layouts,
-            push_constant_ranges: &[PushConstantRange {
-                stages: ShaderStages::VERTEX_FRAGMENT,
-                range: 0..128,
-            }],
-        })),
-        vertex: VertexState {
-            module: &shader,
-            entry_point: None,
-            compilation_options: PipelineCompilationOptions::default(),
-            buffers: &[],
-        },
-        primitive: PrimitiveState {
-            topology: PrimitiveTopology::TriangleList,
-            ..Default::default()
-        },
-        depth_stencil: None,
-        multisample: Default::default(),
-        fragment: Some(FragmentState {
-            module: &shader,
-            entry_point: None,
-            compilation_options: PipelineCompilationOptions::default(),
-            targets: &[Some(ColorTargetState {
-                format,
-                blend: Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                write_mask: ColorWrites::ALL,
-            })],
-        }),
-        multiview: None,
-        cache: None,
-    })
-}
-
-fn label_pipeline(
-    device: &Device,
-    layout: &BindGroupLayout,
-    format: TextureFormat,
-) -> RenderPipeline {
-    overlay_pipeline(
-        device,
-        "desktop menu label",
-        include_wgsl!("../resources/label.wgsl"),
-        &[layout],
-        format,
-    )
-}
-
-fn menu_pipeline(device: &Device, format: TextureFormat) -> RenderPipeline {
-    overlay_pipeline(
-        device,
-        "desktop menu",
-        include_wgsl!("../resources/menu.wgsl"),
-        &[],
-        format,
-    )
-}
-
-fn pointer_pipeline(device: &Device, format: TextureFormat) -> RenderPipeline {
-    overlay_pipeline(
-        device,
-        "desktop pointer",
-        include_wgsl!("../resources/pointer.wgsl"),
-        &[],
-        format,
-    )
-}
-
-fn resolve_pipeline(device: &Device, format: TextureFormat) -> (RenderPipeline, BindGroupLayout) {
-    let layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
-        label: Some("desktop overlay resolve"),
-        entries: &[BindGroupLayoutEntry {
-            binding: 0,
-            visibility: ShaderStages::FRAGMENT,
-            ty: BindingType::Texture {
-                sample_type: TextureSampleType::Float { filterable: false },
-                view_dimension: TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        }],
-    });
-    let shader =
-        device.create_shader_module(include_wgsl!("../resources/desktop_overlay_resolve.wgsl"));
-    let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
-        label: Some("desktop overlay resolve"),
-        layout: Some(&device.create_pipeline_layout(&PipelineLayoutDescriptor {
-            label: None,
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
-        })),
-        vertex: VertexState {
-            module: &shader,
-            entry_point: None,
-            compilation_options: PipelineCompilationOptions::default(),
-            buffers: &[],
-        },
-        primitive: PrimitiveState {
-            topology: PrimitiveTopology::TriangleList,
-            ..Default::default()
-        },
-        depth_stencil: None,
-        multisample: Default::default(),
-        fragment: Some(FragmentState {
-            module: &shader,
-            entry_point: None,
-            compilation_options: PipelineCompilationOptions::default(),
-            targets: &[Some(ColorTargetState {
-                format,
-                blend: None,
-                write_mask: ColorWrites::ALL,
-            })],
-        }),
-        multiview: None,
-        cache: None,
-    });
-    (pipeline, layout)
-}
-
 fn view_projection(eye: &ViewParams) -> Mat4 {
     let view = Mat4::from_rotation_translation(eye.pose.orientation, eye.pose.position).inverse();
     super::projection_from_fov(eye.fov) * view
 }
 
-fn draw_menu(pass: &mut RenderPass, view_proj: &[f32; 16], quad: &MenuQuad) {
+unsafe fn draw_menu_vk(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    layout: vk::PipelineLayout,
+    view_proj: &[f32; 16],
+    quad: &MenuQuad,
+) {
     let mut bytes = [0u8; 128];
     let alpha = quad.color[3];
     let values = view_proj.iter().copied().chain([
@@ -3820,8 +4351,16 @@ fn draw_menu(pass: &mut RenderPass, view_proj: &[f32; 16], quad: &MenuQuad) {
     for (dest, value) in bytes.chunks_exact_mut(4).zip(values) {
         dest.copy_from_slice(&value.to_le_bytes());
     }
-    pass.set_push_constants(ShaderStages::VERTEX_FRAGMENT, 0, &bytes);
-    pass.draw(0..6, 0..1);
+    unsafe {
+        device.cmd_push_constants(
+            cmd,
+            layout,
+            vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+            0,
+            &bytes,
+        );
+        device.cmd_draw(cmd, 6, 1, 0, 0);
+    }
 }
 
 const POINTER_RIBBON: u32 = 6;
@@ -3864,7 +4403,13 @@ fn pointer_vertex_count(ray: &PointerRay) -> u32 {
     }
 }
 
-fn draw_pointer(pass: &mut RenderPass, eye: &ViewParams, ray: &PointerRay) {
+unsafe fn draw_pointer_vk(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    layout: vk::PipelineLayout,
+    eye: &ViewParams,
+    ray: &PointerRay,
+) {
     let (view_proj, vectors) = pointer_params(eye, ray);
     let mut bytes = [0u8; 128];
     let values = view_proj
@@ -3874,8 +4419,16 @@ fn draw_pointer(pass: &mut RenderPass, eye: &ViewParams, ray: &PointerRay) {
     for (dest, value) in bytes.chunks_exact_mut(4).zip(values) {
         dest.copy_from_slice(&value.to_le_bytes());
     }
-    pass.set_push_constants(ShaderStages::VERTEX_FRAGMENT, 0, &bytes);
-    pass.draw(0..pointer_vertex_count(ray), 0..1);
+    unsafe {
+        device.cmd_push_constants(
+            cmd,
+            layout,
+            vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+            0,
+            &bytes,
+        );
+        device.cmd_draw(cmd, pointer_vertex_count(ray), 1, 0, 0);
+    }
 }
 
 #[cfg(test)]
@@ -3884,43 +4437,26 @@ mod tests {
 
     #[test]
     fn overlay_shaders_build() {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-        let Some(adapter) = instance
-            .enumerate_adapters(wgpu::Backends::all())
-            .into_iter()
-            .find(|adapter| {
-                adapter.features().contains(wgpu::Features::PUSH_CONSTANTS)
-                    && adapter.limits().max_push_constant_size >= crate::MAX_PUSH_CONSTANTS_SIZE
-            })
-        else {
-            return;
-        };
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: None,
-            required_features: wgpu::Features::PUSH_CONSTANTS,
-            required_limits: wgpu::Limits {
-                max_push_constant_size: crate::MAX_PUSH_CONSTANTS_SIZE,
-                ..adapter.limits()
-            },
-            memory_hints: wgpu::MemoryHints::Performance,
-            trace: wgpu::Trace::Off,
-        }))
-        .expect("device");
-        let format = TextureFormat::Rgba8UnormSrgb;
-        let _pointer = pointer_pipeline(&device, format);
-        let _menu = menu_pipeline(&device, format);
-        let layout = label_layout(&device);
-        let _label = label_pipeline(&device, &layout, format);
-        for style in [MENU_LABELS, KEY_LABELS] {
-            let _labels = label_bind_group(
-                &device,
-                &queue,
-                &layout,
-                &["Duplicate Panel".to_owned()],
-                style,
-            );
+        const SPIRV_MAGIC: u32 = 0x0723_0203;
+        for spv in [
+            OVERLAY_MENU_VERT_SPV,
+            OVERLAY_MENU_FRAG_SPV,
+            OVERLAY_LABEL_VERT_SPV,
+            OVERLAY_LABEL_FRAG_SPV,
+            OVERLAY_POINTER_VERT_SPV,
+            OVERLAY_POINTER_FRAG_SPV,
+            OVERLAY_RESOLVE_VERT_SPV,
+            OVERLAY_RESOLVE_FRAG_SPV,
+        ] {
+            assert!(spv.len() >= 20 && spv.len() % 4 == 0);
+            let magic = u32::from_le_bytes(spv[0..4].try_into().unwrap());
+            assert_eq!(magic, SPIRV_MAGIC);
         }
-        let _resolve = resolve_pipeline(&device, format);
+        for style in [MENU_LABELS, KEY_LABELS] {
+            let (pixels, w, h) = label_atlas(&["Duplicate Panel".to_owned()], style);
+            assert_eq!(pixels.len(), (w * h * 4) as usize);
+            assert!(pixels.iter().any(|&b| b != 0));
+        }
     }
 
     #[test]
