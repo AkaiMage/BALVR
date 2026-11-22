@@ -180,20 +180,17 @@ fn snapshot() -> SessionSnapshot {
     let mut foveal_inset_bitrate_bps = 0u64;
     let mut next_vsync_ns = 0u64;
     let offered_refresh_rates = balvr_server_core::offered_refresh_rates();
-    let streaming = SERVER_CORE_CONTEXT.read().is_some();
-    if let Some(context) = &*SERVER_CORE_CONTEXT.read() {
+    let context_guard = SERVER_CORE_CONTEXT.read();
+    let streaming = context_guard.is_some();
+    if let Some(context) = &*context_guard {
         let latency = context.get_motion_to_photon_latency();
         photon_ns = u64::try_from(latency.as_nanos()).unwrap_or(photon_ns);
         if let Some(until_vsync) = context.duration_until_next_vsync() {
             next_vsync_ns = u64::try_from(until_vsync.as_nanos()).unwrap_or(0);
         }
-        if let Some(head_motion) = context.get_device_motion(*HEAD_ID, stamp) {
-            head_linear_velocity = head_motion.linear_velocity.to_array();
-            head_angular_velocity = head_motion.angular_velocity.to_array();
-        }
         // The head in HEAD_POSE_QUEUE is already predicted to stamp + latency. Controllers use
         // their own tunable horizon and reversal damping so fast wrist snaps don't overshoot.
-        let (controller_offsets, controller_prediction) =
+        let (controller_offsets, controller_prediction, want_game_eye_gaze, inset_setting_bps) =
             balvr_server_core::with_settings(|settings| {
                 let controllers = settings
                     .headset
@@ -214,50 +211,63 @@ fn snapshot() -> SessionSnapshot {
                             swing_reversal_damping: c.swing_reversal_damping,
                         }
                     }),
+                    settings.headset.eye_tracking.game_eye_gaze,
+                    settings
+                        .video
+                        .foveal_chroma_inset
+                        .as_option()
+                        .map_or(0, |inset| u64::from(inset.bitrate_mbps) * 1_000_000),
                 )
             });
-        let predict_hand = |preferred_id: u64, fallback_id: Option<u64>, is_right: bool| {
-            // Pull the freshest 270 Hz controller sample directly from TrackingManager rather
-            // than pinning to HEAD_POSE_QUEUE's older `stamp`, shortening the needed prediction
-            // horizon whenever a newer controller packet has already arrived.
-            let (device_id, ctrl_stamp, motion) = context
-                .get_latest_device_motion(preferred_id)
-                .map(|(ts, m)| (preferred_id, ts, m))
-                .or_else(|| {
-                    fallback_id.and_then(|id| {
-                        context
-                            .get_latest_device_motion(id)
-                            .map(|(ts, m)| (id, ts, m))
-                    })
-                })?;
-            let accel = context.get_device_acceleration(device_id, ctrl_stamp);
-            let effective_mtp = effective_controller_horizon(stamp, ctrl_stamp, latency);
-            let predicted = tracking::predict_controller_for_horizon(
-                motion,
-                accel,
-                effective_mtp,
-                controller_prediction,
-            );
-            Some(apply_openxr_controller_offset(
-                controller_offsets,
-                is_right,
-                predicted,
-            ))
-        };
-        left_hand = predict_hand(*HAND_LEFT_OPENXR_GRIP_ID, Some(*HAND_LEFT_ID), false);
-        right_hand = predict_hand(*HAND_RIGHT_OPENXR_GRIP_ID, Some(*HAND_RIGHT_ID), true);
-        left_hand_aim = predict_hand(*HAND_LEFT_OPENXR_AIM_ID, None, false);
-        right_hand_aim = predict_hand(*HAND_RIGHT_OPENXR_AIM_ID, None, true);
-        left_hand_skeleton = context.get_hand_skeleton(HandType::Left, stamp);
-        right_hand_skeleton = context.get_hand_skeleton(HandType::Right, stamp);
-        // The gaze is taken with the head as it was sampled, not as predicted: the eyes hold on
-        // what they look at while the head turns.
-        if balvr_server_core::with_settings(|settings| settings.headset.eye_tracking.game_eye_gaze)
-            && let Some(sample) = context.get_eye_sample(stamp)
-            && let Some(head) = context.get_device_motion(*HEAD_ID, stamp)
-        {
-            eye_gaze = tracking::eye_gaze_pose(&sample, head.pose, &views);
-        }
+
+        // Acquire tracking_manager.read() once for head, all 4 hand poses, skeletons, and eye gaze.
+        context.with_tracking_manager(|tm| {
+            let head_motion = tm.get_device_motion(*HEAD_ID, stamp);
+            if let Some(hm) = head_motion {
+                head_linear_velocity = hm.linear_velocity.to_array();
+                head_angular_velocity = hm.angular_velocity.to_array();
+            }
+            let predict_hand = |preferred_id: u64, fallback_id: Option<u64>, is_right: bool| {
+                // Pull the freshest 270 Hz controller sample directly from TrackingManager rather
+                // than pinning to HEAD_POSE_QUEUE's older `stamp`, shortening the needed prediction
+                // horizon whenever a newer controller packet has already arrived.
+                let (device_id, ctrl_stamp, motion) = tm
+                    .get_latest_device_motion(preferred_id)
+                    .map(|(ts, m)| (preferred_id, ts, m))
+                    .or_else(|| {
+                        fallback_id.and_then(|id| {
+                            tm.get_latest_device_motion(id).map(|(ts, m)| (id, ts, m))
+                        })
+                    })?;
+                let accel = tm.get_device_acceleration_with_current(device_id, ctrl_stamp, motion);
+                let effective_mtp = effective_controller_horizon(stamp, ctrl_stamp, latency);
+                let predicted = tracking::predict_controller_for_horizon(
+                    motion,
+                    accel,
+                    effective_mtp,
+                    controller_prediction,
+                );
+                Some(apply_openxr_controller_offset(
+                    controller_offsets,
+                    is_right,
+                    predicted,
+                ))
+            };
+            left_hand = predict_hand(*HAND_LEFT_OPENXR_GRIP_ID, Some(*HAND_LEFT_ID), false);
+            right_hand = predict_hand(*HAND_RIGHT_OPENXR_GRIP_ID, Some(*HAND_RIGHT_ID), true);
+            left_hand_aim = predict_hand(*HAND_LEFT_OPENXR_AIM_ID, None, false);
+            right_hand_aim = predict_hand(*HAND_RIGHT_OPENXR_AIM_ID, None, true);
+            left_hand_skeleton = tm.get_hand_skeleton(HandType::Left, stamp).copied();
+            right_hand_skeleton = tm.get_hand_skeleton(HandType::Right, stamp).copied();
+            // The gaze is taken with the head as it was sampled, not as predicted: the eyes hold on
+            // what they look at while the head turns.
+            if want_game_eye_gaze
+                && let Some(sample) = tm.get_eye_sample(stamp)
+                && let Some(head) = head_motion
+            {
+                eye_gaze = tracking::eye_gaze_pose(&sample, head.pose, &views);
+            }
+        });
         let (cached_bitrate, cached_framerate) = configured_bitrate();
         if cached_bitrate > 0 {
             bitrate_bps = cached_bitrate;
@@ -266,16 +276,11 @@ fn snapshot() -> SessionSnapshot {
         }
         // Adaptive bitrate's share for the inset, else its setting, as the SteamVR encoder gets
         // from GetFovealInsetBitrateBps and m_fovealInsetBitrateMbps.
-        foveal_inset_bitrate_bps = context.foveal_inset_bitrate_bps().unwrap_or_else(|| {
-            balvr_server_core::with_settings(|settings| {
-                settings
-                    .video
-                    .foveal_chroma_inset
-                    .as_option()
-                    .map_or(0, |inset| u64::from(inset.bitrate_mbps) * 1_000_000)
-            })
-        });
+        foveal_inset_bitrate_bps = context
+            .foveal_inset_bitrate_bps()
+            .unwrap_or(inset_setting_bps);
     }
+    drop(context_guard);
     let (color_correction, game_eye_gaze, settings_hash) =
         balvr_server_core::with_settings(|settings| {
             use std::hash::{DefaultHasher, Hash, Hasher};

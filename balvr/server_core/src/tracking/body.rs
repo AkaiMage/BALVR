@@ -105,19 +105,18 @@ impl BodyTrackingSink {
     }
 }
 
-pub fn get_default_body_trackers_from_detached_controllers(
-    device_motions: &[(u64, DeviceMotion)],
-) -> Vec<(u64, DeviceMotion)> {
-    let mut poses = Vec::new();
-    for (id, motion) in device_motions {
-        if *id == *DETACHED_CONTROLLER_LEFT_ID {
-            poses.push((*BODY_LEFT_ELBOW_ID, *motion));
-        } else if *id == *DETACHED_CONTROLLER_RIGHT_ID {
-            poses.push((*BODY_RIGHT_ELBOW_ID, *motion));
+pub fn append_default_body_trackers_from_detached_controllers(
+    device_motions: &mut Vec<(u64, DeviceMotion)>,
+) {
+    let orig_len = device_motions.len();
+    for i in 0..orig_len {
+        let (id, motion) = device_motions[i];
+        if id == *DETACHED_CONTROLLER_LEFT_ID {
+            device_motions.push((*BODY_LEFT_ELBOW_ID, motion));
+        } else if id == *DETACHED_CONTROLLER_RIGHT_ID {
+            device_motions.push((*BODY_RIGHT_ELBOW_ID, motion));
         }
     }
-
-    poses
 }
 
 /// Body part a BD motion tracker in object tracking stands for.
@@ -154,6 +153,19 @@ fn body_tracker_id(role: BodyTrackerRole) -> u64 {
     }
 }
 
+pub fn append_default_body_trackers_from_motion_trackers_bd(
+    device_motions: &mut Vec<(u64, DeviceMotion)>,
+) {
+    let orig_len = device_motions.len();
+    for i in 0..orig_len {
+        let (id, motion) = device_motions[i];
+        if let Some(role) = bd_motion_tracker_role(id) {
+            device_motions.push((body_tracker_id(role), motion));
+        }
+    }
+}
+
+#[cfg(test)]
 pub fn get_default_body_trackers_from_motion_trackers_bd(
     device_motions: &[(u64, DeviceMotion)],
 ) -> Vec<(u64, DeviceMotion)> {
@@ -165,91 +177,46 @@ pub fn get_default_body_trackers_from_motion_trackers_bd(
 
 // Obtain predefined joints as trackers
 // TODO: make this customizable
-pub fn extract_default_trackers(skeleton: &BodySkeleton) -> Vec<(u64, DeviceMotion)> {
-    let mut poses = Vec::new();
-
-    match skeleton {
-        BodySkeleton::Fb(skeleton) => {
-            if let Some(pose) = skeleton.upper_body[CHEST_FB] {
-                poses.push((*BODY_CHEST_ID, pose));
-            }
-
-            if let Some(pose) = skeleton.upper_body[HIPS_FB] {
-                poses.push((*BODY_HIPS_ID, pose));
-            }
-
-            if let Some(pose) = skeleton.upper_body[LEFT_ARM_LOWER_FB] {
-                poses.push((*BODY_LEFT_ELBOW_ID, pose));
-            }
-
-            if let Some(pose) = skeleton.upper_body[RIGHT_ARM_LOWER_FB] {
-                poses.push((*BODY_RIGHT_ELBOW_ID, pose));
-            }
-
-            if let Some(lower_body) = skeleton.lower_body {
-                if let Some(pose) = lower_body[LEFT_LOWER_LEG_META] {
-                    poses.push((*BODY_LEFT_KNEE_ID, pose));
-                }
-
-                if let Some(pose) = lower_body[LEFT_FOOT_BALL_META] {
-                    poses.push((*BODY_LEFT_FOOT_ID, pose));
-                }
-
-                if let Some(pose) = lower_body[RIGHT_LOWER_LEG_META] {
-                    poses.push((*BODY_RIGHT_KNEE_ID, pose));
-                }
-
-                if let Some(pose) = lower_body[RIGHT_FOOT_BALL_META] {
-                    poses.push((*BODY_RIGHT_FOOT_ID, pose));
-                }
-            }
-        }
-        BodySkeleton::Bd(skeleton) => {
-            if let Some(pose) = skeleton.0[SPINE3_BD] {
-                poses.push((*BODY_HIPS_ID, pose));
-            }
-
-            if let Some(pose) = skeleton.0[PELVIS_BD] {
-                poses.push((*BODY_CHEST_ID, pose));
-            }
-
-            if let Some(pose) = skeleton.0[LEFT_ELBOW_BD] {
-                poses.push((*BODY_LEFT_ELBOW_ID, pose));
-            }
-
-            if let Some(pose) = skeleton.0[RIGHT_ELBOW_BD] {
-                poses.push((*BODY_RIGHT_ELBOW_ID, pose));
-            }
-
-            if let Some(pose) = skeleton.0[LEFT_KNEE_BD] {
-                poses.push((*BODY_LEFT_KNEE_ID, pose));
-            }
-
-            if let Some(pose) = skeleton.0[LEFT_FOOT_BD] {
-                poses.push((*BODY_LEFT_FOOT_ID, pose));
-            }
-
-            if let Some(pose) = skeleton.0[RIGHT_KNEE_BD] {
-                poses.push((*BODY_RIGHT_KNEE_ID, pose));
-            }
-
-            if let Some(pose) = skeleton.0[RIGHT_FOOT_BD] {
-                poses.push((*BODY_RIGHT_FOOT_ID, pose));
-            }
-        }
-    }
-
-    poses
-        .iter()
-        .map(|(id, pose)| {
-            (
-                *id,
+pub fn append_default_trackers(skeleton: &BodySkeleton, out: &mut Vec<(u64, DeviceMotion)>) {
+    let mut push_pose = |id: u64, pose: Option<balvr_common::Pose>| {
+        if let Some(pose) = pose {
+            out.push((
+                id,
                 DeviceMotion {
-                    pose: *pose,
+                    pose,
                     linear_velocity: Vec3::ZERO,
                     angular_velocity: Vec3::ZERO,
                 },
-            )
-        })
-        .collect()
+            ));
+        }
+    };
+
+    match skeleton {
+        BodySkeleton::Fb(skeleton) => {
+            push_pose(*BODY_CHEST_ID, skeleton.upper_body[CHEST_FB]);
+            push_pose(*BODY_HIPS_ID, skeleton.upper_body[HIPS_FB]);
+            push_pose(*BODY_LEFT_ELBOW_ID, skeleton.upper_body[LEFT_ARM_LOWER_FB]);
+            push_pose(
+                *BODY_RIGHT_ELBOW_ID,
+                skeleton.upper_body[RIGHT_ARM_LOWER_FB],
+            );
+
+            if let Some(lower_body) = skeleton.lower_body {
+                push_pose(*BODY_LEFT_KNEE_ID, lower_body[LEFT_LOWER_LEG_META]);
+                push_pose(*BODY_LEFT_FOOT_ID, lower_body[LEFT_FOOT_BALL_META]);
+                push_pose(*BODY_RIGHT_KNEE_ID, lower_body[RIGHT_LOWER_LEG_META]);
+                push_pose(*BODY_RIGHT_FOOT_ID, lower_body[RIGHT_FOOT_BALL_META]);
+            }
+        }
+        BodySkeleton::Bd(skeleton) => {
+            push_pose(*BODY_HIPS_ID, skeleton.0[SPINE3_BD]);
+            push_pose(*BODY_CHEST_ID, skeleton.0[PELVIS_BD]);
+            push_pose(*BODY_LEFT_ELBOW_ID, skeleton.0[LEFT_ELBOW_BD]);
+            push_pose(*BODY_RIGHT_ELBOW_ID, skeleton.0[RIGHT_ELBOW_BD]);
+            push_pose(*BODY_LEFT_KNEE_ID, skeleton.0[LEFT_KNEE_BD]);
+            push_pose(*BODY_LEFT_FOOT_ID, skeleton.0[LEFT_FOOT_BD]);
+            push_pose(*BODY_RIGHT_KNEE_ID, skeleton.0[RIGHT_KNEE_BD]);
+            push_pose(*BODY_RIGHT_FOOT_ID, skeleton.0[RIGHT_FOOT_BD]);
+        }
+    }
 }

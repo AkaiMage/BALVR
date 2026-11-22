@@ -100,18 +100,18 @@ bool TrackedDevice::register_device(bool await_activation) {
     if (await_activation) {
         auto lock = std::unique_lock<std::mutex>(this->activation_mutex);
         this->activation_condvar.wait_for(lock, std::chrono::seconds(1), [this] {
-            return this->activation_state != ActivationState::Pending;
+            return this->activation_state.load(std::memory_order_acquire)
+                != ActivationState::Pending;
         });
 
-        return this->activation_state == ActivationState::Success;
+        return this->activation_state.load(std::memory_order_acquire) == ActivationState::Success;
     } else {
         return true;
     }
 }
 
 bool TrackedDevice::is_activated() {
-    auto guard = std::lock_guard<std::mutex>(this->activation_mutex);
-    return this->activation_state == ActivationState::Success;
+    return this->activation_state.load(std::memory_order_acquire) == ActivationState::Success;
 }
 
 vr::EVRInitError TrackedDevice::Activate(vr::TrackedDeviceIndex_t object_id) {
@@ -122,9 +122,9 @@ vr::EVRInitError TrackedDevice::Activate(vr::TrackedDeviceIndex_t object_id) {
         auto guard = std::lock_guard<std::mutex>(this->activation_mutex);
 
         if (this->activate()) {
-            this->activation_state = ActivationState::Success;
+            this->activation_state.store(ActivationState::Success, std::memory_order_release);
         } else {
-            this->activation_state = ActivationState::Failure;
+            this->activation_state.store(ActivationState::Failure, std::memory_order_release);
         }
     }
     this->activation_condvar.notify_one();

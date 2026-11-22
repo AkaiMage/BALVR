@@ -3,7 +3,7 @@
 #include "BALVR-common/packet_types.h"
 #include "openvr_driver_wrap.h"
 
-#include <list>
+#include <cstdint>
 #include <mutex>
 #include <optional>
 
@@ -28,8 +28,23 @@ public:
     void SetTransform(const vr::HmdMatrix34_t& transform);
 
 private:
+    // Matches client's MAXIMUM_TRACKING_FRAMES (120 * 3); power-of-2 ring capacity for bitmasking.
+    static constexpr size_t kMaxEntries = 120 * 3;
+    static constexpr size_t kRingCap = 512;
+    static constexpr size_t kRingMask = kRingCap - 1;
+
+    TrackingHistoryFrame BuildFrame(size_t idx) const;
+
     mutable std::mutex m_mutex;
-    std::list<TrackingHistoryFrame> m_poseBuffer;
+    // Structure-of-Arrays (SoA) ring: hot search fields (timestamps + 3x3 rotation) are packed
+    // contiguously without loading the 64-byte FfiDeviceMotion until the winning slot is found.
+    uint64_t m_timestamps[kRingCap]{};
+    float m_rot3x3[kRingCap][9]{};
+    FfiDeviceMotion m_motions[kRingCap]{};
+    vr::HmdMatrix34_t m_fullMatrices[kRingCap]{};
+    size_t m_head = 0; // oldest entry when m_count > 0
+    size_t m_count = 0;
+
     vr::HmdMatrix34_t m_transform
         = { { { 1.0, 0.0, 0.0, 0.0 }, { 0.0, 1.0, 0.0, 0.0 }, { 0.0, 0.0, 1.0, 0.0 } } };
     bool m_transformIdentity = true;

@@ -328,6 +328,10 @@ fn change_streaming_refresh_rate(
     let frame_interval = Duration::from_secs_f32(1.0 / new_rate);
     if let Some(stats) = &mut *ctx.statistics_manager.write() {
         stats.set_frame_interval(frame_interval);
+        ctx.cached_tracker_pose_offset_ns.store(
+            u64::try_from(stats.tracker_pose_time_offset().as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
     }
     ctx.bitrate_manager.lock().set_framerate(new_rate);
     ctx.dashboard_status.lock().report_refresh_rate(new_rate);
@@ -1637,9 +1641,10 @@ fn send_video_packet(
     report: &mut VideoWriteReport,
     mut packet: VideoPacket,
 ) {
-    ctx.tracking_manager
-        .read()
-        .unrecenter_view_params(&mut packet.header.global_view_params);
+    let recentering_origin = *ctx.recentering_origin.read();
+    for params in &mut packet.header.global_view_params {
+        params.pose = recentering_origin * params.pose;
+    }
 
     // Same buffer preparation as send_header_with_payload, outside the write-call timer.
     // The send itself includes contention on the existing multiplexed writer lock.
@@ -1835,11 +1840,20 @@ fn connection_pipeline(
                 None,
             ),
         };
-    *ctx.statistics_manager.write() = Some(StatisticsManager::new(
+    let stats = StatisticsManager::new(
         app.connection.statistics_history_size,
         Duration::from_secs_f32(1.0 / fps),
         steamvr_pipeline_frames,
-    ));
+    );
+    ctx.cached_mtp_latency_ns.store(
+        u64::try_from(stats.motion_to_photon_latency_average().as_nanos()).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
+    ctx.cached_tracker_pose_offset_ns.store(
+        u64::try_from(stats.tracker_pose_time_offset().as_nanos()).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
+    *ctx.statistics_manager.write() = Some(stats);
     *ctx.bitrate_manager.lock() = BitrateManager::new(bitrate_history_size, fps)
         .with_decoder_limit(decoder_max_bps)
         .with_foveal_inset(foveal_inset);
@@ -2130,6 +2144,11 @@ fn connection_pipeline(
                     let timestamp = client_stats.target_timestamp;
                     let decoder_latency = client_stats.video_decode;
                     let (network_latency, game_latency) = stats.report_statistics(client_stats);
+                    ctx.cached_mtp_latency_ns.store(
+                        u64::try_from(stats.motion_to_photon_latency_average().as_nanos())
+                            .unwrap_or(u64::MAX),
+                        Ordering::Relaxed,
+                    );
                     (timestamp, decoder_latency, network_latency, game_latency)
                 });
 
@@ -2294,9 +2313,12 @@ fn connection_pipeline(
                         if vr_input.as_ref().is_some_and(|vr| !vr.tracking_ref_only) {
                             let session_manager_lock = SESSION_MANAGER.read();
                             let config = &session_manager_lock.settings().headset;
-                            ctx.tracking_manager
-                                .write()
-                                .recenter(&config.recentering_mode);
+                            let origin = {
+                                let mut tm = ctx.tracking_manager.write();
+                                tm.recenter(&config.recentering_mode);
+                                tm.recentering_origin()
+                            };
+                            *ctx.recentering_origin.write() = origin;
 
                             let area = packet.unwrap_or(Vec2::new(2.0, 2.0));
                             let wh = area.x * area.y;
@@ -2431,9 +2453,12 @@ fn connection_pipeline(
                         {
                             let session_manager_lock = SESSION_MANAGER.read();
                             let config = &session_manager_lock.settings().headset;
-                            ctx.tracking_manager
-                                .write()
-                                .recenter(&config.recentering_mode);
+                            let origin = {
+                                let mut tm = ctx.tracking_manager.write();
+                                tm.recenter(&config.recentering_mode);
+                                tm.recentering_origin()
+                            };
+                            *ctx.recentering_origin.write() = origin;
                             info!("Recentered from the headset capture button");
                         }
                     }

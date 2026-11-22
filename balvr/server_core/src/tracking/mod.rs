@@ -29,7 +29,6 @@ use balvr_sockets::StreamReceiver;
 use eye_gaze::EyeGazeReceiver;
 use std::{
     cmp::Ordering,
-    collections::{HashMap, VecDeque},
     f32::consts::PI,
     fs::File,
     io::{BufWriter, Write},
@@ -43,15 +42,6 @@ const DEG_TO_RAD: f32 = PI / 180.0;
 pub enum HandType {
     Left = 0,
     Right = 1,
-}
-
-// todo: Move this struct to Settings and use it for every tracked device
-#[derive(Clone, Copy, Default)]
-struct MotionConfig {
-    // Position offset applied after rotation offset
-    pose_offset: Pose,
-    linear_velocity_cutoff: f32,
-    angular_velocity_cutoff: f32,
 }
 
 /// The eye tracking state of one tracking sample, in the headset's head-local frame.
@@ -75,12 +65,159 @@ impl EyeSample {
     }
 }
 
+/// Cache-friendly Structure-of-Arrays (SoA) ring buffer separating compact `Duration` timestamps
+/// (16 B each) from heavy payloads (e.g., 848 B hand skeletons or 64 B `DeviceMotion`s).
+/// Searches walk newest-to-oldest touching only `timestamps` until a match is found.
+struct SoaRing<T> {
+    timestamps: Vec<Duration>,
+    values: Vec<T>,
+    /// Index of the oldest entry when `len > 0`. Newest is `(head + len - 1) % cap`.
+    head: usize,
+    len: usize,
+    cap: usize,
+}
+
+impl<T> SoaRing<T> {
+    fn new(max_history_size: usize) -> Self {
+        Self {
+            timestamps: Vec::new(),
+            values: Vec::new(),
+            head: 0,
+            len: 0,
+            cap: max_history_size.max(1),
+        }
+    }
+
+    fn push_newest(&mut self, timestamp: Duration, value: T) {
+        if self.timestamps.len() < self.cap {
+            if self.timestamps.is_empty() {
+                self.timestamps.reserve_exact(self.cap);
+                self.values.reserve_exact(self.cap);
+            }
+            self.timestamps.push(timestamp);
+            self.values.push(value);
+            self.len = self.timestamps.len();
+        } else {
+            // Ring is full: overwrite the oldest entry at `head` and advance `head`.
+            self.timestamps[self.head] = timestamp;
+            self.values[self.head] = value;
+            self.head += 1;
+            if self.head == self.cap {
+                self.head = 0;
+            }
+        }
+    }
+
+    #[inline]
+    fn newest_index(&self) -> Option<usize> {
+        if self.len == 0 {
+            None
+        } else {
+            let idx = self.head + self.len - 1;
+            Some(if idx >= self.cap { idx - self.cap } else { idx })
+        }
+    }
+
+    #[inline]
+    fn latest(&self) -> Option<(Duration, &T)> {
+        let idx = self.newest_index()?;
+        Some((self.timestamps[idx], &self.values[idx]))
+    }
+
+    /// Iterates `(slot_index, timestamp)` from newest to oldest without touching `self.values`.
+    #[inline]
+    fn for_each_newest_first<R>(
+        &self,
+        mut f: impl FnMut(usize, Duration) -> Option<R>,
+    ) -> Option<R> {
+        if self.len == 0 {
+            return None;
+        }
+        let mut idx = self.head + self.len - 1;
+        if idx >= self.cap {
+            idx -= self.cap;
+        }
+        for _ in 0..self.len {
+            if let Some(res) = f(idx, self.timestamps[idx]) {
+                return Some(res);
+            }
+            idx = if idx == 0 { self.cap - 1 } else { idx - 1 };
+        }
+        None
+    }
+
+    fn find_exact_newest(&self, target: Duration) -> Option<&T> {
+        let idx = self.for_each_newest_first(|i, ts| (ts == target).then_some(i))?;
+        Some(&self.values[idx])
+    }
+}
+
+const NUM_DEVICE_SLOTS: usize = 20;
+
+/// Hot-first flat slot table for all statically known tracked motion device IDs.
+static DEVICE_SLOT_IDS: std::sync::LazyLock<[u64; NUM_DEVICE_SLOTS]> =
+    std::sync::LazyLock::new(|| {
+        [
+            *inp::HEAD_ID,                      // 0  (Head)
+            *inp::HAND_LEFT_ID,                 // 1  (Controller)
+            *inp::HAND_RIGHT_ID,                // 2  (Controller)
+            *inp::HAND_LEFT_OPENXR_GRIP_ID,     // 3  (Controller)
+            *inp::HAND_RIGHT_OPENXR_GRIP_ID,    // 4  (Controller)
+            *inp::HAND_LEFT_OPENXR_AIM_ID,      // 5  (Controller)
+            *inp::HAND_RIGHT_OPENXR_AIM_ID,     // 6  (Controller)
+            *inp::BODY_CHEST_ID,                // 7  (Body)
+            *inp::BODY_HIPS_ID,                 // 8  (Body)
+            *inp::BODY_LEFT_ELBOW_ID,           // 9  (Body)
+            *inp::BODY_RIGHT_ELBOW_ID,          // 10 (Body)
+            *inp::BODY_LEFT_KNEE_ID,            // 11 (Body)
+            *inp::BODY_LEFT_FOOT_ID,            // 12 (Body)
+            *inp::BODY_RIGHT_KNEE_ID,           // 13 (Body)
+            *inp::BODY_RIGHT_FOOT_ID,           // 14 (Body)
+            *inp::DETACHED_CONTROLLER_LEFT_ID,  // 15 (Other)
+            *inp::DETACHED_CONTROLLER_RIGHT_ID, // 16 (Other)
+            *inp::GENERIC_TRACKER_1_ID,         // 17 (Other)
+            *inp::GENERIC_TRACKER_2_ID,         // 18 (Other)
+            *inp::GENERIC_TRACKER_3_ID,         // 19 (Other)
+        ]
+    });
+
+#[inline]
+fn device_slot_index(device_id: u64) -> Option<usize> {
+    let ids = &*DEVICE_SLOT_IDS;
+    for (i, &id) in ids.iter().enumerate() {
+        if id == device_id {
+            return Some(i);
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeviceMotionClass {
+    Head,
+    Controller,
+    Body,
+    Other,
+}
+
+#[inline]
+fn slot_motion_class(slot: usize) -> DeviceMotionClass {
+    match slot {
+        0 => DeviceMotionClass::Head,
+        1..=6 => DeviceMotionClass::Controller,
+        7..=14 => DeviceMotionClass::Body,
+        _ => DeviceMotionClass::Other,
+    }
+}
+
 pub struct TrackingManager {
     last_head_pose: Pose,             // client's reference space
     inverse_recentering_origin: Pose, // client's reference space
-    device_motions_history: HashMap<u64, VecDeque<(Duration, DeviceMotion)>>,
-    hand_skeletons_history: [VecDeque<(Duration, [Pose; 26])>; 2],
-    eye_history: VecDeque<(Duration, EyeSample)>,
+    recentering_origin: Pose,         // cached inverse of inverse_recentering_origin
+    device_motions_slots: [SoaRing<DeviceMotion>; NUM_DEVICE_SLOTS],
+    extra_motions_history: Vec<(u64, SoaRing<DeviceMotion>)>,
+    hand_skeletons_history: [SoaRing<[Pose; 26]>; 2],
+    eye_history: SoaRing<EyeSample>,
     max_history_size: usize,
 }
 
@@ -89,10 +226,28 @@ impl TrackingManager {
         TrackingManager {
             last_head_pose: Pose::IDENTITY,
             inverse_recentering_origin: Pose::IDENTITY,
-            device_motions_history: HashMap::new(),
-            hand_skeletons_history: [VecDeque::new(), VecDeque::new()],
-            eye_history: VecDeque::new(),
+            recentering_origin: Pose::IDENTITY,
+            device_motions_slots: std::array::from_fn(|_| SoaRing::new(max_history_size)),
+            extra_motions_history: Vec::new(),
+            hand_skeletons_history: [
+                SoaRing::new(max_history_size),
+                SoaRing::new(max_history_size),
+            ],
+            eye_history: SoaRing::new(max_history_size),
             max_history_size,
+        }
+    }
+
+    #[inline]
+    fn motion_ring(&self, device_id: u64) -> Option<&SoaRing<DeviceMotion>> {
+        if let Some(slot) = device_slot_index(device_id) {
+            let ring = &self.device_motions_slots[slot];
+            (ring.len > 0).then_some(ring)
+        } else {
+            self.extra_motions_history
+                .iter()
+                .find(|(id, _)| *id == device_id)
+                .map(|(_, ring)| ring)
         }
     }
 
@@ -124,11 +279,16 @@ impl TrackingManager {
             RecenteringMode::Tilted { .. } => self.last_head_pose.orientation,
         };
 
-        self.inverse_recentering_origin = Pose {
+        self.recentering_origin = Pose {
             position,
             orientation,
-        }
-        .inverse();
+        };
+        self.inverse_recentering_origin = self.recentering_origin.inverse();
+    }
+
+    #[inline]
+    pub fn recentering_origin(&self) -> Pose {
+        self.recentering_origin
     }
 
     pub fn recenter_pose(&self, pose: Pose) -> Pose {
@@ -146,72 +306,77 @@ impl TrackingManager {
         timestamp: Duration,
         device_motions: &[(u64, DeviceMotion)],
     ) {
-        let mut device_motion_configs = HashMap::new();
-        device_motion_configs.insert(*inp::HEAD_ID, MotionConfig::default());
-        device_motion_configs.extend([
-            (*inp::BODY_CHEST_ID, MotionConfig::default()),
-            (*inp::BODY_HIPS_ID, MotionConfig::default()),
-            (*inp::BODY_LEFT_ELBOW_ID, MotionConfig::default()),
-            (*inp::BODY_RIGHT_ELBOW_ID, MotionConfig::default()),
-            (*inp::BODY_LEFT_KNEE_ID, MotionConfig::default()),
-            (*inp::BODY_LEFT_FOOT_ID, MotionConfig::default()),
-            (*inp::BODY_RIGHT_KNEE_ID, MotionConfig::default()),
-            (*inp::BODY_RIGHT_FOOT_ID, MotionConfig::default()),
-        ]);
-
-        if let Switch::Enabled(controllers) = &headset_config.controllers {
-            let controller_config = MotionConfig {
-                pose_offset: Pose::IDENTITY,
-                linear_velocity_cutoff: controllers.linear_velocity_cutoff,
-                angular_velocity_cutoff: controllers.angular_velocity_cutoff * DEG_TO_RAD,
-            };
-            for device_id in [
-                *inp::HAND_LEFT_ID,
-                *inp::HAND_RIGHT_ID,
-                *inp::HAND_LEFT_OPENXR_GRIP_ID,
-                *inp::HAND_RIGHT_OPENXR_GRIP_ID,
-                *inp::HAND_LEFT_OPENXR_AIM_ID,
-                *inp::HAND_RIGHT_OPENXR_AIM_ID,
-            ] {
-                device_motion_configs.insert(device_id, controller_config);
-            }
-        }
+        let controller_cutoffs = headset_config.controllers.as_option().map(|controllers| {
+            let lin = controllers.linear_velocity_cutoff;
+            let ang = controllers.angular_velocity_cutoff * DEG_TO_RAD;
+            (lin * lin, ang * ang)
+        });
 
         for &(device_id, mut motion) in device_motions {
-            if device_id == *inp::HEAD_ID {
+            let slot = device_slot_index(device_id);
+            let class = slot.map_or(DeviceMotionClass::Other, slot_motion_class);
+
+            if class == DeviceMotionClass::Head {
                 self.last_head_pose = motion.pose;
             }
 
-            if let Some(config) = device_motion_configs.get(&device_id) {
-                motion = self.recenter_motion(motion);
-
-                motion.pose = motion.pose * config.pose_offset;
-
-                fn cutoff(v: Vec3, threshold: f32) -> Vec3 {
-                    if v.length_squared() > threshold * threshold {
-                        v
-                    } else {
-                        Vec3::ZERO
+            match class {
+                DeviceMotionClass::Head | DeviceMotionClass::Body => {
+                    motion = self.recenter_motion(motion);
+                }
+                DeviceMotionClass::Controller => {
+                    if let Some((lin_sq, ang_sq)) = controller_cutoffs {
+                        motion = self.recenter_motion(motion);
+                        if lin_sq > 0.0 && motion.linear_velocity.length_squared() <= lin_sq {
+                            motion.linear_velocity = Vec3::ZERO;
+                        }
+                        if ang_sq > 0.0 && motion.angular_velocity.length_squared() <= ang_sq {
+                            motion.angular_velocity = Vec3::ZERO;
+                        }
                     }
                 }
-
-                motion.linear_velocity =
-                    cutoff(motion.linear_velocity, config.linear_velocity_cutoff);
-                motion.angular_velocity =
-                    cutoff(motion.angular_velocity, config.angular_velocity_cutoff);
+                DeviceMotionClass::Other => {}
             }
 
-            if let Some(motions) = self.device_motions_history.get_mut(&device_id) {
-                motions.push_front((timestamp, motion));
-
-                if motions.len() > self.max_history_size {
-                    motions.pop_back();
-                }
+            if let Some(slot) = slot {
+                self.device_motions_slots[slot].push_newest(timestamp, motion);
+            } else if let Some((_, ring)) = self
+                .extra_motions_history
+                .iter_mut()
+                .find(|(id, _)| *id == device_id)
+            {
+                ring.push_newest(timestamp, motion);
             } else {
-                self.device_motions_history
-                    .insert(device_id, VecDeque::from(vec![(timestamp, motion)]));
+                let mut ring = SoaRing::new(self.max_history_size);
+                ring.push_newest(timestamp, motion);
+                self.extra_motions_history.push((device_id, ring));
             }
         }
+    }
+
+    fn find_motion_in_ring(
+        ring: &SoaRing<DeviceMotion>,
+        sample_timestamp: Duration,
+    ) -> Option<DeviceMotion> {
+        let mut best_timestamp_diff = Duration::MAX;
+        let mut best_idx = None;
+
+        // Scan compact timestamps newest-to-oldest without touching DeviceMotion payloads.
+        let exact = ring.for_each_newest_first(|idx, ts| match ts.cmp(&sample_timestamp) {
+            Ordering::Equal => Some(idx),
+            Ordering::Greater => {
+                let diff = ts.saturating_sub(sample_timestamp);
+                if diff < best_timestamp_diff {
+                    best_timestamp_diff = diff;
+                    best_idx = Some(idx);
+                }
+                None
+            }
+            Ordering::Less => None,
+        });
+
+        let winner = exact.or(best_idx)?;
+        Some(ring.values[winner])
     }
 
     // If the exact sample_timestamp is not found, use the closest one if it's not older. This makes
@@ -221,41 +386,66 @@ impl TrackingManager {
         device_id: u64,
         sample_timestamp: Duration,
     ) -> Option<DeviceMotion> {
-        self.device_motions_history
-            .get(&device_id)
-            .and_then(|motions| {
-                // Get first element to initialize a valid motion reference
-                if let Some((_, motion)) = motions.front() {
-                    let mut best_timestamp_diff = Duration::MAX;
-                    let mut best_motion_ref = motion;
-
-                    // Note: we are iterating from most recent to oldest
-                    for (ts, m) in motions {
-                        match ts.cmp(&sample_timestamp) {
-                            Ordering::Equal => return Some(*m),
-                            Ordering::Greater => {
-                                let diff = ts.saturating_sub(sample_timestamp);
-                                if diff < best_timestamp_diff {
-                                    best_timestamp_diff = diff;
-                                    best_motion_ref = m;
-                                }
-                            }
-                            Ordering::Less => continue,
-                        }
-                    }
-
-                    (best_timestamp_diff != Duration::MAX).then_some(*best_motion_ref)
-                } else {
-                    None
-                }
-            })
+        let ring = self.motion_ring(device_id)?;
+        Self::find_motion_in_ring(ring, sample_timestamp)
     }
 
     /// Returns the newest `(timestamp, DeviceMotion)` sample recorded for `device_id`.
     pub fn get_latest_device_motion(&self, device_id: u64) -> Option<(Duration, DeviceMotion)> {
-        self.device_motions_history
-            .get(&device_id)
-            .and_then(|motions| motions.front().copied())
+        let (ts, motion) = self.motion_ring(device_id)?.latest()?;
+        Some((ts, *motion))
+    }
+
+    fn accel_from_ring(
+        ring: &SoaRing<DeviceMotion>,
+        sample_timestamp: Duration,
+        current: DeviceMotion,
+    ) -> (Vec3, Vec3) {
+        const MIN_LOOKBACK: Duration = Duration::from_millis(6);
+        const MAX_LOOKBACK: Duration = Duration::from_millis(30);
+        const FALLBACK_MIN: Duration = Duration::from_millis(2);
+        const FALLBACK_MAX: Duration = Duration::from_millis(40);
+        const MAX_LINEAR_ACCEL: f32 = 200.0;
+        const MAX_ANGULAR_ACCEL: f32 = 3000.0;
+
+        let mut fallback: Option<(Duration, usize)> = None;
+        let preferred = ring.for_each_newest_first(|idx, ts| {
+            let dt = sample_timestamp.checked_sub(ts)?;
+            if dt >= MIN_LOOKBACK && dt <= MAX_LOOKBACK {
+                return Some((dt, idx));
+            }
+            if fallback.is_none() && dt >= FALLBACK_MIN && dt <= FALLBACK_MAX {
+                fallback = Some((dt, idx));
+            }
+            None
+        });
+        let Some((dt, prev_idx)) = preferred.or(fallback) else {
+            return (Vec3::ZERO, Vec3::ZERO);
+        };
+        let dt_s = dt.as_secs_f32();
+        if dt_s <= f32::EPSILON {
+            return (Vec3::ZERO, Vec3::ZERO);
+        }
+        let prev = ring.values[prev_idx];
+        let lin_acc = ((current.linear_velocity - prev.linear_velocity) / dt_s)
+            .clamp_length_max(MAX_LINEAR_ACCEL);
+        let ang_acc = ((current.angular_velocity - prev.angular_velocity) / dt_s)
+            .clamp_length_max(MAX_ANGULAR_ACCEL);
+        (lin_acc, ang_acc)
+    }
+
+    /// Estimates instantaneous `(linear_accel, angular_accel)` in STAGE space at `sample_timestamp`
+    /// given an already-fetched `current` motion, avoiding a second lookup.
+    pub fn get_device_acceleration_with_current(
+        &self,
+        device_id: u64,
+        sample_timestamp: Duration,
+        current: DeviceMotion,
+    ) -> (Vec3, Vec3) {
+        let Some(ring) = self.motion_ring(device_id) else {
+            return (Vec3::ZERO, Vec3::ZERO);
+        };
+        Self::accel_from_ring(ring, sample_timestamp, current)
     }
 
     /// Estimates instantaneous `(linear_accel, angular_accel)` in STAGE space at `sample_timestamp`
@@ -266,47 +456,13 @@ impl TrackingManager {
         device_id: u64,
         sample_timestamp: Duration,
     ) -> (Vec3, Vec3) {
-        const MIN_LOOKBACK: Duration = Duration::from_millis(6);
-        const MAX_LOOKBACK: Duration = Duration::from_millis(30);
-        const FALLBACK_MIN: Duration = Duration::from_millis(2);
-        const FALLBACK_MAX: Duration = Duration::from_millis(40);
-        const MAX_LINEAR_ACCEL: f32 = 200.0;
-        const MAX_ANGULAR_ACCEL: f32 = 3000.0;
-
-        let Some(motions) = self.device_motions_history.get(&device_id) else {
+        let Some(ring) = self.motion_ring(device_id) else {
             return (Vec3::ZERO, Vec3::ZERO);
         };
-        let Some(current) = self.get_device_motion(device_id, sample_timestamp) else {
+        let Some(current) = Self::find_motion_in_ring(ring, sample_timestamp) else {
             return (Vec3::ZERO, Vec3::ZERO);
         };
-
-        let mut preferred = None;
-        let mut fallback = None;
-        // `motions` is ordered newest-first.
-        for &(ts, m) in motions {
-            let Some(dt) = sample_timestamp.checked_sub(ts) else {
-                continue;
-            };
-            if dt >= MIN_LOOKBACK && dt <= MAX_LOOKBACK {
-                preferred = Some((dt, m));
-                break;
-            }
-            if fallback.is_none() && dt >= FALLBACK_MIN && dt <= FALLBACK_MAX {
-                fallback = Some((dt, m));
-            }
-        }
-        let Some((dt, prev)) = preferred.or(fallback) else {
-            return (Vec3::ZERO, Vec3::ZERO);
-        };
-        let dt_s = dt.as_secs_f32();
-        if dt_s <= f32::EPSILON {
-            return (Vec3::ZERO, Vec3::ZERO);
-        }
-        let lin_acc = ((current.linear_velocity - prev.linear_velocity) / dt_s)
-            .clamp_length_max(MAX_LINEAR_ACCEL);
-        let ang_acc = ((current.angular_velocity - prev.angular_velocity) / dt_s)
-            .clamp_length_max(MAX_ANGULAR_ACCEL);
-        (lin_acc, ang_acc)
+        Self::accel_from_ring(ring, sample_timestamp, current)
     }
 
     pub fn report_hand_skeleton(
@@ -319,13 +475,7 @@ impl TrackingManager {
             *pose = self.recenter_pose(*pose);
         }
 
-        let skeleton_history = &mut self.hand_skeletons_history[hand_type as usize];
-
-        skeleton_history.push_back((timestamp, skeleton));
-
-        if skeleton_history.len() > self.max_history_size {
-            skeleton_history.pop_front();
-        }
+        self.hand_skeletons_history[hand_type as usize].push_newest(timestamp, skeleton);
     }
 
     pub fn get_hand_skeleton(
@@ -333,31 +483,22 @@ impl TrackingManager {
         hand_type: HandType,
         sample_timestamp: Duration,
     ) -> Option<&[Pose; 26]> {
-        self.hand_skeletons_history[hand_type as usize]
-            .iter()
-            .find(|(timestamp, _)| *timestamp == sample_timestamp)
-            .map(|(_, skeleton)| skeleton)
+        self.hand_skeletons_history[hand_type as usize].find_exact_newest(sample_timestamp)
     }
 
     pub fn report_eye_sample(&mut self, timestamp: Duration, sample: EyeSample) {
-        self.eye_history.push_back((timestamp, sample));
-
-        if self.eye_history.len() > self.max_history_size {
-            self.eye_history.pop_front();
-        }
+        self.eye_history.push_newest(timestamp, sample);
     }
 
     pub fn get_eye_sample(&self, sample_timestamp: Duration) -> Option<EyeSample> {
-        // Use the first retained sample for an exact timestamp, including missing gaze.
         self.eye_history
-            .iter()
-            .find(|(timestamp, _)| *timestamp == sample_timestamp)
-            .map(|(_, sample)| *sample)
+            .find_exact_newest(sample_timestamp)
+            .copied()
     }
 
     pub fn unrecenter_view_params(&self, view_params: &mut [ViewParams; 2]) {
         for params in view_params {
-            params.pose = self.inverse_recentering_origin.inverse() * params.pose;
+            params.pose = self.recentering_origin * params.pose;
         }
     }
 }
@@ -587,11 +728,15 @@ pub fn tracking_loop(
             stats.report_tracking_received(timestamp);
         }
 
-        let (controllers_config, gaze_yaw_offset_deg, gaze_pitch_offset_deg) = {
+        let (gestures_config, gaze_yaw_offset_deg, gaze_pitch_offset_deg) = {
             let data_lock = SESSION_MANAGER.read();
             let headset = &data_lock.settings().headset;
             (
-                headset.controllers.clone().into_option(),
+                headset
+                    .controllers
+                    .as_option()
+                    .and_then(|c| c.hand_tracking_interaction.as_option())
+                    .cloned(),
                 headset.eye_tracking.gaze_yaw_offset_deg,
                 headset.eye_tracking.gaze_pitch_offset_deg,
             )
@@ -608,45 +753,58 @@ pub fn tracking_loop(
             sink.send_tracking(&tracking.face);
         }
 
-        let device_motion_keys;
         let record_trace;
+        let publish_vmc;
+        let vmc_orientation_correction;
+        let track_body;
         let mut trace_hands = (None, None);
+        let mut has_left_hand = false;
+        let mut has_right_hand = false;
         {
             // Session first, then tracking: the control thread recenters in this order.
             let session_manager_lock = SESSION_MANAGER.read();
             let mut tracking_manager_lock = ctx.tracking_manager.write();
-            let headset_config = &session_manager_lock.settings().headset;
-            record_trace = session_manager_lock
-                .settings()
-                .extra
-                .logging
-                .record_tracking_trace;
-
-            tracking.device_motions.extend_from_slice(
-                &body::get_default_body_trackers_from_detached_controllers(
-                    &tracking.device_motions,
-                ),
+            let settings = session_manager_lock.settings();
+            let headset_config = &settings.headset;
+            record_trace = settings.extra.logging.record_tracking_trace;
+            publish_vmc = matches!(
+                headset_config.vmc,
+                Switch::Enabled(VMCConfig { publish: true, .. })
             );
-            tracking.device_motions.extend_from_slice(
-                &body::get_default_body_trackers_from_motion_trackers_bd(&tracking.device_motions),
+            vmc_orientation_correction = matches!(
+                headset_config.vmc,
+                Switch::Enabled(VMCConfig {
+                    orientation_correction: true,
+                    ..
+                })
+            );
+            track_body = matches!(
+                headset_config.body_tracking,
+                Switch::Enabled(BodyTrackingConfig { tracked: true, .. })
+            );
+
+            body::append_default_body_trackers_from_detached_controllers(
+                &mut tracking.device_motions,
+            );
+            body::append_default_body_trackers_from_motion_trackers_bd(
+                &mut tracking.device_motions,
             );
             if let Some(skeleton) = &tracking.body {
-                tracking
-                    .device_motions
-                    .extend_from_slice(&body::extract_default_trackers(skeleton));
+                body::append_default_trackers(skeleton, &mut tracking.device_motions);
             }
 
-            device_motion_keys = tracking
-                .device_motions
-                .iter()
-                .map(|(id, _)| *id)
-                .collect::<Vec<_>>();
-
-            let velocity_multiplier = session_manager_lock.settings().extra.velocities_multiplier;
-            tracking.device_motions.iter_mut().for_each(|(_, motion)| {
+            let left_hand_id = *inp::HAND_LEFT_ID;
+            let right_hand_id = *inp::HAND_RIGHT_ID;
+            let velocity_multiplier = settings.extra.velocities_multiplier;
+            for (id, motion) in &mut tracking.device_motions {
+                if *id == left_hand_id {
+                    has_left_hand = true;
+                } else if *id == right_hand_id {
+                    has_right_hand = true;
+                }
                 motion.linear_velocity *= velocity_multiplier;
                 motion.angular_velocity *= velocity_multiplier;
-            });
+            }
 
             tracking_manager_lock.report_device_motions(
                 headset_config,
@@ -679,10 +837,11 @@ pub fn tracking_loop(
                 );
             }
 
-            if session_manager_lock.settings().extra.logging.log_tracking {
-                let device_motions = device_motion_keys
+            if settings.extra.logging.log_tracking {
+                let device_motions = tracking
+                    .device_motions
                     .iter()
-                    .filter_map(move |id| {
+                    .filter_map(|(id, _)| {
                         Some((
                             (*DEVICE_ID_TO_PATH.get(id)?).into(),
                             tracking_manager_lock
@@ -713,14 +872,10 @@ pub fn tracking_loop(
 
         // Handle hand gestures
         if let (Some(gestures_config), Some(gestures_button_mapping_manager)) = (
-            controllers_config
-                .as_ref()
-                .and_then(|c| c.hand_tracking_interaction.as_option()),
+            gestures_config.as_ref(),
             &mut gestures_button_mapping_manager,
         ) {
-            if !device_motion_keys.contains(&*inp::HAND_LEFT_ID)
-                && let Some(hand_skeleton) = tracking.hand_skeletons[0]
-            {
+            if !has_left_hand && let Some(hand_skeleton) = tracking.hand_skeletons[0] {
                 ctx.events_sender
                     .send(ServerCoreEvent::Buttons(
                         hand_gestures::trigger_hand_gesture_actions(
@@ -736,9 +891,7 @@ pub fn tracking_loop(
                     ))
                     .ok();
             }
-            if !device_motion_keys.contains(&*inp::HAND_RIGHT_ID)
-                && let Some(hand_skeleton) = tracking.hand_skeletons[1]
-            {
+            if !has_right_hand && let Some(hand_skeleton) = tracking.hand_skeletons[1] {
                 ctx.events_sender
                     .send(ServerCoreEvent::Buttons(
                         hand_gestures::trigger_hand_gesture_actions(
@@ -762,52 +915,36 @@ pub fn tracking_loop(
             })
             .ok();
 
-        let publish_vmc = matches!(
-            SESSION_MANAGER.read().settings().headset.vmc,
-            Switch::Enabled(VMCConfig { publish: true, .. })
-        );
-        if publish_vmc {
-            let orientation_correction = matches!(
-                SESSION_MANAGER.read().settings().headset.vmc,
-                Switch::Enabled(VMCConfig {
-                    orientation_correction: true,
-                    ..
+        if publish_vmc && let Some(sink) = &mut vmc_sink {
+            let tracking_manager_lock = ctx.tracking_manager.read();
+            let device_motions = tracking
+                .device_motions
+                .iter()
+                .map(|(id, _)| {
+                    (
+                        *id,
+                        tracking_manager_lock
+                            .get_device_motion(*id, timestamp)
+                            .unwrap(),
+                    )
                 })
-            );
+                .collect::<Vec<(u64, DeviceMotion)>>();
 
-            if let Some(sink) = &mut vmc_sink {
-                let tracking_manager_lock = ctx.tracking_manager.read();
-                let device_motions = device_motion_keys
-                    .iter()
-                    .map(move |id| {
-                        (
-                            *id,
-                            tracking_manager_lock
-                                .get_device_motion(*id, timestamp)
-                                .unwrap(),
-                        )
-                    })
-                    .collect::<Vec<(u64, DeviceMotion)>>();
-
-                if let Some(skeleton) = tracking.hand_skeletons[0] {
-                    sink.send_hand_tracking(HandType::Left, &skeleton, orientation_correction);
-                }
-                if let Some(skeleton) = tracking.hand_skeletons[1] {
-                    sink.send_hand_tracking(HandType::Right, &skeleton, orientation_correction);
-                }
-                sink.send_tracking(&device_motions, orientation_correction);
+            if let Some(skeleton) = tracking.hand_skeletons[0] {
+                sink.send_hand_tracking(HandType::Left, &skeleton, vmc_orientation_correction);
             }
+            if let Some(skeleton) = tracking.hand_skeletons[1] {
+                sink.send_hand_tracking(HandType::Right, &skeleton, vmc_orientation_correction);
+            }
+            sink.send_tracking(&device_motions, vmc_orientation_correction);
         }
 
-        let track_body = matches!(
-            SESSION_MANAGER.read().settings().headset.body_tracking,
-            Switch::Enabled(BodyTrackingConfig { tracked: true, .. })
-        );
         if track_body && let Some(sink) = &mut body_tracking_sink {
             let tracking_manager_lock = ctx.tracking_manager.read();
-            let device_motions = device_motion_keys
+            let device_motions = tracking
+                .device_motions
                 .iter()
-                .map(move |id| {
+                .map(|(id, _)| {
                     (
                         *id,
                         tracking_manager_lock
@@ -847,6 +984,81 @@ fn apply_face_gaze_offset(face: &mut balvr_packets::FaceData, yaw_deg: f32, pitc
 mod tests {
     use super::*;
     use balvr_session::SessionConfig;
+
+    #[test]
+    fn soa_ring_wraps_and_finds_newest_exact_or_closest_newer() {
+        let mut mgr = TrackingManager::new(4);
+        let headset = SessionConfig::default().to_settings().headset;
+        let head_id = *inp::HEAD_ID;
+
+        for step in 1u64..=6 {
+            let ts = Duration::from_millis(step * 10);
+            let motion = DeviceMotion {
+                pose: Pose {
+                    position: Vec3::new(step as f32, 0.0, 0.0),
+                    orientation: Quat::IDENTITY,
+                },
+                linear_velocity: Vec3::ZERO,
+                angular_velocity: Vec3::ZERO,
+            };
+            mgr.report_device_motions(&headset, ts, &[(head_id, motion)]);
+            mgr.report_eye_sample(
+                ts,
+                EyeSample {
+                    fixation_distance: Some(step as f32),
+                    ..Default::default()
+                },
+            );
+            let mut skel = [Pose::IDENTITY; 26];
+            skel[0].position.x = step as f32;
+            mgr.report_hand_skeleton(HandType::Left, ts, skel);
+        }
+
+        // Capacity 4 retains steps 3, 4, 5, 6 (timestamps 30, 40, 50, 60 ms).
+        assert_eq!(
+            mgr.get_latest_device_motion(head_id)
+                .map(|(t, m)| (t, m.pose.position.x)),
+            Some((Duration::from_millis(60), 6.0))
+        );
+        assert_eq!(
+            mgr.get_device_motion(head_id, Duration::from_millis(40))
+                .map(|m| m.pose.position.x),
+            Some(4.0)
+        );
+        // Closest sample not older than 35 ms is 40 ms (step 4).
+        assert_eq!(
+            mgr.get_device_motion(head_id, Duration::from_millis(35))
+                .map(|m| m.pose.position.x),
+            Some(4.0)
+        );
+        // Newer than all retained samples -> None.
+        assert!(
+            mgr.get_device_motion(head_id, Duration::from_millis(70))
+                .is_none()
+        );
+        // Evicted sample (20 ms) returns closest retained newer sample (30 ms) for motion,
+        // and None for exact-match eye/skeleton histories.
+        assert_eq!(
+            mgr.get_device_motion(head_id, Duration::from_millis(20))
+                .map(|m| m.pose.position.x),
+            Some(3.0)
+        );
+        assert!(mgr.get_eye_sample(Duration::from_millis(20)).is_none());
+        assert_eq!(
+            mgr.get_eye_sample(Duration::from_millis(60))
+                .and_then(|s| s.fixation_distance),
+            Some(6.0)
+        );
+        assert!(
+            mgr.get_hand_skeleton(HandType::Left, Duration::from_millis(20))
+                .is_none()
+        );
+        assert_eq!(
+            mgr.get_hand_skeleton(HandType::Left, Duration::from_millis(50))
+                .map(|s| s[0].position.x),
+            Some(5.0)
+        );
+    }
 
     #[test]
     fn get_device_acceleration_uses_preferred_lookback_and_clamps() {

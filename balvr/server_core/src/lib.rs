@@ -223,6 +223,12 @@ pub struct ConnectionContext {
     statistics_manager: RwLock<Option<StatisticsManager>>,
     bitrate_manager: Mutex<BitrateManager>,
     tracking_manager: RwLock<TrackingManager>,
+    /// Hot/cold mirror of `TrackingManager::recentering_origin()` so `video_send_thread` does not
+    /// contend with the 270 Hz `tracking_manager.write()` lock on every video NAL.
+    recentering_origin: RwLock<Pose>,
+    /// Lock-free mirrors of `StatisticsManager`'s MTP average and tracker pose offset (nanos).
+    cached_mtp_latency_ns: AtomicU64,
+    cached_tracker_pose_offset_ns: AtomicU64,
     decoder_config: Mutex<Option<DecoderInitializationConfig>>,
     video_mirror_sender: Mutex<Option<broadcast::Sender<Vec<u8>>>>,
     video_recording_file: Mutex<Option<File>>,
@@ -627,6 +633,11 @@ impl ServerCoreContext {
             },
         );
 
+        let initial_mtp_ns =
+            u64::try_from(stats.motion_to_photon_latency_average().as_nanos()).unwrap_or(u64::MAX);
+        let initial_tracker_offset_ns =
+            u64::try_from(stats.tracker_pose_time_offset().as_nanos()).unwrap_or(u64::MAX);
+
         let connection_context = Arc::new(ConnectionContext {
             events_sender,
             statistics_manager: RwLock::new(Some(stats)),
@@ -634,6 +645,9 @@ impl ServerCoreContext {
             tracking_manager: RwLock::new(TrackingManager::new(
                 initial_settings.connection.statistics_history_size,
             )),
+            recentering_origin: RwLock::new(Pose::IDENTITY),
+            cached_mtp_latency_ns: AtomicU64::new(initial_mtp_ns),
+            cached_tracker_pose_offset_ns: AtomicU64::new(initial_tracker_offset_ns),
             decoder_config: Mutex::new(None),
             video_mirror_sender: Mutex::new(None),
             video_recording_file: Mutex::new(None),
@@ -742,16 +756,21 @@ impl ServerCoreContext {
             .get_eye_sample(sample_timestamp)
     }
 
+    /// Acquires `tracking_manager.read()` once so callers can fetch head, controllers,
+    /// accelerations, skeletons, eyes, and body trackers under a single lock acquisition.
+    pub fn with_tracking_manager<R>(&self, f: impl FnOnce(&TrackingManager) -> R) -> R {
+        let guard = self.connection_context.tracking_manager.read();
+        f(&guard)
+    }
+
     pub fn get_motion_to_photon_latency(&self) -> Duration {
         dbg_server_core!("get_motion_to_photon_latency");
 
-        let latency = self
-            .connection_context
-            .statistics_manager
-            .read()
-            .as_ref()
-            .map(|stats| stats.motion_to_photon_latency_average())
-            .unwrap_or_default();
+        let latency = Duration::from_nanos(
+            self.connection_context
+                .cached_mtp_latency_ns
+                .load(Ordering::Relaxed),
+        );
 
         let max_prediction =
             Duration::from_millis(SESSION_MANAGER.read().settings().headset.max_prediction_ms);
@@ -776,12 +795,11 @@ impl ServerCoreContext {
     pub fn get_tracker_pose_time_offset(&self) -> Duration {
         dbg_server_core!("get_tracker_pose_time_offset");
 
-        self.connection_context
-            .statistics_manager
-            .read()
-            .as_ref()
-            .map(|stats| stats.tracker_pose_time_offset())
-            .unwrap_or_default()
+        Duration::from_nanos(
+            self.connection_context
+                .cached_tracker_pose_offset_ns
+                .load(Ordering::Relaxed),
+        )
     }
 
     /// Replaces what the PC can capture and the desktop streams it encodes. A streaming headset

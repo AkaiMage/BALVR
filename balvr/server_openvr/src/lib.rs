@@ -539,7 +539,107 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                         let target_timestamp = poll_timestamp + motion_to_photon;
                         let controllers_pose_time_offset = context.get_tracker_pose_time_offset();
 
-                        let head_motion = context.get_device_motion(*HEAD_ID, poll_timestamp);
+                        // Acquire tracking_manager.read() once for the entire tracking tick
+                        // instead of 14-16 separate lock acquisitions.
+                        let (
+                            head_motion,
+                            eye_sample,
+                            ffi_left_controller_motion,
+                            ffi_right_controller_motion,
+                            ffi_left_hand_skeleton,
+                            ffi_right_hand_skeleton,
+                            use_separate_hand_trackers,
+                            predict_hand_skeleton,
+                            ffi_body_tracker_motions,
+                            ffi_body_tracker_len,
+                        ) = context.with_tracking_manager(|tm| {
+                            let head_motion = tm.get_device_motion(*HEAD_ID, poll_timestamp);
+                            let eye_sample = tm.get_eye_sample(poll_timestamp).unwrap_or_default();
+
+                            let (ffi_left_controller_motion, ffi_right_controller_motion) =
+                                if let Some((offsets, prediction)) = controller_settings {
+                                    let build_ctrl = |id: u64| {
+                                        tm.get_device_motion(id, poll_timestamp).map(|motion| {
+                                            let accel = tm.get_device_acceleration_with_current(
+                                                id,
+                                                poll_timestamp,
+                                                motion,
+                                            );
+                                            let motion = tracking::predict_controller_for_steamvr(
+                                                motion,
+                                                accel,
+                                                motion_to_photon,
+                                                controllers_pose_time_offset,
+                                                prediction,
+                                            );
+                                            let motion = tracking::offset_controller_motion(
+                                                offsets, id, motion,
+                                            );
+                                            tracking::to_ffi_motion(id, motion)
+                                        })
+                                    };
+                                    (build_ctrl(*HAND_LEFT_ID), build_ctrl(*HAND_RIGHT_ID))
+                                } else {
+                                    (None, None)
+                                };
+
+                            let (
+                                ffi_left_hand_skeleton,
+                                ffi_right_hand_skeleton,
+                                use_separate_hand_trackers,
+                                predict_hand_skeleton,
+                            ) = if let Some((offsets, separate, predict)) = hand_settings {
+                                let left_hand_skeleton = tm
+                                    .get_hand_skeleton(HandType::Left, poll_timestamp)
+                                    .map(|s| {
+                                        tracking::to_openvr_ffi_hand_skeleton(
+                                            offsets,
+                                            *HAND_LEFT_ID,
+                                            s,
+                                        )
+                                    });
+                                let right_hand_skeleton = tm
+                                    .get_hand_skeleton(HandType::Right, poll_timestamp)
+                                    .map(|s| {
+                                        tracking::to_openvr_ffi_hand_skeleton(
+                                            offsets,
+                                            *HAND_RIGHT_ID,
+                                            s,
+                                        )
+                                    });
+                                (left_hand_skeleton, right_hand_skeleton, separate, predict)
+                            } else {
+                                (None, None, false, false)
+                            };
+
+                            let mut body_buf = [FfiDeviceMotion::default(); 8];
+                            let mut body_len = 0usize;
+                            if track_body || detached_controllers {
+                                for &id in tracking::BODY_TRACKER_IDS.iter() {
+                                    if body_len < body_buf.len()
+                                        && let Some(motion) =
+                                            tm.get_device_motion(id, poll_timestamp)
+                                    {
+                                        body_buf[body_len] = tracking::to_ffi_motion(id, motion);
+                                        body_len += 1;
+                                    }
+                                }
+                            }
+
+                            (
+                                head_motion,
+                                eye_sample,
+                                ffi_left_controller_motion,
+                                ffi_right_controller_motion,
+                                ffi_left_hand_skeleton,
+                                ffi_right_hand_skeleton,
+                                use_separate_hand_trackers,
+                                predict_hand_skeleton,
+                                body_buf,
+                                body_len,
+                            )
+                        });
+
                         let predicted_head_motion = head_motion
                             .map(|motion| motion.predict(poll_timestamp, target_timestamp));
                         if let (Some(sampled), Some(predicted)) =
@@ -577,7 +677,6 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                             prev_predicted_head = Some(predicted.pose.orientation);
                         }
 
-                        let eye_sample = context.get_eye_sample(poll_timestamp).unwrap_or_default();
                         if let Some(foveation) = &mut *EYE_TRACKED_FOVEATION.lock() {
                             // The frame is rendered with the predicted head orientation.
                             let head_correction = head_motion.zip(predicted_head_motion).map_or(
@@ -605,84 +704,6 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
 
                             tracking::to_ffi_motion(*HEAD_ID, motion)
                         });
-
-                        let (ffi_left_controller_motion, ffi_right_controller_motion) =
-                            if let Some((offsets, prediction)) = controller_settings {
-                                let ffi_left_controller_motion = context
-                                    .get_device_motion(*HAND_LEFT_ID, poll_timestamp)
-                                    .map(|motion| {
-                                        let accel = context
-                                            .get_device_acceleration(*HAND_LEFT_ID, poll_timestamp);
-                                        let motion = tracking::predict_controller_for_steamvr(
-                                            motion,
-                                            accel,
-                                            motion_to_photon,
-                                            controllers_pose_time_offset,
-                                            prediction,
-                                        );
-                                        let motion = tracking::offset_controller_motion(
-                                            offsets,
-                                            *HAND_LEFT_ID,
-                                            motion,
-                                        );
-                                        tracking::to_ffi_motion(*HAND_LEFT_ID, motion)
-                                    });
-                                let ffi_right_controller_motion = context
-                                    .get_device_motion(*HAND_RIGHT_ID, poll_timestamp)
-                                    .map(|motion| {
-                                        let accel = context.get_device_acceleration(
-                                            *HAND_RIGHT_ID,
-                                            poll_timestamp,
-                                        );
-                                        let motion = tracking::predict_controller_for_steamvr(
-                                            motion,
-                                            accel,
-                                            motion_to_photon,
-                                            controllers_pose_time_offset,
-                                            prediction,
-                                        );
-                                        let motion = tracking::offset_controller_motion(
-                                            offsets,
-                                            *HAND_RIGHT_ID,
-                                            motion,
-                                        );
-                                        tracking::to_ffi_motion(*HAND_RIGHT_ID, motion)
-                                    });
-
-                                (ffi_left_controller_motion, ffi_right_controller_motion)
-                            } else {
-                                (None, None)
-                            };
-
-                        let (
-                            ffi_left_hand_skeleton,
-                            ffi_right_hand_skeleton,
-                            use_separate_hand_trackers,
-                            predict_hand_skeleton,
-                        ) = if let Some((offsets, separate, predict)) = hand_settings {
-                            let left_hand_skeleton = context
-                                .get_hand_skeleton(HandType::Left, poll_timestamp)
-                                .map(|s| {
-                                    tracking::to_openvr_ffi_hand_skeleton(
-                                        offsets,
-                                        *HAND_LEFT_ID,
-                                        &s,
-                                    )
-                                });
-                            let right_hand_skeleton = context
-                                .get_hand_skeleton(HandType::Right, poll_timestamp)
-                                .map(|s| {
-                                    tracking::to_openvr_ffi_hand_skeleton(
-                                        offsets,
-                                        *HAND_RIGHT_ID,
-                                        &s,
-                                    )
-                                });
-
-                            (left_hand_skeleton, right_hand_skeleton, separate, predict)
-                        } else {
-                            (None, None, false, false)
-                        };
 
                         let ffi_left_hand_data = FfiHandData {
                             controllerMotion: if let Some(motion) = &ffi_left_controller_motion {
@@ -717,20 +738,6 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                             predictHandSkeleton: predict_hand_skeleton,
                         };
 
-                        let ffi_body_tracker_motions = if track_body || detached_controllers {
-                            tracking::BODY_TRACKER_IDS
-                                .iter()
-                                .filter_map(|id| {
-                                    Some(tracking::to_ffi_motion(
-                                        *id,
-                                        context.get_device_motion(*id, poll_timestamp)?,
-                                    ))
-                                })
-                                .collect::<Vec<_>>()
-                        } else {
-                            vec![]
-                        };
-
                         // There are two pairs of controllers/hand tracking devices registered in
                         // OpenVR, two lefts and two rights. If enabled with use_separate_hand_trackers,
                         // we select at runtime which device to use (selected for left and right hand
@@ -745,12 +752,13 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                                 ffi_left_hand_data,
                                 ffi_right_hand_data,
                                 ffi_body_tracker_motions.as_ptr(),
-                                ffi_body_tracker_motions.len() as i32,
+                                ffi_body_tracker_len as i32,
                             )
                         };
                     }
                 }
                 ServerCoreEvent::Buttons(entries) => {
+                    let mut buttons_lock = BUTTONS.lock();
                     for entry in entries {
                         let value = match entry.value {
                             ButtonValue::Binary(value) => FfiButtonValue {
@@ -766,7 +774,7 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                             },
                         };
                         unsafe { SetButton(entry.path_id, value) };
-                        BUTTONS.lock().insert(
+                        buttons_lock.insert(
                             entry.path_id,
                             match entry.value {
                                 ButtonValue::Binary(pressed) => f32::from(pressed),
@@ -1006,6 +1014,7 @@ fn frame_view_params(timestamp: Duration) -> Option<([ViewParams; 2], Option<[[f
     let head_pose = HEAD_POSE_QUEUE
         .lock()
         .iter()
+        .rev()
         .find_map(|(ts, pose)| (*ts == timestamp).then_some(*pose))?;
 
     let local_views_params = LOCAL_VIEW_PARAMS.read();

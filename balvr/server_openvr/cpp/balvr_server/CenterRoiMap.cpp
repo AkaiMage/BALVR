@@ -69,31 +69,50 @@ void FillCenterRoiMap(
     const float viewsX = static_cast<float>(views[0] ? views[0] : 1u);
     const float viewsY = static_cast<float>(views[1] ? views[1] : 1u);
     const uint32_t tilesAcross = views[0] ? views[0] : 1u;
+    const uint32_t tilesDown = views[1] ? views[1] : 1u;
+    const uint32_t tileCount = tilesAcross * tilesDown;
+    const float invHalfFracX = 2.0f / fracX;
+    const float invHalfFracY = 2.0f / fracY;
+
+    // Precompute warped center per tile (typically 1-2 tiles) instead of per block (up to 24k).
+    constexpr uint32_t kInlineTiles = 8;
+    float tileMidX[kInlineTiles]{};
+    float tileMidY[kInlineTiles]{};
+    const uint32_t cachedTiles = (std::min)(tileCount, kInlineTiles);
+    for (uint32_t t = 0; t < cachedTiles; ++t) {
+        tileMidX[t] = WarpedCenterMid(centerSize[0], edgeRatio[0], tiles[t].shift[0]);
+        tileMidY[t] = WarpedCenterMid(centerSize[1], edgeRatio[1], tiles[t].shift[1]);
+    }
 
     for (int y = 0; y < rows; ++y) {
         uint32_t* row = map + y * pitch;
         const float uY = ((y * block) + (block * 0.5f)) / (float)height * viewsY;
         const float tileY = (std::min)(std::floor(uY), viewsY - 1.0f);
         const float viewY = (uY - tileY) / ratioY;
+        const uint32_t tileRowBase = static_cast<uint32_t>(tileY) * tilesAcross;
         for (int x = 0; x < cols; ++x) {
             const float uX = ((x * block) + (block * 0.5f)) / (float)width * viewsX;
             const float tileX = (std::min)(std::floor(uX), viewsX - 1.0f);
-            const CenterRoiTile& tile
-                = tiles[static_cast<uint32_t>(tileY) * tilesAcross + static_cast<uint32_t>(tileX)];
+            const uint32_t tileIdx = tileRowBase + static_cast<uint32_t>(tileX);
+            const CenterRoiTile& tile = tiles[tileIdx];
             // A mirrored view starts at the right edge of its tile.
             const float inTileX = uX - tileX;
             const float viewX = (tile.mirrorX ? 1.0f - inTileX : inTileX) / ratioX;
             uint32_t importance = 0;
             if (viewX <= 1.0f && viewY <= 1.0f) {
-                const float midX = WarpedCenterMid(centerSize[0], edgeRatio[0], tile.shift[0]);
-                const float midY = WarpedCenterMid(centerSize[1], edgeRatio[1], tile.shift[1]);
-                const float rx = std::fabs(viewX - midX) * 2.0f / fracX;
-                const float ry = std::fabs(viewY - midY) * 2.0f / fracY;
-                const float radius = std::sqrt((rx * rx) + (ry * ry));
-                if (radius <= 1.0f) {
+                const float midX = tileIdx < kInlineTiles
+                    ? tileMidX[tileIdx]
+                    : WarpedCenterMid(centerSize[0], edgeRatio[0], tile.shift[0]);
+                const float midY = tileIdx < kInlineTiles
+                    ? tileMidY[tileIdx]
+                    : WarpedCenterMid(centerSize[1], edgeRatio[1], tile.shift[1]);
+                const float rx = (viewX - midX) * invHalfFracX;
+                const float ry = (viewY - midY) * invHalfFracY;
+                const float rSq = (rx * rx) + (ry * ry);
+                if (rSq <= 1.0f) {
                     importance = 10;
-                } else if (radius < 2.0f) {
-                    importance = (uint32_t)(10.0f * (2.0f - radius));
+                } else if (rSq < 4.0f) {
+                    importance = (uint32_t)(10.0f * (2.0f - std::sqrt(rSq)));
                 }
             }
             row[x] = importance;

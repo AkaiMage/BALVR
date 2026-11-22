@@ -227,18 +227,8 @@ fn mirrored_offsets(t: [f32; 3], r: [f32; 3]) -> (Pose, Pose) {
 
 fn to_ffi_skeleton(skeleton: &[Pose; 31]) -> FfiHandSkeleton {
     FfiHandSkeleton {
-        jointRotations: skeleton
-            .iter()
-            .map(|j| to_ffi_quat(j.orientation))
-            .collect::<Vec<_>>()
-            .try_into()
-            .unwrap(),
-        jointPositions: skeleton
-            .iter()
-            .map(|j| j.position.to_array())
-            .collect::<Vec<_>>()
-            .try_into()
-            .unwrap(),
+        jointRotations: skeleton.map(|j| to_ffi_quat(j.orientation)),
+        jointPositions: skeleton.map(|j| j.position.to_array()),
     }
 }
 

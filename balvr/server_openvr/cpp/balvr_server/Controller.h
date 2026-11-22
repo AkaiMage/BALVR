@@ -18,6 +18,13 @@ private:
     static const int ANIMATION_FRAME_COUNT = 15;
 
     std::map<uint64_t, vr::VRInputComponentHandle_t> m_buttonHandles;
+    // Cached finger scalar handles (index, middle, ring, pinky) to avoid per-packet std::map lookups.
+    vr::VRInputComponentHandle_t m_fingerHandles[4] = {
+        vr::k_ulInvalidInputComponentHandle,
+        vr::k_ulInvalidInputComponentHandle,
+        vr::k_ulInvalidInputComponentHandle,
+        vr::k_ulInvalidInputComponentHandle,
+    };
 
     vr::VRInputComponentHandle_t m_compHaptic;
     vr::VRInputComponentHandle_t m_compSkeleton = vr::k_ulInvalidInputComponentHandle;
@@ -35,6 +42,7 @@ private:
     bool m_lastTriggerTouch = false;
     float m_triggerValue = 0;
     float m_gripValue = 0;
+    bool m_skeletonDirty = true;
 
     vr::VRInputComponentHandle_t getHapticComponent();
     void GetBoneTransform(bool withController, vr::VRBoneTransform_t outBoneTransform[]);

@@ -22,6 +22,8 @@
 #include <string.h>
 #endif
 
+#include <algorithm>
+#include <cmath>
 #include <math.h>
 
 #include "BALVR-common/packet_types.h"
@@ -169,21 +171,27 @@ inline vr::HmdVector4_t Lerp(vr::HmdVector4_t& v1, vr::HmdVector4_t& v2, double 
 
 inline vr::HmdQuaternionf_t
 Slerp(vr::HmdQuaternionf_t& q1, vr::HmdQuaternionf_t& q2, double lambda) {
+    if (lambda <= 0.0) {
+        return q1;
+    }
+    if (lambda >= 1.0) {
+        return q2;
+    }
     if (q1.w != q2.w || q1.x != q2.x || q1.y != q2.y || q1.z != q2.z) {
         float dotproduct = q1.x * q2.x + q1.y * q2.y + q1.z * q2.z + q1.w * q2.w;
-        float theta, st, sut, sout, coeff1, coeff2;
+        dotproduct = (std::max)(-1.0f, (std::min)(1.0f, dotproduct));
 
-        // algorithm adapted from Shoemake's paper
-
-        theta = (float)acos(dotproduct);
-        if (theta < 0.0)
-            theta = -theta;
-
-        st = (float)sin(theta);
-        sut = (float)sin(lambda * theta);
-        sout = (float)sin((1 - lambda) * theta);
-        coeff1 = sout / st;
-        coeff2 = sut / st;
+        float coeff1, coeff2;
+        const float theta = std::acos(dotproduct);
+        const float st = std::sin(theta);
+        if (st > 1e-5f) {
+            const float invSt = 1.0f / st;
+            coeff1 = std::sin(static_cast<float>(1.0 - lambda) * theta) * invSt;
+            coeff2 = std::sin(static_cast<float>(lambda) * theta) * invSt;
+        } else {
+            coeff1 = static_cast<float>(1.0 - lambda);
+            coeff2 = static_cast<float>(lambda);
+        }
 
         vr::HmdQuaternionf_t res;
         res.w = coeff1 * q1.w + coeff2 * q2.w;
@@ -191,11 +199,14 @@ Slerp(vr::HmdQuaternionf_t& q1, vr::HmdQuaternionf_t& q2, double lambda) {
         res.y = coeff1 * q1.y + coeff2 * q2.y;
         res.z = coeff1 * q1.z + coeff2 * q2.z;
 
-        float norm = res.w * res.w + res.x * res.x + res.y * res.y + res.z * res.z;
-        res.w /= norm;
-        res.x /= norm;
-        res.y /= norm;
-        res.z /= norm;
+        const float normSq = res.w * res.w + res.x * res.x + res.y * res.y + res.z * res.z;
+        if (normSq > 0.0f) {
+            const float invNorm = 1.0f / std::sqrt(normSq);
+            res.w *= invNorm;
+            res.x *= invNorm;
+            res.y *= invNorm;
+            res.z *= invNorm;
+        }
 
         return res;
     } else {

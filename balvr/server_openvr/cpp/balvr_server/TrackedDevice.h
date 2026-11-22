@@ -2,6 +2,7 @@
 
 #include "bindings.h"
 #include "openvr_driver_wrap.h"
+#include <atomic>
 #include <condition_variable>
 #include <map>
 #include <mutex>
@@ -36,7 +37,7 @@ protected:
     virtual void* get_component(const char*) = 0;
 
 private:
-    ActivationState activation_state = ActivationState::Pending;
+    std::atomic<ActivationState> activation_state{ ActivationState::Pending };
     std::mutex activation_mutex = {};
     std::condition_variable activation_condvar = {};
 

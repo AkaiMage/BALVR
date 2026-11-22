@@ -128,13 +128,24 @@ void Controller::RegisterButton(uint64_t id) {
             : vr::VRScalarUnits_NormalizedTwoSided;
 
         for (auto path : buttonInfo.steamvr_paths) {
+            const uint64_t hash = PathStringToHash(path);
+            vr::VRInputComponentHandle_t& handle = m_buttonHandles[hash];
             vr::VRDriverInput()->CreateScalarComponent(
                 this->prop_container,
                 path,
-                &m_buttonHandles[PathStringToHash(path)],
+                &handle,
                 vr::VRScalarType_Absolute,
                 scalarType
             );
+            if (hash == BALVR_INPUT_FINGER_INDEX) {
+                m_fingerHandles[0] = handle;
+            } else if (hash == BALVR_INPUT_FINGER_MIDDLE) {
+                m_fingerHandles[1] = handle;
+            } else if (hash == BALVR_INPUT_FINGER_RING) {
+                m_fingerHandles[2] = handle;
+            } else if (hash == BALVR_INPUT_FINGER_PINKY) {
+                m_fingerHandles[3] = handle;
+            }
         }
     }
 }
@@ -162,13 +173,27 @@ void Controller::SetButton(uint64_t id, FfiButtonValue value) {
         || id == LEFT_THUMBREST_TOUCH_ID || id == RIGHT_A_TOUCH_ID || id == RIGHT_B_TOUCH_ID
         || id == RIGHT_TRACKPAD_TOUCH_ID || id == RIGHT_THUMBSTICK_TOUCH_ID
         || id == RIGHT_THUMBREST_TOUCH_ID) {
-        m_currentThumbTouch = value.binary;
+        const bool next = value.binary != 0;
+        if (m_currentThumbTouch != next) {
+            m_currentThumbTouch = next;
+            m_skeletonDirty = true;
+        }
     } else if (id == LEFT_TRIGGER_TOUCH_ID || id == RIGHT_TRIGGER_TOUCH_ID) {
-        m_currentTriggerTouch = value.binary;
+        const bool next = value.binary != 0;
+        if (m_currentTriggerTouch != next) {
+            m_currentTriggerTouch = next;
+            m_skeletonDirty = true;
+        }
     } else if (id == LEFT_TRIGGER_VALUE_ID || id == RIGHT_TRIGGER_VALUE_ID) {
-        m_triggerValue = value.scalar;
+        if (m_triggerValue != value.scalar) {
+            m_triggerValue = value.scalar;
+            m_skeletonDirty = true;
+        }
     } else if (id == LEFT_SQUEEZE_VALUE_ID || id == RIGHT_SQUEEZE_VALUE_ID) {
-        m_gripValue = value.scalar;
+        if (m_gripValue != value.scalar) {
+            m_gripValue = value.scalar;
+            m_skeletonDirty = true;
+        }
     }
 }
 
@@ -326,101 +351,86 @@ bool Controller::OnPoseUpdate(uint64_t targetTimestampNs, float predictionS, Ffi
                           + handSkeleton->jointRotations[24].z)
             * 0.67f;
 
-        vr_driver_input->UpdateScalarComponent(
-            m_buttonHandles[BALVR_INPUT_FINGER_INDEX], rotIndex, 0.0
-        );
-        vr_driver_input->UpdateScalarComponent(
-            m_buttonHandles[BALVR_INPUT_FINGER_MIDDLE], rotMiddle, 0.0
-        );
-        vr_driver_input->UpdateScalarComponent(
-            m_buttonHandles[BALVR_INPUT_FINGER_RING], rotRing, 0.0
-        );
-        vr_driver_input->UpdateScalarComponent(
-            m_buttonHandles[BALVR_INPUT_FINGER_PINKY], rotPinky, 0.0
-        );
+        vr_driver_input->UpdateScalarComponent(m_fingerHandles[0], rotIndex, 0.0);
+        vr_driver_input->UpdateScalarComponent(m_fingerHandles[1], rotMiddle, 0.0);
+        vr_driver_input->UpdateScalarComponent(m_fingerHandles[2], rotRing, 0.0);
+        vr_driver_input->UpdateScalarComponent(m_fingerHandles[3], rotPinky, 0.0);
+        m_skeletonDirty = true;
     } else if (controllerMotion != nullptr) {
-        if (m_lastThumbTouch != m_currentThumbTouch) {
-            m_thumbTouchAnimationProgress += 1.f / ANIMATION_FRAME_COUNT;
-            if (m_thumbTouchAnimationProgress > 1.f) {
+        const bool animating = (m_lastThumbTouch != m_currentThumbTouch)
+            || (m_lastTriggerTouch != m_currentTriggerTouch);
+        if (m_skeletonDirty || animating) {
+            if (m_lastThumbTouch != m_currentThumbTouch) {
+                m_thumbTouchAnimationProgress += 1.f / ANIMATION_FRAME_COUNT;
+                if (m_thumbTouchAnimationProgress > 1.f) {
+                    m_thumbTouchAnimationProgress = 0;
+                    m_lastThumbTouch = m_currentThumbTouch;
+                }
+            } else {
                 m_thumbTouchAnimationProgress = 0;
-                m_lastThumbTouch = m_currentThumbTouch;
             }
-        } else {
-            m_thumbTouchAnimationProgress = 0;
-        }
 
-        if (m_lastTriggerTouch != m_currentTriggerTouch) {
-            m_indexTouchAnimationProgress += 1.f / ANIMATION_FRAME_COUNT;
-            if (m_indexTouchAnimationProgress > 1.f) {
+            if (m_lastTriggerTouch != m_currentTriggerTouch) {
+                m_indexTouchAnimationProgress += 1.f / ANIMATION_FRAME_COUNT;
+                if (m_indexTouchAnimationProgress > 1.f) {
+                    m_indexTouchAnimationProgress = 0;
+                    m_lastTriggerTouch = m_currentTriggerTouch;
+                }
+            } else {
                 m_indexTouchAnimationProgress = 0;
-                m_lastTriggerTouch = m_currentTriggerTouch;
             }
-        } else {
-            m_indexTouchAnimationProgress = 0;
-        }
 
-        float indexCurl = 0.0;
-        if (m_triggerValue > 0.0) {
-            indexCurl = 0.5 + m_triggerValue * 0.5;
-        } else if (m_lastTriggerTouch == 0) {
-            indexCurl = m_indexTouchAnimationProgress * 0.5;
-        } else {
-            indexCurl = 0.5 - m_indexTouchAnimationProgress * 0.5;
-        }
-        vr_driver_input->UpdateScalarComponent(
-            m_buttonHandles[BALVR_INPUT_FINGER_INDEX], indexCurl, 0.0
-        );
+            float indexCurl = 0.0;
+            if (m_triggerValue > 0.0) {
+                indexCurl = 0.5 + m_triggerValue * 0.5;
+            } else if (m_lastTriggerTouch == 0) {
+                indexCurl = m_indexTouchAnimationProgress * 0.5;
+            } else {
+                indexCurl = 0.5 - m_indexTouchAnimationProgress * 0.5;
+            }
+            vr_driver_input->UpdateScalarComponent(m_fingerHandles[0], indexCurl, 0.0);
+            vr_driver_input->UpdateScalarComponent(m_fingerHandles[1], m_gripValue, 0.0);
 
-        vr_driver_input->UpdateScalarComponent(
-            m_buttonHandles[BALVR_INPUT_FINGER_MIDDLE], m_gripValue, 0.0
-        );
+            // Ring and pinky fingers are not tracked. Infer a more natural pose.
+            const float ringPinkyCurl = m_currentThumbTouch ? 1.0f : m_gripValue;
+            vr_driver_input->UpdateScalarComponent(m_fingerHandles[2], ringPinkyCurl, 0.0);
+            vr_driver_input->UpdateScalarComponent(m_fingerHandles[3], ringPinkyCurl, 0.0);
 
-        // Ring and pinky fingers are not tracked. Infer a more natural pose.
-        if (m_currentThumbTouch) {
-            vr_driver_input->UpdateScalarComponent(m_buttonHandles[BALVR_INPUT_FINGER_RING], 1, 0.0);
-            vr_driver_input->UpdateScalarComponent(
-                m_buttonHandles[BALVR_INPUT_FINGER_PINKY], 1, 0.0
+            vr::VRBoneTransform_t boneTransforms[SKELETON_BONE_COUNT];
+
+            // Perform whatever logic is necessary to convert your device's input into a
+            // skeletal pose, first to create a pose "With Controller", that is as close to the
+            // pose of the user's real hand as possible
+            GetBoneTransform(true, boneTransforms);
+
+            // Then update the WithController pose on the component with those transforms
+            vr::EVRInputError err = vr_driver_input->UpdateSkeletonComponent(
+                m_compSkeleton,
+                vr::VRSkeletalMotionRange_WithController,
+                boneTransforms,
+                SKELETON_BONE_COUNT
             );
-        } else {
-            vr_driver_input->UpdateScalarComponent(
-                m_buttonHandles[BALVR_INPUT_FINGER_RING], m_gripValue, 0.0
+            if (err != vr::VRInputError_None) {
+                // Handle failure case
+                Error("UpdateSkeletonComponentfailed.  Error: %i\n", err);
+            }
+
+            GetBoneTransform(false, boneTransforms);
+
+            // Then update the WithoutController pose on the component
+            err = vr_driver_input->UpdateSkeletonComponent(
+                m_compSkeleton,
+                vr::VRSkeletalMotionRange_WithoutController,
+                boneTransforms,
+                SKELETON_BONE_COUNT
             );
-            vr_driver_input->UpdateScalarComponent(
-                m_buttonHandles[BALVR_INPUT_FINGER_PINKY], m_gripValue, 0.0
-            );
-        }
+            if (err != vr::VRInputError_None) {
+                // Handle failure case
+                Error("UpdateSkeletonComponentfailed.  Error: %i\n", err);
+            }
 
-        vr::VRBoneTransform_t boneTransforms[SKELETON_BONE_COUNT];
-
-        // Perform whatever logic is necessary to convert your device's input into a
-        // skeletal pose, first to create a pose "With Controller", that is as close to the
-        // pose of the user's real hand as possible
-        GetBoneTransform(true, boneTransforms);
-
-        // Then update the WithController pose on the component with those transforms
-        vr::EVRInputError err = vr_driver_input->UpdateSkeletonComponent(
-            m_compSkeleton,
-            vr::VRSkeletalMotionRange_WithController,
-            boneTransforms,
-            SKELETON_BONE_COUNT
-        );
-        if (err != vr::VRInputError_None) {
-            // Handle failure case
-            Error("UpdateSkeletonComponentfailed.  Error: %i\n", err);
-        }
-
-        GetBoneTransform(false, boneTransforms);
-
-        // Then update the WithoutController pose on the component
-        err = vr_driver_input->UpdateSkeletonComponent(
-            m_compSkeleton,
-            vr::VRSkeletalMotionRange_WithoutController,
-            boneTransforms,
-            SKELETON_BONE_COUNT
-        );
-        if (err != vr::VRInputError_None) {
-            // Handle failure case
-            Error("UpdateSkeletonComponentfailed.  Error: %i\n", err);
+            m_skeletonDirty = (m_lastThumbTouch != m_currentThumbTouch)
+                || (m_lastTriggerTouch != m_currentTriggerTouch);
         }
     }
 

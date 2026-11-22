@@ -236,11 +236,18 @@ impl StatisticsManager {
     }
 
     pub fn report_tracking_received(&mut self, target_timestamp: Duration) {
-        if !self
-            .history_buffer
-            .iter()
-            .any(|frame| frame.target_timestamp == target_timestamp)
-        {
+        // Common case: monotonic tracking timestamps are strictly newer than front(), so skip
+        // scanning all 256 HistoryFrames.
+        let is_new = match self.history_buffer.front() {
+            None => true,
+            Some(front) if target_timestamp > front.target_timestamp => true,
+            Some(front) if target_timestamp == front.target_timestamp => false,
+            Some(_) => !self
+                .history_buffer
+                .iter()
+                .any(|frame| frame.target_timestamp == target_timestamp),
+        };
+        if is_new {
             self.history_buffer.push_front(HistoryFrame {
                 target_timestamp,
                 tracking_received: Instant::now(),

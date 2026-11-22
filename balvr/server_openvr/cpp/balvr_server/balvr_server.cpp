@@ -159,6 +159,7 @@ public:
     std::unique_ptr<Controller> left_controller, right_controller;
     std::unique_ptr<Controller> left_hand_tracker, right_hand_tracker;
     std::vector<std::unique_ptr<FakeViveTracker>> generic_trackers;
+    FakeViveTracker* body_trackers[8] = {};
     bool devices_initialized = false;
     bool shutdown_called = false;
 
@@ -474,37 +475,36 @@ void SetTracking(
     }
 
     if (Settings_Instance()->m_enableBodyTrackingFakeVive) {
-        std::map<uint64_t, FfiDeviceMotion> motionsMap;
+        const uint64_t bodySlotIds[8] = {
+            BODY_CHEST_ID,       BODY_HIPS_ID,       BODY_LEFT_ELBOW_ID, BODY_RIGHT_ELBOW_ID,
+            BODY_LEFT_KNEE_ID,   BODY_LEFT_FOOT_ID,  BODY_RIGHT_KNEE_ID, BODY_RIGHT_FOOT_ID,
+        };
+        const FfiDeviceMotion* bodyMotions[8] = {};
+
         for (int i = 0; i < bodyTrackerMotionCount; i++) {
-            auto m = bodyTrackerMotions[i];
-            motionsMap.insert({ m.deviceID, m });
-        }
-
-        // A body tracker joins SteamVR the first time its body part is tracked, so motion trackers
-        // connected in the headset appear without restarting SteamVR. SteamVR cannot remove a
-        // device, so it stays registered and shows as disconnected while untracked. Activation is
-        // not awaited to keep this tracking thread from stalling; poses start once it completes.
-        for (const auto& entry : motionsMap) {
-            auto id = entry.first;
-            if (BODY_IDS.count(id) == 0 || g_driver_provider.tracked_devices.count(id) != 0) {
-                continue;
+            const uint64_t id = bodyTrackerMotions[i].deviceID;
+            for (int slot = 0; slot < 8; ++slot) {
+                if (bodySlotIds[slot] == id) {
+                    bodyMotions[slot] = &bodyTrackerMotions[i];
+                    // A body tracker joins SteamVR the first time its body part is tracked, so
+                    // motion trackers connected in the headset appear without restarting SteamVR.
+                    // Activation is not awaited to keep this tracking thread from stalling.
+                    if (!g_driver_provider.body_trackers[slot]) {
+                        auto tracker = std::make_unique<FakeViveTracker>(id);
+                        // Kept even when registration fails, so it is not retried on every pose.
+                        tracker->register_device(false);
+                        g_driver_provider.body_trackers[slot] = tracker.get();
+                        g_driver_provider.tracked_devices.insert({ id, tracker.get() });
+                        g_driver_provider.generic_trackers.push_back(std::move(tracker));
+                    }
+                    break;
+                }
             }
-
-            auto tracker = std::make_unique<FakeViveTracker>(id);
-            // Kept even when registration fails, so it is not retried on every pose.
-            tracker->register_device(false);
-            g_driver_provider.tracked_devices.insert({ id, tracker.get() });
-            g_driver_provider.generic_trackers.push_back(std::move(tracker));
         }
 
-        for (auto id : BODY_IDS) {
-            auto it = g_driver_provider.tracked_devices.find(id);
-            if (it != g_driver_provider.tracked_devices.end()) {
-                auto* maybeTracker = (FakeViveTracker*)it->second;
-                auto res = motionsMap.find(id);
-                auto* maybeMotion = res != motionsMap.end() ? &res->second : nullptr;
-
-                maybeTracker->OnPoseUpdated(targetTimestampNs, maybeMotion);
+        for (int slot = 0; slot < 8; ++slot) {
+            if (auto* tracker = g_driver_provider.body_trackers[slot]) {
+                tracker->OnPoseUpdated(targetTimestampNs, bodyMotions[slot]);
             }
         }
     }
