@@ -94,10 +94,17 @@ pub struct UsbHeadsetAudio {
     pub speaker_bytes_total: AtomicU64,
     pub mic_bytes_total: AtomicU64,
     pub attached: AtomicBool,
+    /// Live Windows Feature Unit volume/mute controls (linear gain stored as `f32::to_bits`).
+    speaker_muted: AtomicBool,
+    speaker_gain_l: AtomicU32,
+    speaker_gain_r: AtomicU32,
+    mic_muted: AtomicBool,
+    mic_gain: AtomicU32,
 }
 
 impl Default for UsbHeadsetAudio {
     fn default() -> Self {
+        let unity = 1.0f32.to_bits();
         Self {
             speaker_pcm: Mutex::new(VecDeque::with_capacity(SPEAKER_BYTES_PER_MS * 64)),
             mic_pcm: Mutex::new(VecDeque::with_capacity(MIC_BYTES_PER_MS * 64)),
@@ -108,7 +115,23 @@ impl Default for UsbHeadsetAudio {
             speaker_bytes_total: AtomicU64::new(0),
             mic_bytes_total: AtomicU64::new(0),
             attached: AtomicBool::new(false),
+            speaker_muted: AtomicBool::new(false),
+            speaker_gain_l: AtomicU32::new(unity),
+            speaker_gain_r: AtomicU32::new(unity),
+            mic_muted: AtomicBool::new(false),
+            mic_gain: AtomicU32::new(unity),
         }
+    }
+}
+
+#[inline]
+fn uac_vol_q8_to_linear(vol_q8: i16) -> f32 {
+    if vol_q8 <= -96 * 256 {
+        0.0
+    } else if vol_q8 == 0 {
+        1.0
+    } else {
+        10.0f32.powf((vol_q8 as f32 / 256.0) / 20.0)
     }
 }
 
@@ -187,7 +210,41 @@ impl UsbHeadsetAudio {
         q.extend(pcm_le);
     }
 
+    fn apply_speaker_gain(&self, pcm_le: &mut [u8]) {
+        if self.speaker_muted.load(Ordering::Relaxed) {
+            pcm_le.fill(0);
+            return;
+        }
+        let gl = f32::from_bits(self.speaker_gain_l.load(Ordering::Relaxed));
+        let gr = f32::from_bits(self.speaker_gain_r.load(Ordering::Relaxed));
+        if (gl - 1.0).abs() < 1e-5 && (gr - 1.0).abs() < 1e-5 {
+            return;
+        }
+        for frame in pcm_le.chunks_exact_mut(4) {
+            let l = (i16::from_le_bytes([frame[0], frame[1]]) as f32 * gl)
+                .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+            let r = (i16::from_le_bytes([frame[2], frame[3]]) as f32 * gr)
+                .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+            let lb = l.to_le_bytes();
+            let rb = r.to_le_bytes();
+            frame[0] = lb[0];
+            frame[1] = lb[1];
+            frame[2] = rb[0];
+            frame[3] = rb[1];
+        }
+    }
+
     fn fill_mic_urb_pcm(&self, out: &mut [u8]) {
+        if self.mic_muted.load(Ordering::Relaxed) {
+            // Still drain ring buffer so audio stays in sync while muted.
+            let mut q = self.mic_pcm.lock();
+            let drop_n = q.len().min(out.len()) & !1;
+            drop(q.drain(..drop_n));
+            out.fill(0);
+            self.mic_bytes_total
+                .fetch_add(out.len() as u64, Ordering::Relaxed);
+            return;
+        }
         let mut q = self.mic_pcm.lock();
         let take = q.len().min(out.len()) & !1;
         if take > 0 {
@@ -199,8 +256,19 @@ impl UsbHeadsetAudio {
             }
             drop(q.drain(..take));
         }
+        drop(q);
         if take < out.len() {
             out[take..].fill(0);
+        }
+        let g = f32::from_bits(self.mic_gain.load(Ordering::Relaxed));
+        if take > 0 && (g - 1.0).abs() >= 1e-5 {
+            for sample in out[..take].chunks_exact_mut(2) {
+                let s = (i16::from_le_bytes([sample[0], sample[1]]) as f32 * g)
+                    .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+                let sb = s.to_le_bytes();
+                sample[0] = sb[0];
+                sample[1] = sb[1];
+            }
         }
         self.mic_bytes_total
             .fetch_add(out.len() as u64, Ordering::Relaxed);
@@ -309,6 +377,7 @@ impl UsbHeadsetServer {
             bail!("usbip-win2 not installed");
         };
 
+        #[cfg_attr(not(windows), allow(unused_mut))]
         let mut server = Self::start("127.0.0.1:0".parse().unwrap())?;
         let port = server.addr.port();
 
@@ -940,7 +1009,9 @@ fn build_import_reply(busid_req: &str) -> (bool, Vec<u8>) {
     }
 }
 
-fn build_ret_submit(
+#[allow(clippy::too_many_arguments)]
+fn write_ret_submit_into(
+    out: &mut Vec<u8>,
     seqnum: u32,
     status: i32,
     actual_length: i32,
@@ -949,8 +1020,9 @@ fn build_ret_submit(
     error_count: i32,
     data: &[u8],
     iso_descs: &[IsoPacketDesc],
-) -> Vec<u8> {
-    let mut out = Vec::with_capacity(48 + data.len() + iso_descs.len() * 16);
+) {
+    out.clear();
+    out.reserve(48 + data.len() + iso_descs.len() * 16);
     out.extend_from_slice(&USBIP_RET_SUBMIT.to_be_bytes());
     out.extend_from_slice(&seqnum.to_be_bytes());
     out.extend_from_slice(&0u32.to_be_bytes()); // devid
@@ -964,8 +1036,33 @@ fn build_ret_submit(
     out.extend_from_slice(&[0u8; 8]); // padding
     out.extend_from_slice(data);
     for d in iso_descs {
-        d.write_to(&mut out);
+        d.write_to(out);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_ret_submit(
+    seqnum: u32,
+    status: i32,
+    actual_length: i32,
+    start_frame: i32,
+    number_of_packets: i32,
+    error_count: i32,
+    data: &[u8],
+    iso_descs: &[IsoPacketDesc],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(48 + data.len() + iso_descs.len() * 16);
+    write_ret_submit_into(
+        &mut out,
+        seqnum,
+        status,
+        actual_length,
+        start_frame,
+        number_of_packets,
+        error_count,
+        data,
+        iso_descs,
+    );
     out
 }
 
@@ -1088,7 +1185,7 @@ fn handle_control_setup(
             let cs = (w_value >> 8) as u8;
             let ch = (w_value & 0xFF) as u8;
             return handle_feature_unit(
-                unit_id, cs, ch, b_request, is_in, w_length, out_data, state,
+                unit_id, cs, ch, b_request, is_in, w_length, out_data, state, audio,
             );
         }
         // Endpoint recipient -> Sampling Frequency Control (0x01)
@@ -1126,6 +1223,7 @@ fn handle_feature_unit(
     w_length: usize,
     out_data: &[u8],
     state: &mut ControlState,
+    audio: &UsbHeadsetAudio,
 ) -> (i32, Vec<u8>) {
     // Volume range: -96.0 dB to 0.0 dB in 1.0 dB steps (UAC1 uses 1/256 dB signed i16)
     const VOL_MIN: i16 = -96 * 256;
@@ -1137,6 +1235,9 @@ fn handle_feature_unit(
             if !is_in && b_request == UAC_SET_CUR {
                 if let Some(&b) = out_data.first() {
                     state.speaker_mute = b != 0;
+                    audio
+                        .speaker_muted
+                        .store(state.speaker_mute, Ordering::Relaxed);
                 }
                 (0, Vec::new())
             } else if is_in && b_request == UAC_GET_CUR {
@@ -1160,10 +1261,18 @@ fn handle_feature_unit(
             if !is_in && b_request == UAC_SET_CUR {
                 if out_data.len() >= 2 {
                     let val = i16::from_le_bytes([out_data[0], out_data[1]]);
+                    let gain_bits = uac_vol_q8_to_linear(val).to_bits();
                     if ch == 0 || ch == 0xFF {
                         state.speaker_vol = [val, val];
+                        audio.speaker_gain_l.store(gain_bits, Ordering::Relaxed);
+                        audio.speaker_gain_r.store(gain_bits, Ordering::Relaxed);
                     } else {
                         state.speaker_vol[i] = val;
+                        if i == 0 {
+                            audio.speaker_gain_l.store(gain_bits, Ordering::Relaxed);
+                        } else {
+                            audio.speaker_gain_r.store(gain_bits, Ordering::Relaxed);
+                        }
                     }
                 }
                 (0, Vec::new())
@@ -1186,6 +1295,7 @@ fn handle_feature_unit(
             if !is_in && b_request == UAC_SET_CUR {
                 if let Some(&b) = out_data.first() {
                     state.mic_mute = b != 0;
+                    audio.mic_muted.store(state.mic_mute, Ordering::Relaxed);
                 }
                 (0, Vec::new())
             } else if is_in && b_request == UAC_GET_CUR {
@@ -1200,6 +1310,10 @@ fn handle_feature_unit(
             if !is_in && b_request == UAC_SET_CUR {
                 if out_data.len() >= 2 {
                     state.mic_vol = i16::from_le_bytes([out_data[0], out_data[1]]);
+                    audio.mic_gain.store(
+                        uac_vol_q8_to_linear(state.mic_vol).to_bits(),
+                        Ordering::Relaxed,
+                    );
                 }
                 (0, Vec::new())
             } else if is_in {
@@ -1294,10 +1408,13 @@ impl Drop for IsoPacer {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_iso_worker(
     name: &'static str,
     rx: mpsc::Receiver<PendingIsoUrb>,
+    urb_pool: Arc<Mutex<Vec<PendingIsoUrb>>>,
     tx_writer: mpsc::Sender<Vec<u8>>,
+    reply_pool: Arc<Mutex<Vec<Vec<u8>>>>,
     audio: Arc<UsbHeadsetAudio>,
     cancelled: Arc<Mutex<VecDeque<u32>>>,
     frame_counter: Arc<AtomicU32>,
@@ -1305,10 +1422,62 @@ fn spawn_iso_worker(
     thread::Builder::new()
         .name(name.into())
         .spawn(move || {
+            #[cfg(windows)]
+            let _priority = crate::windows::raise_audio_thread_priority();
+
             let mut pacer = IsoPacer::new();
             let mut scratch = Vec::with_capacity(SPEAKER_BYTES_PER_MS * 16);
+            let recycle_urb = |pool: &Mutex<Vec<PendingIsoUrb>>, mut u: PendingIsoUrb| {
+                u.out_payload.clear();
+                u.iso_descs.clear();
+                let mut guard = pool.lock();
+                if guard.len() < 32 {
+                    guard.push(u);
+                }
+            };
+            let take_reply_buf = |pool: &Mutex<Vec<Vec<u8>>>| -> Vec<u8> {
+                pool.lock()
+                    .pop()
+                    .unwrap_or_else(|| Vec::with_capacity(SPEAKER_BYTES_PER_MS * 16 + 512))
+            };
+
             while let Ok(mut urb) = rx.recv() {
                 let num_pkts = urb.iso_descs.len().max(1);
+
+                // For Speaker OUT, unpack and forward PCM *immediately* before pacing the USB/IP
+                // completion ACK — shaves a full URB (~8-10 ms) off game audio latency while
+                // preserving the exact 48 kHz 1 ms/packet USB bus clock.
+                let mut out_total_bytes = 0usize;
+                if urb.direction == USBIP_DIR_OUT {
+                    let mut packed_cursor = 0usize;
+                    scratch.clear();
+                    for d in &mut urb.iso_descs {
+                        let len = d.length as usize;
+                        let off = d.offset as usize;
+                        if off + len <= urb.out_payload.len() {
+                            scratch.extend_from_slice(&urb.out_payload[off..off + len]);
+                            d.actual_length = d.length;
+                            d.status = 0;
+                            out_total_bytes += len;
+                        } else if packed_cursor + len <= urb.out_payload.len() {
+                            scratch.extend_from_slice(
+                                &urb.out_payload[packed_cursor..packed_cursor + len],
+                            );
+                            packed_cursor += len;
+                            d.actual_length = d.length;
+                            d.status = 0;
+                            out_total_bytes += len;
+                        } else {
+                            d.actual_length = 0;
+                            d.status = 0;
+                        }
+                    }
+                    if !scratch.is_empty() {
+                        audio.apply_speaker_gain(&mut scratch);
+                        audio.on_speaker_urb_pcm(&scratch);
+                    }
+                }
+
                 pacer.wait_ms(num_pkts as u64);
 
                 let was_cancelled = {
@@ -1321,7 +1490,9 @@ fn spawn_iso_worker(
                     }
                 };
                 if was_cancelled {
-                    let reply = build_ret_submit(
+                    let mut reply = take_reply_buf(&reply_pool);
+                    write_ret_submit_into(
+                        &mut reply,
                         urb.seqnum,
                         LINUX_ECONNRESET,
                         0,
@@ -1331,6 +1502,7 @@ fn spawn_iso_worker(
                         &[],
                         &urb.iso_descs,
                     );
+                    recycle_urb(&urb_pool, urb);
                     if tx_writer.send(reply).is_err() {
                         break;
                     }
@@ -1344,50 +1516,22 @@ fn spawn_iso_worker(
                         as i32
                 };
 
+                let mut reply = take_reply_buf(&reply_pool);
                 if urb.direction == USBIP_DIR_OUT {
-                    // Speaker OUT: consume PCM from URB payload
-                    let mut total_bytes = 0usize;
-                    let mut packed_cursor = 0usize;
-                    scratch.clear();
-                    for d in &mut urb.iso_descs {
-                        let len = d.length as usize;
-                        let off = d.offset as usize;
-                        if off + len <= urb.out_payload.len() {
-                            scratch.extend_from_slice(&urb.out_payload[off..off + len]);
-                            d.actual_length = d.length;
-                            d.status = 0;
-                            total_bytes += len;
-                        } else if packed_cursor + len <= urb.out_payload.len() {
-                            scratch.extend_from_slice(
-                                &urb.out_payload[packed_cursor..packed_cursor + len],
-                            );
-                            packed_cursor += len;
-                            d.actual_length = d.length;
-                            d.status = 0;
-                            total_bytes += len;
-                        } else {
-                            d.actual_length = 0;
-                            d.status = 0;
-                        }
-                    }
-                    if !scratch.is_empty() {
-                        audio.on_speaker_urb_pcm(&scratch);
-                    }
-                    let reply = build_ret_submit(
+                    write_ret_submit_into(
+                        &mut reply,
                         urb.seqnum,
                         0,
-                        total_bytes as i32,
+                        out_total_bytes as i32,
                         start_frame,
                         urb.iso_descs.len() as i32,
                         0,
                         &[],
                         &urb.iso_descs,
                     );
-                    if tx_writer.send(reply).is_err() {
-                        break;
-                    }
                 } else {
-                    // Microphone IN: fill requested packet lengths from mic ring buffer
+                    // Microphone IN: fill requested packet lengths from mic ring buffer right as
+                    // the 1 ms frames elapse so headset mic audio is as fresh as possible.
                     let total_len: usize = urb.iso_descs.iter().map(|d| d.length as usize).sum();
                     scratch.resize(total_len, 0);
                     audio.fill_mic_urb_pcm(&mut scratch);
@@ -1395,7 +1539,8 @@ fn spawn_iso_worker(
                         d.actual_length = d.length;
                         d.status = 0;
                     }
-                    let reply = build_ret_submit(
+                    write_ret_submit_into(
+                        &mut reply,
                         urb.seqnum,
                         0,
                         total_len as i32,
@@ -1405,9 +1550,10 @@ fn spawn_iso_worker(
                         &scratch,
                         &urb.iso_descs,
                     );
-                    if tx_writer.send(reply).is_err() {
-                        break;
-                    }
+                }
+                recycle_urb(&urb_pool, urb);
+                if tx_writer.send(reply).is_err() {
+                    break;
                 }
             }
         })
@@ -1463,13 +1609,28 @@ fn handle_client(
     audio.attached.store(true, Ordering::Release);
 
     let mut write_stream = stream.try_clone()?;
+    let reply_pool = Arc::new(Mutex::new(Vec::<Vec<u8>>::with_capacity(32)));
+    let urb_pool = Arc::new(Mutex::new(Vec::<PendingIsoUrb>::with_capacity(32)));
     let (tx_writer, rx_writer) = mpsc::channel::<Vec<u8>>();
     let writer_thread = thread::Builder::new()
         .name("usbip-headset-writer".into())
-        .spawn(move || {
-            while let Ok(packet) = rx_writer.recv() {
-                if write_stream.write_all(&packet).is_err() {
-                    break;
+        .spawn({
+            let reply_pool = Arc::clone(&reply_pool);
+            move || {
+                #[cfg(windows)]
+                let _priority = crate::windows::raise_audio_thread_priority();
+
+                while let Ok(mut packet) = rx_writer.recv() {
+                    if write_stream.write_all(&packet).is_err() {
+                        break;
+                    }
+                    if packet.capacity() <= 64 * 1024 {
+                        packet.clear();
+                        let mut pool = reply_pool.lock();
+                        if pool.len() < 32 {
+                            pool.push(packet);
+                        }
+                    }
                 }
             }
         })?;
@@ -1482,7 +1643,9 @@ fn handle_client(
     let spk_worker = spawn_iso_worker(
         "usbip-iso-spk",
         rx_spk,
+        Arc::clone(&urb_pool),
         tx_writer.clone(),
+        Arc::clone(&reply_pool),
         Arc::clone(&audio),
         Arc::clone(&cancelled),
         Arc::clone(&frame_counter),
@@ -1490,7 +1653,9 @@ fn handle_client(
     let mic_worker = spawn_iso_worker(
         "usbip-iso-mic",
         rx_mic,
+        Arc::clone(&urb_pool),
         tx_writer.clone(),
+        Arc::clone(&reply_pool),
         Arc::clone(&audio),
         Arc::clone(&cancelled),
         Arc::clone(&frame_counter),
@@ -1498,7 +1663,7 @@ fn handle_client(
 
     let mut ctrl_state = ControlState::default();
     let mut hdr = [0u8; 48];
-    let mut payload_buf = Vec::<u8>::with_capacity(4096);
+    let mut ctrl_payload_buf = Vec::<u8>::with_capacity(256);
     let mut iso_raw = Vec::<u8>::with_capacity(16 * 32);
 
     while running.load(Ordering::Acquire) {
@@ -1525,66 +1690,76 @@ fn handle_client(
                 let mut setup = [0u8; 8];
                 setup.copy_from_slice(&hdr[40..48]);
 
-                payload_buf.clear();
-                if direction == USBIP_DIR_OUT && transfer_len > 0 {
-                    payload_buf.resize(transfer_len, 0);
-                    read_exact_poll(&mut stream, &mut payload_buf, &running)?;
-                }
+                let is_spk_out = ep == (EP_SPEAKER_OUT & 0x0F) as u32 && direction == USBIP_DIR_OUT;
+                let is_mic_in = ep == (EP_MIC_IN & 0x0F) as u32 && direction == USBIP_DIR_IN;
 
-                let mut iso_descs = Vec::with_capacity(num_pkts);
-                if num_pkts > 0 {
-                    iso_raw.resize(num_pkts * 16, 0);
-                    read_exact_poll(&mut stream, &mut iso_raw, &running)?;
-                    for chunk in iso_raw.chunks_exact(16) {
-                        iso_descs.push(IsoPacketDesc::read_from(chunk));
+                if is_spk_out || is_mic_in {
+                    let mut urb = urb_pool.lock().pop().unwrap_or_else(|| PendingIsoUrb {
+                        seqnum: 0,
+                        direction: 0,
+                        start_frame: 0,
+                        out_payload: Vec::with_capacity(SPEAKER_BYTES_PER_MS * 16),
+                        iso_descs: Vec::with_capacity(16),
+                    });
+                    urb.seqnum = seqnum;
+                    urb.direction = direction;
+                    urb.start_frame = start_frame;
+                    urb.out_payload.clear();
+                    if is_spk_out && transfer_len > 0 {
+                        urb.out_payload.resize(transfer_len, 0);
+                        read_exact_poll(&mut stream, &mut urb.out_payload, &running)?;
                     }
-                }
-
-                if ep == 0 {
-                    let (status, resp_data) =
-                        handle_control_setup(setup, &payload_buf, &mut ctrl_state, &audio);
-                    let actual_len = if direction == USBIP_DIR_IN {
-                        resp_data.len() as i32
+                    urb.iso_descs.clear();
+                    if num_pkts > 0 {
+                        iso_raw.resize(num_pkts * 16, 0);
+                        read_exact_poll(&mut stream, &mut iso_raw, &running)?;
+                        for chunk in iso_raw.chunks_exact(16) {
+                            urb.iso_descs.push(IsoPacketDesc::read_from(chunk));
+                        }
+                    }
+                    let send_res = if is_spk_out {
+                        tx_spk.send(urb)
                     } else {
-                        transfer_len as i32
+                        tx_mic.send(urb)
                     };
-                    let wire_data = if direction == USBIP_DIR_IN {
-                        resp_data.as_slice()
-                    } else {
-                        &[]
-                    };
-                    let reply =
-                        build_ret_submit(seqnum, status, actual_len, 0, 0, 0, wire_data, &[]);
-                    if tx_writer.send(reply).is_err() {
-                        break;
-                    }
-                } else if ep == (EP_SPEAKER_OUT & 0x0F) as u32 && direction == USBIP_DIR_OUT {
-                    let urb = PendingIsoUrb {
-                        seqnum,
-                        direction,
-                        start_frame,
-                        out_payload: payload_buf.clone(),
-                        iso_descs,
-                    };
-                    if tx_spk.send(urb).is_err() {
-                        break;
-                    }
-                } else if ep == (EP_MIC_IN & 0x0F) as u32 && direction == USBIP_DIR_IN {
-                    let urb = PendingIsoUrb {
-                        seqnum,
-                        direction,
-                        start_frame,
-                        out_payload: Vec::new(),
-                        iso_descs,
-                    };
-                    if tx_mic.send(urb).is_err() {
+                    if send_res.is_err() {
                         break;
                     }
                 } else {
-                    debug!("USB/IP headset: stalling unknown ep={ep} dir={direction}");
-                    let reply = build_ret_submit(seqnum, LINUX_EPIPE, 0, 0, 0, 0, &[], &[]);
-                    if tx_writer.send(reply).is_err() {
-                        break;
+                    ctrl_payload_buf.clear();
+                    if direction == USBIP_DIR_OUT && transfer_len > 0 {
+                        ctrl_payload_buf.resize(transfer_len, 0);
+                        read_exact_poll(&mut stream, &mut ctrl_payload_buf, &running)?;
+                    }
+                    if num_pkts > 0 {
+                        iso_raw.resize(num_pkts * 16, 0);
+                        read_exact_poll(&mut stream, &mut iso_raw, &running)?;
+                    }
+
+                    if ep == 0 {
+                        let (status, resp_data) =
+                            handle_control_setup(setup, &ctrl_payload_buf, &mut ctrl_state, &audio);
+                        let actual_len = if direction == USBIP_DIR_IN {
+                            resp_data.len() as i32
+                        } else {
+                            transfer_len as i32
+                        };
+                        let wire_data = if direction == USBIP_DIR_IN {
+                            resp_data.as_slice()
+                        } else {
+                            &[]
+                        };
+                        let reply =
+                            build_ret_submit(seqnum, status, actual_len, 0, 0, 0, wire_data, &[]);
+                        if tx_writer.send(reply).is_err() {
+                            break;
+                        }
+                    } else {
+                        debug!("USB/IP headset: stalling unknown ep={ep} dir={direction}");
+                        let reply = build_ret_submit(seqnum, LINUX_EPIPE, 0, 0, 0, 0, &[], &[]);
+                        if tx_writer.send(reply).is_err() {
+                            break;
+                        }
                     }
                 }
             }
@@ -1930,5 +2105,59 @@ mod tests {
             total_out_samples += out.len() / 2;
         }
         assert!((total_out_samples as isize - 48_000).abs() <= 2);
+    }
+
+    #[test]
+    fn feature_unit_volume_and_mute_scale_speaker_and_mic_pcm() {
+        let audio = UsbHeadsetAudio::default();
+        let mut state = ControlState::default();
+
+        // Set speaker volume to -6 dB (~0.5012 linear) on both channels.
+        let vol_neg6 = (-6i16 * 256).to_le_bytes();
+        handle_control_setup(
+            [
+                0x21,
+                UAC_SET_CUR,
+                0x00,
+                FU_VOLUME_CONTROL,
+                0x00,
+                FU_SPEAKER_ID,
+                2,
+                0,
+            ],
+            &vol_neg6,
+            &mut state,
+            &audio,
+        );
+        let mut spk = Vec::new();
+        spk.extend_from_slice(&10_000i16.to_le_bytes());
+        spk.extend_from_slice(&(-10_000i16).to_le_bytes());
+        audio.apply_speaker_gain(&mut spk);
+        let l = i16::from_le_bytes([spk[0], spk[1]]);
+        let r = i16::from_le_bytes([spk[2], spk[3]]);
+        assert!((l - 5012).abs() <= 2);
+        assert!((r + 5012).abs() <= 2);
+
+        // Mute mic -> fill_mic_urb_pcm outputs silence while draining ring buffer.
+        audio.push_mic_pcm(&[0x10, 0x20, 0x30, 0x40]);
+        handle_control_setup(
+            [
+                0x21,
+                UAC_SET_CUR,
+                0x00,
+                FU_MUTE_CONTROL,
+                0x00,
+                FU_MIC_ID,
+                1,
+                0,
+            ],
+            &[1],
+            &mut state,
+            &audio,
+        );
+        let mut mic = [0xFFu8; 4];
+        audio.fill_mic_urb_pcm(&mut mic);
+        assert_eq!(mic, [0, 0, 0, 0]);
+        assert_eq!(audio.mic_buffered_bytes(), 0);
     }
 }

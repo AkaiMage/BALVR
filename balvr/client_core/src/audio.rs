@@ -37,44 +37,66 @@ pub fn record_audio_blocking(
 
     let error = Arc::new(Mutex::new(None::<AudioError>));
 
-    let (samples_sender, samples_receiver) =
-        mpsc::sync_channel::<Vec<u8>>(INPUT_SAMPLES_MAX_BUFFER_COUNT);
-    let (recycle_sender, recycle_receiver) =
-        mpsc::sync_channel::<Vec<u8>>(INPUT_SAMPLES_MAX_BUFFER_COUNT);
-    for _ in 0..INPUT_SAMPLES_MAX_BUFFER_COUNT {
-        let _ = recycle_sender.try_send(Vec::with_capacity(4096));
+    let presets = [
+        (AudioInputPreset::Unprocessed, "Unprocessed"),
+        (AudioInputPreset::VoiceCommunication, "VoiceCommunication"),
+    ];
+    let mut opened = None;
+    let mut last_err = None;
+    for (preset, preset_name) in presets {
+        let (samples_sender, samples_receiver) =
+            mpsc::sync_channel::<Vec<u8>>(INPUT_SAMPLES_MAX_BUFFER_COUNT);
+        let (recycle_sender, recycle_receiver) =
+            mpsc::sync_channel::<Vec<u8>>(INPUT_SAMPLES_MAX_BUFFER_COUNT);
+        for _ in 0..INPUT_SAMPLES_MAX_BUFFER_COUNT {
+            let _ = recycle_sender.try_send(Vec::with_capacity(4096));
+        }
+
+        let res = AudioStreamBuilder::new()?
+            .direction(AudioDirection::Input)
+            .channel_count(1)
+            .sample_rate(sample_rate as _)
+            .format(AudioFormat::PCM_I16)
+            .input_preset(preset)
+            .performance_mode(AudioPerformanceMode::LowLatency)
+            .sharing_mode(AudioSharingMode::Shared)
+            .data_callback(Box::new(move |_, data_ptr, frames_count| {
+                let buffer_size = frames_count as usize * mem::size_of::<i16>();
+                let raw = unsafe { slice::from_raw_parts(data_ptr as *const u8, buffer_size) };
+                let mut sample_buffer = match recycle_receiver.try_recv() {
+                    Ok(mut buf) => {
+                        buf.clear();
+                        buf
+                    }
+                    Err(_) => return AudioCallbackResult::Continue,
+                };
+                sample_buffer.extend_from_slice(raw);
+
+                // Never block the real-time callback: drop the buffer if the sender is behind
+                samples_sender.try_send(sample_buffer).ok();
+
+                AudioCallbackResult::Continue
+            }))
+            .error_callback({
+                let error = Arc::clone(&error);
+                Box::new(move |_, e| *error.lock() = Some(e.into()))
+            })
+            .open_stream();
+
+        match res {
+            Ok(stream) => {
+                opened = Some((stream, samples_receiver, recycle_sender, preset_name));
+                break;
+            }
+            Err(e) => {
+                last_err = Some(e);
+            }
+        }
     }
-
-    let stream = AudioStreamBuilder::new()?
-        .direction(AudioDirection::Input)
-        .channel_count(1)
-        .sample_rate(sample_rate as _)
-        .format(AudioFormat::PCM_I16)
-        .input_preset(AudioInputPreset::VoiceCommunication)
-        .performance_mode(AudioPerformanceMode::LowLatency)
-        .sharing_mode(AudioSharingMode::Shared)
-        .data_callback(Box::new(move |_, data_ptr, frames_count| {
-            let buffer_size = frames_count as usize * mem::size_of::<i16>();
-            let raw = unsafe { slice::from_raw_parts(data_ptr as *const u8, buffer_size) };
-            let mut sample_buffer = match recycle_receiver.try_recv() {
-                Ok(mut buf) => {
-                    buf.clear();
-                    buf
-                }
-                Err(_) => return AudioCallbackResult::Continue,
-            };
-            sample_buffer.extend_from_slice(raw);
-
-            // Never block the real-time callback: drop the buffer if the sender is behind
-            samples_sender.try_send(sample_buffer).ok();
-
-            AudioCallbackResult::Continue
-        }))
-        .error_callback({
-            let error = Arc::clone(&error);
-            Box::new(move |_, e| *error.lock() = Some(e.into()))
-        })
-        .open_stream()?;
+    let (stream, samples_receiver, recycle_sender, preset_name) = match opened {
+        Some(v) => v,
+        None => return Err(last_err.unwrap().into()),
+    };
 
     // If configuration changed, the stream must be restarted
     if stream.channel_count() != 1
@@ -84,6 +106,7 @@ pub fn record_audio_blocking(
         bail!("Invalid audio configuration");
     }
 
+    info!("AAudio input: preset={preset_name}, rate={sample_rate}Hz");
     stream.request_start()?;
 
     while is_running() && error.lock().is_none() {
