@@ -380,6 +380,7 @@ void VideoEncoderPyrowave::Shutdown() {
             m_vkTimeline = VK_NULL_HANDLE;
         }
         m_vkTimelineVal = 0;
+        m_vkWaitedTimelineVal = 0;
     }
     m_context4.Reset();
     m_fence.Reset();
@@ -769,12 +770,15 @@ bool VideoEncoderPyrowave::SubmitEncodeVulkan(
         uint64_t acqVal = waitVal;
 
         if (boxes) {
-            // Wait for any prior inset encode on m_vkInsetImg before overwriting it.
-            if (m_vkTimelineVal > 0) {
+            // Wait for any prior inset encode on m_vkInsetImg before overwriting it. Skip the
+            // kernel/driver wait when FinishEncodeVulkan already waited past m_vkTimelineVal.
+            if (m_vkTimelineVal > m_vkWaitedTimelineVal) {
                 VkSemaphoreWaitInfo wi{
                     VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &m_vkTimeline, &m_vkTimelineVal
                 };
-                fn.waitSemaphores(m_vkCtx->Device(), &wi, 2'000'000'000ULL);
+                if (fn.waitSemaphores(m_vkCtx->Device(), &wi, 2'000'000'000ULL) == VK_SUCCESS) {
+                    m_vkWaitedTimelineVal = m_vkTimelineVal;
+                }
             }
 
             fn.resetCommandBuffer(m_vkCmdBuf, 0);
@@ -978,7 +982,11 @@ size_t VideoEncoderPyrowave::FinishEncodeVulkan(uint64_t releaseVal, size_t targ
         VkSemaphoreWaitInfo wi{
             VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &m_vkTimeline, &releaseVal
         };
-        fn.waitSemaphores(m_vkCtx->Device(), &wi, 2'000'000'000ULL);
+        if (fn.waitSemaphores(m_vkCtx->Device(), &wi, 2'000'000'000ULL) == VK_SUCCESS) {
+            if (releaseVal > m_vkWaitedTimelineVal) {
+                m_vkWaitedTimelineVal = releaseVal;
+            }
+        }
         return PacketizeEncoded(targetBytes);
     } catch (const std::exception& e) {
         Error(
@@ -1043,7 +1051,11 @@ size_t VideoEncoderPyrowave::PacketizeEncoded(size_t targetBytes) {
         return sizeof(size) + packet.size;
     }
 
-    std::vector<pyrowave_packet> packets(packetCount);
+    const size_t metaBytes = packetCount * sizeof(pyrowave_packet);
+    if (m_packetMetaBuf.size() < metaBytes) {
+        m_packetMetaBuf.resize(metaBytes);
+    }
+    auto* packets = reinterpret_cast<pyrowave_packet*>(m_packetMetaBuf.data());
     if (m_bitstream.size() < targetBytes) {
         m_bitstream.resize(targetBytes);
     }
@@ -1051,7 +1063,7 @@ size_t VideoEncoderPyrowave::PacketizeEncoded(size_t targetBytes) {
     check_pyrowave(
         pyrowave_encoder_packetize(
             (pyrowave_encoder)m_encoder,
-            packets.data(),
+            packets,
             targetBytes,
             &writtenPackets,
             m_bitstream.data(),
@@ -1060,21 +1072,25 @@ size_t VideoEncoderPyrowave::PacketizeEncoded(size_t targetBytes) {
         "packetize"
     );
 
-    m_framed.clear();
-    m_framed.reserve(targetBytes + writtenPackets * 4);
+    size_t totalFramed = 0;
     for (size_t i = 0; i < writtenPackets; ++i) {
         const auto& packet = packets[i];
         if (packet.offset + packet.size > targetBytes) {
             throw MakeException("PyroWave packet exceeds bitstream buffer");
         }
-        uint32_t size = (uint32_t)packet.size;
-        const auto* sizeBytes = reinterpret_cast<const uint8_t*>(&size);
-        m_framed.insert(m_framed.end(), sizeBytes, sizeBytes + sizeof(size));
-        m_framed.insert(
-            m_framed.end(),
-            m_bitstream.begin() + packet.offset,
-            m_bitstream.begin() + packet.offset + packet.size
-        );
+        totalFramed += sizeof(uint32_t) + packet.size;
     }
-    return m_framed.size();
+    if (m_framed.size() < totalFramed) {
+        m_framed.resize(totalFramed);
+    }
+    uint8_t* dst = m_framed.data();
+    for (size_t i = 0; i < writtenPackets; ++i) {
+        const auto& packet = packets[i];
+        const uint32_t size = (uint32_t)packet.size;
+        memcpy(dst, &size, sizeof(size));
+        dst += sizeof(size);
+        memcpy(dst, m_bitstream.data() + packet.offset, packet.size);
+        dst += packet.size;
+    }
+    return totalFramed;
 }

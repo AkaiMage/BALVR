@@ -188,10 +188,17 @@ public:
     VkQueueGlobalPriorityKHR ComputeGlobalPriority() const { return m_computeGlobalPriority; }
     const char* ComputeGlobalPriorityName() const;
 
-    // Serialize queue submissions when queues are shared (also passed to PyroWave callbacks).
+    // Serialize queue submissions when queues are shared. When PyroWave has a distinct compute
+    // queue (Q1 != Q0), it uses its own mutex so Q1 submissions never contend with Q0.
     std::mutex& QueueMutex() { return m_queueMutex; }
     void LockQueues() { m_queueMutex.lock(); }
     void UnlockQueues() { m_queueMutex.unlock(); }
+    void LockPyrowaveQueue() {
+        (HasDistinctPyrowaveQueue() ? m_pyrowaveQueueMutex : m_queueMutex).lock();
+    }
+    void UnlockPyrowaveQueue() {
+        (HasDistinctPyrowaveQueue() ? m_pyrowaveQueueMutex : m_queueMutex).unlock();
+    }
 
     uint32_t FindMemoryType(uint32_t typeBits, VkMemoryPropertyFlags required) const;
 
@@ -281,6 +288,7 @@ private:
     uint32_t m_amfComputeQueueIndex = 0;
     VkQueueGlobalPriorityKHR m_computeGlobalPriority = VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR;
     std::mutex m_queueMutex;
+    std::mutex m_pyrowaveQueueMutex;
 
     // Persistent CreateInfo snapshots kept alive for pyrowave_create_device().
     VkApplicationInfo m_appInfo{};

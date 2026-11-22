@@ -31,7 +31,7 @@ AMFPipe::~AMFPipe() {
     m_amfComponentSrc->Drain();
 }
 
-void AMFPipe::doPassthrough(uint32_t timerResolution) {
+void AMFPipe::doPassthrough(AMFPipeline* pipeline) {
     amf::AMFDataPtr data = nullptr;
     const auto started = amf_high_precision_clock();
     AMF_RESULT res = m_amfComponentSrc->QueryOutput(&data);
@@ -40,15 +40,13 @@ void AMFPipe::doPassthrough(uint32_t timerResolution) {
     // timeout, AMF can return REPEAT immediately. Advancing to the next input then leaves an
     // output queued and can keep one eye a frame behind indefinitely. Retry only empty/repeat
     // responses, within the existing one-second budget; ready output takes no extra query/sleep.
-    if (!data && (res == AMF_REPEAT || res == AMF_OK)
-        && amf_high_precision_clock() - started < AMF_SECOND) {
-        timeBeginPeriod(timerResolution);
-        do {
-            amf_sleep(1);
+    if (!data && (res == AMF_REPEAT || res == AMF_OK)) {
+        auto elapsed = amf_high_precision_clock() - started;
+        while (!data && (res == AMF_REPEAT || res == AMF_OK) && elapsed < AMF_SECOND) {
+            pipeline->WaitShort(elapsed < 5 * AMF_MILLISECOND ? 250 : 1000);
             res = m_amfComponentSrc->QueryOutput(&data);
-        } while (!data && (res == AMF_REPEAT || res == AMF_OK)
-                 && amf_high_precision_clock() - started < AMF_SECOND);
-        timeEndPeriod(timerResolution);
+            elapsed = amf_high_precision_clock() - started;
+        }
     }
 
     if (res == AMF_OK && data) {
@@ -90,19 +88,49 @@ AMFPipeline::AMFPipeline()
     : m_pipes() {
     TIMECAPS tc;
     m_timerResolution = timeGetDevCaps(&tc, sizeof(tc)) == TIMERR_NOERROR ? tc.wPeriodMin : 1;
+    // Acquire the 1 ms timer period once for the pipeline lifetime instead of toggling it at
+    // 180+ Hz on every QueryOutput miss.
+    if (timeBeginPeriod(m_timerResolution) == TIMERR_NOERROR) {
+        m_timerPeriodActive = true;
+    }
+#ifdef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+    m_waitTimer = CreateWaitableTimerExW(
+        nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS
+    );
+#endif
 }
 
 AMFPipeline::~AMFPipeline() {
     for (auto& pipe : m_pipes) {
         delete pipe;
     }
+    if (m_waitTimer != nullptr) {
+        CloseHandle(m_waitTimer);
+        m_waitTimer = nullptr;
+    }
+    if (m_timerPeriodActive) {
+        timeEndPeriod(m_timerResolution);
+        m_timerPeriodActive = false;
+    }
+}
+
+void AMFPipeline::WaitShort(int64_t waitUs) {
+    if (m_waitTimer != nullptr) {
+        LARGE_INTEGER dueTime{};
+        dueTime.QuadPart = -(waitUs * 10);
+        if (SetWaitableTimer(m_waitTimer, &dueTime, 0, nullptr, nullptr, FALSE)) {
+            WaitForSingleObject(m_waitTimer, 5);
+            return;
+        }
+    }
+    amf_sleep(1);
 }
 
 void AMFPipeline::Connect(AMFPipePtr pipe) { m_pipes.emplace_back(pipe); }
 
 void AMFPipeline::Run() {
     for (auto& pipe : m_pipes) {
-        pipe->doPassthrough(m_timerResolution);
+        pipe->doPassthrough(this);
     }
 }
 
@@ -111,7 +139,7 @@ void AMFPipeline::RunUpstream() {
         return;
     }
     for (size_t i = 0; i + 1 < m_pipes.size(); ++i) {
-        m_pipes[i]->doPassthrough(m_timerResolution);
+        m_pipes[i]->doPassthrough(this);
     }
 }
 
@@ -2338,19 +2366,48 @@ static bool IsVclNal(int codec, unsigned char nalHeader) {
     return false;
 }
 
+// Uses memchr (AVX2-vectorized on MSVC) to locate the next Annex-B 3-byte (00 00 01) or 4-byte
+// (00 00 00 01) start code at or after `start` that is followed by at least one NAL header byte.
+// Returns the start-code offset (and sets `outPrefix` to 3 or 4), or `len` if none is found.
+static int FindAnnexBStartCode(const unsigned char* buf, int len, int start, int& outPrefix) {
+    int search = start + 2;
+    const int limit = len - 1; // need at least 1 byte after 0x01 for NAL header
+    while (search < limit) {
+        const auto* hit = static_cast<const unsigned char*>(
+            std::memchr(buf + search, 0x01, static_cast<size_t>(limit - search))
+        );
+        if (!hit) {
+            break;
+        }
+        const int k = static_cast<int>(hit - buf);
+        if (buf[k - 1] == 0 && buf[k - 2] == 0) {
+            if (k >= start + 3 && buf[k - 3] == 0) {
+                outPrefix = 4;
+                return k - 3;
+            }
+            outPrefix = 3;
+            return k - 2;
+        }
+        search = k + 1;
+    }
+    outPrefix = 0;
+    return len;
+}
+
 static int CountVclNals(int codec, const unsigned char* buf, int len) {
     int count = 0;
-    for (int i = 0; i + 3 < len; ++i) {
+    int pos = 0;
+    while (pos + 3 < len) {
         int prefix = 0;
-        if (buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1) {
-            prefix = 3;
-        } else if (i + 4 < len && buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 0 && buf[i + 3] == 1) {
-            prefix = 4;
+        const int sc = FindAnnexBStartCode(buf, len, pos, prefix);
+        if (prefix == 0) {
+            break;
         }
-        if (prefix != 0 && i + prefix < len && IsVclNal(codec, buf[i + prefix])) {
+        const int payload = sc + prefix;
+        if (payload < len && IsVclNal(codec, buf[payload])) {
             count++;
-            i += prefix;
         }
+        pos = payload + 1;
     }
     return count;
 }
@@ -2433,19 +2490,20 @@ void VideoEncoderAMF::EnableSliceOutput(const amf::AMFComponentPtr& encoder, int
 
 void VideoEncoderAMF::DrainEncoder() {
     amf::AMFComponentPtr encoder = m_amfComponents.back();
-    int waitedMs = 0;
-    int idleMs = 0;
-    while (!m_frameComplete && waitedMs < 1000) {
+    const auto frameStart = amf_high_precision_clock();
+    auto lastData = frameStart;
+    while (!m_frameComplete && amf_high_precision_clock() - frameStart < AMF_SECOND) {
         amf::AMFDataPtr data;
         AMF_RESULT res = encoder->QueryOutput(&data);
         if (res == AMF_OK && data != nullptr) {
             Receive(data);
-            idleMs = 0;
+            lastData = amf_high_precision_clock();
             continue;
         }
+        const auto idle = amf_high_precision_clock() - lastData;
         // No OutputBufferType from this driver. If NALs have stopped arriving, the frame is
         // done even when the VCL count does not match the requested slice count.
-        if (!m_sawBufferType && m_buffersThisFrame > 0 && idleMs >= 30) {
+        if (!m_sawBufferType && m_buffersThisFrame > 0 && idle >= 30 * AMF_MILLISECOND) {
             if (!m_loggedSlices) {
                 Info(
                     "AMF slice output stopped at %d/%d buffers. Closing the frame.\n",
@@ -2464,9 +2522,7 @@ void VideoEncoderAMF::DrainEncoder() {
             RequestIDR();
             return;
         }
-        amf_sleep(1);
-        waitedMs++;
-        idleMs++;
+        m_pipeline->WaitShort(idle < 5 * AMF_MILLISECOND ? 200 : 1000);
     }
     if (!m_frameComplete) {
         Warn(
@@ -2504,42 +2560,23 @@ static void SendAnnexBAsSlices(
     Nal nals[64];
     int nalCount = 0;
     int vclCount = 0;
-    for (int i = 0; i + 3 < len;) {
-        int prefix = 0;
-        if (buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1) {
-            prefix = 3;
-        } else if (
-            i + 4 < len && buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 0 && buf[i + 3] == 1
-        ) {
-            prefix = 4;
-        }
-        if (prefix == 0) {
-            i++;
-            continue;
-        }
+    int curPrefix = 0;
+    int i = FindAnnexBStartCode(buf, len, 0, curPrefix);
+    while (curPrefix != 0) {
         if (nalCount == 64) {
             ParseFrameNals(codec, buf, len, timestamp, isIdr, true, eyeIndex);
             return;
         }
-        int payload = i + prefix;
-        int next = payload;
-        while (next + 3 < len) {
-            if (buf[next] == 0 && buf[next + 1] == 0
-                && (buf[next + 2] == 1
-                    || (next + 4 < len && buf[next + 2] == 0 && buf[next + 3] == 1))) {
-                break;
-            }
-            next++;
-        }
-        if (next + 3 >= len) {
-            next = len;
-        }
-        bool vcl = payload < len && IsVclNal(codec, buf[payload]);
+        const int payload = i + curPrefix;
+        int nextPrefix = 0;
+        const int next = FindAnnexBStartCode(buf, len, payload, nextPrefix);
+        const bool vcl = payload < len && IsVclNal(codec, buf[payload]);
         nals[nalCount++] = Nal { i, next - i, vcl };
         if (vcl) {
             vclCount++;
         }
         i = next;
+        curPrefix = nextPrefix;
     }
     if (vclCount <= 1) {
         static bool loggedSingle = false;
@@ -2621,33 +2658,44 @@ void VideoEncoderAMF::Receive(AMFDataPtr data) {
             m_sawBufferType = true;
         }
 
-        int vcl = CountVclNals(m_codec, reinterpret_cast<unsigned char*>(p), length);
-        if (vcl > 0 && m_slicesSeen == 0) {
-            m_frameIsIdr = isIdr;
-        } else if (isIdr) {
-            m_frameIsIdr = true;
-        }
-        isIdr = m_frameIsIdr;
-        m_slicesSeen += vcl;
-        if (gotType) {
+        if (gotType && m_loggedSlices) {
+            if (m_buffersThisFrame == 1) {
+                m_frameIsIdr = isIdr;
+            } else if (isIdr) {
+                m_frameIsIdr = true;
+            }
+            isIdr = m_frameIsIdr;
             frameComplete = bufferType == AMF_VIDEO_ENCODER_OUTPUT_BUFFER_TYPE_SLICE_LAST
-                || bufferType == AMF_VIDEO_ENCODER_OUTPUT_BUFFER_TYPE_FRAME
-                || (m_slicesSeen >= m_slicesPerFrame && m_slicesSeen > 0);
+                || bufferType == AMF_VIDEO_ENCODER_OUTPUT_BUFFER_TYPE_FRAME;
         } else {
-            frameComplete = m_slicesSeen >= m_slicesPerFrame && m_slicesSeen > 0;
-        }
-        if (!m_loggedSlices) {
-            Info(
-                "AMF slice buffer: %d bytes, type %lld, %d slice NALs, %d/%d, complete=%d\n",
-                length,
-                (long long)bufferType,
-                vcl,
-                m_slicesSeen,
-                m_slicesPerFrame,
-                frameComplete ? 1 : 0
-            );
-            if (frameComplete) {
-                m_loggedSlices = true;
+            int vcl = CountVclNals(m_codec, reinterpret_cast<unsigned char*>(p), length);
+            if (vcl > 0 && m_slicesSeen == 0) {
+                m_frameIsIdr = isIdr;
+            } else if (isIdr) {
+                m_frameIsIdr = true;
+            }
+            isIdr = m_frameIsIdr;
+            m_slicesSeen += vcl;
+            if (gotType) {
+                frameComplete = bufferType == AMF_VIDEO_ENCODER_OUTPUT_BUFFER_TYPE_SLICE_LAST
+                    || bufferType == AMF_VIDEO_ENCODER_OUTPUT_BUFFER_TYPE_FRAME
+                    || (m_slicesSeen >= m_slicesPerFrame && m_slicesSeen > 0);
+            } else {
+                frameComplete = m_slicesSeen >= m_slicesPerFrame && m_slicesSeen > 0;
+            }
+            if (!m_loggedSlices) {
+                Info(
+                    "AMF slice buffer: %d bytes, type %lld, %d slice NALs, %d/%d, complete=%d\n",
+                    length,
+                    (long long)bufferType,
+                    vcl,
+                    m_slicesSeen,
+                    m_slicesPerFrame,
+                    frameComplete ? 1 : 0
+                );
+                if (frameComplete) {
+                    m_loggedSlices = true;
+                }
             }
         }
     }

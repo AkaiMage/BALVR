@@ -28,7 +28,7 @@ public:
     AMFPipe(amf::AMFComponentPtr src, AMFDataReceiver receiver);
     virtual ~AMFPipe();
 
-    void doPassthrough(uint32_t timerResolution);
+    void doPassthrough(AMFPipeline* pipeline);
 
 protected:
     amf::AMFComponentPtr m_amfComponentSrc;
@@ -60,9 +60,14 @@ public:
     // Converter and preprocessor pipes only. Slice output drains the encoder itself so each
     // slice can be sent before the next one has finished encoding.
     void RunUpstream();
+    // Sub-millisecond sleep using a persistent high-resolution Windows waitable timer (falling
+    // back to amf_sleep(1) if unsupported).
+    void WaitShort(int64_t waitUs);
 
 protected:
     uint32_t m_timerResolution;
+    bool m_timerPeriodActive = false;
+    HANDLE m_waitTimer = nullptr;
 
     std::vector<AMFPipePtr> m_pipes;
 };

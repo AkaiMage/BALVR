@@ -22,6 +22,8 @@ CEncoder::~CEncoder() {
         m_videoEncoder->Shutdown();
         m_videoEncoder.reset();
     }
+    m_videoEncoderAmf = nullptr;
+    m_videoEncoderPyro = nullptr;
     ShutdownVulkanBridge();
 }
 
@@ -294,6 +296,8 @@ bool CEncoder::RecreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender, bool 
         m_videoEncoder->Shutdown();
         m_videoEncoder.reset();
     }
+    m_videoEncoderAmf = nullptr;
+    m_videoEncoderPyro = nullptr;
     // VkFrameRenderer::Startup() recreates the render timeline semaphore starting at 0;
     // discard any pre-rebuild frame signal so Run() cannot wait on a stale timeline value.
     m_lastRenderTimelineVal = 0;
@@ -310,6 +314,8 @@ bool CEncoder::RecreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender, bool 
         // Run() skips frames while there is no encoder.
         Error("CEncoder: failed to recreate the video encoder: %s\n", e.what());
         m_videoEncoder.reset();
+        m_videoEncoderAmf = nullptr;
+        m_videoEncoderPyro = nullptr;
         return false;
     }
 
@@ -319,6 +325,8 @@ bool CEncoder::RecreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender, bool 
 
 void CEncoder::CreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender) {
     m_useVulkanPipeline = false;
+    m_videoEncoderAmf = nullptr;
+    m_videoEncoderPyro = nullptr;
 
     const bool wantPyrowave = Settings_Instance()->m_codec == BALVR_CODEC_PYROWAVE;
     const bool wantAmfVulkan = m_vkCtx && m_vkRenderer && m_vkCtx->IsAmd()
@@ -338,6 +346,7 @@ void CEncoder::CreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender) {
                     pyro->SetPicture(EncodedPicture::BothEyes);
                     pyro->Initialize();
                     m_videoEncoder = pyro;
+                    m_videoEncoderPyro = pyro.get();
                     m_useVulkanPipeline = true;
                     Info("Streamer pipeline: Vulkan REALTIME Async Compute + shared-VkDevice PyroWave\n");
                     return;
@@ -360,6 +369,7 @@ void CEncoder::CreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender) {
                     right->Initialize();
 
                     m_videoEncoder = left;
+                    m_videoEncoderAmf = left.get();
                     m_rightEncoder = right;
                     m_perEye = true;
                     m_useVulkanPipeline = true;
@@ -375,6 +385,7 @@ void CEncoder::CreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender) {
                 } catch (const std::exception& e) {
                     Warn("Per-eye AMF Vulkan init failed (%s). Trying single-frame AMF Vulkan.\n", e.what());
                     m_videoEncoder.reset();
+                    m_videoEncoderAmf = nullptr;
                     m_rightEncoder.reset();
                     m_perEye = false;
                 }
@@ -388,6 +399,7 @@ void CEncoder::CreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender) {
                     amf->SetPicture(EncodedPicture::BothEyes);
                     amf->Initialize();
                     m_videoEncoder = amf;
+                    m_videoEncoderAmf = amf.get();
                     m_useVulkanPipeline = true;
                     Info(
                         "Streamer pipeline: Vulkan REALTIME Async Compute + AMF Vulkan (%ux%u)\n",
@@ -398,6 +410,7 @@ void CEncoder::CreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender) {
                 } catch (const std::exception& e) {
                     Warn("AMF Vulkan init failed (%s); falling back to D3D11.\n", e.what());
                     m_videoEncoder.reset();
+                    m_videoEncoderAmf = nullptr;
                 }
             }
         }
@@ -446,6 +459,7 @@ void CEncoder::CreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender) {
             }
 
             m_videoEncoder = left;
+            m_videoEncoderAmf = left.get();
             m_rightEncoder = right;
             m_perEye = true;
             Info(
@@ -460,6 +474,7 @@ void CEncoder::CreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender) {
         } catch (const std::exception& e) {
             Warn("Per-eye AMF init failed (%s). Using one side-by-side frame.\n", e.what());
             m_videoEncoder.reset();
+            m_videoEncoderAmf = nullptr;
             m_rightEncoder.reset();
             m_eyeTexture[0].Reset();
             m_eyeTexture[1].Reset();
@@ -469,6 +484,8 @@ void CEncoder::CreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender) {
 
     m_videoEncoder
         = CreatePictureEncoder(d3dRender, encoderWidth, encoderHeight, EncodedPicture::BothEyes);
+    m_videoEncoderAmf = dynamic_cast<VideoEncoderAMF*>(m_videoEncoder.get());
+    m_videoEncoderPyro = dynamic_cast<VideoEncoderPyrowave*>(m_videoEncoder.get());
 }
 
 std::shared_ptr<VideoEncoder> CreatePictureEncoder(
@@ -659,7 +676,11 @@ bool CEncoder::CopyToStaging(
                 }
             }
 
-            std::vector<balvr::vk::VkQuadLayer> vkQuads;
+            constexpr int kQuadInline = 8;
+            balvr::vk::VkQuadLayer vkQuadStack[kQuadInline]{};
+            std::vector<balvr::vk::VkQuadLayer> vkQuadHeap;
+            uint32_t vkQuadCount = 0;
+            const bool useQuadHeap = quads && quadCount > kQuadInline;
             balvr::vk::VkEyeView vkEyes[2]{};
             if (quads && quadCount > 0 && eyeViews) {
                 for (int e = 0; e < 2; ++e) {
@@ -667,7 +688,9 @@ bool CEncoder::CopyToStaging(
                     std::memcpy(vkEyes[e].orientation, eyeViews[e].orientation, sizeof(vkEyes[e].orientation));
                     std::memcpy(vkEyes[e].fov, eyeViews[e].fov, sizeof(vkEyes[e].fov));
                 }
-                vkQuads.reserve(quadCount);
+                if (useQuadHeap) {
+                    vkQuadHeap.reserve(quadCount);
+                }
                 for (int q = 0; q < quadCount; ++q) {
                     const auto* qImp = ImportD3DTextureToVulkan(quads[q].texture);
                     if (!qImp) {
@@ -687,12 +710,18 @@ bool CEncoder::CopyToStaging(
                     ql.inputColorAdjust = balvr::vk::VkFrameRenderer::InputColorAdjust(
                         qImp->dxgiFormat, m_vkRenderer->IsHdr()
                     );
-                    vkQuads.push_back(ql);
+                    if (useQuadHeap) {
+                        vkQuadHeap.push_back(ql);
+                    } else {
+                        vkQuadStack[vkQuadCount++] = ql;
+                    }
                 }
             }
 
             const balvr::vk::VkStereoLayer* layerPtr = useLayerHeap ? vkLayerHeap.data() : vkLayerStack;
             const uint32_t layerTotal = useLayerHeap ? static_cast<uint32_t>(vkLayerHeap.size()) : vkLayerCount;
+            const uint32_t quadTotal = useQuadHeap ? static_cast<uint32_t>(vkQuadHeap.size()) : vkQuadCount;
+            const balvr::vk::VkQuadLayer* quadPtr = quadTotal ? (useQuadHeap ? vkQuadHeap.data() : vkQuadStack) : nullptr;
 
             if (directSync) {
                 // Direct zero-bridge Vulkan sync: bypass D3D11 TouchD3DTextureForSync,
@@ -740,9 +769,9 @@ bool CEncoder::CopyToStaging(
                     layerPtr,
                     layerTotal,
                     targetTimestampNs,
-                    vkQuads.empty() ? nullptr : vkQuads.data(),
-                    static_cast<uint32_t>(vkQuads.size()),
-                    vkQuads.empty() ? nullptr : vkEyes,
+                    quadPtr,
+                    quadTotal,
+                    quadTotal ? vkEyes : nullptr,
                     waitCount ? (useFenceHeap ? waitHeap.data() : waitStack) : nullptr,
                     waitCount,
                     sigCount ? (useFenceHeap ? sigHeap.data() : sigStack) : nullptr,
@@ -778,9 +807,9 @@ bool CEncoder::CopyToStaging(
                 layerPtr,
                 layerTotal,
                 targetTimestampNs,
-                vkQuads.empty() ? nullptr : vkQuads.data(),
-                static_cast<uint32_t>(vkQuads.size()),
-                vkQuads.empty() ? nullptr : vkEyes,
+                quadPtr,
+                quadTotal,
+                quadTotal ? vkEyes : nullptr,
                 &waitInfo,
                 1,
                 &sigInfo,
@@ -844,10 +873,17 @@ void CEncoder::Run() {
                         m_encodeFinished.Set();
                     });
                 }
+                // Fetch rendered foveation shifts once (used for both inset rect placement and
+                // per-eye AMF ROI map updates).
+                float frameShifts[2][2]{};
+                const bool gotShifts = m_useVulkanPipeline
+                    ? m_vkRenderer->GetFoveationCenterShifts(m_targetTimestampNs, frameShifts)
+                    : m_FrameRender->GetFoveationCenterShifts(m_targetTimestampNs, frameShifts);
+
                 D3D11_BOX insetBoxes[2];
                 uint16_t insetOrigins[2][2];
                 const bool sendInset = m_perEye && m_rightEncoder && m_insetEncoder
-                    && ComputeInsetRects(m_targetTimestampNs, insetBoxes, insetOrigins);
+                    && ComputeInsetRects(gotShifts, frameShifts, insetBoxes, insetOrigins);
                 if (m_perEye && m_rightEncoder) {
                     auto& left = static_cast<VideoEncoderAMF&>(*m_videoEncoder);
                     if (sendInset) {
@@ -863,13 +899,9 @@ void CEncoder::Run() {
 
                 // The center bitrate map follows the region this frame was packed around (and
                 // hollows out the opaque inset core set above so H.264/HEVC bits go to visible pixels).
-                float frameShifts[2][2];
-                const bool gotShifts = m_useVulkanPipeline
-                    ? m_vkRenderer->GetFoveationCenterShifts(m_targetTimestampNs, frameShifts)
-                    : m_FrameRender->GetFoveationCenterShifts(m_targetTimestampNs, frameShifts);
                 if (gotShifts) {
-                    if (auto* amf = dynamic_cast<VideoEncoderAMF*>(m_videoEncoder.get())) {
-                        amf->UpdateEyeCenterRoi(frameShifts);
+                    if (m_videoEncoderAmf) {
+                        m_videoEncoderAmf->UpdateEyeCenterRoi(frameShifts);
                     }
                     if (m_rightEncoder) {
                         m_rightEncoder->UpdateEyeCenterRoi(frameShifts);
@@ -918,6 +950,13 @@ void CEncoder::Run() {
                             );
                         }
 
+                        // All reads of m_vkRenderer->OutputImage() (left YUV, right YUV, inset
+                        // copy) are now queued FIFO on Q0 and all per-frame fields are snapshotted.
+                        // Release CopyToStaging now so frame N+1 can render on Q0 while VCN and
+                        // PyroWave Q1 finish frame N.
+                        released = true;
+                        m_encodeFinished.Set();
+
                         // Drain Left and Right back-to-back so the 250 KB foveal inset is never
                         // queued between them on the USB pipe (keeping R-L arrival skew minimal).
                         // PyroWave finishes in parallel on Q1 during VCN and still decodes faster
@@ -933,10 +972,8 @@ void CEncoder::Run() {
                         if (insetSubmitted) {
                             m_insetEncoder->FinishInsetVulkan();
                         }
-                        released = true;
-                        m_encodeFinished.Set();
-                    } else if (auto* amf = dynamic_cast<VideoEncoderAMF*>(m_videoEncoder.get())) {
-                        amf->SubmitVulkan(
+                    } else if (m_videoEncoderAmf) {
+                        m_videoEncoderAmf->SubmitVulkan(
                             *m_vkRenderer,
                             0,
                             frameRenderVal,
@@ -944,10 +981,11 @@ void CEncoder::Run() {
                             frameTargetTs,
                             insertIdr
                         );
-                        amf->Finish();
-                    } else if (auto* pyro
-                               = dynamic_cast<VideoEncoderPyrowave*>(m_videoEncoder.get())) {
-                        pyro->TransmitVulkan(
+                        released = true;
+                        m_encodeFinished.Set();
+                        m_videoEncoderAmf->Finish();
+                    } else if (m_videoEncoderPyro) {
+                        m_videoEncoderPyro->TransmitVulkan(
                             m_vkRenderer->OutputImage().image,
                             m_vkRenderer->RenderTimeline(),
                             frameRenderVal,
@@ -1099,12 +1137,8 @@ void CEncoder::ShutdownInsetEncoder() {
 }
 
 bool CEncoder::ComputeInsetRects(
-    uint64_t targetTimestampNs, D3D11_BOX boxes[2], uint16_t origins[2][2]
+    bool gotShifts, const float shifts[2][2], D3D11_BOX boxes[2], uint16_t origins[2][2]
 ) {
-    float shifts[2][2];
-    const bool gotShifts = m_useVulkanPipeline && m_vkRenderer
-        ? m_vkRenderer->GetFoveationCenterShifts(targetTimestampNs, shifts)
-        : m_FrameRender->GetFoveationCenterShifts(targetTimestampNs, shifts);
     if (!gotShifts) {
         if (!m_insetShiftsMissingLogged) {
             m_insetShiftsMissingLogged = true;
@@ -1188,6 +1222,8 @@ void CEncoder::Stop() {
         m_videoEncoder->Shutdown();
         m_videoEncoder.reset();
     }
+    m_videoEncoderAmf = nullptr;
+    m_videoEncoderPyro = nullptr;
     ShutdownVulkanBridge();
     m_FrameRender.reset();
 }

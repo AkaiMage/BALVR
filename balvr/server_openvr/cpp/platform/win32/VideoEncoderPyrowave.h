@@ -105,6 +105,7 @@ private:
     VkCommandBuffer m_vkCmdBuf = VK_NULL_HANDLE;
     VkSemaphore m_vkTimeline = VK_NULL_HANDLE;
     uint64_t m_vkTimelineVal = 0;
+    uint64_t m_vkWaitedTimelineVal = 0;
     balvr::vk::VkImageResource m_vkInsetImg{};
     struct PendingVulkanInset {
         bool active = false;
@@ -139,6 +140,7 @@ private:
     // Reused so a multi-megabit frame does not allocate on the way to the socket.
     std::vector<uint8_t> m_bitstream;
     std::vector<uint8_t> m_framed;
+    std::vector<uint8_t> m_packetMetaBuf;
     // Constant bitrate is reported once. Later calls return updated=0 and bitrate 0,
     // which means "keep the last value", the same as the other encoders.
     uint64_t m_bitrateBps = 0;

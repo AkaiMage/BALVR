@@ -31,10 +31,10 @@ void loadDevProc(PFN_vkGetDeviceProcAddr getProc, VkDevice dev, const char* name
 
 #ifdef _WIN32
 void pyrowaveLockCb(void* userdata) {
-    static_cast<VkContext*>(userdata)->LockQueues();
+    static_cast<VkContext*>(userdata)->LockPyrowaveQueue();
 }
 void pyrowaveUnlockCb(void* userdata) {
-    static_cast<VkContext*>(userdata)->UnlockQueues();
+    static_cast<VkContext*>(userdata)->UnlockPyrowaveQueue();
 }
 #endif
 

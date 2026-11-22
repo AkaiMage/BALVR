@@ -750,14 +750,16 @@ uint64_t VkFrameRenderer::RenderFrame(
             cmd, targetTimestampNs, layer.leftView, layer.rightView, VK_IMAGE_LAYOUT_GENERAL
         );
     } else {
-    // Transition composed target to GENERAL for compute read/write.
+    // Transition composed target to GENERAL for compute read/write (waits on prior frame's
+    // compute/transfer reads when m_composedImg is the final OutputImage).
     TransitionImage(
         cmd,
         m_composedImg.image,
         m_composedImg.layout,
         VK_IMAGE_LAYOUT_GENERAL,
-        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT
+            | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
         VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
     );
@@ -1089,7 +1091,9 @@ uint64_t VkFrameRenderer::RenderPicture(
     }
     TransitionImage(
         cmd, m_composedImg.image, m_composedImg.layout, VK_IMAGE_LAYOUT_GENERAL,
-        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT
+            | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
     );
     m_composedImg.layout = VK_IMAGE_LAYOUT_GENERAL;
@@ -1124,29 +1128,80 @@ uint64_t VkFrameRenderer::RenderPicture(
     RecordPostPasses(cmd, targetTimestampNs);
     fn.endCommandBuffer(cmd);
 
-    std::vector<VkSemaphoreSubmitInfo> waitInfos;
+    constexpr uint32_t kSyncStack = 8;
+    VkSemaphoreSubmitInfo waitStack[kSyncStack]{};
+    std::vector<VkSemaphoreSubmitInfo> waitHeap;
+    uint32_t waitInfoCount = 0;
+    const bool useWaitHeap = waitCount > kSyncStack;
+    if (useWaitHeap) {
+        waitHeap.reserve(waitCount);
+    }
     for (uint32_t i = 0; i < waitCount; ++i) {
         if (waits[i].semaphore != VK_NULL_HANDLE) {
-            waitInfos.push_back({ VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, waits[i].semaphore, waits[i].value, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0 });
+            VkSemaphoreSubmitInfo s{
+                VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+                nullptr,
+                waits[i].semaphore,
+                waits[i].value,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                0
+            };
+            if (useWaitHeap) {
+                waitHeap.push_back(s);
+            } else {
+                waitStack[waitInfoCount++] = s;
+            }
         }
     }
     const uint64_t nextVal = ++m_timelineValue;
-    std::vector<VkSemaphoreSubmitInfo> sigInfos;
-    sigInfos.push_back({ VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, m_renderTimeline, nextVal, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0 });
+    VkSemaphoreSubmitInfo sigStack[kSyncStack]{};
+    std::vector<VkSemaphoreSubmitInfo> sigHeap;
+    uint32_t sigInfoCount = 0;
+    const bool useSigHeap = (1u + extraSignalCount) > kSyncStack;
+    if (useSigHeap) {
+        sigHeap.reserve(1u + extraSignalCount);
+    }
+    {
+        VkSemaphoreSubmitInfo s{
+            VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+            nullptr,
+            m_renderTimeline,
+            nextVal,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            0
+        };
+        if (useSigHeap) {
+            sigHeap.push_back(s);
+        } else {
+            sigStack[sigInfoCount++] = s;
+        }
+    }
     for (uint32_t i = 0; i < extraSignalCount; ++i) {
         if (extraSignals[i].semaphore != VK_NULL_HANDLE) {
-            sigInfos.push_back({ VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, extraSignals[i].semaphore, extraSignals[i].value, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0 });
+            VkSemaphoreSubmitInfo s{
+                VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+                nullptr,
+                extraSignals[i].semaphore,
+                extraSignals[i].value,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                0
+            };
+            if (useSigHeap) {
+                sigHeap.push_back(s);
+            } else {
+                sigStack[sigInfoCount++] = s;
+            }
         }
     }
     VkCommandBufferSubmitInfo cbsi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, cmd, 0 };
     VkSubmitInfo2 submitInfo{};
     submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
-    submitInfo.waitSemaphoreInfoCount = static_cast<uint32_t>(waitInfos.size());
-    submitInfo.pWaitSemaphoreInfos = waitInfos.data();
+    submitInfo.waitSemaphoreInfoCount = useWaitHeap ? static_cast<uint32_t>(waitHeap.size()) : waitInfoCount;
+    submitInfo.pWaitSemaphoreInfos = useWaitHeap ? waitHeap.data() : (waitInfoCount ? waitStack : nullptr);
     submitInfo.commandBufferInfoCount = 1;
     submitInfo.pCommandBufferInfos = &cbsi;
-    submitInfo.signalSemaphoreInfoCount = static_cast<uint32_t>(sigInfos.size());
-    submitInfo.pSignalSemaphoreInfos = sigInfos.data();
+    submitInfo.signalSemaphoreInfoCount = useSigHeap ? static_cast<uint32_t>(sigHeap.size()) : sigInfoCount;
+    submitInfo.pSignalSemaphoreInfos = useSigHeap ? sigHeap.data() : sigStack;
     {
         std::lock_guard<std::mutex> lock(m_ctx->QueueMutex());
         if (fn.queueSubmit2(m_ctx->RenderComputeQueue(), 1, &submitInfo, VK_NULL_HANDLE) != VK_SUCCESS) {
@@ -1726,7 +1781,8 @@ bool VkFrameRenderer::ConvertToYuv(
     fn.cmdPushConstants(cmd, m_rgbToYuvPipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
     fn.cmdDispatch(cmd, divUp(dstYuv.width, 16), divUp(dstYuv.height, 16), 1);
 
-    // Flush compute writes so AMF / VCN sees the finished multi-planar image in GENERAL layout.
+    // Make compute writes available for VCN via the signaled semaphore without stalling
+    // subsequent disjoint compute dispatches (e.g. right-eye ConvertToYuv) on Q0.
     TransitionImage(
         cmd,
         dstYuv.image,
@@ -1734,8 +1790,8 @@ bool VkFrameRenderer::ConvertToYuv(
         VK_IMAGE_LAYOUT_GENERAL,
         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
         VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-        VK_ACCESS_2_MEMORY_READ_BIT,
+        VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
+        0,
         VK_IMAGE_ASPECT_COLOR_BIT
     );
 
