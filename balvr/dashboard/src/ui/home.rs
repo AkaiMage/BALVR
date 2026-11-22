@@ -2,12 +2,13 @@
 
 use super::{
     OpenPage, OpenVideoPicker, Page,
-    models::{self, Models, SessionModel},
+    models::{self, AudioDriverStatus, Models, SessionModel},
     widgets::{battery_color, caption, card, section_title, status_dot, wired_preparation_text},
 };
 use crate::data_sources::{ServerRequest, WiredPreparationStatus};
 use balvr_common::{ConnectionState, MotionTrackerPosition};
 use balvr_events::{DeviceStatus, HandInput};
+use balvr_packets::PathValuePair;
 use balvr_session::{ClientConnectionConfig, SessionConfig};
 use gpui_kit::{
     App, Context, Div, Entity, FontWeight, IntoElement, ParentElement, Render, SharedString,
@@ -16,7 +17,9 @@ use gpui_kit::{
     component::{
         ActiveTheme, Disableable, Icon, Sizable, WindowExt,
         button::{Button, ButtonVariants},
-        h_flex, v_flex,
+        h_flex,
+        switch::Switch,
+        v_flex,
     },
     div,
     prelude::FluentBuilder,
@@ -134,7 +137,7 @@ impl HomePage {
         client: Option<&ClientConnectionConfig>,
         connected: bool,
         preparation: &WiredPreparationStatus,
-        cx: &App,
+        cx: &mut Context<Self>,
     ) -> Div {
         let streaming =
             connected && client.is_some_and(|c| c.connection_state == ConnectionState::Streaming);
@@ -177,6 +180,7 @@ impl HomePage {
             )
         };
         let ready = *preparation == WiredPreparationStatus::Ready;
+        let tracker_count = self.device_status.motion_trackers.len();
         status_card(
             IconName::Headset,
             "Headset",
@@ -197,68 +201,155 @@ impl HomePage {
                         )),
                 )
             })
+            .when(tracker_count > 0, |this| {
+                this.child(
+                    div()
+                        .text_xs()
+                        .text_color(if self.device_status.body_tracking {
+                            cx.theme().success
+                        } else {
+                            cx.theme().muted_foreground
+                        })
+                        .child(format!(
+                            "{tracker_count} motion tracker{} · {}",
+                            if tracker_count == 1 { "" } else { "s" },
+                            if self.device_status.body_tracking {
+                                "tracking"
+                            } else {
+                                "needs calibration"
+                            }
+                        )),
+                )
+            })
         })
         .child(description(detail.to_owned(), cx).flex_1().min_h_0())
         .child(
-            Button::new("overview-headset-setup")
-                .label("Headset setup")
-                .outline()
-                .on_click(|_, window, cx| {
-                    window.dispatch_action(Box::new(OpenPage(Page::Devices)), cx)
-                }),
+            h_flex()
+                .gap_2()
+                .flex_wrap()
+                .child(
+                    Button::new("overview-headset-setup")
+                        .label("Headset setup")
+                        .outline()
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(Box::new(OpenPage(Page::Devices)), cx)
+                        }),
+                )
+                .child(
+                    Button::new("overview-tracking-details")
+                        .label("Tracking details")
+                        .icon(IconName::Footprints)
+                        .ghost()
+                        .on_click(cx.listener(|_, _, window, cx| {
+                            let home = cx.entity();
+                            window.open_dialog(cx, move |dialog, _, cx| {
+                                dialog
+                                    .title("Trackers & hands")
+                                    .w(px(460.))
+                                    .child(home.read(cx).tracking_details(cx))
+                            });
+                        })),
+                ),
         )
     }
 
-    fn tracking_card(&self, streaming: bool, cx: &mut Context<Self>) -> Div {
-        let count = self.device_status.motion_trackers.len();
-        let state: SharedString = if !streaming {
-            "Checked while streaming".into()
-        } else if count == 0 {
-            "No motion trackers detected".into()
+    fn audio_card(&self, streaming: bool, cx: &mut Context<Self>) -> Div {
+        let model = self.session.read(cx);
+        let desktop_active = model.server_connected && model.desktop_streamer;
+        let audio = model.session.as_ref().map(|s| {
+            if desktop_active {
+                &s.desktop_settings.audio
+            } else {
+                &s.session_settings.audio
+            }
+        });
+        let speakers_on = audio.is_some_and(|a| a.game_audio.enabled);
+        let mic_on = audio.is_some_and(|a| a.microphone.enabled);
+        let driver = model.audio_driver.clone();
+        let restart_required =
+            cfg!(windows) && matches!(driver, AudioDriverStatus::RestartRequired);
+        let driver_missing = cfg!(windows)
+            && !matches!(
+                driver,
+                AudioDriverStatus::Installed | AudioDriverStatus::RestartRequired
+            );
+        let driver_installing = matches!(driver, AudioDriverStatus::Installing);
+        let loaded = audio.is_some();
+
+        let (state, active): (&str, bool) = if !loaded {
+            ("Loading…", false)
+        } else if driver_installing {
+            ("Installing driver…", false)
+        } else if restart_required {
+            ("Restart PC to finish", false)
+        } else if driver_missing {
+            ("Driver not installed", false)
+        } else if speakers_on || mic_on {
+            ("Ready", true)
         } else {
-            format!(
-                "{count} motion tracker{} connected",
-                if count == 1 { "" } else { "s" }
-            )
-            .into()
+            ("Off", false)
         };
-        status_card(
-            IconName::Footprints,
-            "Trackers & hands",
-            state,
-            streaming && count > 0,
-            cx,
-        )
-        .child(
-            description(
-                if !streaming {
-                    "Controllers, hands and optional trackers appear when you start streaming."
-                } else if count == 0 {
-                    "Trackers are optional. Turn them on and pair them in your headset."
-                } else if !self.device_status.body_tracking {
-                    "Connected but not tracking: calibrate them in the headset, or turn on body tracking."
-                } else {
-                    "Your trackers are connected. You're ready to move."
-                },
-                cx,
+
+        let session_install = self.session.clone();
+        status_card(IconName::Volume2, "Headset audio", state, active, cx)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .gap_2()
+                    .child(audio_toggle_row(
+                        "overview-audio-speakers",
+                        "Headset speakers",
+                        "Play PC audio through the headset",
+                        speakers_on,
+                        !loaded,
+                        |enabled, _, cx| set_audio_toggle(cx, "game_audio", *enabled),
+                        cx,
+                    ))
+                    .child(audio_toggle_row(
+                        "overview-audio-mic",
+                        "Headset microphone",
+                        "Use the headset mic in PC apps",
+                        mic_on,
+                        !loaded,
+                        |enabled, _, cx| set_audio_toggle(cx, "microphone", *enabled),
+                        cx,
+                    ))
+                    .when(restart_required, |this| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().warning)
+                                .child("Restart your PC to activate BALVR Headset audio."),
+                        )
+                    })
+                    .when(streaming && !restart_required, |this| {
+                        this.child(caption(
+                            "Changes apply on the next stream. You can also switch playback \
+                             devices in Windows anytime.",
+                            cx,
+                        ))
+                    }),
             )
-            .flex_1()
-            .min_h_0(),
-        )
-        .child(
-            Button::new("overview-tracking-details")
-                .label("View tracking details")
-                .ghost()
-                .on_click(cx.listener(|_, _, window, cx| {
-                    let home = cx.entity();
-                    window.open_dialog(cx, move |dialog, _, cx| {
-                        dialog
-                            .title("Trackers & hands")
-                            .w(px(460.))
-                            .child(home.read(cx).tracking_details(cx))
-                    });
-                })),
-        )
+            .when(driver_missing, |this| {
+                this.child(
+                    h_flex().gap_2().items_center().child(
+                        Button::new("overview-install-audio-driver")
+                            .label(if driver_installing {
+                                "Installing driver…"
+                            } else {
+                                "Install audio driver"
+                            })
+                            .icon(IconName::Download)
+                            .outline()
+                            .disabled(driver_installing)
+                            .on_click(move |_, _, cx| {
+                                session_install
+                                    .update(cx, |model, cx| model.install_audio_driver(cx));
+                            }),
+                    ),
+                )
+            })
     }
 
     fn tracking_details(&self, cx: &App) -> Div {
@@ -403,6 +494,20 @@ impl HomePage {
                                 window.dispatch_action(Box::new(OpenVideoPicker), cx)
                             }),
                     )
+                })
+                .when(!desktop && active, |this| {
+                    let session = self.session.clone();
+                    let restarting = session.read(cx).steamvr_restarting;
+                    this.child(
+                        Button::new("overview-restart-vr")
+                            .label("Restart VR")
+                            .icon(IconName::RotateCw)
+                            .ghost()
+                            .disabled(self.pending.is_some() || restarting)
+                            .on_click(move |_, _, cx| {
+                                session.update(cx, |model, cx| model.restart_steamvr(cx));
+                            }),
+                    )
                 }),
         )
     }
@@ -410,51 +515,66 @@ impl HomePage {
 
 impl Render for HomePage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let session = self.session.read(cx);
-        let connected = session.server_connected;
-        let desktop = session.desktop_streamer;
-        let client = session.session.as_ref().and_then(featured_client);
-        let streaming =
-            connected && client.is_some_and(|c| c.connection_state == ConnectionState::Streaming);
-        let preparation = &session.wired_preparation;
-        let loading = session.session.is_none();
-        let (title, guidance) = if loading {
+        let (connected, desktop, streaming, client, preparation, title, guidance, art) = {
+            let session = self.session.read(cx);
+            let connected = session.server_connected;
+            let desktop = session.desktop_streamer;
+            let client = session.session.as_ref().and_then(featured_client).cloned();
+            let streaming = connected
+                && client
+                    .as_ref()
+                    .is_some_and(|c| c.connection_state == ConnectionState::Streaming);
+            let preparation = session.wired_preparation.clone();
+            let loading = session.session.is_none();
+            let (title, guidance) = if loading {
+                (
+                    "Getting things ready",
+                    "Checking your saved headset and streamer status…",
+                )
+            } else if streaming {
+                (
+                    "You're connected",
+                    "Put on your headset. Your PC is ready when you are.",
+                )
+            } else if preparation == WiredPreparationStatus::Ready && !connected {
+                (
+                    "What would you like to do?",
+                    "Your headset is ready. Choose desktop for a big screen, or VR for games.",
+                )
+            } else if connected {
+                (
+                    "Your PC is ready",
+                    "Keep your headset plugged in and awake. BALVR handles the connection.",
+                )
+            } else {
+                (
+                    "Plug in. Pick your experience.",
+                    "Plug in your headset. BALVR installs and opens the app for you.",
+                )
+            };
+            let art = if client.as_ref().is_some_and(|c| {
+                matches!(
+                    c.display_name.as_str(),
+                    "Pico 4" | "Pico 4 Pro" | "Pico 4 Enterprise"
+                )
+            }) {
+                "devices/pico-4-enterprise.svg"
+            } else {
+                "devices/generic-headset.svg"
+            };
             (
-                "Getting things ready",
-                "Checking your saved headset and streamer status…",
-            )
-        } else if streaming {
-            (
-                "You're connected",
-                "Put on your headset. Your PC is ready when you are.",
-            )
-        } else if *preparation == WiredPreparationStatus::Ready && !connected {
-            (
-                "What would you like to do?",
-                "Your headset is ready. Choose desktop for a big screen, or VR for games.",
-            )
-        } else if connected {
-            (
-                "Your PC is ready",
-                "Keep your headset plugged in and awake. BALVR handles the connection.",
-            )
-        } else {
-            (
-                "Plug in. Pick your experience.",
-                "Plug in your headset. BALVR installs and opens the app for you.",
+                connected,
+                desktop,
+                streaming,
+                client,
+                preparation,
+                title,
+                guidance,
+                art,
             )
         };
-        let headset = self.headset_card(client, connected, preparation, cx);
-        let art = if client.is_some_and(|c| {
-            matches!(
-                c.display_name.as_str(),
-                "Pico 4" | "Pico 4 Pro" | "Pico 4 Enterprise"
-            )
-        }) {
-            "devices/pico-4-enterprise.svg"
-        } else {
-            "devices/generic-headset.svg"
-        };
+        let headset = self.headset_card(client.as_ref(), connected, &preparation, cx);
+        let audio = self.audio_card(streaming, cx);
         let compact = window.viewport_size().height < px(680.);
         let hero = h_flex()
             .flex_none()
@@ -502,7 +622,7 @@ impl Render for HomePage {
                     .gap_3()
                     .items_stretch()
                     .child(headset)
-                    .child(self.tracking_card(streaming, cx)),
+                    .child(audio),
             )
             .child(
                 h_flex()
@@ -652,4 +772,55 @@ fn tracking_row(
                 })
                 .child(state.into()),
         )
+}
+
+fn audio_toggle_row(
+    id: &'static str,
+    label: &'static str,
+    subtitle: &'static str,
+    checked: bool,
+    disabled: bool,
+    on_toggle: impl Fn(&bool, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> Div {
+    h_flex()
+        .gap_3()
+        .items_center()
+        .justify_between()
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(label))
+                .child(caption(subtitle, cx)),
+        )
+        .child(
+            Switch::new(id)
+                .checked(checked)
+                .disabled(disabled)
+                .accessibility_label(label)
+                .on_click(on_toggle),
+        )
+}
+
+/// Keeps headset audio toggles in sync across both VR and Desktop settings.
+fn set_audio_toggle(cx: &App, field: &str, enabled: bool) {
+    let vr_path = balvr_packets::parse_path(&format!("session_settings.audio.{field}.enabled"))
+        .expect("valid VR audio path");
+    let desktop_path =
+        balvr_packets::parse_path(&format!("desktop_settings.audio.{field}.enabled"))
+            .expect("valid Desktop audio path");
+    models::set_session_values(
+        cx,
+        vec![
+            PathValuePair {
+                path: vr_path,
+                value: serde_json::Value::Bool(enabled),
+            },
+            PathValuePair {
+                path: desktop_path,
+                value: serde_json::Value::Bool(enabled),
+            },
+        ],
+    );
 }

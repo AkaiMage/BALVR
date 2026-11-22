@@ -45,50 +45,6 @@ impl Display for Profile {
     }
 }
 
-pub fn build_server_lib(profile: Profile, root: Option<String>, reproducible: bool) {
-    let sh = Shell::new().unwrap();
-
-    let mut flags = vec![];
-    match profile {
-        Profile::Distribution => {
-            flags.push("--profile");
-            flags.push("distribution");
-        }
-        Profile::Release => flags.push("--release"),
-        Profile::Debug => (),
-    }
-    if reproducible {
-        flags.push("--locked");
-    }
-    let flags_ref = &flags;
-
-    let artifacts_dir = afs::target_dir().join(profile.to_string());
-
-    let build_dir = afs::build_dir().join("balvr_server_core");
-    sh.create_dir(&build_dir).unwrap();
-
-    if let Some(root) = root {
-        sh.set_var("BALVR_ROOT_DIR", root);
-    }
-
-    let _push_guard = sh.push_dir(afs::crate_dir("server_core"));
-    cmd!(sh, "cargo build {flags_ref...}").run().unwrap();
-
-    sh.copy_file(
-        artifacts_dir.join(afs::dynlib_fname("balvr_server_core")),
-        &build_dir,
-    )
-    .unwrap();
-
-    if cfg!(windows) {
-        sh.copy_file(artifacts_dir.join("balvr_server_core.pdb"), &build_dir)
-            .unwrap();
-    }
-
-    let out = build_dir.join("balvr_server_core.h");
-    cmd!(sh, "cbindgen --output {out}").run().unwrap();
-}
-
 pub fn build_streamer(
     profile: Profile,
     gpl: bool,
@@ -327,84 +283,6 @@ pub fn build_streamer(
     }
 
     bundle_client_apk(&sh);
-}
-
-pub fn build_launcher(profile: Profile, reproducible: bool) {
-    let sh = Shell::new().unwrap();
-
-    let mut common_flags = vec![];
-    match profile {
-        Profile::Distribution => {
-            common_flags.push("--profile");
-            common_flags.push("distribution");
-        }
-        Profile::Release => common_flags.push("--release"),
-        Profile::Debug => (),
-    }
-    if reproducible {
-        common_flags.push("--locked");
-    }
-    let common_flags_ref = &common_flags;
-
-    sh.create_dir(afs::launcher_build_dir()).unwrap();
-
-    cmd!(sh, "cargo build -p balvr_launcher {common_flags_ref...}")
-        .run()
-        .unwrap();
-
-    sh.copy_file(
-        afs::target_dir()
-            .join(profile.to_string())
-            .join(afs::exec_fname("balvr_launcher")),
-        afs::launcher_build_exe_path(),
-    )
-    .unwrap();
-}
-
-fn build_android_lib_impl(dir_name: &str, profile: Profile, link_stdcpp: bool, all_targets: bool) {
-    let sh = Shell::new().unwrap();
-
-    let mut ndk_flags = vec!["--no-strip", "-p", "28", "-t", "arm64-v8a"];
-
-    if all_targets {
-        ndk_flags.extend(["-t", "armeabi-v7a", "-t", "x86_64", "-t", "x86"]);
-    }
-
-    let mut rust_flags = vec![];
-    match profile {
-        Profile::Distribution => {
-            rust_flags.push("--profile");
-            rust_flags.push("distribution")
-        }
-        Profile::Release => rust_flags.push("--release"),
-        Profile::Debug => (),
-    }
-    if !link_stdcpp {
-        rust_flags.push("--no-default-features");
-    }
-    let rust_flags_ref = &rust_flags;
-
-    let build_dir = afs::build_dir().join(format!("balvr_{dir_name}"));
-    sh.create_dir(&build_dir).unwrap();
-
-    let _push_guard = sh.push_dir(afs::crate_dir(dir_name));
-    cmd!(
-        sh,
-        "cargo ndk {ndk_flags...} -o {build_dir} build {rust_flags_ref...}"
-    )
-    .run()
-    .unwrap();
-
-    let out = build_dir.join(format!("balvr_{dir_name}.h"));
-    cmd!(sh, "cbindgen --output {out}").run().unwrap();
-}
-
-pub fn build_android_client_core_lib(profile: Profile, link_stdcpp: bool, all_targets: bool) {
-    build_android_lib_impl("client_core", profile, link_stdcpp, all_targets)
-}
-
-pub fn build_android_client_openxr_lib(profile: Profile, link_stdcpp: bool) {
-    build_android_lib_impl("client_openxr", profile, link_stdcpp, false)
 }
 
 pub fn build_android_client(profile: Profile) {

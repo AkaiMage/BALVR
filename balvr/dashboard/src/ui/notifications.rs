@@ -20,8 +20,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// How long a notification stays before the bar falls back to the tip
-const TIMEOUT: Duration = Duration::from_secs(5);
+/// How long info/debug and warning notifications stay before falling back to the tip.
+/// Errors stay pinned until dismissed so they aren't missed while wearing the headset.
+const INFO_TIMEOUT: Duration = Duration::from_secs(5);
+const WARNING_TIMEOUT: Duration = Duration::from_secs(15);
 const BAR_HEIGHT: f32 = 36.;
 const NOTIFICATION_TIPS: &[&str] = &[
     "Start desktop to use your PC on a big screen, or start VR to play PC VR games.",
@@ -31,8 +33,16 @@ const NOTIFICATION_TIPS: &[&str] = &[
     "Trackers are optional. Turn them on and pair them in your headset to see their status on Overview.",
     "Need help connecting? Open Setup guide in the sidebar.",
     "Desktop and VR run one at a time. Stop the current streamer before switching.",
-    "Picture, sound and other technical controls are tucked away in Advanced.",
+    "Headset speakers and mic can be toggled on Overview; picture and technical controls are in Advanced.",
 ];
+
+fn notification_timeout(severity: LogSeverity) -> Option<Duration> {
+    match severity {
+        LogSeverity::Error => None,
+        LogSeverity::Warning => Some(WARNING_TIMEOUT),
+        LogSeverity::Info | LogSeverity::Debug => Some(INFO_TIMEOUT),
+    }
+}
 
 struct Notification {
     message: SharedString,
@@ -109,10 +119,11 @@ impl NotificationBar {
         };
 
         let severity = event.entry.severity;
-        let replaces_current = self
-            .notification
-            .as_ref()
-            .is_none_or(|current| now > current.received + TIMEOUT || severity >= current.severity);
+        let replaces_current = self.notification.as_ref().is_none_or(|current| {
+            let expired = notification_timeout(current.severity)
+                .is_some_and(|timeout| now > current.received + timeout);
+            expired || severity >= current.severity
+        });
 
         if severity >= min_severity && replaces_current {
             self.notification = Some(Notification {
@@ -120,15 +131,17 @@ impl NotificationBar {
                 severity,
                 received: now,
             });
-            self.expiry = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(TIMEOUT).await;
-                this.update(cx, |this, cx| {
-                    this.notification = None;
-                    this.expanded = false;
-                    cx.notify();
+            self.expiry = notification_timeout(severity).map(|timeout| {
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(timeout).await;
+                    this.update(cx, |this, cx| {
+                        this.notification = None;
+                        this.expanded = false;
+                        cx.notify();
+                    })
+                    .ok();
                 })
-                .ok();
-            }));
+            });
             cx.notify();
         }
     }

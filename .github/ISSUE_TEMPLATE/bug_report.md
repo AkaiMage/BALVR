@@ -17,7 +17,6 @@ assignees: ''
 
 ## General Troubleshooting
 - [ ] I carefully followed the instructions in the [README](https://github.com/AkaiMage/BALVR/blob/master/README.md) and successfully completed the setup wizard
-- [ ] I read the [BALVR wiki](https://github.com/AkaiMage/BALVR/wiki)
 
 ## Environment
 

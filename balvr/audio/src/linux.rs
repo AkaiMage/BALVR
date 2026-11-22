@@ -46,10 +46,7 @@ pub fn try_load_pipewire() -> Result<()> {
 
         if is_under_flatpak && !is_pw_socket_available {
             error!(
-                "Please visit the following page to find help on how to fix broken audio on flatpak."
-            );
-            error!(
-                "https://github.com/AkaiMage/BALVR/blob/master/wiki/Installing-BALVR-and-using-SteamVR-on-Linux-through-Flatpak.md#failed-to-create-pipewire-errors"
+                "PipeWire socket not found inside Flatpak. Grant access to xdg-run/pipewire-0 for BALVR."
             );
         }
         error!("Make sure PipeWire is installed on your system, running and it's version is at least 0.3.49.

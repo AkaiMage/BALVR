@@ -67,7 +67,10 @@ impl Page {
             Page::PlugIn => {
                 "Turn on your headset and connect it to this PC with a data-capable USB cable.\n\
                  Put on the headset and allow USB debugging if it asks. Choose Always allow \
-                 from this computer if this is your own PC."
+                 from this computer if this is your own PC.\n\
+                 First time on Pico 4 Enterprise? Enable Developer mode in the headset under \
+                 Settings → General → About (tap Software Version 7 times), then turn on \
+                 USB debugging under Developer."
             }
             Page::Prepare => {
                 "Leave the dashboard open. BALVR checks the connected headset before you start \

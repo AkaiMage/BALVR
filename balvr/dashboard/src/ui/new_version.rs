@@ -13,49 +13,15 @@ use gpui_kit::{
     },
     div, px,
 };
-use std::{path::PathBuf, process::Command, rc::Rc};
 
-const RELEASES_URL: &str = "https://github.com/AkaiMage/BALVR/releases";
-const LAUNCHER_DOWNLOAD_URL: &str = if cfg!(windows) {
-    "https://github.com/AkaiMage/BALVR/releases/latest/download/balvr_launcher_windows.zip"
-} else {
-    "https://github.com/AkaiMage/BALVR/releases/latest/download/balvr_launcher_linux.tar.gz"
-};
+const RELEASES_URL: &str = "https://github.com/AkaiMage/BALVR/releases/latest";
 
 /// Opens the "New BALVR version available" dialog with the release notes.
 pub fn show(new_version: NewVersion, window: &mut Window, cx: &mut App) {
-    let launcher_path: Option<Rc<PathBuf>> = crate::get_filesystem_layout()
-        .launcher_exe()
-        .filter(|path| path.exists())
-        .map(Rc::new);
     let version = SharedString::from(new_version.version);
     let message = SharedString::from(new_version.message);
 
     window.open_dialog(cx, move |dialog, _, cx| {
-        let launcher_button = if let Some(path) = launcher_path.clone() {
-            Button::new("open-launcher")
-                .label("Open Launcher")
-                .icon(IconName::ExternalLink)
-                .primary()
-                .on_click(move |_, window, cx| {
-                    match Command::new(path.as_path()).spawn() {
-                        Ok(_) => {
-                            super::shutdown_steamvr(cx).detach();
-                            window.close_dialog(cx);
-                        }
-                        Err(error) => {
-                            balvr_common::error!("Could not start {}: {error}", path.display());
-                        }
-                    }
-                })
-        } else {
-            Button::new("download-launcher")
-                .label("Download Launcher")
-                .icon(IconName::Download)
-                .primary()
-                .on_click(|_, _, cx| cx.open_url(LAUNCHER_DOWNLOAD_URL))
-        };
-
         let hide_version = version.clone();
 
         dialog
@@ -84,19 +50,17 @@ pub fn show(new_version: NewVersion, window: &mut Window, cx: &mut App) {
                             .child(
                                 div()
                                     .text_sm()
-                                    .child("You can download this version using the launcher:"),
+                                    .child("Download the latest release from GitHub:"),
                             )
-                            .child(launcher_button),
+                            .child(
+                                Button::new("download-release")
+                                    .label("Open releases")
+                                    .icon(IconName::ExternalLink)
+                                    .primary()
+                                    .on_click(|_, _, cx| cx.open_url(RELEASES_URL)),
+                            ),
                     )
-                    .child(TextView::markdown("new-version-notes", message.clone()))
-                    .child(
-                        div().child(
-                            Button::new("releases-page")
-                                .label("Releases page")
-                                .link()
-                                .on_click(|_, _, cx| cx.open_url(RELEASES_URL)),
-                        ),
-                    ),
+                    .child(TextView::markdown("new-version-notes", message.clone())),
             )
             .footer(
                 DialogFooter::new()

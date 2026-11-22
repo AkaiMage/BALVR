@@ -2,7 +2,6 @@
 //! announced headsets waiting to be trusted, and the trusted wireless headsets.
 
 use super::{
-    OpenPage, Page,
     models::{AudioDriverStatus, Models, request},
     widgets::{
         audio_driver_card, caption, card, page, section_title, status_dot, wired_preparation_text,
@@ -102,15 +101,6 @@ impl Render for DevicesPage {
                 )),
         );
 
-        body = body.child(
-            Button::new("devices-overview")
-                .label("Back to Overview")
-                .primary()
-                .on_click(|_, window, cx| {
-                    window.dispatch_action(Box::new(OpenPage(Page::Home)), cx)
-                }),
-        );
-
         let Some((trusted, untrusted, wired_fallback_hostname)) = clients else {
             return body.child(card(cx).child(caption("Loading the device list…", cx)));
         };
@@ -129,26 +119,7 @@ impl Render for DevicesPage {
             .collect::<Vec<_>>();
 
         let advanced = self.advanced_connections;
-        body.child(
-            Button::new("advanced-connection-options")
-                .label(if advanced {
-                    "Hide advanced connection options"
-                } else {
-                    "Advanced connection options"
-                })
-                .outline()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.advanced_connections = !this.advanced_connections;
-                    cx.notify();
-                })),
-        )
-        .when(advanced, |this| {
-            this.child(caption(
-                "Manual addresses are only needed if automatic discovery does not work.",
-                cx,
-            ))
-        })
-        .child(wired_section(
+        body.child(wired_section(
             wired,
             wireless,
             adb_download_progress,
@@ -164,10 +135,24 @@ impl Render for DevicesPage {
                 cx,
             ))
         })
+        .child(
+            Button::new("advanced-connection-options")
+                .label(if advanced {
+                    "Hide advanced connection options"
+                } else {
+                    "Advanced connection options"
+                })
+                .outline()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.advanced_connections = !this.advanced_connections;
+                    cx.notify();
+                })),
+        )
         .when(advanced, |this| {
             this.child(caption(
                 "Wi-Fi is optional. Connect the headset and PC to the same network, start a \
-                 streamer, and approve only a headset you recognize.",
+                 streamer, and approve only a headset you recognize. Manual addresses are only \
+                 needed if automatic discovery does not work.",
                 cx,
             ))
             .child(new_devices_section(&untrusted, advanced, cx))

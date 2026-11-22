@@ -39,7 +39,51 @@ fn select_release_asset<'a>(assets: &'a [GitHubAsset], arm64: bool) -> Option<&'
     })
 }
 
-/// Returns whether the `usbip-win2` driver (`usbip.exe`) is installed on Windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriverProbe {
+    Installed,
+    RestartRequired,
+    NotInstalled,
+}
+
+/// Checks whether `usbip-win2` is installed and whether its kernel driver is active (or awaiting
+/// a PC restart).
+pub fn probe_driver() -> DriverProbe {
+    #[cfg(windows)]
+    {
+        use std::{
+            os::windows::process::CommandExt,
+            process::{Command, Stdio},
+        };
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let Some(usbip_exe) = balvr_audio::usb_headset::find_usbip_exe() else {
+            return DriverProbe::NotInstalled;
+        };
+
+        // `usbip.exe port` opens the usbip2_ude kernel driver without requiring elevation.
+        // If it succeeds, the driver is live; if it fails while usbip.exe is installed, Windows
+        // still needs a reboot to load the kernel driver.
+        match Command::new(&usbip_exe)
+            .arg("port")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+        {
+            Ok(status) if status.success() => DriverProbe::Installed,
+            _ => DriverProbe::RestartRequired,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        DriverProbe::NotInstalled
+    }
+}
+
+/// Returns whether the `usbip-win2` executable is present on Windows.
 pub fn is_installed() -> bool {
     #[cfg(windows)]
     {
@@ -54,7 +98,7 @@ pub fn is_installed() -> bool {
 /// Installs `usbip-win2` on Windows: tries `winget` first, then falls back to downloading and
 /// running the latest official GitHub release installer.
 #[cfg(windows)]
-pub fn install_driver() -> Result<(), String> {
+pub fn install_driver() -> Result<DriverProbe, String> {
     use balvr_common::{info, warn};
     use std::{
         fs::{self, File},
@@ -67,7 +111,7 @@ pub fn install_driver() -> Result<(), String> {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     if is_installed() {
-        return Ok(());
+        return Ok(probe_driver());
     }
 
     // 1. Try winget first (fast, non-interactive aside from UAC).
@@ -85,14 +129,16 @@ pub fn install_driver() -> Result<(), String> {
         .creation_flags(CREATE_NO_WINDOW)
         .status()
     {
-        Ok(status) if status.success() && is_installed() => {
-            info!("usbip-win2 installed successfully via winget.");
-            return Ok(());
+        // Note: winget may exit non-zero (e.g. 3010) when a reboot is required even though the
+        // install succeeded, so check `is_installed()` rather than only `status.success()`.
+        Ok(_) if is_installed() => {
+            let probe = probe_driver();
+            info!("usbip-win2 installed via winget (status={probe:?}).");
+            return Ok(probe);
         }
         Ok(status) => {
             warn!(
-                "winget install exited with {status} (installed={}); falling back to direct GitHub installer.",
-                is_installed()
+                "winget install exited with {status} and usbip.exe was not found; falling back to direct GitHub installer."
             );
         }
         Err(err) => {
@@ -147,8 +193,9 @@ pub fn install_driver() -> Result<(), String> {
     run_result?;
 
     if is_installed() {
-        info!("usbip-win2 installed successfully from GitHub release.");
-        Ok(())
+        let probe = probe_driver();
+        info!("usbip-win2 installed from GitHub release (status={probe:?}).");
+        Ok(probe)
     } else {
         Err(
             "Headset audio driver was not detected after installation. If you cancelled the prompt, try again."
@@ -195,7 +242,7 @@ fn run_installer_and_wait(path: &std::path::Path) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-pub fn install_driver() -> Result<(), String> {
+pub fn install_driver() -> Result<DriverProbe, String> {
     Err("Virtual USB headset driver installation is only used on Windows.".to_owned())
 }
 

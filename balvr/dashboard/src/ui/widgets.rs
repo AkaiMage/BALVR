@@ -162,6 +162,7 @@ pub fn audio_driver_card(id_prefix: &'static str, session: Entity<SessionModel>,
     let theme = cx.theme();
     let installing = matches!(status, AudioDriverStatus::Installing);
     let installed = matches!(status, AudioDriverStatus::Installed);
+    let restart_required = matches!(status, AudioDriverStatus::RestartRequired);
 
     let mut box_div = card(cx)
         .flex_none()
@@ -180,15 +181,30 @@ pub fn audio_driver_card(id_prefix: &'static str, session: Entity<SessionModel>,
                             .child(Icon::new(IconName::Check).small())
                             .child("Ready"),
                     )
+                })
+                .when(restart_required, |this| {
+                    this.child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .text_sm()
+                            .text_color(theme.warning)
+                            .child(Icon::new(IconName::RotateCw).small())
+                            .child("Restart required"),
+                    )
                 }),
         )
         .child(caption(
             if installed {
                 "BALVR's virtual USB headset (BALVR Headset) is ready. Speakers and microphone \
                  switch automatically when streaming and restore when you stop."
+            } else if restart_required {
+                "The headset audio driver is installed, but Windows needs a restart to activate \
+                 it. Restart your PC before streaming to use BALVR Headset."
             } else {
                 "Installs the Microsoft-signed usbip-win2 driver so your headset appears as a \
-                 standard Windows speaker and microphone (BALVR Headset) with automatic switching."
+                 standard Windows speaker and microphone (BALVR Headset) with automatic \
+                 switching. A PC restart is usually required after installing."
             },
             cx,
         ));
@@ -205,22 +221,25 @@ pub fn audio_driver_card(id_prefix: &'static str, session: Entity<SessionModel>,
             h_flex()
                 .flex_wrap()
                 .gap_2()
-                .child(
-                    Button::new((id_prefix, 1usize))
-                        .label(if installing {
-                            "Installing driver…"
-                        } else if failed {
-                            "Try again"
-                        } else {
-                            "Install headset audio driver"
-                        })
-                        .icon(IconName::Download)
-                        .primary()
-                        .disabled(installing)
-                        .on_click(move |_, _, cx| {
-                            session_install.update(cx, |model, cx| model.install_audio_driver(cx));
-                        }),
-                )
+                .when(!restart_required, |this| {
+                    this.child(
+                        Button::new((id_prefix, 1usize))
+                            .label(if installing {
+                                "Installing driver…"
+                            } else if failed {
+                                "Try again"
+                            } else {
+                                "Install headset audio driver"
+                            })
+                            .icon(IconName::Download)
+                            .primary()
+                            .disabled(installing)
+                            .on_click(move |_, _, cx| {
+                                session_install
+                                    .update(cx, |model, cx| model.install_audio_driver(cx));
+                            }),
+                    )
+                })
                 .child(
                     Button::new((id_prefix, 2usize))
                         .label("Recheck")

@@ -35,8 +35,6 @@ PyroWave is the experimental wavelet codec added in `22f991bac`. The Windows enc
 
 The use that does hold frame rate is **Foveal 4:4:4 inset** under Video, on by default. A gaze-following square (400 px, 600 Mbps) is copied from the sharp center of each eye, sent as one PyroWave 4:4:4 picture, and drawn over the H.264 center. A pair is shown together with its inset. A late inset keeps the previous frame up and is retried, so the square does not flicker. The edge fades into the H.264 picture (default fade 0.5). Constant bitrate defaults to 1000 Mbps; the encoder still clamps to the codec cap above. The emulated headset and controllers default to Pico 4.
 
-`wiki/Foveal-image-quality-plan.md` is the measurement log for this path: QP, chroma, render density, and the color probes.
-
 ## Changes that apply on a live session
 
 - **Refresh rate.** Preferred FPS, including a pick in SteamVR's list, moves the running stream to the closest rate the client supports. Offered rates include 100, 144, 180, 200, and 240 Hz, narrowed to what the connected client reports. SteamVR stays open.
@@ -82,8 +80,6 @@ The expandable **Advanced** menu contains **Settings & tools**, **Performance**,
 - Windows 10 or 11, SteamVR, and a GPU with a hardware encoder.
 - A USB data cable, developer mode, and USB debugging. The dashboard uses the bundled `adb` for automatic preparation. For optional Wi-Fi, use 5 GHz on the headset and Ethernet on the PC.
 
-Firewall rules, driver registration, and the rest of the SteamVR setup are unchanged from upstream: [Installation guide](wiki/Installation-guide.md), [Troubleshooting](wiki/Troubleshooting.md).
-
 ## Build
 
 On Windows, `rebuild.ps1` stops the dashboard and SteamVR, builds the release streamer and the client, keeps `session.json` and `platform-tools`, and installs the APK on the connected headset. It does not relaunch the dashboard, SteamVR, or the headset app.
@@ -93,7 +89,7 @@ powershell -ExecutionPolicy Bypass -File .\rebuild.ps1
 powershell -ExecutionPolicy Bypass -File .\rebuild.ps1 -Serial <adb-serial>
 ```
 
-Toolchain prerequisites (Rust, the Android SDK and NDK, and the rest) are in the [build guide](wiki/Building-From-Source.md). `cargo xtask prepare-deps` also fetches and builds PyroWave. Clone with submodules:
+Prerequisites on Windows: Rust (`rustup`), Visual Studio C++ build tools, LLVM/Clang, CMake, and the Android SDK + NDK (for the headset APK). `cargo xtask prepare-deps` also fetches and builds PyroWave. Clone with submodules:
 
 ```bash
 git clone --recurse-submodules https://github.com/AkaiMage/BALVR.git

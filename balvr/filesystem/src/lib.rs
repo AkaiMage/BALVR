@@ -56,18 +56,6 @@ pub fn streamer_build_dir() -> PathBuf {
     build_dir().join(format!("balvr_streamer_{OS}"))
 }
 
-pub fn launcher_fname() -> String {
-    exec_fname("BALVR Launcher")
-}
-
-pub fn launcher_build_dir() -> PathBuf {
-    build_dir().join(format!("balvr_launcher_{OS}"))
-}
-
-pub fn launcher_build_exe_path() -> PathBuf {
-    launcher_build_dir().join(launcher_fname())
-}
-
 pub fn installer_path() -> PathBuf {
     env::temp_dir().join(exec_fname("balvr_installer"))
 }
@@ -112,7 +100,6 @@ pub struct Layout {
     pub firewalld_config_dir: PathBuf,
     // (linux only) parent directory of the ufw config
     pub ufw_config_dir: PathBuf,
-    pub launcher_root: Option<PathBuf>,
 }
 
 impl Layout {
@@ -149,11 +136,6 @@ impl Layout {
                 firewall_script_dir,
                 firewalld_config_dir,
                 ufw_config_dir,
-                launcher_root: root
-                    .parent()
-                    .and_then(|p| p.parent())
-                    .and_then(|p| p.parent())
-                    .map(|p| p.to_owned()),
             }
         }
         #[cfg(not(target_os = "linux"))]
@@ -167,7 +149,6 @@ impl Layout {
             firewall_script_dir: root.to_owned(),
             firewalld_config_dir: root.to_owned(),
             ufw_config_dir: root.to_owned(),
-            launcher_root: root.parent().and_then(|p| p.parent()).map(|p| p.to_owned()),
         }
     }
 
@@ -274,12 +255,6 @@ impl Layout {
 
     pub fn ufw_config(&self) -> PathBuf {
         self.ufw_config_dir.join("ufw-balvr")
-    }
-
-    pub fn launcher_exe(&self) -> Option<PathBuf> {
-        self.launcher_root
-            .as_ref()
-            .map(|root| root.join(launcher_fname()))
     }
 }
 

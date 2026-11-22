@@ -205,7 +205,9 @@ impl Render for InstallationTab {
             .child(widgets::section_title("Registered OpenVR drivers"))
             .child(widgets::caption(
                 "SteamVR loads every driver listed here. Keep a single BALVR driver registered: \
-                 the one of the installation you use.",
+                 the one of the installation you use. SteamVR must be installed and opened once; \
+                 if BALVR doesn't connect, check SteamVR → Settings → Startup/Shutdown → Manage \
+                 Add-ons and ensure BALVR is enabled.",
                 cx,
             ))
             .child(driver_list)

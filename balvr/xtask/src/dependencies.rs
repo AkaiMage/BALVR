@@ -11,12 +11,6 @@ const PYROWAVE_REPO: &str = "https://github.com/AkaiMage/pyrowave";
 const PYROWAVE_COMMIT: &str = "737b40820cb636113e07f7b3f264b1076ec50607";
 const GRANITE_REPO: &str = "https://github.com/Themaister/Granite";
 
-pub enum OpenXRLoadersSelection {
-    OnlyGeneric,
-    OnlyPico,
-    All,
-}
-
 pub fn choco_install(sh: &Shell, packages: &[&str]) -> Result<(), xshell::Error> {
     cmd!(
         sh,
@@ -487,7 +481,7 @@ pub fn prepare_server_deps(
     }
 }
 
-fn get_android_openxr_loaders(selection: OpenXRLoadersSelection) {
+fn get_android_openxr_loaders() {
     fn get_openxr_loader(name: &str, url: &str, source_dir: &str) {
         let sh = Shell::new().unwrap();
         let temp_dir = afs::build_dir().join("temp_download");
@@ -515,19 +509,11 @@ fn get_android_openxr_loaders(selection: OpenXRLoadersSelection) {
         "prefab/modules/openxr_loader/libs/android.arm64-v8a",
     );
 
-    if matches!(selection, OpenXRLoadersSelection::OnlyGeneric) {
-        return;
-    }
-
     get_openxr_loader(
         "_pico_old",
         "https://sdk.picovr.com/developer-platform/sdk/PICO_OpenXR_SDK_220.zip",
         "libs/android.arm64-v8a",
     );
-
-    if matches!(selection, OpenXRLoadersSelection::OnlyPico) {
-        return;
-    }
 
     get_openxr_loader(
         "_quest1",
@@ -542,11 +528,7 @@ fn get_android_openxr_loaders(selection: OpenXRLoadersSelection) {
     );
 }
 
-pub fn build_android_deps(
-    skip_admin_priv: bool,
-    all_targets: bool,
-    openxr_loaders_selection: OpenXRLoadersSelection,
-) {
+pub fn build_android_deps(skip_admin_priv: bool) {
     let sh = Shell::new().unwrap();
 
     if cfg!(windows) && !skip_admin_priv {
@@ -556,17 +538,6 @@ pub fn build_android_deps(
     cmd!(sh, "rustup target add aarch64-linux-android")
         .run()
         .unwrap();
-    if all_targets {
-        cmd!(sh, "rustup target add armv7-linux-androideabi")
-            .run()
-            .unwrap();
-        cmd!(sh, "rustup target add x86_64-linux-android")
-            .run()
-            .unwrap();
-        cmd!(sh, "rustup target add i686-linux-android")
-            .run()
-            .unwrap();
-    }
     cmd!(sh, "cargo install cbindgen").run().unwrap();
     cmd!(sh, "cargo install cargo-ndk --version 3.5.4")
         .run()
@@ -578,6 +549,6 @@ pub fn build_android_deps(
     .run()
     .unwrap();
 
-    get_android_openxr_loaders(openxr_loaders_selection);
+    get_android_openxr_loaders();
     prepare_pyrowave_android();
 }
