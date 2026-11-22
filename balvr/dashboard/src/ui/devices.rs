@@ -3,8 +3,10 @@
 
 use super::{
     OpenPage, Page,
-    models::{Models, request},
-    widgets::{caption, card, page, section_title, status_dot, wired_preparation_text},
+    models::{AudioDriverStatus, Models, request},
+    widgets::{
+        audio_driver_card, caption, card, page, section_title, status_dot, wired_preparation_text,
+    },
 };
 use crate::data_sources::{ServerRequest, WiredPreparationStatus};
 use balvr_common::ConnectionState;
@@ -62,6 +64,8 @@ impl Render for DevicesPage {
         let server_connected = model.server_connected;
         let adb_download_progress = model.adb_download_progress;
         let preparation = model.wired_preparation.clone();
+        let show_audio_driver =
+            cfg!(windows) && !matches!(model.audio_driver, AudioDriverStatus::Installed);
         let clients = model.session.as_ref().map(|session| {
             let mut clients = session
                 .client_connections
@@ -153,6 +157,13 @@ impl Render for DevicesPage {
             &preparation,
             cx,
         ))
+        .when(show_audio_driver, |this| {
+            this.child(audio_driver_card(
+                "devices-audio-driver",
+                self.models.session.clone(),
+                cx,
+            ))
+        })
         .when(advanced, |this| {
             this.child(caption(
                 "Wi-Fi is optional. Connect the headset and PC to the same network, start a \

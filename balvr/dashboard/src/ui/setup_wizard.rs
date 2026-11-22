@@ -1,8 +1,11 @@
-use super::models::{self, Models};
+use super::{
+    models::{self, Models, SessionModel},
+    widgets,
+};
 use crate::data_sources::ServerRequest;
 use gpui_kit::{
-    AnyElement, Context, EventEmitter, FontWeight, IntoElement, ParentElement, Render, Styled,
-    Window,
+    AnyElement, Context, Entity, EventEmitter, FontWeight, IntoElement, ParentElement, Render,
+    Styled, Subscription, Window,
     assets::IconName,
     component::{
         ActiveTheme, Icon, Sizable,
@@ -84,20 +87,24 @@ impl Page {
 }
 
 pub struct SetupWizard {
+    session: Entity<SessionModel>,
     page: Page,
     advanced: bool,
     /// Records the reset request, not a backend confirmation.
     settings_reset: bool,
+    _subscription: Subscription,
 }
 
 impl EventEmitter<SetupWizardEvent> for SetupWizard {}
 
 impl SetupWizard {
-    pub fn new(_models: &Models, _window: &mut Window, _cx: &mut Context<Self>) -> Self {
+    pub fn new(models: &Models, _window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self {
+            session: models.session.clone(),
             page: Page::PlugIn,
             advanced: false,
             settings_reset: false,
+            _subscription: cx.observe(&models.session, |_, _, cx| cx.notify()),
         }
     }
 
@@ -130,8 +137,8 @@ impl SetupWizard {
                         .when(self.advanced, |this| {
                             this
                     .child(div().text_sm().child(
-                        "USB is the normal connection. Wi-Fi and PC microphone routing may need \
-                         the optional tools below; they are not required just to prepare the headset.",
+                        "USB is the normal connection. Wi-Fi needs the firewall rule below; it is \
+                         not required just to prepare the headset over USB.",
                     ))
                     .child(
                         Button::new("add-firewall-rules")
@@ -140,21 +147,6 @@ impl SetupWizard {
                             .outline()
                             .on_click(|_, _, cx| models::request(cx, ServerRequest::AddFirewallRules)),
                     )
-                    .when(cfg!(windows), |this| {
-                        this.child(
-                            Button::new("download-vac")
-                                .label("Download PC microphone helper")
-                                .icon(IconName::Download)
-                                .outline()
-                                .on_click(|_, _, cx| {
-                                    cx.open_url("https://software.muzychenko.net/freeware/vac470lite.zip")
-                                }),
-                        )
-                        .child(div().text_sm().child(
-                            "Headset microphone permission is automatic on Pico 4 Enterprise. \
-                             Using that microphone in PC apps may still need this audio-routing helper.",
-                        ))
-                    })
                     .child(div().text_sm().child(
                         "Only reset if you want to discard your saved settings and start over. \
                          This is not needed for normal setup.",
@@ -185,7 +177,11 @@ impl SetupWizard {
                         .into_any_element(),
                 )
             }
-            _ => None,
+            Page::Prepare => cfg!(windows).then(|| {
+                widgets::audio_driver_card("wizard-audio-driver", self.session.clone(), cx)
+                    .into_any_element()
+            }),
+            Page::Choose => None,
         }
     }
 }

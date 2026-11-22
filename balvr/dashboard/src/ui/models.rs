@@ -60,6 +60,15 @@ pub struct SessionModel {
     pub steamvr_restarting: bool,
     pub wired_preparation: WiredPreparationStatus,
     pub new_version: Option<NewVersion>,
+    pub audio_driver: AudioDriverStatus,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum AudioDriverStatus {
+    Installed,
+    NotInstalled,
+    Installing,
+    Failed(String),
 }
 
 #[derive(Clone)]
@@ -98,6 +107,48 @@ impl SessionModel {
             restart.await;
             this.update(cx, |this, cx| {
                 this.steamvr_restarting = false;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn recheck_audio_driver(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.audio_driver, AudioDriverStatus::Installing) {
+            return;
+        }
+        let next = if crate::audio_driver::is_installed() {
+            AudioDriverStatus::Installed
+        } else {
+            AudioDriverStatus::NotInstalled
+        };
+        if self.audio_driver != next {
+            self.audio_driver = next;
+            cx.notify();
+        }
+    }
+
+    pub fn install_audio_driver(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.audio_driver,
+            AudioDriverStatus::Installed | AudioDriverStatus::Installing
+        ) {
+            return;
+        }
+        self.audio_driver = AudioDriverStatus::Installing;
+        cx.notify();
+
+        let install = cx
+            .background_executor()
+            .spawn(async { crate::audio_driver::install_driver() });
+        cx.spawn(async move |this, cx| {
+            let result = install.await;
+            this.update(cx, |this, cx| {
+                this.audio_driver = match result {
+                    Ok(()) => AudioDriverStatus::Installed,
+                    Err(err) => AudioDriverStatus::Failed(err),
+                };
                 cx.notify();
             })
             .ok();
@@ -207,6 +258,11 @@ impl Models {
                 steamvr_restarting: false,
                 wired_preparation: WiredPreparationStatus::Checking,
                 new_version: None,
+                audio_driver: if crate::audio_driver::is_installed() {
+                    AudioDriverStatus::Installed
+                } else {
+                    AudioDriverStatus::NotInstalled
+                },
             }),
             live,
             logs: cx.new(|_| LogModel {

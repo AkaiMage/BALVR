@@ -1,9 +1,13 @@
 //! Building blocks shared by the pages, so they share spacing, surfaces and type scale.
 
+use super::models::{AudioDriverStatus, SessionModel};
 use gpui_kit::{
-    App, Div, FontWeight, Hsla, IntoElement, ParentElement, SharedString, Styled,
+    App, Div, Entity, FontWeight, Hsla, IntoElement, ParentElement, SharedString, Styled,
+    assets::IconName,
     component::{
-        ActiveTheme, h_flex,
+        ActiveTheme, Disableable, Icon, Sizable,
+        button::{Button, ButtonVariants},
+        h_flex,
         scroll::{Scrollable, ScrollableElement},
         v_flex,
     },
@@ -150,4 +154,95 @@ pub fn wired_preparation_text(
         ),
         WiredPreparationStatus::Failed(detail) => ("Setup needs attention", detail),
     }
+}
+
+/// Windows virtual USB headset audio driver (`usbip-win2`) status and one-click installer.
+pub fn audio_driver_card(id_prefix: &'static str, session: Entity<SessionModel>, cx: &App) -> Div {
+    let status = session.read(cx).audio_driver.clone();
+    let theme = cx.theme();
+    let installing = matches!(status, AudioDriverStatus::Installing);
+    let installed = matches!(status, AudioDriverStatus::Installed);
+
+    let mut box_div = card(cx)
+        .flex_none()
+        .child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(section_title("Headset audio driver"))
+                .when(installed, |this| {
+                    this.child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .text_sm()
+                            .text_color(theme.success)
+                            .child(Icon::new(IconName::Check).small())
+                            .child("Ready"),
+                    )
+                }),
+        )
+        .child(caption(
+            if installed {
+                "BALVR's virtual USB headset (BALVR Headset) is ready. Speakers and microphone \
+                 switch automatically when streaming and restore when you stop."
+            } else {
+                "Installs the Microsoft-signed usbip-win2 driver so your headset appears as a \
+                 standard Windows speaker and microphone (BALVR Headset) with automatic switching."
+            },
+            cx,
+        ));
+
+    if let AudioDriverStatus::Failed(ref err) = status {
+        box_div = box_div.child(div().text_sm().text_color(theme.danger).child(err.clone()));
+    }
+
+    if !installed {
+        let session_install = session.clone();
+        let session_recheck = session;
+        let failed = matches!(status, AudioDriverStatus::Failed(_));
+        box_div = box_div.child(
+            h_flex()
+                .flex_wrap()
+                .gap_2()
+                .child(
+                    Button::new((id_prefix, 1usize))
+                        .label(if installing {
+                            "Installing driver…"
+                        } else if failed {
+                            "Try again"
+                        } else {
+                            "Install headset audio driver"
+                        })
+                        .icon(IconName::Download)
+                        .primary()
+                        .disabled(installing)
+                        .on_click(move |_, _, cx| {
+                            session_install.update(cx, |model, cx| model.install_audio_driver(cx));
+                        }),
+                )
+                .child(
+                    Button::new((id_prefix, 2usize))
+                        .label("Recheck")
+                        .icon(IconName::RotateCw)
+                        .outline()
+                        .disabled(installing)
+                        .on_click(move |_, _, cx| {
+                            session_recheck.update(cx, |model, cx| model.recheck_audio_driver(cx));
+                        }),
+                )
+                .when(failed, |this| {
+                    this.child(
+                        Button::new((id_prefix, 3usize))
+                            .label("Open download page")
+                            .ghost()
+                            .on_click(|_, _, cx| {
+                                cx.open_url(crate::audio_driver::USBIP_RELEASES_URL)
+                            }),
+                    )
+                }),
+        );
+    }
+
+    box_div
 }

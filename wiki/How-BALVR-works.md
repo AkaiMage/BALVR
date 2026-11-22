@@ -302,7 +302,7 @@ h264 and HEVC codecs compression works on the assumption that consecutive frames
 
 ## Audio
 
-Game audio is captured on the PC and sent to the client, and microphone audio is captured on the client and sent to the PC. Windows and Linux implementation once again differ. On Windows, game audio is captured from a loopback device; microphone is is sent to virtual audio cable software to expose audio data from a (virtual) input device. On Linux the microphone does not work out-of-the-box, but there is a bash script available for creating and plugging into pipewire audio devices.
+Game audio is captured on the PC and sent to the client, and microphone audio is captured on the client and sent to the PC. Windows and Linux implementation once again differ. On Windows, BALVR exposes a built-in virtual USB Audio Class 1.0 headset (`BALVR Headset`) over `usbip-win2` when installed—providing both stereo speakers and a wideband microphone with automatic default-device switching—and falls back to WASAPI loopback plus Steam Streaming Microphone / VB-CABLE / Virtual Audio Cable if `usbip-win2` is not installed. On Linux the microphone does not work out-of-the-box, but there is a bash script available for creating and plugging into pipewire audio devices.
 
 Unlike for video, audio is sent as a raw PCM waveform and new packets do not rely on old packets. But packet losses may still cause popping, which happens when there is a sudden jump in the waveform. To mitigate this, when BALVR detects a packet loss (or a buffer overflow or underflow) it will render a fadeout or cross-fade.
 

@@ -49,6 +49,10 @@ The dashboard lists graphics adapters in DXGI order, the same order the encoder 
 
 `balvr_xr_runtime.dll` and `balvr_xr_compositor.exe` let an OpenXR game talk to the headset without SteamVR. The same compositor can hand frames into a SteamVR headset session that stays up for the life of SteamVR. Those games get the same per-eye streams and the same eye-tracked foveation centers. Controller poses are predicted out to the head's motion-to-photon time, and `xrSyncActions` reads a fresh tracking sample. With "Eye gaze for games" on, the runtime offers `XR_EXT_eye_gaze_interaction`: `/user/eyes_ext/input/gaze_ext/pose` is the headset's combined gaze from the point between the eyes, refreshed by `xrSyncActions`, and not valid while the eyes are closed. `balvr_openxr_smoke.exe` checks it against a stand-in for the driver session. With SteamVR up and the headset streaming, `balvr_openxr_smoke.exe --live-gaze` shows a magenta view for 20 s and prints where the eyes look, in degrees right and up of straight ahead.
 
+## Audio
+
+On Windows, BALVR includes a built-in virtual USB audio headset (`BALVR Headset`, UAC 1.0 over [`usbip-win2`](https://github.com/vadimgrn/usbip-win2)). When `usbip-win2` is installed, streaming automatically attaches `BALVR Headset` (48 kHz stereo speakers + 48 kHz wideband microphone), switches Windows default playback and recording devices (and SteamVR audio in VR mode), follows Windows volume/mute controls, and restores your previous audio devices when the stream stops. The dashboard setup wizard and **Advanced > Settings & tools > Installation** can install `usbip-win2` in one click. If `usbip-win2` is not installed, BALVR falls back to WASAPI loopback for speakers and Steam Streaming Microphone / VB-CABLE / Virtual Audio Cable for the microphone.
+
 ## Face tracking
 
 The Pico 4 Enterprise exposes the legacy Pico face API. Those weights are sent as VRChat's `/tracking/face/v1` OSC blob (102 Unified Expressions). The default configuration enables VRChat OSC with full eye and face tracking. Blink reads the blink weights. The VRChat output is its own "Social presence" setting: with face tracking off it still sends eye gaze and eyelids, without the face blob.
@@ -68,7 +72,7 @@ Individual resolution controls are under **Advanced > Settings & tools > Setting
 
 Pico Motion Trackers paired in Pico OS need no setup. During a VR stream the headset's body tracking uses them, and SteamVR gets hip, chest, elbow, knee and foot trackers the first time each is tracked. That includes trackers turned on mid-stream, and SteamVR does not restart. Trackers that have not been calibrated open Pico's calibration app once per connection. Without trackers nothing is added. Body tracking can be turned off under **Advanced > Settings & tools > Settings > VR > Headset > Body tracking**.
 
-**Headset setup** shows USB preparation status and connection guidance. Optional Wi-Fi approval, fallback, and manual addresses are under **Advanced connection options**. The three-step **Setup guide** keeps firewall tools, PC microphone-routing software, and reset controls under **Advanced setup options**.
+**Headset setup** shows USB preparation status and connection guidance. Optional Wi-Fi approval, fallback, and manual addresses are under **Advanced connection options**. The three-step **Setup guide** checks and installs the Windows headset audio driver (`usbip-win2`) and keeps firewall and reset controls under **Advanced setup options**.
 
 The expandable **Advanced** menu contains **Settings & tools**, **Performance**, and **About**. Settings & tools is the single full settings menu: VR/Desktop trees, USB/Wi-Fi values, logs, installation, debug, and launch/recovery tools. The duplicate preset settings page has been removed; saved streaming settings are unchanged.
 

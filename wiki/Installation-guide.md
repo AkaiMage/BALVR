@@ -20,24 +20,18 @@ Launcher will allow you to manage old, current and new installations of BALVR st
 
 For any problem visit the [Troubleshooting page](https://github.com/alvr-org/ALVR/wiki/Troubleshooting).
 
-## Microphone Setup on Windows
+## Headset Audio & Microphone Setup on Windows
 
-To use your microphone in BALVR on Windows you need to install **Virtual Audio Cable** (or equivalent software). However if Virtual Audio Cable is already installed but not working with BALVR **or if you encounter any issues**, it's worth following these steps to reinstall and configure it properly.
+BALVR includes a built-in virtual USB headset (`BALVR Headset`) powered by the Microsoft-signed [`usbip-win2`](https://github.com/vadimgrn/usbip-win2) driver. When installed, your headset speakers and microphone appear as a standard Windows audio device, switch automatically when you start streaming, and restore your previous PC audio devices when you stop.
 
-### **1. Install or Reinstall Virtual Audio Cable**
-1. **Download** the latest Lite version of [Virtual Audio Cable](https://software.muzychenko.net/freeware/vac470lite.zip).
-2. **Extract** the ZIP archive.
-3. Open the extracted folder and run **"setup64.exe"** as administrator.
+### **Recommended: Built-in Virtual USB Headset (`usbip-win2`)**
+1. Open **BALVR Dashboard** and click **Install headset audio driver** in the **Setup wizard** (or under **Advanced → Settings & tools → Installation**).
+   - BALVR installs `vadimgrn.usbip-win2` via `winget` or automatically downloads and runs the latest official release installer.
+   - You can also install it manually from a terminal: `winget install -e --id vadimgrn.usbip-win2`.
+2. In BALVR settings, leave **Headset Speaker** and **Headset Microphone** enabled (**Automatic**). No Windows Sound Settings configuration is needed.
 
-### **2. Configure Windows Sound Settings**
-1. **Open** Windows Sound Settings (`Win + I` → "Sound").
-2. **Under Output Devices**:
-   - **Do not set any "Virtual Audio Cable" as the default output**, or you’ll hear yourself. Select your headphone or whatever you're using.
-
-### **3. Configure BALVR**
-1. **Open BALVR** and go to **Settings**.
-2. Set **Headset Speaker** → **System Default**.
-3. Set **Headset Microphone** → **Automatic** or **Virtual Audio Cable**.
+### **Optional Fallback (Without `usbip-win2`)**
+If you choose not to install `usbip-win2`, BALVR falls back to WASAPI loopback for headset speakers and automatically detects **Steam Streaming Microphone**, **VB-CABLE**, or **Virtual Audio Cable** (`vac470lite.zip`) for the microphone. If using Virtual Audio Cable, do not set it as your default Windows output device.
 
 ## Advanced installation
 

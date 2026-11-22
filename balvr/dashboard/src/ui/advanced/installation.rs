@@ -95,8 +95,8 @@ impl Render for InstallationTab {
             .flex_none()
             .child(widgets::section_title("Setup wizard"))
             .child(widgets::caption(
-                "Walks through the first-time setup again: hardware requirements, firewall and \
-                 recommended settings.",
+                "Walks through first-time setup again: plugging in your headset, automatic \
+                 preparation, headset audio driver, and choosing Desktop or VR.",
                 cx,
             ))
             .child(
@@ -110,6 +110,10 @@ impl Render for InstallationTab {
                         }),
                 ),
             );
+
+        let audio_driver = cfg!(windows).then(|| {
+            widgets::audio_driver_card("install-audio-driver", self.models.session.clone(), cx)
+        });
 
         let firewall = widgets::card(cx)
             .flex_none()
@@ -223,6 +227,7 @@ impl Render for InstallationTab {
             .py_5()
             .gap_5()
             .child(setup)
+            .when_some(audio_driver, |this, card| this.child(card))
             .child(firewall)
             .child(drivers)
             .overflow_y_scrollbar()
