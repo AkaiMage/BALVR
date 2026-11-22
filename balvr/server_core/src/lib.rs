@@ -244,6 +244,23 @@ pub struct ConnectionContext {
     encoder_bitrate_bps: AtomicU64,
     /// The foveal inset's bitrate when Adaptive bitrate sets it, zero to keep its setting.
     foveal_inset_bitrate_bps: AtomicU64,
+    /// Bounded pool of reusable video payload buffers to avoid 180-540 large (100-500 KB) heap
+    /// alloc/free cycles per second across encoder and network send threads.
+    video_payload_pool: Mutex<Vec<Vec<u8>>>,
+}
+
+const MAX_POOLED_VIDEO_BUFFERS: usize = 16;
+const MAX_POOLED_VIDEO_BUFFER_CAP: usize = 2 * 1024 * 1024;
+
+pub(crate) fn recycle_video_payload(ctx: &ConnectionContext, mut buf: Vec<u8>) {
+    if buf.capacity() == 0 || buf.capacity() > MAX_POOLED_VIDEO_BUFFER_CAP {
+        return;
+    }
+    buf.clear();
+    let mut pool = ctx.video_payload_pool.lock();
+    if pool.len() < MAX_POOLED_VIDEO_BUFFERS {
+        pool.push(buf);
+    }
 }
 
 /// While a rolling recording waits for its IDR, how often to ask the encoder for one again.
@@ -660,6 +677,7 @@ impl ServerCoreContext {
             desktop_video: Mutex::new(DesktopVideo::default()),
             encoder_bitrate_bps: AtomicU64::new(0),
             foveal_inset_bitrate_bps: AtomicU64::new(0),
+            video_payload_pool: Mutex::new(Vec::with_capacity(MAX_POOLED_VIDEO_BUFFERS)),
         });
 
         let webserver_runtime = Runtime::new().unwrap();
@@ -980,6 +998,20 @@ impl ServerCoreContext {
         });
     }
 
+    /// Copies `data` into a warm recycled `Vec<u8>` from the connection's video payload pool,
+    /// avoiding per-frame 100-500 KB OS heap allocations on encoder and OpenXR IPC threads.
+    pub fn alloc_video_payload(&self, data: &[u8]) -> Vec<u8> {
+        let mut buf = self
+            .connection_context
+            .video_payload_pool
+            .lock()
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(data.len()));
+        buf.clear();
+        buf.extend_from_slice(data);
+        buf
+    }
+
     pub fn send_video_nal(
         &self,
         timestamp: Duration,
@@ -1059,6 +1091,7 @@ impl ServerCoreContext {
                 if is_frame_complete {
                     channel.broken_frame = None;
                 }
+                recycle_video_payload(&self.connection_context, nal_buffer);
             } else if !channel.stream_corrupted || !avoid_video_glitching {
                 if let Some(sender) = &*self.connection_context.video_mirror_sender.lock() {
                     sender.send(nal_buffer.clone()).ok();
@@ -1081,17 +1114,25 @@ impl ServerCoreContext {
                     payload: nal_buffer,
                     enqueued_at: Instant::now(),
                 });
-                if matches!(sender_result, Err(TrySendError::Full(_))) {
-                    channel.stream_corrupted = true;
-                    channel.broken_frame = Some(timestamp);
-                    self.connection_context
-                        .events_sender
-                        .send(ServerCoreEvent::RequestIDR)
-                        .ok();
-                    warn!("Dropping video packet. Reason: Can't push to network");
+                if let Err(err) = sender_result {
+                    let is_full = matches!(err, TrySendError::Full(_));
+                    let dropped = match err {
+                        TrySendError::Full(pkt) | TrySendError::Disconnected(pkt) => pkt,
+                    };
+                    recycle_video_payload(&self.connection_context, dropped.payload);
+                    if is_full {
+                        channel.stream_corrupted = true;
+                        channel.broken_frame = Some(timestamp);
+                        self.connection_context
+                            .events_sender
+                            .send(ServerCoreEvent::RequestIDR)
+                            .ok();
+                        warn!("Dropping video packet. Reason: Can't push to network");
+                    }
                 }
             } else {
                 channel.broken_frame = Some(timestamp);
+                recycle_video_payload(&self.connection_context, nal_buffer);
                 warn!("Dropping video packet. Reason: Waiting for IDR frame");
             }
 
@@ -1148,8 +1189,15 @@ impl ServerCoreContext {
                 payload: buffer,
                 enqueued_at: Instant::now(),
             });
-            if matches!(result, Err(TrySendError::Full(_))) {
-                debug!("Dropping foveal inset. Reason: Can't push to network");
+            if let Err(err) = result {
+                let is_full = matches!(err, TrySendError::Full(_));
+                let dropped = match err {
+                    TrySendError::Full(pkt) | TrySendError::Disconnected(pkt) => pkt,
+                };
+                recycle_video_payload(&self.connection_context, dropped.payload);
+                if is_full {
+                    debug!("Dropping foveal inset. Reason: Can't push to network");
+                }
                 return;
             }
             if let Some(stats) = &mut *self.connection_context.statistics_manager.write() {

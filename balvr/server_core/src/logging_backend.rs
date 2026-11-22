@@ -18,7 +18,18 @@ pub fn timestamped_event(event_type: EventType) -> Event {
     }
 }
 
+/// Fast path for structured `balvr_events::send_event` calls: bypasses the text logger's JSON
+/// serialize -> fern format -> JSON deserialize round-trip and avoids writing empty 90 Hz
+/// `[GRAPH]` / `[STATS]` lines to `session_log.txt`.
+fn send_direct_event(event_type: EventType) {
+    if matches!(event_type, EventType::GraphStatistics(_)) && EVENTS_SENDER.receiver_count() == 0 {
+        return;
+    }
+    EVENTS_SENDER.send(timestamped_event(event_type)).ok();
+}
+
 pub fn init_logging(session_log_path: Option<PathBuf>, crash_log_path: Option<PathBuf>) {
+    balvr_events::set_event_sink(send_direct_event);
     let debug_groups_config = SESSION_MANAGER
         .read()
         .settings()

@@ -43,7 +43,7 @@ use std::{
     process::Command,
     sync::{
         Arc,
-        atomic::Ordering,
+        atomic::{AtomicBool, Ordering},
         mpsc::{RecvTimeoutError, TryRecvError},
     },
     thread,
@@ -279,12 +279,9 @@ fn align32(value: f32) -> u32 {
     ((value / 32.).floor() * 32.) as u32
 }
 
-fn is_streaming(client_hostname: &str) -> bool {
-    SESSION_MANAGER
-        .read()
-        .client_list()
-        .get(client_hostname)
-        .is_some_and(|c| c.connection_state == ConnectionState::Streaming)
+#[inline]
+fn is_streaming_flag(flag: &AtomicBool) -> bool {
+    flag.load(Ordering::Acquire)
 }
 
 /// The refresh rate the client supports that is closest to `preferred`. `0` when the client
@@ -1646,19 +1643,22 @@ fn send_video_packet(
         params.pose = recentering_origin * params.pose;
     }
 
-    // Same buffer preparation as send_header_with_payload, outside the write-call timer.
-    // The send itself includes contention on the existing multiplexed writer lock.
+    // Prepare buffer without zero-filling the payload region, then immediately return the
+    // producer payload Vec to the pool so encoder threads don't hit the OS allocator.
     let (write_started, result) =
-        match video_sender.get_buffer(&packet.header, packet.payload.len()) {
-            Ok(mut buffer) => {
-                buffer.copy_from_slice(&packet.payload);
+        match video_sender.prepare_buffer_with_payload(&packet.header, &packet.payload) {
+            Ok(buffer) => {
+                crate::recycle_video_payload(ctx, packet.payload);
                 let write_started = packet.header.is_frame_complete.then(Instant::now);
                 (write_started, video_sender.send(buffer))
             }
-            Err(error) => (
-                packet.header.is_frame_complete.then(Instant::now),
-                Err(error),
-            ),
+            Err(error) => {
+                crate::recycle_video_payload(ctx, packet.payload);
+                (
+                    packet.header.is_frame_complete.then(Instant::now),
+                    Err(error),
+                )
+            }
         };
     if let Some(write_started) = write_started {
         let completed_at = Instant::now();
@@ -1869,6 +1869,12 @@ fn connection_pipeline(
     let mut statics_receiver =
         socket.subscribe_to_unreliable_stream::<ClientStatistics>(STATISTICS, MAX_UNREAD_PACKETS);
 
+    // Per-connection wait-free streaming flag checked by all streaming threads (including
+    // real-time WASAPI audio capture and TIME_CRITICAL video send) so hot loops never acquire
+    // SESSION_MANAGER.read() or hash client_hostname. Flipped to false on disconnect or when
+    // lifecycle_check_thread sees the session leave Streaming.
+    let streaming = Arc::new(AtomicBool::new(true));
+
     let video_send_thread = if desktop_session {
         let mut video_sender =
             socket.request_unreliable_stream::<DesktopVideoPacketHeader>(DESKTOP_VIDEO);
@@ -1876,10 +1882,10 @@ fn connection_pipeline(
             std::sync::mpsc::sync_channel(app.connection.max_queued_server_video_frames);
         ctx.desktop_video.lock().connect(video_channel_sender);
 
-        let client_hostname = client_hostname.clone();
+        let streaming = Arc::clone(&streaming);
         thread::spawn(move || {
             raise_video_send_priority();
-            while is_streaming(&client_hostname) {
+            while is_streaming_flag(&streaming) {
                 match video_channel_receiver.recv_timeout(STREAMING_RECV_TIMEOUT) {
                     Ok(packet) => {
                         video_sender
@@ -1900,12 +1906,12 @@ fn connection_pipeline(
         *ctx.haptics_sender.lock() = Some(haptics_sender);
 
         let ctx = Arc::clone(&ctx);
-        let client_hostname = client_hostname.clone();
+        let streaming = Arc::clone(&streaming);
         thread::spawn(move || {
             raise_video_send_priority();
             let mut last_sent_timestamp: Option<Duration> = None;
             let mut write_report = VideoWriteReport::new(Instant::now());
-            while is_streaming(&client_hostname) {
+            while is_streaming_flag(&streaming) {
                 let mut packet = match video_channel_receiver.recv_timeout(STREAMING_RECV_TIMEOUT) {
                     Ok(packet) => packet,
                     Err(RecvTimeoutError::Timeout) => {
@@ -1931,6 +1937,7 @@ fn connection_pipeline(
                                 && newer.header.timestamp != packet.header.timestamp =>
                         {
                             skipped += 1;
+                            crate::recycle_video_payload(&ctx, packet.payload);
                             packet = newer;
                         }
                         Ok(newer) => {
@@ -1961,10 +1968,10 @@ fn connection_pipeline(
         #[cfg(windows)]
         let ctx = Arc::clone(&ctx);
 
-        let client_hostname = client_hostname.clone();
+        let streaming = Arc::clone(&streaming);
         thread::spawn(move || {
             #[cfg(not(target_os = "linux"))]
-            while is_streaming(&client_hostname) {
+            while is_streaming_flag(&streaming) {
                 {
                     let device = match balvr_audio::new_output(config.device.as_ref()) {
                         Ok(data) => data,
@@ -1996,8 +2003,8 @@ fn connection_pipeline(
 
                     if let Err(e) = balvr_audio::record_audio_blocking(
                         Arc::new({
-                            let client_hostname = client_hostname.clone();
-                            move || is_streaming(&client_hostname)
+                            let streaming = Arc::clone(&streaming);
+                            move || is_streaming_flag(&streaming)
                         }),
                         game_audio_sender.clone(),
                         &device,
@@ -2048,13 +2055,10 @@ fn connection_pipeline(
                 .ok();
         }
 
-        let client_hostname = client_hostname.clone();
+        let streaming = Arc::clone(&streaming);
         thread::spawn(move || {
             balvr_common::show_err(balvr_audio::play_audio_loop(
-                {
-                    let client_hostname = client_hostname.clone();
-                    move || is_streaming(&client_hostname)
-                },
+                move || is_streaming_flag(&streaming),
                 &sink,
                 1,
                 streaming_caps.microphone_sample_rate,
@@ -2087,13 +2091,10 @@ fn connection_pipeline(
         });
 
         if mic.is_some() || audio_info.is_some() {
-            let client_hostname = client_hostname.clone();
+            let streaming = Arc::clone(&streaming);
             thread::spawn(move || {
                 linux::audio_loop(
-                    {
-                        let client_hostname = client_hostname.clone();
-                        move || is_streaming(&client_hostname)
-                    },
+                    move || is_streaming_flag(&streaming),
                     game_audio_sender,
                     audio_info,
                     &mut microphone_receiver,
@@ -2114,10 +2115,10 @@ fn connection_pipeline(
 
         let ctx = Arc::clone(&ctx);
         let settings = Settings::clone(settings);
-        let client_hostname = client_hostname.clone();
+        let streaming = Arc::clone(&streaming);
         thread::spawn(move || {
             tracking::tracking_loop(&ctx, settings, tracking_receiver, || {
-                is_streaming(&client_hostname)
+                is_streaming_flag(&streaming)
             });
         })
     } else {
@@ -2126,9 +2127,9 @@ fn connection_pipeline(
 
     let statistics_thread = thread::spawn({
         let ctx = Arc::clone(&ctx);
-        let client_hostname = client_hostname.clone();
+        let streaming = Arc::clone(&streaming);
         move || {
-            while is_streaming(&client_hostname) {
+            while is_streaming_flag(&streaming) {
                 let data = match statics_receiver.recv(STREAMING_RECV_TIMEOUT) {
                     Ok(stats) => stats,
                     Err(ConnectionError::TryAgain(_)) => continue,
@@ -2143,25 +2144,34 @@ fn connection_pipeline(
                 let report = ctx.statistics_manager.write().as_mut().map(|stats| {
                     let timestamp = client_stats.target_timestamp;
                     let decoder_latency = client_stats.video_decode;
-                    let (network_latency, game_latency) = stats.report_statistics(client_stats);
+                    let stats_report = stats.report_statistics(client_stats);
                     ctx.cached_mtp_latency_ns.store(
                         u64::try_from(stats.motion_to_photon_latency_average().as_nanos())
                             .unwrap_or(u64::MAX),
                         Ordering::Relaxed,
                     );
-                    (timestamp, decoder_latency, network_latency, game_latency)
+                    (timestamp, decoder_latency, stats_report)
                 });
 
-                if let Some((timestamp, decoder_latency, network_latency, game_latency)) = report {
+                if let Some((timestamp, decoder_latency, stats_report)) = report {
+                    if let Some(summary) = stats_report.summary {
+                        balvr_events::send_event(EventType::StatisticsSummary(summary));
+                    }
+                    if let Some(graph) = stats_report.graph {
+                        balvr_events::send_event(EventType::GraphStatistics(graph));
+                    }
+
                     ctx.events_sender
-                        .send(ServerCoreEvent::GameRenderLatencyFeedback(game_latency))
+                        .send(ServerCoreEvent::GameRenderLatencyFeedback(
+                            stats_report.game_latency,
+                        ))
                         .ok();
 
                     let session_manager_lock = SESSION_MANAGER.read();
                     ctx.bitrate_manager.lock().report_frame_latencies(
                         &crate::bitrate_config(&session_manager_lock).mode,
                         timestamp,
-                        network_latency,
+                        stats_report.network_latency,
                         decoder_latency,
                     );
                 }
@@ -2172,14 +2182,14 @@ fn connection_pipeline(
     let real_time_update_thread = thread::spawn({
         let ctx = Arc::clone(&ctx);
         let control_sender = Arc::clone(&control_sender);
-        let client_hostname = client_hostname.clone();
+        let streaming = Arc::clone(&streaming);
         let supported_refresh_rates = streaming_caps.refresh_rates.clone();
         move || {
             let mut previous_config = None;
             let mut streaming_refresh_rate = fps;
             // The rate a changed preferred FPS asked for, seen on the previous check.
             let mut pending_refresh_rate = None;
-            while is_streaming(&client_hostname) {
+            while is_streaming_flag(&streaming) {
                 // The real-time headset options are VR settings. A desktop session only follows
                 // its preferred FPS.
                 let (config, wanted_refresh_rate) = {
@@ -2241,9 +2251,9 @@ fn connection_pipeline(
     let keepalive_thread = thread::spawn({
         let control_sender = Arc::clone(&control_sender);
         let disconnect_notif = Arc::clone(&disconnect_notif);
-        let client_hostname = client_hostname.clone();
+        let streaming = Arc::clone(&streaming);
         move || {
-            while is_streaming(&client_hostname) {
+            while is_streaming_flag(&streaming) {
                 if let Err(e) = control_sender.lock().send(&ServerControlPacket::KeepAlive) {
                     info!("Client disconnected. Cause: {e:?}");
 
@@ -2289,9 +2299,10 @@ fn connection_pipeline(
         let disconnect_notif = Arc::clone(&disconnect_notif);
         let control_sender = Arc::clone(&control_sender);
         let client_hostname = client_hostname.clone();
+        let streaming = Arc::clone(&streaming);
         move || {
             let mut disconnection_deadline = Instant::now() + KEEPALIVE_TIMEOUT;
-            while is_streaming(&client_hostname) {
+            while is_streaming_flag(&streaming) {
                 let packet = match control_receiver.recv(STREAMING_RECV_TIMEOUT) {
                     Ok(packet) => packet,
                     Err(ConnectionError::TryAgain(_)) => {
@@ -2551,9 +2562,9 @@ fn connection_pipeline(
 
     let stream_receive_thread = thread::spawn({
         let disconnect_notif = Arc::clone(&disconnect_notif);
-        let client_hostname = client_hostname.clone();
+        let streaming = Arc::clone(&streaming);
         move || {
-            while is_streaming(&client_hostname) {
+            while is_streaming_flag(&streaming) {
                 match socket.recv_poll() {
                     Ok(()) => (),
                     Err(ConnectionError::TryAgain(_)) => continue,
@@ -2572,6 +2583,7 @@ fn connection_pipeline(
     let lifecycle_check_thread = thread::spawn({
         let disconnect_notif = Arc::clone(&disconnect_notif);
         let client_hostname = client_hostname.clone();
+        let streaming = Arc::clone(&streaming);
         move || {
             while SESSION_MANAGER
                 .read()
@@ -2583,6 +2595,7 @@ fn connection_pipeline(
                 thread::sleep(STREAMING_RECV_TIMEOUT);
             }
 
+            streaming.store(false, Ordering::Release);
             disconnect_notif.notify()
         }
     });
@@ -2661,6 +2674,9 @@ fn connection_pipeline(
     dbg_connection!("connection_pipeline: Threads initialized; unlocking streams");
     balvr_common::wait_rwlock(&disconnect_notif, &mut session_manager_lock);
     dbg_connection!("connection_pipeline: Begin connection shutdown");
+
+    // Flip the wait-free streaming flag immediately so all worker threads exit without waiting.
+    streaming.store(false, Ordering::Release);
 
     // This requests shutdown from threads
     *ctx.video_channel_sender.lock() = None;

@@ -355,80 +355,96 @@ impl MultiplexedSocketReader for MultiplexedTcpReader {
     }
 
     // Resumable: a timeout keeps the shard read so far, and the next call carries on from it.
+    // Drains all complete shards already sitting in `read_buf` (up to 16 per call) without
+    // issuing a second blocking read once at least one shard has been processed.
     fn recv(&mut self, stream_queues: &StreamQueueTable) -> ConResult {
-        if self.shard.is_none() {
-            while self.prefix_cursor < SHARD_PREFIX_SIZE {
-                if self.read_pos == self.read_len {
-                    fill_read_buf(
-                        &self.inner,
-                        &mut self.read_buf,
-                        &mut self.read_pos,
-                        &mut self.read_len,
-                    )?;
+        for processed in 0..16usize {
+            if self.shard.is_none() {
+                // After completing >=1 shard, stop if read_buf doesn't hold the next prefix so we
+                // don't block on another socket read before letting the caller check shutdown.
+                if processed > 0 && self.read_len - self.read_pos < SHARD_PREFIX_SIZE {
+                    break;
                 }
-                let available = self.read_len - self.read_pos;
-                let take = available.min(SHARD_PREFIX_SIZE - self.prefix_cursor);
-                self.prefix[self.prefix_cursor..self.prefix_cursor + take]
-                    .copy_from_slice(&self.read_buf[self.read_pos..self.read_pos + take]);
-                self.read_pos += take;
-                self.prefix_cursor += take;
-            }
-            self.prefix_cursor = 0;
-            self.start_shard(stream_queues)?;
-        }
-
-        let Self {
-            inner,
-            read_buf,
-            read_pos,
-            read_len,
-            shard: shard_slot,
-            in_progress_packets,
-            ..
-        } = self;
-        let shard = shard_slot.as_mut().unwrap();
-        let packet = in_progress_packets.get_mut(shard.stream_id).unwrap();
-
-        while shard.cursor < shard.size {
-            if *read_pos == *read_len {
-                fill_read_buf(inner, read_buf, read_pos, read_len)?;
-            }
-            let available = *read_len - *read_pos;
-            let take = available.min(shard.size - shard.cursor);
-            if let Some(buffer) = &mut packet.buffer {
-                let start = shard.offset + shard.cursor;
-                let dest = &mut buffer.spare_capacity_mut()[start..start + take];
-                // Safety: `MaybeUninit<u8>` has the same layout as `u8`.
-                unsafe {
-                    ptr::copy_nonoverlapping(
-                        read_buf.as_ptr().add(*read_pos),
-                        dest.as_mut_ptr().cast(),
-                        take,
-                    );
+                while self.prefix_cursor < SHARD_PREFIX_SIZE {
+                    if self.read_pos == self.read_len {
+                        fill_read_buf(
+                            &self.inner,
+                            &mut self.read_buf,
+                            &mut self.read_pos,
+                            &mut self.read_len,
+                        )?;
+                    }
+                    let available = self.read_len - self.read_pos;
+                    let take = available.min(SHARD_PREFIX_SIZE - self.prefix_cursor);
+                    self.prefix[self.prefix_cursor..self.prefix_cursor + take]
+                        .copy_from_slice(&self.read_buf[self.read_pos..self.read_pos + take]);
+                    self.read_pos += take;
+                    self.prefix_cursor += take;
                 }
+                self.prefix_cursor = 0;
+                self.start_shard(stream_queues)?;
             }
-            *read_pos += take;
-            shard.cursor += take;
-        }
 
-        packet.buffer_size = usize::max(packet.buffer_size, shard.offset + shard.size);
-        packet.next_shard += 1;
-        let stream_id = shard.stream_id;
-        *shard_slot = None;
+            let Self {
+                inner,
+                read_buf,
+                read_pos,
+                read_len,
+                shard: shard_slot,
+                in_progress_packets,
+                ..
+            } = self;
+            let shard = shard_slot.as_mut().unwrap();
+            let packet = in_progress_packets.get_mut(shard.stream_id).unwrap();
 
-        if packet.next_shard == packet.shards_count {
-            let packet = in_progress_packets.remove(stream_id).unwrap();
-            if let (Some(mut buffer), Some(queues)) = (packet.buffer, stream_queues.get(stream_id))
-            {
-                // Safety: the prefix and every shard up to buffer_size were written above
-                unsafe { buffer.set_len(packet.buffer_size) };
-                queues
-                    .packet_queue
-                    .send(ReconstructedPacket {
-                        index: packet.packet_index,
-                        buffer,
-                    })
-                    .to_con()?;
+            // After completing >=1 shard, only consume the next shard if its full payload is
+            // already in read_buf; otherwise return and finish it on the next recv() call.
+            if processed > 0 && (*read_len - *read_pos) < (shard.size - shard.cursor) {
+                break;
+            }
+
+            while shard.cursor < shard.size {
+                if *read_pos == *read_len {
+                    fill_read_buf(inner, read_buf, read_pos, read_len)?;
+                }
+                let available = *read_len - *read_pos;
+                let take = available.min(shard.size - shard.cursor);
+                if let Some(buffer) = &mut packet.buffer {
+                    let start = shard.offset + shard.cursor;
+                    let dest = &mut buffer.spare_capacity_mut()[start..start + take];
+                    // Safety: `MaybeUninit<u8>` has the same layout as `u8`.
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            read_buf.as_ptr().add(*read_pos),
+                            dest.as_mut_ptr().cast(),
+                            take,
+                        );
+                    }
+                }
+                *read_pos += take;
+                shard.cursor += take;
+            }
+
+            packet.buffer_size = usize::max(packet.buffer_size, shard.offset + shard.size);
+            packet.next_shard += 1;
+            let stream_id = shard.stream_id;
+            *shard_slot = None;
+
+            if packet.next_shard == packet.shards_count {
+                let packet = in_progress_packets.remove(stream_id).unwrap();
+                if let (Some(mut buffer), Some(queues)) =
+                    (packet.buffer, stream_queues.get(stream_id))
+                {
+                    // Safety: the prefix and every shard up to buffer_size were written above
+                    unsafe { buffer.set_len(packet.buffer_size) };
+                    queues
+                        .packet_queue
+                        .send(ReconstructedPacket {
+                            index: packet.packet_index,
+                            buffer,
+                        })
+                        .to_con()?;
+                }
             }
         }
 

@@ -1,6 +1,13 @@
 use balvr_common::{SlidingWindowAverage, info};
-use balvr_events::{BitrateDirectives, EventType, GraphStatistics, StatisticsSummary};
+use balvr_events::{BitrateDirectives, GraphStatistics, StatisticsSummary};
 use balvr_packets::ClientStatistics;
+
+pub struct StatisticsReport {
+    pub network_latency: Duration,
+    pub game_latency: Duration,
+    pub summary: Option<StatisticsSummary>,
+    pub graph: Option<GraphStatistics>,
+}
 use std::{
     collections::VecDeque,
     time::{Duration, Instant},
@@ -348,9 +355,9 @@ impl StatisticsManager {
         self.last_throughput_directives = stats;
     }
 
-    // Called every frame. Some statistics are reported once every frame
-    // Returns (network latency, game time latency)
-    pub fn report_statistics(&mut self, client_stats: ClientStatistics) -> (Duration, Duration) {
+    // Called every frame. Returns latencies and optional dashboard telemetry so the caller can
+    // release the statistics write lock before broadcasting events.
+    pub fn report_statistics(&mut self, client_stats: ClientStatistics) -> StatisticsReport {
         let now = Instant::now();
 
         if let Some(frame) = self
@@ -411,12 +418,13 @@ impl StatisticsManager {
             // The partial sums cover the time since the last report, which runs past the interval
             // when frames stall.
             let since_last_report = now.saturating_duration_since(self.last_full_report_instant);
+            let mut summary = None;
             if since_last_report > FULL_REPORT_INTERVAL {
                 self.last_full_report_instant = now;
 
                 let interval_secs = since_last_report.as_secs_f32();
 
-                balvr_events::send_event(EventType::StatisticsSummary(StatisticsSummary {
+                summary = Some(StatisticsSummary {
                     video_packets_total: self.video_packets_total,
                     video_packets_per_sec: (self.video_packets_partial_sum as f32 / interval_secs)
                         as _,
@@ -430,7 +438,7 @@ impl StatisticsManager {
                     decode_latency_ms: client_stats.video_decode.as_secs_f32() * 1000.,
                     client_fps: client_fps as _,
                     server_fps: server_fps as _,
-                }));
+                });
 
                 self.video_packets_partial_sum = 0;
                 self.video_bytes_partial_sum = 0;
@@ -462,7 +470,7 @@ impl StatisticsManager {
 
             // todo: use target timestamp in nanoseconds. the dashboard needs to use the first
             // timestamp as the graph time origin.
-            balvr_events::send_event(EventType::GraphStatistics(GraphStatistics {
+            let graph = Some(GraphStatistics {
                 total_pipeline_latency_s: total_pipeline_latency.as_secs_f32(),
                 game_time_s: game_time_latency.as_secs_f32(),
                 server_compositor_s: server_compositor_latency.as_secs_f32(),
@@ -477,15 +485,25 @@ impl StatisticsManager {
                 bitrate_directives: self.last_throughput_directives.clone(),
                 throughput_bps,
                 bitrate_bps,
-            }));
+            });
 
-            (network_latency, game_time_latency)
+            StatisticsReport {
+                network_latency,
+                game_latency: game_time_latency,
+                summary,
+                graph,
+            }
         } else {
             self.motion_to_photon_latency_average
                 .submit_sample(client_stats.total_pipeline_latency);
             self.latency_log
                 .record_unmatched(now, client_stats.total_pipeline_latency);
-            (Duration::ZERO, Duration::ZERO)
+            StatisticsReport {
+                network_latency: Duration::ZERO,
+                game_latency: Duration::ZERO,
+                summary: None,
+                graph: None,
+            }
         }
     }
 
@@ -557,7 +575,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(15));
 
         // Simulate 5 ms client dwell (3 ms decode + 1 ms queue + 1 ms render) + 4 ms vsync queue.
-        let (net, _game) = stats.report_statistics(ClientStatistics {
+        let report = stats.report_statistics(ClientStatistics {
             target_timestamp: ts,
             frame_interval: Duration::from_millis(11),
             video_decode: Duration::from_millis(3),
@@ -566,6 +584,7 @@ mod tests {
             vsync_queue: Duration::from_millis(4),
             total_pipeline_latency: Duration::from_millis(9),
         });
+        let net = report.network_latency;
         assert!(
             net >= Duration::from_millis(8),
             "expected round-trip minus 5 ms client dwell >= 8 ms, got {net:?}"

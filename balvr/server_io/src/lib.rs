@@ -22,11 +22,16 @@ use std::{
     io::Write,
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
+    sync::{OnceLock, mpsc},
 };
 
 // Writes to a temporary file in the same directory and renames it over `path`, so a concurrent
 // reader (dashboard or streamer) never sees a truncated session.json.
-fn save_session(session: &SessionConfig, path: &Path) -> Result<()> {
+pub fn save_session_to_disk(session: &SessionConfig, path: &Path) -> Result<()> {
+    static DISK_SAVE_LOCK: balvr_common::parking_lot::Mutex<()> =
+        balvr_common::parking_lot::Mutex::new(());
+    let _guard = DISK_SAVE_LOCK.lock();
+
     let dir = path.parent().filter(|path| !path.as_os_str().is_empty());
     let mut file = tempfile::NamedTempFile::new_in(dir.unwrap_or_else(|| Path::new(".")))?;
     file.write_all(&json::to_vec_pretty(session)?)?;
@@ -42,6 +47,36 @@ fn save_session(session: &SessionConfig, path: &Path) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Coalescing background saver so `SessionLock::drop` and `update_client_connections` never block
+/// `SESSION_MANAGER.write()` on synchronous disk I/O or Windows file-rename retry sleeps.
+fn save_session_async(session: SessionConfig, path: PathBuf) {
+    static SAVER_TX: OnceLock<mpsc::Sender<(PathBuf, SessionConfig)>> = OnceLock::new();
+    let tx = SAVER_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<(PathBuf, SessionConfig)>();
+        let _ = std::thread::Builder::new()
+            .name("session-saver".into())
+            .spawn(move || {
+                while let Ok((mut path, mut session)) = rx.recv() {
+                    // Coalesce burst updates to the same path while the previous write ran.
+                    while let Ok((next_path, next_session)) = rx.try_recv() {
+                        if next_path != path
+                            && let Err(e) = save_session_to_disk(&session, &path)
+                        {
+                            error!("Failed to save session.json: {e}");
+                        }
+                        path = next_path;
+                        session = next_session;
+                    }
+                    if let Err(e) = save_session_to_disk(&session, &path) {
+                        error!("Failed to save session.json: {e}");
+                    }
+                }
+            });
+        tx
+    });
+    let _ = tx.send((path, session));
 }
 
 /// The VR and desktop settings a stream over `link` uses.
@@ -76,14 +111,12 @@ impl DerefMut for SessionLock<'_> {
 
 impl Drop for SessionLock<'_> {
     fn drop(&mut self) {
-        if let Some(session_path) = self.session_path
-            && let Err(e) = save_session(self.session_desc, session_path)
-        {
-            error!("Failed to save session.json: {e}");
-        }
-
+        let snapshot = self.session_desc.clone();
         (*self.settings, *self.desktop_settings) = link_settings(self.session_desc, self.link);
-        balvr_events::send_event(EventType::Session(Box::new(self.session_desc.clone())));
+        if let Some(session_path) = self.session_path {
+            save_session_async(snapshot.clone(), session_path.to_path_buf());
+        }
+        balvr_events::send_event(EventType::Session(Box::new(snapshot)));
     }
 }
 
@@ -110,7 +143,7 @@ impl ServerSessionManager {
             // Never persist a default session that came from a missing or invalid file.
             if loaded
                 && (session_config.turn_on_body_tracking_once() || migrated)
-                && let Err(error) = save_session(&session_config, session_path)
+                && let Err(error) = save_session_to_disk(&session_config, session_path)
             {
                 error!("Failed to save migrated session.json: {error}");
             }
@@ -232,9 +265,13 @@ impl ServerSessionManager {
         &self.desktop_settings
     }
 
-    // Note: "value" can be any session subtree, in json format.
-    pub fn set_session_values(&mut self, descs: Vec<PathValuePair>) -> Result<()> {
-        let mut session_json = serde_json::to_value(self.session_config.clone()).unwrap();
+    /// Validates and builds an updated `SessionConfig` without mutating self or doing disk I/O,
+    /// allowing callers to persist to disk outside any `SESSION_MANAGER.write()` lock.
+    pub fn prepare_session_values(
+        &self,
+        descs: Vec<PathValuePair>,
+    ) -> Result<(SessionConfig, Option<PathBuf>)> {
+        let mut session_json = serde_json::to_value(&self.session_config).unwrap();
 
         for desc in descs {
             let mut session_ref = &mut session_json;
@@ -254,17 +291,24 @@ impl ServerSessionManager {
             *session_ref = desc.value.clone();
         }
 
-        // session_json has been updated
         let updated_config: SessionConfig = serde_json::from_value(session_json)?;
-        if let Some(session_path) = &self.session_path {
-            save_session(&updated_config, session_path)?;
-        }
+        Ok((updated_config, self.session_path.clone()))
+    }
 
+    /// Commits a previously prepared and persisted `SessionConfig` in memory.
+    pub fn apply_prepared_session(&mut self, updated_config: SessionConfig) {
         self.session_config = updated_config;
         (self.settings, self.desktop_settings) = link_settings(&self.session_config, self.link);
-
         balvr_events::send_event(EventType::Session(Box::new(self.session_config.clone())));
+    }
 
+    // Note: "value" can be any session subtree, in json format.
+    pub fn set_session_values(&mut self, descs: Vec<PathValuePair>) -> Result<()> {
+        let (updated_config, session_path) = self.prepare_session_values(descs)?;
+        if let Some(session_path) = session_path {
+            save_session_to_disk(&updated_config, &session_path)?;
+        }
+        self.apply_prepared_session(updated_config);
         Ok(())
     }
 
@@ -351,11 +395,11 @@ impl ServerSessionManager {
 
         if updated {
             self.session_config.client_connections = client_connections;
-
+            let snapshot = self.session_config.clone();
             if let Some(session_path) = &self.session_path {
-                save_session(&self.session_config, session_path).ok();
+                save_session_async(snapshot.clone(), session_path.clone());
             }
-            balvr_events::send_event(EventType::Session(Box::new(self.session_config.clone())));
+            balvr_events::send_event(EventType::Session(Box::new(snapshot)));
         }
     }
 
@@ -415,7 +459,7 @@ mod tests {
     fn only_writable_loader_persists_body_tracking_migration() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("session.json");
-        save_session(&SessionConfig::default(), &path).unwrap();
+        save_session_to_disk(&SessionConfig::default(), &path).unwrap();
         let original = fs::read(&path).unwrap();
 
         assert!(

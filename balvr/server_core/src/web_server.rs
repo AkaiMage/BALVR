@@ -276,10 +276,25 @@ async fn set_session_values(
     State(ctx): State<Arc<ConnectionContext>>,
     Json(descs): Json<Vec<PathValuePair>>,
 ) {
-    if let Err(e) = SESSION_MANAGER.write().set_session_values(descs) {
+    // Validate under read lock and persist to disk outside any SESSION_MANAGER lock so hot
+    // video/tracking/audio readers never stall on disk I/O or Windows rename retries.
+    let prepared = SESSION_MANAGER.read().prepare_session_values(descs);
+    let (updated_config, session_path) = match prepared {
+        Ok(res) => res,
+        Err(e) => {
+            error!("Failed to set session values: {e}");
+            return;
+        }
+    };
+    if let Some(path) = session_path
+        && let Err(e) = balvr_server_io::save_session_to_disk(&updated_config, &path)
+    {
         error!("Failed to set session values: {e}");
         return;
     }
+    SESSION_MANAGER
+        .write()
+        .apply_prepared_session(updated_config);
     crate::apply_changed_stream_settings(&ctx);
 }
 

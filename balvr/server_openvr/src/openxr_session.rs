@@ -453,7 +453,7 @@ fn deliver_video(payload: &[u8]) -> io::Result<()> {
         frame.is_idr,
         frame.is_frame_complete,
         frame.eye_index,
-        frame.nal.to_vec(),
+        context.alloc_video_payload(frame.nal),
     );
     Ok(())
 }
@@ -466,7 +466,7 @@ fn deliver_inset(payload: &[u8]) -> io::Result<()> {
             inset.views,
             inset.centers,
             inset.origins,
-            inset.nal.to_vec(),
+            context.alloc_video_payload(inset.nal),
         );
     }
     Ok(())

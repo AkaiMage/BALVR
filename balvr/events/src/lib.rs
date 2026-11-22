@@ -206,6 +206,18 @@ impl Event {
     }
 }
 
+static DIRECT_EVENT_SINK: std::sync::OnceLock<fn(EventType)> = std::sync::OnceLock::new();
+
+/// Registers a direct structured-event sink so `send_event` delivers `EventType` directly without
+/// serializing to JSON through the text logger and deserializing it back.
+pub fn set_event_sink(sink: fn(EventType)) {
+    let _ = DIRECT_EVENT_SINK.set(sink);
+}
+
 pub fn send_event(event_type: EventType) {
+    if let Some(sink) = DIRECT_EVENT_SINK.get() {
+        sink(event_type);
+        return;
+    }
     info!("{}", serde_json::to_string(&event_type).unwrap());
 }

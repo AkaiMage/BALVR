@@ -963,7 +963,7 @@ extern "C" fn send_video(
             is_idr,
             is_frame_complete,
             eye_index,
-            buffer.to_vec(),
+            context.alloc_video_payload(buffer),
         );
     }
 }
@@ -993,7 +993,7 @@ extern "C" fn send_foveal_inset(
             global_view_params,
             foveation_center_shifts,
             [[left_x, left_y], [right_x, right_y]],
-            buffer.to_vec(),
+            context.alloc_video_payload(buffer),
         );
     }
 }

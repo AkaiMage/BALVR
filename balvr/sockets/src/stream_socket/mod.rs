@@ -65,6 +65,8 @@ trait MultiplexedSocketWriter {
 /// The writer all streams of a socket share.
 struct SharedWriter {
     writer: Mutex<Box<dyn MultiplexedSocketWriter + Send>>,
+    payload_offset: usize,
+    max_shard_payload: usize,
     /// Priority senders holding or waiting for `writer`. Bulk senders wait between shards while
     /// this is not zero.
     priority_senders: AtomicUsize,
@@ -72,8 +74,12 @@ struct SharedWriter {
 
 impl SharedWriter {
     fn new(writer: Box<dyn MultiplexedSocketWriter + Send>) -> Arc<Self> {
+        let payload_offset = writer.payload_offset();
+        let max_shard_payload = writer.max_shard_payload();
         Arc::new(Self {
             writer: Mutex::new(writer),
+            payload_offset,
+            max_shard_payload,
             priority_senders: AtomicUsize::new(0),
         })
     }
@@ -209,15 +215,27 @@ impl<H> StreamSender<H> {
                 .fetch_sub(1, AtomicOrdering::AcqRel);
             result?;
         } else {
-            for shard_index in 0..shards_count {
+            // Batch bulk shards up to ~16 KB per writer-lock acquisition (1 shard on 16 KB TCP,
+            // ~11 shards on 1.4 KB UDP), cutting UDP lock/unlock traffic ~12x while keeping the
+            // same ~16 KB preemption latency for priority audio/haptics.
+            let shards_per_burst = (16 * 1024 / self.max_shard_payload.max(1)).max(1);
+            let mut shard_index = 0;
+            while shard_index < shards_count {
                 self.inner.yield_to_priority();
-                self.inner.writer.lock().send_shard(
-                    self.stream_id,
-                    packet_index,
-                    &mut buffer.inner,
-                    shard_index,
-                    shards_count,
-                )?;
+                let burst_end = (shard_index + shards_per_burst).min(shards_count);
+                {
+                    let mut writer = self.inner.writer.lock();
+                    for idx in shard_index..burst_end {
+                        writer.send_shard(
+                            self.stream_id,
+                            packet_index,
+                            &mut buffer.inner,
+                            idx,
+                            shards_count,
+                        )?;
+                    }
+                }
+                shard_index = burst_end;
             }
         }
 
@@ -249,9 +267,34 @@ impl<H: Serialize> StreamSender<H> {
         })
     }
 
+    /// Prepares a packet buffer containing `header` and `raw_payload` without zero-filling the
+    /// payload bytes first (eliminates a redundant full-frame `memset(0)` on video packets).
+    pub fn prepare_buffer_with_payload(
+        &mut self,
+        header: &H,
+        raw_payload: &[u8],
+    ) -> Result<Buffer<H>> {
+        let mut buffer = self.used_buffers.pop().unwrap_or_default();
+
+        buffer.truncate(0);
+        buffer.resize(self.payload_offset, 0);
+
+        let encoded_payload_size =
+            bincode::serde::encode_into_std_write(header, &mut buffer, config::standard())?;
+
+        let raw_payload_offset = self.payload_offset + encoded_payload_size;
+
+        buffer.extend_from_slice(raw_payload);
+
+        Ok(Buffer {
+            inner: buffer,
+            raw_payload_offset,
+            _phantom: PhantomData,
+        })
+    }
+
     pub fn send_header_with_payload(&mut self, header: &H, raw_payload: &[u8]) -> Result<()> {
-        let mut buffer = self.get_buffer(header, raw_payload.len())?;
-        buffer.copy_from_slice(raw_payload);
+        let buffer = self.prepare_buffer_with_payload(header, raw_payload)?;
         self.send(buffer)
     }
 
@@ -460,13 +503,12 @@ impl StreamSocket {
     }
 
     fn new_sender<T>(&self, stream_id: u16, priority: bool) -> StreamSender<T> {
-        let writer = self.send_socket.writer.lock();
         StreamSender {
             inner: Arc::clone(&self.send_socket),
             stream_id,
             priority,
-            payload_offset: writer.payload_offset(),
-            max_shard_payload: writer.max_shard_payload(),
+            payload_offset: self.send_socket.payload_offset,
+            max_shard_payload: self.send_socket.max_shard_payload,
             next_packet_index: 0,
             used_buffers: vec![],
             _phantom: PhantomData,
