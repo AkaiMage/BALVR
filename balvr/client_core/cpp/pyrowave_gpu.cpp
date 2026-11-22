@@ -1145,6 +1145,10 @@ void release_decode_attempt(PyroGpu* gpu) {
         vkDestroyRenderPass(gpu->device, gpu->render_pass, nullptr);
         gpu->render_pass = VK_NULL_HANDLE;
     }
+    if (gpu->decoder) {
+        pyrowave_decoder_destroy(gpu->decoder);
+        gpu->decoder = nullptr;
+    }
     for (OutputTarget& output : gpu->outputs) {
         release_output_vulkan(gpu, &output);
     }
@@ -1161,10 +1165,6 @@ void release_decode_attempt(PyroGpu* gpu) {
             vkFreeMemory(gpu->device, plane.memory, nullptr);
             plane.memory = VK_NULL_HANDLE;
         }
-    }
-    if (gpu->decoder) {
-        pyrowave_decoder_destroy(gpu->decoder);
-        gpu->decoder = nullptr;
     }
     gpu->yuv_ready = false;
 }
@@ -1263,6 +1263,12 @@ void pyro_gpu_destroy(void* opaque) {
             return;
         }
     }
+    // Destroy the PyroWave decoder first so any cached VkImageViews/VkFramebuffers wrapping
+    // gpu->outputs or gpu->planes are released before we destroy those VkImages.
+    if (gpu->decoder) {
+        pyrowave_decoder_destroy(gpu->decoder);
+        gpu->decoder = nullptr;
+    }
     if (gpu->pipeline) {
         vkDestroyPipeline(gpu->device, gpu->pipeline, nullptr);
     }
@@ -1318,9 +1324,6 @@ void pyro_gpu_destroy(void* opaque) {
     if (gpu->timestamps) {
         vkDestroyQueryPool(gpu->device, gpu->timestamps, nullptr);
     }
-    if (gpu->decoder) {
-        pyrowave_decoder_destroy(gpu->decoder);
-    }
     if (gpu->pyro) {
         pyrowave_device_destroy(gpu->pyro);
     }
@@ -1374,6 +1377,9 @@ void* pyro_gpu_create(
         pyro_gpu_destroy(gpu);
         return nullptr;
     }
+    // reclaim_command() waits on gpu->fence before every decode, so the previous borrowed
+    // command buffer is guaranteed finished on the GPU before the next frame starts recording.
+    pyrowave_device_set_external_sync(gpu->pyro, true);
     pyrowave_device_get_vk_device_handles(gpu->pyro, &gpu->instance, &gpu->physical, &gpu->device);
     gpu->attachment_layout = pyrowave_device_get_attachment_layout(gpu->pyro);
     gpu->get_ahb_props = reinterpret_cast<PFN_vkGetAndroidHardwareBufferPropertiesANDROID>(
