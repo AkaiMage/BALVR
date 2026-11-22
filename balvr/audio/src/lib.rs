@@ -1,6 +1,8 @@
 #[cfg(windows)]
 mod windows;
 
+pub mod usb_headset;
+
 #[cfg(target_os = "linux")]
 pub mod linux;
 
@@ -92,6 +94,7 @@ pub fn new_virtual_microphone_pair(config: MicrophoneDevicesConfig) -> Result<(D
             // NOTE: This will iterate over all devices for every option it tries, if the audio
             // code is slow, change that first
             return [
+                MicrophoneDevicesConfig::SteamStreamingMicrophone,
                 MicrophoneDevicesConfig::VAC,
                 MicrophoneDevicesConfig::VBCable,
                 MicrophoneDevicesConfig::VoiceMeeter,
@@ -103,6 +106,10 @@ pub fn new_virtual_microphone_pair(config: MicrophoneDevicesConfig) -> Result<(D
             .context("No microphones found");
         }
 
+        MicrophoneDevicesConfig::SteamStreamingMicrophone => (
+            "Speakers (Steam Streaming Microphone)",
+            "Microphone (Steam Streaming Microphone)",
+        ),
         MicrophoneDevicesConfig::VAC => ("Line 1", "Line 1"),
         MicrophoneDevicesConfig::VBCable => ("CABLE Input", "CABLE Output"),
         MicrophoneDevicesConfig::VoiceMeeter => ("VoiceMeeter Input", "VoiceMeeter Output"),

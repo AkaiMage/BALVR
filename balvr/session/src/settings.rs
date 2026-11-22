@@ -1664,6 +1664,8 @@ pub struct GameAudioConfig {
 #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
 pub enum MicrophoneDevicesConfig {
     Automatic,
+    #[schema(strings(display_name = "Steam Streaming Microphone"))]
+    SteamStreamingMicrophone,
     #[schema(strings(display_name = "Virtual Audio Cable"))]
     VAC,
     #[schema(strings(display_name = "VB Cable"))]
@@ -1702,7 +1704,7 @@ pub struct AudioConfig {
         windows,
         schema(strings(
             display_name = "Headset microphone",
-            notice = r"To be able to use the microphone on Windows, you need to install Virtual Audio Cable"
+            notice = r"Uses BALVR's built-in virtual USB headset automatically when usbip-win2 is installed, or falls back to Steam Streaming Microphone / VB-CABLE / Virtual Audio Cable"
         ))
     )]
     #[cfg_attr(not(windows), schema(strings(display_name = "Headset microphone")))]

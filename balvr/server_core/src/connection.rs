@@ -1736,6 +1736,57 @@ fn connection_pipeline(
         StreamerKind::SteamVr => session_manager_lock.settings().audio.clone(),
         StreamerKind::Desktop => session_manager_lock.desktop_settings().audio.clone(),
     };
+
+    // On Windows, automatically attach BALVR's built-in virtual USB headset (`BALVR Headset`)
+    // via `usbip-win2` when either Headset speaker (default device) or Headset microphone
+    // (Automatic) is enabled. Falls back cleanly to WASAPI loopback / virtual cables otherwise.
+    #[cfg(windows)]
+    let want_usb_speaker = matches!(
+        &audio.game_audio,
+        Switch::Enabled(cfg) if cfg.device.is_none()
+    );
+    #[cfg(windows)]
+    let want_usb_mic = matches!(
+        &audio.microphone,
+        Switch::Enabled(cfg)
+            if matches!(cfg.devices, balvr_session::MicrophoneDevicesConfig::Automatic)
+    );
+    #[cfg(windows)]
+    let usb_headset = if (want_usb_speaker || want_usb_mic)
+        && balvr_audio::usb_headset::is_usbip_available()
+    {
+        match balvr_audio::usb_headset::UsbHeadsetServer::start_and_attach() {
+            Ok(server) => Some(server),
+            Err(e) => {
+                warn!(
+                    "BALVR Virtual USB Headset attach failed ({e:#}); falling back to standard Windows audio"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(windows)]
+    let use_usb_speaker = want_usb_speaker
+        && usb_headset
+            .as_ref()
+            .and_then(|s| s.speaker_device_id())
+            .is_some();
+    #[cfg(windows)]
+    let use_usb_mic = want_usb_mic
+        && usb_headset
+            .as_ref()
+            .and_then(|s| s.mic_device_id())
+            .is_some();
+
+    #[cfg(windows)]
+    let game_audio_sample_rate = if use_usb_speaker {
+        balvr_audio::usb_headset::SAMPLE_RATE
+    } else {
+        game_audio_sample_rate(&audio)?
+    };
+    #[cfg(not(windows))]
     let game_audio_sample_rate = game_audio_sample_rate(&audio)?;
 
     dbg_connection!("connection_pipeline: send streaming config");
@@ -1963,16 +2014,58 @@ fn connection_pipeline(
     #[cfg(windows)]
     let set_openvr_audio_devices = !desktop_session;
 
+    // Declared AFTER `usb_headset` so Rust drops these guards FIRST on disconnect/return,
+    // restoring the user's exact Windows default playback/recording devices before detaching.
+    #[cfg(windows)]
+    let _default_speaker_guard = if use_usb_speaker {
+        usb_headset
+            .as_ref()
+            .and_then(|s| s.speaker_device_id())
+            .map(|id| balvr_audio::DefaultAudioDeviceGuard::switch_to(id, true))
+    } else {
+        None
+    };
+    #[cfg(windows)]
+    let _default_mic_guard = if use_usb_mic {
+        usb_headset
+            .as_ref()
+            .and_then(|s| s.mic_device_id())
+            .map(|id| balvr_audio::DefaultAudioDeviceGuard::switch_to(id, false))
+    } else {
+        None
+    };
+
     #[cfg_attr(target_os = "linux", expect(unused_variables))]
     let game_audio_thread = if let Switch::Enabled(config) = audio.game_audio.clone() {
         #[cfg(windows)]
-        let ctx = Arc::clone(&ctx);
-
-        let streaming = Arc::clone(&streaming);
-        thread::spawn(move || {
-            #[cfg(not(target_os = "linux"))]
-            while is_streaming_flag(&streaming) {
-                {
+        if use_usb_speaker && let Some(server) = usb_headset.as_ref() {
+            if set_openvr_audio_devices && let Some(id) = server.speaker_device_id() {
+                ctx.events_sender
+                    .send(ServerCoreEvent::SetOpenvrProperty {
+                        device_id: *balvr_common::HEAD_ID,
+                        prop: balvr_session::OpenvrProperty {
+                            key: balvr_session::OpenvrPropKey::AudioDefaultPlaybackDeviceIdString,
+                            value: id.to_string(),
+                        },
+                    })
+                    .ok();
+            }
+            let usb_audio = server.audio();
+            let streaming = Arc::clone(&streaming);
+            thread::spawn(move || {
+                if let Err(e) = balvr_audio::usb_headset::stream_usb_speaker_audio(
+                    Arc::new(move || is_streaming_flag(&streaming)),
+                    game_audio_sender,
+                    usb_audio,
+                ) {
+                    error!("USB headset speaker stream error: {e:?}");
+                }
+            })
+        } else {
+            let ctx = Arc::clone(&ctx);
+            let streaming = Arc::clone(&streaming);
+            thread::spawn(move || {
+                while is_streaming_flag(&streaming) {
                     let device = match balvr_audio::new_output(config.device.as_ref()) {
                         Ok(data) => data,
                         Err(e) => {
@@ -1982,7 +2075,6 @@ fn connection_pipeline(
                         }
                     };
 
-                    #[cfg(windows)]
                     if set_openvr_audio_devices {
                         if let Ok(id) = balvr_audio::get_windows_device_id(&device) {
                             let prop = balvr_session::OpenvrProperty {
@@ -2014,7 +2106,6 @@ fn connection_pipeline(
                         error!("Audio record error: {e:?}");
                     }
 
-                    #[cfg(windows)]
                     if set_openvr_audio_devices
                         && let Ok(id) = balvr_audio::new_output(None)
                             .and_then(|d| balvr_audio::get_windows_device_id(&d))
@@ -2031,41 +2122,108 @@ fn connection_pipeline(
                             .ok();
                     }
                 }
-            }
-        })
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let streaming = Arc::clone(&streaming);
+            thread::spawn(move || {
+                #[cfg(not(target_os = "linux"))]
+                while is_streaming_flag(&streaming) {
+                    let device = match balvr_audio::new_output(config.device.as_ref()) {
+                        Ok(data) => data,
+                        Err(e) => {
+                            warn!("New audio device failed: {e:?}");
+                            thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
+                            continue;
+                        }
+                    };
+
+                    if let Err(e) = balvr_audio::record_audio_blocking(
+                        Arc::new({
+                            let streaming = Arc::clone(&streaming);
+                            move || is_streaming_flag(&streaming)
+                        }),
+                        game_audio_sender.clone(),
+                        &device,
+                        2,
+                        config.mute_when_streaming,
+                    ) {
+                        error!("Audio record error: {e:?}");
+                    }
+                }
+            })
+        }
     } else {
         thread::spawn(|| ())
     };
 
     #[cfg(not(target_os = "linux"))]
     let microphone_thread = if let Switch::Enabled(config) = audio.microphone.clone() {
-        #[allow(unused_variables)]
-        let (sink, source) = balvr_audio::new_virtual_microphone_pair(config.devices).to_con()?;
-
         #[cfg(windows)]
-        if set_openvr_audio_devices && let Ok(id) = balvr_audio::get_windows_device_id(&source) {
-            ctx.events_sender
-                .send(ServerCoreEvent::SetOpenvrProperty {
-                    device_id: *balvr_common::HEAD_ID,
-                    prop: balvr_session::OpenvrProperty {
-                        key: balvr_session::OpenvrPropKey::AudioDefaultRecordingDeviceIdString,
-                        value: id,
-                    },
-                })
-                .ok();
-        }
+        let usb_mic_setup = if use_usb_mic {
+            usb_headset.as_ref().map(|server| {
+                if set_openvr_audio_devices && let Some(id) = server.mic_device_id() {
+                    ctx.events_sender
+                        .send(ServerCoreEvent::SetOpenvrProperty {
+                            device_id: *balvr_common::HEAD_ID,
+                            prop: balvr_session::OpenvrProperty {
+                                key: balvr_session::OpenvrPropKey::AudioDefaultRecordingDeviceIdString,
+                                value: id.to_string(),
+                            },
+                        })
+                        .ok();
+                }
+                server.audio()
+            })
+        } else {
+            None
+        };
+        #[cfg(not(windows))]
+        let usb_mic_setup: Option<Arc<balvr_audio::usb_headset::UsbHeadsetAudio>> = None;
 
-        let streaming = Arc::clone(&streaming);
-        thread::spawn(move || {
-            balvr_common::show_err(balvr_audio::play_audio_loop(
-                move || is_streaming_flag(&streaming),
-                &sink,
-                1,
-                streaming_caps.microphone_sample_rate,
-                config.buffering,
-                &mut microphone_receiver,
-            ));
-        })
+        if let Some(usb_audio) = usb_mic_setup {
+            let streaming = Arc::clone(&streaming);
+            thread::spawn(move || {
+                balvr_common::show_err(balvr_audio::usb_headset::receive_usb_mic_loop(
+                    move || is_streaming_flag(&streaming),
+                    &mut microphone_receiver,
+                    usb_audio,
+                    streaming_caps.microphone_sample_rate,
+                    config.buffering,
+                ));
+            })
+        } else {
+            #[allow(unused_variables)]
+            let (sink, source) =
+                balvr_audio::new_virtual_microphone_pair(config.devices).to_con()?;
+
+            #[cfg(windows)]
+            if set_openvr_audio_devices && let Ok(id) = balvr_audio::get_windows_device_id(&source)
+            {
+                ctx.events_sender
+                    .send(ServerCoreEvent::SetOpenvrProperty {
+                        device_id: *balvr_common::HEAD_ID,
+                        prop: balvr_session::OpenvrProperty {
+                            key: balvr_session::OpenvrPropKey::AudioDefaultRecordingDeviceIdString,
+                            value: id,
+                        },
+                    })
+                    .ok();
+            }
+
+            let streaming = Arc::clone(&streaming);
+            thread::spawn(move || {
+                balvr_common::show_err(balvr_audio::play_audio_loop(
+                    move || is_streaming_flag(&streaming),
+                    &sink,
+                    1,
+                    streaming_caps.microphone_sample_rate,
+                    config.buffering,
+                    &mut microphone_receiver,
+                ));
+            })
+        }
     } else {
         thread::spawn(|| ())
     };
