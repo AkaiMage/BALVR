@@ -11,7 +11,7 @@ pub use staging::FovealInset;
 pub use stream::*;
 
 use ahb::AhbImportCache;
-use ash::vk;
+use ash::vk::{self, Handle as _};
 use balvr_common::parking_lot::Mutex;
 use balvr_common::{
     DeviceMotion, Fov, Pose,
@@ -22,10 +22,13 @@ use std::{
     cell::RefCell,
     collections::HashSet,
     ffi::{CStr, CString, c_char, c_void},
-    fmt,
-    sync::Arc,
+    fmt, ptr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU8, Ordering},
+    },
 };
-use vk_util::{CmdRing, VulkanCore};
+use vk_util::{CmdRing, PyroCreateInfoBacking, VulkanCore};
 
 pub const SDR_FORMAT_VK: vk::Format = vk::Format::R8G8B8A8_UNORM;
 pub const MAX_PUSH_CONSTANTS_SIZE: u32 = 128;
@@ -50,14 +53,31 @@ impl Drop for SyncFdGuard {
     }
 }
 
-/// A decoded video frame (`AHardwareBuffer*`) together with an optional RAII lease that keeps the
-/// backing `AImage` / PyroWave pool buffer pinned against decoder reuse, plus an optional Android
-/// `SYNC_FD` acquire fence from `AImageReader_acquireNextImageAsync`.
+/// Same-device native Vulkan image (`VkImage` + `VkImageView` in `SHADER_READ_ONLY_OPTIMAL`)
+/// produced by an intra-device decoder (e.g. PyroWave on a dedicated queue of the shared
+/// `VkDevice`), avoiding `AHardwareBuffer` allocation/import and `SYNC_FD` kernel syscalls.
+#[derive(Clone, Copy, Debug)]
+pub struct NativeVulkanImage {
+    pub image: vk::Image,
+    pub view: vk::ImageView,
+    pub size: UVec2,
+}
+
+struct AcquireSemaphoreGuard {
+    semaphore: Mutex<Option<vk::Semaphore>>,
+    consumed: Arc<AtomicBool>,
+}
+
+/// A decoded video frame (`AHardwareBuffer*` or same-device `NativeVulkanImage`) together with an
+/// optional RAII lease that keeps the backing `AImage` / PyroWave pool buffer pinned against
+/// decoder reuse, plus an optional acquire sync primitive (`SYNC_FD` or intra-device `VkSemaphore`).
 #[derive(Clone)]
 pub struct DecodedFrame {
     buffer: *mut c_void,
+    native_vk: Option<NativeVulkanImage>,
     lease: Option<Arc<dyn Any + Send + Sync>>,
     acquire_fence: Option<Arc<SyncFdGuard>>,
+    acquire_semaphore: Option<Arc<AcquireSemaphoreGuard>>,
 }
 
 unsafe impl Send for DecodedFrame {}
@@ -67,8 +87,10 @@ impl fmt::Debug for DecodedFrame {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DecodedFrame")
             .field("buffer", &self.buffer)
+            .field("has_native_vk", &self.native_vk.is_some())
             .field("has_lease", &self.lease.is_some())
             .field("has_fence", &self.acquire_fence.is_some())
+            .field("has_semaphore", &self.acquire_semaphore.is_some())
             .finish()
     }
 }
@@ -78,8 +100,10 @@ impl DecodedFrame {
     pub fn from_raw(buffer: *mut c_void) -> Self {
         Self {
             buffer,
+            native_vk: None,
             lease: None,
             acquire_fence: None,
+            acquire_semaphore: None,
         }
     }
 
@@ -93,10 +117,43 @@ impl DecodedFrame {
     ) -> Self {
         Self {
             buffer,
+            native_vk: None,
             lease: Some(lease),
             acquire_fence: acquire_fence_fd
                 .filter(|&fd| fd >= 0)
                 .map(|fd| Arc::new(SyncFdGuard(Mutex::new(Some(fd))))),
+            acquire_semaphore: None,
+        }
+    }
+
+    /// Wraps a decoded same-device Vulkan image (`VkImage`/`VkImageView` in
+    /// `SHADER_READ_ONLY_OPTIMAL`) and binary `VkSemaphore` signaled on the producer queue.
+    /// `sem_consumed` is set to `true` when a consumer waits on `ready_semaphore` so the producer
+    /// knows whether an unconsumed slot's binary semaphore must be recreated before reuse.
+    pub fn with_native_vulkan(
+        image_raw: u64,
+        view_raw: u64,
+        size: UVec2,
+        ready_semaphore_raw: u64,
+        sem_consumed: Arc<AtomicBool>,
+        lease: Arc<dyn Any + Send + Sync>,
+    ) -> Self {
+        let ready_sem = vk::Semaphore::from_raw(ready_semaphore_raw);
+        Self {
+            buffer: ptr::null_mut(),
+            native_vk: Some(NativeVulkanImage {
+                image: vk::Image::from_raw(image_raw),
+                view: vk::ImageView::from_raw(view_raw),
+                size,
+            }),
+            lease: Some(lease),
+            acquire_fence: None,
+            acquire_semaphore: (ready_sem != vk::Semaphore::null()).then(|| {
+                Arc::new(AcquireSemaphoreGuard {
+                    semaphore: Mutex::new(Some(ready_sem)),
+                    consumed: sem_consumed,
+                })
+            }),
         }
     }
 
@@ -104,13 +161,26 @@ impl DecodedFrame {
         self.buffer
     }
 
+    pub fn native_vk(&self) -> Option<NativeVulkanImage> {
+        self.native_vk
+    }
+
     pub fn is_null(&self) -> bool {
-        self.buffer.is_null()
+        self.buffer.is_null() && self.native_vk.is_none()
     }
 
     /// Atomically takes ownership of the acquire `SYNC_FD` (at most once across clones).
     pub fn take_acquire_fence_fd(&self) -> Option<i32> {
         self.acquire_fence.as_ref()?.0.lock().take()
+    }
+
+    /// Atomically claims the intra-device binary `VkSemaphore` (at most once across clones) and
+    /// marks it consumed so the producer knows it will be unsignaled by a queue wait.
+    pub fn take_acquire_semaphore(&self) -> Option<vk::Semaphore> {
+        let guard = self.acquire_semaphore.as_ref()?;
+        let sem = guard.semaphore.lock().take()?;
+        guard.consumed.store(true, Ordering::Release);
+        Some(sem)
     }
 
     /// Waits on and closes the acquire fence on the CPU (fallback for callers that don't import
@@ -122,6 +192,57 @@ impl DecodedFrame {
             #[cfg(not(unix))]
             let _ = fd;
         }
+    }
+}
+
+/// Shared Vulkan handles passed from `GraphicsContext` to `balvr_client_core`'s PyroWave decoder
+/// so PyroWave shares the OpenXR `VkDevice` on a dedicated `VkQueue` (`queue 1`).
+/// Holding this struct keeps `VulkanCore` and its `VkInstanceCreateInfo`/`VkDeviceCreateInfo`
+/// backing storage alive for the lifetime of the PyroWave decoder.
+#[derive(Clone)]
+pub struct SharedVulkanForPyro {
+    core: Arc<VulkanCore>,
+}
+
+impl SharedVulkanForPyro {
+    pub fn get_instance_proc_addr(&self) -> *const c_void {
+        self.core.get_instance_proc_addr_ptr()
+    }
+
+    pub fn instance_raw(&self) -> u64 {
+        self.core.instance.handle().as_raw()
+    }
+
+    pub fn physical_device_raw(&self) -> u64 {
+        self.core.physical_device.as_raw()
+    }
+
+    pub fn device_raw(&self) -> u64 {
+        self.core.device.handle().as_raw()
+    }
+
+    pub fn pyro_queue_raw(&self) -> u64 {
+        self.core.pyro_queue.map_or(0, |q| q.as_raw())
+    }
+
+    pub fn queue_family_index(&self) -> u32 {
+        self.core.queue_family_index
+    }
+
+    pub fn instance_create_info_ptr(&self) -> *const c_void {
+        (&self.core.pyro_backing.instance_create_info as *const vk::InstanceCreateInfo<'_>).cast()
+    }
+
+    pub fn device_create_info_ptr(&self) -> *const c_void {
+        (&self.core.pyro_backing.pyro_device_create_info as *const vk::DeviceCreateInfo<'_>).cast()
+    }
+
+    pub fn leaked_flag_ptr(&self) -> *mut u8 {
+        self.core.pyro_queue_leaked.as_ptr()
+    }
+
+    pub fn is_leaked(&self) -> bool {
+        self.core.pyro_queue_leaked.load(Ordering::Acquire) != 0
     }
 }
 
@@ -324,7 +445,7 @@ impl GraphicsContext {
             push_dev_ext(ext.as_c_str());
         }
 
-        // Android AHardwareBuffer + YCbCr + Fragment Density Map + SyncFD semaphore exts.
+        // Android AHardwareBuffer + YCbCr + Fragment Density Map + SyncFD semaphore + PyroWave exts.
         #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
         let mut supports_ahb = false;
         let mut supports_fdm = false;
@@ -345,6 +466,10 @@ impl GraphicsContext {
             ash::khr::bind_memory2::NAME,
             ash::khr::maintenance1::NAME,
             ash::ext::queue_family_foreign::NAME,
+            ash::khr::driver_properties::NAME,
+            ash::khr::shader_subgroup_extended_types::NAME,
+            ash::khr::create_renderpass2::NAME,
+            ash::khr::image_format_list::NAME,
         ] {
             if has_dev_ext(opt_ext) {
                 push_dev_ext(opt_ext);
@@ -363,6 +488,40 @@ impl GraphicsContext {
         let phys_props = unsafe { vk_instance.get_physical_device_properties(physical_device) };
         let memory_properties =
             unsafe { vk_instance.get_physical_device_memory_properties(physical_device) };
+        let device_api_version = api_version.min(phys_props.api_version);
+
+        // Optional PyroWave extensions for Vulkan 1.1 / 1.2 devices (promoted to core in 1.2/1.3).
+        let has_float16_int8_ext = device_api_version < vk::API_VERSION_1_2
+            && has_dev_ext(ash::khr::shader_float16_int8::NAME);
+        let has_16bit_storage_ext =
+            device_api_version < vk::API_VERSION_1_2 && has_dev_ext(ash::khr::_16bit_storage::NAME);
+        let has_8bit_storage_ext =
+            device_api_version < vk::API_VERSION_1_2 && has_dev_ext(ash::khr::_8bit_storage::NAME);
+        let has_host_query_reset_ext = device_api_version < vk::API_VERSION_1_2
+            && has_dev_ext(ash::ext::host_query_reset::NAME);
+        let has_subgroup_size_control_ext = device_api_version < vk::API_VERSION_1_3
+            && has_dev_ext(ash::ext::subgroup_size_control::NAME);
+        let has_sync2_ext = device_api_version < vk::API_VERSION_1_3
+            && has_dev_ext(ash::khr::synchronization2::NAME);
+        if has_float16_int8_ext {
+            push_dev_ext(ash::khr::shader_float16_int8::NAME);
+        }
+        if has_16bit_storage_ext {
+            push_dev_ext(ash::khr::_16bit_storage::NAME);
+        }
+        if has_8bit_storage_ext {
+            push_dev_ext(ash::khr::_8bit_storage::NAME);
+        }
+        if has_host_query_reset_ext {
+            push_dev_ext(ash::ext::host_query_reset::NAME);
+        }
+        if has_subgroup_size_control_ext {
+            push_dev_ext(ash::ext::subgroup_size_control::NAME);
+        }
+        if has_sync2_ext {
+            push_dev_ext(ash::khr::synchronization2::NAME);
+        }
+
         let supports_sync_fd_semaphore = if has_ext_sem_fd {
             let ext_sem_info = vk::PhysicalDeviceExternalSemaphoreInfo::default()
                 .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
@@ -380,18 +539,64 @@ impl GraphicsContext {
         } else {
             false
         };
+
         let mut avail_ycbcr_feat = vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default();
         let mut avail_fdm_feat = vk::PhysicalDeviceFragmentDensityMapFeaturesEXT::default();
-        let supports_anisotropy = {
-            let mut avail_feats2 = vk::PhysicalDeviceFeatures2::default()
-                .push_next(&mut avail_ycbcr_feat)
-                .push_next(&mut avail_fdm_feat);
+        let mut avail_vk11_feat = vk::PhysicalDeviceVulkan11Features::default();
+        let mut avail_vk12_feat = vk::PhysicalDeviceVulkan12Features::default();
+        let mut avail_vk13_feat = vk::PhysicalDeviceVulkan13Features::default();
+        let mut avail_f16i8_feat = vk::PhysicalDeviceShaderFloat16Int8Features::default();
+        let mut avail_s16_feat = vk::PhysicalDevice16BitStorageFeatures::default();
+        let mut avail_s8_feat = vk::PhysicalDevice8BitStorageFeatures::default();
+        let mut avail_sgsc_feat = vk::PhysicalDeviceSubgroupSizeControlFeatures::default();
+        let mut avail_sync2_feat = vk::PhysicalDeviceSynchronization2Features::default();
+        let mut avail_hqr_feat = vk::PhysicalDeviceHostQueryResetFeatures::default();
+
+        let avail_core_features = {
+            let mut avail_feats2 = vk::PhysicalDeviceFeatures2::default();
+            if device_api_version >= vk::API_VERSION_1_2 {
+                avail_feats2 = avail_feats2
+                    .push_next(&mut avail_vk11_feat)
+                    .push_next(&mut avail_vk12_feat);
+                if device_api_version >= vk::API_VERSION_1_3 {
+                    avail_feats2 = avail_feats2.push_next(&mut avail_vk13_feat);
+                }
+            } else {
+                avail_feats2 = avail_feats2.push_next(&mut avail_ycbcr_feat);
+                if has_float16_int8_ext {
+                    avail_feats2 = avail_feats2.push_next(&mut avail_f16i8_feat);
+                }
+                if has_16bit_storage_ext {
+                    avail_feats2 = avail_feats2.push_next(&mut avail_s16_feat);
+                }
+                if has_8bit_storage_ext {
+                    avail_feats2 = avail_feats2.push_next(&mut avail_s8_feat);
+                }
+                if has_host_query_reset_ext {
+                    avail_feats2 = avail_feats2.push_next(&mut avail_hqr_feat);
+                }
+            }
+            if has_subgroup_size_control_ext {
+                avail_feats2 = avail_feats2.push_next(&mut avail_sgsc_feat);
+            }
+            if has_sync2_ext {
+                avail_feats2 = avail_feats2.push_next(&mut avail_sync2_feat);
+            }
+            if supports_fdm {
+                avail_feats2 = avail_feats2.push_next(&mut avail_fdm_feat);
+            }
             unsafe {
                 vk_instance.get_physical_device_features2(physical_device, &mut avail_feats2);
             }
-            avail_feats2.features.sampler_anisotropy == vk::TRUE
+            avail_feats2.features
         };
-        let supports_ycbcr_conversion = avail_ycbcr_feat.sampler_ycbcr_conversion == vk::TRUE;
+
+        let supports_anisotropy = avail_core_features.sampler_anisotropy == vk::TRUE;
+        let supports_ycbcr_conversion = if device_api_version >= vk::API_VERSION_1_2 {
+            avail_vk11_feat.sampler_ycbcr_conversion == vk::TRUE
+        } else {
+            avail_ycbcr_feat.sampler_ycbcr_conversion == vk::TRUE
+        };
         let supports_fragment_density_map =
             supports_fdm && avail_fdm_feat.fragment_density_map == vk::TRUE;
         let supports_fdm_non_subsampled = supports_fragment_density_map
@@ -445,7 +650,8 @@ impl GraphicsContext {
             1.0
         };
 
-        // Select a graphics queue family.
+        // Select a graphics queue family; request a 2nd queue for dedicated PyroWave decode when
+        // available (e.g. Adreno 650 exposes 3 queues in family 0).
         let queue_families =
             unsafe { vk_instance.get_physical_device_queue_family_properties(physical_device) };
         let (queue_family_index, queue_family_props) = queue_families
@@ -455,36 +661,244 @@ impl GraphicsContext {
             .ok_or_else(|| "No Vulkan graphics queue family found".to_owned())?;
         let queue_family_index = queue_family_index as u32;
         let queue_index = 0u32;
+        let has_pyro_queue = queue_family_props.queue_count >= 2;
+        let requested_queue_count: u32 = if has_pyro_queue { 2 } else { 1 };
 
-        let queue_priorities = [1.0f32];
-        let queue_create_infos = [vk::DeviceQueueCreateInfo::default()
-            .queue_family_index(queue_family_index)
-            .queue_priorities(&queue_priorities)];
+        // Core features enabled for BALVR renderers + PyroWave decoder.
+        let enabled_core_features = vk::PhysicalDeviceFeatures::default()
+            .sampler_anisotropy(supports_anisotropy)
+            .shader_int16(avail_core_features.shader_int16 == vk::TRUE)
+            .shader_storage_image_extended_formats(
+                avail_core_features.shader_storage_image_extended_formats == vk::TRUE,
+            )
+            .shader_storage_image_write_without_format(
+                avail_core_features.shader_storage_image_write_without_format == vk::TRUE,
+            )
+            .shader_storage_image_read_without_format(
+                avail_core_features.shader_storage_image_read_without_format == vk::TRUE,
+            )
+            .independent_blend(avail_core_features.independent_blend == vk::TRUE)
+            .image_cube_array(avail_core_features.image_cube_array == vk::TRUE)
+            .fragment_stores_and_atomics(
+                avail_core_features.fragment_stores_and_atomics == vk::TRUE,
+            );
+
+        // Allocate create-info backing on the heap FIRST so all internal pointers remain stable
+        // for the entire lifetime of `VulkanCore` (required by Granite's external-device init).
         let dev_ext_ptrs: Vec<*const c_char> = all_dev_exts.iter().map(|s| s.as_ptr()).collect();
+        let mut backing = Box::new(PyroCreateInfoBacking {
+            _inst_exts: all_inst_exts,
+            _inst_ext_ptrs: inst_ext_ptrs,
+            _dev_exts: all_dev_exts,
+            _dev_ext_ptrs: dev_ext_ptrs,
+            app_info: vk::ApplicationInfo::default()
+                .application_name(c"BALVR Client")
+                .application_version(0)
+                .engine_name(c"BALVR")
+                .engine_version(0)
+                .api_version(api_version),
+            queue_priorities: [1.0, 1.0],
+            actual_queue_info: vk::DeviceQueueCreateInfo::default(),
+            pyro_queue_info: vk::DeviceQueueCreateInfo::default(),
+            features2: vk::PhysicalDeviceFeatures2::default().features(enabled_core_features),
+            ycbcr_features: vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default()
+                .sampler_ycbcr_conversion(supports_ycbcr_conversion),
+            fdm_features: vk::PhysicalDeviceFragmentDensityMapFeaturesEXT::default()
+                .fragment_density_map(supports_fragment_density_map)
+                .fragment_density_map_non_subsampled_images(supports_fdm_non_subsampled),
+            vk11_features: vk::PhysicalDeviceVulkan11Features::default()
+                .sampler_ycbcr_conversion(supports_ycbcr_conversion)
+                .storage_buffer16_bit_access(
+                    avail_vk11_feat.storage_buffer16_bit_access == vk::TRUE,
+                )
+                .uniform_and_storage_buffer16_bit_access(
+                    avail_vk11_feat.uniform_and_storage_buffer16_bit_access == vk::TRUE,
+                )
+                .storage_push_constant16(avail_vk11_feat.storage_push_constant16 == vk::TRUE),
+            vk12_features: vk::PhysicalDeviceVulkan12Features::default()
+                .storage_buffer8_bit_access(avail_vk12_feat.storage_buffer8_bit_access == vk::TRUE)
+                .uniform_and_storage_buffer8_bit_access(
+                    avail_vk12_feat.uniform_and_storage_buffer8_bit_access == vk::TRUE,
+                )
+                .storage_push_constant8(avail_vk12_feat.storage_push_constant8 == vk::TRUE)
+                .shader_float16(avail_vk12_feat.shader_float16 == vk::TRUE)
+                .shader_int8(avail_vk12_feat.shader_int8 == vk::TRUE)
+                .host_query_reset(avail_vk12_feat.host_query_reset == vk::TRUE),
+            vk13_features: vk::PhysicalDeviceVulkan13Features::default()
+                .synchronization2(avail_vk13_feat.synchronization2 == vk::TRUE)
+                .subgroup_size_control(avail_vk13_feat.subgroup_size_control == vk::TRUE)
+                .compute_full_subgroups(avail_vk13_feat.compute_full_subgroups == vk::TRUE),
+            float16_int8_features: vk::PhysicalDeviceShaderFloat16Int8Features::default()
+                .shader_float16(avail_f16i8_feat.shader_float16 == vk::TRUE)
+                .shader_int8(avail_f16i8_feat.shader_int8 == vk::TRUE),
+            storage_16bit_features: vk::PhysicalDevice16BitStorageFeatures::default()
+                .storage_buffer16_bit_access(avail_s16_feat.storage_buffer16_bit_access == vk::TRUE)
+                .uniform_and_storage_buffer16_bit_access(
+                    avail_s16_feat.uniform_and_storage_buffer16_bit_access == vk::TRUE,
+                )
+                .storage_push_constant16(avail_s16_feat.storage_push_constant16 == vk::TRUE),
+            storage_8bit_features: vk::PhysicalDevice8BitStorageFeatures::default()
+                .storage_buffer8_bit_access(avail_s8_feat.storage_buffer8_bit_access == vk::TRUE)
+                .uniform_and_storage_buffer8_bit_access(
+                    avail_s8_feat.uniform_and_storage_buffer8_bit_access == vk::TRUE,
+                )
+                .storage_push_constant8(avail_s8_feat.storage_push_constant8 == vk::TRUE),
+            subgroup_size_control_features: vk::PhysicalDeviceSubgroupSizeControlFeatures::default(
+            )
+            .subgroup_size_control(avail_sgsc_feat.subgroup_size_control == vk::TRUE)
+            .compute_full_subgroups(avail_sgsc_feat.compute_full_subgroups == vk::TRUE),
+            sync2_features: vk::PhysicalDeviceSynchronization2Features::default()
+                .synchronization2(avail_sync2_feat.synchronization2 == vk::TRUE),
+            host_query_reset_features: vk::PhysicalDeviceHostQueryResetFeatures::default()
+                .host_query_reset(avail_hqr_feat.host_query_reset == vk::TRUE),
+            instance_create_info: vk::InstanceCreateInfo::default(),
+            actual_device_create_info: vk::DeviceCreateInfo::default(),
+            pyro_device_create_info: vk::DeviceCreateInfo::default(),
+        });
 
-        let enabled_features =
-            vk::PhysicalDeviceFeatures::default().sampler_anisotropy(supports_anisotropy);
-        let mut enable_ycbcr = vk::PhysicalDeviceSamplerYcbcrConversionFeatures::default()
-            .sampler_ycbcr_conversion(supports_ycbcr_conversion);
-        let mut enable_fdm = vk::PhysicalDeviceFragmentDensityMapFeaturesEXT::default()
-            .fragment_density_map(supports_fragment_density_map)
-            .fragment_density_map_non_subsampled_images(supports_fdm_non_subsampled);
+        // Wire stable heap pointers inside `backing`.
+        {
+            let b = &mut *backing;
+            b.instance_create_info.p_application_info = &b.app_info;
+            b.instance_create_info.enabled_extension_count = b._inst_ext_ptrs.len() as u32;
+            b.instance_create_info.pp_enabled_extension_names = if b._inst_ext_ptrs.is_empty() {
+                ptr::null()
+            } else {
+                b._inst_ext_ptrs.as_ptr()
+            };
 
-        let mut device_create_info = vk::DeviceCreateInfo::default()
-            .queue_create_infos(&queue_create_infos)
-            .enabled_extension_names(&dev_ext_ptrs)
-            .enabled_features(&enabled_features);
-        if supports_ycbcr_conversion {
-            device_create_info = device_create_info.push_next(&mut enable_ycbcr);
+            b.actual_queue_info.queue_family_index = queue_family_index;
+            b.actual_queue_info.queue_count = requested_queue_count;
+            b.actual_queue_info.p_queue_priorities = b.queue_priorities.as_ptr();
+
+            // Expose ONLY 1 queue to Granite so Granite maps queue index 0 -> our dedicated
+            // `pyro_queue` (`queue 1`) via `pyrowave_device_create_queue_info`.
+            b.pyro_queue_info.queue_family_index = queue_family_index;
+            b.pyro_queue_info.queue_count = 1;
+            b.pyro_queue_info.p_queue_priorities = b.queue_priorities.as_ptr();
+
+            // Build `pNext` chain starting at `b.features2` (Granite requires `features2` first).
+            let mut tail: *mut *mut c_void = &mut b.features2.p_next;
+            let mut append_next = |node: *mut c_void, node_pnext: *mut *mut c_void| unsafe {
+                *node_pnext = ptr::null_mut();
+                *tail = node;
+                tail = node_pnext;
+            };
+            if device_api_version >= vk::API_VERSION_1_2 {
+                append_next(
+                    (&mut b.vk11_features as *mut vk::PhysicalDeviceVulkan11Features<'_>).cast(),
+                    &mut b.vk11_features.p_next,
+                );
+                append_next(
+                    (&mut b.vk12_features as *mut vk::PhysicalDeviceVulkan12Features<'_>).cast(),
+                    &mut b.vk12_features.p_next,
+                );
+                if device_api_version >= vk::API_VERSION_1_3 {
+                    append_next(
+                        (&mut b.vk13_features as *mut vk::PhysicalDeviceVulkan13Features<'_>)
+                            .cast(),
+                        &mut b.vk13_features.p_next,
+                    );
+                }
+            } else {
+                if supports_ycbcr_conversion {
+                    append_next(
+                        (&mut b.ycbcr_features
+                            as *mut vk::PhysicalDeviceSamplerYcbcrConversionFeatures<'_>)
+                            .cast(),
+                        &mut b.ycbcr_features.p_next,
+                    );
+                }
+                if has_float16_int8_ext {
+                    append_next(
+                        (&mut b.float16_int8_features
+                            as *mut vk::PhysicalDeviceShaderFloat16Int8Features<'_>)
+                            .cast(),
+                        &mut b.float16_int8_features.p_next,
+                    );
+                }
+                if has_16bit_storage_ext {
+                    append_next(
+                        (&mut b.storage_16bit_features
+                            as *mut vk::PhysicalDevice16BitStorageFeatures<'_>)
+                            .cast(),
+                        &mut b.storage_16bit_features.p_next,
+                    );
+                }
+                if has_8bit_storage_ext {
+                    append_next(
+                        (&mut b.storage_8bit_features
+                            as *mut vk::PhysicalDevice8BitStorageFeatures<'_>)
+                            .cast(),
+                        &mut b.storage_8bit_features.p_next,
+                    );
+                }
+                if has_host_query_reset_ext {
+                    append_next(
+                        (&mut b.host_query_reset_features
+                            as *mut vk::PhysicalDeviceHostQueryResetFeatures<'_>)
+                            .cast(),
+                        &mut b.host_query_reset_features.p_next,
+                    );
+                }
+            }
+            if has_subgroup_size_control_ext {
+                append_next(
+                    (&mut b.subgroup_size_control_features
+                        as *mut vk::PhysicalDeviceSubgroupSizeControlFeatures<'_>)
+                        .cast(),
+                    &mut b.subgroup_size_control_features.p_next,
+                );
+            }
+            if has_sync2_ext {
+                append_next(
+                    (&mut b.sync2_features as *mut vk::PhysicalDeviceSynchronization2Features<'_>)
+                        .cast(),
+                    &mut b.sync2_features.p_next,
+                );
+            }
+            if supports_fragment_density_map {
+                append_next(
+                    (&mut b.fdm_features
+                        as *mut vk::PhysicalDeviceFragmentDensityMapFeaturesEXT<'_>)
+                        .cast(),
+                    &mut b.fdm_features.p_next,
+                );
+            }
+
+            let features2_ptr =
+                (&b.features2 as *const vk::PhysicalDeviceFeatures2<'_>).cast::<c_void>();
+            let dev_ext_ptr = if b._dev_ext_ptrs.is_empty() {
+                ptr::null()
+            } else {
+                b._dev_ext_ptrs.as_ptr()
+            };
+
+            b.actual_device_create_info.p_next = features2_ptr;
+            b.actual_device_create_info.queue_create_info_count = 1;
+            b.actual_device_create_info.p_queue_create_infos = &b.actual_queue_info;
+            b.actual_device_create_info.enabled_extension_count = b._dev_ext_ptrs.len() as u32;
+            b.actual_device_create_info.pp_enabled_extension_names = dev_ext_ptr;
+            b.actual_device_create_info.p_enabled_features = ptr::null();
+
+            b.pyro_device_create_info.p_next = features2_ptr;
+            b.pyro_device_create_info.queue_create_info_count = 1;
+            b.pyro_device_create_info.p_queue_create_infos = &b.pyro_queue_info;
+            b.pyro_device_create_info.enabled_extension_count = b._dev_ext_ptrs.len() as u32;
+            b.pyro_device_create_info.pp_enabled_extension_names = dev_ext_ptr;
+            b.pyro_device_create_info.p_enabled_features = ptr::null();
         }
-        if supports_fragment_density_map {
-            device_create_info = device_create_info.push_next(&mut enable_fdm);
-        }
 
-        let raw_vk_device =
-            (hooks.create_device)(&entry, &vk_instance, physical_device, &device_create_info)?;
+        let raw_vk_device = (hooks.create_device)(
+            &entry,
+            &vk_instance,
+            physical_device,
+            &backing.actual_device_create_info,
+        )?;
         let vk_device = unsafe { ash::Device::load(vk_instance.fp_v1_0(), raw_vk_device) };
         let vk_queue = unsafe { vk_device.get_device_queue(queue_family_index, queue_index) };
+        let pyro_queue =
+            has_pyro_queue.then(|| unsafe { vk_device.get_device_queue(queue_family_index, 1) });
 
         #[cfg(unix)]
         let sem_fd_fn = supports_sync_fd_semaphore
@@ -495,11 +909,14 @@ impl GraphicsContext {
                 .unwrap_or(vk::PipelineCache::null())
         };
         let core = Arc::new(VulkanCore {
-            _entry: entry,
+            entry,
             instance: vk_instance,
             physical_device,
             device: vk_device.clone(),
-            _queue: vk_queue,
+            queue: vk_queue,
+            pyro_queue,
+            pyro_queue_leaked: Arc::new(AtomicU8::new(0)),
+            pyro_backing: backing,
             queue_family_index,
             queue_index,
             memory_properties,
@@ -523,7 +940,7 @@ impl GraphicsContext {
             .to_string_lossy()
             .into_owned();
         balvr_common::info!(
-            "Vulkan initialized: {} (API {}.{}.{}, AHB={}, YCbCr={}, FDM={}, appFDM={} ({}x{}), SyncFD={}, maxAniso={:.1})",
+            "Vulkan initialized: {} (API {}.{}.{}, AHB={}, YCbCr={}, FDM={}, appFDM={} ({}x{}), SyncFD={}, pyroQueue={}, maxAniso={:.1})",
             dev_name,
             vk::api_version_major(api_version),
             vk::api_version_minor(api_version),
@@ -535,6 +952,7 @@ impl GraphicsContext {
             fdm_texel_size.width,
             fdm_texel_size.height,
             supports_sync_fd_semaphore,
+            pyro_queue.is_some(),
             max_anisotropy,
         );
 
@@ -574,6 +992,15 @@ impl GraphicsContext {
 
     pub fn supports_app_fdm(&self) -> bool {
         self.core.supports_app_fdm
+    }
+
+    /// Returns shared Vulkan handles for PyroWave when the device exposes a dedicated 2nd queue
+    /// in the graphics queue family (so PyroWave shares the OpenXR `VkDevice` with zero queue
+    /// contention and per-queue teardown isolation).
+    pub fn shared_vulkan_for_pyro(&self) -> Option<SharedVulkanForPyro> {
+        self.core.pyro_queue.map(|_| SharedVulkanForPyro {
+            core: Arc::clone(&self.core),
+        })
     }
 
     pub fn load_pipeline_cache(&self, path: std::path::PathBuf) {

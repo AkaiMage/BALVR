@@ -52,7 +52,22 @@ struct OutputTarget {
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;
     VkFramebuffer framebuffer = VK_NULL_HANDLE;
+    VkSemaphore ready_sem = VK_NULL_HANDLE;
+    bool sem_signaled = false;
     bool released = false;
+};
+
+struct PyroSharedVk {
+    void* get_instance_proc_addr;
+    uint64_t instance;
+    uint64_t physical_device;
+    uint64_t device;
+    uint64_t queue;
+    uint32_t queue_family;
+    uint32_t _pad;
+    const void* instance_create_info;
+    const void* device_create_info;
+    uint8_t* leaked_flag;
 };
 
 struct PyroGpu {
@@ -63,6 +78,8 @@ struct PyroGpu {
     VkDevice device = VK_NULL_HANDLE;
     VkQueue queue = VK_NULL_HANDLE;
     uint32_t family = 0;
+    bool shared_device = false;
+    uint8_t* leaked_flag = nullptr;
     bool fragment = false;
     int width = 0;
     int height = 0;
@@ -223,6 +240,10 @@ bool is_fused_444(const PyroGpu* gpu) {
     return gpu->fragment && gpu->chroma == PYROWAVE_CHROMA_SUBSAMPLING_444;
 }
 
+VkImageLayout output_sample_layout(const PyroGpu* gpu) {
+    return gpu->shared_device ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+}
+
 void collect_completed_stats(PyroGpu* gpu, double wait_ms) {
     if (!gpu->pending_has_stats) {
         return;
@@ -277,7 +298,9 @@ void collect_completed_stats(PyroGpu* gpu, double wait_ms) {
             gpu->acc_wait_ms / frames,
             gpu->acc_wavelet_ms / frames,
             gpu->acc_color_ms / frames,
-            gpu->async_sync_fd ? " (async SyncFD)" : ""
+            gpu->shared_device
+                ? " (shared VkDevice)"
+                : (gpu->async_sync_fd ? " (async SyncFD)" : "")
         );
         gpu->acc_push_ms = 0;
         gpu->acc_record_ms = 0;
@@ -307,13 +330,17 @@ bool reclaim_command(PyroGpu* gpu, char* error, size_t error_len) {
         return true;
     }
     auto wait_started = std::chrono::steady_clock::now();
-    uint64_t timeout = gpu->async_sync_fd ? kTimeoutNs : 0;
+    uint64_t timeout = (gpu->shared_device || gpu->async_sync_fd) ? kTimeoutNs : 0;
     VkResult result = vkWaitForFences(gpu->device, 1, &gpu->fence, VK_TRUE, timeout);
     double wait_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - wait_started
     ).count();
     if (result == VK_TIMEOUT) {
-        set_error(error, error_len, gpu->async_sync_fd ? "decode timed out" : "decode is still running");
+        set_error(
+            error,
+            error_len,
+            (gpu->shared_device || gpu->async_sync_fd) ? "decode timed out" : "decode is still running"
+        );
         return false;
     }
     if (result != VK_SUCCESS) {
@@ -437,6 +464,70 @@ bool submit_async_sync_fd(PyroGpu* gpu, int* out_sync_fd, char* error, size_t er
     note_submit_finished(gpu);
     if (out_sync_fd) {
         *out_sync_fd = -1;
+    }
+    return true;
+}
+
+bool submit_shared_semaphore(
+    PyroGpu* gpu,
+    int buffer_index,
+    int prev_sem_consumed,
+    uint64_t* out_semaphore,
+    char* error,
+    size_t error_len
+) {
+    VkResult result = vkEndCommandBuffer(gpu->command);
+    if (result != VK_SUCCESS) {
+        vkResetCommandBuffer(gpu->command, 0);
+        gpu->pending_output = -1;
+        gpu->pending_has_stats = false;
+        set_error(error, error_len, "vkEndCommandBuffer failed");
+        return false;
+    }
+
+    OutputTarget* out = &gpu->outputs[buffer_index];
+    if (out->sem_signaled && !prev_sem_consumed) {
+        // The previous decoded frame in this slot was evicted/dropped before queue 0 waited on
+        // its binary semaphore, so recreate the semaphore cleanly before signaling it again.
+        if (out->ready_sem != VK_NULL_HANDLE) {
+            vkDestroySemaphore(gpu->device, out->ready_sem, nullptr);
+            out->ready_sem = VK_NULL_HANDLE;
+        }
+        VkSemaphoreCreateInfo sem_info = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+        if (vkCreateSemaphore(gpu->device, &sem_info, nullptr, &out->ready_sem) != VK_SUCCESS) {
+            vkResetCommandBuffer(gpu->command, 0);
+            gpu->pending_output = -1;
+            gpu->pending_has_stats = false;
+            set_error(error, error_len, "vkCreateSemaphore (slot reset) failed");
+            return false;
+        }
+        out->sem_signaled = false;
+    }
+
+    vkResetFences(gpu->device, 1, &gpu->fence);
+    VkSubmitInfo submit = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &gpu->command;
+    submit.signalSemaphoreCount = 1;
+    submit.pSignalSemaphores = &out->ready_sem;
+
+    auto submit_started = std::chrono::steady_clock::now();
+    result = vkQueueSubmit(gpu->queue, 1, &submit, gpu->fence);
+    gpu->last_submit_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - submit_started
+    ).count();
+    gpu->pending_submit_ms = gpu->last_submit_ms;
+    if (result != VK_SUCCESS) {
+        vkResetCommandBuffer(gpu->command, 0);
+        gpu->pending_output = -1;
+        gpu->pending_has_stats = false;
+        set_error(error, error_len, "vkQueueSubmit (shared) failed");
+        return false;
+    }
+    gpu->submit_pending = true;
+    out->sem_signaled = true;
+    if (out_semaphore) {
+        *out_semaphore = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(out->ready_sem));
     }
     return true;
 }
@@ -644,6 +735,68 @@ bool import_buffer(PyroGpu* gpu, OutputTarget* output, VkFormat* format, char* e
     return true;
 }
 
+bool create_native_output(PyroGpu* gpu, OutputTarget* output, VkFormat* format, char* error, size_t error_len) {
+    *format = VK_FORMAT_R8G8B8A8_UNORM;
+    const bool storage = !gpu->fragment;
+    VkImageCreateInfo image_info = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+    image_info.imageType = VK_IMAGE_TYPE_2D;
+    image_info.format = VK_FORMAT_R8G8B8A8_UNORM;
+    image_info.extent = { (uint32_t)gpu->width, (uint32_t)gpu->height, 1 };
+    image_info.mipLevels = 1;
+    image_info.arrayLayers = 1;
+    image_info.samples = VK_SAMPLE_COUNT_1_BIT;
+    image_info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    image_info.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+    image_info.usage |= storage
+        ? VK_IMAGE_USAGE_STORAGE_BIT
+        : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    image_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    image_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (vkCreateImage(gpu->device, &image_info, nullptr, &output->image) != VK_SUCCESS) {
+        set_error(error, error_len, "native output VkImage creation failed");
+        return false;
+    }
+
+    VkMemoryRequirements requirements = {};
+    vkGetImageMemoryRequirements(gpu->device, output->image, &requirements);
+    uint32_t type = memory_type(gpu->physical, requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (type == UINT32_MAX) {
+        set_error(error, error_len, "native output image has no memory type");
+        return false;
+    }
+    VkMemoryAllocateInfo allocate = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+    allocate.allocationSize = requirements.size;
+    allocate.memoryTypeIndex = type;
+    if (vkAllocateMemory(gpu->device, &allocate, nullptr, &output->memory) != VK_SUCCESS) {
+        set_error(error, error_len, "native output image memory allocation failed");
+        return false;
+    }
+    if (vkBindImageMemory(gpu->device, output->image, output->memory, 0) != VK_SUCCESS) {
+        set_error(error, error_len, "native output image memory bind failed");
+        return false;
+    }
+
+    VkImageViewCreateInfo view_info = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+    view_info.image = output->image;
+    view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    view_info.format = VK_FORMAT_R8G8B8A8_UNORM;
+    view_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    view_info.subresourceRange.levelCount = 1;
+    view_info.subresourceRange.layerCount = 1;
+    if (vkCreateImageView(gpu->device, &view_info, nullptr, &output->view) != VK_SUCCESS) {
+        set_error(error, error_len, "native output image view creation failed");
+        return false;
+    }
+
+    VkSemaphoreCreateInfo sem_info = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+    if (vkCreateSemaphore(gpu->device, &sem_info, nullptr, &output->ready_sem) != VK_SUCCESS) {
+        set_error(error, error_len, "native output semaphore creation failed");
+        return false;
+    }
+    output->sem_signaled = false;
+    return true;
+}
+
 bool create_pipeline(PyroGpu* gpu, VkFormat format, char* error, size_t error_len) {
     VkAttachmentDescription attachment = {};
     attachment.format = format;
@@ -809,11 +962,12 @@ bool create_pipeline(PyroGpu* gpu, VkFormat format, char* error, size_t error_le
 void barrier_output_for_wavelet(PyroGpu* gpu, int buffer_index) {
     OutputTarget* output = &gpu->outputs[buffer_index];
     const bool fresh = !output->released;
+    const VkImageLayout sample_layout = output_sample_layout(gpu);
     if (gpu->fragment) {
         barrier(
             gpu->command,
             output->image,
-            fresh ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL,
+            fresh ? VK_IMAGE_LAYOUT_UNDEFINED : sample_layout,
             gpu->attachment_layout,
             0,
             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
@@ -826,7 +980,7 @@ void barrier_output_for_wavelet(PyroGpu* gpu, int buffer_index) {
         barrier(
             gpu->command,
             output->image,
-            fresh ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL,
+            fresh ? VK_IMAGE_LAYOUT_UNDEFINED : sample_layout,
             VK_IMAGE_LAYOUT_GENERAL,
             0,
             VK_ACCESS_SHADER_WRITE_BIT,
@@ -839,12 +993,13 @@ void barrier_output_for_wavelet(PyroGpu* gpu, int buffer_index) {
 }
 
 void barrier_output_for_sample(PyroGpu* gpu, int buffer_index) {
+    const VkImageLayout sample_layout = output_sample_layout(gpu);
     if (gpu->fragment) {
         barrier(
             gpu->command,
             gpu->outputs[buffer_index].image,
             gpu->attachment_layout,
-            VK_IMAGE_LAYOUT_GENERAL,
+            sample_layout,
             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
             0,
             VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -857,7 +1012,7 @@ void barrier_output_for_sample(PyroGpu* gpu, int buffer_index) {
             gpu->command,
             gpu->outputs[buffer_index].image,
             VK_IMAGE_LAYOUT_GENERAL,
-            VK_IMAGE_LAYOUT_GENERAL,
+            sample_layout,
             VK_ACCESS_SHADER_WRITE_BIT,
             0,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
@@ -957,6 +1112,7 @@ void record_rgb(PyroGpu* gpu, int buffer_index) {
         );
     }
 
+    const VkImageLayout sample_layout = output_sample_layout(gpu);
     if (!output->released) {
         barrier(
             gpu->command,
@@ -974,7 +1130,7 @@ void record_rgb(PyroGpu* gpu, int buffer_index) {
         barrier(
             gpu->command,
             output->image,
-            VK_IMAGE_LAYOUT_GENERAL,
+            sample_layout,
             VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
             0,
             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
@@ -1001,7 +1157,7 @@ void record_rgb(PyroGpu* gpu, int buffer_index) {
         gpu->command,
         output->image,
         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-        VK_IMAGE_LAYOUT_GENERAL,
+        sample_layout,
         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
         0,
         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -1115,6 +1271,11 @@ void release_output_vulkan(PyroGpu* gpu, OutputTarget* output) {
         vkFreeMemory(gpu->device, output->memory, nullptr);
         output->memory = VK_NULL_HANDLE;
     }
+    if (output->ready_sem) {
+        vkDestroySemaphore(gpu->device, output->ready_sem, nullptr);
+        output->ready_sem = VK_NULL_HANDLE;
+    }
+    output->sem_signaled = false;
     output->released = false;
 }
 
@@ -1197,10 +1358,16 @@ bool assemble_decoder(
     VkFormat format = VK_FORMAT_UNDEFINED;
     gpu->output_count = buffer_count;
     for (int index = 0; index < buffer_count; ++index) {
-        gpu->outputs[index].buffer = static_cast<AHardwareBuffer*>(buffers[index]);
         VkFormat imported = VK_FORMAT_UNDEFINED;
-        if (!import_buffer(gpu, &gpu->outputs[index], &imported, error, error_len)) {
-            return false;
+        if (gpu->shared_device) {
+            if (!create_native_output(gpu, &gpu->outputs[index], &imported, error, error_len)) {
+                return false;
+            }
+        } else {
+            gpu->outputs[index].buffer = static_cast<AHardwareBuffer*>(buffers[index]);
+            if (!import_buffer(gpu, &gpu->outputs[index], &imported, error, error_len)) {
+                return false;
+            }
         }
         format = imported;
     }
@@ -1255,13 +1422,19 @@ void pyro_gpu_destroy(void* opaque) {
     if (gpu->submit_pending && gpu->device != VK_NULL_HANDLE && gpu->fence != VK_NULL_HANDLE) {
         VkResult result = vkWaitForFences(gpu->device, 1, &gpu->fence, VK_TRUE, kTimeoutNs);
         if (result != VK_SUCCESS) {
+            if (gpu->leaked_flag) {
+                __atomic_store_n(gpu->leaked_flag, 1, __ATOMIC_RELEASE);
+            }
             __android_log_print(
                 ANDROID_LOG_ERROR,
                 "balvr",
-                "PyroWave decode fence did not signal; leaking the Vulkan device so rendering can continue"
+                "PyroWave decode fence did not signal; leaking PyroWave Vulkan state so rendering can continue"
             );
             return;
         }
+    }
+    if (gpu->shared_device && gpu->queue != VK_NULL_HANDLE) {
+        vkQueueWaitIdle(gpu->queue);
     }
     // Destroy the PyroWave decoder first so any cached VkImageViews/VkFramebuffers wrapping
     // gpu->outputs or gpu->planes are released before we destroy those VkImages.
@@ -1296,6 +1469,9 @@ void pyro_gpu_destroy(void* opaque) {
         }
         if (output.memory) {
             vkFreeMemory(gpu->device, output.memory, nullptr);
+        }
+        if (output.ready_sem) {
+            vkDestroySemaphore(gpu->device, output.ready_sem, nullptr);
         }
     }
     if (gpu->render_pass) {
@@ -1575,18 +1751,178 @@ void* pyro_gpu_create(
     return gpu;
 }
 
+void* pyro_gpu_create_shared(
+    int width,
+    int height,
+    int chroma,
+    int buffer_count,
+    const PyroSharedVk* shared,
+    uint64_t* out_images,
+    uint64_t* out_views,
+    char* error,
+    size_t error_len
+) {
+    if (width <= 0 || height <= 0) {
+        set_error(error, error_len, "GPU decode requires a positive frame");
+        return nullptr;
+    }
+    if (chroma == PYROWAVE_CHROMA_SUBSAMPLING_420) {
+        if ((width % 2) != 0 || (height % 2) != 0) {
+            set_error(error, error_len, "4:2:0 decode requires even width and height");
+            return nullptr;
+        }
+    } else if (chroma != PYROWAVE_CHROMA_SUBSAMPLING_444) {
+        set_error(error, error_len, "GPU decode chroma is not 4:2:0 or 4:4:4");
+        return nullptr;
+    }
+    if (buffer_count <= 0 || buffer_count > kMaxBuffers || !out_images || !out_views) {
+        set_error(error, error_len, "shared output pool arguments are invalid");
+        return nullptr;
+    }
+    if (!shared || !shared->get_instance_proc_addr || !shared->instance || !shared->physical_device ||
+        !shared->device || !shared->queue || !shared->instance_create_info || !shared->device_create_info) {
+        set_error(error, error_len, "shared Vulkan handles are incomplete");
+        return nullptr;
+    }
+
+    auto* gpu = new (std::nothrow) PyroGpu();
+    if (!gpu) {
+        set_error(error, error_len, "out of memory");
+        return nullptr;
+    }
+    gpu->width = width;
+    gpu->height = height;
+    gpu->chroma = chroma;
+    gpu->shared_device = true;
+    gpu->leaked_flag = shared->leaked_flag;
+    gpu->instance = reinterpret_cast<VkInstance>(static_cast<uintptr_t>(shared->instance));
+    gpu->physical = reinterpret_cast<VkPhysicalDevice>(static_cast<uintptr_t>(shared->physical_device));
+    gpu->device = reinterpret_cast<VkDevice>(static_cast<uintptr_t>(shared->device));
+    gpu->queue = reinterpret_cast<VkQueue>(static_cast<uintptr_t>(shared->queue));
+    gpu->family = shared->queue_family;
+
+    pyrowave_device_create_queue_info qinfo = {};
+    qinfo.queue = gpu->queue;
+    qinfo.familyIndex = gpu->family;
+    qinfo.index = 0;
+
+    pyrowave_device_create_info create_info = {};
+    create_info.GetInstanceProcAddr =
+        reinterpret_cast<PFN_vkGetInstanceProcAddr>(shared->get_instance_proc_addr);
+    create_info.instance = gpu->instance;
+    create_info.physical_device = gpu->physical;
+    create_info.device = gpu->device;
+    create_info.instance_create_info =
+        static_cast<const VkInstanceCreateInfo*>(shared->instance_create_info);
+    create_info.device_create_info =
+        static_cast<const VkDeviceCreateInfo*>(shared->device_create_info);
+    create_info.queue_info = &qinfo;
+    create_info.queue_info_count = 1;
+
+    if (pyrowave_create_device(&create_info, &gpu->pyro) != PYROWAVE_SUCCESS) {
+        set_error(error, error_len, "pyrowave_create_device (shared) failed");
+        pyro_gpu_destroy(gpu);
+        return nullptr;
+    }
+    pyrowave_device_set_external_sync(gpu->pyro, true);
+    gpu->attachment_layout = pyrowave_device_get_attachment_layout(gpu->pyro);
+
+    if (pyrowave_device_set_queue_type(gpu->pyro, VK_QUEUE_GRAPHICS_BIT) != PYROWAVE_SUCCESS) {
+        set_error(error, error_len, "shared graphics queue selection failed");
+        pyro_gpu_destroy(gpu);
+        return nullptr;
+    }
+    gpu->fragment = true;
+    gpu->decode_layout = gpu->attachment_layout;
+
+    if (!assemble_decoder(gpu, nullptr, buffer_count, error, error_len)) {
+        pyro_gpu_destroy(gpu);
+        return nullptr;
+    }
+
+    uint32_t family_count = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(gpu->physical, &family_count, nullptr);
+    VkQueueFamilyProperties families[8] = {};
+    if (family_count > 8) {
+        family_count = 8;
+    }
+    vkGetPhysicalDeviceQueueFamilyProperties(gpu->physical, &family_count, families);
+    if (gpu->family < family_count) {
+        gpu->timestamp_bits = families[gpu->family].timestampValidBits;
+    }
+    VkPhysicalDeviceProperties device_props = {};
+    vkGetPhysicalDeviceProperties(gpu->physical, &device_props);
+    gpu->timestamp_period = device_props.limits.timestampPeriod;
+
+    VkCommandPoolCreateInfo pool_info = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
+    pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    pool_info.queueFamilyIndex = gpu->family;
+    if (vkCreateCommandPool(gpu->device, &pool_info, nullptr, &gpu->command_pool) != VK_SUCCESS) {
+        set_error(error, error_len, "shared command pool creation failed");
+        pyro_gpu_destroy(gpu);
+        return nullptr;
+    }
+    VkCommandBufferAllocateInfo command_info = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+    command_info.commandPool = gpu->command_pool;
+    command_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    command_info.commandBufferCount = 1;
+    if (vkAllocateCommandBuffers(gpu->device, &command_info, &gpu->command) != VK_SUCCESS) {
+        set_error(error, error_len, "shared command buffer allocation failed");
+        pyro_gpu_destroy(gpu);
+        return nullptr;
+    }
+    VkFenceCreateInfo fence_info = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    if (vkCreateFence(gpu->device, &fence_info, nullptr, &gpu->fence) != VK_SUCCESS) {
+        set_error(error, error_len, "shared fence creation failed");
+        pyro_gpu_destroy(gpu);
+        return nullptr;
+    }
+
+    if (gpu->timestamp_bits >= 36 && gpu->timestamp_period > 0.0f) {
+        VkQueryPoolCreateInfo query_info = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+        query_info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        query_info.queryCount = 3;
+        if (vkCreateQueryPool(gpu->device, &query_info, nullptr, &gpu->timestamps) != VK_SUCCESS) {
+            gpu->timestamps = VK_NULL_HANDLE;
+        }
+    }
+
+    for (int i = 0; i < buffer_count; ++i) {
+        out_images[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(gpu->outputs[i].image));
+        out_views[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(gpu->outputs[i].view));
+    }
+
+    __android_log_print(
+        ANDROID_LOG_INFO,
+        "balvr",
+        "PyroWave GPU decoder ready (shared VkDevice): %dx%d %s, fragment path, family %u queue 1, fused color %d, synchronization2 %d",
+        width,
+        height,
+        gpu->chroma == PYROWAVE_CHROMA_SUBSAMPLING_420 ? "4:2:0" : "4:4:4",
+        gpu->family,
+        is_fused_444(gpu) ? 1 : 0,
+        gpu->attachment_layout == VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL ? 1 : 0
+    );
+    return gpu;
+}
+
 int pyro_gpu_decode(
     void* opaque,
     const uint8_t* const* packets,
     const size_t* sizes,
     int packet_count,
     int buffer_index,
+    int prev_sem_consumed,
     int* out_sync_fd,
+    uint64_t* out_semaphore,
     char* error,
     size_t error_len
 ) {
     if (out_sync_fd) {
         *out_sync_fd = -1;
+    }
+    if (out_semaphore) {
+        *out_semaphore = 0;
     }
     auto* gpu = static_cast<PyroGpu*>(opaque);
     if (!gpu || buffer_index < 0 || buffer_index >= gpu->output_count || packet_count <= 0) {
@@ -1689,7 +2025,13 @@ int pyro_gpu_decode(
     gpu->pending_record_ms = millis(recorded - pushed);
     gpu->pending_has_stats = true;
 
-    if (gpu->async_sync_fd) {
+    if (gpu->shared_device) {
+        if (!submit_shared_semaphore(
+                gpu, buffer_index, prev_sem_consumed, out_semaphore, error, error_len
+            )) {
+            return -1;
+        }
+    } else if (gpu->async_sync_fd) {
         if (!submit_async_sync_fd(gpu, out_sync_fd, error, error_len)) {
             return -1;
         }

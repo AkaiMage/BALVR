@@ -439,23 +439,38 @@ impl StagingRenderer {
         }
 
         // Import optional PyroWave foveal inset buffer (NEAREST filter, full-range RGB).
+        let mut inset_wait_sem: Option<vk::Semaphore> = None;
         let inset_import = foveal_inset.and_then(|inset| {
             if inset.frame.is_null() || inset.size == 0 {
                 return None;
             }
-            inset.frame.wait_acquire_fence_cpu();
             let mut cache = self.context.ahb_cache.borrow_mut();
-            let imported = unsafe { cache.import(inset.frame.as_ptr(), false, true)? };
-            let image = imported.image;
-            let desc_set = imported.descriptor_set;
-            let layout_key = imported.layout_key;
-            let is_ext = imported.is_external_yuv;
-            let first_use = !imported.transitioned;
-            imported.transitioned = true;
-            let set_layout = cache.get_profile(layout_key).unwrap().set_layout;
-            Some((
-                inset, image, desc_set, layout_key, set_layout, is_ext, first_use,
-            ))
+            if let Some(native) = inset.frame.native_vk() {
+                inset_wait_sem = inset.frame.take_acquire_semaphore();
+                let (desc_set, layout_key, set_layout) = cache.import_native_vk(native.view, true);
+                Some((
+                    inset,
+                    native.image,
+                    desc_set,
+                    layout_key,
+                    set_layout,
+                    true,
+                    false,
+                ))
+            } else {
+                inset.frame.wait_acquire_fence_cpu();
+                let imported = unsafe { cache.import(inset.frame.as_ptr(), false, true)? };
+                let image = imported.image;
+                let desc_set = imported.descriptor_set;
+                let layout_key = imported.layout_key;
+                let is_ext = imported.is_external_yuv;
+                let first_use = !imported.transitioned;
+                imported.transitioned = true;
+                let set_layout = cache.get_profile(layout_key).unwrap().set_layout;
+                Some((
+                    inset, image, desc_set, layout_key, set_layout, is_ext, first_use,
+                ))
+            }
         });
 
         let check_colors = self.inset_color_check
@@ -521,10 +536,13 @@ impl StagingRenderer {
                     inset.size,
                 )
             };
+            let wait_sems: Vec<vk::Semaphore> = inset_wait_sem.into_iter().collect();
+            let wait_stages: Vec<vk::PipelineStageFlags> =
+                vec![vk::PipelineStageFlags::FRAGMENT_SHADER; wait_sems.len()];
             self.context
                 .cmd_ring
                 .borrow_mut()
-                .record_and_submit(|cmd, _| {
+                .record_and_submit_with_waits(&wait_sems, &wait_stages, |cmd, _| {
                     self.record_main_eyes(
                         device,
                         cmd,
@@ -561,10 +579,17 @@ impl StagingRenderer {
                 (inset, img, set, is_ext, first, layout, pipe)
             },
         );
+        let wait_sems: Vec<vk::Semaphore> = inset_wait_sem.into_iter().collect();
+        let wait_stages: Vec<vk::PipelineStageFlags> =
+            vec![vk::PipelineStageFlags::FRAGMENT_SHADER; wait_sems.len()];
+        // If we waited on a PyroWave native semaphore, keep the `FovealInset` lease alive until
+        // this submission completes so PyroWave cannot recycle the slot mid-render.
+        let keep_inset = inset_draw.as_ref().map(|d| d.0.clone());
+        let has_native_wait = !wait_sems.is_empty();
         self.context
             .cmd_ring
             .borrow_mut()
-            .record_and_submit(|cmd, _| {
+            .record_and_submit_with_waits(&wait_sems, &wait_stages, |cmd, _| {
                 self.record_main_eyes(
                     device,
                     cmd,
@@ -576,6 +601,10 @@ impl StagingRenderer {
                     inset_draw,
                 );
             });
+        if has_native_wait {
+            self.context.cmd_ring.borrow().wait_all();
+            drop(keep_inset);
+        }
     }
 
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]

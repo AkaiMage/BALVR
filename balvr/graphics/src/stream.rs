@@ -1003,6 +1003,7 @@ impl DirectStreamBackend {
         // zero CPU blocking!) and pin all sampled DecodedFrames until this command buffer's fence
         // signals.
         let mut wait_semaphores: Vec<vk::Semaphore> = Vec::new();
+        let mut pooled_semaphores: Vec<vk::Semaphore> = Vec::new();
         let mut wait_stages: Vec<vk::PipelineStageFlags> = Vec::new();
         let mut pinned_frames: Vec<DecodedFrame> = Vec::new();
 
@@ -1036,10 +1037,14 @@ impl DirectStreamBackend {
             let mut sem_pool = self.semaphore_pool.borrow_mut();
             let mut attach_frame_sync = |frame: &DecodedFrame| {
                 pinned_frames.push(frame.clone());
-                if let Some(fd) = frame.take_acquire_fence_fd()
+                if let Some(sem) = frame.take_acquire_semaphore() {
+                    wait_semaphores.push(sem);
+                    wait_stages.push(vk::PipelineStageFlags::FRAGMENT_SHADER);
+                } else if let Some(fd) = frame.take_acquire_fence_fd()
                     && let Some(sem) = consume_sync_fd_into_semaphore(core, fd, &mut sem_pool)
                 {
                     wait_semaphores.push(sem);
+                    pooled_semaphores.push(sem);
                     wait_stages.push(vk::PipelineStageFlags::FRAGMENT_SHADER);
                 }
             };
@@ -1119,7 +1124,26 @@ impl DirectStreamBackend {
                 let inset_picture = UVec2::new(inset.size * 2, inset.size);
                 // Direct eye pass samples the inset with LINEAR filtering (half-texel clamped in
                 // shader so the side-by-side seam never bleeds).
-                if let Some(imported) = unsafe { cache.import(inset.frame.as_ptr(), false, false) }
+                if let Some(native) = inset.frame.native_vk() {
+                    let (desc_set, layout_key, set_layout) =
+                        cache.import_native_vk(native.view, false);
+                    let inset_scale = picture_scale_from_size(
+                        native.size,
+                        inset_picture,
+                        &self.logged_padded_inset,
+                    );
+                    inset_import = Some((
+                        inset.clone(),
+                        native.image,
+                        desc_set,
+                        layout_key,
+                        set_layout,
+                        true,
+                        false,
+                        inset_scale,
+                    ));
+                } else if let Some(imported) =
+                    unsafe { cache.import(inset.frame.as_ptr(), false, false) }
                 {
                     let inset_scale = picture_scale_from_size(
                         imported.size,
@@ -1244,7 +1268,7 @@ impl DirectStreamBackend {
                         &mut slots[ring_slot],
                         DirectSlotResources {
                             frames: pinned_frames,
-                            wait_semaphores: wait_semaphores.clone(),
+                            wait_semaphores: pooled_semaphores,
                             has_timing: self.gpu_timer.is_some(),
                         },
                     );

@@ -1,19 +1,74 @@
 use ash::vk;
 use balvr_common::glam::UVec2;
-use std::{cell::RefCell, ffi::CStr, mem, path::PathBuf, slice, sync::Mutex};
+use std::{
+    cell::RefCell,
+    ffi::{CStr, CString, c_char, c_void},
+    mem,
+    path::PathBuf,
+    slice,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU8, Ordering},
+    },
+};
 
 /// Number of in-flight command buffers / dynamic UBO slices in the ring.
 pub(crate) const FRAME_RING: usize = 4;
+
+/// Heap-pinned snapshot of the `VkInstanceCreateInfo` and `VkDeviceCreateInfo` (plus all backing
+/// extension strings, queue infos, and `pNext` feature structs) used to create the shared
+/// `VkDevice`. Kept alive inside `Arc<VulkanCore>` so Granite's external-device
+/// `get_existing_create_info()` pointers remain valid for the entire lifetime of `pyrowave_device`.
+///
+/// The struct is boxed BEFORE its internal pointers are wired, so moving the `Box` never
+/// invalidates any self-referential pointer.
+pub(crate) struct PyroCreateInfoBacking {
+    pub _inst_exts: Vec<CString>,
+    pub _inst_ext_ptrs: Vec<*const c_char>,
+    pub _dev_exts: Vec<CString>,
+    pub _dev_ext_ptrs: Vec<*const c_char>,
+    pub app_info: vk::ApplicationInfo<'static>,
+    pub queue_priorities: [f32; 2],
+    pub actual_queue_info: vk::DeviceQueueCreateInfo<'static>,
+    pub pyro_queue_info: vk::DeviceQueueCreateInfo<'static>,
+    pub features2: vk::PhysicalDeviceFeatures2<'static>,
+    pub ycbcr_features: vk::PhysicalDeviceSamplerYcbcrConversionFeatures<'static>,
+    pub fdm_features: vk::PhysicalDeviceFragmentDensityMapFeaturesEXT<'static>,
+    pub vk11_features: vk::PhysicalDeviceVulkan11Features<'static>,
+    pub vk12_features: vk::PhysicalDeviceVulkan12Features<'static>,
+    pub vk13_features: vk::PhysicalDeviceVulkan13Features<'static>,
+    pub float16_int8_features: vk::PhysicalDeviceShaderFloat16Int8Features<'static>,
+    pub storage_16bit_features: vk::PhysicalDevice16BitStorageFeatures<'static>,
+    pub storage_8bit_features: vk::PhysicalDevice8BitStorageFeatures<'static>,
+    pub subgroup_size_control_features: vk::PhysicalDeviceSubgroupSizeControlFeatures<'static>,
+    pub sync2_features: vk::PhysicalDeviceSynchronization2Features<'static>,
+    pub host_query_reset_features: vk::PhysicalDeviceHostQueryResetFeatures<'static>,
+    pub instance_create_info: vk::InstanceCreateInfo<'static>,
+    pub actual_device_create_info: vk::DeviceCreateInfo<'static>,
+    pub pyro_device_create_info: vk::DeviceCreateInfo<'static>,
+}
+
+// Read-only after creation; Vulkan create-info pointers target fields inside the same Box.
+unsafe impl Send for PyroCreateInfoBacking {}
+unsafe impl Sync for PyroCreateInfoBacking {}
 
 /// Core Vulkan handles shared across all native Vulkan renderers via `Arc<VulkanCore>`.
 /// Destroying `device` and `instance` happens strictly after all renderers and caches have
 /// released their references.
 pub(crate) struct VulkanCore {
-    pub _entry: ash::Entry,
+    pub entry: ash::Entry,
     pub instance: ash::Instance,
     pub physical_device: vk::PhysicalDevice,
     pub device: ash::Device,
-    pub _queue: vk::Queue,
+    /// Primary OpenXR / graphics queue (`queue_index = 0`).
+    pub queue: vk::Queue,
+    /// Dedicated secondary queue (`queue_index = 1`) in `queue_family_index` for PyroWave decode,
+    /// when the physical device exposes `>= 2` queues in the graphics family.
+    pub pyro_queue: Option<vk::Queue>,
+    /// Set to `1` if PyroWave's dedicated queue ever timed out during teardown so subsequent
+    /// teardowns and process exit avoid `vkDeviceWaitIdle` and fall back to standalone decode.
+    pub pyro_queue_leaked: Arc<AtomicU8>,
+    pub pyro_backing: Box<PyroCreateInfoBacking>,
     pub queue_family_index: u32,
     pub queue_index: u32,
     pub memory_properties: vk::PhysicalDeviceMemoryProperties,
@@ -60,10 +115,17 @@ impl VulkanCore {
         (size + align - 1) & !(align - 1)
     }
 
+    /// Waits for all work on the primary OpenXR / graphics queue (`queue 0`) to finish.
+    /// Intentionally uses `vkQueueWaitIdle` instead of `vkDeviceWaitIdle` so a stall on a
+    /// secondary queue (e.g. PyroWave `queue 1`) can never deadlock renderer teardown.
     pub fn wait_idle(&self) {
         unsafe {
-            let _ = self.device.device_wait_idle();
+            let _ = self.device.queue_wait_idle(self.queue);
         }
+    }
+
+    pub fn get_instance_proc_addr_ptr(&self) -> *const c_void {
+        self.entry.static_fn().get_instance_proc_addr as *const c_void
     }
 
     pub fn load_pipeline_cache(&self, path: PathBuf) {
@@ -107,6 +169,13 @@ impl Drop for VulkanCore {
     fn drop(&mut self) {
         self.save_pipeline_cache();
         unsafe {
+            if self.pyro_queue_leaked.load(Ordering::Acquire) != 0 {
+                // PyroWave's dedicated queue hung during an earlier teardown; drain our primary
+                // queue only and let the OS reclaim the device on exit rather than hanging in
+                // vkDeviceWaitIdle.
+                let _ = self.device.queue_wait_idle(self.queue);
+                return;
+            }
             let _ = self.device.device_wait_idle();
             if self.pipeline_cache != vk::PipelineCache::null() {
                 self.device

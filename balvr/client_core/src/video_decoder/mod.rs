@@ -5,12 +5,25 @@ mod image_queue;
 #[cfg(target_os = "android")]
 mod pyrowave;
 
-use balvr_common::anyhow::Result;
-pub use balvr_graphics::DecodedFrame;
+use balvr_common::{anyhow::Result, parking_lot::Mutex};
+pub use balvr_graphics::{DecodedFrame, SharedVulkanForPyro};
 use balvr_session::{CodecType, MediacodecProperty};
 use std::time::Duration;
 #[cfg(target_os = "android")]
 use std::time::Instant;
+
+static SHARED_VULKAN_FOR_PYRO: Mutex<Option<SharedVulkanForPyro>> = Mutex::new(None);
+
+/// Registers (or clears) the shared OpenXR Vulkan device handles so PyroWave can decode on a
+/// dedicated queue of the same `VkDevice` instead of creating a second Vulkan device.
+pub fn set_shared_vulkan_for_pyro(shared: Option<SharedVulkanForPyro>) {
+    *SHARED_VULKAN_FOR_PYRO.lock() = shared;
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn get_shared_vulkan_for_pyro() -> Option<SharedVulkanForPyro> {
+    SHARED_VULKAN_FOR_PYRO.lock().clone()
+}
 
 #[derive(Clone, Default, PartialEq)]
 pub struct VideoDecoderConfig {

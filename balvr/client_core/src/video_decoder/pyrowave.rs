@@ -1,18 +1,29 @@
-//! Quest decoder for PyroWave.
+//! Standalone Android GPU decoder for PyroWave.
 //!
 //! The server sends one intra frame per BALVR video packet: a 16-byte `PWV1`
 //! config, then each frame as repeated `u32le` size + PyroWave packet bytes.
 //! Decode stays on one thread. The inverse wavelet and the BT.709 full-range
 //! YUV to RGB conversion run on the GPU in one submission. 4:4:4 writes RGBA
-//! in the wavelet. 4:2:0 writes full-size brightness and half-size color, then
-//! expands that into the `AHardwareBuffer` the GLES staging pass samples.
+//! directly in the wavelet. 4:2:0 writes full-size brightness and half-size
+//! color, then expands that into the RGBA target.
+//!
+//! When the OpenXR `GraphicsContext` exposes a dedicated 2nd queue on the shared
+//! `VkDevice`, PyroWave decodes directly into plain `DEVICE_LOCAL` `VkImage`s in
+//! `SHADER_READ_ONLY_OPTIMAL` and hands an intra-device binary `VkSemaphore` straight
+//! to the Vulkan stream renderer (zero `AHardwareBuffer`s, zero `SYNC_FD` syscalls,
+//! and per-queue idle isolation). If shared-device init is unavailable or fails, it
+//! falls back automatically to a standalone Vulkan device + `AHardwareBuffer` + `SYNC_FD`.
 
-use super::{DecodedFrame, FrameAt, VideoDecoderConfig};
+use super::{DecodedFrame, FrameAt, VideoDecoderConfig, get_shared_vulkan_for_pyro};
 use balvr_common::{
     anyhow::{Context, Result, bail},
-    error, info,
+    error,
+    glam::UVec2,
+    info,
     parking_lot::{Condvar, Mutex},
+    warn,
 };
+use balvr_graphics::SharedVulkanForPyro;
 use ndk::hardware_buffer::{
     HardwareBuffer, HardwareBufferDesc, HardwareBufferRef, HardwareBufferUsage,
 };
@@ -33,18 +44,44 @@ use std::{
 // pair it belongs to, so holding 8 frames (~89 ms at 90 Hz) absorbs HEVC/H.264 decoder
 // pipeline latency and brief spikes without evicting the matching inset and dropping pairs.
 const READY_HOLD: usize = 8;
-// Total AHardwareBuffer pool: 8 queued + 1 decoding + up to 3 pinned (presented / pending /
+// Total output pool: 8 queued + 1 decoding + up to 3 pinned (presented / pending /
 // in-flight Vulkan submit). Must stay <= kMaxBuffers (12) in pyrowave_gpu.cpp.
 const POOL: usize = 12;
 const CHROMA_420: i32 = 0;
 const CHROMA_444: i32 = 1;
 
-struct GpuDecoder(*mut c_void);
+#[repr(C)]
+struct PyroSharedVk {
+    get_instance_proc_addr: *const c_void,
+    instance: u64,
+    physical_device: u64,
+    device: u64,
+    queue: u64,
+    queue_family: u32,
+    _pad: u32,
+    instance_create_info: *const c_void,
+    device_create_info: *const c_void,
+    leaked_flag: *mut u8,
+}
+
+/// Owns the C++ `PyroGpu*` instance. Wrapped in `Arc<GpuDecoder>` and retained by every live
+/// `PyroWaveLease` and `ReadyFrame` so on the shared-`VkDevice` path `pyro_gpu_destroy` NEVER
+/// destroys PyroWave's `VkImage`/`VkImageView`/`VkSemaphore` handles while a renderer on queue 0
+/// is still sampling or waiting on them.
+struct GpuDecoder {
+    raw: *mut c_void,
+    /// Keeps `VulkanCore` (and its `VkInstanceCreateInfo`/`VkDeviceCreateInfo` backing) alive
+    /// until AFTER `pyro_gpu_destroy` finishes in `Drop`.
+    _shared_vk: Option<SharedVulkanForPyro>,
+}
+
+unsafe impl Send for GpuDecoder {}
+unsafe impl Sync for GpuDecoder {}
 
 impl Drop for GpuDecoder {
     fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe { pyro_gpu_destroy(self.0) };
+        if !self.raw.is_null() {
+            unsafe { pyro_gpu_destroy(self.raw) };
         }
     }
 }
@@ -59,6 +96,17 @@ unsafe extern "C" {
         error: *mut u8,
         error_len: usize,
     ) -> *mut c_void;
+    fn pyro_gpu_create_shared(
+        width: i32,
+        height: i32,
+        chroma: i32,
+        buffer_count: i32,
+        shared: *const PyroSharedVk,
+        out_images: *mut u64,
+        out_views: *mut u64,
+        error: *mut u8,
+        error_len: usize,
+    ) -> *mut c_void;
     fn pyro_gpu_destroy(gpu: *mut c_void);
     fn pyro_gpu_decode(
         gpu: *mut c_void,
@@ -66,7 +114,9 @@ unsafe extern "C" {
         sizes: *const usize,
         packet_count: i32,
         buffer_index: i32,
+        prev_sem_consumed: i32,
         out_sync_fd: *mut i32,
+        out_semaphore: *mut u64,
         error: *mut u8,
         error_len: usize,
     ) -> i32;
@@ -78,22 +128,49 @@ struct SharedBuffer {
 
 unsafe impl Send for SharedBuffer {}
 
+enum OutputPool {
+    /// Standalone-device fallback: 12 `AHardwareBuffer`s + `SYNC_FD` handoff.
+    Ahb(Vec<SharedBuffer>),
+    /// Shared-device fast path: 12 plain `DEVICE_LOCAL` `VkImage`/`VkImageView`s owned by
+    /// `GpuDecoder` + intra-device binary `VkSemaphore`s.
+    NativeVk {
+        images: Vec<u64>,
+        views: Vec<u64>,
+        size: UVec2,
+    },
+}
+
+impl OutputPool {
+    fn len(&self) -> usize {
+        match self {
+            Self::Ahb(v) => v.len(),
+            Self::NativeVk { images, .. } => images.len(),
+        }
+    }
+}
+
 struct ReadyFrame {
     timestamp: Duration,
     index: usize,
     acquire_fence_fd: Option<OwnedFd>,
+    ready_semaphore: u64,
+    sem_consumed: Option<Arc<AtomicBool>>,
+    gpu: Arc<GpuDecoder>,
 }
 
 struct Frames {
-    buffers: Vec<SharedBuffer>,
+    pool: OutputPool,
     ready: VecDeque<ReadyFrame>,
     // Per-slot active lease count. A buffer cannot be decoded into again while pinned > 0.
     pinned: Vec<u32>,
+    // Per-slot flag tracking whether queue 0 consumed the previous binary semaphore for this slot.
+    slot_sem_consumed: Vec<Arc<AtomicBool>>,
 }
 
 struct PyroWaveLease {
     frames: Arc<Mutex<Frames>>,
     index: usize,
+    _gpu: Arc<GpuDecoder>,
 }
 
 impl Drop for PyroWaveLease {
@@ -233,12 +310,7 @@ fn take_ready_at(
     match frames.ready.front() {
         Some(entry) if entry.timestamp == timestamp => {
             let entry = frames.ready.pop_front().unwrap();
-            FrameAt::Ready(pin_frame(
-                frames_arc,
-                frames,
-                entry.index,
-                entry.acquire_fence_fd,
-            ))
+            FrameAt::Ready(pin_frame(frames_arc, frames, entry))
         }
         Some(_) => FrameAt::Superseded,
         None => FrameAt::Pending,
@@ -251,28 +323,49 @@ fn take_ready(
 ) -> Option<(Duration, DecodedFrame)> {
     let entry = frames.ready.pop_back()?;
     frames.ready.clear();
-    Some((
-        entry.timestamp,
-        pin_frame(frames_arc, frames, entry.index, entry.acquire_fence_fd),
-    ))
+    let ts = entry.timestamp;
+    Some((ts, pin_frame(frames_arc, frames, entry)))
 }
 
 fn pin_frame(
     frames_arc: &Arc<Mutex<Frames>>,
     frames: &mut Frames,
-    index: usize,
-    acquire_fence_fd: Option<OwnedFd>,
+    entry: ReadyFrame,
 ) -> DecodedFrame {
+    let index = entry.index;
     frames.pinned[index] += 1;
-    let ptr = frames.buffers[index].buffer.as_ptr().cast::<c_void>();
-    DecodedFrame::with_lease(
-        ptr,
-        Arc::new(PyroWaveLease {
-            frames: Arc::clone(frames_arc),
-            index,
-        }),
-        acquire_fence_fd.map(IntoRawFd::into_raw_fd),
-    )
+    let lease = Arc::new(PyroWaveLease {
+        frames: Arc::clone(frames_arc),
+        index,
+        _gpu: entry.gpu,
+    });
+    match &frames.pool {
+        OutputPool::Ahb(buffers) => {
+            let ptr = buffers[index].buffer.as_ptr().cast::<c_void>();
+            DecodedFrame::with_lease(
+                ptr,
+                lease,
+                entry.acquire_fence_fd.map(IntoRawFd::into_raw_fd),
+            )
+        }
+        OutputPool::NativeVk {
+            images,
+            views,
+            size,
+        } => {
+            let sem_consumed = entry
+                .sem_consumed
+                .unwrap_or_else(|| Arc::new(AtomicBool::new(true)));
+            DecodedFrame::with_native_vulkan(
+                images[index],
+                views[index],
+                *size,
+                entry.ready_semaphore,
+                sem_consumed,
+                lease,
+            )
+        }
+    }
 }
 
 pub fn create(
@@ -283,9 +376,10 @@ pub fn create(
     let notify = Arc::new(Condvar::new());
     let running = Arc::new(AtomicBool::new(true));
     let frames = Arc::new(Mutex::new(Frames {
-        buffers: Vec::new(),
+        pool: OutputPool::Ahb(Vec::new()),
         ready: VecDeque::new(),
         pinned: Vec::new(),
+        slot_sem_consumed: Vec::new(),
     }));
     let ready_notify = Arc::new(Condvar::new());
 
@@ -322,6 +416,92 @@ pub fn create(
     )
 }
 
+fn init_gpu_decoder(width: i32, height: i32, chroma: i32) -> Result<(Arc<GpuDecoder>, OutputPool)> {
+    // Prefer sharing the OpenXR VkDevice on its dedicated 2nd queue when available and healthy.
+    if let Some(shared) = get_shared_vulkan_for_pyro() {
+        if shared.is_leaked() {
+            warn!(
+                "PyroWave shared Vulkan queue was previously leaked; falling back to standalone device"
+            );
+        } else {
+            let shared_vk = PyroSharedVk {
+                get_instance_proc_addr: shared.get_instance_proc_addr(),
+                instance: shared.instance_raw(),
+                physical_device: shared.physical_device_raw(),
+                device: shared.device_raw(),
+                queue: shared.pyro_queue_raw(),
+                queue_family: shared.queue_family_index(),
+                _pad: 0,
+                instance_create_info: shared.instance_create_info_ptr(),
+                device_create_info: shared.device_create_info_ptr(),
+                leaked_flag: shared.leaked_flag_ptr(),
+            };
+            let mut out_images = vec![0u64; POOL];
+            let mut out_views = vec![0u64; POOL];
+            let mut error_bytes = [0u8; 512];
+            let raw = unsafe {
+                pyro_gpu_create_shared(
+                    width,
+                    height,
+                    chroma,
+                    POOL as i32,
+                    &shared_vk,
+                    out_images.as_mut_ptr(),
+                    out_views.as_mut_ptr(),
+                    error_bytes.as_mut_ptr(),
+                    error_bytes.len(),
+                )
+            };
+            if !raw.is_null() {
+                info!(
+                    "PyroWave sharing OpenXR VkDevice on dedicated queue 1 ({POOL} native VkImages, {width}x{height})"
+                );
+                let gpu = Arc::new(GpuDecoder {
+                    raw,
+                    _shared_vk: Some(shared),
+                });
+                let pool = OutputPool::NativeVk {
+                    images: out_images,
+                    views: out_views,
+                    size: UVec2::new(width as u32, height as u32),
+                };
+                return Ok((gpu, pool));
+            }
+            warn!(
+                "PyroWave shared VkDevice init failed ({}); falling back to standalone Vulkan device",
+                c_message(&error_bytes)
+            );
+        }
+    }
+
+    // Standalone Vulkan device + AHardwareBuffer fallback.
+    let buffers = allocate_buffers(width, height)?;
+    let pointers: Vec<*mut c_void> = buffers
+        .iter()
+        .map(|buffer| buffer.buffer.as_ptr().cast())
+        .collect();
+    let mut error_bytes = [0u8; 512];
+    let raw = unsafe {
+        pyro_gpu_create(
+            width,
+            height,
+            chroma,
+            pointers.as_ptr(),
+            pointers.len() as i32,
+            error_bytes.as_mut_ptr(),
+            error_bytes.len(),
+        )
+    };
+    if raw.is_null() {
+        bail!("{}", c_message(&error_bytes));
+    }
+    let gpu = Arc::new(GpuDecoder {
+        raw,
+        _shared_vk: None,
+    });
+    Ok((gpu, OutputPool::Ahb(buffers)))
+}
+
 fn decode_loop(
     config: VideoDecoderConfig,
     report_frame_decoded: impl Fn(Result<Duration>),
@@ -341,41 +521,22 @@ fn decode_loop(
         }
     };
 
-    let buffers = match allocate_buffers(width, height) {
-        Ok(buffers) => buffers,
+    let (gpu, pool) = match init_gpu_decoder(width, height, chroma) {
+        Ok(pair) => pair,
         Err(error) => {
-            error!("PyroWave image allocation failed: {error:#}");
+            error!("PyroWave decoder init failed: {error:#}");
             report_frame_decoded(Err(error));
             return;
         }
     };
-    let pointers: Vec<*mut c_void> = buffers
-        .iter()
-        .map(|buffer| buffer.buffer.as_ptr().cast())
-        .collect();
-    let mut error_bytes = [0u8; 512];
-    let gpu = unsafe {
-        pyro_gpu_create(
-            width,
-            height,
-            chroma,
-            pointers.as_ptr(),
-            pointers.len() as i32,
-            error_bytes.as_mut_ptr(),
-            error_bytes.len(),
-        )
-    };
-    if gpu.is_null() {
-        let error = c_message(&error_bytes);
-        error!("PyroWave decoder init failed: {error}");
-        report_frame_decoded(Err(balvr_common::anyhow::anyhow!(error)));
-        return;
-    }
-    let gpu = GpuDecoder(gpu);
     {
+        let pool_len = pool.len();
         let mut locked = frames.lock();
-        locked.pinned = vec![0; buffers.len()];
-        locked.buffers = buffers;
+        locked.pinned = vec![0; pool_len];
+        locked.slot_sem_consumed = (0..pool_len)
+            .map(|_| Arc::new(AtomicBool::new(true)))
+            .collect();
+        locked.pool = pool;
     }
 
     let mut decoded_frames = 0u32;
@@ -429,6 +590,10 @@ fn decode_loop(
             Err(error) => error!("PyroWave dropped a frame: {error:#}"),
         }
     }
+
+    // Clear unconsumed ready frames so their `Arc<GpuDecoder>` refs release immediately; any
+    // frame still leased by the renderer will drop `GpuDecoder` cleanly once queue 0 finishes.
+    frames.lock().ready.clear();
 }
 
 fn parse_config(buffer: &[u8]) -> Result<(i32, i32, i32)> {
@@ -504,7 +669,7 @@ fn allocate_pool(width: i32, height: i32, usage: HardwareBufferUsage) -> Result<
 }
 
 fn decode_one(
-    gpu: &GpuDecoder,
+    gpu: &Arc<GpuDecoder>,
     frames: &Mutex<Frames>,
     ready_notify: &Condvar,
     job: &Job,
@@ -512,38 +677,50 @@ fn decode_one(
     sizes: &mut Vec<usize>,
 ) -> Result<()> {
     fill_packets(&job.payload, pointers, sizes)?;
-    let index = {
-        let frames = frames.lock();
-        free_buffer(&frames).context("no free hardware buffer")?
+    let (index, prev_sem_consumed, next_sem_consumed) = {
+        let mut locked = frames.lock();
+        let idx = free_buffer(&locked).context("no free output slot")?;
+        let prev = locked.slot_sem_consumed[idx].load(Ordering::Acquire);
+        let next = Arc::new(AtomicBool::new(false));
+        locked.slot_sem_consumed[idx] = Arc::clone(&next);
+        (idx, prev, next)
     };
 
     let mut sync_fd: i32 = -1;
+    let mut ready_semaphore: u64 = 0;
     let mut error_bytes = [0u8; 512];
     let result = unsafe {
         pyro_gpu_decode(
-            gpu.0,
+            gpu.raw,
             pointers.as_ptr(),
             sizes.as_ptr(),
             pointers.len() as i32,
             index as i32,
+            i32::from(prev_sem_consumed),
             &mut sync_fd,
+            &mut ready_semaphore,
             error_bytes.as_mut_ptr(),
             error_bytes.len(),
         )
     };
     let acquire_fence_fd = (sync_fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(sync_fd) });
     if result != 0 {
+        // Restore consumed=true if decode failed before signaling the semaphore.
+        next_sem_consumed.store(true, Ordering::Release);
         bail!("{}", c_message(&error_bytes));
     }
 
     let mut frames = frames.lock();
     if frames.pinned[index] > 0 || frames.ready.iter().any(|frame| frame.index == index) {
-        bail!("hardware buffer {index} was reused while it was still queued");
+        bail!("output slot {index} was reused while it was still queued");
     }
     frames.ready.push_back(ReadyFrame {
         timestamp: job.timestamp,
         index,
         acquire_fence_fd,
+        ready_semaphore,
+        sem_consumed: (ready_semaphore != 0).then_some(next_sem_consumed),
+        gpu: Arc::clone(gpu),
     });
     while frames.ready.len() > READY_HOLD {
         frames.ready.pop_front();
@@ -553,7 +730,7 @@ fn decode_one(
 }
 
 fn free_buffer(frames: &Frames) -> Option<usize> {
-    (0..frames.buffers.len()).find(|index| {
+    (0..frames.pool.len()).find(|index| {
         frames.pinned[*index] == 0 && frames.ready.iter().all(|frame| frame.index != *index)
     })
 }

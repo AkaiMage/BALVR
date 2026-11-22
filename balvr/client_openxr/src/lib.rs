@@ -648,6 +648,19 @@ pub fn entry_point() {
                 }
             };
 
+            // Register shared OpenXR Vulkan device handles (dedicated 2nd queue) so PyroWave can
+            // decode on the same VkDevice; cleared automatically when this session scope exits.
+            struct SharedPyroVkGuard;
+            impl Drop for SharedPyroVkGuard {
+                fn drop(&mut self) {
+                    balvr_client_core::video_decoder::set_shared_vulkan_for_pyro(None);
+                }
+            }
+            balvr_client_core::video_decoder::set_shared_vulkan_for_pyro(
+                graphics_context.shared_vulkan_for_pyro(),
+            );
+            let _shared_pyro_vk_guard = SharedPyroVkGuard;
+
             let core_context = Arc::new(ClientCoreContext::new(capabilities, permissions));
 
             let interaction_context = Arc::new(RwLock::new(InteractionContext::new(

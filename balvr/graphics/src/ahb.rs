@@ -12,7 +12,7 @@
 //! with zero per-frame image/memory allocation churn.
 
 use crate::vk_util::VulkanCore;
-use ash::vk;
+use ash::vk::{self, Handle as _};
 use balvr_common::glam::UVec2;
 use std::{collections::HashMap, ffi::c_void, sync::Arc};
 
@@ -73,6 +73,9 @@ pub(crate) struct AhbImportCache {
     ahb_fn: Option<ash::android::external_memory_android_hardware_buffer::Device>,
     profiles: HashMap<AhbLayoutKey, AhbSamplerProfile>,
     entries: HashMap<CacheKey, ImportedAhb>,
+    /// Cached descriptor sets for same-device native `VkImageView`s (e.g. PyroWave shared device).
+    /// The caller owns the `VkImage`/`VkImageView`; this cache only owns the descriptor pools.
+    native_entries: HashMap<(u64, bool), (vk::DescriptorPool, vk::DescriptorSet)>,
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     use_counter: u64,
 }
@@ -92,6 +95,7 @@ impl AhbImportCache {
             ahb_fn,
             profiles: HashMap::new(),
             entries: HashMap::new(),
+            native_entries: HashMap::new(),
             use_counter: 0,
         }
     }
@@ -101,7 +105,6 @@ impl AhbImportCache {
     }
 
     /// Ensures the standard (non-YCbCr) immutable-sampler layout exists and returns it.
-    #[cfg(target_os = "android")]
     pub fn ensure_standard_profile(&mut self, nearest: bool) -> &AhbSamplerProfile {
         let key = AhbLayoutKey::Standard { nearest };
         if !self.profiles.contains_key(&key) {
@@ -548,16 +551,77 @@ impl AhbImportCache {
         })
     }
 
-    /// Drops all cached AHardwareBuffer imports (keeping sampler profiles alive).
-    /// Must only be called after ensuring GPU work referencing them has completed.
+    /// Caches a descriptor set for a same-device native `VkImageView` (in
+    /// `SHADER_READ_ONLY_OPTIMAL`, standard RGBA format) without importing an `AHardwareBuffer`.
+    pub fn import_native_vk(
+        &mut self,
+        view: vk::ImageView,
+        nearest: bool,
+    ) -> (vk::DescriptorSet, AhbLayoutKey, vk::DescriptorSetLayout) {
+        let layout_key = AhbLayoutKey::Standard { nearest };
+        let set_layout = self.ensure_standard_profile(nearest).set_layout;
+        let key = (view.as_raw(), nearest);
+        if let Some(&(_, desc_set)) = self.native_entries.get(&key) {
+            return (desc_set, layout_key, set_layout);
+        }
+        let device = &self.core.device;
+        let pool_sizes = [vk::DescriptorPoolSize {
+            ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+            descriptor_count: 1,
+        }];
+        let desc_pool = unsafe {
+            device
+                .create_descriptor_pool(
+                    &vk::DescriptorPoolCreateInfo::default()
+                        .max_sets(1)
+                        .pool_sizes(&pool_sizes),
+                    None,
+                )
+                .expect("vkCreateDescriptorPool (native VkImage) failed")
+        };
+        let layouts = [set_layout];
+        let desc_set = unsafe {
+            device
+                .allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(desc_pool)
+                        .set_layouts(&layouts),
+                )
+                .expect("vkAllocateDescriptorSets (native VkImage) failed")[0]
+        };
+        let img_info = [vk::DescriptorImageInfo {
+            sampler: vk::Sampler::null(), // immutable sampler in layout
+            image_view: view,
+            image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        }];
+        let writes = [vk::WriteDescriptorSet::default()
+            .dst_set(desc_set)
+            .dst_binding(0)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .image_info(&img_info)];
+        unsafe {
+            device.update_descriptor_sets(&writes, &[]);
+        }
+        self.native_entries.insert(key, (desc_pool, desc_set));
+        (desc_set, layout_key, set_layout)
+    }
+
+    /// Drops all cached AHardwareBuffer imports and native VkImage descriptor sets (keeping
+    /// sampler profiles alive). Must only be called after ensuring GPU work referencing them has
+    /// completed.
     pub fn clear_entries(&mut self) {
-        if self.entries.is_empty() {
+        if self.entries.is_empty() && self.native_entries.is_empty() {
             return;
         }
         self.core.wait_idle();
         let drained: Vec<_> = self.entries.drain().map(|(_, v)| v).collect();
         for entry in drained {
             self.destroy_entry(entry);
+        }
+        for (_, (desc_pool, _)) in self.native_entries.drain() {
+            unsafe {
+                self.core.device.destroy_descriptor_pool(desc_pool, None);
+            }
         }
     }
 
