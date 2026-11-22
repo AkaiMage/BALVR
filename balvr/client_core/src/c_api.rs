@@ -529,7 +529,7 @@ pub extern "C" fn balvr_send_tracking(
     };
 
     if let Some(context) = &*CLIENT_CORE_CONTEXT.lock() {
-        context.send_tracking(TrackingData {
+        context.send_tracking(&TrackingData {
             poll_timestamp: Duration::from_nanos(poll_timestamp_ns),
             device_motions,
             hand_skeletons,

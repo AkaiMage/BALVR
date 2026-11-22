@@ -15,10 +15,7 @@ use balvr_session::{
     BodyTrackingBDConfig, BodyTrackingSourcesConfig, FaceTrackingSourcesConfig, Settings,
 };
 use openxr as xr;
-use std::{
-    collections::{HashMap, HashSet},
-    time::Duration,
-};
+use std::{collections::HashSet, time::Duration};
 use xr::SpaceLocationFlags;
 
 const IPD_CHANGE_EPS: f32 = 0.001;
@@ -146,9 +143,26 @@ fn check_ext_object<T>(name: &str, result: xr::Result<T>) -> Option<T> {
     }
 }
 
-pub enum ButtonAction {
-    Binary(xr::Action<bool>),
-    Scalar(xr::Action<f32>),
+/// Pre-resolved indices into `ButtonActions::binary` / `ButtonActions::scalar` for hot
+/// 270-360 Hz chord/desktop probes (eliminates SipHash lookups per tick).
+#[derive(Default, Clone, Copy)]
+pub struct HotHandActions {
+    pub trigger_value: Option<usize>,
+    pub trigger_click: Option<usize>,
+    pub squeeze_click: Option<usize>,
+    pub squeeze_value: Option<usize>,
+    pub thumbstick_x: Option<usize>,
+    pub thumbstick_y: Option<usize>,
+    pub face_touch: [Option<usize>; 2],
+}
+
+/// SoA separation of binary and scalar OpenXR button actions: dense typed arrays eliminate
+/// HashMap bucket probing and per-element enum branching in `update_buttons`.
+pub struct ButtonActions {
+    pub binary: Vec<(u64, xr::Action<bool>)>,
+    pub scalar: Vec<(u64, xr::Action<f32>)>,
+    /// 0 = left hand, 1 = right hand.
+    pub hot: [HotHandActions; 2],
 }
 
 pub struct HandInteraction {
@@ -240,7 +254,7 @@ pub struct InteractionContext {
     extra_extensions: Vec<String>,
     platform: Platform,
     pub action_set: xr::ActionSet,
-    pub button_actions: HashMap<u64, ButtonAction>,
+    pub button_actions: ButtonActions,
     pub hands_interaction: [HandInteraction; 2],
     multimodal_handle: Option<MultimodalMeta>,
     pub multimodal_hands_enabled: bool,
@@ -284,7 +298,9 @@ impl InteractionContext {
 
         // Create actions:
 
-        let mut button_actions = HashMap::new();
+        let mut binary_actions = Vec::new();
+        let mut scalar_actions = Vec::new();
+        let mut hot = [HotHandActions::default(); 2];
         let button_set = CONTROLLER_PROFILE_INFO
             .get(&controllers_profile_id)
             .unwrap()
@@ -300,16 +316,62 @@ impl InteractionContext {
                 name[1..].replace('_', " ")
             );
 
-            let action = match info.button_type {
-                ButtonType::Binary => ButtonAction::Binary(
-                    action_set.create_action(&name, &display_name, &[]).unwrap(),
-                ),
-                ButtonType::Scalar => ButtonAction::Scalar(
-                    action_set.create_action(&name, &display_name, &[]).unwrap(),
-                ),
-            };
-            button_actions.insert(*button_id, action);
+            match info.button_type {
+                ButtonType::Binary => {
+                    let idx = binary_actions.len();
+                    binary_actions.push((
+                        *button_id,
+                        action_set.create_action(&name, &display_name, &[]).unwrap(),
+                    ));
+                    if *button_id == *LEFT_TRIGGER_CLICK_ID {
+                        hot[0].trigger_click = Some(idx);
+                    } else if *button_id == *RIGHT_TRIGGER_CLICK_ID {
+                        hot[1].trigger_click = Some(idx);
+                    } else if *button_id == *LEFT_SQUEEZE_CLICK_ID {
+                        hot[0].squeeze_click = Some(idx);
+                    } else if *button_id == *RIGHT_SQUEEZE_CLICK_ID {
+                        hot[1].squeeze_click = Some(idx);
+                    } else if *button_id == *LEFT_X_TOUCH_ID {
+                        hot[0].face_touch[0] = Some(idx);
+                    } else if *button_id == *LEFT_Y_TOUCH_ID {
+                        hot[0].face_touch[1] = Some(idx);
+                    } else if *button_id == *RIGHT_A_TOUCH_ID {
+                        hot[1].face_touch[0] = Some(idx);
+                    } else if *button_id == *RIGHT_B_TOUCH_ID {
+                        hot[1].face_touch[1] = Some(idx);
+                    }
+                }
+                ButtonType::Scalar => {
+                    let idx = scalar_actions.len();
+                    scalar_actions.push((
+                        *button_id,
+                        action_set.create_action(&name, &display_name, &[]).unwrap(),
+                    ));
+                    if *button_id == *LEFT_TRIGGER_VALUE_ID {
+                        hot[0].trigger_value = Some(idx);
+                    } else if *button_id == *RIGHT_TRIGGER_VALUE_ID {
+                        hot[1].trigger_value = Some(idx);
+                    } else if *button_id == *LEFT_SQUEEZE_VALUE_ID {
+                        hot[0].squeeze_value = Some(idx);
+                    } else if *button_id == *RIGHT_SQUEEZE_VALUE_ID {
+                        hot[1].squeeze_value = Some(idx);
+                    } else if *button_id == *LEFT_THUMBSTICK_X_ID {
+                        hot[0].thumbstick_x = Some(idx);
+                    } else if *button_id == *LEFT_THUMBSTICK_Y_ID {
+                        hot[0].thumbstick_y = Some(idx);
+                    } else if *button_id == *RIGHT_THUMBSTICK_X_ID {
+                        hot[1].thumbstick_x = Some(idx);
+                    } else if *button_id == *RIGHT_THUMBSTICK_Y_ID {
+                        hot[1].thumbstick_y = Some(idx);
+                    }
+                }
+            }
         }
+        let button_actions = ButtonActions {
+            binary: binary_actions,
+            scalar: scalar_actions,
+            hot,
+        };
 
         let left_grip_action = action_set
             .create_action("left_grip_pose", "Left grip pose", &[])
@@ -334,16 +396,13 @@ impl InteractionContext {
 
         // Create action bindings:
 
-        for (id, action) in &button_actions {
+        for (id, action) in &button_actions.binary {
             let path = &BUTTON_INFO.get(id).unwrap().path;
-            match action {
-                ButtonAction::Binary(action) => {
-                    bindings.push(binding(action, path));
-                }
-                ButtonAction::Scalar(action) => {
-                    bindings.push(binding(action, path));
-                }
-            }
+            bindings.push(binding(action, path));
+        }
+        for (id, action) in &button_actions.scalar {
+            let path = &BUTTON_INFO.get(id).unwrap().path;
+            bindings.push(binding(action, path));
         }
 
         bindings.push(binding(
@@ -1022,153 +1081,123 @@ pub fn get_hand_data(
     }
 }
 
-pub fn update_buttons(
+pub fn update_buttons_into(
     xr_session: &xr::Session<xr::Vulkan>,
-    button_actions: &HashMap<u64, ButtonAction>,
-) -> Vec<ButtonEntry> {
-    let mut button_entries = Vec::new();
-    for (id, action) in button_actions {
-        match action {
-            ButtonAction::Binary(action) => {
-                let Ok(state) = action.state(xr_session, xr::Path::NULL) else {
-                    continue;
-                };
-
-                if state.changed_since_last_sync {
-                    button_entries.push(ButtonEntry {
-                        path_id: *id,
-                        value: ButtonValue::Binary(state.current_state),
-                    });
-                }
-            }
-            ButtonAction::Scalar(action) => {
-                let Ok(state) = action.state(xr_session, xr::Path::NULL) else {
-                    continue;
-                };
-
-                if state.changed_since_last_sync {
-                    button_entries.push(ButtonEntry {
-                        path_id: *id,
-                        value: ButtonValue::Scalar(state.current_state),
-                    });
-                }
-            }
+    button_actions: &ButtonActions,
+    out: &mut Vec<ButtonEntry>,
+) {
+    out.clear();
+    for (id, action) in &button_actions.binary {
+        let Ok(state) = action.state(xr_session, xr::Path::NULL) else {
+            continue;
+        };
+        if state.changed_since_last_sync {
+            out.push(ButtonEntry {
+                path_id: *id,
+                value: ButtonValue::Binary(state.current_state),
+            });
         }
     }
-
-    button_entries
+    for (id, action) in &button_actions.scalar {
+        let Ok(state) = action.state(xr_session, xr::Path::NULL) else {
+            continue;
+        };
+        if state.changed_since_last_sync {
+            out.push(ButtonEntry {
+                path_id: *id,
+                value: ButtonValue::Scalar(state.current_state),
+            });
+        }
+    }
 }
 
 const RIGHT_TRIGGER_PULL: f32 = 0.65;
 const SQUEEZE_PULL: f32 = 0.65;
 
+#[inline]
+fn binary_held_idx(
+    xr_session: &xr::Session<xr::Vulkan>,
+    button_actions: &ButtonActions,
+    idx: Option<usize>,
+) -> Option<bool> {
+    let idx = idx?;
+    button_actions.binary[idx]
+        .1
+        .state(xr_session, xr::Path::NULL)
+        .ok()
+        .map(|state| state.current_state)
+}
+
+#[inline]
+fn scalar_value_idx(
+    xr_session: &xr::Session<xr::Vulkan>,
+    button_actions: &ButtonActions,
+    idx: Option<usize>,
+) -> f32 {
+    let Some(idx) = idx else {
+        return 0.0;
+    };
+    button_actions.scalar[idx]
+        .1
+        .state(xr_session, xr::Path::NULL)
+        .map(|state| state.current_state)
+        .unwrap_or(0.0)
+}
+
 pub fn squeeze_held(
     xr_session: &xr::Session<xr::Vulkan>,
-    button_actions: &HashMap<u64, ButtonAction>,
+    button_actions: &ButtonActions,
     right: bool,
 ) -> bool {
-    let click = if right {
-        *RIGHT_SQUEEZE_CLICK_ID
-    } else {
-        *LEFT_SQUEEZE_CLICK_ID
-    };
-    if let Some(held) = binary_held(xr_session, button_actions, click) {
+    let hot = &button_actions.hot[usize::from(right)];
+    if let Some(held) = binary_held_idx(xr_session, button_actions, hot.squeeze_click) {
         return held;
     }
-    let value = if right {
-        *RIGHT_SQUEEZE_VALUE_ID
-    } else {
-        *LEFT_SQUEEZE_VALUE_ID
-    };
-    scalar_value(xr_session, button_actions, value) >= SQUEEZE_PULL
+    scalar_value_idx(xr_session, button_actions, hot.squeeze_value) >= SQUEEZE_PULL
 }
 
 pub fn thumbstick(
     xr_session: &xr::Session<xr::Vulkan>,
-    button_actions: &HashMap<u64, ButtonAction>,
+    button_actions: &ButtonActions,
     right: bool,
 ) -> Vec2 {
-    let (x_id, y_id) = if right {
-        (*RIGHT_THUMBSTICK_X_ID, *RIGHT_THUMBSTICK_Y_ID)
-    } else {
-        (*LEFT_THUMBSTICK_X_ID, *LEFT_THUMBSTICK_Y_ID)
-    };
+    let hot = &button_actions.hot[usize::from(right)];
     Vec2::new(
-        scalar_value(xr_session, button_actions, x_id),
-        scalar_value(xr_session, button_actions, y_id),
+        scalar_value_idx(xr_session, button_actions, hot.thumbstick_x),
+        scalar_value_idx(xr_session, button_actions, hot.thumbstick_y),
     )
-}
-
-fn binary_held(
-    xr_session: &xr::Session<xr::Vulkan>,
-    button_actions: &HashMap<u64, ButtonAction>,
-    id: u64,
-) -> Option<bool> {
-    match button_actions.get(&id) {
-        Some(ButtonAction::Binary(action)) => action
-            .state(xr_session, xr::Path::NULL)
-            .ok()
-            .map(|state| state.current_state),
-        _ => None,
-    }
-}
-
-fn scalar_value(
-    xr_session: &xr::Session<xr::Vulkan>,
-    button_actions: &HashMap<u64, ButtonAction>,
-    id: u64,
-) -> f32 {
-    match button_actions.get(&id) {
-        Some(ButtonAction::Scalar(action)) => action
-            .state(xr_session, xr::Path::NULL)
-            .map(|state| state.current_state)
-            .unwrap_or(0.0),
-        _ => 0.0,
-    }
 }
 
 pub fn right_trigger_pulled(
     xr_session: &xr::Session<xr::Vulkan>,
-    button_actions: &HashMap<u64, ButtonAction>,
+    button_actions: &ButtonActions,
 ) -> bool {
     trigger_pulled(xr_session, button_actions, true)
 }
 
 pub fn trigger_pulled(
     xr_session: &xr::Session<xr::Vulkan>,
-    button_actions: &HashMap<u64, ButtonAction>,
+    button_actions: &ButtonActions,
     right: bool,
 ) -> bool {
-    let value_id = if right {
-        *RIGHT_TRIGGER_VALUE_ID
-    } else {
-        *LEFT_TRIGGER_VALUE_ID
-    };
-    let click_id = if right {
-        *RIGHT_TRIGGER_CLICK_ID
-    } else {
-        *LEFT_TRIGGER_CLICK_ID
-    };
-    if scalar_value(xr_session, button_actions, value_id) >= RIGHT_TRIGGER_PULL {
+    let hot = &button_actions.hot[usize::from(right)];
+    if scalar_value_idx(xr_session, button_actions, hot.trigger_value) >= RIGHT_TRIGGER_PULL {
         return true;
     }
-    binary_held(xr_session, button_actions, click_id).unwrap_or(false)
+    binary_held_idx(xr_session, button_actions, hot.trigger_click).unwrap_or(false)
 }
 
 /// The thumb is on that hand's face buttons. The thumbstick and the thumbrest do not count:
 /// resting there is the usual grip, and a lifted thumb is a left click.
 pub fn thumb_on_buttons(
     xr_session: &xr::Session<xr::Vulkan>,
-    button_actions: &HashMap<u64, ButtonAction>,
+    button_actions: &ButtonActions,
     right: bool,
 ) -> bool {
-    let ids: &[u64] = if right {
-        &[*RIGHT_A_TOUCH_ID, *RIGHT_B_TOUCH_ID]
-    } else {
-        &[*LEFT_X_TOUCH_ID, *LEFT_Y_TOUCH_ID]
-    };
-    ids.iter()
-        .any(|id| binary_held(xr_session, button_actions, *id) == Some(true))
+    let hot = &button_actions.hot[usize::from(right)];
+    hot.face_touch
+        .iter()
+        .any(|&idx| binary_held_idx(xr_session, button_actions, idx) == Some(true))
 }
 
 /// OpenXR aim pose. -Z is the direction the controller is pointing.

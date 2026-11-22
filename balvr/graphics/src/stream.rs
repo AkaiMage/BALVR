@@ -272,8 +272,9 @@ struct RetainedDirectFrame {
 
 #[derive(Default)]
 struct DirectSlotResources {
-    frames: Vec<DecodedFrame>,
-    wait_semaphores: Vec<vk::Semaphore>,
+    frames: [Option<DecodedFrame>; 3],
+    wait_semaphores: [vk::Semaphore; 3],
+    wait_semaphore_count: usize,
     has_timing: bool,
 }
 
@@ -291,6 +292,9 @@ struct AppFdmState {
     level: u8,
     images: [[StagedOptimalFdmImage; FRAME_RING]; 2],
     framebuffers: [Vec<[vk::Framebuffer; FRAME_RING]>; 2],
+    /// Last uploaded gaze center UV per `(eye, ring_slot)` so stationary/fixed FDM skips
+    /// redundant staging fills, DMA copies, and barriers.
+    slot_centers: [[Option<Vec2>; FRAME_RING]; 2],
     logged_dynamic_update: bool,
 }
 
@@ -644,6 +648,7 @@ impl DirectStreamBackend {
                 level,
                 images,
                 framebuffers: app_fdm_framebuffers,
+                slot_centers: [[None; FRAME_RING]; 2],
                 logged_dynamic_update: false,
             })),
             _ => None,
@@ -1001,11 +1006,14 @@ impl DirectStreamBackend {
 
         // Collect async decoder acquire fences -> Vulkan binary wait semaphores (GPU-side wait,
         // zero CPU blocking!) and pin all sampled DecodedFrames until this command buffer's fence
-        // signals.
-        let mut wait_semaphores: Vec<vk::Semaphore> = Vec::new();
-        let mut pooled_semaphores: Vec<vk::Semaphore> = Vec::new();
-        let mut wait_stages: Vec<vk::PipelineStageFlags> = Vec::new();
-        let mut pinned_frames: Vec<DecodedFrame> = Vec::new();
+        // signals (max 3: 2 eyes + 1 foveal inset, inline on stack with zero heap allocations).
+        let mut wait_semaphores = [vk::Semaphore::null(); 3];
+        let mut wait_count = 0usize;
+        let mut pooled_semaphores = [vk::Semaphore::null(); 3];
+        let mut pooled_count = 0usize;
+        let wait_stages = [vk::PipelineStageFlags::FRAGMENT_SHADER; 3];
+        let mut pinned_frames: [Option<DecodedFrame>; 3] = [None, None, None];
+        let mut pinned_count = 0usize;
 
         #[allow(clippy::type_complexity)]
         let mut eye_imports: [Option<(
@@ -1036,16 +1044,18 @@ impl DirectStreamBackend {
 
             let mut sem_pool = self.semaphore_pool.borrow_mut();
             let mut attach_frame_sync = |frame: &DecodedFrame| {
-                pinned_frames.push(frame.clone());
+                pinned_frames[pinned_count] = Some(frame.clone());
+                pinned_count += 1;
                 if let Some(sem) = frame.take_acquire_semaphore() {
-                    wait_semaphores.push(sem);
-                    wait_stages.push(vk::PipelineStageFlags::FRAGMENT_SHADER);
+                    wait_semaphores[wait_count] = sem;
+                    wait_count += 1;
                 } else if let Some(fd) = frame.take_acquire_fence_fd()
                     && let Some(sem) = consume_sync_fd_into_semaphore(core, fd, &mut sem_pool)
                 {
-                    wait_semaphores.push(sem);
-                    pooled_semaphores.push(sem);
-                    wait_stages.push(vk::PipelineStageFlags::FRAGMENT_SHADER);
+                    wait_semaphores[wait_count] = sem;
+                    wait_count += 1;
+                    pooled_semaphores[pooled_count] = sem;
+                    pooled_count += 1;
                 }
             };
 
@@ -1071,11 +1081,11 @@ impl DirectStreamBackend {
                         let image = imported.image;
                         let desc_set = imported.descriptor_set;
                         let layout_key = imported.layout_key;
+                        let set_layout = imported.set_layout;
                         let shader_id = imported.shader_ycbcr_identity;
                         let is_ext = imported.is_external_yuv;
                         let first_use = !imported.transitioned;
                         imported.transitioned = true;
-                        let set_layout = cache.get_profile(layout_key).unwrap().set_layout;
                         eye_imports[eye] = Some((
                             image, desc_set, layout_key, set_layout, shader_id, is_ext, first_use,
                             scale,
@@ -1096,11 +1106,11 @@ impl DirectStreamBackend {
                     let image = imported.image;
                     let desc_set = imported.descriptor_set;
                     let layout_key = imported.layout_key;
+                    let set_layout = imported.set_layout;
                     let shader_id = imported.shader_ycbcr_identity;
                     let is_ext = imported.is_external_yuv;
                     let first_use = !imported.transitioned;
                     imported.transitioned = true;
-                    let set_layout = cache.get_profile(layout_key).unwrap().set_layout;
                     for eye in 0..2 {
                         eye_imports[eye] = Some((
                             image,
@@ -1153,10 +1163,10 @@ impl DirectStreamBackend {
                     let image = imported.image;
                     let desc_set = imported.descriptor_set;
                     let layout_key = imported.layout_key;
+                    let set_layout = imported.set_layout;
                     let is_ext = imported.is_external_yuv;
                     let first_use = !imported.transitioned;
                     imported.transitioned = true;
-                    let set_layout = cache.get_profile(layout_key).unwrap().set_layout;
                     inset_import = Some((
                         inset.clone(),
                         image,
@@ -1258,26 +1268,32 @@ impl DirectStreamBackend {
         self.context
             .cmd_ring
             .borrow_mut()
-            .record_and_submit_with_waits(&wait_semaphores, &wait_stages, |cmd, ring_slot| {
-                // `record_and_submit_with_waits` has already waited on `fences[ring_slot]`, so all
-                // frames, semaphores, and GPU timestamps from `FRAME_RING` submits ago are ready.
-                self.ubo_ring.reset_slot(ring_slot);
-                let prev_had_timing = {
-                    let mut slots = self.slot_resources.borrow_mut();
-                    let old = mem::replace(
-                        &mut slots[ring_slot],
-                        DirectSlotResources {
-                            frames: pinned_frames,
-                            wait_semaphores: pooled_semaphores,
-                            has_timing: self.gpu_timer.is_some(),
-                        },
-                    );
-                    // Fence for `ring_slot` has signaled, so temporary SYNC_FD payloads are
-                    // automatically discarded and the VkSemaphores are clean to recycle.
-                    self.semaphore_pool.borrow_mut().extend(old.wait_semaphores);
-                    drop(old.frames);
-                    old.has_timing
-                };
+            .record_and_submit_with_waits(
+                &wait_semaphores[..wait_count],
+                &wait_stages[..wait_count],
+                |cmd, ring_slot| {
+                    // `record_and_submit_with_waits` has already waited on `fences[ring_slot]`, so all
+                    // frames, semaphores, and GPU timestamps from `FRAME_RING` submits ago are ready.
+                    self.ubo_ring.reset_slot(ring_slot);
+                    let prev_had_timing = {
+                        let mut slots = self.slot_resources.borrow_mut();
+                        let old = mem::replace(
+                            &mut slots[ring_slot],
+                            DirectSlotResources {
+                                frames: pinned_frames,
+                                wait_semaphores: pooled_semaphores,
+                                wait_semaphore_count: pooled_count,
+                                has_timing: self.gpu_timer.is_some(),
+                            },
+                        );
+                        // Fence for `ring_slot` has signaled, so temporary SYNC_FD payloads are
+                        // automatically discarded and the VkSemaphores are clean to recycle.
+                        self.semaphore_pool
+                            .borrow_mut()
+                            .extend_from_slice(&old.wait_semaphores[..old.wait_semaphore_count]);
+                        drop(old.frames);
+                        old.has_timing
+                    };
 
                 if let Some(ref timer_cell) = self.gpu_timer {
                     let mut timer = timer_cell.borrow_mut();
@@ -1426,6 +1442,7 @@ impl DirectStreamBackend {
                     let mut pre_barriers = [vk::ImageMemoryBarrier::default(); 2];
                     let mut post_barriers = [vk::ImageMemoryBarrier::default(); 2];
                     let mut copy_pairs = [(vk::Buffer::null(), vk::Image::null(), UVec2::ZERO); 2];
+                    let mut dirty_count = 0usize;
                     let subresource = vk::ImageSubresourceRange {
                         aspect_mask: vk::ImageAspectFlags::COLOR,
                         base_mip_level: 0,
@@ -1436,18 +1453,20 @@ impl DirectStreamBackend {
                     for (view_idx, vp) in view_params.iter().enumerate() {
                         app_fdm_fbs[view_idx] =
                             app_fdm.framebuffers[view_idx][vp.swapchain_index as usize][ring_slot];
+                        let center = centers_uv[view_idx];
+                        if app_fdm.slot_centers[view_idx][ring_slot]
+                            .is_some_and(|prev| prev.distance_squared(center) < 1e-6)
+                        {
+                            continue;
+                        }
+                        app_fdm.slot_centers[view_idx][ring_slot] = Some(center);
                         let fdm_img = &mut app_fdm.images[view_idx][ring_slot];
                         let size = fdm_img.size;
                         unsafe {
-                            fill_radial_fdm(
-                                fdm_img.staging_slice_mut(),
-                                size,
-                                centers_uv[view_idx],
-                                level,
-                            );
+                            fill_radial_fdm(fdm_img.staging_slice_mut(), size, center, level);
                         }
-                        copy_pairs[view_idx] = (fdm_img.staging_buffer, fdm_img.image, size);
-                        pre_barriers[view_idx] = vk::ImageMemoryBarrier::default()
+                        copy_pairs[dirty_count] = (fdm_img.staging_buffer, fdm_img.image, size);
+                        pre_barriers[dirty_count] = vk::ImageMemoryBarrier::default()
                             .src_access_mask(vk::AccessFlags::empty())
                             .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                             .old_layout(vk::ImageLayout::UNDEFINED)
@@ -1456,7 +1475,7 @@ impl DirectStreamBackend {
                             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                             .image(fdm_img.image)
                             .subresource_range(subresource);
-                        post_barriers[view_idx] = vk::ImageMemoryBarrier::default()
+                        post_barriers[dirty_count] = vk::ImageMemoryBarrier::default()
                             .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                             .dst_access_mask(vk::AccessFlags::FRAGMENT_DENSITY_MAP_READ_EXT)
                             .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
@@ -1465,52 +1484,55 @@ impl DirectStreamBackend {
                             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                             .image(fdm_img.image)
                             .subresource_range(subresource);
+                        dirty_count += 1;
                     }
-                    unsafe {
-                        device.cmd_pipeline_barrier(
-                            cmd,
-                            vk::PipelineStageFlags::TOP_OF_PIPE,
-                            vk::PipelineStageFlags::TRANSFER,
-                            vk::DependencyFlags::empty(),
-                            &[],
-                            &[],
-                            &pre_barriers,
-                        );
-                        for (src_buf, dst_img, size) in copy_pairs {
-                            let region = [vk::BufferImageCopy {
-                                buffer_offset: 0,
-                                buffer_row_length: 0,
-                                buffer_image_height: 0,
-                                image_subresource: vk::ImageSubresourceLayers {
-                                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                                    mip_level: 0,
-                                    base_array_layer: 0,
-                                    layer_count: 1,
-                                },
-                                image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
-                                image_extent: vk::Extent3D {
-                                    width: size.x,
-                                    height: size.y,
-                                    depth: 1,
-                                },
-                            }];
-                            device.cmd_copy_buffer_to_image(
+                    if dirty_count > 0 {
+                        unsafe {
+                            device.cmd_pipeline_barrier(
                                 cmd,
-                                src_buf,
-                                dst_img,
-                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                                &region,
+                                vk::PipelineStageFlags::TOP_OF_PIPE,
+                                vk::PipelineStageFlags::TRANSFER,
+                                vk::DependencyFlags::empty(),
+                                &[],
+                                &[],
+                                &pre_barriers[..dirty_count],
+                            );
+                            for &(src_buf, dst_img, size) in &copy_pairs[..dirty_count] {
+                                let region = [vk::BufferImageCopy {
+                                    buffer_offset: 0,
+                                    buffer_row_length: 0,
+                                    buffer_image_height: 0,
+                                    image_subresource: vk::ImageSubresourceLayers {
+                                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                                        mip_level: 0,
+                                        base_array_layer: 0,
+                                        layer_count: 1,
+                                    },
+                                    image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                                    image_extent: vk::Extent3D {
+                                        width: size.x,
+                                        height: size.y,
+                                        depth: 1,
+                                    },
+                                }];
+                                device.cmd_copy_buffer_to_image(
+                                    cmd,
+                                    src_buf,
+                                    dst_img,
+                                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                    &region,
+                                );
+                            }
+                            device.cmd_pipeline_barrier(
+                                cmd,
+                                vk::PipelineStageFlags::TRANSFER,
+                                vk::PipelineStageFlags::FRAGMENT_DENSITY_PROCESS_EXT,
+                                vk::DependencyFlags::empty(),
+                                &[],
+                                &[],
+                                &post_barriers[..dirty_count],
                             );
                         }
-                        device.cmd_pipeline_barrier(
-                            cmd,
-                            vk::PipelineStageFlags::TRANSFER,
-                            vk::PipelineStageFlags::FRAGMENT_DENSITY_PROCESS_EXT,
-                            vk::DependencyFlags::empty(),
-                            &[],
-                            &[],
-                            &post_barriers,
-                        );
                     }
                 }
 
@@ -1880,10 +1902,11 @@ impl Drop for DirectStreamBackend {
         let device = self.context.ash_device();
         unsafe {
             for slot in self.slot_resources.get_mut() {
-                for sem in slot.wait_semaphores.drain(..) {
+                for &sem in &slot.wait_semaphores[..slot.wait_semaphore_count] {
                     device.destroy_semaphore(sem, None);
                 }
-                slot.frames.clear();
+                slot.wait_semaphore_count = 0;
+                slot.frames = [None, None, None];
             }
             for sem in self.semaphore_pool.get_mut().drain(..) {
                 device.destroy_semaphore(sem, None);

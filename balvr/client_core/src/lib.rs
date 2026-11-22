@@ -417,15 +417,17 @@ impl ClientCoreContext {
         }
     }
 
-    pub fn send_tracking(&self, data: TrackingData) {
+    pub fn send_tracking(&self, data: &TrackingData) {
         dbg_client_core!("send_tracking");
 
-        if let Some(sender) = &mut *self.connection_context.tracking_sender.lock() {
-            sender.send_header(&data).ok();
-
-            if let Some(stats) = &mut *self.connection_context.statistics_manager.lock() {
-                stats.report_input_acquired(data.poll_timestamp);
-            }
+        let sent = if let Some(sender) = &mut *self.connection_context.tracking_sender.lock() {
+            sender.send_header(data).ok();
+            true
+        } else {
+            false
+        };
+        if sent && let Some(stats) = &mut *self.connection_context.statistics_manager.lock() {
+            stats.report_input_acquired(data.poll_timestamp);
         }
     }
 
@@ -440,14 +442,15 @@ impl ClientCoreContext {
     pub fn get_total_prediction_offset(&self) -> Duration {
         dbg_client_core!("get_total_prediction_offset");
 
-        if let Some(stats) = &*self.connection_context.statistics_manager.lock() {
-            Duration::min(
-                stats.average_total_pipeline_latency(),
-                *self.connection_context.max_prediction.read(),
-            )
-        } else {
-            Duration::ZERO
-        }
+        let avg_ns = self
+            .connection_context
+            .avg_pipeline_latency_ns
+            .load(std::sync::atomic::Ordering::Acquire);
+        let max_ns = self
+            .connection_context
+            .max_prediction_ns
+            .load(std::sync::atomic::Ordering::Acquire);
+        Duration::from_nanos(avg_ns.min(max_ns))
     }
 
     /// The callback should return true if the frame was successfully submitted to the decoder
@@ -578,12 +581,26 @@ impl ClientCoreContext {
     pub fn report_submit(&self, timestamp: Duration, vsync_queue: Duration) {
         dbg_client_core!("report_submit");
 
-        if let Some(stats) = &mut *self.connection_context.statistics_manager.lock()
-            && stats.report_submit(timestamp, vsync_queue)
+        // Compute summary and drop `statistics_manager` before acquiring `statistics_sender`
+        // so blocking socket sends never stall 270-360 Hz tracking or decode threads.
+        let summary = {
+            if let Some(stats) = &mut *self.connection_context.statistics_manager.lock()
+                && let Some((summary, avg_latency)) =
+                    stats.report_submit_summary(timestamp, vsync_queue)
+            {
+                self.connection_context.avg_pipeline_latency_ns.store(
+                    avg_latency.as_nanos().min(u64::MAX as u128) as u64,
+                    std::sync::atomic::Ordering::Release,
+                );
+                Some(summary)
+            } else {
+                None
+            }
+        };
+        if let Some(summary) = summary
             && let Some(sender) = &mut *self.connection_context.statistics_sender.lock()
-            && let Some(stats) = stats.summary(timestamp)
         {
-            sender.send_header(&stats).ok();
+            sender.send_header(&summary).ok();
         }
     }
 

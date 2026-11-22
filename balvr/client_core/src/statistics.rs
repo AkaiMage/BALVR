@@ -27,6 +27,8 @@ pub struct EyeSkew {
 }
 
 pub struct StatisticsManager {
+    // SoA split: dense 16-byte timestamps scanned without pulling ~208-byte HistoryFrames into L1.
+    timestamps: VecDeque<Duration>,
     history_buffer: VecDeque<HistoryFrame>,
     max_history_size: usize,
     prev_vsync: Instant,
@@ -37,7 +39,8 @@ impl StatisticsManager {
     pub fn new(max_history_size: usize) -> Self {
         Self {
             max_history_size,
-            history_buffer: VecDeque::new(),
+            timestamps: VecDeque::with_capacity(max_history_size + 1),
+            history_buffer: VecDeque::with_capacity(max_history_size + 1),
             prev_vsync: Instant::now(),
             total_pipeline_latency_average: SlidingWindowAverage::new(
                 Duration::ZERO,
@@ -46,66 +49,80 @@ impl StatisticsManager {
         }
     }
 
-    pub fn report_input_acquired(&mut self, target_timestamp: Duration) {
-        if !self
-            .history_buffer
+    #[inline]
+    fn find_index(&self, target_timestamp: Duration) -> Option<usize> {
+        self.timestamps
             .iter()
-            .any(|frame| frame.client_stats.target_timestamp == target_timestamp)
-        {
-            self.history_buffer.push_front(HistoryFrame {
-                input_acquired: Instant::now(),
-                video_packet_received: None,
-                eye_received: [None; 2],
-                eye_decoded: [None; 2],
-                eye_bytes: [0; 2],
-                client_stats: ClientStatistics {
-                    target_timestamp,
-                    ..Default::default()
-                },
-                submitted: false,
-            });
-        }
+            .position(|&ts| ts == target_timestamp)
+    }
 
+    #[inline]
+    fn push_frame(&mut self, target_timestamp: Duration, frame: HistoryFrame) {
+        self.timestamps.push_front(target_timestamp);
+        self.history_buffer.push_front(frame);
         if self.history_buffer.len() > self.max_history_size {
+            self.timestamps.pop_back();
             self.history_buffer.pop_back();
+        }
+    }
+
+    pub fn report_input_acquired(&mut self, target_timestamp: Duration) {
+        // O(1) fast path for monotonic tracking timestamps (avoids scanning the entire history
+        // buffer on every 270-360 Hz tracking tick).
+        let already_present = match self.timestamps.front() {
+            None => false,
+            Some(&front) if target_timestamp > front => false,
+            Some(&front) if target_timestamp == front => true,
+            Some(_) => self.find_index(target_timestamp).is_some(),
+        };
+
+        if !already_present {
+            self.push_frame(
+                target_timestamp,
+                HistoryFrame {
+                    input_acquired: Instant::now(),
+                    video_packet_received: None,
+                    eye_received: [None; 2],
+                    eye_decoded: [None; 2],
+                    eye_bytes: [0; 2],
+                    client_stats: ClientStatistics {
+                        target_timestamp,
+                        ..Default::default()
+                    },
+                    submitted: false,
+                },
+            );
         }
     }
 
     pub fn report_video_packet_received(&mut self, target_timestamp: Duration) {
         let now = Instant::now();
-        if let Some(frame) = self
-            .history_buffer
-            .iter_mut()
-            .find(|frame| frame.client_stats.target_timestamp == target_timestamp)
-        {
+        if let Some(frame) = self.frame_mut(target_timestamp) {
             frame.video_packet_received.get_or_insert(now);
         } else {
             // Desktop frames carry a server capture timestamp with no client tracking poll.
             // Recording arrival here measures client dwell (decode + queue + render) and lets
             // the server subtract it from round-trip time to get exact network latency.
-            self.history_buffer.push_front(HistoryFrame {
-                input_acquired: now,
-                video_packet_received: Some(now),
-                eye_received: [None; 2],
-                eye_decoded: [None; 2],
-                eye_bytes: [0; 2],
-                client_stats: ClientStatistics {
-                    target_timestamp,
-                    ..Default::default()
+            self.push_frame(
+                target_timestamp,
+                HistoryFrame {
+                    input_acquired: now,
+                    video_packet_received: Some(now),
+                    eye_received: [None; 2],
+                    eye_decoded: [None; 2],
+                    eye_bytes: [0; 2],
+                    client_stats: ClientStatistics {
+                        target_timestamp,
+                        ..Default::default()
+                    },
+                    submitted: false,
                 },
-                submitted: false,
-            });
-            if self.history_buffer.len() > self.max_history_size {
-                self.history_buffer.pop_back();
-            }
+            );
         }
     }
 
     pub fn report_frame_decoded(&mut self, target_timestamp: Duration) {
-        if let Some(frame) = self
-            .history_buffer
-            .iter_mut()
-            .find(|frame| frame.client_stats.target_timestamp == target_timestamp)
+        if let Some(frame) = self.frame_mut(target_timestamp)
             && let Some(received) = frame.video_packet_received
         {
             let decode = Instant::now().saturating_duration_since(received);
@@ -133,10 +150,8 @@ impl StatisticsManager {
 
     /// None until both eyes of this frame have arrived and decoded.
     pub fn eye_skew(&self, target_timestamp: Duration) -> Option<EyeSkew> {
-        let frame = self
-            .history_buffer
-            .iter()
-            .find(|frame| frame.client_stats.target_timestamp == target_timestamp)?;
+        let idx = self.find_index(target_timestamp)?;
+        let frame = &self.history_buffer[idx];
         let skew = |[left, right]: [Option<Instant>; 2]| {
             let (left, right) = (left?, right?);
             Some(if right >= left {
@@ -152,17 +167,14 @@ impl StatisticsManager {
         })
     }
 
+    #[inline]
     fn frame_mut(&mut self, target_timestamp: Duration) -> Option<&mut HistoryFrame> {
-        self.history_buffer
-            .iter_mut()
-            .find(|frame| frame.client_stats.target_timestamp == target_timestamp)
+        let idx = self.find_index(target_timestamp)?;
+        self.history_buffer.get_mut(idx)
     }
 
     pub fn report_compositor_start(&mut self, target_timestamp: Duration) {
-        if let Some(frame) = self
-            .history_buffer
-            .iter_mut()
-            .find(|frame| frame.client_stats.target_timestamp == target_timestamp)
+        if let Some(frame) = self.frame_mut(target_timestamp)
             && let Some(received) = frame.video_packet_received
         {
             frame.client_stats.video_decoder_queue = Instant::now()
@@ -172,18 +184,25 @@ impl StatisticsManager {
 
     // vsync_queue is the latency between this call and the vsync. it cannot be measured by BALVR and
     // should be reported by the VR runtime
+    #[cfg(test)]
     pub fn report_submit(&mut self, target_timestamp: Duration, vsync_queue: Duration) -> bool {
+        self.report_submit_summary(target_timestamp, vsync_queue)
+            .is_some()
+    }
+
+    /// Submits frame timing and returns the resulting `ClientStatistics` summary and updated
+    /// average pipeline latency in one pass so callers can send statistics after releasing the lock.
+    pub fn report_submit_summary(
+        &mut self,
+        target_timestamp: Duration,
+        vsync_queue: Duration,
+    ) -> Option<(ClientStatistics, Duration)> {
         let now = Instant::now();
 
-        let Some(frame) = self
-            .history_buffer
-            .iter_mut()
-            .find(|frame| frame.client_stats.target_timestamp == target_timestamp)
-        else {
-            return false;
-        };
+        let idx = self.find_index(target_timestamp)?;
+        let frame = &mut self.history_buffer[idx];
         if frame.submitted {
-            return false;
+            return None;
         }
         frame.submitted = true;
         if let Some(received) = frame.video_packet_received {
@@ -194,25 +213,22 @@ impl StatisticsManager {
         frame.client_stats.vsync_queue = vsync_queue;
         frame.client_stats.total_pipeline_latency =
             now.saturating_duration_since(frame.input_acquired) + vsync_queue;
-        self.total_pipeline_latency_average
-            .submit_sample(frame.client_stats.total_pipeline_latency);
+        let total_latency = frame.client_stats.total_pipeline_latency;
 
         let vsync = now + vsync_queue;
         frame.client_stats.frame_interval = vsync.saturating_duration_since(self.prev_vsync);
+        let summary = frame.client_stats.clone();
         self.prev_vsync = vsync;
-        true
+        self.total_pipeline_latency_average
+            .submit_sample(total_latency);
+        let avg = self.total_pipeline_latency_average.get_average();
+        Some((summary, avg))
     }
 
+    #[cfg(test)]
     pub fn summary(&self, target_timestamp: Duration) -> Option<ClientStatistics> {
-        self.history_buffer
-            .iter()
-            .find(|frame| frame.client_stats.target_timestamp == target_timestamp)
-            .map(|frame| frame.client_stats.clone())
-    }
-
-    // latency used for head prediction
-    pub fn average_total_pipeline_latency(&self) -> Duration {
-        self.total_pipeline_latency_average.get_average()
+        let idx = self.find_index(target_timestamp)?;
+        Some(self.history_buffer[idx].client_stats.clone())
     }
 }
 

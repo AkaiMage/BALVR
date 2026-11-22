@@ -1655,6 +1655,15 @@ fn stream_input_loop(
     let mut prev_head_orient: Option<(Duration, Quat)> = None;
     let mut last_input_jump_log: Option<Instant> = None;
     let mut tick_count: u32 = 0;
+    // Reused across 270-360 Hz tracking ticks to avoid per-tick Vec allocations.
+    let mut tracking_data = TrackingData {
+        poll_timestamp: Duration::ZERO,
+        device_motions: Vec::with_capacity(16),
+        hand_skeletons: [None, None],
+        face: Default::default(),
+        body: None,
+    };
+    let mut button_entries = Vec::with_capacity(16);
 
     let mut deadline = Instant::now();
     while running.value() {
@@ -1736,7 +1745,8 @@ fn stream_input_loop(
             last_view_params = views;
         }
 
-        let mut device_motions = Vec::with_capacity(7);
+        let device_motions = &mut tracking_data.device_motions;
+        device_motions.clear();
 
         device_motions.push((*HEAD_ID, head_motion));
 
@@ -1827,7 +1837,7 @@ fn stream_input_loop(
             device_motions.append(&mut interaction::get_bd_motion_trackers(source, now));
         }
 
-        let button_entries = interaction::update_buttons(&xr_session, &int_ctx.button_actions);
+        interaction::update_buttons_into(&xr_session, &int_ctx.button_actions, &mut button_entries);
         drop(int_ctx_lock);
 
         // Even though the server is already adding the motion-to-photon latency, here we use
@@ -1835,22 +1845,20 @@ fn stream_input_loop(
         // with the poll timestamp instead of the vsync time. This is to ensure correctness when
         // submitting frames to OpenXR. This won't cause any desync with the server because no time
         // sync step is performed between client and server.
-        core_ctx.send_tracking(TrackingData {
-            poll_timestamp: target_time,
-            device_motions,
-            hand_skeletons: [
-                left_hand_data.skeleton_joints,
-                right_hand_data.skeleton_joints,
-            ],
-            face,
-            body,
-        });
+        tracking_data.poll_timestamp = target_time;
+        tracking_data.hand_skeletons = [
+            left_hand_data.skeleton_joints,
+            right_hand_data.skeleton_joints,
+        ];
+        tracking_data.face = face;
+        tracking_data.body = body;
+        core_ctx.send_tracking(&tracking_data);
 
         let raw_buttons = if button_entries.is_empty() {
             Vec::new()
         } else {
             button_entries
-                .into_iter()
+                .drain(..)
                 .map(|entry| (entry.path_id, entry.value))
                 .collect()
         };

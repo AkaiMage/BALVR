@@ -3967,28 +3967,35 @@ impl DesktopOverlayRenderer {
                 device.cmd_set_viewport(cmd, 0, &viewport);
                 device.cmd_set_scissor(cmd, 0, &scissor);
 
+                let mut bound_label: Option<bool> = None;
                 for quad in quads {
                     if quad.label {
-                        device.cmd_bind_pipeline(
-                            cmd,
-                            vk::PipelineBindPoint::GRAPHICS,
-                            label_pipeline,
-                        );
-                        device.cmd_bind_descriptor_sets(
-                            cmd,
-                            vk::PipelineBindPoint::GRAPHICS,
-                            self.label_pipeline_layout,
-                            0,
-                            &[label_desc_set],
-                            &[],
-                        );
+                        if bound_label != Some(true) {
+                            device.cmd_bind_pipeline(
+                                cmd,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                label_pipeline,
+                            );
+                            device.cmd_bind_descriptor_sets(
+                                cmd,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                self.label_pipeline_layout,
+                                0,
+                                &[label_desc_set],
+                                &[],
+                            );
+                            bound_label = Some(true);
+                        }
                         draw_menu_vk(device, cmd, self.label_pipeline_layout, &view_proj, quad);
                     } else {
-                        device.cmd_bind_pipeline(
-                            cmd,
-                            vk::PipelineBindPoint::GRAPHICS,
-                            menu_pipeline,
-                        );
+                        if bound_label != Some(false) {
+                            device.cmd_bind_pipeline(
+                                cmd,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                menu_pipeline,
+                            );
+                            bound_label = Some(false);
+                        }
                         draw_menu_vk(device, cmd, self.menu_pipeline_layout, &view_proj, quad);
                     }
                 }
@@ -4070,21 +4077,25 @@ impl DesktopOverlayRenderer {
 
                     if !menu.is_empty() {
                         let view_proj = view_projection(&view.view_params).to_cols_array();
+                        let mut bound_label: Option<bool> = None;
                         for quad in menu {
                             if quad.label {
-                                device.cmd_bind_pipeline(
-                                    cmd,
-                                    vk::PipelineBindPoint::GRAPHICS,
-                                    self.label_pipeline_resolved,
-                                );
-                                device.cmd_bind_descriptor_sets(
-                                    cmd,
-                                    vk::PipelineBindPoint::GRAPHICS,
-                                    self.label_pipeline_layout,
-                                    0,
-                                    &[label_desc_set],
-                                    &[],
-                                );
+                                if bound_label != Some(true) {
+                                    device.cmd_bind_pipeline(
+                                        cmd,
+                                        vk::PipelineBindPoint::GRAPHICS,
+                                        self.label_pipeline_resolved,
+                                    );
+                                    device.cmd_bind_descriptor_sets(
+                                        cmd,
+                                        vk::PipelineBindPoint::GRAPHICS,
+                                        self.label_pipeline_layout,
+                                        0,
+                                        &[label_desc_set],
+                                        &[],
+                                    );
+                                    bound_label = Some(true);
+                                }
                                 draw_menu_vk(
                                     device,
                                     cmd,
@@ -4093,11 +4104,14 @@ impl DesktopOverlayRenderer {
                                     quad,
                                 );
                             } else {
-                                device.cmd_bind_pipeline(
-                                    cmd,
-                                    vk::PipelineBindPoint::GRAPHICS,
-                                    self.menu_pipeline_resolved,
-                                );
+                                if bound_label != Some(false) {
+                                    device.cmd_bind_pipeline(
+                                        cmd,
+                                        vk::PipelineBindPoint::GRAPHICS,
+                                        self.menu_pipeline_resolved,
+                                    );
+                                    bound_label = Some(false);
+                                }
                                 draw_menu_vk(
                                     device,
                                     cmd,

@@ -120,11 +120,13 @@ pub fn play_audio_loop(
         bail!("Invalid audio sample rate");
     }
 
-    let batch_frames_count = sample_rate as usize * config.batch_ms as usize / 1000;
-    let average_buffer_frames_count =
-        sample_rate as usize * config.average_buffering_ms as usize / 1000;
+    let batch_frames_count = (sample_rate as usize * config.batch_ms as usize / 1000).max(1);
+    let average_buffer_frames_count = (sample_rate as usize * config.average_buffering_ms as usize
+        / 1000)
+        .max(batch_frames_count);
 
-    let sample_buffer = Arc::new(Mutex::new(VecDeque::new()));
+    let initial_cap = (2 * average_buffer_frames_count + batch_frames_count * 4) * 2;
+    let sample_buffer = Arc::new(Mutex::new(VecDeque::with_capacity(initial_cap)));
     let error = Arc::new(Mutex::new(None));
 
     let stream = AudioStreamBuilder::new()?

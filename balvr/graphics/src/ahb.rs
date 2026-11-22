@@ -52,6 +52,7 @@ pub(crate) struct ImportedAhb {
     pub descriptor_set: vk::DescriptorSet,
     pub desc_pool: vk::DescriptorPool,
     pub layout_key: AhbLayoutKey,
+    pub set_layout: vk::DescriptorSetLayout,
     pub shader_ycbcr_identity: bool,
     pub is_external_yuv: bool,
     /// False before the first Vulkan barrier on this `VkImage` (`initialLayout = UNDEFINED`).
@@ -72,7 +73,10 @@ pub(crate) struct AhbImportCache {
     #[cfg(target_os = "android")]
     ahb_fn: Option<ash::android::external_memory_android_hardware_buffer::Device>,
     profiles: HashMap<AhbLayoutKey, AhbSamplerProfile>,
-    entries: HashMap<CacheKey, ImportedAhb>,
+    /// SoA cache (~10-12 steady-state entries): parallel dense keys avoid hashing and double lookups.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    entry_keys: Vec<CacheKey>,
+    entries: Vec<ImportedAhb>,
     /// Cached descriptor sets for same-device native `VkImageView`s (e.g. PyroWave shared device).
     /// The caller owns the `VkImage`/`VkImageView`; this cache only owns the descriptor pools.
     native_entries: HashMap<(u64, bool), (vk::DescriptorPool, vk::DescriptorSet)>,
@@ -94,7 +98,8 @@ impl AhbImportCache {
             #[cfg(target_os = "android")]
             ahb_fn,
             profiles: HashMap::new(),
-            entries: HashMap::new(),
+            entry_keys: Vec::with_capacity(16),
+            entries: Vec::with_capacity(16),
             native_entries: HashMap::new(),
             use_counter: 0,
         }
@@ -189,23 +194,25 @@ impl AhbImportCache {
             self.use_counter += 1;
             let tick = self.use_counter;
 
-            if self.entries.contains_key(&key) {
-                let entry = self.entries.get_mut(&key).unwrap();
+            if let Some(idx) = self.entry_keys.iter().position(|k| *k == key) {
+                let entry = &mut self.entries[idx];
                 entry.last_used = tick;
                 return Some(entry);
             }
 
             // Evict oldest entry when cache is full (wait device idle first so no in-flight cmd
             // buffer references the evicted VkImage/VkDeviceMemory).
-            if self.entries.len() >= MAX_CACHE_ENTRIES {
-                if let Some((&oldest_key, _)) =
-                    self.entries.iter().min_by_key(|(_, entry)| entry.last_used)
-                {
-                    self.core.wait_idle();
-                    if let Some(old) = self.entries.remove(&oldest_key) {
-                        self.destroy_entry(old);
-                    }
-                }
+            if self.entries.len() >= MAX_CACHE_ENTRIES
+                && let Some((oldest_idx, _)) = self
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, entry)| entry.last_used)
+            {
+                self.core.wait_idle();
+                self.entry_keys.swap_remove(oldest_idx);
+                let old = self.entries.swap_remove(oldest_idx);
+                self.destroy_entry(old);
             }
 
             let Some(size) = (unsafe { crate::hardware_buffer_size(buffer) }) else {
@@ -409,24 +416,23 @@ impl AhbImportCache {
             // buffer while this VkImage/VkDeviceMemory is alive.
             unsafe { android_ahb_acquire(buffer) };
 
-            self.entries.insert(
-                key,
-                ImportedAhb {
-                    buffer_ptr: buffer as usize,
-                    size,
-                    image,
-                    memory,
-                    view,
-                    descriptor_set,
-                    desc_pool,
-                    layout_key,
-                    shader_ycbcr_identity,
-                    is_external_yuv,
-                    transitioned: false,
-                    last_used: tick,
-                },
-            );
-            self.entries.get_mut(&key)
+            self.entry_keys.push(key);
+            self.entries.push(ImportedAhb {
+                buffer_ptr: buffer as usize,
+                size,
+                image,
+                memory,
+                view,
+                descriptor_set,
+                desc_pool,
+                layout_key,
+                set_layout,
+                shader_ycbcr_identity,
+                is_external_yuv,
+                transitioned: false,
+                last_used: tick,
+            });
+            self.entries.last_mut()
         }
     }
 
@@ -614,7 +620,8 @@ impl AhbImportCache {
             return;
         }
         self.core.wait_idle();
-        let drained: Vec<_> = self.entries.drain().map(|(_, v)| v).collect();
+        self.entry_keys.clear();
+        let drained: Vec<_> = self.entries.drain(..).collect();
         for entry in drained {
             self.destroy_entry(entry);
         }

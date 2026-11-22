@@ -29,7 +29,7 @@ use std::{
     ops::Deref,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -91,7 +91,9 @@ pub struct ConnectionContext {
     pub desktop_decoder_callback: Mutex<Option<Box<DesktopDecoderCallback>>>,
     pub video_frame_metadata_queue: Mutex<VecDeque<(Duration, VideoFrameMetadata)>>,
     pub foveal_inset_queue: Mutex<VecDeque<(Duration, ReceivedFovealInset)>>,
-    pub max_prediction: RwLock<Duration>,
+    /// Lock-free mirrors (nanoseconds) for 270-360 Hz head prediction offset reads.
+    pub max_prediction_ns: AtomicU64,
+    pub avg_pipeline_latency_ns: AtomicU64,
     // Set before disconnect_notif is signaled. The streaming wait cannot use
     // the connection state as its condition: that state stays Streaming until
     // the wait returns, so a lost wakeup would park the pipeline forever.
@@ -666,8 +668,12 @@ fn connection_pipeline(
     let app = stream_config.app();
     let (is_vr, audio_config, game_audio_sample_rate, wired) = match stream_config {
         ClientStreamConfig::Vr(config) => {
-            *ctx.max_prediction.write() =
-                Duration::from_millis(config.settings.headset.max_prediction_ms);
+            ctx.max_prediction_ns.store(
+                Duration::from_millis(config.settings.headset.max_prediction_ms)
+                    .as_nanos()
+                    .min(u64::MAX as u128) as u64,
+                Ordering::Release,
+            );
             (
                 true,
                 config.settings.audio,
@@ -677,7 +683,7 @@ fn connection_pipeline(
         }
         ClientStreamConfig::Desktop(config) => {
             // Desktop frames carry no head pose to predict for.
-            *ctx.max_prediction.write() = Duration::ZERO;
+            ctx.max_prediction_ns.store(0, Ordering::Release);
             (
                 false,
                 config.settings.audio,
@@ -687,6 +693,7 @@ fn connection_pipeline(
         }
     };
 
+    ctx.avg_pipeline_latency_ns.store(0, Ordering::Release);
     *ctx.statistics_manager.lock() = Some(StatisticsManager::new(
         app.connection.statistics_history_size,
     ));

@@ -507,7 +507,7 @@ struct MenuLayer {
 struct KeyboardPicture {
     target: DesktopPictureTarget,
     size: UVec2,
-    painted: Option<Vec<MenuQuad>>,
+    painted_generation: Option<u64>,
 }
 
 /// Thin wrapper around a Vulkan OpenXR swapchain so `gfx_context.wait_idle()` runs before the
@@ -1168,6 +1168,10 @@ impl DesktopStreamContext {
         } else {
             vec![crate::default_view(), crate::default_view()]
         };
+        let last_keyboard_gen = self
+            .keyboard_picture
+            .as_ref()
+            .and_then(|picture| picture.painted_generation);
         let (looked, pictures, menu, pointers, labels, menu_frame, gaze, keyboard) = {
             let mut panel = self.panel.lock();
             if flags.contains(xr::ViewStateFlags::ORIENTATION_VALID) {
@@ -1180,19 +1184,25 @@ impl DesktopStreamContext {
                     down: left.down.min(right.down),
                 });
             }
+            let menu_frame = panel.menu_frame();
+            let (menu, labels) = if menu_frame.is_some() {
+                (panel.menu_quads(), panel.menu_labels())
+            } else {
+                (Vec::new(), Vec::new())
+            };
             (
                 panel.looked_stream(),
                 panel.panel_pictures(),
-                panel.menu_quads(),
+                menu,
                 panel
                     .aim_markers()
                     .into_iter()
                     .flatten()
                     .collect::<Vec<_>>(),
-                panel.menu_labels(),
-                panel.menu_frame(),
+                labels,
+                menu_frame,
                 panel.gaze_target(),
-                panel.keyboard_view(),
+                panel.keyboard_view_for_gen(last_keyboard_gen),
             )
         };
 
@@ -1321,10 +1331,10 @@ impl DesktopStreamContext {
             }
             self.blend_report = (Instant::now(), blending);
         }
-        self.overlay.set_labels(OverlaySurface::Menu, &labels);
         let menu_placement = if menu.is_empty() {
             None
         } else {
+            self.overlay.set_labels(OverlaySurface::Menu, &labels);
             menu_frame.and_then(|frame| self.paint_menu(&menu, &labels, &frame))
         };
         let keyboard_surface = keyboard
@@ -1782,22 +1792,22 @@ impl DesktopStreamContext {
             self.keyboard_picture = Some(KeyboardPicture {
                 target,
                 size,
-                painted: None,
+                painted_generation: None,
             });
         }
         let unchanged = self
             .keyboard_picture
             .as_ref()
-            .is_some_and(|picture| picture.painted.as_ref() == Some(&keyboard.quads));
-        if !unchanged {
+            .is_some_and(|picture| picture.painted_generation == Some(keyboard.visual_generation));
+        if !unchanged && let Some(quads) = keyboard.quads.as_deref() {
             let (canvas_w, canvas_h) = desktop_keyboard::canvas_size();
             let view = view_params_for_panel(Pose::IDENTITY, canvas_w, canvas_h);
             self.gpu_timer.begin(TIMED_MENU_PASS);
             self.overlay
-                .render_surface(OverlaySurface::Keyboard, 0, &view, &keyboard.quads);
+                .render_surface(OverlaySurface::Keyboard, 0, &view, quads);
             self.gpu_timer.end(TIMED_MENU_PASS);
             if let Some(picture) = self.keyboard_picture.as_mut() {
-                picture.painted = Some(keyboard.quads.clone());
+                picture.painted_generation = Some(keyboard.visual_generation);
             } else {
                 return None;
             }
@@ -2074,6 +2084,9 @@ fn desktop_input_loop(
     type Sight = (StreamSourceId, Option<u16>, u8, bool, [u8; 2]);
     let mut sent_sight: Vec<Sight> = Vec::new();
     let mut gaze_follow = GazeFollow::default();
+    // Coarse resolution/fovea/visibility checks only need ~30 Hz, not 270-360 Hz.
+    const SOURCE_NEEDS_INTERVAL: Duration = Duration::from_millis(33);
+    let mut last_needs_check: Option<Instant> = None;
     let mut deadline = Instant::now();
     let mut last_iteration = Instant::now();
     while running.value() {
@@ -2197,9 +2210,26 @@ fn desktop_input_loop(
         ));
         drop(int_ctx);
 
-        {
+        let now_instant = Instant::now();
+        let should_check_needs =
+            last_needs_check.is_none_or(|at| at.elapsed() >= SOURCE_NEEDS_INTERVAL);
+        // Drain panel outputs under a short lock and release `panel` BEFORE any OpenXR haptics or
+        // blocking TCP control sends so network hiccups never stall the 90 Hz render thread.
+        let (
+            pointers,
+            cursor,
+            scroll,
+            selections,
+            closed_panels,
+            player_controls,
+            key_events,
+            clicks,
+            look,
+            gaze_focus,
+            needs,
+        ) = {
             let mut panel = panel.lock();
-            panel.set_clock(Instant::now());
+            panel.set_clock(now_instant);
             panel.set_gaze(gaze);
             // A fist has no click ray, but the grab still needs the ray it closed on.
             panel.set_aims(grab_aims);
@@ -2209,53 +2239,78 @@ fn desktop_input_loop(
                 panel.toggle_menu();
                 info!("Thumb-ring pinch: panel menu");
             }
-            for pointer in panel.poll_pointer(aims, trigger, thumb) {
-                core_ctx.send_desktop_pointer(pointer);
-            }
-            if let Some(cursor) = panel.poll_cursor(aims) {
-                core_ctx.send_desktop_cursor(cursor);
-            }
-            if let Some(scroll) = panel.poll_scroll(aims, stick, dt) {
-                core_ctx.send_desktop_scroll(scroll);
-            }
-            for select in panel.take_selections() {
-                core_ctx.send_desktop_select(select);
-            }
-            for closed in panel.take_closed_panels() {
-                core_ctx.send_desktop_close_panel(closed);
-            }
-            for control in panel.take_player_controls() {
-                core_ctx.send_desktop_player(control);
-            }
-            for key in panel.take_key_events() {
-                core_ctx.send_desktop_key(key);
-            }
+            let pointers = panel.poll_pointer(aims, trigger, thumb);
+            let cursor = panel.poll_cursor(aims);
+            let scroll = panel.poll_scroll(aims, stick, dt);
+            let selections = panel.take_selections();
+            let closed_panels = panel.take_closed_panels();
+            let player_controls = panel.take_player_controls();
+            let key_events = panel.take_key_events();
             let clicks = panel.take_key_haptics();
-            if !clicks.is_empty() {
-                let int_ctx = interaction_ctx.read();
-                for hand in clicks {
-                    int_ctx.hands_interaction[hand]
-                        .vibration_action
-                        .apply_feedback(
-                            &xr_session,
-                            xr::Path::NULL,
-                            &xr::HapticVibration::new()
-                                .amplitude(KEY_CLICK_AMPLITUDE)
-                                .frequency(xr::FREQUENCY_UNSPECIFIED)
-                                .duration(xr::Duration::from_nanos(KEY_CLICK.as_nanos() as i64)),
-                        )
-                        .ok();
-                }
-            }
             let look = panel.looked_source();
-            if sent_look.is_none_or(|(sent, at)| sent != look || at.elapsed() >= LOOK_RESEND) {
-                core_ctx.send_desktop_look(look);
-                sent_look = Some((look, Instant::now()));
+            let gaze_focus = panel.gaze_focus();
+            let needs = should_check_needs.then(|| panel.source_needs());
+            (
+                pointers,
+                cursor,
+                scroll,
+                selections,
+                closed_panels,
+                player_controls,
+                key_events,
+                clicks,
+                look,
+                gaze_focus,
+                needs,
+            )
+        };
+
+        for pointer in pointers {
+            core_ctx.send_desktop_pointer(pointer);
+        }
+        if let Some(cursor) = cursor {
+            core_ctx.send_desktop_cursor(cursor);
+        }
+        if let Some(scroll) = scroll {
+            core_ctx.send_desktop_scroll(scroll);
+        }
+        for select in selections {
+            core_ctx.send_desktop_select(select);
+        }
+        for closed in closed_panels {
+            core_ctx.send_desktop_close_panel(closed);
+        }
+        for control in player_controls {
+            core_ctx.send_desktop_player(control);
+        }
+        for key in key_events {
+            core_ctx.send_desktop_key(key);
+        }
+        if !clicks.is_empty() {
+            let int_ctx = interaction_ctx.read();
+            for hand in clicks {
+                int_ctx.hands_interaction[hand]
+                    .vibration_action
+                    .apply_feedback(
+                        &xr_session,
+                        xr::Path::NULL,
+                        &xr::HapticVibration::new()
+                            .amplitude(KEY_CLICK_AMPLITUDE)
+                            .frequency(xr::FREQUENCY_UNSPECIFIED)
+                            .duration(xr::Duration::from_nanos(KEY_CLICK.as_nanos() as i64)),
+                    )
+                    .ok();
             }
-            if let Some(gaze) = gaze_follow.update(panel.gaze_focus(), Instant::now()) {
-                core_ctx.send_desktop_gaze(gaze);
-            }
-            let needs = panel.source_needs();
+        }
+        if sent_look.is_none_or(|(sent, at)| sent != look || at.elapsed() >= LOOK_RESEND) {
+            core_ctx.send_desktop_look(look);
+            sent_look = Some((look, Instant::now()));
+        }
+        if let Some(gaze) = gaze_follow.update(gaze_focus, Instant::now()) {
+            core_ctx.send_desktop_gaze(gaze);
+        }
+        if let Some(needs) = needs {
+            last_needs_check = Some(now_instant);
             // With eye tracking, a panel the eyes are away from needs fewer pixels.
             let needed: Vec<(StreamSourceId, f32, f32)> = needs
                 .iter()

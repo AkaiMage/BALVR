@@ -742,7 +742,9 @@ pub struct KeyboardView {
     pub pose: Pose,
     pub width_m: f32,
     pub height_m: f32,
-    pub quads: Vec<MenuQuad>,
+    pub visual_generation: u64,
+    /// `None` when the caller already painted `visual_generation` (skips rebuilding ~230 quads).
+    pub quads: Option<Vec<MenuQuad>>,
 }
 
 /// One picture in the room: a rectangle showing part of a desktop stream.
@@ -945,16 +947,24 @@ impl DesktopPanel {
         self.keyboard.toggle(self.head);
     }
 
+    #[cfg(test)]
     pub fn keyboard_view(&self) -> Option<KeyboardView> {
+        self.keyboard_view_for_gen(None)
+    }
+
+    pub fn keyboard_view_for_gen(&self, painted_generation: Option<u64>) -> Option<KeyboardView> {
         if !self.keyboard.shown() {
             return None;
         }
         let (width_m, height_m) = self.keyboard.size();
+        let visual_generation = self.keyboard.visual_generation();
+        let quads = (painted_generation != Some(visual_generation)).then(|| self.keyboard.quads());
         Some(KeyboardView {
             pose: self.keyboard.pose(),
             width_m,
             height_m,
-            quads: self.keyboard.quads(),
+            visual_generation,
+            quads,
         })
     }
 

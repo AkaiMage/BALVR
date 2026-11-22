@@ -2,7 +2,8 @@ use super::GraphicsContext;
 use crate::{
     ahb::AhbLayoutKey,
     vk_util::{
-        as_bytes, cmd_image_barrier, create_image_view_2d, create_shader_module, main_entry_name,
+        FRAME_RING, as_bytes, cmd_image_barrier, create_image_view_2d, create_shader_module,
+        main_entry_name,
     },
 };
 use ash::vk;
@@ -136,6 +137,9 @@ pub struct StagingRenderer {
     last_inset_color_check: Cell<Option<Instant>>,
     /// Buffer size last reported as larger than the picture, so it is logged once.
     logged_padded_buffer: Cell<Option<UVec2>>,
+    /// Per-ring-slot foveal inset leases kept alive until the slot's fence signals (avoids
+    /// synchronous `wait_all()` GPU stalls when sampling PyroWave native images).
+    slot_insets: RefCell<[Option<FovealInset>; FRAME_RING]>,
 }
 
 impl StagingRenderer {
@@ -244,6 +248,7 @@ impl StagingRenderer {
             inset_color_check,
             last_inset_color_check: Cell::new(None),
             logged_padded_buffer: Cell::new(None),
+            slot_insets: RefCell::new([const { None }; FRAME_RING]),
         }
     }
 
@@ -579,32 +584,37 @@ impl StagingRenderer {
                 (inset, img, set, is_ext, first, layout, pipe)
             },
         );
-        let wait_sems: Vec<vk::Semaphore> = inset_wait_sem.into_iter().collect();
-        let wait_stages: Vec<vk::PipelineStageFlags> =
-            vec![vk::PipelineStageFlags::FRAGMENT_SHADER; wait_sems.len()];
-        // If we waited on a PyroWave native semaphore, keep the `FovealInset` lease alive until
-        // this submission completes so PyroWave cannot recycle the slot mid-render.
+        let mut wait_sems = [vk::Semaphore::null(); 1];
+        let wait_stages = [vk::PipelineStageFlags::FRAGMENT_SHADER; 1];
+        let wait_count = if let Some(sem) = inset_wait_sem {
+            wait_sems[0] = sem;
+            1
+        } else {
+            0
+        };
+        // Keep the `FovealInset` lease pinned to this ring slot until its fence signals on wrap,
+        // avoiding a synchronous CPU `wait_all()` GPU stall every frame.
         let keep_inset = inset_draw.as_ref().map(|d| d.0.clone());
-        let has_native_wait = !wait_sems.is_empty();
         self.context
             .cmd_ring
             .borrow_mut()
-            .record_and_submit_with_waits(&wait_sems, &wait_stages, |cmd, _| {
-                self.record_main_eyes(
-                    device,
-                    cmd,
-                    &eye_imports,
-                    &eye_pipes,
-                    per_eye,
-                    &full_vp,
-                    &full_scissor,
-                    inset_draw,
-                );
-            });
-        if has_native_wait {
-            self.context.cmd_ring.borrow().wait_all();
-            drop(keep_inset);
-        }
+            .record_and_submit_with_waits(
+                &wait_sems[..wait_count],
+                &wait_stages[..wait_count],
+                |cmd, ring_slot| {
+                    self.slot_insets.borrow_mut()[ring_slot] = keep_inset;
+                    self.record_main_eyes(
+                        device,
+                        cmd,
+                        &eye_imports,
+                        &eye_pipes,
+                        per_eye,
+                        &full_vp,
+                        &full_scissor,
+                        inset_draw,
+                    );
+                },
+            );
     }
 
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -1073,6 +1083,9 @@ fn solve_normal_equations(mut a: [[f64; 4]; 4], mut b: [[f64; 3]; 4]) -> Option<
 impl Drop for StagingRenderer {
     fn drop(&mut self) {
         self.context.wait_idle();
+        for slot in self.slot_insets.get_mut() {
+            *slot = None;
+        }
         let device = self.context.ash_device();
         unsafe {
             for (_, p) in self.pipelines.borrow_mut().drain() {

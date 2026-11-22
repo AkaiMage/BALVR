@@ -166,90 +166,77 @@ pub enum AudioChannel {
     LowFrequency,
 }
 
-fn downmix_channels(channels: &[AudioChannel], data: &[u8], out_channels: u16, out: &mut Vec<u8>) {
-    let mut left = 0.0;
-    let mut right = 0.0;
-
-    for i in 0..channels.len() {
-        let [l, r] = match &channels[i] {
-            AudioChannel::FrontLeft => [1.0, 0.0],
-            AudioChannel::FrontRight => [0.0, 1.0],
-            AudioChannel::Center => [0.707, 0.707],
-            AudioChannel::SurroundLeft => [0.707, 0.0],
-            AudioChannel::SurroundRight => [0.0, 0.707],
-            AudioChannel::BackLeft => [0.707, 0.0],
-            AudioChannel::BackRight => [0.0, 0.707],
-            AudioChannel::Top => [0.577, 0.577],
-            AudioChannel::HighFrontLeft => [0.707, 0.0],
-            AudioChannel::HighFrontRight => [0.0, 0.707],
-            AudioChannel::HighFrontCenter => [0.5, 0.5],
-            AudioChannel::HighBackLeft => [0.5, 0.0],
-            AudioChannel::HighBackRight => [0.0, 0.5],
-            _ => [0.0, 0.0],
-        };
-        let val = i16::from_ne_bytes([data[i * 2], data[i * 2 + 1]]).to_sample::<f32>();
-        left += val * l;
-        right += val * r;
-    }
-
-    if out_channels == 1 {
-        out.extend_from_slice(&((left + right) / 2.0).to_sample::<i16>().to_ne_bytes());
-    } else {
-        out.extend_from_slice(&left.to_sample::<i16>().to_ne_bytes());
-        out.extend_from_slice(&right.to_sample::<i16>().to_ne_bytes());
+fn downmix_gains(in_channels: u16) -> &'static [[f32; 2]] {
+    const GAINS_2: &[[f32; 2]] = &[[1.0, 0.0], [0.0, 1.0]];
+    const GAINS_3: &[[f32; 2]] = &[[1.0, 0.0], [0.0, 1.0], [0.0, 0.0]];
+    const GAINS_4: &[[f32; 2]] = &[[1.0, 0.0], [0.0, 1.0], [0.707, 0.0], [0.0, 0.707]];
+    const GAINS_6: &[[f32; 2]] = &[
+        [1.0, 0.0],
+        [0.0, 1.0],
+        [0.707, 0.707],
+        [0.0, 0.0],
+        [0.707, 0.0],
+        [0.0, 0.707],
+    ];
+    const GAINS_8: &[[f32; 2]] = &[
+        [1.0, 0.0],
+        [0.0, 1.0],
+        [0.707, 0.707],
+        [0.0, 0.0],
+        [0.707, 0.0],
+        [0.0, 0.707],
+        [0.707, 0.0],
+        [0.0, 0.707],
+    ];
+    match in_channels {
+        2 => GAINS_2,
+        3 => GAINS_3,
+        4 => GAINS_4,
+        6 => GAINS_6,
+        8 => GAINS_8,
+        _ => unreachable!("Invalid input channel count"),
     }
 }
 
-fn downmix_audio(data: &[u8], in_channels: u16, out_channels: u16) -> Vec<u8> {
+fn downmix_audio_into(data: &[u8], in_channels: u16, out_channels: u16, out: &mut Vec<u8>) {
+    out.clear();
     if in_channels == out_channels {
-        data.to_vec()
+        out.extend_from_slice(data);
     } else if in_channels == 1 && out_channels == 2 {
-        let mut out = Vec::with_capacity(data.len() * 2);
+        out.reserve(data.len() * 2);
         for c in data.chunks_exact(2) {
             out.extend_from_slice(&[c[0], c[1], c[0], c[1]]);
         }
-        out
     } else {
-        let channels: &[AudioChannel] = match in_channels {
-            2 => &[AudioChannel::FrontLeft, AudioChannel::FrontRight],
-            3 => &[
-                AudioChannel::FrontLeft,
-                AudioChannel::FrontRight,
-                AudioChannel::LowFrequency,
-            ],
-            4 => &[
-                AudioChannel::FrontLeft,
-                AudioChannel::FrontRight,
-                AudioChannel::BackLeft,
-                AudioChannel::BackRight,
-            ],
-            6 => &[
-                AudioChannel::FrontLeft,
-                AudioChannel::FrontRight,
-                AudioChannel::Center,
-                AudioChannel::LowFrequency,
-                AudioChannel::SurroundLeft, // Sometimes actually BackLeft, has same level so it's okay
-                AudioChannel::SurroundRight, // Sometimes actually BackRight, has same level so it's okay
-            ],
-            8 => &[
-                AudioChannel::FrontLeft,
-                AudioChannel::FrontRight,
-                AudioChannel::Center,
-                AudioChannel::LowFrequency,
-                AudioChannel::BackLeft,
-                AudioChannel::BackRight,
-                AudioChannel::SurroundLeft,
-                AudioChannel::SurroundRight,
-            ],
-            _ => unreachable!("Invalid input channel count"),
-        };
-
+        let gains = downmix_gains(in_channels);
         let frame_bytes = in_channels as usize * 2;
-        let mut out = Vec::with_capacity(data.len() / frame_bytes * out_channels as usize * 2);
-        for c in data.chunks_exact(frame_bytes) {
-            downmix_channels(channels, c, out_channels, &mut out);
+        out.reserve(data.len() / frame_bytes * out_channels as usize * 2);
+        if out_channels == 1 {
+            for frame in data.chunks_exact(frame_bytes) {
+                let mut left = 0.0f32;
+                let mut right = 0.0f32;
+                for (i, &[l, r]) in gains.iter().enumerate() {
+                    let val =
+                        i16::from_ne_bytes([frame[i * 2], frame[i * 2 + 1]]).to_sample::<f32>();
+                    left += val * l;
+                    right += val * r;
+                }
+                out.extend_from_slice(&((left + right) * 0.5).to_sample::<i16>().to_ne_bytes());
+            }
+        } else {
+            for frame in data.chunks_exact(frame_bytes) {
+                let mut left = 0.0f32;
+                let mut right = 0.0f32;
+                for (i, &[l, r]) in gains.iter().enumerate() {
+                    let val =
+                        i16::from_ne_bytes([frame[i * 2], frame[i * 2 + 1]]).to_sample::<f32>();
+                    left += val * l;
+                    right += val * r;
+                }
+                out.extend_from_slice(&left.to_sample::<i16>().to_ne_bytes());
+                out.extend_from_slice(&right.to_sample::<i16>().to_ne_bytes());
+            }
         }
-        out
     }
 }
 
@@ -300,17 +287,26 @@ pub fn record_audio_blocking(
     let state = Arc::new(Mutex::new(AudioRecordState::Recording));
 
     // The capture callback only queues each batch. A dedicated thread sends it, so a socket busy
-    // with video never stalls capture and loses samples at the source.
+    // with video never stalls capture and loses samples at the source. A matching recycle channel
+    // keeps the real-time capture callback allocation-free in steady state.
     let (batches, batch_receiver) = mpsc::sync_channel::<Vec<u8>>(AUDIO_SEND_QUEUE);
+    let (recycle_sender, recycle_receiver) = mpsc::sync_channel::<Vec<u8>>(AUDIO_SEND_QUEUE + 2);
+    for _ in 0..AUDIO_SEND_QUEUE {
+        let _ = recycle_sender.try_send(Vec::with_capacity(4096));
+    }
 
     thread::scope(|scope| {
-        scope.spawn(move || {
-            #[cfg(windows)]
-            let _priority = crate::windows::raise_audio_thread_priority();
-            // Ends when the capture stream, which holds the other end, is dropped.
-            while let Ok(data) = batch_receiver.recv() {
-                if let Err(e) = sender.send_header_with_payload(&(), &data) {
-                    balvr_common::debug!("Failed to send audio batch: {e}");
+        scope.spawn({
+            let recycle_sender = recycle_sender.clone();
+            move || {
+                #[cfg(windows)]
+                let _priority = crate::windows::raise_audio_thread_priority();
+                // Ends when the capture stream, which holds the other end, is dropped.
+                while let Ok(data) = batch_receiver.recv() {
+                    if let Err(e) = sender.send_header_with_payload(&(), &data) {
+                        balvr_common::debug!("Failed to send audio batch: {e}");
+                    }
+                    let _ = recycle_sender.try_send(data);
                 }
             }
         });
@@ -322,8 +318,17 @@ pub fn record_audio_blocking(
                 let state = Arc::clone(&state);
                 let is_running = Arc::clone(&is_running);
                 // Reused across callbacks to avoid allocating on the real-time audio thread.
-                let mut pcm = Vec::<u8>::new();
+                let mut pcm = Vec::<u8>::with_capacity(8192);
                 move |data, _| {
+                    if !is_running() {
+                        *state.lock() = AudioRecordState::ShouldStop;
+                        return;
+                    }
+                    let mut out = match recycle_receiver.try_recv() {
+                        Ok(buf) => buf,
+                        Err(_) => return,
+                    };
+
                     pcm.clear();
                     match sample_format {
                         SampleFormat::I16 => {
@@ -349,12 +354,13 @@ pub fn record_audio_blocking(
                         _ => (),
                     }
 
-                    let data = downmix_audio(&pcm, in_channels, channels_count);
+                    downmix_audio_into(&pcm, in_channels, channels_count, &mut out);
 
-                    if is_running() {
-                        batches.try_send(data).ok();
-                    } else {
-                        *state.lock() = AudioRecordState::ShouldStop;
+                    if let Err(
+                        mpsc::TrySendError::Full(buf) | mpsc::TrySendError::Disconnected(buf),
+                    ) = batches.try_send(out)
+                    {
+                        let _ = recycle_sender.try_send(buf);
                     }
                 }
             },
@@ -416,12 +422,14 @@ pub fn fill_next_frame_batch(
     }
 
     if sample_buffer.len() >= needed_samples {
-        for (dst, src) in out[..needed_samples]
-            .iter_mut()
-            .zip(sample_buffer.drain(0..needed_samples))
-        {
-            *dst = src;
+        let (first, second) = sample_buffer.as_slices();
+        let take_first = first.len().min(needed_samples);
+        out[..take_first].copy_from_slice(&first[..take_first]);
+        let rem = needed_samples - take_first;
+        if rem > 0 {
+            out[take_first..needed_samples].copy_from_slice(&second[..rem]);
         }
+        drop(sample_buffer.drain(..needed_samples));
         out[needed_samples..].fill(0.0);
 
         if sample_buffer.len() < needed_samples {
@@ -464,7 +472,12 @@ pub fn receive_samples_loop(
 ) -> Result<()> {
     // The overflow cross-fade below needs at least one batch left in the buffer after draining.
     let average_buffer_frames_count = average_buffer_frames_count.max(batch_frames_count);
-    let mut recovery_sample_buffer = vec![];
+    let batch_samples = batch_frames_count * channels_count;
+    let mut new_samples = Vec::with_capacity(batch_samples * 2);
+    let mut recovery_sample_buffer =
+        Vec::with_capacity((average_buffer_frames_count + batch_frames_count * 2) * channels_count);
+    let mut overflow_fade_scratch = Vec::with_capacity(batch_samples);
+
     while is_running() {
         let data = match receiver.recv(Duration::from_millis(500)) {
             Ok(data) => data,
@@ -475,84 +488,110 @@ pub fn receive_samples_loop(
         };
         let (_, packet) = data.get()?;
 
-        let new_samples = packet
-            .chunks_exact(2)
-            .map(|c| i16::from_ne_bytes([c[0], c[1]]).to_sample::<f32>())
-            .collect::<Vec<_>>();
+        new_samples.clear();
+        new_samples.extend(
+            packet
+                .chunks_exact(2)
+                .map(|c| i16::from_ne_bytes([c[0], c[1]]).to_sample::<f32>()),
+        );
 
-        let mut sample_buffer_ref = sample_buffer.lock();
+        let had_packet_loss = data.had_packet_loss();
+        let mut logged_recovered = false;
+        let mut overflow_size = None;
 
-        if data.had_packet_loss() {
-            info!("Audio packet loss!");
+        {
+            let mut sample_buffer_ref = sample_buffer.lock();
 
-            if sample_buffer_ref.len() / channels_count < batch_frames_count {
-                sample_buffer_ref.clear();
-            } else {
-                // clear remaining samples
-                sample_buffer_ref.drain(batch_frames_count * channels_count..);
-            }
-
-            recovery_sample_buffer.clear();
-        }
-
-        if sample_buffer_ref.len() / channels_count < batch_frames_count {
-            recovery_sample_buffer.extend(sample_buffer_ref.drain(..));
-        }
-
-        if sample_buffer_ref.is_empty() || data.had_packet_loss() {
-            recovery_sample_buffer.extend(&new_samples);
-
-            if recovery_sample_buffer.len() / channels_count
-                > average_buffer_frames_count + batch_frames_count
-            {
-                // Fade-in
-                for f in 0..batch_frames_count {
-                    let volume = f as f32 / batch_frames_count as f32;
-                    for c in 0..channels_count {
-                        recovery_sample_buffer[f * channels_count + c] *= volume;
-                    }
+            if had_packet_loss {
+                if sample_buffer_ref.len() / channels_count < batch_frames_count {
+                    sample_buffer_ref.clear();
+                } else {
+                    // clear remaining samples
+                    sample_buffer_ref.drain(batch_samples..);
                 }
 
-                if data.had_packet_loss()
-                    && sample_buffer_ref.len() / channels_count == batch_frames_count
+                recovery_sample_buffer.clear();
+            }
+
+            if sample_buffer_ref.len() / channels_count < batch_frames_count {
+                recovery_sample_buffer.extend(sample_buffer_ref.drain(..));
+            }
+
+            if sample_buffer_ref.is_empty() || had_packet_loss {
+                recovery_sample_buffer.extend_from_slice(&new_samples);
+
+                if recovery_sample_buffer.len() / channels_count
+                    > average_buffer_frames_count + batch_frames_count
                 {
-                    // Add a fade-out to make a cross-fade.
+                    // Fade-in
                     for f in 0..batch_frames_count {
-                        let volume = 1. - f as f32 / batch_frames_count as f32;
+                        let volume = f as f32 / batch_frames_count as f32;
                         for c in 0..channels_count {
-                            recovery_sample_buffer[f * channels_count + c] +=
-                                sample_buffer_ref[f * channels_count + c] * volume;
+                            recovery_sample_buffer[f * channels_count + c] *= volume;
                         }
                     }
 
-                    sample_buffer_ref.clear();
-                }
+                    if had_packet_loss
+                        && sample_buffer_ref.len() / channels_count == batch_frames_count
+                    {
+                        // Add a fade-out to make a cross-fade.
+                        for f in 0..batch_frames_count {
+                            let volume = 1. - f as f32 / batch_frames_count as f32;
+                            for c in 0..channels_count {
+                                recovery_sample_buffer[f * channels_count + c] +=
+                                    sample_buffer_ref[f * channels_count + c] * volume;
+                            }
+                        }
 
-                sample_buffer_ref.extend(recovery_sample_buffer.drain(..));
-                info!("Audio recovered");
+                        sample_buffer_ref.clear();
+                    }
+
+                    sample_buffer_ref.extend(recovery_sample_buffer.drain(..));
+                    logged_recovered = true;
+                }
+            } else {
+                sample_buffer_ref.extend(new_samples.iter().copied());
             }
-        } else {
-            sample_buffer_ref.extend(&new_samples);
+
+            // todo: use smarter policy with EventTiming
+            let buffer_frames_size = sample_buffer_ref.len() / channels_count;
+            if buffer_frames_size > 2 * average_buffer_frames_count + batch_frames_count {
+                overflow_size = Some(buffer_frames_size);
+
+                // Only the first batch of drained samples is needed for the cross-fade.
+                let drain_samples =
+                    (buffer_frames_size - average_buffer_frames_count) * channels_count;
+                overflow_fade_scratch.clear();
+                let copy_count = batch_samples.min(drain_samples);
+                let (first, second) = sample_buffer_ref.as_slices();
+                let take_first = first.len().min(copy_count);
+                overflow_fade_scratch.extend_from_slice(&first[..take_first]);
+                if take_first < copy_count {
+                    overflow_fade_scratch.extend_from_slice(&second[..copy_count - take_first]);
+                }
+                drop(sample_buffer_ref.drain(0..drain_samples));
+
+                // Render a cross-fade.
+                for f in 0..batch_frames_count {
+                    let volume = f as f32 / batch_frames_count as f32;
+                    for c in 0..channels_count {
+                        let index = f * channels_count + c;
+                        sample_buffer_ref[index] = sample_buffer_ref[index]
+                            .mul_add(volume, overflow_fade_scratch[index] * (1. - volume));
+                    }
+                }
+            }
         }
 
-        // todo: use smarter policy with EventTiming
-        let buffer_frames_size = sample_buffer_ref.len() / channels_count;
-        if buffer_frames_size > 2 * average_buffer_frames_count + batch_frames_count {
+        // Log outside the real-time audio mutex to prevent priority inversion / logcat stalls.
+        if had_packet_loss {
+            info!("Audio packet loss!");
+        }
+        if logged_recovered {
+            info!("Audio recovered");
+        }
+        if let Some(buffer_frames_size) = overflow_size {
             info!("Audio buffer overflow! size: {buffer_frames_size}");
-
-            let drained_samples = sample_buffer_ref
-                .drain(0..(buffer_frames_size - average_buffer_frames_count) * channels_count)
-                .collect::<Vec<_>>();
-
-            // Render a cross-fade.
-            for f in 0..batch_frames_count {
-                let volume = f as f32 / batch_frames_count as f32;
-                for c in 0..channels_count {
-                    let index = f * channels_count + c;
-                    sample_buffer_ref[index] = sample_buffer_ref[index]
-                        .mul_add(volume, drained_samples[index] * (1. - volume));
-                }
-            }
         }
     }
 
@@ -565,7 +604,6 @@ struct StreamingSource {
     current_batch_cursor: usize,
     channels_count: usize,
     sample_rate: u32,
-    batch_frames_count: usize,
 }
 
 impl Source for StreamingSource {
@@ -592,17 +630,19 @@ impl Iterator for StreamingSource {
     #[inline]
     fn next(&mut self) -> Option<f32> {
         if self.current_batch_cursor == 0 {
-            self.current_batch = get_next_frame_batch(
+            fill_next_frame_batch(
                 &mut self.sample_buffer.lock(),
                 self.channels_count,
-                self.batch_frames_count,
+                &mut self.current_batch,
             );
         }
 
         let sample = self.current_batch[self.current_batch_cursor];
 
-        self.current_batch_cursor =
-            (self.current_batch_cursor + 1) % (self.batch_frames_count * self.channels_count);
+        self.current_batch_cursor += 1;
+        if self.current_batch_cursor >= self.current_batch.len() {
+            self.current_batch_cursor = 0;
+        }
 
         Some(sample)
     }
@@ -617,23 +657,25 @@ pub fn play_audio_loop(
     receiver: &mut StreamReceiver<()>,
 ) -> Result<()> {
     // Size of a chunk of frames. It corresponds to the duration if a fade-in/out in frames.
-    let batch_frames_count = sample_rate as usize * config.batch_ms as usize / 1000;
+    let batch_frames_count = (sample_rate as usize * config.batch_ms as usize / 1000).max(1);
 
     // Average buffer size in frames
-    let average_buffer_frames_count =
-        sample_rate as usize * config.average_buffering_ms as usize / 1000;
+    let average_buffer_frames_count = (sample_rate as usize * config.average_buffering_ms as usize
+        / 1000)
+        .max(batch_frames_count);
 
-    let sample_buffer = Arc::new(Mutex::new(VecDeque::new()));
+    let initial_cap =
+        (2 * average_buffer_frames_count + batch_frames_count * 4) * channels_count as usize;
+    let sample_buffer = Arc::new(Mutex::new(VecDeque::with_capacity(initial_cap)));
 
     let stream = OutputStreamBuilder::from_device(device.clone())?.open_stream()?;
 
     stream.mixer().add(StreamingSource {
         sample_buffer: Arc::clone(&sample_buffer),
-        current_batch: vec![],
+        current_batch: vec![0.0; batch_frames_count * channels_count as usize],
         current_batch_cursor: 0,
         channels_count: channels_count as _,
         sample_rate,
-        batch_frames_count,
     });
 
     receive_samples_loop(
@@ -668,5 +710,22 @@ mod tests {
         // Third batch underflows -> zero-filled cleanly.
         fill_next_frame_batch(&mut buf, 2, &mut out);
         assert_eq!(out, [0.0; 8]);
+    }
+
+    #[test]
+    fn fill_next_frame_batch_handles_wrapped_ring_buffer() {
+        let mut buf: VecDeque<f32> = VecDeque::with_capacity(16);
+        buf.extend((0..12).map(|i| i as f32));
+        // Drain from front then push to back so `as_slices()` spans two non-empty slices.
+        drop(buf.drain(..6));
+        for i in 12..22 {
+            buf.push_back(i as f32);
+        }
+        assert!(!buf.as_slices().1.is_empty());
+
+        let mut out = [0.0f32; 8];
+        fill_next_frame_batch(&mut buf, 2, &mut out);
+        assert_eq!(out, [6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0]);
+        assert_eq!(buf.len(), 8);
     }
 }

@@ -624,6 +624,9 @@ pub struct VirtualKeyboard {
     events: Vec<DesktopKey>,
     /// Hands owed a click in the controller.
     haptics: Vec<usize>,
+    /// Monotonic counter bumped whenever any visual state (`holds`, `hovered`, `modifiers`,
+    /// `caps_lock`, `num_lock`) changes, so idle 90 Hz frames skip rebuilding ~230 quads.
+    visual_generation: u64,
 }
 
 impl Default for VirtualKeyboard {
@@ -652,6 +655,24 @@ impl VirtualKeyboard {
             poke_tips: [None; 2],
             events: Vec::new(),
             haptics: Vec::new(),
+            visual_generation: 1,
+        }
+    }
+
+    pub fn visual_generation(&self) -> u64 {
+        self.visual_generation
+    }
+
+    #[inline]
+    fn mark_visual_dirty(&mut self) {
+        self.visual_generation = self.visual_generation.wrapping_add(1);
+    }
+
+    #[inline]
+    fn set_hovered(&mut self, hand: usize, key: Option<usize>) {
+        if self.hovered[hand] != key {
+            self.hovered[hand] = key;
+            self.mark_visual_dirty();
         }
     }
 
@@ -703,7 +724,10 @@ impl VirtualKeyboard {
     pub fn hide(&mut self) {
         self.release_everything();
         self.shown = false;
-        self.hovered = [None; 2];
+        if self.hovered != [None; 2] {
+            self.hovered = [None; 2];
+            self.mark_visual_dirty();
+        }
         self.touch = [Touch::Away; 2];
         self.tips = [None; 2];
     }
@@ -792,7 +816,8 @@ impl VirtualKeyboard {
         if self.touch[hand] != Touch::Away {
             return true;
         }
-        self.hovered[hand] = hit.and_then(|(u, v)| self.key_at(u, v));
+        let next_hover = hit.and_then(|(u, v)| self.key_at(u, v));
+        self.set_hovered(hand, next_hover);
         if rising && let Some(key) = self.hovered[hand] {
             self.press(key, presser, now);
         }
@@ -829,7 +854,7 @@ impl VirtualKeyboard {
                     self.release(presser);
                 }
                 if self.touch[hand] != Touch::Away {
-                    self.hovered[hand] = None;
+                    self.set_hovered(hand, None);
                 }
                 self.touch[hand] = Touch::Away;
                 self.tips[hand] = None;
@@ -861,7 +886,8 @@ impl VirtualKeyboard {
                 Touch::Away => Touch::Hover,
             };
             if self.touch[hand] != Touch::Pressed {
-                self.hovered[hand] = key.filter(|_| self.touch[hand] == Touch::Hover);
+                let next_hover = key.filter(|_| self.touch[hand] == Touch::Hover);
+                self.set_hovered(hand, next_hover);
             }
             let tip = tip.unwrap();
             self.tips[hand] = Some(TipMark {
@@ -922,6 +948,7 @@ impl VirtualKeyboard {
                 by,
                 repeat_at: None,
             });
+            self.mark_visual_dirty();
             return;
         }
         match vk {
@@ -937,6 +964,7 @@ impl VirtualKeyboard {
             by,
             repeat_at: repeats(vk).then_some(now + REPEAT_DELAY),
         });
+        self.mark_visual_dirty();
     }
 
     fn release(&mut self, by: Presser) {
@@ -944,6 +972,7 @@ impl VirtualKeyboard {
             return;
         };
         let key = self.holds.remove(index).key;
+        self.mark_visual_dirty();
         let Some(vk) = self.keys[key].vk() else {
             return;
         };
@@ -984,6 +1013,7 @@ impl VirtualKeyboard {
     }
 
     fn release_everything(&mut self) {
+        let mut dirty = !self.holds.is_empty();
         let mut released: Vec<usize> = Vec::new();
         for hold in std::mem::take(&mut self.holds) {
             if released.contains(&hold.key) {
@@ -1002,7 +1032,11 @@ impl VirtualKeyboard {
                     self.events.push(DesktopKey { vk, down: false });
                 }
                 self.modifiers[index] = Modifier::Off;
+                dirty = true;
             }
+        }
+        if dirty {
+            self.mark_visual_dirty();
         }
     }
 
@@ -1502,5 +1536,38 @@ mod tests {
         assert!((lean_over_eyes - EXTRA_LEAN_DEG.to_radians()).abs() < 1e-3);
         // The top edge stays level.
         assert!((pose.orientation * Vec3::X).y.abs() < 1e-5);
+    }
+
+    #[test]
+    fn visual_generation_stays_steady_when_idle_and_advances_on_hover_or_press() {
+        let mut keyboard = shown_keyboard();
+        let now = Instant::now();
+        let initial_gen = keyboard.visual_generation();
+
+        // Repeated idle laser misses must not bump visual_generation.
+        keyboard.laser(1, None, false, false, now);
+        keyboard.laser(1, None, false, false, now);
+        assert_eq!(keyboard.visual_generation(), initial_gen);
+
+        // Hovering a key bumps once; staying on the same key does not bump again.
+        let target = over_key(&keyboard, 'A' as u16, 0.0);
+        let eye = Vec3::new(0.0, 1.6, 0.0);
+        let aim = Pose {
+            orientation: Quat::from_rotation_arc(Vec3::NEG_Z, (target - eye).normalize()),
+            position: eye,
+        };
+        let hit = keyboard.ray_hit(aim).unwrap();
+        keyboard.laser(1, Some((hit.u, hit.v)), false, false, now);
+        let hovered_gen = keyboard.visual_generation();
+        assert_ne!(hovered_gen, initial_gen);
+        keyboard.laser(1, Some((hit.u, hit.v)), false, false, now);
+        assert_eq!(keyboard.visual_generation(), hovered_gen);
+
+        // Pressing and releasing each advance the generation.
+        keyboard.laser(1, Some((hit.u, hit.v)), true, true, now);
+        let pressed_gen = keyboard.visual_generation();
+        assert_ne!(pressed_gen, hovered_gen);
+        keyboard.laser(1, Some((hit.u, hit.v)), false, false, now);
+        assert_ne!(keyboard.visual_generation(), pressed_gen);
     }
 }
