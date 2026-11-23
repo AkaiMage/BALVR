@@ -53,6 +53,84 @@ fn frame_interval() -> Duration {
     Duration::from_nanos(FRAME_INTERVAL_NS.load(Ordering::Relaxed))
 }
 
+#[cfg(windows)]
+struct HighResTimer(Option<windows::Win32::Foundation::HANDLE>);
+
+#[cfg(windows)]
+impl HighResTimer {
+    fn new() -> Self {
+        use windows::{
+            Win32::System::Threading::{
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, TIMER_ALL_ACCESS,
+            },
+            core::PCWSTR,
+        };
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                None,
+                PCWSTR::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS.0,
+            )
+        }
+        .ok();
+        Self(handle)
+    }
+
+    fn sleep(&self, dur: Duration) {
+        use windows::Win32::System::Threading::{
+            INFINITE, SetWaitableTimerEx, WaitForSingleObject,
+        };
+        if dur.is_zero() {
+            return;
+        }
+        if let Some(handle) = self.0 {
+            // Negative due time is relative, in 100-nanosecond intervals.
+            let ticks_100ns = (dur.as_nanos() / 100).max(1).min(i64::MAX as u128) as i64;
+            let due_time = -ticks_100ns;
+            let ok =
+                unsafe { SetWaitableTimerEx(handle, &due_time, 0, None, None, None, 0) }.is_ok();
+            if ok {
+                unsafe {
+                    WaitForSingleObject(handle, INFINITE);
+                }
+                return;
+            }
+        }
+        thread::sleep(dur);
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HighResTimer {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(handle);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+thread_local! {
+    static VSYNC_TIMER: HighResTimer = HighResTimer::new();
+}
+
+fn sleep_precise(dur: Duration) {
+    if dur.is_zero() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        VSYNC_TIMER.with(|timer| timer.sleep(dur));
+    }
+    #[cfg(not(windows))]
+    {
+        thread::sleep(dur);
+    }
+}
+
 /// Called wherever the driver's settings are built, so the grid runs at the rate the driver was
 /// told about.
 pub fn set_refresh_rate(refresh_rate: f32) {
@@ -82,7 +160,7 @@ fn announcer_loop() {
         let announce = next - RUNNING_START;
         let before = Instant::now();
         if announce > before {
-            thread::sleep(announce - before);
+            sleep_precise(announce - before);
         }
 
         if ANNOUNCER_EXIT.load(Ordering::Relaxed) {
@@ -155,14 +233,14 @@ extern "C" fn pace_after_present(throttle_frames: u32) {
 
     let Some(last_tick) = GRID.lock().last_tick else {
         // No tick has been declared yet, so there is no grid position to measure from.
-        thread::sleep(interval);
+        sleep_precise(interval);
         return;
     };
 
     let until = last_tick + interval * (1 + throttle_frames);
     let now = Instant::now();
     if until > now {
-        thread::sleep(until - now);
+        sleep_precise(until - now);
     }
 }
 

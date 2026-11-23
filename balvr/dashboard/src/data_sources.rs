@@ -620,7 +620,11 @@ impl DataSources {
                         continue;
                     };
 
-                    ws.get_mut().set_nonblocking(true).ok();
+                    // Blocking read with a short timeout wakes immediately on incoming events
+                    // instead of polling with 50 ms sleeps, while still checking `running` cleanly.
+                    ws.get_mut()
+                        .set_read_timeout(Some(Duration::from_millis(250)))
+                        .ok();
 
                     while running.value() {
                         match ws.read() {
@@ -637,10 +641,11 @@ impl DataSources {
                             }
                             Err(e) => {
                                 if let tungstenite::Error::Io(e) = e
-                                    && e.kind() == ErrorKind::WouldBlock
+                                    && matches!(
+                                        e.kind(),
+                                        ErrorKind::WouldBlock | ErrorKind::TimedOut
+                                    )
                                 {
-                                    thread::sleep(Duration::from_millis(50));
-
                                     continue;
                                 }
 
@@ -712,7 +717,12 @@ impl DataSources {
                         }
                     }
 
-                    let desktop = if connected {
+                    // The streamer kind doesn't change while connected to the same server, so
+                    // only query `/api/streamer` on the disconnected -> connected transition.
+                    let was_connected = server_connected.value();
+                    let desktop = if !connected {
+                        false
+                    } else if !was_connected {
                         request_agent
                             .get(format!("http://127.0.0.1:{port}/api/streamer"))
                             .header("X-BALVR", "true")
@@ -721,7 +731,7 @@ impl DataSources {
                             .and_then(|response| response.into_body().read_to_string().ok())
                             .is_some_and(|body| body.trim() == "desktop")
                     } else {
-                        false
+                        desktop_streamer.value()
                     };
 
                     let mut changed = false;

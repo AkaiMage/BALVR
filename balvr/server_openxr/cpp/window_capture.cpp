@@ -44,6 +44,7 @@ struct WindowCapture {
     bool have_arrived = false;
     bool have_closed = false;
     ID3D11Texture2D* copy = nullptr;
+    ID3D11ShaderResourceView* copy_srv = nullptr;
     // When this window was last asked for. A capture not asked for in a while is closed.
     uint64_t seen_ms = 0;
     // The window was in the foreground the last time it was captured.
@@ -93,6 +94,10 @@ struct WindowCapture {
             pool = nullptr;
         }
         item = nullptr;
+        if (copy_srv) {
+            copy_srv->Release();
+            copy_srv = nullptr;
+        }
         if (copy) {
             copy->Release();
             copy = nullptr;
@@ -217,12 +222,20 @@ Texture2D<float4> next : register(t0);
 Texture2D<float4> held : register(t1);
 RWByteAddressBuffer changed : register(u0);
 cbuffer Region : register(b0) { uint width; uint height; uint slot; uint unused; };
+groupshared uint s_changed;
 [numthreads(16, 16, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-    if (id.x >= width || id.y >= height) {
-        return;
+void main(uint3 id : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex) {
+    if (groupIndex == 0) {
+        s_changed = 0;
     }
-    if (any(next.Load(int3(id.xy, 0)) != held.Load(int3(id.xy, 0)))) {
+    GroupMemoryBarrierWithGroupSync();
+    if (id.x < width && id.y < height) {
+        if (any(next.Load(int3(id.xy, 0)) != held.Load(int3(id.xy, 0)))) {
+            s_changed = 1;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (groupIndex == 0 && s_changed != 0) {
         changed.Store(slot * 4, 1);
     }
 }
@@ -278,17 +291,16 @@ int queue_diff(
     ID3D11DeviceContext* context,
     ID3D11Texture2D* next,
     const D3D11_TEXTURE2D_DESC& nextDesc,
-    ID3D11Texture2D* held,
+    ID3D11ShaderResourceView* heldView,
     UINT width,
     UINT height
 ) {
-    if (!(nextDesc.BindFlags & D3D11_BIND_SHADER_RESOURCE) || !diff_ready(device)
+    if (!heldView || !(nextDesc.BindFlags & D3D11_BIND_SHADER_RESOURCE) || !diff_ready(device)
         || g_diff.queued >= DIFF_SLOTS) {
         return -1;
     }
-    winrt::com_ptr<ID3D11ShaderResourceView> views[2];
-    if (FAILED(device->CreateShaderResourceView(next, nullptr, views[0].put()))
-        || FAILED(device->CreateShaderResourceView(held, nullptr, views[1].put()))) {
+    winrt::com_ptr<ID3D11ShaderResourceView> nextView;
+    if (FAILED(device->CreateShaderResourceView(next, nullptr, nextView.put()))) {
         return -1;
     }
     if (g_diff.queued == 0) {
@@ -298,7 +310,7 @@ int queue_diff(
     const uint32_t slot = g_diff.queued++;
     const uint32_t region[4] = { width, height, slot, 0 };
     context->UpdateSubresource(g_diff.constants.get(), 0, nullptr, region, 0, 0);
-    ID3D11ShaderResourceView* bound[2] = { views[0].get(), views[1].get() };
+    ID3D11ShaderResourceView* bound[2] = { nextView.get(), heldView };
     ID3D11UnorderedAccessView* target = g_diff.resultsView.get();
     ID3D11Buffer* constantBuffer = g_diff.constants.get();
     context->CSSetShader(g_diff.shader.get(), nullptr, 0);
@@ -347,6 +359,10 @@ bool copy_surface(
         recreate = have.Width != width || have.Height != height || have.Format != desc.Format;
     }
     if (recreate) {
+        if (capture.copy_srv) {
+            capture.copy_srv->Release();
+            capture.copy_srv = nullptr;
+        }
         if (capture.copy) {
             capture.copy->Release();
             capture.copy = nullptr;
@@ -365,6 +381,7 @@ bool copy_surface(
         if (FAILED(device->CreateTexture2D(&copy, nullptr, &capture.copy))) {
             return false;
         }
+        device->CreateShaderResourceView(capture.copy, nullptr, &capture.copy_srv);
     }
     D3D11_BOX box{};
     box.right = width;
@@ -374,7 +391,7 @@ bool copy_surface(
     // compare with.
     capture.diff_slot = recreate
         ? -1
-        : queue_diff(device, context, src.get(), desc, capture.copy, width, height);
+        : queue_diff(device, context, src.get(), desc, capture.copy_srv, width, height);
     context->CopySubresourceRegion(capture.copy, 0, 0, 0, 0, src.get(), 0, &box);
     return capture.copy != nullptr;
 }
@@ -494,7 +511,11 @@ void window_capture_resolve(ID3D11DeviceContext* context) {
     g_diff.queued = 0;
     context->CopyResource(g_diff.staging.get(), g_diff.results.get());
     D3D11_MAPPED_SUBRESOURCE mapped{};
-    const bool read = SUCCEEDED(context->Map(g_diff.staging.get(), 0, D3D11_MAP_READ, 0, &mapped));
+    // Non-blocking readback avoids stalling the capture/encode thread on a full GPU pipeline
+    // drain; if the GPU is still busy, `!read` conservatively marks the window as changed.
+    const bool read = SUCCEEDED(
+        context->Map(g_diff.staging.get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped)
+    );
     if (read) {
         memcpy(changed, mapped.pData, queued * sizeof(uint32_t));
         context->Unmap(g_diff.staging.get(), 0);

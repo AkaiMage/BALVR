@@ -93,6 +93,9 @@ impl NotificationBar {
             return;
         };
         let logging = &settings.extra.logging;
+        let prev_level = self.min_notification_level;
+        let prev_tip = self.tip;
+        let prev_dismissed = self.tip_dismissed;
         self.min_notification_level = logging.notification_level;
 
         if logging.show_notification_tip {
@@ -103,7 +106,12 @@ impl NotificationBar {
         } else {
             self.tip = None;
         }
-        cx.notify();
+        if self.min_notification_level != prev_level
+            || self.tip != prev_tip
+            || self.tip_dismissed != prev_dismissed
+        {
+            cx.notify();
+        }
     }
 
     fn push_notification(&mut self, event: &LogNotification, cx: &mut Context<Self>) {

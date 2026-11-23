@@ -63,6 +63,10 @@ static NATIVE_INIT: OnceLock<(CString, CString)> = OnceLock::new();
 /// Where desktop stream output goes. Encoders call the output callbacks on the capture thread
 /// while a desktop stream is current; VR output never reaches this.
 pub trait DesktopSink: Send + Sync {
+    fn alloc_payload(&self, data: &[u8]) -> Vec<u8> {
+        data.to_vec()
+    }
+
     fn video(
         &self,
         stream: u8,
@@ -344,7 +348,7 @@ extern "C" fn VideoSend(
                     parameter_sets.extend_from_slice(buffer);
                     parameter_sets
                 }
-                None => buffer.to_vec(),
+                None => sink.alloc_payload(buffer),
             };
             // The center this frame was squeezed around, for the headset to undo it.
             let mut center = [0.0f32; 2];

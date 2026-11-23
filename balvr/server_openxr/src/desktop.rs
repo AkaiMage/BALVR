@@ -118,6 +118,10 @@ struct DesktopVideo {
 }
 
 impl encoder_ffi::DesktopSink for DesktopVideo {
+    fn alloc_payload(&self, data: &[u8]) -> Vec<u8> {
+        self.context.alloc_video_payload(data)
+    }
+
     fn video(
         &self,
         stream: u8,

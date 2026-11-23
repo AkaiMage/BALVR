@@ -16,11 +16,18 @@ use gpui_kit::{
     prelude::FluentBuilder,
     px,
 };
-use std::{cell::Cell, collections::VecDeque, rc::Rc};
+use std::{
+    cell::Cell,
+    collections::VecDeque,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 const GRAPH_HEIGHT: f32 = 200.0;
 const UPPER_QUANTILE: f64 = 0.90;
 const LINE_WIDTH: f32 = 1.5;
+/// Cap graph redraws to ~15 Hz rather than re-painting 20k primitives at the 90–120 Hz VR rate.
+const MIN_REFRESH_INTERVAL: Duration = Duration::from_millis(66);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Graph {
@@ -258,6 +265,10 @@ pub struct PerformancePage {
     plot_bounds: [Rc<Cell<Bounds<Pixels>>>; 3],
     /// Reused buffer for the quantiles that scale the graphs
     scratch: Vec<f64>,
+    /// Last time the page rendered, used to throttle 90–120 Hz live updates to ~15 Hz
+    last_refresh: Instant,
+    /// Cleared before `cx.notify()` and set in `render()`, so off-screen instances stop redrawing
+    rendered: bool,
     _subscription: Subscription,
 }
 
@@ -268,7 +279,14 @@ impl PerformancePage {
             hover: None,
             plot_bounds: Default::default(),
             scratch: Vec::with_capacity(2 * GRAPH_HISTORY_LEN),
-            _subscription: cx.observe(&models.live, |_, _, cx| cx.notify()),
+            last_refresh: Instant::now() - MIN_REFRESH_INTERVAL,
+            rendered: false,
+            _subscription: cx.observe(&models.live, |this, _, cx| {
+                if this.rendered && this.last_refresh.elapsed() >= MIN_REFRESH_INTERVAL {
+                    this.rendered = false;
+                    cx.notify();
+                }
+            }),
         }
     }
 
@@ -639,6 +657,8 @@ impl PerformancePage {
 
 impl Render for PerformancePage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.rendered = true;
+        self.last_refresh = Instant::now();
         let live_entity = self.live.clone();
         let live = live_entity.read(cx);
         let body = page(
@@ -886,23 +906,23 @@ fn empty_state(cx: &Context<PerformancePage>) -> Div {
 }
 
 /// `statrs` order-statistic quantile: `h = (n + 1/3)τ + 1/3`, then linear interpolation.
+/// Uses O(n) selection instead of O(n log n) full sorting.
 fn quantile(values: &mut [f64], tau: f64) -> f64 {
     if !(0.0..=1.0).contains(&tau) || values.is_empty() {
         return f64::NAN;
     }
-    values.sort_by(f64::total_cmp);
     let len = values.len();
     let h = (len as f64 + 1.0 / 3.0) * tau + 1.0 / 3.0;
     let index = h as i64;
     if index <= 0 || tau == 0.0 {
-        return values[0];
+        return values.iter().copied().min_by(f64::total_cmp).unwrap();
     }
     if index >= len as i64 || tau == 1.0 {
-        return values[len - 1];
+        return values.iter().copied().max_by(f64::total_cmp).unwrap();
     }
-    let lower = values[index as usize - 1];
-    let upper = values[index as usize];
-    lower + (h - index as f64) * (upper - lower)
+    let (_, lower, right) = values.select_nth_unstable_by(index as usize - 1, f64::total_cmp);
+    let upper = right.iter().copied().min_by(f64::total_cmp).unwrap();
+    *lower + (h - index as f64) * (upper - *lower)
 }
 
 #[cfg(test)]

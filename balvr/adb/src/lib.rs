@@ -98,9 +98,9 @@ pub struct WiredConnection {
     device_serial: Mutex<Option<String>>,
     /// The APK next to the streamer, `None` when the build did not ship one.
     bundled_client: Option<BundledClient>,
-    /// Serial whose installed client was last compared with the bundled APK. Cleared when the
-    /// cable is unplugged, so plugging in again checks again.
-    client_checked_serial: Mutex<Option<(String, String)>>,
+    /// `(serial, flavor, package)` whose installed client was last compared with the bundled APK.
+    /// Cleared when the cable is unplugged, so plugging in again checks again.
+    client_checked_serial: Mutex<Option<(String, String, String)>>,
     /// Do not reopen a client the user closed while the cable remains attached.
     launched_client: Mutex<Option<String>>,
 }
@@ -244,28 +244,41 @@ impl WiredConnection {
             ClientFlavor::Github => "github",
             ClientFlavor::Custom(name) => name,
         };
-        let checked = self.client_checked_serial.lock().unwrap();
-        let client_checked = checked
-            .as_ref()
-            .is_some_and(|(serial, flavor)| serial == &device_serial && flavor == flavor_key);
-        drop(checked);
-        if !client_checked {
+        let cached_process = {
+            let checked = self.client_checked_serial.lock().unwrap();
+            checked.as_ref().and_then(|(serial, flavor, package)| {
+                (serial == &device_serial && flavor == flavor_key).then(|| package.clone())
+            })
+        };
+        let process_name = if let Some(package) = cached_process {
+            package
+        } else {
             progress("Checking headset app");
             // Preserve a selected store/custom client. Only the matching bundled package may
             // be installed/replaced; custom clients keep their own grants and app data.
             let selected = get_process_name(&self.adb_path, &device_serial, client_type)?;
-            if selected
+            let updated_bundled = if selected
                 .as_deref()
                 .is_none_or(|package| package == bundled_client_package())
             {
                 self.update_bundled_client(&device_serial, &progress)?;
+                true
+            } else {
+                false
+            };
+            let resolved = if updated_bundled {
+                get_process_name(&self.adb_path, &device_serial, client_type)?
+            } else {
+                selected
             }
-            *self.client_checked_serial.lock().unwrap() =
-                Some((device_serial.clone(), flavor_key.to_owned()));
-        }
-
-        let process_name = get_process_name(&self.adb_path, &device_serial, client_type)?
             .context("No suitable BALVR client is installed. Install the selected client or select the bundled GitHub client in Advanced.")?;
+            *self.client_checked_serial.lock().unwrap() = Some((
+                device_serial.clone(),
+                flavor_key.to_owned(),
+                resolved.clone(),
+            ));
+            resolved
+        };
 
         if ports.is_none()
             && (client_autolaunch.is_none()
@@ -506,8 +519,9 @@ pub fn get_process_name(
         }
     };
 
+    let installed = commands::list_installed_packages(adb_path, device_serial)?;
     for name in fallbacks {
-        if commands::is_package_installed(adb_path, device_serial, name)? {
+        if installed.contains(name) {
             return Ok(Some(name.to_owned()));
         }
     }

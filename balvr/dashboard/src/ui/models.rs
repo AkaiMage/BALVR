@@ -129,11 +129,22 @@ impl SessionModel {
         if matches!(self.audio_driver, AudioDriverStatus::Installing) {
             return;
         }
-        let next = AudioDriverStatus::from_probe(crate::audio_driver::probe_driver());
-        if self.audio_driver != next {
-            self.audio_driver = next;
-            cx.notify();
-        }
+        let probe = cx
+            .background_executor()
+            .spawn(async { crate::audio_driver::probe_driver() });
+        cx.spawn(async move |this, cx| {
+            let next = AudioDriverStatus::from_probe(probe.await);
+            this.update(cx, |this, cx| {
+                if !matches!(this.audio_driver, AudioDriverStatus::Installing)
+                    && this.audio_driver != next
+                {
+                    this.audio_driver = next;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub fn install_audio_driver(&mut self, cx: &mut Context<Self>) {
@@ -255,19 +266,30 @@ impl Models {
         });
 
         Self {
-            session: cx.new(|_| SessionModel {
-                server_connected: false,
-                desktop_streamer: false,
-                session: None,
-                settings: None,
-                session_settings_json: json::Value::Null,
-                desktop_settings_json: json::Value::Null,
-                drivers: vec![],
-                adb_download_progress: None,
-                steamvr_restarting: false,
-                wired_preparation: WiredPreparationStatus::Checking,
-                new_version: None,
-                audio_driver: AudioDriverStatus::from_probe(crate::audio_driver::probe_driver()),
+            session: cx.new(|cx| {
+                // Fast non-blocking check for the executable; full `usbip.exe port` driver probe
+                // runs asynchronously so startup never stalls the GPUI main thread.
+                let initial_driver = if crate::audio_driver::is_installed() {
+                    AudioDriverStatus::Installed
+                } else {
+                    AudioDriverStatus::NotInstalled
+                };
+                let mut model = SessionModel {
+                    server_connected: false,
+                    desktop_streamer: false,
+                    session: None,
+                    settings: None,
+                    session_settings_json: json::Value::Null,
+                    desktop_settings_json: json::Value::Null,
+                    drivers: vec![],
+                    adb_download_progress: None,
+                    steamvr_restarting: false,
+                    wired_preparation: WiredPreparationStatus::Checking,
+                    new_version: None,
+                    audio_driver: initial_driver,
+                };
+                model.recheck_audio_driver(cx);
+                model
             }),
             live,
             logs: cx.new(|_| LogModel {
@@ -322,13 +344,17 @@ impl Models {
                         session_changed = true;
                     }
                     EventType::DriversList(list) => {
-                        model.drivers.clone_from(list);
-                        session_changed = true;
+                        if model.drivers != *list {
+                            model.drivers.clone_from(list);
+                            session_changed = true;
+                        }
                     }
                     EventType::Adb(adb) => {
-                        model.adb_download_progress =
-                            (adb.download_progress < 1.0).then_some(adb.download_progress);
-                        session_changed = true;
+                        let next = (adb.download_progress < 1.0).then_some(adb.download_progress);
+                        if model.adb_download_progress != next {
+                            model.adb_download_progress = next;
+                            session_changed = true;
+                        }
                     }
                     EventType::NewVersionFound { version, message } => {
                         model.new_version = Some(NewVersion {

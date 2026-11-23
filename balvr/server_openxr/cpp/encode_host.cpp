@@ -726,11 +726,12 @@ extern "C" bool balvr_openxr_encoder_submit_layers(
         const bool direct_right = vk_pipeline && right_desc.SampleDesc.Count <= 1;
         const int slot_l = static_cast<int>(i * 2);
         const int slot_r = static_cast<int>(i * 2 + 1);
+        ID3D11Texture2D* left_array = nullptr;
         if (direct_left) {
             textures[i][0] = left;
             texture_slices[i][0] = layer.left_slice < left_desc.ArraySize ? layer.left_slice : 0;
         } else {
-            auto left_array = copy_array(slot_l, left, left_desc);
+            left_array = copy_array(slot_l, left, left_desc);
             textures[i][0] = flatten_slice(slot_l, left, left_desc, left_array, layer.left_slice);
             texture_slices[i][0] = 0;
         }
@@ -739,7 +740,7 @@ extern "C" bool balvr_openxr_encoder_submit_layers(
             texture_slices[i][1] = layer.right_slice < right_desc.ArraySize ? layer.right_slice : 0;
         } else {
             auto right_array = same_texture && !direct_left
-                ? copy_array(slot_l, left, left_desc)
+                ? left_array
                 : copy_array(slot_r, right, right_desc);
             textures[i][1] = flatten_slice(slot_r, right, right_desc, right_array, layer.right_slice);
             texture_slices[i][1] = 0;

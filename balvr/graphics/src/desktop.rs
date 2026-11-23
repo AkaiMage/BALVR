@@ -1774,6 +1774,7 @@ struct CachedPanelFb {
 struct PanelAppFdm {
     swapchain_size: UVec2,
     images: [[StagedOptimalFdmImage; FRAME_RING]; 2],
+    slot_centers: [[Option<Vec2>; FRAME_RING]; 2],
 }
 
 /// Draws curved panel rectangles into an eye Vulkan swapchain with a depth/stencil buffer and
@@ -2449,6 +2450,7 @@ impl PanelGeometry {
         *slot = Some(PanelAppFdm {
             swapchain_size,
             images,
+            slot_centers: [[None; FRAME_RING]; 2],
         });
     }
 
@@ -2517,17 +2519,24 @@ impl PanelGeometry {
             let mut pre_barriers = [vk::ImageMemoryBarrier::default(); 2];
             let mut post_barriers = [vk::ImageMemoryBarrier::default(); 2];
             let mut copy_pairs = [(vk::Buffer::null(), vk::Image::null(), UVec2::ZERO); 2];
+            let mut dirty_count = 0usize;
             for eye in 0..2 {
                 let center_uv = gaze_to_fdm_uv(&eyes[eye], gaze);
                 let fdm_img = &mut app_fdm.images[eye][slot];
                 let size = fdm_img.size;
+                targets[eye].foveation_image = fdm_img.image.as_raw();
+                targets[eye].foveation_size = size;
+                let dirty = app_fdm.slot_centers[eye][slot]
+                    .is_none_or(|prev| prev.distance_squared(center_uv) >= 1e-12);
+                if !dirty {
+                    continue;
+                }
+                app_fdm.slot_centers[eye][slot] = Some(center_uv);
                 unsafe {
                     fill_radial_fdm(fdm_img.staging_slice_mut(), size, center_uv, level);
                 }
-                targets[eye].foveation_image = fdm_img.image.as_raw();
-                targets[eye].foveation_size = size;
-                copy_pairs[eye] = (fdm_img.staging_buffer, fdm_img.image, size);
-                pre_barriers[eye] = vk::ImageMemoryBarrier::default()
+                copy_pairs[dirty_count] = (fdm_img.staging_buffer, fdm_img.image, size);
+                pre_barriers[dirty_count] = vk::ImageMemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::empty())
                     .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                     .old_layout(vk::ImageLayout::UNDEFINED)
@@ -2536,7 +2545,7 @@ impl PanelGeometry {
                     .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .image(fdm_img.image)
                     .subresource_range(subresource);
-                post_barriers[eye] = vk::ImageMemoryBarrier::default()
+                post_barriers[dirty_count] = vk::ImageMemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                     .dst_access_mask(vk::AccessFlags::FRAGMENT_DENSITY_MAP_READ_EXT)
                     .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
@@ -2545,52 +2554,55 @@ impl PanelGeometry {
                     .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .image(fdm_img.image)
                     .subresource_range(subresource);
+                dirty_count += 1;
             }
-            unsafe {
-                device.cmd_pipeline_barrier(
-                    cmd,
-                    vk::PipelineStageFlags::TOP_OF_PIPE,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &pre_barriers,
-                );
-                for (src_buf, dst_img, size) in copy_pairs {
-                    let region = [vk::BufferImageCopy {
-                        buffer_offset: 0,
-                        buffer_row_length: 0,
-                        buffer_image_height: 0,
-                        image_subresource: vk::ImageSubresourceLayers {
-                            aspect_mask: vk::ImageAspectFlags::COLOR,
-                            mip_level: 0,
-                            base_array_layer: 0,
-                            layer_count: 1,
-                        },
-                        image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
-                        image_extent: vk::Extent3D {
-                            width: size.x,
-                            height: size.y,
-                            depth: 1,
-                        },
-                    }];
-                    device.cmd_copy_buffer_to_image(
+            if dirty_count > 0 {
+                unsafe {
+                    device.cmd_pipeline_barrier(
                         cmd,
-                        src_buf,
-                        dst_img,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        &region,
+                        vk::PipelineStageFlags::TOP_OF_PIPE,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &pre_barriers[..dirty_count],
+                    );
+                    for &(src_buf, dst_img, size) in &copy_pairs[..dirty_count] {
+                        let region = [vk::BufferImageCopy {
+                            buffer_offset: 0,
+                            buffer_row_length: 0,
+                            buffer_image_height: 0,
+                            image_subresource: vk::ImageSubresourceLayers {
+                                aspect_mask: vk::ImageAspectFlags::COLOR,
+                                mip_level: 0,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            },
+                            image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                            image_extent: vk::Extent3D {
+                                width: size.x,
+                                height: size.y,
+                                depth: 1,
+                            },
+                        }];
+                        device.cmd_copy_buffer_to_image(
+                            cmd,
+                            src_buf,
+                            dst_img,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            &region,
+                        );
+                    }
+                    device.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::FRAGMENT_DENSITY_PROCESS_EXT,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &post_barriers[..dirty_count],
                     );
                 }
-                device.cmd_pipeline_barrier(
-                    cmd,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::FRAGMENT_DENSITY_PROCESS_EXT,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &post_barriers,
-                );
             }
         }
 

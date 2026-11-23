@@ -1933,6 +1933,7 @@ fn connection_pipeline(
             std::sync::mpsc::sync_channel(app.connection.max_queued_server_video_frames);
         ctx.desktop_video.lock().connect(video_channel_sender);
 
+        let ctx = Arc::clone(&ctx);
         let streaming = Arc::clone(&streaming);
         thread::spawn(move || {
             raise_video_send_priority();
@@ -1942,6 +1943,7 @@ fn connection_pipeline(
                         video_sender
                             .send_header_with_payload(&packet.header, &packet.payload)
                             .ok();
+                        crate::recycle_video_payload(&ctx, packet.payload);
                     }
                     Err(RecvTimeoutError::Timeout) => (),
                     Err(RecvTimeoutError::Disconnected) => return,
