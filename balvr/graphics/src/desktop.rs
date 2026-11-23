@@ -3841,6 +3841,8 @@ impl DesktopOverlayRenderer {
             lines,
             state.style,
         );
+        // Drain in-flight overlay command buffers before destroying the previous label atlas.
+        self.context.cmd_ring.borrow_mut().wait_all();
         let old_atlas = state.label_atlas.replace(new_atlas);
         unsafe {
             old_atlas.destroy(self.context.ash_device());

@@ -187,6 +187,7 @@ private:
     amf::AMFSurfacePtr m_vkAmfSurfaceObj[kVkYuvRingSize];
     balvr::vk::VkYuvImageResource m_vkYuvRing[kVkYuvRingSize]{};
     // Fallback ping-pong binary semaphores only used if an AMF AllocSurface doesn't provide its own.
+    VkSemaphore m_vkAmfOrigSem[kVkYuvRingSize]{};
     VkSemaphore m_vkYuvSem[kVkYuvRingSize][2]{};
     uint32_t m_vkYuvSemIdx[kVkYuvRingSize]{};
     bool m_vkSurfaceHadIdr[kVkYuvRingSize]{};

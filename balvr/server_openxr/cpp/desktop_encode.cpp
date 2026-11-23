@@ -1230,6 +1230,9 @@ extern "C" bool balvr_desktop_encode(
     }
     for (uint32_t index = 0; index < region_count; ++index) {
         const DesktopRegion& region = regions[index];
+        if (region.session >= session_count) {
+            continue;
+        }
         const Captured* found = find_captured(region.kind, region.id);
         if (found && found->texture) {
             layers[region.session].push_back({ found->texture, &region, *found->serial });

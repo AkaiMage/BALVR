@@ -291,10 +291,13 @@ fn is_streaming_flag(flag: &AtomicBool) -> bool {
 pub(crate) fn closest_refresh_rate(supported: &[f32], preferred: f32) -> f32 {
     let mut best_match = 0_f32;
     let mut min_diff = f32::MAX;
-    for rate in supported {
-        let diff = (*rate - preferred).abs();
+    for &rate in supported {
+        if !rate.is_finite() || rate <= 0.0 {
+            continue;
+        }
+        let diff = (rate - preferred).abs();
         if diff < min_diff {
-            best_match = *rate;
+            best_match = rate;
             min_diff = diff;
         }
     }
@@ -1949,6 +1952,25 @@ fn connection_pipeline(
     // SESSION_MANAGER.read() or hash client_hostname. Flipped to false on disconnect or when
     // lifecycle_check_thread sees the session leave Streaming.
     let streaming = Arc::new(AtomicBool::new(true));
+    // Ensure any early `?` error during setup (e.g. virtual microphone init failure) stops
+    // already-spawned worker threads and lets audio capture unmute the Windows output device.
+    struct StreamingStopGuard<'a> {
+        streaming: Arc<AtomicBool>,
+        ctx: &'a ConnectionContext,
+    }
+    impl Drop for StreamingStopGuard<'_> {
+        fn drop(&mut self) {
+            self.streaming.store(false, Ordering::Release);
+            *self.ctx.video_channel_sender.lock() = None;
+            *self.ctx.haptics_sender.lock() = None;
+            self.ctx.desktop_video.lock().disconnect();
+            self.ctx.desktop_control.lock().detach();
+        }
+    }
+    let _streaming_guard = StreamingStopGuard {
+        streaming: Arc::clone(&streaming),
+        ctx: &ctx,
+    };
 
     let video_send_thread = if desktop_session {
         let mut video_sender =

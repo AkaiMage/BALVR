@@ -1940,8 +1940,8 @@ fn refresh_sources(sources: &mut LiveSources) {
     sources.monitors = outputs
         .into_iter()
         .filter_map(|output| {
-            let width = output.right.saturating_sub(output.left) as u32;
-            let height = output.bottom.saturating_sub(output.top) as u32;
+            let width = output.right.saturating_sub(output.left).max(0) as u32;
+            let height = output.bottom.saturating_sub(output.top).max(0) as u32;
             if width == 0 || height == 0 {
                 return None;
             }
@@ -2072,8 +2072,8 @@ unsafe extern "system" fn enum_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
             rect = placement.rcNormalPosition;
         }
     }
-    let width = rect.right.saturating_sub(rect.left) as u32;
-    let height = rect.bottom.saturating_sub(rect.top) as u32;
+    let width = rect.right.saturating_sub(rect.left).max(0) as u32;
+    let height = rect.bottom.saturating_sub(rect.top).max(0) as u32;
     if width < 32 || height < 32 {
         return BOOL(1);
     }

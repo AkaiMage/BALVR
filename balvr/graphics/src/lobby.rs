@@ -684,25 +684,31 @@ impl LobbyRenderer {
                         }
 
                         if show_velocities {
-                            let transform = Mat4::from_scale_rotation_translation(
-                                Vec3::ONE * motion.linear_velocity.length() * 0.2,
-                                Quat::from_rotation_arc(
-                                    -Vec3::Z,
-                                    motion.linear_velocity.normalize(),
-                                ),
-                                motion.pose.position,
-                            );
-                            draw_line(view_proj * transform, [255, 0, 0, 255]);
+                            let lin_len = motion.linear_velocity.length();
+                            if lin_len > 1e-6 {
+                                let transform = Mat4::from_scale_rotation_translation(
+                                    Vec3::ONE * lin_len * 0.2,
+                                    Quat::from_rotation_arc(
+                                        -Vec3::Z,
+                                        motion.linear_velocity / lin_len,
+                                    ),
+                                    motion.pose.position,
+                                );
+                                draw_line(view_proj * transform, [255, 0, 0, 255]);
+                            }
 
-                            let transform = Mat4::from_scale_rotation_translation(
-                                Vec3::ONE * motion.angular_velocity.length() * 0.01,
-                                Quat::from_rotation_arc(
-                                    -Vec3::Z,
-                                    motion.angular_velocity.normalize(),
-                                ),
-                                motion.pose.position,
-                            );
-                            draw_line(view_proj * transform, [0, 255, 0, 255]);
+                            let ang_len = motion.angular_velocity.length();
+                            if ang_len > 1e-6 {
+                                let transform = Mat4::from_scale_rotation_translation(
+                                    Vec3::ONE * ang_len * 0.01,
+                                    Quat::from_rotation_arc(
+                                        -Vec3::Z,
+                                        motion.angular_velocity / ang_len,
+                                    ),
+                                    motion.pose.position,
+                                );
+                                draw_line(view_proj * transform, [0, 255, 0, 255]);
+                            }
                         }
                     };
 
@@ -758,15 +764,16 @@ impl LobbyRenderer {
                             if let (Some(Some(j1_pose)), Some(Some(j2_pose))) =
                                 (joints.get(*joint1_idx), joints.get(*joint2_idx))
                             {
-                                let transform = Mat4::from_scale_rotation_translation(
-                                    Vec3::ONE * Vec3::distance(j1_pose.position, j2_pose.position),
-                                    Quat::from_rotation_arc(
-                                        -Vec3::Z,
-                                        (j2_pose.position - j1_pose.position).normalize(),
-                                    ),
-                                    j1_pose.position,
-                                );
-                                draw_line(view_proj * transform, [255, 255, 255, 255]);
+                                let delta = j2_pose.position - j1_pose.position;
+                                let len = delta.length();
+                                if len > 1e-6 {
+                                    let transform = Mat4::from_scale_rotation_translation(
+                                        Vec3::ONE * len,
+                                        Quat::from_rotation_arc(-Vec3::Z, delta / len),
+                                        j1_pose.position,
+                                    );
+                                    draw_line(view_proj * transform, [255, 255, 255, 255]);
+                                }
                             }
                         }
                     }

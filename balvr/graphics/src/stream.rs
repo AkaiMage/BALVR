@@ -743,7 +743,9 @@ impl DirectStreamBackend {
     }
 
     fn reset_frame(&self) {
+        self.context.wait_idle();
         *self.retained_frame.borrow_mut() = None;
+        self.context.clear_ahb_cache();
     }
 
     fn get_or_create_main_pipeline(
@@ -2457,6 +2459,10 @@ impl StagedStreamBackend {
 
     fn reset_frame(&self) {
         self.has_staged_frame.set(false);
+        if let Some(staging) = self.staging_renderer.as_ref() {
+            staging.clear_slots();
+        }
+        self.context.clear_ahb_cache();
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -2477,16 +2483,8 @@ impl StagedStreamBackend {
             for f in frames.iter().flatten() {
                 f.wait_acquire_fence_cpu();
             }
-            let ptrs = [
-                frames[0]
-                    .as_ref()
-                    .map_or(std::ptr::null_mut(), DecodedFrame::as_ptr),
-                frames[1]
-                    .as_ref()
-                    .map_or(std::ptr::null_mut(), DecodedFrame::as_ptr),
-            ];
             if let Some(staging) = self.staging_renderer.as_ref() {
-                staging.render(ptrs, per_eye, foveal_inset);
+                staging.render(frames, per_eye, foveal_inset);
             }
             self.has_staged_frame.set(true);
         }

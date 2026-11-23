@@ -904,6 +904,10 @@ impl StreamContext {
             return;
         }
 
+        // Flush GPU work, retained frame leases, and cached native VkImageView descriptors BEFORE
+        // dropping/recreating decoders so new decoder VkImageView handles cannot collide with
+        // stale cache entries.
+        self.renderer.reset_frame();
         let core = Arc::clone(&self.core_context);
         let (mut sink, source) = video_decoder::create_decoder(new_config.clone(), {
             let ctx = Arc::clone(&core);
@@ -919,7 +923,6 @@ impl StreamContext {
         self.decoders[0] = Some((new_config.clone(), source));
         self.frame_gate = StereoFrameGate::new(self.config.per_eye_streams);
         self.side_by_side_checked = false;
-        self.renderer.reset_frame();
         self.last_good_video_frame_metadata = VideoFrameMetadata {
             view_params: [ViewParams::DUMMY; 2],
             foveation_center_shifts: None,

@@ -49,34 +49,70 @@ pub fn save_session_to_disk(session: &SessionConfig, path: &Path) -> Result<()> 
     Ok(())
 }
 
-/// Coalescing background saver so `SessionLock::drop` and `update_client_connections` never block
-/// `SESSION_MANAGER.write()` on synchronous disk I/O or Windows file-rename retry sleeps.
-fn save_session_async(session: SessionConfig, path: PathBuf) {
-    static SAVER_TX: OnceLock<mpsc::Sender<(PathBuf, SessionConfig)>> = OnceLock::new();
-    let tx = SAVER_TX.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<(PathBuf, SessionConfig)>();
+enum SaveRequest {
+    Save(PathBuf, SessionConfig),
+    Flush(mpsc::SyncSender<()>),
+}
+
+static SAVER_TX: OnceLock<mpsc::Sender<SaveRequest>> = OnceLock::new();
+
+fn saver_tx() -> &'static mpsc::Sender<SaveRequest> {
+    SAVER_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<SaveRequest>();
         let _ = std::thread::Builder::new()
             .name("session-saver".into())
             .spawn(move || {
-                while let Ok((mut path, mut session)) = rx.recv() {
-                    // Coalesce burst updates to the same path while the previous write ran.
-                    while let Ok((next_path, next_session)) = rx.try_recv() {
-                        if next_path != path
-                            && let Err(e) = save_session_to_disk(&session, &path)
-                        {
-                            error!("Failed to save session.json: {e}");
+                while let Ok(req) = rx.recv() {
+                    match req {
+                        SaveRequest::Flush(done) => {
+                            let _ = done.send(());
                         }
-                        path = next_path;
-                        session = next_session;
-                    }
-                    if let Err(e) = save_session_to_disk(&session, &path) {
-                        error!("Failed to save session.json: {e}");
+                        SaveRequest::Save(mut path, mut session) => {
+                            let mut pending_flushes = Vec::new();
+                            // Coalesce burst updates to the same path while the previous write ran.
+                            while let Ok(next) = rx.try_recv() {
+                                match next {
+                                    SaveRequest::Save(next_path, next_session) => {
+                                        if next_path != path
+                                            && let Err(e) = save_session_to_disk(&session, &path)
+                                        {
+                                            error!("Failed to save session.json: {e}");
+                                        }
+                                        path = next_path;
+                                        session = next_session;
+                                    }
+                                    SaveRequest::Flush(done) => pending_flushes.push(done),
+                                }
+                            }
+                            if let Err(e) = save_session_to_disk(&session, &path) {
+                                error!("Failed to save session.json: {e}");
+                            }
+                            for done in pending_flushes {
+                                let _ = done.send(());
+                            }
+                        }
                     }
                 }
             });
         tx
-    });
-    let _ = tx.send((path, session));
+    })
+}
+
+/// Coalescing background saver so `SessionLock::drop` and `update_client_connections` never block
+/// `SESSION_MANAGER.write()` on synchronous disk I/O or Windows file-rename retry sleeps.
+fn save_session_async(session: SessionConfig, path: PathBuf) {
+    let _ = saver_tx().send(SaveRequest::Save(path, session));
+}
+
+/// Blocks until all previously queued `save_session_async` writes have been flushed to disk.
+pub fn flush_pending_session_saves() {
+    let Some(tx) = SAVER_TX.get() else {
+        return;
+    };
+    let (done_tx, done_rx) = mpsc::sync_channel(1);
+    if tx.send(SaveRequest::Flush(done_tx)).is_ok() {
+        let _ = done_rx.recv();
+    }
 }
 
 /// The VR and desktop settings a stream over `link` uses.
@@ -307,6 +343,17 @@ impl ServerSessionManager {
         let (updated_config, session_path) = self.prepare_session_values(descs)?;
         if let Some(session_path) = session_path {
             save_session_to_disk(&updated_config, &session_path)?;
+        }
+        self.apply_prepared_session(updated_config);
+        Ok(())
+    }
+
+    /// Applies `descs` atomically under `&mut self` and queues persistence on the coalescing
+    /// background saver thread (avoiding both lost-update races and disk I/O under the lock).
+    pub fn set_session_values_async(&mut self, descs: Vec<PathValuePair>) -> Result<()> {
+        let (updated_config, session_path) = self.prepare_session_values(descs)?;
+        if let Some(session_path) = session_path {
+            save_session_async(updated_config.clone(), session_path);
         }
         self.apply_prepared_session(updated_config);
         Ok(())

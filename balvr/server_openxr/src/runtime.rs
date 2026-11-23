@@ -1341,11 +1341,14 @@ impl Runtime {
     }
 
     fn qpc_to_time(&self, counter: i64) -> i64 {
-        ((counter - self.qpc_origin) as i128 * 1_000_000_000 / self.qpc_freq as i128) as i64
+        let delta = counter as i128 - self.qpc_origin as i128;
+        let freq = (self.qpc_freq.max(1)) as i128;
+        ((delta * 1_000_000_000) / freq).clamp(i64::MIN as i128, i64::MAX as i128) as i64
     }
 
     fn time_to_qpc(&self, time_ns: i64) -> i64 {
-        self.qpc_origin + ((time_ns as i128 * self.qpc_freq as i128) / 1_000_000_000) as i64
+        let ticks = (time_ns as i128 * self.qpc_freq as i128) / 1_000_000_000;
+        (self.qpc_origin as i128 + ticks).clamp(i64::MIN as i128, i64::MAX as i128) as i64
     }
 
     fn alloc_id(&mut self) -> u64 {

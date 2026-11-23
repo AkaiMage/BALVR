@@ -17,6 +17,7 @@
 #include <d3d11_4.h>
 #include <map>
 #include <unordered_map>
+#include <atomic>
 #include <chrono>
 #include <mutex>
 #include <shared_mutex>
@@ -178,9 +179,9 @@ private:
     int m_insetSize = 0;
     bool m_insetShiftsMissingLogged = false;
     bool m_perEye = false;
-    bool m_bExiting;
-    uint64_t m_presentationTime;
-    uint64_t m_targetTimestampNs;
+    std::atomic<bool> m_bExiting{ false };
+    uint64_t m_presentationTime = 0;
+    uint64_t m_targetTimestampNs = 0;
 
     struct PerEyeEncodeReport {
         std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
@@ -201,7 +202,7 @@ private:
     ComPtr<ID3D11Fence> m_d3dToVkFence;
     VkSemaphore m_vkSyncTimeline = VK_NULL_HANDLE;
     uint64_t m_syncFenceVal = 0;
-    uint64_t m_lastRenderTimelineVal = 0;
+    std::atomic<uint64_t> m_lastRenderTimelineVal{ 0 };
     bool m_useVulkanPipeline = false;
     std::unordered_map<ID3D11Texture2D*, ImportedVkTexture> m_vkImportedTextures;
     std::unordered_map<HANDLE, VkSemaphore> m_vkImportedFences;

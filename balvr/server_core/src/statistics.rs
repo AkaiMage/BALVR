@@ -405,21 +405,22 @@ impl StatisticsManager {
                 let net = round_trip.saturating_sub(client_dwell);
                 (
                     net,
-                    encoder_latency + net + client_stats.total_pipeline_latency,
+                    encoder_latency
+                        .saturating_add(net)
+                        .saturating_add(client_stats.total_pipeline_latency),
                 )
             } else {
                 // The network latency cannot be estimated directly. It is what's left of the total
                 // latency after subtracting all other latency intervals.
                 let total = client_stats.total_pipeline_latency;
-                let net = total.saturating_sub(
-                    game_time_latency
-                        + server_compositor_latency
-                        + encoder_latency
-                        + client_stats.video_decode
-                        + client_stats.video_decoder_queue
-                        + client_stats.rendering
-                        + client_stats.vsync_queue,
-                );
+                let known = game_time_latency
+                    .saturating_add(server_compositor_latency)
+                    .saturating_add(encoder_latency)
+                    .saturating_add(client_stats.video_decode)
+                    .saturating_add(client_stats.video_decoder_queue)
+                    .saturating_add(client_stats.rendering)
+                    .saturating_add(client_stats.vsync_queue);
+                let net = total.saturating_sub(known);
                 (net, total)
             };
 

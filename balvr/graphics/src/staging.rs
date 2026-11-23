@@ -1,5 +1,6 @@
 use super::GraphicsContext;
 use crate::{
+    DecodedFrame,
     ahb::AhbLayoutKey,
     vk_util::{
         FRAME_RING, as_bytes, cmd_image_barrier, create_image_view_2d, create_shader_module,
@@ -140,6 +141,9 @@ pub struct StagingRenderer {
     /// Per-ring-slot foveal inset leases kept alive until the slot's fence signals (avoids
     /// synchronous `wait_all()` GPU stalls when sampling PyroWave native images).
     slot_insets: RefCell<[Option<FovealInset>; FRAME_RING]>,
+    /// Per-ring-slot decoded main-frame (`AImage`/`AHardwareBuffer`) leases kept alive until the
+    /// slot's fence signals so MediaCodec cannot recycle a buffer while the GPU is sampling it.
+    slot_frames: RefCell<[[Option<DecodedFrame>; 2]; FRAME_RING]>,
 }
 
 impl StagingRenderer {
@@ -249,6 +253,18 @@ impl StagingRenderer {
             last_inset_color_check: Cell::new(None),
             logged_padded_buffer: Cell::new(None),
             slot_insets: RefCell::new([const { None }; FRAME_RING]),
+            slot_frames: RefCell::new([const { [None, None] }; FRAME_RING]),
+        }
+    }
+
+    /// Releases all retained frame/inset leases after ensuring the GPU has finished reading them.
+    pub fn clear_slots(&self) {
+        self.context.wait_idle();
+        for slot in self.slot_insets.borrow_mut().iter_mut() {
+            *slot = None;
+        }
+        for slot in self.slot_frames.borrow_mut().iter_mut() {
+            *slot = [None, None];
         }
     }
 
@@ -362,10 +378,18 @@ impl StagingRenderer {
     /// in a single Vulkan submission (blending the inset in tile memory before leaving the pass!).
     pub fn render(
         &self,
-        hardware_buffers: [*mut c_void; 2],
+        frames: [Option<DecodedFrame>; 2],
         per_eye: bool,
         foveal_inset: Option<FovealInset>,
     ) {
+        let hardware_buffers = [
+            frames[0]
+                .as_ref()
+                .map_or(std::ptr::null_mut(), DecodedFrame::as_ptr),
+            frames[1]
+                .as_ref()
+                .map_or(std::ptr::null_mut(), DecodedFrame::as_ptr),
+        ];
         let device = self.context.ash_device();
 
         // Import main picture buffer(s).
@@ -592,9 +616,11 @@ impl StagingRenderer {
         } else {
             0
         };
-        // Keep the `FovealInset` lease pinned to this ring slot until its fence signals on wrap,
-        // avoiding a synchronous CPU `wait_all()` GPU stall every frame.
+        // Keep the `FovealInset` and main `DecodedFrame` leases pinned to this ring slot until its
+        // fence signals on wrap, avoiding both a synchronous `wait_all()` stall and premature
+        // `AImage` recycling while the GPU is still sampling the buffer.
         let keep_inset = inset_draw.as_ref().map(|d| d.0.clone());
+        let mut keep_frames = Some(frames);
         self.context
             .cmd_ring
             .borrow_mut()
@@ -603,6 +629,8 @@ impl StagingRenderer {
                 &wait_stages[..wait_count],
                 |cmd, ring_slot| {
                     self.slot_insets.borrow_mut()[ring_slot] = keep_inset;
+                    self.slot_frames.borrow_mut()[ring_slot] =
+                        keep_frames.take().unwrap_or([None, None]);
                     self.record_main_eyes(
                         device,
                         cmd,
@@ -1085,6 +1113,9 @@ impl Drop for StagingRenderer {
         self.context.wait_idle();
         for slot in self.slot_insets.get_mut() {
             *slot = None;
+        }
+        for slot in self.slot_frames.get_mut() {
+            *slot = [None, None];
         }
         let device = self.context.ash_device();
         unsafe {

@@ -43,11 +43,14 @@ impl PassthroughFB {
             purpose: sys::PassthroughLayerPurposeFB::RECONSTRUCTION,
         };
         unsafe {
-            super::xr_res((ext_fns.create_passthrough_layer)(
+            if let Err(err) = super::xr_res((ext_fns.create_passthrough_layer)(
                 session.as_raw(),
                 &info,
                 &mut layer_handle,
-            ))?
+            )) {
+                (ext_fns.destroy_passthrough)(handle);
+                return Err(err);
+            }
         };
 
         let layer = sys::CompositionLayerPassthroughFB {
@@ -60,7 +63,13 @@ impl PassthroughFB {
 
         // HACK: YVR runtime seems to ignore IS_RUNNING_AT_CREATION on versions <= 3.0.1
         if platform.is_yvr() {
-            unsafe { super::xr_res((ext_fns.passthrough_start)(handle))? };
+            unsafe {
+                if let Err(err) = super::xr_res((ext_fns.passthrough_start)(handle)) {
+                    (ext_fns.destroy_passthrough_layer)(layer_handle);
+                    (ext_fns.destroy_passthrough)(handle);
+                    return Err(err);
+                }
+            };
         }
 
         Ok(Self {

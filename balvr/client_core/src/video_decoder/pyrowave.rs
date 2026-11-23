@@ -714,8 +714,9 @@ fn decode_one(
     };
     let acquire_fence_fd = (sync_fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(sync_fd) });
     if result != 0 {
-        // Restore consumed=true if decode failed before signaling the semaphore.
-        next_sem_consumed.store(true, Ordering::Release);
+        // Restore the previous consumed state if decode failed before signaling the semaphore,
+        // so an unconsumed signaled semaphore from an earlier frame is still recreated next time.
+        next_sem_consumed.store(prev_sem_consumed, Ordering::Release);
         bail!("{}", c_message(&error_bytes));
     }
 

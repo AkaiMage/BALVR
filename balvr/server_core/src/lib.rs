@@ -1575,6 +1575,7 @@ impl Drop for ServerCoreContext {
         }
 
         self.webserver_runtime.take();
+        balvr_server_io::flush_pending_session_saves();
     }
 }
 

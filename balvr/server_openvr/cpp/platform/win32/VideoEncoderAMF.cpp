@@ -1736,6 +1736,7 @@ void VideoEncoderAMF::Initialize() {
                 static_cast<uint32_t>(m_renderHeight),
                 m_use10bit
             );
+            m_vkAmfOrigSem[i] = view0->pSurface->Sync.hSemaphore;
             m_vkYuvSem[i][0] = m_vkCtx->CreateBinarySemaphore();
             m_vkYuvSem[i][1] = m_vkCtx->CreateBinarySemaphore();
             m_vkYuvSemIdx[i] = 0;
@@ -1853,6 +1854,18 @@ void VideoEncoderAMF::Shutdown() {
         m_vkCtx->Fn().deviceWaitIdle(m_vkCtx->Device());
         for (uint32_t i = 0; i < kVkYuvRingSize; ++i) {
             m_vkCtx->DestroyYuvImageViews(m_vkYuvRing[i]);
+            // Restore AMF's original AllocSurface semaphore before releasing the surface so AMF
+            // destroys its own semaphore (no leak) and never double-destroys our m_vkYuvSem.
+            if (m_vkAmfSurfaceObj[i]) {
+                amf::AMFPlane* plane0 = m_vkAmfSurfaceObj[i]->GetPlaneAt(0);
+                auto* view0
+                    = plane0 ? static_cast<amf::AMFVulkanView*>(plane0->GetNative()) : nullptr;
+                if (view0 && view0->pSurface) {
+                    view0->pSurface->Sync.hSemaphore = m_vkAmfOrigSem[i];
+                    view0->pSurface->Sync.bSubmitted = false;
+                }
+            }
+            m_vkAmfOrigSem[i] = VK_NULL_HANDLE;
             m_vkAmfSurfaceObj[i] = nullptr;
             for (int k = 0; k < 2; ++k) {
                 if (m_vkYuvSem[i][k] != VK_NULL_HANDLE) {
@@ -2248,7 +2261,6 @@ void VideoEncoderAMF::SubmitVulkan(
             m_vkYuvSemIdx[slot] ^= 1u;
         }
         readySem = m_vkYuvSem[slot][m_vkYuvSemIdx[slot]];
-        ps->Sync.hSemaphore = readySem;
     }
 
     const balvr::vk::VkInsetDisc insetDisc{
@@ -2265,6 +2277,7 @@ void VideoEncoderAMF::SubmitVulkan(
         return;
     }
 
+    ps->Sync.hSemaphore = readySem;
     ps->eCurrentLayout = VK_IMAGE_LAYOUT_GENERAL;
     ps->Sync.bSubmitted = true;
 

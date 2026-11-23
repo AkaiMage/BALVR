@@ -1714,12 +1714,16 @@ fn handle_client(
                     urb.out_payload.clear();
                     if is_spk_out && transfer_len > 0 {
                         urb.out_payload.resize(transfer_len, 0);
-                        read_exact_poll(&mut reader, &mut urb.out_payload, &running)?;
+                        if read_exact_poll(&mut reader, &mut urb.out_payload, &running).is_err() {
+                            break;
+                        }
                     }
                     urb.iso_descs.clear();
                     if num_pkts > 0 {
                         iso_raw.resize(num_pkts * 16, 0);
-                        read_exact_poll(&mut reader, &mut iso_raw, &running)?;
+                        if read_exact_poll(&mut reader, &mut iso_raw, &running).is_err() {
+                            break;
+                        }
                         for chunk in iso_raw.chunks_exact(16) {
                             urb.iso_descs.push(IsoPacketDesc::read_from(chunk));
                         }
@@ -1736,11 +1740,15 @@ fn handle_client(
                     ctrl_payload_buf.clear();
                     if direction == USBIP_DIR_OUT && transfer_len > 0 {
                         ctrl_payload_buf.resize(transfer_len, 0);
-                        read_exact_poll(&mut reader, &mut ctrl_payload_buf, &running)?;
+                        if read_exact_poll(&mut reader, &mut ctrl_payload_buf, &running).is_err() {
+                            break;
+                        }
                     }
                     if num_pkts > 0 {
                         iso_raw.resize(num_pkts * 16, 0);
-                        read_exact_poll(&mut reader, &mut iso_raw, &running)?;
+                        if read_exact_poll(&mut reader, &mut iso_raw, &running).is_err() {
+                            break;
+                        }
                     }
 
                     if ep == 0 {

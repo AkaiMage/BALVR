@@ -272,7 +272,7 @@ impl Launcher {
             .steamvr_launcher
             .direct_launch
         {
-            let start_script = afs::filesystem_layout_invalid().server_start_script();
+            let start_script = crate::get_filesystem_layout().server_start_script();
 
             if start_script.exists() {
                 debug!("Running VR server start script: {}", start_script.display());

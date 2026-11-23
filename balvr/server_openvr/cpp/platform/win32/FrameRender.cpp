@@ -729,8 +729,9 @@ bool FrameRender::RenderFrame(
         = DirectX::XMMatrixInverse(nullptr, HmdMatrix_AsDxMatPosOnly(m_eyeToHead[0]));
     DirectX::XMMATRIX hmdToEyeMatR
         = DirectX::XMMatrixInverse(nullptr, HmdMatrix_AsDxMatPosOnly(m_eyeToHead[1]));
-    DirectX::XMMATRIX hmdPoseForTargetTs
-        = HmdMatrix_AsDxMatOrientOnly(poses[0]); // Set to HmdMatrix_AsDxMat to debug the rendering
+    DirectX::XMMATRIX hmdPoseForTargetTs = (layerCount > 0 && poses != nullptr)
+        ? HmdMatrix_AsDxMatOrientOnly(poses[0]) // Set to HmdMatrix_AsDxMat to debug the rendering
+        : DirectX::XMMatrixIdentity();
 
     // I think the negative Y basis is a handedness thing?
     DirectX::XMMATRIX identityMat = DirectX::XMLoadFloat4x4(&_identityMat);
