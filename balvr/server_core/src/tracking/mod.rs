@@ -728,19 +728,7 @@ pub fn tracking_loop(
             stats.report_tracking_received(timestamp);
         }
 
-        let (gestures_config, gaze_yaw_offset_deg, gaze_pitch_offset_deg) = {
-            let data_lock = SESSION_MANAGER.read();
-            let headset = &data_lock.settings().headset;
-            (
-                headset
-                    .controllers
-                    .as_option()
-                    .and_then(|c| c.hand_tracking_interaction.as_option())
-                    .cloned(),
-                headset.eye_tracking.gaze_yaw_offset_deg,
-                headset.eye_tracking.gaze_pitch_offset_deg,
-            )
-        };
+        let (gaze_yaw_offset_deg, gaze_pitch_offset_deg) = crate::cached_gaze_offsets_deg();
 
         apply_face_gaze_offset(
             &mut tracking.face,
@@ -757,6 +745,7 @@ pub fn tracking_loop(
         let publish_vmc;
         let vmc_orientation_correction;
         let track_body;
+        let gestures_config;
         let mut trace_hands = (None, None);
         let mut has_left_hand = false;
         let mut has_right_hand = false;
@@ -805,6 +794,17 @@ pub fn tracking_loop(
                 motion.linear_velocity *= velocity_multiplier;
                 motion.angular_velocity *= velocity_multiplier;
             }
+            let need_gestures = (!has_left_hand && tracking.hand_skeletons[0].is_some())
+                || (!has_right_hand && tracking.hand_skeletons[1].is_some());
+            gestures_config = if need_gestures {
+                headset_config
+                    .controllers
+                    .as_option()
+                    .and_then(|c| c.hand_tracking_interaction.as_option())
+                    .cloned()
+            } else {
+                None
+            };
 
             tracking_manager_lock.report_device_motions(
                 headset_config,

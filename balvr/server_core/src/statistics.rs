@@ -339,14 +339,39 @@ impl StatisticsManager {
     /// The first picture of a desktop frame is being sent. A desktop frame has no tracking sample
     /// or compositor, so this opens its history entry and counts as its present.
     pub fn report_desktop_frame_started(&mut self, target_timestamp: Duration) {
-        self.report_tracking_received(target_timestamp);
-        self.report_frame_present(target_timestamp, Duration::ZERO);
-        self.report_frame_composed(target_timestamp, Duration::ZERO);
-        if let Some(frame) = self
+        let now = Instant::now();
+        self.last_frame_present_interval =
+            now.saturating_duration_since(self.last_frame_present_instant);
+        self.last_frame_present_instant = now;
+
+        let is_new = match self.history_buffer.front() {
+            None => true,
+            Some(front) if target_timestamp > front.target_timestamp => true,
+            Some(front) if target_timestamp == front.target_timestamp => false,
+            Some(_) => !self
+                .history_buffer
+                .iter()
+                .any(|frame| frame.target_timestamp == target_timestamp),
+        };
+        if is_new {
+            self.history_buffer.push_front(HistoryFrame {
+                target_timestamp,
+                tracking_received: now,
+                frame_present: now,
+                frame_composed: now,
+                is_desktop: true,
+                ..Default::default()
+            });
+            if self.history_buffer.len() > self.max_history_size {
+                self.history_buffer.pop_back();
+            }
+        } else if let Some(frame) = self
             .history_buffer
             .iter_mut()
             .find(|frame| frame.target_timestamp == target_timestamp)
         {
+            frame.frame_present = now;
+            frame.frame_composed = now;
             frame.is_desktop = true;
         }
     }

@@ -54,7 +54,7 @@ use std::{
     io::Write,
     sync::{
         Arc, LazyLock, OnceLock,
-        atomic::{AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
         mpsc::{self, SyncSender, TrySendError},
     },
     thread::{self, JoinHandle},
@@ -232,6 +232,8 @@ pub struct ConnectionContext {
     decoder_config: Mutex<Option<DecoderInitializationConfig>>,
     video_mirror_sender: Mutex<Option<broadcast::Sender<Vec<u8>>>>,
     video_recording_file: Mutex<Option<File>>,
+    has_video_mirror: AtomicBool,
+    has_video_recording: AtomicBool,
     connection_threads: Mutex<Vec<JoinHandle<()>>>,
     clients_to_be_removed: Mutex<HashSet<String>>,
     video_channel_sender: Mutex<Option<VideoChannel>>,
@@ -295,6 +297,76 @@ impl VideoChannel {
     }
 }
 
+/// Lock-free cache of hot-path settings read at 90–540 Hz across tracking, video NALs,
+/// motion-to-photon clamping, and OpenXR snapshots. Refreshed whenever `SESSION_MANAGER` is
+/// updated so hot paths avoid contending on `SESSION_MANAGER.read()`.
+struct HotSettingsCache {
+    generation: AtomicU64,
+    max_prediction_ms: AtomicU64,
+    avoid_video_glitching: AtomicBool,
+    rolling_video_secs: AtomicU64,
+    gaze_yaw_offset_bits: std::sync::atomic::AtomicU32,
+    gaze_pitch_offset_bits: std::sync::atomic::AtomicU32,
+}
+
+static HOT_SETTINGS: HotSettingsCache = HotSettingsCache {
+    generation: AtomicU64::new(1),
+    max_prediction_ms: AtomicU64::new(100),
+    avoid_video_glitching: AtomicBool::new(false),
+    rolling_video_secs: AtomicU64::new(0),
+    gaze_yaw_offset_bits: std::sync::atomic::AtomicU32::new(0),
+    gaze_pitch_offset_bits: std::sync::atomic::AtomicU32::new(0),
+};
+
+pub(crate) fn sync_hot_settings_from(settings: &Settings) {
+    HOT_SETTINGS
+        .max_prediction_ms
+        .store(settings.headset.max_prediction_ms, Ordering::Relaxed);
+    HOT_SETTINGS
+        .avoid_video_glitching
+        .store(settings.connection.avoid_video_glitching, Ordering::Relaxed);
+    let rolling_secs = settings
+        .extra
+        .capture
+        .rolling_video_files
+        .as_option()
+        .map_or(0, |c| c.duration_s.max(1));
+    HOT_SETTINGS
+        .rolling_video_secs
+        .store(rolling_secs, Ordering::Relaxed);
+    HOT_SETTINGS.gaze_yaw_offset_bits.store(
+        settings.headset.eye_tracking.gaze_yaw_offset_deg.to_bits(),
+        Ordering::Relaxed,
+    );
+    HOT_SETTINGS.gaze_pitch_offset_bits.store(
+        settings
+            .headset
+            .eye_tracking
+            .gaze_pitch_offset_deg
+            .to_bits(),
+        Ordering::Relaxed,
+    );
+    HOT_SETTINGS.generation.fetch_add(1, Ordering::Release);
+}
+
+pub(crate) fn sync_hot_settings() {
+    let lock = SESSION_MANAGER.read();
+    sync_hot_settings_from(lock.settings());
+}
+
+/// Monotonic generation bumped whenever session settings or client capabilities change.
+/// Callers can cache derived settings/snapshots and only re-read `SESSION_MANAGER` when this moves.
+pub fn settings_generation() -> u64 {
+    HOT_SETTINGS.generation.load(Ordering::Acquire)
+}
+
+pub(crate) fn cached_gaze_offsets_deg() -> (f32, f32) {
+    (
+        f32::from_bits(HOT_SETTINGS.gaze_yaw_offset_bits.load(Ordering::Relaxed)),
+        f32::from_bits(HOT_SETTINGS.gaze_pitch_offset_bits.load(Ordering::Relaxed)),
+    )
+}
+
 /// Records the VR video stream to a file. Not offered for desktop sessions: their streams are
 /// separate pictures that no single elementary stream file can hold.
 pub fn create_recording_file(connection_context: &ConnectionContext, codec: CodecType) {
@@ -322,6 +394,9 @@ pub fn create_recording_file(connection_context: &ConnectionContext, codec: Code
             }
 
             *connection_context.video_recording_file.lock() = Some(file);
+            connection_context
+                .has_video_recording
+                .store(true, Ordering::Release);
 
             connection_context
                 .events_sender
@@ -544,6 +619,8 @@ pub fn set_preferred_fps(fps: f32) {
     };
     if let Err(e) = session_manager.set_session_values(vec![change]) {
         error!("Failed to set the preferred FPS to {fps}: {e}");
+    } else {
+        sync_hot_settings_from(session_manager.settings());
     }
 }
 
@@ -655,6 +732,7 @@ impl ServerCoreContext {
         let initial_tracker_offset_ns =
             u64::try_from(stats.tracker_pose_time_offset().as_nanos()).unwrap_or(u64::MAX);
 
+        sync_hot_settings_from(&initial_settings);
         let connection_context = Arc::new(ConnectionContext {
             events_sender,
             statistics_manager: RwLock::new(Some(stats)),
@@ -668,6 +746,8 @@ impl ServerCoreContext {
             decoder_config: Mutex::new(None),
             video_mirror_sender: Mutex::new(None),
             video_recording_file: Mutex::new(None),
+            has_video_mirror: AtomicBool::new(false),
+            has_video_recording: AtomicBool::new(false),
             connection_threads: Mutex::new(Vec::new()),
             clients_to_be_removed: Mutex::new(HashSet::new()),
             video_channel_sender: Mutex::new(None),
@@ -791,7 +871,7 @@ impl ServerCoreContext {
         );
 
         let max_prediction =
-            Duration::from_millis(SESSION_MANAGER.read().settings().headset.max_prediction_ms);
+            Duration::from_millis(HOT_SETTINGS.max_prediction_ms.load(Ordering::Relaxed));
 
         if latency > max_prediction {
             // Pose polling calls this many times per frame. Logging each one stalls the stream
@@ -1024,22 +1104,9 @@ impl ServerCoreContext {
     ) {
         dbg_server_core!("send_video_nal");
 
-        // Read before taking the video queue lock: the connection thread takes that lock while
-        // holding the session write lock.
-        let (rolling_interval, avoid_video_glitching, codec) = {
-            let session_manager_lock = SESSION_MANAGER.read();
-            let settings = session_manager_lock.settings();
-            (
-                settings
-                    .extra
-                    .capture
-                    .rolling_video_files
-                    .as_option()
-                    .map(|config| Duration::from_secs(config.duration_s)),
-                settings.connection.avoid_video_glitching,
-                settings.video.preferred_codec,
-            )
-        };
+        let avoid_video_glitching = HOT_SETTINGS.avoid_video_glitching.load(Ordering::Relaxed);
+        let rolling_secs = HOT_SETTINGS.rolling_video_secs.load(Ordering::Relaxed);
+        let rolling_interval = (rolling_secs > 0).then(|| Duration::from_secs(rolling_secs));
 
         if let Some(channel) = &mut *self.connection_context.video_channel_sender.lock() {
             let buffer_size = nal_buffer.len();
@@ -1071,6 +1138,7 @@ impl ServerCoreContext {
                 let now = Instant::now();
                 if now > channel.last_idr_instant + interval {
                     if is_idr {
+                        let codec = SESSION_MANAGER.read().settings().video.preferred_codec;
                         create_recording_file(&self.connection_context, codec);
                         channel.last_idr_instant = now;
                         channel.last_rolling_idr_request = None;
@@ -1093,11 +1161,21 @@ impl ServerCoreContext {
                 }
                 recycle_video_payload(&self.connection_context, nal_buffer);
             } else if !channel.stream_corrupted || !avoid_video_glitching {
-                if let Some(sender) = &*self.connection_context.video_mirror_sender.lock() {
+                if self
+                    .connection_context
+                    .has_video_mirror
+                    .load(Ordering::Acquire)
+                    && let Some(sender) = &*self.connection_context.video_mirror_sender.lock()
+                {
                     sender.send(nal_buffer.clone()).ok();
                 }
 
-                if let Some(file) = &mut *self.connection_context.video_recording_file.lock() {
+                if self
+                    .connection_context
+                    .has_video_recording
+                    .load(Ordering::Acquire)
+                    && let Some(file) = &mut *self.connection_context.video_recording_file.lock()
+                {
                     file.write_all(&nal_buffer).ok();
                 }
 

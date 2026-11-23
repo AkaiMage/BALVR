@@ -269,6 +269,7 @@ async fn update_session(
     Json(config): Json<SessionConfig>,
 ) {
     *SESSION_MANAGER.write().session_mut() = config;
+    crate::sync_hot_settings();
     crate::apply_changed_stream_settings(&ctx);
 }
 
@@ -295,6 +296,7 @@ async fn set_session_values(
     SESSION_MANAGER
         .write()
         .apply_prepared_session(updated_config);
+    crate::sync_hot_settings();
     crate::apply_changed_stream_settings(&ctx);
 }
 
@@ -349,6 +351,8 @@ async fn start_recording(State(ctx): State<Arc<ConnectionContext>>) {
 
 async fn stop_recording(State(ctx): State<Arc<ConnectionContext>>) {
     *ctx.video_recording_file.lock() = None;
+    ctx.has_video_recording
+        .store(false, std::sync::atomic::Ordering::Release);
 }
 
 async fn add_firewall_rules() {

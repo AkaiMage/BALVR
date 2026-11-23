@@ -101,35 +101,43 @@ fn thread_priority() {
 }
 
 fn serve_one(file: &mut File, owned_session: &mut bool) -> io::Result<()> {
+    const ACK: &[u8] = &[1];
     let mut payload = Vec::new();
+    let mut settings_cache = SnapshotSettingsCache::default();
     loop {
         let tag = openxr_session::read_framed(file, &mut payload, openxr_session::MAX_PAYLOAD)?;
-        let response = match tag {
-            openxr_session::SNAPSHOT => openxr_session::encode_snapshot(&snapshot()),
+        match tag {
+            openxr_session::SNAPSHOT => {
+                let response = openxr_session::encode_snapshot(&snapshot(&mut settings_cache));
+                openxr_session::write_packet(file, tag, &response)?;
+            }
             openxr_session::VIDEO => {
                 deliver_video(&payload)?;
-                vec![1]
+                openxr_session::write_packet(file, tag, ACK)?;
             }
             openxr_session::HAPTICS => {
                 deliver_haptics(&payload);
-                vec![1]
+                openxr_session::write_packet(file, tag, ACK)?;
             }
             openxr_session::SESSION => {
                 let active = payload.first().copied().unwrap_or(0) != 0;
                 *owned_session = active;
                 set_session_active(active);
                 warn!("OpenXR session {}", if active { "begun" } else { "ended" });
-                vec![1]
+                openxr_session::write_packet(file, tag, ACK)?;
             }
             openxr_session::CONFIG_NALS => {
                 deliver_config_nals(&payload);
-                vec![1]
+                openxr_session::write_packet(file, tag, ACK)?;
             }
             openxr_session::INSET => {
                 deliver_inset(&payload)?;
-                vec![1]
+                openxr_session::write_packet(file, tag, ACK)?;
             }
-            openxr_session::ENCODER_PARAMS => encode_encoder_params(),
+            openxr_session::ENCODER_PARAMS => {
+                let response = encode_encoder_params();
+                openxr_session::write_packet(file, tag, &response)?;
+            }
             openxr_session::REFRESH_RATE => {
                 if payload.len() >= 4 {
                     let rate = f32::from_le_bytes(payload[..4].try_into().unwrap());
@@ -137,15 +145,87 @@ fn serve_one(file: &mut File, owned_session: &mut bool) -> io::Result<()> {
                         balvr_server_core::set_preferred_fps(rate);
                     }
                 }
-                vec![1]
+                openxr_session::write_packet(file, tag, ACK)?;
             }
             _ => return Err(io::Error::other(format!("unknown session tag {tag}"))),
-        };
-        openxr_session::write_packet(file, tag, &response)?;
+        }
     }
 }
 
-fn snapshot() -> SessionSnapshot {
+#[derive(Default)]
+struct SnapshotSettingsCache {
+    generation: u64,
+    offered_refresh_rates: Vec<f32>,
+    controller_offsets: Option<([f32; 3], [f32; 3])>,
+    controller_prediction: tracking::ControllerPredictionConfig,
+    want_game_eye_gaze: bool,
+    inset_setting_bps: u64,
+    color_correction: Option<openxr_session::ColorCorrectionSnapshot>,
+    settings_hash: u64,
+}
+
+impl SnapshotSettingsCache {
+    fn refresh_if_needed(&mut self) {
+        let generation = balvr_server_core::settings_generation();
+        if self.generation == generation {
+            return;
+        }
+        self.generation = generation;
+        self.offered_refresh_rates = balvr_server_core::offered_refresh_rates();
+        balvr_server_core::with_settings(|settings| {
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let controllers = settings
+                .headset
+                .controllers
+                .as_option()
+                .filter(|c| c.tracked);
+            self.controller_offsets = controllers.map(|c| {
+                (
+                    c.left_controller_position_offset,
+                    c.left_controller_rotation_offset,
+                )
+            });
+            self.controller_prediction =
+                controllers.map_or_else(tracking::ControllerPredictionConfig::default, |c| {
+                    tracking::ControllerPredictionConfig {
+                        scale: c.prediction_scale,
+                        max_prediction_ms: c.max_prediction_ms,
+                        swing_reversal_damping: c.swing_reversal_damping,
+                    }
+                });
+            self.want_game_eye_gaze = settings.headset.eye_tracking.game_eye_gaze;
+            self.inset_setting_bps = settings
+                .video
+                .foveal_chroma_inset
+                .as_option()
+                .map_or(0, |inset| u64::from(inset.bitrate_mbps) * 1_000_000);
+            self.color_correction = settings.video.color_correction.as_option().map(|c| {
+                openxr_session::ColorCorrectionSnapshot {
+                    brightness: c.brightness,
+                    contrast: c.contrast,
+                    saturation: c.saturation,
+                    gamma: c.gamma,
+                    sharpening: c.sharpening,
+                    red: c.red,
+                    green: c.green,
+                    blue: c.blue,
+                }
+            });
+            let mut h = DefaultHasher::new();
+            balvr_server_core::compute_stream_settings_hash(settings).hash(&mut h);
+            settings
+                .video
+                .grain_filter
+                .as_option()
+                .map(|filter| filter.threshold.to_bits())
+                .hash(&mut h);
+            self.settings_hash = h.finish().max(1);
+        });
+    }
+}
+
+fn snapshot(cache: &mut SnapshotSettingsCache) -> SessionSnapshot {
+    cache.refresh_if_needed();
     let (stamp, head) = HEAD_POSE_QUEUE
         .lock()
         .back()
@@ -179,7 +259,10 @@ fn snapshot() -> SessionSnapshot {
     let mut eye_gaze = None;
     let mut foveal_inset_bitrate_bps = 0u64;
     let mut next_vsync_ns = 0u64;
-    let offered_refresh_rates = balvr_server_core::offered_refresh_rates();
+    let controller_offsets = cache.controller_offsets;
+    let controller_prediction = cache.controller_prediction;
+    let want_game_eye_gaze = cache.want_game_eye_gaze;
+    let inset_setting_bps = cache.inset_setting_bps;
     let context_guard = SERVER_CORE_CONTEXT.read();
     let streaming = context_guard.is_some();
     if let Some(context) = &*context_guard {
@@ -188,37 +271,6 @@ fn snapshot() -> SessionSnapshot {
         if let Some(until_vsync) = context.duration_until_next_vsync() {
             next_vsync_ns = u64::try_from(until_vsync.as_nanos()).unwrap_or(0);
         }
-        // The head in HEAD_POSE_QUEUE is already predicted to stamp + latency. Controllers use
-        // their own tunable horizon and reversal damping so fast wrist snaps don't overshoot.
-        let (controller_offsets, controller_prediction, want_game_eye_gaze, inset_setting_bps) =
-            balvr_server_core::with_settings(|settings| {
-                let controllers = settings
-                    .headset
-                    .controllers
-                    .as_option()
-                    .filter(|c| c.tracked);
-                (
-                    controllers.map(|c| {
-                        (
-                            c.left_controller_position_offset,
-                            c.left_controller_rotation_offset,
-                        )
-                    }),
-                    controllers.map_or_else(tracking::ControllerPredictionConfig::default, |c| {
-                        tracking::ControllerPredictionConfig {
-                            scale: c.prediction_scale,
-                            max_prediction_ms: c.max_prediction_ms,
-                            swing_reversal_damping: c.swing_reversal_damping,
-                        }
-                    }),
-                    settings.headset.eye_tracking.game_eye_gaze,
-                    settings
-                        .video
-                        .foveal_chroma_inset
-                        .as_option()
-                        .map_or(0, |inset| u64::from(inset.bitrate_mbps) * 1_000_000),
-                )
-            });
 
         // Acquire tracking_manager.read() once for head, all 4 hand poses, skeletons, and eye gaze.
         context.with_tracking_manager(|tm| {
@@ -281,35 +333,6 @@ fn snapshot() -> SessionSnapshot {
             .unwrap_or(inset_setting_bps);
     }
     drop(context_guard);
-    let (color_correction, game_eye_gaze, settings_hash) =
-        balvr_server_core::with_settings(|settings| {
-            use std::hash::{DefaultHasher, Hash, Hasher};
-            let cc = settings.video.color_correction.as_option().map(|c| {
-                openxr_session::ColorCorrectionSnapshot {
-                    brightness: c.brightness,
-                    contrast: c.contrast,
-                    saturation: c.saturation,
-                    gamma: c.gamma,
-                    sharpening: c.sharpening,
-                    red: c.red,
-                    green: c.green,
-                    blue: c.blue,
-                }
-            });
-            let mut h = DefaultHasher::new();
-            balvr_server_core::compute_stream_settings_hash(settings).hash(&mut h);
-            settings
-                .video
-                .grain_filter
-                .as_option()
-                .map(|filter| filter.threshold.to_bits())
-                .hash(&mut h);
-            (
-                cc,
-                settings.headset.eye_tracking.game_eye_gaze,
-                h.finish().max(1),
-            )
-        });
     SessionSnapshot {
         stamp_ns: u64::try_from(stamp.as_nanos()).unwrap_or(0),
         head,
@@ -327,7 +350,7 @@ fn snapshot() -> SessionSnapshot {
         eye_w: live.eye_w,
         eye_h: live.eye_h,
         refresh_hz: live.refresh,
-        offered_refresh_rates,
+        offered_refresh_rates: cache.offered_refresh_rates.clone(),
         codec: live.codec,
         emulated_w: live.emulated_w,
         emulated_h: live.emulated_h,
@@ -349,9 +372,9 @@ fn snapshot() -> SessionSnapshot {
         foveal_inset_size: live.foveal_inset_size,
         foveal_inset_bitrate_bps,
         next_vsync_ns,
-        color_correction,
-        game_eye_gaze,
-        settings_hash,
+        color_correction: cache.color_correction,
+        game_eye_gaze: cache.want_game_eye_gaze,
+        settings_hash: cache.settings_hash,
     }
 }
 
