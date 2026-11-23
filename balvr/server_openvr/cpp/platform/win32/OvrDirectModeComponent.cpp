@@ -284,8 +284,7 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
         // This enforces scheduling of work on the gpu between processes.
         if (SUCCEEDED(pSyncTexture->QueryInterface(__uuidof(IDXGIKeyedMutex), (void**)&pKeyedMutex)
             )) {
-            // TODO: Reasonable timeout and timeout handling
-            HRESULT hr = pKeyedMutex->AcquireSync(0, 10);
+            HRESULT hr = pKeyedMutex->AcquireSync(0, 50);
             if (hr != S_OK) {
                 Debug(
                     "[VDispDvr] ACQUIRESYNC FAILED!!! hr=%d %p %ls", hr, hr, GetErrorStr(hr).c_str()
@@ -299,6 +298,14 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
 
     bool copied = CopyTexture(layerCount);
 
+    // On the Vulkan pipeline, CopyToStaging already signaled and flushed the D3D11->Vk fence,
+    // so wake the encoder thread before releasing the keyed mutex to overlap WDDM work.
+    const bool wakeEarly = copied && m_pEncoder && m_pEncoder->IsVulkanPipeline();
+    if (wakeEarly) {
+        ReportComposed(m_targetTimestampNs, 0);
+        m_pEncoder->NewFrameReady();
+    }
+
     if (useMutex) {
         if (pKeyedMutex) {
             pKeyedMutex->ReleaseSync(0);
@@ -311,10 +318,12 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
         return;
     }
 
-    ReportComposed(m_targetTimestampNs, 0);
+    if (!wakeEarly) {
+        ReportComposed(m_targetTimestampNs, 0);
 
-    if (m_pEncoder) {
-        m_pEncoder->NewFrameReady();
+        if (m_pEncoder) {
+            m_pEncoder->NewFrameReady();
+        }
     }
 
     m_presentMutex.unlock();
@@ -350,8 +359,6 @@ bool OvrDirectModeComponent::CopyTexture(uint32_t layerCount) {
             );
         } else {
             Texture[i][0] = it->second.first->textures[it->second.second];
-            D3D11_TEXTURE2D_DESC desc;
-            Texture[i][0]->GetDesc(&desc);
 
             // Find right eye texture.
             HANDLE rightEyeTexture = (HANDLE)m_submitLayers[i][1].hTexture;
@@ -377,9 +384,6 @@ bool OvrDirectModeComponent::CopyTexture(uint32_t layerCount) {
         bounds[i][1] = m_submitLayers[i][1].bounds;
         poses[i] = m_submitLayers[i][0].mHmdPose;
     }
-
-    // This can go away, but is useful to see it as a separate packet on the gpu in traces.
-    m_pD3DRender->GetContext()->Flush();
 
     if (m_pEncoder) {
         // The encoder thread uses this immediate context, which is not thread safe.
@@ -407,7 +411,10 @@ bool OvrDirectModeComponent::CopyTexture(uint32_t layerCount) {
             debugText
         );
 
-        m_pD3DRender->GetContext()->Flush();
+        // Vulkan CopyToStaging already flushes after signaling the D3D11->Vk fence.
+        if (!m_pEncoder->IsVulkanPipeline()) {
+            m_pD3DRender->GetContext()->Flush();
+        }
         if (!rendered) {
             // Skip the frame. The wait above consumed the encoder's idle signal, and no encode
             // follows to set it again, so hand it back.

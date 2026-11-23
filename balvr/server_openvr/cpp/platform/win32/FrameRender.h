@@ -200,32 +200,33 @@ private:
             return false;
         }
 
-        NTSTATUS status
-            = d3dkmt_spspc(GetCurrentProcess(), D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME);
-        if (status
-            == 0xc0000022) { // STATUS_ACCESS_DENIED, see http://deusexmachina.uk/ntstatus.html
-            Info(
-                "[GPU PRIO FIX] Failed to set process (%d) priority class, please run BALVR as "
-                "Administrator.\n",
-                GetCurrentProcess()
-            );
-            return false;
-        } else if (status != 0) {
-            Info(
-                "[GPU PRIO FIX] Failed to set process (%d) priority class: %u\n",
-                GetCurrentProcess(),
-                status
-            );
-            return false;
+        const D3DKMT_SCHEDULINGPRIORITYCLASS classes[] = {
+            D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME,
+            D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH,
+            D3DKMT_SCHEDULINGPRIORITYCLASS_ABOVE_NORMAL,
+        };
+        const char* const classNames[] = { "REALTIME", "HIGH", "ABOVE_NORMAL" };
+        bool processPriorityOk = false;
+        for (int i = 0; i < 3; ++i) {
+            NTSTATUS status = d3dkmt_spspc(GetCurrentProcess(), classes[i]);
+            if (status == 0) {
+                Info("[GPU PRIO FIX] Set process GPU priority class to %s\n", classNames[i]);
+                processPriorityOk = true;
+                break;
+            }
+        }
+        if (!processPriorityOk) {
+            Info("[GPU PRIO FIX] Could not raise process GPU priority class; continuing with thread priority.\n");
         }
 
+        // Always raise DXGI GPU thread priority even when D3DKMT REALTIME requires elevation.
         HRESULT hr = dxgiDevice->SetGPUThreadPriority(GPU_PRIORITY_VAL);
         if (FAILED(hr)) {
-            Info("[GPU PRIO FIX] SetGPUThreadPriority failed\n");
-            return false;
+            Info("[GPU PRIO FIX] SetGPUThreadPriority(%d) failed: 0x%08X\n", GPU_PRIORITY_VAL, (unsigned)hr);
+            return processPriorityOk;
         }
 
-        Debug("[GPU PRIO FIX] D3D11 GPU priority setup success\n");
+        Debug("[GPU PRIO FIX] D3D11 GPU priority setup success (thread priority=%d)\n", GPU_PRIORITY_VAL);
         return true;
     }
 };

@@ -1259,6 +1259,9 @@ pub fn entry_point() {
                             &layers,
                             allow_empty_retry,
                         );
+                        if let Some(ActiveStream::Vr(stream)) = &mut stream_context {
+                            stream.flush_submit_report();
+                        }
                     }
                     Err(error) => {
                         error!("Frame render failed: {error}");

@@ -127,7 +127,8 @@ impl EyeTrackerPico {
         // logged at the first sample with a direction in it, whatever its flags say.
         let has_direction =
             |pose: &EyePosePICO| crate::from_xr_vec3(pose.gaze_direction).length_squared() > 0.25;
-        if (has_direction(&left.pose) || has_direction(&right.pose))
+        if !self.logged_first_pose.load(Ordering::Relaxed)
+            && (has_direction(&left.pose) || has_direction(&right.pose))
             && !self.logged_first_pose.swap(true, Ordering::Relaxed)
         {
             let describe = |pose: &EyePosePICO| {
@@ -187,7 +188,8 @@ impl EyeTrackerPico {
         let info = &buffer.info;
 
         // Neither unit nor scale is documented: one line shows the first reading.
-        if (info.left_diameter != 0.0 || info.right_diameter != 0.0)
+        if !self.logged_first_pupil.load(Ordering::Relaxed)
+            && (info.left_diameter != 0.0 || info.right_diameter != 0.0)
             && !self.logged_first_pupil.swap(true, Ordering::Relaxed)
         {
             info!(

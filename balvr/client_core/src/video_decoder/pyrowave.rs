@@ -264,6 +264,14 @@ impl DecoderSource {
         frames.ready.back().map(|entry| entry.timestamp)
     }
 
+    pub fn has_frame_at(&self, timestamp: Duration) -> bool {
+        let frames = self.frames.lock();
+        frames
+            .ready
+            .iter()
+            .any(|entry| entry.timestamp == timestamp)
+    }
+
     /// Sleep until the decode thread publishes a frame or `timeout` elapses.
     pub fn wait_frame(&mut self, timeout: Duration) -> Option<(Duration, DecodedFrame)> {
         let deadline = Instant::now() + timeout;
@@ -678,11 +686,12 @@ fn decode_one(
 ) -> Result<()> {
     fill_packets(&job.payload, pointers, sizes)?;
     let (index, prev_sem_consumed, next_sem_consumed) = {
-        let mut locked = frames.lock();
+        let locked = frames.lock();
         let idx = free_buffer(&locked).context("no free output slot")?;
-        let prev = locked.slot_sem_consumed[idx].load(Ordering::Acquire);
-        let next = Arc::new(AtomicBool::new(false));
-        locked.slot_sem_consumed[idx] = Arc::clone(&next);
+        // Slot is unpinned and not in `ready`, so no live consumer holds it; reuse the existing
+        // Arc<AtomicBool> in place with zero heap allocation per frame.
+        let prev = locked.slot_sem_consumed[idx].swap(false, Ordering::AcqRel);
+        let next = Arc::clone(&locked.slot_sem_consumed[idx]);
         (idx, prev, next)
     };
 

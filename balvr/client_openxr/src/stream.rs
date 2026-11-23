@@ -497,6 +497,7 @@ pub struct StreamContext {
     jump_diag: JumpDiagState,
     side_by_side_checked: bool,
     eye_tracked_fdm: bool,
+    pending_submit_report: Option<(Duration, Duration)>,
     last_fdm_centers_ndc: [Vec2; 2],
 }
 
@@ -767,6 +768,7 @@ impl StreamContext {
             jump_diag: JumpDiagState::default(),
             side_by_side_checked: false,
             eye_tracked_fdm: query_eye_tracked_fdm,
+            pending_submit_report: None,
             last_fdm_centers_ndc: [Vec2::ZERO; 2],
             flashlight: false,
             right_grip: Arc::new(Mutex::new(None)),
@@ -1119,8 +1121,9 @@ impl StreamContext {
                 .filter(|&ts| ts > current)?
         };
         if let Some(inset_source) = &self.foveal_inset_decoder {
-            let inset_ts = inset_source.peek_latest_timestamp()?;
-            (inset_ts == eye_ts).then_some(eye_ts)
+            // PyroWave decodes in ~1-2 ms while MediaCodec takes ~11 ms, so `peek_latest_timestamp`
+            // is often already T_{N+1} > eye_ts while T_N is still ready in `frames.ready`.
+            inset_source.has_frame_at(eye_ts).then_some(eye_ts)
         } else {
             Some(eye_ts)
         }
@@ -1152,12 +1155,15 @@ impl StreamContext {
             .flatten()
             .map(|delay| render_start + delay);
         let mut next_frame = None;
+        let mut superseded_during_latch = false;
         loop {
             // A pair completed at the deadline (or retained after an XR acquisition failure)
             // is still usable. Check readiness before checking whether more polling is allowed.
             if let Some(frame_ts) = self.frame_gate.ready_timestamp() {
                 if let Some(metadata) = self.core_context.video_frame_metadata(frame_ts) {
-                    if let Some(latch_deadline) = late_latch_deadline {
+                    if let Some(latch_deadline) = late_latch_deadline
+                        && !superseded_during_latch
+                    {
                         // Strict zero-buffer late-latch: hold until `latch_deadline` so a fresher
                         // complete pair arriving right before compositor handoff can supersede the
                         // older ready pair (and let server VSync phase-lock target this later
@@ -1169,6 +1175,7 @@ impl StreamContext {
                             && self.core_context.video_frame_metadata(newer_ts).is_some()
                         {
                             self.frame_gate.discard_pending();
+                            superseded_during_latch = true;
                             continue;
                         }
                         if now < latch_deadline {
@@ -1285,6 +1292,13 @@ impl StreamContext {
             frames,
             foveal_inset,
             foveal_inset_outcome,
+        }
+    }
+
+    /// Flushes the deferred `report_submit` statistics packet after `xrEndFrame()` completes.
+    pub fn flush_submit_report(&mut self) {
+        if let Some((timestamp, vsync_queue)) = self.pending_submit_report.take() {
+            self.core_context.report_submit(timestamp, vsync_queue);
         }
     }
 
@@ -1541,12 +1555,19 @@ impl StreamContext {
         left_release?;
         right_release?;
 
-        if has_next_frame && let Some(xr_now) = crate::xr_runtime_now(self.xr_session.instance()) {
-            self.core_context.report_submit(
+        // Defer `report_submit` (which acquires SharedWriter::writer + synchronous TCP write_all)
+        // until after `xrEndFrame()` so the -16 render thread never contends with 270-360 Hz input
+        // or mic threads inside `[xrBeginFrame, xrEndFrame]`.
+        self.pending_submit_report = if has_next_frame
+            && let Some(xr_now) = crate::xr_runtime_now(self.xr_session.instance())
+        {
+            Some((
                 timestamp,
                 vsync_time.saturating_sub(Duration::from_nanos(xr_now.as_nanos() as u64)),
-            );
-        }
+            ))
+        } else {
+            None
+        };
 
         let rect = xr::Rect2Di {
             offset: xr::Offset2Di { x: 0, y: 0 },

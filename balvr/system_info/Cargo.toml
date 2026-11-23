@@ -8,11 +8,11 @@ license.workspace = true
 [dependencies]
 balvr_common.workspace = true
 
-jni = "0.22"
 local-ip-address = "0.6"
 serde = { version = "1", features = ["derive"] }
 settings-schema.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
+jni = "0.22"
 libc = "0.2"
 ndk-context = "0.1"

@@ -672,6 +672,7 @@ private:
     ComPtr<ID3D11RenderTargetView> m_warpedView;
     ComPtr<ID3D11ShaderResourceView> m_pictureView;
     ComPtr<ID3D11Buffer> m_warpConstants;
+    bool m_warpConstantsDirty = true;
     // The squeeze cannot run. The encoder only takes squeezed pictures, so nothing is submitted.
     bool m_warpFailed = false;
     struct FrameCenter {
@@ -883,6 +884,7 @@ void DesktopEncodeSession::SetFoveationCenter(float shiftX, float shiftY) {
     SessionScope scope(this);
     m_centerShift[0] = shiftX;
     m_centerShift[1] = shiftY;
+    m_warpConstantsDirty = true;
     if (m_amf) {
         m_amf->UpdateCenterRoi(
             m_foveation->viewRatio, m_centerShift, m_foveation->views
@@ -980,22 +982,25 @@ bool DesktopEncodeSession::Submit(uint64_t timestampNs) {
         // Why the squeeze cannot run was logged when it first failed.
         if (!m_warpFailed) {
             const DesktopFoveation& foveation = *m_foveation;
-            const DesktopWarpConstants constants = {
-                { static_cast<float>(m_settings.m_renderWidth),
-                  static_cast<float>(m_settings.m_renderHeight) },
-                { static_cast<float>(foveation.encodedWidth),
-                  static_cast<float>(foveation.encodedHeight) },
-                { foveation.viewRatio[0], foveation.viewRatio[1] },
-                { foveation.centerSize[0], foveation.centerSize[1] },
-                { foveation.edgeRatio[0], foveation.edgeRatio[1] },
-                { m_centerShift[0], m_centerShift[1] },
-                { static_cast<float>(foveation.views[0]),
-                  static_cast<float>(foveation.views[1]) },
-                { 0.f, 0.f },
-            };
-            g_device->GetContext()->UpdateSubresource(
-                m_warpConstants.Get(), 0, nullptr, &constants, 0, 0
-            );
+            if (m_warpConstantsDirty) {
+                const DesktopWarpConstants constants = {
+                    { static_cast<float>(m_settings.m_renderWidth),
+                      static_cast<float>(m_settings.m_renderHeight) },
+                    { static_cast<float>(foveation.encodedWidth),
+                      static_cast<float>(foveation.encodedHeight) },
+                    { foveation.viewRatio[0], foveation.viewRatio[1] },
+                    { foveation.centerSize[0], foveation.centerSize[1] },
+                    { foveation.edgeRatio[0], foveation.edgeRatio[1] },
+                    { m_centerShift[0], m_centerShift[1] },
+                    { static_cast<float>(foveation.views[0]),
+                      static_cast<float>(foveation.views[1]) },
+                    { 0.f, 0.f },
+                };
+                g_device->GetContext()->UpdateSubresource(
+                    m_warpConstants.Get(), 0, nullptr, &constants, 0, 0
+                );
+                m_warpConstantsDirty = false;
+            }
             m_warpFailed = !warp_picture(
                 m_pictureView.Get(),
                 m_warpedView.Get(),
@@ -1190,28 +1195,44 @@ extern "C" bool balvr_desktop_encode(
     }
     window_capture_begin_frame();
     struct Captured {
+        uint32_t kind;
+        uint64_t id;
         ID3D11Texture2D* texture;
         const uint64_t* serial;
     };
-    std::map<std::pair<uint32_t, uint64_t>, Captured> captured;
+    static std::vector<Captured> captured;
+    static std::vector<std::vector<DesktopLayer>> layers;
+    captured.clear();
+    auto find_captured = [&](uint32_t kind, uint64_t id) -> const Captured* {
+        for (const auto& c : captured) {
+            if (c.kind == kind && c.id == id) {
+                return &c;
+            }
+        }
+        return nullptr;
+    };
     for (uint32_t index = 0; index < region_count; ++index) {
         const DesktopRegion& region = regions[index];
-        const auto key = std::make_pair(region.kind, region.id);
-        if (region.session >= session_count || captured.count(key) != 0) {
+        if (region.session >= session_count || find_captured(region.kind, region.id) != nullptr) {
             continue;
         }
         const uint64_t* serial = nullptr;
         ID3D11Texture2D* texture = capture_source(region, &serial);
-        captured.emplace(key, Captured{ texture, serial });
+        captured.push_back(Captured{ region.kind, region.id, texture, serial });
     }
     // Window serials only change once their frames have been compared with the last ones.
     window_capture_resolve(g_device->GetContext());
-    std::vector<std::vector<DesktopLayer>> layers(session_count);
+    if (layers.size() < session_count) {
+        layers.resize(session_count);
+    }
+    for (uint32_t i = 0; i < session_count; ++i) {
+        layers[i].clear();
+    }
     for (uint32_t index = 0; index < region_count; ++index) {
         const DesktopRegion& region = regions[index];
-        auto found = captured.find(std::make_pair(region.kind, region.id));
-        if (found != captured.end() && found->second.texture) {
-            layers[region.session].push_back({ found->second.texture, &region, *found->second.serial });
+        const Captured* found = find_captured(region.kind, region.id);
+        if (found && found->texture) {
+            layers[region.session].push_back({ found->texture, &region, *found->serial });
         }
     }
 

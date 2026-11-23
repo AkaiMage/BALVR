@@ -17,13 +17,13 @@ balvr_session.workspace = true
 balvr_system_info.workspace = true
 
 ash = "0.38"
-jni = "0.22"
 openxr = "0.21"
 
 [target.'cfg(target_os = "android")'.dependencies]
 # Pinning android-activity to 0.6.0. v0.6.1 changed ndk-context initialization from Activity to
 # Application Context. Some unidentified dependency still assumes Activity context, causing freezes.
 android-activity = { version = "=0.6.0", features = ["native-activity"] }
+jni = "0.22"
 ndk-context = "0.1"
 
 [package.metadata.android]

@@ -1,5 +1,4 @@
 mod bitrate;
-mod c_api;
 mod connection;
 mod desktop;
 mod device_status;
@@ -12,7 +11,6 @@ mod statistics;
 mod tracking;
 mod web_server;
 
-pub use c_api::*;
 pub use connection::{
     align_foveation_center_shift, compute_bitstream_contract_hash, compute_frame_pipeline_hash,
     compute_stream_settings_hash,
@@ -410,7 +408,13 @@ pub fn create_recording_file(connection_context: &ConnectionContext, codec: Code
 }
 
 pub fn notify_restart_driver() {
-    if sysinfo::System::new_all()
+    let mut system = sysinfo::System::new();
+    system.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::All,
+        true,
+        sysinfo::ProcessRefreshKind::nothing(),
+    );
+    if system
         .processes_by_name(OsStr::new(&afs::dashboard_fname()))
         .next()
         .is_some()

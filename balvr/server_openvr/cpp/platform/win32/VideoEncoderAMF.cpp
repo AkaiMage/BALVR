@@ -43,7 +43,7 @@ void AMFPipe::doPassthrough(AMFPipeline* pipeline) {
     if (!data && (res == AMF_REPEAT || res == AMF_OK)) {
         auto elapsed = amf_high_precision_clock() - started;
         while (!data && (res == AMF_REPEAT || res == AMF_OK) && elapsed < AMF_SECOND) {
-            pipeline->WaitShort(elapsed < 5 * AMF_MILLISECOND ? 250 : 1000);
+            pipeline->WaitShort(elapsed < 30 * AMF_MILLISECOND ? 200 : 500);
             res = m_amfComponentSrc->QueryOutput(&data);
             elapsed = amf_high_precision_clock() - started;
         }
@@ -2522,7 +2522,7 @@ void VideoEncoderAMF::DrainEncoder() {
             RequestIDR();
             return;
         }
-        m_pipeline->WaitShort(idle < 5 * AMF_MILLISECOND ? 200 : 1000);
+        m_pipeline->WaitShort(idle < 30 * AMF_MILLISECOND ? 200 : 500);
     }
     if (!m_frameComplete) {
         Warn(

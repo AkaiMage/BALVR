@@ -226,7 +226,7 @@ fn process_datagram(
         .position(|(idx, _)| *idx == packet_index)
     {
         pos
-    } else if let Some(mut buffer) = queues.used_buffer_receiver.try_recv().ok().or_else(|| {
+    } else if let Some(mut buffer) = queues.used_buffers.lock().pop().or_else(|| {
         // By default, try to dequeue a used buffer. In case none were found, recycle the oldest
         // in-progress packet, chances are its buffer is "dead" because one of its shards has
         // been dropped by the network.
@@ -311,7 +311,7 @@ fn process_datagram(
             if super::wrapping_cmp(in_progress_packets[i].0, packet_index) == Ordering::Less {
                 let (_, old_packet) = in_progress_packets.swap_remove(i);
                 old_packet.received_shards.recycle(free_bitsets);
-                queues.used_buffer_sender.send(old_packet.buffer).ok();
+                queues.used_buffers.lock().push(old_packet.buffer);
             } else {
                 i += 1;
             }

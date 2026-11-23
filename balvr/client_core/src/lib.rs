@@ -5,7 +5,6 @@
     clippy::unseparated_literal_suffix
 )]
 
-mod c_api;
 mod connection;
 mod logging_backend;
 mod sockets;

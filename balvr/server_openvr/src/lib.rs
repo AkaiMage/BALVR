@@ -1239,37 +1239,57 @@ pub unsafe extern "C" fn HmdDriverFactory(
 
 #[unsafe(export_name = "LogError")]
 unsafe extern "C" fn log_error(string_ptr: *const c_char) {
-    unsafe { balvr_server_core::balvr_error(string_ptr) };
+    let msg = unsafe { std::ffi::CStr::from_ptr(string_ptr) }.to_string_lossy();
+    error!("{msg}");
 }
 
 #[unsafe(export_name = "LogWarn")]
 unsafe extern "C" fn log_warn(string_ptr: *const c_char) {
-    unsafe { balvr_server_core::balvr_warn(string_ptr) };
+    let msg = unsafe { std::ffi::CStr::from_ptr(string_ptr) }.to_string_lossy();
+    warn!("{msg}");
 }
 
 #[unsafe(export_name = "LogInfo")]
 unsafe extern "C" fn log_info(string_ptr: *const c_char) {
-    unsafe { balvr_server_core::balvr_info(string_ptr) };
+    let msg = unsafe { std::ffi::CStr::from_ptr(string_ptr) }.to_string_lossy();
+    balvr_common::info!("{msg}");
 }
 
 #[unsafe(export_name = "LogDebug")]
 unsafe extern "C" fn log_debug(string_ptr: *const c_char) {
-    unsafe { balvr_server_core::balvr_dbg_server_impl(string_ptr) };
+    let msg = unsafe { std::ffi::CStr::from_ptr(string_ptr) }.to_string_lossy();
+    balvr_common::dbg_server_impl!("{msg}");
 }
 
 #[unsafe(export_name = "LogEncoder")]
 unsafe extern "C" fn log_encoder(string_ptr: *const c_char) {
-    unsafe { balvr_server_core::balvr_dbg_encoder(string_ptr) };
+    let msg = unsafe { std::ffi::CStr::from_ptr(string_ptr) }.to_string_lossy();
+    balvr_common::dbg_encoder!("{msg}");
 }
 
 #[unsafe(export_name = "LogPeriodically")]
 unsafe extern "C" fn log_periodically(tag_ptr: *const c_char, string_ptr: *const c_char) {
-    unsafe { balvr_server_core::balvr_log_periodically(tag_ptr, string_ptr) };
+    const INTERVAL: Duration = Duration::from_secs(1);
+    static LAST_LOGGED: LazyLock<Mutex<HashMap<String, Instant>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    let tag = unsafe { std::ffi::CStr::from_ptr(tag_ptr) }.to_string_lossy();
+    let now = Instant::now();
+    let mut map = LAST_LOGGED.lock();
+    let should_log = map
+        .get(tag.as_ref())
+        .is_none_or(|then| now.duration_since(*then) >= INTERVAL);
+    if should_log {
+        map.insert(tag.into_owned(), now);
+        drop(map);
+        let msg = unsafe { std::ffi::CStr::from_ptr(string_ptr) }.to_string_lossy();
+        balvr_common::info!("{msg}");
+    }
 }
 
 #[unsafe(export_name = "PathStringToHash")]
 unsafe extern "C" fn path_string_to_hash(path: *const c_char) -> u64 {
-    unsafe { balvr_server_core::balvr_path_to_id(path) }
+    balvr_common::hash_string(&unsafe { std::ffi::CStr::from_ptr(path) }.to_string_lossy())
 }
 
 #[unsafe(export_name = "GetSerialNumber")]

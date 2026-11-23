@@ -25,8 +25,8 @@ fn main() {
 
     // Kill any other dashboard instance
     let self_path = std::env::current_exe().unwrap().canonicalize().unwrap();
-    for proc in
-        steamvr_launcher::process_snapshot().processes_by_name(OsStr::new(&afs::dashboard_fname()))
+    for proc in steamvr_launcher::process_snapshot_with_exe()
+        .processes_by_name(OsStr::new(&afs::dashboard_fname()))
     {
         // According to implementation notes, on linux the returned path can be empty due to
         // privileges, so canonicalize can fail

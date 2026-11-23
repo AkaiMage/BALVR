@@ -111,6 +111,22 @@ impl VideoDecoderSource {
         None
     }
 
+    /// Returns whether an unconsumed decoded frame for `timestamp` is currently ready.
+    pub fn has_frame_at(&self, timestamp: Duration) -> bool {
+        #[cfg(target_os = "android")]
+        {
+            match &self.inner {
+                SourceInner::Media(source) => source.peek_latest_timestamp() == Some(timestamp),
+                SourceInner::Pyrowave(source) => source.has_frame_at(timestamp),
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = timestamp;
+            false
+        }
+    }
+
     /// Block until a frame is ready or `timeout` elapses, waking immediately via condvar when
     /// either MediaCodec or PyroWave delivers a decoded image.
     pub fn wait_frame(&mut self, timeout: Duration) -> Option<(Duration, DecodedFrame)> {

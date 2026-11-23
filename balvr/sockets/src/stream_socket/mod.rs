@@ -16,9 +16,7 @@
 mod tcp;
 mod udp;
 
-use balvr_common::{
-    AnyhowToCon, ConResult, HandleTryAgain, ToCon, anyhow::Result, parking_lot::Mutex,
-};
+use balvr_common::{AnyhowToCon, ConResult, HandleTryAgain, anyhow::Result, parking_lot::Mutex};
 use balvr_session::{DscpTos, SocketBufferConfig, SocketProtocol};
 use bincode::config;
 use serde::{Serialize, de::DeserializeOwned};
@@ -106,9 +104,12 @@ struct ReconstructedPacket {
 
 const INLINE_STREAMS: usize = 16;
 
+/// LIFO buffer free-list so the 1–2 actively used video buffers stay hot in L2/L3 cache instead
+/// of rotating FIFO through 80 cold buffers (~40 MB).
+type BufferPool = Arc<Mutex<Vec<Vec<u8>>>>;
+
 struct StreamRecvQueues {
-    used_buffer_sender: mpsc::Sender<Vec<u8>>,
-    used_buffer_receiver: mpsc::Receiver<Vec<u8>>,
+    used_buffers: BufferPool,
     packet_queue: mpsc::Sender<ReconstructedPacket>,
 }
 
@@ -306,7 +307,7 @@ impl<H: Serialize> StreamSender<H> {
 pub struct ReceiverData<H> {
     buffer: Vec<u8>,
     payload_offset: usize,
-    used_buffer_queue: mpsc::Sender<Vec<u8>>,
+    used_buffers: BufferPool,
     had_packet_loss: bool,
     _phantom: PhantomData<H>,
 }
@@ -334,16 +335,14 @@ impl<H: DeserializeOwned> ReceiverData<H> {
 
 impl<H> Drop for ReceiverData<H> {
     fn drop(&mut self) {
-        self.used_buffer_queue
-            .send(mem::take(&mut self.buffer))
-            .ok();
+        self.used_buffers.lock().push(mem::take(&mut self.buffer));
     }
 }
 
 pub struct StreamReceiver<H> {
     payload_offset: usize,
     packet_receiver: mpsc::Receiver<ReconstructedPacket>,
-    used_buffer_queue: mpsc::Sender<Vec<u8>>,
+    used_buffers: BufferPool,
     last_packet_index: Option<u32>,
     _phantom: PhantomData<H>,
 }
@@ -387,7 +386,7 @@ impl<H: DeserializeOwned + Serialize> StreamReceiver<H> {
                 }
                 Ordering::Less => {
                     // Old packet, discard
-                    self.used_buffer_queue.send(packet.buffer).to_con()?;
+                    self.used_buffers.lock().push(packet.buffer);
                     return balvr_common::try_again();
                 }
             }
@@ -397,7 +396,7 @@ impl<H: DeserializeOwned + Serialize> StreamReceiver<H> {
         Ok(ReceiverData {
             buffer: packet.buffer,
             payload_offset: self.payload_offset,
-            used_buffer_queue: self.used_buffer_queue.clone(),
+            used_buffers: Arc::clone(&self.used_buffers),
             had_packet_loss,
             _phantom: PhantomData,
         })
@@ -524,17 +523,12 @@ impl StreamSocket {
         max_concurrent_buffers: usize,
     ) -> StreamReceiver<T> {
         let (packet_sender, packet_receiver) = mpsc::channel();
-        let (used_buffer_sender, used_buffer_receiver) = mpsc::channel();
-
-        for _ in 0..max_concurrent_buffers {
-            used_buffer_sender.send(vec![]).ok();
-        }
+        let used_buffers = Arc::new(Mutex::new(vec![Vec::new(); max_concurrent_buffers]));
 
         self.queues.insert(
             stream_id,
             StreamRecvQueues {
-                used_buffer_sender: used_buffer_sender.clone(),
-                used_buffer_receiver,
+                used_buffers: Arc::clone(&used_buffers),
                 packet_queue: packet_sender,
             },
         );
@@ -542,7 +536,7 @@ impl StreamSocket {
         StreamReceiver {
             payload_offset: self.receive_socket.payload_offset(),
             packet_receiver,
-            used_buffer_queue: used_buffer_sender,
+            used_buffers,
             last_packet_index: None,
             _phantom: PhantomData,
         }

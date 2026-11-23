@@ -301,19 +301,13 @@ impl MultiplexedTcpReader {
             if let Some(old) = self.in_progress_packets.remove(stream_id)
                 && let (Some(buffer), Some(queues)) = (old.buffer, stream_queues.get(stream_id))
             {
-                queues.used_buffer_sender.send(buffer).ok();
+                queues.used_buffers.lock().push(buffer);
             }
 
             // Without a free buffer the packet is read and dropped rather than waited for: one
             // slow stream must not hold up the shards of every other stream behind it.
             let buffer = (shard_index == 0)
-                .then(|| {
-                    stream_queues
-                        .get(stream_id)?
-                        .used_buffer_receiver
-                        .try_recv()
-                        .ok()
-                })
+                .then(|| stream_queues.get(stream_id)?.used_buffers.lock().pop())
                 .flatten()
                 .map(|mut buffer| {
                     buffer.clear();

@@ -44,18 +44,26 @@ const DRIVER_KEY: &str = "driver_balvr_server";
 const BLOCKED_KEY: &str = "blocked_by_safe_mode";
 
 fn refresh_process_list(system: &mut System) {
+    system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+}
+
+/// Process list only (names and pids — skips expensive per-process `QueryFullProcessImageNameW`
+/// calls).
+pub fn process_snapshot() -> System {
+    let mut system = System::new();
+    refresh_process_list(&mut system);
+    system
+}
+
+/// Process list including executable paths (only needed once at startup to find duplicate
+/// dashboard instances).
+pub fn process_snapshot_with_exe() -> System {
+    let mut system = System::new();
     system.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,
         ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
     );
-}
-
-/// Process list only (names, pids, exe paths). `System::new_all()` also loads disks, networks
-/// and components, which is wasteful for the frequent polls here.
-pub fn process_snapshot() -> System {
-    let mut system = System::new();
-    refresh_process_list(&mut system);
     system
 }
 
