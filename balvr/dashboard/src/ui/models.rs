@@ -12,7 +12,7 @@ use balvr_session::{RawEventsConfig, SessionConfig, Settings, StreamLink};
 use gpui_kit::{App, AppContext, Context, Entity, EventEmitter, Global};
 use serde_json as json;
 use settings_schema::Switch;
-use std::{collections::VecDeque, path::PathBuf};
+use std::{collections::VecDeque, path::PathBuf, rc::Rc};
 
 /// Samples kept for the performance graphs
 pub const GRAPH_HISTORY_LEN: usize = 1000;
@@ -52,9 +52,9 @@ pub struct SessionModel {
     /// `session.to_settings()`, the resolved settings
     pub settings: Option<Settings>,
     /// `session.session_settings` as JSON, the form the settings pages read and write
-    pub session_settings_json: json::Value,
+    pub session_settings_json: Rc<json::Value>,
     /// `session.desktop_settings` as JSON
-    pub desktop_settings_json: json::Value,
+    pub desktop_settings_json: Rc<json::Value>,
     pub drivers: Vec<PathBuf>,
     pub adb_download_progress: Option<f32>,
     pub steamvr_restarting: bool,
@@ -279,8 +279,8 @@ impl Models {
                     desktop_streamer: false,
                     session: None,
                     settings: None,
-                    session_settings_json: json::Value::Null,
-                    desktop_settings_json: json::Value::Null,
+                    session_settings_json: Rc::new(json::Value::Null),
+                    desktop_settings_json: Rc::new(json::Value::Null),
                     drivers: vec![],
                     adb_download_progress: None,
                     steamvr_restarting: false,
@@ -336,10 +336,14 @@ impl Models {
                     EventType::Session(session) => {
                         first_session |= model.session.is_none();
                         model.settings = Some(session.to_settings());
-                        model.session_settings_json =
-                            json::to_value(&session.session_settings).unwrap();
-                        model.desktop_settings_json =
-                            json::to_value(&session.desktop_settings).unwrap();
+                        let next_vr = json::to_value(&session.session_settings).unwrap();
+                        if *model.session_settings_json != next_vr {
+                            model.session_settings_json = Rc::new(next_vr);
+                        }
+                        let next_desktop = json::to_value(&session.desktop_settings).unwrap();
+                        if *model.desktop_settings_json != next_desktop {
+                            model.desktop_settings_json = Rc::new(next_desktop);
+                        }
                         model.session = Some((**session).clone());
                         session_changed = true;
                     }

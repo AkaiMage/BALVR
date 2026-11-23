@@ -591,33 +591,25 @@ extern "C" bool balvr_openxr_encoder_submit_layers(
         return ready;
     }
 
+    D3D11_TEXTURE2D_DESC proj_desc[MAX_OPENXR_LAYERS][2] = {};
+    D3D11_TEXTURE2D_DESC quad_desc[MAX_OPENXR_LAYERS] = {};
     const bool vk_pipeline = encoder->IsVulkanPipeline();
     bool all_direct_vk = vk_pipeline;
-    if (all_direct_vk) {
-        for (uint32_t i = 0; i < projection_count; ++i) {
-            D3D11_TEXTURE2D_DESC ld{}, rd{};
-            proj_src[i][0]->GetDesc(&ld);
-            if (ld.SampleDesc.Count > 1) {
-                all_direct_vk = false;
-                break;
-            }
-            if (proj_src[i][1] != proj_src[i][0]) {
-                proj_src[i][1]->GetDesc(&rd);
-                if (rd.SampleDesc.Count > 1) {
-                    all_direct_vk = false;
-                    break;
-                }
-            }
+    for (uint32_t i = 0; i < projection_count; ++i) {
+        proj_src[i][0]->GetDesc(&proj_desc[i][0]);
+        if (proj_src[i][1] == proj_src[i][0]) {
+            proj_desc[i][1] = proj_desc[i][0];
+        } else {
+            proj_src[i][1]->GetDesc(&proj_desc[i][1]);
+        }
+        if (proj_desc[i][0].SampleDesc.Count > 1 || proj_desc[i][1].SampleDesc.Count > 1) {
+            all_direct_vk = false;
         }
     }
-    if (all_direct_vk) {
-        for (uint32_t i = 0; i < quad_count; ++i) {
-            D3D11_TEXTURE2D_DESC qd{};
-            quad_src[i]->GetDesc(&qd);
-            if (qd.SampleDesc.Count > 1 || qd.ArraySize > 1) {
-                all_direct_vk = false;
-                break;
-            }
+    for (uint32_t i = 0; i < quad_count; ++i) {
+        quad_src[i]->GetDesc(&quad_desc[i]);
+        if (quad_desc[i].SampleDesc.Count > 1 || quad_desc[i].ArraySize > 1) {
+            all_direct_vk = false;
         }
     }
     const bool use_direct_vk_sync = all_direct_vk
@@ -675,12 +667,8 @@ extern "C" bool balvr_openxr_encoder_submit_layers(
         ID3D11Texture2D* left = proj_src[i][0];
         ID3D11Texture2D* right = proj_src[i][1];
         const bool same_texture = left == right;
-        D3D11_TEXTURE2D_DESC left_desc{};
-        left->GetDesc(&left_desc);
-        D3D11_TEXTURE2D_DESC right_desc = left_desc;
-        if (!same_texture) {
-            right->GetDesc(&right_desc);
-        }
+        const D3D11_TEXTURE2D_DESC& left_desc = proj_desc[i][0];
+        const D3D11_TEXTURE2D_DESC& right_desc = proj_desc[i][1];
 
         float bound_l[4] = {
             layer.left_bounds[0], layer.left_bounds[1], layer.left_bounds[2], layer.left_bounds[3]
@@ -762,8 +750,7 @@ extern "C" bool balvr_openxr_encoder_submit_layers(
     for (uint32_t i = 0; i < quad_count; ++i) {
         const auto& q = quads[i];
         ID3D11Texture2D* tex = quad_src[i];
-        D3D11_TEXTURE2D_DESC desc{};
-        tex->GetDesc(&desc);
+        const D3D11_TEXTURE2D_DESC& desc = quad_desc[i];
         const int slot = MAX_OPENXR_LAYERS * 2 + static_cast<int>(i);
         auto local = copy_array(slot, tex, desc);
         ID3D11Texture2D* flat = flatten_slice(slot, tex, desc, local, q.slice);

@@ -362,13 +362,20 @@ pub fn decode_hello_ack(payload: &[u8]) -> io::Result<HelloAck> {
     })
 }
 
+pub fn encode_wait_frame_result_into(result: WaitFrameResult, out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(164);
+    push_i64(out, result.period_ns);
+    push_i64(out, result.latency_ns);
+    push_i64(out, result.next_vsync_ns);
+    out.push(u8::from(result.should_render));
+    push_eye_views(out, &result.views);
+}
+
+#[cfg(test)]
 pub fn encode_wait_frame_result(result: WaitFrameResult) -> Vec<u8> {
     let mut out = Vec::with_capacity(164);
-    push_i64(&mut out, result.period_ns);
-    push_i64(&mut out, result.latency_ns);
-    push_i64(&mut out, result.next_vsync_ns);
-    out.push(u8::from(result.should_render));
-    push_eye_views(&mut out, &result.views);
+    encode_wait_frame_result_into(result, &mut out);
     out
 }
 
@@ -417,36 +424,43 @@ fn decode_eye_views(cursor: &mut Cursor<'_>) -> io::Result<EyeViews> {
     })
 }
 
-pub fn encode_submit(submit: &Submit) -> Vec<u8> {
-    let mut out = Vec::with_capacity(48 + submit.projections.len() * 96 + submit.quads.len() * 96);
-    push_i64(&mut out, submit.time_ns);
-    push_pose(&mut out, submit.pose);
-    push_u32(&mut out, submit.projections.len() as u32);
+pub fn encode_submit_into(submit: &Submit, out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(48 + submit.projections.len() * 96 + submit.quads.len() * 96);
+    push_i64(out, submit.time_ns);
+    push_pose(out, submit.pose);
+    push_u32(out, submit.projections.len() as u32);
     for layer in &submit.projections {
-        push_u64(&mut out, layer.left_handle);
-        push_u64(&mut out, layer.right_handle);
-        push_u64(&mut out, layer.left_fence_wait);
-        push_u64(&mut out, layer.left_fence_signal);
-        push_u64(&mut out, layer.right_fence_wait);
-        push_u64(&mut out, layer.right_fence_signal);
-        push_u32(&mut out, layer.left_slice);
-        push_u32(&mut out, layer.right_slice);
-        push_fov(&mut out, layer.left_bounds);
-        push_fov(&mut out, layer.right_bounds);
-        push_u64(&mut out, layer.layer_flags);
+        push_u64(out, layer.left_handle);
+        push_u64(out, layer.right_handle);
+        push_u64(out, layer.left_fence_wait);
+        push_u64(out, layer.left_fence_signal);
+        push_u64(out, layer.right_fence_wait);
+        push_u64(out, layer.right_fence_signal);
+        push_u32(out, layer.left_slice);
+        push_u32(out, layer.right_slice);
+        push_fov(out, layer.left_bounds);
+        push_fov(out, layer.right_bounds);
+        push_u64(out, layer.layer_flags);
     }
-    push_u32(&mut out, submit.quads.len() as u32);
+    push_u32(out, submit.quads.len() as u32);
     for quad in &submit.quads {
-        push_u64(&mut out, quad.handle);
-        push_u64(&mut out, quad.fence_wait);
-        push_u64(&mut out, quad.fence_signal);
-        push_u32(&mut out, quad.slice);
-        push_fov(&mut out, quad.bounds);
-        push_pose(&mut out, quad.pose_in_head);
-        push_vec2(&mut out, quad.size);
+        push_u64(out, quad.handle);
+        push_u64(out, quad.fence_wait);
+        push_u64(out, quad.fence_signal);
+        push_u32(out, quad.slice);
+        push_fov(out, quad.bounds);
+        push_pose(out, quad.pose_in_head);
+        push_vec2(out, quad.size);
         out.push(quad.eye_visibility);
-        push_u64(&mut out, quad.layer_flags);
+        push_u64(out, quad.layer_flags);
     }
+}
+
+#[cfg(test)]
+pub fn encode_submit(submit: &Submit) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_submit_into(submit, &mut out);
     out
 }
 
@@ -535,30 +549,37 @@ pub fn decode_handles(payload: &[u8]) -> io::Result<Vec<SharedImageHandle>> {
     Ok(handles)
 }
 
-pub fn encode_controllers(msg: &ControllersMsg) -> Vec<u8> {
-    let mut out = Vec::with_capacity(256 + 12 * msg.buttons.len());
-    push_pose(&mut out, msg.left);
-    push_vec3(&mut out, msg.left_linear_vel);
-    push_vec3(&mut out, msg.left_angular_vel);
-    push_pose(&mut out, msg.right);
-    push_vec3(&mut out, msg.right_linear_vel);
-    push_vec3(&mut out, msg.right_angular_vel);
-    push_pose(&mut out, msg.left_aim);
-    push_vec3(&mut out, msg.left_aim_linear_vel);
-    push_vec3(&mut out, msg.left_aim_angular_vel);
-    push_pose(&mut out, msg.right_aim);
-    push_vec3(&mut out, msg.right_aim_linear_vel);
-    push_vec3(&mut out, msg.right_aim_angular_vel);
-    push_opt_skeleton(&mut out, msg.left_skeleton.as_ref());
-    push_opt_skeleton(&mut out, msg.right_skeleton.as_ref());
-    push_pose(&mut out, msg.gaze);
-    push_u32(&mut out, msg.buttons.len() as u32);
+pub fn encode_controllers_into(msg: &ControllersMsg, out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(256 + 12 * msg.buttons.len());
+    push_pose(out, msg.left);
+    push_vec3(out, msg.left_linear_vel);
+    push_vec3(out, msg.left_angular_vel);
+    push_pose(out, msg.right);
+    push_vec3(out, msg.right_linear_vel);
+    push_vec3(out, msg.right_angular_vel);
+    push_pose(out, msg.left_aim);
+    push_vec3(out, msg.left_aim_linear_vel);
+    push_vec3(out, msg.left_aim_angular_vel);
+    push_pose(out, msg.right_aim);
+    push_vec3(out, msg.right_aim_linear_vel);
+    push_vec3(out, msg.right_aim_angular_vel);
+    push_opt_skeleton(out, msg.left_skeleton.as_ref());
+    push_opt_skeleton(out, msg.right_skeleton.as_ref());
+    push_pose(out, msg.gaze);
+    push_u32(out, msg.buttons.len() as u32);
     for (id, value) in &msg.buttons {
-        push_u64(&mut out, *id);
-        push_f32(&mut out, *value);
+        push_u64(out, *id);
+        push_f32(out, *value);
     }
-    push_u64(&mut out, msg.snapshot_age_ns);
-    push_u64(&mut out, msg.latency_ns);
+    push_u64(out, msg.snapshot_age_ns);
+    push_u64(out, msg.latency_ns);
+}
+
+#[cfg(test)]
+pub fn encode_controllers(msg: &ControllersMsg) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_controllers_into(msg, &mut out);
     out
 }
 
@@ -611,12 +632,19 @@ pub fn decode_controllers(payload: &[u8]) -> io::Result<ControllersMsg> {
     })
 }
 
+pub fn encode_haptics_into(msg: &HapticsMsg, out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(17);
+    out.push(msg.hand);
+    push_i64(out, msg.duration_ns);
+    push_f32(out, msg.frequency);
+    push_f32(out, msg.amplitude);
+}
+
+#[cfg(test)]
 pub fn encode_haptics(msg: &HapticsMsg) -> Vec<u8> {
     let mut out = Vec::new();
-    out.push(msg.hand);
-    push_i64(&mut out, msg.duration_ns);
-    push_f32(&mut out, msg.frequency);
-    push_f32(&mut out, msg.amplitude);
+    encode_haptics_into(msg, &mut out);
     out
 }
 

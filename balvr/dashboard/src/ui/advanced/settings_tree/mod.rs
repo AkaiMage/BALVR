@@ -98,7 +98,7 @@ impl SettingsRoot {
         }
     }
 
-    fn json<'a>(self, session: &'a SessionModel) -> &'a json::Value {
+    fn json<'a>(self, session: &'a SessionModel) -> &'a Rc<json::Value> {
         match self {
             Self::Vr => &session.session_settings_json,
             Self::Desktop => &session.desktop_settings_json,
@@ -211,7 +211,7 @@ impl SettingsTree {
             root: root_kind,
             top_level: Rc::new(entries),
             link: models.link.read(cx).link,
-            json: Rc::new(root_kind.json(models.session.read(cx)).clone()),
+            json: Rc::clone(root_kind.json(models.session.read(cx))),
             selected,
             search_input,
             search: None,
@@ -225,10 +225,10 @@ impl SettingsTree {
 
     fn session_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let session_json = self.root.json(self.session.read(cx));
-        if *session_json == *self.json {
+        if Rc::ptr_eq(&self.json, session_json) || **session_json == *self.json {
             return;
         }
-        self.json = Rc::new(session_json.clone());
+        self.json = Rc::clone(session_json);
 
         self.sync_controls(window, cx);
         cx.notify();

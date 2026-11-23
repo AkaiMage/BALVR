@@ -2,9 +2,7 @@ use crate::{
     compositor_encoder::{self, FfiEyeView, FfiProjectionLayer, FfiQuadLayer},
     encoder_ffi, session_link, settings_bridge,
 };
-use balvr_common::{
-    DeviceMotion, Pose, ViewParams, error, glam::EulerRot, info, openxr_session, warn,
-};
+use balvr_common::{DeviceMotion, Pose, ViewParams, error, info, openxr_session, warn};
 use balvr_filesystem as afs;
 use balvr_xr_runtime::protocol::{
     self, CONTROLLERS, CONTROLLERS_RESULT, EyeViews, HAPTICS, HAPTICS_ACK, HELLO, HELLO_ACK,
@@ -82,7 +80,7 @@ struct Hands {
     left_skeleton: Option<[Pose; 26]>,
     right_skeleton: Option<[Pose; 26]>,
     gaze: Option<Pose>,
-    buttons: HashMap<u64, f32>,
+    buttons: Vec<(u64, f32)>,
 }
 
 // Poses the game has been shown, oldest first. A submitted frame is stamped with the
@@ -153,7 +151,7 @@ static HANDS: LazyLock<Mutex<Hands>> = LazyLock::new(|| {
         left_skeleton: None,
         right_skeleton: None,
         gaze: None,
-        buttons: HashMap::new(),
+        buttons: Vec::new(),
     })
 });
 
@@ -475,10 +473,7 @@ fn apply_snapshot(
         hands.left_skeleton = snapshot.left_hand_skeleton;
         hands.right_skeleton = snapshot.right_hand_skeleton;
         hands.gaze = snapshot.eye_gaze;
-        hands.buttons.clear();
-        for (id, value) in &snapshot.buttons {
-            hands.buttons.insert(*id, *value);
-        }
+        hands.buttons.clone_from(&snapshot.buttons);
     }
     if let Ok(mut shared) = state.lock() {
         shared.views = views;
@@ -488,8 +483,12 @@ fn apply_snapshot(
         if snapshot.refresh_hz > 1.0 {
             shared.refresh_hz = snapshot.refresh_hz;
         }
-        if !snapshot.offered_refresh_rates.is_empty() {
-            shared.offered_refresh_rates = snapshot.offered_refresh_rates.clone();
+        if !snapshot.offered_refresh_rates.is_empty()
+            && shared.offered_refresh_rates != snapshot.offered_refresh_rates
+        {
+            shared
+                .offered_refresh_rates
+                .clone_from(&snapshot.offered_refresh_rates);
         }
         if snapshot.eye_w > 0 && snapshot.eye_h > 0 {
             shared.eye_w = snapshot.eye_w;
@@ -701,6 +700,9 @@ impl Drop for ClientImages {
 
 fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()> {
     let mut payload = Vec::new();
+    let mut send_buf = Vec::new();
+    let mut ffi_projections = Vec::new();
+    let mut ffi_quads = Vec::new();
     let mut images = ClientImages::default();
     let mut client = None;
     loop {
@@ -764,11 +766,8 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
                         views: shared.views,
                     }
                 };
-                protocol::write_packet(
-                    &mut file,
-                    WAIT_FRAME_RESULT,
-                    &protocol::encode_wait_frame_result(result),
-                )?;
+                protocol::encode_wait_frame_result_into(result, &mut send_buf);
+                protocol::write_packet(&mut file, WAIT_FRAME_RESULT, &send_buf)?;
             }
             IMAGES_SHARED => {
                 let handles = protocol::decode_handles(&payload)?;
@@ -781,7 +780,7 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
             }
             SUBMIT => {
                 let submit = protocol::decode_submit(&payload)?;
-                let mut ffi_projections = Vec::with_capacity(submit.projections.len());
+                ffi_projections.clear();
                 let mut missing = false;
                 for layer in &submit.projections {
                     let (Some((left, left_fence)), Some((right, right_fence))) = (
@@ -807,7 +806,7 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
                         layer_flags: layer.layer_flags,
                     });
                 }
-                let mut ffi_quads = Vec::with_capacity(submit.quads.len());
+                ffi_quads.clear();
                 if !missing {
                     for quad in &submit.quads {
                         let Some((handle, fence_handle)) = images.lookup(quad.handle) else {
@@ -844,6 +843,7 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
                 }
                 let timestamp_ns = submit.time_ns.max(0) as u64;
                 let requested = Duration::from_nanos(timestamp_ns);
+                #[cfg(debug_assertions)]
                 let mut pose_queue_hit = true;
                 let (head, local) = {
                     let queue = POSE_QUEUE.lock().unwrap_or_else(|error| error.into_inner());
@@ -853,7 +853,10 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
                         .find(|sample| sample.stamp == requested)
                         .map(|sample| (sample.head, sample.local))
                         .unwrap_or_else(|| {
-                            pose_queue_hit = false;
+                            #[cfg(debug_assertions)]
+                            {
+                                pose_queue_hit = false;
+                            }
                             (
                                 pose_from_msg(submit.pose),
                                 queue
@@ -862,7 +865,10 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
                             )
                         })
                 };
+                #[cfg(debug_assertions)]
                 {
+                    use balvr_common::glam::EulerRot;
+
                     static LAST_SUBMIT: Mutex<Option<(u64, Pose, [ViewParams; 2])>> =
                         Mutex::new(None);
                     let mut last = LAST_SUBMIT
@@ -1004,20 +1010,13 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
                     left_skeleton: hands.left_skeleton.map(|s| s.map(pose_msg)),
                     right_skeleton: hands.right_skeleton.map(|s| s.map(pose_msg)),
                     gaze: hands.gaze.map_or(PoseMsg::INVALID, pose_msg),
-                    buttons: hands
-                        .buttons
-                        .iter()
-                        .map(|(id, value)| (*id, *value))
-                        .collect(),
+                    buttons: hands.buttons.clone(),
                     snapshot_age_ns,
                     latency_ns,
                 };
                 drop(hands);
-                protocol::write_packet(
-                    &mut file,
-                    CONTROLLERS_RESULT,
-                    &protocol::encode_controllers(&msg),
-                )?;
+                protocol::encode_controllers_into(&msg, &mut send_buf);
+                protocol::write_packet(&mut file, CONTROLLERS_RESULT, &send_buf)?;
             }
             HAPTICS => {
                 let haptic = protocol::decode_haptics(&payload)?;

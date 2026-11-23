@@ -1,6 +1,6 @@
 use balvr_common::{
     BALVR_VERSION, LogEntry, RelaxedAtomic, debug, error, info,
-    parking_lot::Mutex,
+    parking_lot::{Condvar, Mutex},
     semver::{Version, VersionReq},
     warn,
 };
@@ -179,9 +179,31 @@ pub struct PolledEvent {
     pub from_dashboard: bool,
 }
 
+/// Waits until `deadline` or until shutdown is signaled. Returns `true` if shutting down.
+fn wait_until_or_shutdown(shutdown: &(Mutex<bool>, Condvar), deadline: Instant) -> bool {
+    let mut stopped = shutdown.0.lock();
+    while !*stopped {
+        if shutdown.1.wait_until(&mut stopped, deadline).timed_out() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Waits up to `duration`, returning early on shutdown or any `notify_all` wakeup.
+fn wait_for_wakeup_or_shutdown(shutdown: &(Mutex<bool>, Condvar), duration: Duration) -> bool {
+    let mut stopped = shutdown.0.lock();
+    if *stopped {
+        return true;
+    }
+    shutdown.1.wait_for(&mut stopped, duration);
+    *stopped
+}
+
 pub struct DataSources {
     running: Arc<RelaxedAtomic>,
-    requests_sender: mpsc::Sender<ServerRequest>,
+    shutdown: Arc<(Mutex<bool>, Condvar)>,
+    requests_sender: Option<mpsc::Sender<ServerRequest>>,
     events_receiver: mpsc::Receiver<PolledEvent>,
     server_connected: Arc<RelaxedAtomic>,
     /// The connected streamer is `balvr_desktop_streamer` rather than the SteamVR driver.
@@ -203,6 +225,7 @@ impl DataSources {
         let filesystem_layout = crate::get_filesystem_layout();
 
         let running = Arc::new(RelaxedAtomic::new(true));
+        let shutdown = Arc::new((Mutex::new(false), Condvar::new()));
         let (requests_sender, requests_receiver) = mpsc::channel();
         let server_connected = Arc::new(RelaxedAtomic::new(false));
         let desktop_streamer = Arc::new(RelaxedAtomic::new(false));
@@ -216,6 +239,7 @@ impl DataSources {
         let wired_preparation = Arc::new(Mutex::new(WiredPreparationStatus::Checking));
         let wired_thread = thread::spawn({
             let running = Arc::clone(&running);
+            let shutdown = Arc::clone(&shutdown);
             let server_connected = Arc::clone(&server_connected);
             let streamer_probe = Arc::clone(&streamer_probe);
             let session_source = Arc::clone(&session_source);
@@ -314,12 +338,9 @@ impl DataSources {
                         retry_at = Instant::now();
                         publish(WiredPreparationStatus::Disabled);
                     }
-                    // Keep shutdown responsive without ever abandoning an in-flight adb child.
-                    for _ in 0..10 {
-                        if !running.value() {
-                            return;
-                        }
-                        thread::sleep(Duration::from_millis(100));
+                    // Sleep until next poll or immediate shutdown wakeup (never abandons an in-flight adb child).
+                    if wait_until_or_shutdown(&shutdown, Instant::now() + Duration::from_secs(1)) {
+                        return;
                     }
                 }
             }
@@ -403,10 +424,8 @@ impl DataSources {
                     .into();
 
                 while running.value() {
-                    let request = match requests_receiver.recv_timeout(Duration::from_millis(100)) {
-                        Ok(request) => request,
-                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    let Ok(request) = requests_receiver.recv() else {
+                        break;
                     };
                     {
                         debug!(
@@ -586,12 +605,16 @@ impl DataSources {
 
         let events_thread = thread::spawn({
             let running = Arc::clone(&running);
+            let shutdown = Arc::clone(&shutdown);
             let waker = Arc::clone(&waker);
             let session_source = Arc::clone(&session_source);
             move || {
                 while running.value() {
                     if matches!(*session_source.lock(), SessionSource::Local(_)) {
-                        thread::sleep(Duration::from_millis(100));
+                        // Woken immediately when `ping_thread` connects to a streamer or on shutdown.
+                        if wait_for_wakeup_or_shutdown(&shutdown, Duration::from_secs(5)) {
+                            return;
+                        }
 
                         continue;
                     }
@@ -603,7 +626,12 @@ impl DataSources {
                         Duration::from_millis(500),
                     );
                     let Ok(socket) = maybe_socket else {
-                        thread::sleep(Duration::from_millis(500));
+                        if wait_until_or_shutdown(
+                            &shutdown,
+                            Instant::now() + Duration::from_millis(500),
+                        ) {
+                            return;
+                        }
 
                         continue;
                     };
@@ -615,7 +643,12 @@ impl DataSources {
                     socket.set_read_timeout(Some(Duration::from_secs(2))).ok();
 
                     let Ok((mut ws, _)) = tungstenite::client(req, socket) else {
-                        thread::sleep(Duration::from_millis(500));
+                        if wait_until_or_shutdown(
+                            &shutdown,
+                            Instant::now() + Duration::from_millis(500),
+                        ) {
+                            return;
+                        }
 
                         continue;
                     };
@@ -659,7 +692,7 @@ impl DataSources {
         });
 
         let ping_thread = thread::spawn({
-            let running = Arc::clone(&running);
+            let shutdown = Arc::clone(&shutdown);
             let session_source = Arc::clone(&session_source);
             let server_connected = Arc::clone(&server_connected);
             let desktop_streamer = Arc::clone(&desktop_streamer);
@@ -708,6 +741,8 @@ impl DataSources {
                         if connected && matches!(*session_source_lock, SessionSource::Local(_)) {
                             info!("Server connected");
                             *session_source_lock = SessionSource::Remote;
+                            drop(session_source_lock);
+                            shutdown.1.notify_all();
                         } else if !connected
                             && matches!(*session_source_lock, SessionSource::Remote)
                         {
@@ -750,22 +785,20 @@ impl DataSources {
                     // Don't catch up with a burst of pings after a suspend or a stall.
                     deadline = (deadline + PING_INTERVAL).max(Instant::now());
 
-                    while Instant::now() < deadline {
-                        if !running.value() {
-                            return;
-                        }
-                        thread::sleep(Duration::from_millis(100));
+                    if wait_until_or_shutdown(&shutdown, deadline) {
+                        return;
                     }
                 }
             }
         });
 
         Self {
-            requests_sender,
+            requests_sender: Some(requests_sender),
             events_receiver,
             server_connected,
             desktop_streamer,
             running,
+            shutdown,
             version_check_thread: Some(version_check_thread),
             requests_thread: Some(requests_thread),
             events_thread: Some(events_thread),
@@ -776,7 +809,9 @@ impl DataSources {
     }
 
     pub fn request(&self, request: ServerRequest) {
-        self.requests_sender.send(request).ok();
+        if let Some(sender) = &self.requests_sender {
+            sender.send(request).ok();
+        }
     }
 
     pub fn poll_event(&self) -> Option<PolledEvent> {
@@ -799,6 +834,12 @@ impl DataSources {
 impl Drop for DataSources {
     fn drop(&mut self) {
         self.running.set(false);
+        self.requests_sender.take();
+        {
+            let mut stopped = self.shutdown.0.lock();
+            *stopped = true;
+            self.shutdown.1.notify_all();
+        }
 
         self.version_check_thread.take().unwrap().join().ok();
         self.requests_thread.take().unwrap().join().ok();

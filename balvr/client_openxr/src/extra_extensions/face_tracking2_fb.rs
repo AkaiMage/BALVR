@@ -58,17 +58,21 @@ impl FaceTracker2FB {
         };
 
         let weights_count = xr::FaceExpression2FB::COUNT.into_raw() as usize;
-        let confidence_count = xr::FaceConfidence2FB::COUNT.into_raw() as usize;
+        const CONFIDENCE_COUNT: usize = 2;
+        debug_assert_eq!(
+            CONFIDENCE_COUNT,
+            xr::FaceConfidence2FB::COUNT.into_raw() as usize
+        );
 
         let mut weights: Vec<f32> = Vec::with_capacity(weights_count);
-        let mut confidences: Vec<f32> = vec![0.0; confidence_count];
+        let mut confidences = [0.0f32; CONFIDENCE_COUNT];
 
         let mut expression_weights = sys::FaceExpressionWeights2FB {
             ty: sys::FaceExpressionWeights2FB::TYPE,
             next: ptr::null_mut(),
             weight_count: weights_count as u32,
             weights: weights.as_mut_ptr(),
-            confidence_count: confidence_count as u32,
+            confidence_count: CONFIDENCE_COUNT as u32,
             confidences: confidences.as_mut_ptr(),
             is_valid: sys::FALSE,
             is_eye_following_blendshapes_valid: sys::FALSE,

@@ -139,40 +139,44 @@ pub struct LogsTab {
     visible: VecDeque<u64>,
     filter: Filter,
     scroller: Entity<MessageScrollerState>,
+    /// Avoids mirroring and notifying on every log event while the Logs tab is off-screen.
+    rendered: bool,
     _subscription: Subscription,
 }
 
 impl LogsTab {
     pub fn new(models: &Models, _: &mut Window, cx: &mut Context<Self>) -> Self {
-        let subscription = cx.observe(&models.logs, |this, _, cx| this.sync(cx));
-        let mut this = Self {
+        let subscription = cx.observe(&models.logs, |this, _, cx| {
+            if this.rendered {
+                this.sync(true, cx);
+            }
+        });
+        Self {
             logs: models.logs.clone(),
             rows: VecDeque::new(),
             next_seq: 0,
             visible: VecDeque::new(),
             filter: Filter::All,
             scroller: cx.new(|cx| MessageScrollerState::new(0, cx)),
+            rendered: false,
             _subscription: subscription,
-        };
-        this.sync(cx);
-
-        this
+        }
     }
 
     /// Brings the mirror up to date with the log model. The model only drops its oldest records
     /// and appends new ones (or is cleared), so the list is updated in place and keeps the
     /// position of a reader who scrolled up.
-    fn sync(&mut self, cx: &mut Context<Self>) {
+    fn sync(&mut self, notify: bool, cx: &mut Context<Self>) {
         let logs = self.logs.clone();
         let model = logs.read(cx);
         let first_seq = model.total_pushed - model.records.len() as u64;
 
-        // Rows whose record left the model, trimmed or cleared
+        // Rows whose record left the model, trimmed or cleared. `rows` stores consecutive seqs.
         let removed = self
             .rows
-            .iter()
-            .take_while(|row| row.seq < first_seq)
-            .count();
+            .front()
+            .map_or(0, |front| first_seq.saturating_sub(front.seq) as usize)
+            .min(self.rows.len());
         let kept = self.rows.len() - removed;
         // Records pushed since the last sync, including those already trimmed again
         let skip = self.next_seq.saturating_sub(first_seq) as usize;
@@ -212,7 +216,9 @@ impl LogsTab {
                 }
             }
         });
-        cx.notify();
+        if notify {
+            cx.notify();
+        }
     }
 
     fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
@@ -353,6 +359,9 @@ fn render_row(row: &Row, index: usize, cx: &App) -> impl IntoElement {
 
 impl Render for LogsTab {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.rendered = true;
+        self.sync(false, cx);
+
         let theme = cx.theme();
         let surface = theme.group_box;
 

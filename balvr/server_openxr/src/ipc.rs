@@ -39,6 +39,7 @@ use crate::protocol::{
 
 pub struct CompositorLink {
     file: File,
+    send_buf: Vec<u8>,
     response: Vec<u8>,
     pub ack: HelloAck,
 }
@@ -245,6 +246,7 @@ impl CompositorLink {
                 Ok(ack) => {
                     return Ok(Self {
                         file,
+                        send_buf: Vec::new(),
                         response,
                         ack,
                     });
@@ -275,7 +277,8 @@ impl CompositorLink {
     }
 
     pub fn submit(&mut self, submit: &Submit) -> io::Result<bool> {
-        protocol::write_packet(&mut self.file, SUBMIT, &protocol::encode_submit(submit))?;
+        protocol::encode_submit_into(submit, &mut self.send_buf);
+        protocol::write_packet(&mut self.file, SUBMIT, &self.send_buf)?;
         let tag = protocol::read_packet(&mut self.file, &mut self.response)?;
         if tag != SUBMIT_ACK || self.response.len() != 1 {
             return Err(io::Error::other("unexpected submit reply"));
@@ -293,7 +296,8 @@ impl CompositorLink {
     }
 
     pub fn haptics(&mut self, msg: &HapticsMsg) -> io::Result<()> {
-        protocol::write_packet(&mut self.file, HAPTICS, &protocol::encode_haptics(msg))?;
+        protocol::encode_haptics_into(msg, &mut self.send_buf);
+        protocol::write_packet(&mut self.file, HAPTICS, &self.send_buf)?;
         let tag = protocol::read_packet(&mut self.file, &mut self.response)?;
         if tag != HAPTICS_ACK {
             return Err(io::Error::other("unexpected haptics reply"));
