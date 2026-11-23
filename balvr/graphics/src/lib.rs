@@ -12,7 +12,6 @@ pub use stream::*;
 
 use ahb::AhbImportCache;
 use ash::vk::{self, Handle as _};
-use balvr_common::parking_lot::Mutex;
 use balvr_common::{
     DeviceMotion, Fov, Pose,
     glam::{Mat4, UVec2, Vec4},
@@ -65,7 +64,7 @@ pub struct NativeVulkanImage {
 }
 
 struct AcquireSemaphoreGuard {
-    semaphore: Mutex<Option<vk::Semaphore>>,
+    semaphore: std::sync::atomic::AtomicU64,
     consumed: Arc<AtomicBool>,
 }
 
@@ -151,7 +150,7 @@ impl DecodedFrame {
             acquire_fence: None,
             acquire_semaphore: (ready_sem != vk::Semaphore::null()).then(|| {
                 Arc::new(AcquireSemaphoreGuard {
-                    semaphore: Mutex::new(Some(ready_sem)),
+                    semaphore: std::sync::atomic::AtomicU64::new(ready_semaphore_raw),
                     consumed: sem_consumed,
                 })
             }),
@@ -180,9 +179,12 @@ impl DecodedFrame {
     /// marks it consumed so the producer knows it will be unsignaled by a queue wait.
     pub fn take_acquire_semaphore(&self) -> Option<vk::Semaphore> {
         let guard = self.acquire_semaphore.as_ref()?;
-        let sem = guard.semaphore.lock().take()?;
+        let raw = guard.semaphore.swap(0, Ordering::AcqRel);
+        if raw == 0 {
+            return None;
+        }
         guard.consumed.store(true, Ordering::Release);
-        Some(sem)
+        Some(vk::Semaphore::from_raw(raw))
     }
 
     /// Waits on and closes the acquire fence on the CPU (fallback for callers that don't import

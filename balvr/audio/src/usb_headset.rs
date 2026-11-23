@@ -24,7 +24,7 @@ use std::{
     process::Command,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -1416,7 +1416,7 @@ fn spawn_iso_worker(
     tx_writer: mpsc::Sender<Vec<u8>>,
     reply_pool: Arc<Mutex<Vec<Vec<u8>>>>,
     audio: Arc<UsbHeadsetAudio>,
-    cancelled: Arc<Mutex<VecDeque<u32>>>,
+    cancelled: Arc<(AtomicUsize, Mutex<VecDeque<u32>>)>,
     frame_counter: Arc<AtomicU32>,
 ) -> thread::JoinHandle<()> {
     thread::Builder::new()
@@ -1480,10 +1480,13 @@ fn spawn_iso_worker(
 
                 pacer.wait_ms(num_pkts as u64);
 
-                let was_cancelled = {
-                    let mut c = cancelled.lock();
+                let was_cancelled = if cancelled.0.load(Ordering::Acquire) == 0 {
+                    false
+                } else {
+                    let mut c = cancelled.1.lock();
                     if let Some(pos) = c.iter().position(|&s| s == urb.seqnum) {
                         c.remove(pos);
+                        cancelled.0.store(c.len(), Ordering::Release);
                         true
                     } else {
                         false
@@ -1635,7 +1638,10 @@ fn handle_client(
             }
         })?;
 
-    let cancelled = Arc::new(Mutex::new(VecDeque::<u32>::with_capacity(32)));
+    let cancelled = Arc::new((
+        AtomicUsize::new(0),
+        Mutex::new(VecDeque::<u32>::with_capacity(32)),
+    ));
     let frame_counter = Arc::new(AtomicU32::new(1));
 
     let (tx_spk, rx_spk) = mpsc::channel::<PendingIsoUrb>();
@@ -1661,13 +1667,14 @@ fn handle_client(
         Arc::clone(&frame_counter),
     );
 
+    let mut reader = io::BufReader::with_capacity(8 * 1024, stream);
     let mut ctrl_state = ControlState::default();
     let mut hdr = [0u8; 48];
     let mut ctrl_payload_buf = Vec::<u8>::with_capacity(256);
     let mut iso_raw = Vec::<u8>::with_capacity(16 * 32);
 
     while running.load(Ordering::Acquire) {
-        if let Err(e) = read_exact_poll(&mut stream, &mut hdr, &running) {
+        if let Err(e) = read_exact_poll(&mut reader, &mut hdr, &running) {
             debug!("USB/IP read loop stopped: {e}");
             break;
         }
@@ -1707,12 +1714,12 @@ fn handle_client(
                     urb.out_payload.clear();
                     if is_spk_out && transfer_len > 0 {
                         urb.out_payload.resize(transfer_len, 0);
-                        read_exact_poll(&mut stream, &mut urb.out_payload, &running)?;
+                        read_exact_poll(&mut reader, &mut urb.out_payload, &running)?;
                     }
                     urb.iso_descs.clear();
                     if num_pkts > 0 {
                         iso_raw.resize(num_pkts * 16, 0);
-                        read_exact_poll(&mut stream, &mut iso_raw, &running)?;
+                        read_exact_poll(&mut reader, &mut iso_raw, &running)?;
                         for chunk in iso_raw.chunks_exact(16) {
                             urb.iso_descs.push(IsoPacketDesc::read_from(chunk));
                         }
@@ -1729,11 +1736,11 @@ fn handle_client(
                     ctrl_payload_buf.clear();
                     if direction == USBIP_DIR_OUT && transfer_len > 0 {
                         ctrl_payload_buf.resize(transfer_len, 0);
-                        read_exact_poll(&mut stream, &mut ctrl_payload_buf, &running)?;
+                        read_exact_poll(&mut reader, &mut ctrl_payload_buf, &running)?;
                     }
                     if num_pkts > 0 {
                         iso_raw.resize(num_pkts * 16, 0);
-                        read_exact_poll(&mut stream, &mut iso_raw, &running)?;
+                        read_exact_poll(&mut reader, &mut iso_raw, &running)?;
                     }
 
                     if ep == 0 {
@@ -1766,11 +1773,12 @@ fn handle_client(
             USBIP_CMD_UNLINK => {
                 let unlink_seq = u32::from_be_bytes(hdr[20..24].try_into().unwrap());
                 {
-                    let mut c = cancelled.lock();
+                    let mut c = cancelled.1.lock();
                     if c.len() >= 128 {
                         c.pop_front();
                     }
                     c.push_back(unlink_seq);
+                    cancelled.0.store(c.len(), Ordering::Release);
                 }
                 let reply = build_ret_unlink(seqnum, 0);
                 if tx_writer.send(reply).is_err() {
@@ -1798,7 +1806,7 @@ fn handle_client(
 }
 
 fn read_exact_poll(
-    stream: &mut TcpStream,
+    stream: &mut impl Read,
     mut buf: &mut [u8],
     running: &AtomicBool,
 ) -> io::Result<()> {

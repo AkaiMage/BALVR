@@ -166,19 +166,39 @@ pub struct HistoryFrame {
     is_desktop: bool,
 }
 
-impl Default for HistoryFrame {
-    fn default() -> Self {
-        let now = Instant::now();
+fn find_frame_mut(
+    history_buffer: &mut VecDeque<HistoryFrame>,
+    target_timestamp: Duration,
+) -> Option<&mut HistoryFrame> {
+    for frame in history_buffer {
+        if frame.target_timestamp == target_timestamp {
+            return Some(frame);
+        }
+        if frame.target_timestamp < target_timestamp {
+            return None;
+        }
+    }
+    None
+}
+
+impl HistoryFrame {
+    fn new(target_timestamp: Duration, now: Instant, is_desktop: bool) -> Self {
         Self {
-            target_timestamp: Duration::ZERO,
+            target_timestamp,
             tracking_received: now,
             frame_present: now,
             frame_composed: now,
             frame_encoded: now,
             video_packet_bytes: 0,
             total_pipeline_latency: Duration::ZERO,
-            is_desktop: false,
+            is_desktop,
         }
+    }
+}
+
+impl Default for HistoryFrame {
+    fn default() -> Self {
+        Self::new(Duration::ZERO, Instant::now(), false)
     }
 }
 
@@ -255,11 +275,11 @@ impl StatisticsManager {
                 .any(|frame| frame.target_timestamp == target_timestamp),
         };
         if is_new {
-            self.history_buffer.push_front(HistoryFrame {
+            self.history_buffer.push_front(HistoryFrame::new(
                 target_timestamp,
-                tracking_received: Instant::now(),
-                ..Default::default()
-            });
+                Instant::now(),
+                false,
+            ));
         }
 
         if self.history_buffer.len() > self.max_history_size {
@@ -268,11 +288,7 @@ impl StatisticsManager {
     }
 
     pub fn report_frame_present(&mut self, target_timestamp: Duration, offset: Duration) {
-        if let Some(frame) = self
-            .history_buffer
-            .iter_mut()
-            .find(|frame| frame.target_timestamp == target_timestamp)
-        {
+        if let Some(frame) = find_frame_mut(&mut self.history_buffer, target_timestamp) {
             let now = Instant::now() - offset;
 
             self.last_frame_present_interval =
@@ -284,11 +300,7 @@ impl StatisticsManager {
     }
 
     pub fn report_frame_composed(&mut self, target_timestamp: Duration, offset: Duration) {
-        if let Some(frame) = self
-            .history_buffer
-            .iter_mut()
-            .find(|frame| frame.target_timestamp == target_timestamp)
-        {
+        if let Some(frame) = find_frame_mut(&mut self.history_buffer, target_timestamp) {
             frame.frame_composed = Instant::now() - offset;
         }
     }
@@ -304,11 +316,7 @@ impl StatisticsManager {
         self.video_bytes_total += bytes_count;
         self.video_bytes_partial_sum += bytes_count;
 
-        if let Some(frame) = self
-            .history_buffer
-            .iter_mut()
-            .find(|frame| frame.target_timestamp == target_timestamp)
-        {
+        if let Some(frame) = find_frame_mut(&mut self.history_buffer, target_timestamp) {
             frame.frame_encoded = Instant::now();
 
             // The foveal inset of this frame may already have been counted.
@@ -327,11 +335,7 @@ impl StatisticsManager {
         self.video_bytes_total += bytes_count;
         self.video_bytes_partial_sum += bytes_count;
 
-        if let Some(frame) = self
-            .history_buffer
-            .iter_mut()
-            .find(|frame| frame.target_timestamp == target_timestamp)
-        {
+        if let Some(frame) = find_frame_mut(&mut self.history_buffer, target_timestamp) {
             frame.video_packet_bytes += bytes_count;
         }
     }
@@ -351,25 +355,16 @@ impl StatisticsManager {
             Some(_) => !self
                 .history_buffer
                 .iter()
+                .take_while(|frame| frame.target_timestamp >= target_timestamp)
                 .any(|frame| frame.target_timestamp == target_timestamp),
         };
         if is_new {
-            self.history_buffer.push_front(HistoryFrame {
-                target_timestamp,
-                tracking_received: now,
-                frame_present: now,
-                frame_composed: now,
-                is_desktop: true,
-                ..Default::default()
-            });
+            self.history_buffer
+                .push_front(HistoryFrame::new(target_timestamp, now, true));
             if self.history_buffer.len() > self.max_history_size {
                 self.history_buffer.pop_back();
             }
-        } else if let Some(frame) = self
-            .history_buffer
-            .iter_mut()
-            .find(|frame| frame.target_timestamp == target_timestamp)
-        {
+        } else if let Some(frame) = find_frame_mut(&mut self.history_buffer, target_timestamp) {
             frame.frame_present = now;
             frame.frame_composed = now;
             frame.is_desktop = true;
@@ -385,10 +380,7 @@ impl StatisticsManager {
     pub fn report_statistics(&mut self, client_stats: ClientStatistics) -> StatisticsReport {
         let now = Instant::now();
 
-        if let Some(frame) = self
-            .history_buffer
-            .iter_mut()
-            .find(|frame| frame.target_timestamp == client_stats.target_timestamp)
+        if let Some(frame) = find_frame_mut(&mut self.history_buffer, client_stats.target_timestamp)
         {
             let game_time_latency = frame
                 .frame_present

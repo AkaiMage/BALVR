@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use balvr_common::glam::{EulerRot, Quat, Vec3};
+use balvr_common::glam::{Quat, Vec3};
 use windows::{
     Win32::{
         Foundation::HANDLE,
@@ -425,6 +425,8 @@ struct Runtime {
     /// Eye-level yaw-only origin captured on the first non-identity head pose for `LOCAL` space.
     local_origin: Option<balvr_common::Pose>,
     bindings: Vec<Binding>,
+    cached_left_profile: Option<u64>,
+    cached_right_profile: Option<u64>,
     left_pose: PoseMsg,
     left_linear_vel: [f32; 3],
     left_angular_vel: [f32; 3],
@@ -460,6 +462,7 @@ struct Runtime {
     buttons: HashMap<u64, f32>,
     last_input: HashMap<(u64, u64), (f32, f32, i64)>,
     synced_inputs: HashMap<(u64, u64), SyncedInput>,
+    sync_keys: HashSet<(u64, u64)>,
     logged_extra_layers: bool,
 }
 
@@ -832,6 +835,8 @@ unsafe extern "system" fn xr_create_instance(
         tracking: VecDeque::with_capacity(TRACKING_HISTORY_CAPACITY),
         local_origin: None,
         bindings: Vec::new(),
+        cached_left_profile: None,
+        cached_right_profile: None,
         left_pose: PoseMsg::INVALID,
         left_linear_vel: [0.0; 3],
         left_angular_vel: [0.0; 3],
@@ -857,6 +862,7 @@ unsafe extern "system" fn xr_create_instance(
         buttons: HashMap::new(),
         last_input: HashMap::new(),
         synced_inputs: HashMap::new(),
+        sync_keys: HashSet::new(),
         logged_extra_layers: false,
     });
     unsafe { *instance = xr::Instance::from_raw(INSTANCE_ID) };
@@ -1347,7 +1353,8 @@ impl Runtime {
             self.gaze_time = now;
         }
         self.gaze = msg.gaze;
-        self.buttons = msg.buttons.into_iter().collect();
+        self.buttons.clear();
+        self.buttons.extend(msg.buttons);
     }
 
     fn gaze_available(&self) -> bool {
@@ -1383,24 +1390,26 @@ impl Runtime {
         best.map(|(_, profile)| profile)
     }
 
-    /// Returns all active bindings matching `(action, subaction)` on the active profile(s).
-    fn active_bindings(&self, action: u64, subaction: u64) -> Vec<&Binding> {
+    fn refresh_active_profiles(&mut self) {
+        self.cached_left_profile = self.active_hand_profile("/user/hand/left");
+        self.cached_right_profile = self.active_hand_profile("/user/hand/right");
+    }
+
+    /// Yields all active bindings matching `(action, subaction)` on the cached active profile(s).
+    fn active_bindings(&self, action: u64, subaction: u64) -> impl Iterator<Item = &Binding> {
         let subaction_str = self.paths.get(&subaction).map(String::as_str).unwrap_or("");
-        let left_profile = self.active_hand_profile("/user/hand/left");
-        let right_profile = self.active_hand_profile("/user/hand/right");
-        let mut matched = Vec::new();
-        for binding in &self.bindings {
+        let left_profile = self.cached_left_profile;
+        let right_profile = self.cached_right_profile;
+        let gaze_available = self.gaze_available();
+        self.bindings.iter().filter(move |binding| {
             if binding.action != action {
-                continue;
+                return false;
             }
             if !subaction_str.is_empty() && !binding.path.starts_with(subaction_str) {
-                continue;
+                return false;
             }
             if is_gaze_path(&binding.path) {
-                if self.gaze_available() {
-                    matched.push(binding);
-                }
-                continue;
+                return gaze_available;
             }
             let preferred = if binding.path.starts_with("/user/hand/left") {
                 left_profile
@@ -1409,11 +1418,8 @@ impl Runtime {
             } else {
                 None
             };
-            if preferred.is_none_or(|p| p == binding.profile) {
-                matched.push(binding);
-            }
-        }
-        matched
+            preferred.is_none_or(|p| p == binding.profile)
+        })
     }
 
     fn is_action_set_active(&self, action: u64, subaction: u64) -> bool {
@@ -1449,31 +1455,34 @@ impl Runtime {
     /// constant across multiple `xrGetActionState*` reads in the same frame.
     fn sync_action_states(&mut self) {
         let now = self.qpc_to_time(qpc_now());
-        let mut keys: HashSet<(u64, u64)> = HashSet::new();
+        let mut keys = std::mem::take(&mut self.sync_keys);
+        keys.clear();
         for (&action_id, rec) in &self.actions {
             keys.insert((action_id, 0));
             for &sub in &rec.subaction_paths {
                 keys.insert((action_id, sub));
             }
         }
+        let left_sub = self.path_by_string.get("/user/hand/left").copied();
+        let right_sub = self.path_by_string.get("/user/hand/right").copied();
         for binding in &self.bindings {
             keys.insert((binding.action, 0));
-            if binding.path.starts_with("/user/hand/left")
-                && let Some(&sub) = self.path_by_string.get("/user/hand/left")
-            {
-                keys.insert((binding.action, sub));
+            if binding.path.starts_with("/user/hand/left") {
+                if let Some(sub) = left_sub {
+                    keys.insert((binding.action, sub));
+                }
             } else if binding.path.starts_with("/user/hand/right")
-                && let Some(&sub) = self.path_by_string.get("/user/hand/right")
+                && let Some(sub) = right_sub
             {
                 keys.insert((binding.action, sub));
             }
         }
-        let mut next_synced = HashMap::with_capacity(keys.len());
-        for (action, subaction) in keys {
-            let active = self.is_action_set_active(action, subaction)
-                && !self.active_bindings(action, subaction).is_empty();
-            let (x, y) = if active {
-                let bindings = self.active_bindings(action, subaction);
+        let mut next_synced = std::mem::take(&mut self.synced_inputs);
+        next_synced.clear();
+        next_synced.reserve(keys.len());
+        for &(action, subaction) in &keys {
+            let mut active = false;
+            let (x, y) = if self.is_action_set_active(action, subaction) {
                 let action_type = self
                     .actions
                     .get(&action)
@@ -1483,7 +1492,8 @@ impl Runtime {
                 if action_type == 3 {
                     let mut best = (0.0f32, 0.0f32);
                     let mut best_len2 = -1.0f32;
-                    for binding in bindings {
+                    for binding in self.active_bindings(action, subaction) {
+                        active = true;
                         let (vx, vy) = self.vector(binding);
                         let len2 = vx * vx + vy * vy;
                         if len2 > best_len2 {
@@ -1494,18 +1504,23 @@ impl Runtime {
                     best
                 } else {
                     let mut max_val = 0.0f32;
-                    for binding in bindings {
+                    for binding in self.active_bindings(action, subaction) {
+                        active = true;
                         let v = self.scalar(binding);
                         if v.abs() > max_val.abs() {
                             max_val = v;
                         }
                     }
-                    // 1 = XR_ACTION_TYPE_BOOLEAN_INPUT: quantize before change detection so
-                    // sub-threshold analog jitter never flips `changed_since_last_sync`.
-                    if action_type == 1 {
-                        (if max_val > 0.5 { 1.0 } else { 0.0 }, 0.0)
+                    if active {
+                        // 1 = XR_ACTION_TYPE_BOOLEAN_INPUT: quantize before change detection so
+                        // sub-threshold analog jitter never flips `changed_since_last_sync`.
+                        if action_type == 1 {
+                            (if max_val > 0.5 { 1.0 } else { 0.0 }, 0.0)
+                        } else {
+                            (max_val, 0.0)
+                        }
                     } else {
-                        (max_val, 0.0)
+                        (0.0, 0.0)
                     }
                 }
             } else {
@@ -1534,12 +1549,12 @@ impl Runtime {
             );
         }
         self.synced_inputs = next_synced;
+        self.sync_keys = keys;
     }
 
     /// None while the action is unbound, inactive, or untracked.
     fn action_pose_and_vel(&self, action: u64, subaction: u64) -> Option<(PoseMsg, Vec3, Vec3)> {
-        let bindings = self.active_bindings(action, subaction);
-        let binding = bindings.first()?;
+        let binding = self.active_bindings(action, subaction).next()?;
         let path = &binding.path;
         if is_gaze_path(path) {
             return Some((self.gaze, Vec3::ZERO, Vec3::ZERO))
@@ -1658,13 +1673,11 @@ impl Runtime {
 
     fn is_gaze_action(&self, action: u64, subaction: u64) -> bool {
         self.active_bindings(action, subaction)
-            .iter()
             .any(|binding| is_gaze_path(&binding.path))
     }
 
     fn bound_sources(&self, action: u64) -> Vec<u64> {
         self.active_bindings(action, 0)
-            .into_iter()
             .map(|binding| binding.path_id)
             .collect()
     }
@@ -1948,6 +1961,7 @@ unsafe extern "system" fn xr_locate_views(
     unsafe { *count = 2 };
     let located = with_runtime(|runtime| {
         let base = runtime.space_in_stage(info.space.into_raw(), info.display_time)?;
+        #[cfg(debug_assertions)]
         if !runtime.tracking.is_empty()
             && !runtime
                 .tracking
@@ -2691,7 +2705,8 @@ unsafe extern "system" fn xr_end_frame(
     };
     // Keep submissions ordered with image deregistration on the same pipe.
     let mut link = link.lock().unwrap_or_else(|error| error.into_inner());
-    let prepared = with_runtime(|runtime| -> Result<Option<(Submit, Vec<(u64, u32, u64)>)>, xr::Result> {
+    let prepared = with_runtime(|runtime| -> Result<Option<(Submit, [(u64, u32, u64); 32], usize)>, xr::Result> {
+        #[cfg(debug_assertions)]
         if !runtime.tracking.is_empty()
             && !runtime
                 .tracking
@@ -2707,26 +2722,30 @@ unsafe extern "system" fn xr_end_frame(
         }
         let tracking = runtime.tracking_at(info.display_time);
         let head_inv = glam_pose(tracking.head).inverse();
-        let mut projections = Vec::new();
+        let mut projections = Vec::with_capacity(1);
         let mut quads = Vec::new();
         let mut skipped_unsupported = false;
         // Deduplicate fence signal allocation when the same swapchain image appears multiple
         // times in one xrEndFrame (e.g. single-pass stereo array or side-by-side texture).
-        let mut fence_alloc: HashMap<(u64, u32), (u64, u64, u64)> = HashMap::new();
+        let mut fence_alloc = [(0u64, 0u32, 0u64, 0u64, 0u64); 32];
+        let mut fence_alloc_len = 0usize;
         let mut get_fence_sync = |swapchains: &mut HashMap<u64, SwapchainRec>,
                                   chain_id: u64,
                                   image_index: u32|
          -> (u64, u64) {
-            if let Some(&(wait, signal, _)) = fence_alloc.get(&(chain_id, image_index)) {
-                return (wait, signal);
+            for &(cid, idx, wait, signal, _) in &fence_alloc[..fence_alloc_len] {
+                if cid == chain_id && idx == image_index {
+                    return (wait, signal);
+                }
             }
             let Some(chain) = swapchains.get_mut(&chain_id) else {
                 return (0, 0);
             };
             let is_static = chain.static_image;
             let (wait, signal, prev) = chain.images[image_index as usize].prepare_submit(is_static);
-            if signal > 0 {
-                fence_alloc.insert((chain_id, image_index), (wait, signal, prev));
+            if signal > 0 && fence_alloc_len < fence_alloc.len() {
+                fence_alloc[fence_alloc_len] = (chain_id, image_index, wait, signal, prev);
+                fence_alloc_len += 1;
             }
             (wait, signal)
         };
@@ -2751,10 +2770,13 @@ unsafe extern "system" fn xr_end_frame(
                 } else {
                     left
                 };
+                #[cfg(debug_assertions)]
                 if projections.is_empty()
                     && let Ok(Some((proj_space_stage, _, _, _, _))) =
                         runtime.space_in_stage(projection.space.into_raw(), info.display_time)
                 {
+                    use balvr_common::glam::EulerRot;
+
                     let expected_l = glam_pose(tracking.head) * glam_pose(tracking.eyes[0]);
                     let submitted_l = proj_space_stage * pose_from_xr(left.pose);
                     let ang_deg = expected_l
@@ -2912,10 +2934,13 @@ unsafe extern "system" fn xr_end_frame(
         if projections.is_empty() && quads.is_empty() {
             return Ok(None);
         }
-        let rollbacks = fence_alloc
-            .into_iter()
-            .map(|((chain_id, img_idx), (_, _, prev))| (chain_id, img_idx, prev))
-            .collect();
+        let mut rollbacks = [(0u64, 0u32, 0u64); 32];
+        for (dst, &(chain_id, img_idx, _, _, prev)) in rollbacks
+            .iter_mut()
+            .zip(&fence_alloc[..fence_alloc_len])
+        {
+            *dst = (chain_id, img_idx, prev);
+        }
         Ok(Some((
             Submit {
                 time_ns: i64::try_from(tracking.stamp_ns).unwrap_or(i64::MAX),
@@ -2924,14 +2949,16 @@ unsafe extern "system" fn xr_end_frame(
                 quads,
             },
             rollbacks,
+            fence_alloc_len,
         )))
     })
     .and_then(|result| result);
-    let (submit, rollbacks) = match prepared {
-        Ok(Some(pair)) => pair,
+    let (submit, rollbacks, rollbacks_len) = match prepared {
+        Ok(Some(triple)) => triple,
         Ok(None) => return xr::Result::SUCCESS,
         Err(error) => return error,
     };
+    let rollbacks = &rollbacks[..rollbacks_len];
     let rollback_fences = |rollbacks: &[(u64, u32, u64)]| {
         if rollbacks.is_empty() {
             return;
@@ -3061,6 +3088,7 @@ unsafe extern "system" fn xr_destroy_action_set(action_set: xr::ActionSet) -> xr
         runtime
             .bindings
             .retain(|b| !removed_actions.contains(&b.action));
+        runtime.refresh_active_profiles();
         runtime
             .synced_inputs
             .retain(|(a, _), _| !removed_actions.contains(a));
@@ -3122,6 +3150,7 @@ unsafe extern "system" fn xr_destroy_action(action: xr::Action) -> xr::Result {
             return xr::Result::ERROR_HANDLE_INVALID;
         }
         runtime.bindings.retain(|b| b.action != action_id);
+        runtime.refresh_active_profiles();
         runtime.synced_inputs.retain(|(a, _), _| *a != action_id);
         runtime.last_input.retain(|(a, _), _| *a != action_id);
         xr::Result::SUCCESS
@@ -3172,6 +3201,7 @@ unsafe extern "system" fn xr_suggest_interaction_profile_bindings(
                 vector,
             });
         }
+        runtime.refresh_active_profiles();
         xr::Result::SUCCESS
     })
     .unwrap_or(xr::Result::ERROR_HANDLE_INVALID)
@@ -3415,8 +3445,7 @@ unsafe extern "system" fn xr_get_action_state_pose(
     // The gaze stays active while the eyes are closed; only its pose is not valid then.
     let active = with_runtime(|runtime| {
         runtime.is_action_set_active(action, subaction)
-            && !runtime.active_bindings(action, subaction).is_empty()
-            && (!runtime.is_gaze_action(action, subaction) || runtime.gaze_available())
+            && runtime.active_bindings(action, subaction).next().is_some()
     })
     .unwrap_or(false);
     let state = unsafe { &mut *state };

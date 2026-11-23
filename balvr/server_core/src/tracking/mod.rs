@@ -681,6 +681,48 @@ pub fn tracking_loop(
     let mut presence_debouncer = PresenceDebouncer::new();
     let mut trace_recorder = TrackingTraceRecorder::default();
 
+    struct CachedTrackingSettings {
+        generation: u64,
+        headset: balvr_session::HeadsetConfig,
+        record_trace: bool,
+        publish_vmc: bool,
+        vmc_orientation_correction: bool,
+        track_body: bool,
+        velocity_multiplier: f32,
+        log_tracking: bool,
+    }
+    let snapshot_tracking_settings = |generation: u64| {
+        let session_manager_lock = SESSION_MANAGER.read();
+        let settings = session_manager_lock.settings();
+        let headset = settings.headset.clone();
+        let publish_vmc = matches!(
+            headset.vmc,
+            Switch::Enabled(VMCConfig { publish: true, .. })
+        );
+        let vmc_orientation_correction = matches!(
+            headset.vmc,
+            Switch::Enabled(VMCConfig {
+                orientation_correction: true,
+                ..
+            })
+        );
+        let track_body = matches!(
+            headset.body_tracking,
+            Switch::Enabled(BodyTrackingConfig { tracked: true, .. })
+        );
+        CachedTrackingSettings {
+            generation,
+            headset,
+            record_trace: settings.extra.logging.record_tracking_trace,
+            publish_vmc,
+            vmc_orientation_correction,
+            track_body,
+            velocity_multiplier: settings.extra.velocities_multiplier,
+            log_tracking: settings.extra.logging.log_tracking,
+        }
+    };
+    let mut cached_settings = snapshot_tracking_settings(crate::settings_generation());
+
     while is_streaming() {
         let data = match tracking_receiver.recv(STREAMING_RECV_TIMEOUT) {
             Ok(tracking) => tracking,
@@ -741,73 +783,57 @@ pub fn tracking_loop(
             sink.send_tracking(&tracking.face);
         }
 
-        let record_trace;
-        let publish_vmc;
-        let vmc_orientation_correction;
-        let track_body;
-        let gestures_config;
+        let current_gen = crate::settings_generation();
+        if cached_settings.generation != current_gen {
+            cached_settings = snapshot_tracking_settings(current_gen);
+        }
+
+        let record_trace = cached_settings.record_trace;
+        let publish_vmc = cached_settings.publish_vmc;
+        let vmc_orientation_correction = cached_settings.vmc_orientation_correction;
+        let track_body = cached_settings.track_body;
         let mut trace_hands = (None, None);
         let mut has_left_hand = false;
         let mut has_right_hand = false;
+
+        // Body tracker derivation and velocity scaling do not touch TrackingManager; do them
+        // outside the write lock so OpenXR/SteamVR pose reads are never blocked by them.
+        body::append_default_body_trackers_from_detached_controllers(&mut tracking.device_motions);
+        body::append_default_body_trackers_from_motion_trackers_bd(&mut tracking.device_motions);
+        if let Some(skeleton) = &tracking.body {
+            body::append_default_trackers(skeleton, &mut tracking.device_motions);
+        }
+
+        let left_hand_id = *inp::HAND_LEFT_ID;
+        let right_hand_id = *inp::HAND_RIGHT_ID;
+        let velocity_multiplier = cached_settings.velocity_multiplier;
+        for (id, motion) in &mut tracking.device_motions {
+            if *id == left_hand_id {
+                has_left_hand = true;
+            } else if *id == right_hand_id {
+                has_right_hand = true;
+            }
+            motion.linear_velocity *= velocity_multiplier;
+            motion.angular_velocity *= velocity_multiplier;
+        }
+        let need_gestures = (!has_left_hand && tracking.hand_skeletons[0].is_some())
+            || (!has_right_hand && tracking.hand_skeletons[1].is_some());
+        let gestures_config = if need_gestures {
+            cached_settings
+                .headset
+                .controllers
+                .as_option()
+                .and_then(|c| c.hand_tracking_interaction.as_option())
+                .cloned()
+        } else {
+            None
+        };
+
         {
-            // Session first, then tracking: the control thread recenters in this order.
-            let session_manager_lock = SESSION_MANAGER.read();
             let mut tracking_manager_lock = ctx.tracking_manager.write();
-            let settings = session_manager_lock.settings();
-            let headset_config = &settings.headset;
-            record_trace = settings.extra.logging.record_tracking_trace;
-            publish_vmc = matches!(
-                headset_config.vmc,
-                Switch::Enabled(VMCConfig { publish: true, .. })
-            );
-            vmc_orientation_correction = matches!(
-                headset_config.vmc,
-                Switch::Enabled(VMCConfig {
-                    orientation_correction: true,
-                    ..
-                })
-            );
-            track_body = matches!(
-                headset_config.body_tracking,
-                Switch::Enabled(BodyTrackingConfig { tracked: true, .. })
-            );
-
-            body::append_default_body_trackers_from_detached_controllers(
-                &mut tracking.device_motions,
-            );
-            body::append_default_body_trackers_from_motion_trackers_bd(
-                &mut tracking.device_motions,
-            );
-            if let Some(skeleton) = &tracking.body {
-                body::append_default_trackers(skeleton, &mut tracking.device_motions);
-            }
-
-            let left_hand_id = *inp::HAND_LEFT_ID;
-            let right_hand_id = *inp::HAND_RIGHT_ID;
-            let velocity_multiplier = settings.extra.velocities_multiplier;
-            for (id, motion) in &mut tracking.device_motions {
-                if *id == left_hand_id {
-                    has_left_hand = true;
-                } else if *id == right_hand_id {
-                    has_right_hand = true;
-                }
-                motion.linear_velocity *= velocity_multiplier;
-                motion.angular_velocity *= velocity_multiplier;
-            }
-            let need_gestures = (!has_left_hand && tracking.hand_skeletons[0].is_some())
-                || (!has_right_hand && tracking.hand_skeletons[1].is_some());
-            gestures_config = if need_gestures {
-                headset_config
-                    .controllers
-                    .as_option()
-                    .and_then(|c| c.hand_tracking_interaction.as_option())
-                    .cloned()
-            } else {
-                None
-            };
 
             tracking_manager_lock.report_device_motions(
-                headset_config,
+                &cached_settings.headset,
                 timestamp,
                 &tracking.device_motions,
             );
@@ -837,7 +863,7 @@ pub fn tracking_loop(
                 );
             }
 
-            if settings.extra.logging.log_tracking {
+            if cached_settings.log_tracking {
                 let device_motions = tracking
                     .device_motions
                     .iter()

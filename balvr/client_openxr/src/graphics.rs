@@ -252,7 +252,9 @@ pub fn get_eye_tracked_foveation_centers(session: &xr::Session<xr::Vulkan>) -> O
         Vec2::new(state.foveation_center[1].x, state.foveation_center[1].y),
     ];
 
-    if !LOGGED_FIRST_QUERY.swap(true, Ordering::Relaxed) {
+    if !LOGGED_FIRST_QUERY.load(Ordering::Relaxed)
+        && !LOGGED_FIRST_QUERY.swap(true, Ordering::Relaxed)
+    {
         balvr_common::info!(
             "First xrGetFoveationEyeTrackedStateMETA: code={code:?}, valid={valid}, \
              L=({:.3}, {:.3}), R=({:.3}, {:.3})",
@@ -264,6 +266,7 @@ pub fn get_eye_tracked_foveation_centers(session: &xr::Session<xr::Vulkan>) -> O
     }
     if valid
         && (centers[0].length_squared() > 1e-4 || centers[1].length_squared() > 1e-4)
+        && !LOGGED_FIRST_NONZERO.load(Ordering::Relaxed)
         && !LOGGED_FIRST_NONZERO.swap(true, Ordering::Relaxed)
     {
         balvr_common::info!(

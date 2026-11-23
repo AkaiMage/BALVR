@@ -479,6 +479,7 @@ pub struct StreamContext {
     config: ParsedStreamConfig,
     /// Capture-button hold plus the right trigger. A user-facing passthrough circle on that hand.
     flashlight: bool,
+    flashlight_active: Arc<RelaxedAtomic>,
     right_grip: Arc<Mutex<Option<Pose>>>,
     target_view_resolution: UVec2,
     renderer: StreamRenderer,
@@ -771,6 +772,7 @@ impl StreamContext {
             pending_submit_report: None,
             last_fdm_centers_ndc: [Vec2::ZERO; 2],
             flashlight: false,
+            flashlight_active: Arc::new(RelaxedAtomic::new(false)),
             right_grip: Arc::new(Mutex::new(None)),
         };
 
@@ -789,10 +791,12 @@ impl StreamContext {
 
     pub fn set_flashlight(&mut self, enabled: bool) {
         self.flashlight = enabled;
+        self.flashlight_active.set(enabled);
     }
 
     pub fn toggle_flashlight(&mut self) -> bool {
         self.flashlight = !self.flashlight;
+        self.flashlight_active.set(self.flashlight);
         self.flashlight
     }
 
@@ -862,6 +866,7 @@ impl StreamContext {
             let view_reference_space = Arc::clone(&self.view_reference_space);
             let refresh_rate = Arc::clone(&self.refresh_rate);
             let running = Arc::clone(&self.input_thread_running);
+            let flashlight_active = Arc::clone(&self.flashlight_active);
             let right_grip = Arc::clone(&self.right_grip);
             move || {
                 balvr_client_core::raise_input_thread_priority();
@@ -873,6 +878,7 @@ impl StreamContext {
                     &view_reference_space,
                     refresh_rate,
                     running,
+                    flashlight_active,
                     right_grip,
                 )
             }
@@ -1668,6 +1674,7 @@ fn stream_input_loop(
     view_reference_space: &xr::Space,
     refresh_rate: Arc<AtomicU32>,
     running: Arc<RelaxedAtomic>,
+    flashlight_active: Arc<RelaxedAtomic>,
     right_grip: Arc<Mutex<Option<Pose>>>,
 ) {
     let mut last_controller_poses = [Pose::IDENTITY; 2];
@@ -1794,10 +1801,12 @@ fn stream_input_loop(
             skip_skeleton_if_grip,
         );
 
-        *right_grip.lock() = right_hand_data
-            .grip_motion
-            .as_ref()
-            .map(|_| last_controller_poses[1]);
+        if flashlight_active.value() {
+            *right_grip.lock() = right_hand_data
+                .grip_motion
+                .as_ref()
+                .map(|_| last_controller_poses[1]);
+        }
         crate::capture_button::set_right_trigger_down(interaction::right_trigger_pulled(
             &xr_session,
             &int_ctx.button_actions,

@@ -108,7 +108,16 @@ void FFR::Render(uint64_t targetTimestampNs) {
         fovVars.centerShiftRightX = centers.centerShifts[1][0];
         fovVars.centerShiftRightY = centers.centerShifts[1][1];
     }
-    UpdateBuffer(mImmediateContext.Get(), mFoveatedRenderingBuffer.Get(), &fovVars);
+    static_assert(
+        sizeof(fovVars) <= sizeof(mLastFovVarsBytes),
+        "FoveationVars exceeds cached byte buffer"
+    );
+    if (!mFovVarsUploaded
+        || std::memcmp(mLastFovVarsBytes, &fovVars, sizeof(fovVars)) != 0) {
+        UpdateBuffer(mImmediateContext.Get(), mFoveatedRenderingBuffer.Get(), &fovVars);
+        std::memcpy(mLastFovVarsBytes, &fovVars, sizeof(fovVars));
+        mFovVarsUploaded = true;
+    }
 
     {
         std::lock_guard<std::mutex> lock(mRenderedMutex);

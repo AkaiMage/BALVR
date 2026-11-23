@@ -205,6 +205,48 @@ fn downmix_gains(in_channels: u16) -> &'static [[f32; 2]] {
     }
 }
 
+fn downmix_f32_into(samples: &[f32], in_channels: u16, out_channels: u16, out: &mut Vec<u8>) {
+    out.clear();
+    if in_channels == out_channels {
+        out.reserve(samples.len() * 2);
+        for &s in samples {
+            out.extend_from_slice(&s.to_sample::<i16>().to_ne_bytes());
+        }
+    } else if in_channels == 1 && out_channels == 2 {
+        out.reserve(samples.len() * 4);
+        for &s in samples {
+            let b = s.to_sample::<i16>().to_ne_bytes();
+            out.extend_from_slice(&[b[0], b[1], b[0], b[1]]);
+        }
+    } else {
+        let gains = downmix_gains(in_channels);
+        let in_ch = in_channels as usize;
+        out.reserve(samples.len() / in_ch * out_channels as usize * 2);
+        if out_channels == 1 {
+            for frame in samples.chunks_exact(in_ch) {
+                let mut left = 0.0f32;
+                let mut right = 0.0f32;
+                for (&val, &[l, r]) in frame.iter().zip(gains) {
+                    left += val * l;
+                    right += val * r;
+                }
+                out.extend_from_slice(&((left + right) * 0.5).to_sample::<i16>().to_ne_bytes());
+            }
+        } else {
+            for frame in samples.chunks_exact(in_ch) {
+                let mut left = 0.0f32;
+                let mut right = 0.0f32;
+                for (&val, &[l, r]) in frame.iter().zip(gains) {
+                    left += val * l;
+                    right += val * r;
+                }
+                out.extend_from_slice(&left.to_sample::<i16>().to_ne_bytes());
+                out.extend_from_slice(&right.to_sample::<i16>().to_ne_bytes());
+            }
+        }
+    }
+}
+
 fn downmix_audio_into(data: &[u8], in_channels: u16, out_channels: u16, out: &mut Vec<u8>) {
     out.clear();
     if in_channels == out_channels {
@@ -336,32 +378,61 @@ pub fn record_audio_blocking(
                         Err(_) => return,
                     };
 
-                    pcm.clear();
-                    match sample_format {
-                        SampleFormat::I16 => {
-                            for s in data.as_slice::<i16>().unwrap_or_default() {
-                                pcm.extend_from_slice(&s.to_ne_bytes());
+                    if sample_format == SampleFormat::F32 {
+                        downmix_f32_into(
+                            data.as_slice::<f32>().unwrap_or_default(),
+                            in_channels,
+                            channels_count,
+                            &mut out,
+                        );
+                    } else if in_channels == channels_count {
+                        out.clear();
+                        match sample_format {
+                            SampleFormat::I16 => {
+                                let samples = data.as_slice::<i16>().unwrap_or_default();
+                                out.reserve(samples.len() * 2);
+                                for s in samples {
+                                    out.extend_from_slice(&s.to_ne_bytes());
+                                }
                             }
-                        }
-                        SampleFormat::I32 => {
-                            for s in data.as_slice::<i32>().unwrap_or_default() {
-                                pcm.extend_from_slice(&s.to_sample::<i16>().to_ne_bytes());
+                            SampleFormat::I32 => {
+                                let samples = data.as_slice::<i32>().unwrap_or_default();
+                                out.reserve(samples.len() * 2);
+                                for s in samples {
+                                    out.extend_from_slice(&s.to_sample::<i16>().to_ne_bytes());
+                                }
                             }
-                        }
-                        SampleFormat::U16 => {
-                            for s in data.as_slice::<u16>().unwrap_or_default() {
-                                pcm.extend_from_slice(&s.to_sample::<i16>().to_ne_bytes());
+                            SampleFormat::U16 => {
+                                let samples = data.as_slice::<u16>().unwrap_or_default();
+                                out.reserve(samples.len() * 2);
+                                for s in samples {
+                                    out.extend_from_slice(&s.to_sample::<i16>().to_ne_bytes());
+                                }
                             }
+                            _ => (),
                         }
-                        SampleFormat::F32 => {
-                            for s in data.as_slice::<f32>().unwrap_or_default() {
-                                pcm.extend_from_slice(&s.to_sample::<i16>().to_ne_bytes());
+                    } else {
+                        pcm.clear();
+                        match sample_format {
+                            SampleFormat::I16 => {
+                                for s in data.as_slice::<i16>().unwrap_or_default() {
+                                    pcm.extend_from_slice(&s.to_ne_bytes());
+                                }
                             }
+                            SampleFormat::I32 => {
+                                for s in data.as_slice::<i32>().unwrap_or_default() {
+                                    pcm.extend_from_slice(&s.to_sample::<i16>().to_ne_bytes());
+                                }
+                            }
+                            SampleFormat::U16 => {
+                                for s in data.as_slice::<u16>().unwrap_or_default() {
+                                    pcm.extend_from_slice(&s.to_sample::<i16>().to_ne_bytes());
+                                }
+                            }
+                            _ => (),
                         }
-                        _ => (),
+                        downmix_audio_into(&pcm, in_channels, channels_count, &mut out);
                     }
-
-                    downmix_audio_into(&pcm, in_channels, channels_count, &mut out);
 
                     if let Err(
                         mpsc::TrySendError::Full(buf) | mpsc::TrySendError::Disconnected(buf),

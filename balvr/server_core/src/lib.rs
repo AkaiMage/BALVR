@@ -506,6 +506,29 @@ fn bitrate_config(session_manager: &ServerSessionManager) -> &BitrateConfig {
     }
 }
 
+static CACHED_BITRATE_CONFIG: LazyLock<RwLock<(u64, BitrateConfig)>> = LazyLock::new(|| {
+    let generation = settings_generation();
+    let cfg = bitrate_config(&SESSION_MANAGER.read()).clone();
+    RwLock::new((generation, cfg))
+});
+
+/// Runs `f` with the cached `BitrateConfig` for the running streamer, refreshing from
+/// `SESSION_MANAGER` only when `settings_generation()` advances.
+pub(crate) fn with_cached_bitrate_config<R>(f: impl FnOnce(&BitrateConfig) -> R) -> R {
+    let generation = settings_generation();
+    {
+        let guard = CACHED_BITRATE_CONFIG.read();
+        if guard.0 == generation {
+            return f(&guard.1);
+        }
+    }
+    let next = bitrate_config(&SESSION_MANAGER.read()).clone();
+    let mut guard = CACHED_BITRATE_CONFIG.write();
+    *guard = (generation, next);
+    drop(guard);
+    f(&CACHED_BITRATE_CONFIG.read().1)
+}
+
 /// The running streamer's encoder-knob hash and picture-format hash.
 fn stream_hashes(session_manager: &ServerSessionManager) -> (u64, u64) {
     match streamer_kind() {
@@ -964,11 +987,7 @@ impl ServerCoreContext {
         dbg_server_core!("send_desktop_video");
 
         let ctx = &self.connection_context;
-        let avoid_video_glitching = SESSION_MANAGER
-            .read()
-            .settings()
-            .connection
-            .avoid_video_glitching;
+        let avoid_video_glitching = HOT_SETTINGS.avoid_video_glitching.load(Ordering::Relaxed);
         let Some(outcome) = ctx.desktop_video.lock().send(
             stream,
             timestamp,
@@ -988,15 +1007,9 @@ impl ServerCoreContext {
         }
 
         // Read before taking the statistics locks, which other threads take after the session.
-        let adapt_to_framerate = outcome.frame_started.then(|| {
-            SESSION_MANAGER
-                .read()
-                .desktop_settings()
-                .picture
-                .bitrate
-                .adapt_to_framerate
-                .clone()
-        });
+        let adapt_to_framerate = outcome
+            .frame_started
+            .then(|| with_cached_bitrate_config(|cfg| cfg.adapt_to_framerate.clone()));
         if let Some(stats) = &mut *ctx.statistics_manager.write() {
             let mut bitrate_manager = ctx.bitrate_manager.lock();
             if let Some(adapt_to_framerate) = &adapt_to_framerate {
@@ -1311,13 +1324,12 @@ impl ServerCoreContext {
     /// Asks the bitrate manager for new encoder parameters from the running streamer's bitrate
     /// settings. Some when they changed.
     fn update_encoder_params(&self) -> Option<DynamicEncoderParams> {
-        let update = {
-            let session_manager_lock = SESSION_MANAGER.read();
+        let update = with_cached_bitrate_config(|cfg| {
             self.connection_context
                 .bitrate_manager
                 .lock()
-                .get_encoder_params(bitrate_config(&session_manager_lock))
-        };
+                .get_encoder_params(cfg)
+        });
 
         update.map(|(params, stats)| {
             if let Some(stats_manager) = &mut *self.connection_context.statistics_manager.write() {
@@ -1349,11 +1361,12 @@ impl ServerCoreContext {
             stats.report_frame_present(target_timestamp, offset);
         }
 
-        let session_manager_lock = SESSION_MANAGER.read();
-        self.connection_context
-            .bitrate_manager
-            .lock()
-            .report_frame_present(&bitrate_config(&session_manager_lock).adapt_to_framerate);
+        with_cached_bitrate_config(|cfg| {
+            self.connection_context
+                .bitrate_manager
+                .lock()
+                .report_frame_present(&cfg.adapt_to_framerate);
+        });
     }
 
     pub fn duration_until_next_vsync(&self) -> Option<Duration> {

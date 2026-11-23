@@ -1405,15 +1405,19 @@ void VkFrameRenderer::RecordPostPasses(
         }
 
         const auto centers = GetEyeTrackedFoveationCenters(targetTimestampNs);
+#ifdef BALVR_DEBUG_LOG
         static bool s_prevValid = false;
         static float s_prevShiftY = 0.0f;
         static bool s_hasPrevShiftY = false;
+#endif
         if (centers.valid) {
             ffrPush.centerShiftLeft[0] = centers.centerShifts[0][0];
             ffrPush.centerShiftLeft[1] = centers.centerShifts[0][1];
             ffrPush.centerShiftRight[0] = centers.centerShifts[1][0];
             ffrPush.centerShiftRight[1] = centers.centerShifts[1][1];
-        } else if (s_prevValid) {
+        }
+#ifdef BALVR_DEBUG_LOG
+        else if (s_prevValid) {
             Warn(
                 "[JUMP-DIAG] VkFrameRenderer: eye-tracked centers dropped to static (%.3f, %.3f) for ts=%llu\n",
                 ffrPush.centerShiftLeft[0],
@@ -1433,6 +1437,7 @@ void VkFrameRenderer::RecordPostPasses(
         s_prevValid = centers.valid;
         s_prevShiftY = ffrPush.centerShiftLeft[1];
         s_hasPrevShiftY = true;
+#endif
         {
             std::lock_guard<std::mutex> lock(m_renderedMutex);
             m_renderedValid = true;

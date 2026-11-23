@@ -104,8 +104,6 @@ void VideoEncoderNVENC::Transmit(
         m_NvNecoder->Reconfigure(&reconfigureParams);
     }
 
-    std::vector<std::vector<uint8_t>> vPacket;
-
     const NvEncInputFrame* encoderInputFrame = m_NvNecoder->GetNextInputFrame();
 
     ID3D11Texture2D* pInputTexture
@@ -117,9 +115,9 @@ void VideoEncoderNVENC::Transmit(
         Debug("Inserting IDR frame.\n");
         picParams.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR;
     }
-    m_NvNecoder->EncodeFrame(vPacket, &picParams);
+    m_NvNecoder->EncodeFrame(m_vPacket, &picParams);
 
-    for (std::vector<uint8_t>& packet : vPacket) {
+    for (std::vector<uint8_t>& packet : m_vPacket) {
         uint8_t* buf = packet.data();
         int len = (int)packet.size();
 

@@ -164,6 +164,8 @@ private:
     std::unique_ptr<d3d_render_utils::RenderPipeline> m_colorCorrectionPipeline;
     ComPtr<ID3D11Buffer> m_colorCorrectionBuffer;
     bool enableColorCorrection;
+    bool m_colorCorrectionUploaded = false;
+    uint8_t m_lastColorCorrectionBytes[64] = {};
 
     std::unique_ptr<FFR> m_ffr;
     bool enableFFE;

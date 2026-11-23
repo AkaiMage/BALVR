@@ -29,4 +29,7 @@ private:
     bool mRenderedValid = false;
     uint64_t mRenderedTimestampNs = 0;
     float mRenderedShifts[2][2] = {};
+
+    bool mFovVarsUploaded = false;
+    uint8_t mLastFovVarsBytes[128] = {};
 };

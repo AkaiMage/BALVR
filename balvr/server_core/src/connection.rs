@@ -164,10 +164,12 @@ impl VideoWriteReport {
             self.invalid_eyes += 1;
             return;
         }
-        let slot = self
-            .history
-            .iter()
-            .position(|frame| frame.is_some_and(|frame| frame.timestamp == timestamp))
+        let slot = (0..VIDEO_WRITE_HISTORY_CAPACITY)
+            .map(|offset| {
+                (self.next_slot + VIDEO_WRITE_HISTORY_CAPACITY - 1 - offset)
+                    % VIDEO_WRITE_HISTORY_CAPACITY
+            })
+            .find(|&idx| self.history[idx].is_some_and(|frame| frame.timestamp == timestamp))
             .unwrap_or_else(|| {
                 let slot = self.next_slot;
                 self.next_slot = (slot + 1) % VIDEO_WRITE_HISTORY_CAPACITY;
@@ -2328,13 +2330,14 @@ fn connection_pipeline(
                         ))
                         .ok();
 
-                    let session_manager_lock = SESSION_MANAGER.read();
-                    ctx.bitrate_manager.lock().report_frame_latencies(
-                        &crate::bitrate_config(&session_manager_lock).mode,
-                        timestamp,
-                        stats_report.network_latency,
-                        decoder_latency,
-                    );
+                    crate::with_cached_bitrate_config(|cfg| {
+                        ctx.bitrate_manager.lock().report_frame_latencies(
+                            &cfg.mode,
+                            timestamp,
+                            stats_report.network_latency,
+                            decoder_latency,
+                        );
+                    });
                 }
             }
         }

@@ -328,14 +328,14 @@ impl BitrateManager {
     /// toward its frame's size, which is what that frame's network latency carried.
     pub fn report_foveal_inset_sent(&mut self, timestamp: Duration, size_bytes: usize) {
         self.inset_bytes_since_update = self.inset_bytes_since_update.saturating_add(size_bytes);
-        if let Some((_, bytes)) = self
-            .packet_bytes_history
-            .iter_mut()
-            .rev()
-            .find(|(history_timestamp, _)| *history_timestamp == timestamp)
-        {
-            *bytes += size_bytes;
-            return;
+        for (history_timestamp, bytes) in self.packet_bytes_history.iter_mut().rev() {
+            if *history_timestamp == timestamp {
+                *bytes += size_bytes;
+                return;
+            }
+            if *history_timestamp < timestamp {
+                break;
+            }
         }
         self.pending_inset_bytes.push_back((timestamp, size_bytes));
         while self.pending_inset_bytes.len() > PENDING_INSETS {

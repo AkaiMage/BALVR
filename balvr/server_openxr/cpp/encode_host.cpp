@@ -20,6 +20,7 @@
 
 static Settings g_settings{};
 static std::shared_ptr<CD3DRender> g_d3d;
+static Microsoft::WRL::ComPtr<ID3D11DeviceContext4> g_context4;
 static int g_d3d_adapter = -1;
 static bool g_is_amd = false;
 static std::mutex g_encoder_mutex;
@@ -303,6 +304,7 @@ static bool ensure_device(const Settings* settings, uint64_t* out_luid) {
         g_opened.clear();
         g_fences.clear();
         reset_scratch_textures();
+        g_context4.Reset();
         g_d3d.reset();
         g_d3d_adapter = -1;
         g_is_amd = false;
@@ -514,13 +516,14 @@ extern "C" bool balvr_openxr_encoder_submit_layers(
         }
     }
 
-    Microsoft::WRL::ComPtr<ID3D11DeviceContext4> context4;
     auto prepare_d3d_fences = [&]() -> bool {
         if (unique_fence_count == 0) {
             return true;
         }
-        if (!context4
-            && FAILED(g_d3d->GetContext()->QueryInterface(IID_PPV_ARGS(context4.GetAddressOf())))) {
+        if (!g_context4
+            && FAILED(
+                g_d3d->GetContext()->QueryInterface(IID_PPV_ARGS(g_context4.GetAddressOf()))
+            )) {
             fprintf(stderr, "BALVR OpenXR: ID3D11DeviceContext4 unavailable for D3D12 interop\n");
             return false;
         }
@@ -553,7 +556,7 @@ extern "C" bool balvr_openxr_encoder_submit_layers(
         }
         for (size_t i = 0; i < unique_fence_count; ++i) {
             if (unique_fences[i].wait_value > 0
-                && FAILED(context4->Wait(unique_fences[i].fence, unique_fences[i].wait_value))) {
+                && FAILED(g_context4->Wait(unique_fences[i].fence, unique_fences[i].wait_value))) {
                 return false;
             }
         }
@@ -570,10 +573,10 @@ extern "C" bool balvr_openxr_encoder_submit_layers(
         }
         acquired.count = 0;
         bool signaled = false;
-        if (context4) {
+        if (g_context4) {
             for (size_t i = 0; i < unique_fence_count; ++i) {
                 if (unique_fences[i].fence && unique_fences[i].signal_value > 0) {
-                    context4->Signal(unique_fences[i].fence, unique_fences[i].signal_value);
+                    g_context4->Signal(unique_fences[i].fence, unique_fences[i].signal_value);
                     signaled = true;
                 }
             }

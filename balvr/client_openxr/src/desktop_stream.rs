@@ -2134,6 +2134,7 @@ fn desktop_input_loop(
             .as_secs_f32()
             .min(0.1);
         last_iteration = iteration;
+        let mut right_trigger_raw = false;
         for hand in 0..2 {
             let data = interaction::get_hand_data(
                 &xr_session,
@@ -2143,7 +2144,7 @@ fn desktop_input_loop(
                 &int_ctx.hands_interaction[hand],
                 &mut last_controller_poses[hand],
                 &mut last_palm_poses[hand],
-                false,
+                true,
             );
             let controller_aim = data.raw_aim_motion.map(|m| m.pose).or_else(|| {
                 interaction::aim_pose(
@@ -2175,11 +2176,15 @@ fn desktop_input_loop(
                 gestures[hand].lost();
                 None
             };
+            let trigger_down =
+                interaction::trigger_pulled(&xr_session, &int_ctx.button_actions, right);
+            if right {
+                right_trigger_raw = trigger_down;
+            }
             let side = crate::desktop_hands::side_input(
                 controller_aim,
                 data.grip_motion.map(|_| last_controller_poses[hand]),
-                interaction::trigger_pulled(&xr_session, &int_ctx.button_actions, right)
-                    && !(right && crate::capture_button::is_held()),
+                trigger_down && !(right && crate::capture_button::is_held()),
                 interaction::squeeze_held(&xr_session, &int_ctx.button_actions, right),
                 interaction::thumbstick(&xr_session, &int_ctx.button_actions, right),
                 interaction::thumb_on_buttons(&xr_session, &int_ctx.button_actions, right),
@@ -2204,10 +2209,7 @@ fn desktop_input_loop(
             head,
             now,
         );
-        crate::capture_button::set_right_trigger_down(interaction::right_trigger_pulled(
-            &xr_session,
-            &int_ctx.button_actions,
-        ));
+        crate::capture_button::set_right_trigger_down(right_trigger_raw);
         drop(int_ctx);
 
         let now_instant = Instant::now();

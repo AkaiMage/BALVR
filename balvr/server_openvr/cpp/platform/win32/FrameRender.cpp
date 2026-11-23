@@ -157,6 +157,7 @@ void FrameRender::Reset() {
     m_yuvPipeline.reset();
     m_colorCorrectionPipeline.reset();
     m_colorCorrectionBuffer.Reset();
+    m_colorCorrectionUploaded = false;
     m_pStagingTexture.Reset();
     m_pRenderTargetView.Reset();
     m_pBlendState.Reset();
@@ -1227,9 +1228,28 @@ void FrameRender::RunPostPasses(uint64_t targetTimestampNs) {
         const auto live = GetColorCorrection();
         if (live.enabled) {
             auto colorCorrectionStruct = colorCorrectionFromLive(live);
-            UpdateBuffer(
-                m_pD3DRender->GetContext(), m_colorCorrectionBuffer.Get(), &colorCorrectionStruct
+            static_assert(
+                sizeof(colorCorrectionStruct) <= sizeof(m_lastColorCorrectionBytes),
+                "ColorCorrectionConstants exceeds cached byte buffer"
             );
+            if (!m_colorCorrectionUploaded
+                || std::memcmp(
+                       m_lastColorCorrectionBytes,
+                       &colorCorrectionStruct,
+                       sizeof(colorCorrectionStruct)
+                   ) != 0) {
+                UpdateBuffer(
+                    m_pD3DRender->GetContext(),
+                    m_colorCorrectionBuffer.Get(),
+                    &colorCorrectionStruct
+                );
+                std::memcpy(
+                    m_lastColorCorrectionBytes,
+                    &colorCorrectionStruct,
+                    sizeof(colorCorrectionStruct)
+                );
+                m_colorCorrectionUploaded = true;
+            }
         }
         m_colorCorrectionPipeline->Render();
     }
