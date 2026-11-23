@@ -95,10 +95,10 @@ pub fn get_process_id(
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    if text.is_empty() {
+    let Some(first_pid) = text.split_whitespace().next() else {
         return Ok(None);
-    }
-    let process_id = text
+    };
+    let process_id = first_pid
         .parse::<usize>()
         .context("Failed to parse process ID")?;
 

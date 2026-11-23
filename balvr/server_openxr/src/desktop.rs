@@ -888,10 +888,16 @@ fn report_players(
 ) {
     let mut sources = sources.lock();
     let loading = sources.videos.iter().any(|video| video.width == 0);
-    if !now && !loading && (sources.videos.is_empty() || Instant::now() < *next_report) {
+    let now_inst = Instant::now();
+    if !now && (sources.videos.is_empty() || now_inst < *next_report) {
         return;
     }
-    *next_report = Instant::now() + PLAYER_STATE_INTERVAL;
+    let interval = if loading {
+        Duration::from_millis(50)
+    } else {
+        PLAYER_STATE_INTERVAL
+    };
+    *next_report = now_inst + interval;
     let mut states = Vec::with_capacity(sources.videos.len());
     let mut failed = Vec::new();
     for video in &mut sources.videos {

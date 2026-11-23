@@ -556,7 +556,8 @@ impl LinearMonoResampler {
     fn resample_i16_le(&mut self, in_le: &[u8], out_le: &mut Vec<u8>) {
         out_le.clear();
         if (self.step - 1.0).abs() < 1e-6 {
-            out_le.extend_from_slice(in_le);
+            let aligned = in_le.len() & !1;
+            out_le.extend_from_slice(&in_le[..aligned]);
             return;
         }
         let n = in_le.len() / 2;

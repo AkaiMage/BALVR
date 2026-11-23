@@ -81,7 +81,9 @@ pub struct Device {
 }
 
 pub fn parse_device(line: &str) -> Option<Device> {
-    if line.len() < SERIAL_NUMBER_COLUMN_LENGTH {
+    if line.len() < SERIAL_NUMBER_COLUMN_LENGTH
+        || !line.is_char_boundary(SERIAL_NUMBER_COLUMN_LENGTH)
+    {
         return None;
     }
     let (left, right) = line.split_at(SERIAL_NUMBER_COLUMN_LENGTH);

@@ -1222,6 +1222,7 @@ impl DesktopStreamContext {
         }
         let mut pinned_frames: Vec<DecodedFrame> = Vec::new();
         let mut pending_blits: Vec<PendingBlit> = Vec::new();
+        let mut newly_ready: Vec<u8> = Vec::new();
         // The picture being watched shows each frame as it arrives, however slow its content.
         let mut reported_timestamps: Vec<Duration> = Vec::new();
         for (stream, (_, source)) in &mut self.decoders {
@@ -1299,6 +1300,9 @@ impl DesktopStreamContext {
                 foveation,
                 visible,
             });
+            if !picture.ready {
+                newly_ready.push(*stream);
+            }
             picture.ready = true;
             picture.copies += 1;
         }
@@ -1352,14 +1356,29 @@ impl DesktopStreamContext {
             &pointers
         };
 
+        let rollback_newly_ready = |pictures: &mut HashMap<u8, StreamPicture>, ids: &[u8]| {
+            for &id in ids {
+                if let Some(pic) = pictures.get_mut(&id) {
+                    pic.ready = false;
+                }
+            }
+        };
+
         let overlay = if pointers.is_empty() || menu_placement.is_none() {
             None
         } else {
-            let left = graphics::acquire_swapchain_image(&mut self.overlay_swapchains[0])?;
+            let left = match graphics::acquire_swapchain_image(&mut self.overlay_swapchains[0]) {
+                Ok(index) => index,
+                Err(error) => {
+                    rollback_newly_ready(&mut self.pictures, &newly_ready);
+                    return Err(error);
+                }
+            };
             let right = match graphics::acquire_swapchain_image(&mut self.overlay_swapchains[1]) {
                 Ok(index) => index,
                 Err(error) => {
                     self.overlay_swapchains[0].release_image().ok();
+                    rollback_newly_ready(&mut self.pictures, &newly_ready);
                     return Err(error);
                 }
             };
@@ -1421,11 +1440,18 @@ impl DesktopStreamContext {
 
         let has_panels = !surfaces.is_empty() || !panel_pointers.is_empty();
         let acquired_panels = if has_panels {
-            let left = graphics::acquire_swapchain_image(&mut self.panel_swapchains[0])?;
+            let left = match graphics::acquire_swapchain_image(&mut self.panel_swapchains[0]) {
+                Ok(index) => index,
+                Err(error) => {
+                    rollback_newly_ready(&mut self.pictures, &newly_ready);
+                    return Err(error);
+                }
+            };
             let right = match graphics::acquire_swapchain_image(&mut self.panel_swapchains[1]) {
                 Ok(index) => index,
                 Err(error) => {
                     self.panel_swapchains[0].release_image().ok();
+                    rollback_newly_ready(&mut self.pictures, &newly_ready);
                     return Err(error);
                 }
             };

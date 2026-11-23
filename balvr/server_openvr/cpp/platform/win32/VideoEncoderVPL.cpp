@@ -65,7 +65,10 @@ VideoEncoderVPL::VideoEncoderVPL(std::shared_ptr<CD3DRender> pD3DRender, int wid
     VPL_DEBUG("constructed");
 }
 
-VideoEncoderVPL::~VideoEncoderVPL() { VPL_DEBUG("destructed"); }
+VideoEncoderVPL::~VideoEncoderVPL() {
+    Shutdown();
+    VPL_DEBUG("destructed");
+}
 
 void VideoEncoderVPL::Initialize() {
     VPL_DEBUG("initialize");
@@ -83,14 +86,21 @@ void VideoEncoderVPL::Initialize() {
 void VideoEncoderVPL::Shutdown() {
     VPL_DEBUG("shutdown");
 
-    MFXVideoENCODE_Close(m_vplSession);
-    MFXClose(m_vplSession);
+    if (m_vplSession) {
+        MFXVideoENCODE_Close(m_vplSession);
+        MFXClose(m_vplSession);
+        m_vplSession = nullptr;
+    }
 
-    if (m_vplBitstream.Data)
+    if (m_vplBitstream.Data) {
         free(m_vplBitstream.Data);
+        m_vplBitstream.Data = nullptr;
+    }
 
-    if (m_vplLoader)
+    if (m_vplLoader) {
         MFXUnload(m_vplLoader);
+        m_vplLoader = nullptr;
+    }
 }
 
 void VideoEncoderVPL::Transmit(
@@ -128,7 +138,9 @@ void VideoEncoderVPL::Transmit(
             m_vplSession, &encodeCtrl, encSurface, &m_vplBitstream, &syncp
         );
 
-        if (encSurface) {
+        // On MFX_WRN_DEVICE_BUSY, VPL did not consume `encSurface` yet and expects the retry to
+        // pass the same surface again; only release it once VPL accepted or rejected it.
+        if (encSurface && sts != MFX_WRN_DEVICE_BUSY) {
             VPL_VERIFY(encSurface->FrameInterface->Release(encSurface));
             encSurface = nullptr;
         }
@@ -171,6 +183,7 @@ void VideoEncoderVPL::Transmit(
 
         case MFX_WRN_DEVICE_BUSY:
             VPL_DEBUG("device busy");
+            Sleep(1);
             break;
 
         default:

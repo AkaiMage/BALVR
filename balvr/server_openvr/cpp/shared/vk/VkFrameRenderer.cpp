@@ -1046,7 +1046,7 @@ uint64_t VkFrameRenderer::RenderFrame(
         waitInfoCount = static_cast<uint32_t>(waitHeap.size());
     }
 
-    const uint64_t nextVal = ++m_timelineValue;
+    const uint64_t nextVal = m_timelineValue + 1;
     VkSemaphoreSubmitInfo sigStack[8]{};
     std::vector<VkSemaphoreSubmitInfo> sigHeap;
     VkSemaphoreSubmitInfo* sigPtr = sigStack;
@@ -1109,6 +1109,7 @@ uint64_t VkFrameRenderer::RenderFrame(
         Error("VkFrameRenderer::RenderFrame queueSubmit2 failed (%d)\n", (int)vr);
         return 0;
     }
+    m_timelineValue = nextVal;
     m_cmdValues[slot] = nextVal;
     return nextVal;
 }
@@ -1212,7 +1213,7 @@ uint64_t VkFrameRenderer::RenderPicture(
             }
         }
     }
-    const uint64_t nextVal = ++m_timelineValue;
+    const uint64_t nextVal = m_timelineValue + 1;
     VkSemaphoreSubmitInfo sigStack[kSyncStack]{};
     std::vector<VkSemaphoreSubmitInfo> sigHeap;
     uint32_t sigInfoCount = 0;
@@ -1267,6 +1268,7 @@ uint64_t VkFrameRenderer::RenderPicture(
             return 0;
         }
     }
+    m_timelineValue = nextVal;
     m_cmdValues[slot] = nextVal;
     return nextVal;
 }
@@ -1880,7 +1882,7 @@ bool VkFrameRenderer::ConvertToYuv(
         ++waitCount;
     }
 
-    const uint64_t nextVal = ++m_timelineValue;
+    const uint64_t nextVal = m_timelineValue + 1;
     VkSemaphoreSubmitInfo sigInfos[2]{};
     sigInfos[0].sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
     sigInfos[0].semaphore = m_renderTimeline;
@@ -1914,6 +1916,7 @@ bool VkFrameRenderer::ConvertToYuv(
         Error("VkFrameRenderer::ConvertToYuv queueSubmit2 failed (%d)\n", (int)vr);
         return false;
     }
+    m_timelineValue = nextVal;
     m_cmdValues[slot] = nextVal;
     return true;
 }

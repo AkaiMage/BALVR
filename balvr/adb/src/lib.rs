@@ -232,6 +232,7 @@ impl WiredConnection {
             let forwarded_ports: HashSet<u16> =
                 commands::list_forwarded_ports(&self.adb_path, &device_serial)?
                     .into_iter()
+                    .filter(|f| f.serial == device_serial)
                     .map(|f| f.local)
                     .collect();
             for port in ports.difference(&forwarded_ports) {
