@@ -1155,8 +1155,8 @@ impl StreamContext {
         loop {
             // A pair completed at the deadline (or retained after an XR acquisition failure)
             // is still usable. Check readiness before checking whether more polling is allowed.
-            if let Some(frame) = self.frame_gate.ready() {
-                if let Some(metadata) = self.core_context.video_frame_metadata(frame.timestamp) {
+            if let Some(frame_ts) = self.frame_gate.ready_timestamp() {
+                if let Some(metadata) = self.core_context.video_frame_metadata(frame_ts) {
                     if let Some(latch_deadline) = late_latch_deadline {
                         // Strict zero-buffer late-latch: hold until `latch_deadline` so a fresher
                         // complete pair arriving right before compositor handoff can supersede the
@@ -1165,8 +1165,7 @@ impl StreamContext {
                         let seen_generation = self.frame_wakeup.generation();
                         let now = Instant::now();
                         if now < frame_poll_deadline
-                            && let Some(newer_ts) =
-                                self.peek_newer_complete_timestamp(frame.timestamp)
+                            && let Some(newer_ts) = self.peek_newer_complete_timestamp(frame_ts)
                             && self.core_context.video_frame_metadata(newer_ts).is_some()
                         {
                             self.frame_gate.discard_pending();
@@ -1178,8 +1177,10 @@ impl StreamContext {
                             continue;
                         }
                     }
-                    next_frame = Some((frame, metadata));
-                    break;
+                    if let Some(frame) = self.frame_gate.ready() {
+                        next_frame = Some((frame, metadata));
+                        break;
+                    }
                 }
                 // Never unpack a new image with another frame's gaze centers or pose.
                 self.frame_gate.discard_pending();
@@ -1854,21 +1855,10 @@ fn stream_input_loop(
         tracking_data.body = body;
         core_ctx.send_tracking(&tracking_data);
 
-        let raw_buttons = if button_entries.is_empty() {
-            Vec::new()
-        } else {
-            button_entries
-                .drain(..)
-                .map(|entry| (entry.path_id, entry.value))
-                .collect()
-        };
-        let filtered = chord_gate.filter(crate::capture_button::is_held(), raw_buttons);
-        if !filtered.is_empty() {
-            let button_entries: Vec<balvr_packets::ButtonEntry> = filtered
-                .into_iter()
-                .map(|(path_id, value)| balvr_packets::ButtonEntry { path_id, value })
-                .collect();
-            core_ctx.send_buttons(button_entries);
+        chord_gate.filter_in_place(crate::capture_button::is_held(), &mut button_entries);
+        if !button_entries.is_empty() {
+            let to_send = button_entries.drain(..).collect();
+            core_ctx.send_buttons(to_send);
         }
 
         sleep_until_next_input_poll(&mut deadline, frame_interval);

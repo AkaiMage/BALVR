@@ -557,13 +557,13 @@ impl ClientCoreContext {
     }
 
     /// Whether an inset for a frame after `timestamp` has arrived. Insets are sent in frame
-    /// order, so the inset at `timestamp`, if still not received, is then taken as lost.
+    /// order, so checking the back of the queue is O(1).
     pub fn foveal_inset_received_after(&self, timestamp: Duration) -> bool {
         self.connection_context
             .foveal_inset_queue
             .lock()
-            .iter()
-            .any(|(inset_timestamp, _)| *inset_timestamp > timestamp)
+            .back()
+            .is_some_and(|(inset_timestamp, _)| *inset_timestamp > timestamp)
     }
 
     /// Returns the time from receiving this foveal inset to the end of its decode.

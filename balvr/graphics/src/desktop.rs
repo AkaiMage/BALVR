@@ -7,7 +7,7 @@ use super::{
     ahb::AhbLayoutKey,
     staging::{
         BlitPushConstants, FLAG_ENCODING_GAMMA, FLAG_FIX_LIMITED_RANGE, FLAG_POLY_TRANSFER,
-        FLAG_SRGB_TO_LINEAR, FLAG_YCBCR_IDENTITY, STAGING_FRAG_SPV, picture_scale,
+        FLAG_SRGB_TO_LINEAR, FLAG_YCBCR_IDENTITY, STAGING_FRAG_SPV, picture_scale_from_size,
     },
     stream::{
         fill_radial_fdm, fit_srgb_gamma_polynomial, foveated_encoding_data, precompute_ffe_eyes,
@@ -720,9 +720,16 @@ impl DesktopPictureBlitter {
         let decoded = foveation.map_or(target.size, |foveation| {
             foveation.views * UVec2::from_array(foveation.params.encoded_view_resolution)
         });
-        let scale = unsafe { picture_scale(buffer, decoded, &self.logged_padded_buffer) };
-
-        let (ahb_img, ahb_set, ahb_layout_key, ahb_set_layout, shader_id, is_ext, first_use) = {
+        let (
+            ahb_img,
+            ahb_set,
+            ahb_layout_key,
+            ahb_set_layout,
+            shader_id,
+            is_ext,
+            first_use,
+            ahb_size,
+        ) = {
             let mut cache = self.context.ahb_cache.borrow_mut();
             let Some(imported) = (unsafe { cache.import(buffer, self.fix_limited_range, false) })
             else {
@@ -734,10 +741,12 @@ impl DesktopPictureBlitter {
             let sid = imported.shader_ycbcr_identity;
             let ext = imported.is_external_yuv;
             let first = !imported.transitioned;
+            let size = imported.size;
             imported.transitioned = true;
             let slayout = cache.get_profile(lkey).unwrap().set_layout;
-            (img, set, lkey, slayout, sid, ext, first)
+            (img, set, lkey, slayout, sid, ext, first, size)
         };
+        let scale = picture_scale_from_size(ahb_size, decoded, &self.logged_padded_buffer);
 
         let (pipe_layout, pipeline) = self.get_or_create_pipeline(
             target,

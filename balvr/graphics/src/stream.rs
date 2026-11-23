@@ -1000,7 +1000,14 @@ impl DirectStreamBackend {
                 .set(foveation_center_shifts);
         }
 
-        let active = self.retained_frame.borrow().clone();
+        #[derive(Clone, Copy)]
+        struct InsetMeta {
+            origins: [UVec2; 2],
+            size: u32,
+            edge_fade: f32,
+        }
+
+        let active_ref = self.retained_frame.borrow();
         let core = self.context.vk_core();
         let device = &core.device;
 
@@ -1028,7 +1035,7 @@ impl DirectStreamBackend {
         )>; 2] = [None, None];
         #[allow(clippy::type_complexity)]
         let mut inset_import: Option<(
-            FovealInset,
+            InsetMeta,
             vk::Image,
             vk::DescriptorSet,
             AhbLayoutKey,
@@ -1039,7 +1046,7 @@ impl DirectStreamBackend {
         )> = None;
         let mut active_per_eye = per_eye;
 
-        if let Some(ref retained) = active {
+        if let Some(ref retained) = *active_ref {
             active_per_eye = retained.per_eye;
 
             let mut sem_pool = self.semaphore_pool.borrow_mut();
@@ -1134,6 +1141,11 @@ impl DirectStreamBackend {
                 let inset_picture = UVec2::new(inset.size * 2, inset.size);
                 // Direct eye pass samples the inset with LINEAR filtering (half-texel clamped in
                 // shader so the side-by-side seam never bleeds).
+                let inset_meta = InsetMeta {
+                    origins: inset.origins,
+                    size: inset.size,
+                    edge_fade: inset.edge_fade,
+                };
                 if let Some(native) = inset.frame.native_vk() {
                     let (desc_set, layout_key, set_layout) =
                         cache.import_native_vk(native.view, false);
@@ -1143,7 +1155,7 @@ impl DirectStreamBackend {
                         &self.logged_padded_inset,
                     );
                     inset_import = Some((
-                        inset.clone(),
+                        inset_meta,
                         native.image,
                         desc_set,
                         layout_key,
@@ -1168,7 +1180,7 @@ impl DirectStreamBackend {
                     let first_use = !imported.transitioned;
                     imported.transitioned = true;
                     inset_import = Some((
-                        inset.clone(),
+                        inset_meta,
                         image,
                         desc_set,
                         layout_key,
@@ -1180,6 +1192,7 @@ impl DirectStreamBackend {
                 }
             }
         }
+        drop(active_ref);
 
         let (base_passthrough_mode, base_blend_alpha, base_ck0, base_ck1, base_ck2) =
             pack_passthrough_params(passthrough);
@@ -1243,7 +1256,9 @@ impl DirectStreamBackend {
             }
         }
 
-        let foveation_data = *self.foveation_uniforms.borrow();
+        let foveation_data = inset_import
+            .is_some()
+            .then(|| *self.foveation_uniforms.borrow());
         let viewport = [vk::Viewport {
             x: 0.0,
             y: 0.0,
@@ -1655,7 +1670,7 @@ impl DirectStreamBackend {
                             let size_uv = Vec2::splat(inset.size as f32) / enc_size;
                             let quad_uv = inset_output_uv_rect(
                                 self.foveated_encoding.is_some(),
-                                &foveation_data,
+                                foveation_data.as_ref().unwrap(),
                                 view_idx,
                                 origin_uv,
                                 origin_uv + size_uv,

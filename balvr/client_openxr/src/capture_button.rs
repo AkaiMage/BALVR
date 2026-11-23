@@ -118,6 +118,44 @@ impl ChordGate {
         }
     }
 
+    pub fn filter_in_place(&mut self, held: bool, entries: &mut Vec<balvr_packets::ButtonEntry>) {
+        if held && !self.was_held {
+            self.grandfathered = self
+                .known
+                .iter()
+                .filter(|(_, value)| !at_rest(*value))
+                .map(|(id, _)| *id)
+                .collect();
+        }
+        if !held {
+            self.grandfathered.clear();
+        }
+        self.was_held = held;
+
+        entries.retain(|entry| {
+            let id = entry.path_id;
+            let value = entry.value;
+            self.remember(id, value);
+            if self.swallowed.contains(&id) {
+                if at_rest(value) {
+                    self.swallowed.remove(&id);
+                }
+                return false;
+            }
+            if held && !self.grandfathered.contains(&id) {
+                if !at_rest(value) {
+                    self.swallowed.insert(id);
+                }
+                return false;
+            }
+            if held && at_rest(value) {
+                self.grandfathered.remove(&id);
+            }
+            true
+        });
+    }
+
+    #[cfg(test)]
     pub fn filter(
         &mut self,
         held: bool,

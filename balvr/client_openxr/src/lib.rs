@@ -1223,7 +1223,8 @@ pub fn entry_point() {
                 match rendered {
                     Ok((frame_layers, display_time)) => {
                         // Passthrough, then the panels as geometry, then the menu and rays.
-                        let mut layers = Vec::<&xr::CompositionLayerBase<xr::Vulkan>>::new();
+                        let mut layers =
+                            Vec::<&xr::CompositionLayerBase<xr::Vulkan>>::with_capacity(4);
                         if let Some(passthrough_layer) = &passthrough_layer {
                             layers.push(passthrough_layer);
                         }

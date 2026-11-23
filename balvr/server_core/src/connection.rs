@@ -1909,7 +1909,7 @@ fn connection_pipeline(
         .with_decoder_limit(decoder_max_bps)
         .with_foveal_inset(foveal_inset);
     ctx.foveal_inset_bitrate_bps.store(0, Ordering::Relaxed);
-    crate::sync_hot_settings();
+    crate::sync_hot_settings_from(session_manager_lock.settings());
 
     let control_sender = Arc::new(Mutex::new(socket.request_reliable_stream()?));
     // Audio and haptics are a few KB each and go ahead of video shards waiting for the socket.

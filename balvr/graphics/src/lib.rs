@@ -33,13 +33,14 @@ use vk_util::{CmdRing, PyroCreateInfoBacking, VulkanCore};
 pub const SDR_FORMAT_VK: vk::Format = vk::Format::R8G8B8A8_UNORM;
 pub const MAX_PUSH_CONSTANTS_SIZE: u32 = 128;
 
-struct SyncFdGuard(Mutex<Option<i32>>);
+struct SyncFdGuard(std::sync::atomic::AtomicI32);
 
 impl Drop for SyncFdGuard {
     fn drop(&mut self) {
-        if let Some(fd) = self.0.get_mut().take() {
+        let fd = *self.0.get_mut();
+        if fd >= 0 {
             #[cfg(unix)]
-            if fd >= 0 {
+            {
                 unsafe extern "C" {
                     fn close(fd: i32) -> i32;
                 }
@@ -121,7 +122,7 @@ impl DecodedFrame {
             lease: Some(lease),
             acquire_fence: acquire_fence_fd
                 .filter(|&fd| fd >= 0)
-                .map(|fd| Arc::new(SyncFdGuard(Mutex::new(Some(fd))))),
+                .map(|fd| Arc::new(SyncFdGuard(std::sync::atomic::AtomicI32::new(fd)))),
             acquire_semaphore: None,
         }
     }
@@ -171,7 +172,8 @@ impl DecodedFrame {
 
     /// Atomically takes ownership of the acquire `SYNC_FD` (at most once across clones).
     pub fn take_acquire_fence_fd(&self) -> Option<i32> {
-        self.acquire_fence.as_ref()?.0.lock().take()
+        let fd = self.acquire_fence.as_ref()?.0.swap(-1, Ordering::AcqRel);
+        (fd >= 0).then_some(fd)
     }
 
     /// Atomically claims the intra-device binary `VkSemaphore` (at most once across clones) and

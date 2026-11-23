@@ -71,6 +71,18 @@ impl StereoFrameGate {
         self.pending[1] = None;
     }
 
+    /// Zero-clone timestamp check for whether a complete frame pair is ready.
+    pub fn ready_timestamp(&self) -> Option<Duration> {
+        let left = self.pending[0].as_ref()?;
+        if self.per_eye {
+            let right = self.pending[1].as_ref()?;
+            if left.timestamp != right.timestamp {
+                return None;
+            }
+        }
+        Some(left.timestamp)
+    }
+
     pub fn ready(&self) -> Option<FrameUpdate> {
         let left = self.pending[0].as_ref()?;
         let right = if self.per_eye {
@@ -92,10 +104,10 @@ impl StereoFrameGate {
     /// Commit only after the stereo frame was submitted. Acquire/locate failures leave
     /// candidates intact so the same complete pair can be retried cleanly.
     pub fn commit(&mut self) {
-        let frame = self
-            .ready()
+        let timestamp = self
+            .ready_timestamp()
             .expect("only complete stereo images can be committed");
-        self.presented = Some(frame.timestamp);
+        self.presented = Some(timestamp);
         self.discard_pending();
     }
 
@@ -105,7 +117,7 @@ impl StereoFrameGate {
     }
 
     pub fn has_unpaired_candidate(&self) -> bool {
-        self.per_eye && self.pending.iter().any(Option::is_some) && self.ready().is_none()
+        self.per_eye && self.pending.iter().any(Option::is_some) && self.ready_timestamp().is_none()
     }
 }
 
