@@ -2048,7 +2048,10 @@ void VideoEncoderAMF::UpdateCenterRoi(
 }
 
 void VideoEncoderAMF::UpdateEyeCenterRoi(const float shifts[2][2]) {
-    const bool shiftsUnchanged = std::memcmp(shifts, m_roiEyeShifts, sizeof(m_roiEyeShifts)) == 0;
+    const bool shiftsUnchanged = Picture() == EncodedPicture::OneEye
+        ? (shifts[EyeIndex()][0] == m_roiEyeShifts[EyeIndex()][0]
+           && shifts[EyeIndex()][1] == m_roiEyeShifts[EyeIndex()][1])
+        : (std::memcmp(shifts, m_roiEyeShifts, sizeof(m_roiEyeShifts)) == 0);
     const bool insetUnchanged = m_fovealInsetDisc.centerX == m_roiInsetDisc.centerX
         && m_fovealInsetDisc.centerY == m_roiInsetDisc.centerY
         && m_fovealInsetDisc.radiusSq == m_roiInsetDisc.radiusSq;
@@ -2265,13 +2268,20 @@ void VideoEncoderAMF::SubmitVulkan(
     ps->eCurrentLayout = VK_IMAGE_LAYOUT_GENERAL;
     ps->Sync.bSubmitted = true;
 
-    // Wipe stale per-frame properties (e.g. FORCE_PICTURE_TYPE / INSERT_HEADER / old ROI_DATA)
-    // before reusing this ring slot's AMFSurface.
-    surface->Clear();
+    // Only wipe AMFSurface properties when this ring slot carries stale IDR flags or stale
+    // ROI_DATA that must not be sent on this frame. Routine P-frames overwrite START_TIME,
+    // FRAME_INDEX, and ROI_DATA in place without tearing down AMF's internal property map.
+    const bool attachRoi = !insertIDR && m_amfComponents.size() == 1 && m_hasCenterRoi && m_roiSurface;
+    if (m_vkSurfaceHadIdr[slot] || (m_vkSurfaceHadRoi[slot] && !attachRoi)) {
+        surface->Clear();
+        m_vkSurfaceHadIdr[slot] = false;
+        m_vkSurfaceHadRoi[slot] = false;
+    }
     // Omit ROI on IDR frames: AMF HEVC ROI disables CTU-level VBV clamping and inflates
     // recovery IDRs 4x (~600 KB vs ~140 KB), which can immediately re-saturate the decoder.
-    if (!insertIDR && m_amfComponents.size() == 1) {
+    if (attachRoi) {
         AttachCenterRoi(surface);
+        m_vkSurfaceHadRoi[slot] = true;
     }
 
     amf_pts start_time = amf_high_precision_clock();
@@ -2279,6 +2289,9 @@ void VideoEncoderAMF::SubmitVulkan(
     surface->SetProperty(FRAME_INDEX_PROPERTY, targetTimestampNs);
 
     ApplyFrameProperties(surface, insertIDR);
+    if (insertIDR) {
+        m_vkSurfaceHadIdr[slot] = true;
+    }
 
     m_activeTimestamp = targetTimestampNs;
     m_frameIsIdr = insertIDR;

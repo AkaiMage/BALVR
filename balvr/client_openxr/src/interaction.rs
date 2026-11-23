@@ -1469,38 +1469,43 @@ pub fn get_body_skeleton(
             tracker,
             joint_count,
         } => {
-            if let Some(joints) = tracker
-                .locate_body_joints(xr_time, reference_space, *joint_count)
-                .ok()
-                .flatten()
+            const MAX_FB_JOINTS: usize = 84;
+            let count = (*joint_count).min(MAX_FB_JOINTS);
+            let mut raw = [std::mem::MaybeUninit::uninit(); MAX_FB_JOINTS];
+            if tracker
+                .locate_body_joints_into(xr_time, reference_space, &mut raw[..count])
+                .unwrap_or(false)
             {
-                let joints = joints
-                    .iter()
-                    .map(|joint| check_and_convert_pose(joint.pose, &joint.location_flags))
-                    .collect::<Vec<_>>();
+                let joints = &raw[..count];
+                let joint_pose = |i: usize| {
+                    // SAFETY: `locate_body_joints_into` returned `true`, so OpenXR wrote `count` joints.
+                    let joint = unsafe { joints[i].assume_init_ref() };
+                    check_and_convert_pose(joint.pose, &joint.location_flags)
+                };
+                let upper_body = std::array::from_fn(joint_pose);
+                let lower_body = (count >= 84).then(|| std::array::from_fn(|i| joint_pose(70 + i)));
 
                 Some(BodySkeleton::Fb(Box::new(BodySkeletonFb {
-                    upper_body: joints[..18].try_into().unwrap(),
-                    lower_body: (joints.len() >= 84).then(|| joints[70..84].try_into().unwrap()),
+                    upper_body,
+                    lower_body,
                 })))
             } else {
                 None
             }
         }
         BodyTracker::BodyBD(tracker) => {
-            if let Some(joints) = tracker
-                .locate_body_joints(xr_time, reference_space)
-                .ok()
-                .flatten()
+            let mut raw = [std::mem::MaybeUninit::uninit(); xr::sys::BODY_JOINT_COUNT_BD];
+            if tracker
+                .locate_body_joints_into(xr_time, reference_space, &mut raw)
+                .unwrap_or(false)
             {
-                let joints = joints
-                    .iter()
-                    .map(|joint| check_and_convert_pose(joint.pose, &joint.location_flags))
-                    .collect::<Vec<_>>();
+                let joints = std::array::from_fn(|i| {
+                    // SAFETY: `locate_body_joints_into` returned `true`, so all 24 joints were written.
+                    let joint = unsafe { raw[i].assume_init_ref() };
+                    check_and_convert_pose(joint.pose, &joint.location_flags)
+                });
 
-                Some(BodySkeleton::Bd(Box::new(BodySkeletonBd(
-                    joints.try_into().unwrap(),
-                ))))
+                Some(BodySkeleton::Bd(Box::new(BodySkeletonBd(joints))))
             } else {
                 None
             }
@@ -1510,13 +1515,30 @@ pub fn get_body_skeleton(
     }
 }
 
-pub fn get_bd_motion_trackers(source: &BodyTracker, time: Duration) -> Vec<(u64, DeviceMotion)> {
+pub fn append_bd_motion_trackers(
+    source: &BodyTracker,
+    time: Duration,
+    out: &mut Vec<(u64, DeviceMotion)>,
+) {
     let xr_time = crate::to_xr_time(time);
 
-    if let BodyTracker::MotionBD(tracker) = source
-        && let Some(mut trackers) = tracker.locate_motion_trackers(xr_time).ok().flatten()
-    {
-        let mut joints = Vec::<(u64, DeviceMotion)>::with_capacity(3);
+    if let BodyTracker::MotionBD(tracker) = source {
+        let mut raw = [const { std::mem::MaybeUninit::uninit() }; 3];
+        let count = tracker
+            .locate_motion_trackers_into(xr_time, &mut raw)
+            .unwrap_or(0);
+        if count == 0 {
+            return;
+        }
+        // SAFETY: `locate_motion_trackers_into` initialized `raw[..count]`.
+        let trackers = unsafe {
+            std::slice::from_raw_parts_mut(
+                raw.as_mut_ptr()
+                    .cast::<extra_extensions::MotionTrackerLocationsBD>(),
+                count,
+            )
+        };
+        trackers.sort_by(|a, b| a.serial.cmp(&b.serial));
 
         let joints_ids = [
             *GENERIC_TRACKER_1_ID,
@@ -1524,23 +1546,17 @@ pub fn get_bd_motion_trackers(source: &BodyTracker, time: Duration) -> Vec<(u64,
             *GENERIC_TRACKER_3_ID,
         ];
 
-        trackers.sort_by(|a, b| a.serial.cmp(&b.serial));
-
         for (i, item) in trackers.iter().enumerate() {
-            joints.push((
+            out.push((
                 joints_ids[i],
                 DeviceMotion {
                     pose: crate::from_xr_pose(item.local_pose.pose),
                     linear_velocity: crate::from_xr_vec3(item.local_pose.linear_velocity),
                     angular_velocity: crate::from_xr_vec3(item.local_pose.angular_velocity),
                 },
-            ))
+            ));
         }
-
-        return joints;
     }
-
-    Vec::new()
 }
 
 #[cfg(test)]

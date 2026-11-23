@@ -189,6 +189,8 @@ private:
     // Fallback ping-pong binary semaphores only used if an AMF AllocSurface doesn't provide its own.
     VkSemaphore m_vkYuvSem[kVkYuvRingSize][2]{};
     uint32_t m_vkYuvSemIdx[kVkYuvRingSize]{};
+    bool m_vkSurfaceHadIdr[kVkYuvRingSize]{};
+    bool m_vkSurfaceHadRoi[kVkYuvRingSize]{};
     uint32_t m_vkYuvCursor = 0;
 
     bool m_use10bit;

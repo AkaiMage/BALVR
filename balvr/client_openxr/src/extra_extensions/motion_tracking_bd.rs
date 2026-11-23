@@ -85,11 +85,11 @@ impl MotionTrackerBD {
         })
     }
 
-    pub fn locate_motion_trackers(
+    pub fn locate_motion_trackers_into(
         &self,
         time: xr::Time,
-    ) -> xr::Result<Option<Vec<MotionTrackerLocationsBD>>> {
-        let mut locations = Vec::with_capacity(3);
+        out: &mut [std::mem::MaybeUninit<MotionTrackerLocationsBD>; 3],
+    ) -> xr::Result<usize> {
         let mut connect_state = MotionTrackerConnectStateBD::default();
 
         unsafe {
@@ -99,11 +99,9 @@ impl MotionTrackerBD {
             ))?;
 
             // Pico doesn't provide a way to connect more than three trackers now
-            if connect_state.tracker_count > 3 {
-                connect_state.tracker_count = 3
-            }
+            let count = (connect_state.tracker_count as usize).min(3);
 
-            for i in 0..connect_state.tracker_count as usize {
+            for i in 0..count {
                 let mut location = MotionTrackerLocationsBD {
                     serial: MotionTrackerSerialBD { serial: [0; 24] },
                     local_pose: MotionTrackerLocationBD {
@@ -130,10 +128,10 @@ impl MotionTrackerBD {
                     &mut location,
                 ))?;
 
-                locations.push(location);
+                out[i].write(location);
             }
-        }
 
-        Ok(Some(locations))
+            Ok(count)
+        }
     }
 }

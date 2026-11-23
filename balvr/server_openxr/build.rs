@@ -47,6 +47,8 @@ fn main() {
         .flag("/EHsc")
         .flag("/bigobj")
         .flag("/permissive-")
+        .flag("/Gw")
+        .flag("/Gy")
         .define("NOMINMAX", None)
         .define("_WINSOCKAPI_", None)
         .define("_MBCS", None)

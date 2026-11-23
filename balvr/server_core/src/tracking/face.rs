@@ -472,9 +472,10 @@ impl FaceTrackingSink {
                 self.packet_buffer.clear();
 
                 if let [Some(left_quat), Some(right_quat)] = face_data.eyes_social {
-                    let mut vec = left_quat.to_array().to_vec();
-                    vec.extend_from_slice(&right_quat.to_array());
-                    self.append_packet_vrcft(*b"EyesQuat", &vec);
+                    let l = left_quat.to_array();
+                    let r = right_quat.to_array();
+                    let quats = [l[0], l[1], l[2], l[3], r[0], r[1], r[2], r[3]];
+                    self.append_packet_vrcft(*b"EyesQuat", &quats);
                 } else if let Some(quat) = face_data.eyes_combined {
                     self.append_packet_vrcft(*b"CombQuat", &quat.to_array());
                 }

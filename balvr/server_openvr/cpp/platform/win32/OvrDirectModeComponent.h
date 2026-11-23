@@ -7,6 +7,7 @@
 #include "balvr_server/bindings.h"
 
 #include <mutex>
+#include <unordered_map>
 
 class OvrDirectModeComponent : public vr::IVRDriverDirectModeComponent {
 public:
@@ -63,8 +64,10 @@ private:
         HANDLE sharedHandles[3];
         uint32_t pid;
     };
-    std::map<HANDLE, std::pair<ProcessResource*, int>> m_handleMap;
-    std::map<ProcessResource*, uint32_t> m_swapchainIndices;
+    std::unordered_map<HANDLE, std::pair<ProcessResource*, int>> m_handleMap;
+    std::unordered_map<ProcessResource*, uint32_t> m_swapchainIndices;
+    HANDLE m_cachedSyncHandle = nullptr;
+    ComPtr<IDXGIKeyedMutex> m_cachedSyncMutex;
 
     static const int MAX_LAYERS = 10;
     int m_submitLayer;

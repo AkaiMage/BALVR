@@ -86,26 +86,25 @@ impl BodyTrackerFB {
         Ok(Self { handle, ext_fns })
     }
 
-    pub fn locate_body_joints(
+    pub fn locate_body_joints_into(
         &self,
         time: xr::Time,
         reference_space: &xr::Space,
-        joint_count: usize,
-    ) -> xr::Result<Option<Vec<xr::BodyJointLocationFB>>> {
+        out: &mut [std::mem::MaybeUninit<xr::BodyJointLocationFB>],
+    ) -> xr::Result<bool> {
         let locate_info = sys::BodyJointsLocateInfoFB {
             ty: sys::BodyJointsLocateInfoFB::TYPE,
             next: ptr::null(),
             base_space: reference_space.as_raw(),
             time,
         };
-        let mut locations: Vec<sys::BodyJointLocationFB> = Vec::with_capacity(joint_count);
         let mut location_info = sys::BodyJointLocationsFB {
             ty: sys::BodyJointLocationsFB::TYPE,
             next: ptr::null_mut(),
             is_active: sys::FALSE,
             confidence: 0.0,
-            joint_count: joint_count as u32,
-            joint_locations: locations.as_mut_ptr(),
+            joint_count: out.len() as u32,
+            joint_locations: out.as_mut_ptr().cast(),
             skeleton_changed_count: 0,
             time: xr::Time::from_nanos(0),
         };
@@ -116,13 +115,7 @@ impl BodyTrackerFB {
                 &mut location_info,
             ))?;
 
-            Ok(if location_info.is_active.into() {
-                locations.set_len(joint_count);
-
-                Some(locations)
-            } else {
-                None
-            })
+            Ok(location_info.is_active.into())
         }
     }
 }

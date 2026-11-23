@@ -82,6 +82,8 @@ fn main() {
         build
             .debug(false) // This is because we cannot link to msvcrtd (see below)
             .flag("/permissive-")
+            .flag("/Gw")
+            .flag("/Gy")
             .define("NOMINMAX", None)
             .define("_WINSOCKAPI_", None)
             .define("_MBCS", None)

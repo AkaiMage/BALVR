@@ -1865,7 +1865,7 @@ fn stream_input_loop(
             .and_then(|source| interaction::get_body_skeleton(source, stage_reference_space, now));
 
         if let Some(source) = &int_ctx.body_source {
-            device_motions.append(&mut interaction::get_bd_motion_trackers(source, now));
+            interaction::append_bd_motion_trackers(source, now, device_motions);
         }
 
         interaction::update_buttons_into(&xr_session, &int_ctx.button_actions, &mut button_entries);

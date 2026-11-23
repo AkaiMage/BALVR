@@ -722,6 +722,7 @@ pub fn tracking_loop(
         }
     };
     let mut cached_settings = snapshot_tracking_settings(crate::settings_generation());
+    let mut sink_motions: Vec<(u64, DeviceMotion)> = Vec::new();
 
     while is_streaming() {
         let data = match tracking_receiver.recv(STREAMING_RECV_TIMEOUT) {
@@ -941,45 +942,33 @@ pub fn tracking_loop(
             })
             .ok();
 
-        if publish_vmc && let Some(sink) = &mut vmc_sink {
-            let tracking_manager_lock = ctx.tracking_manager.read();
-            let device_motions = tracking
-                .device_motions
-                .iter()
-                .map(|(id, _)| {
+        let need_vmc = publish_vmc && vmc_sink.is_some();
+        let need_body = track_body && body_tracking_sink.is_some();
+        if need_vmc || need_body {
+            sink_motions.clear();
+            {
+                let tracking_manager_lock = ctx.tracking_manager.read();
+                sink_motions.extend(tracking.device_motions.iter().map(|(id, _)| {
                     (
                         *id,
                         tracking_manager_lock
                             .get_device_motion(*id, timestamp)
                             .unwrap(),
                     )
-                })
-                .collect::<Vec<(u64, DeviceMotion)>>();
-
-            if let Some(skeleton) = tracking.hand_skeletons[0] {
-                sink.send_hand_tracking(HandType::Left, &skeleton, vmc_orientation_correction);
+                }));
             }
-            if let Some(skeleton) = tracking.hand_skeletons[1] {
-                sink.send_hand_tracking(HandType::Right, &skeleton, vmc_orientation_correction);
+            if need_vmc && let Some(sink) = &mut vmc_sink {
+                if let Some(skeleton) = tracking.hand_skeletons[0] {
+                    sink.send_hand_tracking(HandType::Left, &skeleton, vmc_orientation_correction);
+                }
+                if let Some(skeleton) = tracking.hand_skeletons[1] {
+                    sink.send_hand_tracking(HandType::Right, &skeleton, vmc_orientation_correction);
+                }
+                sink.send_tracking(&sink_motions, vmc_orientation_correction);
             }
-            sink.send_tracking(&device_motions, vmc_orientation_correction);
-        }
-
-        if track_body && let Some(sink) = &mut body_tracking_sink {
-            let tracking_manager_lock = ctx.tracking_manager.read();
-            let device_motions = tracking
-                .device_motions
-                .iter()
-                .map(|(id, _)| {
-                    (
-                        *id,
-                        tracking_manager_lock
-                            .get_device_motion(*id, timestamp)
-                            .unwrap(),
-                    )
-                })
-                .collect::<Vec<_>>();
-            sink.send_tracking(&device_motions);
+            if need_body && let Some(sink) = &mut body_tracking_sink {
+                sink.send_tracking(&sink_motions);
+            }
         }
     }
 }

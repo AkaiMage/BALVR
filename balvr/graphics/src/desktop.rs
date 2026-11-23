@@ -997,7 +997,8 @@ pub fn panel_layer_frame(
             panel.center - panel.right + panel.up,
         ]
         .map(|corner| to_eye.transform_point3(corner));
-        for point in clip_to_near_plane(&corners) {
+        let (clipped, clipped_len) = clip_to_near_plane(&corners);
+        for &point in &clipped[..clipped_len] {
             if point.z > -0.02 {
                 continue;
             }
@@ -1055,27 +1056,30 @@ pub fn panel_layer_frame(
 
 /// Keeps the part of a panel quad in front of the eye, including the points where an edge
 /// crosses the near plane. Those points are what stops an oblique panel from being clipped.
-fn clip_to_near_plane(corners: &[Vec3; 4]) -> Vec<Vec3> {
+fn clip_to_near_plane(corners: &[Vec3; 4]) -> ([Vec3; 5], usize) {
     const NEAR: f32 = 0.05;
-    let mut output = Vec::with_capacity(5);
+    let mut output = [Vec3::ZERO; 5];
+    let mut len = 0usize;
     let mut previous = corners[3];
     let mut previous_in = previous.z <= -NEAR;
     for &current in corners {
         let current_in = current.z <= -NEAR;
         if current_in != previous_in {
             let denom = current.z - previous.z;
-            if denom.abs() > 1e-6 {
+            if denom.abs() > 1e-6 && len < output.len() {
                 let t = ((-NEAR - previous.z) / denom).clamp(0.0, 1.0);
-                output.push(previous + (current - previous) * t);
+                output[len] = previous + (current - previous) * t;
+                len += 1;
             }
         }
-        if current_in {
-            output.push(current);
+        if current_in && len < output.len() {
+            output[len] = current;
+            len += 1;
         }
         previous = current;
         previous_in = current_in;
     }
-    output
+    (output, len)
 }
 /// Vulkan view-projection for an eye that looks down -Z. Clip Y points down (row 0 = top), and
 /// clip Z maps `[NEAR, FAR]` to `[0, 1]` so nearer points have smaller clip Z.
@@ -2943,6 +2947,8 @@ pub struct DesktopFrameBatcher {
     context: Rc<GraphicsContext>,
     slot_resources: RefCell<[DesktopSlotResources; FRAME_RING]>,
     semaphore_pool: RefCell<Vec<vk::Semaphore>>,
+    wait_semaphores: RefCell<Vec<vk::Semaphore>>,
+    wait_stages: RefCell<Vec<vk::PipelineStageFlags>>,
 }
 
 pub struct DesktopFrameRecorder {
@@ -2958,6 +2964,8 @@ impl DesktopFrameBatcher {
             context,
             slot_resources: RefCell::new(std::array::from_fn(|_| DesktopSlotResources::default())),
             semaphore_pool: RefCell::new(Vec::with_capacity(FRAME_RING * 4)),
+            wait_semaphores: RefCell::new(Vec::with_capacity(8)),
+            wait_stages: RefCell::new(Vec::with_capacity(8)),
         }
     }
 
@@ -2967,8 +2975,10 @@ impl DesktopFrameBatcher {
         f: impl FnOnce(&mut DesktopFrameRecorder),
     ) {
         let core = self.context.vk_core();
-        let mut wait_semaphores: Vec<vk::Semaphore> = Vec::new();
-        let mut wait_stages: Vec<vk::PipelineStageFlags> = Vec::new();
+        let mut wait_semaphores = self.wait_semaphores.borrow_mut();
+        let mut wait_stages = self.wait_stages.borrow_mut();
+        wait_semaphores.clear();
+        wait_stages.clear();
         {
             let mut sem_pool = self.semaphore_pool.borrow_mut();
             for frame in &decoded_frames {
@@ -2989,15 +2999,12 @@ impl DesktopFrameBatcher {
                 // temporary SYNC_FD semaphores from `FRAME_RING` submits ago can be recycled.
                 {
                     let mut slots = self.slot_resources.borrow_mut();
-                    let old = std::mem::replace(
-                        &mut slots[slot],
-                        DesktopSlotResources {
-                            frames: decoded_frames,
-                            wait_semaphores: wait_semaphores.clone(),
-                        },
-                    );
-                    self.semaphore_pool.borrow_mut().extend(old.wait_semaphores);
-                    drop(old.frames);
+                    let slot_res = &mut slots[slot];
+                    self.semaphore_pool
+                        .borrow_mut()
+                        .extend(slot_res.wait_semaphores.drain(..));
+                    slot_res.wait_semaphores.extend_from_slice(&wait_semaphores);
+                    slot_res.frames = decoded_frames;
                 }
                 let mut rec = DesktopFrameRecorder {
                     cmd,

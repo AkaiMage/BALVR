@@ -282,14 +282,20 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
         // Access to shared texture must be wrapped in AcquireSync/ReleaseSync
         // to ensure the compositor has finished rendering to it before it gets used.
         // This enforces scheduling of work on the gpu between processes.
-        if (SUCCEEDED(pSyncTexture->QueryInterface(__uuidof(IDXGIKeyedMutex), (void**)&pKeyedMutex)
-            )) {
+        if (m_cachedSyncHandle != (HANDLE)syncTexture || !m_cachedSyncMutex) {
+            m_cachedSyncMutex.Reset();
+            m_cachedSyncHandle = (HANDLE)syncTexture;
+            pSyncTexture->QueryInterface(
+                __uuidof(IDXGIKeyedMutex), (void**)m_cachedSyncMutex.GetAddressOf()
+            );
+        }
+        pKeyedMutex = m_cachedSyncMutex.Get();
+        if (pKeyedMutex) {
             HRESULT hr = pKeyedMutex->AcquireSync(0, 50);
             if (hr != S_OK) {
                 Debug(
                     "[VDispDvr] ACQUIRESYNC FAILED!!! hr=%d %p %ls", hr, hr, GetErrorStr(hr).c_str()
                 );
-                pKeyedMutex->Release();
                 m_presentMutex.unlock();
                 return;
             }
@@ -309,7 +315,6 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
     if (useMutex) {
         if (pKeyedMutex) {
             pKeyedMutex->ReleaseSync(0);
-            pKeyedMutex->Release();
         }
     }
 
@@ -340,11 +345,12 @@ bool OvrDirectModeComponent::CopyTexture(uint32_t layerCount) {
     uint64_t presentationTime = GetTimestampUs();
 
     ID3D11Texture2D* pTexture[MAX_LAYERS][2];
-    ComPtr<ID3D11Texture2D> Texture[MAX_LAYERS][2];
     vr::VRTextureBounds_t bounds[MAX_LAYERS][2];
     vr::HmdMatrix34_t poses[MAX_LAYERS];
 
     for (uint32_t i = 0; i < layerCount; i++) {
+        pTexture[i][0] = nullptr;
+        pTexture[i][1] = nullptr;
         // Find left eye texture.
         HANDLE leftEyeTexture = (HANDLE)m_submitLayers[i][0].hTexture;
         auto it = m_handleMap.find(leftEyeTexture);
@@ -358,7 +364,7 @@ bool OvrDirectModeComponent::CopyTexture(uint32_t layerCount) {
                 leftEyeTexture
             );
         } else {
-            Texture[i][0] = it->second.first->textures[it->second.second];
+            ID3D11Texture2D* leftTex = it->second.first->textures[it->second.second].Get();
 
             // Find right eye texture.
             HANDLE rightEyeTexture = (HANDLE)m_submitLayers[i][1].hTexture;
@@ -372,14 +378,12 @@ bool OvrDirectModeComponent::CopyTexture(uint32_t layerCount) {
                     layerCount,
                     rightEyeTexture
                 );
-                Texture[i][0].Reset();
             } else {
-                Texture[i][1] = it->second.first->textures[it->second.second];
+                pTexture[i][0] = leftTex;
+                pTexture[i][1] = it->second.first->textures[it->second.second].Get();
             }
         }
 
-        pTexture[i][0] = Texture[i][0].Get();
-        pTexture[i][1] = Texture[i][1].Get();
         bounds[i][0] = m_submitLayers[i][0].bounds;
         bounds[i][1] = m_submitLayers[i][1].bounds;
         poses[i] = m_submitLayers[i][0].mHmdPose;

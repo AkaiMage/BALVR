@@ -45,6 +45,9 @@ struct WindowCapture {
     bool have_closed = false;
     ID3D11Texture2D* copy = nullptr;
     ID3D11ShaderResourceView* copy_srv = nullptr;
+    UINT copy_width = 0;
+    UINT copy_height = 0;
+    DXGI_FORMAT copy_format = DXGI_FORMAT_UNKNOWN;
     // When this window was last asked for. A capture not asked for in a while is closed.
     uint64_t seen_ms = 0;
     // The window was in the foreground the last time it was captured.
@@ -352,12 +355,10 @@ bool copy_surface(
         width = static_cast<UINT>(content.Width);
         height = static_cast<UINT>(content.Height);
     }
-    bool recreate = capture.copy == nullptr;
-    if (capture.copy) {
-        D3D11_TEXTURE2D_DESC have{};
-        capture.copy->GetDesc(&have);
-        recreate = have.Width != width || have.Height != height || have.Format != desc.Format;
-    }
+    const bool recreate = capture.copy == nullptr
+        || capture.copy_width != width
+        || capture.copy_height != height
+        || capture.copy_format != desc.Format;
     if (recreate) {
         if (capture.copy_srv) {
             capture.copy_srv->Release();
@@ -367,6 +368,9 @@ bool copy_surface(
             capture.copy->Release();
             capture.copy = nullptr;
         }
+        capture.copy_width = 0;
+        capture.copy_height = 0;
+        capture.copy_format = DXGI_FORMAT_UNKNOWN;
         D3D11_TEXTURE2D_DESC copy = desc;
         copy.Width = width;
         copy.Height = height;
@@ -381,6 +385,9 @@ bool copy_surface(
         if (FAILED(device->CreateTexture2D(&copy, nullptr, &capture.copy))) {
             return false;
         }
+        capture.copy_width = width;
+        capture.copy_height = height;
+        capture.copy_format = desc.Format;
         device->CreateShaderResourceView(capture.copy, nullptr, &capture.copy_srv);
     }
     D3D11_BOX box{};
@@ -534,14 +541,12 @@ void window_capture_resolve(ID3D11DeviceContext* context) {
 }
 
 void window_capture_end_frame() {
-    std::vector<uint64_t> drop;
-    for (auto& entry : g_windows) {
-        if (g_frame_ms - entry.second->seen_ms > CAPTURE_IDLE_MS) {
-            drop.push_back(entry.first);
+    for (auto it = g_windows.begin(); it != g_windows.end();) {
+        if (g_frame_ms - it->second->seen_ms > CAPTURE_IDLE_MS) {
+            it = g_windows.erase(it);
+        } else {
+            ++it;
         }
-    }
-    for (uint64_t hwnd : drop) {
-        g_windows.erase(hwnd);
     }
 }
 
@@ -590,12 +595,13 @@ static ID3D11Texture2D* capture_window_picture(
     bool restart = false;
     {
         std::lock_guard<std::mutex> lock(capture.mu);
-        uint64_t now = GetTickCount64();
+        const uint64_t now = g_frame_ms;
         static std::map<uint64_t, uint8_t> was_video;
         if (capture.fast_interval_ms > 0 && capture.fast_interval_ms < 200) {
             was_video[hwnd_value] = 1;
         }
-        bool video = was_video[hwnd_value] != 0;
+        const auto video_it = was_video.find(hwnd_value);
+        const bool video = video_it != was_video.end() && video_it->second != 0;
         bool foreground = g_foreground == hwnd;
         bool gained = foreground && !capture.was_foreground;
         capture.was_foreground = foreground;

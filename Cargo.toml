@@ -28,6 +28,7 @@ settings-schema = { path = "balvr/settings_schema" }
 [profile.release]
 debug = "limited"
 strip = false
+lto = "thin"
 
 # Unoptimized GPUI renders and lays out too slowly to judge the dashboard in debug builds
 [profile.dev.package]
@@ -39,3 +40,4 @@ taffy = { opt-level = 3 }
 [profile.distribution]
 inherits = "release"
 lto = true
+codegen-units = 1

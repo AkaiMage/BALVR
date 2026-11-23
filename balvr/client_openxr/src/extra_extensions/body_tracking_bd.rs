@@ -133,11 +133,12 @@ impl BodyTrackerBD {
         }
     }
 
-    pub fn locate_body_joints(
+    pub fn locate_body_joints_into(
         &self,
         time: xr::Time,
         reference_space: &xr::Space,
-    ) -> xr::Result<Option<Vec<xr::BodyJointLocationBD>>> {
+        out: &mut [std::mem::MaybeUninit<xr::BodyJointLocationBD>; sys::BODY_JOINT_COUNT_BD],
+    ) -> xr::Result<bool> {
         let mut status_code = BodyTrackingStatusCodeBD::INVALID;
         let mut error_code = BodyTrackingErrorCodeBD::INNER_EXCEPTION;
 
@@ -152,7 +153,7 @@ impl BodyTrackerBD {
         if status_code == BodyTrackingStatusCodeBD::INVALID {
             self.prompt_calibration_if_needed(error_code);
 
-            return Ok(None);
+            return Ok(false);
         }
 
         let locate_info = sys::BodyJointsLocateInfoBD {
@@ -162,15 +163,12 @@ impl BodyTrackerBD {
             time,
         };
 
-        let joint_count = sys::BODY_JOINT_COUNT_BD;
-        let mut locations: Vec<xr::BodyJointLocationBD> = Vec::with_capacity(joint_count);
-
         let mut location_info = sys::BodyJointLocationsBD {
             ty: sys::BodyJointLocationsBD::TYPE,
             next: ptr::null_mut(),
             all_joint_poses_tracked: sys::FALSE,
-            joint_location_count: joint_count as u32,
-            joint_locations: locations.as_mut_ptr(),
+            joint_location_count: out.len() as u32,
+            joint_locations: out.as_mut_ptr().cast(),
         };
 
         unsafe {
@@ -180,13 +178,7 @@ impl BodyTrackerBD {
                 &mut location_info,
             ))?;
 
-            Ok(if location_info.all_joint_poses_tracked.into() {
-                locations.set_len(joint_count);
-
-                Some(locations)
-            } else {
-                None
-            })
+            Ok(location_info.all_joint_poses_tracked.into())
         }
     }
 }

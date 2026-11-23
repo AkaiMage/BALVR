@@ -123,11 +123,9 @@ impl Lobby {
 
         let mut additional_motions = vec![];
         if let Some(source) = &self.interaction_ctx.read().body_source {
-            additional_motions.extend(
-                interaction::get_bd_motion_trackers(source, vsync_time)
-                    .iter()
-                    .map(|(_, motion)| *motion),
-            )
+            let mut trackers = Vec::new();
+            interaction::append_bd_motion_trackers(source, vsync_time, &mut trackers);
+            additional_motions.extend(trackers.into_iter().map(|(_, motion)| motion));
         }
 
         let body_skeleton = self

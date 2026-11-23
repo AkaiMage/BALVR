@@ -229,7 +229,7 @@ pub struct ConnectionContext {
     cached_tracker_pose_offset_ns: AtomicU64,
     decoder_config: Mutex<Option<DecoderInitializationConfig>>,
     video_mirror_sender: Mutex<Option<broadcast::Sender<Vec<u8>>>>,
-    video_recording_file: Mutex<Option<File>>,
+    video_recording_file: Mutex<Option<std::io::BufWriter<File>>>,
     has_video_mirror: AtomicBool,
     has_video_recording: AtomicBool,
     connection_threads: Mutex<Vec<JoinHandle<()>>>,
@@ -386,12 +386,13 @@ pub fn create_recording_file(connection_context: &ConnectionContext, codec: Code
     ));
 
     match File::create(path) {
-        Ok(mut file) => {
+        Ok(file) => {
+            let mut writer = std::io::BufWriter::with_capacity(256 * 1024, file);
             if let Some(config) = &*connection_context.decoder_config.lock() {
-                file.write_all(&config.config_buffer).ok();
+                writer.write_all(&config.config_buffer).ok();
             }
 
-            *connection_context.video_recording_file.lock() = Some(file);
+            *connection_context.video_recording_file.lock() = Some(writer);
             connection_context
                 .has_video_recording
                 .store(true, Ordering::Release);
@@ -527,6 +528,50 @@ pub(crate) fn with_cached_bitrate_config<R>(f: impl FnOnce(&BitrateConfig) -> R)
     *guard = (generation, next);
     drop(guard);
     f(&CACHED_BITRATE_CONFIG.read().1)
+}
+
+static CACHED_HAPTICS_CONFIG: LazyLock<RwLock<(u64, bool, Option<balvr_session::HapticsConfig>)>> =
+    LazyLock::new(|| {
+        let generation = settings_generation();
+        let lock = SESSION_MANAGER.read();
+        let s = lock.settings();
+        RwLock::new((
+            generation,
+            s.extra.logging.log_haptics,
+            s.headset
+                .controllers
+                .as_option()
+                .and_then(|c| c.haptics.as_option().cloned()),
+        ))
+    });
+
+fn with_cached_haptics_config<R>(
+    f: impl FnOnce(bool, Option<&balvr_session::HapticsConfig>) -> R,
+) -> R {
+    let generation = settings_generation();
+    {
+        let guard = CACHED_HAPTICS_CONFIG.read();
+        if guard.0 == generation {
+            return f(guard.1, guard.2.as_ref());
+        }
+    }
+    let (log_haptics, haptics_cfg) = {
+        let lock = SESSION_MANAGER.read();
+        let s = lock.settings();
+        (
+            s.extra.logging.log_haptics,
+            s.headset
+                .controllers
+                .as_option()
+                .and_then(|c| c.haptics.as_option().cloned()),
+        )
+    };
+    {
+        let mut guard = CACHED_HAPTICS_CONFIG.write();
+        *guard = (generation, log_haptics, haptics_cfg);
+    }
+    let guard = CACHED_HAPTICS_CONFIG.read();
+    f(guard.1, guard.2.as_ref())
 }
 
 /// The running streamer's encoder-knob hash and picture-format hash.
@@ -1044,10 +1089,8 @@ impl ServerCoreContext {
     pub fn send_haptics(&self, haptics: Haptics) {
         dbg_server_core!("send_haptics");
 
-        let haptics_config = {
-            let session_manager_lock = SESSION_MANAGER.read();
-
-            if session_manager_lock.settings().extra.logging.log_haptics {
+        let mapped = with_cached_haptics_config(|log_haptics, config| {
+            if log_haptics {
                 balvr_events::send_event(EventType::Haptics(HapticsEvent {
                     path: DEVICE_ID_TO_PATH.get(&haptics.device_id).map_or_else(
                         || format!("Unknown (ID: {:#16x})", haptics.device_id),
@@ -1058,22 +1101,13 @@ impl ServerCoreContext {
                     amplitude: haptics.amplitude,
                 }))
             }
+            config.map(|cfg| haptics::map_haptics(cfg, haptics))
+        });
 
-            session_manager_lock
-                .settings()
-                .headset
-                .controllers
-                .as_option()
-                .and_then(|c| c.haptics.as_option().cloned())
-        };
-
-        if let (Some(config), Some(sender)) = (
-            haptics_config,
-            &mut *self.connection_context.haptics_sender.lock(),
-        ) {
-            sender
-                .send_header(&haptics::map_haptics(&config, haptics))
-                .ok();
+        if let (Some(mapped), Some(sender)) =
+            (mapped, &mut *self.connection_context.haptics_sender.lock())
+        {
+            sender.send_header(&mapped).ok();
         }
     }
 
