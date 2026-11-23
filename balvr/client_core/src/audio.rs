@@ -52,6 +52,7 @@ pub fn record_audio_blocking(
             let _ = recycle_sender.try_send(Vec::with_capacity(4096));
         }
 
+        let recycle_sender_cb = recycle_sender.clone();
         let res = AudioStreamBuilder::new()?
             .direction(AudioDirection::Input)
             .channel_count(1)
@@ -61,6 +62,9 @@ pub fn record_audio_blocking(
             .performance_mode(AudioPerformanceMode::LowLatency)
             .sharing_mode(AudioSharingMode::Shared)
             .data_callback(Box::new(move |_, data_ptr, frames_count| {
+                if data_ptr.is_null() || frames_count <= 0 {
+                    return AudioCallbackResult::Continue;
+                }
                 let buffer_size = frames_count as usize * mem::size_of::<i16>();
                 let raw = unsafe { slice::from_raw_parts(data_ptr as *const u8, buffer_size) };
                 let mut sample_buffer = match recycle_receiver.try_recv() {
@@ -72,8 +76,14 @@ pub fn record_audio_blocking(
                 };
                 sample_buffer.extend_from_slice(raw);
 
-                // Never block the real-time callback: drop the buffer if the sender is behind
-                samples_sender.try_send(sample_buffer).ok();
+                // Never block the real-time callback: if the sender is full, return the buffer
+                // to the recycle pool instead of dropping it (otherwise 20 drops exhaust the pool
+                // and permanently silence the microphone).
+                if let Err(mpsc::TrySendError::Full(buf) | mpsc::TrySendError::Disconnected(buf)) =
+                    samples_sender.try_send(sample_buffer)
+                {
+                    let _ = recycle_sender_cb.try_send(buf);
+                }
 
                 AudioCallbackResult::Continue
             }))

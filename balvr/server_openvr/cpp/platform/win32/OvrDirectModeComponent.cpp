@@ -9,8 +9,24 @@ OvrDirectModeComponent::OvrDirectModeComponent(
     , m_poseHistory(poseHistory)
     , m_submitLayer(0) { }
 
+OvrDirectModeComponent::~OvrDirectModeComponent() {
+    std::set<ProcessResource*> sets;
+    {
+        std::lock_guard<std::mutex> lock(m_presentMutex);
+        for (const auto& entry : m_handleMap) {
+            sets.insert(entry.second.first);
+        }
+        m_handleMap.clear();
+        m_swapchainIndices.clear();
+    }
+    for (ProcessResource* p : sets) {
+        delete p;
+    }
+}
+
 void OvrDirectModeComponent::SetEncoder(std::shared_ptr<CEncoder> pEncoder) {
-    m_pEncoder = pEncoder;
+    std::lock_guard<std::mutex> lock(m_presentMutex);
+    m_pEncoder = std::move(pEncoder);
 }
 
 /** Specific to Oculus compositor support, textures supplied must be created using this method. */
@@ -55,19 +71,14 @@ void OvrDirectModeComponent::CreateSwapTextureSet(
     // D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
     SharedTextureDesc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
 
-    ProcessResource* processResource = new ProcessResource();
+    auto processResource = std::make_unique<ProcessResource>();
     processResource->pid = unPid;
 
-    // On failure, drop the handles inserted by earlier iterations so nothing keeps pointing at
-    // the freed set, and hand back no handles.
-    auto fail = [&](int created) {
-        for (int j = 0; j < created; j++) {
-            m_handleMap.erase(processResource->sharedHandles[j]);
-        }
+    // On failure, hand back no handles; unique_ptr cleans up any created textures.
+    auto fail = [&]() {
         for (int j = 0; j < 3; j++) {
             pOutSwapTextureSet->rSharedTextureHandles[j] = 0;
         }
-        delete processResource;
     };
 
     for (int i = 0; i < 3; i++) {
@@ -77,7 +88,7 @@ void OvrDirectModeComponent::CreateSwapTextureSet(
         // LogDriver("texture%d %p res:%d %s", i, texture[i], hr, GetDxErrorStr(hr).c_str());
         if (FAILED(hr)) {
             Error("CreateSwapTextureSet CreateTexture2D %p %ls", hr, GetErrorStr(hr).c_str());
-            fail(i);
+            fail();
             return;
         }
 
@@ -87,7 +98,7 @@ void OvrDirectModeComponent::CreateSwapTextureSet(
         );
         if (FAILED(hr)) {
             Error("CreateSwapTextureSet QueryInterface %p %ls", hr, GetErrorStr(hr).c_str());
-            fail(i);
+            fail();
             return;
         }
         // LogDriver("QueryInterface %p res:%d %s", pResource, hr, GetDxErrorStr(hr).c_str());
@@ -96,22 +107,28 @@ void OvrDirectModeComponent::CreateSwapTextureSet(
         pResource->Release();
         if (FAILED(hr)) {
             Error("CreateSwapTextureSet GetSharedHandle %p %ls", hr, GetErrorStr(hr).c_str());
-            fail(i);
+            fail();
             return;
         }
         // LogDriver("GetSharedHandle %p res:%d %s", processResource->sharedHandles[i], hr,
         // GetDxErrorStr(hr).c_str());
-
-        m_handleMap.insert(
-            std::make_pair(processResource->sharedHandles[i], std::make_pair(processResource, i))
-        );
 
         pOutSwapTextureSet->rSharedTextureHandles[i]
             = (vr::SharedTextureHandle_t)processResource->sharedHandles[i];
 
         Debug("Created Texture %d %p", i, processResource->sharedHandles[i]);
     }
-    m_swapchainIndices[processResource] = 0;
+
+    {
+        std::lock_guard<std::mutex> lock(m_presentMutex);
+        ProcessResource* raw = processResource.release();
+        for (int i = 0; i < 3; i++) {
+            m_handleMap.insert(
+                std::make_pair(raw->sharedHandles[i], std::make_pair(raw, i))
+            );
+        }
+        m_swapchainIndices[raw] = 0;
+    }
 }
 
 /** Used to textures created using CreateSwapTextureSet.  Only one of the set's handles needs to be
@@ -119,23 +136,28 @@ void OvrDirectModeComponent::CreateSwapTextureSet(
 void OvrDirectModeComponent::DestroySwapTextureSet(vr::SharedTextureHandle_t sharedTextureHandle) {
     Debug("OvrDirectModeComponent::DestroySwapTextureSet %p", sharedTextureHandle);
 
-    auto it = m_handleMap.find((HANDLE)sharedTextureHandle);
-    if (it != m_handleMap.end()) {
-        // Release all reference (a bit forcible)
-        ProcessResource* p = it->second.first;
-        if (m_pEncoder) {
-            for (int j = 0; j < 3; ++j) {
-                m_pEncoder->EvictInputView(p->textures[j].Get());
+    ProcessResource* toDelete = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(m_presentMutex);
+        auto it = m_handleMap.find((HANDLE)sharedTextureHandle);
+        if (it != m_handleMap.end()) {
+            // Release all reference (a bit forcible)
+            ProcessResource* p = it->second.first;
+            if (m_pEncoder) {
+                for (int j = 0; j < 3; ++j) {
+                    m_pEncoder->EvictInputView(p->textures[j].Get());
+                }
             }
+            m_handleMap.erase(p->sharedHandles[0]);
+            m_handleMap.erase(p->sharedHandles[1]);
+            m_handleMap.erase(p->sharedHandles[2]);
+            m_swapchainIndices.erase(p);
+            toDelete = p;
+        } else {
+            Debug("Requested to destroy not managing texture. handle:%p", sharedTextureHandle);
         }
-        m_handleMap.erase(p->sharedHandles[0]);
-        m_handleMap.erase(p->sharedHandles[1]);
-        m_handleMap.erase(p->sharedHandles[2]);
-        m_swapchainIndices.erase(p);
-        delete p;
-    } else {
-        Debug("Requested to destroy not managing texture. handle:%p", sharedTextureHandle);
     }
+    delete toDelete;
 }
 
 /** Used to purge all texture sets for a given process. */
@@ -145,21 +167,26 @@ void OvrDirectModeComponent::DestroyAllSwapTextureSets(uint32_t unPid) {
     // Collect the sets first: each set has three entries in m_handleMap, so deleting a set while
     // iterating would leave its remaining entries pointing at freed memory.
     std::set<ProcessResource*> sets;
-    for (auto it = m_handleMap.begin(); it != m_handleMap.end();) {
-        if (it->second.first->pid == unPid) {
-            sets.insert(it->second.first);
-            it = m_handleMap.erase(it);
-        } else {
-            ++it;
+    {
+        std::lock_guard<std::mutex> lock(m_presentMutex);
+        for (auto it = m_handleMap.begin(); it != m_handleMap.end();) {
+            if (it->second.first->pid == unPid) {
+                sets.insert(it->second.first);
+                it = m_handleMap.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (ProcessResource* p : sets) {
+            if (m_pEncoder) {
+                for (int j = 0; j < 3; ++j) {
+                    m_pEncoder->EvictInputView(p->textures[j].Get());
+                }
+            }
+            m_swapchainIndices.erase(p);
         }
     }
     for (ProcessResource* p : sets) {
-        if (m_pEncoder) {
-            for (int j = 0; j < 3; ++j) {
-                m_pEncoder->EvictInputView(p->textures[j].Get());
-            }
-        }
-        m_swapchainIndices.erase(p);
         delete p;
     }
 }
@@ -170,6 +197,7 @@ void OvrDirectModeComponent::GetNextSwapTextureSetIndex(
 ) {
     Debug("OvrDirectModeComponent::GetNextSwapTextureSetIndex");
 
+    std::lock_guard<std::mutex> lock(m_presentMutex);
     for (int eye = 0; eye < 2; eye++) {
         auto it = m_handleMap.find((HANDLE)sharedTextureHandles[eye]);
         if (it == m_handleMap.end()) {

@@ -34,11 +34,19 @@ using WinrtDevice = winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevi
 using PixelFormat = winrt::Windows::Graphics::DirectX::DirectXPixelFormat;
 using SurfaceAccess = ::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess;
 
+struct CallbackState {
+    std::mutex mu;
+    CaptureFrame frame{ nullptr };
+    bool dead = false;
+    uint64_t last_frame_ms = 0;
+    uint64_t fast_interval_ms = 0;
+    uint32_t frame_count = 0;
+};
+
 struct WindowCapture {
     CaptureItem item{ nullptr };
     FramePool pool{ nullptr };
     CaptureSession session{ nullptr };
-    CaptureFrame frame{ nullptr };
     winrt::event_token arrived{};
     winrt::event_token closed{};
     bool have_arrived = false;
@@ -55,18 +63,15 @@ struct WindowCapture {
     // Comparison of the frame just copied with the one before it, waiting for
     // window_capture_resolve. -1 when none is pending.
     int diff_slot = -1;
-    bool dead = false;
     int32_t pool_width = 0;
     int32_t pool_height = 0;
     uint64_t opened_ms = 0;
-    uint64_t last_frame_ms = 0;
-    uint64_t fast_interval_ms = 0;
-    uint32_t frame_count = 0;
     // frame_count when `copy` was last filled, so the same frame is not copied again.
     uint32_t copied_count = 0;
     // Content serial of the picture in `copy`.
     uint64_t serial = 0;
-    std::mutex mu;
+    // Shared with free-threaded WinRT callbacks so an in-flight callback cannot UAF `this`.
+    std::shared_ptr<CallbackState> cb = std::make_shared<CallbackState>();
 
     ~WindowCapture() {
         if (have_arrived && pool) {
@@ -77,10 +82,10 @@ struct WindowCapture {
             item.Closed(closed);
             have_closed = false;
         }
-        {
-            std::lock_guard<std::mutex> lock(mu);
-            frame = nullptr;
-            dead = true;
+        if (cb) {
+            std::lock_guard<std::mutex> lock(cb->mu);
+            cb->frame = nullptr;
+            cb->dead = true;
         }
         if (session) {
             try {
@@ -427,24 +432,27 @@ void open_capture(WindowCapture& capture, ID3D11Device* device, HWND hwnd, uint6
     capture.session = session;
     capture.pool_width = size.Width;
     capture.pool_height = size.Height;
-    capture.dead = false;
     capture.opened_ms = GetTickCount64();
-    WindowCapture* self = &capture;
-    capture.arrived = pool.FrameArrived([self, hwnd_value](auto&& sender, auto&&) {
+    auto cb = capture.cb;
+    {
+        std::lock_guard<std::mutex> lock(cb->mu);
+        cb->dead = false;
+    }
+    capture.arrived = pool.FrameArrived([cb, hwnd_value](auto&& sender, auto&&) {
         try {
             auto frame = sender.TryGetNextFrame();
-            std::lock_guard<std::mutex> lock(self->mu);
-            if (!self->dead) {
+            std::lock_guard<std::mutex> lock(cb->mu);
+            if (!cb->dead) {
                 uint64_t now = GetTickCount64();
-                if (self->last_frame_ms != 0) {
-                    uint64_t gap = now - self->last_frame_ms;
+                if (cb->last_frame_ms != 0 && now >= cb->last_frame_ms) {
+                    uint64_t gap = now - cb->last_frame_ms;
                     if (gap > 0 && gap < 200) {
-                        self->fast_interval_ms = gap;
+                        cb->fast_interval_ms = gap;
                     }
                 }
-                self->last_frame_ms = now;
-                self->frame_count += 1;
-                self->frame = frame;
+                cb->last_frame_ms = now;
+                cb->frame_count += 1;
+                cb->frame = frame;
                 if (g_watched.load(std::memory_order_relaxed) == hwnd_value) {
                     SetEvent(frame_event());
                 }
@@ -453,9 +461,9 @@ void open_capture(WindowCapture& capture, ID3D11Device* device, HWND hwnd, uint6
         }
     });
     capture.have_arrived = true;
-    capture.closed = item.Closed([self](auto&&, auto&&) {
-        std::lock_guard<std::mutex> lock(self->mu);
-        self->dead = true;
+    capture.closed = item.Closed([cb](auto&&, auto&&) {
+        std::lock_guard<std::mutex> lock(cb->mu);
+        cb->dead = true;
     });
     capture.have_closed = true;
     session.StartCapture();
@@ -594,10 +602,10 @@ static ID3D11Texture2D* capture_window_picture(
     }
     bool restart = false;
     {
-        std::lock_guard<std::mutex> lock(capture.mu);
+        std::lock_guard<std::mutex> lock(capture.cb->mu);
         const uint64_t now = g_frame_ms;
         static std::map<uint64_t, uint8_t> was_video;
-        if (capture.fast_interval_ms > 0 && capture.fast_interval_ms < 200) {
+        if (capture.cb->fast_interval_ms > 0 && capture.cb->fast_interval_ms < 200) {
             was_video[hwnd_value] = 1;
         }
         const auto video_it = was_video.find(hwnd_value);
@@ -605,21 +613,25 @@ static ID3D11Texture2D* capture_window_picture(
         bool foreground = g_foreground == hwnd;
         bool gained = foreground && !capture.was_foreground;
         capture.was_foreground = foreground;
+        const uint64_t since_frame
+            = (capture.cb->last_frame_ms != 0 && now > capture.cb->last_frame_ms)
+            ? (now - capture.cb->last_frame_ms)
+            : 0;
+        const uint64_t since_open
+            = (capture.opened_ms != 0 && now > capture.opened_ms) ? (now - capture.opened_ms) : 0;
         // Focusing another window stops frames from a fullscreen video, and the old
         // session does not resume when that window is focused again.
-        bool stalled = video && capture.last_frame_ms != 0 && now - capture.last_frame_ms > 350;
-        bool focus_returned = video && gained
-            && (capture.frame_count == 0 || now - capture.last_frame_ms > 200);
-        bool focused_and_silent = video && foreground && capture.opened_ms != 0
-            && now - capture.opened_ms > 400
-            && (capture.last_frame_ms == 0 || now - capture.last_frame_ms > 400);
+        bool stalled = video && capture.cb->last_frame_ms != 0 && since_frame > 350;
+        bool focus_returned = video && gained && (capture.cb->frame_count == 0 || since_frame > 200);
+        bool focused_and_silent = video && foreground && capture.opened_ms != 0 && since_open > 400
+            && (capture.cb->last_frame_ms == 0 || since_frame > 400);
         restart = stalled || focus_returned || focused_and_silent;
     }
     if (restart) {
         static std::map<uint64_t, uint64_t> restarted_at;
         uint64_t now = GetTickCount64();
         auto at = restarted_at.find(hwnd_value);
-        if (at == restarted_at.end() || now - at->second > 800) {
+        if (at == restarted_at.end() || (now > at->second && now - at->second > 800)) {
             restarted_at[hwnd_value] = now;
             g_windows.erase(hwnd_value);
             fprintf(
@@ -635,10 +647,10 @@ static ID3D11Texture2D* capture_window_picture(
     uint32_t frame_count = 0;
     bool dead = false;
     {
-        std::lock_guard<std::mutex> lock(capture.mu);
-        frame = capture.frame;
-        frame_count = capture.frame_count;
-        dead = capture.dead;
+        std::lock_guard<std::mutex> lock(capture.cb->mu);
+        frame = capture.cb->frame;
+        frame_count = capture.cb->frame_count;
+        dead = capture.cb->dead;
     }
     if (dead) {
         g_windows.erase(hwnd_value);

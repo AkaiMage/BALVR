@@ -669,7 +669,9 @@ pub fn tracking_loop(
         .body_tracking
         .into_option()
         .and_then(|config| {
-            BodyTrackingSink::new(config.sink, initial_settings.connection.osc_local_port).ok()
+            BodyTrackingSink::new(config.sink, initial_settings.connection.osc_local_port)
+                .inspect_err(|error| warn!("Failed to initialize body tracking sink: {error}"))
+                .ok()
         });
 
     let mut vmc_sink = initial_settings

@@ -155,6 +155,9 @@ void FrameRender::Reset() {
     m_nextInputView = 0;
     m_ffr.reset();
     m_yuvPipeline.reset();
+    m_grainFilterPipeline.reset();
+    m_grainMaskPipeline.reset();
+    m_grainLumaPipeline.reset();
     m_colorCorrectionPipeline.reset();
     m_colorCorrectionBuffer.Reset();
     m_colorCorrectionUploaded = false;

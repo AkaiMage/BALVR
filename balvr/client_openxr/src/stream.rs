@@ -470,6 +470,9 @@ pub struct StreamContext {
     interaction_context: Arc<RwLock<InteractionContext>>,
     stage_reference_space: Arc<xr::Space>,
     view_reference_space: Arc<xr::Space>,
+    /// Declared before `swapchains` so Vulkan image views, framebuffers, and in-flight GPU work
+    /// finish and release before `xrDestroySwapchain` destroys the underlying `VkImage`s.
+    renderer: StreamRenderer,
     swapchains: [xr::Swapchain<xr::Vulkan>; 2],
     last_good_video_frame_metadata: VideoFrameMetadata,
     input_thread: Option<JoinHandle<()>>,
@@ -482,7 +485,6 @@ pub struct StreamContext {
     flashlight_active: Arc<RelaxedAtomic>,
     right_grip: Arc<Mutex<Option<Pose>>>,
     target_view_resolution: UVec2,
-    renderer: StreamRenderer,
     decoders: [Option<(VideoDecoderConfig, VideoDecoderSource)>; 2],
     frame_wakeup: Arc<FrameWakeup>,
     foveal_inset_decoder: Option<VideoDecoderSource>,

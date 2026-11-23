@@ -632,14 +632,17 @@ pub struct DesktopStreamContext {
     /// its stream has only eye 0's, which both eyes show.
     crt_bakes: HashMap<(u64, usize), CrtBake>,
     crt_steps: DetailSteps<u64>,
+    /// Declared before `overlay_swapchains` so Vulkan render targets and in-flight GPU work
+    /// finish before `xrDestroySwapchain` destroys the underlying `VkImage`s.
+    overlay: DesktopOverlayRenderer,
     overlay_swapchains: [AppSwapchain; 2],
     overlay_resolution: UVec2,
-    overlay: DesktopOverlayRenderer,
+    /// Declared before `panel_swapchains` so GPU pipelines and image views drop before swapchains.
+    panel_geometry: PanelGeometry,
+    panel_images: [Vec<PanelSwapchainImage>; 2],
     /// Eye buffers the panels are drawn into, at the runtime's maximum view size.
     panel_swapchains: [AppSwapchain; 2],
-    panel_images: [Vec<PanelSwapchainImage>; 2],
     panel_resolution: UVec2,
-    panel_geometry: PanelGeometry,
     /// GPU time of the picture copies and the panel eye passes, logged every few seconds.
     gpu_timer: GpuPassTimer,
     panel: Arc<Mutex<DesktopPanel>>,

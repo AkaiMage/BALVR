@@ -2294,6 +2294,7 @@ fn connection_pipeline(
     let tracking_receive_thread = if let Negotiated::Vr { settings, .. } = &negotiated {
         *ctx.tracking_manager.write() =
             TrackingManager::new(app.connection.statistics_history_size);
+        *ctx.recentering_origin.write() = balvr_common::Pose::IDENTITY;
         let tracking_receiver =
             socket.subscribe_to_unreliable_stream::<TrackingData>(TRACKING, MAX_UNREAD_PACKETS);
 
@@ -3257,7 +3258,7 @@ fn negotiate_vr(
     Ok(VrNegotiation {
         config: ServerNegotiatedStreamingConfig {
             transcoding_view_resolution,
-            emulated_headset_view_resolution: transcoding_view_resolution,
+            emulated_headset_view_resolution,
             refresh_rate: fps,
             foveated_encoding,
             codec,

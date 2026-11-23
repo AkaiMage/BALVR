@@ -380,6 +380,7 @@ struct HotSettingsCache {
     max_prediction_ms: AtomicU64,
     avoid_video_glitching: AtomicBool,
     rolling_video_secs: AtomicU64,
+    preferred_codec: AtomicU8,
     gaze_yaw_offset_bits: std::sync::atomic::AtomicU32,
     gaze_pitch_offset_bits: std::sync::atomic::AtomicU32,
 }
@@ -389,9 +390,28 @@ static HOT_SETTINGS: HotSettingsCache = HotSettingsCache {
     max_prediction_ms: AtomicU64::new(100),
     avoid_video_glitching: AtomicBool::new(false),
     rolling_video_secs: AtomicU64::new(0),
+    preferred_codec: AtomicU8::new(0),
     gaze_yaw_offset_bits: std::sync::atomic::AtomicU32::new(0),
     gaze_pitch_offset_bits: std::sync::atomic::AtomicU32::new(0),
 };
+
+fn codec_to_u8(codec: CodecType) -> u8 {
+    match codec {
+        CodecType::H264 => 0,
+        CodecType::Hevc => 1,
+        CodecType::AV1 => 2,
+        CodecType::Pyrowave => 3,
+    }
+}
+
+fn codec_from_u8(v: u8) -> CodecType {
+    match v {
+        1 => CodecType::Hevc,
+        2 => CodecType::AV1,
+        3 => CodecType::Pyrowave,
+        _ => CodecType::H264,
+    }
+}
 
 pub(crate) fn sync_hot_settings_from(settings: &Settings) {
     HOT_SETTINGS
@@ -409,6 +429,10 @@ pub(crate) fn sync_hot_settings_from(settings: &Settings) {
     HOT_SETTINGS
         .rolling_video_secs
         .store(rolling_secs, Ordering::Relaxed);
+    HOT_SETTINGS.preferred_codec.store(
+        codec_to_u8(settings.video.preferred_codec),
+        Ordering::Relaxed,
+    );
     HOT_SETTINGS.gaze_yaw_offset_bits.store(
         settings.headset.eye_tracking.gaze_yaw_offset_deg.to_bits(),
         Ordering::Relaxed,
@@ -552,6 +576,7 @@ pub fn reload_session_from_disk() {
     let mut manager = SESSION_MANAGER.write();
     reloaded.set_link(manager.link());
     *manager = reloaded;
+    sync_hot_settings_from(manager.settings());
 }
 
 /// Settings of a desktop session: picture, codec, layout, decoder, and audio.
@@ -1262,7 +1287,8 @@ impl ServerCoreContext {
                 let now = Instant::now();
                 if now > channel.last_idr_instant + interval {
                     if is_idr {
-                        let codec = SESSION_MANAGER.read().settings().video.preferred_codec;
+                        let codec =
+                            codec_from_u8(HOT_SETTINGS.preferred_codec.load(Ordering::Relaxed));
                         create_recording_file(&self.connection_context, codec);
                         channel.last_idr_instant = now;
                         channel.last_rolling_idr_request = None;

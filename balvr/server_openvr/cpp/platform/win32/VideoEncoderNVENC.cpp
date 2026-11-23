@@ -89,15 +89,16 @@ void VideoEncoderNVENC::Transmit(
     auto params = GetDynamicEncoderParams();
     if (params.updated) {
         m_bitrateInMBits = params.bitrate_bps / 1'000'000;
+        const int clampedFramerate = std::max(1, static_cast<int>(params.framerate));
         NV_ENC_INITIALIZE_PARAMS initializeParams = { NV_ENC_INITIALIZE_PARAMS_VER };
         NV_ENC_CONFIG encodeConfig = { NV_ENC_CONFIG_VER };
         initializeParams.encodeConfig = &encodeConfig;
         FillEncodeConfig(
             initializeParams,
-            params.framerate,
+            clampedFramerate,
             m_renderWidth,
             m_renderHeight,
-            m_bitrateInMBits * 1'000'000L
+            static_cast<int64_t>(m_bitrateInMBits) * 1'000'000LL
         );
         NV_ENC_RECONFIGURE_PARAMS reconfigureParams = { NV_ENC_RECONFIGURE_PARAMS_VER };
         reconfigureParams.reInitEncodeParams = initializeParams;
@@ -372,7 +373,8 @@ void VideoEncoderNVENC::FillEncodeConfig(
             = Settings_Instance()->m_nvencLowDelayKeyFrameScale;
     }
 
-    uint32_t maxFrameSize = static_cast<uint32_t>(bitrate_bps / refreshRate);
+    const int safeRefreshRate = std::max(1, refreshRate);
+    uint32_t maxFrameSize = static_cast<uint32_t>(bitrate_bps / safeRefreshRate);
     Debug("VideoEncoderNVENC: maxFrameSize=%d bits\n", maxFrameSize);
     encodeConfig.rcParams.vbvBufferSize = maxFrameSize * 1.1;
     encodeConfig.rcParams.vbvInitialDelay = maxFrameSize * 1.1;

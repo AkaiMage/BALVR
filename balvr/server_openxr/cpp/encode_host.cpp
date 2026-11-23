@@ -365,6 +365,7 @@ extern "C" void balvr_openxr_encoder_shutdown() {
     g_opened.clear();
     g_fences.clear();
     reset_scratch_textures();
+    g_context4.Reset();
     g_d3d.reset();
     g_d3d_adapter = -1;
     g_is_amd = false;

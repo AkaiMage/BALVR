@@ -93,10 +93,16 @@ fn background_encode_now(
 }
 
 /// Next scheduled tick for a stream encoded or checked at `now`. Keeps the stream's phase when on
-/// time, catches up to `now` when more than a period late, and never drifts past `now + period`
-/// when a window-driven frame encodes early.
+/// time, skips missed ticks to `now + period` when more than a period overdue (avoiding immediate
+/// back-to-back re-encoding), and never drifts past `now + period` when a window-driven frame
+/// encodes early.
 fn advance_due(next_due: Instant, now: Instant, period: Duration) -> Instant {
-    (next_due + period).clamp(now, now + period)
+    let candidate = next_due + period;
+    if candidate <= now {
+        now + period
+    } else {
+        candidate.min(now + period)
+    }
 }
 
 /// Earliest `Instant` the next window-driven frame of a stream with `period` may encode after
@@ -1335,7 +1341,7 @@ fn capture_loop(
                             Some(next_frame_pace(streams[focused].frame_pace, now, period));
                     }
                 }
-                loop {
+                while shared.running.load(Ordering::Acquire) {
                     let now = Instant::now();
                     let gap = streams[focused].next_due.saturating_duration_since(now);
                     let Some(next) = (0..streams.len())

@@ -14,6 +14,7 @@ public:
     OvrDirectModeComponent(
         std::shared_ptr<CD3DRender> pD3DRender, std::shared_ptr<PoseHistory> poseHistory
     );
+    ~OvrDirectModeComponent();
 
     void SetEncoder(std::shared_ptr<CEncoder> pEncoder);
 
@@ -70,12 +71,12 @@ private:
     ComPtr<IDXGIKeyedMutex> m_cachedSyncMutex;
 
     static const int MAX_LAYERS = 10;
-    int m_submitLayer;
-    SubmitLayerPerEye_t m_submitLayers[MAX_LAYERS][2];
-    vr::HmdQuaternion_t m_prevFramePoseRotation;
-    vr::HmdQuaternion_t m_framePoseRotation;
-    uint64_t m_targetTimestampNs;
-    uint64_t m_prevTargetTimestampNs;
+    int m_submitLayer = 0;
+    SubmitLayerPerEye_t m_submitLayers[MAX_LAYERS][2] = {};
+    vr::HmdQuaternion_t m_prevFramePoseRotation = {};
+    vr::HmdQuaternion_t m_framePoseRotation = {};
+    uint64_t m_targetTimestampNs = 0;
+    uint64_t m_prevTargetTimestampNs = 0;
 
     std::mutex m_presentMutex;
 };

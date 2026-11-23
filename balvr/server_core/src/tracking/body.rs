@@ -48,7 +48,10 @@ impl BodyTrackingSink {
     pub fn new(config: BodyTrackingSinkConfig, local_osc_port: u16) -> Result<Self> {
         match config {
             BodyTrackingSinkConfig::VrchatBodyOsc { port } => {
-                let socket = UdpSocket::bind(format!("127.0.0.1:{local_osc_port}"))?;
+                // FaceTrackingSink may already hold `local_osc_port`; fall back to an ephemeral
+                // local port so both OSC sinks can run together without EADDRINUSE.
+                let socket = UdpSocket::bind(format!("127.0.0.1:{local_osc_port}"))
+                    .or_else(|_| UdpSocket::bind("127.0.0.1:0"))?;
                 socket.connect(format!("127.0.0.1:{port}"))?;
 
                 Ok(Self {
@@ -204,8 +207,8 @@ pub fn append_default_trackers(skeleton: &BodySkeleton, out: &mut Vec<(u64, Devi
             }
         }
         BodySkeleton::Bd(skeleton) => {
-            push_pose(*BODY_HIPS_ID, skeleton.0[SPINE3_BD]);
-            push_pose(*BODY_CHEST_ID, skeleton.0[PELVIS_BD]);
+            push_pose(*BODY_HIPS_ID, skeleton.0[PELVIS_BD]);
+            push_pose(*BODY_CHEST_ID, skeleton.0[SPINE3_BD]);
             push_pose(*BODY_LEFT_ELBOW_ID, skeleton.0[LEFT_ELBOW_BD]);
             push_pose(*BODY_RIGHT_ELBOW_ID, skeleton.0[RIGHT_ELBOW_BD]);
             push_pose(*BODY_LEFT_KNEE_ID, skeleton.0[LEFT_KNEE_BD]);

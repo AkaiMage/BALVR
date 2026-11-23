@@ -2740,7 +2740,8 @@ unsafe extern "system" fn xr_end_frame(
     };
     // Keep submissions ordered with image deregistration on the same pipe.
     let mut link = link.lock().unwrap_or_else(|error| error.into_inner());
-    let prepared = with_runtime(|runtime| -> Result<Option<(Submit, [(u64, u32, u64); 32], usize)>, xr::Result> {
+    const MAX_FENCE_ALLOCS: usize = 64;
+    let prepared = with_runtime(|runtime| -> Result<Option<(Submit, [(u64, u32, u64); MAX_FENCE_ALLOCS], usize)>, xr::Result> {
         #[cfg(debug_assertions)]
         if !runtime.tracking.is_empty()
             && !runtime
@@ -2762,203 +2763,220 @@ unsafe extern "system" fn xr_end_frame(
         let mut skipped_unsupported = false;
         // Deduplicate fence signal allocation when the same swapchain image appears multiple
         // times in one xrEndFrame (e.g. single-pass stereo array or side-by-side texture).
-        let mut fence_alloc = [(0u64, 0u32, 0u64, 0u64, 0u64); 32];
+        // Up to 16 projection layers (2 eyes each) + 16 quad layers = 48 distinct images max.
+        let mut fence_alloc = [(0u64, 0u32, 0u64, 0u64, 0u64); MAX_FENCE_ALLOCS];
         let mut fence_alloc_len = 0usize;
-        let mut get_fence_sync = |swapchains: &mut HashMap<u64, SwapchainRec>,
-                                  chain_id: u64,
-                                  image_index: u32|
-         -> (u64, u64) {
-            for &(cid, idx, wait, signal, _) in &fence_alloc[..fence_alloc_len] {
-                if cid == chain_id && idx == image_index {
-                    return (wait, signal);
+        let build_result: Result<bool, xr::Result> = (|| {
+            let mut get_fence_sync = |swapchains: &mut HashMap<u64, SwapchainRec>,
+                                      chain_id: u64,
+                                      image_index: u32|
+             -> (u64, u64) {
+                for &(cid, idx, wait, signal, _) in &fence_alloc[..fence_alloc_len] {
+                    if cid == chain_id && idx == image_index {
+                        return (wait, signal);
+                    }
                 }
-            }
-            let Some(chain) = swapchains.get_mut(&chain_id) else {
-                return (0, 0);
+                let Some(chain) = swapchains.get_mut(&chain_id) else {
+                    return (0, 0);
+                };
+                let is_static = chain.static_image;
+                let (wait, signal, prev) =
+                    chain.images[image_index as usize].prepare_submit(is_static);
+                if signal > 0 && fence_alloc_len < fence_alloc.len() {
+                    fence_alloc[fence_alloc_len] = (chain_id, image_index, wait, signal, prev);
+                    fence_alloc_len += 1;
+                }
+                (wait, signal)
             };
-            let is_static = chain.static_image;
-            let (wait, signal, prev) = chain.images[image_index as usize].prepare_submit(is_static);
-            if signal > 0 && fence_alloc_len < fence_alloc.len() {
-                fence_alloc[fence_alloc_len] = (chain_id, image_index, wait, signal, prev);
-                fence_alloc_len += 1;
-            }
-            (wait, signal)
-        };
 
-        for index in 0..info.layer_count {
-            let candidate = unsafe { *info.layers.add(index as usize) };
-            if candidate.is_null() {
-                continue;
-            }
-            let ty = unsafe { &*candidate }.ty;
-            if ty == xr::StructureType::COMPOSITION_LAYER_PROJECTION {
-                if projections.len() >= 16 {
+            for index in 0..info.layer_count {
+                let candidate = unsafe { *info.layers.add(index as usize) };
+                if candidate.is_null() {
                     continue;
                 }
-                let projection = unsafe { &*(candidate as *const xr::CompositionLayerProjection) };
-                if projection.view_count == 0 || projection.views.is_null() {
-                    return Err(xr::Result::ERROR_LAYER_INVALID);
-                }
-                let left = unsafe { &*projection.views };
-                let right = if projection.view_count > 1 {
-                    unsafe { &*projection.views.add(1) }
-                } else {
-                    left
-                };
-                #[cfg(debug_assertions)]
-                if projections.is_empty()
-                    && let Ok(Some((proj_space_stage, _, _, _, _))) =
-                        runtime.space_in_stage(projection.space.into_raw(), info.display_time)
-                {
-                    use balvr_common::glam::EulerRot;
+                let ty = unsafe { &*candidate }.ty;
+                if ty == xr::StructureType::COMPOSITION_LAYER_PROJECTION {
+                    if projections.len() >= 16 {
+                        continue;
+                    }
+                    let projection =
+                        unsafe { &*(candidate as *const xr::CompositionLayerProjection) };
+                    if projection.view_count == 0 || projection.views.is_null() {
+                        return Err(xr::Result::ERROR_LAYER_INVALID);
+                    }
+                    let left = unsafe { &*projection.views };
+                    let right = if projection.view_count > 1 {
+                        unsafe { &*projection.views.add(1) }
+                    } else {
+                        left
+                    };
+                    #[cfg(debug_assertions)]
+                    if projections.is_empty()
+                        && let Ok(Some((proj_space_stage, _, _, _, _))) =
+                            runtime.space_in_stage(projection.space.into_raw(), info.display_time)
+                    {
+                        use balvr_common::glam::EulerRot;
 
-                    let expected_l = glam_pose(tracking.head) * glam_pose(tracking.eyes[0]);
-                    let submitted_l = proj_space_stage * pose_from_xr(left.pose);
-                    let ang_deg = expected_l
-                        .orientation
-                        .angle_between(submitted_l.orientation)
-                        .to_degrees();
-                    let pos_m = expected_l.position.distance(submitted_l.position);
-                    let fov_diff = (left.fov.angle_left - tracking.fov[0][0])
-                        .abs()
-                        .max((left.fov.angle_right - tracking.fov[0][1]).abs())
-                        .max((left.fov.angle_up - tracking.fov[0][2]).abs())
-                        .max((left.fov.angle_down - tracking.fov[0][3]).abs());
-                    if ang_deg > 0.5 || pos_m > 0.01 || fov_diff > 0.005 {
-                        let dq = (expected_l.orientation.inverse() * submitted_l.orientation)
-                            .normalize();
-                        let (yaw, pitch, roll) = dq.to_euler(EulerRot::YXZ);
-                        crate::ipc::trace_runtime(&format!(
-                            "[JUMP-DIAG] xrEndFrame view mismatch: ang={:.2}deg (pitch={:+.2} yaw={:+.2} roll={:+.2}) pos={:.3}m fov_diff={:.4}rad display_time={} stamp_ns={}",
-                            ang_deg,
-                            pitch.to_degrees(),
-                            yaw.to_degrees(),
-                            roll.to_degrees(),
-                            pos_m,
-                            fov_diff,
-                            info.display_time.as_nanos(),
-                            tracking.stamp_ns,
-                        ));
+                        let expected_l = glam_pose(tracking.head) * glam_pose(tracking.eyes[0]);
+                        let submitted_l = proj_space_stage * pose_from_xr(left.pose);
+                        let ang_deg = expected_l
+                            .orientation
+                            .angle_between(submitted_l.orientation)
+                            .to_degrees();
+                        let pos_m = expected_l.position.distance(submitted_l.position);
+                        let fov_diff = (left.fov.angle_left - tracking.fov[0][0])
+                            .abs()
+                            .max((left.fov.angle_right - tracking.fov[0][1]).abs())
+                            .max((left.fov.angle_up - tracking.fov[0][2]).abs())
+                            .max((left.fov.angle_down - tracking.fov[0][3]).abs());
+                        if ang_deg > 0.5 || pos_m > 0.01 || fov_diff > 0.005 {
+                            let dq = (expected_l.orientation.inverse() * submitted_l.orientation)
+                                .normalize();
+                            let (yaw, pitch, roll) = dq.to_euler(EulerRot::YXZ);
+                            crate::ipc::trace_runtime(&format!(
+                                "[JUMP-DIAG] xrEndFrame view mismatch: ang={:.2}deg (pitch={:+.2} yaw={:+.2} roll={:+.2}) pos={:.3}m fov_diff={:.4}rad display_time={} stamp_ns={}",
+                                ang_deg,
+                                pitch.to_degrees(),
+                                yaw.to_degrees(),
+                                roll.to_degrees(),
+                                pos_m,
+                                fov_diff,
+                                info.display_time.as_nanos(),
+                                tracking.stamp_ns,
+                            ));
+                        }
                     }
-                }
-                let left_chain_id = left.sub_image.swapchain.into_raw();
-                let right_chain_id = right.sub_image.swapchain.into_raw();
-                let (left_index, left_handle, left_w, left_h, left_arr) = {
-                    let chain = runtime
-                        .swapchains
-                        .get(&left_chain_id)
-                        .ok_or(xr::Result::ERROR_LAYER_INVALID)?;
-                    let idx = chain.last_released.ok_or(xr::Result::ERROR_LAYER_INVALID)?;
-                    let handle = chain
-                        .images
-                        .get(idx as usize)
-                        .and_then(SwapchainImage::shared_handle)
-                        .ok_or(xr::Result::ERROR_LAYER_INVALID)?;
-                    (idx, handle, chain.width, chain.height, chain.array_size)
-                };
-                let (right_index, right_handle, right_w, right_h, right_arr) = {
-                    let chain = runtime
-                        .swapchains
-                        .get(&right_chain_id)
-                        .ok_or(xr::Result::ERROR_LAYER_INVALID)?;
-                    let idx = chain.last_released.ok_or(xr::Result::ERROR_LAYER_INVALID)?;
-                    let handle = chain
-                        .images
-                        .get(idx as usize)
-                        .and_then(SwapchainImage::shared_handle)
-                        .ok_or(xr::Result::ERROR_LAYER_INVALID)?;
-                    (idx, handle, chain.width, chain.height, chain.array_size)
-                };
-                let (left_fence_wait, left_fence_signal) =
-                    get_fence_sync(&mut runtime.swapchains, left_chain_id, left_index);
-                let (right_fence_wait, right_fence_signal) =
-                    get_fence_sync(&mut runtime.swapchains, right_chain_id, right_index);
-                if projections.is_empty() {
-                    static LOGGED_SUBMIT: std::sync::atomic::AtomicBool =
-                        std::sync::atomic::AtomicBool::new(false);
-                    if !LOGGED_SUBMIT.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                        crate::ipc::trace_runtime(&format!(
-                            "submit layers {} views {} swapchains {}/{} arrays {}/{} slices {}/{} rects {}x{} {}x{}",
-                            info.layer_count,
-                            projection.view_count,
-                            left_chain_id,
-                            right_chain_id,
-                            left_arr,
-                            right_arr,
-                            left.sub_image.image_array_index,
-                            right.sub_image.image_array_index,
-                            left.sub_image.image_rect.extent.width,
-                            left.sub_image.image_rect.extent.height,
-                            right.sub_image.image_rect.extent.width,
-                            right.sub_image.image_rect.extent.height,
-                        ));
+                    let left_chain_id = left.sub_image.swapchain.into_raw();
+                    let right_chain_id = right.sub_image.swapchain.into_raw();
+                    let (left_index, left_handle, left_w, left_h, left_arr) = {
+                        let chain = runtime
+                            .swapchains
+                            .get(&left_chain_id)
+                            .ok_or(xr::Result::ERROR_LAYER_INVALID)?;
+                        let idx = chain.last_released.ok_or(xr::Result::ERROR_LAYER_INVALID)?;
+                        let handle = chain
+                            .images
+                            .get(idx as usize)
+                            .and_then(SwapchainImage::shared_handle)
+                            .ok_or(xr::Result::ERROR_LAYER_INVALID)?;
+                        (idx, handle, chain.width, chain.height, chain.array_size)
+                    };
+                    let (right_index, right_handle, right_w, right_h, right_arr) = {
+                        let chain = runtime
+                            .swapchains
+                            .get(&right_chain_id)
+                            .ok_or(xr::Result::ERROR_LAYER_INVALID)?;
+                        let idx = chain.last_released.ok_or(xr::Result::ERROR_LAYER_INVALID)?;
+                        let handle = chain
+                            .images
+                            .get(idx as usize)
+                            .and_then(SwapchainImage::shared_handle)
+                            .ok_or(xr::Result::ERROR_LAYER_INVALID)?;
+                        (idx, handle, chain.width, chain.height, chain.array_size)
+                    };
+                    let (left_fence_wait, left_fence_signal) =
+                        get_fence_sync(&mut runtime.swapchains, left_chain_id, left_index);
+                    let (right_fence_wait, right_fence_signal) =
+                        get_fence_sync(&mut runtime.swapchains, right_chain_id, right_index);
+                    if projections.is_empty() {
+                        static LOGGED_SUBMIT: std::sync::atomic::AtomicBool =
+                            std::sync::atomic::AtomicBool::new(false);
+                        if !LOGGED_SUBMIT.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            crate::ipc::trace_runtime(&format!(
+                                "submit layers {} views {} swapchains {}/{} arrays {}/{} slices {}/{} rects {}x{} {}x{}",
+                                info.layer_count,
+                                projection.view_count,
+                                left_chain_id,
+                                right_chain_id,
+                                left_arr,
+                                right_arr,
+                                left.sub_image.image_array_index,
+                                right.sub_image.image_array_index,
+                                left.sub_image.image_rect.extent.width,
+                                left.sub_image.image_rect.extent.height,
+                                right.sub_image.image_rect.extent.width,
+                                right.sub_image.image_rect.extent.height,
+                            ));
+                        }
                     }
-                }
-                projections.push(ProjectionLayerMsg {
-                    left_handle,
-                    right_handle,
-                    left_fence_wait,
-                    left_fence_signal,
-                    right_fence_wait,
-                    right_fence_signal,
-                    left_slice: left.sub_image.image_array_index,
-                    right_slice: right.sub_image.image_array_index,
-                    left_bounds: uv_bounds(left.sub_image.image_rect, left_w, left_h),
-                    right_bounds: uv_bounds(right.sub_image.image_rect, right_w, right_h),
-                    layer_flags: projection.layer_flags,
-                });
-            } else if ty == xr::StructureType::COMPOSITION_LAYER_QUAD {
-                if quads.len() >= 16 {
-                    continue;
-                }
-                let quad = unsafe { &*(candidate as *const xr::CompositionLayerQuad) };
-                if quad.size.width <= 0.0 || quad.size.height <= 0.0 {
-                    continue;
-                }
-                let Some((space_stage, _, _, _, _)) =
-                    runtime.space_in_stage(quad.space.into_raw(), info.display_time)?
-                else {
-                    continue;
-                };
-                let chain_id = quad.sub_image.swapchain.into_raw();
-                let (image_index, handle, chain_w, chain_h) = {
-                    let chain = runtime
-                        .swapchains
-                        .get(&chain_id)
-                        .ok_or(xr::Result::ERROR_LAYER_INVALID)?;
-                    let Some(idx) = chain.last_released else {
+                    projections.push(ProjectionLayerMsg {
+                        left_handle,
+                        right_handle,
+                        left_fence_wait,
+                        left_fence_signal,
+                        right_fence_wait,
+                        right_fence_signal,
+                        left_slice: left.sub_image.image_array_index,
+                        right_slice: right.sub_image.image_array_index,
+                        left_bounds: uv_bounds(left.sub_image.image_rect, left_w, left_h),
+                        right_bounds: uv_bounds(right.sub_image.image_rect, right_w, right_h),
+                        layer_flags: projection.layer_flags,
+                    });
+                } else if ty == xr::StructureType::COMPOSITION_LAYER_QUAD {
+                    if quads.len() >= 16 {
+                        continue;
+                    }
+                    let quad = unsafe { &*(candidate as *const xr::CompositionLayerQuad) };
+                    if quad.size.width <= 0.0 || quad.size.height <= 0.0 {
+                        continue;
+                    }
+                    let Some((space_stage, _, _, _, _)) =
+                        runtime.space_in_stage(quad.space.into_raw(), info.display_time)?
+                    else {
                         continue;
                     };
-                    let handle = chain
-                        .images
-                        .get(idx as usize)
-                        .and_then(SwapchainImage::shared_handle)
-                        .ok_or(xr::Result::ERROR_LAYER_INVALID)?;
-                    (idx, handle, chain.width, chain.height)
-                };
-                let (fence_wait, fence_signal) =
-                    get_fence_sync(&mut runtime.swapchains, chain_id, image_index);
-                let quad_in_stage = space_stage * pose_from_xr(quad.pose);
-                let pose_in_head = msg_from_glam(head_inv * quad_in_stage);
-                let eye_visibility = match quad.eye_visibility {
-                    1 => 1,
-                    2 => 2,
-                    _ => 0,
-                };
-                quads.push(QuadLayerMsg {
-                    handle,
-                    fence_wait,
-                    fence_signal,
-                    slice: quad.sub_image.image_array_index,
-                    bounds: uv_bounds(quad.sub_image.image_rect, chain_w, chain_h),
-                    pose_in_head,
-                    size: [quad.size.width, quad.size.height],
-                    eye_visibility,
-                    layer_flags: quad.layer_flags,
-                });
-            } else {
-                skipped_unsupported = true;
+                    let chain_id = quad.sub_image.swapchain.into_raw();
+                    let (image_index, handle, chain_w, chain_h) = {
+                        let chain = runtime
+                            .swapchains
+                            .get(&chain_id)
+                            .ok_or(xr::Result::ERROR_LAYER_INVALID)?;
+                        let Some(idx) = chain.last_released else {
+                            continue;
+                        };
+                        let handle = chain
+                            .images
+                            .get(idx as usize)
+                            .and_then(SwapchainImage::shared_handle)
+                            .ok_or(xr::Result::ERROR_LAYER_INVALID)?;
+                        (idx, handle, chain.width, chain.height)
+                    };
+                    let (fence_wait, fence_signal) =
+                        get_fence_sync(&mut runtime.swapchains, chain_id, image_index);
+                    let quad_in_stage = space_stage * pose_from_xr(quad.pose);
+                    let pose_in_head = msg_from_glam(head_inv * quad_in_stage);
+                    let eye_visibility = match quad.eye_visibility {
+                        1 => 1,
+                        2 => 2,
+                        _ => 0,
+                    };
+                    quads.push(QuadLayerMsg {
+                        handle,
+                        fence_wait,
+                        fence_signal,
+                        slice: quad.sub_image.image_array_index,
+                        bounds: uv_bounds(quad.sub_image.image_rect, chain_w, chain_h),
+                        pose_in_head,
+                        size: [quad.size.width, quad.size.height],
+                        eye_visibility,
+                        layer_flags: quad.layer_flags,
+                    });
+                } else {
+                    skipped_unsupported = true;
+                }
             }
+            Ok(skipped_unsupported)
+        })();
+        if let Err(err) = build_result {
+            // Roll back any D3D12 fence allocations made before the mid-frame error.
+            for &(chain_id, img_idx, _, _, prev) in &fence_alloc[..fence_alloc_len] {
+                if let Some(chain) = runtime.swapchains.get_mut(&chain_id)
+                    && let Some(image) = chain.images.get_mut(img_idx as usize)
+                {
+                    image.rollback_submit(prev);
+                }
+            }
+            return Err(err);
         }
         if skipped_unsupported && !runtime.logged_extra_layers {
             runtime.logged_extra_layers = true;
@@ -2969,7 +2987,7 @@ unsafe extern "system" fn xr_end_frame(
         if projections.is_empty() && quads.is_empty() {
             return Ok(None);
         }
-        let mut rollbacks = [(0u64, 0u32, 0u64); 32];
+        let mut rollbacks = [(0u64, 0u32, 0u64); MAX_FENCE_ALLOCS];
         for (dst, &(chain_id, img_idx, _, _, prev)) in rollbacks
             .iter_mut()
             .zip(&fence_alloc[..fence_alloc_len])

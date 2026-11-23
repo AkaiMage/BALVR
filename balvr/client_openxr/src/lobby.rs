@@ -14,10 +14,12 @@ pub struct Lobby {
     interaction_ctx: Arc<RwLock<InteractionContext>>,
     platform: Platform,
     reference_space: xr::Space,
+    /// Declared before `swapchains` so Vulkan image views/framebuffers and GPU work finish before
+    /// `xrDestroySwapchain` destroys the underlying `VkImage`s.
+    renderer: LobbyRenderer,
     swapchains: [xr::Swapchain<xr::Vulkan>; 2],
     view_resolution: UVec2,
     reference_space_type: xr::ReferenceSpaceType,
-    renderer: LobbyRenderer,
 }
 
 impl Lobby {

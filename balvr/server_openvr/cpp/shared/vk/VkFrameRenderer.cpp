@@ -1802,12 +1802,14 @@ bool VkFrameRenderer::ConvertToYuv(
     fn.beginCommandBuffer(cmd, &bi);
 
     // Transition multi-planar YUV target into GENERAL for direct plane writes.
+    // srcStageMask must match (or follow) the COMPUTE_SHADER_BIT semaphore wait stage so the
+    // layout transition is ordered after any prior VCN read via waitBinarySem.
     TransitionImage(
         cmd,
         dstYuv.image,
         VK_IMAGE_LAYOUT_UNDEFINED,
         VK_IMAGE_LAYOUT_GENERAL,
-        VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
         0,
         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
         VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
