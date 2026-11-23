@@ -85,34 +85,32 @@ pub struct SideInput {
     pub menu: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
+enum MiddlePinch {
+    #[default]
+    Idle,
+    Tapping {
+        start_palm: Vec3,
+        held_s: f32,
+    },
+    Scrolling,
+}
+
+impl MiddlePinch {
+    fn is_down(self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
 pub struct HandGestures {
     pinch: bool,
-    middle: bool,
+    middle: MiddlePinch,
     ring: bool,
-    middle_at: Option<Vec3>,
-    middle_dragged: bool,
-    middle_held: f32,
     last_aim: Option<Pose>,
     last_palm: Option<Vec3>,
     /// Aim direction held from before the pinch started closing.
     locked_forward: Option<Vec3>,
-}
-
-impl Default for HandGestures {
-    fn default() -> Self {
-        Self {
-            pinch: false,
-            middle: false,
-            ring: false,
-            middle_at: None,
-            middle_dragged: false,
-            middle_held: 0.0,
-            last_aim: None,
-            last_palm: None,
-            locked_forward: None,
-        }
-    }
 }
 
 impl HandGestures {
@@ -153,22 +151,20 @@ impl HandGestures {
                 joints[LITTLE_TIP].position,
             );
 
-        let was_middle = self.middle;
-        let was_dragged = self.middle_dragged;
-        let was_held = self.middle_held;
+        let prev_middle = self.middle;
         let was_ring = self.ring;
-        if fist {
+        let middle_down = if fist {
             self.pinch = false;
-            self.middle = false;
             self.ring = false;
-            self.middle_at = None;
-            self.middle_dragged = false;
-            self.middle_held = 0.0;
+            false
         } else {
             self.pinch = latched(self.pinch, thumb.distance(index_tip));
-            self.middle = latched(self.middle, thumb.distance(joints[MIDDLE_TIP].position));
             self.ring = latched(self.ring, thumb.distance(joints[RING_TIP].position));
-        }
+            latched(
+                self.middle.is_down(),
+                thumb.distance(joints[MIDDLE_TIP].position),
+            )
+        };
 
         let aim = self.stabilized_aim(joints, fist, thumb.distance(index_tip));
         if aim.is_some() {
@@ -176,13 +172,25 @@ impl HandGestures {
         }
 
         let mut scroll = Vec2::ZERO;
-        if self.middle {
-            let start = *self.middle_at.get_or_insert(palm.position);
-            if start.distance(palm.position) >= DRAG_SLOP_M {
-                self.middle_dragged = true;
-            }
-            self.middle_held += dt;
-            if self.middle_dragged
+        if middle_down {
+            self.middle = match self.middle {
+                MiddlePinch::Idle => MiddlePinch::Tapping {
+                    start_palm: palm.position,
+                    held_s: dt,
+                },
+                MiddlePinch::Tapping { start_palm, held_s } => {
+                    if start_palm.distance(palm.position) >= DRAG_SLOP_M {
+                        MiddlePinch::Scrolling
+                    } else {
+                        MiddlePinch::Tapping {
+                            start_palm,
+                            held_s: held_s + dt,
+                        }
+                    }
+                }
+                MiddlePinch::Scrolling => MiddlePinch::Scrolling,
+            };
+            if matches!(self.middle, MiddlePinch::Scrolling)
                 && let Some(previous) = self.last_palm
             {
                 let delta = palm.position - previous;
@@ -193,19 +201,15 @@ impl HandGestures {
                 scroll = scroll.clamp(Vec2::splat(-1.0), Vec2::splat(1.0));
             }
         } else {
-            self.middle_at = None;
-            self.middle_dragged = false;
-            self.middle_held = 0.0;
+            self.middle = MiddlePinch::Idle;
         }
         self.last_palm = Some(palm.position);
 
         // A fist clearing the pinch is a grab, not a click. A long hold is not a tap.
-        let right_click = was_middle
-            && !self.middle
+        let right_click = !middle_down
             && !fist
-            && !was_dragged
-            && was_held <= TAP_MAX_S
-            && !self.pinch;
+            && !self.pinch
+            && matches!(prev_middle, MiddlePinch::Tapping { held_s, .. } if held_s <= TAP_MAX_S);
         let menu = !was_ring && self.ring && !self.pinch;
 
         Some(HandInput {

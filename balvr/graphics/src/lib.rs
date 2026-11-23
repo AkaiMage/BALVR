@@ -68,16 +68,27 @@ struct AcquireSemaphoreGuard {
     consumed: Arc<AtomicBool>,
 }
 
+#[derive(Clone)]
+enum DecodedFrameBacking {
+    Null,
+    Ahb {
+        buffer: std::ptr::NonNull<c_void>,
+        lease: Option<Arc<dyn Any + Send + Sync>>,
+        acquire_fence: Option<Arc<SyncFdGuard>>,
+    },
+    NativeVulkan {
+        image: NativeVulkanImage,
+        _lease: Arc<dyn Any + Send + Sync>,
+        acquire_semaphore: Option<Arc<AcquireSemaphoreGuard>>,
+    },
+}
+
 /// A decoded video frame (`AHardwareBuffer*` or same-device `NativeVulkanImage`) together with an
 /// optional RAII lease that keeps the backing `AImage` / PyroWave pool buffer pinned against
 /// decoder reuse, plus an optional acquire sync primitive (`SYNC_FD` or intra-device `VkSemaphore`).
 #[derive(Clone)]
 pub struct DecodedFrame {
-    buffer: *mut c_void,
-    native_vk: Option<NativeVulkanImage>,
-    lease: Option<Arc<dyn Any + Send + Sync>>,
-    acquire_fence: Option<Arc<SyncFdGuard>>,
-    acquire_semaphore: Option<Arc<AcquireSemaphoreGuard>>,
+    backing: DecodedFrameBacking,
 }
 
 unsafe impl Send for DecodedFrame {}
@@ -85,26 +96,43 @@ unsafe impl Sync for DecodedFrame {}
 
 impl fmt::Debug for DecodedFrame {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DecodedFrame")
-            .field("buffer", &self.buffer)
-            .field("has_native_vk", &self.native_vk.is_some())
-            .field("has_lease", &self.lease.is_some())
-            .field("has_fence", &self.acquire_fence.is_some())
-            .field("has_semaphore", &self.acquire_semaphore.is_some())
-            .finish()
+        match &self.backing {
+            DecodedFrameBacking::Null => f.debug_struct("DecodedFrame::Null").finish(),
+            DecodedFrameBacking::Ahb {
+                buffer,
+                lease,
+                acquire_fence,
+            } => f
+                .debug_struct("DecodedFrame::Ahb")
+                .field("buffer", &buffer.as_ptr())
+                .field("has_lease", &lease.is_some())
+                .field("has_fence", &acquire_fence.is_some())
+                .finish(),
+            DecodedFrameBacking::NativeVulkan {
+                image,
+                acquire_semaphore,
+                ..
+            } => f
+                .debug_struct("DecodedFrame::NativeVulkan")
+                .field("size", &image.size)
+                .field("has_semaphore", &acquire_semaphore.is_some())
+                .finish(),
+        }
     }
 }
 
 impl DecodedFrame {
     /// Wraps a raw buffer pointer with no backing lease or fence (used in unit tests and C API).
     pub fn from_raw(buffer: *mut c_void) -> Self {
-        Self {
-            buffer,
-            native_vk: None,
-            lease: None,
-            acquire_fence: None,
-            acquire_semaphore: None,
-        }
+        let backing = match std::ptr::NonNull::new(buffer) {
+            Some(buffer) => DecodedFrameBacking::Ahb {
+                buffer,
+                lease: None,
+                acquire_fence: None,
+            },
+            None => DecodedFrameBacking::Null,
+        };
+        Self { backing }
     }
 
     /// Wraps a decoded `AHardwareBuffer*` with a backing lease and optional Android `SYNC_FD`.
@@ -115,15 +143,18 @@ impl DecodedFrame {
         lease: Arc<dyn Any + Send + Sync>,
         acquire_fence_fd: Option<i32>,
     ) -> Self {
-        Self {
-            buffer,
-            native_vk: None,
-            lease: Some(lease),
-            acquire_fence: acquire_fence_fd
-                .filter(|&fd| fd >= 0)
-                .map(|fd| Arc::new(SyncFdGuard(std::sync::atomic::AtomicI32::new(fd)))),
-            acquire_semaphore: None,
-        }
+        let acquire_fence = acquire_fence_fd
+            .filter(|&fd| fd >= 0)
+            .map(|fd| Arc::new(SyncFdGuard(std::sync::atomic::AtomicI32::new(fd))));
+        let backing = match std::ptr::NonNull::new(buffer) {
+            Some(buffer) => DecodedFrameBacking::Ahb {
+                buffer,
+                lease: Some(lease),
+                acquire_fence,
+            },
+            None => DecodedFrameBacking::Null,
+        };
+        Self { backing }
     }
 
     /// Wraps a decoded same-device Vulkan image (`VkImage`/`VkImageView` in
@@ -140,45 +171,64 @@ impl DecodedFrame {
     ) -> Self {
         let ready_sem = vk::Semaphore::from_raw(ready_semaphore_raw);
         Self {
-            buffer: ptr::null_mut(),
-            native_vk: Some(NativeVulkanImage {
-                image: vk::Image::from_raw(image_raw),
-                view: vk::ImageView::from_raw(view_raw),
-                size,
-            }),
-            lease: Some(lease),
-            acquire_fence: None,
-            acquire_semaphore: (ready_sem != vk::Semaphore::null()).then(|| {
-                Arc::new(AcquireSemaphoreGuard {
-                    semaphore: std::sync::atomic::AtomicU64::new(ready_semaphore_raw),
-                    consumed: sem_consumed,
-                })
-            }),
+            backing: DecodedFrameBacking::NativeVulkan {
+                image: NativeVulkanImage {
+                    image: vk::Image::from_raw(image_raw),
+                    view: vk::ImageView::from_raw(view_raw),
+                    size,
+                },
+                _lease: lease,
+                acquire_semaphore: (ready_sem != vk::Semaphore::null()).then(|| {
+                    Arc::new(AcquireSemaphoreGuard {
+                        semaphore: std::sync::atomic::AtomicU64::new(ready_semaphore_raw),
+                        consumed: sem_consumed,
+                    })
+                }),
+            },
         }
     }
 
     pub fn as_ptr(&self) -> *mut c_void {
-        self.buffer
+        match &self.backing {
+            DecodedFrameBacking::Ahb { buffer, .. } => buffer.as_ptr(),
+            DecodedFrameBacking::Null | DecodedFrameBacking::NativeVulkan { .. } => ptr::null_mut(),
+        }
     }
 
     pub fn native_vk(&self) -> Option<NativeVulkanImage> {
-        self.native_vk
+        match &self.backing {
+            DecodedFrameBacking::NativeVulkan { image, .. } => Some(*image),
+            DecodedFrameBacking::Null | DecodedFrameBacking::Ahb { .. } => None,
+        }
     }
 
     pub fn is_null(&self) -> bool {
-        self.buffer.is_null() && self.native_vk.is_none()
+        matches!(self.backing, DecodedFrameBacking::Null)
     }
 
     /// Atomically takes ownership of the acquire `SYNC_FD` (at most once across clones).
     pub fn take_acquire_fence_fd(&self) -> Option<i32> {
-        let fd = self.acquire_fence.as_ref()?.0.swap(-1, Ordering::AcqRel);
+        let DecodedFrameBacking::Ahb {
+            acquire_fence: Some(fence),
+            ..
+        } = &self.backing
+        else {
+            return None;
+        };
+        let fd = fence.0.swap(-1, Ordering::AcqRel);
         (fd >= 0).then_some(fd)
     }
 
     /// Atomically claims the intra-device binary `VkSemaphore` (at most once across clones) and
     /// marks it consumed so the producer knows it will be unsignaled by a queue wait.
     pub fn take_acquire_semaphore(&self) -> Option<vk::Semaphore> {
-        let guard = self.acquire_semaphore.as_ref()?;
+        let DecodedFrameBacking::NativeVulkan {
+            acquire_semaphore: Some(guard),
+            ..
+        } = &self.backing
+        else {
+            return None;
+        };
         let raw = guard.semaphore.swap(0, Ordering::AcqRel);
         if raw == 0 {
             return None;

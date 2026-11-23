@@ -266,31 +266,108 @@ pub(crate) fn recycle_video_payload(ctx: &ConnectionContext, mut buf: Vec<u8>) {
 /// While a rolling recording waits for its IDR, how often to ask the encoder for one again.
 const ROLLING_IDR_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Explicit packet-loss and IDR recovery state for a video stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StreamRecovery {
+    /// Stream has a valid reference frame and no slice of the current picture was dropped.
+    Healthy,
+    /// Client needs an IDR before non-IDR frames should be sent (when `avoid_video_glitching` is on).
+    WaitingForIdr,
+    /// An earlier slice of `timestamp` was dropped, so the remaining slices of `timestamp` must
+    /// also be dropped to avoid sending a picture with a hole in it.
+    DroppingFrame {
+        timestamp: Duration,
+        waiting_for_idr: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SliceDecision {
+    Send,
+    DropBrokenFrame,
+    DropWaitingForIdr,
+}
+
+impl StreamRecovery {
+    pub(crate) fn on_slice(
+        &mut self,
+        timestamp: Duration,
+        is_idr: bool,
+        is_frame_complete: bool,
+        avoid_video_glitching: bool,
+    ) -> SliceDecision {
+        if let Self::DroppingFrame {
+            timestamp: broken_ts,
+            waiting_for_idr,
+        } = *self
+        {
+            if broken_ts == timestamp {
+                if is_frame_complete {
+                    *self = if waiting_for_idr {
+                        Self::WaitingForIdr
+                    } else {
+                        Self::Healthy
+                    };
+                }
+                return SliceDecision::DropBrokenFrame;
+            }
+            *self = if waiting_for_idr {
+                Self::WaitingForIdr
+            } else {
+                Self::Healthy
+            };
+        }
+
+        // Only an IDR picture that has lost no earlier slice repairs the stream.
+        if is_idr {
+            *self = Self::Healthy;
+        }
+        if *self == Self::Healthy || !avoid_video_glitching {
+            SliceDecision::Send
+        } else {
+            if !is_frame_complete {
+                *self = Self::DroppingFrame {
+                    timestamp,
+                    waiting_for_idr: true,
+                };
+            }
+            SliceDecision::DropWaitingForIdr
+        }
+    }
+
+    pub(crate) fn on_send_full(&mut self, timestamp: Duration, is_frame_complete: bool) {
+        *self = if is_frame_complete {
+            Self::WaitingForIdr
+        } else {
+            Self::DroppingFrame {
+                timestamp,
+                waiting_for_idr: true,
+            }
+        };
+    }
+}
+
 /// The VR video queue of the current connection and the send state that belongs to it. Each
 /// connection starts from a fresh one.
 struct VideoChannel {
     sender: SyncSender<VideoPacket>,
-    /// Starts corrupted: the client didn't receive the initial IDR yet.
-    stream_corrupted: bool,
+    /// Starts waiting for the initial IDR.
+    recovery: StreamRecovery,
     last_idr_instant: Instant,
     /// When a rolling recording last asked for the IDR that starts its next file.
     last_rolling_idr_request: Option<Instant>,
     /// Bytes of the picture each eye is still sending, by timestamp.
     pending_frame_bytes: [Option<(Duration, usize)>; 2],
-    /// A failed send of one slice must not be followed by the rest of that frame, or the
-    /// client would decode a picture with a hole in it.
-    broken_frame: Option<Duration>,
 }
 
 impl VideoChannel {
     fn new(sender: SyncSender<VideoPacket>) -> Self {
         Self {
             sender,
-            stream_corrupted: true,
+            recovery: StreamRecovery::WaitingForIdr,
             last_idr_instant: Instant::now(),
             last_rolling_idr_request: None,
             pending_frame_bytes: [None; 2],
-            broken_frame: None,
         }
     }
 }
@@ -1181,10 +1258,6 @@ impl ServerCoreContext {
                 total
             };
 
-            if is_idr {
-                channel.stream_corrupted = false;
-            }
-
             if let Some(interval) = rolling_interval {
                 let now = Instant::now();
                 if now > channel.last_idr_instant + interval {
@@ -1206,63 +1279,68 @@ impl ServerCoreContext {
                 }
             }
 
-            if channel.broken_frame == Some(timestamp) {
-                if is_frame_complete {
-                    channel.broken_frame = None;
-                }
-                recycle_video_payload(&self.connection_context, nal_buffer);
-            } else if !channel.stream_corrupted || !avoid_video_glitching {
-                if self
-                    .connection_context
-                    .has_video_mirror
-                    .load(Ordering::Acquire)
-                    && let Some(sender) = &*self.connection_context.video_mirror_sender.lock()
-                {
-                    sender.send(nal_buffer.clone()).ok();
-                }
+            match channel.recovery.on_slice(
+                timestamp,
+                is_idr,
+                is_frame_complete,
+                avoid_video_glitching,
+            ) {
+                SliceDecision::Send => {
+                    if self
+                        .connection_context
+                        .has_video_mirror
+                        .load(Ordering::Acquire)
+                        && let Some(sender) = &*self.connection_context.video_mirror_sender.lock()
+                    {
+                        sender.send(nal_buffer.clone()).ok();
+                    }
 
-                if self
-                    .connection_context
-                    .has_video_recording
-                    .load(Ordering::Acquire)
-                    && let Some(file) = &mut *self.connection_context.video_recording_file.lock()
-                {
-                    file.write_all(&nal_buffer).ok();
-                }
+                    if self
+                        .connection_context
+                        .has_video_recording
+                        .load(Ordering::Acquire)
+                        && let Some(file) =
+                            &mut *self.connection_context.video_recording_file.lock()
+                    {
+                        file.write_all(&nal_buffer).ok();
+                    }
 
-                let sender_result = channel.sender.try_send(VideoPacket {
-                    header: VideoPacketHeader {
-                        timestamp,
-                        global_view_params,
-                        foveation_center_shifts,
-                        is_idr,
-                        is_frame_complete,
-                        eye_index,
-                        foveal_inset_origins: None,
-                    },
-                    payload: nal_buffer,
-                    enqueued_at: Instant::now(),
-                });
-                if let Err(err) = sender_result {
-                    let is_full = matches!(err, TrySendError::Full(_));
-                    let dropped = match err {
-                        TrySendError::Full(pkt) | TrySendError::Disconnected(pkt) => pkt,
-                    };
-                    recycle_video_payload(&self.connection_context, dropped.payload);
-                    if is_full {
-                        channel.stream_corrupted = true;
-                        channel.broken_frame = Some(timestamp);
-                        self.connection_context
-                            .events_sender
-                            .send(ServerCoreEvent::RequestIDR)
-                            .ok();
-                        warn!("Dropping video packet. Reason: Can't push to network");
+                    let sender_result = channel.sender.try_send(VideoPacket {
+                        header: VideoPacketHeader {
+                            timestamp,
+                            global_view_params,
+                            foveation_center_shifts,
+                            is_idr,
+                            is_frame_complete,
+                            eye_index,
+                            foveal_inset_origins: None,
+                        },
+                        payload: nal_buffer,
+                        enqueued_at: Instant::now(),
+                    });
+                    if let Err(err) = sender_result {
+                        let is_full = matches!(err, TrySendError::Full(_));
+                        let dropped = match err {
+                            TrySendError::Full(pkt) | TrySendError::Disconnected(pkt) => pkt,
+                        };
+                        recycle_video_payload(&self.connection_context, dropped.payload);
+                        if is_full {
+                            channel.recovery.on_send_full(timestamp, is_frame_complete);
+                            self.connection_context
+                                .events_sender
+                                .send(ServerCoreEvent::RequestIDR)
+                                .ok();
+                            warn!("Dropping video packet. Reason: Can't push to network");
+                        }
                     }
                 }
-            } else {
-                channel.broken_frame = Some(timestamp);
-                recycle_video_payload(&self.connection_context, nal_buffer);
-                warn!("Dropping video packet. Reason: Waiting for IDR frame");
+                SliceDecision::DropBrokenFrame => {
+                    recycle_video_payload(&self.connection_context, nal_buffer);
+                }
+                SliceDecision::DropWaitingForIdr => {
+                    recycle_video_payload(&self.connection_context, nal_buffer);
+                    warn!("Dropping video packet. Reason: Waiting for IDR frame");
+                }
             }
 
             if is_frame_complete {
@@ -1523,5 +1601,41 @@ mod tests {
         set_preferred_fps(f32::NAN);
         set_preferred_fps(-1.0);
         assert_eq!(SESSION_MANAGER.read().settings().video.preferred_fps, 72.0);
+    }
+
+    #[test]
+    fn stream_recovery_keeps_waiting_for_idr_when_first_idr_slice_drops() {
+        use super::{SliceDecision, StreamRecovery};
+        use std::time::Duration;
+
+        let mut recovery = StreamRecovery::WaitingForIdr;
+        let t1 = Duration::from_millis(10);
+        let t2 = Duration::from_millis(20);
+        let t3 = Duration::from_millis(30);
+
+        // Slice 0 of IDR t1 is eligible to send, then fails because the queue is full.
+        assert_eq!(
+            recovery.on_slice(t1, true, false, true),
+            SliceDecision::Send
+        );
+        recovery.on_send_full(t1, false);
+
+        // Slice 1 of the same broken IDR must be dropped AND must not clear WaitingForIdr.
+        assert_eq!(
+            recovery.on_slice(t1, true, true, true),
+            SliceDecision::DropBrokenFrame
+        );
+        assert_eq!(recovery, StreamRecovery::WaitingForIdr);
+
+        // Subsequent P-frame t2 is dropped while waiting for a fresh IDR.
+        assert_eq!(
+            recovery.on_slice(t2, false, true, true),
+            SliceDecision::DropWaitingForIdr
+        );
+        assert_eq!(recovery, StreamRecovery::WaitingForIdr);
+
+        // Fresh complete IDR t3 restores Healthy state.
+        assert_eq!(recovery.on_slice(t3, true, true, true), SliceDecision::Send);
+        assert_eq!(recovery, StreamRecovery::Healthy);
     }
 }

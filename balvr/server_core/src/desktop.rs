@@ -223,10 +223,7 @@ pub struct DesktopVideoPacket {
 
 /// Send state of one desktop stream.
 struct StreamSendState {
-    /// The client has not had an IDR of this stream since it started or since a packet was lost.
-    waiting_for_idr: bool,
-    /// A slice of this timestamp was dropped, so the rest of that picture is dropped too.
-    broken_frame: Option<Duration>,
+    recovery: crate::StreamRecovery,
     /// Bytes of the picture still being sent, by timestamp.
     pending_bytes: Option<(Duration, usize)>,
 }
@@ -234,8 +231,7 @@ struct StreamSendState {
 impl Default for StreamSendState {
     fn default() -> Self {
         Self {
-            waiting_for_idr: true,
-            broken_frame: None,
+            recovery: crate::StreamRecovery::WaitingForIdr,
             pending_bytes: None,
         }
     }
@@ -331,37 +327,31 @@ impl DesktopVideo {
             frame.counted = true;
         }
 
-        if state.broken_frame == Some(timestamp) {
-            if is_frame_complete {
-                state.broken_frame = None;
+        match state
+            .recovery
+            .on_slice(timestamp, is_idr, is_frame_complete, avoid_video_glitching)
+        {
+            crate::SliceDecision::Send => {
+                let result = sender.try_send(DesktopVideoPacket {
+                    header: DesktopVideoPacketHeader {
+                        stream,
+                        timestamp,
+                        is_idr,
+                        is_frame_complete,
+                        foveation_center,
+                    },
+                    payload,
+                });
+                if matches!(result, Err(TrySendError::Full(_))) {
+                    state.recovery.on_send_full(timestamp, is_frame_complete);
+                    outcome.request_idr = true;
+                    warn!("Dropping desktop stream {stream} packet. Reason: Can't push to network");
+                }
             }
-            return Some(outcome);
-        }
-
-        // Only an IDR picture that has lost no slice repairs the stream.
-        if is_idr {
-            state.waiting_for_idr = false;
-        }
-        if !state.waiting_for_idr || !avoid_video_glitching {
-            let result = sender.try_send(DesktopVideoPacket {
-                header: DesktopVideoPacketHeader {
-                    stream,
-                    timestamp,
-                    is_idr,
-                    is_frame_complete,
-                    foveation_center,
-                },
-                payload,
-            });
-            if matches!(result, Err(TrySendError::Full(_))) {
-                state.waiting_for_idr = true;
-                state.broken_frame = Some(timestamp);
-                outcome.request_idr = true;
-                warn!("Dropping desktop stream {stream} packet. Reason: Can't push to network");
+            crate::SliceDecision::DropBrokenFrame => {}
+            crate::SliceDecision::DropWaitingForIdr => {
+                warn!("Dropping desktop stream {stream} packet. Reason: Waiting for IDR frame");
             }
-        } else {
-            state.broken_frame = Some(timestamp);
-            warn!("Dropping desktop stream {stream} packet. Reason: Waiting for IDR frame");
         }
 
         Some(outcome)

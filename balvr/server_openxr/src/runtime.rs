@@ -386,12 +386,42 @@ fn shared_handles(images: &[SwapchainImage]) -> Option<Vec<SharedImageHandle>> {
         .collect::<Option<Vec<SharedImageHandle>>>()
 }
 
+enum SessionPhase {
+    Idle,
+    Running { frame_deadline: Option<Instant> },
+    Stopping { frame_deadline: Option<Instant> },
+}
+
+impl SessionPhase {
+    fn is_running(&self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+
+    fn is_stopping(&self) -> bool {
+        matches!(self, Self::Stopping { .. })
+    }
+
+    fn frame_deadline(&self) -> Option<Instant> {
+        match *self {
+            Self::Idle => None,
+            Self::Running { frame_deadline } | Self::Stopping { frame_deadline } => frame_deadline,
+        }
+    }
+
+    fn set_frame_deadline(&mut self, deadline: Option<Instant>) {
+        match self {
+            Self::Idle => {}
+            Self::Running { frame_deadline } | Self::Stopping { frame_deadline } => {
+                *frame_deadline = deadline;
+            }
+        }
+    }
+}
+
 struct SessionRec {
     device: SessionDevice,
-    running: bool,
-    exit_requested: bool,
+    phase: SessionPhase,
     frame_period: Duration,
-    frame_deadline: Option<Instant>,
     wait_timer: Arc<WaitTimer>,
 }
 
@@ -1151,12 +1181,10 @@ unsafe extern "system" fn xr_create_session(
         }
         runtime.session = Some(SessionRec {
             device,
-            running: false,
-            exit_requested: false,
+            phase: SessionPhase::Idle,
             frame_period: Duration::from_nanos(
                 (1_000_000_000.0 / runtime.refresh_hz.max(1.0)) as u64,
             ),
-            frame_deadline: None,
             wait_timer: Arc::new(WaitTimer::new()),
         });
         runtime.events.push_back(xr::SessionState::IDLE);
@@ -1725,12 +1753,12 @@ unsafe extern "system" fn xr_begin_session(
         let Some(session) = runtime.session.as_mut() else {
             return xr::Result::ERROR_HANDLE_INVALID;
         };
-        if session.running {
+        if session.phase.is_running() {
             return xr::Result::ERROR_SESSION_RUNNING;
         }
-        session.running = true;
-        session.exit_requested = false;
-        session.frame_deadline = None;
+        session.phase = SessionPhase::Running {
+            frame_deadline: None,
+        };
         runtime.tracking.clear();
         runtime.events.push_back(xr::SessionState::SYNCHRONIZED);
         runtime.events.push_back(xr::SessionState::VISIBLE);
@@ -1748,13 +1776,13 @@ unsafe extern "system" fn xr_end_session(session: xr::Session) -> xr::Result {
         let Some(session) = runtime.session.as_mut() else {
             return xr::Result::ERROR_HANDLE_INVALID;
         };
-        if !session.running {
-            return xr::Result::ERROR_SESSION_NOT_RUNNING;
+        match session.phase {
+            SessionPhase::Idle => return xr::Result::ERROR_SESSION_NOT_RUNNING,
+            SessionPhase::Running { .. } => return xr::Result::ERROR_SESSION_NOT_STOPPING,
+            SessionPhase::Stopping { .. } => {
+                session.phase = SessionPhase::Idle;
+            }
         }
-        if !session.exit_requested {
-            return xr::Result::ERROR_SESSION_NOT_STOPPING;
-        }
-        session.running = false;
         runtime.events.push_back(xr::SessionState::IDLE);
         runtime.events.push_back(xr::SessionState::EXITING);
         xr::Result::SUCCESS
@@ -1770,14 +1798,15 @@ unsafe extern "system" fn xr_request_exit_session(session: xr::Session) -> xr::R
         let Some(session) = runtime.session.as_mut() else {
             return xr::Result::ERROR_HANDLE_INVALID;
         };
-        if !session.running {
-            return xr::Result::ERROR_SESSION_NOT_RUNNING;
-        }
-        if !session.exit_requested {
-            session.exit_requested = true;
-            runtime.events.push_back(xr::SessionState::VISIBLE);
-            runtime.events.push_back(xr::SessionState::SYNCHRONIZED);
-            runtime.events.push_back(xr::SessionState::STOPPING);
+        match session.phase {
+            SessionPhase::Idle => return xr::Result::ERROR_SESSION_NOT_RUNNING,
+            SessionPhase::Running { frame_deadline } => {
+                session.phase = SessionPhase::Stopping { frame_deadline };
+                runtime.events.push_back(xr::SessionState::VISIBLE);
+                runtime.events.push_back(xr::SessionState::SYNCHRONIZED);
+                runtime.events.push_back(xr::SessionState::STOPPING);
+            }
+            SessionPhase::Stopping { .. } => {}
         }
         xr::Result::SUCCESS
     })
@@ -2584,10 +2613,13 @@ unsafe extern "system" fn xr_wait_frame(
             .session
             .as_mut()
             .ok_or(xr::Result::ERROR_HANDLE_INVALID)?;
-        if !session.running {
+        if !session.phase.is_running() {
             return Err(xr::Result::ERROR_SESSION_NOT_RUNNING);
         }
-        Ok((session.frame_deadline, Arc::clone(&session.wait_timer)))
+        Ok((
+            session.phase.frame_deadline(),
+            Arc::clone(&session.wait_timer),
+        ))
     })
     .and_then(|result| result)
     {
@@ -2605,16 +2637,19 @@ unsafe extern "system" fn xr_wait_frame(
     let period_ns = paced.period_ns.clamp(1, 1_000_000_000);
     let Ok(Some((time, exit_requested))) = with_runtime(|runtime| {
         let now = runtime.qpc_to_time(qpc_now());
-        let session = runtime.session.as_mut().filter(|session| session.running)?;
-        let exit_requested = session.exit_requested;
+        let session = runtime
+            .session
+            .as_mut()
+            .filter(|session| session.phase.is_running())?;
+        let exit_requested = session.phase.is_stopping();
         let period = Duration::from_nanos(period_ns as u64);
         session.frame_period = period;
-        session.frame_deadline = Some(next_frame_deadline(
+        session.phase.set_frame_deadline(Some(next_frame_deadline(
             after_wait,
             period,
             paced.next_vsync_ns,
             deadline,
-        ));
+        )));
         runtime.refresh_hz = 1_000_000_000.0 / period_ns as f32;
         if runtime.local_origin.is_none() {
             let head = glam_pose(paced.views.head);
@@ -2667,7 +2702,7 @@ unsafe extern "system" fn xr_begin_frame(
         if runtime
             .session
             .as_ref()
-            .is_some_and(|session| session.running)
+            .is_some_and(|session| session.phase.is_running())
         {
             xr::Result::SUCCESS
         } else {

@@ -642,6 +642,38 @@ fn step_frame_limit(limit: Option<u16>, steps: i32) -> Option<u16> {
         .copied()
 }
 
+/// Mutually exclusive subview currently expanded on the panel menu.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum MenuSubview {
+    #[default]
+    Main,
+    SourceDropdown {
+        scroll: usize,
+        scroll_accum: f32,
+    },
+    Settings(Section),
+}
+
+impl MenuSubview {
+    fn is_dropdown(self) -> bool {
+        matches!(self, Self::SourceDropdown { .. })
+    }
+
+    fn dropdown_scroll(self) -> usize {
+        match self {
+            Self::SourceDropdown { scroll, .. } => scroll,
+            _ => 0,
+        }
+    }
+
+    fn section(self) -> Option<Section> {
+        match self {
+            Self::Settings(section) => Some(section),
+            _ => None,
+        }
+    }
+}
+
 pub struct DesktopPanel {
     pose: Pose,
     width: f32,
@@ -701,12 +733,8 @@ pub struct DesktopPanel {
     streams: Vec<DesktopStreamInfo>,
     /// `sources` came from the PC rather than the placeholder.
     catalog_received: bool,
-    /// The source list is open on the menu.
-    dropdown_open: bool,
-    dropdown_scroll: usize,
-    dropdown_scroll_accum: f32,
-    /// The settings section open on the menu. The source list closes when one opens.
-    section: Option<Section>,
+    /// Currently expanded menu subview (mutually exclusive: main, source dropdown, or settings section).
+    menu_subview: MenuSubview,
     sweep_accum: f32,
     pending_selects: Vec<DesktopSelect>,
     /// Deleted panels the PC has not been told about.
@@ -921,10 +949,7 @@ impl DesktopPanel {
             }],
             streams: Vec::new(),
             catalog_received: false,
-            dropdown_open: false,
-            dropdown_scroll: 0,
-            dropdown_scroll_accum: 0.0,
-            section: None,
+            menu_subview: MenuSubview::Main,
             sweep_accum: 0.0,
             pending_selects: Vec::new(),
             pending_closes: Vec::new(),
@@ -1104,7 +1129,9 @@ impl DesktopPanel {
             }
         }
         let max_scroll = self.sources.len().saturating_sub(DROPDOWN_ROWS);
-        self.dropdown_scroll = self.dropdown_scroll.min(max_scroll);
+        if let MenuSubview::SourceDropdown { scroll, .. } = &mut self.menu_subview {
+            *scroll = (*scroll).min(max_scroll);
+        }
         self.apply_source_aspect(PANEL_ID);
         let ids: Vec<u64> = self.copies.iter().map(|copy| copy.id).collect();
         for id in ids {
@@ -1522,9 +1549,9 @@ impl DesktopPanel {
         }
         for index in 0..MENU_BUTTONS {
             let active = self.hovered_button == Some(index)
-                || (index == SOURCE_BUTTON && self.dropdown_open)
-                || (index == COLOR_BUTTON && self.section == Some(Section::Picture))
-                || (index == EFFECT_BUTTON && self.section == Some(Section::Effect));
+                || (index == SOURCE_BUTTON && self.menu_subview.is_dropdown())
+                || (index == COLOR_BUTTON && self.menu_subview.section() == Some(Section::Picture))
+                || (index == EFFECT_BUTTON && self.menu_subview.section() == Some(Section::Effect));
             let color = match (index == DELETE_BUTTON, active) {
                 (true, true) => MENU_DANGER_HOVER,
                 (true, false) => MENU_DANGER,
@@ -1623,9 +1650,15 @@ impl DesktopPanel {
         }
         self.push_curve_row(&mut quads, pose, bw, bh);
         let expanders = [
-            (SOURCE_BUTTON, self.dropdown_open),
-            (COLOR_BUTTON, self.section == Some(Section::Picture)),
-            (EFFECT_BUTTON, self.section == Some(Section::Effect)),
+            (SOURCE_BUTTON, self.menu_subview.is_dropdown()),
+            (
+                COLOR_BUTTON,
+                self.menu_subview.section() == Some(Section::Picture),
+            ),
+            (
+                EFFECT_BUTTON,
+                self.menu_subview.section() == Some(Section::Effect),
+            ),
         ];
         for (button, open) in expanders {
             let direction = if open { -1.0 } else { 1.0 };
@@ -1642,7 +1675,7 @@ impl DesktopPanel {
                 ));
             }
         }
-        if self.dropdown_open {
+        if let MenuSubview::SourceDropdown { scroll, .. } = self.menu_subview {
             for (row, source) in self.visible_sources().iter().enumerate() {
                 let y = self.dropdown_row_y(row);
                 let selected = self
@@ -1697,8 +1730,7 @@ impl DesktopPanel {
                 let track_height = (rows * 1.1 - 0.1) * bh;
                 let track_top = self.dropdown_row_y(0) + bh * 0.5;
                 let thumb_height = track_height * rows / self.sources.len() as f32;
-                let progress =
-                    self.dropdown_scroll as f32 / (self.sources.len() - DROPDOWN_ROWS) as f32;
+                let progress = scroll as f32 / (self.sources.len() - DROPDOWN_ROWS) as f32;
                 quads.push(self.quad(
                     pose,
                     bw * 0.5 + bh * 0.12,
@@ -1712,7 +1744,7 @@ impl DesktopPanel {
                 ));
             }
         }
-        if let Some(section) = self.section {
+        if let MenuSubview::Settings(section) = self.menu_subview {
             let rows = self.section_rows(section);
             for row in 0..rows {
                 let y = self.row_y(row);
@@ -1810,29 +1842,35 @@ impl DesktopPanel {
             "Keyboard".to_string(),
             "Panel options".to_string(),
             "SOURCE".to_string(),
-            if self.dropdown_open && self.sources.len() > DROPDOWN_ROWS {
-                format!(
-                    "{}–{} of {}  ·  Thumbstick to scroll",
-                    self.dropdown_scroll + 1,
-                    self.dropdown_scroll + self.visible_sources().len(),
-                    self.sources.len()
-                )
-            } else if self.section.is_some() {
-                "Thumbstick on a row to sweep it".to_string()
-            } else {
-                "Capture button to close".to_string()
+            match self.menu_subview {
+                MenuSubview::SourceDropdown { scroll, .. }
+                    if self.sources.len() > DROPDOWN_ROWS =>
+                {
+                    format!(
+                        "{}–{} of {}  ·  Thumbstick to scroll",
+                        scroll + 1,
+                        scroll + self.visible_sources().len(),
+                        self.sources.len()
+                    )
+                }
+                MenuSubview::Settings(_) => "Thumbstick on a row to sweep it".to_string(),
+                _ => "Capture button to close".to_string(),
             },
         ]);
         labels.push(self.curve_label());
-        if let Some(section) = self.section {
-            let rows = self.section_rows(section);
-            labels.extend((0..rows).map(|row| self.row_label(section, row)));
-        } else if self.dropdown_open {
-            labels.extend(
-                self.visible_sources()
-                    .iter()
-                    .map(|source| source.name.clone()),
-            );
+        match self.menu_subview {
+            MenuSubview::Settings(section) => {
+                let rows = self.section_rows(section);
+                labels.extend((0..rows).map(|row| self.row_label(section, row)));
+            }
+            MenuSubview::SourceDropdown { .. } => {
+                labels.extend(
+                    self.visible_sources()
+                        .iter()
+                        .map(|source| source.name.clone()),
+                );
+            }
+            MenuSubview::Main => {}
         }
         labels
     }
@@ -2482,8 +2520,8 @@ impl DesktopPanel {
         self.hovered_source = None;
         self.hovered_row = None;
         self.hovered_curve = None;
-        self.dropdown_open = false;
-        self.section = None;
+        self.menu_subview = MenuSubview::Main;
+        self.sweep_accum = 0.0;
     }
 
     /// The checkbox on the open menu. Unchecking it levels the panel at once.
@@ -2673,7 +2711,7 @@ impl DesktopPanel {
     }
 
     fn press_row(&mut self, row: usize, part: RowPart) {
-        let Some(section) = self.section else {
+        let Some(section) = self.menu_subview.section() else {
             return;
         };
         match part {
@@ -2686,36 +2724,34 @@ impl DesktopPanel {
 
     /// Opens `section`, or closes it when it is open. Opening it closes the source list.
     fn toggle_section(&mut self, section: Section) {
-        if self.section == Some(section) {
-            self.section = None;
+        if self.menu_subview == MenuSubview::Settings(section) {
+            self.menu_subview = MenuSubview::Main;
         } else {
-            self.section = Some(section);
-            self.dropdown_open = false;
-            self.dropdown_scroll = 0;
+            self.menu_subview = MenuSubview::Settings(section);
         }
+        self.sweep_accum = 0.0;
     }
 
     /// Rows the open section adds under its button.
     fn open_rows(&self) -> usize {
-        if let Some(section) = self.section {
-            self.section_rows(section)
-        } else if self.dropdown_open {
-            self.visible_sources().len()
-        } else {
-            0
+        match self.menu_subview {
+            MenuSubview::Settings(section) => self.section_rows(section),
+            MenuSubview::SourceDropdown { .. } => self.visible_sources().len(),
+            MenuSubview::Main => 0,
         }
     }
 
     /// Height of the open settings section, in button rows.
     fn section_height(&self) -> f32 {
-        self.section
+        self.menu_subview
+            .section()
             .map_or(0.0, |section| self.section_rows(section) as f32 * 1.1)
     }
 
     /// Center of row `row` of the open settings section, under its button.
     fn row_y(&self, row: usize) -> f32 {
         let (_, height) = self.button_size();
-        let button = match self.section {
+        let button = match self.menu_subview.section() {
             Some(Section::Effect) => EFFECT_BUTTON,
             _ => COLOR_BUTTON,
         };
@@ -2731,7 +2767,7 @@ impl DesktopPanel {
     }
 
     fn row_hit(&self, u: f32, v: f32) -> Option<(usize, RowPart)> {
-        let rows = self.section_rows(self.section?);
+        let rows = self.section_rows(self.menu_subview.section()?);
         let (_, width, height) = self
             .menu_geom()
             .unwrap_or((self.pose, self.width, self.height));
@@ -2755,7 +2791,7 @@ impl DesktopPanel {
     }
 
     fn menu_height_rows(&self) -> f32 {
-        let dropdown = if self.dropdown_open {
+        let dropdown = if self.menu_subview.is_dropdown() {
             self.visible_sources().len() as f32 * 1.1
         } else {
             0.0
@@ -2785,7 +2821,7 @@ impl DesktopPanel {
                 ROTATION_BUTTON => 4.05,
                 KEYBOARD_BUTTON => 5.15,
                 COLOR_BUTTON => 7.35,
-                EFFECT_BUTTON => match self.section {
+                EFFECT_BUTTON => match self.menu_subview.section() {
                     Some(Section::Picture) => 8.45 + self.section_height(),
                     _ => 8.45,
                 },
@@ -3091,7 +3127,8 @@ impl DesktopPanel {
 
     fn visible_sources(&self) -> &[DesktopSourceInfo] {
         let start = self
-            .dropdown_scroll
+            .menu_subview
+            .dropdown_scroll()
             .min(self.sources.len().saturating_sub(DROPDOWN_ROWS));
         &self.sources[start..(start + DROPDOWN_ROWS).min(self.sources.len())]
     }
@@ -3102,7 +3139,7 @@ impl DesktopPanel {
     }
 
     fn dropdown_row(&self, u: f32, v: f32) -> Option<usize> {
-        if !self.dropdown_open {
+        if !self.menu_subview.is_dropdown() {
             return None;
         }
         let (_, width, height) = self
@@ -3131,7 +3168,7 @@ impl DesktopPanel {
         self.set_panel_source(id, source);
         self.apply_source_aspect(id);
         self.note_source(id);
-        self.dropdown_open = false;
+        self.menu_subview = MenuSubview::Main;
     }
 
     pub fn poll_pointer(
@@ -3262,12 +3299,14 @@ impl DesktopPanel {
                     } else if button == Some(EFFECT_BUTTON) {
                         self.toggle_section(Section::Effect);
                     } else if button == Some(SOURCE_BUTTON) {
-                        self.dropdown_open = !self.dropdown_open;
-                        if self.dropdown_open {
-                            self.section = None;
+                        self.menu_subview = if self.menu_subview.is_dropdown() {
+                            MenuSubview::Main
                         } else {
-                            self.dropdown_scroll = 0;
-                        }
+                            MenuSubview::SourceDropdown {
+                                scroll: 0,
+                                scroll_accum: 0.0,
+                            }
+                        };
                     } else if let Some(part) = cast
                         .as_ref()
                         .filter(|_| on_menu)
@@ -3499,7 +3538,7 @@ impl DesktopPanel {
             }
             return None;
         }
-        if let Some(section) = self.section {
+        if let MenuSubview::Settings(section) = self.menu_subview {
             match self.hovered_row {
                 Some((row, _)) if row + 1 < self.section_rows(section) && tilt != 0.0 => {
                     self.sweep_accum += tilt * dt * SWEEP_STEPS_PER_SEC;
@@ -3513,18 +3552,21 @@ impl DesktopPanel {
             }
             return None;
         }
-        if self.dropdown_open {
+        let max_scroll = self.sources.len().saturating_sub(DROPDOWN_ROWS) as i32;
+        if let MenuSubview::SourceDropdown {
+            scroll,
+            scroll_accum,
+        } = &mut self.menu_subview
+        {
             let dt = if dt.is_finite() {
                 dt.clamp(0.0, 0.1)
             } else {
                 0.0
             };
-            self.dropdown_scroll_accum += (stick[0].y + stick[1].y) * dt * 8.0;
-            let steps = self.dropdown_scroll_accum.trunc() as i32;
-            self.dropdown_scroll_accum -= steps as f32;
-            let max_scroll = self.sources.len().saturating_sub(DROPDOWN_ROWS) as i32;
-            self.dropdown_scroll =
-                (self.dropdown_scroll as i32 - steps).clamp(0, max_scroll) as usize;
+            *scroll_accum += (stick[0].y + stick[1].y) * dt * 8.0;
+            let steps = scroll_accum.trunc() as i32;
+            *scroll_accum -= steps as f32;
+            *scroll = (*scroll as i32 - steps).clamp(0, max_scroll) as usize;
             return None;
         }
         if self.menu_panel.is_some() {
@@ -5393,7 +5435,10 @@ mod tests {
                 panel.width = width;
                 panel.height = width / aspect;
                 panel.menu_panel = Some(PANEL_ID);
-                panel.dropdown_open = true;
+                panel.menu_subview = MenuSubview::SourceDropdown {
+                    scroll: 0,
+                    scroll_accum: 0.0,
+                };
                 let (bw, bh) = panel.button_size();
                 assert!(bw < panel.width);
                 for row in 0..DROPDOWN_ROWS {
@@ -5429,7 +5474,7 @@ mod tests {
                         .is_empty()
                 );
                 assert_eq!(panel.source, StreamSourceId::Monitor(13));
-                assert!(!panel.dropdown_open);
+                assert!(!panel.menu_subview.is_dropdown());
                 assert!(
                     panel
                         .take_selections()
@@ -5508,7 +5553,7 @@ mod tests {
             panel.pose.position + panel.pose.orientation * Vec3::Y * y,
         );
         panel.poll_pointer([Some(aim), None], [true, false], [false, false]);
-        assert!(panel.dropdown_open);
+        assert!(panel.menu_subview.is_dropdown());
         panel.poll_pointer([Some(aim), None], [false, false], [false, false]);
         let row_y = panel.dropdown_row_y(1);
         let row_aim = aim_through(
@@ -5516,7 +5561,7 @@ mod tests {
             panel.pose.position + panel.pose.orientation * Vec3::Y * row_y,
         );
         panel.poll_pointer([Some(row_aim), None], [true, false], [false, false]);
-        assert!(!panel.dropdown_open);
+        assert!(!panel.menu_subview.is_dropdown());
         assert_eq!(panel.source, StreamSourceId::Window(4));
         assert!(
             (panel.width / panel.height - 0.5).abs() < 1e-2,
@@ -5586,7 +5631,7 @@ mod tests {
         };
         let y = panel.button_center_y(button);
         click_menu_y(panel, y);
-        assert_eq!(panel.section, Some(section));
+        assert_eq!(panel.menu_subview.section(), Some(section));
     }
 
     fn press_key(panel: &mut DesktopPanel, row: usize, part: RowPart) {
@@ -5595,7 +5640,7 @@ mod tests {
     }
 
     fn press_reset(panel: &mut DesktopPanel) {
-        let reset = panel.section_rows(panel.section.unwrap()) - 1;
+        let reset = panel.section_rows(panel.menu_subview.section().unwrap()) - 1;
         let y = panel.row_y(reset);
         click_menu_y(panel, y);
     }
@@ -5760,15 +5805,15 @@ mod tests {
         open_section_on(&mut panel, PANEL_ID, Section::Picture);
         let y = panel.button_center_y(SOURCE_BUTTON);
         click_menu_y(&mut panel, y);
-        assert!(panel.dropdown_open);
-        assert_eq!(panel.section, None);
+        assert!(panel.menu_subview.is_dropdown());
+        assert_eq!(panel.menu_subview.section(), None);
         let y = panel.button_center_y(EFFECT_BUTTON);
         click_menu_y(&mut panel, y);
-        assert_eq!(panel.section, Some(Section::Effect));
-        assert!(!panel.dropdown_open);
+        assert_eq!(panel.menu_subview.section(), Some(Section::Effect));
+        assert!(!panel.menu_subview.is_dropdown());
         let y = panel.button_center_y(COLOR_BUTTON);
         click_menu_y(&mut panel, y);
-        assert_eq!(panel.section, Some(Section::Picture));
+        assert_eq!(panel.menu_subview.section(), Some(Section::Picture));
     }
 
     /// Looks at panel `id` and opens the menu on it.
@@ -5787,7 +5832,7 @@ mod tests {
         open_menu_on(panel, id);
         let y = panel.button_center_y(SOURCE_BUTTON);
         click_menu_y(panel, y);
-        assert!(panel.dropdown_open);
+        assert!(panel.menu_subview.is_dropdown());
         let row = panel
             .visible_sources()
             .iter()
@@ -5795,7 +5840,7 @@ mod tests {
             .unwrap();
         let y = panel.dropdown_row_y(row);
         click_menu_y(panel, y);
-        assert!(!panel.dropdown_open);
+        assert!(!panel.menu_subview.is_dropdown());
         assert_eq!(
             panel.take_selections(),
             vec![DesktopSelect { panel: id, source }]

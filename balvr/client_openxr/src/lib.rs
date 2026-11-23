@@ -235,6 +235,104 @@ enum FrameLayers<'a> {
     Desktop(DesktopFrame<'a>),
 }
 
+/// Explicit lifecycle for the OpenXR passthrough layer, including stall-recovery recreation and
+/// retry backoff so stale recreate/retry timers can never outlive a session stop or recreate.
+enum PassthroughState<'a> {
+    Off,
+    RetryBackoff {
+        retry_at: Instant,
+    },
+    Active(PassthroughLayer<'a>),
+    PendingRecreate {
+        layer: PassthroughLayer<'a>,
+        frames_left: u32,
+    },
+}
+
+impl<'a> PassthroughState<'a> {
+    fn clear(&mut self) {
+        *self = Self::Off;
+    }
+
+    fn is_active(&self) -> bool {
+        matches!(self, Self::Active(_) | Self::PendingRecreate { .. })
+    }
+
+    fn layer(&self) -> Option<&xr::CompositionLayerBase<'a, xr::Vulkan>> {
+        match self {
+            Self::Active(layer) | Self::PendingRecreate { layer, .. } => Some(layer),
+            Self::Off | Self::RetryBackoff { .. } => None,
+        }
+    }
+
+    fn create_or_off(&mut self, xr_session: &'a xr::Session<xr::Vulkan>, platform: Platform) {
+        // Drop any old layer first: runtimes keep one passthrough at a time.
+        *self = Self::Off;
+        if let Some(layer) = create_passthrough_layer(xr_session, platform) {
+            *self = Self::Active(layer);
+        }
+    }
+
+    fn sync(&mut self, xr_session: &'a xr::Session<xr::Vulkan>, platform: Platform, want: bool) {
+        if want && !self.is_active() {
+            self.create_or_off(xr_session, platform);
+        } else if !want {
+            *self = Self::Off;
+        }
+    }
+
+    fn recreate_if_active(&mut self, xr_session: &'a xr::Session<xr::Vulkan>, platform: Platform) {
+        if self.is_active() {
+            self.create_or_off(xr_session, platform);
+        }
+    }
+
+    fn retry_if_needed(
+        &mut self,
+        xr_session: &'a xr::Session<xr::Vulkan>,
+        platform: Platform,
+        want: bool,
+    ) {
+        if !want || !PassthroughLayer::supported(xr_session) {
+            return;
+        }
+        let now = Instant::now();
+        let ready = match *self {
+            Self::Off => true,
+            Self::RetryBackoff { retry_at } => now >= retry_at,
+            Self::Active(_) | Self::PendingRecreate { .. } => false,
+        };
+        if ready {
+            *self = match create_passthrough_layer(xr_session, platform) {
+                Some(layer) => Self::Active(layer),
+                None => Self::RetryBackoff {
+                    retry_at: now + PASSTHROUGH_RETRY,
+                },
+            };
+        }
+    }
+
+    fn schedule_recreate(&mut self, frames_left: u32) {
+        if let Self::Active(layer) | Self::PendingRecreate { layer, .. } =
+            std::mem::replace(self, Self::Off)
+        {
+            *self = Self::PendingRecreate { layer, frames_left };
+        }
+    }
+
+    fn tick_recreate(&mut self, xr_session: &'a xr::Session<xr::Vulkan>, platform: Platform) {
+        match self {
+            Self::PendingRecreate { frames_left: 0, .. } => {
+                self.create_or_off(xr_session, platform);
+            }
+            Self::PendingRecreate { frames_left, .. } => {
+                *frames_left -= 1;
+            }
+            Self::Off | Self::RetryBackoff { .. } | Self::Active(_) => {}
+        }
+    }
+}
+
 #[expect(clippy::too_many_arguments)]
 fn try_start_stream<'a>(
     core_context: &Arc<ClientCoreContext>,
@@ -243,7 +341,7 @@ fn try_start_stream<'a>(
     interaction_context: &Arc<RwLock<InteractionContext>>,
     config: Box<ClientStreamConfig>,
     stream_context: &mut Option<ActiveStream>,
-    passthrough_layer: &mut Option<PassthroughLayer<'a>>,
+    passthrough: &mut PassthroughState<'a>,
     platform: Platform,
     headset_is_worn: bool,
     default_view_resolution: UVec2,
@@ -260,7 +358,7 @@ fn try_start_stream<'a>(
         )
         .map(|context| {
             if !context.uses_passthrough() {
-                *passthrough_layer = None;
+                passthrough.clear();
             }
             ActiveStream::Vr(context)
         }),
@@ -274,7 +372,7 @@ fn try_start_stream<'a>(
             max_view_resolution,
         )
         .map(|context| {
-            sync_passthrough_layer(xr_session, platform, true, passthrough_layer);
+            passthrough.sync(xr_session, platform, true);
             ActiveStream::Desktop(context)
         }),
     };
@@ -333,14 +431,14 @@ fn openxr_loss(error: xr::sys::Result) -> Option<bool> {
 fn stop_xr_session(
     xr_session: &xr::Session<xr::Vulkan>,
     session_running: &mut bool,
-    passthrough_layer: &mut Option<PassthroughLayer<'_>>,
+    passthrough_layer: &mut PassthroughState<'_>,
     core_context: &ClientCoreContext,
 ) {
     if !*session_running {
         return;
     }
     *session_running = false;
-    *passthrough_layer = None;
+    passthrough_layer.clear();
     // xrEndSession is only valid in STOPPING. Instance loss often skips that
     // state; a failed end is followed by destroying the session.
     core_context.request_idle();
@@ -703,10 +801,8 @@ pub fn entry_point() {
 
             let mut session_running = false;
             let mut stream_context = None::<ActiveStream>;
-            let mut passthrough_layer = None;
-            let mut passthrough_retry_at = None::<Instant>;
+            let mut passthrough_layer = PassthroughState::Off;
             let mut last_frame_began = None::<Instant>;
-            let mut passthrough_recreate_in = None::<u32>;
             // Applied once the session is running. Creating swapchains while the
             // session is stopped fails, and a config that arrives before the stream
             // exists used to be dropped, leaving the stream cleared to black.
@@ -772,8 +868,7 @@ pub fn entry_point() {
                                 match xr_session.begin(xr::ViewConfigurationType::PRIMARY_STEREO) {
                                     Ok(_) => {
                                         core_context.resume();
-                                        passthrough_layer =
-                                            create_passthrough_layer(&xr_session, platform);
+                                        passthrough_layer.create_or_off(&xr_session, platform);
                                         session_running = true;
                                     }
                                     Err(error) => {
@@ -852,10 +947,7 @@ pub fn entry_point() {
                                 || flags
                                     .contains(xr::PassthroughStateChangedFlagsFB::RESTORED_ERROR)
                             {
-                                if passthrough_layer.take().is_some() {
-                                    passthrough_layer =
-                                        create_passthrough_layer(&xr_session, platform);
-                                }
+                                passthrough_layer.recreate_if_active(&xr_session, platform);
                             }
                         }
                         xr::Event::UserPresenceChangedEXT(event) => {
@@ -900,9 +992,7 @@ pub fn entry_point() {
                             pending_desktop_decoder_configs.clear();
                             pending_desktop_shows.clear();
                             pending_player_states = None;
-                            if passthrough_layer.is_none() {
-                                passthrough_layer = create_passthrough_layer(&xr_session, platform);
-                            }
+                            passthrough_layer.sync(&xr_session, platform, true);
 
                             interaction_context
                                 .write()
@@ -1096,16 +1186,10 @@ pub fn entry_point() {
 
                 // A stream that wants passthrough and has none asks again: the runtime can refuse
                 // a new one right after it tore the last one down.
-                if passthrough_layer.is_none()
-                    && PassthroughLayer::supported(&xr_session)
-                    && stream_context
-                        .as_ref()
-                        .is_some_and(ActiveStream::wants_passthrough_layer)
-                    && passthrough_retry_at.is_none_or(|at| Instant::now() >= at)
-                {
-                    passthrough_retry_at = Some(Instant::now() + PASSTHROUGH_RETRY);
-                    passthrough_layer = create_passthrough_layer(&xr_session, platform);
-                }
+                let want_passthrough = stream_context
+                    .as_ref()
+                    .is_some_and(ActiveStream::wants_passthrough_layer);
+                passthrough_layer.retry_if_needed(&xr_session, platform, want_passthrough);
 
                 let frame_state = match xr_frame_waiter.wait() {
                     Ok(state) => state,
@@ -1164,29 +1248,20 @@ pub fn entry_point() {
                 let frame_began = Instant::now();
                 if let Some(last) = last_frame_began
                     && frame_began - last > PASSTHROUGH_STALL
-                    && passthrough_layer.is_some()
+                    && passthrough_layer.is_active()
                 {
                     warn!(
                         "No frame for {} ms; recreating the passthrough layer",
                         (frame_began - last).as_millis()
                     );
-                    passthrough_recreate_in = Some(PASSTHROUGH_RECREATE_FRAMES);
+                    passthrough_layer.schedule_recreate(PASSTHROUGH_RECREATE_FRAMES);
                 }
                 last_frame_began = Some(frame_began);
-                match passthrough_recreate_in {
-                    Some(0) => {
-                        passthrough_recreate_in = None;
-                        // The old one goes first: the runtime keeps one passthrough at a time.
-                        drop(passthrough_layer.take());
-                        passthrough_layer = create_passthrough_layer(&xr_session, platform);
-                    }
-                    Some(frames) => passthrough_recreate_in = Some(frames - 1),
-                    None => {}
-                }
+                passthrough_layer.tick_recreate(&xr_session, platform);
 
                 // Even a frame that renders nothing carries the passthrough layer, so no frame
                 // reaches Pico without it.
-                let passthrough_only_arr = passthrough_layer.as_deref();
+                let passthrough_only_arr = passthrough_layer.layer();
                 let passthrough_only: &[&xr::CompositionLayerBase<xr::Vulkan>] =
                     match &passthrough_only_arr {
                         Some(layer) => std::slice::from_ref(layer),
@@ -1225,7 +1300,7 @@ pub fn entry_point() {
                         // Passthrough, then the panels as geometry, then the menu and rays.
                         let mut layers =
                             Vec::<&xr::CompositionLayerBase<xr::Vulkan>>::with_capacity(4);
-                        if let Some(passthrough_layer) = &passthrough_layer {
+                        if let Some(passthrough_layer) = passthrough_layer.layer() {
                             layers.push(passthrough_layer);
                         }
                         let panel_projection;
@@ -1326,13 +1401,9 @@ fn sync_passthrough_layer<'a>(
     xr_session: &'a xr::Session<xr::Vulkan>,
     platform: Platform,
     want_layer: bool,
-    passthrough_layer: &mut Option<PassthroughLayer<'a>>,
+    passthrough_layer: &mut PassthroughState<'a>,
 ) {
-    if want_layer && passthrough_layer.is_none() {
-        *passthrough_layer = create_passthrough_layer(xr_session, platform);
-    } else if !want_layer {
-        *passthrough_layer = None;
-    }
+    passthrough_layer.sync(xr_session, platform, want_layer);
 }
 
 fn create_passthrough_layer<'a>(
@@ -1349,7 +1420,7 @@ fn apply_capture_actions<'a>(
     xr_session: &'a xr::Session<xr::Vulkan>,
     platform: Platform,
     stream_context: &mut Option<ActiveStream>,
-    passthrough_layer: &mut Option<PassthroughLayer<'a>>,
+    passthrough_layer: &mut PassthroughState<'a>,
     session_running: bool,
 ) {
     for action in capture_button::drain() {
@@ -1394,13 +1465,13 @@ fn finish_passthrough_toggle<'a>(
     xr_session: &'a xr::Session<xr::Vulkan>,
     platform: Platform,
     stream: &mut StreamContext,
-    passthrough_layer: &mut Option<PassthroughLayer<'a>>,
+    passthrough_layer: &mut PassthroughState<'a>,
     enable: bool,
     kind: &str,
 ) {
     let want_layer = stream.wants_passthrough_layer();
     sync_passthrough_layer(xr_session, platform, want_layer, passthrough_layer);
-    if enable && passthrough_layer.is_none() {
+    if enable && !passthrough_layer.is_active() {
         stream.set_flashlight(false);
         warn!("Capture button: {kind} is unavailable on this runtime");
     } else {

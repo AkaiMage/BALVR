@@ -824,7 +824,7 @@ mod tests {
         // Wi-Fi off at plug-in: keep probing until an address is saved.
         assert!(probe.wants_probe(true, false));
         assert!(probe.wants_probe(true, false));
-        probe.saved = true;
+        probe.mark_saved();
         assert!(!probe.wants_probe(true, true));
         // Forget in the dashboard while plugged in.
         assert!(!probe.wants_probe(true, false));
@@ -1025,19 +1025,15 @@ enum WiredPreference {
 /// ready, or a USB stream ends while the cable stays in. Each of those opens a window in which
 /// only USB is dialed. A window that ends without a USB stream leaves Wi-Fi alone until USB
 /// becomes available again, so a USB link that never connects does not drop Wi-Fi every pass.
-struct WiredAttempt {
-    was_present: bool,
-    was_ready: bool,
-    only_until: Option<Instant>,
+enum WiredAttempt {
+    Absent,
+    TryingWindow { was_ready: bool, until: Instant },
+    Exhausted { was_ready: bool },
 }
 
 impl WiredAttempt {
     fn new() -> Self {
-        Self {
-            was_present: false,
-            was_ready: false,
-            only_until: None,
-        }
+        Self::Absent
     }
 
     fn observe(
@@ -1050,27 +1046,46 @@ impl WiredAttempt {
         if wired_streaming || !device_present {
             // While USB streams, forget the cable state so the end of the stream with the cable
             // still in opens a new window.
-            self.was_present = false;
-            self.was_ready = false;
-            self.only_until = None;
+            *self = Self::Absent;
             return WiredPreference::Wifi;
         }
 
-        let became_available = !self.was_present || (wired_ready && !self.was_ready);
-        self.was_present = true;
-        self.was_ready = wired_ready;
-        if became_available {
-            self.only_until = Some(now + WIRED_SWITCH_WINDOW);
-            return WiredPreference::Wired;
-        }
-
-        match self.only_until {
-            Some(deadline) if now < deadline => WiredPreference::Wired,
-            Some(_) => {
-                self.only_until = None;
+        match *self {
+            Self::Absent => {
+                *self = Self::TryingWindow {
+                    was_ready: wired_ready,
+                    until: now + WIRED_SWITCH_WINDOW,
+                };
+                WiredPreference::Wired
+            }
+            Self::TryingWindow { was_ready, .. } | Self::Exhausted { was_ready }
+                if wired_ready && !was_ready =>
+            {
+                *self = Self::TryingWindow {
+                    was_ready: true,
+                    until: now + WIRED_SWITCH_WINDOW,
+                };
+                WiredPreference::Wired
+            }
+            Self::TryingWindow { until, .. } if now < until => {
+                *self = Self::TryingWindow {
+                    was_ready: wired_ready,
+                    until,
+                };
+                WiredPreference::Wired
+            }
+            Self::TryingWindow { .. } => {
+                *self = Self::Exhausted {
+                    was_ready: wired_ready,
+                };
                 WiredPreference::GaveUp
             }
-            None => WiredPreference::Wifi,
+            Self::Exhausted { .. } => {
+                *self = Self::Exhausted {
+                    was_ready: wired_ready,
+                };
+                WiredPreference::Wifi
+            }
         }
     }
 }
@@ -1105,22 +1120,28 @@ fn transport_step(
 /// Saves the headset Wi-Fi address once per cable plug-in. Forgetting the saved address in the
 /// dashboard holds until the cable is plugged in again.
 #[derive(Default)]
-struct WifiFallbackProbe {
-    saved: bool,
-    forgotten: bool,
+enum WifiFallbackProbe {
+    #[default]
+    Pending,
+    Saved,
+    ForgottenUntilUnplug,
 }
 
 impl WifiFallbackProbe {
+    fn mark_saved(&mut self) {
+        *self = Self::Saved;
+    }
+
     fn wants_probe(&mut self, device_present: bool, fallback_in_session: bool) -> bool {
         if !device_present {
-            *self = Self::default();
+            *self = Self::Pending;
             return false;
         }
-        if self.saved && !fallback_in_session {
-            self.forgotten = true;
+        if matches!(*self, Self::Saved) && !fallback_in_session {
+            *self = Self::ForgottenUntilUnplug;
         }
 
-        !self.saved && !self.forgotten
+        matches!(*self, Self::Pending)
     }
 }
 
@@ -1346,7 +1367,7 @@ pub fn handshake_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
                 match wired_connection.wifi_ipv4() {
                     Ok(Some(ip)) => {
                         remember_wireless_address(IpAddr::V4(ip));
-                        wifi_fallback_probe.saved = true;
+                        wifi_fallback_probe.mark_saved();
                     }
                     Ok(None) => {}
                     Err(error) => debug!("Could not read the headset Wi-Fi address: {error}"),

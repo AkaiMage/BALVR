@@ -78,9 +78,58 @@ fn set_wired_preparation(
     }
 }
 
-enum SessionSource {
-    Local(Box<ServerSessionManager>),
-    Remote, // Note: the remote (server) is probably living as a separate process in the same PC
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamerKind {
+    SteamVr,
+    Desktop,
+}
+
+/// Explicit connection and session-ownership state shared across dashboard threads.
+enum StreamerState {
+    /// Haven't checked for an already-running streamer yet; do not touch USB yet.
+    Probing { local: Box<ServerSessionManager> },
+    /// No streamer responded; dashboard owns `session.json` and USB preparation.
+    Disconnected { local: Box<ServerSessionManager> },
+    /// A version-incompatible streamer responded; it still owns USB transport.
+    VersionMismatch { local: Box<ServerSessionManager> },
+    /// A version-matched streamer is connected; requests go over HTTP.
+    Connected { kind: StreamerKind },
+}
+
+impl StreamerState {
+    fn local_mut(&mut self) -> Option<&mut ServerSessionManager> {
+        match self {
+            Self::Probing { local }
+            | Self::Disconnected { local }
+            | Self::VersionMismatch { local } => Some(local),
+            Self::Connected { .. } => None,
+        }
+    }
+
+    fn is_connected(&self) -> bool {
+        matches!(self, Self::Connected { .. })
+    }
+
+    fn is_desktop_streamer(&self) -> bool {
+        matches!(
+            self,
+            Self::Connected {
+                kind: StreamerKind::Desktop
+            }
+        )
+    }
+
+    fn take_local_or_reload(&mut self) -> Box<ServerSessionManager> {
+        let placeholder = Self::Connected {
+            kind: StreamerKind::SteamVr,
+        };
+        match std::mem::replace(self, placeholder) {
+            Self::Probing { local }
+            | Self::Disconnected { local }
+            | Self::VersionMismatch { local } => local,
+            Self::Connected { .. } => Box::new(get_local_session_source()),
+        }
+    }
 }
 
 fn get_local_session_source() -> ServerSessionManager {
@@ -205,9 +254,7 @@ pub struct DataSources {
     shutdown: Arc<(Mutex<bool>, Condvar)>,
     requests_sender: Option<mpsc::Sender<ServerRequest>>,
     events_receiver: mpsc::Receiver<PolledEvent>,
-    server_connected: Arc<RelaxedAtomic>,
-    /// The connected streamer is `balvr_desktop_streamer` rather than the SteamVR driver.
-    desktop_streamer: Arc<RelaxedAtomic>,
+    streamer_state: Arc<Mutex<StreamerState>>,
     version_check_thread: Option<JoinHandle<Option<()>>>,
     requests_thread: Option<JoinHandle<()>>,
     events_thread: Option<JoinHandle<()>>,
@@ -227,22 +274,19 @@ impl DataSources {
         let running = Arc::new(RelaxedAtomic::new(true));
         let shutdown = Arc::new((Mutex::new(false), Condvar::new()));
         let (requests_sender, requests_receiver) = mpsc::channel();
-        let server_connected = Arc::new(RelaxedAtomic::new(false));
-        let desktop_streamer = Arc::new(RelaxedAtomic::new(false));
 
         let session_manager = get_local_session_source();
         let port = session_manager.settings().connection.web_server_port;
-        let session_source = Arc::new(Mutex::new(SessionSource::Local(Box::new(session_manager))));
-        // Do not run even an adb availability probe before checking for an already-running
-        // streamer. Version-incompatible streamers also own their USB transport.
-        let streamer_probe = Arc::new(Mutex::new(None));
+        // Start in `Probing` so `wired_thread` does not touch adb before checking for an
+        // already-running streamer (version-incompatible streamers also own their USB transport).
+        let streamer_state = Arc::new(Mutex::new(StreamerState::Probing {
+            local: Box::new(session_manager),
+        }));
         let wired_preparation = Arc::new(Mutex::new(WiredPreparationStatus::Checking));
         let wired_thread = thread::spawn({
             let running = Arc::clone(&running);
             let shutdown = Arc::clone(&shutdown);
-            let server_connected = Arc::clone(&server_connected);
-            let streamer_probe = Arc::clone(&streamer_probe);
-            let session_source = Arc::clone(&session_source);
+            let streamer_state = Arc::clone(&streamer_state);
             let status = Arc::clone(&wired_preparation);
             let waker = Arc::clone(&waker);
             let layout = filesystem_layout.clone();
@@ -252,91 +296,110 @@ impl DataSources {
                 let mut retry_at = Instant::now();
                 while running.value() {
                     let publish = |next| set_wired_preparation(&status, next, &waker);
-                    let settings = {
-                        let source = session_source.lock();
-                        match &*source {
-                            SessionSource::Local(manager) if !server_connected.value() => manager
+                    enum WiredAction {
+                        Checking,
+                        StreamerOwned,
+                        Disabled,
+                        Prepare(balvr_session::ConnectionConfig),
+                    }
+                    let action = match &*streamer_state.lock() {
+                        StreamerState::Probing { .. } => WiredAction::Checking,
+                        StreamerState::VersionMismatch { .. } | StreamerState::Connected { .. } => {
+                            WiredAction::StreamerOwned
+                        }
+                        StreamerState::Disconnected { local } => {
+                            if local
                                 .session()
                                 .client_connections
                                 .contains_key(balvr_sockets::WIRED_CLIENT_HOSTNAME)
-                                .then(|| manager.settings().connection.clone()),
-                            _ => None,
+                            {
+                                WiredAction::Prepare(local.settings().connection.clone())
+                            } else {
+                                WiredAction::Disabled
+                            }
                         }
                     };
-                    // The HTTP flag is only a courtesy for older streamers. The OS lock is the
+                    // The HTTP state is only a courtesy for older streamers. The OS lock is the
                     // authority: a new streamer acquires it before creating any runtime/thread.
-                    if streamer_probe.lock().is_none() {
-                        publish(WiredPreparationStatus::Checking);
-                    } else if *streamer_probe.lock() == Some(true) || server_connected.value() {
-                        connection = None;
-                        publish(WiredPreparationStatus::StreamerOwned);
-                    } else if let Some(settings) = settings {
-                        match WiredOwnership::try_dashboard() {
-                            Ok(None) => {
-                                connection = None;
-                                retry_at = Instant::now();
-                                publish(WiredPreparationStatus::StreamerOwned);
-                            }
-                            Err(error) => {
-                                connection = None;
-                                publish(WiredPreparationStatus::Failed(format!("{error:#}")));
-                            }
-                            Ok(Some(_ownership)) if Instant::now() >= retry_at => {
-                                let result = (|| {
-                                    if connection.is_none() {
-                                        publish(WiredPreparationStatus::Checking);
-                                        connection =
-                                            Some(WiredConnection::new(&layout, |done, total| {
-                                                let phase = total.map_or_else(
-                                                    || "Downloading USB tools".to_owned(),
-                                                    |total| {
-                                                        format!(
-                                                            "Downloading USB tools: {}%",
-                                                            done * 100 / total.max(1)
-                                                        )
-                                                    },
-                                                );
-                                                publish(WiredPreparationStatus::Preparing(phase));
-                                            })?);
-                                    }
-                                    connection.as_ref().unwrap().prepare(
-                                        &settings.wired_client_type,
-                                        settings.wired_client_autolaunch.as_option().cloned(),
-                                        |phase| {
-                                            publish(WiredPreparationStatus::Preparing(
-                                                phase.to_owned(),
-                                            ))
-                                        },
-                                    )
-                                })();
-                                let next = match result {
-                                    Ok(WiredConnectionStatus::Ready) => {
-                                        WiredPreparationStatus::Ready
-                                    }
-                                    Ok(WiredConnectionStatus::NoDevice) => {
-                                        WiredPreparationStatus::Unplugged
-                                    }
-                                    Ok(WiredConnectionStatus::AuthorizationNeeded) => {
-                                        WiredPreparationStatus::AuthorizationNeeded
-                                    }
-                                    Ok(WiredConnectionStatus::NotReady(reason)) => {
-                                        WiredPreparationStatus::Preparing(reason)
-                                    }
-                                    Err(error) => {
-                                        // Slow failures (install, permissions) must not spin or
-                                        // flicker every frame. Reconnect remains safe on retry.
-                                        retry_at = Instant::now() + Duration::from_secs(10);
-                                        WiredPreparationStatus::Failed(format!("{error:#}"))
-                                    }
-                                };
-                                publish(next);
-                            }
-                            Ok(Some(_)) => {}
+                    match action {
+                        WiredAction::Checking => publish(WiredPreparationStatus::Checking),
+                        WiredAction::StreamerOwned => {
+                            connection = None;
+                            publish(WiredPreparationStatus::StreamerOwned);
                         }
-                    } else {
-                        connection = None;
-                        retry_at = Instant::now();
-                        publish(WiredPreparationStatus::Disabled);
+                        WiredAction::Disabled => {
+                            connection = None;
+                            retry_at = Instant::now();
+                            publish(WiredPreparationStatus::Disabled);
+                        }
+                        WiredAction::Prepare(settings) => {
+                            match WiredOwnership::try_dashboard() {
+                                Ok(None) => {
+                                    connection = None;
+                                    retry_at = Instant::now();
+                                    publish(WiredPreparationStatus::StreamerOwned);
+                                }
+                                Err(error) => {
+                                    connection = None;
+                                    publish(WiredPreparationStatus::Failed(format!("{error:#}")));
+                                }
+                                Ok(Some(_ownership)) if Instant::now() >= retry_at => {
+                                    let result = (|| {
+                                        if connection.is_none() {
+                                            publish(WiredPreparationStatus::Checking);
+                                            connection = Some(WiredConnection::new(
+                                                &layout,
+                                                |done, total| {
+                                                    let phase = total.map_or_else(
+                                                        || "Downloading USB tools".to_owned(),
+                                                        |total| {
+                                                            format!(
+                                                                "Downloading USB tools: {}%",
+                                                                done * 100 / total.max(1)
+                                                            )
+                                                        },
+                                                    );
+                                                    publish(WiredPreparationStatus::Preparing(
+                                                        phase,
+                                                    ));
+                                                },
+                                            )?);
+                                        }
+                                        connection.as_ref().unwrap().prepare(
+                                            &settings.wired_client_type,
+                                            settings.wired_client_autolaunch.as_option().cloned(),
+                                            |phase| {
+                                                publish(WiredPreparationStatus::Preparing(
+                                                    phase.to_owned(),
+                                                ))
+                                            },
+                                        )
+                                    })();
+                                    let next = match result {
+                                        Ok(WiredConnectionStatus::Ready) => {
+                                            WiredPreparationStatus::Ready
+                                        }
+                                        Ok(WiredConnectionStatus::NoDevice) => {
+                                            WiredPreparationStatus::Unplugged
+                                        }
+                                        Ok(WiredConnectionStatus::AuthorizationNeeded) => {
+                                            WiredPreparationStatus::AuthorizationNeeded
+                                        }
+                                        Ok(WiredConnectionStatus::NotReady(reason)) => {
+                                            WiredPreparationStatus::Preparing(reason)
+                                        }
+                                        Err(error) => {
+                                            // Slow failures (install, permissions) must not spin or
+                                            // flicker every frame. Reconnect remains safe on retry.
+                                            retry_at = Instant::now() + Duration::from_secs(10);
+                                            WiredPreparationStatus::Failed(format!("{error:#}"))
+                                        }
+                                    };
+                                    publish(next);
+                                }
+                                Ok(Some(_)) => {}
+                            }
+                        }
                     }
                     // Sleep until next poll or immediate shutdown wakeup (never abandons an in-flight adb child).
                     if wait_until_or_shutdown(&shutdown, Instant::now() + Duration::from_secs(1)) {
@@ -348,14 +411,14 @@ impl DataSources {
 
         let version_check_thread = thread::spawn({
             let waker = Arc::clone(&waker);
-            let session_source = Arc::clone(&session_source);
+            let streamer_state = Arc::clone(&streamer_state);
             let events_sender = events_sender.clone();
             move || {
                 let version_requirement = {
                     // Best-effort: the check will succeed only when the server is not already running,
                     // no retries
-                    let SessionSource::Local(session_manager_lock) = &mut *session_source.lock()
-                    else {
+                    let mut state_lock = streamer_state.lock();
+                    let Some(session_manager_lock) = state_lock.local_mut() else {
                         return None;
                     };
 
@@ -414,7 +477,7 @@ impl DataSources {
         let requests_thread = thread::spawn({
             let running = Arc::clone(&running);
             let waker = Arc::clone(&waker);
-            let session_source = Arc::clone(&session_source);
+            let streamer_state = Arc::clone(&streamer_state);
             let events_sender = events_sender.clone();
             move || {
                 let base_uri = format!("http://127.0.0.1:{port}");
@@ -438,7 +501,7 @@ impl DataSources {
                         if matches!(
                             request,
                             ServerRequest::AddFirewallRules | ServerRequest::RemoveFirewallRules
-                        ) && matches!(*session_source.lock(), SessionSource::Local(_))
+                        ) && !streamer_state.lock().is_connected()
                         {
                             let action = if matches!(request, ServerRequest::AddFirewallRules) {
                                 FirewallRulesAction::Add
@@ -453,7 +516,7 @@ impl DataSources {
                             continue;
                         }
 
-                        if let SessionSource::Local(session_manager) = &mut *session_source.lock() {
+                        if let Some(session_manager) = streamer_state.lock().local_mut() {
                             match request {
                                 ServerRequest::Log(_) => (),
                                 ServerRequest::GetSession => {
@@ -607,10 +670,10 @@ impl DataSources {
             let running = Arc::clone(&running);
             let shutdown = Arc::clone(&shutdown);
             let waker = Arc::clone(&waker);
-            let session_source = Arc::clone(&session_source);
+            let streamer_state = Arc::clone(&streamer_state);
             move || {
                 while running.value() {
-                    if matches!(*session_source.lock(), SessionSource::Local(_)) {
+                    if !streamer_state.lock().is_connected() {
                         // Woken immediately when `ping_thread` connects to a streamer or on shutdown.
                         if wait_for_wakeup_or_shutdown(&shutdown, Duration::from_secs(5)) {
                             return;
@@ -693,10 +756,7 @@ impl DataSources {
 
         let ping_thread = thread::spawn({
             let shutdown = Arc::clone(&shutdown);
-            let session_source = Arc::clone(&session_source);
-            let server_connected = Arc::clone(&server_connected);
-            let desktop_streamer = Arc::clone(&desktop_streamer);
-            let streamer_probe = Arc::clone(&streamer_probe);
+            let streamer_state = Arc::clone(&streamer_state);
             let waker = Arc::clone(&waker);
             move || {
                 const PING_INTERVAL: Duration = Duration::from_secs(1);
@@ -718,65 +778,75 @@ impl DataSources {
                             Version::from_str(&r.into_body().read_to_string().ok()?).ok()
                         });
 
-                    *streamer_probe.lock() = Some(maybe_server_version.is_some());
-                    let connected = if let Some(version) = maybe_server_version {
-                        // We need exact match because we don't do session extrapolation at the
-                        // dashboard level. In the future we may relax the contraint and consider
-                        // protocol compatibility check for dashboard.
-                        let matches = version == *balvr_common::BALVR_VERSION;
-
-                        if !matches {
-                            error!(
-                                "Server version mismatch: found {version}. Please remove all previous BALVR installations"
-                            );
+                    let connected_version_match = match maybe_server_version {
+                        Some(version) => {
+                            let matches = version == *balvr_common::BALVR_VERSION;
+                            if !matches {
+                                error!(
+                                    "Server version mismatch: found {version}. Please remove all previous BALVR installations"
+                                );
+                            }
+                            Some(matches)
                         }
-
-                        matches
-                    } else {
-                        false
+                        None => None,
                     };
 
-                    {
-                        let mut session_source_lock = session_source.lock();
-                        if connected && matches!(*session_source_lock, SessionSource::Local(_)) {
-                            info!("Server connected");
-                            *session_source_lock = SessionSource::Remote;
-                            drop(session_source_lock);
-                            shutdown.1.notify_all();
-                        } else if !connected
-                            && matches!(*session_source_lock, SessionSource::Remote)
-                        {
-                            info!("Server disconnected");
-                            *session_source_lock =
-                                SessionSource::Local(Box::new(get_local_session_source()));
-                        }
-                    }
-
-                    // The streamer kind doesn't change while connected to the same server, so
-                    // only query `/api/streamer` on the disconnected -> connected transition.
-                    let was_connected = server_connected.value();
-                    let desktop = if !connected {
-                        false
-                    } else if !was_connected {
-                        request_agent
+                    // Query `/api/streamer` outside the lock only on the disconnected -> connected transition.
+                    let was_connected = streamer_state.lock().is_connected();
+                    let probed_kind = if connected_version_match == Some(true) && !was_connected {
+                        let is_desktop = request_agent
                             .get(format!("http://127.0.0.1:{port}/api/streamer"))
                             .header("X-BALVR", "true")
                             .call()
                             .ok()
                             .and_then(|response| response.into_body().read_to_string().ok())
-                            .is_some_and(|body| body.trim() == "desktop")
+                            .is_some_and(|body| body.trim() == "desktop");
+                        Some(if is_desktop {
+                            StreamerKind::Desktop
+                        } else {
+                            StreamerKind::SteamVr
+                        })
                     } else {
-                        desktop_streamer.value()
+                        None
                     };
 
-                    let mut changed = false;
-                    if server_connected.value() != connected {
-                        server_connected.set(connected);
-                        changed = true;
-                    }
-                    if desktop_streamer.value() != desktop {
-                        desktop_streamer.set(desktop);
-                        changed = true;
+                    let (changed, newly_connected) = {
+                        let mut state = streamer_state.lock();
+                        let prev = (state.is_connected(), state.is_desktop_streamer());
+                        let mut newly_connected = false;
+                        match connected_version_match {
+                            Some(true) => {
+                                if let Some(kind) = probed_kind {
+                                    info!("Server connected");
+                                    *state = StreamerState::Connected { kind };
+                                    newly_connected = true;
+                                }
+                            }
+                            Some(false) => {
+                                if state.is_connected() {
+                                    info!("Server disconnected");
+                                }
+                                if !matches!(*state, StreamerState::VersionMismatch { .. }) {
+                                    let local = state.take_local_or_reload();
+                                    *state = StreamerState::VersionMismatch { local };
+                                }
+                            }
+                            None => {
+                                if state.is_connected() {
+                                    info!("Server disconnected");
+                                }
+                                if !matches!(*state, StreamerState::Disconnected { .. }) {
+                                    let local = state.take_local_or_reload();
+                                    *state = StreamerState::Disconnected { local };
+                                }
+                            }
+                        }
+                        let next = (state.is_connected(), state.is_desktop_streamer());
+                        (prev != next, newly_connected)
+                    };
+
+                    if newly_connected {
+                        shutdown.1.notify_all();
                     }
                     if changed {
                         waker();
@@ -795,8 +865,7 @@ impl DataSources {
         Self {
             requests_sender: Some(requests_sender),
             events_receiver,
-            server_connected,
-            desktop_streamer,
+            streamer_state,
             running,
             shutdown,
             version_check_thread: Some(version_check_thread),
@@ -819,11 +888,11 @@ impl DataSources {
     }
 
     pub fn server_connected(&self) -> bool {
-        self.server_connected.value()
+        self.streamer_state.lock().is_connected()
     }
 
     pub fn desktop_streamer(&self) -> bool {
-        self.desktop_streamer.value()
+        self.streamer_state.lock().is_desktop_streamer()
     }
 
     pub fn wired_preparation(&self) -> WiredPreparationStatus {
