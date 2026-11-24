@@ -132,6 +132,9 @@ pub struct BitrateManager {
     has_probe_samples: bool,
     previous_config: Option<BitrateConfig>,
     update_needed: bool,
+    /// Grace window after resuming from a client display pause (e.g. double-tap passthrough)
+    /// during which transient wake-up latency spikes are ignored and the pre-pause bitrate is held.
+    resume_grace_until: Option<Instant>,
     report: AdaptiveReport,
 }
 
@@ -192,6 +195,7 @@ impl BitrateManager {
             has_probe_samples: false,
             previous_config: None,
             update_needed: true,
+            resume_grace_until: None,
             report: AdaptiveReport::default(),
         }
     }
@@ -444,7 +448,7 @@ impl BitrateManager {
         network_latency: Duration,
         decoder_latency: Duration,
     ) {
-        if network_latency.is_zero() {
+        if network_latency.is_zero() || self.resume_grace_until.is_some_and(|until| now < until) {
             return;
         }
 
@@ -523,6 +527,29 @@ impl BitrateManager {
         }
     }
 
+    /// Resets transient congestion and throughput accumulators after a temporary client display
+    /// pause (e.g. double-tap system passthrough) and holds the current bitrate steady for a brief
+    /// grace period while the client decoder and transport drain back to steady state.
+    pub fn on_video_resume(&mut self) {
+        let now = Instant::now();
+        let fast_window = self.max_history_size.clamp(8, 32);
+        let baseline_net = self.latency_floor.unwrap_or(Duration::from_millis(5));
+        self.network_latency_average = SlidingWindowAverage::new(baseline_net, fast_window);
+        self.decoder_latency_average =
+            SlidingWindowAverage::new(Duration::from_millis(5), fast_window);
+        self.last_update_instant = now;
+        self.last_frame_instant = now;
+        self.sent_bytes_since_update = 0;
+        self.inset_bytes_since_update = 0;
+        self.packet_bytes_history.clear();
+        self.pending_inset_bytes.clear();
+        self.congested_total_bps = None;
+        self.last_backoff = None;
+        self.decoder_latency_overstep_count = 0;
+        self.update_needed = false;
+        self.resume_grace_until = Some(now + Duration::from_secs(2));
+    }
+
     /// Called when the client requests an IDR frame. On an uncongested link where the hardware
     /// decoder is already under heavy load, treat the IDR request as decoder input-queue
     /// saturation and back off `dynamic_decoder_max_bps` immediately instead of waiting for
@@ -589,6 +616,12 @@ impl BitrateManager {
         now: Instant,
         config: &BitrateConfig,
     ) -> Option<(DynamicEncoderParams, BitrateDirectives)> {
+        if self.resume_grace_until.is_some_and(|until| now < until) {
+            self.last_update_instant = now;
+            self.sent_bytes_since_update = 0;
+            self.inset_bytes_since_update = 0;
+            return None;
+        }
         if self.previous_config.as_ref() != Some(config) {
             self.previous_config = Some(config.clone());
         } else if !self.update_needed

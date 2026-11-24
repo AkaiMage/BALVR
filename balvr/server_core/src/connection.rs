@@ -1413,15 +1413,18 @@ pub fn handshake_loop(ctx: Arc<ConnectionContext>, lifecycle_state: Arc<RwLock<L
                     IpAddr::V4(Ipv4Addr::LOCALHOST),
                     WIRED_CLIENT_HOSTNAME.to_owned(),
                 );
-                if try_connect(
+                match try_connect(
                     Arc::clone(&ctx),
                     Arc::clone(&lifecycle_state),
                     wired_client_ips,
-                )
-                .is_ok()
-                {
-                    thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
-                    continue;
+                ) {
+                    Ok(()) => {
+                        thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
+                        continue;
+                    }
+                    Err(e) => {
+                        warn!("Wired connect attempt failed: {e}");
+                    }
                 }
                 if trying_wired {
                     thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
@@ -1600,7 +1603,7 @@ fn try_connect(
 
     let (socket, client_ip, connection_result) = balvr_sockets::connect_to_client(
         client_ips.keys().cloned().collect(),
-        Duration::from_secs(1),
+        Duration::from_secs(2),
     )?;
 
     let Some(client_hostname) = client_ips.remove(&client_ip) else {
@@ -2676,7 +2679,20 @@ fn connection_pipeline(
                             .ok();
                     }
                     ClientControlPacket::Reserved(message) => {
-                        if message == balvr_packets::CAPTURE_RECENTER_SIGNAL
+                        if message == balvr_packets::VIDEO_RESUME_SIGNAL {
+                            if desktop_session {
+                                ctx.desktop_control.lock().send_decoder_configs();
+                            } else {
+                                if let Some(config) = ctx.decoder_config.lock().clone() {
+                                    control_sender
+                                        .lock()
+                                        .send(&ServerControlPacket::DecoderConfig(config))
+                                        .ok();
+                                }
+                                ctx.bitrate_manager.lock().on_video_resume();
+                            }
+                            ctx.events_sender.send(ServerCoreEvent::RequestIDR).ok();
+                        } else if message == balvr_packets::CAPTURE_RECENTER_SIGNAL
                             && vr_input.as_ref().is_some_and(|vr| !vr.tracking_ref_only)
                         {
                             let session_manager_lock = SESSION_MANAGER.read();

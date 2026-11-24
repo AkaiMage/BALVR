@@ -204,6 +204,31 @@ impl ClientCoreContext {
         *self.lifecycle_state.write() = LifecycleState::Idle;
     }
 
+    /// Pause or resume video decoding without tearing down the network connection (used during
+    /// short OpenXR `STOPPING` pauses such as double-tap system passthrough). Resuming clears
+    /// stale pre-pause frame metadata and requests a fresh IDR frame without triggering
+    /// adaptive-bitrate decoder-saturation backoff.
+    pub fn set_video_paused(&self, paused: bool) {
+        let was_paused = self
+            .connection_context
+            .video_paused
+            .swap(paused, std::sync::atomic::Ordering::AcqRel);
+        if was_paused && !paused {
+            self.connection_context
+                .video_frame_metadata_queue
+                .lock()
+                .clear();
+            self.connection_context.foveal_inset_queue.lock().clear();
+            if let Some(sender) = &mut *self.connection_context.control_sender.lock() {
+                sender
+                    .send(&ClientControlPacket::Reserved(
+                        balvr_packets::VIDEO_RESUME_SIGNAL.into(),
+                    ))
+                    .ok();
+            }
+        }
+    }
+
     pub fn pause(&self) {
         dbg_client_core!("pause");
 

@@ -28,6 +28,11 @@ pub const VIDEO: u16 = 3;
 pub const STATISTICS: u16 = 4;
 pub const DESKTOP_VIDEO: u16 = 5;
 
+/// Sent via `ClientControlPacket::Reserved` when the client resumes rendering after a short
+/// OpenXR `STOPPING` pause (e.g. double-tap system passthrough) to request a fresh IDR frame
+/// without triggering adaptive-bitrate decoder-saturation backoff.
+pub const VIDEO_RESUME_SIGNAL: &str = "balvr.video.resume";
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct VideoStreamingCapabilitiesExt {
     // Nothing for now

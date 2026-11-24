@@ -100,6 +100,9 @@ pub struct ConnectionContext {
     // the connection state as its condition: that state stays Streaming until
     // the wait returns, so a lost wakeup would park the pipeline forever.
     pub disconnect_requested: AtomicBool,
+    /// True while the OpenXR session is temporarily stopped (e.g. double-tap system passthrough).
+    /// Keeps the stream connected and drops incoming video frames until rendering resumes.
+    pub video_paused: AtomicBool,
 }
 
 impl ConnectionContext {
@@ -350,6 +353,13 @@ fn vr_video_receive_loop(
             return;
         };
 
+        if ctx.video_paused.load(Ordering::Acquire) {
+            for assembler in &mut assemblers {
+                assembler.mark_saturated();
+            }
+            continue;
+        }
+
         if header.eye_index == FOVEAL_INSET_INDEX {
             // A gap in the shared video stream may have been an H.264 packet. This
             // inset packet itself arrived whole and is still decoded.
@@ -488,6 +498,13 @@ fn desktop_video_receive_loop(
             return;
         };
 
+        if ctx.video_paused.load(Ordering::Acquire) {
+            for assembler in &mut assemblers {
+                assembler.mark_saturated();
+            }
+            continue;
+        }
+
         let index = usize::from(header.stream);
         if assemblers.len() <= index {
             assemblers.resize_with(index + 1, SliceAssembler::new);
@@ -567,20 +584,30 @@ pub fn connection_lifecycle_loop(
 
     set_hud_message(&event_queue, INITIAL_MESSAGE);
 
-    let mut cached_mic_sample_rate: Option<u32> = None;
+    // Pre-warm the microphone sample rate before binding the TCP listener so cold Android audio
+    // HAL init cannot stall the first handshake after accept() and trip the server's timeout.
+    let mut cached_mic_sample_rate: Option<u32> = balvr_audio::new_input(None)
+        .and_then(|dev| balvr_audio::input_sample_rate(&dev))
+        .ok();
 
     while *lifecycle_state.read() != LifecycleState::ShuttingDown {
         if *lifecycle_state.read() == LifecycleState::Resumed {
-            if let Err(e) = connection_pipeline(
+            match connection_pipeline(
                 capabilities.clone(),
                 Arc::clone(&ctx),
                 Arc::clone(&lifecycle_state),
                 Arc::clone(&event_queue),
                 &mut cached_mic_sample_rate,
             ) {
-                let message = format!("Connection error:\n{e}\nCheck the PC for more details");
-                set_hud_message(&event_queue, &message);
-                error!("Connection error: {e}");
+                Ok(()) => (),
+                Err(ConnectionError::TryAgain(_)) => {
+                    debug!("Transient handshake retry");
+                }
+                Err(ConnectionError::Other(e)) => {
+                    let message = format!("Connection error:\n{e}\nCheck the PC for more details");
+                    set_hud_message(&event_queue, &message);
+                    error!("Connection error: {e}");
+                }
             }
         } else {
             debug!("Skip try connection because the device is sleeping");
@@ -770,7 +797,7 @@ fn connection_pipeline(
         server_ip,
         app.connection.stream_port,
         app.connection.packet_size as _,
-        HANDSHAKE_ACTION_TIMEOUT,
+        STREAMING_RECV_TIMEOUT,
     )?;
 
     info!("Connected to server");

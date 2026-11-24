@@ -433,15 +433,23 @@ fn stop_xr_session(
     session_running: &mut bool,
     passthrough_layer: &mut PassthroughState<'_>,
     core_context: &ClientCoreContext,
+    disconnect: bool,
 ) {
     if !*session_running {
+        if disconnect {
+            core_context.request_idle();
+        }
         return;
     }
     *session_running = false;
     passthrough_layer.clear();
     // xrEndSession is only valid in STOPPING. Instance loss often skips that
     // state; a failed end is followed by destroying the session.
-    core_context.request_idle();
+    if disconnect {
+        core_context.request_idle();
+    } else {
+        core_context.set_video_paused(true);
+    }
     if let Err(error) = xr_session.end() {
         error!("End session failed: {error}");
     }
@@ -814,9 +822,11 @@ pub fn entry_point() {
             let mut pending_desktop_shows = Vec::<DesktopShowSource>::new();
             let mut pending_player_states = None::<Vec<DesktopPlayerState>>;
 
+            const SESSION_PAUSE_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(60);
             let mut event_storage = xr::EventDataBuffer::new();
             let mut headset_is_worn = true;
             let mut instance_lost = false;
+            let mut session_stopped_at: Option<Instant> = None;
             'render_loop: loop {
                 if APP_QUITTING.load(Ordering::Relaxed) {
                     stop_xr_session(
@@ -824,6 +834,7 @@ pub fn entry_point() {
                         &mut session_running,
                         &mut passthrough_layer,
                         &core_context,
+                        true,
                     );
                     break;
                 }
@@ -839,6 +850,7 @@ pub fn entry_point() {
                                     &mut session_running,
                                     &mut passthrough_layer,
                                     &core_context,
+                                    true,
                                 );
                                 instance_lost = lost_instance;
                                 break 'render_loop;
@@ -859,6 +871,7 @@ pub fn entry_point() {
                                 &mut session_running,
                                 &mut passthrough_layer,
                                 &core_context,
+                                true,
                             );
                             instance_lost = true;
                             break 'render_loop;
@@ -867,7 +880,9 @@ pub fn entry_point() {
                             xr::SessionState::READY => {
                                 match xr_session.begin(xr::ViewConfigurationType::PRIMARY_STEREO) {
                                     Ok(_) => {
+                                        session_stopped_at = None;
                                         core_context.resume();
+                                        core_context.set_video_paused(false);
                                         passthrough_layer.create_or_off(&xr_session, platform);
                                         session_running = true;
                                     }
@@ -881,14 +896,18 @@ pub fn entry_point() {
                                 }
                             }
                             xr::SessionState::STOPPING => {
-                                // Do not block the render thread in pause(). A missed
-                                // disconnect notification used to park it here, so
-                                // xrEndSession never ran and the compositor stayed black.
+                                // Keep the network stream and decoders alive across short pauses
+                                // (e.g. double-tap system passthrough) so returning to READY
+                                // resumes on the next vsync without reconnecting. If the headset
+                                // stays stopped past SESSION_PAUSE_DISCONNECT_TIMEOUT, the loop
+                                // below disconnects cleanly.
+                                session_stopped_at = Some(Instant::now());
                                 stop_xr_session(
                                     &xr_session,
                                     &mut session_running,
                                     &mut passthrough_layer,
                                     &core_context,
+                                    false,
                                 );
                             }
                             xr::SessionState::EXITING => {
@@ -898,6 +917,7 @@ pub fn entry_point() {
                                     &mut session_running,
                                     &mut passthrough_layer,
                                     &core_context,
+                                    true,
                                 );
                                 break 'render_loop;
                             }
@@ -908,6 +928,7 @@ pub fn entry_point() {
                                     &mut session_running,
                                     &mut passthrough_layer,
                                     &core_context,
+                                    true,
                                 );
                                 instance_lost = true;
                                 break 'render_loop;
@@ -1179,7 +1200,15 @@ pub fn entry_point() {
 
                 if !session_running {
                     if APP_QUITTING.load(Ordering::Relaxed) {
+                        core_context.request_idle();
                         break 'render_loop;
+                    }
+                    if let Some(stopped_at) = session_stopped_at
+                        && stopped_at.elapsed() >= SESSION_PAUSE_DISCONNECT_TIMEOUT
+                    {
+                        info!("OpenXR session stayed paused for >60s; disconnecting stream");
+                        core_context.request_idle();
+                        session_stopped_at = None;
                     }
                     thread::sleep(Duration::from_millis(100));
                     continue;
@@ -1202,6 +1231,7 @@ pub fn entry_point() {
                                 &mut session_running,
                                 &mut passthrough_layer,
                                 &core_context,
+                                true,
                             );
                             instance_lost = lost_instance;
                             break 'render_loop;
@@ -1234,6 +1264,7 @@ pub fn entry_point() {
                             &mut session_running,
                             &mut passthrough_layer,
                             &core_context,
+                            true,
                         );
                         instance_lost = lost_instance;
                         break 'render_loop;
