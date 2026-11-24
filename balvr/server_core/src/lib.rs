@@ -6,6 +6,7 @@ mod hand_gestures;
 mod haptics;
 mod input_mapping;
 mod logging_backend;
+mod overlay_bridge;
 mod sockets;
 mod statistics;
 mod tracking;

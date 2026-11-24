@@ -233,6 +233,7 @@ impl ActiveStream {
 enum FrameLayers<'a> {
     Projection(ProjectionLayerBuilder<'a>),
     Desktop(DesktopFrame<'a>),
+    VrWithOverlay(ProjectionLayerBuilder<'a>, DesktopFrame<'a>),
 }
 
 /// Explicit lifecycle for the OpenXR passthrough layer, including stall-recovery recreation and
@@ -809,6 +810,7 @@ pub fn entry_point() {
 
             let mut session_running = false;
             let mut stream_context = None::<ActiveStream>;
+            let mut vr_overlay = None::<DesktopStreamContext>;
             let mut passthrough_layer = PassthroughState::Off;
             let mut last_frame_began = None::<Instant>;
             // Applied once the session is running. Creating swapchains while the
@@ -1007,6 +1009,7 @@ pub fn entry_point() {
                             }
                         }
                         ClientCoreEvent::StreamingStopped => {
+                            vr_overlay = None;
                             pending_stream_config = None;
                             pending_decoder_config = None;
                             pending_desktop_streams = None;
@@ -1114,6 +1117,8 @@ pub fn entry_point() {
                         ClientCoreEvent::DesktopStreams(streams) => {
                             if let Some(ActiveStream::Desktop(desktop)) = &mut stream_context {
                                 desktop.set_streams(streams);
+                            } else if let Some(overlay) = &mut vr_overlay {
+                                overlay.set_streams(streams);
                             } else {
                                 pending_desktop_streams = Some(streams);
                             }
@@ -1121,6 +1126,8 @@ pub fn entry_point() {
                         ClientCoreEvent::DesktopShowSource(show) => {
                             if let Some(ActiveStream::Desktop(desktop)) = &mut stream_context {
                                 desktop.show_source(show);
+                            } else if let Some(overlay) = &mut vr_overlay {
+                                overlay.show_source(show);
                             } else {
                                 pending_desktop_shows.push(show);
                             }
@@ -1128,6 +1135,8 @@ pub fn entry_point() {
                         ClientCoreEvent::DesktopPlayerStates(states) => {
                             if let Some(ActiveStream::Desktop(desktop)) = &mut stream_context {
                                 desktop.set_player_states(states);
+                            } else if let Some(overlay) = &mut vr_overlay {
+                                overlay.set_player_states(states);
                             } else {
                                 pending_player_states = Some(states);
                             }
@@ -1139,6 +1148,8 @@ pub fn entry_point() {
                         } => {
                             if let Some(ActiveStream::Desktop(desktop)) = &mut stream_context {
                                 desktop.maybe_initialize_decoder(stream, codec, config_nal);
+                            } else if let Some(overlay) = &mut vr_overlay {
+                                overlay.maybe_initialize_decoder(stream, codec, config_nal);
                             } else {
                                 pending_desktop_decoder_configs
                                     .retain(|(pending, _, _)| *pending != stream);
@@ -1151,11 +1162,30 @@ pub fn entry_point() {
                 apply_capture_actions(
                     &core_context,
                     &xr_session,
+                    &graphics_context,
+                    &interaction_context,
                     platform,
                     &mut stream_context,
+                    &mut vr_overlay,
                     &mut passthrough_layer,
                     session_running,
+                    default_view_resolution,
+                    max_view_resolution,
                 );
+                if let Some(overlay) = &mut vr_overlay {
+                    if let Some(streams) = pending_desktop_streams.take() {
+                        overlay.set_streams(streams);
+                    }
+                    for (stream, codec, config_nal) in pending_desktop_decoder_configs.drain(..) {
+                        overlay.maybe_initialize_decoder(stream, codec, config_nal);
+                    }
+                    for show in pending_desktop_shows.drain(..) {
+                        overlay.show_source(show);
+                    }
+                    if let Some(states) = pending_player_states.take() {
+                        overlay.set_player_states(states);
+                    }
+                }
 
                 if session_running && stream_context.is_none() {
                     if let Some(config) = pending_stream_config.take() {
@@ -1323,8 +1353,18 @@ pub fn entry_point() {
                 let rendered = match &mut stream_context {
                     Some(ActiveStream::Vr(stream)) => stream
                         .render_prepared(prepared_vr.unwrap(), vsync_time)
-                        .map(|(layer, display_time)| {
-                            (FrameLayers::Projection(layer), display_time)
+                        .and_then(|(vr_layer, display_time)| {
+                            if let Some(overlay) = &mut vr_overlay
+                                && overlay.is_overlay_edit_mode()
+                            {
+                                let overlay_frame = overlay.render(vsync_time)?;
+                                Ok((
+                                    FrameLayers::VrWithOverlay(vr_layer, overlay_frame),
+                                    display_time,
+                                ))
+                            } else {
+                                Ok((FrameLayers::Projection(vr_layer), display_time))
+                            }
                         }),
                     Some(ActiveStream::Desktop(desktop)) => desktop
                         .render(vsync_time)
@@ -1337,35 +1377,52 @@ pub fn entry_point() {
                 let allow_empty_retry = !platform.is_vive();
                 match rendered {
                     Ok((frame_layers, display_time)) => {
-                        // Passthrough, then the panels as geometry, then the menu and rays.
+                        // Layer order: passthrough -> VR game -> desktop panels -> menu quads -> rays.
                         let mut layers =
-                            Vec::<&xr::CompositionLayerBase<xr::Vulkan>>::with_capacity(4);
+                            Vec::<&xr::CompositionLayerBase<xr::Vulkan>>::with_capacity(6);
                         if let Some(passthrough_layer) = passthrough_layer.layer() {
                             layers.push(passthrough_layer);
                         }
+                        let vr_projection;
                         let panel_projection;
-                        let projection;
+                        let overlay_projection;
                         match &frame_layers {
                             FrameLayers::Projection(builder) => {
+                                vr_projection = Some(builder.build());
                                 panel_projection = None;
-                                projection = Some(builder.build());
+                                overlay_projection = None;
                             }
                             FrameLayers::Desktop(frame) => {
+                                vr_projection = None;
                                 panel_projection =
                                     frame.panels.as_ref().map(|panels| panels.build());
-                                projection = frame.overlay.as_ref().map(|overlay| overlay.build());
+                                overlay_projection =
+                                    frame.overlay.as_ref().map(|overlay| overlay.build());
                             }
+                            FrameLayers::VrWithOverlay(vr_builder, frame) => {
+                                vr_projection = Some(vr_builder.build());
+                                panel_projection =
+                                    frame.panels.as_ref().map(|panels| panels.build());
+                                overlay_projection =
+                                    frame.overlay.as_ref().map(|overlay| overlay.build());
+                            }
+                        }
+                        if let Some(vr_projection) = &vr_projection {
+                            layers.push(vr_projection);
                         }
                         if let Some(panel_projection) = &panel_projection {
                             layers.push(panel_projection);
                         }
-                        if let FrameLayers::Desktop(frame) = &frame_layers {
-                            for quad in &frame.quads {
-                                layers.push(quad);
+                        match &frame_layers {
+                            FrameLayers::Desktop(frame) | FrameLayers::VrWithOverlay(_, frame) => {
+                                for quad in &frame.quads {
+                                    layers.push(quad);
+                                }
                             }
+                            FrameLayers::Projection(_) => {}
                         }
-                        if let Some(projection) = &projection {
-                            layers.push(projection);
+                        if let Some(overlay_projection) = &overlay_projection {
+                            layers.push(overlay_projection);
                         }
                         submit_frame(
                             &mut xr_frame_stream,
@@ -1455,27 +1512,89 @@ fn create_passthrough_layer<'a>(
         .ok()
 }
 
+#[expect(clippy::too_many_arguments)]
 fn apply_capture_actions<'a>(
-    core_context: &ClientCoreContext,
+    core_context: &Arc<ClientCoreContext>,
     xr_session: &'a xr::Session<xr::Vulkan>,
+    graphics_context: &Rc<GraphicsContext>,
+    interaction_context: &Arc<RwLock<InteractionContext>>,
     platform: Platform,
     stream_context: &mut Option<ActiveStream>,
+    vr_overlay: &mut Option<DesktopStreamContext>,
     passthrough_layer: &mut PassthroughState<'a>,
     session_running: bool,
+    default_view_resolution: UVec2,
+    max_view_resolution: UVec2,
 ) {
+    let ensure_vr_overlay = |vr_overlay: &mut Option<DesktopStreamContext>| {
+        if vr_overlay.is_none() {
+            match DesktopStreamContext::new_overlay(
+                Arc::clone(core_context),
+                xr_session.clone(),
+                Rc::clone(graphics_context),
+                Arc::clone(interaction_context),
+                default_view_resolution,
+                max_view_resolution,
+                30.0,
+                false,
+            ) {
+                Ok(ctx) => {
+                    *vr_overlay = Some(ctx);
+                }
+                Err(error) => {
+                    error!("Failed to initialize in-VR desktop overlay: {error:#}");
+                    return false;
+                }
+            }
+        }
+        true
+    };
+
     for action in capture_button::drain() {
         let Some(active) = stream_context.as_mut() else {
             info!("Capture button ignored; stream is not running");
             continue;
         };
         match (action, active) {
-            (capture_button::CaptureGesture::Recenter, ActiveStream::Vr(_)) => {
-                info!("Capture button: recenter");
+            (capture_button::CaptureGesture::Recenter, ActiveStream::Vr(_))
+            | (capture_button::CaptureGesture::Recenter, ActiveStream::Desktop(_)) => {
+                info!("Capture + A/X: recenter");
                 core_context.request_recenter();
             }
-            (capture_button::CaptureGesture::Recenter, ActiveStream::Desktop(desktop)) => {
+            (capture_button::CaptureGesture::Tap, ActiveStream::Vr(_)) => {
+                if !session_running {
+                    continue;
+                }
+                if ensure_vr_overlay(vr_overlay)
+                    && let Some(overlay) = vr_overlay.as_mut()
+                {
+                    if !overlay.is_overlay_edit_mode() {
+                        overlay.set_overlay_edit_mode(true);
+                    } else {
+                        overlay.on_overlay_capture_tap();
+                    }
+                }
+            }
+            (capture_button::CaptureGesture::Tap, ActiveStream::Desktop(desktop)) => {
                 desktop.on_capture_tap();
                 info!("Capture button: panel menu");
+            }
+            (capture_button::CaptureGesture::ToggleKeyboard, ActiveStream::Vr(_)) => {
+                if !session_running {
+                    continue;
+                }
+                if ensure_vr_overlay(vr_overlay)
+                    && let Some(overlay) = vr_overlay.as_mut()
+                {
+                    if !overlay.is_overlay_edit_mode() {
+                        overlay.set_overlay_edit_mode(true);
+                    }
+                    overlay.on_capture_trigger();
+                }
+            }
+            (capture_button::CaptureGesture::ToggleKeyboard, ActiveStream::Desktop(desktop)) => {
+                desktop.on_capture_trigger();
+                info!("Capture + B/Y: virtual keyboard");
             }
             (
                 capture_button::CaptureGesture::ToggleFlashlight { right },
@@ -1501,12 +1620,8 @@ fn apply_capture_actions<'a>(
                     },
                 );
             }
-            (
-                capture_button::CaptureGesture::ToggleFlashlight { .. },
-                ActiveStream::Desktop(desktop),
-            ) => {
-                desktop.on_capture_trigger();
-                info!("Capture button and trigger: virtual keyboard");
+            (capture_button::CaptureGesture::ToggleFlashlight { .. }, ActiveStream::Desktop(_)) => {
+                // Passthrough flashlight in Desktop mode will activate when Dark Room mode is added.
             }
         }
     }
@@ -1745,6 +1860,8 @@ fn android_main(app: android_activity::AndroidApp) {
         if let Some(gesture) = capture_button.poll(
             capture_button::left_trigger_down(),
             capture_button::right_trigger_down(),
+            capture_button::primary_button_down(),
+            capture_button::secondary_button_down(),
         ) {
             capture_button::push(gesture);
         }

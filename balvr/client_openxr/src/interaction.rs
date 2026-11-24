@@ -1207,6 +1207,34 @@ pub fn trigger_pulled(
     binary_held_idx(xr_session, button_actions, hot.trigger_click).unwrap_or(false)
 }
 
+/// True when A (right) or X (left) is clicked.
+pub fn any_primary_clicked(
+    xr_session: &xr::Session<xr::Vulkan>,
+    button_actions: &ButtonActions,
+) -> bool {
+    [0, 1].iter().any(|&hand| {
+        binary_held_idx(
+            xr_session,
+            button_actions,
+            button_actions.hot[hand].primary_click,
+        ) == Some(true)
+    })
+}
+
+/// True when B (right) or Y (left) is clicked.
+pub fn any_secondary_clicked(
+    xr_session: &xr::Session<xr::Vulkan>,
+    button_actions: &ButtonActions,
+) -> bool {
+    [0, 1].iter().any(|&hand| {
+        binary_held_idx(
+            xr_session,
+            button_actions,
+            button_actions.hot[hand].secondary_click,
+        ) == Some(true)
+    })
+}
+
 /// Live analog + button inputs for animating the 3D controller model in the lobby.
 pub fn lobby_controller_input(
     xr_session: &xr::Session<xr::Vulkan>,

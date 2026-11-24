@@ -422,6 +422,17 @@ impl ClientCoreContext {
         }
     }
 
+    /// Tells a VR server to spawn/resume or pause its on-demand desktop overlay sidecar.
+    pub fn send_desktop_overlay_active(&self, active: bool) {
+        dbg_client_core!("send_desktop_overlay_active");
+
+        if let Some(sender) = &mut *self.connection_context.control_sender.lock() {
+            sender
+                .send(&ClientControlPacket::DesktopOverlayActive(active))
+                .ok();
+        }
+    }
+
     pub fn send_buttons(&self, entries: Vec<ButtonEntry>) {
         dbg_client_core!("send_buttons");
 

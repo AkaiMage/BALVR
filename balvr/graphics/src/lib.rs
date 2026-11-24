@@ -430,7 +430,6 @@ pub fn choose_swapchain_format(supported_formats: &[i64], enable_hdr: bool) -> i
 /// Field declaration order is significant for Drop safety: Vulkan sub-caches and command rings
 /// drop BEFORE `core: Arc<VulkanCore>` destroys the `VkDevice` and `VkInstance`.
 pub struct GraphicsContext {
-    mip_downsampler: RefCell<Option<desktop::MipDownsampler>>,
     ahb_cache: RefCell<AhbImportCache>,
     cmd_ring: RefCell<CmdRing>,
     core: Arc<VulkanCore>,
@@ -1015,7 +1014,6 @@ impl GraphicsContext {
         let ahb_cache = AhbImportCache::new(Arc::clone(&core));
 
         Ok(Self {
-            mip_downsampler: RefCell::new(None),
             ahb_cache: RefCell::new(ahb_cache),
             cmd_ring: RefCell::new(cmd_ring),
             core,

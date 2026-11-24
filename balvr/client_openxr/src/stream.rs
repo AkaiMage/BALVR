@@ -1838,6 +1838,14 @@ fn stream_input_loop(
             &xr_session,
             &int_ctx.button_actions,
         ));
+        crate::capture_button::set_primary_button_down(interaction::any_primary_clicked(
+            &xr_session,
+            &int_ctx.button_actions,
+        ));
+        crate::capture_button::set_secondary_button_down(interaction::any_secondary_clicked(
+            &xr_session,
+            &int_ctx.button_actions,
+        ));
 
         // Note: When multimodal input is enabled, we are sure that when free hands are used
         // (not holding controllers) the controller data is None.
@@ -1912,7 +1920,10 @@ fn stream_input_loop(
         tracking_data.body = body;
         core_ctx.send_tracking(&tracking_data);
 
-        chord_gate.filter_in_place(crate::capture_button::is_held(), &mut button_entries);
+        chord_gate.filter_in_place(
+            crate::capture_button::is_held() || crate::capture_button::overlay_input_captured(),
+            &mut button_entries,
+        );
         if !button_entries.is_empty() {
             let to_send = button_entries.drain(..).collect();
             core_ctx.send_buttons(to_send);

@@ -18,7 +18,13 @@ const HOLD: Duration = Duration::from_millis(400);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub enum CaptureGesture {
+    /// Short tap with no chord button pressed (context-sensitive: panel menu / Quick Menu / Edit Mode).
+    Tap,
+    /// `Capture + A` or `Capture + X`.
     Recenter,
+    /// `Capture + B` or `Capture + Y`.
+    ToggleKeyboard,
+    /// `Capture + Left/Right Trigger`.
     ToggleFlashlight { right: bool },
 }
 
@@ -26,6 +32,8 @@ pub enum CaptureGesture {
 pub struct CaptureButton {
     down_at: Option<Instant>,
     flashlight_fired: [bool; 2],
+    recenter_fired: bool,
+    keyboard_fired: bool,
 }
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -34,6 +42,8 @@ impl CaptureButton {
         Self {
             down_at: None,
             flashlight_fired: [false; 2],
+            recenter_fired: false,
+            keyboard_fired: false,
         }
     }
 
@@ -43,6 +53,8 @@ impl CaptureButton {
         }
         self.down_at = Some(now);
         self.flashlight_fired = [false; 2];
+        self.recenter_fired = false;
+        self.keyboard_fired = false;
         CAPTURE_HELD.store(true, Ordering::Relaxed);
     }
 
@@ -53,21 +65,29 @@ impl CaptureButton {
         CAPTURE_HELD.store(false, Ordering::Relaxed);
         let consumed = self.flashlight_fired[0]
             || self.flashlight_fired[1]
+            || self.recenter_fired
+            || self.keyboard_fired
             || now.saturating_duration_since(down) >= HOLD;
         self.flashlight_fired = [false; 2];
+        self.recenter_fired = false;
+        self.keyboard_fired = false;
         if consumed {
             None
         } else {
-            Some(CaptureGesture::Recenter)
+            Some(CaptureGesture::Tap)
         }
     }
 
-    /// While the capture button is held, either trigger toggles that hand's flashlight (or the
-    /// virtual keyboard in a desktop session).
+    /// While the capture button is held:
+    /// - L/R trigger toggles that hand's passthrough flashlight;
+    /// - A/X recenters;
+    /// - B/Y toggles the virtual keyboard.
     pub fn poll(
         &mut self,
         left_trigger_down: bool,
         right_trigger_down: bool,
+        primary_down: bool,
+        secondary_down: bool,
     ) -> Option<CaptureGesture> {
         if self.down_at.is_none() {
             return None;
@@ -80,12 +100,22 @@ impl CaptureButton {
             self.flashlight_fired[1] = true;
             return Some(CaptureGesture::ToggleFlashlight { right: true });
         }
+        if primary_down && !self.recenter_fired {
+            self.recenter_fired = true;
+            return Some(CaptureGesture::Recenter);
+        }
+        if secondary_down && !self.keyboard_fired {
+            self.keyboard_fired = true;
+            return Some(CaptureGesture::ToggleKeyboard);
+        }
         None
     }
 }
 
 static LEFT_TRIGGER_DOWN: AtomicBool = AtomicBool::new(false);
 static RIGHT_TRIGGER_DOWN: AtomicBool = AtomicBool::new(false);
+static PRIMARY_BUTTON_DOWN: AtomicBool = AtomicBool::new(false);
+static SECONDARY_BUTTON_DOWN: AtomicBool = AtomicBool::new(false);
 
 pub fn set_left_trigger_down(down: bool) {
     LEFT_TRIGGER_DOWN.store(down, Ordering::Relaxed);
@@ -105,10 +135,37 @@ pub fn right_trigger_down() -> bool {
     RIGHT_TRIGGER_DOWN.load(Ordering::Relaxed)
 }
 
+pub fn set_primary_button_down(down: bool) {
+    PRIMARY_BUTTON_DOWN.store(down, Ordering::Relaxed);
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn primary_button_down() -> bool {
+    PRIMARY_BUTTON_DOWN.load(Ordering::Relaxed)
+}
+
+pub fn set_secondary_button_down(down: bool) {
+    SECONDARY_BUTTON_DOWN.store(down, Ordering::Relaxed);
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn secondary_button_down() -> bool {
+    SECONDARY_BUTTON_DOWN.load(Ordering::Relaxed)
+}
+
 static CAPTURE_HELD: AtomicBool = AtomicBool::new(false);
+static OVERLAY_INPUT_CAPTURED: AtomicBool = AtomicBool::new(false);
 
 pub fn is_held() -> bool {
     CAPTURE_HELD.load(Ordering::Relaxed)
+}
+
+pub fn set_overlay_input_captured(captured: bool) {
+    OVERLAY_INPUT_CAPTURED.store(captured, Ordering::Relaxed);
+}
+
+pub fn overlay_input_captured() -> bool {
+    OVERLAY_INPUT_CAPTURED.load(Ordering::Relaxed)
 }
 
 fn at_rest(value: ButtonValue) -> bool {
@@ -242,7 +299,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tap_recenters_and_a_long_press_does_not() {
+    fn tap_fires_and_a_long_press_does_not() {
         let start = Instant::now();
         let mut button = CaptureButton::new();
 
@@ -250,33 +307,43 @@ mod tests {
         button.on_down(start + Duration::from_millis(50), true);
         assert_eq!(
             button.on_up(start + Duration::from_millis(200)),
-            Some(CaptureGesture::Recenter)
+            Some(CaptureGesture::Tap)
         );
-        assert_eq!(button.poll(false, false), None);
+        assert_eq!(button.poll(false, false, false, false), None);
 
         button.on_down(start, false);
-        assert_eq!(button.poll(false, false), None);
+        assert_eq!(button.poll(false, false, false, false), None);
         assert_eq!(button.on_up(start + Duration::from_millis(600)), None);
     }
 
     #[test]
-    fn hold_and_triggers_toggle_hand_flashlights_once_each() {
+    fn hold_and_chords_fire_once_each() {
         let start = Instant::now();
         let mut button = CaptureButton::new();
 
-        assert_eq!(button.poll(true, true), None);
+        assert_eq!(button.poll(true, true, true, true), None);
 
         button.on_down(start, false);
         assert_eq!(
-            button.poll(false, true),
+            button.poll(false, true, false, false),
             Some(CaptureGesture::ToggleFlashlight { right: true })
         );
-        assert_eq!(button.poll(false, true), None);
+        assert_eq!(button.poll(false, true, false, false), None);
         assert_eq!(
-            button.poll(true, true),
+            button.poll(true, true, false, false),
             Some(CaptureGesture::ToggleFlashlight { right: false })
         );
-        assert_eq!(button.poll(true, true), None);
+        assert_eq!(button.poll(true, true, false, false), None);
+        assert_eq!(
+            button.poll(false, false, true, false),
+            Some(CaptureGesture::Recenter)
+        );
+        assert_eq!(button.poll(false, false, true, false), None);
+        assert_eq!(
+            button.poll(false, false, false, true),
+            Some(CaptureGesture::ToggleKeyboard)
+        );
+        assert_eq!(button.poll(false, false, false, true), None);
         assert_eq!(button.on_up(start + Duration::from_millis(600)), None);
     }
 

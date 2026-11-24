@@ -811,10 +811,10 @@ fn connection_pipeline(
     let vr_video_receiver = is_vr.then(|| {
         stream_socket.subscribe_to_stream::<VideoPacketHeader>(VIDEO, MAX_UNREAD_PACKETS * 8)
     });
-    let desktop_video_receiver = (!is_vr).then(|| {
-        stream_socket
-            .subscribe_to_stream::<DesktopVideoPacketHeader>(DESKTOP_VIDEO, MAX_UNREAD_PACKETS * 8)
-    });
+    // Subscribed in both Desktop and VR sessions so in-VR overlay panels receive desktop video
+    // over the same stream (blocks with zero CPU when no overlay sidecar is active).
+    let desktop_video_receiver = stream_socket
+        .subscribe_to_stream::<DesktopVideoPacketHeader>(DESKTOP_VIDEO, MAX_UNREAD_PACKETS * 8);
     let mut game_audio_receiver = stream_socket.subscribe_to_stream(AUDIO, MAX_UNREAD_PACKETS);
     let tracking_sender = stream_socket.request_stream(TRACKING);
     let mut haptics_receiver =
@@ -854,7 +854,7 @@ fn connection_pipeline(
 
     // A sliced frame is several packets. The socket recycles a buffer only after the
     // receive thread drops it, so the pool has to cover a few frames of slices.
-    let video_receive_thread = if let Some(video_receiver) = vr_video_receiver {
+    let vr_video_receive_thread = vr_video_receiver.map(|video_receiver| {
         thread::spawn({
             let ctx = Arc::clone(&ctx);
             let disconnect_notif = Arc::clone(&disconnect_notif);
@@ -862,21 +862,19 @@ fn connection_pipeline(
                 vr_video_receive_loop(ctx, disconnect_notif, video_receiver, avoid_video_glitching)
             }
         })
-    } else {
-        let video_receiver = desktop_video_receiver.unwrap();
-        thread::spawn({
-            let ctx = Arc::clone(&ctx);
-            let disconnect_notif = Arc::clone(&disconnect_notif);
-            move || {
-                desktop_video_receive_loop(
-                    ctx,
-                    disconnect_notif,
-                    video_receiver,
-                    avoid_video_glitching,
-                )
-            }
-        })
-    };
+    });
+    let desktop_video_receive_thread = thread::spawn({
+        let ctx = Arc::clone(&ctx);
+        let disconnect_notif = Arc::clone(&disconnect_notif);
+        move || {
+            desktop_video_receive_loop(
+                ctx,
+                disconnect_notif,
+                desktop_video_receiver,
+                avoid_video_glitching,
+            )
+        }
+    });
 
     let game_audio_thread = if let Some((config, device)) = game_audio_setup {
         thread::spawn({
@@ -1173,10 +1171,13 @@ fn connection_pipeline(
     // it before dropping them. A callback owns the decoder sink, so
     // this joins the decode thread on the connection thread. The next stream's
     // render thread must not be the one waiting on a stuck GPU queue.
+    if let Some(t) = vr_video_receive_thread {
+        balvr_common::join_or_detach(t, Duration::from_secs(2), "vr video receive");
+    }
     balvr_common::join_or_detach(
-        video_receive_thread,
+        desktop_video_receive_thread,
         Duration::from_secs(2),
-        "video receive",
+        "desktop video receive",
     );
     if let Some(mut callback) = ctx.decoder_callback.try_lock_for(Duration::from_secs(2)) {
         *callback = None;

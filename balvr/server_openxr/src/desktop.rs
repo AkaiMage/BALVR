@@ -118,8 +118,141 @@ fn next_frame_pace(pace: Option<Instant>, now: Instant, period: Duration) -> Ins
 /// Capture timestamps count from here, so every picture's timestamp is later than the last.
 static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 
+trait DesktopSessionSink: Send + Sync {
+    fn alloc_video_payload(&self, data: &[u8]) -> Vec<u8>;
+    fn send_desktop_video(
+        &self,
+        stream: u8,
+        timestamp: Duration,
+        is_idr: bool,
+        is_frame_complete: bool,
+        foveation_center: Option<[f32; 2]>,
+        nal: Vec<u8>,
+    );
+    fn set_desktop_decoder_config(&self, stream: u8, codec: CodecType, config_nal: Vec<u8>);
+    fn send_desktop_player_states(&self, states: Vec<DesktopPlayerState>);
+    fn show_desktop_source(&self, show: DesktopShowSource);
+    fn publish_desktop_streams(&self, streams: DesktopStreams);
+    fn desktop_bitrate_bps(&self) -> u64;
+}
+
+impl DesktopSessionSink for ServerCoreContext {
+    fn alloc_video_payload(&self, data: &[u8]) -> Vec<u8> {
+        ServerCoreContext::alloc_video_payload(self, data)
+    }
+
+    fn send_desktop_video(
+        &self,
+        stream: u8,
+        timestamp: Duration,
+        is_idr: bool,
+        is_frame_complete: bool,
+        foveation_center: Option<[f32; 2]>,
+        nal: Vec<u8>,
+    ) {
+        ServerCoreContext::send_desktop_video(
+            self,
+            stream,
+            timestamp,
+            is_idr,
+            is_frame_complete,
+            foveation_center,
+            nal,
+        );
+    }
+
+    fn set_desktop_decoder_config(&self, stream: u8, codec: CodecType, config_nal: Vec<u8>) {
+        ServerCoreContext::set_desktop_decoder_config(self, stream, codec, config_nal);
+    }
+
+    fn send_desktop_player_states(&self, states: Vec<DesktopPlayerState>) {
+        ServerCoreContext::send_desktop_player_states(self, states);
+    }
+
+    fn show_desktop_source(&self, show: DesktopShowSource) {
+        ServerCoreContext::show_desktop_source(self, show);
+    }
+
+    fn publish_desktop_streams(&self, streams: DesktopStreams) {
+        ServerCoreContext::publish_desktop_streams(self, streams);
+    }
+
+    fn desktop_bitrate_bps(&self) -> u64 {
+        ServerCoreContext::desktop_bitrate_bps(self)
+    }
+}
+
+struct OverlayIpcSink {
+    writer: Mutex<std::io::BufWriter<std::net::TcpStream>>,
+    bitrate_bps: AtomicU64,
+}
+
+impl DesktopSessionSink for OverlayIpcSink {
+    fn alloc_video_payload(&self, data: &[u8]) -> Vec<u8> {
+        data.to_vec()
+    }
+
+    fn send_desktop_video(
+        &self,
+        stream: u8,
+        timestamp: Duration,
+        is_idr: bool,
+        is_frame_complete: bool,
+        foveation_center: Option<[f32; 2]>,
+        nal: Vec<u8>,
+    ) {
+        let _ = balvr_packets::overlay_ipc::write_to_server(
+            &mut *self.writer.lock(),
+            &balvr_packets::overlay_ipc::OverlayIpcToServer::Video {
+                stream,
+                timestamp_us: u64::try_from(timestamp.as_micros()).unwrap_or(u64::MAX),
+                is_idr,
+                is_frame_complete,
+                foveation_center,
+                nal,
+            },
+        );
+    }
+
+    fn set_desktop_decoder_config(&self, stream: u8, codec: CodecType, config_nal: Vec<u8>) {
+        let _ = balvr_packets::overlay_ipc::write_to_server(
+            &mut *self.writer.lock(),
+            &balvr_packets::overlay_ipc::OverlayIpcToServer::DecoderConfig {
+                stream,
+                codec,
+                config_nal,
+            },
+        );
+    }
+
+    fn send_desktop_player_states(&self, states: Vec<DesktopPlayerState>) {
+        let _ = balvr_packets::overlay_ipc::write_to_server(
+            &mut *self.writer.lock(),
+            &balvr_packets::overlay_ipc::OverlayIpcToServer::Players(states),
+        );
+    }
+
+    fn show_desktop_source(&self, show: DesktopShowSource) {
+        let _ = balvr_packets::overlay_ipc::write_to_server(
+            &mut *self.writer.lock(),
+            &balvr_packets::overlay_ipc::OverlayIpcToServer::ShowSource(show),
+        );
+    }
+
+    fn publish_desktop_streams(&self, streams: DesktopStreams) {
+        let _ = balvr_packets::overlay_ipc::write_to_server(
+            &mut *self.writer.lock(),
+            &balvr_packets::overlay_ipc::OverlayIpcToServer::Streams(streams),
+        );
+    }
+
+    fn desktop_bitrate_bps(&self) -> u64 {
+        self.bitrate_bps.load(Ordering::Relaxed)
+    }
+}
+
 struct DesktopVideo {
-    context: Arc<ServerCoreContext>,
+    context: Arc<dyn DesktopSessionSink>,
     bytes: Arc<StreamBytes>,
 }
 
@@ -585,7 +718,7 @@ struct Capture {
 
 impl Capture {
     fn start(
-        context: Arc<ServerCoreContext>,
+        context: Arc<dyn DesktopSessionSink>,
         sources: Arc<Mutex<LiveSources>>,
         bytes: Arc<StreamBytes>,
         config: EncodeConfig,
@@ -599,7 +732,7 @@ impl Capture {
         });
         let thread = thread::spawn({
             let shared = Arc::clone(&shared);
-            move || capture_thread(&context, &sources, &bytes, &shared)
+            move || capture_thread(&*context, &sources, &bytes, &shared)
         });
         Self { shared, thread }
     }
@@ -649,13 +782,136 @@ pub fn run() {
 
     let (context, events) = ServerCoreContext::new();
     let context = Arc::new(context);
+    context.start_connection();
+    info!("Desktop streamer listening");
+    run_event_loop(context as Arc<dyn DesktopSessionSink>, events);
+}
+
+/// Sidecar mode spawned on demand by a VR session (`server_openvr` or `server_openxr`).
+/// Connects to `127.0.0.1:<port>`, captures/encodes desktop windows only while active, and
+/// forwards NALUs + catalog over localhost IPC without touching USB/ADB or the web server.
+pub fn run_overlay(port: u16) {
+    use balvr_packets::overlay_ipc::{self, OverlayIpcFromServer};
+
+    let exe = std::env::current_exe().unwrap_or_default();
+    let layout = afs::filesystem_layout_from_dashboard_exe(&exe)
+        .unwrap_or_else(|| afs::Layout::new(exe.parent().unwrap_or(std::path::Path::new("."))));
+    balvr_server_core::initialize_environment(layout.clone());
+    encoder_ffi::prepare_native(
+        &layout.session().to_string_lossy(),
+        &layout.openvr_driver_root_dir.to_string_lossy(),
+    );
+
+    let Ok(stream) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
+        error!("VR overlay sidecar failed to connect to 127.0.0.1:{port}");
+        return;
+    };
+    let _ = stream.set_nodelay(true);
+    let Ok(read_stream) = stream.try_clone() else {
+        return;
+    };
+
+    let sink = Arc::new(OverlayIpcSink {
+        writer: Mutex::new(std::io::BufWriter::new(stream)),
+        bitrate_bps: AtomicU64::new(40_000_000),
+    });
+    let (events_tx, events_rx) = std::sync::mpsc::channel::<ServerCoreEvent>();
+    let sink_for_reader = Arc::clone(&sink);
+    let reader_thread = thread::spawn(move || {
+        let mut reader = std::io::BufReader::new(read_stream);
+        let mut server_cfg: Option<DesktopServerConfig> = None;
+        let mut active = false;
+        while let Ok(msg) = overlay_ipc::read_from_server(&mut reader) {
+            match msg {
+                OverlayIpcFromServer::Start(init) => {
+                    sink_for_reader
+                        .bitrate_bps
+                        .store(init.total_bitrate_bps, Ordering::Relaxed);
+                    server_cfg = Some(DesktopServerConfig {
+                        refresh_rate: init.refresh_rate,
+                        codec: init.codec,
+                        h264_profile: init.h264_profile,
+                        use_10bit_encoder: init.use_10bit_encoder,
+                        encoding_gamma: init.encoding_gamma,
+                        enable_hdr: init.enable_hdr,
+                        decoder_limits: init.decoder_limits.map(|l| {
+                            balvr_server_core::DecoderLimits {
+                                max_level: l.max_level,
+                                high_tier: l.high_tier,
+                                max_bitrate_bps: l.max_bitrate_bps,
+                                max_per_eye_total_bitrate_bps: l.max_per_eye_total_bitrate_bps,
+                            }
+                        }),
+                    });
+                }
+                OverlayIpcFromServer::SetActive(next_active) => {
+                    if next_active == active {
+                        continue;
+                    }
+                    active = next_active;
+                    if active {
+                        if let Some(cfg) = server_cfg.clone() {
+                            let _ = events_tx.send(ServerCoreEvent::DesktopClientConnected(cfg));
+                        }
+                    } else {
+                        let _ = events_tx.send(ServerCoreEvent::ClientDisconnected);
+                    }
+                }
+                OverlayIpcFromServer::DesktopPointer(p) => {
+                    let _ = events_tx.send(ServerCoreEvent::DesktopPointer(p));
+                }
+                OverlayIpcFromServer::DesktopScroll(s) => {
+                    let _ = events_tx.send(ServerCoreEvent::DesktopScroll(s));
+                }
+                OverlayIpcFromServer::DesktopCursor(c) => {
+                    let _ = events_tx.send(ServerCoreEvent::DesktopCursor(c));
+                }
+                OverlayIpcFromServer::DesktopSelect(s) => {
+                    let _ = events_tx.send(ServerCoreEvent::DesktopSelect(s));
+                }
+                OverlayIpcFromServer::DesktopLook(l) => {
+                    let _ = events_tx.send(ServerCoreEvent::DesktopLook(l));
+                }
+                OverlayIpcFromServer::DesktopRequestIdr(id) => {
+                    let _ = events_tx.send(ServerCoreEvent::DesktopRequestIdr(id));
+                }
+                OverlayIpcFromServer::DesktopClosePanel(id) => {
+                    let _ = events_tx.send(ServerCoreEvent::DesktopClosePanel(id));
+                }
+                OverlayIpcFromServer::DesktopDetail(d) => {
+                    let _ = events_tx.send(ServerCoreEvent::DesktopDetail(d));
+                }
+                OverlayIpcFromServer::DesktopGaze(g) => {
+                    let _ = events_tx.send(ServerCoreEvent::DesktopGaze(g));
+                }
+                OverlayIpcFromServer::DesktopPlayer(p) => {
+                    let _ = events_tx.send(ServerCoreEvent::DesktopPlayer(p));
+                }
+                OverlayIpcFromServer::DesktopKey(k) => {
+                    let _ = events_tx.send(ServerCoreEvent::DesktopKey(k));
+                }
+                OverlayIpcFromServer::Shutdown => {
+                    let _ = events_tx.send(ServerCoreEvent::ShutdownPending);
+                    break;
+                }
+            }
+        }
+        let _ = events_tx.send(ServerCoreEvent::ShutdownPending);
+    });
+
+    run_event_loop(sink as Arc<dyn DesktopSessionSink>, events_rx);
+    let _ = reader_thread.join();
+}
+
+fn run_event_loop(
+    context: Arc<dyn DesktopSessionSink>,
+    events: std::sync::mpsc::Receiver<ServerCoreEvent>,
+) {
     let bytes = Arc::new(StreamBytes::default());
     desktop_encoder::set_desktop_sink(Some(Arc::new(DesktopVideo {
         context: Arc::clone(&context),
         bytes: Arc::clone(&bytes),
     })));
-    context.start_connection();
-    info!("Desktop streamer listening");
 
     let mut mouse = MouseHold::default();
     let mut wheel = Wheel::default();
@@ -668,7 +924,7 @@ pub fn run() {
         let event = match events.recv_timeout(Duration::from_millis(50)) {
             Ok(event) => event,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                report_players(&context, &sources, &mut next_player_report, false);
+                report_players(&*context, &sources, &mut next_player_report, false);
                 continue;
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -833,7 +1089,12 @@ pub fn run() {
             ServerCoreEvent::RestartPending => {}
             _ => {}
         }
-        report_players(&context, &sources, &mut next_player_report, players_changed);
+        report_players(
+            &*context,
+            &sources,
+            &mut next_player_report,
+            players_changed,
+        );
     }
 
     if let Some(capture) = capture.take() {
@@ -881,7 +1142,7 @@ fn control_video(sources: &Mutex<LiveSources>, id: u32, command: DesktopPlayerCo
 /// one is open, or at once with `now`. Learns each video's size along the way, and closes a
 /// video whose file turned out unplayable.
 fn report_players(
-    context: &ServerCoreContext,
+    context: &dyn DesktopSessionSink,
     sources: &Mutex<LiveSources>,
     next_report: &mut Instant,
     now: bool,
@@ -950,7 +1211,7 @@ fn report_players(
 /// about yet, in the layout its name or size suggests. After the catalog, so the headset knows
 /// the source when it opens the panel.
 fn announce_videos(
-    context: &ServerCoreContext,
+    context: &dyn DesktopSessionSink,
     sources: &Mutex<LiveSources>,
     published: Option<&DesktopStreams>,
 ) {
@@ -999,7 +1260,7 @@ struct LiveStream {
 
 /// Owns the capture device and every stream's encoder, so all D3D11 work stays on this thread.
 fn capture_thread(
-    context: &ServerCoreContext,
+    context: &dyn DesktopSessionSink,
     sources: &Mutex<LiveSources>,
     bytes: &StreamBytes,
     shared: &CaptureShared,
@@ -1014,7 +1275,7 @@ fn capture_thread(
 }
 
 fn capture_loop(
-    context: &ServerCoreContext,
+    context: &dyn DesktopSessionSink,
     sources: &Mutex<LiveSources>,
     bytes: &StreamBytes,
     shared: &CaptureShared,
@@ -1461,7 +1722,7 @@ fn encode_streams(
 
 /// Publishes the catalog and `streams` when they differ from what the headset has.
 fn publish_streams<'a>(
-    context: &ServerCoreContext,
+    context: &dyn DesktopSessionSink,
     published: &mut Option<DesktopStreams>,
     catalog: &[DesktopSourceInfo],
     streams: impl Iterator<Item = &'a DesktopStreamInfo> + Clone,

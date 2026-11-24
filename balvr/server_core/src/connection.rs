@@ -1957,7 +1957,7 @@ fn connection_pipeline(
         ctx: &ctx,
     };
 
-    let video_send_thread = if desktop_session {
+    let (video_send_thread, overlay_video_send_thread) = if desktop_session {
         let mut video_sender =
             socket.request_unreliable_stream::<DesktopVideoPacketHeader>(DESKTOP_VIDEO);
         let (video_channel_sender, video_channel_receiver) =
@@ -1966,7 +1966,7 @@ fn connection_pipeline(
 
         let ctx = Arc::clone(&ctx);
         let streaming = Arc::clone(&streaming);
-        thread::spawn(move || {
+        let t = thread::spawn(move || {
             raise_video_send_priority();
             while is_streaming_flag(&streaming) {
                 match video_channel_receiver.recv_timeout(STREAMING_RECV_TIMEOUT) {
@@ -1980,7 +1980,8 @@ fn connection_pipeline(
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
             }
-        })
+        });
+        (t, None)
     } else {
         let mut video_sender = socket.request_unreliable_stream(VIDEO);
         let haptics_sender = socket.request_priority_stream(HAPTICS);
@@ -1989,9 +1990,35 @@ fn connection_pipeline(
         *ctx.video_channel_sender.lock() = Some(crate::VideoChannel::new(video_channel_sender));
         *ctx.haptics_sender.lock() = Some(haptics_sender);
 
+        // Also wire the DESKTOP_VIDEO unreliable stream for on-demand in-VR overlay panels.
+        // Zero CPU when unused: blocks on `recv_timeout` until the overlay sidecar sends frames.
+        let mut overlay_video_sender =
+            socket.request_unreliable_stream::<DesktopVideoPacketHeader>(DESKTOP_VIDEO);
+        let (overlay_channel_sender, overlay_channel_receiver) =
+            std::sync::mpsc::sync_channel(app.connection.max_queued_server_video_frames);
+        ctx.desktop_video.lock().connect(overlay_channel_sender);
+        let overlay_t = thread::spawn({
+            let ctx = Arc::clone(&ctx);
+            let streaming = Arc::clone(&streaming);
+            move || {
+                while is_streaming_flag(&streaming) {
+                    match overlay_channel_receiver.recv_timeout(STREAMING_RECV_TIMEOUT) {
+                        Ok(packet) => {
+                            overlay_video_sender
+                                .send_header_with_payload(&packet.header, &packet.payload)
+                                .ok();
+                            crate::recycle_video_payload(&ctx, packet.payload);
+                        }
+                        Err(RecvTimeoutError::Timeout) => (),
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+            }
+        });
+
         let ctx = Arc::clone(&ctx);
         let streaming = Arc::clone(&streaming);
-        thread::spawn(move || {
+        let vr_t = thread::spawn(move || {
             raise_video_send_priority();
             let mut last_sent_timestamp: Option<Duration> = None;
             let mut write_report = VideoWriteReport::new(Instant::now());
@@ -2040,7 +2067,8 @@ fn connection_pipeline(
                 send_video_packet(&ctx, &mut video_sender, &mut write_report, packet);
                 last_sent_timestamp = Some(sent_timestamp);
             }
-        })
+        });
+        (vr_t, Some(overlay_t))
     };
 
     // The SteamVR driver points SteamVR's audio devices at the streamed ones.
@@ -2516,11 +2544,46 @@ fn connection_pipeline(
             Negotiated::Desktop { .. } => None,
         };
 
+        let overlay_init = if !desktop_session {
+            let desktop_settings = session_manager_lock
+                .desktop_settings()
+                .clone()
+                .for_link(StreamLink::from_wired(wired));
+            let (_, desktop_cfg) = desktop::negotiate(
+                &desktop_settings.picture,
+                &streaming_caps,
+                game_audio_sample_rate,
+                wired,
+            );
+            Some(balvr_packets::overlay_ipc::OverlayServerInit {
+                refresh_rate: desktop_cfg.refresh_rate.min(30.0),
+                codec: desktop_cfg.codec,
+                h264_profile: desktop_cfg.h264_profile,
+                use_10bit_encoder: desktop_cfg.use_10bit_encoder,
+                encoding_gamma: desktop_cfg.encoding_gamma,
+                enable_hdr: desktop_cfg.enable_hdr,
+                wired,
+                total_bitrate_bps: if wired { 25_000_000 } else { 18_000_000 },
+                decoder_limits: desktop_cfg.decoder_limits.map(|l| {
+                    balvr_packets::overlay_ipc::OverlayDecoderLimits {
+                        max_level: l.max_level,
+                        high_tier: l.high_tier,
+                        max_bitrate_bps: l.max_bitrate_bps,
+                        max_per_eye_total_bitrate_bps: l.max_per_eye_total_bitrate_bps,
+                    }
+                }),
+            })
+        } else {
+            None
+        };
+
         let disconnect_notif = Arc::clone(&disconnect_notif);
         let control_sender = Arc::clone(&control_sender);
         let client_hostname = client_hostname.clone();
         let streaming = Arc::clone(&streaming);
         move || {
+            let mut overlay_bridge = overlay_init
+                .map(|init| crate::overlay_bridge::OverlayBridge::new(Arc::clone(&ctx), init));
             let mut disconnection_deadline = Instant::now() + KEEPALIVE_TIMEOUT;
             while is_streaming_flag(&streaming) {
                 let packet = match control_receiver.recv(STREAMING_RECV_TIMEOUT) {
@@ -2712,6 +2775,12 @@ fn connection_pipeline(
                             ctx.events_sender
                                 .send(ServerCoreEvent::DesktopPointer(pointer))
                                 .ok();
+                        } else if let Some(bridge) = &mut overlay_bridge {
+                            bridge.send(
+                                &balvr_packets::overlay_ipc::OverlayIpcFromServer::DesktopPointer(
+                                    pointer,
+                                ),
+                            );
                         }
                     }
                     ClientControlPacket::DesktopScroll(scroll) => {
@@ -2719,6 +2788,12 @@ fn connection_pipeline(
                             ctx.events_sender
                                 .send(ServerCoreEvent::DesktopScroll(scroll))
                                 .ok();
+                        } else if let Some(bridge) = &mut overlay_bridge {
+                            bridge.send(
+                                &balvr_packets::overlay_ipc::OverlayIpcFromServer::DesktopScroll(
+                                    scroll,
+                                ),
+                            );
                         }
                     }
                     ClientControlPacket::DesktopCursor(cursor) => {
@@ -2726,6 +2801,12 @@ fn connection_pipeline(
                             ctx.events_sender
                                 .send(ServerCoreEvent::DesktopCursor(cursor))
                                 .ok();
+                        } else if let Some(bridge) = &mut overlay_bridge {
+                            bridge.send(
+                                &balvr_packets::overlay_ipc::OverlayIpcFromServer::DesktopCursor(
+                                    cursor,
+                                ),
+                            );
                         }
                     }
                     ClientControlPacket::DesktopSelect(select) => {
@@ -2733,6 +2814,12 @@ fn connection_pipeline(
                             ctx.events_sender
                                 .send(ServerCoreEvent::DesktopSelect(select))
                                 .ok();
+                        } else if let Some(bridge) = &mut overlay_bridge {
+                            bridge.send(
+                                &balvr_packets::overlay_ipc::OverlayIpcFromServer::DesktopSelect(
+                                    select,
+                                ),
+                            );
                         }
                     }
                     ClientControlPacket::DesktopLook(source) => {
@@ -2740,6 +2827,12 @@ fn connection_pipeline(
                             ctx.events_sender
                                 .send(ServerCoreEvent::DesktopLook(source))
                                 .ok();
+                        } else if let Some(bridge) = &mut overlay_bridge {
+                            bridge.send(
+                                &balvr_packets::overlay_ipc::OverlayIpcFromServer::DesktopLook(
+                                    source,
+                                ),
+                            );
                         }
                     }
                     ClientControlPacket::DesktopRequestIdr(stream) => {
@@ -2747,6 +2840,12 @@ fn connection_pipeline(
                             ctx.events_sender
                                 .send(ServerCoreEvent::DesktopRequestIdr(stream))
                                 .ok();
+                        } else if let Some(bridge) = &mut overlay_bridge {
+                            bridge.send(
+                                &balvr_packets::overlay_ipc::OverlayIpcFromServer::DesktopRequestIdr(
+                                    stream,
+                                ),
+                            );
                         }
                     }
                     ClientControlPacket::DesktopClosePanel(panel) => {
@@ -2754,6 +2853,12 @@ fn connection_pipeline(
                             ctx.events_sender
                                 .send(ServerCoreEvent::DesktopClosePanel(panel))
                                 .ok();
+                        } else if let Some(bridge) = &mut overlay_bridge {
+                            bridge.send(
+                                &balvr_packets::overlay_ipc::OverlayIpcFromServer::DesktopClosePanel(
+                                    panel,
+                                ),
+                            );
                         }
                     }
                     ClientControlPacket::DesktopDetail(detail) => {
@@ -2761,6 +2866,12 @@ fn connection_pipeline(
                             ctx.events_sender
                                 .send(ServerCoreEvent::DesktopDetail(detail))
                                 .ok();
+                        } else if let Some(bridge) = &mut overlay_bridge {
+                            bridge.send(
+                                &balvr_packets::overlay_ipc::OverlayIpcFromServer::DesktopDetail(
+                                    detail,
+                                ),
+                            );
                         }
                     }
                     ClientControlPacket::DesktopGaze(gaze) => {
@@ -2768,6 +2879,12 @@ fn connection_pipeline(
                             ctx.events_sender
                                 .send(ServerCoreEvent::DesktopGaze(gaze))
                                 .ok();
+                        } else if let Some(bridge) = &mut overlay_bridge {
+                            bridge.send(
+                                &balvr_packets::overlay_ipc::OverlayIpcFromServer::DesktopGaze(
+                                    gaze,
+                                ),
+                            );
                         }
                     }
                     ClientControlPacket::DesktopPlayer(control) => {
@@ -2775,6 +2892,12 @@ fn connection_pipeline(
                             ctx.events_sender
                                 .send(ServerCoreEvent::DesktopPlayer(control))
                                 .ok();
+                        } else if let Some(bridge) = &mut overlay_bridge {
+                            bridge.send(
+                                &balvr_packets::overlay_ipc::OverlayIpcFromServer::DesktopPlayer(
+                                    control,
+                                ),
+                            );
                         }
                     }
                     ClientControlPacket::DesktopKey(key) => {
@@ -2782,6 +2905,15 @@ fn connection_pipeline(
                             ctx.events_sender
                                 .send(ServerCoreEvent::DesktopKey(key))
                                 .ok();
+                        } else if let Some(bridge) = &mut overlay_bridge {
+                            bridge.send(
+                                &balvr_packets::overlay_ipc::OverlayIpcFromServer::DesktopKey(key),
+                            );
+                        }
+                    }
+                    ClientControlPacket::DesktopOverlayActive(active) => {
+                        if !desktop_session && let Some(bridge) = &mut overlay_bridge {
+                            bridge.set_active(active);
                         }
                     }
                 }
@@ -2858,6 +2990,9 @@ fn connection_pipeline(
 
     match negotiated {
         Negotiated::Vr { config, .. } => {
+            ctx.desktop_control
+                .lock()
+                .attach(Arc::clone(&control_sender));
             ctx.dashboard_status
                 .lock()
                 .report_stream_started(StreamInfo {
@@ -2952,6 +3087,9 @@ fn connection_pipeline(
     // Ensure shutdown of threads
     dbg_connection!("connection_pipeline: Shutdown threads");
     video_send_thread.join().ok();
+    if let Some(t) = overlay_video_send_thread {
+        t.join().ok();
+    }
     game_audio_thread.join().ok();
     microphone_thread.join().ok();
     tracking_receive_thread.join().ok();

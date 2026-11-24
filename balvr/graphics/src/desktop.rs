@@ -33,10 +33,6 @@ use std::{
 
 const DESKTOP_BLIT_VERT_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/desktop_blit_vertex.vert.spv"));
-const MIP_DOWNSAMPLE_FRAG_SPV: &[u8] = include_bytes!(concat!(
-    env!("OUT_DIR"),
-    "/mip_downsample_fragment.frag.spv"
-));
 const STAGING_FOVEATED_FRAG_SPV: &[u8] = include_bytes!(concat!(
     env!("OUT_DIR"),
     "/staging_foveated_fragment.frag.spv"
@@ -344,157 +340,6 @@ fn create_color_only_render_pass(device: &ash::Device, format: vk::Format) -> vk
     }
 }
 
-/// Shared 8x8 Lanczos-2 (16 bilinear tap) mipmap downsampler used by `DesktopPictureTarget`.
-pub(crate) struct MipDownsampler {
-    core: std::sync::Arc<super::vk_util::VulkanCore>,
-    vert_module: vk::ShaderModule,
-    frag_module: vk::ShaderModule,
-    sampler: vk::Sampler,
-    set_layout: vk::DescriptorSetLayout,
-    pipeline_layout: vk::PipelineLayout,
-    pipelines: HashMap<vk::Format, vk::Pipeline>,
-}
-
-impl MipDownsampler {
-    fn new(core: std::sync::Arc<super::vk_util::VulkanCore>) -> Self {
-        let device = &core.device;
-        let vert_module = create_shader_module(device, CRT_BAKE_VERT_SPV);
-        let frag_module = create_shader_module(device, MIP_DOWNSAMPLE_FRAG_SPV);
-        let sampler = unsafe {
-            device
-                .create_sampler(
-                    &vk::SamplerCreateInfo::default()
-                        .mag_filter(vk::Filter::LINEAR)
-                        .min_filter(vk::Filter::LINEAR)
-                        .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
-                        .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                        .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                        .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-                        .max_lod(0.0),
-                    None,
-                )
-                .expect("vkCreateSampler (MipDownsampler) failed")
-        };
-        let bindings = [vk::DescriptorSetLayoutBinding::default()
-            .binding(0)
-            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-            .descriptor_count(1)
-            .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
-        let set_layout = unsafe {
-            device
-                .create_descriptor_set_layout(
-                    &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
-                    None,
-                )
-                .expect("vkCreateDescriptorSetLayout (MipDownsampler) failed")
-        };
-        let set_layouts = [set_layout];
-        let push_ranges = [vk::PushConstantRange {
-            stage_flags: vk::ShaderStageFlags::FRAGMENT,
-            offset: 0,
-            size: std::mem::size_of::<[f32; 2]>() as u32,
-        }];
-        let pipeline_layout = unsafe {
-            device
-                .create_pipeline_layout(
-                    &vk::PipelineLayoutCreateInfo::default()
-                        .set_layouts(&set_layouts)
-                        .push_constant_ranges(&push_ranges),
-                    None,
-                )
-                .expect("vkCreatePipelineLayout (MipDownsampler) failed")
-        };
-        Self {
-            core,
-            vert_module,
-            frag_module,
-            sampler,
-            set_layout,
-            pipeline_layout,
-            pipelines: HashMap::new(),
-        }
-    }
-
-    fn get_or_create_pipeline(
-        &mut self,
-        format: vk::Format,
-        render_pass: vk::RenderPass,
-    ) -> vk::Pipeline {
-        if let Some(&pipe) = self.pipelines.get(&format) {
-            return pipe;
-        }
-        let device = &self.core.device;
-        let entry = main_entry_name();
-        let stages = [
-            vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::VERTEX)
-                .module(self.vert_module)
-                .name(entry),
-            vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::FRAGMENT)
-                .module(self.frag_module)
-                .name(entry),
-        ];
-        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
-        let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
-            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
-        let viewport_state = vk::PipelineViewportStateCreateInfo::default()
-            .viewport_count(1)
-            .scissor_count(1);
-        let raster = vk::PipelineRasterizationStateCreateInfo::default()
-            .polygon_mode(vk::PolygonMode::FILL)
-            .cull_mode(vk::CullModeFlags::NONE)
-            .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
-            .line_width(1.0);
-        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
-            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-        let blend_attachments = [vk::PipelineColorBlendAttachmentState::default()
-            .blend_enable(false)
-            .color_write_mask(vk::ColorComponentFlags::RGBA)];
-        let color_blend =
-            vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
-        let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
-        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
-
-        let pipe_info = [vk::GraphicsPipelineCreateInfo::default()
-            .stages(&stages)
-            .vertex_input_state(&vertex_input)
-            .input_assembly_state(&input_assembly)
-            .viewport_state(&viewport_state)
-            .rasterization_state(&raster)
-            .multisample_state(&multisample)
-            .color_blend_state(&color_blend)
-            .dynamic_state(&dynamic)
-            .layout(self.pipeline_layout)
-            .render_pass(render_pass)
-            .subpass(0)];
-
-        let pipeline = unsafe {
-            device
-                .create_graphics_pipelines(self.core.pipeline_cache, &pipe_info, None)
-                .expect("vkCreateGraphicsPipelines (MipDownsampler) failed")[0]
-        };
-        self.pipelines.insert(format, pipeline);
-        pipeline
-    }
-}
-
-impl Drop for MipDownsampler {
-    fn drop(&mut self) {
-        let device = &self.core.device;
-        unsafe {
-            for (_, pipe) in self.pipelines.drain() {
-                device.destroy_pipeline(pipe, None);
-            }
-            device.destroy_pipeline_layout(self.pipeline_layout, None);
-            device.destroy_descriptor_set_layout(self.set_layout, None);
-            device.destroy_sampler(self.sampler, None);
-            device.destroy_shader_module(self.vert_module, None);
-            device.destroy_shader_module(self.frag_module, None);
-        }
-    }
-}
-
 /// One stream's picture: a Vulkan image the panel pass samples, with a framebuffer to copy decoded
 /// pictures into.
 pub struct DesktopPictureTarget {
@@ -503,10 +348,6 @@ pub struct DesktopPictureTarget {
     memory: vk::DeviceMemory,
     sample_view: vk::ImageView,
     mip0_view: vk::ImageView,
-    mip_views: Vec<vk::ImageView>,
-    mip_framebuffers: Vec<vk::Framebuffer>,
-    mip_desc_pool: vk::DescriptorPool,
-    mip_desc_sets: Vec<vk::DescriptorSet>,
     render_pass: vk::RenderPass,
     framebuffer: vk::Framebuffer,
     format: vk::Format,
@@ -564,104 +405,12 @@ impl DesktopPictureTarget {
                 .expect("vkCreateFramebuffer (DesktopPictureTarget) failed")
         };
 
-        let mut mip_views = Vec::new();
-        let mut mip_framebuffers = Vec::new();
-        let mut mip_desc_pool = vk::DescriptorPool::null();
-        let mut mip_desc_sets = Vec::new();
-        if levels > 1 {
-            let (set_layout, sampler) = {
-                let mut slot = context.mip_downsampler.borrow_mut();
-                let ds = slot.get_or_insert_with(|| {
-                    MipDownsampler::new(std::sync::Arc::clone(&context.core))
-                });
-                (ds.set_layout, ds.sampler)
-            };
-            let steps = (levels - 1) as usize;
-            mip_views.reserve(steps);
-            mip_framebuffers.reserve(steps);
-            for level in 1..levels {
-                let dst_w = (size.x >> level).max(1);
-                let dst_h = (size.y >> level).max(1);
-                let view = create_image_view_2d(
-                    &core.device,
-                    image,
-                    vk_format,
-                    vk::ImageAspectFlags::COLOR,
-                    level,
-                    1,
-                );
-                let att = [view];
-                let fb = unsafe {
-                    core.device
-                        .create_framebuffer(
-                            &vk::FramebufferCreateInfo::default()
-                                .render_pass(render_pass)
-                                .attachments(&att)
-                                .width(dst_w)
-                                .height(dst_h)
-                                .layers(1),
-                            None,
-                        )
-                        .expect("vkCreateFramebuffer (DesktopPictureTarget mip) failed")
-                };
-                mip_views.push(view);
-                mip_framebuffers.push(fb);
-            }
-            let pool_sizes = [vk::DescriptorPoolSize {
-                ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                descriptor_count: steps as u32,
-            }];
-            mip_desc_pool = unsafe {
-                core.device
-                    .create_descriptor_pool(
-                        &vk::DescriptorPoolCreateInfo::default()
-                            .max_sets(steps as u32)
-                            .pool_sizes(&pool_sizes),
-                        None,
-                    )
-                    .expect("vkCreateDescriptorPool (DesktopPictureTarget mip) failed")
-            };
-            let layouts = vec![set_layout; steps];
-            mip_desc_sets = unsafe {
-                core.device
-                    .allocate_descriptor_sets(
-                        &vk::DescriptorSetAllocateInfo::default()
-                            .descriptor_pool(mip_desc_pool)
-                            .set_layouts(&layouts),
-                    )
-                    .expect("vkAllocateDescriptorSets (DesktopPictureTarget mip) failed")
-            };
-            for (idx, &set) in mip_desc_sets.iter().enumerate() {
-                let src_view = if idx == 0 {
-                    mip0_view
-                } else {
-                    mip_views[idx - 1]
-                };
-                let img_info = [vk::DescriptorImageInfo::default()
-                    .sampler(sampler)
-                    .image_view(src_view)
-                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-                let write = [vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(0)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .image_info(&img_info)];
-                unsafe {
-                    core.device.update_descriptor_sets(&write, &[]);
-                }
-            }
-        }
-
         Self {
             context,
             image,
             memory,
             sample_view,
             mip0_view,
-            mip_views,
-            mip_framebuffers,
-            mip_desc_pool,
-            mip_desc_sets,
             render_pass,
             framebuffer,
             format: vk_format,
@@ -693,7 +442,7 @@ impl DesktopPictureTarget {
         self.mip_levels > 1 && self.mips_dirty.get()
     }
 
-    /// Rebuilds the mip chain with Lanczos-2 downsampling when level 0 has been written.
+    /// Rebuilds the mip chain via hardware `vkCmdBlitImage` when level 0 has been written.
     pub fn ensure_mipmaps(&self) {
         if self.mip_levels <= 1 || !self.mips_dirty.get() {
             return;
@@ -708,69 +457,15 @@ impl DesktopPictureTarget {
         if self.mip_levels <= 1 || !self.mips_dirty.replace(false) {
             return;
         }
-        let (pipeline, pipeline_layout) = {
-            let mut slot = self.context.mip_downsampler.borrow_mut();
-            let ds = slot.get_or_insert_with(|| {
-                MipDownsampler::new(std::sync::Arc::clone(&self.context.core))
-            });
-            (
-                ds.get_or_create_pipeline(self.format, self.render_pass),
-                ds.pipeline_layout,
-            )
-        };
-        let device = self.context.ash_device();
-        for level in 1..self.mip_levels {
-            let idx = (level - 1) as usize;
-            let src_w = (self.size.x >> (level - 1)).max(1);
-            let src_h = (self.size.y >> (level - 1)).max(1);
-            let dst_w = (self.size.x >> level).max(1);
-            let dst_h = (self.size.y >> level).max(1);
-            let inv_src = [1.0f32 / src_w as f32, 1.0f32 / src_h as f32];
-            let vp = [vk::Viewport {
-                x: 0.0,
-                y: 0.0,
-                width: dst_w as f32,
-                height: dst_h as f32,
-                min_depth: 0.0,
-                max_depth: 1.0,
-            }];
-            let scissor = [vk::Rect2D {
-                offset: vk::Offset2D { x: 0, y: 0 },
-                extent: vk::Extent2D {
-                    width: dst_w,
-                    height: dst_h,
-                },
-            }];
-            unsafe {
-                device.cmd_begin_render_pass(
-                    cmd,
-                    &vk::RenderPassBeginInfo::default()
-                        .render_pass(self.render_pass)
-                        .framebuffer(self.mip_framebuffers[idx])
-                        .render_area(scissor[0]),
-                    vk::SubpassContents::INLINE,
-                );
-                device.cmd_set_viewport(cmd, 0, &vp);
-                device.cmd_set_scissor(cmd, 0, &scissor);
-                device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
-                device.cmd_push_constants(
-                    cmd,
-                    pipeline_layout,
-                    vk::ShaderStageFlags::FRAGMENT,
-                    0,
-                    as_bytes(&inv_src),
-                );
-                device.cmd_bind_descriptor_sets(
-                    cmd,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    pipeline_layout,
-                    0,
-                    &[self.mip_desc_sets[idx]],
-                    &[],
-                );
-                device.cmd_draw(cmd, 3, 1, 0, 0);
-                device.cmd_end_render_pass(cmd);
-            }
+        unsafe {
+            cmd_generate_mipmaps(
+                self.context.ash_device(),
+                cmd,
+                self.image,
+                self.size,
+                self.mip_levels,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            );
         }
     }
 }
@@ -780,15 +475,6 @@ impl Drop for DesktopPictureTarget {
         self.context.wait_idle();
         let device = self.context.ash_device();
         unsafe {
-            if self.mip_desc_pool != vk::DescriptorPool::null() {
-                device.destroy_descriptor_pool(self.mip_desc_pool, None);
-            }
-            for fb in self.mip_framebuffers.drain(..) {
-                device.destroy_framebuffer(fb, None);
-            }
-            for view in self.mip_views.drain(..) {
-                device.destroy_image_view(view, None);
-            }
             device.destroy_framebuffer(self.framebuffer, None);
             device.destroy_render_pass(self.render_pass, None);
             device.destroy_image_view(self.mip0_view, None);

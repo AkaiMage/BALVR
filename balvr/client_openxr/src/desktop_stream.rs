@@ -654,6 +654,11 @@ pub struct DesktopStreamContext {
     input_thread_running: Arc<RelaxedAtomic>,
     /// The refresh rate the input thread paces itself by, as `f32` bits.
     refresh_rate: Arc<AtomicU32>,
+    /// True when running as an in-VR overlay host on top of a VR game session.
+    overlay_mode: bool,
+    /// When `overlay_mode` is true, whether Overlay Edit Mode is active (shows panels/rays and
+    /// captures controller input from the VR game).
+    overlay_edit_mode: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl DesktopStreamContext {
@@ -667,21 +672,85 @@ impl DesktopStreamContext {
         overlay_resolution: UVec2,
         panel_resolution: UVec2,
     ) -> Result<Self> {
-        // The panels need an aim, from a controller or a hand, and eye gaze. Nothing else is tracked.
-        interaction_ctx
-            .write()
-            .select_sources(&InteractionSourcesConfig {
-                face_tracking: None,
-                eye_tracking: false,
-                body_tracking: None,
-                prefers_multimodal_input: false,
-            });
+        Self::new_inner(
+            core_ctx,
+            xr_session,
+            gfx_ctx,
+            interaction_ctx,
+            config,
+            overlay_resolution,
+            panel_resolution,
+            false,
+        )
+    }
+
+    /// Creates a lightweight in-VR overlay host that composites floating desktop panels on top of
+    /// a running VR session without disturbing VR interaction sources or display refresh rate.
+    pub fn new_overlay(
+        core_ctx: Arc<ClientCoreContext>,
+        xr_session: xr::Session<xr::Vulkan>,
+        gfx_ctx: Rc<GraphicsContext>,
+        interaction_ctx: Arc<RwLock<InteractionContext>>,
+        overlay_resolution: UVec2,
+        panel_resolution: UVec2,
+        refresh_rate_hint: f32,
+        enable_hdr: bool,
+    ) -> Result<Self> {
+        let session = balvr_session::SessionConfig::default();
+        let config = DesktopStreamConfig {
+            server_version: balvr_common::BALVR_VERSION.clone(),
+            app: session.to_settings().app(),
+            settings: session.to_desktop_settings(),
+            negotiated_config: balvr_packets::DesktopNegotiatedConfig {
+                refresh_rate_hint: refresh_rate_hint.min(60.0),
+                game_audio_sample_rate: 48_000,
+                codec: CodecType::Hevc,
+                enable_hdr,
+                encoding_gamma: 1.0,
+                wired: true,
+            },
+        };
+        Self::new_inner(
+            core_ctx,
+            xr_session,
+            gfx_ctx,
+            interaction_ctx,
+            &config,
+            overlay_resolution,
+            panel_resolution,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_inner(
+        core_ctx: Arc<ClientCoreContext>,
+        xr_session: xr::Session<xr::Vulkan>,
+        gfx_ctx: Rc<GraphicsContext>,
+        interaction_ctx: Arc<RwLock<InteractionContext>>,
+        config: &DesktopStreamConfig,
+        overlay_resolution: UVec2,
+        panel_resolution: UVec2,
+        overlay_mode: bool,
+    ) -> Result<Self> {
+        if !overlay_mode {
+            // The panels need an aim, from a controller or a hand, and eye gaze. Nothing else is tracked.
+            interaction_ctx
+                .write()
+                .select_sources(&InteractionSourcesConfig {
+                    face_tracking: None,
+                    eye_tracking: false,
+                    body_tracking: None,
+                    prefers_multimodal_input: false,
+                });
+        }
 
         let negotiated = &config.negotiated_config;
         let picture = &config.settings.picture;
         let xr_exts = xr_session.instance().exts();
 
-        if xr_exts.fb_display_refresh_rate.is_some()
+        if !overlay_mode
+            && xr_exts.fb_display_refresh_rate.is_some()
             && let Err(error) =
                 xr_session.request_display_refresh_rate(negotiated.refresh_rate_hint)
         {
@@ -877,11 +946,52 @@ impl DesktopStreamContext {
             input_thread: None,
             input_thread_running: Arc::new(RelaxedAtomic::new(false)),
             refresh_rate: Arc::new(AtomicU32::new(negotiated.refresh_rate_hint.to_bits())),
+            overlay_mode,
+            overlay_edit_mode: Arc::new(std::sync::atomic::AtomicBool::new(!overlay_mode)),
         };
 
         this.update_reference_space();
 
         Ok(this)
+    }
+
+    pub fn set_overlay_edit_mode(&mut self, active: bool) {
+        if !self.overlay_mode {
+            return;
+        }
+        self.overlay_edit_mode.store(active, Ordering::Relaxed);
+        crate::capture_button::set_overlay_input_captured(active);
+        self.core_context.send_desktop_overlay_active(active);
+        info!(
+            "VR overlay edit mode: {}",
+            if active { "ON" } else { "OFF" }
+        );
+    }
+
+    pub fn is_overlay_edit_mode(&self) -> bool {
+        self.overlay_edit_mode.load(Ordering::Relaxed)
+    }
+
+    /// Context-sensitive Capture tap while VR Overlay Edit Mode is active:
+    /// - If a panel menu is open, close it;
+    /// - If a controller ray is aimed at a panel, open that panel's menu;
+    /// - Otherwise, exit Edit Mode back to the VR game.
+    pub fn on_overlay_capture_tap(&mut self) {
+        let should_exit = {
+            let mut panel = self.panel.lock();
+            if panel.menu_open() {
+                panel.toggle_menu();
+                false
+            } else if panel.aim_markers().iter().flatten().any(|ray| ray.hit) {
+                panel.toggle_menu();
+                false
+            } else {
+                true
+            }
+        };
+        if should_exit {
+            self.set_overlay_edit_mode(false);
+        }
     }
 
     /// The capture-button tap opens or closes the menu of the panel being looked at.
@@ -930,6 +1040,8 @@ impl DesktopStreamContext {
             let refresh_rate = Arc::clone(&self.refresh_rate);
             let running = Arc::clone(&self.input_thread_running);
             let panel = Arc::clone(&self.panel);
+            let overlay_mode = self.overlay_mode;
+            let overlay_edit_mode = Arc::clone(&self.overlay_edit_mode);
             move || {
                 balvr_client_core::raise_input_thread_priority();
                 desktop_input_loop(
@@ -941,6 +1053,8 @@ impl DesktopStreamContext {
                     refresh_rate,
                     running,
                     panel,
+                    overlay_mode,
+                    overlay_edit_mode,
                 )
             }
         }));
@@ -1968,6 +2082,10 @@ impl DesktopStreamContext {
 
 impl Drop for DesktopStreamContext {
     fn drop(&mut self) {
+        if self.overlay_mode {
+            crate::capture_button::set_overlay_input_captured(false);
+            self.core_context.send_desktop_overlay_active(false);
+        }
         self.stop_input_thread();
         self.sinks.lock().clear();
     }
@@ -2095,6 +2213,8 @@ fn desktop_input_loop(
     refresh_rate: Arc<AtomicU32>,
     running: Arc<RelaxedAtomic>,
     panel: Arc<Mutex<DesktopPanel>>,
+    overlay_mode: bool,
+    overlay_edit_mode: Arc<std::sync::atomic::AtomicBool>,
 ) {
     let platform = core_ctx.platform();
     let mut last_controller_poses = [Pose::IDENTITY; 2];
@@ -2119,9 +2239,16 @@ fn desktop_input_loop(
     let mut deadline = Instant::now();
     let mut last_iteration = Instant::now();
     while running.value() {
+        if overlay_mode && !overlay_edit_mode.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(20));
+            last_iteration = Instant::now();
+            deadline = last_iteration;
+            continue;
+        }
         let frame_interval = crate::stream::input_frame_interval(&refresh_rate);
         let int_ctx = interaction_ctx.read();
-        if let Err(e) = xr_session.sync_actions(&[(&int_ctx.action_set).into()]) {
+        // In VR overlay mode, VR's tracking loop already syncs OpenXR actions at 270-360 Hz.
+        if !overlay_mode && let Err(e) = xr_session.sync_actions(&[(&int_ctx.action_set).into()]) {
             // The session can be visible without input focus.
             error!("Cannot sync actions: {e}");
             drop(int_ctx);
@@ -2238,7 +2365,22 @@ fn desktop_input_loop(
             head,
             now,
         );
-        crate::capture_button::set_right_trigger_down(right_trigger_raw);
+        if !overlay_mode {
+            crate::capture_button::set_left_trigger_down(interaction::trigger_pulled(
+                &xr_session,
+                &int_ctx.button_actions,
+                false,
+            ));
+            crate::capture_button::set_right_trigger_down(right_trigger_raw);
+            crate::capture_button::set_primary_button_down(interaction::any_primary_clicked(
+                &xr_session,
+                &int_ctx.button_actions,
+            ));
+            crate::capture_button::set_secondary_button_down(interaction::any_secondary_clicked(
+                &xr_session,
+                &int_ctx.button_actions,
+            ));
+        }
         drop(int_ctx);
 
         let now_instant = Instant::now();

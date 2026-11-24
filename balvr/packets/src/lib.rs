@@ -350,6 +350,8 @@ pub enum ClientControlPacket {
     /// PICO Motion Trackers connected to the headset, waist first, then left and right ankle. Sent
     /// when one connects, disconnects, gets its position or changes charge.
     MotionTrackers(Vec<balvr_common::MotionTracker>),
+    /// Sent by a VR headset to enable/pause the on-demand in-VR desktop overlay sidecar.
+    DesktopOverlayActive(bool),
 }
 
 /// The eyes' resting point on one shown desktop or window.
@@ -930,5 +932,280 @@ mod tests {
             parse_path("foo[]").unwrap_err().to_string(),
             "invalid path \"foo[]\" at column 4: expected `.` or end of input, found `[`",
         );
+    }
+}
+
+/// Localhost IPC framing between `balvr_server_core` (VR mode) and the on-demand
+/// `balvr_desktop_streamer --overlay` sidecar process.
+pub mod overlay_ipc {
+    use super::*;
+    use balvr_session::H264Profile;
+    use std::io::{self, Read, Write};
+
+    const TAG_CONTROL_JSON: u8 = 1;
+    const TAG_VIDEO_NAL: u8 = 2;
+    const TAG_DECODER_CONFIG: u8 = 3;
+
+    #[derive(Serialize, Deserialize, Clone, Debug)]
+    pub struct OverlayDecoderLimits {
+        pub max_level: u32,
+        pub high_tier: bool,
+        pub max_bitrate_bps: u64,
+        pub max_per_eye_total_bitrate_bps: u64,
+    }
+
+    #[derive(Serialize, Deserialize, Clone, Debug)]
+    pub struct OverlayServerInit {
+        pub refresh_rate: f32,
+        pub codec: CodecType,
+        pub h264_profile: H264Profile,
+        pub use_10bit_encoder: bool,
+        pub encoding_gamma: f32,
+        pub enable_hdr: bool,
+        pub wired: bool,
+        /// Target total overlay bitrate in bits/sec while running alongside VR.
+        pub total_bitrate_bps: u64,
+        pub decoder_limits: Option<OverlayDecoderLimits>,
+    }
+
+    #[derive(Serialize, Deserialize, Clone, Debug)]
+    pub enum OverlayIpcFromServer {
+        Start(OverlayServerInit),
+        SetActive(bool),
+        DesktopPointer(DesktopPointer),
+        DesktopScroll(DesktopScroll),
+        DesktopCursor(DesktopCursor),
+        DesktopSelect(DesktopSelect),
+        DesktopLook(Option<StreamSourceId>),
+        DesktopRequestIdr(u8),
+        DesktopClosePanel(u64),
+        DesktopDetail(Vec<DesktopSourceDetail>),
+        DesktopGaze(Option<DesktopGaze>),
+        DesktopPlayer(DesktopPlayerControl),
+        DesktopKey(DesktopKey),
+        Shutdown,
+    }
+
+    #[derive(Serialize, Deserialize, Clone, Debug)]
+    enum OverlayToServerControl {
+        Streams(DesktopStreams),
+        Players(Vec<DesktopPlayerState>),
+        ShowSource(DesktopShowSource),
+    }
+
+    pub enum OverlayIpcToServer {
+        Streams(DesktopStreams),
+        Players(Vec<DesktopPlayerState>),
+        ShowSource(DesktopShowSource),
+        DecoderConfig {
+            stream: u8,
+            codec: CodecType,
+            config_nal: Vec<u8>,
+        },
+        Video {
+            stream: u8,
+            timestamp_us: u64,
+            is_idr: bool,
+            is_frame_complete: bool,
+            foveation_center: Option<[f32; 2]>,
+            nal: Vec<u8>,
+        },
+    }
+
+    fn codec_to_u8(codec: CodecType) -> u8 {
+        match codec {
+            CodecType::H264 => 0,
+            CodecType::Hevc => 1,
+            CodecType::AV1 => 2,
+            CodecType::Pyrowave => 3,
+        }
+    }
+
+    fn codec_from_u8(v: u8) -> io::Result<CodecType> {
+        match v {
+            0 => Ok(CodecType::H264),
+            1 => Ok(CodecType::Hevc),
+            2 => Ok(CodecType::AV1),
+            3 => Ok(CodecType::Pyrowave),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid codec tag",
+            )),
+        }
+    }
+
+    pub fn write_from_server(w: &mut impl Write, msg: &OverlayIpcFromServer) -> io::Result<()> {
+        let bytes =
+            serde_json::to_vec(msg).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let len = u32::try_from(bytes.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "message too large"))?;
+        w.write_all(&len.to_le_bytes())?;
+        w.write_all(&bytes)?;
+        w.flush()
+    }
+
+    pub fn read_from_server(r: &mut impl Read) -> io::Result<OverlayIpcFromServer> {
+        let mut len_buf = [0u8; 4];
+        r.read_exact(&mut len_buf)?;
+        let len = u32::from_le_bytes(len_buf) as usize;
+        if len > 16 * 1024 * 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "overlay ipc control frame too large",
+            ));
+        }
+        let mut buf = vec![0u8; len];
+        r.read_exact(&mut buf)?;
+        serde_json::from_slice(&buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+
+    pub fn write_to_server(w: &mut impl Write, msg: &OverlayIpcToServer) -> io::Result<()> {
+        match msg {
+            OverlayIpcToServer::Streams(s) => {
+                write_control(w, &OverlayToServerControl::Streams(s.clone()))
+            }
+            OverlayIpcToServer::Players(p) => {
+                write_control(w, &OverlayToServerControl::Players(p.clone()))
+            }
+            OverlayIpcToServer::ShowSource(s) => {
+                write_control(w, &OverlayToServerControl::ShowSource(*s))
+            }
+            OverlayIpcToServer::DecoderConfig {
+                stream,
+                codec,
+                config_nal,
+            } => {
+                let len = u32::try_from(2 + config_nal.len())
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "config too large"))?;
+                let mut hdr = [0u8; 7];
+                hdr[0] = TAG_DECODER_CONFIG;
+                hdr[1..5].copy_from_slice(&len.to_le_bytes());
+                hdr[5] = *stream;
+                hdr[6] = codec_to_u8(*codec);
+                w.write_all(&hdr)?;
+                w.write_all(config_nal)?;
+                w.flush()
+            }
+            OverlayIpcToServer::Video {
+                stream,
+                timestamp_us,
+                is_idr,
+                is_frame_complete,
+                foveation_center,
+                nal,
+            } => {
+                let mut flags = 0u8;
+                if *is_idr {
+                    flags |= 1;
+                }
+                if *is_frame_complete {
+                    flags |= 2;
+                }
+                let (fx, fy) = if let Some([x, y]) = foveation_center {
+                    flags |= 4;
+                    (*x, *y)
+                } else {
+                    (0.0, 0.0)
+                };
+                let len = u32::try_from(18 + nal.len())
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "nal too large"))?;
+                let mut hdr = [0u8; 23];
+                hdr[0] = TAG_VIDEO_NAL;
+                hdr[1..5].copy_from_slice(&len.to_le_bytes());
+                hdr[5] = *stream;
+                hdr[6] = flags;
+                hdr[7..15].copy_from_slice(&timestamp_us.to_le_bytes());
+                hdr[15..19].copy_from_slice(&fx.to_le_bytes());
+                hdr[19..23].copy_from_slice(&fy.to_le_bytes());
+                w.write_all(&hdr)?;
+                w.write_all(nal)?;
+                w.flush()
+            }
+        }
+    }
+
+    fn write_control(w: &mut impl Write, ctrl: &OverlayToServerControl) -> io::Result<()> {
+        let bytes =
+            serde_json::to_vec(ctrl).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let len = u32::try_from(bytes.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "control too large"))?;
+        let mut hdr = [0u8; 5];
+        hdr[0] = TAG_CONTROL_JSON;
+        hdr[1..5].copy_from_slice(&len.to_le_bytes());
+        w.write_all(&hdr)?;
+        w.write_all(&bytes)?;
+        w.flush()
+    }
+
+    pub fn read_to_server(r: &mut impl Read) -> io::Result<OverlayIpcToServer> {
+        let mut hdr = [0u8; 5];
+        r.read_exact(&mut hdr)?;
+        let tag = hdr[0];
+        let len = u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+        if len > 64 * 1024 * 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "overlay ipc payload too large",
+            ));
+        }
+        match tag {
+            TAG_CONTROL_JSON => {
+                let mut buf = vec![0u8; len];
+                r.read_exact(&mut buf)?;
+                let ctrl: OverlayToServerControl = serde_json::from_slice(&buf)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                Ok(match ctrl {
+                    OverlayToServerControl::Streams(s) => OverlayIpcToServer::Streams(s),
+                    OverlayToServerControl::Players(p) => OverlayIpcToServer::Players(p),
+                    OverlayToServerControl::ShowSource(s) => OverlayIpcToServer::ShowSource(s),
+                })
+            }
+            TAG_DECODER_CONFIG => {
+                if len < 2 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "short decoder config",
+                    ));
+                }
+                let mut meta = [0u8; 2];
+                r.read_exact(&mut meta)?;
+                let mut config_nal = vec![0u8; len - 2];
+                r.read_exact(&mut config_nal)?;
+                Ok(OverlayIpcToServer::DecoderConfig {
+                    stream: meta[0],
+                    codec: codec_from_u8(meta[1])?,
+                    config_nal,
+                })
+            }
+            TAG_VIDEO_NAL => {
+                if len < 18 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "short video nal",
+                    ));
+                }
+                let mut meta = [0u8; 18];
+                r.read_exact(&mut meta)?;
+                let stream = meta[0];
+                let flags = meta[1];
+                let timestamp_us = u64::from_le_bytes(meta[2..10].try_into().unwrap());
+                let fx = f32::from_le_bytes(meta[10..14].try_into().unwrap());
+                let fy = f32::from_le_bytes(meta[14..18].try_into().unwrap());
+                let mut nal = vec![0u8; len - 18];
+                r.read_exact(&mut nal)?;
+                Ok(OverlayIpcToServer::Video {
+                    stream,
+                    timestamp_us,
+                    is_idr: (flags & 1) != 0,
+                    is_frame_complete: (flags & 2) != 0,
+                    foveation_center: ((flags & 4) != 0).then_some([fx, fy]),
+                    nal,
+                })
+            }
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unknown overlay ipc tag",
+            )),
+        }
     }
 }

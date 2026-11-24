@@ -13,7 +13,8 @@ use std::{
 };
 
 /// Number of in-flight command buffers / dynamic UBO slices in the ring.
-pub(crate) const FRAME_RING: usize = 4;
+/// Sized to 8 so VR + in-VR desktop overlay + menu + ray passes never wrap within one frame.
+pub(crate) const FRAME_RING: usize = 8;
 
 /// Heap-pinned snapshot of the `VkInstanceCreateInfo` and `VkDeviceCreateInfo` (plus all backing
 /// extension strings, queue infos, and `pNext` feature structs) used to create the shared
