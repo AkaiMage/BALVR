@@ -50,12 +50,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-const RETRY_CONNECT_MIN_INTERVAL: Duration = Duration::from_secs(1);
+const RETRY_CONNECT_MIN_INTERVAL: Duration = Duration::from_millis(250);
+const AUDIO_DEVICE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 /// After the cable is plugged in, keep dialing USB and ignore Wi-Fi this long. The headset
 /// spends a few seconds leaving the old stream before it listens again, and a single one-second
 /// try loses to mDNS.
 const WIRED_SWITCH_WINDOW: Duration = Duration::from_secs(12);
-const HANDSHAKE_ACTION_TIMEOUT: Duration = Duration::from_secs(2);
+const HANDSHAKE_ACTION_TIMEOUT: Duration = Duration::from_secs(4);
 pub const STREAMING_RECV_TIMEOUT: Duration = Duration::from_millis(500);
 const REAL_TIME_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -1778,36 +1779,11 @@ fn connection_pipeline(
             if matches!(cfg.devices, balvr_session::MicrophoneDevicesConfig::Automatic)
     );
     #[cfg(windows)]
-    let usb_headset = if (want_usb_speaker || want_usb_mic)
-        && balvr_audio::usb_headset::is_usbip_available()
-    {
-        match balvr_audio::usb_headset::UsbHeadsetServer::start_and_attach() {
-            Ok(server) => Some(server),
-            Err(e) => {
-                warn!(
-                    "BALVR Virtual USB Headset attach failed ({e:#}); falling back to standard Windows audio"
-                );
-                None
-            }
-        }
-    } else {
-        None
-    };
-    #[cfg(windows)]
-    let use_usb_speaker = want_usb_speaker
-        && usb_headset
-            .as_ref()
-            .and_then(|s| s.speaker_device_id())
-            .is_some();
-    #[cfg(windows)]
-    let use_usb_mic = want_usb_mic
-        && usb_headset
-            .as_ref()
-            .and_then(|s| s.mic_device_id())
-            .is_some();
+    let try_usb_headset =
+        (want_usb_speaker || want_usb_mic) && balvr_audio::usb_headset::is_usbip_available();
 
     #[cfg(windows)]
-    let game_audio_sample_rate = if use_usb_speaker {
+    let game_audio_sample_rate = if want_usb_speaker && try_usb_headset {
         balvr_audio::usb_headset::SAMPLE_RATE
     } else {
         game_audio_sample_rate(&audio)?
@@ -1860,6 +1836,12 @@ fn connection_pipeline(
             )
         }
     };
+    // Start attaching the virtual USB headset concurrently so Windows PnP/WASAPI enumeration
+    // overlaps with the rest of the handshake and client OpenXR/decoder setup instead of stalling
+    // `StreamConfigPacket`.
+    #[cfg(windows)]
+    let usb_headset_handle = try_usb_headset
+        .then(|| thread::spawn(balvr_audio::usb_headset::UsbHeadsetServer::start_and_attach));
     let fps = negotiated.refresh_rate();
     let desktop_session = matches!(negotiated, Negotiated::Desktop { .. });
 
@@ -2062,6 +2044,33 @@ fn connection_pipeline(
     #[cfg(windows)]
     let set_openvr_audio_devices = !desktop_session;
 
+    #[cfg(windows)]
+    let usb_headset = usb_headset_handle.and_then(|handle| match handle.join() {
+        Ok(Ok(server)) => Some(server),
+        Ok(Err(e)) => {
+            warn!(
+                "BALVR Virtual USB Headset attach failed ({e:#}); falling back to standard Windows audio"
+            );
+            None
+        }
+        Err(_) => {
+            warn!("BALVR Virtual USB Headset attach thread panicked; falling back to standard Windows audio");
+            None
+        }
+    });
+    #[cfg(windows)]
+    let use_usb_speaker = want_usb_speaker
+        && usb_headset
+            .as_ref()
+            .and_then(|s| s.speaker_device_id())
+            .is_some();
+    #[cfg(windows)]
+    let use_usb_mic = want_usb_mic
+        && usb_headset
+            .as_ref()
+            .and_then(|s| s.mic_device_id())
+            .is_some();
+
     // Declared AFTER `usb_headset` so Rust drops these guards FIRST on disconnect/return,
     // restoring the user's exact Windows default playback/recording devices before detaching.
     #[cfg(windows)]
@@ -2118,7 +2127,7 @@ fn connection_pipeline(
                         Ok(data) => data,
                         Err(e) => {
                             warn!("New audio device failed: {e:?}");
-                            thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
+                            thread::sleep(AUDIO_DEVICE_RETRY_INTERVAL);
                             continue;
                         }
                     };
@@ -2182,7 +2191,7 @@ fn connection_pipeline(
                         Ok(data) => data,
                         Err(e) => {
                             warn!("New audio device failed: {e:?}");
-                            thread::sleep(RETRY_CONNECT_MIN_INTERVAL);
+                            thread::sleep(AUDIO_DEVICE_RETRY_INTERVAL);
                             continue;
                         }
                     };

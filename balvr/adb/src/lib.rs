@@ -267,7 +267,7 @@ impl WiredConnection {
             } else {
                 false
             };
-            let resolved = if updated_bundled {
+            let resolved = if updated_bundled && selected.is_none() {
                 get_process_name(&self.adb_path, &device_serial, client_type)?
             } else {
                 selected
@@ -339,13 +339,9 @@ impl WiredConnection {
                     "BALVR client is not running".to_owned(),
                 ))
             }
-        } else if ports.is_some()
-            && !commands::is_activity_resumed(&self.adb_path, &device_serial, &process_name)?
-        {
-            Ok(WiredConnectionStatus::NotReady(
-                "BALVR client is paused".to_owned(),
-            ))
         } else {
+            // Skip slow `adb shell dumpsys activity` on every streaming poll tick: if the client
+            // is paused, it stops listening on CONTROL_PORT and TCP connect fails fast (<1 ms).
             Ok(WiredConnectionStatus::Ready)
         }
     }

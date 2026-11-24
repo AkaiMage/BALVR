@@ -403,6 +403,14 @@ bool Hmd::StartStreaming() {
     // Spin up a separate thread to handle the overlapped encoding/transmit step.
     if (this->device_class == vr::TrackedDeviceClass_HMD) {
 #ifdef _WIN32
+        // When early_hmd_initialization is false, InitializeStreaming() registers the HMD and
+        // immediately calls StartStreaming() before SteamVR has finished invoking Hmd::Activate()
+        // on its own thread. Wait briefly for activation instead of failing and killing SteamVR.
+        for (int wait_ms = 0; wait_ms < 5000
+             && (!m_D3DRender || !m_D3DRender->GetDevice() || !m_directModeComponent);
+             wait_ms += 10) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
         if (!m_D3DRender || !m_D3DRender->GetDevice() || !m_directModeComponent) {
             Error("Cannot start streaming before the HMD D3D11 device is activated.\n");
             vr::VRDriverInput()->UpdateBooleanComponent(m_proximity, false, 0.0);

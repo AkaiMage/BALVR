@@ -53,8 +53,10 @@ const SERVER_DISCONNECTED_MESSAGE: &str = "The streamer has disconnected.";
 const CONNECTION_TIMEOUT_MESSAGE: &str = "Connection timeout.";
 
 const SOCKET_INIT_RETRY_INTERVAL: Duration = Duration::from_millis(500);
-const CONNECTION_RETRY_INTERVAL: Duration = Duration::from_secs(1);
-const HANDSHAKE_ACTION_TIMEOUT: Duration = Duration::from_secs(2);
+const LISTENER_ACCEPT_TIMEOUT: Duration = Duration::from_millis(250);
+const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(2);
+const CONNECTION_RETRY_INTERVAL: Duration = Duration::from_millis(250);
+const HANDSHAKE_ACTION_TIMEOUT: Duration = Duration::from_secs(4);
 const STREAMING_RECV_TIMEOUT: Duration = Duration::from_millis(500);
 /// Delay before reopening an audio stream that failed, so setup errors don't spin.
 const AUDIO_RETRY_DELAY: Duration = Duration::from_millis(500);
@@ -565,6 +567,8 @@ pub fn connection_lifecycle_loop(
 
     set_hud_message(&event_queue, INITIAL_MESSAGE);
 
+    let mut cached_mic_sample_rate: Option<u32> = None;
+
     while *lifecycle_state.read() != LifecycleState::ShuttingDown {
         if *lifecycle_state.read() == LifecycleState::Resumed {
             if let Err(e) = connection_pipeline(
@@ -572,6 +576,7 @@ pub fn connection_lifecycle_loop(
                 Arc::clone(&ctx),
                 Arc::clone(&lifecycle_state),
                 Arc::clone(&event_queue),
+                &mut cached_mic_sample_rate,
             ) {
                 let message = format!("Connection error:\n{e}\nCheck the PC for more details");
                 set_hud_message(&event_queue, &message);
@@ -595,6 +600,7 @@ fn connection_pipeline(
     ctx: Arc<ConnectionContext>,
     lifecycle_state: Arc<RwLock<LifecycleState>>,
     event_queue: Arc<Mutex<VecDeque<ClientCoreEvent>>>,
+    cached_mic_sample_rate: &mut Option<u32>,
 ) -> ConResult {
     dbg_connection!("connection_pipeline: Begin");
 
@@ -602,14 +608,19 @@ fn connection_pipeline(
         let config = Config::load();
         let announcer_socket = AnnouncerSocket::new(&config.hostname).to_con()?;
         let listener_socket =
-            balvr_sockets::get_server_listener(HANDSHAKE_ACTION_TIMEOUT).to_con()?;
+            balvr_sockets::get_server_listener(LISTENER_ACCEPT_TIMEOUT).to_con()?;
+        let mut next_announce = Instant::now();
 
         loop {
             if *lifecycle_state.write() != LifecycleState::Resumed {
                 return Ok(());
             }
 
-            announcer_socket.announce().ok();
+            let now = Instant::now();
+            if now >= next_announce {
+                announcer_socket.announce().ok();
+                next_announce = now + ANNOUNCE_INTERVAL;
+            }
 
             if let Ok(pair) = ProtoControlSocket::connect_to(
                 SOCKET_INIT_RETRY_INTERVAL,
@@ -627,8 +638,15 @@ fn connection_pipeline(
     ctx.set_state_locked(&mut connection_state_lock, ConnectionState::Connecting);
 
     // TODO: Don't fetch cpal sample rate, get directly from AAudio
-    let microphone_sample_rate =
-        balvr_audio::input_sample_rate(&balvr_audio::new_input(None).to_con()?).to_con()?;
+    let microphone_sample_rate = match *cached_mic_sample_rate {
+        Some(rate) => rate,
+        None => {
+            let rate =
+                balvr_audio::input_sample_rate(&balvr_audio::new_input(None).to_con()?).to_con()?;
+            *cached_mic_sample_rate = Some(rate);
+            rate
+        }
+    };
 
     dbg_connection!("connection_pipeline: Send stream capabilities");
     proto_control_socket
@@ -927,7 +945,10 @@ fn connection_pipeline(
             let mut sent_motion_trackers = None;
 
             while is_streaming(&ctx) && *lifecycle_state.read() == LifecycleState::Resumed {
-                if let Ok(packet) = log_channel_receiver.recv_timeout(STREAMING_RECV_TIMEOUT)
+                let wait = keepalive_deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(STREAMING_RECV_TIMEOUT);
+                if let Ok(packet) = log_channel_receiver.recv_timeout(wait)
                     && let Some(sender) = &mut *ctx.control_sender.lock()
                     && let Err(e) = sender.send(&packet)
                 {

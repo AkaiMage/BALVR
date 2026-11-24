@@ -123,15 +123,24 @@ fn framed_recv<R: DeserializeOwned>(
 
     loop {
         while *recv_cursor < buffer.len() {
-            let count = socket
-                .read(&mut buffer[*recv_cursor..])
-                .handle_try_again()?;
-            if count == 0 {
-                con_bail!("Control socket closed by peer");
-            }
-            *recv_cursor += count;
-            if *recv_cursor < buffer.len() && Instant::now() >= deadline {
-                return balvr_common::try_again();
+            match socket.read(&mut buffer[*recv_cursor..]) {
+                Ok(0) => con_bail!("Control socket closed by peer"),
+                Ok(count) => {
+                    *recv_cursor += count;
+                    if *recv_cursor < buffer.len() && Instant::now() >= deadline {
+                        return balvr_common::try_again();
+                    }
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut
+                        || e.kind() == std::io::ErrorKind::Interrupted =>
+                {
+                    if Instant::now() >= deadline {
+                        return balvr_common::try_again();
+                    }
+                }
+                Err(e) => return Err(e).handle_try_again(),
             }
         }
 
