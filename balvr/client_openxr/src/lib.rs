@@ -1061,8 +1061,9 @@ pub fn entry_point() {
                             if session_running {
                                 let want_layer = stream_context
                                     .as_ref()
-                                    .is_some_and(|stream| stream.wants_passthrough_layer())
-                                    || (stream_context.is_none() && config.passthrough.is_some());
+                                    .map_or(lobby.wants_passthrough(), |stream| {
+                                        stream.wants_passthrough_layer()
+                                    });
                                 sync_passthrough_layer(
                                     &xr_session,
                                     platform,
@@ -1257,6 +1258,14 @@ pub fn entry_point() {
                     passthrough_layer.schedule_recreate(PASSTHROUGH_RECREATE_FRAMES);
                 }
                 last_frame_began = Some(frame_began);
+                if stream_context.is_none() {
+                    sync_passthrough_layer(
+                        &xr_session,
+                        platform,
+                        lobby.wants_passthrough(),
+                        &mut passthrough_layer,
+                    );
+                }
                 passthrough_layer.tick_recreate(&xr_session, platform);
 
                 // Even a frame that renders nothing carries the passthrough layer, so no frame

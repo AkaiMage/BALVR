@@ -309,3 +309,41 @@ pub fn get_battery_status() -> (f32, bool) {
     })
     .unwrap()
 }
+
+/// Returns `true` when the headset has an active USB data connection to a PC (e.g. ADB / MTP),
+/// distinct from wall-only charging.
+pub fn is_usb_data_connected() -> bool {
+    if let Ok(state) = std::fs::read_to_string("/sys/class/android_usb/android0/state") {
+        return state.trim().eq_ignore_ascii_case("CONFIGURED");
+    }
+    vm().attach_current_thread(|env| {
+        let intent_action_jstring = env.new_string("android.intent.action.BATTERY_CHANGED")?;
+        let intent_filter = env.new_object(
+            jni_str!("android/content/IntentFilter"),
+            jni_sig!("(Ljava/lang/String;)V"),
+            &[(&intent_action_jstring).into()],
+        )?;
+        let battery_intent = env
+            .call_method(
+                unsafe { JObject::global_kind_from_raw(context()) },
+                jni_str!("registerReceiver"),
+                jni_sig!(
+                    "(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;)Landroid/content/Intent;"
+                ),
+                &[(&JObject::null()).into(), (&intent_filter).into()],
+            )?
+            .l()?;
+        let key_jstring = env.new_string("plugged")?;
+        let plugged = env
+            .call_method(
+                battery_intent,
+                jni_str!("getIntExtra"),
+                jni_sig!("(Ljava/lang/String;I)I"),
+                &[(&key_jstring).into(), (-1).into()],
+            )?
+            .i()?;
+        // Android BatteryManager.BATTERY_PLUGGED_USB == 2
+        JniResult::Ok(plugged == 2)
+    })
+    .unwrap_or(false)
+}

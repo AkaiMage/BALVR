@@ -896,6 +896,7 @@ dependencies = [
  "balvr_common",
  "balvr_session",
  "glyph_brush_layout",
+ "png 0.17.16",
 ]
 
 [[package]]

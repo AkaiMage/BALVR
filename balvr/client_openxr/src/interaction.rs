@@ -153,6 +153,10 @@ pub struct HotHandActions {
     pub squeeze_value: Option<usize>,
     pub thumbstick_x: Option<usize>,
     pub thumbstick_y: Option<usize>,
+    pub thumbstick_click: Option<usize>,
+    pub primary_click: Option<usize>,
+    pub secondary_click: Option<usize>,
+    pub menu_click: Option<usize>,
     pub face_touch: [Option<usize>; 2],
 }
 
@@ -339,6 +343,22 @@ impl InteractionContext {
                         hot[1].face_touch[0] = Some(idx);
                     } else if *button_id == *RIGHT_B_TOUCH_ID {
                         hot[1].face_touch[1] = Some(idx);
+                    } else if *button_id == *LEFT_X_CLICK_ID {
+                        hot[0].primary_click = Some(idx);
+                    } else if *button_id == *LEFT_Y_CLICK_ID {
+                        hot[0].secondary_click = Some(idx);
+                    } else if *button_id == *RIGHT_A_CLICK_ID {
+                        hot[1].primary_click = Some(idx);
+                    } else if *button_id == *RIGHT_B_CLICK_ID {
+                        hot[1].secondary_click = Some(idx);
+                    } else if *button_id == *LEFT_MENU_CLICK_ID {
+                        hot[0].menu_click = Some(idx);
+                    } else if *button_id == *RIGHT_MENU_CLICK_ID {
+                        hot[1].menu_click = Some(idx);
+                    } else if *button_id == *LEFT_THUMBSTICK_CLICK_ID {
+                        hot[0].thumbstick_click = Some(idx);
+                    } else if *button_id == *RIGHT_THUMBSTICK_CLICK_ID {
+                        hot[1].thumbstick_click = Some(idx);
                     }
                 }
                 ButtonType::Scalar => {
@@ -1185,6 +1205,40 @@ pub fn trigger_pulled(
         return true;
     }
     binary_held_idx(xr_session, button_actions, hot.trigger_click).unwrap_or(false)
+}
+
+/// Live analog + button inputs for animating the 3D controller model in the lobby.
+pub fn lobby_controller_input(
+    xr_session: &xr::Session<xr::Vulkan>,
+    button_actions: &ButtonActions,
+    right: bool,
+) -> balvr_graphics::LobbyControllerInput {
+    let hot = &button_actions.hot[usize::from(right)];
+    let trig_val = scalar_value_idx(xr_session, button_actions, hot.trigger_value);
+    let trig_clk = binary_held_idx(xr_session, button_actions, hot.trigger_click).unwrap_or(false);
+    let grip_val = scalar_value_idx(xr_session, button_actions, hot.squeeze_value);
+    let grip_clk = binary_held_idx(xr_session, button_actions, hot.squeeze_click).unwrap_or(false);
+    balvr_graphics::LobbyControllerInput {
+        trigger: if trig_clk {
+            trig_val.max(1.0)
+        } else {
+            trig_val
+        }
+        .clamp(0.0, 1.0),
+        grip: if grip_clk {
+            grip_val.max(1.0)
+        } else {
+            grip_val
+        }
+        .clamp(0.0, 1.0),
+        stick: thumbstick(xr_session, button_actions, right),
+        stick_click: binary_held_idx(xr_session, button_actions, hot.thumbstick_click)
+            .unwrap_or(false),
+        primary: binary_held_idx(xr_session, button_actions, hot.primary_click).unwrap_or(false),
+        secondary: binary_held_idx(xr_session, button_actions, hot.secondary_click)
+            .unwrap_or(false),
+        menu: binary_held_idx(xr_session, button_actions, hot.menu_click).unwrap_or(false),
+    }
 }
 
 /// The thumb is on that hand's face buttons. The thumbstick and the thumbrest do not count:

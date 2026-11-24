@@ -2,13 +2,105 @@ use crate::{
     graphics::{self, ProjectionLayerAlphaConfig, ProjectionLayerBuilder},
     interaction::{self, InteractionContext},
 };
-use balvr_common::{Pose, ViewParams, error, glam::UVec2, parking_lot::RwLock};
-use balvr_graphics::{GraphicsContext, LobbyRenderer, LobbyViewParams, SDR_FORMAT_VK};
+use ash::vk;
+use balvr_common::{
+    Pose, ViewParams, error,
+    glam::{Mat4, Quat, UVec2, Vec2, Vec3},
+    parking_lot::RwLock,
+};
+use balvr_graphics::{
+    GraphicsContext, LOBBY_BUTTON_RECTS, LOBBY_CARD_SIZE, LobbyButton, LobbyCardState,
+    LobbyPointer, LobbyRenderer, LobbyViewParams, SDR_FORMAT_VK,
+};
 use balvr_system_info::Platform;
 use openxr as xr;
-use std::{rc::Rc, sync::Arc, time::Duration};
+use std::{
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
-// todo: add interaction?
+const CARD_DISTANCE: f32 = 1.85;
+const CARD_Y_OFFSET: f32 = -0.06;
+// Hysteresis + critically damped spring for silky-smooth lazy follow (starts when looking >28°
+// away or stepping >0.8 m, then glides smoothly all the way back to center).
+const FOLLOW_START_YAW_RAD: f32 = 28.0_f32.to_radians();
+const FOLLOW_STOP_YAW_RAD: f32 = 0.8_f32.to_radians();
+const FOLLOW_START_DIST_M: f32 = 0.80;
+const FOLLOW_STOP_DIST_M: f32 = 0.025;
+const SPRING_OMEGA: f32 = 5.2;
+const HAND_PINCH_DIST_M: f32 = 0.025;
+const STATUS_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+fn yaw_from_quat(q: Quat) -> f32 {
+    let fwd = q * -Vec3::Z;
+    f32::atan2(-fwd.x, -fwd.z)
+}
+
+fn wrap_angle(mut a: f32) -> f32 {
+    while a > std::f32::consts::PI {
+        a -= std::f32::consts::TAU;
+    }
+    while a < -std::f32::consts::PI {
+        a += std::f32::consts::TAU;
+    }
+    a
+}
+
+fn spring_step_scalar(x: f32, target: f32, vel: &mut f32, omega: f32, dt: f32) -> f32 {
+    let diff = x - target;
+    let exp = (-omega * dt).exp();
+    let new_diff = (diff + (*vel + omega * diff) * dt) * exp;
+    *vel = (*vel - (*vel + omega * diff) * omega * dt) * exp;
+    target + new_diff
+}
+
+fn spring_step_vec3(x: Vec3, target: Vec3, vel: &mut Vec3, omega: f32, dt: f32) -> Vec3 {
+    let diff = x - target;
+    let exp = (-omega * dt).exp();
+    let new_diff = (diff + (*vel + diff * omega) * dt) * exp;
+    *vel = (*vel - (*vel + diff * omega) * (omega * dt)) * exp;
+    target + new_diff
+}
+
+fn ray_hit_card(origin: Vec3, dir: Vec3, card_transform: Mat4) -> Option<(Vec2, f32)> {
+    let inv = card_transform.inverse();
+    let local_origin = inv.transform_point3(origin);
+    let local_dir = inv.transform_vector3(dir);
+    if local_dir.z.abs() < 1e-5 {
+        return None;
+    }
+    let t = -local_origin.z / local_dir.z;
+    if !(0.05..=6.0).contains(&t) {
+        return None;
+    }
+    let hit = local_origin + local_dir * t;
+    let u = hit.x / LOBBY_CARD_SIZE.x + 0.5;
+    let v = 0.5 - hit.y / LOBBY_CARD_SIZE.y;
+    if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
+        Some((Vec2::new(u, v), t))
+    } else {
+        None
+    }
+}
+
+fn hit_button(uv: Vec2) -> Option<LobbyButton> {
+    for &(button, rect) in &LOBBY_BUTTON_RECTS {
+        if uv.x >= rect[0] && uv.x <= rect[2] && uv.y >= rect[1] && uv.y <= rect[3] {
+            return Some(button);
+        }
+    }
+    None
+}
+
+fn hand_pinched(skeleton: Option<[Pose; 26]>) -> bool {
+    let Some(joints) = skeleton else {
+        return false;
+    };
+    // OpenXR hand joint indices: 5 = thumb tip, 10 = index tip.
+    joints[5].position.distance(joints[10].position) < HAND_PINCH_DIST_M
+}
+
 pub struct Lobby {
     xr_session: xr::Session<xr::Vulkan>,
     interaction_ctx: Arc<RwLock<InteractionContext>>,
@@ -20,6 +112,17 @@ pub struct Lobby {
     swapchains: [xr::Swapchain<xr::Vulkan>; 2],
     view_resolution: UVec2,
     reference_space_type: xr::ReferenceSpaceType,
+    card_state: LobbyCardState,
+    last_uploaded_state: LobbyCardState,
+    card_anchor: Vec3,
+    card_anchor_vel: Vec3,
+    card_yaw: f32,
+    card_yaw_vel: f32,
+    card_following: bool,
+    card_initialized: bool,
+    last_frame_time: Instant,
+    last_status_poll: Instant,
+    prev_pressed: [bool; 2],
 }
 
 impl Lobby {
@@ -42,48 +145,108 @@ impl Lobby {
         let reference_space =
             interaction::get_reference_space(&xr_session, reference_space_type).unwrap();
 
-        let format = SDR_FORMAT_VK.as_raw() as i64;
+        // Match Desktop mode's sRGB swapchain format so Pico composites passthrough behind the
+        // lobby projection layer without gamma washout.
+        let raw_format = graphics::swapchain_format(&xr_session, false)
+            .unwrap_or_else(|_| SDR_FORMAT_VK.as_raw() as i64);
+        let vk_format = vk::Format::from_raw(raw_format as i32);
+
         let swapchains = [
-            graphics::create_swapchain(&xr_session, &gfx_ctx, view_resolution, format, None)
+            graphics::create_swapchain(&xr_session, &gfx_ctx, view_resolution, raw_format, None)
                 .unwrap(),
-            graphics::create_swapchain(&xr_session, &gfx_ctx, view_resolution, format, None)
+            graphics::create_swapchain(&xr_session, &gfx_ctx, view_resolution, raw_format, None)
                 .unwrap(),
         ];
+
+        let mut card_state = LobbyCardState::default();
+        card_state.apply_hud_message(initial_hud_message);
+        #[cfg(target_os = "android")]
+        {
+            let (gauge, plugged) = balvr_system_info::get_battery_status();
+            card_state.battery = Some(((gauge * 100.0).round().clamp(0.0, 100.0) as u8, plugged));
+            card_state.usb_connected = balvr_system_info::is_usb_data_connected();
+        }
 
         let renderer = LobbyRenderer::new(
             gfx_ctx,
             view_resolution,
+            vk_format,
             [
                 swapchains[0].enumerate_images().unwrap(),
                 swapchains[1].enumerate_images().unwrap(),
             ],
-            initial_hud_message,
+            &card_state,
         );
 
+        let now = Instant::now();
         Self {
             xr_session,
             interaction_ctx,
             platform,
             reference_space,
+            renderer,
             swapchains,
             view_resolution,
             reference_space_type,
-            renderer,
+            last_uploaded_state: card_state.clone(),
+            card_state,
+            card_anchor: Vec3::new(0.0, 1.5, 0.0),
+            card_anchor_vel: Vec3::ZERO,
+            card_yaw: 0.0,
+            card_yaw_vel: 0.0,
+            card_following: false,
+            card_initialized: false,
+            last_frame_time: now,
+            last_status_poll: now,
+            prev_pressed: [false; 2],
         }
+    }
+
+    pub fn wants_passthrough(&self) -> bool {
+        self.card_state.passthrough_on
     }
 
     pub fn update_reference_space(&mut self) {
         match interaction::get_reference_space(&self.xr_session, self.reference_space_type) {
-            Ok(space) => self.reference_space = space,
+            Ok(space) => {
+                self.reference_space = space;
+                self.card_initialized = false;
+                self.card_following = false;
+                self.card_anchor_vel = Vec3::ZERO;
+                self.card_yaw_vel = 0.0;
+            }
             Err(error) => error!("Failed to update the lobby reference space: {error:?}"),
         }
     }
 
-    pub fn update_hud_message(&self, message: &str) {
-        self.renderer.update_hud_message(message);
+    pub fn update_hud_message(&mut self, message: &str) {
+        self.card_state.apply_hud_message(message);
+    }
+
+    fn card_transform(&self) -> Mat4 {
+        let rot = Quat::from_rotation_y(self.card_yaw);
+        let forward = rot * -Vec3::Z;
+        let pos = self.card_anchor + forward * CARD_DISTANCE + Vec3::new(0.0, CARD_Y_OFFSET, 0.0);
+        Mat4::from_rotation_translation(rot, pos)
     }
 
     pub fn render(&mut self, vsync_time: Duration) -> xr::Result<ProjectionLayerBuilder<'_>> {
+        let now = Instant::now();
+        let dt = now
+            .duration_since(self.last_frame_time)
+            .as_secs_f32()
+            .clamp(1.0 / 240.0, 0.05);
+        self.last_frame_time = now;
+
+        #[cfg(target_os = "android")]
+        if now.duration_since(self.last_status_poll) >= STATUS_POLL_INTERVAL {
+            self.last_status_poll = now;
+            let (gauge, plugged) = balvr_system_info::get_battery_status();
+            self.card_state.battery =
+                Some(((gauge * 100.0).round().clamp(0.0, 100.0) as u8, plugged));
+            self.card_state.usb_connected = balvr_system_info::is_usb_data_connected();
+        }
+
         let xr_vsync_time = crate::to_xr_time(vsync_time);
 
         let (flags, maybe_views) = self.xr_session.locate_views(
@@ -98,8 +261,63 @@ impl Lobby {
             vec![crate::default_view(), crate::default_view()]
         };
 
+        // Critically damped spring lazy-follow with hysteresis: starts gliding once the user looks
+        // >28° away or steps >0.8 m, then smoothly settles all the way back to center.
+        if flags.contains(xr::ViewStateFlags::ORIENTATION_VALID) {
+            let head_pos = (crate::from_xr_pose(views[0].pose).position
+                + crate::from_xr_pose(views[1].pose).position)
+                * 0.5;
+            let head_yaw = yaw_from_quat(crate::from_xr_pose(views[0].pose).orientation);
+            if !self.card_initialized {
+                self.card_anchor = head_pos;
+                self.card_anchor_vel = Vec3::ZERO;
+                self.card_yaw = head_yaw;
+                self.card_yaw_vel = 0.0;
+                self.card_following = false;
+                self.card_initialized = true;
+            } else {
+                let dyaw = wrap_angle(head_yaw - self.card_yaw);
+                let dist = head_pos.distance(self.card_anchor);
+                if !self.card_following
+                    && (dyaw.abs() > FOLLOW_START_YAW_RAD || dist > FOLLOW_START_DIST_M)
+                {
+                    self.card_following = true;
+                }
+                if self.card_following {
+                    // Unwrap target relative to current yaw so the spring takes the shortest arc.
+                    let target_yaw = self.card_yaw + dyaw;
+                    self.card_yaw = wrap_angle(spring_step_scalar(
+                        self.card_yaw,
+                        target_yaw,
+                        &mut self.card_yaw_vel,
+                        SPRING_OMEGA,
+                        dt,
+                    ));
+                    self.card_anchor = spring_step_vec3(
+                        self.card_anchor,
+                        head_pos,
+                        &mut self.card_anchor_vel,
+                        SPRING_OMEGA,
+                        dt,
+                    );
+                    let rem_yaw = wrap_angle(head_yaw - self.card_yaw).abs();
+                    let rem_dist = head_pos.distance(self.card_anchor);
+                    if rem_yaw < FOLLOW_STOP_YAW_RAD
+                        && rem_dist < FOLLOW_STOP_DIST_M
+                        && self.card_yaw_vel.abs() < 0.05
+                        && self.card_anchor_vel.length() < 0.02
+                    {
+                        self.card_following = false;
+                        self.card_yaw_vel = 0.0;
+                        self.card_anchor_vel = Vec3::ZERO;
+                    }
+                }
+            }
+        }
+
+        let interaction = self.interaction_ctx.read();
         self.xr_session
-            .sync_actions(&[(&self.interaction_ctx.read().action_set).into()])
+            .sync_actions(&[(&interaction.action_set).into()])
             .ok();
 
         let left_hand_data = interaction::get_hand_data(
@@ -107,7 +325,7 @@ impl Lobby {
             self.platform,
             &self.reference_space,
             vsync_time,
-            &self.interaction_ctx.read().hands_interaction[0],
+            &interaction.hands_interaction[0],
             &mut Pose::default(),
             &mut Pose::default(),
             false,
@@ -117,27 +335,107 @@ impl Lobby {
             self.platform,
             &self.reference_space,
             vsync_time,
-            &self.interaction_ctx.read().hands_interaction[1],
+            &interaction.hands_interaction[1],
             &mut Pose::default(),
             &mut Pose::default(),
             false,
         );
 
         let mut additional_motions = vec![];
-        if let Some(source) = &self.interaction_ctx.read().body_source {
+        if let Some(source) = &interaction.body_source {
             let mut trackers = Vec::new();
             interaction::append_bd_motion_trackers(source, vsync_time, &mut trackers);
             additional_motions.extend(trackers.into_iter().map(|(_, motion)| motion));
         }
 
-        let body_skeleton = self
-            .interaction_ctx
-            .read()
-            .body_source
-            .as_ref()
-            .and_then(|source| {
-                interaction::get_body_skeleton(source, &self.reference_space, vsync_time)
-            });
+        let body_skeleton = interaction.body_source.as_ref().and_then(|source| {
+            interaction::get_body_skeleton(source, &self.reference_space, vsync_time)
+        });
+
+        let card_xform = self.card_transform();
+
+        // Build lobby pointers (controller aim or hand aim) and test against the card buttons.
+        let mut pointers = Vec::with_capacity(2);
+        let mut hovered: Option<LobbyButton> = None;
+        let mut clicked: Option<LobbyButton> = None;
+        let controller_inputs = [
+            interaction::lobby_controller_input(
+                &self.xr_session,
+                &interaction.button_actions,
+                false,
+            ),
+            interaction::lobby_controller_input(
+                &self.xr_session,
+                &interaction.button_actions,
+                true,
+            ),
+        ];
+        let hand_data_arr = [left_hand_data, right_hand_data];
+
+        for side in 0..2 {
+            let aim = interaction::aim_pose(
+                &self.xr_session,
+                &interaction.hands_interaction[side],
+                &self.reference_space,
+                vsync_time,
+            );
+            let trig = interaction::trigger_pulled(
+                &self.xr_session,
+                &interaction.button_actions,
+                side == 1,
+            );
+            let pinch = hand_pinched(hand_data_arr[side].skeleton_joints);
+            let pressed = trig || pinch;
+            let just_pressed = pressed && !self.prev_pressed[side];
+            self.prev_pressed[side] = pressed;
+
+            if let Some(pose) = aim {
+                let dir = pose.orientation * -Vec3::Z;
+                if let Some((uv, t)) = ray_hit_card(pose.position, dir, card_xform) {
+                    let btn = hit_button(uv);
+                    if btn.is_some() {
+                        hovered = btn;
+                        if just_pressed {
+                            clicked = btn;
+                        }
+                    }
+                    pointers.push(LobbyPointer {
+                        origin: pose.position,
+                        end: pose.position + dir * t,
+                        hit_uv: Some(uv),
+                        pressed,
+                    });
+                }
+            }
+        }
+        drop(interaction);
+
+        if let Some(button) = clicked {
+            match button {
+                LobbyButton::Passthrough => {
+                    self.card_state.passthrough_on = !self.card_state.passthrough_on;
+                }
+                LobbyButton::Recenter => {
+                    self.update_reference_space();
+                }
+                LobbyButton::Tracking => {
+                    self.card_state.tracking_preview_on = !self.card_state.tracking_preview_on;
+                }
+            }
+        }
+
+        // Update live tracking badges + hover state and only re-upload card texture when changed.
+        self.card_state.controllers_active = hand_data_arr
+            .iter()
+            .any(|h| h.grip_motion.is_some() || h.detached_grip_motion.is_some());
+        self.card_state.hands_active = hand_data_arr.iter().any(|h| h.skeleton_joints.is_some());
+        self.card_state.body_active = body_skeleton.is_some() || !additional_motions.is_empty();
+        self.card_state.hovered = hovered;
+
+        if self.card_state != self.last_uploaded_state {
+            self.renderer.update_card(&self.card_state);
+            self.last_uploaded_state = self.card_state.clone();
+        }
 
         let left_swapchain_idx = graphics::acquire_swapchain_image(&mut self.swapchains[0])?;
         let right_swapchain_idx = match graphics::acquire_swapchain_image(&mut self.swapchains[1]) {
@@ -148,6 +446,7 @@ impl Lobby {
             }
         };
 
+        let render_background = !self.card_state.passthrough_on;
         self.renderer.render(
             [
                 LobbyViewParams {
@@ -165,11 +464,15 @@ impl Lobby {
                     swapchain_index: right_swapchain_idx,
                 },
             ],
-            [left_hand_data, right_hand_data],
+            card_xform,
+            &pointers,
+            hand_data_arr,
+            controller_inputs,
             body_skeleton,
             additional_motions,
+            render_background,
+            self.card_state.tracking_preview_on,
             false,
-            cfg!(debug_assertions),
         );
 
         let left_release = self.swapchains[0].release_image();
@@ -185,6 +488,8 @@ impl Lobby {
             },
         };
 
+        // Use unpremultiplied alpha (matching Desktop mode) so Pico's compositor preserves crisp,
+        // unwashed-out passthrough behind transparent areas of the lobby layer.
         Ok(ProjectionLayerBuilder::new(
             &self.reference_space,
             [
@@ -208,7 +513,7 @@ impl Lobby {
                     ),
             ],
             Some(ProjectionLayerAlphaConfig {
-                premultiplied: true,
+                premultiplied: false,
             }),
             None,
         ))

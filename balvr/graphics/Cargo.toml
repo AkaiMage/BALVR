@@ -11,3 +11,4 @@ balvr_session.workspace = true
 
 ash = "0.38"
 glyph_brush_layout = "0.2"
+png = "0.17"

@@ -139,6 +139,18 @@ const SHADERS: &[ShaderSpec] = &[
         defines: &[],
     },
     ShaderSpec {
+        input: "resources/lobby_mesh_vertex.glsl",
+        stage: "vert",
+        output: "lobby_mesh_vertex.vert.spv",
+        defines: &[],
+    },
+    ShaderSpec {
+        input: "resources/lobby_mesh_fragment.glsl",
+        stage: "frag",
+        output: "lobby_mesh_fragment.frag.spv",
+        defines: &[],
+    },
+    ShaderSpec {
         input: "resources/overlay_menu_vertex.glsl",
         stage: "vert",
         output: "overlay_menu_vertex.vert.spv",
