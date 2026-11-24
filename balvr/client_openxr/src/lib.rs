@@ -1477,10 +1477,13 @@ fn apply_capture_actions<'a>(
                 desktop.on_capture_tap();
                 info!("Capture button: panel menu");
             }
-            (capture_button::CaptureGesture::ToggleFlashlight, ActiveStream::Vr(stream)) => {
-                let enable = stream.toggle_flashlight();
+            (
+                capture_button::CaptureGesture::ToggleFlashlight { right },
+                ActiveStream::Vr(stream),
+            ) => {
+                let enable = stream.toggle_flashlight(right);
                 if !session_running {
-                    stream.set_flashlight(false);
+                    stream.set_flashlight(right, false);
                     info!("Capture button ignored; session is not running");
                     continue;
                 }
@@ -1489,11 +1492,19 @@ fn apply_capture_actions<'a>(
                     platform,
                     stream,
                     passthrough_layer,
+                    right,
                     enable,
-                    "hand flashlight",
+                    if right {
+                        "right hand flashlight"
+                    } else {
+                        "left hand flashlight"
+                    },
                 );
             }
-            (capture_button::CaptureGesture::ToggleFlashlight, ActiveStream::Desktop(desktop)) => {
+            (
+                capture_button::CaptureGesture::ToggleFlashlight { .. },
+                ActiveStream::Desktop(desktop),
+            ) => {
                 desktop.on_capture_trigger();
                 info!("Capture button and trigger: virtual keyboard");
             }
@@ -1506,13 +1517,14 @@ fn finish_passthrough_toggle<'a>(
     platform: Platform,
     stream: &mut StreamContext,
     passthrough_layer: &mut PassthroughState<'a>,
+    right: bool,
     enable: bool,
     kind: &str,
 ) {
     let want_layer = stream.wants_passthrough_layer();
     sync_passthrough_layer(xr_session, platform, want_layer, passthrough_layer);
     if enable && !passthrough_layer.is_active() {
-        stream.set_flashlight(false);
+        stream.set_flashlight(right, false);
         warn!("Capture button: {kind} is unavailable on this runtime");
     } else {
         info!(
@@ -1730,7 +1742,10 @@ fn android_main(app: android_activity::AndroidApp) {
             _ => (),
         });
 
-        if let Some(gesture) = capture_button.poll(capture_button::right_trigger_down()) {
+        if let Some(gesture) = capture_button.poll(
+            capture_button::left_trigger_down(),
+            capture_button::right_trigger_down(),
+        ) {
             capture_button::push(gesture);
         }
 

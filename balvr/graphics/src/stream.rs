@@ -208,7 +208,7 @@ impl StreamRenderer {
         foveal_inset: Option<FovealInset>,
         view_params: [StreamViewParams; 2],
         passthrough: Option<&PassthroughMode>,
-        flashlight: [Option<FlashlightHole>; 2],
+        flashlight: [[Option<FlashlightHole>; 2]; 2],
         foveation_center_shifts: Option<[Vec2; 2]>,
         fdm_centers_ndc: Option<[Vec2; 2]>,
     ) {
@@ -976,7 +976,7 @@ impl DirectStreamBackend {
         foveal_inset: Option<FovealInset>,
         view_params: [StreamViewParams; 2],
         passthrough: Option<&PassthroughMode>,
-        flashlight: [Option<FlashlightHole>; 2],
+        flashlight: [[Option<FlashlightHole>; 2]; 2],
         foveation_center_shifts: Option<[Vec2; 2]>,
         fdm_centers_ndc: Option<[Vec2; 2]>,
     ) {
@@ -1220,7 +1220,8 @@ impl DirectStreamBackend {
             if let Some((_, _, layout_key, set_layout, shader_ycbcr_id, is_ext_yuv, _, _)) =
                 eye_imports[view_idx]
             {
-                let has_flashlight = flashlight[view_idx].is_some();
+                let has_flashlight =
+                    flashlight[view_idx][0].is_some() || flashlight[view_idx][1].is_some();
                 let main_spec = DirectMainSpec {
                     per_eye: u32::from(active_per_eye),
                     enable_ffe: u32::from(self.foveated_encoding.is_some()),
@@ -1598,25 +1599,31 @@ impl DirectStreamBackend {
                         };
                         let ffe_eye = precomputed_ffe[view_idx];
 
-                        let (mut passthrough_mode, mut blend_alpha, mut ck0, ck1, ck2) = (
+                        let (mut passthrough_mode, mut blend_alpha, mut ck0, mut ck1, ck2) = (
                             base_passthrough_mode,
                             base_blend_alpha,
                             base_ck0,
                             base_ck1,
                             base_ck2,
                         );
-                        if let Some(hole) = flashlight[view_idx] {
+                        let view_holes = flashlight[view_idx];
+                        if view_holes[0].is_some() || view_holes[1].is_some() {
                             passthrough_mode = 0;
                             blend_alpha = match passthrough {
                                 Some(PassthroughMode::Blend { threshold, .. }) => 1.0 - threshold,
                                 _ => 1.0,
                             };
-                            ck0 = Vec4::new(
-                                hole.center_px.x,
-                                hole.center_px.y,
-                                hole.radius_px,
-                                hole.feather_px,
-                            );
+                            let hole_vec = |h: Option<FlashlightHole>| match h {
+                                Some(hole) => Vec4::new(
+                                    hole.center_px.x,
+                                    hole.center_px.y,
+                                    hole.radius_px,
+                                    hole.feather_px,
+                                ),
+                                None => Vec4::ZERO,
+                            };
+                            ck0 = hole_vec(view_holes[0]);
+                            ck1 = hole_vec(view_holes[1]);
                         }
 
                         // Draw #1: Full-eye specialized main shader (zero inset overhead on 95%+ of tiles).
@@ -2473,7 +2480,7 @@ impl StagedStreamBackend {
         foveal_inset: Option<FovealInset>,
         view_params: [StreamViewParams; 2],
         passthrough: Option<&PassthroughMode>,
-        flashlight: [Option<FlashlightHole>; 2],
+        flashlight: [[Option<FlashlightHole>; 2]; 2],
         foveation_center_shifts: Option<[Vec2; 2]>,
         _fdm_centers_ndc: Option<[Vec2; 2]>,
     ) {
@@ -2552,28 +2559,35 @@ impl StagedStreamBackend {
                             vp.input_view_params,
                             vp.output_view_params,
                         );
-                        let (passthrough_mode, blend_alpha, flashlight_flag, ck0) =
-                            if let Some(hole) = flashlight[view_idx] {
+                        let (passthrough_mode, blend_alpha, flashlight_flag, ck0, ck1) = {
+                            let view_holes = flashlight[view_idx];
+                            if view_holes[0].is_some() || view_holes[1].is_some() {
                                 let alpha = match passthrough {
                                     Some(PassthroughMode::Blend { threshold, .. }) => {
                                         1.0 - threshold
                                     }
                                     _ => 1.0,
                                 };
-                                (
-                                    0u32,
-                                    alpha,
-                                    1u32,
-                                    Vec4::new(
+                                let hole_vec = |h: Option<FlashlightHole>| match h {
+                                    Some(hole) => Vec4::new(
                                         hole.center_px.x,
                                         hole.center_px.y,
                                         hole.radius_px,
                                         hole.feather_px,
                                     ),
+                                    None => Vec4::ZERO,
+                                };
+                                (
+                                    0u32,
+                                    alpha,
+                                    1u32,
+                                    hole_vec(view_holes[0]),
+                                    hole_vec(view_holes[1]),
                                 )
                             } else {
-                                (base_mode, base_alpha, 0u32, base_ck0)
-                            };
+                                (base_mode, base_alpha, 0u32, base_ck0, base_ck1)
+                            }
+                        };
                         let pc = StagedPushConstants {
                             reprojection_transform: transform.to_cols_array(),
                             view_idx: view_idx as u32,
@@ -2581,7 +2595,7 @@ impl StagedStreamBackend {
                             blend_alpha,
                             flashlight: flashlight_flag,
                             ck_channel0: ck0.to_array(),
-                            ck_channel1: base_ck1.to_array(),
+                            ck_channel1: ck1.to_array(),
                             ck_channel2: base_ck2.to_array(),
                         };
 

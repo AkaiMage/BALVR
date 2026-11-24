@@ -19,13 +19,13 @@ const HOLD: Duration = Duration::from_millis(400);
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub enum CaptureGesture {
     Recenter,
-    ToggleFlashlight,
+    ToggleFlashlight { right: bool },
 }
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub struct CaptureButton {
     down_at: Option<Instant>,
-    flashlight_fired: bool,
+    flashlight_fired: [bool; 2],
 }
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -33,7 +33,7 @@ impl CaptureButton {
     pub fn new() -> Self {
         Self {
             down_at: None,
-            flashlight_fired: false,
+            flashlight_fired: [false; 2],
         }
     }
 
@@ -42,7 +42,7 @@ impl CaptureButton {
             return;
         }
         self.down_at = Some(now);
-        self.flashlight_fired = false;
+        self.flashlight_fired = [false; 2];
         CAPTURE_HELD.store(true, Ordering::Relaxed);
     }
 
@@ -51,8 +51,10 @@ impl CaptureButton {
             return None;
         };
         CAPTURE_HELD.store(false, Ordering::Relaxed);
-        let consumed = self.flashlight_fired || now.saturating_duration_since(down) >= HOLD;
-        self.flashlight_fired = false;
+        let consumed = self.flashlight_fired[0]
+            || self.flashlight_fired[1]
+            || now.saturating_duration_since(down) >= HOLD;
+        self.flashlight_fired = [false; 2];
         if consumed {
             None
         } else {
@@ -60,21 +62,39 @@ impl CaptureButton {
         }
     }
 
-    /// While the capture button is held, the right trigger toggles the hand flashlight, or the
-    /// virtual keyboard in a desktop session.
-    pub fn poll(&mut self, trigger_down: bool) -> Option<CaptureGesture> {
+    /// While the capture button is held, either trigger toggles that hand's flashlight (or the
+    /// virtual keyboard in a desktop session).
+    pub fn poll(
+        &mut self,
+        left_trigger_down: bool,
+        right_trigger_down: bool,
+    ) -> Option<CaptureGesture> {
         if self.down_at.is_none() {
             return None;
         }
-        if trigger_down && !self.flashlight_fired {
-            self.flashlight_fired = true;
-            return Some(CaptureGesture::ToggleFlashlight);
+        if left_trigger_down && !self.flashlight_fired[0] {
+            self.flashlight_fired[0] = true;
+            return Some(CaptureGesture::ToggleFlashlight { right: false });
+        }
+        if right_trigger_down && !self.flashlight_fired[1] {
+            self.flashlight_fired[1] = true;
+            return Some(CaptureGesture::ToggleFlashlight { right: true });
         }
         None
     }
 }
 
+static LEFT_TRIGGER_DOWN: AtomicBool = AtomicBool::new(false);
 static RIGHT_TRIGGER_DOWN: AtomicBool = AtomicBool::new(false);
+
+pub fn set_left_trigger_down(down: bool) {
+    LEFT_TRIGGER_DOWN.store(down, Ordering::Relaxed);
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn left_trigger_down() -> bool {
+    LEFT_TRIGGER_DOWN.load(Ordering::Relaxed)
+}
 
 pub fn set_right_trigger_down(down: bool) {
     RIGHT_TRIGGER_DOWN.store(down, Ordering::Relaxed);
@@ -232,23 +252,31 @@ mod tests {
             button.on_up(start + Duration::from_millis(200)),
             Some(CaptureGesture::Recenter)
         );
-        assert_eq!(button.poll(false), None);
+        assert_eq!(button.poll(false, false), None);
 
         button.on_down(start, false);
-        assert_eq!(button.poll(false), None);
+        assert_eq!(button.poll(false, false), None);
         assert_eq!(button.on_up(start + Duration::from_millis(600)), None);
     }
 
     #[test]
-    fn hold_and_right_trigger_toggles_flashlight_once() {
+    fn hold_and_triggers_toggle_hand_flashlights_once_each() {
         let start = Instant::now();
         let mut button = CaptureButton::new();
 
-        assert_eq!(button.poll(true), None);
+        assert_eq!(button.poll(true, true), None);
 
         button.on_down(start, false);
-        assert_eq!(button.poll(true), Some(CaptureGesture::ToggleFlashlight));
-        assert_eq!(button.poll(true), None);
+        assert_eq!(
+            button.poll(false, true),
+            Some(CaptureGesture::ToggleFlashlight { right: true })
+        );
+        assert_eq!(button.poll(false, true), None);
+        assert_eq!(
+            button.poll(true, true),
+            Some(CaptureGesture::ToggleFlashlight { right: false })
+        );
+        assert_eq!(button.poll(true, true), None);
         assert_eq!(button.on_up(start + Duration::from_millis(600)), None);
     }
 

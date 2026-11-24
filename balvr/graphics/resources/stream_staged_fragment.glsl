@@ -390,11 +390,20 @@ void main() {
     }
 
     if (pc.flashlight != 0u) {
-        vec2 center = pc.ck_channel0.xy;
-        float radius = pc.ck_channel0.z;
-        float feather = max(pc.ck_channel0.w, 1.0);
-        float hole = 1.0 - smoothstep(radius - feather, radius, distance(gl_FragCoord.xy, center));
-        alpha = min(alpha, 1.0 - hole);
+        if (pc.ck_channel0.z > 0.0) {
+            vec2 center = pc.ck_channel0.xy;
+            float radius = pc.ck_channel0.z;
+            float feather = max(pc.ck_channel0.w, 1.0);
+            float hole = 1.0 - smoothstep(radius - feather, radius, distance(gl_FragCoord.xy, center));
+            alpha = min(alpha, 1.0 - hole);
+        }
+        if (pc.ck_channel1.z > 0.0) {
+            vec2 center = pc.ck_channel1.xy;
+            float radius = pc.ck_channel1.z;
+            float feather = max(pc.ck_channel1.w, 1.0);
+            float hole = 1.0 - smoothstep(radius - feather, radius, distance(gl_FragCoord.xy, center));
+            alpha = min(alpha, 1.0 - hole);
+        }
     }
 
     out_color = vec4(color, alpha);

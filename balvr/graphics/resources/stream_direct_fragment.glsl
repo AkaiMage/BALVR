@@ -28,7 +28,7 @@ layout(set = 1, binding = 0, std140) uniform StreamUniforms {
     mediump vec4 transfer_poly_0; // (c0, c1, c2, c3)
     mediump vec4 transfer_poly_1; // (c4, d1, d2, 0)
     vec4 ck_channel0;
-    mediump vec4 ck_channel1;
+    vec4 ck_channel1;
     mediump vec4 ck_channel2;
     vec4 main_and_inset_scale;
     vec4 inset_rect;
@@ -187,11 +187,20 @@ void main() {
     }
 
     if (SPEC_FLASHLIGHT != 0u) {
-        highp vec2 center = u.ck_channel0.xy;
-        highp float radius = u.ck_channel0.z;
-        highp float feather = max(u.ck_channel0.w, 1.0);
-        mediump float hole = 1.0 - smoothstep(radius - feather, radius, distance(gl_FragCoord.xy, center));
-        alpha = min(alpha, 1.0 - hole);
+        if (u.ck_channel0.z > 0.0) {
+            highp vec2 center = u.ck_channel0.xy;
+            highp float radius = u.ck_channel0.z;
+            highp float feather = max(u.ck_channel0.w, 1.0);
+            mediump float hole = 1.0 - smoothstep(radius - feather, radius, distance(gl_FragCoord.xy, center));
+            alpha = min(alpha, 1.0 - hole);
+        }
+        if (u.ck_channel1.z > 0.0) {
+            highp vec2 center = u.ck_channel1.xy;
+            highp float radius = u.ck_channel1.z;
+            highp float feather = max(u.ck_channel1.w, 1.0);
+            mediump float hole = 1.0 - smoothstep(radius - feather, radius, distance(gl_FragCoord.xy, center));
+            alpha = min(alpha, 1.0 - hole);
+        }
     }
 
     out_color = vec4(color, alpha);

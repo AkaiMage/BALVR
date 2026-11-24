@@ -480,10 +480,10 @@ pub struct StreamContext {
     /// The refresh rate the input thread paces itself by, as `f32` bits. Changes while streaming.
     refresh_rate: Arc<AtomicU32>,
     config: ParsedStreamConfig,
-    /// Capture-button hold plus the right trigger. A user-facing passthrough circle on that hand.
-    flashlight: bool,
-    flashlight_active: Arc<RelaxedAtomic>,
-    right_grip: Arc<Mutex<Option<Pose>>>,
+    /// Capture-button hold plus left/right trigger. A user-facing passthrough circle on each hand.
+    flashlights: [bool; 2],
+    flashlights_active: [Arc<RelaxedAtomic>; 2],
+    hand_grips: Arc<Mutex<[Option<Pose>; 2]>>,
     target_view_resolution: UVec2,
     decoders: [Option<(VideoDecoderConfig, VideoDecoderSource)>; 2],
     frame_wakeup: Arc<FrameWakeup>,
@@ -773,9 +773,12 @@ impl StreamContext {
             eye_tracked_fdm: query_eye_tracked_fdm,
             pending_submit_report: None,
             last_fdm_centers_ndc: [Vec2::ZERO; 2],
-            flashlight: false,
-            flashlight_active: Arc::new(RelaxedAtomic::new(false)),
-            right_grip: Arc::new(Mutex::new(None)),
+            flashlights: [false; 2],
+            flashlights_active: [
+                Arc::new(RelaxedAtomic::new(false)),
+                Arc::new(RelaxedAtomic::new(false)),
+            ],
+            hand_grips: Arc::new(Mutex::new([None, None])),
         };
 
         this.update_reference_space();
@@ -788,22 +791,24 @@ impl StreamContext {
     }
 
     pub fn wants_passthrough_layer(&self) -> bool {
-        self.flashlight || self.uses_passthrough()
+        self.flashlights[0] || self.flashlights[1] || self.uses_passthrough()
     }
 
-    pub fn set_flashlight(&mut self, enabled: bool) {
-        self.flashlight = enabled;
-        self.flashlight_active.set(enabled);
+    pub fn set_flashlight(&mut self, right: bool, enabled: bool) {
+        let idx = usize::from(right);
+        self.flashlights[idx] = enabled;
+        self.flashlights_active[idx].set(enabled);
     }
 
-    pub fn toggle_flashlight(&mut self) -> bool {
-        self.flashlight = !self.flashlight;
-        self.flashlight_active.set(self.flashlight);
-        self.flashlight
+    pub fn toggle_flashlight(&mut self, right: bool) -> bool {
+        let idx = usize::from(right);
+        self.flashlights[idx] = !self.flashlights[idx];
+        self.flashlights_active[idx].set(self.flashlights[idx]);
+        self.flashlights[idx]
     }
 
     fn effective_passthrough(&self) -> Option<PassthroughMode> {
-        if self.flashlight {
+        if self.flashlights[0] || self.flashlights[1] {
             Some(match &self.config.passthrough {
                 Some(PassthroughMode::Blend {
                     threshold,
@@ -868,8 +873,11 @@ impl StreamContext {
             let view_reference_space = Arc::clone(&self.view_reference_space);
             let refresh_rate = Arc::clone(&self.refresh_rate);
             let running = Arc::clone(&self.input_thread_running);
-            let flashlight_active = Arc::clone(&self.flashlight_active);
-            let right_grip = Arc::clone(&self.right_grip);
+            let flashlights_active = [
+                Arc::clone(&self.flashlights_active[0]),
+                Arc::clone(&self.flashlights_active[1]),
+            ];
+            let hand_grips = Arc::clone(&self.hand_grips);
             move || {
                 balvr_client_core::raise_input_thread_priority();
                 stream_input_loop(
@@ -880,8 +888,8 @@ impl StreamContext {
                     &view_reference_space,
                     refresh_rate,
                     running,
-                    flashlight_active,
-                    right_grip,
+                    flashlights_active,
+                    hand_grips,
                 )
             }
         }));
@@ -1494,25 +1502,25 @@ impl StreamContext {
             self.core_context.record_compositor_start(timestamp);
         }
         let passthrough = self.effective_passthrough();
-        let flashlight = if self.flashlight {
-            let hand = *self.right_grip.lock();
-            hand.map(|pose| {
-                [
-                    user_facing_circle(
-                        output_view_params[0],
-                        pose.position,
-                        self.target_view_resolution,
-                    ),
-                    user_facing_circle(
-                        output_view_params[1],
-                        pose.position,
-                        self.target_view_resolution,
-                    ),
-                ]
+        let flashlight = if self.flashlights[0] || self.flashlights[1] {
+            let grips = *self.hand_grips.lock();
+            std::array::from_fn(|view_idx| {
+                std::array::from_fn(|hand_idx| {
+                    if self.flashlights[hand_idx] {
+                        grips[hand_idx].and_then(|pose| {
+                            user_facing_circle(
+                                output_view_params[view_idx],
+                                pose.position,
+                                self.target_view_resolution,
+                            )
+                        })
+                    } else {
+                        None
+                    }
+                })
             })
-            .unwrap_or([None, None])
         } else {
-            [None, None]
+            [[None, None], [None, None]]
         };
         let fdm_centers_ndc = if self.eye_tracked_fdm {
             if let Some(centers) = graphics::get_eye_tracked_foveation_centers(&self.xr_session) {
@@ -1679,8 +1687,8 @@ fn stream_input_loop(
     view_reference_space: &xr::Space,
     refresh_rate: Arc<AtomicU32>,
     running: Arc<RelaxedAtomic>,
-    flashlight_active: Arc<RelaxedAtomic>,
-    right_grip: Arc<Mutex<Option<Pose>>>,
+    flashlights_active: [Arc<RelaxedAtomic>; 2],
+    hand_grips: Arc<Mutex<[Option<Pose>; 2]>>,
 ) {
     let mut last_controller_poses = [Pose::IDENTITY; 2];
     let mut last_palm_poses = [Pose::IDENTITY; 2];
@@ -1806,12 +1814,26 @@ fn stream_input_loop(
             skip_skeleton_if_grip,
         );
 
-        if flashlight_active.value() {
-            *right_grip.lock() = right_hand_data
-                .grip_motion
-                .as_ref()
-                .map(|_| last_controller_poses[1]);
+        if flashlights_active[0].value() || flashlights_active[1].value() {
+            let mut grips = hand_grips.lock();
+            if flashlights_active[0].value() {
+                grips[0] = left_hand_data
+                    .grip_motion
+                    .as_ref()
+                    .map(|_| last_controller_poses[0]);
+            }
+            if flashlights_active[1].value() {
+                grips[1] = right_hand_data
+                    .grip_motion
+                    .as_ref()
+                    .map(|_| last_controller_poses[1]);
+            }
         }
+        crate::capture_button::set_left_trigger_down(interaction::trigger_pulled(
+            &xr_session,
+            &int_ctx.button_actions,
+            false,
+        ));
         crate::capture_button::set_right_trigger_down(interaction::right_trigger_pulled(
             &xr_session,
             &int_ctx.button_actions,
