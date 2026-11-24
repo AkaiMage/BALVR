@@ -33,6 +33,54 @@ pub const DESKTOP_VIDEO: u16 = 5;
 /// without triggering adaptive-bitrate decoder-saturation backoff.
 pub const VIDEO_RESUME_SIGNAL: &str = "balvr.video.resume";
 
+/// Port used by the PC background launcher agent (TCP for control, UDP for LAN discovery).
+/// Forwarded over USB via `adb reverse tcp:9945 tcp:9945` so the headset can reach `127.0.0.1:9945`.
+pub const LAUNCHER_PORT: u16 = 9945;
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LauncherMode {
+    Idle,
+    LaunchingVr,
+    Vr,
+    LaunchingDesktop,
+    Desktop,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct LauncherStatus {
+    pub pc_name: String,
+    pub mode: LauncherMode,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub enum LauncherRequest {
+    Status { client_hostname: String },
+    LaunchVr { client_hostname: String },
+    LaunchDesktop { client_hostname: String },
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub enum LauncherResponse {
+    Status(LauncherStatus),
+    Accepted(LauncherStatus),
+    Untrusted,
+    Error(String),
+}
+
+impl LauncherRequest {
+    pub fn to_json_bytes(&self) -> Result<Vec<u8>> {
+        let mut s = json::to_string(self)?;
+        s.push('\n');
+        Ok(s.into_bytes())
+    }
+}
+
+impl LauncherResponse {
+    pub fn from_json_str(s: &str) -> Result<Self> {
+        Ok(json::from_str(s.trim())?)
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct VideoStreamingCapabilitiesExt {
     // Nothing for now

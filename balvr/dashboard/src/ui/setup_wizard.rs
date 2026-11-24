@@ -184,7 +184,44 @@ impl SetupWizard {
                 widgets::audio_driver_card("wizard-audio-driver", self.session.clone(), cx)
                     .into_any_element()
             }),
-            Page::Choose => None,
+            Page::Choose => cfg!(windows).then(|| {
+                let enabled = crate::autostart::is_enabled();
+                widgets::card(cx)
+                    .flex_none()
+                    .child(widgets::section_title("Launch from inside your headset"))
+                    .child(widgets::caption(
+                        "Start a lightweight tray agent when you sign into Windows so you can \
+                         launch VR or Desktop directly from the headset lobby—even on a freshly \
+                         booted PC without opening the dashboard.",
+                        cx,
+                    ))
+                    .child(
+                        h_flex().gap_2().child(
+                            Button::new("wizard-toggle-autostart")
+                                .label(if enabled {
+                                    "Start with Windows: Enabled"
+                                } else {
+                                    "Enable Start with Windows"
+                                })
+                                .icon(if enabled {
+                                    IconName::Check
+                                } else {
+                                    IconName::Play
+                                })
+                                .when(enabled, |b| b.primary())
+                                .when(!enabled, |b| b.outline())
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    if let Err(e) = crate::autostart::set_enabled(!enabled) {
+                                        balvr_common::error!(
+                                            "Failed to update Windows startup setting: {e:#}"
+                                        );
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                    )
+                    .into_any_element()
+            }),
         }
     }
 }

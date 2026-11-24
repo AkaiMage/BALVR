@@ -115,6 +115,44 @@ impl Render for InstallationTab {
             widgets::audio_driver_card("install-audio-driver", self.models.session.clone(), cx)
         });
 
+        let autostart_card =
+            cfg!(windows).then(|| {
+                let enabled = crate::autostart::is_enabled();
+                widgets::card(cx)
+                .flex_none()
+                .child(widgets::section_title("Background agent (Start with Windows)"))
+                .child(widgets::caption(
+                    "Starts a lightweight tray agent when you sign into Windows so you can launch \
+                     VR or Desktop directly from inside the headset without opening the dashboard.",
+                    cx,
+                ))
+                .child(
+                    h_flex().gap_2().child(
+                        Button::new("toggle-autostart-agent")
+                            .label(if enabled {
+                                "Enabled — Click to disable"
+                            } else {
+                                "Enable Start with Windows"
+                            })
+                            .icon(if enabled {
+                                IconName::Check
+                            } else {
+                                IconName::Play
+                            })
+                            .when(enabled, |b| b.primary())
+                            .when(!enabled, |b| b.outline())
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                if let Err(e) = crate::autostart::set_enabled(!enabled) {
+                                    balvr_common::error!(
+                                        "Failed to update Windows startup setting: {e:#}"
+                                    );
+                                }
+                                cx.notify();
+                            })),
+                    ),
+                )
+            });
+
         let firewall = widgets::card(cx)
             .flex_none()
             .child(widgets::section_title("Firewall"))
@@ -229,6 +267,7 @@ impl Render for InstallationTab {
             .py_5()
             .gap_5()
             .child(setup)
+            .when_some(autostart_card, |this, card| this.child(card))
             .when_some(audio_driver, |this, card| this.child(card))
             .child(firewall)
             .child(drivers)

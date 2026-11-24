@@ -362,6 +362,25 @@ impl WiredConnection {
         commands::wifi_ipv4(&self.adb_path, &device_serial)
     }
 
+    /// Best-effort `adb reverse tcp:<port> tcp:<port>` for the first authorized USB headset,
+    /// without acquiring `WiredOwnership` or downloading platform-tools. Returns `Ok(true)` if
+    /// an authorized device was reverse-forwarded, `Ok(false)` if no device or adb is available.
+    pub fn ensure_reverse_port(layout: &balvr_filesystem::Layout, port: u16) -> Result<bool> {
+        let Some(adb_path) = commands::get_adb_path(layout) else {
+            return Ok(false);
+        };
+        let devices = commands::list_devices(&adb_path)?;
+        let Some(serial) = devices.into_iter().find_map(|d| {
+            matches!(d.connection_state, Some(parse::ConnectionState::Device))
+                .then_some(d.serial)
+                .flatten()
+        }) else {
+            return Ok(false);
+        };
+        commands::reverse_port(&adb_path, &serial, port)?;
+        Ok(true)
+    }
+
     /// Installs the matching bundled client on Pico 4 Enterprise, then applies its permissions.
     /// Failures propagate so neither dashboard nor streamer mistakes an old app for readiness.
     fn update_bundled_client(&self, device_serial: &str, progress: &impl Fn(&str)) -> Result<()> {

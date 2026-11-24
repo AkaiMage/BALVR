@@ -23,7 +23,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -52,18 +52,6 @@ fn refresh_process_list(system: &mut System) {
 pub fn process_snapshot() -> System {
     let mut system = System::new();
     refresh_process_list(&mut system);
-    system
-}
-
-/// Process list including executable paths (only needed once at startup to find duplicate
-/// dashboard instances).
-pub fn process_snapshot_with_exe() -> System {
-    let mut system = System::new();
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        true,
-        ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
-    );
     system
 }
 

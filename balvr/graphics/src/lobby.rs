@@ -102,6 +102,8 @@ pub enum LobbyButton {
     Passthrough,
     Recenter,
     Tracking,
+    LaunchVr,
+    LaunchDesktop,
 }
 
 /// Interactive button regions in normalized card UV space `[u_min, v_min, u_max, v_max]`,
@@ -136,6 +138,29 @@ pub const LOBBY_BUTTON_RECTS: [(LobbyButton, [f32; 4]); 3] = [
     ),
 ];
 
+/// Primary PC remote-launch buttons shown in the middle row whenever the PC background agent is
+/// reachable over USB (`adb reverse`) or Wi-Fi.
+pub const LOBBY_LAUNCH_BUTTON_RECTS: [(LobbyButton, [f32; 4]); 2] = [
+    (
+        LobbyButton::LaunchVr,
+        [
+            84.0 / HUD_TEX_W as f32,
+            442.0 / HUD_TEX_H as f32,
+            628.0 / HUD_TEX_W as f32,
+            552.0 / HUD_TEX_H as f32,
+        ],
+    ),
+    (
+        LobbyButton::LaunchDesktop,
+        [
+            652.0 / HUD_TEX_W as f32,
+            442.0 / HUD_TEX_H as f32,
+            1196.0 / HUD_TEX_W as f32,
+            552.0 / HUD_TEX_H as f32,
+        ],
+    ),
+];
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LobbyCardState {
     pub version: String,
@@ -147,6 +172,10 @@ pub struct LobbyCardState {
     pub battery: Option<(u8, bool)>,
     pub passthrough_on: bool,
     pub tracking_preview_on: bool,
+    /// `(pc_name, via_label)` when the PC background launcher agent is reachable.
+    pub pc_agent: Option<(String, String)>,
+    /// Transient status text after clicking Start VR / Start Desktop.
+    pub launching: Option<String>,
     pub controllers_active: bool,
     pub hands_active: bool,
     pub body_active: bool,
@@ -202,6 +231,8 @@ impl Default for LobbyCardState {
             battery: None,
             passthrough_on: true,
             tracking_preview_on: true,
+            pc_agent: None,
+            launching: None,
             controllers_active: false,
             hands_active: false,
             body_active: false,
@@ -1766,12 +1797,34 @@ impl LobbyRenderer {
         let is_error = state.headline.to_ascii_lowercase().contains("fail")
             || state.headline.to_ascii_lowercase().contains("error");
         let usb_idle = state.usb_connected && state.is_idle_searching();
+        let pc_ready_headline;
+        let pc_ready_detail;
         let (headline_text, detail_text, dot_col, glow_col) = if is_error {
             (
                 state.headline.as_str(),
                 state.detail.as_str(),
                 [248, 113, 113, 255],
                 [248, 113, 113, 70],
+            )
+        } else if let Some(launching) = &state.launching {
+            (
+                launching.as_str(),
+                "Your PC is starting the streamer and will connect automatically.",
+                [74, 172, 255, 255],
+                [74, 172, 255, 70],
+            )
+        } else if let Some((pc_name, via)) = &state.pc_agent
+            && state.is_idle_searching()
+        {
+            pc_ready_headline = format!("PC Ready · {pc_name}");
+            pc_ready_detail = format!(
+                "Connected to your PC agent over {via}.\nChoose Start VR or Start Desktop below."
+            );
+            (
+                pc_ready_headline.as_str(),
+                pc_ready_detail.as_str(),
+                [76, 224, 178, 255],
+                [76, 224, 178, 70],
             )
         } else if usb_idle {
             (
@@ -1816,74 +1869,159 @@ impl LobbyRenderer {
             [164, 178, 204, 255],
         );
 
-        // Info chips row: LINK | IP ADDRESS | TRACKING.
-        let chip_y0 = 442.0;
-        let chip_y1 = 552.0;
-        let link_val = if state.usb_connected {
-            "USB (ADB)"
+        if state.pc_agent.is_some() {
+            // Primary remote-launch row: Start VR | Start Desktop.
+            for &(button, uv) in &LOBBY_LAUNCH_BUTTON_RECTS {
+                let x0 = uv[0] * HUD_TEX_W as f32;
+                let y0 = uv[1] * HUD_TEX_H as f32;
+                let x1 = uv[2] * HUD_TEX_W as f32;
+                let y1 = uv[3] * HUD_TEX_H as f32;
+                let hovered = state.hovered == Some(button);
+                let (title, subtitle, fill_top, fill_bot, border_col) = match button {
+                    LobbyButton::LaunchVr => {
+                        if hovered {
+                            (
+                                "Start VR",
+                                "Launch SteamVR on PC",
+                                [62, 138, 242, 250],
+                                [44, 108, 206, 250],
+                                [208, 232, 255, 235],
+                            )
+                        } else {
+                            (
+                                "Start VR",
+                                "Launch SteamVR on PC",
+                                [44, 110, 204, 235],
+                                [32, 86, 168, 235],
+                                [138, 196, 255, 165],
+                            )
+                        }
+                    }
+                    LobbyButton::LaunchDesktop => {
+                        if hovered {
+                            (
+                                "Start Desktop",
+                                "Stream PC monitors & media",
+                                [40, 158, 146, 250],
+                                [28, 124, 116, 250],
+                                [196, 248, 238, 235],
+                            )
+                        } else {
+                            (
+                                "Start Desktop",
+                                "Stream PC monitors & media",
+                                [28, 126, 118, 235],
+                                [20, 98, 92, 235],
+                                [124, 224, 210, 165],
+                            )
+                        }
+                    }
+                    _ => continue,
+                };
+                draw_rounded_rect(
+                    &mut buf,
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    24.0,
+                    fill_top,
+                    fill_bot,
+                    Some((border_col, if hovered { 3.0 } else { 1.8 })),
+                );
+                draw_text(
+                    &mut buf,
+                    &font,
+                    title,
+                    36.0,
+                    ((x0 + x1) * 0.5, y0 + 39.0),
+                    (x1 - x0 - 36.0, 44.0),
+                    HorizontalAlign::Center,
+                    VerticalAlign::Center,
+                    [250, 252, 255, 255],
+                );
+                draw_text(
+                    &mut buf,
+                    &font,
+                    subtitle,
+                    23.0,
+                    ((x0 + x1) * 0.5, y0 + 79.0),
+                    (x1 - x0 - 36.0, 30.0),
+                    HorizontalAlign::Center,
+                    VerticalAlign::Center,
+                    [216, 234, 250, 235],
+                );
+            }
         } else {
-            "Wi-Fi"
-        };
-        let ip_val = if state.ip.is_empty() {
-            "—"
-        } else {
-            state.ip.as_str()
-        };
-        let mut active_tracking = Vec::new();
-        if state.controllers_active {
-            active_tracking.push("Controllers");
-        }
-        if state.hands_active {
-            active_tracking.push("Hands");
-        }
-        if state.body_active {
-            active_tracking.push("Body");
-        }
-        let tracking_val = if active_tracking.is_empty() {
-            "Waiting".to_owned()
-        } else {
-            active_tracking.join(" · ")
-        };
+            // Info chips row: LINK | IP ADDRESS | TRACKING.
+            let chip_y0 = 442.0;
+            let chip_y1 = 552.0;
+            let link_val = if state.usb_connected {
+                "USB (ADB)"
+            } else {
+                "Wi-Fi"
+            };
+            let ip_val = if state.ip.is_empty() {
+                "—"
+            } else {
+                state.ip.as_str()
+            };
+            let mut active_tracking = Vec::new();
+            if state.controllers_active {
+                active_tracking.push("Controllers");
+            }
+            if state.hands_active {
+                active_tracking.push("Hands");
+            }
+            if state.body_active {
+                active_tracking.push("Body");
+            }
+            let tracking_val = if active_tracking.is_empty() {
+                "Waiting".to_owned()
+            } else {
+                active_tracking.join(" · ")
+            };
 
-        let chips = [
-            (84.0, 444.0, "LINK", link_val),
-            (468.0, 812.0, "IP ADDRESS", ip_val),
-            (836.0, 1196.0, "TRACKING", tracking_val.as_str()),
-        ];
-        for (x0, x1, title, value) in chips {
-            draw_rounded_rect(
-                &mut buf,
-                x0,
-                chip_y0,
-                x1,
-                chip_y1,
-                20.0,
-                [24, 31, 46, 210],
-                [19, 25, 38, 210],
-                Some(([255, 255, 255, 24], 1.5)),
-            );
-            draw_text(
-                &mut buf,
-                &font,
-                title,
-                21.0,
-                (x0 + 22.0, chip_y0 + 30.0),
-                (x1 - x0 - 44.0, 28.0),
-                HorizontalAlign::Left,
-                VerticalAlign::Center,
-                [122, 138, 168, 255],
-            );
-            draw_text(
-                &mut buf,
-                &font,
-                value,
-                29.0,
-                (x0 + 22.0, chip_y0 + 74.0),
-                (x1 - x0 - 44.0, 38.0),
-                HorizontalAlign::Left,
-                VerticalAlign::Center,
-                [232, 239, 252, 255],
-            );
+            let chips = [
+                (84.0, 444.0, "LINK", link_val),
+                (468.0, 812.0, "IP ADDRESS", ip_val),
+                (836.0, 1196.0, "TRACKING", tracking_val.as_str()),
+            ];
+            for (x0, x1, title, value) in chips {
+                draw_rounded_rect(
+                    &mut buf,
+                    x0,
+                    chip_y0,
+                    x1,
+                    chip_y1,
+                    20.0,
+                    [24, 31, 46, 210],
+                    [19, 25, 38, 210],
+                    Some(([255, 255, 255, 24], 1.5)),
+                );
+                draw_text(
+                    &mut buf,
+                    &font,
+                    title,
+                    21.0,
+                    (x0 + 22.0, chip_y0 + 30.0),
+                    (x1 - x0 - 44.0, 28.0),
+                    HorizontalAlign::Left,
+                    VerticalAlign::Center,
+                    [122, 138, 168, 255],
+                );
+                draw_text(
+                    &mut buf,
+                    &font,
+                    value,
+                    29.0,
+                    (x0 + 22.0, chip_y0 + 74.0),
+                    (x1 - x0 - 44.0, 38.0),
+                    HorizontalAlign::Left,
+                    VerticalAlign::Center,
+                    [232, 239, 252, 255],
+                );
+            }
         }
 
         // Bottom action bar: 3 interactive pill buttons.
@@ -1911,6 +2049,7 @@ impl LobbyRenderer {
                     },
                     state.tracking_preview_on,
                 ),
+                LobbyButton::LaunchVr | LobbyButton::LaunchDesktop => continue,
             };
             let (fill_top, fill_bot, border_col, text_col) = match (active, hovered) {
                 (true, true) => (

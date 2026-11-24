@@ -6,17 +6,27 @@ use ash::vk;
 use balvr_common::{
     Pose, ViewParams, error,
     glam::{Mat4, Quat, UVec2, Vec2, Vec3},
-    parking_lot::RwLock,
+    info,
+    parking_lot::{Mutex, RwLock},
 };
 use balvr_graphics::{
-    GraphicsContext, LOBBY_BUTTON_RECTS, LOBBY_CARD_SIZE, LobbyButton, LobbyCardState,
-    LobbyPointer, LobbyRenderer, LobbyViewParams, SDR_FORMAT_VK,
+    GraphicsContext, LOBBY_BUTTON_RECTS, LOBBY_CARD_SIZE, LOBBY_LAUNCH_BUTTON_RECTS, LobbyButton,
+    LobbyCardState, LobbyPointer, LobbyRenderer, LobbyViewParams, SDR_FORMAT_VK,
+};
+use balvr_packets::{
+    LAUNCHER_PORT, LauncherMode, LauncherRequest, LauncherResponse, LauncherStatus,
 };
 use balvr_system_info::Platform;
 use openxr as xr;
 use std::{
+    io::{BufRead, BufReader, Write},
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket},
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
@@ -84,13 +94,82 @@ fn ray_hit_card(origin: Vec3, dir: Vec3, card_transform: Mat4) -> Option<(Vec2, 
     }
 }
 
-fn hit_button(uv: Vec2) -> Option<LobbyButton> {
+fn hit_button(uv: Vec2, show_launch_buttons: bool) -> Option<LobbyButton> {
     for &(button, rect) in &LOBBY_BUTTON_RECTS {
         if uv.x >= rect[0] && uv.x <= rect[2] && uv.y >= rect[1] && uv.y <= rect[3] {
             return Some(button);
         }
     }
+    if show_launch_buttons {
+        for &(button, rect) in &LOBBY_LAUNCH_BUTTON_RECTS {
+            if uv.x >= rect[0] && uv.x <= rect[2] && uv.y >= rect[1] && uv.y <= rect[3] {
+                return Some(button);
+            }
+        }
+    }
     None
+}
+
+#[derive(Clone)]
+struct DiscoveredPcAgent {
+    ip: IpAddr,
+    status: LauncherStatus,
+    via_usb: bool,
+}
+
+fn send_launcher_tcp(ip: IpAddr, req: &LauncherRequest) -> Option<LauncherResponse> {
+    let addr = SocketAddr::new(ip, LAUNCHER_PORT);
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(250)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+    let bytes = req.to_json_bytes().ok()?;
+    stream.write_all(&bytes).ok()?;
+    let mut line = String::new();
+    let mut reader = BufReader::new(stream);
+    reader.read_line(&mut line).ok()?;
+    LauncherResponse::from_json_str(&line).ok()
+}
+
+fn probe_lan_agent(client_hostname: &str) -> Option<DiscoveredPcAgent> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    let _ = socket.set_broadcast(true);
+    let _ = socket.set_read_timeout(Some(Duration::from_millis(250)));
+    let req = LauncherRequest::Status {
+        client_hostname: client_hostname.to_owned(),
+    };
+    let bytes = req.to_json_bytes().ok()?;
+    let _ = socket.send_to(
+        &bytes,
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), LAUNCHER_PORT),
+    );
+    let mut buf = [0u8; 1024];
+    let (len, peer) = socket.recv_from(&mut buf).ok()?;
+    let text = std::str::from_utf8(&buf[..len]).ok()?;
+    if let Ok(LauncherResponse::Status(status)) = LauncherResponse::from_json_str(text) {
+        Some(DiscoveredPcAgent {
+            ip: peer.ip(),
+            status,
+            via_usb: false,
+        })
+    } else {
+        None
+    }
+}
+
+fn probe_pc_agent(client_hostname: &str) -> Option<DiscoveredPcAgent> {
+    let req = LauncherRequest::Status {
+        client_hostname: client_hostname.to_owned(),
+    };
+    // Prefer USB (`adb reverse tcp:9945 tcp:9945`) over LAN broadcast.
+    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    if let Some(LauncherResponse::Status(status)) = send_launcher_tcp(loopback, &req) {
+        return Some(DiscoveredPcAgent {
+            ip: loopback,
+            status,
+            via_usb: true,
+        });
+    }
+    probe_lan_agent(client_hostname)
 }
 
 fn hand_pinched(skeleton: Option<[Pose; 26]>) -> bool {
@@ -123,6 +202,20 @@ pub struct Lobby {
     last_frame_time: Instant,
     last_status_poll: Instant,
     prev_pressed: [bool; 2],
+    discovered_agent: Arc<Mutex<Option<DiscoveredPcAgent>>>,
+    agent_hostname: Arc<Mutex<String>>,
+    agent_poll_stop: Arc<AtomicBool>,
+    agent_poll_thread: Option<JoinHandle<()>>,
+    launch_requested_at: Option<Instant>,
+}
+
+impl Drop for Lobby {
+    fn drop(&mut self) {
+        self.agent_poll_stop.store(true, Ordering::Release);
+        if let Some(handle) = self.agent_poll_thread.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl Lobby {
@@ -178,6 +271,27 @@ impl Lobby {
             &card_state,
         );
 
+        let discovered_agent = Arc::new(Mutex::new(None));
+        let agent_hostname = Arc::new(Mutex::new(card_state.hostname.clone()));
+        let agent_poll_stop = Arc::new(AtomicBool::new(false));
+        let agent_poll_thread = Some(thread::spawn({
+            let discovered_agent = Arc::clone(&discovered_agent);
+            let agent_hostname = Arc::clone(&agent_hostname);
+            let agent_poll_stop = Arc::clone(&agent_poll_stop);
+            move || {
+                let mut next_probe = Instant::now();
+                while !agent_poll_stop.load(Ordering::Acquire) {
+                    if Instant::now() >= next_probe {
+                        let hostname = agent_hostname.lock().clone();
+                        let found = probe_pc_agent(&hostname);
+                        *discovered_agent.lock() = found;
+                        next_probe = Instant::now() + Duration::from_millis(1500);
+                    }
+                    thread::sleep(Duration::from_millis(150));
+                }
+            }
+        }));
+
         let now = Instant::now();
         Self {
             xr_session,
@@ -199,6 +313,11 @@ impl Lobby {
             last_frame_time: now,
             last_status_poll: now,
             prev_pressed: [false; 2],
+            discovered_agent,
+            agent_hostname,
+            agent_poll_stop,
+            agent_poll_thread,
+            launch_requested_at: None,
         }
     }
 
@@ -221,6 +340,9 @@ impl Lobby {
 
     pub fn update_hud_message(&mut self, message: &str) {
         self.card_state.apply_hud_message(message);
+        if !self.card_state.hostname.is_empty() {
+            *self.agent_hostname.lock() = self.card_state.hostname.clone();
+        }
     }
 
     fn card_transform(&self) -> Mat4 {
@@ -392,7 +514,7 @@ impl Lobby {
             if let Some(pose) = aim {
                 let dir = pose.orientation * -Vec3::Z;
                 if let Some((uv, t)) = ray_hit_card(pose.position, dir, card_xform) {
-                    let btn = hit_button(uv);
+                    let btn = hit_button(uv, self.card_state.pc_agent.is_some());
                     if btn.is_some() {
                         hovered = btn;
                         if just_pressed {
@@ -421,7 +543,71 @@ impl Lobby {
                 LobbyButton::Tracking => {
                     self.card_state.tracking_preview_on = !self.card_state.tracking_preview_on;
                 }
+                LobbyButton::LaunchVr | LobbyButton::LaunchDesktop => {
+                    if let Some(agent) = self.discovered_agent.lock().clone() {
+                        let is_vr = button == LobbyButton::LaunchVr;
+                        self.card_state.launching = Some(
+                            if is_vr {
+                                "Starting VR..."
+                            } else {
+                                "Starting Desktop..."
+                            }
+                            .to_owned(),
+                        );
+                        self.launch_requested_at = Some(Instant::now());
+                        let hostname = self.card_state.hostname.clone();
+                        let req = if is_vr {
+                            LauncherRequest::LaunchVr {
+                                client_hostname: hostname,
+                            }
+                        } else {
+                            LauncherRequest::LaunchDesktop {
+                                client_hostname: hostname,
+                            }
+                        };
+                        info!(
+                            "Lobby: requesting remote {} on {} ({})",
+                            if is_vr { "VR" } else { "Desktop" },
+                            agent.status.pc_name,
+                            agent.ip
+                        );
+                        thread::spawn(move || {
+                            let _ = send_launcher_tcp(agent.ip, &req);
+                        });
+                    }
+                }
             }
+        }
+
+        // Sync discovered PC launcher agent into card state.
+        let agent_snapshot = self.discovered_agent.lock().clone();
+        self.card_state.pc_agent = agent_snapshot.as_ref().map(|a| {
+            (
+                a.status.pc_name.clone(),
+                if a.via_usb { "USB" } else { "Wi-Fi" }.to_owned(),
+            )
+        });
+        if let Some(agent) = &agent_snapshot {
+            match agent.status.mode {
+                LauncherMode::LaunchingVr => {
+                    self.card_state.launching = Some("Starting VR...".to_owned());
+                }
+                LauncherMode::LaunchingDesktop => {
+                    self.card_state.launching = Some("Starting Desktop...".to_owned());
+                }
+                _ => {
+                    if self
+                        .launch_requested_at
+                        .is_some_and(|at| at.elapsed() > Duration::from_secs(12))
+                    {
+                        self.card_state.launching = None;
+                        self.launch_requested_at = None;
+                    }
+                }
+            }
+        } else {
+            self.card_state.launching = None;
+            self.launch_requested_at = None;
         }
 
         // Update live tracking badges + hover state and only re-upload card texture when changed.

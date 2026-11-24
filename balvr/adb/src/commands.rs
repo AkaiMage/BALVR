@@ -535,6 +535,24 @@ pub fn get_adb_path(layout: &afs::Layout) -> Option<String> {
     })
 }
 
+pub fn reverse_port(adb_path: &str, device_serial: &str, port: u16) -> Result<()> {
+    let port_spec = format!("tcp:{port}");
+    let output = get_command(
+        adb_path,
+        &["-s", device_serial, "reverse", &port_spec, &port_spec],
+    )
+    .output()
+    .context(format!("Failed to reverse-forward port {port}"))?;
+    if !output.status.success() {
+        return Err(anyhow!(
+            "Cannot reverse-forward port {port}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+
+    Ok(())
+}
+
 ////////
 // Utility
 pub fn get_uptime(adb_path: &str, device_serial: &str) -> Result<Duration> {
