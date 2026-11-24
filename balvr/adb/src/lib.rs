@@ -130,6 +130,15 @@ impl BundledClient {
     }
 }
 
+pub enum ReversePortStatus {
+    /// No `adb` binary available or no USB device attached.
+    NoDevice,
+    /// A USB device is attached but not yet ready (e.g. waiting for USB debugging authorization).
+    Pending,
+    /// Reverse port forwarding is active for this device serial.
+    Active(String),
+}
+
 impl WiredConnection {
     pub fn new(
         layout: &balvr_filesystem::Layout,
@@ -362,23 +371,36 @@ impl WiredConnection {
         commands::wifi_ipv4(&self.adb_path, &device_serial)
     }
 
-    /// Best-effort `adb reverse tcp:<port> tcp:<port>` for the first authorized USB headset,
-    /// without acquiring `WiredOwnership` or downloading platform-tools. Returns `Ok(true)` if
-    /// an authorized device was reverse-forwarded, `Ok(false)` if no device or adb is available.
-    pub fn ensure_reverse_port(layout: &balvr_filesystem::Layout, port: u16) -> Result<bool> {
+    /// Best-effort `adb reverse tcp:<port> tcp:<port>` for the first USB headset, without
+    /// acquiring `WiredOwnership` or downloading platform-tools. Skips re-running `adb reverse`
+    /// when `last_reversed_serial` already matches the connected device.
+    pub fn ensure_reverse_port(
+        layout: &balvr_filesystem::Layout,
+        port: u16,
+        last_reversed_serial: Option<&str>,
+    ) -> Result<ReversePortStatus> {
         let Some(adb_path) = commands::get_adb_path(layout) else {
-            return Ok(false);
+            return Ok(ReversePortStatus::NoDevice);
         };
         let devices = commands::list_devices(&adb_path)?;
-        let Some(serial) = devices.into_iter().find_map(|d| {
-            matches!(d.connection_state, Some(parse::ConnectionState::Device))
-                .then_some(d.serial)
-                .flatten()
+        let Some(device) = devices.into_iter().find(|d| {
+            d.serial.as_ref().is_some_and(|serial| {
+                !serial.contains(':')
+                    && !serial.starts_with("emulator-")
+                    && !serial.contains("_adb-tls-connect")
+            })
         }) else {
-            return Ok(false);
+            return Ok(ReversePortStatus::NoDevice);
         };
-        commands::reverse_port(&adb_path, &serial, port)?;
-        Ok(true)
+        match (device.connection_state, device.serial) {
+            (Some(parse::ConnectionState::Device), Some(serial)) => {
+                if last_reversed_serial != Some(serial.as_str()) {
+                    commands::reverse_port(&adb_path, &serial, port)?;
+                }
+                Ok(ReversePortStatus::Active(serial))
+            }
+            _ => Ok(ReversePortStatus::Pending),
+        }
     }
 
     /// Installs the matching bundled client on Pico 4 Enterprise, then applies its permissions.

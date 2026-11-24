@@ -7,8 +7,12 @@
 //! - UDP `0.0.0.0:9945` for LAN discovery probes from trusted Wi-Fi headsets.
 
 use crate::{data_sources, desktop, steamvr_launcher};
-use balvr_adb::WiredConnection;
-use balvr_common::{error, info, parking_lot::Mutex, warn};
+use balvr_adb::{ReversePortStatus, WiredConnection};
+use balvr_common::{
+    info,
+    parking_lot::{Condvar, Mutex},
+    warn,
+};
 use balvr_filesystem as afs;
 use balvr_packets::{
     LAUNCHER_PORT, LauncherMode, LauncherRequest, LauncherResponse, LauncherStatus,
@@ -16,9 +20,9 @@ use balvr_packets::{
 use std::{
     ffi::OsStr,
     io::{BufRead, BufReader, Write},
-    net::{IpAddr, TcpListener, TcpStream, UdpSocket},
+    net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     sync::{
-        Arc,
+        Arc, LazyLock,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
@@ -27,18 +31,92 @@ use std::{
 
 const LAUNCH_GRACE: Duration = Duration::from_secs(12);
 
+static USB_CHANGE: LazyLock<(Mutex<u64>, Condvar)> =
+    LazyLock::new(|| (Mutex::new(0), Condvar::new()));
+
+/// Signals USB/ADB watchers (both `remote_launcher` and `data_sources::wired_thread`) that a
+/// device or state change occurred.
+pub fn notify_usb_change() {
+    let mut generation = USB_CHANGE.0.lock();
+    *generation = generation.wrapping_add(1);
+    USB_CHANGE.1.notify_all();
+}
+
+pub fn current_usb_generation() -> u64 {
+    *USB_CHANGE.0.lock()
+}
+
+/// Blocks with zero polling until `notify_usb_change()` is called, `should_stop()` becomes true,
+/// or `max_wait` elapses. Returns the new generation counter.
+pub fn wait_for_usb_change(
+    last_gen: u64,
+    should_stop: impl Fn() -> bool,
+    max_wait: Option<Duration>,
+) -> u64 {
+    let deadline = max_wait.map(|d| Instant::now() + d);
+    let mut generation = USB_CHANGE.0.lock();
+    while *generation == last_gen && !should_stop() {
+        if let Some(deadline) = deadline {
+            if USB_CHANGE
+                .1
+                .wait_until(&mut generation, deadline)
+                .timed_out()
+            {
+                break;
+            }
+        } else {
+            USB_CHANGE.1.wait(&mut generation);
+        }
+    }
+    *generation
+}
+
 struct LaunchState {
     launching: Option<(LauncherMode, Instant)>,
 }
 
 pub struct RemoteLauncherHandle {
     shutdown: Arc<AtomicBool>,
+    #[cfg(windows)]
+    usb_watcher_hwnd: Arc<Mutex<(bool, Option<isize>)>>,
     threads: Vec<JoinHandle<()>>,
 }
 
 impl Drop for RemoteLauncherHandle {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
+        notify_usb_change();
+
+        // Wake the blocking TCP accept and UDP recv_from threads immediately.
+        let loopback = SocketAddr::from(([127, 0, 0, 1], LAUNCHER_PORT));
+        let _ = TcpStream::connect_timeout(&loopback, Duration::from_millis(100));
+        if let Ok(udp) = UdpSocket::bind("127.0.0.1:0") {
+            let _ = udp.send_to(&[], loopback);
+        }
+
+        #[cfg(windows)]
+        {
+            use windows::Win32::{
+                Foundation::{HWND, LPARAM, WPARAM},
+                UI::WindowsAndMessaging::{PostMessageW, WM_QUIT},
+            };
+            let maybe_hwnd = {
+                let mut state = self.usb_watcher_hwnd.lock();
+                state.0 = true;
+                state.1
+            };
+            if let Some(raw) = maybe_hwnd {
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(raw as *mut std::ffi::c_void)),
+                        WM_QUIT,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+        }
+
         for handle in self.threads.drain(..) {
             handle.join().ok();
         }
@@ -73,10 +151,19 @@ fn stop_desktop_streamer() {
 }
 
 fn current_mode(launch_state: &Mutex<LaunchState>) -> LauncherMode {
-    if steamvr_launcher::is_steamvr_running() {
+    let snapshot = steamvr_launcher::process_snapshot();
+    if snapshot
+        .processes_by_name(OsStr::new(&afs::exec_fname("vrserver")))
+        .next()
+        .is_some()
+    {
         return LauncherMode::Vr;
     }
-    if is_desktop_streamer_running() {
+    if snapshot
+        .processes_by_name(OsStr::new(&afs::exec_fname("balvr_desktop_streamer")))
+        .next()
+        .is_some()
+    {
         return LauncherMode::Desktop;
     }
     let mut state = launch_state.lock();
@@ -140,6 +227,16 @@ pub fn stop_desktop() {
             stop_desktop_streamer();
         }
     });
+}
+
+pub fn stop_all_sync() {
+    if is_desktop_streamer_running() {
+        stop_desktop_streamer();
+    }
+    if steamvr_launcher::is_steamvr_running() {
+        info!("Background agent exiting: stopping SteamVR");
+        steamvr_launcher::maybe_kill_steamvr();
+    }
 }
 
 fn trigger_launch_vr(launch_state: Option<&Arc<Mutex<LaunchState>>>) {
@@ -228,12 +325,105 @@ fn handle_tcp_client(
     }
 }
 
-pub fn start(layout: afs::Layout) -> RemoteLauncherHandle {
+#[cfg(windows)]
+fn spawn_usb_device_watcher(hwnd_cell: Arc<Mutex<(bool, Option<isize>)>>) -> JoinHandle<()> {
+    thread::spawn(move || {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::{
+            Win32::{
+                Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
+                UI::WindowsAndMessaging::{
+                    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+                    MSG, RegisterClassW, TranslateMessage, WM_DEVICECHANGE, WNDCLASSW,
+                },
+            },
+            core::PCWSTR,
+        };
+
+        unsafe extern "system" fn wnd_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if msg == WM_DEVICECHANGE {
+                notify_usb_change();
+                return LRESULT(1);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        let class_name: Vec<u16> = OsStr::new("BALVRUsbWatcherClass")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let hinstance = HINSTANCE::default();
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: hinstance,
+            lpszClassName: PCWSTR(class_name.as_ptr()),
+            ..Default::default()
+        };
+        unsafe {
+            RegisterClassW(&wc);
+        }
+
+        let Ok(hwnd) = (unsafe {
+            CreateWindowExW(
+                Default::default(),
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR::null(),
+                Default::default(),
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(hinstance),
+                None,
+            )
+        }) else {
+            return;
+        };
+
+        {
+            let mut state = hwnd_cell.lock();
+            if state.0 {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                return;
+            }
+            state.1 = Some(hwnd.0 as isize);
+        }
+
+        unsafe {
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            let _ = DestroyWindow(hwnd);
+        }
+    })
+}
+
+pub fn start(layout: afs::Layout, watch_usb_events: bool) -> RemoteLauncherHandle {
     let shutdown = Arc::new(AtomicBool::new(false));
     let launch_state = Arc::new(Mutex::new(LaunchState { launching: None }));
-    let mut threads = Vec::with_capacity(3);
+    #[cfg(windows)]
+    let usb_watcher_hwnd = Arc::new(Mutex::new((false, None)));
+    let mut threads = Vec::with_capacity(4);
 
-    // 1. TCP control listener (`0.0.0.0:9945`) for USB (`adb reverse`) and Wi-Fi launch commands.
+    #[cfg(windows)]
+    if watch_usb_events {
+        threads.push(spawn_usb_device_watcher(Arc::clone(&usb_watcher_hwnd)));
+    }
+    #[cfg(not(windows))]
+    let _ = watch_usb_events;
+
+    // 1. Blocking TCP control listener (`0.0.0.0:9945`) — zero idle wakeups.
     threads.push(thread::spawn({
         let shutdown = Arc::clone(&shutdown);
         let launch_state = Arc::clone(&launch_state);
@@ -246,20 +436,19 @@ pub fn start(layout: afs::Layout) -> RemoteLauncherHandle {
                     return;
                 }
             };
-            if let Err(e) = listener.set_nonblocking(true) {
-                error!("Remote launcher TCP set_nonblocking failed: {e}");
-                return;
-            }
             info!("Remote launcher listening on TCP/UDP port {LAUNCHER_PORT}");
             while !shutdown.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((stream, addr)) => {
+                        if shutdown.load(Ordering::Acquire) {
+                            break;
+                        }
                         handle_tcp_client(stream, addr.ip(), &layout, &launch_state);
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(50));
-                    }
                     Err(e) => {
+                        if shutdown.load(Ordering::Acquire) {
+                            break;
+                        }
                         warn!("Remote launcher TCP accept error: {e}");
                         thread::sleep(Duration::from_millis(200));
                     }
@@ -268,7 +457,7 @@ pub fn start(layout: afs::Layout) -> RemoteLauncherHandle {
         }
     }));
 
-    // 2. UDP responder (`0.0.0.0:9945`) for LAN discovery probes from trusted Wi-Fi headsets.
+    // 2. Blocking UDP responder (`0.0.0.0:9945`) — zero idle wakeups.
     threads.push(thread::spawn({
         let shutdown = Arc::clone(&shutdown);
         let launch_state = Arc::clone(&launch_state);
@@ -280,12 +469,17 @@ pub fn start(layout: afs::Layout) -> RemoteLauncherHandle {
                     return;
                 }
             };
-            let _ = socket.set_read_timeout(Some(Duration::from_millis(250)));
             let mut buf = [0u8; 1024];
             while !shutdown.load(Ordering::Acquire) {
                 let Ok((len, peer)) = socket.recv_from(&mut buf) else {
+                    if shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
                     continue;
                 };
+                if shutdown.load(Ordering::Acquire) || len == 0 {
+                    continue;
+                }
                 let Ok(text) = std::str::from_utf8(&buf[..len]) else {
                     continue;
                 };
@@ -302,21 +496,68 @@ pub fn start(layout: afs::Layout) -> RemoteLauncherHandle {
         }
     }));
 
-    // 3. Periodic `adb reverse tcp:9945 tcp:9945` watcher so plugged-in USB headsets can reach
-    //    `127.0.0.1:9945` even when neither SteamVR nor the Desktop streamer is running.
+    // 3. Event-driven `adb reverse tcp:9945 tcp:9945` watcher so plugged-in USB headsets can
+    //    reach `127.0.0.1:9945` with zero periodic `adb.exe` spawns while idle.
     threads.push(thread::spawn({
         let shutdown = Arc::clone(&shutdown);
         move || {
-            let mut next_poll = Instant::now();
+            let mut last_reversed_serial: Option<String> = None;
+            let mut last_gen = current_usb_generation();
+            let mut follow_up_recheck = false;
+
             while !shutdown.load(Ordering::Acquire) {
-                if Instant::now() >= next_poll {
-                    let _ = WiredConnection::ensure_reverse_port(&layout, LAUNCHER_PORT);
-                    next_poll = Instant::now() + Duration::from_millis(2500);
+                let status = WiredConnection::ensure_reverse_port(
+                    &layout,
+                    LAUNCHER_PORT,
+                    last_reversed_serial.as_deref(),
+                );
+
+                let max_wait = match status {
+                    Ok(ReversePortStatus::Active(serial)) => {
+                        last_reversed_serial = Some(serial);
+                        follow_up_recheck = false;
+                        if cfg!(windows) {
+                            None
+                        } else {
+                            Some(Duration::from_secs(5))
+                        }
+                    }
+                    Ok(ReversePortStatus::Pending) => {
+                        last_reversed_serial = None;
+                        follow_up_recheck = false;
+                        Some(Duration::from_secs(3))
+                    }
+                    Ok(ReversePortStatus::NoDevice) | Err(_) => {
+                        last_reversed_serial = None;
+                        if follow_up_recheck {
+                            // One delayed recheck after a USB plug-in event in case Android's
+                            // `adbd` interface took ~1s to enumerate after `WM_DEVICECHANGE`.
+                            follow_up_recheck = false;
+                            Some(Duration::from_millis(1500))
+                        } else if cfg!(windows) {
+                            None
+                        } else {
+                            Some(Duration::from_secs(5))
+                        }
+                    }
+                };
+
+                let next_gen =
+                    wait_for_usb_change(last_gen, || shutdown.load(Ordering::Acquire), max_wait);
+                if next_gen != last_gen {
+                    follow_up_recheck = true;
+                    // Coalesce bursty `WM_DEVICECHANGE` notifications on plug/unplug.
+                    thread::sleep(Duration::from_millis(400));
+                    last_gen = current_usb_generation();
                 }
-                thread::sleep(Duration::from_millis(200));
             }
         }
     }));
 
-    RemoteLauncherHandle { shutdown, threads }
+    RemoteLauncherHandle {
+        shutdown,
+        #[cfg(windows)]
+        usb_watcher_hwnd,
+        threads,
+    }
 }

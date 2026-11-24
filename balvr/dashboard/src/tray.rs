@@ -7,7 +7,13 @@ use balvr_filesystem as afs;
 pub fn run_background(layout: afs::Layout) {
     use crate::{remote_launcher, steamvr_launcher};
     use balvr_common::{error, info};
-    use std::{ffi::OsStr, mem, os::windows::ffi::OsStrExt, process::Command};
+    use std::{
+        ffi::OsStr,
+        mem,
+        os::windows::ffi::OsStrExt,
+        process::Command,
+        sync::atomic::{AtomicBool, Ordering},
+    };
     use windows::{
         Win32::{
             Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM},
@@ -22,7 +28,7 @@ pub fn run_background(layout: afs::Layout) {
                     IDI_APPLICATION, LoadIconW, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG,
                     PostQuitMessage, RegisterClassW, SetForegroundWindow, TPM_BOTTOMALIGN,
                     TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP,
-                    WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW,
+                    WM_DEVICECHANGE, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW,
                 },
             },
         },
@@ -36,7 +42,9 @@ pub fn run_background(layout: afs::Layout) {
     const CMD_QUIT: usize = 1004;
 
     static LAYOUT_CELL: std::sync::OnceLock<afs::Layout> = std::sync::OnceLock::new();
+    static QUIT_KILL_STREAM: AtomicBool = AtomicBool::new(false);
     let _ = LAYOUT_CELL.set(layout.clone());
+    QUIT_KILL_STREAM.store(false, Ordering::Relaxed);
 
     fn wide_null(s: &str) -> Vec<u16> {
         OsStr::new(s)
@@ -58,6 +66,10 @@ pub fn run_background(layout: afs::Layout) {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        if msg == WM_DEVICECHANGE {
+            remote_launcher::notify_usb_change();
+            return LRESULT(1);
+        }
         if msg == WM_TRAYICON {
             let event = (lparam.0 & 0xffff) as u32;
             if event == WM_LBUTTONDBLCLK {
@@ -132,7 +144,10 @@ pub fn run_background(layout: afs::Layout) {
                                     remote_launcher::launch_desktop(layout.clone());
                                 }
                             }
-                            CMD_QUIT => PostQuitMessage(0),
+                            CMD_QUIT => {
+                                QUIT_KILL_STREAM.store(true, Ordering::Relaxed);
+                                PostQuitMessage(0);
+                            }
                             _ => {}
                         }
                     }
@@ -143,7 +158,7 @@ pub fn run_background(layout: afs::Layout) {
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
-    let _launcher = remote_launcher::start(layout);
+    let _launcher = remote_launcher::start(layout, false);
     info!("BALVR background agent running in system tray");
 
     let class_name = wide_null("BALVRBackgroundTrayClass");
@@ -216,11 +231,17 @@ pub fn run_background(layout: afs::Layout) {
         }
         let _ = DestroyWindow(hwnd);
     }
+
+    drop(_launcher);
+
+    if QUIT_KILL_STREAM.load(Ordering::Relaxed) {
+        remote_launcher::stop_all_sync();
+    }
 }
 
 #[cfg(not(windows))]
 pub fn run_background(layout: afs::Layout) {
-    let _launcher = crate::remote_launcher::start(layout);
+    let _launcher = crate::remote_launcher::start(layout, false);
     loop {
         std::thread::sleep(std::time::Duration::from_secs(60));
     }

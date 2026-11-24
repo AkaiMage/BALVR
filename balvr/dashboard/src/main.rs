@@ -26,8 +26,6 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let background = args.iter().any(|arg| arg == "--background");
     let handoff = args.iter().any(|arg| arg == "--handoff");
-    let (server_events_sender, server_events_receiver) = mpsc::channel();
-    logging_backend::init_logging(server_events_sender.clone());
 
     let my_pid = std::process::id();
     let has_other_dashboard = || {
@@ -37,6 +35,7 @@ fn main() {
     };
 
     if background {
+        logging_backend::init_logging(None);
         if handoff {
             // Wait for the closing GUI dashboard process to finish exiting and release port 9945.
             for _ in 0..30 {
@@ -53,6 +52,9 @@ fn main() {
         tray::run_background(get_filesystem_layout());
         return;
     }
+
+    let (server_events_sender, server_events_receiver) = mpsc::channel();
+    logging_backend::init_logging(Some(server_events_sender.clone()));
 
     // Stop any other dashboard instance (including a `--background` tray agent) and wait briefly
     // for it to release port 9945 before starting this GUI instance's remote launcher.
@@ -83,7 +85,7 @@ fn main() {
     data_sources::clean_session();
 
     let layout = get_filesystem_layout();
-    let remote_launcher_handle = remote_launcher::start(layout);
+    let remote_launcher_handle = remote_launcher::start(layout, true);
 
     let launch_steamvr = data_sources::get_read_only_local_session()
         .settings()

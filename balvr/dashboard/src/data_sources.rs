@@ -239,13 +239,13 @@ fn wait_until_or_shutdown(shutdown: &(Mutex<bool>, Condvar), deadline: Instant) 
     true
 }
 
-/// Waits up to `duration`, returning early on shutdown or any `notify_all` wakeup.
-fn wait_for_wakeup_or_shutdown(shutdown: &(Mutex<bool>, Condvar), duration: Duration) -> bool {
+/// Waits until shutdown or any `notify_all` wakeup (zero idle wakeups).
+fn wait_until_wakeup_or_shutdown(shutdown: &(Mutex<bool>, Condvar)) -> bool {
     let mut stopped = shutdown.0.lock();
     if *stopped {
         return true;
     }
-    shutdown.1.wait_for(&mut stopped, duration);
+    shutdown.1.wait(&mut stopped);
     *stopped
 }
 
@@ -285,7 +285,6 @@ impl DataSources {
         let wired_preparation = Arc::new(Mutex::new(WiredPreparationStatus::Checking));
         let wired_thread = thread::spawn({
             let running = Arc::clone(&running);
-            let shutdown = Arc::clone(&shutdown);
             let streamer_state = Arc::clone(&streamer_state);
             let status = Arc::clone(&wired_preparation);
             let waker = Arc::clone(&waker);
@@ -294,6 +293,8 @@ impl DataSources {
                 use balvr_adb::{WiredConnection, WiredConnectionStatus, WiredOwnership};
                 let mut connection = None;
                 let mut retry_at = Instant::now();
+                let mut last_gen = crate::remote_launcher::current_usb_generation();
+                let mut follow_up_recheck = false;
                 while running.value() {
                     let publish = |next| set_wired_preparation(&status, next, &waker);
                     enum WiredAction {
@@ -321,27 +322,38 @@ impl DataSources {
                     };
                     // The HTTP state is only a courtesy for older streamers. The OS lock is the
                     // authority: a new streamer acquires it before creating any runtime/thread.
-                    match action {
-                        WiredAction::Checking => publish(WiredPreparationStatus::Checking),
+                    let max_wait = match action {
+                        WiredAction::Checking => {
+                            publish(WiredPreparationStatus::Checking);
+                            None
+                        }
                         WiredAction::StreamerOwned => {
                             connection = None;
+                            follow_up_recheck = false;
                             publish(WiredPreparationStatus::StreamerOwned);
+                            None
                         }
                         WiredAction::Disabled => {
                             connection = None;
                             retry_at = Instant::now();
+                            follow_up_recheck = false;
                             publish(WiredPreparationStatus::Disabled);
+                            None
                         }
                         WiredAction::Prepare(settings) => {
                             match WiredOwnership::try_dashboard() {
                                 Ok(None) => {
                                     connection = None;
                                     retry_at = Instant::now();
+                                    follow_up_recheck = false;
                                     publish(WiredPreparationStatus::StreamerOwned);
+                                    Some(Duration::from_secs(2))
                                 }
                                 Err(error) => {
                                     connection = None;
+                                    follow_up_recheck = false;
                                     publish(WiredPreparationStatus::Failed(format!("{error:#}")));
+                                    Some(Duration::from_secs(5))
                                 }
                                 Ok(Some(_ownership)) if Instant::now() >= retry_at => {
                                     let result = (|| {
@@ -375,35 +387,79 @@ impl DataSources {
                                             },
                                         )
                                     })();
-                                    let next = match result {
+                                    let (next, wait) = match result {
                                         Ok(WiredConnectionStatus::Ready) => {
-                                            WiredPreparationStatus::Ready
+                                            follow_up_recheck = false;
+                                            (
+                                                WiredPreparationStatus::Ready,
+                                                if cfg!(windows) {
+                                                    None
+                                                } else {
+                                                    Some(Duration::from_secs(3))
+                                                },
+                                            )
                                         }
                                         Ok(WiredConnectionStatus::NoDevice) => {
-                                            WiredPreparationStatus::Unplugged
+                                            let wait = if follow_up_recheck {
+                                                follow_up_recheck = false;
+                                                Some(Duration::from_millis(1500))
+                                            } else if cfg!(windows) {
+                                                None
+                                            } else {
+                                                Some(Duration::from_secs(3))
+                                            };
+                                            (WiredPreparationStatus::Unplugged, wait)
                                         }
                                         Ok(WiredConnectionStatus::AuthorizationNeeded) => {
-                                            WiredPreparationStatus::AuthorizationNeeded
+                                            follow_up_recheck = false;
+                                            (
+                                                WiredPreparationStatus::AuthorizationNeeded,
+                                                Some(Duration::from_secs(2)),
+                                            )
                                         }
                                         Ok(WiredConnectionStatus::NotReady(reason)) => {
-                                            WiredPreparationStatus::Preparing(reason)
+                                            follow_up_recheck = false;
+                                            (
+                                                WiredPreparationStatus::Preparing(reason),
+                                                Some(Duration::from_secs(2)),
+                                            )
                                         }
                                         Err(error) => {
                                             // Slow failures (install, permissions) must not spin or
                                             // flicker every frame. Reconnect remains safe on retry.
                                             retry_at = Instant::now() + Duration::from_secs(10);
-                                            WiredPreparationStatus::Failed(format!("{error:#}"))
+                                            follow_up_recheck = false;
+                                            (
+                                                WiredPreparationStatus::Failed(format!(
+                                                    "{error:#}"
+                                                )),
+                                                Some(Duration::from_secs(10)),
+                                            )
                                         }
                                     };
                                     publish(next);
+                                    wait
                                 }
-                                Ok(Some(_)) => {}
+                                Ok(Some(_)) => {
+                                    Some(retry_at.saturating_duration_since(Instant::now()))
+                                }
                             }
                         }
-                    }
-                    // Sleep until next poll or immediate shutdown wakeup (never abandons an in-flight adb child).
-                    if wait_until_or_shutdown(&shutdown, Instant::now() + Duration::from_secs(1)) {
+                    };
+                    // Sleep until USB change, state change, shutdown, or retry deadline.
+                    let next_gen = crate::remote_launcher::wait_for_usb_change(
+                        last_gen,
+                        || !running.value(),
+                        max_wait,
+                    );
+                    if !running.value() {
                         return;
+                    }
+                    if next_gen != last_gen {
+                        follow_up_recheck = true;
+                        // Coalesce bursty `WM_DEVICECHANGE` notifications on plug/unplug.
+                        thread::sleep(Duration::from_millis(400));
+                        last_gen = crate::remote_launcher::current_usb_generation();
                     }
                 }
             }
@@ -526,6 +582,7 @@ impl DataSources {
                                     *session_manager.session_mut() = *session;
 
                                     report_session_local(&waker, &events_sender, session_manager);
+                                    crate::remote_launcher::notify_usb_change();
                                 }
                                 ServerRequest::SetSessionValues(values) => {
                                     if let Err(e) = session_manager.set_session_values(values) {
@@ -533,11 +590,13 @@ impl DataSources {
                                     }
 
                                     report_session_local(&waker, &events_sender, session_manager);
+                                    crate::remote_launcher::notify_usb_change();
                                 }
                                 ServerRequest::UpdateClientList { hostname, action } => {
                                     session_manager.update_client_connections(hostname, action);
 
                                     report_session_local(&waker, &events_sender, session_manager);
+                                    crate::remote_launcher::notify_usb_change();
                                 }
                                 ServerRequest::AddFirewallRules
                                 | ServerRequest::RemoveFirewallRules => {
@@ -675,7 +734,7 @@ impl DataSources {
                 while running.value() {
                     if !streamer_state.lock().is_connected() {
                         // Woken immediately when `ping_thread` connects to a streamer or on shutdown.
-                        if wait_for_wakeup_or_shutdown(&shutdown, Duration::from_secs(5)) {
+                        if wait_until_wakeup_or_shutdown(&shutdown) {
                             return;
                         }
 
@@ -735,6 +794,7 @@ impl DataSources {
                                     waker();
                                 }
                             }
+                            Ok(tungstenite::Message::Close(_)) => break,
                             Err(e) => {
                                 if let tungstenite::Error::Io(e) = e
                                     && matches!(
@@ -750,6 +810,28 @@ impl DataSources {
                             _ => (),
                         }
                     }
+
+                    // The streamer closed the event WebSocket (or crashed). Transition immediately
+                    // to `Disconnected` instead of waiting for `ping_thread`'s next poll + HTTP
+                    // timeout so the UI reflects VR/Desktop shutdown right away.
+                    if running.value() {
+                        let disconnected = {
+                            let mut state = streamer_state.lock();
+                            if state.is_connected() {
+                                info!("Server disconnected");
+                                let local = state.take_local_or_reload();
+                                *state = StreamerState::Disconnected { local };
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if disconnected {
+                            waker();
+                            shutdown.1.notify_all();
+                            crate::remote_launcher::notify_usb_change();
+                        }
+                    }
                 }
             }
         });
@@ -759,7 +841,8 @@ impl DataSources {
             let streamer_state = Arc::clone(&streamer_state);
             let waker = Arc::clone(&waker);
             move || {
-                const PING_INTERVAL: Duration = Duration::from_secs(1);
+                const PING_INTERVAL_CONNECTED: Duration = Duration::from_millis(500);
+                const PING_INTERVAL_DISCONNECTED: Duration = Duration::from_secs(1);
                 let mut deadline = Instant::now();
                 let uri = format!("http://127.0.0.1:{port}/api/version");
 
@@ -810,9 +893,10 @@ impl DataSources {
                         None
                     };
 
-                    let (changed, newly_connected) = {
+                    let (changed, state_variant_changed, newly_connected, now_connected) = {
                         let mut state = streamer_state.lock();
                         let prev = (state.is_connected(), state.is_desktop_streamer());
+                        let prev_discriminant = std::mem::discriminant(&*state);
                         let mut newly_connected = false;
                         match connected_version_match {
                             Some(true) => {
@@ -842,18 +926,32 @@ impl DataSources {
                             }
                         }
                         let next = (state.is_connected(), state.is_desktop_streamer());
-                        (prev != next, newly_connected)
+                        let next_discriminant = std::mem::discriminant(&*state);
+                        (
+                            prev != next,
+                            prev_discriminant != next_discriminant,
+                            newly_connected,
+                            next.0,
+                        )
                     };
 
                     if newly_connected {
                         shutdown.1.notify_all();
+                    }
+                    if state_variant_changed {
+                        crate::remote_launcher::notify_usb_change();
                     }
                     if changed {
                         waker();
                     }
 
                     // Don't catch up with a burst of pings after a suspend or a stall.
-                    deadline = (deadline + PING_INTERVAL).max(Instant::now());
+                    let interval = if now_connected {
+                        PING_INTERVAL_CONNECTED
+                    } else {
+                        PING_INTERVAL_DISCONNECTED
+                    };
+                    deadline = (deadline + interval).max(Instant::now());
 
                     if wait_until_or_shutdown(&shutdown, deadline) {
                         return;
@@ -909,6 +1007,7 @@ impl Drop for DataSources {
             *stopped = true;
             self.shutdown.1.notify_all();
         }
+        crate::remote_launcher::notify_usb_change();
 
         self.version_check_thread.take().unwrap().join().ok();
         self.requests_thread.take().unwrap().join().ok();
