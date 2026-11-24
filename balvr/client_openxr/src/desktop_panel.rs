@@ -57,9 +57,11 @@ const MIN_WIDTH_M: f32 = 0.2;
 // meters away. The limit is the width because scaling keeps the picture's aspect ratio.
 const MAX_WIDTH_M: f32 = 12.0;
 const STICK_DEADZONE: f32 = 0.2;
-const STICK_SCALE_PER_SEC: f32 = 0.55;
-/// Full thumbstick tilt changes the distance from the head by this fraction each second.
-const STICK_PUSH_PER_SEC: f32 = 0.6;
+/// Full thumbstick tilt scales width exponentially at this rate per second; partial tilt follows
+/// a quadratic curve for fine control near the deadzone and fast sizing at full deflection.
+const STICK_SCALE_PER_SEC: f32 = 1.15;
+/// Full thumbstick tilt changes the distance from the head at this rate per second (quadratic curve).
+const STICK_PUSH_PER_SEC: f32 = 1.25;
 const MIN_DISTANCE_M: f32 = 0.25;
 const MAX_DISTANCE_M: f32 = 8.0;
 /// One Windows wheel notch is 120. A full tilt covers this many notches each second.
@@ -1231,16 +1233,18 @@ impl DesktopPanel {
                 };
                 let mut target = hand_pose * offset;
                 let stick = stick[hand];
-                if stick.x.abs() > STICK_DEADZONE {
+                let scale_input = stick_curve(stick.x);
+                if scale_input != 0.0 {
                     let (width, _) = self.panel_size(self.grab_panel);
                     self.scale_panel(
                         self.grab_panel,
-                        width * (1.0 + stick.x * STICK_SCALE_PER_SEC * dt),
+                        width * (scale_input * STICK_SCALE_PER_SEC * dt).exp(),
                     );
                 }
-                if stick.y.abs() > STICK_DEADZONE {
+                let push_input = stick_curve(stick.y);
+                if push_input != 0.0 {
                     target.position =
-                        self.pushed(target.position, stick.y * STICK_PUSH_PER_SEC * dt);
+                        self.pushed(target.position, push_input * STICK_PUSH_PER_SEC * dt);
                     self.grab = Some(Grab::One {
                         hand,
                         offset: hand_pose.inverse() * target,
@@ -4429,6 +4433,15 @@ fn level_facing(back: Vec3, orientation: Quat) -> Quat {
     let back = right.cross(back.cross(right)).normalize();
     let up = back.cross(right);
     Quat::from_mat3(&Mat3::from_cols(right, up, back)).normalize()
+}
+
+/// Deadzone-rescaled quadratic response: slow & precise on slight tilt, fast at full deflection.
+fn stick_curve(axis: f32) -> f32 {
+    if !axis.is_finite() || axis.abs() <= STICK_DEADZONE {
+        return 0.0;
+    }
+    let mag = ((axis.abs() - STICK_DEADZONE) / (1.0 - STICK_DEADZONE)).clamp(0.0, 1.0);
+    axis.signum() * mag * mag
 }
 
 fn stick_past_deadzone(stick: Vec2) -> Vec2 {

@@ -43,6 +43,12 @@ const SHADERS: &[ShaderSpec] = &[
         defines: &[],
     },
     ShaderSpec {
+        input: "resources/mip_downsample_fragment.glsl",
+        stage: "frag",
+        output: "mip_downsample_fragment.frag.spv",
+        defines: &[],
+    },
+    ShaderSpec {
         input: "resources/crt_bake.glsl",
         stage: "vert",
         output: "crt_bake.vert.spv",

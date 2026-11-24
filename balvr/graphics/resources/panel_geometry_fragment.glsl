@@ -180,29 +180,88 @@ void main() {
 
 #else
 
+// 5-tap bilinear-accelerated Catmull-Rom (bicubic) reconstruction for close-up / magnified panels
+// (lod == 0), omitting the 4 tiny corner weights and renormalizing.
+mediump vec3 sample_catmull_rom(highp vec2 p, highp vec2 lo, highp vec2 hi, highp vec2 tex_size) {
+    highp vec2 inv_size = 1.0 / tex_size;
+    highp vec2 sample_pos = p * tex_size;
+    highp vec2 tex_pos1 = floor(sample_pos - 0.5) + 0.5;
+    highp vec2 f = sample_pos - tex_pos1;
+
+    highp vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    highp vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    highp vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    highp vec2 w3 = f * f * (-0.5 + 0.5 * f);
+
+    highp vec2 w12 = w1 + w2;
+    highp vec2 offset12 = w2 / w12;
+    highp vec2 tc0 = (tex_pos1 - 1.0) * inv_size;
+    highp vec2 tc3 = (tex_pos1 + 2.0) * inv_size;
+    highp vec2 tc12 = (tex_pos1 + offset12) * inv_size;
+
+    mediump float wt_t = float(w12.x * w0.y);
+    mediump float wt_l = float(w0.x * w12.y);
+    mediump float wt_c = float(w12.x * w12.y);
+    mediump float wt_r = float(w3.x * w12.y);
+    mediump float wt_b = float(w12.x * w3.y);
+    mediump float wt_sum = wt_t + wt_l + wt_c + wt_r + wt_b;
+
+    mediump vec3 acc =
+        picture_lod(clamp(vec2(tc12.x, tc0.y), lo, hi), 0.0).rgb * wt_t +
+        picture_lod(clamp(vec2(tc0.x, tc12.y), lo, hi), 0.0).rgb * wt_l +
+        picture_lod(clamp(vec2(tc12.x, tc12.y), lo, hi), 0.0).rgb * wt_c +
+        picture_lod(clamp(vec2(tc3.x, tc12.y), lo, hi), 0.0).rgb * wt_r +
+        picture_lod(clamp(vec2(tc12.x, tc3.y), lo, hi), 0.0).rgb * wt_b;
+    return max(acc / wt_sum, vec3(0.0));
+}
+
 void main() {
     highp vec2 lo = u.uv_clamp.xy;
     highp vec2 hi = u.uv_clamp.zw;
+    // Screen-space derivatives must be evaluated in uniform control flow.
+    highp vec2 dx = dFdx(uv);
+    highp vec2 dy = dFdy(uv);
+    highp vec2 texels = u.extra.zw;
+    highp float footprint =
+        max(dot(dx * texels, dx * texels), dot(dy * texels, dy * texels));
+
     mediump vec3 sampled = picture_at(clamp(uv, lo, hi)).rgb;
-    mediump float sharpening = u.extra.x;
-    if (sharpening > 0.0 && u.fovea.w > 0.0) {
+
+    if (u.fovea.w > 0.0) {
         highp vec2 df = gl_FragCoord.xy - u.fovea.xy;
         highp float dist2 = dot(df, df);
         if (dist2 < u.fovea.w * u.fovea.w) {
             mediump float fade = 1.0 - smoothstep(u.fovea.z, u.fovea.w, sqrt(dist2));
             if (fade > 0.0) {
-                highp vec2 dx = dFdx(uv);
-                highp vec2 dy = dFdy(uv);
-                highp vec2 texels = u.extra.zw;
-                highp float footprint =
-                    max(dot(dx * texels, dx * texels), dot(dy * texels, dy * texels));
-                // Match `PANEL_MIP_LOD_BIAS` (-0.75) on `PanelGeometry::sampler_mip`.
-                mediump float lod = max(0.5 * log2(footprint) - 0.75, 0.0);
-                mediump vec3 around = picture_lod(clamp(uv + dx, lo, hi), lod).rgb
-                    + picture_lod(clamp(uv - dx, lo, hi), lod).rgb
-                    + picture_lod(clamp(uv + dy, lo, hi), lod).rgb
-                    + picture_lod(clamp(uv - dy, lo, hi), lod).rgb;
-                sampled = max(sampled + sharpening * fade * (sampled - around * 0.25), 0.0);
+                // Smoothly blend in 5-tap Catmull-Rom when zoomed in close (footprint < 1.1).
+                if (footprint < 1.1) {
+                    mediump float cr_blend = smoothstep(1.1, 0.7, footprint) * fade;
+                    mediump vec3 cr = sample_catmull_rom(uv, lo, hi, texels);
+                    sampled = mix(sampled, cr, cr_blend);
+                }
+
+                // Contrast Adaptive Sharpening (CAS) in perceptual sqrt space so dark-mode and
+                // light-mode text sharpen cleanly without ringing halos.
+                mediump float sharpening = u.extra.x;
+                if (sharpening > 0.0) {
+                    // Match `PANEL_MIP_LOD_BIAS` (-0.75) on `PanelGeometry::sampler_mip`.
+                    mediump float lod = max(0.5 * log2(footprint) - 0.75, 0.0);
+                    mediump vec3 c = sqrt(max(sampled, vec3(0.0)));
+                    mediump vec3 n = sqrt(max(picture_lod(clamp(uv + dy, lo, hi), lod).rgb, vec3(0.0)));
+                    mediump vec3 s = sqrt(max(picture_lod(clamp(uv - dy, lo, hi), lod).rgb, vec3(0.0)));
+                    mediump vec3 e = sqrt(max(picture_lod(clamp(uv + dx, lo, hi), lod).rgb, vec3(0.0)));
+                    mediump vec3 w = sqrt(max(picture_lod(clamp(uv - dx, lo, hi), lod).rgb, vec3(0.0)));
+
+                    mediump vec3 mn = min(c, min(min(n, s), min(e, w)));
+                    mediump vec3 mx = max(c, max(max(n, s), max(e, w)));
+                    mediump vec3 amp = clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), vec3(0.0), vec3(1.0));
+                    amp = sqrt(amp);
+
+                    mediump vec3 weight = max(-amp * (0.18 * min(sharpening, 2.0) * fade), vec3(-0.22));
+                    mediump vec3 sharp = (c + weight * (n + s + e + w)) / (1.0 + 4.0 * weight);
+                    sharp = max(sharp, vec3(0.0));
+                    sampled = sharp * sharp;
+                }
             }
         }
     }
