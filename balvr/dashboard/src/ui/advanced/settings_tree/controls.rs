@@ -425,6 +425,64 @@ impl SettingsTree {
                 }
             }
             NodeKind::Optional {
+                default_set,
+                content,
+            } if matches!(content.kind, NodeKind::Boolean { .. }) => {
+                let NodeKind::Boolean {
+                    default: default_val,
+                } = content.kind
+                else {
+                    unreachable!()
+                };
+                let set = value["set"].as_bool().unwrap_or(false);
+                let current_val = value["content"].as_bool().unwrap_or(default_val);
+                let active = if !set {
+                    0usize
+                } else if !current_val {
+                    1
+                } else {
+                    2
+                };
+                let changed = set != *default_set || (set && current_val != default_val);
+                let default_json = json::json!({ "set": *default_set, "content": default_val });
+                let path = node.path.clone();
+
+                let control = ButtonGroup::new(id(&node.key, CONTROL))
+                    .outline()
+                    .small()
+                    .children(["Auto", "Off", "On"].into_iter().enumerate().map(
+                        |(index, label)| {
+                            Button::new(id(&node.key, VARIANTS + index as u64))
+                                .label(label)
+                                .selected(index == active)
+                        },
+                    ))
+                    .on_click(cx.listener(move |this, clicked: &Vec<usize>, window, cx| {
+                        let Some(&choice) = clicked.first() else {
+                            return;
+                        };
+                        let next = match choice {
+                            0 => json::json!({ "set": false, "content": default_val }),
+                            1 => json::json!({ "set": true, "content": false }),
+                            _ => json::json!({ "set": true, "content": true }),
+                        };
+                        this.commit(path.clone(), next, window, cx);
+                    }))
+                    .into_any_element();
+
+                Parts {
+                    control: Some(control),
+                    reset: Some(self.reset_button(
+                        node,
+                        node.path.clone(),
+                        changed,
+                        default_json,
+                        cx,
+                    )),
+                    nested: None,
+                }
+            }
+            NodeKind::Optional {
                 default_set: default,
                 content,
             }

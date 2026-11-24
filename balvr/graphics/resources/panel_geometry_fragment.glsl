@@ -196,7 +196,8 @@ void main() {
                 highp vec2 texels = u.extra.zw;
                 highp float footprint =
                     max(dot(dx * texels, dx * texels), dot(dy * texels, dy * texels));
-                mediump float lod = max(0.5 * log2(footprint), 0.0);
+                // Match `PANEL_MIP_LOD_BIAS` (-0.75) on `PanelGeometry::sampler_mip`.
+                mediump float lod = max(0.5 * log2(footprint) - 0.75, 0.0);
                 mediump vec3 around = picture_lod(clamp(uv + dx, lo, hi), lod).rgb
                     + picture_lod(clamp(uv - dx, lo, hi), lod).rgb
                     + picture_lod(clamp(uv + dy, lo, hi), lod).rgb

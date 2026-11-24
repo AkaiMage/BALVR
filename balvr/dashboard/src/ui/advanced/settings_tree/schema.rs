@@ -291,9 +291,20 @@ impl Node {
             NodeKind::Choice {
                 default_display, ..
             } => default_display.clone(),
-            NodeKind::Optional { default_set, .. } => {
-                if *default_set { "Set" } else { "Default" }.into()
-            }
+            NodeKind::Optional {
+                default_set,
+                content,
+            } => match content.kind {
+                NodeKind::Boolean { default } => if !*default_set {
+                    "Auto"
+                } else if default {
+                    "On"
+                } else {
+                    "Off"
+                }
+                .into(),
+                _ => if *default_set { "Set" } else { "Default" }.into(),
+            },
             NodeKind::Switch {
                 default_enabled: on,
                 ..

@@ -2923,7 +2923,7 @@ pub fn session_settings_default() -> SettingsDefault {
             enforce_server_frame_pacing: true,
             bitrate: bitrate_config_default(),
             preferred_codec: CodecTypeDefault {
-                variant: CodecTypeDefaultVariant::H264,
+                variant: CodecTypeDefaultVariant::Hevc,
             },
             encoder_config: encoder_config_default(),
             mediacodec_extra_options: mediacodec_extra_options_default(),
@@ -3365,8 +3365,8 @@ pub fn encoder_config_default() -> EncoderConfigDefault {
             variant: EntropyCodingDefaultVariant::Cavlc,
         },
         use_10bit: OptionalDefault {
-            set: false,
-            content: false,
+            set: true,
+            content: true,
         },
         encoding_gamma: OptionalDefault {
             set: false,
@@ -3704,7 +3704,7 @@ fn wireless_video_default() -> VideoLinkConfigDefault {
         preferred_fps: 90.,
         bitrate: wireless_bitrate_default(200),
         preferred_codec: CodecTypeDefault {
-            variant: CodecTypeDefaultVariant::H264,
+            variant: CodecTypeDefaultVariant::Hevc,
         },
         foveated_encoding: foveated_encoding_default(),
         encoder_config: encoder_config_default(),
@@ -3759,7 +3759,7 @@ pub fn desktop_settings_default() -> DesktopSettingsDefault {
                 variant: DesktopStreamLayoutDefaultVariant::Shared,
             },
             codec: CodecTypeDefault {
-                variant: CodecTypeDefaultVariant::H264,
+                variant: CodecTypeDefaultVariant::Hevc,
             },
             preferred_fps: 90.,
             // A desktop picture needs far less than a VR view, and the headset decoder's limit
@@ -3785,7 +3785,7 @@ pub fn desktop_settings_default() -> DesktopSettingsDefault {
             wireless: DesktopPictureLinkConfigDefault {
                 gui_collapsed: true,
                 codec: CodecTypeDefault {
-                    variant: CodecTypeDefaultVariant::H264,
+                    variant: CodecTypeDefaultVariant::Hevc,
                 },
                 preferred_fps: 90.,
                 bitrate: wireless_bitrate_default(100),

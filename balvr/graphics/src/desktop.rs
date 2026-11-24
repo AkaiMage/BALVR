@@ -2182,7 +2182,10 @@ impl PanelGeometry {
         };
 
         // Cap mipmapped anisotropy at 8x (halves worst-case texture taps on oblique panels vs 16x);
-        // keep non-mipmapped linear sampler anisotropy off (redundant without mip levels).
+        // apply a -0.75 LOD bias so 2x2 box-filtered mipmaps + OpenXR compositor resampling don't
+        // over-blur desktop text (must match `PANEL_MIP_LOD_BIAS` in panel_geometry_fragment.glsl).
+        // Keep non-mipmapped linear sampler anisotropy off (redundant without mip levels).
+        const PANEL_MIP_LOD_BIAS: f32 = -0.75;
         let max_aniso = core.max_anisotropy.min(8.0);
         let aniso_enable = max_aniso > 1.0;
         let sampler_mip = unsafe {
@@ -2195,6 +2198,7 @@ impl PanelGeometry {
                         .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
                         .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
                         .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                        .mip_lod_bias(PANEL_MIP_LOD_BIAS)
                         .anisotropy_enable(aniso_enable)
                         .max_anisotropy(max_aniso)
                         .max_lod(vk::LOD_CLAMP_NONE),
