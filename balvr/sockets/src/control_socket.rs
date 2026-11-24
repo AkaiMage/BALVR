@@ -41,7 +41,7 @@ pub fn accept_from_server(
     listener: &TcpListener,
     server_ip: Option<IpAddr>,
     timeout: Duration,
-) -> ConResult<(TcpStream, TcpStream)> {
+) -> ConResult<(TcpStream, IpAddr)> {
     // Uses timeout set during bind()
     let (socket, server_address) = listener.accept().handle_try_again()?;
 
@@ -57,7 +57,7 @@ pub fn accept_from_server(
     socket.set_read_timeout(Some(timeout)).to_con()?;
     socket.set_nodelay(true).to_con()?;
 
-    Ok((socket.try_clone().to_con()?, socket))
+    Ok((socket, server_address.ip()))
 }
 
 pub fn connect_to_client(
@@ -65,19 +65,22 @@ pub fn connect_to_client(
     client_ips: &[IpAddr],
     port: u16,
     buffer_config: SocketBufferConfig,
-) -> ConResult<(TcpStream, TcpStream)> {
+) -> ConResult<(TcpStream, IpAddr)> {
     let split_timeout = timeout / client_ips.len().max(1) as u32;
 
     let mut res = balvr_common::try_again();
+    let mut connected_ip = None;
     for ip in client_ips {
         res = TcpStream::connect_timeout(&SocketAddr::new(*ip, port), split_timeout)
             .handle_try_again();
 
         if res.is_ok() {
+            connected_ip = Some(*ip);
             break;
         }
     }
     let socket = res?.into();
+    let peer_ip = connected_ip.unwrap();
 
     crate::set_socket_buffers(&socket, buffer_config).ok();
     socket.set_read_timeout(Some(timeout)).to_con()?;
@@ -86,7 +89,7 @@ pub fn connect_to_client(
 
     socket.set_nodelay(true).to_con()?;
 
-    Ok((socket.try_clone().to_con()?, socket))
+    Ok((socket, peer_ip))
 }
 
 fn framed_send<S: Serialize>(
@@ -221,14 +224,12 @@ pub enum PeerType<'a> {
 
 impl ProtoControlSocket {
     pub fn connect_to(timeout: Duration, peer: PeerType<'_>) -> ConResult<(Self, IpAddr)> {
-        let socket = match peer {
+        let (socket, peer_ip) = match peer {
             PeerType::AnyClient(ips) => {
-                connect_to_client(timeout, &ips, CONTROL_PORT, SocketBufferConfig::default())?.0
+                connect_to_client(timeout, &ips, CONTROL_PORT, SocketBufferConfig::default())?
             }
-            PeerType::Server(listener) => accept_from_server(listener, None, timeout)?.0,
+            PeerType::Server(listener) => accept_from_server(listener, None, timeout)?,
         };
-
-        let peer_ip = socket.peer_addr().to_con()?.ip();
 
         Ok((
             Self {
