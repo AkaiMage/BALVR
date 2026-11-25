@@ -2550,12 +2550,15 @@ impl PanelGeometry {
             }
         }
         let core = self.context.vk_core();
-        let (image, memory) = create_image_2d(
+        // Depth/stencil is cleared on load and discarded on store (`DONT_CARE`), so mark it
+        // tile-transient + `LAZILY_ALLOCATED` (saves ~26.2 MB DRAM per PanelGeometry at 2560x2560
+        // on Adreno GMEM and avoids DRAM depth backing).
+        let (image, memory) = create_transient_image_2d(
             core,
             size,
             self.depth_format,
-            1,
-            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT,
         );
         let aspect = if self.has_stencil {
             vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL

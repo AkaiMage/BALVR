@@ -62,6 +62,15 @@ mediump vec4 picture_at(highp vec2 p) {
     return current;
 }
 
+mediump vec4 picture_grad(highp vec2 p, highp vec2 dx, highp vec2 dy) {
+    mediump vec4 current = textureGrad(picture, p, dx, dy);
+    mediump float blend = u.right_blend.w;
+    if (blend < 1.0) {
+        current = mix(textureGrad(previous, p, dx, dy), current, blend);
+    }
+    return current;
+}
+
 mediump vec4 picture_lod(highp vec2 p, mediump float lod) {
     mediump vec4 current = textureLod(picture, p, lod);
     mediump float blend = u.right_blend.w;
@@ -235,53 +244,69 @@ void main() {
     highp vec2 texels = u.extra.zw;
     highp float footprint =
         max(dot(dx * texels, dx * texels), dot(dy * texels, dy * texels));
+    // Scale gradients by 0.5 (= 2^(-1.0)) to match `PANEL_MIP_LOD_BIAS = -1.0` on `sampler_mip`
+    // (`textureGrad` ignores sampler `mipLodBias` per Vulkan/GLSL spec).
+    highp vec2 grad_dx = dx * 0.5;
+    highp vec2 grad_dy = dy * 0.5;
+    highp vec2 clamped_uv = clamp(uv, lo, hi);
 
-    mediump vec3 sampled = picture_at(clamp(uv, lo, hi)).rgb;
-
+    mediump float fade = 0.0;
     if (u.fovea.w > 0.0) {
         highp vec2 df = gl_FragCoord.xy - u.fovea.xy;
         highp float dist2 = dot(df, df);
         if (dist2 < u.fovea.w * u.fovea.w) {
-            mediump float fade = 1.0 - smoothstep(u.fovea.z, u.fovea.w, sqrt(dist2));
-            if (fade > 0.0) {
-                if (footprint < 1.1) {
-                    // Close-up / 1:1: 5-tap Catmull-Rom reconstruction on mip 0.
-                    mediump float cr_blend = smoothstep(1.1, 0.7, footprint) * fade;
-                    mediump vec3 cr = sample_catmull_rom(uv, lo, hi, texels);
-                    sampled = mix(sampled, cr, cr_blend);
-                } else if (footprint < 6.0) {
-                    // Normal reading distance: 4-tap RGSS directly on mip 0 (bypasses blurry
-                    // 2x2 box-filtered mipmaps while staying alias-free on thin text).
-                    mediump float rgss_blend = smoothstep(6.0, 3.5, footprint) * fade;
-                    mediump vec3 rgss = sample_rgss_mip0(uv, dx, dy, lo, hi);
-                    sampled = mix(sampled, rgss, rgss_blend);
-                }
-
-                // Contrast Adaptive Sharpening (CAS) in perceptual sqrt space so dark-mode and
-                // light-mode text sharpen cleanly without ringing halos. Includes a subtle 0.35
-                // baseline to offset eye-buffer -> lens-distortion double resampling.
-                mediump float sharpening = u.extra.x + 0.35;
-                if (sharpening > 0.0) {
-                    // Match `PANEL_MIP_LOD_BIAS` (-1.0) on `PanelGeometry::sampler_mip`.
-                    mediump float lod = max(0.5 * log2(footprint) - 1.0, 0.0);
-                    mediump vec3 c = sqrt(max(sampled, vec3(0.0)));
-                    mediump vec3 n = sqrt(max(picture_lod(clamp(uv + dy, lo, hi), lod).rgb, vec3(0.0)));
-                    mediump vec3 s = sqrt(max(picture_lod(clamp(uv - dy, lo, hi), lod).rgb, vec3(0.0)));
-                    mediump vec3 e = sqrt(max(picture_lod(clamp(uv + dx, lo, hi), lod).rgb, vec3(0.0)));
-                    mediump vec3 w = sqrt(max(picture_lod(clamp(uv - dx, lo, hi), lod).rgb, vec3(0.0)));
-
-                    mediump vec3 mn = min(c, min(min(n, s), min(e, w)));
-                    mediump vec3 mx = max(c, max(max(n, s), max(e, w)));
-                    mediump vec3 amp = clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), vec3(0.0), vec3(1.0));
-                    amp = sqrt(amp);
-
-                    mediump vec3 weight = max(-amp * (0.18 * min(sharpening, 2.0) * fade), vec3(-0.22));
-                    mediump vec3 sharp = (c + weight * (n + s + e + w)) / (1.0 + 4.0 * weight);
-                    sharp = max(sharp, vec3(0.0));
-                    sampled = sharp * sharp;
-                }
-            }
+            fade = 1.0 - smoothstep(u.fovea.z, u.fovea.w, sqrt(dist2));
         }
+    }
+
+    mediump vec3 sampled;
+    if (fade > 0.0) {
+        if (footprint < 1.1) {
+            // Close-up / 1:1: 5-tap Catmull-Rom reconstruction on mip 0. Skip the anisotropic
+            // base fetch completely inside the inner fovea where `cr_blend == 1.0`.
+            mediump float cr_blend = smoothstep(1.1, 0.7, footprint) * fade;
+            mediump vec3 cr = sample_catmull_rom(uv, lo, hi, texels);
+            sampled = (cr_blend >= 0.999)
+                ? cr
+                : mix(picture_grad(clamped_uv, grad_dx, grad_dy).rgb, cr, cr_blend);
+        } else if (footprint < 6.0) {
+            // Normal reading distance: 4-tap RGSS directly on mip 0 (bypasses blurry
+            // 2x2 box-filtered mipmaps while staying alias-free on thin text). Skip the
+            // anisotropic base fetch completely inside the inner fovea where `rgss_blend == 1.0`.
+            mediump float rgss_blend = smoothstep(6.0, 3.5, footprint) * fade;
+            mediump vec3 rgss = sample_rgss_mip0(uv, dx, dy, lo, hi);
+            sampled = (rgss_blend >= 0.999)
+                ? rgss
+                : mix(picture_grad(clamped_uv, grad_dx, grad_dy).rgb, rgss, rgss_blend);
+        } else {
+            sampled = picture_grad(clamped_uv, grad_dx, grad_dy).rgb;
+        }
+
+        // Contrast Adaptive Sharpening (CAS) in perceptual sqrt space so dark-mode and
+        // light-mode text sharpen cleanly without ringing halos. Includes a subtle 0.35
+        // baseline to offset eye-buffer -> lens-distortion double resampling.
+        mediump float sharpening = u.extra.x + 0.35;
+        if (sharpening > 0.0) {
+            // Match `PANEL_MIP_LOD_BIAS` (-1.0) on `PanelGeometry::sampler_mip`.
+            mediump float lod = (footprint > 4.0) ? (0.5 * log2(footprint) - 1.0) : 0.0;
+            mediump vec3 c = sqrt(max(sampled, vec3(0.0)));
+            mediump vec3 n = sqrt(max(picture_lod(clamp(uv + dy, lo, hi), lod).rgb, vec3(0.0)));
+            mediump vec3 s = sqrt(max(picture_lod(clamp(uv - dy, lo, hi), lod).rgb, vec3(0.0)));
+            mediump vec3 e = sqrt(max(picture_lod(clamp(uv + dx, lo, hi), lod).rgb, vec3(0.0)));
+            mediump vec3 w = sqrt(max(picture_lod(clamp(uv - dx, lo, hi), lod).rgb, vec3(0.0)));
+
+            mediump vec3 mn = min(c, min(min(n, s), min(e, w)));
+            mediump vec3 mx = max(c, max(max(n, s), max(e, w)));
+            mediump vec3 amp = clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), vec3(0.0), vec3(1.0));
+            amp = sqrt(amp);
+
+            mediump vec3 weight = max(-amp * (0.18 * min(sharpening, 2.0) * fade), vec3(-0.22));
+            mediump vec3 sharp = (c + weight * (n + s + e + w)) / (1.0 + 4.0 * weight);
+            sharp = max(sharp, vec3(0.0));
+            sampled = sharp * sharp;
+        }
+    } else {
+        sampled = picture_grad(clamped_uv, grad_dx, grad_dy).rgb;
     }
     if (u.tone != NEUTRAL_TONE) {
         sampled = apply_tone(sampled, u.tone);
