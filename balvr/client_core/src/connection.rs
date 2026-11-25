@@ -343,16 +343,21 @@ fn vr_video_receive_loop(
         let data = match video_receiver.recv(STREAMING_RECV_TIMEOUT) {
             Ok(data) => data,
             Err(ConnectionError::TryAgain(_)) => continue,
-            Err(ConnectionError::Other(_)) => {
+            Err(ConnectionError::Other(e)) => {
                 // A dead video socket used to leave the pipeline in
                 // Streaming until some other thread timed out.
+                warn!("VR video receive loop disconnecting: {e}");
                 request_disconnect(&ctx, &disconnect_notif);
                 return;
             }
         };
-        let Ok((header, nal)) = data.get() else {
-            request_disconnect(&ctx, &disconnect_notif);
-            return;
+        let (header, nal) = match data.get() {
+            Ok(pair) => pair,
+            Err(e) => {
+                warn!("VR video packet decode failed, disconnecting: {e}");
+                request_disconnect(&ctx, &disconnect_notif);
+                return;
+            }
         };
 
         if ctx.video_paused.load(Ordering::Acquire) {
@@ -491,14 +496,19 @@ fn desktop_video_receive_loop(
         let data = match video_receiver.recv(STREAMING_RECV_TIMEOUT) {
             Ok(data) => data,
             Err(ConnectionError::TryAgain(_)) => continue,
-            Err(ConnectionError::Other(_)) => {
+            Err(ConnectionError::Other(e)) => {
+                warn!("Desktop video receive loop disconnecting: {e}");
                 request_disconnect(&ctx, &disconnect_notif);
                 return;
             }
         };
-        let Ok((header, nal)) = data.get() else {
-            request_disconnect(&ctx, &disconnect_notif);
-            return;
+        let (header, nal) = match data.get() {
+            Ok(pair) => pair,
+            Err(e) => {
+                warn!("Desktop video packet decode failed, disconnecting: {e}");
+                request_disconnect(&ctx, &disconnect_notif);
+                return;
+            }
         };
 
         if ctx.video_paused.load(Ordering::Acquire) {
@@ -1028,6 +1038,15 @@ fn connection_pipeline(
                 }
             }
 
+            {
+                let lc = lifecycle_state.read();
+                if is_streaming(&ctx) && *lc != LifecycleState::Resumed {
+                    warn!(
+                        "Control send thread exiting due to lifecycle state: {:?}",
+                        *lc
+                    );
+                }
+            }
             request_disconnect(&ctx, &disconnect_notif);
         }
     });

@@ -1051,6 +1051,19 @@ pub struct DesktopFrame<'a> {
     pub overlay: Option<ProjectionLayerBuilder<'a>>,
 }
 
+struct CachedPanelLayer {
+    views: [xr::View; 2],
+    head_pos: Vec3,
+    head_rot: balvr_common::glam::Quat,
+    signature: u64,
+}
+
+enum PanelSubmit {
+    None,
+    Rendered,
+    Cached([xr::View; 2]),
+}
+
 pub struct DesktopStreamContext {
     core_context: Arc<ClientCoreContext>,
     xr_session: xr::Session<xr::Vulkan>,
@@ -1112,6 +1125,10 @@ pub struct DesktopStreamContext {
     quad_mask_targets: HashMap<(u8, u8), QuadMaskSwapchain>,
     /// Last logged promoted quad count so state transitions log once.
     last_promoted_quads: usize,
+    /// Cached `panel_swapchains` projection layer for ATW skip-render when nothing changed.
+    cached_panel_layer: Option<CachedPanelLayer>,
+    /// Incremented whenever menu/watch/toast/keyboard textures are redrawn.
+    ui_redraw_gen: u64,
     /// Last VR pre-encode occlusion quads sent to the PC server (in client STAGE space).
     last_vr_occlusion_quads: Vec<balvr_packets::VrOcclusionQuad>,
     /// Timestamp when `last_vr_occlusion_quads` was last transmitted.
@@ -1448,6 +1465,8 @@ impl DesktopStreamContext {
             quad_targets: HashMap::new(),
             quad_mask_targets: HashMap::new(),
             last_promoted_quads: 0,
+            cached_panel_layer: None,
+            ui_redraw_gen: 0,
             last_vr_occlusion_quads: Vec::new(),
             last_vr_occlusion_sent: Instant::now() - Duration::from_secs(1),
             panel_geometry,
@@ -1742,6 +1761,7 @@ impl DesktopStreamContext {
         self.input_thread_running = Arc::new(RelaxedAtomic::new(true));
         self.stage_reference_space = stage_reference_space;
         self.view_reference_space = view_reference_space;
+        self.cached_panel_layer = None;
 
         self.input_thread = Some(thread::spawn({
             let core_ctx = Arc::clone(&self.core_context);
@@ -2020,6 +2040,7 @@ impl DesktopStreamContext {
     ) {
         let _ = self.render_inner(
             eye_views,
+            None,
             true,
             Some((vr_targets, vr_resolution)),
             Some(vsync_time),
@@ -2042,41 +2063,55 @@ impl DesktopStreamContext {
             pose: crate::from_xr_pose(views[eye].pose),
             fov: crate::from_xr_fov(views[eye].fov),
         });
-        let (acquired_panels, promoted_quads) =
-            self.render_inner(eye_views, views_valid, None, Some(vsync_time))?;
-        let panels = if acquired_panels.is_some() {
-            let left_release = self.panel_swapchains[0].release_image();
-            let right_release = self.panel_swapchains[1].release_image();
-            left_release?;
-            right_release?;
-            // Same pose, field, and flags as the ray overlay. A tighter field, or a composition
-            // settings chain, is an opaque card on Pico and hides passthrough.
-            Some(ProjectionLayerBuilder::new(
-                &self.stage_reference_space,
-                [0, 1].map(|eye| {
-                    xr::CompositionLayerProjectionView::new()
-                        .pose(views[eye].pose)
-                        .fov(views[eye].fov)
-                        .sub_image(
-                            xr::SwapchainSubImage::new()
-                                .swapchain(&self.panel_swapchains[eye])
-                                .image_array_index(0)
-                                .image_rect(xr::Rect2Di {
-                                    offset: xr::Offset2Di { x: 0, y: 0 },
-                                    extent: xr::Extent2Di {
-                                        width: self.panel_resolution.x as _,
-                                        height: self.panel_resolution.y as _,
-                                    },
-                                }),
-                        )
-                }),
-                Some(ProjectionLayerAlphaConfig {
-                    premultiplied: false,
-                }),
-                None,
-            ))
-        } else {
-            None
+        let xr_views = [views[0], views[1]];
+        let (panel_submit, promoted_quads) = self.render_inner(
+            eye_views,
+            Some(xr_views),
+            views_valid,
+            None,
+            Some(vsync_time),
+        )?;
+        let panels = match panel_submit {
+            PanelSubmit::None => None,
+            PanelSubmit::Rendered | PanelSubmit::Cached(_) => {
+                let submit_views = match panel_submit {
+                    PanelSubmit::Rendered => {
+                        let left_release = self.panel_swapchains[0].release_image();
+                        let right_release = self.panel_swapchains[1].release_image();
+                        left_release?;
+                        right_release?;
+                        xr_views
+                    }
+                    PanelSubmit::Cached(cached_views) => cached_views,
+                    PanelSubmit::None => unreachable!(),
+                };
+                // Same pose, field, and flags as the ray overlay. A tighter field, or a composition
+                // settings chain, is an opaque card on Pico and hides passthrough.
+                Some(ProjectionLayerBuilder::new(
+                    &self.stage_reference_space,
+                    [0, 1].map(|eye| {
+                        xr::CompositionLayerProjectionView::new()
+                            .pose(submit_views[eye].pose)
+                            .fov(submit_views[eye].fov)
+                            .sub_image(
+                                xr::SwapchainSubImage::new()
+                                    .swapchain(&self.panel_swapchains[eye])
+                                    .image_array_index(0)
+                                    .image_rect(xr::Rect2Di {
+                                        offset: xr::Offset2Di { x: 0, y: 0 },
+                                        extent: xr::Extent2Di {
+                                            width: self.panel_resolution.x as _,
+                                            height: self.panel_resolution.y as _,
+                                        },
+                                    }),
+                            )
+                    }),
+                    Some(ProjectionLayerAlphaConfig {
+                        premultiplied: false,
+                    }),
+                    None,
+                ))
+            }
         };
         let quads = promoted_quads
             .into_iter()
@@ -2146,10 +2181,11 @@ impl DesktopStreamContext {
     fn render_inner(
         &mut self,
         eye_views: [ViewParams; 2],
+        xr_views: Option<[xr::View; 2]>,
         views_valid: bool,
         vr_targets: Option<([PanelSwapchainImage; 2], UVec2)>,
         vsync_time: Option<Duration>,
-    ) -> xr::Result<(Option<[u32; 2]>, Vec<PromotedQuad>)> {
+    ) -> xr::Result<(PanelSubmit, Vec<PromotedQuad>)> {
         self.install_built_decoders();
         // The display's frame interval, which a stream must be well slower than to blend.
         let display_interval =
@@ -2847,31 +2883,124 @@ impl DesktopStreamContext {
 
         let needs_dark_room_pass = dark_room && (self.flashlights[0] || self.flashlights[1]);
         let has_panels = needs_dark_room_pass || !surfaces.is_empty() || !panel_pointers.is_empty();
-        let (draw_targets, acquired_panels) = if !has_panels {
-            (None, None)
+        let (draw_targets, panel_submit) = if !has_panels {
+            self.cached_panel_layer = None;
+            (None, PanelSubmit::None)
         } else if let Some((targets, res)) = vr_targets {
-            (Some((targets, res)), None)
+            (Some((targets, res)), PanelSubmit::None)
         } else {
-            let left = match graphics::acquire_swapchain_image(&mut self.panel_swapchains[0]) {
-                Ok(index) => index,
-                Err(error) => {
-                    rollback_newly_ready(&mut self.pictures, &newly_ready);
-                    return Err(error);
+            let head_rot = eye_views[0].pose.orientation.normalize();
+            let any_demoted_fading = pictures.iter().any(|p| {
+                p.in_view
+                    && !promoted_panel_ids.contains(&p.id)
+                    && self.pictures.get(&p.stream).is_some_and(|s| s.blend.fading)
+            });
+            let can_cache = !needs_dark_room_pass
+                && pending_crts.is_empty()
+                && !any_demoted_fading
+                && views_valid;
+            let signature = if can_cache {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                self.ui_redraw_gen.hash(&mut h);
+                surfaces.len().hash(&mut h);
+                for s in &surfaces {
+                    s.texture.hash(&mut h);
+                    for eye_uv in s.uv {
+                        for c in eye_uv {
+                            c.to_bits().hash(&mut h);
+                        }
+                    }
+                    for v in [s.center, s.right, s.up] {
+                        v.x.to_bits().hash(&mut h);
+                        v.y.to_bits().hash(&mut h);
+                        v.z.to_bits().hash(&mut h);
+                    }
+                    s.cutout.hash(&mut h);
+                    s.blend_over.hash(&mut h);
+                    s.curve.to_bits().hash(&mut h);
+                    s.shade.to_bits().hash(&mut h);
+                    s.opacity.to_bits().hash(&mut h);
+                    s.blend.to_bits().hash(&mut h);
+                    s.color.brightness.to_bits().hash(&mut h);
+                    s.color.contrast.to_bits().hash(&mut h);
+                    s.color.saturation.to_bits().hash(&mut h);
+                    s.color.gamma.to_bits().hash(&mut h);
+                    s.color.sharpening.to_bits().hash(&mut h);
                 }
-            };
-            let right = match graphics::acquire_swapchain_image(&mut self.panel_swapchains[1]) {
-                Ok(index) => index,
-                Err(error) => {
-                    self.panel_swapchains[0].release_image().ok();
-                    rollback_newly_ready(&mut self.pictures, &newly_ready);
-                    return Err(error);
+                for p in &pictures {
+                    if p.in_view && !promoted_panel_ids.contains(&p.id) {
+                        if let Some(s) = self.pictures.get(&p.stream) {
+                            p.id.hash(&mut h);
+                            s.copies.hash(&mut h);
+                        }
+                    }
                 }
+                panel_pointers.len().hash(&mut h);
+                for ray in panel_pointers {
+                    for v in [ray.origin, ray.end] {
+                        // Quantize pointer endpoints to 1 mm so resting hand micro-jitter doesn't
+                        // invalidate the cache while real motion redraws immediately at 90 Hz.
+                        ((v.x * 1000.0).round() as i32).hash(&mut h);
+                        ((v.y * 1000.0).round() as i32).hash(&mut h);
+                        ((v.z * 1000.0).round() as i32).hash(&mut h);
+                    }
+                    ray.hit.hash(&mut h);
+                    ray.pressed.hash(&mut h);
+                    ray.right.hash(&mut h);
+                }
+                h.finish()
+            } else {
+                0
             };
-            let targets = [
-                self.panel_images[0][left as usize],
-                self.panel_images[1][right as usize],
-            ];
-            (Some((targets, self.panel_resolution)), Some([left, right]))
+
+            let cache_hit = can_cache
+                .then(|| self.cached_panel_layer.as_ref())
+                .flatten()
+                .filter(|c| {
+                    c.signature == signature
+                        && head.distance_squared(c.head_pos) <= 0.010 * 0.010
+                        && head_rot.angle_between(c.head_rot) <= 18.0_f32.to_radians()
+                })
+                .map(|c| c.views);
+
+            if let Some(cached_views) = cache_hit {
+                (None, PanelSubmit::Cached(cached_views))
+            } else {
+                let left = match graphics::acquire_swapchain_image(&mut self.panel_swapchains[0]) {
+                    Ok(index) => index,
+                    Err(error) => {
+                        rollback_newly_ready(&mut self.pictures, &newly_ready);
+                        return Err(error);
+                    }
+                };
+                let right = match graphics::acquire_swapchain_image(&mut self.panel_swapchains[1]) {
+                    Ok(index) => index,
+                    Err(error) => {
+                        self.panel_swapchains[0].release_image().ok();
+                        rollback_newly_ready(&mut self.pictures, &newly_ready);
+                        return Err(error);
+                    }
+                };
+                let targets = [
+                    self.panel_images[0][left as usize],
+                    self.panel_images[1][right as usize],
+                ];
+                self.cached_panel_layer = if can_cache {
+                    xr_views.map(|views| CachedPanelLayer {
+                        views,
+                        head_pos: head,
+                        head_rot,
+                        signature,
+                    })
+                } else {
+                    None
+                };
+                (
+                    Some((targets, self.panel_resolution)),
+                    PanelSubmit::Rendered,
+                )
+            }
         };
 
         // Record ALL native Vulkan desktop work for this frame into ONE command buffer and ONE
@@ -3038,7 +3167,7 @@ impl DesktopStreamContext {
             }
         }
 
-        Ok((acquired_panels, promoted_quads))
+        Ok((panel_submit, promoted_quads))
     }
 
     /// Prepares each CRT panel that needs re-baking (updating targets and swap state on CPU) and
@@ -3214,6 +3343,7 @@ impl DesktopStreamContext {
             self.gpu_timer.end(TIMED_MENU_PASS);
             if let Some(picture) = self.menu_picture.as_mut() {
                 picture.painted = Some((menu.to_vec(), labels.to_vec()));
+                self.ui_redraw_gen = self.ui_redraw_gen.wrapping_add(1);
             } else {
                 return None;
             }
@@ -3282,6 +3412,7 @@ impl DesktopStreamContext {
             self.gpu_timer.end(TIMED_MENU_PASS);
             if let Some(picture) = self.watch_picture.as_mut() {
                 picture.painted = Some((quads.to_vec(), labels.to_vec()));
+                self.ui_redraw_gen = self.ui_redraw_gen.wrapping_add(1);
             } else {
                 return None;
             }
@@ -3350,6 +3481,7 @@ impl DesktopStreamContext {
             self.gpu_timer.end(TIMED_MENU_PASS);
             if let Some(picture) = self.toast_picture.as_mut() {
                 picture.painted = Some((quads.to_vec(), labels.to_vec()));
+                self.ui_redraw_gen = self.ui_redraw_gen.wrapping_add(1);
             } else {
                 return None;
             }
@@ -3411,6 +3543,7 @@ impl DesktopStreamContext {
             self.gpu_timer.end(TIMED_MENU_PASS);
             if let Some(picture) = self.keyboard_picture.as_mut() {
                 picture.painted_generation = Some(keyboard.visual_generation);
+                self.ui_redraw_gen = self.ui_redraw_gen.wrapping_add(1);
             } else {
                 return None;
             }
