@@ -394,9 +394,9 @@ const SACCADE_TIME: Duration = Duration::from_millis(80);
 /// Long sides a source's stream is asked for. Steps of about 1.5× keep a stream within two thirds
 /// of what its panel can show, with few encoder rebuilds as the panel moves.
 const DETAIL_STEPS: [u32; 5] = [960, 1280, 1920, 2560, 3840];
-/// In-VR overlay panels cap at 1280p long side so the 3rd HEVC decoder and blit/mipmap pass
-/// don't saturate Adreno 650 alongside 90 Hz stereo VR + PyroWave foveal inset.
-const OVERLAY_DETAIL_STEPS: [u32; 2] = [960, 1280];
+/// In-VR overlay panels cap at 2560p long side (1440p) for crisp readable text without pushing
+/// a 4K desktop decoder alongside 90 Hz stereo VR + PyroWave foveal inset.
+const OVERLAY_DETAIL_STEPS: [u32; 4] = [960, 1280, 1920, 2560];
 /// Radii the eyes see sharply, in thousandths of a source's long side, a source's stream is
 /// told. Steps of 1.25× keep the region the PC keeps at full resolution within a fifth of what
 /// the panel needs, with few encoder rebuilds as the panel moves.
@@ -1112,6 +1112,10 @@ pub struct DesktopStreamContext {
     quad_mask_targets: HashMap<(u8, u8), QuadMaskSwapchain>,
     /// Last logged promoted quad count so state transitions log once.
     last_promoted_quads: usize,
+    /// Last VR pre-encode occlusion quads sent to the PC server (in client STAGE space).
+    last_vr_occlusion_quads: Vec<balvr_packets::VrOcclusionQuad>,
+    /// Timestamp when `last_vr_occlusion_quads` was last transmitted.
+    last_vr_occlusion_sent: Instant,
     /// GPU time of the picture copies and the panel eye passes, logged every few seconds.
     gpu_timer: GpuPassTimer,
     panel: Arc<Mutex<DesktopPanel>>,
@@ -1444,6 +1448,8 @@ impl DesktopStreamContext {
             quad_targets: HashMap::new(),
             quad_mask_targets: HashMap::new(),
             last_promoted_quads: 0,
+            last_vr_occlusion_quads: Vec::new(),
+            last_vr_occlusion_sent: Instant::now() - Duration::from_secs(1),
             panel_geometry,
             gpu_timer,
             panel,
@@ -1488,11 +1494,95 @@ impl DesktopStreamContext {
         }
         let stream_active = active || self.panel.lock().has_pinned_panels();
         self.core_context.send_desktop_overlay_active(stream_active);
+        if !stream_active && !self.last_vr_occlusion_quads.is_empty() {
+            self.last_vr_occlusion_quads.clear();
+            self.last_vr_occlusion_sent = Instant::now();
+            self.core_context.send_vr_occlusion_mask(Vec::new());
+        }
         info!(
             "VR overlay edit mode: {} (stream active: {})",
             if active { "ON" } else { "OFF" },
             stream_active
         );
+    }
+
+    /// Sends the inset opaque stationary panel quads to the PC server so `composite.comp` can
+    /// solid-black-fill VR game pixels behind them before grain/FFR/HEVC/PyroWave.
+    fn sync_vr_occlusion_mask(&mut self, pictures: &[PanelPicture], eye_views: &[ViewParams; 2]) {
+        const OCCLUSION_MARGIN_RAD: f32 = 2.5_f32.to_radians();
+        const OCCLUSION_MIN_INSET_M: f32 = 0.02;
+        const OCCLUSION_MIN_WIDTH_M: f32 = 0.08;
+        const OCCLUSION_MIN_HEIGHT_M: f32 = 0.06;
+        const MAX_OCCLUSION_QUADS: usize = 4;
+
+        let head_pos = (eye_views[0].pose.position + eye_views[1].pose.position) * 0.5;
+        let margin_tan = OCCLUSION_MARGIN_RAD.tan();
+        let mut candidates: Vec<(f32, balvr_packets::VrOcclusionQuad)> = Vec::new();
+
+        for p in pictures {
+            if !p.in_view || !p.stationary || p.opacity < 0.999 {
+                continue;
+            }
+            if !self.pictures.get(&p.stream).is_some_and(|pic| pic.ready) {
+                continue;
+            }
+            let dist = (p.pose.position - head_pos).length().max(0.25);
+            let inset = (dist * margin_tan).max(OCCLUSION_MIN_INSET_M);
+            let (w, h) = if p.curve > 1e-3 {
+                let radius = p.width_m / (2.0 * p.curve);
+                let chord_w = 2.0 * radius * p.curve.sin();
+                let sagitta = radius * (1.0 - p.curve.cos());
+                (
+                    chord_w - 2.0 * (inset + sagitta),
+                    p.height_m - 2.0 * inset - sagitta,
+                )
+            } else {
+                (p.width_m - 2.0 * inset, p.height_m - 2.0 * inset)
+            };
+            if w < OCCLUSION_MIN_WIDTH_M || h < OCCLUSION_MIN_HEIGHT_M {
+                continue;
+            }
+            let score = (w * h) / (dist * dist);
+            candidates.push((
+                score,
+                balvr_packets::VrOcclusionQuad {
+                    position: p.pose.position.to_array(),
+                    orientation: p.pose.orientation.normalize().to_array(),
+                    size: [w, h],
+                },
+            ));
+        }
+
+        candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+        candidates.truncate(MAX_OCCLUSION_QUADS);
+        let quads: Vec<balvr_packets::VrOcclusionQuad> =
+            candidates.into_iter().map(|(_, q)| q).collect();
+
+        let count_changed = quads.len() != self.last_vr_occlusion_quads.len();
+        let pose_changed = !count_changed
+            && quads
+                .iter()
+                .zip(self.last_vr_occlusion_quads.iter())
+                .any(|(a, b)| {
+                    let dp =
+                        Vec3::from_array(a.position).distance_squared(Vec3::from_array(b.position));
+                    let ds = (a.size[0] - b.size[0])
+                        .abs()
+                        .max((a.size[1] - b.size[1]).abs());
+                    let dq = balvr_common::glam::Quat::from_array(a.orientation)
+                        .dot(balvr_common::glam::Quat::from_array(b.orientation))
+                        .abs();
+                    dp > 0.005 * 0.005 || ds > 0.005 || dq < 0.9999
+                });
+
+        let should_send = count_changed
+            || (pose_changed
+                && self.last_vr_occlusion_sent.elapsed() >= Duration::from_millis(100));
+        if should_send {
+            self.last_vr_occlusion_quads = quads.clone();
+            self.last_vr_occlusion_sent = Instant::now();
+            self.core_context.send_vr_occlusion_mask(quads);
+        }
     }
 
     pub fn is_overlay_edit_mode(&self) -> bool {
@@ -2144,6 +2234,9 @@ impl DesktopStreamContext {
                 .iter()
                 .any(|picture| picture.in_view && picture.stream == id)
         };
+        if self.overlay_mode && views_valid {
+            self.sync_vr_occlusion_mask(&pictures, &eye_views);
+        }
         struct PendingBlit {
             stream: u8,
             frame_idx: usize,
@@ -3349,6 +3442,9 @@ impl Drop for DesktopStreamContext {
     fn drop(&mut self) {
         if self.overlay_mode {
             crate::capture_button::set_overlay_input_captured(false);
+            if !self.last_vr_occlusion_quads.is_empty() {
+                self.core_context.send_vr_occlusion_mask(Vec::new());
+            }
             self.core_context.send_desktop_overlay_active(false);
         }
         self.stop_input_thread();

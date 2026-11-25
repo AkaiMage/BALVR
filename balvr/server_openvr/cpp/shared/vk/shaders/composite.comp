@@ -8,7 +8,8 @@ layout(set = 0, binding = 2, rgba8) uniform image2D outSdr;
 layout(set = 0, binding = 3, rgba16f) uniform image2D outHdr;
 
 layout(std140, set = 0, binding = 4) uniform CompositeParams {
-    // mode: 0 = clear, 1 = stereo projection layer, 2 = stereo 3D quad overlay, 3 = full picture
+    // mode: 0 = clear, 1 = stereo projection layer, 2 = stereo 3D quad overlay, 3 = full picture,
+    //       4 = stereo 3D occlusion quad (solid black fill behind opaque headset panels)
     uint mode;
     // blendMode: 0 = replace (ignore src alpha), 1 = straight alpha, 2 = premultiplied alpha
     uint blendMode;
@@ -206,6 +207,10 @@ void main() {
     float u = dot(hit, params.quadAxisU[eye].xyz) + 0.5;
     float v = 0.5 - dot(hit, params.quadAxisV[eye].xyz);
     if (u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0) {
+        return;
+    }
+    if (params.mode == 4u) {
+        storeDstLinear(px, vec4(0.0, 0.0, 0.0, 1.0));
         return;
     }
     sampleUV = vec2(mix(b.x, b.z, u), mix(b.y, b.w, v));

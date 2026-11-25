@@ -874,6 +874,8 @@ pub struct PanelPicture {
     pub opacity: f32,
     /// Whether this panel stays visible during VR gameplay when Edit Mode is off.
     pub pinned: bool,
+    /// True when room-anchored and not currently grabbed (safe for PC pre-encode occlusion masking).
+    pub stationary: bool,
 }
 
 /// What one shown source needs from its stream, over every panel showing it.
@@ -1105,6 +1107,7 @@ impl DesktopPanel {
                 copy.look,
             ));
         }
+        let grabbed = self.grab.is_some().then_some(self.grab_panel);
         panels
             .into_iter()
             .filter_map(|(id, source, pose, width_m, height_m, look)| {
@@ -1157,6 +1160,7 @@ impl DesktopPanel {
                     },
                     opacity: look.opacity,
                     pinned: look.pinned,
+                    stationary: look.anchor == PanelAnchor::Room && grabbed != Some(id),
                 })
             })
             .collect()

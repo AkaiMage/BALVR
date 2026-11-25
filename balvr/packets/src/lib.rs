@@ -371,7 +371,12 @@ pub enum ClientControlPacket {
     MotionTrackers(Vec<balvr_common::MotionTracker>),
     /// Sent by a VR headset to enable/pause the on-demand in-VR desktop overlay sidecar.
     DesktopOverlayActive(bool),
+    /// Opaque stationary VR overlay panel quads (in client STAGE space, already inset for ATW
+    /// safety) that the PC pre-encode pass can solid-black-fill to reclaim video bitrate.
+    VrOcclusionMask(Vec<VrOcclusionQuad>),
 }
+
+pub use balvr_common::openxr_session::VrOcclusionQuad;
 
 /// The eyes' resting point on one shown desktop or window.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]

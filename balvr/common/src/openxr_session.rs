@@ -5,7 +5,18 @@
 //! acquiring compositor textures either way, so its frame loop is never paused.
 
 use crate::{BalvrFoveatedEncodingParams, DeviceMotion, Fov, Pose, ViewParams};
+use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
+
+/// An opaque stationary VR overlay panel quad (in client STAGE space over the wire, or
+/// recentered tracking space inside `SessionSnapshot`), already inset for ATW safety so the PC
+/// pre-encode pass can solid-black-fill pixels behind it.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct VrOcclusionQuad {
+    pub position: [f32; 3],
+    pub orientation: [f32; 4],
+    pub size: [f32; 2],
+}
 
 pub const PIPE_NAME: &str = r"\\.\pipe\balvr-openxr-session";
 
@@ -90,6 +101,9 @@ pub struct SessionSnapshot {
     /// enable, etc.). When this changes, the compositor reloads `session.json` and rebuilds its
     /// encoder. Zero means unset (e.g., synthetic smoke snapshot).
     pub settings_hash: u64,
+    /// Opaque stationary VR overlay panel quads (recentered tracking space, up to 4) behind which
+    /// the pre-encode compute pass writes solid black.
+    pub vr_occlusion_quads: Vec<VrOcclusionQuad>,
 }
 
 #[derive(Clone, Copy)]
@@ -276,6 +290,16 @@ pub fn encode_snapshot(snapshot: &SessionSnapshot) -> Vec<u8> {
     }
     out.push(u8::from(snapshot.game_eye_gaze));
     push_u64(&mut out, snapshot.settings_hash);
+    let occ_count = snapshot.vr_occlusion_quads.len().min(4);
+    out.push(occ_count as u8);
+    for q in snapshot.vr_occlusion_quads.iter().take(occ_count) {
+        push_vec3(&mut out, q.position);
+        for c in q.orientation {
+            push_f32(&mut out, c);
+        }
+        push_f32(&mut out, q.size[0]);
+        push_f32(&mut out, q.size[1]);
+    }
     out
 }
 
@@ -380,6 +404,26 @@ pub fn decode_snapshot(bytes: &[u8]) -> io::Result<SessionSnapshot> {
         },
         game_eye_gaze: take_u8(&mut cursor)? != 0,
         settings_hash: take_u64(&mut cursor)?,
+        vr_occlusion_quads: {
+            let occ_count = (take_u8(&mut cursor)? as usize).min(4);
+            let mut quads = Vec::with_capacity(occ_count);
+            for _ in 0..occ_count {
+                let position = take_vec3(&mut cursor)?;
+                let orientation = [
+                    take_f32(&mut cursor)?,
+                    take_f32(&mut cursor)?,
+                    take_f32(&mut cursor)?,
+                    take_f32(&mut cursor)?,
+                ];
+                let size = [take_f32(&mut cursor)?, take_f32(&mut cursor)?];
+                quads.push(VrOcclusionQuad {
+                    position,
+                    orientation,
+                    size,
+                });
+            }
+            quads
+        },
     })
 }
 
@@ -825,6 +869,7 @@ mod tests {
             }),
             game_eye_gaze: true,
             settings_hash: 0xdead_beef_cafe,
+            vr_occlusion_quads: Vec::new(),
         };
         let decoded = decode_snapshot(&encode_snapshot(&snapshot)).unwrap();
         assert_eq!(decoded.foveation_centers, snapshot.foveation_centers);

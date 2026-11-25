@@ -800,6 +800,22 @@ pub fn set_preferred_fps(fps: f32) {
     }
 }
 
+static VR_OCCLUSION_QUADS: LazyLock<Mutex<Vec<balvr_packets::VrOcclusionQuad>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+pub fn set_vr_occlusion_quads(mut quads: Vec<balvr_packets::VrOcclusionQuad>) {
+    quads.truncate(4);
+    *VR_OCCLUSION_QUADS.lock() = quads;
+}
+
+pub fn has_vr_occlusion_quads() -> bool {
+    !VR_OCCLUSION_QUADS.lock().is_empty()
+}
+
+pub fn vr_occlusion_quads() -> Vec<balvr_packets::VrOcclusionQuad> {
+    VR_OCCLUSION_QUADS.lock().clone()
+}
+
 /// Color-correction sliders of the running streamer, copied without cloning the rest of the
 /// session. `None` when the correction pass is switched off.
 pub fn color_correction_config() -> Option<ColorCorrectionConfig> {
@@ -1035,6 +1051,25 @@ impl ServerCoreContext {
     pub fn with_tracking_manager<R>(&self, f: impl FnOnce(&TrackingManager) -> R) -> R {
         let guard = self.connection_context.tracking_manager.read();
         f(&guard)
+    }
+
+    /// Returns active VR overlay occlusion quads transformed from client STAGE space into the
+    /// server's recentered tracking space (matching `HEAD_POSE_QUEUE` / `SessionSnapshot`).
+    pub fn vr_occlusion_quads_recentered(&self) -> Vec<balvr_packets::VrOcclusionQuad> {
+        let mut quads = vr_occlusion_quads();
+        if quads.is_empty() {
+            return quads;
+        }
+        let tm = self.connection_context.tracking_manager.read();
+        for q in &mut quads {
+            let pose = tm.recenter_pose(Pose {
+                orientation: Quat::from_array(q.orientation).normalize(),
+                position: Vec3::from_array(q.position),
+            });
+            q.position = pose.position.to_array();
+            q.orientation = pose.orientation.to_array();
+        }
+        quads
     }
 
     pub fn get_motion_to_photon_latency(&self) -> Duration {

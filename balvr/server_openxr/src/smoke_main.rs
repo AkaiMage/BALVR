@@ -222,6 +222,7 @@ fn fake_snapshot() -> SessionSnapshot {
         color_correction: None,
         game_eye_gaze: true,
         settings_hash: 0,
+        vr_occlusion_quads: Vec::new(),
     }
 }
 

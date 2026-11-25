@@ -116,6 +116,24 @@ struct FfiFoveationCenters {
     float centerShifts[2][2];
 };
 
+struct FfiVrOcclusionQuad {
+    float position[3];
+    float orientation[4]; // x, y, z, w
+    float size[2];        // width, height (meters, already inset for ATW safety)
+};
+
+struct FfiVrOcclusionEye {
+    float position[3];
+    float orientation[4]; // x, y, z, w
+    float fov[4];         // left, right, up, down (radians)
+};
+
+struct FfiVrOcclusionMask {
+    unsigned int count;
+    FfiVrOcclusionQuad quads[4];
+    FfiVrOcclusionEye eyes[2];
+};
+
 // Raw headset eye gaze for SteamVR's /eyetracking input component.
 struct FfiEyeGaze {
     // The headset's eye tracker is running.
@@ -378,6 +396,7 @@ extern "C" FfiDynamicEncoderParams GetDynamicEncoderParams();
 extern "C" unsigned long long GetFovealInsetBitrateBps();
 extern "C" FfiColorCorrection GetColorCorrection();
 extern "C" FfiFoveationCenters GetEyeTrackedFoveationCenters(unsigned long long targetTimestampNs);
+extern "C" FfiVrOcclusionMask GetVrOcclusionMask(unsigned long long targetTimestampNs);
 extern "C" void ReportEncoderFoveationCenters(
     unsigned long long targetTimestampNs, float leftX, float leftY, float rightX, float rightY
 );

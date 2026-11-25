@@ -445,6 +445,18 @@ impl ClientCoreContext {
         }
     }
 
+    /// Sends the active opaque stationary VR overlay panel quads (in client STAGE space, already
+    /// inset for ATW safety) so the PC pre-encode pass can black-fill pixels behind them.
+    pub fn send_vr_occlusion_mask(&self, quads: Vec<balvr_packets::VrOcclusionQuad>) {
+        dbg_client_core!("send_vr_occlusion_mask");
+
+        if let Some(sender) = &mut *self.connection_context.control_sender.lock() {
+            sender
+                .send(&ClientControlPacket::VrOcclusionMask(quads))
+                .ok();
+        }
+    }
+
     pub fn send_buttons(&self, entries: Vec<ButtonEntry>) {
         dbg_client_core!("send_buttons");
 

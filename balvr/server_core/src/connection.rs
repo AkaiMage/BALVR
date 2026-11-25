@@ -2948,6 +2948,13 @@ fn connection_pipeline(
                             bridge.set_active(active);
                         }
                     }
+                    ClientControlPacket::VrOcclusionMask(quads) => {
+                        crate::set_vr_occlusion_quads(if desktop_session {
+                            Vec::new()
+                        } else {
+                            quads
+                        });
+                    }
                 }
 
                 disconnection_deadline = Instant::now() + KEEPALIVE_TIMEOUT;
@@ -3083,6 +3090,7 @@ fn connection_pipeline(
     *ctx.haptics_sender.lock() = None;
     ctx.desktop_video.lock().disconnect();
     ctx.desktop_control.lock().detach();
+    crate::set_vr_occlusion_quads(Vec::new());
 
     *ctx.video_recording_file.lock() = None;
     ctx.has_video_recording.store(false, Ordering::Release);

@@ -5,6 +5,7 @@ use crate::{
     encoder_ffi::{
         ACTIVE_ENCODERS_PER_FRAME, DYNAMIC_PARAMS, EYE_TRACKED_CENTERS, FOVEAL_INSET_BITRATE_BPS,
         FRAME_VIEWS, settings_layout_matches, update_color_correction, update_dynamic_params,
+        update_vr_occlusion_quads,
     },
     settings_bridge::{PictureFormat, bindings, encoder_settings},
 };
@@ -149,6 +150,12 @@ pub fn remember_dynamic_params(bitrate_bps: u64, framerate: f32) {
 /// Feeds the driver snapshot's live dashboard color-correction sliders into `GetColorCorrection`.
 pub fn remember_color_correction(config: Option<ColorCorrectionSnapshot>) {
     update_color_correction(config);
+}
+
+/// Feeds the driver snapshot's opaque stationary VR overlay occlusion quads into
+/// `GetVrOcclusionMask`.
+pub fn remember_vr_occlusion_quads(quads: &[balvr_common::openxr_session::VrOcclusionQuad]) {
+    update_vr_occlusion_quads(quads);
 }
 
 pub fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> bindings::Settings {

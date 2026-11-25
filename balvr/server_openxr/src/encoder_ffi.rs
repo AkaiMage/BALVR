@@ -58,6 +58,17 @@ pub fn update_color_correction(config: Option<ColorCorrectionSnapshot>) {
     *LIVE_COLOR_CORRECTION.lock() = Some(config);
 }
 
+static VR_OCCLUSION_QUADS: balvr_common::parking_lot::Mutex<
+    Vec<balvr_common::openxr_session::VrOcclusionQuad>,
+> = balvr_common::parking_lot::Mutex::new(Vec::new());
+
+#[allow(dead_code)]
+pub fn update_vr_occlusion_quads(quads: &[balvr_common::openxr_session::VrOcclusionQuad]) {
+    let mut dst = VR_OCCLUSION_QUADS.lock();
+    dst.clear();
+    dst.extend(quads.iter().take(4).copied());
+}
+
 static NATIVE_INIT: OnceLock<(CString, CString)> = OnceLock::new();
 
 /// Where desktop stream output goes. Encoders call the output callbacks on the capture thread
@@ -710,6 +721,53 @@ extern "C" fn GetEyeTrackedFoveationCenters(timestamp_ns: u64) -> bindings::FfiF
         valid: centers.is_some(),
         centerShifts: centers.unwrap_or_default(),
     }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn GetVrOcclusionMask(timestamp_ns: u64) -> bindings::FfiVrOcclusionMask {
+    let empty = bindings::FfiVrOcclusionMask {
+        count: 0,
+        quads: [bindings::FfiVrOcclusionQuad {
+            position: [0.0; 3],
+            orientation: [0.0, 0.0, 0.0, 1.0],
+            size: [0.0; 2],
+        }; 4],
+        eyes: [bindings::FfiVrOcclusionEye {
+            position: [0.0; 3],
+            orientation: [0.0, 0.0, 0.0, 1.0],
+            fov: [0.0; 4],
+        }; 2],
+    };
+    let quads = {
+        let guard = VR_OCCLUSION_QUADS.lock();
+        if guard.is_empty() {
+            return empty;
+        }
+        guard.clone()
+    };
+    let stamp = Duration::from_nanos(timestamp_ns);
+    let Some(views) = FRAME_VIEWS
+        .lock()
+        .iter()
+        .rev()
+        .find_map(|(ts, views)| (*ts == stamp).then_some(*views))
+    else {
+        return empty;
+    };
+    let mut out = empty;
+    let count = quads.len().min(4);
+    out.count = count as u32;
+    for (dst, src) in out.quads.iter_mut().zip(quads.iter().take(count)) {
+        dst.position = src.position;
+        dst.orientation = src.orientation;
+        dst.size = src.size;
+    }
+    for (dst, view) in out.eyes.iter_mut().zip(views.iter()) {
+        dst.position = view.pose.position.to_array();
+        dst.orientation = view.pose.orientation.to_array();
+        dst.fov = [view.fov.left, view.fov.right, view.fov.up, view.fov.down];
+    }
+    out
 }
 
 #[unsafe(no_mangle)]

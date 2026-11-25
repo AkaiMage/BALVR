@@ -685,12 +685,16 @@ uint64_t VkFrameRenderer::RenderFrame(
     auto isUnitBounds = [](const vr::VRTextureBounds_t& b) {
         return b.uMin == 0.0f && b.vMin == 0.0f && b.uMax == 1.0f && b.vMax == 1.0f;
     };
+    const FfiVrOcclusionMask occlusionMask = GetVrOcclusionMask(targetTimestampNs);
+    const uint32_t occlusionCount = occlusionMask.count > 4u ? 4u : occlusionMask.count;
+
     const bool hasValidFirst = (layerCount > 0 && layers && layers[0].leftView != VK_NULL_HANDLE
                                 && layers[0].rightView != VK_NULL_HANDLE);
     bool canSkipComposite = false;
-    if (hasValidFirst && layerCount == 1 && quadCount == 0 && layers[0].inputColorAdjust == 0
-        && std::abs(encodingGamma - 1.0f) < 1e-6f && isUnitBounds(layers[0].bounds[0])
-        && isUnitBounds(layers[0].bounds[1]) && (m_enableGrain || m_enableFfe)) {
+    if (hasValidFirst && layerCount == 1 && quadCount == 0 && occlusionCount == 0
+        && layers[0].inputColorAdjust == 0 && std::abs(encodingGamma - 1.0f) < 1e-6f
+        && isUnitBounds(layers[0].bounds[0]) && isUnitBounds(layers[0].bounds[1])
+        && (m_enableGrain || m_enableFfe)) {
         const auto& l0 = layers[0];
         if (m_enableGrain || !m_enableFfe) {
             canSkipComposite = (l0.leftWidth == m_renderWidth / 2 && l0.leftHeight == m_renderHeight
@@ -1011,6 +1015,82 @@ uint64_t VkFrameRenderer::RenderFrame(
                 }
             }
             pushAndDispatchComposite(ubo, quad.view, quad.view);
+        }
+    }
+
+    // Pre-encode occlusion masking behind opaque stationary headset overlay panels.
+    // Writes solid linear black into m_composedImg BEFORE grain, color correction, FFR, HEVC,
+    // and PyroWave foveal inset so occluded pixels cost ~0 bits.
+    if (occlusionCount > 0) {
+        if (drewBase || (quads && quadCount > 0)) {
+            VkImageMemoryBarrier2 occBarrier{
+                VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                nullptr,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                VK_IMAGE_LAYOUT_GENERAL,
+                VK_IMAGE_LAYOUT_GENERAL,
+                VK_QUEUE_FAMILY_IGNORED,
+                VK_QUEUE_FAMILY_IGNORED,
+                m_composedImg.image,
+                { VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS }
+            };
+            VkDependencyInfo dep{};
+            dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            dep.imageMemoryBarrierCount = 1;
+            dep.pImageMemoryBarriers = &occBarrier;
+            fn.cmdPipelineBarrier2(cmd, &dep);
+        }
+
+        const float localU[3] = { 1.0f, 0.0f, 0.0f };
+        const float localV[3] = { 0.0f, 1.0f, 0.0f };
+        const float localN[3] = { 0.0f, 0.0f, 1.0f };
+
+        for (uint32_t q = 0; q < occlusionCount; ++q) {
+            const auto& quad = occlusionMask.quads[q];
+            if (quad.size[0] <= 0.0f || quad.size[1] <= 0.0f) {
+                continue;
+            }
+            CompositeParamsUbo ubo{};
+            ubo.mode = 4;
+            ubo.outputIsHdr = m_enableHdr ? 1u : 0u;
+            ubo.eyeVisibility = 0;
+
+            float worldU[3], worldV[3], worldN[3];
+            quatRotate(quad.orientation, localU, worldU);
+            quatRotate(quad.orientation, localV, worldV);
+            quatRotate(quad.orientation, localN, worldN);
+
+            for (int e = 0; e < 2; ++e) {
+                const auto& ev = occlusionMask.eyes[e];
+                ubo.eyeTans[e][0] = std::tan(ev.fov[0]);
+                ubo.eyeTans[e][1] = std::tan(ev.fov[1]);
+                ubo.eyeTans[e][2] = std::tan(ev.fov[2]);
+                ubo.eyeTans[e][3] = std::tan(ev.fov[3]);
+
+                const float invEyeQ[4]
+                    = { -ev.orientation[0], -ev.orientation[1], -ev.orientation[2], ev.orientation[3] };
+                const float relCenter[3] = {
+                    quad.position[0] - ev.position[0],
+                    quad.position[1] - ev.position[1],
+                    quad.position[2] - ev.position[2],
+                };
+                float eyeC[3], eyeU[3], eyeV[3], eyeN[3];
+                quatRotate(invEyeQ, relCenter, eyeC);
+                quatRotate(invEyeQ, worldU, eyeU);
+                quatRotate(invEyeQ, worldV, eyeV);
+                quatRotate(invEyeQ, worldN, eyeN);
+
+                for (int k = 0; k < 3; ++k) {
+                    ubo.quadCenter[e][k] = eyeC[k];
+                    ubo.quadAxisU[e][k] = eyeU[k] / quad.size[0];
+                    ubo.quadAxisV[e][k] = eyeV[k] / quad.size[1];
+                    ubo.quadNormal[e][k] = eyeN[k];
+                }
+            }
+            pushAndDispatchComposite(ubo, VK_NULL_HANDLE, VK_NULL_HANDLE);
         }
     }
 
