@@ -76,17 +76,17 @@ fn frame_poll_unpaired_timeout(frame_interval: Duration) -> Duration {
 /// closer to scanout at 90 Hz so fresher frames land in the same `predicted_display_time`.
 const LATE_LATCH_RENDER_HEADROOM: Duration = Duration::from_micros(7_000);
 const LATE_LATCH_MAX_FRACTION: f32 = 0.40;
-/// Small foveal 4:4:4 insets (<= 256 px) with async Vulkan SyncFD PyroWave decode keep client
-/// render well within 7.0 ms headroom (~3.9 ms late-latch at 90 Hz).
+/// Small foveal 4:4:4 insets (<= 256 px) with async Vulkan SyncFD PyroWave decode + vertex-mesh
+/// FFE keep client render well within 6.2 ms headroom (~4.9 ms late-latch at 90 Hz).
 const LATE_LATCH_MAX_INSET_SIZE: u32 = 256;
-const LATE_LATCH_INSET_RENDER_HEADROOM: Duration = Duration::from_micros(7_000);
-const LATE_LATCH_INSET_MAX_FRACTION: f32 = 0.35;
-/// Medium foveal 4:4:4 insets (257..=320 px) with Direct Vulkan + eye-tracked non-subsampled FDM
-/// + async PyroWave SyncFD take ~5.5–7.2 ms post-latch; reserve 8.2 ms headroom (~2.9 ms
-/// late-latch at 90 Hz, ~0.1 ms at 120 Hz) to prevent occasional late frames on GPU spikes.
+const LATE_LATCH_INSET_RENDER_HEADROOM: Duration = Duration::from_micros(6_200);
+const LATE_LATCH_INSET_MAX_FRACTION: f32 = 0.40;
+/// Medium foveal 4:4:4 insets (257..=320 px) with Direct Vulkan + vertex-mesh FFE + octagon cutout
+/// + eye-tracked FDM + shared-device PyroWave take ~3.2–4.3 ms GPU + ~0.6 ms CPU + ~1.6 ms ATW;
+/// reserve 7.4 ms headroom (~3.7 ms late-latch at 90 Hz) for lower MTP with zero late frames.
 const LATE_LATCH_MEDIUM_INSET_MAX_SIZE: u32 = 320;
-const LATE_LATCH_MEDIUM_INSET_RENDER_HEADROOM: Duration = Duration::from_micros(8_200);
-const LATE_LATCH_MEDIUM_INSET_MAX_FRACTION: f32 = 0.33;
+const LATE_LATCH_MEDIUM_INSET_RENDER_HEADROOM: Duration = Duration::from_micros(7_400);
+const LATE_LATCH_MEDIUM_INSET_MAX_FRACTION: f32 = 0.35;
 const PER_EYE_REPORT_INTERVAL: Duration = Duration::from_secs(5);
 
 fn late_latch_delay(frame_interval: Duration, foveal_inset_size: Option<u32>) -> Option<Duration> {

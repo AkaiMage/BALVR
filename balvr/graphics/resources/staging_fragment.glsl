@@ -98,7 +98,7 @@ void main() {
 #else
     highp vec2 sample_uv = uv;
 #endif
-    mediump vec3 color = texture(tex, sample_uv).rgb;
+    mediump vec3 color = textureLod(tex, sample_uv, 0.0).rgb;
     if ((pc.flags & FLAG_YCBCR_IDENTITY) != 0u) {
         mediump float midpoint = ((pc.flags & FLAG_TEN_BIT_YUV) != 0u)
             ? (512.0 / 1023.0)

@@ -34,9 +34,9 @@ use std::{
 
 const DESKTOP_BLIT_VERT_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/desktop_blit_vertex.vert.spv"));
-const STAGING_FOVEATED_FRAG_SPV: &[u8] = include_bytes!(concat!(
+const DESKTOP_BLIT_FOVEATED_VERT_SPV: &[u8] = include_bytes!(concat!(
     env!("OUT_DIR"),
-    "/staging_foveated_fragment.frag.spv"
+    "/desktop_blit_foveated_vertex.vert.spv"
 ));
 const CRT_BAKE_VERT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crt_bake.vert.spv"));
 const CRT_BAKE_FRAG_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crt_bake.frag.spv"));
@@ -520,8 +520,8 @@ struct CachedBlitPipe {
 pub struct DesktopPictureBlitter {
     context: Rc<GraphicsContext>,
     vert_module: vk::ShaderModule,
+    foveated_vert_module: vk::ShaderModule,
     frag_module: vk::ShaderModule,
-    foveated_frag_module: vk::ShaderModule,
     foveation_ubo: DynamicUboRing,
     pipelines: RefCell<HashMap<BlitterPipeKey, CachedBlitPipe>>,
     fix_limited_range: bool,
@@ -552,8 +552,8 @@ impl DesktopPictureBlitter {
     ) -> Self {
         let device = context.ash_device();
         let vert_module = create_shader_module(device, DESKTOP_BLIT_VERT_SPV);
+        let foveated_vert_module = create_shader_module(device, DESKTOP_BLIT_FOVEATED_VERT_SPV);
         let frag_module = create_shader_module(device, STAGING_FRAG_SPV);
-        let foveated_frag_module = create_shader_module(device, STAGING_FOVEATED_FRAG_SPV);
         let foveation_ubo = DynamicUboRing::new(
             context.vk_core(),
             16,
@@ -568,8 +568,8 @@ impl DesktopPictureBlitter {
         Self {
             context,
             vert_module,
+            foveated_vert_module,
             frag_module,
-            foveated_frag_module,
             foveation_ubo,
             pipelines: RefCell::new(HashMap::new()),
             fix_limited_range,
@@ -624,20 +624,24 @@ impl DesktopPictureBlitter {
         let stages = [
             vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::VERTEX)
-                .module(self.vert_module)
+                .module(if foveated {
+                    self.foveated_vert_module
+                } else {
+                    self.vert_module
+                })
                 .name(entry),
             vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::FRAGMENT)
-                .module(if foveated {
-                    self.foveated_frag_module
-                } else {
-                    self.frag_module
-                })
+                .module(self.frag_module)
                 .name(entry),
         ];
         let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
-        let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
-            .topology(vk::PrimitiveTopology::TRIANGLE_STRIP);
+        let input_assembly =
+            vk::PipelineInputAssemblyStateCreateInfo::default().topology(if foveated {
+                vk::PrimitiveTopology::TRIANGLE_LIST
+            } else {
+                vk::PrimitiveTopology::TRIANGLE_STRIP
+            });
         let viewport_state = vk::PipelineViewportStateCreateInfo::default()
             .viewport_count(1)
             .scissor_count(1);
@@ -920,7 +924,13 @@ impl DesktopPictureBlitter {
                 0,
                 as_bytes(&pc),
             );
-            device.cmd_draw(cmd, 4, 1, 0, 0);
+            let vert_count = if let Some(fov) = foveation {
+                let tiles = (fov.views.x.max(1)) * (fov.views.y.max(1));
+                tiles * 33 * 33 * 6
+            } else {
+                4
+            };
+            device.cmd_draw(cmd, vert_count, 1, 0, 0);
             device.cmd_end_render_pass(cmd);
         }
 
@@ -940,8 +950,8 @@ impl Drop for DesktopPictureBlitter {
                 device.destroy_pipeline_layout(p.layout, None);
             }
             device.destroy_shader_module(self.vert_module, None);
+            device.destroy_shader_module(self.foveated_vert_module, None);
             device.destroy_shader_module(self.frag_module, None);
-            device.destroy_shader_module(self.foveated_frag_module, None);
         }
         self.context.clear_ahb_cache();
     }

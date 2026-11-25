@@ -246,7 +246,15 @@ impl StreamRenderer {
 struct DirectEyeSlot {
     color_view: vk::ImageView,
     fdm_view: vk::ImageView,
-    framebuffer: vk::Framebuffer,
+    /// Single-attachment (`color_view`) framebuffer for `render_pass_plain` /
+    /// `render_pass_plain_noclear`. Also used for clear-only frames (before the first video frame
+    /// arrives) so we never submit a 0-draw FDM render pass — Adreno 650's `vulkan.kona.so`
+    /// dereferences `NULL + 0x10` in `vkEndCommandBuffer` when an FDM render pass has an empty
+    /// draw list.
+    plain_framebuffer: vk::Framebuffer,
+    /// Runtime-FDM framebuffer (`[color_view, fdm_view]`), or `null` when using `app_fdm` or
+    /// plain swapchains.
+    fdm_framebuffer: vk::Framebuffer,
     uses_fdm: bool,
 }
 
@@ -512,9 +520,102 @@ impl DirectStreamBackend {
                     .y
                     .div_ceil(core.fdm_texel_size.height.max(1));
                 let size = UVec2::new(fdm_w.max(1), fdm_h.max(1));
-                std::array::from_fn(|_| {
+                let imgs: [[StagedOptimalFdmImage; FRAME_RING]; 2] = std::array::from_fn(|_| {
                     std::array::from_fn(|_| StagedOptimalFdmImage::new(core, size))
-                })
+                });
+
+                // Pre-initialize every OPTIMAL FDM image to 1x1 (255) on the GPU and wait for
+                // completion BEFORE any render pass ever references them. Adreno 650's
+                // `vulkan.kona.so` reads static FDM images on the CPU inside `vkEndCommandBuffer`
+                // (before the command buffer's own `vkCmdCopyBufferToImage` has executed); if the
+                // freshly-allocated DEVICE_LOCAL memory is all zeros (0x00), the driver culls all
+                // bins and dereferences `NULL + 0x10` when sorting the empty bin list!
+                let subresource = vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                };
+                let mut pre_barriers = [vk::ImageMemoryBarrier::default(); 2 * FRAME_RING];
+                let mut post_barriers = [vk::ImageMemoryBarrier::default(); 2 * FRAME_RING];
+                let mut copy_pairs = [(vk::Buffer::null(), vk::Image::null()); 2 * FRAME_RING];
+                for eye in 0..2 {
+                    for slot in 0..FRAME_RING {
+                        let idx = eye * FRAME_RING + slot;
+                        let fdm_img = &imgs[eye][slot];
+                        copy_pairs[idx] = (fdm_img.staging_buffer, fdm_img.image);
+                        pre_barriers[idx] = vk::ImageMemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::empty())
+                            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                            .old_layout(vk::ImageLayout::UNDEFINED)
+                            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .image(fdm_img.image)
+                            .subresource_range(subresource);
+                        post_barriers[idx] = vk::ImageMemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                            .dst_access_mask(vk::AccessFlags::FRAGMENT_DENSITY_MAP_READ_EXT)
+                            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                            .new_layout(vk::ImageLayout::FRAGMENT_DENSITY_MAP_OPTIMAL_EXT)
+                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .image(fdm_img.image)
+                            .subresource_range(subresource);
+                    }
+                }
+                let region = [vk::BufferImageCopy {
+                    buffer_offset: 0,
+                    buffer_row_length: 0,
+                    buffer_image_height: 0,
+                    image_subresource: vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    },
+                    image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                    image_extent: vk::Extent3D {
+                        width: size.x,
+                        height: size.y,
+                        depth: 1,
+                    },
+                }];
+                context
+                    .cmd_ring
+                    .borrow_mut()
+                    .record_submit_and_wait(|cmd, _| unsafe {
+                        device.cmd_pipeline_barrier(
+                            cmd,
+                            vk::PipelineStageFlags::TOP_OF_PIPE,
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::DependencyFlags::empty(),
+                            &[],
+                            &[],
+                            &pre_barriers,
+                        );
+                        for &(src_buf, dst_img) in &copy_pairs {
+                            device.cmd_copy_buffer_to_image(
+                                cmd,
+                                src_buf,
+                                dst_img,
+                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                &region,
+                            );
+                        }
+                        device.cmd_pipeline_barrier(
+                            cmd,
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::PipelineStageFlags::FRAGMENT_DENSITY_PROCESS_EXT,
+                            vk::DependencyFlags::empty(),
+                            &[],
+                            &[],
+                            &post_barriers,
+                        );
+                    });
+
+                imgs
             });
 
         let mut eyes = Vec::with_capacity(2);
@@ -574,6 +675,20 @@ impl DirectStreamBackend {
                     0,
                     1,
                 );
+                let atts_plain = [color_view];
+                let plain_framebuffer = unsafe {
+                    device
+                        .create_framebuffer(
+                            &vk::FramebufferCreateInfo::default()
+                                .render_pass(render_pass_plain)
+                                .attachments(&atts_plain)
+                                .width(target_view_resolution.x)
+                                .height(target_view_resolution.y)
+                                .layers(1),
+                            None,
+                        )
+                        .expect("vkCreateFramebuffer (DirectStreamBackend plain) failed")
+                };
                 if let Some(ref fdm_imgs) = app_fdm_images {
                     let rp = render_pass_fdm.unwrap();
                     let ring_fbs = std::array::from_fn(|ring_slot| {
@@ -596,41 +711,40 @@ impl DirectStreamBackend {
                     slots.push(DirectEyeSlot {
                         color_view,
                         fdm_view: vk::ImageView::null(),
-                        framebuffer: vk::Framebuffer::null(),
+                        plain_framebuffer,
+                        fdm_framebuffer: vk::Framebuffer::null(),
                         uses_fdm: true,
                     });
                 } else {
                     let uses_fdm = render_pass_fdm.is_some() && img.foveation_image != 0;
-                    let fdm_view = if uses_fdm {
-                        create_fdm_image_view_2d(core, vk::Image::from_raw(img.foveation_image))
+                    let (fdm_view, fdm_framebuffer) = if uses_fdm {
+                        let view = create_fdm_image_view_2d(
+                            core,
+                            vk::Image::from_raw(img.foveation_image),
+                        );
+                        let atts_fdm = [color_view, view];
+                        let fb = unsafe {
+                            device
+                                .create_framebuffer(
+                                    &vk::FramebufferCreateInfo::default()
+                                        .render_pass(render_pass_fdm.unwrap())
+                                        .attachments(&atts_fdm)
+                                        .width(target_view_resolution.x)
+                                        .height(target_view_resolution.y)
+                                        .layers(1),
+                                    None,
+                                )
+                                .expect("vkCreateFramebuffer (DirectStreamBackend FDM) failed")
+                        };
+                        (view, fb)
                     } else {
-                        vk::ImageView::null()
-                    };
-                    let atts_plain = [color_view];
-                    let atts_fdm = [color_view, fdm_view];
-                    let fb_atts: &[vk::ImageView] = if uses_fdm { &atts_fdm } else { &atts_plain };
-                    let rp = if uses_fdm {
-                        render_pass_fdm.unwrap()
-                    } else {
-                        render_pass_plain
-                    };
-                    let framebuffer = unsafe {
-                        device
-                            .create_framebuffer(
-                                &vk::FramebufferCreateInfo::default()
-                                    .render_pass(rp)
-                                    .attachments(fb_atts)
-                                    .width(target_view_resolution.x)
-                                    .height(target_view_resolution.y)
-                                    .layers(1),
-                                None,
-                            )
-                            .expect("vkCreateFramebuffer (DirectStreamBackend) failed")
+                        (vk::ImageView::null(), vk::Framebuffer::null())
                     };
                     slots.push(DirectEyeSlot {
                         color_view,
                         fdm_view,
-                        framebuffer,
+                        plain_framebuffer,
+                        fdm_framebuffer,
                         uses_fdm,
                     });
                 }
@@ -1437,8 +1551,12 @@ impl DirectStreamBackend {
                 // Update per-eye app-driven OPTIMAL FDM images for this `ring_slot` (whose fence
                 // has already signaled) via a tiny 12.8 KB staging copy into
                 // `FRAGMENT_DENSITY_MAP_OPTIMAL_EXT` layout before binning/rasterization.
+                // Skip when neither eye has a draw (clear-only startup frames use the plain
+                // render pass to avoid an Adreno 650 `vulkan.kona.so` SIGSEGV on 0-draw FDM).
+                let has_any_draw = (0..2)
+                    .any(|i| eye_imports[i].is_some() && eye_main_pipes[i].is_some());
                 let mut app_fdm_fbs = [vk::Framebuffer::null(); 2];
-                if let Some(ref app_fdm_cell) = self.app_fdm {
+                if has_any_draw && let Some(ref app_fdm_cell) = self.app_fdm {
                     let mut app_fdm = app_fdm_cell.borrow_mut();
                     let level = app_fdm.level;
                     let mut centers_uv = [Vec2::splat(0.5); 2];
@@ -1567,21 +1685,26 @@ impl DirectStreamBackend {
 
                 for (view_idx, vp) in view_params.iter().enumerate() {
                     let eye_slot = &self.eyes[view_idx].slots[vp.swapchain_index as usize];
+                    let has_draw =
+                        eye_imports[view_idx].is_some() && eye_main_pipes[view_idx].is_some();
                     let is_identity_reproj =
                         view_params_eq(vp.input_view_params, vp.output_view_params);
-                    let full_opaque_draw = eye_imports[view_idx].is_some()
-                        && eye_main_pipes[view_idx].is_some()
-                        && is_identity_reproj;
-                    let render_pass = match (eye_slot.uses_fdm, full_opaque_draw) {
+                    let full_opaque_draw = has_draw && is_identity_reproj;
+                    // Never begin an FDM render pass with 0 draws: Adreno 650's `vulkan.kona.so`
+                    // dereferences `NULL + 0x10` in `vkEndCommandBuffer` on an empty FDM draw list.
+                    let use_fdm_pass = eye_slot.uses_fdm && has_draw;
+                    let render_pass = match (use_fdm_pass, full_opaque_draw) {
                         (true, true) => self.eyes[view_idx].render_pass_fdm_noclear.unwrap(),
                         (true, false) => self.eyes[view_idx].render_pass_fdm.unwrap(),
                         (false, true) => self.eyes[view_idx].render_pass_plain_noclear,
                         (false, false) => self.eyes[view_idx].render_pass_plain,
                     };
-                    let framebuffer = if app_fdm_fbs[view_idx] != vk::Framebuffer::null() {
+                    let framebuffer = if !use_fdm_pass {
+                        eye_slot.plain_framebuffer
+                    } else if app_fdm_fbs[view_idx] != vk::Framebuffer::null() {
                         app_fdm_fbs[view_idx]
                     } else {
-                        eye_slot.framebuffer
+                        eye_slot.fdm_framebuffer
                     };
                     let rp_clear_values: &[vk::ClearValue] =
                         if full_opaque_draw { &[] } else { &clear_values };
@@ -2043,8 +2166,11 @@ impl Drop for DirectStreamBackend {
             }
             for eye in &self.eyes {
                 for slot in &eye.slots {
-                    if slot.framebuffer != vk::Framebuffer::null() {
-                        device.destroy_framebuffer(slot.framebuffer, None);
+                    if slot.plain_framebuffer != vk::Framebuffer::null() {
+                        device.destroy_framebuffer(slot.plain_framebuffer, None);
+                    }
+                    if slot.fdm_framebuffer != vk::Framebuffer::null() {
+                        device.destroy_framebuffer(slot.fdm_framebuffer, None);
                     }
                     device.destroy_image_view(slot.color_view, None);
                     if slot.fdm_view != vk::ImageView::null() {

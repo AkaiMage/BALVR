@@ -43,6 +43,12 @@ const SHADERS: &[ShaderSpec] = &[
         defines: &[],
     },
     ShaderSpec {
+        input: "resources/desktop_blit_vertex.glsl",
+        stage: "vert",
+        output: "desktop_blit_foveated_vertex.vert.spv",
+        defines: &["DESKTOP_FOVEATION"],
+    },
+    ShaderSpec {
         input: "resources/crt_bake.glsl",
         stage: "vert",
         output: "crt_bake.vert.spv",
