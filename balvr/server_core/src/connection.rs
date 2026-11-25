@@ -2501,6 +2501,8 @@ fn connection_pipeline(
         let disconnect_notif = Arc::clone(&disconnect_notif);
         let streaming = Arc::clone(&streaming);
         move || {
+            let mut sys = sysinfo::System::new();
+            let mut last_telemetry = Instant::now() - Duration::from_secs(10);
             while is_streaming_flag(&streaming) {
                 if let Err(e) = control_sender.lock().send(&ServerControlPacket::KeepAlive) {
                     info!("Client disconnected. Cause: {e:?}");
@@ -2508,6 +2510,25 @@ fn connection_pipeline(
                     disconnect_notif.notify();
 
                     return;
+                }
+
+                if last_telemetry.elapsed() >= Duration::from_secs(2) {
+                    last_telemetry = Instant::now();
+                    sys.refresh_cpu_usage();
+                    sys.refresh_memory();
+                    let cpu_pct = sys.global_cpu_usage().round().clamp(0.0, 100.0) as u8;
+                    let gb = 1024.0 * 1024.0 * 1024.0;
+                    let ram_used_gb = (sys.used_memory() as f64 / gb) as f32;
+                    let ram_total_gb = (sys.total_memory() as f64 / gb) as f32;
+                    let _ = control_sender
+                        .lock()
+                        .send(&ServerControlPacket::PcTelemetry(
+                            balvr_packets::PcTelemetry {
+                                cpu_pct,
+                                ram_used_gb,
+                                ram_total_gb,
+                            },
+                        ));
                 }
 
                 thread::sleep(KEEPALIVE_INTERVAL);

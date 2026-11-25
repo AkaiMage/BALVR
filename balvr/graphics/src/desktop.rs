@@ -3351,16 +3351,17 @@ pub struct DesktopOverlayRenderer {
     eye_views: [Vec<vk::ImageView>; 2],
     eye_framebuffers: [Vec<vk::Framebuffer>; 2],
     /// Indexed by `OverlaySurface`.
-    surfaces: [SurfaceState; 2],
+    surfaces: [SurfaceState; 3],
 }
 
-/// A flat overlay drawn from `MenuQuad`s. `Menu` is a quad layer; `Keyboard` is a texture the
-/// panel pass draws.
+/// A flat overlay drawn from `MenuQuad`s, rendered into a premultiplied texture the panel pass draws.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OverlaySurface {
-    /// A panel's menu, or a video's control bar.
+    /// A panel's menu, the Quick Menu, or a video's control bar.
     Menu = 0,
     Keyboard = 1,
+    /// Glanceable Wrist Watch HUD.
+    Watch = 2,
 }
 
 /// Tile-transient `LAZILY_ALLOCATED` premultiplied color attachment + input-attachment descriptor
@@ -3978,7 +3979,12 @@ impl DesktopOverlayRenderer {
             }
         }
 
-        let surfaces = [(MENU_LABELS, true), (KEY_LABELS, true)].map(|(style, premultiplied)| {
+        let surfaces = [
+            (MENU_LABELS, true),
+            (KEY_LABELS, true),
+            (WATCH_LABELS, true),
+        ]
+        .map(|(style, premultiplied)| {
             let lines = vec![" ".to_owned()];
             let atlas = LabelAtlas::new(&context, label_set_layout, label_sampler, &lines, style);
             SurfaceState {
@@ -4463,6 +4469,13 @@ const KEY_LABELS: LabelStyle = LabelStyle {
     row_height: 64,
     font_px: 34.0,
     inset: 8.0,
+    centered: true,
+};
+const WATCH_LABELS: LabelStyle = LabelStyle {
+    width: 448,
+    row_height: 76,
+    font_px: 38.0,
+    inset: 14.0,
     centered: true,
 };
 /// Width over height of one line of the keyboard's legends. A legend quad with this aspect shows

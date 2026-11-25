@@ -275,6 +275,15 @@ pub enum ServerControlPacket {
     /// Playback of every open video, for their panels' controls. Sent several times a second
     /// while a video is open.
     DesktopPlayerStates(Vec<DesktopPlayerState>),
+    /// Periodic PC host telemetry for the headset Wrist Watch HUD (sent every ~2 s).
+    PcTelemetry(PcTelemetry),
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct PcTelemetry {
+    pub cpu_pct: u8,
+    pub ram_used_gb: f32,
+    pub ram_total_gb: f32,
 }
 
 #[derive(Serialize, Deserialize, Clone)]

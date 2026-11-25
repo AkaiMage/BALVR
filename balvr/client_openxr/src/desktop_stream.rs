@@ -12,6 +12,7 @@ use crate::{
     graphics::{self, ProjectionLayerAlphaConfig, ProjectionLayerBuilder},
     interaction::{self, InteractionContext, InteractionSourcesConfig},
     quick_menu::{QuickMenu, QuickMenuAction, QuickMenuState},
+    wrist_watch::{WatchTelemetry, WristWatch},
 };
 use balvr_client_core::{
     ClientCoreContext,
@@ -653,6 +654,9 @@ pub struct DesktopStreamContext {
     /// The menu rendered into an offscreen target and drawn inside `PanelGeometry` (zero lag
     /// relative to panels, and no separate OpenXR quad or stereo ray layer needed).
     menu_picture: Option<MenuPicture>,
+    /// Glanceable Wrist Watch HUD rendered into its own offscreen target (only redrawn when
+    /// text/hover changes, ~1 Hz).
+    watch_picture: Option<MenuPicture>,
     keyboard_picture: Option<KeyboardPicture>,
     input_thread: Option<JoinHandle<()>>,
     input_thread_running: Arc<RelaxedAtomic>,
@@ -671,6 +675,12 @@ pub struct DesktopStreamContext {
     dark_room: Arc<std::sync::atomic::AtomicBool>,
     flashlights: [bool; 2],
     hand_grips: Arc<Mutex<[Option<Pose>; 2]>>,
+    /// Glanceable Wrist Watch HUD state + background battery/tracker/FPS telemetry.
+    wrist_watch: Arc<Mutex<WristWatch>>,
+    watch_battery: Arc<Mutex<Option<(u8, bool)>>>,
+    watch_trackers: Arc<Mutex<Vec<(&'static str, Option<u8>)>>>,
+    watch_controllers: Arc<Mutex<[bool; 2]>>,
+    live_fps: Arc<AtomicU32>,
 }
 
 impl DesktopStreamContext {
@@ -965,6 +975,7 @@ impl DesktopStreamContext {
             gpu_timer,
             panel,
             menu_picture: None,
+            watch_picture: None,
             keyboard_picture: None,
             input_thread: None,
             input_thread_running: Arc::new(RelaxedAtomic::new(false)),
@@ -976,6 +987,11 @@ impl DesktopStreamContext {
             dark_room: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             flashlights: [false; 2],
             hand_grips: Arc::new(Mutex::new([None; 2])),
+            wrist_watch: Arc::new(Mutex::new(WristWatch::default())),
+            watch_battery: Arc::new(Mutex::new(None)),
+            watch_trackers: Arc::new(Mutex::new(Vec::new())),
+            watch_controllers: Arc::new(Mutex::new([false, false])),
+            live_fps: Arc::new(AtomicU32::new(0)),
         };
 
         this.update_reference_space();
@@ -1008,10 +1024,15 @@ impl DesktopStreamContext {
         self.overlay_edit_mode.load(Ordering::Relaxed)
     }
 
-    /// True when the VR overlay has anything to draw (either Edit Mode is active, or at least
-    /// one panel is pinned to stay visible during gameplay).
+    /// True when the VR overlay has anything to draw (Edit Mode, pinned panels, or Wrist Watch).
     pub fn should_render_overlay(&self) -> bool {
-        self.is_overlay_edit_mode() || self.panel.lock().has_pinned_panels()
+        self.is_overlay_edit_mode()
+            || self.panel.lock().has_pinned_panels()
+            || self.wrist_watch.lock().is_visible()
+    }
+
+    pub fn set_live_fps(&self, fps: u32) {
+        self.live_fps.store(fps, Ordering::Relaxed);
     }
 
     pub fn dark_room(&self) -> bool {
@@ -1163,8 +1184,16 @@ impl DesktopStreamContext {
             let pending_quick_actions = Arc::clone(&self.pending_quick_actions);
             let dark_room = Arc::clone(&self.dark_room);
             let hand_grips = Arc::clone(&self.hand_grips);
+            let wrist_watch = Arc::clone(&self.wrist_watch);
+            let watch_battery = Arc::clone(&self.watch_battery);
+            let watch_trackers = Arc::clone(&self.watch_trackers);
+            let watch_controllers = Arc::clone(&self.watch_controllers);
             move || {
-                balvr_client_core::raise_input_thread_priority();
+                // Only elevate thread priority in standalone Desktop Mode; in VR overlay mode,
+                // never contend with the VR stream's 270-360 Hz tracking thread.
+                if !overlay_mode {
+                    balvr_client_core::raise_input_thread_priority();
+                }
                 desktop_input_loop(
                     &core_ctx,
                     xr_session,
@@ -1180,6 +1209,10 @@ impl DesktopStreamContext {
                     pending_quick_actions,
                     dark_room,
                     hand_grips,
+                    wrist_watch,
+                    watch_battery,
+                    watch_trackers,
+                    watch_controllers,
                 )
             }
         }));
@@ -1409,8 +1442,14 @@ impl DesktopStreamContext {
         vr_targets: [PanelSwapchainImage; 2],
         vr_resolution: UVec2,
         eye_views: [ViewParams; 2],
+        vsync_time: Duration,
     ) {
-        let _ = self.render_inner(eye_views, true, Some((vr_targets, vr_resolution)), None);
+        let _ = self.render_inner(
+            eye_views,
+            true,
+            Some((vr_targets, vr_resolution)),
+            Some(vsync_time),
+        );
     }
 
     pub fn render(&mut self, vsync_time: Duration) -> xr::Result<DesktopFrame<'_>> {
@@ -1704,6 +1743,49 @@ impl DesktopStreamContext {
         let keyboard_surface = keyboard
             .as_ref()
             .and_then(|keyboard| self.paint_keyboard(keyboard));
+        let watch_surface = {
+            let watch = self.wrist_watch.lock();
+            if watch.is_visible() {
+                let alpha = watch.alpha();
+                let fps_val = self.live_fps.load(Ordering::Relaxed);
+                let telemetry = WatchTelemetry {
+                    game_fps: (fps_val > 0).then_some(fps_val),
+                    pc: self.core_context.pc_telemetry(),
+                    battery: *self.watch_battery.lock(),
+                    controllers_active: *self.watch_controllers.lock(),
+                    trackers: self.watch_trackers.lock().clone(),
+                    overlay_mode: self.overlay_mode,
+                    dark_room,
+                };
+                let labels = watch.labels(&telemetry);
+                let row_count = labels.len();
+                let mut frame = watch.frame(row_count);
+                let quads = watch.quads(row_count);
+                drop(watch);
+                // Re-locate left wrist at exact `vsync_time` so the watch is locked 1:1 with the
+                // rendered eye pose (zero tracking lag).
+                if let (Some(f), Some(vt)) = (frame.as_mut(), vsync_time) {
+                    let int_ctx = self.interaction_context.read();
+                    if let Ok(loc) = int_ctx.hands_interaction[0]
+                        .grip_space
+                        .locate(&self.stage_reference_space, crate::to_xr_time(vt))
+                        && loc
+                            .location_flags
+                            .contains(xr::SpaceLocationFlags::ORIENTATION_VALID)
+                        && loc
+                            .location_flags
+                            .contains(xr::SpaceLocationFlags::POSITION_VALID)
+                    {
+                        f.pose = crate::wrist_watch::watch_pose_from_left_grip(
+                            crate::from_xr_pose(loc.pose),
+                        );
+                    }
+                }
+                frame.and_then(|f| self.paint_watch(&quads, &labels, &f, alpha))
+            } else {
+                None
+            }
+        };
         // Both the menu and the keyboard are drawn as `PanelSurface`s inside `PanelGeometry`, so
         // they stay locked to the panels with zero lag and the in-pass rays cover all of them.
         let panel_pointers: &[PointerRay] = &pointers;
@@ -1735,6 +1817,9 @@ impl DesktopStreamContext {
         }
         if let Some(keyboard_surface) = keyboard_surface {
             surfaces.push(keyboard_surface);
+        }
+        if let Some(watch_surface) = watch_surface {
+            surfaces.push(watch_surface);
         }
         // Nearest first, so a panel behind one already drawn fails the depth test before its
         // fragment shader runs. Copies stack in front of their original and come later in the
@@ -2110,6 +2195,74 @@ impl DesktopStreamContext {
         })
     }
 
+    /// Paints the Wrist Watch HUD into its own offscreen target (in local `Pose::IDENTITY` space,
+    /// so moving the wrist never re-renders the texture — only text/hover changes redraw, ~1 Hz).
+    fn paint_watch(
+        &mut self,
+        quads: &[MenuQuad],
+        labels: &[String],
+        frame: &MenuFrame,
+        alpha: f32,
+    ) -> Option<PanelSurface> {
+        let size = UVec2::new(512, 340);
+        if self
+            .watch_picture
+            .as_ref()
+            .is_none_or(|picture| picture.size != size)
+        {
+            let target =
+                DesktopPictureTarget::new(Rc::clone(&self.gfx_context), size, self.format, 1);
+            self.overlay
+                .set_targets(OverlaySurface::Watch, &[target.vk_image()], size);
+            self.watch_picture = Some(MenuPicture {
+                target,
+                size,
+                painted: None,
+            });
+        }
+        let unchanged = self.watch_picture.as_ref().is_some_and(|picture| {
+            picture
+                .painted
+                .as_ref()
+                .is_some_and(|(painted, painted_labels)| {
+                    painted.as_slice() == quads && painted_labels == labels
+                })
+        });
+        if !unchanged {
+            self.overlay.set_labels(OverlaySurface::Watch, labels);
+            let view = view_params_for_panel(Pose::IDENTITY, frame.width_m, frame.height_m);
+            self.gpu_timer.begin(TIMED_MENU_PASS);
+            self.overlay
+                .render_surface(OverlaySurface::Watch, 0, &view, quads);
+            self.gpu_timer.end(TIMED_MENU_PASS);
+            if let Some(picture) = self.watch_picture.as_mut() {
+                picture.painted = Some((quads.to_vec(), labels.to_vec()));
+            } else {
+                return None;
+            }
+        }
+        let picture = self.watch_picture.as_ref()?;
+        let texture = picture.target.sample_view();
+        let orientation = frame.pose.orientation.normalize();
+        Some(PanelSurface {
+            texture: [texture; 2],
+            texture_size: [picture.size; 2],
+            uv: [[0.0, 0.0, 1.0, 1.0]; 2],
+            previous: [texture; 2],
+            blend: 1.0,
+            center: frame.pose.position,
+            right: orientation * Vec3::X * (frame.width_m * 0.5),
+            up: orientation * Vec3::Y * (frame.height_m * 0.5),
+            mipmapped: false,
+            color: PanelColor::default(),
+            cutout: true,
+            blend_over: true,
+            curve: 0.0,
+            shade: 1.0,
+            opacity: alpha,
+        })
+    }
+
     /// The keyboard's quads are in its own frame, so moving or resizing it paints nothing.
     fn paint_keyboard(&mut self, keyboard: &KeyboardView) -> Option<PanelSurface> {
         let (texture_w, texture_h) = desktop_keyboard::texture_size();
@@ -2312,6 +2465,10 @@ fn desktop_input_loop(
     pending_quick_actions: Arc<Mutex<Vec<QuickMenuAction>>>,
     dark_room: Arc<std::sync::atomic::AtomicBool>,
     hand_grips: Arc<Mutex<[Option<Pose>; 2]>>,
+    wrist_watch: Arc<Mutex<WristWatch>>,
+    watch_battery: Arc<Mutex<Option<(u8, bool)>>>,
+    watch_trackers: Arc<Mutex<Vec<(&'static str, Option<u8>)>>>,
+    watch_controllers: Arc<Mutex<[bool; 2]>>,
 ) {
     let platform = core_ctx.platform();
     let mut last_controller_poses = [Pose::IDENTITY; 2];
@@ -2336,15 +2493,99 @@ fn desktop_input_loop(
     let mut gaze_follow = GazeFollow::default();
     // Coarse resolution/fovea/visibility checks only need ~30 Hz, not 270-360 Hz.
     const SOURCE_NEEDS_INTERVAL: Duration = Duration::from_millis(33);
+    const BATTERY_POLL_INTERVAL: Duration = Duration::from_secs(5);
     let mut last_needs_check: Option<Instant> = None;
+    let mut last_battery_poll: Option<Instant> = None;
     let mut deadline = Instant::now();
     let mut last_iteration = Instant::now();
     while running.value() {
         let pinned_only = overlay_mode && !overlay_edit_mode.load(Ordering::Relaxed);
-        if pinned_only && !panel.lock().has_pinned_panels() {
-            thread::sleep(Duration::from_millis(20));
-            last_iteration = Instant::now();
-            deadline = last_iteration;
+        let has_pinned = if pinned_only {
+            panel.lock().has_pinned_panels()
+        } else {
+            true
+        };
+        if last_battery_poll.is_none_or(|at| at.elapsed() >= BATTERY_POLL_INTERVAL)
+            && (!pinned_only || wrist_watch.lock().is_visible())
+        {
+            last_battery_poll = Some(Instant::now());
+            #[cfg(target_os = "android")]
+            {
+                let (gauge, plugged) = balvr_system_info::get_battery_status();
+                *watch_battery.lock() =
+                    Some(((gauge * 100.0).round().clamp(0.0, 100.0) as u8, plugged));
+                if let Some(trackers) = balvr_system_info::pico_motion_trackers() {
+                    let list = trackers
+                        .into_iter()
+                        .map(|t| {
+                            let label = match t.position {
+                                balvr_common::MotionTrackerPosition::Waist => "W",
+                                balvr_common::MotionTrackerPosition::LeftAnkle => "LA",
+                                balvr_common::MotionTrackerPosition::RightAnkle => "RA",
+                                _ => "T",
+                            };
+                            let pct = t
+                                .battery
+                                .map(|b| (b * 100.0).round().clamp(0.0, 100.0) as u8);
+                            (label, pct)
+                        })
+                        .collect();
+                    *watch_trackers.lock() = list;
+                }
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                let _ = (&watch_battery, &watch_trackers);
+            }
+        }
+        // Ultra-light idle path during VR gameplay (no Edit Mode, no pinned panels):
+        // only locate head + left grip at ~25 Hz (no hand skeletons, no eye gaze, no JNI)
+        // so Beat Saber and fast VR games have zero tracking/CPU/GPU interference.
+        if pinned_only && !has_pinned {
+            let iteration = Instant::now();
+            let dt = iteration
+                .saturating_duration_since(last_iteration)
+                .as_secs_f32()
+                .min(0.1);
+            last_iteration = iteration;
+            if let Some(now) = crate::xr_runtime_now(xr_session.instance()).map(crate::from_xr_time)
+            {
+                let xr_now = crate::to_xr_time(now);
+                if let Ok(loc) = view_reference_space.locate(stage_reference_space, xr_now)
+                    && loc
+                        .location_flags
+                        .contains(xr::SpaceLocationFlags::ORIENTATION_VALID)
+                {
+                    head = crate::from_xr_pose(loc.pose);
+                }
+                let (left_grip, right_active) = {
+                    let int_ctx = interaction_ctx.read();
+                    let loc_valid = |hand: usize| {
+                        int_ctx.hands_interaction[hand]
+                            .grip_space
+                            .locate(stage_reference_space, xr_now)
+                            .ok()
+                            .filter(|loc| {
+                                loc.location_flags
+                                    .contains(xr::SpaceLocationFlags::ORIENTATION_VALID)
+                                    && loc
+                                        .location_flags
+                                        .contains(xr::SpaceLocationFlags::POSITION_VALID)
+                            })
+                            .map(|loc| crate::from_xr_pose(loc.pose))
+                    };
+                    (loc_valid(0), loc_valid(1).is_some())
+                };
+                *watch_controllers.lock() = [left_grip.is_some(), right_active];
+                wrist_watch.lock().update(head, None, left_grip, dt);
+            }
+            let sleep_for = if wrist_watch.lock().is_visible() {
+                Duration::from_millis(16)
+            } else {
+                Duration::from_millis(40)
+            };
+            thread::sleep(sleep_for);
+            deadline = Instant::now();
             continue;
         }
         let frame_interval = crate::stream::input_frame_interval(&refresh_rate);
@@ -2503,6 +2744,21 @@ fn desktop_input_loop(
         drop(int_ctx);
 
         *hand_grips.lock() = grips;
+        *watch_controllers.lock() = [grips[0].is_some(), grips[1].is_some()];
+        // Update Glanceable Wrist Watch HUD (works in both VR gameplay and Desktop Mode).
+        wrist_watch.lock().update(head, gaze, grips[0], dt);
+        if pinned_only && !has_pinned {
+            // No Edit Mode and no pinned panels: skip panel/sidecar updates and sleep ~20 ms
+            // (or frame_interval while the watch is visible for smooth 90 Hz wrist tracking).
+            let sleep_for = if wrist_watch.lock().is_visible() {
+                frame_interval
+            } else {
+                Duration::from_millis(20)
+            };
+            thread::sleep(sleep_for);
+            deadline = Instant::now();
+            continue;
+        }
         let now_instant = Instant::now();
         let should_check_needs =
             last_needs_check.is_none_or(|at| at.elapsed() >= SOURCE_NEEDS_INTERVAL);

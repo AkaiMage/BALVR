@@ -503,6 +503,10 @@ pub struct StreamContext {
     eye_tracked_fdm: bool,
     pending_submit_report: Option<(Duration, Duration)>,
     last_fdm_centers_ndc: [Vec2; 2],
+    /// Real PC game FPS (counts `has_next_frame` incoming VR frames, NOT 90 Hz headset display).
+    game_fps_window: Instant,
+    game_fps_frames: u32,
+    game_fps: u32,
 }
 
 /// Decoded stereo frame + matched foveal inset prepared between `xrWaitFrame` and `xrBeginFrame`
@@ -781,6 +785,9 @@ impl StreamContext {
                 Arc::new(RelaxedAtomic::new(false)),
             ],
             hand_grips: Arc::new(Mutex::new([None, None])),
+            game_fps_window: Instant::now(),
+            game_fps_frames: 0,
+            game_fps: 0,
         };
 
         this.update_reference_space();
@@ -1562,6 +1569,17 @@ impl StreamContext {
             self.frame_gate.commit();
             self.foveal_inset_slot.discard_through(timestamp);
             self.last_good_video_frame_metadata = frame_metadata;
+            self.game_fps_frames = self.game_fps_frames.saturating_add(1);
+        }
+        let game_fps_elapsed = self.game_fps_window.elapsed();
+        if game_fps_elapsed >= Duration::from_secs(1) {
+            self.game_fps =
+                (self.game_fps_frames as f32 / game_fps_elapsed.as_secs_f32()).round() as u32;
+            self.game_fps_frames = 0;
+            self.game_fps_window = Instant::now();
+        }
+        if let Some(overlay) = overlay.as_deref() {
+            overlay.set_live_fps(self.game_fps);
         }
         if per_eye {
             self.per_eye_report.record(
@@ -1595,6 +1613,7 @@ impl StreamContext {
                 targets,
                 self.target_view_resolution,
                 output_view_params,
+                vsync_time,
             );
         }
 

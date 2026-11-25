@@ -93,6 +93,7 @@ pub struct ConnectionContext {
     pub desktop_decoder_callback: Mutex<Option<Box<DesktopDecoderCallback>>>,
     pub video_frame_metadata_queue: Mutex<VecDeque<(Duration, VideoFrameMetadata)>>,
     pub foveal_inset_queue: Mutex<VecDeque<(Duration, ReceivedFovealInset)>>,
+    pub pc_telemetry: Mutex<Option<balvr_packets::PcTelemetry>>,
     /// Lock-free mirrors (nanoseconds) for 270-360 Hz head prediction offset reads.
     pub max_prediction_ns: AtomicU64,
     pub avg_pipeline_latency_ns: AtomicU64,
@@ -1091,6 +1092,9 @@ fn connection_pipeline(
                         event_queue
                             .lock()
                             .push_back(ClientCoreEvent::DesktopPlayerStates(states));
+                    }
+                    Ok(ServerControlPacket::PcTelemetry(telemetry)) => {
+                        *ctx.pc_telemetry.lock() = Some(telemetry);
                     }
                     Ok(
                         ServerControlPacket::Reserved(_) | ServerControlPacket::ReservedBuffer(_),

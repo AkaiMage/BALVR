@@ -13,6 +13,7 @@ mod passthrough;
 mod pc_launcher;
 mod quick_menu;
 mod stream;
+mod wrist_watch;
 
 use crate::{
     desktop_stream::{DesktopFrame, DesktopStreamContext},
@@ -1193,6 +1194,28 @@ pub fn entry_point() {
                     &mut passthrough_layer,
                     &lobby.hostname(),
                 );
+                // Eagerly initialize the lightweight VR overlay host once VR is streaming so the
+                // Glanceable Wrist Watch HUD works on your very first wrist glance (does NOT spawn
+                // the PC desktop sidecar until Edit Mode or a pinned panel is activated).
+                if session_running
+                    && vr_overlay.is_none()
+                    && let Some(ActiveStream::Vr(stream)) = stream_context.as_ref()
+                {
+                    match DesktopStreamContext::new_overlay(
+                        Arc::clone(&core_context),
+                        xr_session.clone(),
+                        Rc::clone(&graphics_context),
+                        Arc::clone(&interaction_context),
+                        Arc::clone(&shared_desktop_panel),
+                        default_view_resolution,
+                        UVec2::min(max_view_resolution, UVec2::splat(2160)),
+                        30.0,
+                        stream.enable_hdr(),
+                    ) {
+                        Ok(ctx) => vr_overlay = Some(ctx),
+                        Err(error) => error!("Failed to initialize VR overlay host: {error:#}"),
+                    }
+                }
                 if let Some(overlay) = &mut vr_overlay {
                     if let Some(streams) = pending_desktop_streams.take() {
                         overlay.set_streams(streams);

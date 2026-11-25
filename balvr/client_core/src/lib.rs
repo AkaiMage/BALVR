@@ -264,6 +264,10 @@ impl ClientCoreContext {
         self.event_queue.lock().pop_front()
     }
 
+    pub fn pc_telemetry(&self) -> Option<balvr_packets::PcTelemetry> {
+        *self.connection_context.pc_telemetry.lock()
+    }
+
     pub fn send_battery(&self, device_id: u64, gauge_value: f32, is_plugged: bool) {
         dbg_client_core!("send_battery");
 
