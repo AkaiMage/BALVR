@@ -40,7 +40,6 @@ const FOLLOW_START_DIST_M: f32 = 0.80;
 const FOLLOW_STOP_DIST_M: f32 = 0.025;
 const SPRING_OMEGA: f32 = 5.2;
 const HAND_PINCH_DIST_M: f32 = 0.025;
-const STATUS_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 fn yaw_from_quat(q: Quat) -> f32 {
     let fwd = q * -Vec3::Z;
@@ -200,9 +199,10 @@ pub struct Lobby {
     card_following: bool,
     card_initialized: bool,
     last_frame_time: Instant,
-    last_status_poll: Instant,
     prev_pressed: [bool; 2],
     discovered_agent: Arc<Mutex<Option<DiscoveredPcAgent>>>,
+    /// `(battery, usb_connected)` polled on the background thread so JNI calls never stall rendering.
+    device_status: Arc<Mutex<(Option<(u8, bool)>, bool)>>,
     agent_hostname: Arc<Mutex<String>>,
     agent_poll_stop: Arc<AtomicBool>,
     agent_poll_thread: Option<JoinHandle<()>>,
@@ -272,10 +272,12 @@ impl Lobby {
         );
 
         let discovered_agent = Arc::new(Mutex::new(None));
+        let device_status = Arc::new(Mutex::new((card_state.battery, card_state.usb_connected)));
         let agent_hostname = Arc::new(Mutex::new(card_state.hostname.clone()));
         let agent_poll_stop = Arc::new(AtomicBool::new(false));
         let agent_poll_thread = Some(thread::spawn({
             let discovered_agent = Arc::clone(&discovered_agent);
+            let device_status = Arc::clone(&device_status);
             let agent_hostname = Arc::clone(&agent_hostname);
             let agent_poll_stop = Arc::clone(&agent_poll_stop);
             move || {
@@ -285,6 +287,16 @@ impl Lobby {
                         let hostname = agent_hostname.lock().clone();
                         let found = probe_pc_agent(&hostname);
                         *discovered_agent.lock() = found;
+                        #[cfg(target_os = "android")]
+                        {
+                            let (gauge, plugged) = balvr_system_info::get_battery_status();
+                            let battery =
+                                Some(((gauge * 100.0).round().clamp(0.0, 100.0) as u8, plugged));
+                            let usb = balvr_system_info::is_usb_data_connected();
+                            *device_status.lock() = (battery, usb);
+                        }
+                        #[cfg(not(target_os = "android"))]
+                        let _ = &device_status;
                         next_probe = Instant::now() + Duration::from_millis(1500);
                     }
                     thread::sleep(Duration::from_millis(150));
@@ -311,9 +323,9 @@ impl Lobby {
             card_following: false,
             card_initialized: false,
             last_frame_time: now,
-            last_status_poll: now,
             prev_pressed: [false; 2],
             discovered_agent,
+            device_status,
             agent_hostname,
             agent_poll_stop,
             agent_poll_thread,
@@ -360,13 +372,10 @@ impl Lobby {
             .clamp(1.0 / 240.0, 0.05);
         self.last_frame_time = now;
 
-        #[cfg(target_os = "android")]
-        if now.duration_since(self.last_status_poll) >= STATUS_POLL_INTERVAL {
-            self.last_status_poll = now;
-            let (gauge, plugged) = balvr_system_info::get_battery_status();
-            self.card_state.battery =
-                Some(((gauge * 100.0).round().clamp(0.0, 100.0) as u8, plugged));
-            self.card_state.usb_connected = balvr_system_info::is_usb_data_connected();
+        {
+            let (battery, usb_connected) = *self.device_status.lock();
+            self.card_state.battery = battery;
+            self.card_state.usb_connected = usb_connected;
         }
 
         let xr_vsync_time = crate::to_xr_time(vsync_time);
@@ -610,13 +619,14 @@ impl Lobby {
             self.launch_requested_at = None;
         }
 
-        // Update live tracking badges + hover state and only re-upload card texture when changed.
+        // Update live tracking badges and only re-upload card texture when static content changes.
+        // Button hover highlighting is rendered directly in the quad fragment shader (0 CPU/GPU stall).
         self.card_state.controllers_active = hand_data_arr
             .iter()
             .any(|h| h.grip_motion.is_some() || h.detached_grip_motion.is_some());
         self.card_state.hands_active = hand_data_arr.iter().any(|h| h.skeleton_joints.is_some());
         self.card_state.body_active = body_skeleton.is_some() || !additional_motions.is_empty();
-        self.card_state.hovered = hovered;
+        self.card_state.hovered = None;
 
         if self.card_state != self.last_uploaded_state {
             self.renderer.update_card(&self.card_state);
@@ -652,6 +662,7 @@ impl Lobby {
             ],
             card_xform,
             &pointers,
+            hovered,
             hand_data_arr,
             controller_inputs,
             body_skeleton,

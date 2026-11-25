@@ -4,6 +4,8 @@ layout(push_constant) uniform PushConstant {
     mat4 transform;
     uint object_type;
     float floor_side;
+    vec2 _pad;
+    vec4 hover_rect;
 } pc;
 
 layout(location = 0) out vec2 out_uv;

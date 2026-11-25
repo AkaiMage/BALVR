@@ -26,9 +26,9 @@ use balvr_common::{
 };
 use balvr_graphics::{
     CrtBaker, CrtEffect, CrtTarget, DecodedFrame, DesktopFrameBatcher, DesktopOverlayRenderer,
-    DesktopOverlayView, DesktopPictureBlitter, DesktopPictureTarget, FoveatedFrame, GpuPassTimer,
-    GraphicsContext, MenuQuad, OverlaySurface, PanelColor, PanelEffect, PanelGeometry,
-    PanelSurface, PanelSwapchainImage, PointerRay, view_params_for_panel,
+    DesktopPictureBlitter, DesktopPictureTarget, FoveatedFrame, GpuPassTimer, GraphicsContext,
+    MenuQuad, OverlaySurface, PanelColor, PanelEffect, PanelGeometry, PanelSurface,
+    PanelSwapchainImage, PointerRay, view_params_for_panel,
 };
 use balvr_packets::{
     DesktopGaze, DesktopPlayerState, DesktopShowSource, DesktopSourceDetail, DesktopStreamConfig,
@@ -75,7 +75,7 @@ struct BuiltDecoder {
 }
 
 impl DecoderWorker {
-    fn new(core_context: Arc<ClientCoreContext>) -> Self {
+    fn new(core_context: Arc<ClientCoreContext>, report_stats: bool) -> Self {
         let (jobs, queue) = mpsc::channel::<DecoderJob>();
         let (built_sender, built) = mpsc::channel();
         let thread = thread::spawn(move || {
@@ -86,7 +86,11 @@ impl DecoderWorker {
                         let (sink, source) = video_decoder::create_decoder(
                             config.clone(),
                             move |result: Result<Duration>| match result {
-                                Ok(timestamp) => ctx.report_frame_decoded(timestamp),
+                                Ok(timestamp) => {
+                                    if report_stats {
+                                        ctx.report_frame_decoded(timestamp);
+                                    }
+                                }
                                 Err(error) => ctx.report_fatal_decoder_error(&error.to_string()),
                             },
                         );
@@ -387,6 +391,9 @@ const SACCADE_TIME: Duration = Duration::from_millis(80);
 /// Long sides a source's stream is asked for. Steps of about 1.5× keep a stream within two thirds
 /// of what its panel can show, with few encoder rebuilds as the panel moves.
 const DETAIL_STEPS: [u32; 5] = [960, 1280, 1920, 2560, 3840];
+/// In-VR overlay panels cap at 1920p long side so they don't compete with the 90 Hz VR stream
+/// for mobile decoder/GPU/network bandwidth.
+const OVERLAY_DETAIL_STEPS: [u32; 3] = [960, 1280, 1920];
 /// Radii the eyes see sharply, in thousandths of a source's long side, a source's stream is
 /// told. Steps of 1.25× keep the region the PC keeps at full resolution within a fifth of what
 /// the panel needs, with few encoder rebuilds as the panel moves.
@@ -486,20 +493,17 @@ impl<K: Copy + Eq + std::hash::Hash> DetailSteps<K> {
 /// Timed GPU passes, by index into the timer.
 const TIMED_COPY: &str = "picture copy + mipmaps";
 const TIMED_PANELS: &str = "panel eyes";
-const TIMED_OVERLAY: &str = "ray overlay";
 const TIMED_MENU: &str = "menu";
 const TIMED_CRT: &str = "crt bake";
 const TIMED_COPY_PASS: usize = 0;
 const TIMED_PANELS_PASS: usize = 1;
-const TIMED_OVERLAY_PASS: usize = 2;
-const TIMED_MENU_PASS: usize = 3;
-const TIMED_CRT_PASS: usize = 4;
+const TIMED_MENU_PASS: usize = 2;
+const TIMED_CRT_PASS: usize = 3;
 
-struct MenuLayer {
+/// The panel menu's picture, drawn inside `PanelGeometry` so it stays locked to its panel.
+struct MenuPicture {
+    target: DesktopPictureTarget,
     size: UVec2,
-    swapchain: AppSwapchain,
-    /// What the last released image shows. The quad layer keeps showing that image, so an
-    /// unchanged menu is not drawn again.
     painted: Option<(Vec<MenuQuad>, Vec<String>)>,
 }
 
@@ -571,11 +575,6 @@ impl Drop for AppSwapchain {
     }
 }
 
-struct MenuPlacement {
-    pose: Pose,
-    width_m: f32,
-    height_m: f32,
-}
 /// Decoder settings shared by every desktop stream.
 struct DecoderSettings {
     force_software_decoder: bool,
@@ -622,6 +621,10 @@ pub struct DesktopStreamContext {
     /// Shared with the receive callback, which records the center of each foveated frame it
     /// gives a decoder, for the copy of that frame to un-squeeze it.
     frame_centers: Arc<Mutex<HashMap<u8, FrameCenters>>>,
+    /// Shared with the receive callback: when a stream's layout changes (`pending_pictures`),
+    /// records `(created_at, first_idr_timestamp)` so `render` promotes the new layout on the
+    /// exact IDR frame even when Android MediaCodec reuses a larger `AHardwareBuffer`.
+    pending_keyframes: Arc<Mutex<HashMap<u8, (Instant, Option<Duration>)>>>,
     decoder_worker: DecoderWorker,
     pictures: HashMap<u8, StreamPicture>,
     /// A stream's picture at its new size, waiting for its first frame while the old one shows.
@@ -646,9 +649,9 @@ pub struct DesktopStreamContext {
     /// GPU time of the picture copies and the panel eye passes, logged every few seconds.
     gpu_timer: GpuPassTimer,
     panel: Arc<Mutex<DesktopPanel>>,
-    /// The menu's quad layer, then an unused slot. Indexed by `OverlaySurface`. The keyboard is
-    /// not a layer: it is drawn into the panel pass.
-    layers: [Option<MenuLayer>; 2],
+    /// The menu rendered into an offscreen target and drawn inside `PanelGeometry` (zero lag
+    /// relative to panels, and no separate OpenXR quad or stereo ray layer needed).
+    menu_picture: Option<MenuPicture>,
     keyboard_picture: Option<KeyboardPicture>,
     input_thread: Option<JoinHandle<()>>,
     input_thread_running: Arc<RelaxedAtomic>,
@@ -828,13 +831,7 @@ impl DesktopStreamContext {
         let frame_batcher = DesktopFrameBatcher::new(Rc::clone(&gfx_ctx));
         let gpu_timer = GpuPassTimer::new(
             Rc::clone(&gfx_ctx),
-            &[
-                TIMED_COPY,
-                TIMED_PANELS,
-                TIMED_OVERLAY,
-                TIMED_MENU,
-                TIMED_CRT,
-            ],
+            &[TIMED_COPY, TIMED_PANELS, TIMED_MENU, TIMED_CRT],
         );
         let overlay = DesktopOverlayRenderer::new(
             Rc::clone(&gfx_ctx),
@@ -868,9 +865,12 @@ impl DesktopStreamContext {
 
         let sinks = Arc::new(Mutex::new(HashMap::<u8, (VideoDecoderSink, Feed)>::new()));
         let frame_centers = Arc::new(Mutex::new(HashMap::<u8, FrameCenters>::new()));
+        let pending_keyframes =
+            Arc::new(Mutex::new(HashMap::<u8, (Instant, Option<Duration>)>::new()));
         core_ctx.set_desktop_decoder_input_callback(Box::new({
             let sinks = Arc::clone(&sinks);
             let frame_centers = Arc::clone(&frame_centers);
+            let pending_keyframes = Arc::clone(&pending_keyframes);
             move |stream, timestamp, nal, key_frame, foveation_center| {
                 let mut sinks = sinks.lock();
                 let Some((sink, feed)) = sinks.get_mut(&stream) else {
@@ -882,12 +882,19 @@ impl DesktopStreamContext {
                     return true;
                 }
                 let submitted = sink.push_nal(timestamp, nal);
-                if submitted && let Some(center) = foveation_center {
-                    frame_centers
-                        .lock()
-                        .entry(stream)
-                        .or_default()
-                        .push(timestamp, Vec2::from_array(center));
+                if submitted {
+                    if key_frame
+                        && let Some((_, kf_ts @ None)) = pending_keyframes.lock().get_mut(&stream)
+                    {
+                        *kf_ts = Some(timestamp);
+                    }
+                    if let Some(center) = foveation_center {
+                        frame_centers
+                            .lock()
+                            .entry(stream)
+                            .or_default()
+                            .push(timestamp, Vec2::from_array(center));
+                    }
                 }
                 submitted
             }
@@ -901,7 +908,7 @@ impl DesktopStreamContext {
             interaction::get_reference_space(&xr_session, xr::ReferenceSpaceType::VIEW)
                 .map_err(|error| anyhow!("{error:?}"))?,
         );
-        let decoder_worker = DecoderWorker::new(Arc::clone(&core_ctx));
+        let decoder_worker = DecoderWorker::new(Arc::clone(&core_ctx), !overlay_mode);
 
         let mut this = Self {
             core_context: core_ctx,
@@ -925,6 +932,7 @@ impl DesktopStreamContext {
             wanted_decoders: HashMap::new(),
             sinks,
             frame_centers,
+            pending_keyframes,
             decoder_worker,
             pictures: HashMap::new(),
             pending_pictures: HashMap::new(),
@@ -941,7 +949,7 @@ impl DesktopStreamContext {
             panel_geometry,
             gpu_timer,
             panel: Arc::new(Mutex::new(DesktopPanel::new(16.0 / 9.0))),
-            layers: [None, None],
+            menu_picture: None,
             keyboard_picture: None,
             input_thread: None,
             input_thread_running: Arc::new(RelaxedAtomic::new(false)),
@@ -961,15 +969,23 @@ impl DesktopStreamContext {
         }
         self.overlay_edit_mode.store(active, Ordering::Relaxed);
         crate::capture_button::set_overlay_input_captured(active);
-        self.core_context.send_desktop_overlay_active(active);
+        let stream_active = active || self.panel.lock().has_pinned_panels();
+        self.core_context.send_desktop_overlay_active(stream_active);
         info!(
-            "VR overlay edit mode: {}",
-            if active { "ON" } else { "OFF" }
+            "VR overlay edit mode: {} (stream active: {})",
+            if active { "ON" } else { "OFF" },
+            stream_active
         );
     }
 
     pub fn is_overlay_edit_mode(&self) -> bool {
         self.overlay_edit_mode.load(Ordering::Relaxed)
+    }
+
+    /// True when the VR overlay has anything to draw (either Edit Mode is active, or at least
+    /// one panel is pinned to stay visible during gameplay).
+    pub fn should_render_overlay(&self) -> bool {
+        self.is_overlay_edit_mode() || self.panel.lock().has_pinned_panels()
     }
 
     /// Context-sensitive Capture tap while VR Overlay Edit Mode is active:
@@ -1140,6 +1156,9 @@ impl DesktopStreamContext {
         self.frame_centers
             .lock()
             .retain(|stream, _| sizes.contains_key(stream));
+        self.pending_keyframes
+            .lock()
+            .retain(|stream, _| self.pending_pictures.contains_key(stream));
 
         for (&stream, layout) in &sizes {
             if self
@@ -1148,6 +1167,7 @@ impl DesktopStreamContext {
                 .is_some_and(|shown| is_layout(shown, layout))
             {
                 self.pending_pictures.remove(&stream);
+                self.pending_keyframes.lock().remove(&stream);
                 continue;
             }
             if self.pending_pictures.contains_key(&stream) {
@@ -1169,6 +1189,9 @@ impl DesktopStreamContext {
             let picture = self.create_picture(size, foveation, views);
             if self.pictures.contains_key(&stream) {
                 self.pending_pictures.insert(stream, picture);
+                self.pending_keyframes
+                    .lock()
+                    .insert(stream, (Instant::now(), None));
             } else {
                 self.pictures.insert(stream, picture);
             }
@@ -1289,6 +1312,7 @@ impl DesktopStreamContext {
             .keyboard_picture
             .as_ref()
             .and_then(|picture| picture.painted_generation);
+        let pinned_only = self.overlay_mode && !self.is_overlay_edit_mode();
         let (looked, pictures, menu, pointers, labels, menu_frame, gaze, keyboard) = {
             let mut panel = self.panel.lock();
             if flags.contains(xr::ViewStateFlags::ORIENTATION_VALID) {
@@ -1301,25 +1325,41 @@ impl DesktopStreamContext {
                     down: left.down.min(right.down),
                 });
             }
-            let menu_frame = panel.menu_frame();
+            let menu_frame = if pinned_only {
+                None
+            } else {
+                panel.menu_frame()
+            };
             let (menu, labels) = if menu_frame.is_some() {
                 (panel.menu_quads(), panel.menu_labels())
             } else {
                 (Vec::new(), Vec::new())
             };
+            let mut pictures = panel.panel_pictures();
+            if pinned_only {
+                pictures.retain(|p| p.pinned);
+            }
             (
                 panel.looked_stream(),
-                panel.panel_pictures(),
+                pictures,
                 menu,
-                panel
-                    .aim_markers()
-                    .into_iter()
-                    .flatten()
-                    .collect::<Vec<_>>(),
+                if pinned_only {
+                    Vec::new()
+                } else {
+                    panel
+                        .aim_markers()
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>()
+                },
                 labels,
                 menu_frame,
                 panel.gaze_target(),
-                panel.keyboard_view_for_gen(last_keyboard_gen),
+                if pinned_only {
+                    None
+                } else {
+                    panel.keyboard_view_for_gen(last_keyboard_gen)
+                },
             )
         };
 
@@ -1357,14 +1397,21 @@ impl DesktopStreamContext {
                 .and_then(|centers| centers.take(timestamp));
             // Decoded sizes: a foveated stream's buffers hold its encoded resolution.
             let shown = self.pictures.get(stream).map(StreamPicture::decoded_size);
+            let pending_kf = self.pending_keyframes.lock().get(stream).copied();
             let takes_pending = self.pending_pictures.get(stream).is_some_and(|pending| {
-                shown.is_none_or(|shown| {
-                    // Safety: `buffer` is the decoder's AHardwareBuffer, pinned in `pinned_frames`.
-                    let size = unsafe { balvr_graphics::hardware_buffer_size(buffer) };
-                    holds_pending(size, shown, pending.decoded_size())
-                })
+                let by_keyframe = pending_kf.is_some_and(|(created_at, kf_ts)| {
+                    kf_ts.is_some_and(|ts| timestamp >= ts)
+                        || created_at.elapsed() >= Duration::from_millis(150)
+                });
+                by_keyframe
+                    || shown.is_none_or(|shown| {
+                        // Safety: `buffer` is the decoder's AHardwareBuffer, pinned in `pinned_frames`.
+                        let size = unsafe { balvr_graphics::hardware_buffer_size(buffer) };
+                        holds_pending(size, shown, pending.decoded_size())
+                    })
             });
             if takes_pending && let Some(mut pending) = self.pending_pictures.remove(stream) {
+                self.pending_keyframes.lock().remove(stream);
                 // The stream's rate carries over. The new picture has nothing to fade from
                 // until its first frame is in, so that one shows at once.
                 if let Some(shown) = self.pictures.get_mut(stream) {
@@ -1420,8 +1467,10 @@ impl DesktopStreamContext {
             picture.ready = true;
             picture.copies += 1;
         }
-        for &timestamp in &reported_timestamps {
-            self.core_context.report_compositor_start(timestamp);
+        if !self.overlay_mode {
+            for &timestamp in &reported_timestamps {
+                self.core_context.report_compositor_start(timestamp);
+            }
         }
         // A stream whose last frame arrived while all its panels were out of view builds its mips
         // when a panel comes back into view, even if the desktop is still and sends no new frame.
@@ -1452,7 +1501,7 @@ impl DesktopStreamContext {
             }
             self.blend_report = (Instant::now(), blending);
         }
-        let menu_placement = if menu.is_empty() {
+        let menu_surface = if menu.is_empty() {
             None
         } else {
             self.overlay.set_labels(OverlaySurface::Menu, &labels);
@@ -1461,14 +1510,9 @@ impl DesktopStreamContext {
         let keyboard_surface = keyboard
             .as_ref()
             .and_then(|keyboard| self.paint_keyboard(keyboard));
-        // The rays go into the panel layer, which saves the compositor a full-view layer, unless
-        // the menu or a video's control bar is shown: that quad layer sits above the panels, and
-        // the rays must reach it. The keyboard is a panel surface, so those rays already cover it.
-        let panel_pointers: &[PointerRay] = if menu_placement.is_some() {
-            &[]
-        } else {
-            &pointers
-        };
+        // Both the menu and the keyboard are drawn as `PanelSurface`s inside `PanelGeometry`, so
+        // they stay locked to the panels with zero lag and the in-pass rays cover all of them.
+        let panel_pointers: &[PointerRay] = &pointers;
 
         let rollback_newly_ready = |pictures: &mut HashMap<u8, StreamPicture>, ids: &[u8]| {
             for &id in ids {
@@ -1478,45 +1522,7 @@ impl DesktopStreamContext {
             }
         };
 
-        let overlay = if pointers.is_empty() || menu_placement.is_none() {
-            None
-        } else {
-            let left = match graphics::acquire_swapchain_image(&mut self.overlay_swapchains[0]) {
-                Ok(index) => index,
-                Err(error) => {
-                    rollback_newly_ready(&mut self.pictures, &newly_ready);
-                    return Err(error);
-                }
-            };
-            let right = match graphics::acquire_swapchain_image(&mut self.overlay_swapchains[1]) {
-                Ok(index) => index,
-                Err(error) => {
-                    self.overlay_swapchains[0].release_image().ok();
-                    rollback_newly_ready(&mut self.pictures, &newly_ready);
-                    return Err(error);
-                }
-            };
-            self.gpu_timer.begin(TIMED_OVERLAY_PASS);
-            self.overlay.render(
-                [(left, &views[0]), (right, &views[1])].map(|(swapchain_index, view)| {
-                    DesktopOverlayView {
-                        swapchain_index,
-                        view_params: ViewParams {
-                            pose: crate::from_xr_pose(view.pose),
-                            fov: crate::from_xr_fov(view.fov),
-                        },
-                    }
-                }),
-                &[],
-                &pointers,
-            );
-            self.gpu_timer.end(TIMED_OVERLAY_PASS);
-            let left_release = self.overlay_swapchains[0].release_image();
-            let right_release = self.overlay_swapchains[1].release_image();
-            left_release?;
-            right_release?;
-            Some(())
-        };
+        let overlay: Option<()> = None;
 
         self.gpu_timer.end_frame();
         let now = Instant::now();
@@ -1532,6 +1538,9 @@ impl DesktopStreamContext {
                 panel_surface(picture, stream, crt, now)
             })
             .collect::<Vec<_>>();
+        if let Some(menu_surface) = menu_surface {
+            surfaces.push(menu_surface);
+        }
         if let Some(keyboard_surface) = keyboard_surface {
             surfaces.push(keyboard_surface);
         }
@@ -1709,10 +1718,7 @@ impl DesktopStreamContext {
         } else {
             None
         };
-        let mut quads = Vec::new();
-        if let Some(placement) = menu_placement {
-            quads.push(self.layer_quad(OverlaySurface::Menu, &placement));
-        }
+        let quads = Vec::new();
 
         let overlay = overlay.map(|()| {
             let rect = xr::Rect2Di {
@@ -1742,7 +1748,8 @@ impl DesktopStreamContext {
             )
         });
 
-        if !reported_timestamps.is_empty()
+        if !self.overlay_mode
+            && !reported_timestamps.is_empty()
             && let Some(xr_now) = crate::xr_runtime_now(self.xr_session.instance())
         {
             let vsync_queue =
@@ -1899,20 +1906,62 @@ impl DesktopStreamContext {
         menu: &[MenuQuad],
         labels: &[String],
         frame: &MenuFrame,
-    ) -> Option<MenuPlacement> {
+    ) -> Option<PanelSurface> {
         let size = menu_texture_size(frame.width_m, frame.height_m, frame.button_height_m);
-        // The quads are in the room, placed from the same frame, so a moved or resized menu
-        // differs in them too.
-        let view = view_params_for_panel(frame.pose, frame.width_m, frame.height_m);
-        self.paint_layer(OverlaySurface::Menu, size, &view, menu, labels)?;
-        Some(MenuPlacement {
-            pose: Pose {
-                orientation: frame.pose.orientation,
-                position: frame.pose.position
-                    + frame.pose.orientation * Vec3::Z * MENU_LAYER_OFFSET_M,
-            },
-            width_m: frame.width_m,
-            height_m: frame.height_m,
+        if self
+            .menu_picture
+            .as_ref()
+            .is_none_or(|picture| picture.size != size)
+        {
+            let target =
+                DesktopPictureTarget::new(Rc::clone(&self.gfx_context), size, self.format, 1);
+            self.overlay
+                .set_targets(OverlaySurface::Menu, &[target.vk_image()], size);
+            self.menu_picture = Some(MenuPicture {
+                target,
+                size,
+                painted: None,
+            });
+        }
+        let unchanged = self.menu_picture.as_ref().is_some_and(|picture| {
+            picture
+                .painted
+                .as_ref()
+                .is_some_and(|(painted, painted_labels)| {
+                    painted.as_slice() == menu && painted_labels == labels
+                })
+        });
+        if !unchanged {
+            let view = view_params_for_panel(frame.pose, frame.width_m, frame.height_m);
+            self.gpu_timer.begin(TIMED_MENU_PASS);
+            self.overlay
+                .render_surface(OverlaySurface::Menu, 0, &view, menu);
+            self.gpu_timer.end(TIMED_MENU_PASS);
+            if let Some(picture) = self.menu_picture.as_mut() {
+                picture.painted = Some((menu.to_vec(), labels.to_vec()));
+            } else {
+                return None;
+            }
+        }
+        let picture = self.menu_picture.as_ref()?;
+        let texture = picture.target.sample_view();
+        let orientation = frame.pose.orientation.normalize();
+        Some(PanelSurface {
+            texture: [texture; 2],
+            texture_size: [picture.size; 2],
+            uv: [[0.0, 0.0, 1.0, 1.0]; 2],
+            previous: [texture; 2],
+            blend: 1.0,
+            center: frame.pose.position + orientation * Vec3::Z * MENU_LAYER_OFFSET_M,
+            right: orientation * Vec3::X * (frame.width_m * 0.5),
+            up: orientation * Vec3::Y * (frame.height_m * 0.5),
+            mipmapped: false,
+            color: PanelColor::default(),
+            cutout: true,
+            blend_over: true,
+            curve: 0.0,
+            shade: 1.0,
+            opacity: 1.0,
         })
     }
 
@@ -1973,110 +2022,8 @@ impl DesktopStreamContext {
             blend_over: true,
             curve: 0.0,
             shade: 1.0,
+            opacity: 1.0,
         })
-    }
-
-    /// Draws `quads` into `surface`'s layer unless it already shows them. `None` when the layer
-    /// cannot be drawn.
-    fn paint_layer(
-        &mut self,
-        surface: OverlaySurface,
-        size: UVec2,
-        view: &ViewParams,
-        quads: &[MenuQuad],
-        labels: &[String],
-    ) -> Option<()> {
-        if let Err(error) = self.ensure_layer(surface, size) {
-            error!("Desktop {surface:?} layer failed: {error}");
-            return None;
-        }
-        let unchanged = self.layers[surface as usize]
-            .as_ref()?
-            .painted
-            .as_ref()
-            .is_some_and(|(painted, painted_labels)| {
-                painted.as_slice() == quads && painted_labels == labels
-            });
-        if unchanged {
-            return Some(());
-        }
-        let index = {
-            let layer = self.layers[surface as usize].as_mut()?;
-            layer.painted = None;
-            match graphics::acquire_swapchain_image(&mut layer.swapchain) {
-                Ok(index) => index,
-                Err(error) => {
-                    error!("Desktop {surface:?} swapchain acquire failed: {error:?}");
-                    return None;
-                }
-            }
-        };
-        self.gpu_timer.begin(TIMED_MENU_PASS);
-        self.overlay.render_surface(surface, index, view, quads);
-        self.gpu_timer.end(TIMED_MENU_PASS);
-        let layer = self.layers[surface as usize].as_mut()?;
-        if let Err(error) = layer.swapchain.release_image() {
-            error!("Desktop {surface:?} swapchain release failed: {error:?}");
-            return None;
-        }
-        layer.painted = Some((quads.to_vec(), labels.to_vec()));
-        Some(())
-    }
-
-    fn ensure_layer(&mut self, surface: OverlaySurface, size: UVec2) -> Result<()> {
-        if self.layers[surface as usize]
-            .as_ref()
-            .is_some_and(|layer| layer.size == size)
-        {
-            return Ok(());
-        }
-        let swapchain =
-            AppSwapchain::create(&self.xr_session, &self.gfx_context, size, self.format)?;
-        let images = swapchain
-            .enumerate_images()
-            .map_err(|error| anyhow!("{error:?}"))?;
-        self.overlay.set_targets(surface, &images, size);
-        info!("Desktop {surface:?} is {}x{}", size.x, size.y);
-        self.layers[surface as usize] = Some(MenuLayer {
-            size,
-            swapchain,
-            painted: None,
-        });
-        Ok(())
-    }
-
-    fn layer_quad<'a>(
-        &'a self,
-        surface: OverlaySurface,
-        placement: &MenuPlacement,
-    ) -> xr::CompositionLayerQuad<'a, xr::Vulkan> {
-        let layer = self.layers[surface as usize]
-            .as_ref()
-            .expect("a layer exists after it is painted");
-        xr::CompositionLayerQuad::new()
-            .layer_flags(
-                xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA
-                    | xr::CompositionLayerFlags::UNPREMULTIPLIED_ALPHA,
-            )
-            .space(&self.stage_reference_space)
-            .eye_visibility(xr::EyeVisibility::BOTH)
-            .sub_image(
-                xr::SwapchainSubImage::new()
-                    .swapchain(&layer.swapchain)
-                    .image_array_index(0)
-                    .image_rect(xr::Rect2Di {
-                        offset: xr::Offset2Di { x: 0, y: 0 },
-                        extent: xr::Extent2Di {
-                            width: layer.size.x as _,
-                            height: layer.size.y as _,
-                        },
-                    }),
-            )
-            .pose(crate::to_xr_pose(placement.pose))
-            .size(xr::Extent2Df {
-                width: placement.width_m,
-                height: placement.height_m,
-            })
     }
 }
 
@@ -2186,6 +2133,7 @@ fn panel_surface(
         blend_over: false,
         curve: picture.curve,
         shade: picture.shade,
+        opacity: picture.opacity,
     })
 }
 
@@ -2225,7 +2173,11 @@ fn desktop_input_loop(
 
     // Repeated so a streamer that reconnected, or dropped a packet, still learns it.
     let mut sent_look: Option<(Option<StreamSourceId>, Instant)> = None;
-    let mut detail = DetailSteps::new(&DETAIL_STEPS);
+    let mut detail = DetailSteps::new(if overlay_mode {
+        &OVERLAY_DETAIL_STEPS
+    } else {
+        &DETAIL_STEPS
+    });
     let mut fovea_steps = DetailSteps::new(&FOVEA_STEPS);
     let mut sent_detail: Option<Instant> = None;
     // What was last sent of each source besides its long side: frame limit, gaze step, in view,
@@ -2239,7 +2191,8 @@ fn desktop_input_loop(
     let mut deadline = Instant::now();
     let mut last_iteration = Instant::now();
     while running.value() {
-        if overlay_mode && !overlay_edit_mode.load(Ordering::Relaxed) {
+        let pinned_only = overlay_mode && !overlay_edit_mode.load(Ordering::Relaxed);
+        if pinned_only && !panel.lock().has_pinned_panels() {
             thread::sleep(Duration::from_millis(20));
             last_iteration = Instant::now();
             deadline = last_iteration;
@@ -2291,70 +2244,87 @@ fn desktop_input_loop(
             .min(0.1);
         last_iteration = iteration;
         let mut right_trigger_raw = false;
-        for hand in 0..2 {
-            let data = interaction::get_hand_data(
-                &xr_session,
-                platform,
-                stage_reference_space,
-                now,
-                &int_ctx.hands_interaction[hand],
-                &mut last_controller_poses[hand],
-                &mut last_palm_poses[hand],
-                true,
-            );
-            let controller_aim = data.raw_aim_motion.map(|m| m.pose).or_else(|| {
-                interaction::aim_pose(
+        if pinned_only {
+            // Track grip poses for hand-anchored pinned panels without capturing VR inputs.
+            for hand in 0..2 {
+                let data = interaction::get_hand_data(
                     &xr_session,
-                    &int_ctx.hands_interaction[hand],
+                    platform,
                     stage_reference_space,
                     now,
-                )
-            });
-            let right = hand == 1;
-            let gesture = if controller_aim.is_some() {
-                gestures[hand].lost();
-                if hand_announced[hand] {
-                    info!("Desktop hand {} is holding a controller", side_name(hand));
-                    hand_announced[hand] = false;
-                }
-                None
-            } else if let Some(joints) = data.skeleton_joints {
-                if !hand_announced[hand] {
-                    info!("Desktop hand {} is tracking", side_name(hand));
-                    hand_announced[hand] = true;
-                }
-                gestures[hand].update(&joints, head, dt)
-            } else {
-                if hand_announced[hand] {
-                    info!("Desktop hand {} lost", side_name(hand));
-                    hand_announced[hand] = false;
-                }
-                gestures[hand].lost();
-                None
-            };
-            let trigger_down =
-                interaction::trigger_pulled(&xr_session, &int_ctx.button_actions, right);
-            if right {
-                right_trigger_raw = trigger_down;
+                    &int_ctx.hands_interaction[hand],
+                    &mut last_controller_poses[hand],
+                    &mut last_palm_poses[hand],
+                    false,
+                );
+                grips[hand] = data.grip_motion.map(|motion| motion.pose);
             }
-            let side = crate::desktop_hands::side_input(
-                controller_aim,
-                data.grip_motion.map(|_| last_controller_poses[hand]),
-                trigger_down && !(right && crate::capture_button::is_held()),
-                interaction::squeeze_held(&xr_session, &int_ctx.button_actions, right),
-                interaction::thumbstick(&xr_session, &int_ctx.button_actions, right),
-                interaction::thumb_on_buttons(&xr_session, &int_ctx.button_actions, right),
-                gesture,
-            );
-            grips[hand] = side.grip;
-            aims[hand] = side.aim;
-            grab_aims[hand] = side.grab_aim;
-            tips[hand] = side.tip;
-            trigger[hand] = side.trigger;
-            squeeze[hand] = side.squeeze;
-            stick[hand] = side.stick;
-            thumb[hand] = side.thumb;
-            menu |= side.menu;
+        } else {
+            for hand in 0..2 {
+                let data = interaction::get_hand_data(
+                    &xr_session,
+                    platform,
+                    stage_reference_space,
+                    now,
+                    &int_ctx.hands_interaction[hand],
+                    &mut last_controller_poses[hand],
+                    &mut last_palm_poses[hand],
+                    true,
+                );
+                let controller_aim = data.raw_aim_motion.map(|m| m.pose).or_else(|| {
+                    interaction::aim_pose(
+                        &xr_session,
+                        &int_ctx.hands_interaction[hand],
+                        stage_reference_space,
+                        now,
+                    )
+                });
+                let right = hand == 1;
+                let gesture = if controller_aim.is_some() {
+                    gestures[hand].lost();
+                    if hand_announced[hand] {
+                        info!("Desktop hand {} is holding a controller", side_name(hand));
+                        hand_announced[hand] = false;
+                    }
+                    None
+                } else if let Some(joints) = data.skeleton_joints {
+                    if !hand_announced[hand] {
+                        info!("Desktop hand {} is tracking", side_name(hand));
+                        hand_announced[hand] = true;
+                    }
+                    gestures[hand].update(&joints, head, dt)
+                } else {
+                    if hand_announced[hand] {
+                        info!("Desktop hand {} lost", side_name(hand));
+                        hand_announced[hand] = false;
+                    }
+                    gestures[hand].lost();
+                    None
+                };
+                let trigger_down =
+                    interaction::trigger_pulled(&xr_session, &int_ctx.button_actions, right);
+                if right {
+                    right_trigger_raw = trigger_down;
+                }
+                let side = crate::desktop_hands::side_input(
+                    controller_aim,
+                    data.grip_motion.map(|_| last_controller_poses[hand]),
+                    trigger_down && !(right && crate::capture_button::is_held()),
+                    interaction::squeeze_held(&xr_session, &int_ctx.button_actions, right),
+                    interaction::thumbstick(&xr_session, &int_ctx.button_actions, right),
+                    interaction::thumb_on_buttons(&xr_session, &int_ctx.button_actions, right),
+                    gesture,
+                );
+                grips[hand] = side.grip;
+                aims[hand] = side.aim;
+                grab_aims[hand] = side.grab_aim;
+                tips[hand] = side.tip;
+                trigger[hand] = side.trigger;
+                squeeze[hand] = side.squeeze;
+                stick[hand] = side.stick;
+                thumb[hand] = side.thumb;
+                menu |= side.menu;
+            }
         }
         let gaze = interaction::eye_gaze_pose(
             &xr_session,
@@ -2404,22 +2374,47 @@ fn desktop_input_loop(
             let mut panel = panel.lock();
             panel.set_clock(now_instant);
             panel.set_gaze(gaze);
-            // A fist has no click ray, but the grab still needs the ray it closed on.
-            panel.set_aims(grab_aims);
-            panel.set_hand_tips(tips);
-            panel.update(head, grips, squeeze, stick, dt);
-            if menu {
-                panel.toggle_menu();
-                info!("Thumb-ring pinch: panel menu");
-            }
-            let pointers = panel.poll_pointer(aims, trigger, thumb);
-            let cursor = panel.poll_cursor(aims);
-            let scroll = panel.poll_scroll(aims, stick, dt);
-            let selections = panel.take_selections();
-            let closed_panels = panel.take_closed_panels();
-            let player_controls = panel.take_player_controls();
-            let key_events = panel.take_key_events();
-            let clicks = panel.take_key_haptics();
+            let (
+                pointers,
+                cursor,
+                scroll,
+                selections,
+                closed_panels,
+                player_controls,
+                key_events,
+                clicks,
+            ) = if pinned_only {
+                panel.update_anchors(head, grips);
+                (
+                    Vec::new(),
+                    None,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                )
+            } else {
+                // A fist has no click ray, but the grab still needs the ray it closed on.
+                panel.set_aims(grab_aims);
+                panel.set_hand_tips(tips);
+                panel.update(head, grips, squeeze, stick, dt);
+                if menu {
+                    panel.toggle_menu();
+                    info!("Thumb-ring pinch: panel menu");
+                }
+                (
+                    panel.poll_pointer(aims, trigger, thumb),
+                    panel.poll_cursor(aims),
+                    panel.poll_scroll(aims, stick, dt),
+                    panel.take_selections(),
+                    panel.take_closed_panels(),
+                    panel.take_player_controls(),
+                    panel.take_key_events(),
+                    panel.take_key_haptics(),
+                )
+            };
             let look = panel.looked_source();
             let gaze_focus = panel.gaze_focus();
             let needs = should_check_needs.then(|| panel.source_needs());

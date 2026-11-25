@@ -4,6 +4,8 @@ layout(push_constant) uniform PushConstant {
     mat4 transform;
     uint object_type;
     float floor_side;
+    vec2 _pad;
+    vec4 hover_rect;
 } pc;
 
 layout(set = 0, binding = 0) uniform sampler2D hud_tex;
@@ -48,6 +50,25 @@ void main() {
         vec3 col = mix(vec3(0.38, 0.72, 1.0), vec3(1.0), core);
         out_color = vec4(col, alpha);
     } else { // Frosted glass HUD card
-        out_color = texture(hud_tex, in_uv);
+        vec4 tex = texture(hud_tex, in_uv);
+        if (pc.hover_rect.z > pc.hover_rect.x
+            && in_uv.x >= pc.hover_rect.x && in_uv.x <= pc.hover_rect.z
+            && in_uv.y >= pc.hover_rect.y && in_uv.y <= pc.hover_rect.w) {
+            // Rounded-box SDF in pixel space (1280x768) matching the 22px button radius.
+            vec2 px_size = vec2(1280.0, 768.0);
+            vec2 bmin = pc.hover_rect.xy * px_size;
+            vec2 bmax = pc.hover_rect.zw * px_size;
+            vec2 center = 0.5 * (bmin + bmax);
+            vec2 half_ext = 0.5 * (bmax - bmin);
+            float r = 22.0;
+            vec2 q = abs(in_uv * px_size - center) - (half_ext - vec2(r));
+            float sdf = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+            float inside = 1.0 - smoothstep(-1.0, 1.0, sdf);
+            float rim = (1.0 - smoothstep(-3.0, -1.0, sdf)) * inside;
+            float border = inside - rim;
+            tex.rgb = mix(tex.rgb, tex.rgb + vec3(0.08, 0.11, 0.16), inside);
+            tex.rgb = mix(tex.rgb, vec3(0.75, 0.88, 1.0), border * 0.65);
+        }
+        out_color = tex;
     }
 }

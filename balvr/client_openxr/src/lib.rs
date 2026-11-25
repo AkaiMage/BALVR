@@ -1355,7 +1355,7 @@ pub fn entry_point() {
                         .render_prepared(prepared_vr.unwrap(), vsync_time)
                         .and_then(|(vr_layer, display_time)| {
                             if let Some(overlay) = &mut vr_overlay
-                                && overlay.is_overlay_edit_mode()
+                                && overlay.should_render_overlay()
                             {
                                 let overlay_frame = overlay.render(vsync_time)?;
                                 Ok((
@@ -1534,7 +1534,7 @@ fn apply_capture_actions<'a>(
                 Rc::clone(graphics_context),
                 Arc::clone(interaction_context),
                 default_view_resolution,
-                max_view_resolution,
+                UVec2::min(max_view_resolution, UVec2::splat(2160)),
                 30.0,
                 false,
             ) {

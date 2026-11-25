@@ -31,6 +31,7 @@ layout(set = 0, binding = 0) uniform PanelUniforms {
     vec4 tone;
     vec4 fovea;
     vec4 extra;        // x = sharpening, y = 1.0 / columns, zw = texture_size
+    vec4 opacity_pad;  // x = opacity
 } u;
 layout(set = 1, binding = 0) uniform mediump sampler2D picture;
 layout(set = 1, binding = 1) uniform mediump sampler2D previous;
@@ -175,7 +176,7 @@ void main() {
     if (u.tone != NEUTRAL_TONE) {
         straight = apply_tone(straight, u.tone);
     }
-    color = vec4(straight * u.up_shade.w, sampled.a);
+    color = vec4(straight * u.up_shade.w, sampled.a * u.opacity_pad.x);
 }
 
 #else
@@ -268,7 +269,7 @@ void main() {
     if (u.tone != NEUTRAL_TONE) {
         sampled = apply_tone(sampled, u.tone);
     }
-    color = vec4(sampled * u.up_shade.w, 1.0);
+    color = vec4(sampled * u.up_shade.w, u.opacity_pad.x);
 }
 
 #endif

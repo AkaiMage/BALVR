@@ -17,6 +17,7 @@ layout(set = 0, binding = 0) uniform PanelUniforms {
     vec4 tone;
     vec4 fovea;
     vec4 extra;        // x = sharpening, y = 1.0 / columns, zw = texture_size
+    vec4 opacity_pad;  // x = opacity
 } u;
 
 layout(location = 0) out vec2 uv;

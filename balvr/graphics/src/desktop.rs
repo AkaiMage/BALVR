@@ -1241,6 +1241,8 @@ pub struct PanelSurface {
     pub curve: f32,
     /// Multiplies the picture. 1 leaves it. Below 1 darkens a curved panel whose menu is open.
     pub shade: f32,
+    /// Straight alpha multiplier (`1.0` = opaque, `< 1.0` = translucent over VR / other panels).
+    pub opacity: f32,
 }
 
 #[repr(C)]
@@ -1264,6 +1266,7 @@ struct PanelUbo {
     tone: [f32; 4],
     fovea: [f32; 4],
     extra: [f32; 4],
+    opacity_pad: [f32; 4],
 }
 
 #[repr(C)]
@@ -1996,8 +1999,8 @@ fn build_panel_pipeline_set(
         .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
         .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
         .color_blend_op(vk::BlendOp::ADD)
-        .src_alpha_blend_factor(vk::BlendFactor::ZERO)
-        .dst_alpha_blend_factor(vk::BlendFactor::ONE)
+        .src_alpha_blend_factor(vk::BlendFactor::ONE)
+        .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
         .alpha_blend_op(vk::BlendOp::ADD)
         .color_write_mask(vk::ColorComponentFlags::RGBA);
 
@@ -2812,6 +2815,7 @@ impl PanelGeometry {
                         tex_size.x,
                         tex_size.y,
                     ],
+                    opacity_pad: [panel.opacity.clamp(0.0, 1.0), 0.0, 0.0, 0.0],
                 };
                 let dyn_off = self.panel_ubo.write(slot, &ubo);
 
@@ -3783,7 +3787,7 @@ impl DesktopOverlayRenderer {
             }
         }
 
-        let surfaces = [(MENU_LABELS, false), (KEY_LABELS, true)].map(|(style, premultiplied)| {
+        let surfaces = [(MENU_LABELS, true), (KEY_LABELS, true)].map(|(style, premultiplied)| {
             let lines = vec![" ".to_owned()];
             let atlas = LabelAtlas::new(&context, label_set_layout, label_sampler, &lines, style);
             SurfaceState {
@@ -4611,6 +4615,7 @@ mod tests {
             blend_over: false,
             curve: 0.0,
             shade: 1.0,
+            opacity: 1.0,
         };
         let frame = panel_layer_frame(&eye, &[panel], UVec2::new(2560, 2560)).unwrap();
         assert!(frame.view.fov.right < 0.5, "{}", frame.view.fov.right);
@@ -4653,6 +4658,7 @@ mod tests {
             blend_over: false,
             curve: 0.0,
             shade: 1.0,
+            opacity: 1.0,
         };
         let frame = panel_layer_frame(&eye, &[panel], UVec2::new(2560, 2560)).unwrap();
         assert!(

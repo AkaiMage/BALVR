@@ -479,6 +479,7 @@ fn desktop_video_receive_loop(
     disconnect_notif: Arc<Condvar>,
     mut video_receiver: StreamReceiver<DesktopVideoPacketHeader>,
     avoid_video_glitching: bool,
+    report_stats: bool,
 ) {
     #[cfg(target_os = "android")]
     crate::raise_thread_priority();
@@ -538,7 +539,7 @@ fn desktop_video_receive_loop(
             continue;
         };
 
-        if let Some(stats) = &mut *ctx.statistics_manager.lock() {
+        if report_stats && let Some(stats) = &mut *ctx.statistics_manager.lock() {
             stats.report_video_packet_received(header.timestamp);
         }
 
@@ -872,6 +873,7 @@ fn connection_pipeline(
                 disconnect_notif,
                 desktop_video_receiver,
                 avoid_video_glitching,
+                !is_vr,
             )
         }
     });

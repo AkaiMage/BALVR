@@ -44,6 +44,8 @@ struct QuadPushConstants {
     transform: [f32; 16],
     object_type: u32,
     floor_side: f32,
+    _pad: [f32; 2],
+    hover_rect: [f32; 4],
 }
 
 #[repr(C)]
@@ -2116,6 +2118,7 @@ impl LobbyRenderer {
         view_params: [LobbyViewParams; 2],
         card_transform: Mat4,
         pointers: &[LobbyPointer],
+        hovered_button: Option<LobbyButton>,
         hand_data: [HandData; 2],
         controller_inputs: [LobbyControllerInput; 2],
         body_skeleton: Option<BodySkeleton>,
@@ -2241,11 +2244,27 @@ impl LobbyRenderer {
                     device.cmd_set_viewport(cmd, 0, &viewport);
                     device.cmd_set_scissor(cmd, 0, &scissor);
 
+                    let hover_rect = hovered_button
+                        .and_then(|btn| {
+                            LOBBY_BUTTON_RECTS
+                                .iter()
+                                .chain(LOBBY_LAUNCH_BUTTON_RECTS.iter())
+                                .find(|&&(b, _)| b == btn)
+                                .map(|&(_, rect)| rect)
+                        })
+                        .unwrap_or([0.0; 4]);
+
                     let draw_quad = |transform: Mat4, object_type: u32, floor_side: f32| {
                         let pc = QuadPushConstants {
                             transform: transform.to_cols_array(),
                             object_type,
                             floor_side,
+                            _pad: [0.0; 2],
+                            hover_rect: if object_type == 1 {
+                                hover_rect
+                            } else {
+                                [0.0; 4]
+                            },
                         };
                         device.cmd_push_constants(
                             cmd,

@@ -93,7 +93,11 @@ const EFFECT_BUTTON: usize = 4;
 const SOURCE_BUTTON: usize = 5;
 /// Checkbox that shows the virtual keyboard. It sits under the rotation checkbox.
 const KEYBOARD_BUTTON: usize = 6;
-const MENU_BUTTONS: usize = 7;
+/// Checkbox that keeps this panel visible in VR gameplay when Overlay Edit Mode is off.
+const PIN_BUTTON: usize = 7;
+/// Cycles which space this panel is anchored to: Room, Left hand, Right hand, or Head.
+const ANCHOR_BUTTON: usize = 8;
+const MENU_BUTTONS: usize = 9;
 /// Label lines after the buttons': the menu's title, the source header, then the hint at the
 /// bottom. The open section's rows, settings or sources, follow.
 const TITLE_LABEL: usize = MENU_BUTTONS;
@@ -180,8 +184,11 @@ const COLOR_SETTINGS: [StepSetting; 5] = [
 /// Frame rates a panel can be limited to, slowest first. Past the last one the panel takes every
 /// frame the PC encodes, at up to the headset's refresh rate.
 const FRAME_LIMITS: [u16; 7] = [5, 10, 15, 20, 30, 45, 60];
-/// The picture section's rows: the color settings, the frame rate, the 3D mode, then Reset.
-const FRAME_RATE_ROW: usize = COLOR_SETTINGS.len();
+const OPACITY_MIN: f32 = 0.15;
+const OPACITY_STEP: f32 = 0.05;
+/// The picture section's rows: the color settings, opacity, the frame rate, the 3D mode, then Reset.
+const OPACITY_ROW: usize = COLOR_SETTINGS.len();
+const FRAME_RATE_ROW: usize = OPACITY_ROW + 1;
 /// Picks how the panel splits its source into the two eyes' views.
 const STEREO_ROW: usize = FRAME_RATE_ROW + 1;
 /// In `CrtEffect` field order: lines, scanlines, mask, curvature, glow, vignette.
@@ -560,10 +567,46 @@ fn unknown_player(source: StreamSourceId) -> DesktopPlayerState {
     }
 }
 
-/// How one picture looks: its color correction, how often it updates, and its effect.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// Which coordinate space a panel is anchored to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PanelAnchor {
+    #[default]
+    Room,
+    LeftHand,
+    RightHand,
+    Head,
+}
+
+const PANEL_ANCHORS: [PanelAnchor; 4] = [
+    PanelAnchor::Room,
+    PanelAnchor::LeftHand,
+    PanelAnchor::RightHand,
+    PanelAnchor::Head,
+];
+
+impl PanelAnchor {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Room => "Room",
+            Self::LeftHand => "Left hand",
+            Self::RightHand => "Right hand",
+            Self::Head => "Head",
+        }
+    }
+
+    fn next(self) -> Self {
+        let idx = PANEL_ANCHORS.iter().position(|&a| a == self).unwrap_or(0);
+        PANEL_ANCHORS[(idx + 1) % PANEL_ANCHORS.len()]
+    }
+}
+
+/// How one picture looks: its color correction, opacity, how often it updates, its effect,
+/// and its VR overlay pin/anchor behavior.
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct PanelLook {
     color: PanelColor,
+    /// Straight alpha multiplier (`OPACITY_MIN..=1.0`).
+    opacity: f32,
     /// Most frames per second the picture asks for. `None` takes every frame.
     frame_limit: Option<u16>,
     effect: EffectKind,
@@ -575,6 +618,26 @@ struct PanelLook {
     /// Total arc of the panel, in degrees. 0 is flat. The width is the arc length, and the edges
     /// come toward the viewer.
     curve_deg: f32,
+    /// When true, this panel stays visible in VR gameplay when Overlay Edit Mode is off.
+    pinned: bool,
+    /// Which space this panel rides along with.
+    anchor: PanelAnchor,
+}
+
+impl Default for PanelLook {
+    fn default() -> Self {
+        Self {
+            color: PanelColor::default(),
+            opacity: 1.0,
+            frame_limit: None,
+            effect: EffectKind::default(),
+            crt: CrtEffect::default(),
+            stereo: StereoMode::default(),
+            curve_deg: 0.0,
+            pinned: false,
+            anchor: PanelAnchor::Room,
+        }
+    }
 }
 
 impl PanelLook {
@@ -703,6 +766,10 @@ pub struct DesktopPanel {
     last_cursor: Option<(f32, f32, StreamSourceId)>,
     /// Latest head pose. The menu uses it only before eye tracking has produced a sample.
     head: Pose,
+    /// Latest hand grip poses (left, right), used for hand-anchored panels.
+    last_hands: [Option<Pose>; 2],
+    /// Local pose offset of the first panel relative to its anchor when `look.anchor != Room`.
+    anchor_offset: Option<Pose>,
     /// Combined eye gaze in stage space. This chooses the panel the menu opens on.
     gaze: Option<Pose>,
     /// The eyes' combined field of view, about the head. `None` until the first frame is drawn.
@@ -803,6 +870,10 @@ pub struct PanelPicture {
     pub curve: f32,
     /// 1 leaves the picture. Below 1 darkens it because this panel's menu is open.
     pub shade: f32,
+    /// Straight alpha multiplier (`OPACITY_MIN..=1.0`).
+    pub opacity: f32,
+    /// Whether this panel stays visible during VR gameplay when Edit Mode is off.
+    pub pinned: bool,
 }
 
 /// What one shown source needs from its stream, over every panel showing it.
@@ -851,6 +922,7 @@ struct CopyPanel {
     source: StreamSourceId,
     allow_rotation: bool,
     look: PanelLook,
+    anchor_offset: Option<Pose>,
 }
 
 /// What a ray is on in a setting row.
@@ -929,6 +1001,8 @@ impl DesktopPanel {
                 orientation: Quat::IDENTITY,
                 position: Vec3::ZERO,
             },
+            last_hands: [None, None],
+            anchor_offset: None,
             gaze: None,
             view_fov: None,
             menu_panel: None,
@@ -1076,11 +1150,13 @@ impl DesktopPanel {
                         )
                     }),
                     curve: curve_half_angle(look.curve_deg),
-                    shade: if self.menu_panel == Some(id) && look.curve_deg > 0.0 {
+                    shade: if self.menu_panel == Some(id) {
                         0.58
                     } else {
                         1.0
                     },
+                    opacity: look.opacity,
+                    pinned: look.pinned,
                 })
             })
             .collect()
@@ -1185,6 +1261,45 @@ impl DesktopPanel {
         self.keyboard.set_poke_tips(tips);
     }
 
+    pub fn has_pinned_panels(&self) -> bool {
+        (!self.emptied && self.look.pinned) || self.copies.iter().any(|c| c.look.pinned)
+    }
+
+    fn anchor_pose(anchor: PanelAnchor, head: Pose, hands: [Option<Pose>; 2]) -> Option<Pose> {
+        match anchor {
+            PanelAnchor::Room => None,
+            PanelAnchor::LeftHand => hands[0],
+            PanelAnchor::RightHand => hands[1],
+            PanelAnchor::Head => Some(head),
+        }
+    }
+
+    /// Updates poses for any anchored (`LeftHand`, `RightHand`, `Head`) panels not currently
+    /// being grabbed. Safe to call even when VR Overlay Edit Mode is off so pinned wrist/head
+    /// panels track smoothly during gameplay.
+    pub fn update_anchors(&mut self, head: Pose, hands: [Option<Pose>; 2]) {
+        self.head = head;
+        self.last_hands = hands;
+        let grabbed = self.grab.is_some().then_some(self.grab_panel);
+        if !self.emptied
+            && grabbed != Some(PANEL_ID)
+            && let Some(anchor) = Self::anchor_pose(self.look.anchor, head, hands)
+            && let Some(offset) = self.anchor_offset
+        {
+            self.pose = anchor * offset;
+        }
+        for copy in &mut self.copies {
+            if grabbed == Some(copy.id) {
+                continue;
+            }
+            if let Some(anchor) = Self::anchor_pose(copy.look.anchor, head, hands)
+                && let Some(offset) = copy.anchor_offset
+            {
+                copy.pose = anchor * offset;
+            }
+        }
+    }
+
     /// `hands`, `squeeze`, and `stick` are left then right. Stick x is right and y is up.
     pub fn update(
         &mut self,
@@ -1195,6 +1310,7 @@ impl DesktopPanel {
         dt: f32,
     ) {
         self.head = head;
+        self.last_hands = hands;
         if !self.placed {
             self.pose = upright_in_front(head, DISTANCE_M);
             self.placed = true;
@@ -1277,6 +1393,7 @@ impl DesktopPanel {
             }
             None => {}
         }
+        self.update_anchors(head, hands);
     }
 
     /// `aims`, `trigger`, and `thumb_on_buttons` are left then right. A click begins only on the
@@ -1438,15 +1555,17 @@ impl DesktopPanel {
         self.menu_panel.is_some()
     }
 
-    /// The panel the menu or a video's control bar is drawn on.
+    /// The tight card rectangle for the open menu, or the panel rect for a video's control bar.
     pub fn menu_frame(&self) -> Option<MenuFrame> {
-        if let Some((pose, width_m, height_m)) = self.menu_geom() {
-            let (_, button_height_m) = self.button_size();
-            return (button_height_m > 0.0).then_some(MenuFrame {
+        if let Some((pose, _, _)) = self.menu_geom() {
+            let (bw, bh) = self.button_size();
+            let width_m = bw + bh * 0.90;
+            let height_m = (self.menu_height_rows() + 0.45) * bh;
+            return (bh > 0.0).then_some(MenuFrame {
                 pose,
                 width_m,
                 height_m,
-                button_height_m,
+                button_height_m: bh,
             });
         }
         let id = self.shown_bar_panel()?;
@@ -1473,7 +1592,7 @@ impl DesktopPanel {
     }
 
     pub fn menu_quads(&self) -> Vec<MenuQuad> {
-        let Some((pose, width, height)) = self.menu_geom() else {
+        let Some((pose, _, _)) = self.menu_geom() else {
             return self
                 .shown_bar_panel()
                 .map_or_else(Vec::new, |id| self.bar_quads(id));
@@ -1482,26 +1601,8 @@ impl DesktopPanel {
         let card_height = self.menu_height_rows() * bh;
         let top = card_height * 0.5;
         let mut quads = Vec::with_capacity(24 + self.visible_sources().len() * 3);
-        // A curved panel is darkened in the panel pass, so the dim follows the arc. A flat
-        // one keeps this quad.
-        if self
-            .menu_panel
-            .is_none_or(|id| self.panel_look(id).curve_deg <= 0.0)
-        {
-            let mut dim = self.quad(
-                pose,
-                0.0,
-                0.0,
-                width * 0.5,
-                height * 0.5,
-                0.008,
-                [0.0, 0.0, 0.0, 0.42],
-                false,
-                [0.0, 1.0],
-            );
-            dim.corner_radius = 0.0;
-            quads.push(dim);
-        }
+        // The panel itself is dimmed in-shader via `PanelPicture::shade`, so the menu quad only
+        // covers the menu card itself (tight texture, zero full-panel transparent overdraw).
         // A quiet border and a solid surface keep text readable over any desktop.
         for (padding, depth, color) in [
             (0.10, 0.010, [0.0, 0.0, 0.0, 0.20]),
@@ -1534,7 +1635,7 @@ impl DesktopPanel {
         for (line, y, scale) in [
             (
                 SOURCE_HEADER_LABEL,
-                top - bh * (9.25 + self.section_height()),
+                top - bh * (11.45 + self.section_height()),
                 0.65,
             ),
             (HINT_LABEL, -top + bh * 0.55, 0.70),
@@ -1593,11 +1694,13 @@ impl DesktopPanel {
                 label.color = MENU_DANGER_TEXT;
             }
             quads.push(label);
-            if index == ROTATION_BUTTON || index == KEYBOARD_BUTTON {
+            if index == ROTATION_BUTTON || index == KEYBOARD_BUTTON || index == PIN_BUTTON {
                 let x = bw * 0.5 - bh * 0.38;
                 let half = bh * 0.16;
                 let checked = if index == KEYBOARD_BUTTON {
                     self.keyboard.shown()
+                } else if index == PIN_BUTTON {
+                    self.menu_look().pinned
                 } else {
                     self.menu_panel
                         .is_some_and(|id| self.panel_allows_rotation(id))
@@ -1844,6 +1947,8 @@ impl DesktopPanel {
             "Effect".to_string(),
             self.menu_source_name(),
             "Keyboard".to_string(),
+            "Pin in VR".to_string(),
+            format!("Anchor  {}", self.menu_look().anchor.name()),
             "Panel options".to_string(),
             "SOURCE".to_string(),
             match self.menu_subview {
@@ -1888,7 +1993,8 @@ impl DesktopPanel {
         let menu_id = self.menu_panel.unwrap_or(PANEL_ID);
         let source = self.panel_source(menu_id);
         let allow_rotation = self.panel_allows_rotation(menu_id);
-        let look = self.panel_look(menu_id);
+        let mut look = self.panel_look(menu_id);
+        look.anchor = PanelAnchor::Room;
         let copy_width = (width * DUPLICATE_SCALE).max(MIN_WIDTH_M.min(width));
         let forward = (self.head.position - pose.position).length() * DUPLICATE_FORWARD_FRACTION;
         self.copies.push(CopyPanel {
@@ -1899,6 +2005,7 @@ impl DesktopPanel {
             source,
             allow_rotation,
             look,
+            anchor_offset: None,
         });
         self.note_source(id);
         self.close_menu();
@@ -1938,6 +2045,7 @@ impl DesktopPanel {
             self.source = copy.source;
             self.allow_rotation = copy.allow_rotation;
             self.look = copy.look;
+            self.anchor_offset = copy.anchor_offset;
             self.pending_selects
                 .retain(|select| select.panel != copy.id);
             self.pending_closes.push(copy.id);
@@ -1980,6 +2088,7 @@ impl DesktopPanel {
                 self.source = show.source;
                 self.allow_rotation = false;
                 self.look = look;
+                self.anchor_offset = None;
                 self.note_source(PANEL_ID);
             } else {
                 let id = self.next_id;
@@ -1994,6 +2103,7 @@ impl DesktopPanel {
                     source: show.source,
                     allow_rotation: false,
                     look,
+                    anchor_offset: None,
                 });
                 self.note_source(id);
             }
@@ -2546,6 +2656,48 @@ impl DesktopPanel {
         );
     }
 
+    fn toggle_pin(&mut self) {
+        let Some(id) = self.menu_panel else {
+            return;
+        };
+        let Some(look) = self.panel_look_mut(id) else {
+            return;
+        };
+        look.pinned = !look.pinned;
+        let pinned = look.pinned;
+        info!(
+            "Desktop panel {id} {}",
+            if pinned { "pinned in VR" } else { "unpinned" }
+        );
+    }
+
+    fn set_panel_anchor_offset(&mut self, id: u64, offset: Option<Pose>) {
+        if id == PANEL_ID {
+            self.anchor_offset = offset;
+        } else if let Some(copy) = self.copies.iter_mut().find(|copy| copy.id == id) {
+            copy.anchor_offset = offset;
+        }
+    }
+
+    fn refresh_anchor_offset(&mut self, id: u64) {
+        let anchor = self.panel_look(id).anchor;
+        let offset = Self::anchor_pose(anchor, self.head, self.last_hands)
+            .map(|anchor_pose| anchor_pose.inverse() * self.panel_pose(id));
+        self.set_panel_anchor_offset(id, offset);
+    }
+
+    fn cycle_anchor(&mut self) {
+        let Some(id) = self.menu_panel else {
+            return;
+        };
+        let next = self.panel_look(id).anchor.next();
+        if let Some(look) = self.panel_look_mut(id) {
+            look.anchor = next;
+        }
+        self.refresh_anchor_offset(id);
+        info!("Desktop panel {id} anchor: {}", next.name());
+    }
+
     fn panel_allows_rotation(&self, id: u64) -> bool {
         if id == PANEL_ID {
             self.allow_rotation
@@ -2590,7 +2742,7 @@ impl DesktopPanel {
     /// Rows of `section`, Reset last. The effect section lists the chosen effect's settings.
     fn section_rows(&self, section: Section) -> usize {
         match section {
-            Section::Picture => COLOR_SETTINGS.len() + 3,
+            Section::Picture => COLOR_SETTINGS.len() + 4,
             Section::Effect => match self.menu_look().effect {
                 EffectKind::None => 2,
                 EffectKind::Crt => CRT_SETTINGS.len() + 2,
@@ -2607,6 +2759,9 @@ impl DesktopPanel {
             };
         }
         match (section, row) {
+            (Section::Picture, OPACITY_ROW) => {
+                format!("Opacity  {:.0}%", look.opacity * 100.0)
+            }
             (Section::Picture, FRAME_RATE_ROW) => match look.frame_limit {
                 Some(limit) => format!("Frame rate  {limit} fps"),
                 None => "Frame rate  Full".to_string(),
@@ -2623,6 +2778,7 @@ impl DesktopPanel {
     fn row_changed(&self, section: Section, row: usize) -> bool {
         let mut look = self.menu_look();
         match (section, row) {
+            (Section::Picture, OPACITY_ROW) => (look.opacity - 1.0).abs() > 1e-3,
             (Section::Picture, FRAME_RATE_ROW) => look.frame_limit.is_some(),
             (Section::Picture, STEREO_ROW) => look.stereo != StereoMode::Flat,
             (Section::Effect, EFFECT_KIND_ROW) => look.effect != EffectKind::None,
@@ -2645,6 +2801,10 @@ impl DesktopPanel {
             return;
         };
         match (section, row) {
+            (Section::Picture, OPACITY_ROW) => {
+                let cur = (look.opacity / OPACITY_STEP).round();
+                look.opacity = ((cur + steps as f32) * OPACITY_STEP).clamp(OPACITY_MIN, 1.0);
+            }
             (Section::Picture, FRAME_RATE_ROW) => {
                 look.frame_limit = step_frame_limit(look.frame_limit, steps);
             }
@@ -2702,6 +2862,7 @@ impl DesktopPanel {
         match section {
             Section::Picture => {
                 look.color = new.color;
+                look.opacity = new.opacity;
                 look.frame_limit = new.frame_limit;
                 look.stereo = new.stereo;
             }
@@ -2800,7 +2961,7 @@ impl DesktopPanel {
         } else {
             0.0
         };
-        11.4 + self.section_height() + dropdown
+        13.6 + self.section_height() + dropdown
     }
 
     fn button_size(&self) -> (f32, f32) {
@@ -2823,13 +2984,15 @@ impl DesktopPanel {
                 DUPLICATE_BUTTON => 1.85,
                 DELETE_BUTTON => 2.95,
                 ROTATION_BUTTON => 4.05,
-                KEYBOARD_BUTTON => 5.15,
-                COLOR_BUTTON => 7.35,
+                PIN_BUTTON => 5.15,
+                ANCHOR_BUTTON => 6.25,
+                KEYBOARD_BUTTON => 7.35,
+                COLOR_BUTTON => 9.55,
                 EFFECT_BUTTON => match self.menu_subview.section() {
-                    Some(Section::Picture) => 8.45 + self.section_height(),
-                    _ => 8.45,
+                    Some(Section::Picture) => 10.65 + self.section_height(),
+                    _ => 10.65,
                 },
-                _ => 9.95 + self.section_height(),
+                _ => 12.15 + self.section_height(),
             }
     }
 
@@ -2849,7 +3012,7 @@ impl DesktopPanel {
     fn curve_row_y(&self) -> f32 {
         let (_, height) = self.button_size();
         let top = self.menu_height_rows() * height * 0.5;
-        top - height * 6.25
+        top - height * 8.45
     }
 
     fn curve_label(&self) -> String {
@@ -3292,6 +3455,10 @@ impl DesktopPanel {
                         self.delete_open_panel();
                     } else if button == Some(ROTATION_BUTTON) {
                         self.toggle_rotation();
+                    } else if button == Some(PIN_BUTTON) {
+                        self.toggle_pin();
+                    } else if button == Some(ANCHOR_BUTTON) {
+                        self.cycle_anchor();
                     } else if button == Some(KEYBOARD_BUTTON) {
                         // A shown keyboard is what the menu was opened for: get it out of the way.
                         self.toggle_keyboard();
@@ -4214,6 +4381,9 @@ impl DesktopPanel {
                     .lerp(target.position, ease(HELD_POSITION_RATE)),
             },
         );
+        if id != KEYBOARD_ID && self.panel_look(id).anchor != PanelAnchor::Room {
+            self.refresh_anchor_offset(id);
+        }
     }
 
     /// `position` moved farther from the head by `amount` of its distance, along the line between
