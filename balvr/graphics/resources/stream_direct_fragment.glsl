@@ -129,40 +129,7 @@ mediump vec3 apply_color_transfer(mediump vec3 color) {
 }
 
 void main() {
-    uint view_idx = u.meta.x;
-
-    highp vec2 corrected_uv = uv;
-    if (SPEC_ENABLE_FFE != 0u) {
-        if (view_idx == 1u) {
-            corrected_uv.x = 1.0 - corrected_uv.x;
-        }
-
-        if (corrected_uv.x < u.ffe_bounds.x) {
-            corrected_uv.x = fma(sqrt(fma(u.ffe_left_arg.x, corrected_uv.x, u.ffe_left_arg.z)), u.ffe_left_out.x, u.ffe_left_out.z);
-        } else if (corrected_uv.x > u.ffe_bounds.z) {
-            corrected_uv.x = fma(sqrt(fma(u.ffe_right_arg.x, corrected_uv.x, u.ffe_right_arg.z)), u.ffe_right_out.x, u.ffe_right_out.z);
-        } else {
-            corrected_uv.x = fma(corrected_uv.x, u.ffe_center.x, u.ffe_center.z);
-        }
-
-        if (corrected_uv.y < u.ffe_bounds.y) {
-            corrected_uv.y = fma(sqrt(fma(u.ffe_left_arg.y, corrected_uv.y, u.ffe_left_arg.w)), u.ffe_left_out.y, u.ffe_left_out.w);
-        } else if (corrected_uv.y > u.ffe_bounds.w) {
-            corrected_uv.y = fma(sqrt(fma(u.ffe_right_arg.y, corrected_uv.y, u.ffe_right_arg.w)), u.ffe_right_out.y, u.ffe_right_out.w);
-        } else {
-            corrected_uv.y = fma(corrected_uv.y, u.ffe_center.y, u.ffe_center.w);
-        }
-
-        if (view_idx == 1u) {
-            corrected_uv.x = 1.0 - corrected_uv.x;
-        }
-    }
-
-    highp vec2 main_uv = (SPEC_PER_EYE != 0u)
-        ? (corrected_uv * u.main_and_inset_scale.xy)
-        : (vec2((float(view_idx) + corrected_uv.x) * 0.5, corrected_uv.y) * u.main_and_inset_scale.xy);
-
-    mediump vec3 color = textureLod(main_tex, main_uv, 0.0).rgb;
+    mediump vec3 color = textureLod(main_tex, uv, 0.0).rgb;
     if (SPEC_YCBCR_IDENTITY != 0u) {
         mediump float midpoint = (SPEC_TEN_BIT_YUV != 0u)
             ? (512.0 / 1023.0)

@@ -351,11 +351,10 @@ impl MultiplexedSocketReader for MultiplexedUdpReader {
 
         if received < 0 {
             let err = io::Error::last_os_error();
-            return match err.kind() {
-                io::ErrorKind::WouldBlock
-                | io::ErrorKind::TimedOut
-                | io::ErrorKind::Interrupted => balvr_common::try_again(),
-                _ => Err(balvr_common::ConnectionError::Other(err.into())),
+            return if balvr_common::is_retryable_io_error(&err) {
+                balvr_common::try_again()
+            } else {
+                Err(balvr_common::ConnectionError::Other(err.into()))
             };
         }
 

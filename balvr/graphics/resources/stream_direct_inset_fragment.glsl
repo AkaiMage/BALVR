@@ -66,53 +66,17 @@ mediump vec3 apply_color_transfer(mediump vec3 color) {
 }
 
 void main() {
-    uint view_idx = u.meta.x;
-
-    highp vec2 corrected_uv = uv;
-    if (SPEC_ENABLE_FFE != 0u) {
-        if (view_idx == 1u) {
-            corrected_uv.x = 1.0 - corrected_uv.x;
-        }
-
-        if (corrected_uv.x < u.ffe_bounds.x) {
-            corrected_uv.x = fma(sqrt(fma(u.ffe_left_arg.x, corrected_uv.x, u.ffe_left_arg.z)), u.ffe_left_out.x, u.ffe_left_out.z);
-        } else if (corrected_uv.x > u.ffe_bounds.z) {
-            corrected_uv.x = fma(sqrt(fma(u.ffe_right_arg.x, corrected_uv.x, u.ffe_right_arg.z)), u.ffe_right_out.x, u.ffe_right_out.z);
-        } else {
-            corrected_uv.x = fma(corrected_uv.x, u.ffe_center.x, u.ffe_center.z);
-        }
-
-        if (corrected_uv.y < u.ffe_bounds.y) {
-            corrected_uv.y = fma(sqrt(fma(u.ffe_left_arg.y, corrected_uv.y, u.ffe_left_arg.w)), u.ffe_left_out.y, u.ffe_left_out.w);
-        } else if (corrected_uv.y > u.ffe_bounds.w) {
-            corrected_uv.y = fma(sqrt(fma(u.ffe_right_arg.y, corrected_uv.y, u.ffe_right_arg.w)), u.ffe_right_out.y, u.ffe_right_out.w);
-        } else {
-            corrected_uv.y = fma(corrected_uv.y, u.ffe_center.y, u.ffe_center.w);
-        }
-
-        if (view_idx == 1u) {
-            corrected_uv.x = 1.0 - corrected_uv.x;
-        }
-    }
-
-    highp vec2 inset_local = (corrected_uv - u.inset_rect.xy) / u.inset_rect.zw;
-    if (inset_local.x < 0.0 || inset_local.x > 1.0 || inset_local.y < 0.0 || inset_local.y > 1.0) {
-        discard;
-    }
-
+    highp vec2 inset_local = uv;
     mediump float edge_fade = u.inset_params.x;
     mediump float weight = 1.0;
     if (edge_fade > 0.0) {
         mediump float radius = length(vec2(inset_local) - 0.5) * 2.0;
         weight = 1.0 - smoothstep(1.0 - edge_fade, 1.0, radius);
-        if (weight <= 0.0) {
-            discard;
-        }
     }
 
     highp float half_texel = u.inset_params.y;
     highp vec2 clamped = clamp(inset_local, vec2(half_texel), vec2(1.0 - half_texel));
-    highp vec2 inset_uv = vec2((float(view_idx) + clamped.x) * 0.5, clamped.y)
+    highp vec2 inset_uv = vec2((float(u.meta.x) + clamped.x) * 0.5, clamped.y)
         * u.main_and_inset_scale.zw;
     mediump vec3 color = apply_color_transfer(textureLod(inset_tex, inset_uv, 0.0).rgb);
     out_color = vec4(color, weight);

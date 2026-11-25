@@ -59,6 +59,7 @@ struct DirectInsetSpec {
     srgb_to_linear: u32,
     encoding_gamma: u32,
     poly_transfer: u32,
+    opaque_cutout: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -814,7 +815,7 @@ impl DirectStreamBackend {
         ];
         let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
         let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
-            .topology(vk::PrimitiveTopology::TRIANGLE_STRIP);
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
         let viewport_state = vk::PipelineViewportStateCreateInfo::default()
             .viewport_count(1)
             .scissor_count(1);
@@ -918,7 +919,7 @@ impl DirectStreamBackend {
         ];
         let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
         let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
-            .topology(vk::PrimitiveTopology::TRIANGLE_STRIP);
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
         let viewport_state = vk::PipelineViewportStateCreateInfo::default()
             .viewport_count(1)
             .scissor_count(1);
@@ -934,8 +935,16 @@ impl DirectStreamBackend {
             .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
             .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
             .color_blend_op(vk::BlendOp::ADD)
-            .src_alpha_blend_factor(vk::BlendFactor::ZERO)
-            .dst_alpha_blend_factor(vk::BlendFactor::ONE)
+            .src_alpha_blend_factor(if spec.opaque_cutout {
+                vk::BlendFactor::ONE
+            } else {
+                vk::BlendFactor::ZERO
+            })
+            .dst_alpha_blend_factor(if spec.opaque_cutout {
+                vk::BlendFactor::ONE_MINUS_SRC_ALPHA
+            } else {
+                vk::BlendFactor::ONE
+            })
             .alpha_blend_op(vk::BlendOp::ADD)
             .color_write_mask(vk::ColorComponentFlags::RGBA)];
         let color_blend =
@@ -1203,12 +1212,7 @@ impl DirectStreamBackend {
         let mut eye_main_pipes: [Option<(vk::PipelineLayout, vk::Pipeline)>; 2] = [None, None];
         let mut eye_inset_pipes: [Option<(vk::PipelineLayout, vk::Pipeline)>; 2] = [None, None];
         let poly_transfer = u32::from(self.transfer_poly.is_some());
-        let inset_spec = DirectInsetSpec {
-            enable_ffe: u32::from(self.foveated_encoding.is_some()),
-            srgb_to_linear: u32::from(self.enable_srgb_correction),
-            encoding_gamma: u32::from(self.encoding_gamma != 0.0),
-            poly_transfer,
-        };
+        let base_opaque = base_passthrough_mode == 0 && base_blend_alpha >= 0.999;
         for view_idx in 0..2 {
             let slot_idx = view_params[view_idx].swapchain_index as usize;
             let eye_slot = &self.eyes[view_idx].slots[slot_idx];
@@ -1217,11 +1221,11 @@ impl DirectStreamBackend {
             } else {
                 self.eyes[view_idx].render_pass_plain
             };
+            let has_flashlight =
+                flashlight[view_idx][0].is_some() || flashlight[view_idx][1].is_some();
             if let Some((_, _, layout_key, set_layout, shader_ycbcr_id, is_ext_yuv, _, _)) =
                 eye_imports[view_idx]
             {
-                let has_flashlight =
-                    flashlight[view_idx][0].is_some() || flashlight[view_idx][1].is_some();
                 let main_spec = DirectMainSpec {
                     per_eye: u32::from(active_per_eye),
                     enable_ffe: u32::from(self.foveated_encoding.is_some()),
@@ -1249,6 +1253,13 @@ impl DirectStreamBackend {
                 ));
             }
             if let Some((_, _, _, inset_key, inset_set_layout, _, _, _)) = inset_import {
+                let inset_spec = DirectInsetSpec {
+                    enable_ffe: u32::from(self.foveated_encoding.is_some()),
+                    srgb_to_linear: u32::from(self.enable_srgb_correction),
+                    encoding_gamma: u32::from(self.encoding_gamma != 0.0),
+                    poly_transfer,
+                    opaque_cutout: base_opaque && !has_flashlight,
+                };
                 eye_inset_pipes[view_idx] = Some(self.get_or_create_inset_pipeline(
                     inset_key,
                     inset_set_layout,
@@ -1626,7 +1637,81 @@ impl DirectStreamBackend {
                             ck1 = hole_vec(view_holes[1]);
                         }
 
-                        // Draw #1: Full-eye specialized main shader (zero inset overhead on 95%+ of tiles).
+                        let ffe_enabled = self.foveated_encoding.is_some();
+                        let flags = u32::from(ffe_enabled) | (u32::from(active_per_eye) << 1);
+                        let has_flashlight =
+                            view_holes[0].is_some() || view_holes[1].is_some();
+
+                        // Precompute exact unpadded inset output-space UV rect so Draw #1 can cut
+                        // out the opaque 8-gon interior (zero main-eye overdraw on 1x1 FDM tiles!)
+                        // and Draw #2 can rasterize a tight 24-gon disk with zero `discard`.
+                        let inset_geom = inset_import.as_ref().and_then(|(inset, ..)| {
+                            eye_inset_pipes[view_idx]?;
+                            let enc_size = self.encoded_view_resolution.as_vec2();
+                            let origin_uv = inset.origins[view_idx].as_vec2() / enc_size;
+                            let size_uv = Vec2::splat(inset.size as f32) / enc_size;
+                            let quad_uv = inset_output_uv_rect(
+                                ffe_enabled,
+                                foveation_data.as_ref().unwrap(),
+                                view_idx,
+                                origin_uv,
+                                origin_uv + size_uv,
+                            );
+                            Some((origin_uv, size_uv, quad_uv, inset.edge_fade, inset.size))
+                        });
+
+                        let (x_lo, x_hi, y_lo, y_hi) = if ffe_enabled {
+                            if view_idx == 1 {
+                                (
+                                    1.0 - ffe_eye.bounds[2],
+                                    1.0 - ffe_eye.bounds[0],
+                                    ffe_eye.bounds[1],
+                                    ffe_eye.bounds[3],
+                                )
+                            } else {
+                                (
+                                    ffe_eye.bounds[0],
+                                    ffe_eye.bounds[2],
+                                    ffe_eye.bounds[1],
+                                    ffe_eye.bounds[3],
+                                )
+                            }
+                        } else {
+                            (0.0, 1.0, 0.0, 1.0)
+                        };
+
+                        let cutout_rect_and_r = inset_geom.and_then(|(_, _, q, edge_fade, _)| {
+                            let can_cutout = passthrough_mode == 0
+                                && !has_flashlight
+                                && blend_alpha >= 0.999
+                                && edge_fade < 0.85
+                                && q[0] >= x_lo + 1e-4
+                                && q[2] <= x_hi - 1e-4
+                                && q[1] >= y_lo + 1e-4
+                                && q[3] <= y_hi - 1e-4
+                                && (q[2] - q[0]) > 1e-3
+                                && (q[3] - q[1]) > 1e-3;
+                            can_cutout.then_some((q, (1.0 - edge_fade) * 0.94))
+                        });
+
+                        const MAIN_FFE_GRID_VERTS: u32 = 33 * 33 * 6; // 6534
+                        const CUTOUT_VERTS: u32 = 24 * 3; // 72 (4 frame strips + 8-gon ring)
+                        let (main_draw_mode, main_vert_count, main_quad_rect, cutout_r) =
+                            if let Some((crect, r_cut)) = cutout_rect_and_r {
+                                let verts = if ffe_enabled {
+                                    MAIN_FFE_GRID_VERTS + CUTOUT_VERTS
+                                } else {
+                                    CUTOUT_VERTS
+                                };
+                                (2u32, verts, crect, r_cut)
+                            } else if ffe_enabled {
+                                (1u32, MAIN_FFE_GRID_VERTS, [0.0, 0.0, 1.0, 1.0], 0.0)
+                            } else {
+                                (0u32, 6u32, [0.0, 0.0, 1.0, 1.0], 0.0)
+                            };
+
+                        // Draw #1: Vertex-mesh FFE main eye (zero per-pixel sqrt/FFE branches, and
+                        // watertight 8-gon cutout around the opaque foveal inset core).
                         let main_ubo = DirectStreamUniforms {
                             reprojection_transform: transform.to_cols_array(),
                             ffe_bounds: ffe_eye.bounds,
@@ -1642,9 +1727,9 @@ impl DirectStreamBackend {
                             ck_channel2: ck2.to_array(),
                             main_and_inset_scale: [main_scale.x, main_scale.y, 1.0, 1.0],
                             inset_rect: [0.0, 0.0, 1.0, 1.0],
-                            inset_params: [0.0, 0.0, self.encoding_gamma, blend_alpha],
-                            quad_uv_rect: [0.0, 0.0, 1.0, 1.0],
-                            meta: [view_idx as u32, passthrough_mode, 0, 0],
+                            inset_params: [cutout_r, 0.0, self.encoding_gamma, blend_alpha],
+                            quad_uv_rect: main_quad_rect,
+                            meta: [view_idx as u32, passthrough_mode, main_draw_mode, flags],
                         };
                         let main_ubo_offset = self.ubo_ring.write(ring_slot, &main_ubo);
 
@@ -1664,26 +1749,22 @@ impl DirectStreamBackend {
                                 &[main_set, self.ubo_ring.descriptor_set],
                                 &[main_ubo_offset],
                             );
-                            device.cmd_draw(cmd, 4, 1, 0, 0);
+                            device.cmd_draw(cmd, main_vert_count, 1, 0, 0);
                         }
 
-                        // Draw #2: Tightly bounded foveal 4:4:4 inset quad blended directly in GMEM
-                        // tile memory (skipped by tile binner on ~95% of tiles!).
+                        // Draw #2: 2-ring 24-gon circular foveal 4:4:4 inset blended directly in
+                        // GMEM tile memory (zero corner waste, zero `discard`, zero per-pixel FFE).
                         if let (
-                            Some((inset, _, inset_set, _, _, _, _, inset_scale)),
+                            Some((_, _, inset_set, _, _, _, _, inset_scale)),
                             Some((inset_pipe_layout, inset_pipeline)),
-                        ) = (&inset_import, eye_inset_pipes[view_idx])
+                            Some((origin_uv, size_uv, quad_uv, edge_fade, inset_size)),
+                        ) = (&inset_import, eye_inset_pipes[view_idx], inset_geom)
                         {
-                            let enc_size = self.encoded_view_resolution.as_vec2();
-                            let origin_uv = inset.origins[view_idx].as_vec2() / enc_size;
-                            let size_uv = Vec2::splat(inset.size as f32) / enc_size;
-                            let quad_uv = inset_output_uv_rect(
-                                self.foveated_encoding.is_some(),
-                                foveation_data.as_ref().unwrap(),
-                                view_idx,
-                                origin_uv,
-                                origin_uv + size_uv,
-                            );
+                            let (inset_draw_mode, inset_vert_count) = if edge_fade > 0.0 {
+                                (3u32, 72 * 3) // 24 inner + 48 outer ring tris
+                            } else {
+                                (4u32, 6u32)
+                            };
                             let inset_ubo = DirectStreamUniforms {
                                 reprojection_transform: transform.to_cols_array(),
                                 ffe_bounds: ffe_eye.bounds,
@@ -1705,13 +1786,13 @@ impl DirectStreamBackend {
                                 ],
                                 inset_rect: [origin_uv.x, origin_uv.y, size_uv.x, size_uv.y],
                                 inset_params: [
-                                    inset.edge_fade,
-                                    0.5 / inset.size as f32,
+                                    edge_fade,
+                                    0.5 / inset_size as f32,
                                     self.encoding_gamma,
                                     blend_alpha,
                                 ],
                                 quad_uv_rect: quad_uv,
-                                meta: [view_idx as u32, 0, 0, 0],
+                                meta: [view_idx as u32, 0, inset_draw_mode, flags],
                             };
                             let inset_ubo_offset = self.ubo_ring.write(ring_slot, &inset_ubo);
                             unsafe {
@@ -1728,7 +1809,7 @@ impl DirectStreamBackend {
                                     &[*inset_set, self.ubo_ring.descriptor_set],
                                     &[inset_ubo_offset],
                                 );
-                                device.cmd_draw(cmd, 4, 1, 0, 0);
+                                device.cmd_draw(cmd, inset_vert_count, 1, 0, 0);
                             }
                         }
                     }
@@ -1822,13 +1903,12 @@ fn inset_output_uv_rect(
     enc_min: Vec2,
     enc_max: Vec2,
 ) -> [f32; 4] {
-    const PAD: f32 = 0.004;
     if !ffe_enabled {
         return [
-            (enc_min.x - PAD).clamp(0.0, 1.0),
-            (enc_min.y - PAD).clamp(0.0, 1.0),
-            (enc_max.x + PAD).clamp(0.0, 1.0),
-            (enc_max.y + PAD).clamp(0.0, 1.0),
+            enc_min.x.clamp(0.0, 1.0),
+            enc_min.y.clamp(0.0, 1.0),
+            enc_max.x.clamp(0.0, 1.0),
+            enc_max.y.clamp(0.0, 1.0),
         ];
     }
     let view_ratio = foveation[0].truncate(); // xy
@@ -1912,10 +1992,10 @@ fn inset_output_uv_rect(
         c_right.y,
     );
     [
-        (out_x0 - PAD).clamp(0.0, 1.0),
-        (out_y0 - PAD).clamp(0.0, 1.0),
-        (out_x1 + PAD).clamp(0.0, 1.0),
-        (out_y1 + PAD).clamp(0.0, 1.0),
+        out_x0.clamp(0.0, 1.0),
+        out_y0.clamp(0.0, 1.0),
+        out_x1.clamp(0.0, 1.0),
+        out_y1.clamp(0.0, 1.0),
     ]
 }
 

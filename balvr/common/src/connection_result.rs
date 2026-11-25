@@ -62,14 +62,20 @@ pub trait HandleTryAgain<T> {
     fn handle_try_again(self) -> ConResult<T>;
 }
 
+/// Returns true for transient I/O errors that should be retried rather than tearing down a
+/// connection (`TimedOut`, `WouldBlock`, POSIX `EINTR`, and Windows `ERROR_IO_PENDING`).
+#[inline]
+pub fn is_retryable_io_error(e: &io::Error) -> bool {
+    match e.kind() {
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => true,
+        _ => cfg!(windows) && e.raw_os_error() == Some(997),
+    }
+}
+
 impl<T> HandleTryAgain<T> for io::Result<T> {
     fn handle_try_again(self) -> ConResult<T> {
         self.map_err(|e| {
-            // Ignore ERROR_IO_PENDING on Windows (code 997)
-            if e.kind() == io::ErrorKind::TimedOut
-                || e.kind() == io::ErrorKind::WouldBlock
-                || (cfg!(windows) && e.raw_os_error() == Some(997))
-            {
+            if is_retryable_io_error(&e) {
                 ConnectionError::TryAgain(e.into())
             } else {
                 ConnectionError::Other(e.into())

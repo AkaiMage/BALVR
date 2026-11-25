@@ -134,11 +134,7 @@ fn framed_recv<R: DeserializeOwned>(
                         return balvr_common::try_again();
                     }
                 }
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::WouldBlock
-                        || e.kind() == std::io::ErrorKind::TimedOut
-                        || e.kind() == std::io::ErrorKind::Interrupted =>
-                {
+                Err(e) if balvr_common::is_retryable_io_error(&e) => {
                     if Instant::now() >= deadline {
                         return balvr_common::try_again();
                     }
