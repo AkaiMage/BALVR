@@ -547,6 +547,7 @@ pub fn entry_point() {
     {
         selected_exts.khr_android_create_instance = true;
     }
+    selected_exts.khr_composition_layer_cylinder = true;
     selected_exts.khr_convert_timespec_time = true;
     if available_exts.khr_vulkan_enable2 {
         selected_exts.khr_vulkan_enable2 = true;
@@ -1448,8 +1449,11 @@ pub fn entry_point() {
                             layers.push(vr_projection);
                         }
                         if let FrameLayers::Desktop(frame) = &frame_layers {
-                            for quad in &frame.quads {
-                                layers.push(quad);
+                            for layer in &frame.quads {
+                                match layer {
+                                    desktop_stream::DesktopLayer::Quad(q) => layers.push(q),
+                                    desktop_stream::DesktopLayer::Cylinder(c) => layers.push(c),
+                                }
                             }
                         }
                         if let Some(panel_projection) = &panel_projection {

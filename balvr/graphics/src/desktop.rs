@@ -3503,11 +3503,11 @@ impl DesktopFrameRecorder {
         src: &DesktopPictureTarget,
         dst_vk_image: u64,
         size: UVec2,
-        planes: [[f32; 4]; 4],
+        params: QuadMaskParams,
     ) {
         let reset = !self.masker_reset;
         self.masker_reset = true;
-        masker.record_mask(self.cmd, self.slot, reset, src, dst_vk_image, size, planes);
+        masker.record_mask(self.cmd, self.slot, reset, src, dst_vk_image, size, params);
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -3589,9 +3589,42 @@ pub struct DesktopOverlayRenderer {
     surfaces: [SurfaceState; 4],
 }
 
-/// Copies a desktop panel texture into an OpenXR `CompositionLayerQuad` swapchain while masking
-/// `alpha = 0` on the far side of an intersecting panel's 3D plane (with 1-pixel anti-aliasing),
-/// enabling exact 3D diagonal intersections between two native OpenXR quads.
+/// Push-constant payload (96 bytes) for `QuadPlaneMasker`: up to 3 flat half-space clip planes
+/// plus an optional cylinder half-space clip (supporting flat↔flat, flat↔curved, and curved↔curved
+/// 3D intersections on native OpenXR Quads/Cylinders).
+#[derive(Clone, Copy, Debug)]
+pub struct QuadMaskParams {
+    pub planes: [[f32; 4]; 3],
+    pub cyl_x: [f32; 4],
+    pub cyl_y: [f32; 4],
+    /// `[cyl_radius, cyl_sign (+1 inside, -1 outside, 0 unused), cyl_bias, self_curve]`
+    pub cyl_params: [f32; 4],
+}
+
+impl QuadMaskParams {
+    pub fn differs_from(&self, other: &Self) -> bool {
+        let diff4 = |a: [f32; 4], b: [f32; 4]| {
+            (0..4).any(|k| a[k].is_nan() || b[k].is_nan() || (a[k] - b[k]).abs() > 1e-4)
+        };
+        (0..3).any(|i| diff4(self.planes[i], other.planes[i]))
+            || diff4(self.cyl_x, other.cyl_x)
+            || diff4(self.cyl_y, other.cyl_y)
+            || diff4(self.cyl_params, other.cyl_params)
+    }
+
+    pub fn nan() -> Self {
+        Self {
+            planes: [[f32::NAN; 4]; 3],
+            cyl_x: [f32::NAN; 4],
+            cyl_y: [f32::NAN; 4],
+            cyl_params: [f32::NAN; 4],
+        }
+    }
+}
+
+/// Copies a desktop panel texture into an OpenXR `CompositionLayerQuad` / `CylinderKHR` swapchain
+/// while masking `alpha = 0` on the far side of intersecting panel planes/cylinders (with 1-pixel
+/// anti-aliasing), enabling exact 3D diagonal intersections between native OpenXR layers.
 pub struct QuadPlaneMasker {
     context: Rc<GraphicsContext>,
     format: vk::Format,
@@ -3661,7 +3694,7 @@ impl QuadPlaneMasker {
         let push_ranges = [vk::PushConstantRange {
             stage_flags: vk::ShaderStageFlags::FRAGMENT,
             offset: 0,
-            size: 64,
+            size: 96,
         }];
         let layouts = [set_layout];
         let pipeline_layout = unsafe {
@@ -3835,7 +3868,7 @@ impl QuadPlaneMasker {
         src: &DesktopPictureTarget,
         dst_vk_image: u64,
         size: UVec2,
-        planes: [[f32; 4]; 4],
+        params: QuadMaskParams,
     ) {
         let device = self.context.ash_device();
         let fb = self.get_or_create_fb(dst_vk_image, size);
@@ -3856,11 +3889,15 @@ impl QuadPlaneMasker {
                 height: size.y,
             },
         }];
-        let mut push_bytes = [0u8; 64];
-        for (chunk, val) in push_bytes
-            .chunks_exact_mut(4)
-            .zip(planes.into_iter().flatten())
-        {
+        let mut push_bytes = [0u8; 96];
+        let vals = params
+            .planes
+            .into_iter()
+            .flatten()
+            .chain(params.cyl_x)
+            .chain(params.cyl_y)
+            .chain(params.cyl_params);
+        for (chunk, val) in push_bytes.chunks_exact_mut(4).zip(vals) {
             chunk.copy_from_slice(&val.to_le_bytes());
         }
         unsafe {

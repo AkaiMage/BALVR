@@ -31,7 +31,7 @@ use balvr_graphics::{
     CrtBaker, CrtEffect, CrtTarget, DecodedFrame, DesktopFrameBatcher, DesktopOverlayRenderer,
     DesktopPictureBlitter, DesktopPictureTarget, FoveatedFrame, GpuPassTimer, GraphicsContext,
     MenuQuad, OverlaySurface, PanelColor, PanelEffect, PanelGeometry, PanelSurface,
-    PanelSwapchainImage, PointerRay, QuadPlaneMasker, view_params_for_panel,
+    PanelSwapchainImage, PointerRay, QuadMaskParams, QuadPlaneMasker, view_params_for_panel,
 };
 use balvr_packets::{
     DesktopGaze, DesktopPlayerState, DesktopShowSource, DesktopSourceDetail, DesktopStreamConfig,
@@ -534,15 +534,16 @@ struct QuadMaskSwapchain {
     images: Vec<u64>,
     size: UVec2,
     last_copies: u64,
-    last_planes: [[f32; 4]; 4],
+    last_params: QuadMaskParams,
 }
 
-/// Metadata for a panel (or BSP-clipped piece) promoted to an OpenXR `CompositionLayerQuad`.
+/// Metadata for a panel (or BSP-clipped piece) promoted to an OpenXR Quad or Cylinder layer.
 struct PromotedQuad {
     stream: u8,
     pose: Pose,
     width_m: f32,
     height_m: f32,
+    curve: f32,
     size: UVec2,
     /// `None` => opaque `quad_targets[&stream]`; `Some(slot)` => masked `quad_mask_targets[&(stream, slot)]`.
     mask_slot: Option<u8>,
@@ -557,23 +558,62 @@ const MAX_PROMOTED_QUADS: usize = 4;
 /// Unused clip plane sentinel: `dist = 1.0 + 0 + 0 = +1.0 => alpha = 1.0`.
 const UNUSED_CLIP_PLANE: [f32; 4] = [1.0, 0.0, 0.0, 0.0];
 
-/// A convex 3D polygon piece belonging to `panel_idx`, clipped by `planes` in the panel's UV space.
+/// Optional cylinder half-space clip `(cyl_x, cyl_y, [radius, sign, bias])`.
+type CylClip = ([f32; 4], [f32; 4], [f32; 3]);
+
+/// A 3D surface piece belonging to `panel_idx`, clipped by up to 3 flat planes + 1 cylinder.
 struct BspPiece {
     panel_idx: usize,
     planes: Vec<[f32; 4]>,
+    cyl: Option<CylClip>,
     poly: Vec<Vec3>,
 }
 
-/// Clips a convex 3D polygon against the half-space `(p - c) · n >= 0` (when `keep_front` is true)
-/// or `(p - c) · n <= 0` (when `keep_front` is false).
-fn clip_poly_plane(poly: &[Vec3], c: Vec3, n: Vec3, keep_front: bool) -> Vec<Vec3> {
-    let mut out = Vec::with_capacity(poly.len() + 1);
+/// Splitter surface used at a BSP node: either a flat plane or a concave cylinder.
+enum BspSplitter {
+    Plane {
+        c: Vec3,
+        n: Vec3,
+    },
+    Cylinder {
+        axis_origin: Vec3,
+        e1: Vec3,
+        e2: Vec3,
+        radius: f32,
+        sign: f32,
+    },
+}
+
+impl BspSplitter {
+    fn signed_dist(&self, p: Vec3) -> f32 {
+        match *self {
+            Self::Plane { c, n } => (p - c).dot(n),
+            Self::Cylinder {
+                axis_origin,
+                e1,
+                e2,
+                radius,
+                sign,
+            } => {
+                let rel = p - axis_origin;
+                let qx = rel.dot(e1);
+                let qy = rel.dot(e2);
+                sign * (radius - (qx * qx + qy * qy).sqrt())
+            }
+        }
+    }
+}
+
+/// Clips a 3D perimeter polygon against a splitter's half-space (`signed_dist >= 0` when
+/// `keep_front` is true, `<= 0` when false).
+fn clip_poly_splitter(poly: &[Vec3], splitter: &BspSplitter, keep_front: bool) -> Vec<Vec3> {
+    let mut out = Vec::with_capacity(poly.len() + 2);
     let sign = if keep_front { 1.0 } else { -1.0 };
     for i in 0..poly.len() {
         let a = poly[i];
         let b = poly[(i + 1) % poly.len()];
-        let da = (a - c).dot(n) * sign;
-        let db = (b - c).dot(n) * sign;
+        let da = splitter.signed_dist(a) * sign;
+        let db = splitter.signed_dist(b) * sign;
         if da >= 0.0 {
             out.push(a);
         }
@@ -585,16 +625,40 @@ fn clip_poly_plane(poly: &[Vec3], c: Vec3, n: Vec3, keep_front: bool) -> Vec<Vec
     out
 }
 
-/// Recursively builds a back-to-front BSP ordering for an arbitrary set of flat 3D quad pieces,
-/// splitting any piece that straddles a splitter's plane into front (`+plane`) and back
-/// (`-plane + 2 mm` overlap for zero hairline seam under the opaque splitter).
-/// Returns `false` if any splitter slices between both eyes, a piece exceeds 4 clip planes, or
-/// total output layers exceed `budget`.
+/// Samples 3D perimeter points of a flat or curved panel matching `panel_geometry.glsl` exactly
+/// (4 corners when flat; 5 top + 5 bottom arc points when curved).
+fn panel_surface_points(center: Vec3, right: Vec3, up: Vec3, curve: f32) -> Vec<Vec3> {
+    if curve <= 1e-4 {
+        return quad_corners(center, right, up).to_vec();
+    }
+    let normal = right.cross(up).normalize_or_zero();
+    let half_w = right.length();
+    let mut pts = Vec::with_capacity(10);
+    // Bottom edge left -> right, then top edge right -> left (CCW perimeter).
+    for &s in &[-1.0_f32, -0.5, 0.0, 0.5, 1.0] {
+        let angle = s * curve;
+        let x = angle.sin() / curve;
+        let z = (1.0 - angle.cos()) / curve;
+        pts.push(center + right * x - up + normal * (z * half_w));
+    }
+    for &s in &[1.0_f32, 0.5, 0.0, -0.5, -1.0] {
+        let angle = s * curve;
+        let x = angle.sin() / curve;
+        let z = (1.0 - angle.cos()) / curve;
+        pts.push(center + right * x + up + normal * (z * half_w));
+    }
+    pts
+}
+
+/// Recursively builds a back-to-front BSP ordering for an arbitrary set of flat AND curved 3D
+/// panel pieces, supporting flat↔flat, flat↔curved, and curved↔curved diagonal intersections!
+/// Returns `false` if any splitter slices between both eyes, a piece exceeds 3 flat planes or 1
+/// cylinder clip, or total output layers exceed `budget`.
 fn build_bsp(
     mut pieces: Vec<BspPiece>,
     eye0: Vec3,
     eye1: Vec3,
-    panel_geom: &[(Vec3, Vec3, Vec3, [ScreenBox; 2])],
+    panel_geom: &[(Vec3, Vec3, Vec3, f32, [ScreenBox; 2])],
     budget: usize,
     out: &mut Vec<BspPiece>,
 ) -> bool {
@@ -609,24 +673,59 @@ fn build_bsp(
         return true;
     }
 
-    // Pick a splitter whose plane has both eyes clearly on the same side, preferring the piece
-    // that causes the fewest splits (minimizes total OpenXR layers!).
+    // Pick a splitter whose surface has both eyes clearly on the same side, preferring fewer
+    // splits (and flat splitters over cylinder splitters on ties).
     const EPS: f32 = 0.001;
-    let mut best_root: Option<(usize, usize, Vec3, Vec3)> = None;
+    let mut best_root: Option<(usize, usize, bool, BspSplitter)> = None;
     for (idx, cand) in pieces.iter().enumerate() {
-        let (c_r, r_r, u_r, _) = panel_geom[cand.panel_idx];
+        let (c_r, r_r, u_r, curve_r, _) = panel_geom[cand.panel_idx];
         let mut n = r_r.cross(u_r).normalize_or_zero();
         if n.length_squared() < 1e-6 {
             continue;
         }
-        let e0 = (eye0 - c_r).dot(n);
-        let e1 = (eye1 - c_r).dot(n);
-        if e0.abs() < 0.02 || e1.abs() < 0.02 || e0 * e1 <= 0.0 {
-            continue;
-        }
-        if e0 < 0.0 {
-            n = -n;
-        }
+        let (is_cyl, splitter) = if curve_r <= 1e-4 {
+            let e0 = (eye0 - c_r).dot(n);
+            let e1 = (eye1 - c_r).dot(n);
+            if e0.abs() < 0.02 || e1.abs() < 0.02 || e0 * e1 <= 0.0 {
+                continue;
+            }
+            if e0 < 0.0 {
+                n = -n;
+            }
+            (false, BspSplitter::Plane { c: c_r, n })
+        } else {
+            let radius = r_r.length() / curve_r;
+            let axis_origin = c_r + n * radius;
+            let axis_dir = u_r.normalize_or_zero();
+            let e1 = n;
+            let e2 = axis_dir.cross(e1).normalize_or_zero();
+            if e2.length_squared() < 1e-6 {
+                continue;
+            }
+            let raw = |p: Vec3| {
+                let rel = p - axis_origin;
+                let qx = rel.dot(e1);
+                let qy = rel.dot(e2);
+                radius - (qx * qx + qy * qy).sqrt()
+            };
+            let e0 = raw(eye0);
+            let e1_d = raw(eye1);
+            if e0.abs() < 0.02 || e1_d.abs() < 0.02 || e0 * e1_d <= 0.0 {
+                continue;
+            }
+            let sign = if e0 > 0.0 { 1.0 } else { -1.0 };
+            (
+                true,
+                BspSplitter::Cylinder {
+                    axis_origin,
+                    e1,
+                    e2,
+                    radius,
+                    sign,
+                },
+            )
+        };
+
         let mut splits = 0usize;
         for (j, other) in pieces.iter().enumerate() {
             if j == idx {
@@ -634,7 +733,7 @@ fn build_bsp(
             }
             let (mut has_f, mut has_b) = (false, false);
             for &v in &other.poly {
-                let d = (v - c_r).dot(n);
+                let d = splitter.signed_dist(v);
                 if d > EPS {
                     has_f = true;
                 } else if d < -EPS {
@@ -645,14 +744,19 @@ fn build_bsp(
                 splits += 1;
             }
         }
-        if best_root.is_none_or(|(_, best_splits, _, _)| splits < best_splits) {
-            best_root = Some((idx, splits, c_r, n));
-            if splits == 0 {
+        let better = best_root
+            .as_ref()
+            .is_none_or(|&(_, best_splits, best_cyl, _)| {
+                (splits, is_cyl) < (best_splits, best_cyl)
+            });
+        if better {
+            best_root = Some((idx, splits, is_cyl, splitter));
+            if splits == 0 && !is_cyl {
                 break;
             }
         }
     }
-    let Some((root_idx, _, c_root, n_root)) = best_root else {
+    let Some((root_idx, _, _, splitter)) = best_root else {
         return false;
     };
     let root = pieces.swap_remove(root_idx);
@@ -662,7 +766,7 @@ fn build_bsp(
     for piece in pieces {
         let (mut has_f, mut has_b) = (false, false);
         for &v in &piece.poly {
-            let d = (v - c_root).dot(n_root);
+            let d = splitter.signed_dist(v);
             if d > EPS {
                 has_f = true;
             } else if d < -EPS {
@@ -674,43 +778,92 @@ fn build_bsp(
         } else if has_b && !has_f {
             back.push(piece);
         } else if !has_f && !has_b {
-            // Coplanar: put behind root.
             back.push(piece);
         } else {
-            // Straddles root's plane: split into front (`+plane`) and back (`-plane + 2 mm`).
-            if piece.planes.len() >= 4 {
-                return false;
-            }
-            let (c_p, r_p, u_p, _) = panel_geom[piece.panel_idx];
-            let d0 = (c_p - c_root).dot(n_root);
-            let du = r_p.dot(n_root);
-            let dv = u_p.dot(n_root);
+            let (c_p, r_p, u_p, curve_p, _) = panel_geom[piece.panel_idx];
+            let n_p = r_p.cross(u_p).normalize_or_zero();
+            let front_poly = clip_poly_splitter(&piece.poly, &splitter, true);
+            let back_poly = clip_poly_splitter(&piece.poly, &splitter, false);
 
-            let front_poly = clip_poly_plane(&piece.poly, c_root, n_root, true);
-            if front_poly.len() >= 3 {
-                let mut f_planes = piece.planes.clone();
-                f_planes.push([d0, du, dv, 0.0]);
-                front.push(BspPiece {
-                    panel_idx: piece.panel_idx,
-                    planes: f_planes,
-                    poly: front_poly,
-                });
-            }
-            let back_poly = clip_poly_plane(&piece.poly, c_root, n_root, false);
-            if back_poly.len() >= 3 {
-                // If `piece` has no prior clip planes, its back half can stay completely unmasked
-                // (reusing the opaque `quad_targets` swapchain at 0 mask GPU cost!) because the
-                // opaque `root` draws on top of it and `front` draws cleanly on top of `root`.
-                let mut b_planes = piece.planes;
-                if !b_planes.is_empty() {
-                    // +2 mm overlap behind the opaque splitter eliminates any 1 px hairline seam.
-                    b_planes.push([-d0 + 0.002, -du, -dv, 0.0]);
+            match splitter {
+                BspSplitter::Plane {
+                    c: c_root,
+                    n: n_root,
+                } => {
+                    if piece.planes.len() >= 3 {
+                        return false;
+                    }
+                    let d0 = (c_p - c_root).dot(n_root);
+                    let du = r_p.dot(n_root);
+                    let dv = u_p.dot(n_root);
+                    let dz = if curve_p > 1e-4 {
+                        n_p.dot(n_root) * r_p.length()
+                    } else {
+                        0.0
+                    };
+                    if front_poly.len() >= 3 {
+                        let mut f_planes = piece.planes.clone();
+                        f_planes.push([d0, du, dv, dz]);
+                        front.push(BspPiece {
+                            panel_idx: piece.panel_idx,
+                            planes: f_planes,
+                            cyl: piece.cyl,
+                            poly: front_poly,
+                        });
+                    }
+                    if back_poly.len() >= 3 {
+                        let mut b_planes = piece.planes;
+                        if !b_planes.is_empty() || piece.cyl.is_some() {
+                            b_planes.push([-d0 + 0.002, -du, -dv, -dz]);
+                        }
+                        back.push(BspPiece {
+                            panel_idx: piece.panel_idx,
+                            planes: b_planes,
+                            cyl: piece.cyl,
+                            poly: back_poly,
+                        });
+                    }
                 }
-                back.push(BspPiece {
-                    panel_idx: piece.panel_idx,
-                    planes: b_planes,
-                    poly: back_poly,
-                });
+                BspSplitter::Cylinder {
+                    axis_origin,
+                    e1,
+                    e2,
+                    radius,
+                    sign,
+                } => {
+                    if piece.cyl.is_some() {
+                        return false;
+                    }
+                    let p0 = c_p - axis_origin;
+                    let pz = if curve_p > 1e-4 {
+                        n_p * r_p.length()
+                    } else {
+                        Vec3::ZERO
+                    };
+                    let cyl_x = [p0.dot(e1), r_p.dot(e1), u_p.dot(e1), pz.dot(e1)];
+                    let cyl_y = [p0.dot(e2), r_p.dot(e2), u_p.dot(e2), pz.dot(e2)];
+                    if front_poly.len() >= 3 {
+                        front.push(BspPiece {
+                            panel_idx: piece.panel_idx,
+                            planes: piece.planes.clone(),
+                            cyl: Some((cyl_x, cyl_y, [radius, sign, 0.0])),
+                            poly: front_poly,
+                        });
+                    }
+                    if back_poly.len() >= 3 {
+                        let b_cyl = if piece.planes.is_empty() {
+                            None
+                        } else {
+                            Some((cyl_x, cyl_y, [radius, -sign, 0.002]))
+                        };
+                        back.push(BspPiece {
+                            panel_idx: piece.panel_idx,
+                            planes: piece.planes,
+                            cyl: b_cyl,
+                            poly: back_poly,
+                        });
+                    }
+                }
             }
         }
     }
@@ -750,38 +903,39 @@ impl ScreenBox {
         max: Vec2::splat(f32::NEG_INFINITY),
     };
 
-    /// Computes the exact screen-space AABB of a 3D quad (corners in perimeter order) by clipping
-    /// the polygon against the eye's near plane (`-z >= 0.05`) before projecting.
-    fn from_quad(eye: &ViewParams, corners: [Vec3; 4]) -> Self {
+    /// Computes the exact screen-space AABB of a 3D convex/perimeter polygon by clipping against
+    /// the eye's near plane (`-z >= 0.05`) before projecting.
+    fn from_poly(eye: &ViewParams, poly: &[Vec3]) -> Self {
         const NEAR: f32 = 0.05;
         let inv_rot = eye.pose.orientation.conjugate();
-        let local = corners.map(|p| inv_rot * (p - eye.pose.position));
-        let mut clipped = [Vec3::ZERO; 8];
-        let mut count = 0usize;
-        for i in 0..4 {
-            let a = local[i];
-            let b = local[(i + 1) % 4];
-            let da = -a.z - NEAR;
-            let db = -b.z - NEAR;
-            if da >= 0.0 {
-                clipped[count] = a;
-                count += 1;
-            }
-            if (da >= 0.0) != (db >= 0.0) {
-                let t = da / (da - db);
-                clipped[count] = a.lerp(b, t);
-                count += 1;
-            }
-        }
-        if count == 0 {
+        let n = poly.len();
+        if n == 0 {
             return Self::EMPTY;
         }
         let mut min = Vec2::splat(f32::INFINITY);
         let mut max = Vec2::splat(f32::NEG_INFINITY);
-        for &v in &clipped[..count] {
-            let ndc = project_local_ndc(eye, v);
-            min = min.min(ndc);
-            max = max.max(ndc);
+        let mut any = false;
+        for i in 0..n {
+            let a = inv_rot * (poly[i] - eye.pose.position);
+            let b = inv_rot * (poly[(i + 1) % n] - eye.pose.position);
+            let da = -a.z - NEAR;
+            let db = -b.z - NEAR;
+            if da >= 0.0 {
+                let ndc = project_local_ndc(eye, a);
+                min = min.min(ndc);
+                max = max.max(ndc);
+                any = true;
+            }
+            if (da >= 0.0) != (db >= 0.0) {
+                let t = da / (da - db);
+                let ndc = project_local_ndc(eye, a.lerp(b, t));
+                min = min.min(ndc);
+                max = max.max(ndc);
+                any = true;
+            }
+        }
+        if !any {
+            return Self::EMPTY;
         }
         let pad = Vec2::splat(0.015);
         Self {
@@ -881,11 +1035,18 @@ struct DecoderSettings {
 }
 
 /// The layers of one desktop frame, to submit after the passthrough layer in this order.
+/// A promoted desktop panel submitted directly to the OpenXR compositor (flat Quad or curved
+/// Cylinder) for single-resample sharpness and 0.00 ms app eye-buffer rendering.
+pub enum DesktopLayer<'a> {
+    Quad(xr::CompositionLayerQuad<'a, xr::Vulkan>),
+    Cylinder(xr::CompositionLayerCylinderKHR<'a, xr::Vulkan>),
+}
+
 pub struct DesktopFrame<'a> {
     /// Panels drawn as geometry, with a depth buffer, so a cross shows the nearer surface.
     pub panels: Option<ProjectionLayerBuilder<'a>>,
-    /// The menu quad, when it is open.
-    pub quads: Vec<xr::CompositionLayerQuad<'a, xr::Vulkan>>,
+    /// Promoted OpenXR Quad / Cylinder layers (submitted before `panels` so rays/menus draw on top).
+    pub quads: Vec<DesktopLayer<'a>>,
     /// Controller rays, when there are any.
     pub overlay: Option<ProjectionLayerBuilder<'a>>,
 }
@@ -1841,29 +2002,48 @@ impl DesktopStreamContext {
                     let target = self.quad_targets.get(&quad.stream)?;
                     (&target.swapchain, xr::CompositionLayerFlags::EMPTY)
                 };
-                Some(
-                    xr::CompositionLayerQuad::new()
-                        .layer_flags(flags)
-                        .space(&self.stage_reference_space)
-                        .eye_visibility(xr::EyeVisibility::BOTH)
-                        .pose(crate::to_xr_pose(quad.pose))
-                        .size(xr::Extent2Df {
-                            width: quad.width_m,
-                            height: quad.height_m,
-                        })
-                        .sub_image(
-                            xr::SwapchainSubImage::new()
-                                .swapchain(swapchain)
-                                .image_array_index(0)
-                                .image_rect(xr::Rect2Di {
-                                    offset: xr::Offset2Di { x: 0, y: 0 },
-                                    extent: xr::Extent2Di {
-                                        width: quad.size.x as _,
-                                        height: quad.size.y as _,
-                                    },
-                                }),
-                        ),
-                )
+                let sub_image = xr::SwapchainSubImage::new()
+                    .swapchain(swapchain)
+                    .image_array_index(0)
+                    .image_rect(xr::Rect2Di {
+                        offset: xr::Offset2Di { x: 0, y: 0 },
+                        extent: xr::Extent2Di {
+                            width: quad.size.x as _,
+                            height: quad.size.y as _,
+                        },
+                    });
+                if quad.curve > 1e-4 {
+                    let radius = quad.width_m / (2.0 * quad.curve);
+                    let cyl_pose = Pose {
+                        position: quad.pose.position
+                            + (quad.pose.orientation.normalize() * Vec3::Z) * radius,
+                        orientation: quad.pose.orientation,
+                    };
+                    Some(DesktopLayer::Cylinder(
+                        xr::CompositionLayerCylinderKHR::new()
+                            .layer_flags(flags)
+                            .space(&self.stage_reference_space)
+                            .eye_visibility(xr::EyeVisibility::BOTH)
+                            .pose(crate::to_xr_pose(cyl_pose))
+                            .radius(radius)
+                            .central_angle(2.0 * quad.curve)
+                            .aspect_ratio(quad.width_m / quad.height_m.max(1e-4))
+                            .sub_image(sub_image),
+                    ))
+                } else {
+                    Some(DesktopLayer::Quad(
+                        xr::CompositionLayerQuad::new()
+                            .layer_flags(flags)
+                            .space(&self.stage_reference_space)
+                            .eye_visibility(xr::EyeVisibility::BOTH)
+                            .pose(crate::to_xr_pose(quad.pose))
+                            .size(xr::Extent2Df {
+                                width: quad.width_m,
+                                height: quad.height_m,
+                            })
+                            .sub_image(sub_image),
+                    ))
+                }
             })
             .collect();
         Ok(DesktopFrame {
@@ -2194,25 +2374,35 @@ impl DesktopStreamContext {
         let mut promoted_quads: Vec<PromotedQuad> = Vec::new();
         let mut promoted_panel_ids: Vec<u64> = Vec::new();
         let mut pending_quad_copies: Vec<(u8, u64)> = Vec::new();
-        let mut pending_quad_masks: Vec<(u8, u64, UVec2, [[f32; 4]; 4])> = Vec::new();
+        let mut pending_quad_masks: Vec<(u8, u64, UVec2, QuadMaskParams)> = Vec::new();
         let mut acquired_quad_streams: Vec<u8> = Vec::new();
         let mut acquired_mask_keys: Vec<(u8, u8)> = Vec::new();
-        if !self.overlay_mode && !dark_room && views_valid {
+        let supports_cylinder = self
+            .xr_session
+            .instance()
+            .exts()
+            .khr_composition_layer_cylinder
+            .is_some();
+        let allow_fast_path = !self.overlay_mode
+            && (!dark_room || (!self.flashlights[0] && !self.flashlights[1]))
+            && views_valid;
+        if allow_fast_path {
             let visible_pics: Vec<&PanelPicture> = pictures.iter().filter(|p| p.in_view).collect();
-            let panel_geom: Vec<(Vec3, Vec3, Vec3, [ScreenBox; 2])> = visible_pics
+            let panel_geom: Vec<(Vec3, Vec3, Vec3, f32, [ScreenBox; 2])> = visible_pics
                 .iter()
                 .map(|p| {
                     let orient = p.pose.orientation.normalize();
                     let right = orient * Vec3::X * (p.width_m * 0.5);
                     let up = orient * Vec3::Y * (p.height_m * 0.5);
-                    let corners = quad_corners(p.pose.position, right, up);
+                    let pts = panel_surface_points(p.pose.position, right, up, p.curve);
                     (
                         p.pose.position,
                         right,
                         up,
+                        p.curve,
                         [
-                            ScreenBox::from_quad(&eye_views[0], corners),
-                            ScreenBox::from_quad(&eye_views[1], corners),
+                            ScreenBox::from_poly(&eye_views[0], &pts),
+                            ScreenBox::from_poly(&eye_views[1], &pts),
                         ],
                     )
                 })
@@ -2223,7 +2413,7 @@ impl DesktopStreamContext {
                 .iter()
                 .map(|pic| {
                     self.pictures.get(&pic.stream).is_some_and(|s| s.ready)
-                        && pic.curve.abs() < 1e-4
+                        && (pic.curve.abs() < 1e-4 || (pic.curve > 1e-4 && supports_cylinder))
                         && pic.opacity >= 0.999
                         && pic.shade >= 0.999
                         && matches!(pic.effect, PanelEffect::None)
@@ -2233,20 +2423,10 @@ impl DesktopStreamContext {
                 })
                 .collect();
 
-            // Deduplicate streams: only one base quad swapchain per stream id.
-            let mut seen_streams = Vec::new();
-            for (idx, pic) in visible_pics.iter().enumerate() {
-                if can_promote[idx] {
-                    if seen_streams.contains(&pic.stream) {
-                        can_promote[idx] = false;
-                    } else {
-                        seen_streams.push(pic.stream);
-                    }
-                }
-            }
-
             // Demote any panel whose screen-space connected component touches a non-promotable
-            // panel (curved/CRT/translucent/dimmed panels draw in `panel_projection` on top).
+            // panel (CRT/translucent/dimmed panels draw in `panel_projection` on top).
+            // Note: multiple panels sharing the same `stream` id safely share the same read-only
+            // `quad_targets[&stream]` swapchain (and get distinct `(stream, slot)` mask targets).
             let mut changed = true;
             while changed {
                 changed = false;
@@ -2254,10 +2434,10 @@ impl DesktopStreamContext {
                     if !can_promote[i] {
                         continue;
                     }
-                    let box_i = panel_geom[i].3;
+                    let box_i = panel_geom[i].4;
                     for j in 0..visible_pics.len() {
                         if i != j && !can_promote[j] {
-                            let box_j = panel_geom[j].3;
+                            let box_j = panel_geom[j].4;
                             if box_i[0].overlaps(box_j[0]) || box_i[1].overlaps(box_j[1]) {
                                 can_promote[i] = false;
                                 changed = true;
@@ -2271,7 +2451,7 @@ impl DesktopStreamContext {
             // Partition promotable panels into screen-overlapping connected components so
             // non-overlapping monitors never split each other; sort components by gaze priority
             // (looked-at panel's component first, then nearest to gaze) so the panels you are
-            // actually reading always get first dibs on the OpenXR quad layer budget!
+            // actually reading always get first dibs on the OpenXR layer budget!
             let mut visited = vec![false; visible_pics.len()];
             let mut components: Vec<Vec<usize>> = Vec::new();
             for start in 0..visible_pics.len() {
@@ -2283,10 +2463,10 @@ impl DesktopStreamContext {
                 visited[start] = true;
                 while let Some(u) = stack.pop() {
                     comp.push(u);
-                    let box_u = panel_geom[u].3;
+                    let box_u = panel_geom[u].4;
                     for v in 0..visible_pics.len() {
                         if can_promote[v] && !visited[v] {
-                            let box_v = panel_geom[v].3;
+                            let box_v = panel_geom[v].4;
                             if box_u[0].overlaps(box_v[0]) || box_u[1].overlaps(box_v[1]) {
                                 visited[v] = true;
                                 stack.push(v);
@@ -2319,21 +2499,23 @@ impl DesktopStreamContext {
                 }
                 if comp.len() == 1 {
                     let idx = comp[0];
-                    let (c, r, u, _) = panel_geom[idx];
+                    let (c, r, u, curve, _) = panel_geom[idx];
                     bsp_pieces.push(BspPiece {
                         panel_idx: idx,
                         planes: Vec::new(),
-                        poly: quad_corners(c, r, u).to_vec(),
+                        cyl: None,
+                        poly: panel_surface_points(c, r, u, curve),
                     });
                 } else {
                     let initial: Vec<BspPiece> = comp
                         .iter()
                         .map(|&idx| {
-                            let (c, r, u, _) = panel_geom[idx];
+                            let (c, r, u, curve, _) = panel_geom[idx];
                             BspPiece {
                                 panel_idx: idx,
                                 planes: Vec::new(),
-                                poly: quad_corners(c, r, u).to_vec(),
+                                cyl: None,
+                                poly: panel_surface_points(c, r, u, curve),
                             }
                         })
                         .collect();
@@ -2359,7 +2541,7 @@ impl DesktopStreamContext {
                 };
                 let size = stream_pic.size;
                 let copies = stream_pic.copies;
-                if piece.planes.is_empty() {
+                if piece.planes.is_empty() && piece.cyl.is_none() {
                     let need_new = self
                         .quad_targets
                         .get(&pic.stream)
@@ -2413,6 +2595,7 @@ impl DesktopStreamContext {
                             pose: pic.pose,
                             width_m: pic.width_m,
                             height_m: pic.height_m,
+                            curve: pic.curve,
                             size,
                             mask_slot: None,
                         });
@@ -2425,10 +2608,20 @@ impl DesktopStreamContext {
                         s
                     };
                     let key = (pic.stream, slot);
-                    let mut planes = [UNUSED_CLIP_PLANE; 4];
+                    let mut planes = [UNUSED_CLIP_PLANE; 3];
                     for (dst, &src) in planes.iter_mut().zip(piece.planes.iter()) {
                         *dst = src;
                     }
+                    let (cyl_x, cyl_y, cyl_params) = match piece.cyl {
+                        Some((cx, cy, [rad, sign, bias])) => (cx, cy, [rad, sign, bias, pic.curve]),
+                        None => ([0.0; 4], [0.0; 4], [0.0, 0.0, 0.0, pic.curve]),
+                    };
+                    let mask_params = QuadMaskParams {
+                        planes,
+                        cyl_x,
+                        cyl_y,
+                        cyl_params,
+                    };
                     let need_new_mask = self
                         .quad_mask_targets
                         .get(&key)
@@ -2453,7 +2646,7 @@ impl DesktopStreamContext {
                                         images,
                                         size,
                                         last_copies: 0,
-                                        last_planes: [[f32::NAN; 4]; 4],
+                                        last_params: QuadMaskParams::nan(),
                                     },
                                 );
                             }
@@ -2464,19 +2657,18 @@ impl DesktopStreamContext {
                         }
                     }
                     if let Some(mt) = self.quad_mask_targets.get_mut(&key) {
-                        let planes_dirty = (0..4).any(|i| {
-                            (0..3).any(|k| {
-                                mt.last_planes[i][k].is_nan()
-                                    || (mt.last_planes[i][k] - planes[i][k]).abs() > 1e-4
-                            })
-                        });
-                        if mt.last_copies != copies || planes_dirty {
+                        if mt.last_copies != copies || mask_params.differs_from(&mt.last_params) {
                             match graphics::acquire_swapchain_image(&mut mt.swapchain) {
                                 Ok(img_idx) => {
                                     let dst_vk = mt.images[img_idx as usize];
                                     mt.last_copies = copies;
-                                    mt.last_planes = planes;
-                                    pending_quad_masks.push((pic.stream, dst_vk, size, planes));
+                                    mt.last_params = mask_params;
+                                    pending_quad_masks.push((
+                                        pic.stream,
+                                        dst_vk,
+                                        size,
+                                        mask_params,
+                                    ));
                                     acquired_mask_keys.push(key);
                                 }
                                 Err(error) => {
@@ -2493,6 +2685,7 @@ impl DesktopStreamContext {
                             pose: pic.pose,
                             width_m: pic.width_m,
                             height_m: pic.height_m,
+                            curve: pic.curve,
                             size,
                             mask_slot: Some(slot),
                         });
@@ -2559,7 +2752,8 @@ impl DesktopStreamContext {
             })
         });
 
-        let has_panels = dark_room || !surfaces.is_empty() || !panel_pointers.is_empty();
+        let needs_dark_room_pass = dark_room && (self.flashlights[0] || self.flashlights[1]);
+        let has_panels = needs_dark_room_pass || !surfaces.is_empty() || !panel_pointers.is_empty();
         let (draw_targets, acquired_panels) = if !has_panels {
             (None, None)
         } else if let Some((targets, res)) = vr_targets {
@@ -2677,14 +2871,14 @@ impl DesktopStreamContext {
                         rec.copy_to_quad_swapchain(&picture.target, dst_vk);
                     }
                 }
-                for &(stream, dst_vk, size, plane) in &pending_quad_masks {
+                for &(stream, dst_vk, size, params) in &pending_quad_masks {
                     if let Some(picture) = self.pictures.get(&stream) {
                         rec.mask_quad_swapchain(
                             &self.quad_plane_masker,
                             &picture.target,
                             dst_vk,
                             size,
-                            plane,
+                            params,
                         );
                     }
                 }
@@ -2720,7 +2914,7 @@ impl DesktopStreamContext {
                         gaze,
                         &surfaces,
                         panel_pointers,
-                        dark_room,
+                        needs_dark_room_pass,
                         flashlight_holes,
                     );
                     rec.timer_end(&mut self.gpu_timer, TIMED_PANELS_PASS);
