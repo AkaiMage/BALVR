@@ -10,7 +10,8 @@ use super::{
         FLAG_SRGB_TO_LINEAR, FLAG_YCBCR_IDENTITY, STAGING_FRAG_SPV, picture_scale_from_size,
     },
     stream::{
-        fill_radial_fdm, fit_srgb_gamma_polynomial, foveated_encoding_data, precompute_ffe_eyes,
+        FlashlightHole, fill_radial_fdm, fit_srgb_gamma_polynomial, foveated_encoding_data,
+        precompute_ffe_eyes,
     },
     vk_util::{
         DynamicUboRing, FRAME_RING, StagedOptimalFdmImage, as_bytes, cmd_generate_mipmaps,
@@ -48,6 +49,10 @@ const POINTER_VERT_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/pointer_geometry.vert.spv"));
 const POINTER_FRAG_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/pointer_geometry.frag.spv"));
+const DARK_ROOM_FLASHLIGHT_VERT_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/dark_room_flashlight.vert.spv"));
+const DARK_ROOM_FLASHLIGHT_FRAG_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/dark_room_flashlight.frag.spv"));
 const OVERLAY_MENU_VERT_SPV: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/overlay_menu_vertex.vert.spv"));
 const OVERLAY_MENU_FRAG_SPV: &[u8] =
@@ -1739,16 +1744,28 @@ impl Drop for CrtBaker {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DarkRoomFlashlightPush {
+    hole0: [f32; 4],
+    hole1: [f32; 4],
+    viewport_px: [f32; 2],
+}
+
 struct PanelPipelineSet {
     render_pass: vk::RenderPass,
     plain_no_stencil: vk::Pipeline,
     plain_write_stencil: vk::Pipeline,
+    plain_blend_existing: vk::Pipeline,
     cutout_no_stencil: vk::Pipeline,
     cutout_write_stencil: vk::Pipeline,
     cutout_blend_over_empty: vk::Pipeline,
     cutout_blend_over_panel: vk::Pipeline,
+    cutout_blend_existing: vk::Pipeline,
     pointer_over_panels: vk::Pipeline,
     pointer_over_empty: vk::Pipeline,
+    pointer_over_existing: vk::Pipeline,
+    dark_room_flashlight: vk::Pipeline,
 }
 
 impl PanelPipelineSet {
@@ -1756,12 +1773,16 @@ impl PanelPipelineSet {
         unsafe {
             device.destroy_pipeline(self.plain_no_stencil, None);
             device.destroy_pipeline(self.plain_write_stencil, None);
+            device.destroy_pipeline(self.plain_blend_existing, None);
             device.destroy_pipeline(self.cutout_no_stencil, None);
             device.destroy_pipeline(self.cutout_write_stencil, None);
             device.destroy_pipeline(self.cutout_blend_over_empty, None);
             device.destroy_pipeline(self.cutout_blend_over_panel, None);
+            device.destroy_pipeline(self.cutout_blend_existing, None);
             device.destroy_pipeline(self.pointer_over_panels, None);
             device.destroy_pipeline(self.pointer_over_empty, None);
+            device.destroy_pipeline(self.pointer_over_existing, None);
+            device.destroy_pipeline(self.dark_room_flashlight, None);
             device.destroy_render_pass(self.render_pass, None);
         }
     }
@@ -1801,6 +1822,7 @@ pub struct PanelGeometry {
     color_format: vk::Format,
     depth_format: vk::Format,
     has_stencil: bool,
+    load_existing: bool,
     app_fdm_level: Option<u8>,
     panel_ubo: DynamicUboRing,
     pointer_ubo: DynamicUboRing,
@@ -1810,6 +1832,7 @@ pub struct PanelGeometry {
     sampler_linear: vk::Sampler,
     panel_layout: vk::PipelineLayout,
     pointer_layout: vk::PipelineLayout,
+    flashlight_layout: vk::PipelineLayout,
     plain_set: PanelPipelineSet,
     fdm_set: Option<PanelPipelineSet>,
     depth: RefCell<Option<DepthAttachment>>,
@@ -1846,22 +1869,34 @@ fn build_panel_pipeline_set(
     depth_format: vk::Format,
     has_stencil: bool,
     with_fdm: bool,
+    load_existing: bool,
     panel_layout: vk::PipelineLayout,
     pointer_layout: vk::PipelineLayout,
+    flashlight_layout: vk::PipelineLayout,
     panel_vs: vk::ShaderModule,
     panel_plain_fs: vk::ShaderModule,
     panel_cutout_fs: vk::ShaderModule,
     pointer_vs: vk::ShaderModule,
     pointer_fs: vk::ShaderModule,
+    flashlight_vs: vk::ShaderModule,
+    flashlight_fs: vk::ShaderModule,
 ) -> PanelPipelineSet {
     let color_att = vk::AttachmentDescription::default()
         .format(color_format)
         .samples(vk::SampleCountFlags::TYPE_1)
-        .load_op(vk::AttachmentLoadOp::CLEAR)
+        .load_op(if load_existing {
+            vk::AttachmentLoadOp::LOAD
+        } else {
+            vk::AttachmentLoadOp::CLEAR
+        })
         .store_op(vk::AttachmentStoreOp::STORE)
         .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
         .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
-        .initial_layout(vk::ImageLayout::UNDEFINED)
+        .initial_layout(if load_existing {
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+        } else {
+            vk::ImageLayout::UNDEFINED
+        })
         .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
     let depth_att = vk::AttachmentDescription::default()
         .format(depth_format)
@@ -1912,9 +1947,14 @@ fn build_panel_pipeline_set(
             vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
                 | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
         )
-        .src_access_mask(vk::AccessFlags::empty())
-        .dst_access_mask(
+        .src_access_mask(if load_existing {
             vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+        } else {
+            vk::AccessFlags::empty()
+        })
+        .dst_access_mask(
+            vk::AccessFlags::COLOR_ATTACHMENT_READ
+                | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
                 | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
         )];
 
@@ -2068,6 +2108,9 @@ fn build_panel_pipeline_set(
         .depth_test_enable(true)
         .depth_write_enable(false)
         .depth_compare_op(vk::CompareOp::EQUAL);
+    let ds_no_depth = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(false)
+        .depth_write_enable(false);
 
     PanelPipelineSet {
         render_pass,
@@ -2078,6 +2121,13 @@ fn build_panel_pipeline_set(
             panel_layout,
             ds_write_stencil,
             no_blend,
+        ),
+        plain_blend_existing: make_pipe(
+            panel_vs,
+            panel_plain_fs,
+            panel_layout,
+            ds_plain,
+            blend_over_panel_state,
         ),
         cutout_no_stencil: make_pipe(panel_vs, panel_cutout_fs, panel_layout, ds_plain, no_blend),
         cutout_write_stencil: make_pipe(
@@ -2101,6 +2151,13 @@ fn build_panel_pipeline_set(
             ds_stencil_1,
             blend_over_panel_state,
         ),
+        cutout_blend_existing: make_pipe(
+            panel_vs,
+            panel_cutout_fs,
+            panel_layout,
+            ds_plain,
+            blend_over_panel_state,
+        ),
         pointer_over_panels: make_pipe(
             pointer_vs,
             pointer_fs,
@@ -2114,6 +2171,24 @@ fn build_panel_pipeline_set(
             pointer_layout,
             ds_pointer_empty,
             pointer_blend_max,
+        ),
+        pointer_over_existing: make_pipe(
+            pointer_vs,
+            pointer_fs,
+            pointer_layout,
+            ds_no_depth,
+            pointer_blend_add,
+        ),
+        dark_room_flashlight: make_pipe(
+            flashlight_vs,
+            flashlight_fs,
+            flashlight_layout,
+            vk::PipelineDepthStencilStateCreateInfo::default()
+                .depth_test_enable(false)
+                .depth_write_enable(false),
+            vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(false)
+                .color_write_mask(vk::ColorComponentFlags::A),
         ),
     }
 }
@@ -2135,6 +2210,7 @@ impl PanelGeometry {
         context: Rc<GraphicsContext>,
         target_format: i64,
         app_fdm_level: Option<u8>,
+        load_existing: bool,
     ) -> Self {
         let core = context.vk_core();
         let device = &core.device;
@@ -2182,6 +2258,20 @@ impl PanelGeometry {
                     None,
                 )
                 .expect("vkCreatePipelineLayout (PointerGeometry) failed")
+        };
+        let flashlight_push_ranges = [vk::PushConstantRange {
+            stage_flags: vk::ShaderStageFlags::FRAGMENT,
+            offset: 0,
+            size: std::mem::size_of::<DarkRoomFlashlightPush>() as u32,
+        }];
+        let flashlight_layout = unsafe {
+            device
+                .create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo::default()
+                        .push_constant_ranges(&flashlight_push_ranges),
+                    None,
+                )
+                .expect("vkCreatePipelineLayout (DarkRoomFlashlight) failed")
         };
 
         // Cap mipmapped anisotropy at 8x (halves worst-case texture taps on oblique panels vs 16x);
@@ -2248,6 +2338,8 @@ impl PanelGeometry {
         let panel_cutout_fs = create_shader_module(device, PANEL_CUTOUT_FRAG_SPV);
         let pointer_vs = create_shader_module(device, POINTER_VERT_SPV);
         let pointer_fs = create_shader_module(device, POINTER_FRAG_SPV);
+        let flashlight_vs = create_shader_module(device, DARK_ROOM_FLASHLIGHT_VERT_SPV);
+        let flashlight_fs = create_shader_module(device, DARK_ROOM_FLASHLIGHT_FRAG_SPV);
 
         let plain_set = build_panel_pipeline_set(
             device,
@@ -2256,13 +2348,17 @@ impl PanelGeometry {
             depth_format,
             has_stencil,
             false,
+            load_existing,
             panel_layout,
             pointer_layout,
+            flashlight_layout,
             panel_vs,
             panel_plain_fs,
             panel_cutout_fs,
             pointer_vs,
             pointer_fs,
+            flashlight_vs,
+            flashlight_fs,
         );
         let fdm_set = core.supports_fragment_density_map.then(|| {
             build_panel_pipeline_set(
@@ -2272,13 +2368,17 @@ impl PanelGeometry {
                 depth_format,
                 has_stencil,
                 true,
+                load_existing,
                 panel_layout,
                 pointer_layout,
+                flashlight_layout,
                 panel_vs,
                 panel_plain_fs,
                 panel_cutout_fs,
                 pointer_vs,
                 pointer_fs,
+                flashlight_vs,
+                flashlight_fs,
             )
         });
         core.save_pipeline_cache();
@@ -2289,6 +2389,8 @@ impl PanelGeometry {
             device.destroy_shader_module(panel_cutout_fs, None);
             device.destroy_shader_module(pointer_vs, None);
             device.destroy_shader_module(pointer_fs, None);
+            device.destroy_shader_module(flashlight_vs, None);
+            device.destroy_shader_module(flashlight_fs, None);
         }
 
         let app_fdm_level = if core.supports_app_fdm {
@@ -2302,6 +2404,7 @@ impl PanelGeometry {
             color_format,
             depth_format,
             has_stencil,
+            load_existing,
             app_fdm_level,
             panel_ubo,
             pointer_ubo,
@@ -2311,6 +2414,7 @@ impl PanelGeometry {
             sampler_linear,
             panel_layout,
             pointer_layout,
+            flashlight_layout,
             plain_set,
             fdm_set,
             depth: RefCell::new(None),
@@ -2496,8 +2600,19 @@ impl PanelGeometry {
             .borrow_mut()
             .record_and_submit(|cmd, slot| {
                 self.record_draw_eye(
-                    cmd, slot, true, target, swapchain, viewport, eye, eye_index, gaze, panels,
+                    cmd,
+                    slot,
+                    true,
+                    target,
+                    swapchain,
+                    viewport,
+                    eye,
+                    eye_index,
+                    gaze,
+                    panels,
                     pointers,
+                    false,
+                    [None, None],
                 );
             });
     }
@@ -2516,6 +2631,8 @@ impl PanelGeometry {
         gaze: Vec3,
         panels: &[PanelSurface],
         pointers: &[PointerRay],
+        dark_room: bool,
+        flashlights: [[Option<FlashlightHole>; 2]; 2],
     ) {
         if swapchain.x == 0 || swapchain.y == 0 || viewport.x == 0 || viewport.y == 0 {
             return;
@@ -2639,6 +2756,8 @@ impl PanelGeometry {
                 gaze,
                 panels,
                 pointers,
+                dark_room,
+                flashlights[eye],
             );
         }
     }
@@ -2657,6 +2776,8 @@ impl PanelGeometry {
         gaze: Vec3,
         panels: &[PanelSurface],
         pointers: &[PointerRay],
+        dark_room: bool,
+        flashlights: [Option<FlashlightHole>; 2],
     ) {
         let use_fdm = target.foveation_image != 0 && self.fdm_set.is_some();
         let pipes = if use_fdm {
@@ -2696,7 +2817,11 @@ impl PanelGeometry {
         let clear_values = [
             vk::ClearValue {
                 color: vk::ClearColorValue {
-                    float32: [0.0, 0.0, 0.0, 0.0],
+                    float32: if dark_room {
+                        [0.008, 0.011, 0.020, 1.0]
+                    } else {
+                        [0.0, 0.0, 0.0, 0.0]
+                    },
                 },
             },
             vk::ClearValue {
@@ -2729,6 +2854,31 @@ impl PanelGeometry {
             );
             device.cmd_set_viewport(cmd, 0, &vp);
             device.cmd_set_scissor(cmd, 0, &scissor);
+
+            if dark_room && (flashlights[0].is_some() || flashlights[1].is_some()) {
+                let pack = |h: Option<FlashlightHole>| match h {
+                    Some(h) => [h.center_px.x, h.center_px.y, h.radius_px, h.feather_px],
+                    None => [0.0; 4],
+                };
+                let push = DarkRoomFlashlightPush {
+                    hole0: pack(flashlights[0]),
+                    hole1: pack(flashlights[1]),
+                    viewport_px: [viewport.x as f32, viewport.y as f32],
+                };
+                device.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    pipes.dark_room_flashlight,
+                );
+                device.cmd_push_constants(
+                    cmd,
+                    self.flashlight_layout,
+                    vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                    as_bytes(&push),
+                );
+                device.cmd_draw(cmd, 3, 1, 0, 0);
+            }
 
             let draw_one_panel = |panel: &PanelSurface, pipeline: vk::Pipeline| {
                 let blended = panel.blend < 1.0 && panel.previous[eye_index] != 0;
@@ -2839,41 +2989,69 @@ impl PanelGeometry {
                 device.cmd_draw(cmd, columns * 6, 1, 0, 0);
             };
 
-            for panel in panels.iter().filter(|p| !p.blend_over) {
-                let pipe = match (panel.cutout, use_stencil) {
-                    (false, false) => pipes.plain_no_stencil,
-                    (false, true) => pipes.plain_write_stencil,
-                    (true, false) => pipes.cutout_no_stencil,
-                    (true, true) => pipes.cutout_write_stencil,
-                };
-                draw_one_panel(panel, pipe);
-            }
+            if self.load_existing {
+                // Single-layer VR compositing: VR game pixels are already in the color buffer,
+                // so opaque panels write directly while translucent/cutout surfaces blend over them.
+                for panel in panels.iter().filter(|p| !p.blend_over) {
+                    let pipe = if panel.cutout {
+                        pipes.cutout_blend_existing
+                    } else if panel.opacity < 0.999 {
+                        pipes.plain_blend_existing
+                    } else {
+                        pipes.plain_no_stencil
+                    };
+                    draw_one_panel(panel, pipe);
+                }
+                for panel in panels.iter().filter(|p| p.blend_over) {
+                    let pipe = if panel.cutout {
+                        pipes.cutout_blend_existing
+                    } else {
+                        pipes.plain_blend_existing
+                    };
+                    draw_one_panel(panel, pipe);
+                }
+            } else {
+                for panel in panels.iter().filter(|p| !p.blend_over) {
+                    let pipe = match (panel.cutout, use_stencil) {
+                        (false, false) => pipes.plain_no_stencil,
+                        (false, true) => pipes.plain_write_stencil,
+                        (true, false) => pipes.cutout_no_stencil,
+                        (true, true) => pipes.cutout_write_stencil,
+                    };
+                    draw_one_panel(panel, pipe);
+                }
 
-            if has_blend_over {
-                if use_stencil {
-                    for panel in panels.iter().filter(|p| p.blend_over) {
-                        draw_one_panel(panel, pipes.cutout_blend_over_empty);
-                    }
-                    for panel in panels.iter().filter(|p| p.blend_over) {
-                        draw_one_panel(panel, pipes.cutout_blend_over_panel);
-                    }
-                } else {
-                    for panel in panels.iter().filter(|p| p.blend_over) {
-                        let pipe = if panel.cutout {
-                            pipes.cutout_no_stencil
-                        } else {
-                            pipes.plain_no_stencil
-                        };
-                        draw_one_panel(panel, pipe);
+                if has_blend_over {
+                    if use_stencil {
+                        for panel in panels.iter().filter(|p| p.blend_over) {
+                            draw_one_panel(panel, pipes.cutout_blend_over_empty);
+                        }
+                        for panel in panels.iter().filter(|p| p.blend_over) {
+                            draw_one_panel(panel, pipes.cutout_blend_over_panel);
+                        }
+                    } else {
+                        for panel in panels.iter().filter(|p| p.blend_over) {
+                            let pipe = if panel.cutout {
+                                pipes.cutout_no_stencil
+                            } else {
+                                pipes.plain_no_stencil
+                            };
+                            draw_one_panel(panel, pipe);
+                        }
                     }
                 }
             }
 
             if !pointers.is_empty() {
-                for (pipeline, straight) in [
-                    (pipes.pointer_over_panels, 0u32),
-                    (pipes.pointer_over_empty, 1u32),
-                ] {
+                let pointer_passes: &[(vk::Pipeline, u32)] = if self.load_existing {
+                    &[(pipes.pointer_over_existing, 0u32)]
+                } else {
+                    &[
+                        (pipes.pointer_over_panels, 0u32),
+                        (pipes.pointer_over_empty, 1u32),
+                    ]
+                };
+                for &(pipeline, straight) in pointer_passes {
                     device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
                     for ray in pointers {
                         let (_, [start, end, eye_pos, color]) = pointer_params(eye, ray);
@@ -2931,6 +3109,7 @@ impl Drop for PanelGeometry {
         unsafe {
             device.destroy_pipeline_layout(self.panel_layout, None);
             device.destroy_pipeline_layout(self.pointer_layout, None);
+            device.destroy_pipeline_layout(self.flashlight_layout, None);
             for pool in self.desc_pools {
                 device.destroy_descriptor_pool(pool, None);
             }
@@ -3107,9 +3286,21 @@ impl DesktopFrameRecorder {
         gaze: Vec3,
         panels: &[PanelSurface],
         pointers: &[PointerRay],
+        dark_room: bool,
+        flashlights: [[Option<FlashlightHole>; 2]; 2],
     ) {
         geometry.record_draw_eyes(
-            self.cmd, self.slot, targets, swapchain, viewport, eyes, gaze, panels, pointers,
+            self.cmd,
+            self.slot,
+            targets,
+            swapchain,
+            viewport,
+            eyes,
+            gaze,
+            panels,
+            pointers,
+            dark_room,
+            flashlights,
         );
     }
 }

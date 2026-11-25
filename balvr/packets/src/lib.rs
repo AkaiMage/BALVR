@@ -57,6 +57,7 @@ pub enum LauncherRequest {
     Status { client_hostname: String },
     LaunchVr { client_hostname: String },
     LaunchDesktop { client_hostname: String },
+    StopAll { client_hostname: String },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

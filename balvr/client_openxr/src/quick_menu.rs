@@ -1,0 +1,423 @@
+//! Universal BALVR Quick Menu: floats in front of the user in both VR Edit Mode and Desktop Mode,
+//! providing quick workspace controls, Dark Room toggle, VR ↔ Desktop switching, and Exit to Lobby.
+
+use crate::desktop_panel::MenuFrame;
+use balvr_common::{
+    Pose,
+    glam::{Mat3, Quat, Vec3},
+};
+use balvr_graphics::{MenuQuad, PointerRay};
+
+const MENU_DISTANCE_M: f32 = 1.15;
+const BUTTON_W_M: f32 = 0.42;
+const BUTTON_H_M: f32 = 0.056;
+const ROW_STRIDE: f32 = 1.12;
+
+const BG_SHADOW: [f32; 4] = [0.0, 0.0, 0.0, 0.22];
+const BG_BORDER: [f32; 4] = [0.065, 0.095, 0.145, 1.0];
+const BG_CARD: [f32; 4] = [0.008, 0.012, 0.022, 1.0];
+const BTN_IDLE: [f32; 4] = [0.018, 0.028, 0.045, 1.0];
+const BTN_HOVER: [f32; 4] = [0.036, 0.075, 0.150, 1.0];
+const BTN_PRIMARY: [f32; 4] = [0.025, 0.090, 0.200, 1.0];
+const BTN_PRIMARY_HOVER: [f32; 4] = [0.055, 0.165, 0.360, 1.0];
+const BTN_DANGER: [f32; 4] = [0.20, 0.020, 0.024, 1.0];
+const BTN_DANGER_HOVER: [f32; 4] = [0.34, 0.034, 0.042, 1.0];
+const TEXT_MAIN: [f32; 4] = [0.85, 0.90, 0.98, 1.0];
+const TEXT_MUTED: [f32; 4] = [0.28, 0.36, 0.50, 1.0];
+const TEXT_DANGER: [f32; 4] = [1.0, 0.80, 0.80, 1.0];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuickMenuAction {
+    ResumeGame,
+    NewPanel,
+    ToggleKeyboard,
+    Recenter,
+    ToggleDarkRoom,
+    SwitchToDesktop,
+    SwitchToVr,
+    ExitToLobby,
+    Close,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct QuickMenuState {
+    pub overlay_mode: bool,
+    pub dark_room: bool,
+    pub keyboard_shown: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ButtonStyle {
+    Normal,
+    Primary,
+    Danger,
+}
+
+struct MenuItem {
+    action: QuickMenuAction,
+    label: String,
+    style: ButtonStyle,
+}
+
+fn items_for(state: QuickMenuState) -> Vec<MenuItem> {
+    let mut items = Vec::with_capacity(8);
+    if state.overlay_mode {
+        items.push(MenuItem {
+            action: QuickMenuAction::ResumeGame,
+            label: "Resume VR game".to_string(),
+            style: ButtonStyle::Primary,
+        });
+    }
+    items.push(MenuItem {
+        action: QuickMenuAction::NewPanel,
+        label: "+ New panel".to_string(),
+        style: ButtonStyle::Normal,
+    });
+    items.push(MenuItem {
+        action: QuickMenuAction::ToggleKeyboard,
+        label: if state.keyboard_shown {
+            "Hide keyboard".to_string()
+        } else {
+            "Virtual keyboard".to_string()
+        },
+        style: ButtonStyle::Normal,
+    });
+    items.push(MenuItem {
+        action: QuickMenuAction::Recenter,
+        label: "Recenter view".to_string(),
+        style: ButtonStyle::Normal,
+    });
+    if !state.overlay_mode {
+        items.push(MenuItem {
+            action: QuickMenuAction::ToggleDarkRoom,
+            label: if state.dark_room {
+                "Environment: Dark Room".to_string()
+            } else {
+                "Environment: Passthrough".to_string()
+            },
+            style: ButtonStyle::Normal,
+        });
+        items.push(MenuItem {
+            action: QuickMenuAction::SwitchToVr,
+            label: "Switch to VR".to_string(),
+            style: ButtonStyle::Primary,
+        });
+    } else {
+        items.push(MenuItem {
+            action: QuickMenuAction::SwitchToDesktop,
+            label: "Switch to Desktop".to_string(),
+            style: ButtonStyle::Normal,
+        });
+    }
+    items.push(MenuItem {
+        action: QuickMenuAction::ExitToLobby,
+        label: "Exit to Lobby".to_string(),
+        style: ButtonStyle::Danger,
+    });
+    items.push(MenuItem {
+        action: QuickMenuAction::Close,
+        label: "Close menu".to_string(),
+        style: ButtonStyle::Normal,
+    });
+    items
+}
+
+fn upright_in_front(head: Pose, distance: f32) -> Pose {
+    let forward = head.orientation * Vec3::NEG_Z;
+    let horiz = Vec3::new(forward.x, 0.0, forward.z);
+    let forward = if horiz.length_squared() > 1e-4 {
+        horiz.normalize()
+    } else {
+        Vec3::NEG_Z
+    };
+    let z = -forward;
+    let x = Vec3::Y.cross(z).normalize();
+    let y = z.cross(x);
+    Pose {
+        orientation: Quat::from_mat3(&Mat3::from_cols(x, y, z)),
+        position: head.position + forward * distance + Vec3::new(0.0, -0.05, 0.0),
+    }
+}
+
+pub struct QuickMenu {
+    open: bool,
+    pose: Pose,
+    hovered: Option<usize>,
+    prev_trigger: [bool; 2],
+    markers: [Option<PointerRay>; 2],
+}
+
+impl Default for QuickMenu {
+    fn default() -> Self {
+        Self {
+            open: false,
+            pose: Pose::IDENTITY,
+            hovered: None,
+            prev_trigger: [false; 2],
+            markers: [None; 2],
+        }
+    }
+}
+
+impl QuickMenu {
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub fn open(&mut self, head: Pose) {
+        self.pose = upright_in_front(head, MENU_DISTANCE_M);
+        self.open = true;
+        self.hovered = None;
+        self.markers = [None; 2];
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+        self.hovered = None;
+        self.markers = [None; 2];
+    }
+
+    pub fn markers(&self) -> [Option<PointerRay>; 2] {
+        self.markers
+    }
+
+    fn card_rows(item_count: usize) -> f32 {
+        // Title row + items + hint row + top/bottom padding
+        1.45 + item_count as f32 * ROW_STRIDE + 0.95
+    }
+
+    fn button_center_y(item_count: usize, idx: usize) -> f32 {
+        let total_h = Self::card_rows(item_count) * BUTTON_H_M;
+        let top = total_h * 0.5;
+        top - BUTTON_H_M * (1.80 + idx as f32 * ROW_STRIDE)
+    }
+
+    pub fn frame(&self, state: QuickMenuState) -> Option<MenuFrame> {
+        if !self.open {
+            return None;
+        }
+        let count = items_for(state).len();
+        Some(MenuFrame {
+            pose: self.pose,
+            width_m: BUTTON_W_M + BUTTON_H_M * 0.90,
+            height_m: (Self::card_rows(count) + 0.45) * BUTTON_H_M,
+            button_height_m: BUTTON_H_M,
+        })
+    }
+
+    /// Polls controller/hand aim rays against the Quick Menu. Returns `(hit_any_hand, clicked_action)`.
+    pub fn poll(
+        &mut self,
+        state: QuickMenuState,
+        aims: [Option<Pose>; 2],
+        trigger: [bool; 2],
+    ) -> (bool, Option<QuickMenuAction>) {
+        if !self.open {
+            self.prev_trigger = trigger;
+            self.markers = [None; 2];
+            return (false, None);
+        }
+        let items = items_for(state);
+        let count = items.len();
+        let half_w = BUTTON_W_M * 0.5 + BUTTON_H_M * 0.30;
+        let half_h = Self::card_rows(count) * BUTTON_H_M * 0.5 + BUTTON_H_M * 0.10;
+        let inv = self.pose.inverse();
+
+        let mut hovered = None;
+        let mut clicked = None;
+        let mut hit_any = false;
+        self.markers = [None; 2];
+
+        for hand in 0..2 {
+            let down = trigger[hand];
+            let rising = down && !self.prev_trigger[hand];
+            self.prev_trigger[hand] = down;
+
+            let Some(aim) = aims[hand] else {
+                continue;
+            };
+            let local_origin = inv.orientation * (aim.position - self.pose.position);
+            let local_dir = inv.orientation * (aim.orientation * Vec3::NEG_Z);
+            if local_dir.z.abs() < 1e-5 {
+                continue;
+            }
+            let t = (0.016 - local_origin.z) / local_dir.z;
+            if !(0.05..=6.0).contains(&t) {
+                continue;
+            }
+            let hit = local_origin + local_dir * t;
+            if hit.x.abs() <= half_w && hit.y.abs() <= half_h {
+                hit_any = true;
+                let world_hit = self.pose.position + self.pose.orientation * hit;
+                self.markers[hand] = Some(PointerRay {
+                    origin: aim.position,
+                    end: world_hit,
+                    hit: true,
+                    pressed: down,
+                    right: hand == 1,
+                });
+                if hit.x.abs() <= BUTTON_W_M * 0.5 {
+                    for (idx, item) in items.iter().enumerate() {
+                        let cy = Self::button_center_y(count, idx);
+                        if (hit.y - cy).abs() <= BUTTON_H_M * 0.5 {
+                            hovered = Some(idx);
+                            if rising {
+                                clicked = Some(item.action);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        self.hovered = hovered;
+        (hit_any, clicked)
+    }
+
+    pub fn labels(&self, state: QuickMenuState) -> Vec<String> {
+        if !self.open {
+            return Vec::new();
+        }
+        let items = items_for(state);
+        let mut labels = Vec::with_capacity(items.len() + 2);
+        labels.push(if state.overlay_mode {
+            "BALVR Quick Menu  ·  VR".to_string()
+        } else {
+            "BALVR Quick Menu  ·  Desktop".to_string()
+        });
+        for item in items {
+            labels.push(item.label);
+        }
+        labels.push(if state.overlay_mode {
+            "Capture on panel for options  ·  Empty space to resume".to_string()
+        } else {
+            "Capture on panel for options  ·  Empty space to close".to_string()
+        });
+        labels
+    }
+
+    pub fn quads(&self, state: QuickMenuState) -> Vec<MenuQuad> {
+        if !self.open {
+            return Vec::new();
+        }
+        let items = items_for(state);
+        let count = items.len();
+        let total_lines = (count + 2) as f32;
+        let line_span = |idx: usize| [idx as f32 / total_lines, (idx + 1) as f32 / total_lines];
+
+        let pose = self.pose;
+        let bw = BUTTON_W_M;
+        let bh = BUTTON_H_M;
+        let card_h = Self::card_rows(count) * bh;
+        let top = card_h * 0.5;
+        let right_dir = pose.orientation * Vec3::X;
+        let up_dir = pose.orientation * Vec3::Y;
+        let fwd_dir = pose.orientation * Vec3::Z;
+
+        let make_quad = |x: f32,
+                         y: f32,
+                         hw: f32,
+                         hh: f32,
+                         depth: f32,
+                         color: [f32; 4],
+                         radius: f32,
+                         label: bool,
+                         span: [f32; 2]| MenuQuad {
+            center: pose.position + right_dir * x + up_dir * y + fwd_dir * depth,
+            right: right_dir * hw,
+            up: up_dir * hh,
+            corner_radius: radius,
+            color,
+            label,
+            label_span: span,
+        };
+
+        let mut quads = Vec::with_capacity(6 + count * 2);
+        for (pad, depth, color) in [
+            (0.10, 0.010, BG_SHADOW),
+            (0.02, 0.012, BG_BORDER),
+            (0.0, 0.014, BG_CARD),
+        ] {
+            quads.push(make_quad(
+                0.0,
+                0.0,
+                bw * 0.5 + bh * (0.25 + pad),
+                top + bh * pad,
+                depth,
+                color,
+                bh * (0.24 + pad),
+                false,
+                [0.0, 1.0],
+            ));
+        }
+
+        // Title
+        quads.push(make_quad(
+            0.0,
+            top - bh * 0.65,
+            bw * 0.5,
+            bh * 0.5,
+            0.020,
+            TEXT_MAIN,
+            0.0,
+            true,
+            line_span(0),
+        ));
+
+        // Buttons
+        for (idx, item) in items.iter().enumerate() {
+            let cy = Self::button_center_y(count, idx);
+            let hot = self.hovered == Some(idx);
+            let fill = match (item.style, hot) {
+                (ButtonStyle::Primary, true) => BTN_PRIMARY_HOVER,
+                (ButtonStyle::Primary, false) => BTN_PRIMARY,
+                (ButtonStyle::Danger, true) => BTN_DANGER_HOVER,
+                (ButtonStyle::Danger, false) => BTN_DANGER,
+                (ButtonStyle::Normal, true) => BTN_HOVER,
+                (ButtonStyle::Normal, false) => BTN_IDLE,
+            };
+            let text_col = match item.style {
+                ButtonStyle::Danger => TEXT_DANGER,
+                _ => TEXT_MAIN,
+            };
+            quads.push(make_quad(
+                0.0,
+                cy,
+                bw * 0.5,
+                bh * 0.46,
+                0.016,
+                fill,
+                bh * 0.18,
+                false,
+                [0.0, 1.0],
+            ));
+            quads.push(make_quad(
+                0.0,
+                cy,
+                bw * 0.48,
+                bh * 0.48,
+                0.020,
+                text_col,
+                0.0,
+                true,
+                line_span(idx + 1),
+            ));
+        }
+
+        // Footer hint
+        let hint_scale = 0.64;
+        quads.push(make_quad(
+            -bw * (1.0 - hint_scale) * 0.5,
+            -top + bh * 0.48,
+            bw * hint_scale * 0.5,
+            bh * hint_scale * 0.5,
+            0.020,
+            TEXT_MUTED,
+            0.0,
+            true,
+            line_span(count + 1),
+        ));
+
+        quads
+    }
+}

@@ -85,6 +85,18 @@ const SHADERS: &[ShaderSpec] = &[
         defines: &[],
     },
     ShaderSpec {
+        input: "resources/dark_room_flashlight_vertex.glsl",
+        stage: "vert",
+        output: "dark_room_flashlight.vert.spv",
+        defines: &[],
+    },
+    ShaderSpec {
+        input: "resources/dark_room_flashlight_fragment.glsl",
+        stage: "frag",
+        output: "dark_room_flashlight.frag.spv",
+        defines: &[],
+    },
+    ShaderSpec {
         input: "resources/stream_direct_vertex.glsl",
         stage: "vert",
         output: "stream_direct_vertex.vert.spv",

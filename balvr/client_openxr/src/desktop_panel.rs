@@ -1265,6 +1265,55 @@ impl DesktopPanel {
         (!self.emptied && self.look.pinned) || self.copies.iter().any(|c| c.look.pinned)
     }
 
+    pub fn head_pose(&self) -> Pose {
+        self.head
+    }
+
+    pub fn keyboard_shown(&self) -> bool {
+        self.keyboard.shown()
+    }
+
+    /// Spawns a new desktop panel in front of the user's head (or restores the primary panel
+    /// if all panels were deleted).
+    pub fn spawn_new_panel(&mut self) {
+        let base = upright_in_front(self.head, DISTANCE_M);
+        let source = self
+            .sources
+            .first()
+            .map_or(StreamSourceId::Monitor(0), |s| s.id);
+        let aspect = self.known_source_aspect(source).unwrap_or(16.0 / 9.0);
+        let width = (HEIGHT_M * aspect).clamp(MIN_WIDTH_M, MAX_WIDTH_M);
+        let height = width / aspect;
+        if self.emptied {
+            self.emptied = false;
+            self.pose = base;
+            self.width = width;
+            self.height = height;
+            self.source = source;
+            self.allow_rotation = false;
+            self.look = PanelLook::default();
+            self.anchor_offset = None;
+            self.note_source(PANEL_ID);
+        } else {
+            let id = self.next_id;
+            self.next_id = self.next_id.saturating_add(1);
+            let step = (self.copies.len() + 1) as f32 * DISTANCE_M * DUPLICATE_FORWARD_FRACTION;
+            let pose = drawn_pose(base, step.min(DISTANCE_M - MIN_DISTANCE_M));
+            self.copies.push(CopyPanel {
+                id,
+                pose,
+                width,
+                height,
+                source,
+                allow_rotation: false,
+                look: PanelLook::default(),
+                anchor_offset: None,
+            });
+            self.note_source(id);
+        }
+        info!("Desktop panel spawned from Quick Menu");
+    }
+
     fn anchor_pose(anchor: PanelAnchor, head: Pose, hands: [Option<Pose>; 2]) -> Option<Pose> {
         match anchor {
             PanelAnchor::Room => None,
@@ -2628,7 +2677,7 @@ impl DesktopPanel {
         }
     }
 
-    fn close_menu(&mut self) {
+    pub fn close_menu(&mut self) {
         self.menu_panel = None;
         self.hovered_button = None;
         self.hovered_source = None;

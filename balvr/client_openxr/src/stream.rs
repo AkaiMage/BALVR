@@ -474,6 +474,7 @@ pub struct StreamContext {
     /// finish and release before `xrDestroySwapchain` destroys the underlying `VkImage`s.
     renderer: StreamRenderer,
     swapchains: [xr::Swapchain<xr::Vulkan>; 2],
+    swapchain_images: [Vec<balvr_graphics::PanelSwapchainImage>; 2],
     last_good_video_frame_metadata: VideoFrameMetadata,
     input_thread: Option<JoinHandle<()>>,
     input_thread_running: Arc<RelaxedAtomic>,
@@ -695,7 +696,7 @@ impl StreamContext {
             gfx_ctx,
             config.view_resolution,
             target_view_resolution,
-            swapchain_images,
+            swapchain_images.clone(),
             format,
             config.foveated_encoding_config,
             !((core_ctx.platform().is_pico()
@@ -749,6 +750,7 @@ impl StreamContext {
             stage_reference_space,
             view_reference_space,
             swapchains,
+            swapchain_images,
             last_good_video_frame_metadata: VideoFrameMetadata {
                 view_params: [ViewParams::DUMMY; 2],
                 foveation_center_shifts: None,
@@ -788,6 +790,10 @@ impl StreamContext {
 
     pub fn uses_passthrough(&self) -> bool {
         self.config.passthrough.is_some()
+    }
+
+    pub fn enable_hdr(&self) -> bool {
+        self.config.enable_hdr
     }
 
     pub fn wants_passthrough_layer(&self) -> bool {
@@ -1325,6 +1331,7 @@ impl StreamContext {
         &mut self,
         prepared: PreparedVrFrame,
         vsync_time: Duration,
+        overlay: Option<&mut crate::desktop_stream::DesktopStreamContext>,
     ) -> xr::Result<(ProjectionLayerBuilder<'_>, Duration)> {
         let PreparedVrFrame {
             timestamp,
@@ -1567,6 +1574,28 @@ impl StreamContext {
         if self.foveal_inset_decoder.is_some() {
             self.foveal_inset_report
                 .record(foveal_inset_outcome, &self.foveal_inset_decodes);
+        }
+
+        if let Some(overlay) = overlay
+            && overlay.should_render_overlay()
+        {
+            let targets = [
+                balvr_graphics::PanelSwapchainImage {
+                    color_image: self.swapchain_images[0][left_swapchain_idx as usize].color_image,
+                    foveation_image: 0,
+                    foveation_size: UVec2::ZERO,
+                },
+                balvr_graphics::PanelSwapchainImage {
+                    color_image: self.swapchain_images[1][right_swapchain_idx as usize].color_image,
+                    foveation_image: 0,
+                    foveation_size: UVec2::ZERO,
+                },
+            ];
+            overlay.render_into_vr_targets(
+                targets,
+                self.target_view_resolution,
+                output_view_params,
+            );
         }
 
         let left_release = self.swapchains[0].release_image();
@@ -1939,7 +1968,11 @@ const FLASHLIGHT_FEATHER_M: f32 = 0.015;
 
 /// A screen-space circle at the hand, pulled slightly toward the eye so it sits in front of the
 /// grip and always faces the user. `None` when the hand is behind the eye or in the face.
-fn user_facing_circle(eye: ViewParams, hand: Vec3, view_size: UVec2) -> Option<FlashlightHole> {
+pub(crate) fn user_facing_circle(
+    eye: ViewParams,
+    hand: Vec3,
+    view_size: UVec2,
+) -> Option<FlashlightHole> {
     if view_size.x == 0 || view_size.y == 0 {
         return None;
     }

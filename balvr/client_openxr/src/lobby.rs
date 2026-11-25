@@ -1,6 +1,7 @@
 use crate::{
     graphics::{self, ProjectionLayerAlphaConfig, ProjectionLayerBuilder},
     interaction::{self, InteractionContext},
+    pc_launcher::{DiscoveredPcAgent, probe_pc_agent, send_launcher_tcp},
 };
 use ash::vk;
 use balvr_common::{
@@ -13,14 +14,10 @@ use balvr_graphics::{
     GraphicsContext, LOBBY_BUTTON_RECTS, LOBBY_CARD_SIZE, LOBBY_LAUNCH_BUTTON_RECTS, LobbyButton,
     LobbyCardState, LobbyPointer, LobbyRenderer, LobbyViewParams, SDR_FORMAT_VK,
 };
-use balvr_packets::{
-    LAUNCHER_PORT, LauncherMode, LauncherRequest, LauncherResponse, LauncherStatus,
-};
+use balvr_packets::{LauncherMode, LauncherRequest};
 use balvr_system_info::Platform;
 use openxr as xr;
 use std::{
-    io::{BufRead, BufReader, Write},
-    net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket},
     rc::Rc,
     sync::{
         Arc,
@@ -107,68 +104,6 @@ fn hit_button(uv: Vec2, show_launch_buttons: bool) -> Option<LobbyButton> {
         }
     }
     None
-}
-
-#[derive(Clone)]
-struct DiscoveredPcAgent {
-    ip: IpAddr,
-    status: LauncherStatus,
-    via_usb: bool,
-}
-
-fn send_launcher_tcp(ip: IpAddr, req: &LauncherRequest) -> Option<LauncherResponse> {
-    let addr = SocketAddr::new(ip, LAUNCHER_PORT);
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(250)).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
-    let bytes = req.to_json_bytes().ok()?;
-    stream.write_all(&bytes).ok()?;
-    let mut line = String::new();
-    let mut reader = BufReader::new(stream);
-    reader.read_line(&mut line).ok()?;
-    LauncherResponse::from_json_str(&line).ok()
-}
-
-fn probe_lan_agent(client_hostname: &str) -> Option<DiscoveredPcAgent> {
-    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
-    let _ = socket.set_broadcast(true);
-    let _ = socket.set_read_timeout(Some(Duration::from_millis(250)));
-    let req = LauncherRequest::Status {
-        client_hostname: client_hostname.to_owned(),
-    };
-    let bytes = req.to_json_bytes().ok()?;
-    let _ = socket.send_to(
-        &bytes,
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), LAUNCHER_PORT),
-    );
-    let mut buf = [0u8; 1024];
-    let (len, peer) = socket.recv_from(&mut buf).ok()?;
-    let text = std::str::from_utf8(&buf[..len]).ok()?;
-    if let Ok(LauncherResponse::Status(status)) = LauncherResponse::from_json_str(text) {
-        Some(DiscoveredPcAgent {
-            ip: peer.ip(),
-            status,
-            via_usb: false,
-        })
-    } else {
-        None
-    }
-}
-
-fn probe_pc_agent(client_hostname: &str) -> Option<DiscoveredPcAgent> {
-    let req = LauncherRequest::Status {
-        client_hostname: client_hostname.to_owned(),
-    };
-    // Prefer USB (`adb reverse tcp:9945 tcp:9945`) over LAN broadcast.
-    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
-    if let Some(LauncherResponse::Status(status)) = send_launcher_tcp(loopback, &req) {
-        return Some(DiscoveredPcAgent {
-            ip: loopback,
-            status,
-            via_usb: true,
-        });
-    }
-    probe_lan_agent(client_hostname)
 }
 
 fn hand_pinched(skeleton: Option<[Pose; 26]>) -> bool {
@@ -335,6 +270,10 @@ impl Lobby {
 
     pub fn wants_passthrough(&self) -> bool {
         self.card_state.passthrough_on
+    }
+
+    pub fn hostname(&self) -> String {
+        self.card_state.hostname.clone()
     }
 
     pub fn update_reference_space(&mut self) {

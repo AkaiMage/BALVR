@@ -317,6 +317,21 @@ fn handle_tcp_client(
                 LauncherResponse::Untrusted
             }
         }
+        LauncherRequest::StopAll { client_hostname } => {
+            if is_authorized(peer_ip, &client_hostname) {
+                let state = Arc::clone(launch_state);
+                thread::spawn(move || {
+                    stop_all_sync();
+                    state.lock().launching = None;
+                });
+                LauncherResponse::Accepted(LauncherStatus {
+                    pc_name: pc_hostname(),
+                    mode: LauncherMode::Idle,
+                })
+            } else {
+                LauncherResponse::Untrusted
+            }
+        }
     };
 
     if let Ok(mut encoded) = serde_json::to_string(&response) {

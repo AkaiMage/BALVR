@@ -11,6 +11,7 @@ use crate::{
     desktop_panel::{DesktopPanel, KeyboardView, MenuFrame, PanelPicture},
     graphics::{self, ProjectionLayerAlphaConfig, ProjectionLayerBuilder},
     interaction::{self, InteractionContext, InteractionSourcesConfig},
+    quick_menu::{QuickMenu, QuickMenuAction, QuickMenuState},
 };
 use balvr_client_core::{
     ClientCoreContext,
@@ -638,8 +639,8 @@ pub struct DesktopStreamContext {
     /// Declared before `overlay_swapchains` so Vulkan render targets and in-flight GPU work
     /// finish before `xrDestroySwapchain` destroys the underlying `VkImage`s.
     overlay: DesktopOverlayRenderer,
+    #[allow(dead_code)]
     overlay_swapchains: [AppSwapchain; 2],
-    overlay_resolution: UVec2,
     /// Declared before `panel_swapchains` so GPU pipelines and image views drop before swapchains.
     panel_geometry: PanelGeometry,
     panel_images: [Vec<PanelSwapchainImage>; 2],
@@ -662,15 +663,25 @@ pub struct DesktopStreamContext {
     /// When `overlay_mode` is true, whether Overlay Edit Mode is active (shows panels/rays and
     /// captures controller input from the VR game).
     overlay_edit_mode: Arc<std::sync::atomic::AtomicBool>,
+    /// Universal BALVR Quick Menu (shared between VR Edit Mode and Desktop Mode).
+    quick_menu: Arc<Mutex<QuickMenu>>,
+    pending_quick_actions: Arc<Mutex<Vec<QuickMenuAction>>>,
+    /// Desktop Dark Room mode (opaque dark background instead of passthrough; enables
+    /// `Capture + L/R Trigger` passthrough flashlights in Desktop Mode).
+    dark_room: Arc<std::sync::atomic::AtomicBool>,
+    flashlights: [bool; 2],
+    hand_grips: Arc<Mutex<[Option<Pose>; 2]>>,
 }
 
 impl DesktopStreamContext {
     /// `overlay_resolution` is the per-eye size of the ray layer.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         core_ctx: Arc<ClientCoreContext>,
         xr_session: xr::Session<xr::Vulkan>,
         gfx_ctx: Rc<GraphicsContext>,
         interaction_ctx: Arc<RwLock<InteractionContext>>,
+        panel: Arc<Mutex<DesktopPanel>>,
         config: &DesktopStreamConfig,
         overlay_resolution: UVec2,
         panel_resolution: UVec2,
@@ -680,6 +691,7 @@ impl DesktopStreamContext {
             xr_session,
             gfx_ctx,
             interaction_ctx,
+            panel,
             config,
             overlay_resolution,
             panel_resolution,
@@ -689,11 +701,13 @@ impl DesktopStreamContext {
 
     /// Creates a lightweight in-VR overlay host that composites floating desktop panels on top of
     /// a running VR session without disturbing VR interaction sources or display refresh rate.
+    #[allow(clippy::too_many_arguments)]
     pub fn new_overlay(
         core_ctx: Arc<ClientCoreContext>,
         xr_session: xr::Session<xr::Vulkan>,
         gfx_ctx: Rc<GraphicsContext>,
         interaction_ctx: Arc<RwLock<InteractionContext>>,
+        panel: Arc<Mutex<DesktopPanel>>,
         overlay_resolution: UVec2,
         panel_resolution: UVec2,
         refresh_rate_hint: f32,
@@ -718,6 +732,7 @@ impl DesktopStreamContext {
             xr_session,
             gfx_ctx,
             interaction_ctx,
+            panel,
             &config,
             overlay_resolution,
             panel_resolution,
@@ -731,6 +746,7 @@ impl DesktopStreamContext {
         xr_session: xr::Session<xr::Vulkan>,
         gfx_ctx: Rc<GraphicsContext>,
         interaction_ctx: Arc<RwLock<InteractionContext>>,
+        panel: Arc<Mutex<DesktopPanel>>,
         config: &DesktopStreamConfig,
         overlay_resolution: UVec2,
         panel_resolution: UVec2,
@@ -826,7 +842,7 @@ impl DesktopStreamContext {
             graphics::enumerate_panel_swapchain_images(&panel_swapchains[1], right_foveated)
                 .map_err(|error| anyhow!("{error:?}"))?,
         ];
-        let panel_geometry = PanelGeometry::new(Rc::clone(&gfx_ctx), format, None);
+        let panel_geometry = PanelGeometry::new(Rc::clone(&gfx_ctx), format, None, overlay_mode);
         let crt_baker = CrtBaker::new(Rc::clone(&gfx_ctx));
         let frame_batcher = DesktopFrameBatcher::new(Rc::clone(&gfx_ctx));
         let gpu_timer = GpuPassTimer::new(
@@ -941,14 +957,13 @@ impl DesktopStreamContext {
             crt_bakes: HashMap::new(),
             crt_steps: DetailSteps::new(&CRT_STEPS),
             overlay_swapchains,
-            overlay_resolution,
             overlay,
             panel_swapchains,
             panel_images,
             panel_resolution,
             panel_geometry,
             gpu_timer,
-            panel: Arc::new(Mutex::new(DesktopPanel::new(16.0 / 9.0))),
+            panel,
             menu_picture: None,
             keyboard_picture: None,
             input_thread: None,
@@ -956,6 +971,11 @@ impl DesktopStreamContext {
             refresh_rate: Arc::new(AtomicU32::new(negotiated.refresh_rate_hint.to_bits())),
             overlay_mode,
             overlay_edit_mode: Arc::new(std::sync::atomic::AtomicBool::new(!overlay_mode)),
+            quick_menu: Arc::new(Mutex::new(QuickMenu::default())),
+            pending_quick_actions: Arc::new(Mutex::new(Vec::new())),
+            dark_room: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            flashlights: [false; 2],
+            hand_grips: Arc::new(Mutex::new([None; 2])),
         };
 
         this.update_reference_space();
@@ -969,6 +989,12 @@ impl DesktopStreamContext {
         }
         self.overlay_edit_mode.store(active, Ordering::Relaxed);
         crate::capture_button::set_overlay_input_captured(active);
+        if active {
+            self.open_quick_menu();
+        } else {
+            self.close_quick_menu();
+            self.panel.lock().close_menu();
+        }
         let stream_active = active || self.panel.lock().has_pinned_panels();
         self.core_context.send_desktop_overlay_active(stream_active);
         info!(
@@ -988,31 +1014,106 @@ impl DesktopStreamContext {
         self.is_overlay_edit_mode() || self.panel.lock().has_pinned_panels()
     }
 
+    pub fn dark_room(&self) -> bool {
+        self.dark_room.load(Ordering::Relaxed)
+    }
+
+    pub fn toggle_dark_room(&mut self) -> bool {
+        let next = !self.dark_room();
+        self.dark_room.store(next, Ordering::Relaxed);
+        if !next {
+            self.flashlights = [false; 2];
+        }
+        info!(
+            "Desktop environment: {}",
+            if next { "Dark Room" } else { "Passthrough" }
+        );
+        next
+    }
+
+    pub fn toggle_flashlight(&mut self, right: bool) -> bool {
+        let idx = usize::from(right);
+        self.flashlights[idx] = !self.flashlights[idx];
+        self.flashlights[idx]
+    }
+
+    pub fn set_flashlight(&mut self, right: bool, enabled: bool) {
+        self.flashlights[usize::from(right)] = enabled;
+    }
+
+    pub fn wants_passthrough_layer(&self) -> bool {
+        !self.dark_room() || self.flashlights[0] || self.flashlights[1]
+    }
+
+    pub fn open_quick_menu(&mut self) {
+        let head = {
+            let mut panel = self.panel.lock();
+            panel.close_menu();
+            panel.head_pose()
+        };
+        self.quick_menu.lock().open(head);
+    }
+
+    pub fn close_quick_menu(&mut self) {
+        self.quick_menu.lock().close();
+    }
+
+    pub fn drain_quick_actions(&self) -> Vec<QuickMenuAction> {
+        std::mem::take(&mut *self.pending_quick_actions.lock())
+    }
+
     /// Context-sensitive Capture tap while VR Overlay Edit Mode is active:
     /// - If a panel menu is open, close it;
-    /// - If a controller ray is aimed at a panel, open that panel's menu;
-    /// - Otherwise, exit Edit Mode back to the VR game.
+    /// - If a controller ray is aimed at a panel, close Quick Menu and open that panel's menu;
+    /// - If the Quick Menu is open (aiming at empty space), close it and exit Edit Mode;
+    /// - Otherwise, open the Quick Menu.
     pub fn on_overlay_capture_tap(&mut self) {
-        let should_exit = {
-            let mut panel = self.panel.lock();
-            if panel.menu_open() {
-                panel.toggle_menu();
-                false
-            } else if panel.aim_markers().iter().flatten().any(|ray| ray.hit) {
-                panel.toggle_menu();
-                false
-            } else {
-                true
-            }
+        let (menu_open, aimed_at_panel, head) = {
+            let panel = self.panel.lock();
+            (
+                panel.menu_open(),
+                panel.aim_markers().iter().flatten().any(|ray| ray.hit),
+                panel.head_pose(),
+            )
         };
-        if should_exit {
+        if menu_open {
+            self.panel.lock().close_menu();
+        } else if aimed_at_panel {
+            self.quick_menu.lock().close();
+            self.panel.lock().toggle_menu();
+        } else if self.quick_menu.lock().is_open() {
             self.set_overlay_edit_mode(false);
+        } else {
+            self.quick_menu.lock().open(head);
         }
     }
 
-    /// The capture-button tap opens or closes the menu of the panel being looked at.
-    pub fn on_capture_tap(&self) {
-        self.panel.lock().toggle_menu();
+    /// Context-sensitive Capture tap in Desktop Mode:
+    /// - If a panel menu is open, close it;
+    /// - If aimed at a panel, close Quick Menu and open that panel's menu;
+    /// - Otherwise toggle the Universal BALVR Quick Menu.
+    pub fn on_capture_tap(&mut self) {
+        let (menu_open, aimed_at_panel, head) = {
+            let panel = self.panel.lock();
+            (
+                panel.menu_open(),
+                panel.aim_markers().iter().flatten().any(|ray| ray.hit),
+                panel.head_pose(),
+            )
+        };
+        if menu_open {
+            self.panel.lock().close_menu();
+        } else if aimed_at_panel {
+            self.quick_menu.lock().close();
+            self.panel.lock().toggle_menu();
+        } else {
+            let mut qm = self.quick_menu.lock();
+            if qm.is_open() {
+                qm.close();
+            } else {
+                qm.open(head);
+            }
+        }
     }
 
     /// Capture button held with the right trigger: shows or hides the virtual keyboard.
@@ -1058,6 +1159,10 @@ impl DesktopStreamContext {
             let panel = Arc::clone(&self.panel);
             let overlay_mode = self.overlay_mode;
             let overlay_edit_mode = Arc::clone(&self.overlay_edit_mode);
+            let quick_menu = Arc::clone(&self.quick_menu);
+            let pending_quick_actions = Arc::clone(&self.pending_quick_actions);
+            let dark_room = Arc::clone(&self.dark_room);
+            let hand_grips = Arc::clone(&self.hand_grips);
             move || {
                 balvr_client_core::raise_input_thread_priority();
                 desktop_input_loop(
@@ -1071,6 +1176,10 @@ impl DesktopStreamContext {
                     panel,
                     overlay_mode,
                     overlay_edit_mode,
+                    quick_menu,
+                    pending_quick_actions,
+                    dark_room,
+                    hand_grips,
                 )
             }
         }));
@@ -1293,31 +1402,97 @@ impl DesktopStreamContext {
         }
     }
 
+    /// Composites in-VR overlay panels, menu, keyboard, and rays directly onto the already-rendered
+    /// VR eye swapchain targets (single OpenXR projection layer — zero extra ATW layer overhead).
+    pub fn render_into_vr_targets(
+        &mut self,
+        vr_targets: [PanelSwapchainImage; 2],
+        vr_resolution: UVec2,
+        eye_views: [ViewParams; 2],
+    ) {
+        let _ = self.render_inner(eye_views, true, Some((vr_targets, vr_resolution)), None);
+    }
+
     pub fn render(&mut self, vsync_time: Duration) -> xr::Result<DesktopFrame<'_>> {
-        self.install_built_decoders();
-        // The display's frame interval, which a stream must be well slower than to blend.
-        let display_interval =
-            1.0 / f32::from_bits(self.refresh_rate.load(Ordering::Relaxed)).max(1.0);
         let (flags, views) = self.xr_session.locate_views(
             xr::ViewConfigurationType::PRIMARY_STEREO,
             crate::to_xr_time(vsync_time),
             &self.stage_reference_space,
         )?;
-        let views = if flags.contains(xr::ViewStateFlags::ORIENTATION_VALID) {
+        let views_valid = flags.contains(xr::ViewStateFlags::ORIENTATION_VALID);
+        let views = if views_valid {
             views
         } else {
             vec![crate::default_view(), crate::default_view()]
         };
+        let eye_views = [0, 1].map(|eye| ViewParams {
+            pose: crate::from_xr_pose(views[eye].pose),
+            fov: crate::from_xr_fov(views[eye].fov),
+        });
+        let acquired_panels = self.render_inner(eye_views, views_valid, None, Some(vsync_time))?;
+        let panels = if acquired_panels.is_some() {
+            let left_release = self.panel_swapchains[0].release_image();
+            let right_release = self.panel_swapchains[1].release_image();
+            left_release?;
+            right_release?;
+            // Same pose, field, and flags as the ray overlay. A tighter field, or a composition
+            // settings chain, is an opaque card on Pico and hides passthrough.
+            Some(ProjectionLayerBuilder::new(
+                &self.stage_reference_space,
+                [0, 1].map(|eye| {
+                    xr::CompositionLayerProjectionView::new()
+                        .pose(views[eye].pose)
+                        .fov(views[eye].fov)
+                        .sub_image(
+                            xr::SwapchainSubImage::new()
+                                .swapchain(&self.panel_swapchains[eye])
+                                .image_array_index(0)
+                                .image_rect(xr::Rect2Di {
+                                    offset: xr::Offset2Di { x: 0, y: 0 },
+                                    extent: xr::Extent2Di {
+                                        width: self.panel_resolution.x as _,
+                                        height: self.panel_resolution.y as _,
+                                    },
+                                }),
+                        )
+                }),
+                Some(ProjectionLayerAlphaConfig {
+                    premultiplied: false,
+                }),
+                None,
+            ))
+        } else {
+            None
+        };
+        Ok(DesktopFrame {
+            panels,
+            quads: Vec::new(),
+            overlay: None,
+        })
+    }
+
+    fn render_inner(
+        &mut self,
+        eye_views: [ViewParams; 2],
+        views_valid: bool,
+        vr_targets: Option<([PanelSwapchainImage; 2], UVec2)>,
+        vsync_time: Option<Duration>,
+    ) -> xr::Result<Option<[u32; 2]>> {
+        self.install_built_decoders();
+        // The display's frame interval, which a stream must be well slower than to blend.
+        let display_interval =
+            1.0 / f32::from_bits(self.refresh_rate.load(Ordering::Relaxed)).max(1.0);
         let last_keyboard_gen = self
             .keyboard_picture
             .as_ref()
             .and_then(|picture| picture.painted_generation);
         let pinned_only = self.overlay_mode && !self.is_overlay_edit_mode();
+        let dark_room = !self.overlay_mode && self.dark_room();
         let (looked, pictures, menu, pointers, labels, menu_frame, gaze, keyboard) = {
             let mut panel = self.panel.lock();
-            if flags.contains(xr::ViewStateFlags::ORIENTATION_VALID) {
+            if views_valid {
                 // Both eyes' fields together, about the head.
-                let [left, right] = [0, 1].map(|eye| crate::from_xr_fov(views[eye].fov));
+                let [left, right] = [eye_views[0].fov, eye_views[1].fov];
                 panel.set_view_fov(Fov {
                     left: left.left.min(right.left),
                     right: left.right.max(right.right),
@@ -1325,33 +1500,52 @@ impl DesktopStreamContext {
                     down: left.down.min(right.down),
                 });
             }
-            let menu_frame = if pinned_only {
-                None
-            } else {
-                panel.menu_frame()
+            let qm_state = QuickMenuState {
+                overlay_mode: self.overlay_mode,
+                dark_room,
+                keyboard_shown: panel.keyboard_shown(),
             };
-            let (menu, labels) = if menu_frame.is_some() {
-                (panel.menu_quads(), panel.menu_labels())
+            let qm = self.quick_menu.lock();
+            let qm_open = !pinned_only && qm.is_open();
+            let (menu_frame, menu, labels, qm_markers) = if qm_open {
+                (
+                    qm.frame(qm_state),
+                    qm.quads(qm_state),
+                    qm.labels(qm_state),
+                    qm.markers(),
+                )
             } else {
-                (Vec::new(), Vec::new())
+                let mf = if pinned_only {
+                    None
+                } else {
+                    panel.menu_frame()
+                };
+                let (m, l) = if mf.is_some() {
+                    (panel.menu_quads(), panel.menu_labels())
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                (mf, m, l, [None, None])
             };
+            drop(qm);
             let mut pictures = panel.panel_pictures();
             if pinned_only {
                 pictures.retain(|p| p.pinned);
             }
+            let pointers = if pinned_only {
+                Vec::new()
+            } else {
+                let panel_markers = panel.aim_markers();
+                [0, 1]
+                    .into_iter()
+                    .filter_map(|hand| qm_markers[hand].or(panel_markers[hand]))
+                    .collect::<Vec<_>>()
+            };
             (
                 panel.looked_stream(),
                 pictures,
                 menu,
-                if pinned_only {
-                    Vec::new()
-                } else {
-                    panel
-                        .aim_markers()
-                        .into_iter()
-                        .flatten()
-                        .collect::<Vec<_>>()
-                },
+                pointers,
                 labels,
                 menu_frame,
                 panel.gaze_target(),
@@ -1522,8 +1716,6 @@ impl DesktopStreamContext {
             }
         };
 
-        let overlay: Option<()> = None;
-
         self.gpu_timer.end_frame();
         let now = Instant::now();
         let pending_crts = self.prepare_crt_bakes(&pictures, now);
@@ -1550,9 +1742,7 @@ impl DesktopStreamContext {
         // panels come after every plain one: a program that can discard may lose that early
         // test, so a plain panel behind a cutout one would be shaded where it is hidden. Which
         // panel is seen does not depend on the order, only what is shaded for nothing.
-        let head = (crate::from_xr_pose(views[0].pose).position
-            + crate::from_xr_pose(views[1].pose).position)
-            / 2.0;
+        let head = (eye_views[0].pose.position + eye_views[1].pose.position) / 2.0;
         surfaces.sort_by(|a, b| {
             a.cutout.cmp(&b.cutout).then_with(|| {
                 a.center
@@ -1561,8 +1751,12 @@ impl DesktopStreamContext {
             })
         });
 
-        let has_panels = !surfaces.is_empty() || !panel_pointers.is_empty();
-        let acquired_panels = if has_panels {
+        let has_panels = dark_room || !surfaces.is_empty() || !panel_pointers.is_empty();
+        let (draw_targets, acquired_panels) = if !has_panels {
+            (None, None)
+        } else if let Some((targets, res)) = vr_targets {
+            (Some((targets, res)), None)
+        } else {
             let left = match graphics::acquire_swapchain_image(&mut self.panel_swapchains[0]) {
                 Ok(index) => index,
                 Err(error) => {
@@ -1578,9 +1772,11 @@ impl DesktopStreamContext {
                     return Err(error);
                 }
             };
-            Some([left, right])
-        } else {
-            None
+            let targets = [
+                self.panel_images[0][left as usize],
+                self.panel_images[1][right as usize],
+            ];
+            (Some((targets, self.panel_resolution)), Some([left, right]))
         };
 
         // Record ALL native Vulkan desktop work for this frame into ONE command buffer and ONE
@@ -1588,14 +1784,10 @@ impl DesktopStreamContext {
         if !pending_blits.is_empty()
             || !extra_dirty_mips.is_empty()
             || !pending_crts.is_empty()
-            || acquired_panels.is_some()
+            || draw_targets.is_some()
         {
             let blit_ptrs: Vec<*mut std::ffi::c_void> =
                 pinned_frames.iter().map(DecodedFrame::as_ptr).collect();
-            let eye_views = [0, 1].map(|eye| ViewParams {
-                pose: crate::from_xr_pose(views[eye].pose),
-                fov: crate::from_xr_fov(views[eye].fov),
-            });
             self.frame_batcher.submit_frame(pinned_frames, |rec| {
                 if !pending_blits.is_empty() || !extra_dirty_mips.is_empty() {
                     rec.timer_begin(&mut self.gpu_timer, TIMED_COPY_PASS);
@@ -1664,91 +1856,48 @@ impl DesktopStreamContext {
                     }
                     rec.timer_end(&mut self.gpu_timer, TIMED_CRT_PASS);
                 }
-                if let Some([left_idx, right_idx]) = acquired_panels {
+                if let Some((targets, target_res)) = draw_targets {
+                    let flashlight_holes =
+                        if dark_room && (self.flashlights[0] || self.flashlights[1]) {
+                            let grips = *self.hand_grips.lock();
+                            std::array::from_fn(|eye_idx| {
+                                std::array::from_fn(|hand_idx| {
+                                    if self.flashlights[hand_idx] {
+                                        grips[hand_idx].and_then(|pose| {
+                                            crate::stream::user_facing_circle(
+                                                eye_views[eye_idx],
+                                                pose.position,
+                                                target_res,
+                                            )
+                                        })
+                                    } else {
+                                        None
+                                    }
+                                })
+                            })
+                        } else {
+                            [[None, None], [None, None]]
+                        };
                     rec.timer_begin(&mut self.gpu_timer, TIMED_PANELS_PASS);
                     rec.draw_panel_eyes(
                         &self.panel_geometry,
-                        [
-                            self.panel_images[0][left_idx as usize],
-                            self.panel_images[1][right_idx as usize],
-                        ],
-                        self.panel_resolution,
-                        self.panel_resolution,
+                        targets,
+                        target_res,
+                        target_res,
                         &eye_views,
                         gaze,
                         &surfaces,
                         panel_pointers,
+                        dark_room,
+                        flashlight_holes,
                     );
                     rec.timer_end(&mut self.gpu_timer, TIMED_PANELS_PASS);
                 }
             });
         }
 
-        let panels = if acquired_panels.is_some() {
-            let left_release = self.panel_swapchains[0].release_image();
-            let right_release = self.panel_swapchains[1].release_image();
-            left_release?;
-            right_release?;
-            // Same pose, field, and flags as the ray overlay. A tighter field, or a composition
-            // settings chain, is an opaque card on Pico and hides passthrough.
-            Some(ProjectionLayerBuilder::new(
-                &self.stage_reference_space,
-                [0, 1].map(|eye| {
-                    xr::CompositionLayerProjectionView::new()
-                        .pose(views[eye].pose)
-                        .fov(views[eye].fov)
-                        .sub_image(
-                            xr::SwapchainSubImage::new()
-                                .swapchain(&self.panel_swapchains[eye])
-                                .image_array_index(0)
-                                .image_rect(xr::Rect2Di {
-                                    offset: xr::Offset2Di { x: 0, y: 0 },
-                                    extent: xr::Extent2Di {
-                                        width: self.panel_resolution.x as _,
-                                        height: self.panel_resolution.y as _,
-                                    },
-                                }),
-                        )
-                }),
-                Some(ProjectionLayerAlphaConfig {
-                    premultiplied: false,
-                }),
-                None,
-            ))
-        } else {
-            None
-        };
-        let quads = Vec::new();
-
-        let overlay = overlay.map(|()| {
-            let rect = xr::Rect2Di {
-                offset: xr::Offset2Di { x: 0, y: 0 },
-                extent: xr::Extent2Di {
-                    width: self.overlay_resolution.x as _,
-                    height: self.overlay_resolution.y as _,
-                },
-            };
-            ProjectionLayerBuilder::new(
-                &self.stage_reference_space,
-                [0, 1].map(|eye| {
-                    xr::CompositionLayerProjectionView::new()
-                        .pose(views[eye].pose)
-                        .fov(views[eye].fov)
-                        .sub_image(
-                            xr::SwapchainSubImage::new()
-                                .swapchain(&self.overlay_swapchains[eye])
-                                .image_array_index(0)
-                                .image_rect(rect),
-                        )
-                }),
-                Some(ProjectionLayerAlphaConfig {
-                    premultiplied: false,
-                }),
-                None,
-            )
-        });
-
         if !self.overlay_mode
+            && let Some(vsync_time) = vsync_time
             && !reported_timestamps.is_empty()
             && let Some(xr_now) = crate::xr_runtime_now(self.xr_session.instance())
         {
@@ -1759,11 +1908,7 @@ impl DesktopStreamContext {
             }
         }
 
-        Ok(DesktopFrame {
-            panels,
-            quads,
-            overlay,
-        })
+        Ok(acquired_panels)
     }
 
     /// Prepares each CRT panel that needs re-baking (updating targets and swap state on CPU) and
@@ -2163,6 +2308,10 @@ fn desktop_input_loop(
     panel: Arc<Mutex<DesktopPanel>>,
     overlay_mode: bool,
     overlay_edit_mode: Arc<std::sync::atomic::AtomicBool>,
+    quick_menu: Arc<Mutex<QuickMenu>>,
+    pending_quick_actions: Arc<Mutex<Vec<QuickMenuAction>>>,
+    dark_room: Arc<std::sync::atomic::AtomicBool>,
+    hand_grips: Arc<Mutex<[Option<Pose>; 2]>>,
 ) {
     let platform = core_ctx.platform();
     let mut last_controller_poses = [Pose::IDENTITY; 2];
@@ -2353,6 +2502,7 @@ fn desktop_input_loop(
         }
         drop(int_ctx);
 
+        *hand_grips.lock() = grips;
         let now_instant = Instant::now();
         let should_check_needs =
             last_needs_check.is_none_or(|at| at.elapsed() >= SOURCE_NEEDS_INTERVAL);
@@ -2374,6 +2524,20 @@ fn desktop_input_loop(
             let mut panel = panel.lock();
             panel.set_clock(now_instant);
             panel.set_gaze(gaze);
+            let qm_hit = if !pinned_only {
+                let qm_state = QuickMenuState {
+                    overlay_mode,
+                    dark_room: !overlay_mode && dark_room.load(Ordering::Relaxed),
+                    keyboard_shown: panel.keyboard_shown(),
+                };
+                let (hit, action) = quick_menu.lock().poll(qm_state, aims, trigger);
+                if let Some(action) = action {
+                    pending_quick_actions.lock().push(action);
+                }
+                hit
+            } else {
+                false
+            };
             let (
                 pointers,
                 cursor,
@@ -2401,13 +2565,23 @@ fn desktop_input_loop(
                 panel.set_hand_tips(tips);
                 panel.update(head, grips, squeeze, stick, dt);
                 if menu {
+                    quick_menu.lock().close();
                     panel.toggle_menu();
                     info!("Thumb-ring pinch: panel menu");
                 }
+                let panel_trigger = if qm_hit { [false; 2] } else { trigger };
                 (
-                    panel.poll_pointer(aims, trigger, thumb),
-                    panel.poll_cursor(aims),
-                    panel.poll_scroll(aims, stick, dt),
+                    panel.poll_pointer(aims, panel_trigger, thumb),
+                    if qm_hit {
+                        None
+                    } else {
+                        panel.poll_cursor(aims)
+                    },
+                    if qm_hit {
+                        None
+                    } else {
+                        panel.poll_scroll(aims, stick, dt)
+                    },
                     panel.take_selections(),
                     panel.take_closed_panels(),
                     panel.take_player_controls(),

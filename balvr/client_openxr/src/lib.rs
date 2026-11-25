@@ -10,6 +10,8 @@ mod graphics;
 mod interaction;
 mod lobby;
 mod passthrough;
+mod pc_launcher;
+mod quick_menu;
 mod stream;
 
 use crate::{
@@ -220,11 +222,12 @@ impl ActiveStream {
         }
     }
 
-    /// Desktop panels float in the room, which the passthrough layer shows around them.
+    /// Desktop panels float in the room, which the passthrough layer shows around them
+    /// (unless Desktop Dark Room is active with both flashlights off).
     fn wants_passthrough_layer(&self) -> bool {
         match self {
             Self::Vr(stream) => stream.wants_passthrough_layer(),
-            Self::Desktop(_) => true,
+            Self::Desktop(desktop) => desktop.wants_passthrough_layer(),
         }
     }
 }
@@ -233,7 +236,6 @@ impl ActiveStream {
 enum FrameLayers<'a> {
     Projection(ProjectionLayerBuilder<'a>),
     Desktop(DesktopFrame<'a>),
-    VrWithOverlay(ProjectionLayerBuilder<'a>, DesktopFrame<'a>),
 }
 
 /// Explicit lifecycle for the OpenXR passthrough layer, including stall-recovery recreation and
@@ -340,6 +342,7 @@ fn try_start_stream<'a>(
     xr_session: &'a xr::Session<xr::Vulkan>,
     graphics_context: &Rc<GraphicsContext>,
     interaction_context: &Arc<RwLock<InteractionContext>>,
+    shared_panel: &Arc<balvr_common::parking_lot::Mutex<desktop_panel::DesktopPanel>>,
     config: Box<ClientStreamConfig>,
     stream_context: &mut Option<ActiveStream>,
     passthrough: &mut PassthroughState<'a>,
@@ -368,12 +371,13 @@ fn try_start_stream<'a>(
             xr_session.clone(),
             Rc::clone(graphics_context),
             Arc::clone(interaction_context),
+            Arc::clone(shared_panel),
             &config,
             default_view_resolution,
             max_view_resolution,
         )
         .map(|context| {
-            passthrough.sync(xr_session, platform, true);
+            passthrough.sync(xr_session, platform, context.wants_passthrough_layer());
             ActiveStream::Desktop(context)
         }),
     };
@@ -811,6 +815,11 @@ pub fn entry_point() {
             let mut session_running = false;
             let mut stream_context = None::<ActiveStream>;
             let mut vr_overlay = None::<DesktopStreamContext>;
+            // Shared across Desktop Mode and VR Overlay Mode so panel positions, sizes, pins,
+            // anchors, and look settings persist seamlessly across Desktop <-> VR transitions.
+            let shared_desktop_panel = Arc::new(balvr_common::parking_lot::Mutex::new(
+                desktop_panel::DesktopPanel::new(16.0 / 9.0),
+            ));
             let mut passthrough_layer = PassthroughState::Off;
             let mut last_frame_began = None::<Instant>;
             // Applied once the session is running. Creating swapchains while the
@@ -996,6 +1005,7 @@ pub fn entry_point() {
                                     &xr_session,
                                     &graphics_context,
                                     &interaction_context,
+                                    &shared_desktop_panel,
                                     config,
                                     &mut stream_context,
                                     &mut passthrough_layer,
@@ -1164,6 +1174,7 @@ pub fn entry_point() {
                     &xr_session,
                     &graphics_context,
                     &interaction_context,
+                    &shared_desktop_panel,
                     platform,
                     &mut stream_context,
                     &mut vr_overlay,
@@ -1171,6 +1182,16 @@ pub fn entry_point() {
                     session_running,
                     default_view_resolution,
                     max_view_resolution,
+                );
+                apply_quick_menu_actions(
+                    &core_context,
+                    &xr_session,
+                    platform,
+                    &shared_desktop_panel,
+                    &mut stream_context,
+                    &mut vr_overlay,
+                    &mut passthrough_layer,
+                    &lobby.hostname(),
                 );
                 if let Some(overlay) = &mut vr_overlay {
                     if let Some(streams) = pending_desktop_streams.take() {
@@ -1194,6 +1215,7 @@ pub fn entry_point() {
                             &xr_session,
                             &graphics_context,
                             &interaction_context,
+                            &shared_desktop_panel,
                             config,
                             &mut stream_context,
                             &mut passthrough_layer,
@@ -1352,19 +1374,9 @@ pub fn entry_point() {
                 // todo: allow rendering lobby and stream layers at the same time and add cross fade
                 let rendered = match &mut stream_context {
                     Some(ActiveStream::Vr(stream)) => stream
-                        .render_prepared(prepared_vr.unwrap(), vsync_time)
-                        .and_then(|(vr_layer, display_time)| {
-                            if let Some(overlay) = &mut vr_overlay
-                                && overlay.should_render_overlay()
-                            {
-                                let overlay_frame = overlay.render(vsync_time)?;
-                                Ok((
-                                    FrameLayers::VrWithOverlay(vr_layer, overlay_frame),
-                                    display_time,
-                                ))
-                            } else {
-                                Ok((FrameLayers::Projection(vr_layer), display_time))
-                            }
+                        .render_prepared(prepared_vr.unwrap(), vsync_time, vr_overlay.as_mut())
+                        .map(|(vr_layer, display_time)| {
+                            (FrameLayers::Projection(vr_layer), display_time)
                         }),
                     Some(ActiveStream::Desktop(desktop)) => desktop
                         .render(vsync_time)
@@ -1399,13 +1411,6 @@ pub fn entry_point() {
                                 overlay_projection =
                                     frame.overlay.as_ref().map(|overlay| overlay.build());
                             }
-                            FrameLayers::VrWithOverlay(vr_builder, frame) => {
-                                vr_projection = Some(vr_builder.build());
-                                panel_projection =
-                                    frame.panels.as_ref().map(|panels| panels.build());
-                                overlay_projection =
-                                    frame.overlay.as_ref().map(|overlay| overlay.build());
-                            }
                         }
                         if let Some(vr_projection) = &vr_projection {
                             layers.push(vr_projection);
@@ -1413,13 +1418,10 @@ pub fn entry_point() {
                         if let Some(panel_projection) = &panel_projection {
                             layers.push(panel_projection);
                         }
-                        match &frame_layers {
-                            FrameLayers::Desktop(frame) | FrameLayers::VrWithOverlay(_, frame) => {
-                                for quad in &frame.quads {
-                                    layers.push(quad);
-                                }
+                        if let FrameLayers::Desktop(frame) = &frame_layers {
+                            for quad in &frame.quads {
+                                layers.push(quad);
                             }
-                            FrameLayers::Projection(_) => {}
                         }
                         if let Some(overlay_projection) = &overlay_projection {
                             layers.push(overlay_projection);
@@ -1518,6 +1520,7 @@ fn apply_capture_actions<'a>(
     xr_session: &'a xr::Session<xr::Vulkan>,
     graphics_context: &Rc<GraphicsContext>,
     interaction_context: &Arc<RwLock<InteractionContext>>,
+    shared_desktop_panel: &Arc<balvr_common::parking_lot::Mutex<desktop_panel::DesktopPanel>>,
     platform: Platform,
     stream_context: &mut Option<ActiveStream>,
     vr_overlay: &mut Option<DesktopStreamContext>,
@@ -1526,6 +1529,10 @@ fn apply_capture_actions<'a>(
     default_view_resolution: UVec2,
     max_view_resolution: UVec2,
 ) {
+    let vr_hdr = matches!(
+        stream_context.as_ref(),
+        Some(ActiveStream::Vr(stream)) if stream.enable_hdr()
+    );
     let ensure_vr_overlay = |vr_overlay: &mut Option<DesktopStreamContext>| {
         if vr_overlay.is_none() {
             match DesktopStreamContext::new_overlay(
@@ -1533,10 +1540,11 @@ fn apply_capture_actions<'a>(
                 xr_session.clone(),
                 Rc::clone(graphics_context),
                 Arc::clone(interaction_context),
+                Arc::clone(shared_desktop_panel),
                 default_view_resolution,
                 UVec2::min(max_view_resolution, UVec2::splat(2160)),
                 30.0,
-                false,
+                vr_hdr,
             ) {
                 Ok(ctx) => {
                     *vr_overlay = Some(ctx);
@@ -1620,8 +1628,126 @@ fn apply_capture_actions<'a>(
                     },
                 );
             }
-            (capture_button::CaptureGesture::ToggleFlashlight { .. }, ActiveStream::Desktop(_)) => {
-                // Passthrough flashlight in Desktop mode will activate when Dark Room mode is added.
+            (
+                capture_button::CaptureGesture::ToggleFlashlight { right },
+                ActiveStream::Desktop(desktop),
+            ) => {
+                if !desktop.dark_room() {
+                    continue;
+                }
+                let enable = desktop.toggle_flashlight(right);
+                let want_layer = desktop.wants_passthrough_layer();
+                sync_passthrough_layer(xr_session, platform, want_layer, passthrough_layer);
+                if enable && !passthrough_layer.is_active() {
+                    desktop.set_flashlight(right, false);
+                    warn!("Desktop flashlight is unavailable on this runtime");
+                } else {
+                    info!(
+                        "Desktop {} hand flashlight {}",
+                        if right { "right" } else { "left" },
+                        if enable { "on" } else { "off" }
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn apply_quick_menu_actions<'a>(
+    core_context: &Arc<ClientCoreContext>,
+    xr_session: &'a xr::Session<xr::Vulkan>,
+    platform: Platform,
+    shared_desktop_panel: &Arc<balvr_common::parking_lot::Mutex<desktop_panel::DesktopPanel>>,
+    stream_context: &mut Option<ActiveStream>,
+    vr_overlay: &mut Option<DesktopStreamContext>,
+    passthrough_layer: &mut PassthroughState<'a>,
+    client_hostname: &str,
+) {
+    let mut actions = Vec::new();
+    if let Some(ActiveStream::Desktop(desktop)) = stream_context.as_ref() {
+        actions.extend(desktop.drain_quick_actions());
+    }
+    if let Some(overlay) = vr_overlay.as_ref() {
+        actions.extend(overlay.drain_quick_actions());
+    }
+    if actions.is_empty() {
+        return;
+    }
+
+    let close_all_quick_menus =
+        |stream_context: &mut Option<ActiveStream>,
+         vr_overlay: &mut Option<DesktopStreamContext>| {
+            if let Some(ActiveStream::Desktop(desktop)) = stream_context.as_mut() {
+                desktop.close_quick_menu();
+            }
+            if let Some(overlay) = vr_overlay.as_mut() {
+                overlay.close_quick_menu();
+            }
+        };
+
+    for action in actions {
+        match action {
+            quick_menu::QuickMenuAction::ResumeGame => {
+                if let Some(overlay) = vr_overlay.as_mut() {
+                    overlay.set_overlay_edit_mode(false);
+                }
+            }
+            quick_menu::QuickMenuAction::NewPanel => {
+                shared_desktop_panel.lock().spawn_new_panel();
+                close_all_quick_menus(stream_context, vr_overlay);
+            }
+            quick_menu::QuickMenuAction::ToggleKeyboard => {
+                shared_desktop_panel.lock().toggle_keyboard();
+                close_all_quick_menus(stream_context, vr_overlay);
+            }
+            quick_menu::QuickMenuAction::Recenter => {
+                core_context.request_recenter();
+                close_all_quick_menus(stream_context, vr_overlay);
+            }
+            quick_menu::QuickMenuAction::ToggleDarkRoom => {
+                if let Some(ActiveStream::Desktop(desktop)) = stream_context.as_mut() {
+                    desktop.toggle_dark_room();
+                    sync_passthrough_layer(
+                        xr_session,
+                        platform,
+                        desktop.wants_passthrough_layer(),
+                        passthrough_layer,
+                    );
+                }
+            }
+            quick_menu::QuickMenuAction::SwitchToDesktop => {
+                info!("Quick Menu: switching from VR to Desktop mode");
+                close_all_quick_menus(stream_context, vr_overlay);
+                pc_launcher::send_request_async(
+                    client_hostname.to_owned(),
+                    balvr_packets::LauncherRequest::LaunchDesktop {
+                        client_hostname: client_hostname.to_owned(),
+                    },
+                );
+            }
+            quick_menu::QuickMenuAction::SwitchToVr => {
+                info!("Quick Menu: switching from Desktop to VR mode");
+                close_all_quick_menus(stream_context, vr_overlay);
+                pc_launcher::send_request_async(
+                    client_hostname.to_owned(),
+                    balvr_packets::LauncherRequest::LaunchVr {
+                        client_hostname: client_hostname.to_owned(),
+                    },
+                );
+            }
+            quick_menu::QuickMenuAction::ExitToLobby => {
+                info!("Quick Menu: exiting to Lobby");
+                close_all_quick_menus(stream_context, vr_overlay);
+                pc_launcher::send_request_async(
+                    client_hostname.to_owned(),
+                    balvr_packets::LauncherRequest::StopAll {
+                        client_hostname: client_hostname.to_owned(),
+                    },
+                );
+            }
+            quick_menu::QuickMenuAction::Close => {
+                close_all_quick_menus(stream_context, vr_overlay);
             }
         }
     }
