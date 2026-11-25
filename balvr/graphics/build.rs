@@ -97,6 +97,18 @@ const SHADERS: &[ShaderSpec] = &[
         defines: &[],
     },
     ShaderSpec {
+        input: "resources/quad_plane_mask_vertex.glsl",
+        stage: "vert",
+        output: "quad_plane_mask.vert.spv",
+        defines: &[],
+    },
+    ShaderSpec {
+        input: "resources/quad_plane_mask_fragment.glsl",
+        stage: "frag",
+        output: "quad_plane_mask.frag.spv",
+        defines: &[],
+    },
+    ShaderSpec {
         input: "resources/stream_direct_vertex.glsl",
         stage: "vert",
         output: "stream_direct_vertex.vert.spv",

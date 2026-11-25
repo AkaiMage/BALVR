@@ -3257,6 +3257,7 @@ pub struct DesktopFrameRecorder {
     slot: usize,
     blitter_reset: bool,
     crt_reset: bool,
+    masker_reset: bool,
 }
 
 impl DesktopFrameBatcher {
@@ -3312,6 +3313,7 @@ impl DesktopFrameBatcher {
                     slot,
                     blitter_reset: false,
                     crt_reset: false,
+                    masker_reset: false,
                 };
                 f(&mut rec);
             });
@@ -3495,6 +3497,19 @@ impl DesktopFrameRecorder {
         baker.record_bake(self.cmd, self.slot, reset, target, picture, uv, color, crt);
     }
 
+    pub fn mask_quad_swapchain(
+        &mut self,
+        masker: &QuadPlaneMasker,
+        src: &DesktopPictureTarget,
+        dst_vk_image: u64,
+        size: UVec2,
+        planes: [[f32; 4]; 4],
+    ) {
+        let reset = !self.masker_reset;
+        self.masker_reset = true;
+        masker.record_mask(self.cmd, self.slot, reset, src, dst_vk_image, size, planes);
+    }
+
     #[expect(clippy::too_many_arguments)]
     pub fn draw_panel_eyes(
         &mut self,
@@ -3572,6 +3587,358 @@ pub struct DesktopOverlayRenderer {
     eye_framebuffers: [Vec<vk::Framebuffer>; 2],
     /// Indexed by `OverlaySurface`.
     surfaces: [SurfaceState; 4],
+}
+
+/// Copies a desktop panel texture into an OpenXR `CompositionLayerQuad` swapchain while masking
+/// `alpha = 0` on the far side of an intersecting panel's 3D plane (with 1-pixel anti-aliasing),
+/// enabling exact 3D diagonal intersections between two native OpenXR quads.
+pub struct QuadPlaneMasker {
+    context: Rc<GraphicsContext>,
+    format: vk::Format,
+    render_pass: vk::RenderPass,
+    set_layout: vk::DescriptorSetLayout,
+    pipeline_layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+    sampler: vk::Sampler,
+    desc_pools: [vk::DescriptorPool; FRAME_RING],
+    framebuffers: RefCell<HashMap<(u64, UVec2), (vk::ImageView, vk::Framebuffer)>>,
+}
+
+impl QuadPlaneMasker {
+    pub fn new(context: Rc<GraphicsContext>, target_format: i64) -> Self {
+        let core = context.vk_core();
+        let device = &core.device;
+        let format = vk::Format::from_raw(target_format as i32);
+
+        let att = [vk::AttachmentDescription::default()
+            .format(format)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
+        let color_ref = [vk::AttachmentReference {
+            attachment: 0,
+            layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        }];
+        let subpass = [vk::SubpassDescription::default()
+            .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+            .color_attachments(&color_ref)];
+        let dep = [vk::SubpassDependency::default()
+            .src_subpass(vk::SUBPASS_EXTERNAL)
+            .dst_subpass(0)
+            .src_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
+            .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+            .src_access_mask(vk::AccessFlags::SHADER_READ)
+            .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)];
+        let render_pass = unsafe {
+            device
+                .create_render_pass(
+                    &vk::RenderPassCreateInfo::default()
+                        .attachments(&att)
+                        .subpasses(&subpass)
+                        .dependencies(&dep),
+                    None,
+                )
+                .expect("vkCreateRenderPass (QuadPlaneMasker) failed")
+        };
+
+        let bindings = [vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+        let set_layout = unsafe {
+            device
+                .create_descriptor_set_layout(
+                    &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                    None,
+                )
+                .expect("vkCreateDescriptorSetLayout (QuadPlaneMasker) failed")
+        };
+        let push_ranges = [vk::PushConstantRange {
+            stage_flags: vk::ShaderStageFlags::FRAGMENT,
+            offset: 0,
+            size: 64,
+        }];
+        let layouts = [set_layout];
+        let pipeline_layout = unsafe {
+            device
+                .create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo::default()
+                        .set_layouts(&layouts)
+                        .push_constant_ranges(&push_ranges),
+                    None,
+                )
+                .expect("vkCreatePipelineLayout (QuadPlaneMasker) failed")
+        };
+
+        let vs = create_shader_module(
+            device,
+            include_bytes!(concat!(env!("OUT_DIR"), "/quad_plane_mask.vert.spv")),
+        );
+        let fs = create_shader_module(
+            device,
+            include_bytes!(concat!(env!("OUT_DIR"), "/quad_plane_mask.frag.spv")),
+        );
+        let entry = c"main";
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(vs)
+                .name(entry),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(fs)
+                .name(entry),
+        ];
+        let vi = vk::PipelineVertexInputStateCreateInfo::default();
+        let ia = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let vp_state = vk::PipelineViewportStateCreateInfo::default()
+            .viewport_count(1)
+            .scissor_count(1);
+        let rast = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(vk::PolygonMode::FILL)
+            .cull_mode(vk::CullModeFlags::NONE)
+            .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+            .line_width(1.0);
+        let ms = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let blend_att = [vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(false)
+            .color_write_mask(vk::ColorComponentFlags::RGBA)];
+        let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
+        let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dyn_ci = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
+        let pipe_ci = [vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vi)
+            .input_assembly_state(&ia)
+            .viewport_state(&vp_state)
+            .rasterization_state(&rast)
+            .multisample_state(&ms)
+            .color_blend_state(&blend)
+            .dynamic_state(&dyn_ci)
+            .layout(pipeline_layout)
+            .render_pass(render_pass)
+            .subpass(0)];
+        let pipeline = unsafe {
+            let p = device
+                .create_graphics_pipelines(vk::PipelineCache::null(), &pipe_ci, None)
+                .expect("vkCreateGraphicsPipelines (QuadPlaneMasker) failed")[0];
+            device.destroy_shader_module(vs, None);
+            device.destroy_shader_module(fs, None);
+            p
+        };
+
+        let sampler = unsafe {
+            device
+                .create_sampler(
+                    &vk::SamplerCreateInfo::default()
+                        .mag_filter(vk::Filter::LINEAR)
+                        .min_filter(vk::Filter::LINEAR)
+                        .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+                        .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                        .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                        .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE),
+                    None,
+                )
+                .expect("vkCreateSampler (QuadPlaneMasker) failed")
+        };
+
+        let pool_sizes = [vk::DescriptorPoolSize {
+            ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+            descriptor_count: 8,
+        }];
+        let desc_pools = std::array::from_fn(|_| unsafe {
+            device
+                .create_descriptor_pool(
+                    &vk::DescriptorPoolCreateInfo::default()
+                        .max_sets(8)
+                        .pool_sizes(&pool_sizes),
+                    None,
+                )
+                .expect("vkCreateDescriptorPool (QuadPlaneMasker) failed")
+        });
+
+        Self {
+            context,
+            format,
+            render_pass,
+            set_layout,
+            pipeline_layout,
+            pipeline,
+            sampler,
+            desc_pools,
+            framebuffers: RefCell::new(HashMap::new()),
+        }
+    }
+
+    pub fn evict_images(&self, images: &[u64]) {
+        self.context.wait_idle();
+        let device = self.context.ash_device();
+        let mut fbs = self.framebuffers.borrow_mut();
+        fbs.retain(|&(img, _), &mut (view, fb)| {
+            if images.contains(&img) {
+                unsafe {
+                    device.destroy_framebuffer(fb, None);
+                    device.destroy_image_view(view, None);
+                }
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    fn get_or_create_fb(&self, dst_vk_image: u64, size: UVec2) -> vk::Framebuffer {
+        let key = (dst_vk_image, size);
+        if let Some(&(_, fb)) = self.framebuffers.borrow().get(&key) {
+            return fb;
+        }
+        let device = self.context.ash_device();
+        let view = create_image_view_2d(
+            device,
+            vk::Image::from_raw(dst_vk_image),
+            self.format,
+            vk::ImageAspectFlags::COLOR,
+            0,
+            1,
+        );
+        let atts = [view];
+        let fb = unsafe {
+            device
+                .create_framebuffer(
+                    &vk::FramebufferCreateInfo::default()
+                        .render_pass(self.render_pass)
+                        .attachments(&atts)
+                        .width(size.x)
+                        .height(size.y)
+                        .layers(1),
+                    None,
+                )
+                .expect("vkCreateFramebuffer (QuadPlaneMasker) failed")
+        };
+        self.framebuffers.borrow_mut().insert(key, (view, fb));
+        fb
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn record_mask(
+        &self,
+        cmd: vk::CommandBuffer,
+        slot: usize,
+        reset_slot: bool,
+        src: &DesktopPictureTarget,
+        dst_vk_image: u64,
+        size: UVec2,
+        planes: [[f32; 4]; 4],
+    ) {
+        let device = self.context.ash_device();
+        let fb = self.get_or_create_fb(dst_vk_image, size);
+        let pool = self.desc_pools[slot];
+        let layouts = [self.set_layout];
+        let vp = [vk::Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: size.x as f32,
+            height: size.y as f32,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        }];
+        let scissor = [vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: vk::Extent2D {
+                width: size.x,
+                height: size.y,
+            },
+        }];
+        let mut push_bytes = [0u8; 64];
+        for (chunk, val) in push_bytes
+            .chunks_exact_mut(4)
+            .zip(planes.into_iter().flatten())
+        {
+            chunk.copy_from_slice(&val.to_le_bytes());
+        }
+        unsafe {
+            if reset_slot {
+                device
+                    .reset_descriptor_pool(pool, vk::DescriptorPoolResetFlags::empty())
+                    .expect("vkResetDescriptorPool (QuadPlaneMasker) failed");
+            }
+            let set = device
+                .allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(pool)
+                        .set_layouts(&layouts),
+                )
+                .expect("vkAllocateDescriptorSets (QuadPlaneMasker) failed")[0];
+            let img_info = [vk::DescriptorImageInfo {
+                sampler: self.sampler,
+                image_view: src.sample_view,
+                image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            }];
+            let writes = [vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&img_info)];
+            device.update_descriptor_sets(&writes, &[]);
+
+            device.cmd_begin_render_pass(
+                cmd,
+                &vk::RenderPassBeginInfo::default()
+                    .render_pass(self.render_pass)
+                    .framebuffer(fb)
+                    .render_area(scissor[0]),
+                vk::SubpassContents::INLINE,
+            );
+            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
+            device.cmd_set_viewport(cmd, 0, &vp);
+            device.cmd_set_scissor(cmd, 0, &scissor);
+            device.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.pipeline_layout,
+                0,
+                &[set],
+                &[],
+            );
+            device.cmd_push_constants(
+                cmd,
+                self.pipeline_layout,
+                vk::ShaderStageFlags::FRAGMENT,
+                0,
+                &push_bytes,
+            );
+            device.cmd_draw(cmd, 3, 1, 0, 0);
+            device.cmd_end_render_pass(cmd);
+        }
+    }
+}
+
+impl Drop for QuadPlaneMasker {
+    fn drop(&mut self) {
+        self.context.wait_idle();
+        let device = self.context.ash_device();
+        unsafe {
+            for (_, (view, fb)) in self.framebuffers.get_mut().drain() {
+                device.destroy_framebuffer(fb, None);
+                device.destroy_image_view(view, None);
+            }
+            for pool in self.desc_pools {
+                device.destroy_descriptor_pool(pool, None);
+            }
+            device.destroy_sampler(self.sampler, None);
+            device.destroy_pipeline(self.pipeline, None);
+            device.destroy_pipeline_layout(self.pipeline_layout, None);
+            device.destroy_descriptor_set_layout(self.set_layout, None);
+            device.destroy_render_pass(self.render_pass, None);
+        }
+    }
 }
 
 /// A flat overlay drawn from `MenuQuad`s, rendered into a premultiplied texture the panel pass draws.

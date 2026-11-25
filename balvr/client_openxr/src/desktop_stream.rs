@@ -31,7 +31,7 @@ use balvr_graphics::{
     CrtBaker, CrtEffect, CrtTarget, DecodedFrame, DesktopFrameBatcher, DesktopOverlayRenderer,
     DesktopPictureBlitter, DesktopPictureTarget, FoveatedFrame, GpuPassTimer, GraphicsContext,
     MenuQuad, OverlaySurface, PanelColor, PanelEffect, PanelGeometry, PanelSurface,
-    PanelSwapchainImage, PointerRay, view_params_for_panel,
+    PanelSwapchainImage, PointerRay, QuadPlaneMasker, view_params_for_panel,
 };
 use balvr_packets::{
     DesktopGaze, DesktopPlayerState, DesktopShowSource, DesktopSourceDetail, DesktopStreamConfig,
@@ -527,18 +527,203 @@ struct QuadSwapchain {
     last_copies: u64,
 }
 
-/// Metadata for a panel promoted to an OpenXR `CompositionLayerQuad` this frame.
+/// OpenXR `CompositionLayerQuad` backing swapchain for an alpha-masked BSP piece of a flat panel
+/// (up to 4 half-space clip planes, updated only when the desktop frame or clip planes change).
+struct QuadMaskSwapchain {
+    swapchain: AppSwapchain,
+    images: Vec<u64>,
+    size: UVec2,
+    last_copies: u64,
+    last_planes: [[f32; 4]; 4],
+}
+
+/// Metadata for a panel (or BSP-clipped piece) promoted to an OpenXR `CompositionLayerQuad`.
 struct PromotedQuad {
     stream: u8,
     pose: Pose,
     width_m: f32,
     height_m: f32,
     size: UVec2,
+    /// `None` => opaque `quad_targets[&stream]`; `Some(slot)` => masked `quad_mask_targets[&(stream, slot)]`.
+    mask_slot: Option<u8>,
 }
 
-/// Maximum number of non-overlapping panels promoted simultaneously to OpenXR quads so we stay
-/// within mobile compositor layer budgets.
-const MAX_PROMOTED_QUADS: usize = 3;
+/// Maximum number of OpenXR quad layers submitted simultaneously. On Pico 4 Enterprise / Adreno
+/// 650, each extra OpenXR layer adds ~1.1 ms ATWGPU; capping at 4 layers keeps total ATWGPU well
+/// inside the 11.1 ms 90 Hz budget (covering up to 4 flat panels, or a 3-layer intersecting pair
+/// + 1 extra panel, or a 3-panel single-split BSP).
+const MAX_PROMOTED_QUADS: usize = 4;
+
+/// Unused clip plane sentinel: `dist = 1.0 + 0 + 0 = +1.0 => alpha = 1.0`.
+const UNUSED_CLIP_PLANE: [f32; 4] = [1.0, 0.0, 0.0, 0.0];
+
+/// A convex 3D polygon piece belonging to `panel_idx`, clipped by `planes` in the panel's UV space.
+struct BspPiece {
+    panel_idx: usize,
+    planes: Vec<[f32; 4]>,
+    poly: Vec<Vec3>,
+}
+
+/// Clips a convex 3D polygon against the half-space `(p - c) · n >= 0` (when `keep_front` is true)
+/// or `(p - c) · n <= 0` (when `keep_front` is false).
+fn clip_poly_plane(poly: &[Vec3], c: Vec3, n: Vec3, keep_front: bool) -> Vec<Vec3> {
+    let mut out = Vec::with_capacity(poly.len() + 1);
+    let sign = if keep_front { 1.0 } else { -1.0 };
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[(i + 1) % poly.len()];
+        let da = (a - c).dot(n) * sign;
+        let db = (b - c).dot(n) * sign;
+        if da >= 0.0 {
+            out.push(a);
+        }
+        if (da >= 0.0) != (db >= 0.0) {
+            let t = (da / (da - db)).clamp(0.0, 1.0);
+            out.push(a.lerp(b, t));
+        }
+    }
+    out
+}
+
+/// Recursively builds a back-to-front BSP ordering for an arbitrary set of flat 3D quad pieces,
+/// splitting any piece that straddles a splitter's plane into front (`+plane`) and back
+/// (`-plane + 2 mm` overlap for zero hairline seam under the opaque splitter).
+/// Returns `false` if any splitter slices between both eyes, a piece exceeds 4 clip planes, or
+/// total output layers exceed `budget`.
+fn build_bsp(
+    mut pieces: Vec<BspPiece>,
+    eye0: Vec3,
+    eye1: Vec3,
+    panel_geom: &[(Vec3, Vec3, Vec3, [ScreenBox; 2])],
+    budget: usize,
+    out: &mut Vec<BspPiece>,
+) -> bool {
+    if pieces.is_empty() {
+        return true;
+    }
+    if out.len() + pieces.len() > budget {
+        return false;
+    }
+    if pieces.len() == 1 {
+        out.push(pieces.pop().unwrap());
+        return true;
+    }
+
+    // Pick a splitter whose plane has both eyes clearly on the same side, preferring the piece
+    // that causes the fewest splits (minimizes total OpenXR layers!).
+    const EPS: f32 = 0.001;
+    let mut best_root: Option<(usize, usize, Vec3, Vec3)> = None;
+    for (idx, cand) in pieces.iter().enumerate() {
+        let (c_r, r_r, u_r, _) = panel_geom[cand.panel_idx];
+        let mut n = r_r.cross(u_r).normalize_or_zero();
+        if n.length_squared() < 1e-6 {
+            continue;
+        }
+        let e0 = (eye0 - c_r).dot(n);
+        let e1 = (eye1 - c_r).dot(n);
+        if e0.abs() < 0.02 || e1.abs() < 0.02 || e0 * e1 <= 0.0 {
+            continue;
+        }
+        if e0 < 0.0 {
+            n = -n;
+        }
+        let mut splits = 0usize;
+        for (j, other) in pieces.iter().enumerate() {
+            if j == idx {
+                continue;
+            }
+            let (mut has_f, mut has_b) = (false, false);
+            for &v in &other.poly {
+                let d = (v - c_r).dot(n);
+                if d > EPS {
+                    has_f = true;
+                } else if d < -EPS {
+                    has_b = true;
+                }
+            }
+            if has_f && has_b {
+                splits += 1;
+            }
+        }
+        if best_root.is_none_or(|(_, best_splits, _, _)| splits < best_splits) {
+            best_root = Some((idx, splits, c_r, n));
+            if splits == 0 {
+                break;
+            }
+        }
+    }
+    let Some((root_idx, _, c_root, n_root)) = best_root else {
+        return false;
+    };
+    let root = pieces.swap_remove(root_idx);
+    let mut back = Vec::new();
+    let mut front = Vec::new();
+
+    for piece in pieces {
+        let (mut has_f, mut has_b) = (false, false);
+        for &v in &piece.poly {
+            let d = (v - c_root).dot(n_root);
+            if d > EPS {
+                has_f = true;
+            } else if d < -EPS {
+                has_b = true;
+            }
+        }
+        if has_f && !has_b {
+            front.push(piece);
+        } else if has_b && !has_f {
+            back.push(piece);
+        } else if !has_f && !has_b {
+            // Coplanar: put behind root.
+            back.push(piece);
+        } else {
+            // Straddles root's plane: split into front (`+plane`) and back (`-plane + 2 mm`).
+            if piece.planes.len() >= 4 {
+                return false;
+            }
+            let (c_p, r_p, u_p, _) = panel_geom[piece.panel_idx];
+            let d0 = (c_p - c_root).dot(n_root);
+            let du = r_p.dot(n_root);
+            let dv = u_p.dot(n_root);
+
+            let front_poly = clip_poly_plane(&piece.poly, c_root, n_root, true);
+            if front_poly.len() >= 3 {
+                let mut f_planes = piece.planes.clone();
+                f_planes.push([d0, du, dv, 0.0]);
+                front.push(BspPiece {
+                    panel_idx: piece.panel_idx,
+                    planes: f_planes,
+                    poly: front_poly,
+                });
+            }
+            let back_poly = clip_poly_plane(&piece.poly, c_root, n_root, false);
+            if back_poly.len() >= 3 {
+                // If `piece` has no prior clip planes, its back half can stay completely unmasked
+                // (reusing the opaque `quad_targets` swapchain at 0 mask GPU cost!) because the
+                // opaque `root` draws on top of it and `front` draws cleanly on top of `root`.
+                let mut b_planes = piece.planes;
+                if !b_planes.is_empty() {
+                    // +2 mm overlap behind the opaque splitter eliminates any 1 px hairline seam.
+                    b_planes.push([-d0 + 0.002, -du, -dv, 0.0]);
+                }
+                back.push(BspPiece {
+                    panel_idx: piece.panel_idx,
+                    planes: b_planes,
+                    poly: back_poly,
+                });
+            }
+        }
+    }
+
+    if !build_bsp(back, eye0, eye1, panel_geom, budget, out) {
+        return false;
+    }
+    if out.len() >= budget {
+        return false;
+    }
+    out.push(root);
+    build_bsp(front, eye0, eye1, panel_geom, budget, out)
+}
 
 /// Projects a world-space point (already in eye-local space with `-v.z > 0`) into OpenXR NDC.
 fn project_local_ndc(eye: &ViewParams, v: Vec3) -> Vec2 {
@@ -624,114 +809,6 @@ fn quad_corners(center: Vec3, right: Vec3, up: Vec3) -> [Vec3; 4] {
         center + right + up,
         center - right + up,
     ]
-}
-
-/// Determines whether two finite 3D quads `a` and `b` have a **strict, unambiguous** back-to-front
-/// painter's order from `eye_pos` (identical to Z-buffered geometry at every pixel):
-/// - `Some(std::cmp::Ordering::Less)`    => `a` is strictly BEHIND `b` (draw `a` before `b`).
-/// - `Some(std::cmp::Ordering::Greater)` => `a` is strictly IN FRONT of `b` (draw `b` before `a`).
-/// - `None`                              => neither plane strictly separates them (must demote).
-fn exact_plane_order(
-    eye_pos: Vec3,
-    c_a: Vec3,
-    r_a: Vec3,
-    u_a: Vec3,
-    c_b: Vec3,
-    r_b: Vec3,
-    u_b: Vec3,
-) -> Option<std::cmp::Ordering> {
-    use std::cmp::Ordering;
-    const EPS: f32 = 0.001;
-
-    let side_of = |c: Vec3, r: Vec3, u: Vec3, target_corners: [Vec3; 4]| -> Option<bool> {
-        let mut n = r.cross(u).normalize_or_zero();
-        if n.length_squared() < 1e-6 {
-            return None;
-        }
-        // Orient normal toward the eye so positive dot means "in front of plane (viewer side)".
-        let eye_d = (eye_pos - c).dot(n);
-        if eye_d.abs() < EPS {
-            return None;
-        }
-        if eye_d < 0.0 {
-            n = -n;
-        }
-        let mut all_front = true;
-        let mut all_back = true;
-        for p in target_corners {
-            let d = (p - c).dot(n);
-            if d < -EPS {
-                all_front = false;
-            }
-            if d > EPS {
-                all_back = false;
-            }
-        }
-        match (all_front, all_back) {
-            (true, false) => Some(true),  // target strictly in front of plane
-            (false, true) => Some(false), // target strictly behind plane
-            _ => None,
-        }
-    };
-
-    let corners_a = quad_corners(c_a, r_a, u_a);
-    let corners_b = quad_corners(c_b, r_b, u_b);
-    let b_vs_a = side_of(c_a, r_a, u_a, corners_b);
-    let a_vs_b = side_of(c_b, r_b, u_b, corners_a);
-
-    // `b_vs_a == Some(true)`  means B is in front of A => A < B (Less).
-    // `a_vs_b == Some(false)` means A is behind B      => A < B (Less).
-    let order_a = b_vs_a.map(|b_front| {
-        if b_front {
-            Ordering::Less
-        } else {
-            Ordering::Greater
-        }
-    });
-    let order_b = a_vs_b.map(|a_front| {
-        if a_front {
-            Ordering::Greater
-        } else {
-            Ordering::Less
-        }
-    });
-    match (order_a, order_b) {
-        (Some(o1), Some(o2)) if o1 == o2 => Some(o1),
-        (Some(o), None) | (None, Some(o)) => Some(o),
-        _ => None,
-    }
-}
-
-/// Topologically sorts `indices` using directed `far -> near` edges `(u, v)`. Returns `None` if a
-/// cycle exists (e.g. 3-panel cyclic overlap), breaking ties by `center.distance_squared(head)`.
-fn topo_sort_back_to_front(
-    indices: &[usize],
-    edges: &[(usize, usize)],
-    dist_sq: &[f32],
-) -> Option<Vec<usize>> {
-    let mut in_deg = vec![0usize; indices.len()];
-    let mut adj = vec![Vec::<usize>::new(); indices.len()];
-    let pos_of = |orig: usize| indices.iter().position(|&x| x == orig);
-    for &(u, v) in edges {
-        if let (Some(ui), Some(vi)) = (pos_of(u), pos_of(v)) {
-            adj[ui].push(vi);
-            in_deg[vi] += 1;
-        }
-    }
-    let mut ready: Vec<usize> = (0..indices.len()).filter(|&i| in_deg[i] == 0).collect();
-    let mut out = Vec::with_capacity(indices.len());
-    while !ready.is_empty() {
-        ready.sort_by(|&a, &b| dist_sq[indices[a]].total_cmp(&dist_sq[indices[b]]));
-        let next = ready.pop().unwrap();
-        out.push(indices[next]);
-        for &v in &adj[next] {
-            in_deg[v] -= 1;
-            if in_deg[v] == 0 {
-                ready.push(v);
-            }
-        }
-    }
-    (out.len() == indices.len()).then_some(out)
 }
 
 /// Thin wrapper around a Vulkan OpenXR swapchain so `gfx_context.wait_idle()` runs before the
@@ -866,8 +943,12 @@ pub struct DesktopStreamContext {
     /// Eye buffers the panels are drawn into, at the runtime's maximum view size.
     panel_swapchains: [AppSwapchain; 2],
     panel_resolution: UVec2,
-    /// Per-stream OpenXR `CompositionLayerQuad` swapchains for non-overlapping flat panels.
+    /// Declared before `quad_mask_targets` so Vulkan framebuffers/views drop before swapchains.
+    quad_plane_masker: QuadPlaneMasker,
+    /// Per-stream OpenXR `CompositionLayerQuad` swapchains for flat panels.
     quad_targets: HashMap<u8, QuadSwapchain>,
+    /// Per-stream `(stream, piece_slot)` alpha-masked quad swapchains for N-panel BSP splits.
+    quad_mask_targets: HashMap<(u8, u8), QuadMaskSwapchain>,
     /// Last logged promoted quad count so state transitions log once.
     last_promoted_quads: usize,
     /// GPU time of the picture copies and the panel eye passes, logged every few seconds.
@@ -1079,6 +1160,7 @@ impl DesktopStreamContext {
                 .map_err(|error| anyhow!("{error:?}"))?,
         ];
         let panel_geometry = PanelGeometry::new(Rc::clone(&gfx_ctx), format, None, overlay_mode);
+        let quad_plane_masker = QuadPlaneMasker::new(Rc::clone(&gfx_ctx), format);
         let crt_baker = CrtBaker::new(Rc::clone(&gfx_ctx));
         let frame_batcher = DesktopFrameBatcher::new(Rc::clone(&gfx_ctx));
         let gpu_timer = GpuPassTimer::new(
@@ -1197,7 +1279,9 @@ impl DesktopStreamContext {
             panel_swapchains,
             panel_images,
             panel_resolution,
+            quad_plane_masker,
             quad_targets: HashMap::new(),
+            quad_mask_targets: HashMap::new(),
             last_promoted_quads: 0,
             panel_geometry,
             gpu_timer,
@@ -1746,10 +1830,20 @@ impl DesktopStreamContext {
         let quads = promoted_quads
             .into_iter()
             .filter_map(|quad| {
-                let target = self.quad_targets.get(&quad.stream)?;
+                let (swapchain, flags) = if let Some(slot) = quad.mask_slot {
+                    let target = self.quad_mask_targets.get(&(quad.stream, slot))?;
+                    (
+                        &target.swapchain,
+                        xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA
+                            | xr::CompositionLayerFlags::UNPREMULTIPLIED_ALPHA,
+                    )
+                } else {
+                    let target = self.quad_targets.get(&quad.stream)?;
+                    (&target.swapchain, xr::CompositionLayerFlags::EMPTY)
+                };
                 Some(
                     xr::CompositionLayerQuad::new()
-                        .layer_flags(xr::CompositionLayerFlags::EMPTY)
+                        .layer_flags(flags)
                         .space(&self.stage_reference_space)
                         .eye_visibility(xr::EyeVisibility::BOTH)
                         .pose(crate::to_xr_pose(quad.pose))
@@ -1759,7 +1853,7 @@ impl DesktopStreamContext {
                         })
                         .sub_image(
                             xr::SwapchainSubImage::new()
-                                .swapchain(&target.swapchain)
+                                .swapchain(swapchain)
                                 .image_array_index(0)
                                 .image_rect(xr::Rect2Di {
                                     offset: xr::Offset2Di { x: 0, y: 0 },
@@ -2100,9 +2194,10 @@ impl DesktopStreamContext {
         let mut promoted_quads: Vec<PromotedQuad> = Vec::new();
         let mut promoted_panel_ids: Vec<u64> = Vec::new();
         let mut pending_quad_copies: Vec<(u8, u64)> = Vec::new();
+        let mut pending_quad_masks: Vec<(u8, u64, UVec2, [[f32; 4]; 4])> = Vec::new();
         let mut acquired_quad_streams: Vec<u8> = Vec::new();
+        let mut acquired_mask_keys: Vec<(u8, u8)> = Vec::new();
         if !self.overlay_mode && !dark_room && views_valid {
-            let head_pos = (eye_views[0].pose.position + eye_views[1].pose.position) * 0.5;
             let visible_pics: Vec<&PanelPicture> = pictures.iter().filter(|p| p.in_view).collect();
             let panel_geom: Vec<(Vec3, Vec3, Vec3, [ScreenBox; 2])> = visible_pics
                 .iter()
@@ -2124,7 +2219,6 @@ impl DesktopStreamContext {
                 .collect();
 
             let default_color = PanelColor::default();
-            // First pass: mark panels that satisfy basic flat-opaque-full-UV quad eligibility.
             let mut can_promote: Vec<bool> = visible_pics
                 .iter()
                 .map(|pic| {
@@ -2139,7 +2233,7 @@ impl DesktopStreamContext {
                 })
                 .collect();
 
-            // Deduplicate streams: only one quad swapchain per stream id.
+            // Deduplicate streams: only one base quad swapchain per stream id.
             let mut seen_streams = Vec::new();
             for (idx, pic) in visible_pics.iter().enumerate() {
                 if can_promote[idx] {
@@ -2151,47 +2245,8 @@ impl DesktopStreamContext {
                 }
             }
 
-            // Second pass: verify that painter's-order OpenXR quads agree 100% with exact
-            // Z-buffered geometry for BOTH eyes. Demote any pair that intersects in 3D, has
-            // ambiguous/disagreeing stereo plane order, or overlaps a non-quad panel.
-            let mut order_edges: Vec<(usize, usize)> = Vec::new();
-            for i in 0..visible_pics.len() {
-                if !can_promote[i] {
-                    continue;
-                }
-                let (c_i, r_i, u_i, box_i) = panel_geom[i];
-                for j in (i + 1)..visible_pics.len() {
-                    let (c_j, r_j, u_j, box_j) = panel_geom[j];
-                    let screen_overlap = box_i[0].overlaps(box_j[0]) || box_i[1].overlaps(box_j[1]);
-                    if !screen_overlap {
-                        continue;
-                    }
-                    if !can_promote[j] {
-                        can_promote[i] = false;
-                        break;
-                    }
-                    let ord_l =
-                        exact_plane_order(eye_views[0].pose.position, c_i, r_i, u_i, c_j, r_j, u_j);
-                    let ord_r =
-                        exact_plane_order(eye_views[1].pose.position, c_i, r_i, u_i, c_j, r_j, u_j);
-                    match (ord_l, ord_r) {
-                        (Some(std::cmp::Ordering::Less), Some(std::cmp::Ordering::Less)) => {
-                            order_edges.push((i, j)); // i behind j
-                        }
-                        (Some(std::cmp::Ordering::Greater), Some(std::cmp::Ordering::Greater)) => {
-                            order_edges.push((j, i)); // j behind i
-                        }
-                        _ => {
-                            // Plane order is ambiguous, intersecting, or disagrees between eyes:
-                            // demote both panels to Z-buffered `PanelGeometry`.
-                            can_promote[i] = false;
-                            can_promote[j] = false;
-                            break;
-                        }
-                    }
-                }
-            }
-            // Also demote any remaining quad that overlaps a panel demoted in the loop above.
+            // Demote any panel whose screen-space connected component touches a non-promotable
+            // panel (curved/CRT/translucent/dimmed panels draw in `panel_projection` on top).
             let mut changed = true;
             while changed {
                 changed = false;
@@ -2213,87 +2268,251 @@ impl DesktopStreamContext {
                 }
             }
 
-            let dist_sq: Vec<f32> = visible_pics
-                .iter()
-                .map(|p| p.pose.position.distance_squared(head_pos))
-                .collect();
-            let mut candidate_indices: Vec<usize> = (0..visible_pics.len())
-                .filter(|&i| can_promote[i])
-                .collect();
-            // Cap to `MAX_PROMOTED_QUADS` (prioritizing closest/looked panels).
-            if candidate_indices.len() > MAX_PROMOTED_QUADS {
-                candidate_indices.sort_by(|&a, &b| dist_sq[a].total_cmp(&dist_sq[b]));
-                candidate_indices.truncate(MAX_PROMOTED_QUADS);
+            // Partition promotable panels into screen-overlapping connected components so
+            // non-overlapping monitors never split each other; sort components by gaze priority
+            // (looked-at panel's component first, then nearest to gaze) so the panels you are
+            // actually reading always get first dibs on the OpenXR quad layer budget!
+            let mut visited = vec![false; visible_pics.len()];
+            let mut components: Vec<Vec<usize>> = Vec::new();
+            for start in 0..visible_pics.len() {
+                if !can_promote[start] || visited[start] {
+                    continue;
+                }
+                let mut comp = Vec::new();
+                let mut stack = vec![start];
+                visited[start] = true;
+                while let Some(u) = stack.pop() {
+                    comp.push(u);
+                    let box_u = panel_geom[u].3;
+                    for v in 0..visible_pics.len() {
+                        if can_promote[v] && !visited[v] {
+                            let box_v = panel_geom[v].3;
+                            if box_u[0].overlaps(box_v[0]) || box_u[1].overlaps(box_v[1]) {
+                                visited[v] = true;
+                                stack.push(v);
+                            }
+                        }
+                    }
+                }
+                components.push(comp);
             }
-            let sorted_indices =
-                topo_sort_back_to_front(&candidate_indices, &order_edges, &dist_sq)
-                    .unwrap_or_default();
+            let comp_priority = |comp: &[usize]| -> (bool, f32) {
+                let has_looked =
+                    looked.is_some_and(|ls| comp.iter().any(|&idx| visible_pics[idx].stream == ls));
+                let min_gaze_dist2 = comp
+                    .iter()
+                    .map(|&idx| visible_pics[idx].pose.position.distance_squared(gaze))
+                    .fold(f32::INFINITY, f32::min);
+                (!has_looked, min_gaze_dist2)
+            };
+            components.sort_by(|a, b| {
+                let (la, da) = comp_priority(a);
+                let (lb, db) = comp_priority(b);
+                la.cmp(&lb).then_with(|| da.total_cmp(&db))
+            });
 
-            for idx in sorted_indices {
-                let pic = visible_pics[idx];
+            let mut bsp_pieces: Vec<BspPiece> = Vec::new();
+            for comp in components {
+                let remaining_budget = MAX_PROMOTED_QUADS.saturating_sub(bsp_pieces.len());
+                if remaining_budget == 0 {
+                    break;
+                }
+                if comp.len() == 1 {
+                    let idx = comp[0];
+                    let (c, r, u, _) = panel_geom[idx];
+                    bsp_pieces.push(BspPiece {
+                        panel_idx: idx,
+                        planes: Vec::new(),
+                        poly: quad_corners(c, r, u).to_vec(),
+                    });
+                } else {
+                    let initial: Vec<BspPiece> = comp
+                        .iter()
+                        .map(|&idx| {
+                            let (c, r, u, _) = panel_geom[idx];
+                            BspPiece {
+                                panel_idx: idx,
+                                planes: Vec::new(),
+                                poly: quad_corners(c, r, u).to_vec(),
+                            }
+                        })
+                        .collect();
+                    let mut comp_out = Vec::new();
+                    if build_bsp(
+                        initial,
+                        eye_views[0].pose.position,
+                        eye_views[1].pose.position,
+                        &panel_geom,
+                        remaining_budget,
+                        &mut comp_out,
+                    ) {
+                        bsp_pieces.extend(comp_out);
+                    }
+                }
+            }
+
+            let mut mask_slot_counts: HashMap<u8, u8> = HashMap::new();
+            for piece in bsp_pieces {
+                let pic = visible_pics[piece.panel_idx];
                 let Some(stream_pic) = self.pictures.get(&pic.stream) else {
                     continue;
                 };
                 let size = stream_pic.size;
                 let copies = stream_pic.copies;
-                let need_new = self
-                    .quad_targets
-                    .get(&pic.stream)
-                    .is_none_or(|q| q.size != size);
-                if need_new {
-                    match graphics::create_quad_swapchain(&self.xr_session, size, self.format)
-                        .and_then(|sc| {
-                            let images = sc.enumerate_images()?;
-                            Ok((sc, images))
-                        }) {
-                        Ok((sc, images)) => {
-                            self.quad_targets.insert(
-                                pic.stream,
-                                QuadSwapchain {
-                                    swapchain: AppSwapchain {
-                                        swapchain: ManuallyDrop::new(sc),
-                                        gfx_context: Rc::clone(&self.gfx_context),
+                if piece.planes.is_empty() {
+                    let need_new = self
+                        .quad_targets
+                        .get(&pic.stream)
+                        .is_none_or(|q| q.size != size);
+                    if need_new {
+                        match graphics::create_quad_swapchain(&self.xr_session, size, self.format)
+                            .and_then(|sc| {
+                                let images = sc.enumerate_images()?;
+                                Ok((sc, images))
+                            }) {
+                            Ok((sc, images)) => {
+                                self.quad_targets.insert(
+                                    pic.stream,
+                                    QuadSwapchain {
+                                        swapchain: AppSwapchain {
+                                            swapchain: ManuallyDrop::new(sc),
+                                            gfx_context: Rc::clone(&self.gfx_context),
+                                        },
+                                        images,
+                                        size,
+                                        last_copies: 0,
                                     },
-                                    images,
-                                    size,
-                                    last_copies: 0,
-                                },
-                            );
-                        }
-                        Err(error) => {
-                            error!("Quad fast-path swapchain creation failed: {error:?}");
-                            continue;
-                        }
-                    }
-                }
-                if let Some(qt) = self.quad_targets.get_mut(&pic.stream) {
-                    if qt.last_copies != copies {
-                        match graphics::acquire_swapchain_image(&mut qt.swapchain) {
-                            Ok(img_idx) => {
-                                let dst_vk = qt.images[img_idx as usize];
-                                qt.last_copies = copies;
-                                pending_quad_copies.push((pic.stream, dst_vk));
-                                acquired_quad_streams.push(pic.stream);
+                                );
                             }
                             Err(error) => {
-                                error!("Quad fast-path acquire failed: {error:?}");
+                                error!("Quad fast-path swapchain creation failed: {error:?}");
                                 continue;
                             }
                         }
                     }
-                    promoted_panel_ids.push(pic.id);
-                    promoted_quads.push(PromotedQuad {
-                        stream: pic.stream,
-                        pose: pic.pose,
-                        width_m: pic.width_m,
-                        height_m: pic.height_m,
-                        size,
-                    });
+                    if let Some(qt) = self.quad_targets.get_mut(&pic.stream) {
+                        if qt.last_copies != copies {
+                            match graphics::acquire_swapchain_image(&mut qt.swapchain) {
+                                Ok(img_idx) => {
+                                    let dst_vk = qt.images[img_idx as usize];
+                                    qt.last_copies = copies;
+                                    pending_quad_copies.push((pic.stream, dst_vk));
+                                    acquired_quad_streams.push(pic.stream);
+                                }
+                                Err(error) => {
+                                    error!("Quad fast-path acquire failed: {error:?}");
+                                    continue;
+                                }
+                            }
+                        }
+                        if !promoted_panel_ids.contains(&pic.id) {
+                            promoted_panel_ids.push(pic.id);
+                        }
+                        promoted_quads.push(PromotedQuad {
+                            stream: pic.stream,
+                            pose: pic.pose,
+                            width_m: pic.width_m,
+                            height_m: pic.height_m,
+                            size,
+                            mask_slot: None,
+                        });
+                    }
+                } else {
+                    let slot = {
+                        let c = mask_slot_counts.entry(pic.stream).or_insert(0);
+                        let s = *c;
+                        *c = c.saturating_add(1);
+                        s
+                    };
+                    let key = (pic.stream, slot);
+                    let mut planes = [UNUSED_CLIP_PLANE; 4];
+                    for (dst, &src) in planes.iter_mut().zip(piece.planes.iter()) {
+                        *dst = src;
+                    }
+                    let need_new_mask = self
+                        .quad_mask_targets
+                        .get(&key)
+                        .is_none_or(|q| q.size != size);
+                    if need_new_mask {
+                        if let Some(old) = self.quad_mask_targets.remove(&key) {
+                            self.quad_plane_masker.evict_images(&old.images);
+                        }
+                        match graphics::create_quad_swapchain(&self.xr_session, size, self.format)
+                            .and_then(|sc| {
+                                let images = sc.enumerate_images()?;
+                                Ok((sc, images))
+                            }) {
+                            Ok((sc, images)) => {
+                                self.quad_mask_targets.insert(
+                                    key,
+                                    QuadMaskSwapchain {
+                                        swapchain: AppSwapchain {
+                                            swapchain: ManuallyDrop::new(sc),
+                                            gfx_context: Rc::clone(&self.gfx_context),
+                                        },
+                                        images,
+                                        size,
+                                        last_copies: 0,
+                                        last_planes: [[f32::NAN; 4]; 4],
+                                    },
+                                );
+                            }
+                            Err(error) => {
+                                error!("Quad mask swapchain creation failed: {error:?}");
+                                continue;
+                            }
+                        }
+                    }
+                    if let Some(mt) = self.quad_mask_targets.get_mut(&key) {
+                        let planes_dirty = (0..4).any(|i| {
+                            (0..3).any(|k| {
+                                mt.last_planes[i][k].is_nan()
+                                    || (mt.last_planes[i][k] - planes[i][k]).abs() > 1e-4
+                            })
+                        });
+                        if mt.last_copies != copies || planes_dirty {
+                            match graphics::acquire_swapchain_image(&mut mt.swapchain) {
+                                Ok(img_idx) => {
+                                    let dst_vk = mt.images[img_idx as usize];
+                                    mt.last_copies = copies;
+                                    mt.last_planes = planes;
+                                    pending_quad_masks.push((pic.stream, dst_vk, size, planes));
+                                    acquired_mask_keys.push(key);
+                                }
+                                Err(error) => {
+                                    error!("Quad mask acquire failed: {error:?}");
+                                    continue;
+                                }
+                            }
+                        }
+                        if !promoted_panel_ids.contains(&pic.id) {
+                            promoted_panel_ids.push(pic.id);
+                        }
+                        promoted_quads.push(PromotedQuad {
+                            stream: pic.stream,
+                            pose: pic.pose,
+                            width_m: pic.width_m,
+                            height_m: pic.height_m,
+                            size,
+                            mask_slot: Some(slot),
+                        });
+                    }
                 }
             }
         }
         self.quad_targets
             .retain(|stream, _| self.pictures.contains_key(stream));
+        let dead_masks: Vec<(u8, u8)> = self
+            .quad_mask_targets
+            .keys()
+            .copied()
+            .filter(|&(stream, _)| !self.pictures.contains_key(&stream))
+            .collect();
+        for key in dead_masks {
+            if let Some(old) = self.quad_mask_targets.remove(&key) {
+                self.quad_plane_masker.evict_images(&old.images);
+            }
+        }
         if promoted_quads.len() != self.last_promoted_quads {
             info!(
                 "Desktop quad fast-path: {} panel(s) promoted to OpenXR quads",
@@ -2374,6 +2593,7 @@ impl DesktopStreamContext {
             || !extra_dirty_mips.is_empty()
             || !pending_crts.is_empty()
             || !pending_quad_copies.is_empty()
+            || !pending_quad_masks.is_empty()
             || draw_targets.is_some()
         {
             let blit_ptrs: Vec<*mut std::ffi::c_void> =
@@ -2457,6 +2677,17 @@ impl DesktopStreamContext {
                         rec.copy_to_quad_swapchain(&picture.target, dst_vk);
                     }
                 }
+                for &(stream, dst_vk, size, plane) in &pending_quad_masks {
+                    if let Some(picture) = self.pictures.get(&stream) {
+                        rec.mask_quad_swapchain(
+                            &self.quad_plane_masker,
+                            &picture.target,
+                            dst_vk,
+                            size,
+                            plane,
+                        );
+                    }
+                }
                 if let Some((targets, target_res)) = draw_targets {
                     let flashlight_holes =
                         if dark_room && (self.flashlights[0] || self.flashlights[1]) {
@@ -2500,6 +2731,11 @@ impl DesktopStreamContext {
         for stream in acquired_quad_streams {
             if let Some(qt) = self.quad_targets.get_mut(&stream) {
                 let _ = qt.swapchain.release_image();
+            }
+        }
+        for key in acquired_mask_keys {
+            if let Some(mt) = self.quad_mask_targets.get_mut(&key) {
+                let _ = mt.swapchain.release_image();
             }
         }
 
