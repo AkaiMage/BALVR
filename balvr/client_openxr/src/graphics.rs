@@ -292,6 +292,29 @@ pub fn create_swapchain(
         .map(|(swapchain, _)| swapchain)
 }
 
+/// Creates a 2D swapchain suitable for `CompositionLayerQuad` fast-path copies (`TRANSFER_DST`
+/// + `COLOR_ATTACHMENT` + `SAMPLED`).
+pub fn create_quad_swapchain(
+    session: &xr::Session<xr::Vulkan>,
+    resolution: UVec2,
+    format: i64,
+) -> xr::Result<xr::Swapchain<xr::Vulkan>> {
+    let swapchain_info = xr::SwapchainCreateInfo {
+        create_flags: xr::SwapchainCreateFlags::EMPTY,
+        usage_flags: xr::SwapchainUsageFlags::COLOR_ATTACHMENT
+            | xr::SwapchainUsageFlags::SAMPLED
+            | xr::SwapchainUsageFlags::TRANSFER_DST,
+        format: format as u32,
+        sample_count: 1,
+        width: resolution.x,
+        height: resolution.y,
+        face_count: 1,
+        array_size: 1,
+        mip_count: 1,
+    };
+    session.create_swapchain(&swapchain_info)
+}
+
 pub fn create_swapchain_foveated(
     session: &xr::Session<xr::Vulkan>,
     gfx_ctx: &GraphicsContext,

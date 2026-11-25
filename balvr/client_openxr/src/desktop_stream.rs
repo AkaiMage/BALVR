@@ -517,6 +517,223 @@ struct KeyboardPicture {
     painted_generation: Option<u64>,
 }
 
+/// OpenXR `CompositionLayerQuad` backing swapchain for a non-overlapping flat desktop panel.
+/// Reused across static frames with zero GPU work; updated via a single `vkCmdCopyImage` only
+/// when `StreamPicture::copies` advances.
+struct QuadSwapchain {
+    swapchain: AppSwapchain,
+    images: Vec<u64>,
+    size: UVec2,
+    last_copies: u64,
+}
+
+/// Metadata for a panel promoted to an OpenXR `CompositionLayerQuad` this frame.
+struct PromotedQuad {
+    stream: u8,
+    pose: Pose,
+    width_m: f32,
+    height_m: f32,
+    size: UVec2,
+}
+
+/// Maximum number of non-overlapping panels promoted simultaneously to OpenXR quads so we stay
+/// within mobile compositor layer budgets.
+const MAX_PROMOTED_QUADS: usize = 3;
+
+/// Projects a world-space point (already in eye-local space with `-v.z > 0`) into OpenXR NDC.
+fn project_local_ndc(eye: &ViewParams, v: Vec3) -> Vec2 {
+    let inv_z = 1.0 / -v.z;
+    let l = eye.fov.left.tan();
+    let r = eye.fov.right.tan();
+    let d = eye.fov.down.tan();
+    let u = eye.fov.up.tan();
+    Vec2::new(
+        2.0 * (v.x * inv_z - l) / (r - l) - 1.0,
+        2.0 * (v.y * inv_z - d) / (u - d) - 1.0,
+    )
+}
+
+#[derive(Clone, Copy)]
+struct ScreenBox {
+    min: Vec2,
+    max: Vec2,
+}
+
+impl ScreenBox {
+    const EMPTY: Self = Self {
+        min: Vec2::splat(f32::INFINITY),
+        max: Vec2::splat(f32::NEG_INFINITY),
+    };
+
+    /// Computes the exact screen-space AABB of a 3D quad (corners in perimeter order) by clipping
+    /// the polygon against the eye's near plane (`-z >= 0.05`) before projecting.
+    fn from_quad(eye: &ViewParams, corners: [Vec3; 4]) -> Self {
+        const NEAR: f32 = 0.05;
+        let inv_rot = eye.pose.orientation.conjugate();
+        let local = corners.map(|p| inv_rot * (p - eye.pose.position));
+        let mut clipped = [Vec3::ZERO; 8];
+        let mut count = 0usize;
+        for i in 0..4 {
+            let a = local[i];
+            let b = local[(i + 1) % 4];
+            let da = -a.z - NEAR;
+            let db = -b.z - NEAR;
+            if da >= 0.0 {
+                clipped[count] = a;
+                count += 1;
+            }
+            if (da >= 0.0) != (db >= 0.0) {
+                let t = da / (da - db);
+                clipped[count] = a.lerp(b, t);
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return Self::EMPTY;
+        }
+        let mut min = Vec2::splat(f32::INFINITY);
+        let mut max = Vec2::splat(f32::NEG_INFINITY);
+        for &v in &clipped[..count] {
+            let ndc = project_local_ndc(eye, v);
+            min = min.min(ndc);
+            max = max.max(ndc);
+        }
+        let pad = Vec2::splat(0.015);
+        Self {
+            min: min - pad,
+            max: max + pad,
+        }
+    }
+
+    fn overlaps(self, other: Self) -> bool {
+        if self.min.x > self.max.x || other.min.x > other.max.x {
+            return false;
+        }
+        self.min.x <= other.max.x
+            && self.max.x >= other.min.x
+            && self.min.y <= other.max.y
+            && self.max.y >= other.min.y
+    }
+}
+
+/// Quad corners in perimeter order (CCW) so polygon edge clipping is exact.
+fn quad_corners(center: Vec3, right: Vec3, up: Vec3) -> [Vec3; 4] {
+    [
+        center - right - up,
+        center + right - up,
+        center + right + up,
+        center - right + up,
+    ]
+}
+
+/// Determines whether two finite 3D quads `a` and `b` have a **strict, unambiguous** back-to-front
+/// painter's order from `eye_pos` (identical to Z-buffered geometry at every pixel):
+/// - `Some(std::cmp::Ordering::Less)`    => `a` is strictly BEHIND `b` (draw `a` before `b`).
+/// - `Some(std::cmp::Ordering::Greater)` => `a` is strictly IN FRONT of `b` (draw `b` before `a`).
+/// - `None`                              => neither plane strictly separates them (must demote).
+fn exact_plane_order(
+    eye_pos: Vec3,
+    c_a: Vec3,
+    r_a: Vec3,
+    u_a: Vec3,
+    c_b: Vec3,
+    r_b: Vec3,
+    u_b: Vec3,
+) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    const EPS: f32 = 0.001;
+
+    let side_of = |c: Vec3, r: Vec3, u: Vec3, target_corners: [Vec3; 4]| -> Option<bool> {
+        let mut n = r.cross(u).normalize_or_zero();
+        if n.length_squared() < 1e-6 {
+            return None;
+        }
+        // Orient normal toward the eye so positive dot means "in front of plane (viewer side)".
+        let eye_d = (eye_pos - c).dot(n);
+        if eye_d.abs() < EPS {
+            return None;
+        }
+        if eye_d < 0.0 {
+            n = -n;
+        }
+        let mut all_front = true;
+        let mut all_back = true;
+        for p in target_corners {
+            let d = (p - c).dot(n);
+            if d < -EPS {
+                all_front = false;
+            }
+            if d > EPS {
+                all_back = false;
+            }
+        }
+        match (all_front, all_back) {
+            (true, false) => Some(true),  // target strictly in front of plane
+            (false, true) => Some(false), // target strictly behind plane
+            _ => None,
+        }
+    };
+
+    let corners_a = quad_corners(c_a, r_a, u_a);
+    let corners_b = quad_corners(c_b, r_b, u_b);
+    let b_vs_a = side_of(c_a, r_a, u_a, corners_b);
+    let a_vs_b = side_of(c_b, r_b, u_b, corners_a);
+
+    // `b_vs_a == Some(true)`  means B is in front of A => A < B (Less).
+    // `a_vs_b == Some(false)` means A is behind B      => A < B (Less).
+    let order_a = b_vs_a.map(|b_front| {
+        if b_front {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        }
+    });
+    let order_b = a_vs_b.map(|a_front| {
+        if a_front {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        }
+    });
+    match (order_a, order_b) {
+        (Some(o1), Some(o2)) if o1 == o2 => Some(o1),
+        (Some(o), None) | (None, Some(o)) => Some(o),
+        _ => None,
+    }
+}
+
+/// Topologically sorts `indices` using directed `far -> near` edges `(u, v)`. Returns `None` if a
+/// cycle exists (e.g. 3-panel cyclic overlap), breaking ties by `center.distance_squared(head)`.
+fn topo_sort_back_to_front(
+    indices: &[usize],
+    edges: &[(usize, usize)],
+    dist_sq: &[f32],
+) -> Option<Vec<usize>> {
+    let mut in_deg = vec![0usize; indices.len()];
+    let mut adj = vec![Vec::<usize>::new(); indices.len()];
+    let pos_of = |orig: usize| indices.iter().position(|&x| x == orig);
+    for &(u, v) in edges {
+        if let (Some(ui), Some(vi)) = (pos_of(u), pos_of(v)) {
+            adj[ui].push(vi);
+            in_deg[vi] += 1;
+        }
+    }
+    let mut ready: Vec<usize> = (0..indices.len()).filter(|&i| in_deg[i] == 0).collect();
+    let mut out = Vec::with_capacity(indices.len());
+    while !ready.is_empty() {
+        ready.sort_by(|&a, &b| dist_sq[indices[a]].total_cmp(&dist_sq[indices[b]]));
+        let next = ready.pop().unwrap();
+        out.push(indices[next]);
+        for &v in &adj[next] {
+            in_deg[v] -= 1;
+            if in_deg[v] == 0 {
+                ready.push(v);
+            }
+        }
+    }
+    (out.len() == indices.len()).then_some(out)
+}
+
 /// Thin wrapper around a Vulkan OpenXR swapchain so `gfx_context.wait_idle()` runs before the
 /// swapchain images are destroyed (avoiding destroying VkImages still referenced by in-flight
 /// command buffers).
@@ -649,6 +866,10 @@ pub struct DesktopStreamContext {
     /// Eye buffers the panels are drawn into, at the runtime's maximum view size.
     panel_swapchains: [AppSwapchain; 2],
     panel_resolution: UVec2,
+    /// Per-stream OpenXR `CompositionLayerQuad` swapchains for non-overlapping flat panels.
+    quad_targets: HashMap<u8, QuadSwapchain>,
+    /// Last logged promoted quad count so state transitions log once.
+    last_promoted_quads: usize,
     /// GPU time of the picture copies and the panel eye passes, logged every few seconds.
     gpu_timer: GpuPassTimer,
     panel: Arc<Mutex<DesktopPanel>>,
@@ -976,6 +1197,8 @@ impl DesktopStreamContext {
             panel_swapchains,
             panel_images,
             panel_resolution,
+            quad_targets: HashMap::new(),
+            last_promoted_quads: 0,
             panel_geometry,
             gpu_timer,
             panel,
@@ -1484,7 +1707,8 @@ impl DesktopStreamContext {
             pose: crate::from_xr_pose(views[eye].pose),
             fov: crate::from_xr_fov(views[eye].fov),
         });
-        let acquired_panels = self.render_inner(eye_views, views_valid, None, Some(vsync_time))?;
+        let (acquired_panels, promoted_quads) =
+            self.render_inner(eye_views, views_valid, None, Some(vsync_time))?;
         let panels = if acquired_panels.is_some() {
             let left_release = self.panel_swapchains[0].release_image();
             let right_release = self.panel_swapchains[1].release_image();
@@ -1519,9 +1743,38 @@ impl DesktopStreamContext {
         } else {
             None
         };
+        let quads = promoted_quads
+            .into_iter()
+            .filter_map(|quad| {
+                let target = self.quad_targets.get(&quad.stream)?;
+                Some(
+                    xr::CompositionLayerQuad::new()
+                        .layer_flags(xr::CompositionLayerFlags::EMPTY)
+                        .space(&self.stage_reference_space)
+                        .eye_visibility(xr::EyeVisibility::BOTH)
+                        .pose(crate::to_xr_pose(quad.pose))
+                        .size(xr::Extent2Df {
+                            width: quad.width_m,
+                            height: quad.height_m,
+                        })
+                        .sub_image(
+                            xr::SwapchainSubImage::new()
+                                .swapchain(&target.swapchain)
+                                .image_array_index(0)
+                                .image_rect(xr::Rect2Di {
+                                    offset: xr::Offset2Di { x: 0, y: 0 },
+                                    extent: xr::Extent2Di {
+                                        width: quad.size.x as _,
+                                        height: quad.size.y as _,
+                                    },
+                                }),
+                        ),
+                )
+            })
+            .collect();
         Ok(DesktopFrame {
             panels,
-            quads: Vec::new(),
+            quads,
             overlay: None,
         })
     }
@@ -1532,7 +1785,7 @@ impl DesktopStreamContext {
         views_valid: bool,
         vr_targets: Option<([PanelSwapchainImage; 2], UVec2)>,
         vsync_time: Option<Duration>,
-    ) -> xr::Result<Option<[u32; 2]>> {
+    ) -> xr::Result<(Option<[u32; 2]>, Vec<PromotedQuad>)> {
         self.install_built_decoders();
         // The display's frame interval, which a stream must be well slower than to blend.
         let display_interval =
@@ -1840,9 +2093,218 @@ impl DesktopStreamContext {
         self.gpu_timer.end_frame();
         let now = Instant::now();
         let pending_crts = self.prepare_crt_bakes(&pictures, now);
+
+        // Dynamic OpenXR Quad fast-path (Desktop Mode without Dark Room):
+        // Promote flat, opaque, full-UV, non-overlapping panels directly to native OpenXR
+        // `CompositionLayerQuad`s for 0.00 ms/frame app GPU + single-resample native sharpness.
+        let mut promoted_quads: Vec<PromotedQuad> = Vec::new();
+        let mut promoted_panel_ids: Vec<u64> = Vec::new();
+        let mut pending_quad_copies: Vec<(u8, u64)> = Vec::new();
+        let mut acquired_quad_streams: Vec<u8> = Vec::new();
+        if !self.overlay_mode && !dark_room && views_valid {
+            let head_pos = (eye_views[0].pose.position + eye_views[1].pose.position) * 0.5;
+            let visible_pics: Vec<&PanelPicture> = pictures.iter().filter(|p| p.in_view).collect();
+            let panel_geom: Vec<(Vec3, Vec3, Vec3, [ScreenBox; 2])> = visible_pics
+                .iter()
+                .map(|p| {
+                    let orient = p.pose.orientation.normalize();
+                    let right = orient * Vec3::X * (p.width_m * 0.5);
+                    let up = orient * Vec3::Y * (p.height_m * 0.5);
+                    let corners = quad_corners(p.pose.position, right, up);
+                    (
+                        p.pose.position,
+                        right,
+                        up,
+                        [
+                            ScreenBox::from_quad(&eye_views[0], corners),
+                            ScreenBox::from_quad(&eye_views[1], corners),
+                        ],
+                    )
+                })
+                .collect();
+
+            let default_color = PanelColor::default();
+            // First pass: mark panels that satisfy basic flat-opaque-full-UV quad eligibility.
+            let mut can_promote: Vec<bool> = visible_pics
+                .iter()
+                .map(|pic| {
+                    self.pictures.get(&pic.stream).is_some_and(|s| s.ready)
+                        && pic.curve.abs() < 1e-4
+                        && pic.opacity >= 0.999
+                        && pic.shade >= 0.999
+                        && matches!(pic.effect, PanelEffect::None)
+                        && pic.uv[0] == [0.0, 0.0, 1.0, 1.0]
+                        && pic.uv[1] == [0.0, 0.0, 1.0, 1.0]
+                        && pic.color == default_color
+                })
+                .collect();
+
+            // Deduplicate streams: only one quad swapchain per stream id.
+            let mut seen_streams = Vec::new();
+            for (idx, pic) in visible_pics.iter().enumerate() {
+                if can_promote[idx] {
+                    if seen_streams.contains(&pic.stream) {
+                        can_promote[idx] = false;
+                    } else {
+                        seen_streams.push(pic.stream);
+                    }
+                }
+            }
+
+            // Second pass: verify that painter's-order OpenXR quads agree 100% with exact
+            // Z-buffered geometry for BOTH eyes. Demote any pair that intersects in 3D, has
+            // ambiguous/disagreeing stereo plane order, or overlaps a non-quad panel.
+            let mut order_edges: Vec<(usize, usize)> = Vec::new();
+            for i in 0..visible_pics.len() {
+                if !can_promote[i] {
+                    continue;
+                }
+                let (c_i, r_i, u_i, box_i) = panel_geom[i];
+                for j in (i + 1)..visible_pics.len() {
+                    let (c_j, r_j, u_j, box_j) = panel_geom[j];
+                    let screen_overlap = box_i[0].overlaps(box_j[0]) || box_i[1].overlaps(box_j[1]);
+                    if !screen_overlap {
+                        continue;
+                    }
+                    if !can_promote[j] {
+                        can_promote[i] = false;
+                        break;
+                    }
+                    let ord_l =
+                        exact_plane_order(eye_views[0].pose.position, c_i, r_i, u_i, c_j, r_j, u_j);
+                    let ord_r =
+                        exact_plane_order(eye_views[1].pose.position, c_i, r_i, u_i, c_j, r_j, u_j);
+                    match (ord_l, ord_r) {
+                        (Some(std::cmp::Ordering::Less), Some(std::cmp::Ordering::Less)) => {
+                            order_edges.push((i, j)); // i behind j
+                        }
+                        (Some(std::cmp::Ordering::Greater), Some(std::cmp::Ordering::Greater)) => {
+                            order_edges.push((j, i)); // j behind i
+                        }
+                        _ => {
+                            // Plane order is ambiguous, intersecting, or disagrees between eyes:
+                            // demote both panels to Z-buffered `PanelGeometry`.
+                            can_promote[i] = false;
+                            can_promote[j] = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            // Also demote any remaining quad that overlaps a panel demoted in the loop above.
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for i in 0..visible_pics.len() {
+                    if !can_promote[i] {
+                        continue;
+                    }
+                    let box_i = panel_geom[i].3;
+                    for j in 0..visible_pics.len() {
+                        if i != j && !can_promote[j] {
+                            let box_j = panel_geom[j].3;
+                            if box_i[0].overlaps(box_j[0]) || box_i[1].overlaps(box_j[1]) {
+                                can_promote[i] = false;
+                                changed = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let dist_sq: Vec<f32> = visible_pics
+                .iter()
+                .map(|p| p.pose.position.distance_squared(head_pos))
+                .collect();
+            let mut candidate_indices: Vec<usize> = (0..visible_pics.len())
+                .filter(|&i| can_promote[i])
+                .collect();
+            // Cap to `MAX_PROMOTED_QUADS` (prioritizing closest/looked panels).
+            if candidate_indices.len() > MAX_PROMOTED_QUADS {
+                candidate_indices.sort_by(|&a, &b| dist_sq[a].total_cmp(&dist_sq[b]));
+                candidate_indices.truncate(MAX_PROMOTED_QUADS);
+            }
+            let sorted_indices =
+                topo_sort_back_to_front(&candidate_indices, &order_edges, &dist_sq)
+                    .unwrap_or_default();
+
+            for idx in sorted_indices {
+                let pic = visible_pics[idx];
+                let Some(stream_pic) = self.pictures.get(&pic.stream) else {
+                    continue;
+                };
+                let size = stream_pic.size;
+                let copies = stream_pic.copies;
+                let need_new = self
+                    .quad_targets
+                    .get(&pic.stream)
+                    .is_none_or(|q| q.size != size);
+                if need_new {
+                    match graphics::create_quad_swapchain(&self.xr_session, size, self.format)
+                        .and_then(|sc| {
+                            let images = sc.enumerate_images()?;
+                            Ok((sc, images))
+                        }) {
+                        Ok((sc, images)) => {
+                            self.quad_targets.insert(
+                                pic.stream,
+                                QuadSwapchain {
+                                    swapchain: AppSwapchain {
+                                        swapchain: ManuallyDrop::new(sc),
+                                        gfx_context: Rc::clone(&self.gfx_context),
+                                    },
+                                    images,
+                                    size,
+                                    last_copies: 0,
+                                },
+                            );
+                        }
+                        Err(error) => {
+                            error!("Quad fast-path swapchain creation failed: {error:?}");
+                            continue;
+                        }
+                    }
+                }
+                if let Some(qt) = self.quad_targets.get_mut(&pic.stream) {
+                    if qt.last_copies != copies {
+                        match graphics::acquire_swapchain_image(&mut qt.swapchain) {
+                            Ok(img_idx) => {
+                                let dst_vk = qt.images[img_idx as usize];
+                                qt.last_copies = copies;
+                                pending_quad_copies.push((pic.stream, dst_vk));
+                                acquired_quad_streams.push(pic.stream);
+                            }
+                            Err(error) => {
+                                error!("Quad fast-path acquire failed: {error:?}");
+                                continue;
+                            }
+                        }
+                    }
+                    promoted_panel_ids.push(pic.id);
+                    promoted_quads.push(PromotedQuad {
+                        stream: pic.stream,
+                        pose: pic.pose,
+                        width_m: pic.width_m,
+                        height_m: pic.height_m,
+                        size,
+                    });
+                }
+            }
+        }
+        self.quad_targets
+            .retain(|stream, _| self.pictures.contains_key(stream));
+        if promoted_quads.len() != self.last_promoted_quads {
+            info!(
+                "Desktop quad fast-path: {} panel(s) promoted to OpenXR quads",
+                promoted_quads.len()
+            );
+            self.last_promoted_quads = promoted_quads.len();
+        }
+
         let mut surfaces = pictures
             .iter()
-            .filter(|picture| picture.in_view)
+            .filter(|picture| picture.in_view && !promoted_panel_ids.contains(&picture.id))
             .filter_map(|picture| {
                 let stream = self.pictures.get(&picture.stream)?;
                 // Eye 1 has its own CRT only where it shows another part of the stream.
@@ -1911,6 +2373,7 @@ impl DesktopStreamContext {
         if !pending_blits.is_empty()
             || !extra_dirty_mips.is_empty()
             || !pending_crts.is_empty()
+            || !pending_quad_copies.is_empty()
             || draw_targets.is_some()
         {
             let blit_ptrs: Vec<*mut std::ffi::c_void> =
@@ -1937,7 +2400,13 @@ impl DesktopStreamContext {
                                     fov,
                                 );
                             }
-                            if job.visible {
+                            let needs_mips = job.visible
+                                && pictures.iter().any(|p| {
+                                    p.in_view
+                                        && p.stream == job.stream
+                                        && !promoted_panel_ids.contains(&p.id)
+                                });
+                            if needs_mips {
                                 rec.ensure_mipmaps(&picture.target);
                             }
                         }
@@ -1983,6 +2452,11 @@ impl DesktopStreamContext {
                     }
                     rec.timer_end(&mut self.gpu_timer, TIMED_CRT_PASS);
                 }
+                for &(stream, dst_vk) in &pending_quad_copies {
+                    if let Some(picture) = self.pictures.get(&stream) {
+                        rec.copy_to_quad_swapchain(&picture.target, dst_vk);
+                    }
+                }
                 if let Some((targets, target_res)) = draw_targets {
                     let flashlight_holes =
                         if dark_room && (self.flashlights[0] || self.flashlights[1]) {
@@ -2023,6 +2497,12 @@ impl DesktopStreamContext {
             });
         }
 
+        for stream in acquired_quad_streams {
+            if let Some(qt) = self.quad_targets.get_mut(&stream) {
+                let _ = qt.swapchain.release_image();
+            }
+        }
+
         if !self.overlay_mode
             && let Some(vsync_time) = vsync_time
             && !reported_timestamps.is_empty()
@@ -2035,7 +2515,7 @@ impl DesktopStreamContext {
             }
         }
 
-        Ok(acquired_panels)
+        Ok((acquired_panels, promoted_quads))
     }
 
     /// Prepares each CRT panel that needs re-baking (updating targets and swap state on CPU) and

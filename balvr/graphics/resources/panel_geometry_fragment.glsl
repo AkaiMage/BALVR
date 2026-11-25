@@ -216,6 +216,16 @@ mediump vec3 sample_catmull_rom(highp vec2 p, highp vec2 lo, highp vec2 hi, high
     return max(acc / wt_sum, vec3(0.0));
 }
 
+// 4-tap Rotated-Grid Supersampling (RGSS) directly on mip 0 for crisp, alias-free text at
+// normal reading distances (1x–2.5x minification) without blurry 2x2 box-filtered mipmaps.
+mediump vec3 sample_rgss_mip0(highp vec2 p, highp vec2 dx, highp vec2 dy, highp vec2 lo, highp vec2 hi) {
+    mediump vec3 s0 = picture_lod(clamp(p + dx * 0.125 + dy * 0.375, lo, hi), 0.0).rgb;
+    mediump vec3 s1 = picture_lod(clamp(p - dx * 0.125 - dy * 0.375, lo, hi), 0.0).rgb;
+    mediump vec3 s2 = picture_lod(clamp(p + dx * 0.375 - dy * 0.125, lo, hi), 0.0).rgb;
+    mediump vec3 s3 = picture_lod(clamp(p - dx * 0.375 + dy * 0.125, lo, hi), 0.0).rgb;
+    return 0.25 * (s0 + s1 + s2 + s3);
+}
+
 void main() {
     highp vec2 lo = u.uv_clamp.xy;
     highp vec2 hi = u.uv_clamp.zw;
@@ -234,19 +244,26 @@ void main() {
         if (dist2 < u.fovea.w * u.fovea.w) {
             mediump float fade = 1.0 - smoothstep(u.fovea.z, u.fovea.w, sqrt(dist2));
             if (fade > 0.0) {
-                // Smoothly blend in 5-tap Catmull-Rom when zoomed in close (footprint < 1.1).
                 if (footprint < 1.1) {
+                    // Close-up / 1:1: 5-tap Catmull-Rom reconstruction on mip 0.
                     mediump float cr_blend = smoothstep(1.1, 0.7, footprint) * fade;
                     mediump vec3 cr = sample_catmull_rom(uv, lo, hi, texels);
                     sampled = mix(sampled, cr, cr_blend);
+                } else if (footprint < 6.0) {
+                    // Normal reading distance: 4-tap RGSS directly on mip 0 (bypasses blurry
+                    // 2x2 box-filtered mipmaps while staying alias-free on thin text).
+                    mediump float rgss_blend = smoothstep(6.0, 3.5, footprint) * fade;
+                    mediump vec3 rgss = sample_rgss_mip0(uv, dx, dy, lo, hi);
+                    sampled = mix(sampled, rgss, rgss_blend);
                 }
 
                 // Contrast Adaptive Sharpening (CAS) in perceptual sqrt space so dark-mode and
-                // light-mode text sharpen cleanly without ringing halos.
-                mediump float sharpening = u.extra.x;
+                // light-mode text sharpen cleanly without ringing halos. Includes a subtle 0.35
+                // baseline to offset eye-buffer -> lens-distortion double resampling.
+                mediump float sharpening = u.extra.x + 0.35;
                 if (sharpening > 0.0) {
-                    // Match `PANEL_MIP_LOD_BIAS` (-0.75) on `PanelGeometry::sampler_mip`.
-                    mediump float lod = max(0.5 * log2(footprint) - 0.75, 0.0);
+                    // Match `PANEL_MIP_LOD_BIAS` (-1.0) on `PanelGeometry::sampler_mip`.
+                    mediump float lod = max(0.5 * log2(footprint) - 1.0, 0.0);
                     mediump vec3 c = sqrt(max(sampled, vec3(0.0)));
                     mediump vec3 n = sqrt(max(picture_lod(clamp(uv + dy, lo, hi), lod).rgb, vec3(0.0)));
                     mediump vec3 s = sqrt(max(picture_lod(clamp(uv - dy, lo, hi), lod).rgb, vec3(0.0)));

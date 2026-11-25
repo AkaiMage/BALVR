@@ -2374,10 +2374,10 @@ impl PanelGeometry {
         };
 
         // Cap mipmapped anisotropy at 8x (halves worst-case texture taps on oblique panels vs 16x);
-        // apply a -0.75 LOD bias so 2x2 box-filtered mipmaps + OpenXR compositor resampling don't
+        // apply a -1.0 LOD bias so 2x2 box-filtered mipmaps + OpenXR compositor resampling don't
         // over-blur desktop text (must match `PANEL_MIP_LOD_BIAS` in panel_geometry_fragment.glsl).
         // Keep non-mipmapped linear sampler anisotropy off (redundant without mip levels).
-        const PANEL_MIP_LOD_BIAS: f32 = -0.75;
+        const PANEL_MIP_LOD_BIAS: f32 = -1.0;
         let max_aniso = core.max_anisotropy.min(8.0);
         let aniso_enable = max_aniso > 1.0;
         let sampler_mip = unsafe {
@@ -3373,6 +3373,112 @@ impl DesktopFrameRecorder {
 
     pub fn ensure_mipmaps(&mut self, target: &DesktopPictureTarget) {
         target.record_ensure_mipmaps(self.cmd);
+    }
+
+    /// Copies mip 0 of `src` (`SHADER_READ_ONLY_OPTIMAL`) directly into an acquired OpenXR quad
+    /// swapchain image (`dst_vk_image`), leaving `src` back in `SHADER_READ_ONLY_OPTIMAL` and
+    /// `dst` in `COLOR_ATTACHMENT_OPTIMAL` ready for `xrReleaseSwapchainImage`.
+    pub fn copy_to_quad_swapchain(&mut self, src: &DesktopPictureTarget, dst_vk_image: u64) {
+        let device = src.context.ash_device();
+        let dst = vk::Image::from_raw(dst_vk_image);
+        let size = src.size;
+        let subresource = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let pre = [
+            vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_READ)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(src.image)
+                .subresource_range(subresource),
+            vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::empty())
+                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(dst)
+                .subresource_range(subresource),
+        ];
+        let region = [vk::ImageCopy {
+            src_subresource: vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            src_offset: vk::Offset3D::default(),
+            dst_subresource: vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            dst_offset: vk::Offset3D::default(),
+            extent: vk::Extent3D {
+                width: size.x,
+                height: size.y,
+                depth: 1,
+            },
+        }];
+        let post = [
+            vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_READ)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(src.image)
+                .subresource_range(subresource),
+            vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(dst)
+                .subresource_range(subresource),
+        ];
+        unsafe {
+            device.cmd_pipeline_barrier(
+                self.cmd,
+                vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &pre,
+            );
+            device.cmd_copy_image(
+                self.cmd,
+                src.image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                dst,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &region,
+            );
+            device.cmd_pipeline_barrier(
+                self.cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::FRAGMENT_SHADER
+                    | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &post,
+            );
+        }
     }
 
     pub fn bake_crt(

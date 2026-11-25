@@ -1447,13 +1447,13 @@ pub fn entry_point() {
                         if let Some(vr_projection) = &vr_projection {
                             layers.push(vr_projection);
                         }
-                        if let Some(panel_projection) = &panel_projection {
-                            layers.push(panel_projection);
-                        }
                         if let FrameLayers::Desktop(frame) = &frame_layers {
                             for quad in &frame.quads {
                                 layers.push(quad);
                             }
+                        }
+                        if let Some(panel_projection) = &panel_projection {
+                            layers.push(panel_projection);
                         }
                         if let Some(overlay_projection) = &overlay_projection {
                             layers.push(overlay_projection);
