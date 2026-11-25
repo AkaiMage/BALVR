@@ -268,6 +268,14 @@ impl ClientCoreContext {
         *self.connection_context.pc_telemetry.lock()
     }
 
+    pub fn drain_notifications(&self) -> Vec<balvr_packets::VrNotification> {
+        self.connection_context
+            .pending_notifications
+            .lock()
+            .drain(..)
+            .collect()
+    }
+
     pub fn send_battery(&self, device_id: u64, gauge_value: f32, is_plugged: bool) {
         dbg_client_core!("send_battery");
 

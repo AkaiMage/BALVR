@@ -94,6 +94,7 @@ pub struct ConnectionContext {
     pub video_frame_metadata_queue: Mutex<VecDeque<(Duration, VideoFrameMetadata)>>,
     pub foveal_inset_queue: Mutex<VecDeque<(Duration, ReceivedFovealInset)>>,
     pub pc_telemetry: Mutex<Option<balvr_packets::PcTelemetry>>,
+    pub pending_notifications: Mutex<VecDeque<balvr_packets::VrNotification>>,
     /// Lock-free mirrors (nanoseconds) for 270-360 Hz head prediction offset reads.
     pub max_prediction_ns: AtomicU64,
     pub avg_pipeline_latency_ns: AtomicU64,
@@ -1095,6 +1096,13 @@ fn connection_pipeline(
                     }
                     Ok(ServerControlPacket::PcTelemetry(telemetry)) => {
                         *ctx.pc_telemetry.lock() = Some(telemetry);
+                    }
+                    Ok(ServerControlPacket::VrNotification(notif)) => {
+                        let mut queue = ctx.pending_notifications.lock();
+                        if queue.len() >= 16 {
+                            queue.pop_front();
+                        }
+                        queue.push_back(notif);
                     }
                     Ok(
                         ServerControlPacket::Reserved(_) | ServerControlPacket::ReservedBuffer(_),

@@ -934,6 +934,7 @@ dependencies = [
  "sysinfo 0.38.4",
  "tokio",
  "tower-http",
+ "windows 0.62.2",
 ]
 
 [[package]]

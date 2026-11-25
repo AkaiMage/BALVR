@@ -277,6 +277,15 @@ pub enum ServerControlPacket {
     DesktopPlayerStates(Vec<DesktopPlayerState>),
     /// Periodic PC host telemetry for the headset Wrist Watch HUD (sent every ~2 s).
     PcTelemetry(PcTelemetry),
+    /// A Windows toast notification forwarded to the headset's floating VR notification banner.
+    VrNotification(VrNotification),
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct VrNotification {
+    pub app: String,
+    pub title: String,
+    pub body: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]

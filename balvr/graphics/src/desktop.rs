@@ -2205,6 +2205,105 @@ fn gaze_to_fdm_uv(eye: &ViewParams, gaze: Vec3) -> Vec2 {
     )
 }
 
+/// Computes a 64-pixel tile-aligned screen-space bounding rect for all `panels` and `pointers` in
+/// `eye` view-projection space. Returns `None` if nothing overlaps the eye viewport, or the full
+/// `swapchain` rect if any vertex crosses the near plane.
+fn overlay_screen_bounds(
+    view_proj: Mat4,
+    viewport: UVec2,
+    swapchain: UVec2,
+    panels: &[PanelSurface],
+    pointers: &[PointerRay],
+) -> Option<vk::Rect2D> {
+    let full = vk::Rect2D {
+        offset: vk::Offset2D { x: 0, y: 0 },
+        extent: vk::Extent2D {
+            width: swapchain.x,
+            height: swapchain.y,
+        },
+    };
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+
+    let mut include = |p: Vec3| -> bool {
+        let clip = view_proj * p.extend(1.0);
+        if clip.w <= 0.05 {
+            return false;
+        }
+        let inv_w = 1.0 / clip.w;
+        let sx = (clip.x * inv_w * 0.5 + 0.5) * viewport.x as f32;
+        let sy = (clip.y * inv_w * 0.5 + 0.5) * viewport.y as f32;
+        min_x = min_x.min(sx);
+        min_y = min_y.min(sy);
+        max_x = max_x.max(sx);
+        max_y = max_y.max(sy);
+        true
+    };
+
+    for panel in panels {
+        let normal = panel.right.cross(panel.up).normalize_or_zero();
+        // Sample a 3x3 grid on the panel (with curve sagitta bulge on edges) so curved panels
+        // never clip at their midpoints.
+        let bulge = if panel.curve.abs() > 1e-4 {
+            let half_w = panel.right.length();
+            let half_angle = panel.curve * 0.5;
+            if half_angle.abs() > 1e-4 {
+                half_w * (1.0 - half_angle.cos()) / half_angle.abs()
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        for &u in &[-1.0_f32, 0.0, 1.0] {
+            for &v in &[-1.0_f32, 0.0, 1.0] {
+                let p = panel.center + panel.right * u + panel.up * v;
+                if !include(p) {
+                    return Some(full);
+                }
+                if bulge > 0.0 && (!include(p + normal * bulge) || !include(p - normal * bulge)) {
+                    return Some(full);
+                }
+            }
+        }
+    }
+    for ptr in pointers {
+        if !include(ptr.origin) || !include(ptr.end) {
+            return Some(full);
+        }
+    }
+
+    if !min_x.is_finite() {
+        return None;
+    }
+    // Pad slightly for ray width / anti-aliased edges and snap outward to 64-px Adreno tiles.
+    const PAD: f32 = 16.0;
+    const TILE: u32 = 64;
+    let x0 = ((min_x - PAD).floor().max(0.0) as u32).min(swapchain.x);
+    let y0 = ((min_y - PAD).floor().max(0.0) as u32).min(swapchain.y);
+    let x1 = ((max_x + PAD).ceil().max(0.0) as u32).min(swapchain.x);
+    let y1 = ((max_y + PAD).ceil().max(0.0) as u32).min(swapchain.y);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let ax0 = (x0 / TILE) * TILE;
+    let ay0 = (y0 / TILE) * TILE;
+    let ax1 = x1.div_ceil(TILE).saturating_mul(TILE).min(swapchain.x);
+    let ay1 = y1.div_ceil(TILE).saturating_mul(TILE).min(swapchain.y);
+    Some(vk::Rect2D {
+        offset: vk::Offset2D {
+            x: ax0 as i32,
+            y: ay0 as i32,
+        },
+        extent: vk::Extent2D {
+            width: ax1.saturating_sub(ax0),
+            height: ay1.saturating_sub(ay0),
+        },
+    })
+}
+
 impl PanelGeometry {
     pub fn new(
         context: Rc<GraphicsContext>,
@@ -2794,10 +2893,31 @@ impl PanelGeometry {
             use_fdm,
         );
 
-        let view_proj = eye_view_projection(eye).to_cols_array();
+        let view_proj_mat = eye_view_projection(eye);
+        let view_proj = view_proj_mat.to_cols_array();
         let fovea = sharpen_fovea(eye, gaze, viewport);
         let has_blend_over = panels.iter().any(|p| p.blend_over);
         let use_stencil = has_blend_over && self.has_stencil;
+
+        // When compositing over an existing VR swapchain (`load_existing`), restrict the
+        // Vulkan `render_area` to the tile-aligned screen-space bounds of visible panels and
+        // pointers so Adreno's tile-based GPU only loads/stores the touched GMEM tiles.
+        let render_area = if self.load_existing {
+            let Some(bounds) =
+                overlay_screen_bounds(view_proj_mat, viewport, swapchain, panels, pointers)
+            else {
+                return;
+            };
+            bounds
+        } else {
+            vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent: vk::Extent2D {
+                    width: swapchain.x,
+                    height: swapchain.y,
+                },
+            }
+        };
 
         let vp = [vk::Viewport {
             x: 0.0,
@@ -2807,13 +2927,7 @@ impl PanelGeometry {
             min_depth: 0.0,
             max_depth: 1.0,
         }];
-        let scissor = [vk::Rect2D {
-            offset: vk::Offset2D { x: 0, y: 0 },
-            extent: vk::Extent2D {
-                width: swapchain.x,
-                height: swapchain.y,
-            },
-        }];
+        let scissor = [render_area];
         let clear_values = [
             vk::ClearValue {
                 color: vk::ClearColorValue {
@@ -3351,7 +3465,7 @@ pub struct DesktopOverlayRenderer {
     eye_views: [Vec<vk::ImageView>; 2],
     eye_framebuffers: [Vec<vk::Framebuffer>; 2],
     /// Indexed by `OverlaySurface`.
-    surfaces: [SurfaceState; 3],
+    surfaces: [SurfaceState; 4],
 }
 
 /// A flat overlay drawn from `MenuQuad`s, rendered into a premultiplied texture the panel pass draws.
@@ -3362,6 +3476,8 @@ pub enum OverlaySurface {
     Keyboard = 1,
     /// Glanceable Wrist Watch HUD.
     Watch = 2,
+    /// Floating Windows Toast Notification banner.
+    Toast = 3,
 }
 
 /// Tile-transient `LAZILY_ALLOCATED` premultiplied color attachment + input-attachment descriptor
@@ -3983,6 +4099,7 @@ impl DesktopOverlayRenderer {
             (MENU_LABELS, true),
             (KEY_LABELS, true),
             (WATCH_LABELS, true),
+            (TOAST_LABELS, true),
         ]
         .map(|(style, premultiplied)| {
             let lines = vec![" ".to_owned()];
@@ -4477,6 +4594,13 @@ const WATCH_LABELS: LabelStyle = LabelStyle {
     font_px: 38.0,
     inset: 14.0,
     centered: true,
+};
+const TOAST_LABELS: LabelStyle = LabelStyle {
+    width: 800,
+    row_height: 64,
+    font_px: 34.0,
+    inset: 22.0,
+    centered: false,
 };
 /// Width over height of one line of the keyboard's legends. A legend quad with this aspect shows
 /// its text undistorted, centered on the quad.

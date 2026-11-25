@@ -119,9 +119,10 @@ fn format_local_time() -> String {
 /// - Watch `+Y` (text bottom→top) = Grip `-Y` (thumb → pinky when wrist is rolled across chest)
 /// - Watch `+Z` (face normal)     = Grip `-X` (straight out the back of the left wrist)
 pub fn watch_pose_from_left_grip(grip: Pose) -> Pose {
+    let base = Quat::from_mat3(&Mat3::from_cols(Vec3::NEG_Z, Vec3::NEG_Y, Vec3::NEG_X));
     let local_offset = Pose {
         position: Vec3::new(-0.036, 0.0, 0.088),
-        orientation: Quat::from_mat3(&Mat3::from_cols(Vec3::NEG_Z, Vec3::NEG_Y, Vec3::NEG_X)),
+        orientation: base * Quat::from_rotation_z(22.5_f32.to_radians()),
     };
     grip * local_offset
 }

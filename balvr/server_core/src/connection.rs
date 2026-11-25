@@ -2503,6 +2503,8 @@ fn connection_pipeline(
         move || {
             let mut sys = sysinfo::System::new();
             let mut last_telemetry = Instant::now() - Duration::from_secs(10);
+            let mut notif_watcher = crate::notifications::NotificationWatcher::new();
+            let mut last_notif_poll = Instant::now();
             while is_streaming_flag(&streaming) {
                 if let Err(e) = control_sender.lock().send(&ServerControlPacket::KeepAlive) {
                     info!("Client disconnected. Cause: {e:?}");
@@ -2529,6 +2531,15 @@ fn connection_pipeline(
                                 ram_total_gb,
                             },
                         ));
+                }
+
+                if last_notif_poll.elapsed() >= Duration::from_millis(1500) {
+                    last_notif_poll = Instant::now();
+                    for notif in notif_watcher.poll_new() {
+                        let _ = control_sender
+                            .lock()
+                            .send(&ServerControlPacket::VrNotification(notif));
+                    }
                 }
 
                 thread::sleep(KEEPALIVE_INTERVAL);

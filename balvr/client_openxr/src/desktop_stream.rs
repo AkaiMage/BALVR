@@ -12,6 +12,7 @@ use crate::{
     graphics::{self, ProjectionLayerAlphaConfig, ProjectionLayerBuilder},
     interaction::{self, InteractionContext, InteractionSourcesConfig},
     quick_menu::{QuickMenu, QuickMenuAction, QuickMenuState},
+    toast_banner::ToastBanner,
     wrist_watch::{WatchTelemetry, WristWatch},
 };
 use balvr_client_core::{
@@ -393,9 +394,9 @@ const SACCADE_TIME: Duration = Duration::from_millis(80);
 /// Long sides a source's stream is asked for. Steps of about 1.5× keep a stream within two thirds
 /// of what its panel can show, with few encoder rebuilds as the panel moves.
 const DETAIL_STEPS: [u32; 5] = [960, 1280, 1920, 2560, 3840];
-/// In-VR overlay panels cap at 1920p long side so they don't compete with the 90 Hz VR stream
-/// for mobile decoder/GPU/network bandwidth.
-const OVERLAY_DETAIL_STEPS: [u32; 3] = [960, 1280, 1920];
+/// In-VR overlay panels cap at 1280p long side so the 3rd HEVC decoder and blit/mipmap pass
+/// don't saturate Adreno 650 alongside 90 Hz stereo VR + PyroWave foveal inset.
+const OVERLAY_DETAIL_STEPS: [u32; 2] = [960, 1280];
 /// Radii the eyes see sharply, in thousandths of a source's long side, a source's stream is
 /// told. Steps of 1.25× keep the region the PC keeps at full resolution within a fifth of what
 /// the panel needs, with few encoder rebuilds as the panel moves.
@@ -657,6 +658,9 @@ pub struct DesktopStreamContext {
     /// Glanceable Wrist Watch HUD rendered into its own offscreen target (only redrawn when
     /// text/hover changes, ~1 Hz).
     watch_picture: Option<MenuPicture>,
+    /// Floating Windows Toast Notification banner rendered into its own offscreen target (only
+    /// redrawn when a new notification appears).
+    toast_picture: Option<MenuPicture>,
     keyboard_picture: Option<KeyboardPicture>,
     input_thread: Option<JoinHandle<()>>,
     input_thread_running: Arc<RelaxedAtomic>,
@@ -681,6 +685,7 @@ pub struct DesktopStreamContext {
     watch_trackers: Arc<Mutex<Vec<(&'static str, Option<u8>)>>>,
     watch_controllers: Arc<Mutex<[bool; 2]>>,
     live_fps: Arc<AtomicU32>,
+    toast_banner: Mutex<ToastBanner>,
 }
 
 impl DesktopStreamContext {
@@ -976,6 +981,7 @@ impl DesktopStreamContext {
             panel,
             menu_picture: None,
             watch_picture: None,
+            toast_picture: None,
             keyboard_picture: None,
             input_thread: None,
             input_thread_running: Arc::new(RelaxedAtomic::new(false)),
@@ -992,6 +998,7 @@ impl DesktopStreamContext {
             watch_trackers: Arc::new(Mutex::new(Vec::new())),
             watch_controllers: Arc::new(Mutex::new([false, false])),
             live_fps: Arc::new(AtomicU32::new(0)),
+            toast_banner: Mutex::new(ToastBanner::default()),
         };
 
         this.update_reference_space();
@@ -1024,11 +1031,20 @@ impl DesktopStreamContext {
         self.overlay_edit_mode.load(Ordering::Relaxed)
     }
 
-    /// True when the VR overlay has anything to draw (Edit Mode, pinned panels, or Wrist Watch).
+    /// True when the VR overlay has anything to draw (Edit Mode, pinned panels, Wrist Watch, or
+    /// an active Windows Toast Notification).
     pub fn should_render_overlay(&self) -> bool {
+        let incoming = self.core_context.drain_notifications();
+        if !incoming.is_empty() {
+            let mut banner = self.toast_banner.lock();
+            for notif in incoming {
+                banner.push(notif);
+            }
+        }
         self.is_overlay_edit_mode()
             || self.panel.lock().has_pinned_panels()
             || self.wrist_watch.lock().is_visible()
+            || self.toast_banner.lock().is_visible()
     }
 
     pub fn set_live_fps(&self, fps: u32) {
@@ -1786,6 +1802,29 @@ impl DesktopStreamContext {
                 None
             }
         };
+        let toast_surface = {
+            let head_pose = Pose {
+                position: (eye_views[0].pose.position + eye_views[1].pose.position) * 0.5,
+                orientation: eye_views[0]
+                    .pose
+                    .orientation
+                    .slerp(eye_views[1].pose.orientation, 0.5),
+            };
+            let mut banner = self.toast_banner.lock();
+            for notif in self.core_context.drain_notifications() {
+                banner.push(notif);
+            }
+            if let Some(alpha) = banner.tick(head_pose) {
+                let labels = banner.labels();
+                let row_count = labels.len();
+                let frame = banner.frame(row_count);
+                let quads = banner.quads(row_count);
+                drop(banner);
+                frame.and_then(|f| self.paint_toast(&quads, &labels, &f, alpha))
+            } else {
+                None
+            }
+        };
         // Both the menu and the keyboard are drawn as `PanelSurface`s inside `PanelGeometry`, so
         // they stay locked to the panels with zero lag and the in-pass rays cover all of them.
         let panel_pointers: &[PointerRay] = &pointers;
@@ -1820,6 +1859,9 @@ impl DesktopStreamContext {
         }
         if let Some(watch_surface) = watch_surface {
             surfaces.push(watch_surface);
+        }
+        if let Some(toast_surface) = toast_surface {
+            surfaces.push(toast_surface);
         }
         // Nearest first, so a panel behind one already drawn fails the depth test before its
         // fragment shader runs. Copies stack in front of their original and come later in the
@@ -2242,6 +2284,74 @@ impl DesktopStreamContext {
             }
         }
         let picture = self.watch_picture.as_ref()?;
+        let texture = picture.target.sample_view();
+        let orientation = frame.pose.orientation.normalize();
+        Some(PanelSurface {
+            texture: [texture; 2],
+            texture_size: [picture.size; 2],
+            uv: [[0.0, 0.0, 1.0, 1.0]; 2],
+            previous: [texture; 2],
+            blend: 1.0,
+            center: frame.pose.position,
+            right: orientation * Vec3::X * (frame.width_m * 0.5),
+            up: orientation * Vec3::Y * (frame.height_m * 0.5),
+            mipmapped: false,
+            color: PanelColor::default(),
+            cutout: true,
+            blend_over: true,
+            curve: 0.0,
+            shade: 1.0,
+            opacity: alpha,
+        })
+    }
+
+    /// Paints the floating Windows Toast Notification banner into its own offscreen target
+    /// (in local `Pose::IDENTITY` space, so head-follow never re-renders the texture).
+    fn paint_toast(
+        &mut self,
+        quads: &[MenuQuad],
+        labels: &[String],
+        frame: &MenuFrame,
+        alpha: f32,
+    ) -> Option<PanelSurface> {
+        let size = UVec2::new(832, 224);
+        if self
+            .toast_picture
+            .as_ref()
+            .is_none_or(|picture| picture.size != size)
+        {
+            let target =
+                DesktopPictureTarget::new(Rc::clone(&self.gfx_context), size, self.format, 1);
+            self.overlay
+                .set_targets(OverlaySurface::Toast, &[target.vk_image()], size);
+            self.toast_picture = Some(MenuPicture {
+                target,
+                size,
+                painted: None,
+            });
+        }
+        let unchanged = self.toast_picture.as_ref().is_some_and(|picture| {
+            picture
+                .painted
+                .as_ref()
+                .is_some_and(|(painted, painted_labels)| {
+                    painted.as_slice() == quads && painted_labels == labels
+                })
+        });
+        if !unchanged {
+            self.overlay.set_labels(OverlaySurface::Toast, labels);
+            let view = view_params_for_panel(Pose::IDENTITY, frame.width_m, frame.height_m);
+            self.gpu_timer.begin(TIMED_MENU_PASS);
+            self.overlay
+                .render_surface(OverlaySurface::Toast, 0, &view, quads);
+            self.gpu_timer.end(TIMED_MENU_PASS);
+            if let Some(picture) = self.toast_picture.as_mut() {
+                picture.painted = Some((quads.to_vec(), labels.to_vec()));
+            } else {
+                return None;
+            }
+        }
+        let picture = self.toast_picture.as_ref()?;
         let texture = picture.target.sample_view();
         let orientation = frame.pose.orientation.normalize();
         Some(PanelSurface {

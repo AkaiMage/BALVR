@@ -13,6 +13,7 @@ mod passthrough;
 mod pc_launcher;
 mod quick_menu;
 mod stream;
+mod toast_banner;
 mod wrist_watch;
 
 use crate::{
@@ -895,7 +896,15 @@ pub fn entry_point() {
                                         session_stopped_at = None;
                                         core_context.resume();
                                         core_context.set_video_paused(false);
-                                        passthrough_layer.create_or_off(&xr_session, platform);
+                                        let want_passthrough = stream_context.as_ref().map_or(
+                                            lobby.wants_passthrough(),
+                                            ActiveStream::wants_passthrough_layer,
+                                        );
+                                        passthrough_layer.sync(
+                                            &xr_session,
+                                            platform,
+                                            want_passthrough,
+                                        );
                                         session_running = true;
                                     }
                                     Err(error) => {
