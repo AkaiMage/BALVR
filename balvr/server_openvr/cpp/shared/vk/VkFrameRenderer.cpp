@@ -32,8 +32,9 @@ struct CompositeParamsUbo {
     float quadAxisU[2][4];
     float quadAxisV[2][4];
     float quadNormal[2][4];
+    float fovealCenters[4];
 };
-static_assert(sizeof(CompositeParamsUbo) == 288);
+static_assert(sizeof(CompositeParamsUbo) == 304);
 
 struct GrainMaskPush {
     float threshold;
@@ -1174,7 +1175,7 @@ uint64_t VkFrameRenderer::RenderFrame(
         fn.cmdPipelineBarrier2(cmd, &snapPostDep);
         m_hasBaseVrScene.store(true, std::memory_order_release);
 
-        RecordPcOverlayPasses(cmd, pcOverlayMask, pcOverlayCount);
+        RecordPcOverlayPasses(cmd, pcOverlayMask, pcOverlayCount, targetTimestampNs);
         drewBase = true;
     } else {
         m_hasBaseVrScene.store(false, std::memory_order_release);
@@ -1361,7 +1362,8 @@ uint64_t VkFrameRenderer::RenderFrame(
 void VkFrameRenderer::RecordPcOverlayPasses(
     VkCommandBuffer cmd,
     const FfiVrPcOverlayMask& pcOverlayMask,
-    uint32_t pcOverlayCount
+    uint32_t pcOverlayCount,
+    uint64_t targetTimestampNs
 ) {
     const auto& fn = m_ctx->Fn();
     const uint32_t groupsX = (m_renderWidth + 15u) / 16u;
@@ -1497,6 +1499,41 @@ void VkFrameRenderer::RecordPcOverlayPasses(
         return distSq[a] > distSq[b];
     });
 
+    // Resolve eye-tracked foveation center (or static fallback) in non-mirrored eyeUV [0, 1]
+    // for foveated 4x RGSS anti-aliasing inside composite.comp.
+    float gazeCenters[4] = { 0.5f, 0.5f, 0.5f, 0.5f };
+    {
+        const auto* settings = Settings_Instance();
+        float shiftL[2] = {
+            settings->m_foveatedEncoding.centerShifts[0][0],
+            settings->m_foveatedEncoding.centerShifts[0][1],
+        };
+        float shiftR[2] = {
+            settings->m_foveatedEncoding.centerShifts[1][0],
+            settings->m_foveatedEncoding.centerShifts[1][1],
+        };
+        const auto eyeCenters = GetEyeTrackedFoveationCenters(targetTimestampNs);
+        if (eyeCenters.valid) {
+            shiftL[0] = eyeCenters.centerShifts[0][0];
+            shiftL[1] = eyeCenters.centerShifts[0][1];
+            shiftR[0] = eyeCenters.centerShifts[1][0];
+            shiftR[1] = eyeCenters.centerShifts[1][1];
+        } else {
+            std::lock_guard<std::mutex> lock(m_renderedMutex);
+            if (m_renderedValid) {
+                shiftL[0] = m_renderedShifts[0][0];
+                shiftL[1] = m_renderedShifts[0][1];
+                shiftR[0] = m_renderedShifts[1][0];
+                shiftR[1] = m_renderedShifts[1][1];
+            }
+        }
+        gazeCenters[0] = std::clamp(0.5f + 0.5f * shiftL[0], 0.0f, 1.0f);
+        gazeCenters[1] = std::clamp(0.5f + 0.5f * shiftL[1], 0.0f, 1.0f);
+        // Right-eye ffr eyeUV is mirrored horizontally relative to composite.comp's eyeUV.
+        gazeCenters[2] = std::clamp(0.5f - 0.5f * shiftR[0], 0.0f, 1.0f);
+        gazeCenters[3] = std::clamp(0.5f + 0.5f * shiftR[1], 0.0f, 1.0f);
+    }
+
     const float localU[3] = { 1.0f, 0.0f, 0.0f };
     const float localV[3] = { 0.0f, 1.0f, 0.0f };
     const float localN[3] = { 0.0f, 0.0f, 1.0f };
@@ -1617,6 +1654,7 @@ void VkFrameRenderer::RecordPcOverlayPasses(
         ubo.encodingGamma = 1.0f;
         ubo.eyeVisibility = 0;
         ubo.quadOpacity = quad.opacity;
+        std::memcpy(ubo.fovealCenters, gazeCenters, sizeof(gazeCenters));
 
         float worldU[3], worldV[3], worldN[3];
         quatRotate(quad.orientation, localU, worldU);
@@ -1765,7 +1803,7 @@ uint64_t VkFrameRenderer::RecompositePcOverlayFrame(uint64_t targetTimestampNs) 
     postCopyDep.pImageMemoryBarriers = &postCopy;
     fn.cmdPipelineBarrier2(cmd, &postCopyDep);
 
-    RecordPcOverlayPasses(cmd, pcOverlayMask, pcOverlayCount);
+    RecordPcOverlayPasses(cmd, pcOverlayMask, pcOverlayCount, targetTimestampNs);
     RecordPostPasses(cmd, targetTimestampNs);
 
     fn.endCommandBuffer(cmd);

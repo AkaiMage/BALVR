@@ -41,6 +41,8 @@ layout(std140, set = 0, binding = 4) uniform CompositeParams {
     vec4 quadAxisU[2];
     vec4 quadAxisV[2];
     vec4 quadNormal[2];
+    // Eye-tracked foveal centers in non-mirrored eyeUV [0, 1]: (leftX, leftY, rightX, rightY).
+    vec4 fovealCenters;
 } params;
 
 float linearToSrgbCh(float c) {
@@ -144,6 +146,76 @@ void blendAndStore(ivec2 px, vec4 src) {
     storeDstLinear(px, vec4(rgb, src.a));
 }
 
+bool intersectQuadPanel(uint eye, vec2 uvEye, out float outDist, out float outU, out float outV) {
+    vec4 t = params.eyeTans[eye];
+    vec3 ray = vec3(mix(t.x, t.y, uvEye.x), mix(t.z, t.w, uvEye.y), -1.0);
+    vec3 n = params.quadNormal[eye].xyz;
+    vec3 center = params.quadCenter[eye].xyz;
+    float curve = params.quadCenter[eye].w;
+    outDist = -1.0;
+    outU = -1.0;
+    outV = -1.0;
+
+    if (curve > 1e-4 && params.mode == 2u) {
+        float widthM = params.quadAxisU[eye].w;
+        float radius = widthM / (2.0 * curve);
+        vec3 uDir = normalize(params.quadAxisU[eye].xyz);
+        vec3 axisOrigin = center + n * radius;
+        vec3 o = -axisOrigin;
+        float dx = dot(ray, uDir);
+        float dz = dot(ray, -n);
+        float ox = dot(o, uDir);
+        float oz = dot(o, -n);
+        float a = dx * dx + dz * dz;
+        float hb = ox * dx + oz * dz;
+        float c = ox * ox + oz * oz - radius * radius;
+        float disc = hb * hb - a * c;
+        if (a < 1e-8 || disc < 0.0) {
+            return false;
+        }
+        float s = sqrt(disc);
+        float roots[2] = float[2]((-hb - s) / a, (-hb + s) / a);
+        for (int r = 0; r < 2; ++r) {
+            float candT = roots[r];
+            if (candT <= 0.001) {
+                continue;
+            }
+            vec3 hitRelA = ray * candT - axisOrigin;
+            float hx = dot(hitRelA, uDir);
+            float hz = dot(hitRelA, -n);
+            float theta = atan(hx, hz);
+            float candU = 0.5 + theta / (2.0 * curve);
+            float candV = 0.5 - dot(hitRelA, params.quadAxisV[eye].xyz);
+            if (candU >= -0.02 && candU <= 1.02 && candV >= -0.02 && candV <= 1.02) {
+                outDist = candT;
+                outU = candU;
+                outV = candV;
+                return true;
+            }
+        }
+        return false;
+    } else {
+        float denom = dot(ray, n);
+        if (abs(denom) < 1e-6) {
+            return false;
+        }
+        float dist = dot(center, n) / denom;
+        if (dist <= 0.001) {
+            return false;
+        }
+        vec3 hit = ray * dist - center;
+        float u = dot(hit, params.quadAxisU[eye].xyz) + 0.5;
+        float v = 0.5 - dot(hit, params.quadAxisV[eye].xyz);
+        if (u < -0.02 || u > 1.02 || v < -0.02 || v > 1.02) {
+            return false;
+        }
+        outDist = dist;
+        outU = u;
+        outV = v;
+        return true;
+    }
+}
+
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     ivec2 outSize = (params.outputIsHdr != 0u) ? imageSize(outHdr) : imageSize(outSdr);
@@ -203,80 +275,76 @@ void main() {
     }
 
     // mode == 2u / 4u: 3D flat quad or curved cylinder overlay in eye space
-    vec4 t = params.eyeTans[eye];
-    vec3 ray = vec3(mix(t.x, t.y, eyeUV.x), mix(t.z, t.w, eyeUV.y), -1.0);
-    vec3 n = params.quadNormal[eye].xyz;
-    vec3 center = params.quadCenter[eye].xyz;
-    float curve = params.quadCenter[eye].w;
     float dist = -1.0;
     float u = -1.0;
     float v = -1.0;
-
-    if (curve > 1e-4 && params.mode == 2u) {
-        float widthM = params.quadAxisU[eye].w;
-        float radius = widthM / (2.0 * curve);
-        vec3 uDir = normalize(params.quadAxisU[eye].xyz);
-        vec3 axisOrigin = center + n * radius;
-        vec3 o = -axisOrigin;
-        float dx = dot(ray, uDir);
-        float dz = dot(ray, -n);
-        float ox = dot(o, uDir);
-        float oz = dot(o, -n);
-        float a = dx * dx + dz * dz;
-        float hb = ox * dx + oz * dz;
-        float c = ox * ox + oz * oz - radius * radius;
-        float disc = hb * hb - a * c;
-        if (a < 1e-8 || disc < 0.0) {
-            return;
-        }
-        float s = sqrt(disc);
-        float roots[2] = float[2]((-hb - s) / a, (-hb + s) / a);
-        bool hitFound = false;
-        for (int r = 0; r < 2; ++r) {
-            float candT = roots[r];
-            if (candT <= 0.001) {
-                continue;
-            }
-            vec3 hitRelA = ray * candT - axisOrigin;
-            float hx = dot(hitRelA, uDir);
-            float hz = dot(hitRelA, -n);
-            float theta = atan(hx, hz);
-            float candU = 0.5 + theta / (2.0 * curve);
-            float candV = 0.5 - dot(hitRelA, params.quadAxisV[eye].xyz);
-            if (candU >= 0.0 && candU <= 1.0 && candV >= 0.0 && candV <= 1.0) {
-                dist = candT;
-                u = candU;
-                v = candV;
-                hitFound = true;
-                break;
-            }
-        }
-        if (!hitFound) {
-            return;
-        }
-    } else {
-        float denom = dot(ray, n);
-        if (abs(denom) < 1e-6) {
-            return;
-        }
-        dist = dot(center, n) / denom;
-        if (dist <= 0.001) {
-            return;
-        }
-        vec3 hit = ray * dist - center;
-        u = dot(hit, params.quadAxisU[eye].xyz) + 0.5;
-        v = 0.5 - dot(hit, params.quadAxisV[eye].xyz);
-        if (u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0) {
-            return;
-        }
+    if (!intersectQuadPanel(eye, eyeUV, dist, u, v)) {
+        return;
     }
 
     if (params.mode == 4u) {
+        if (u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0) {
+            return;
+        }
         storeDstLinear(px, vec4(0.0, 0.0, 0.0, 1.0));
         return;
     }
 
     float depthMode = params.quadNormal[eye].w;
+    bool isNearEdge = (u < 0.015 || u > 0.985 || v < 0.015 || v > 0.985);
+    vec2 gazeCenter = (eye == 0u) ? params.fovealCenters.xy : params.fovealCenters.zw;
+    bool inFovealZone = (depthMode > 0.5) && (length(eyeUV - gazeCenter) <= 0.24);
+
+    if (inFovealZone || (depthMode > 0.5 && isNearEdge)) {
+        // Foveated 4x Rotated-Grid Supersampling (RGSS) + 4x edge MSAA for PC overlay panels:
+        // eliminates both 1px font minification shimmer inside the gaze cone and stair-stepped
+        // panel borders everywhere.
+        const vec2 rgss[4] = vec2[4](
+            vec2(-0.125, -0.375),
+            vec2( 0.375, -0.125),
+            vec2(-0.375,  0.125),
+            vec2( 0.125,  0.375)
+        );
+        vec2 invEyeSize = vec2(1.0 / float(eyeWidth), 1.0 / float(outSize.y));
+        float prevDepth = (depthMode > 0.5) ? imageLoad(pcDepth, px).r : 1e30;
+        vec3 sumRgb = vec3(0.0);
+        float hits = 0.0;
+        float minDist = 1e30;
+        for (int s = 0; s < 4; ++s) {
+            float sd, su, sv;
+            if (intersectQuadPanel(eye, eyeUV + rgss[s] * invEyeSize, sd, su, sv)
+                && su >= 0.0 && su <= 1.0 && sv >= 0.0 && sv <= 1.0
+                && sd < prevDepth) {
+                vec2 sUv = vec2(mix(b.x, b.z, su), mix(b.y, b.w, sv));
+                sumRgb += applyInputAdjust(textureLod(txLeft, sUv, 0.0)).rgb;
+                hits += 1.0;
+                minDist = min(minDist, sd);
+            }
+        }
+        if (hits <= 0.0) {
+            return;
+        }
+        if (depthMode > 0.5 && depthMode < 1.5 && hits >= 2.0) {
+            imageStore(pcDepth, px, vec4(minDist, 0.0, 0.0, 0.0));
+        }
+        vec3 avgRgb = sumRgb / hits;
+        float coverage = hits * 0.25;
+        float effAlpha = (params.blendMode == 0u)
+            ? coverage
+            : (coverage * clamp(params.quadOpacity, 0.0, 1.0));
+        if (effAlpha >= 0.999) {
+            storeDstLinear(px, vec4(avgRgb, 1.0));
+        } else {
+            vec4 dst = loadDstLinear(px);
+            storeDstLinear(px, vec4(avgRgb * effAlpha + dst.rgb * (1.0 - effAlpha), 1.0));
+        }
+        return;
+    }
+
+    if (u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0) {
+        return;
+    }
+
     if (depthMode > 0.5) {
         float prevDepth = imageLoad(pcDepth, px).r;
         if (dist >= prevDepth) {

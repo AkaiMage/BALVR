@@ -197,7 +197,8 @@ private:
     void RecordPcOverlayPasses(
         VkCommandBuffer cmd,
         const FfiVrPcOverlayMask& pcOverlayMask,
-        uint32_t pcOverlayCount
+        uint32_t pcOverlayCount,
+        uint64_t targetTimestampNs
     );
 #endif
 
