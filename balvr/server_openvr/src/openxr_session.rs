@@ -259,6 +259,7 @@ fn snapshot(cache: &mut SnapshotSettingsCache) -> SessionSnapshot {
     let mut eye_gaze = None;
     let mut foveal_inset_bitrate_bps = 0u64;
     let mut vr_occlusion_quads = Vec::new();
+    let mut vr_pc_overlay_quads = Vec::new();
     let mut next_vsync_ns = 0u64;
     let controller_offsets = cache.controller_offsets;
     let controller_prediction = cache.controller_prediction;
@@ -333,6 +334,7 @@ fn snapshot(cache: &mut SnapshotSettingsCache) -> SessionSnapshot {
             .foveal_inset_bitrate_bps()
             .unwrap_or(inset_setting_bps);
         vr_occlusion_quads = context.vr_occlusion_quads_recentered();
+        vr_pc_overlay_quads = context.vr_pc_overlay_quads_recentered();
     }
     drop(context_guard);
     SessionSnapshot {
@@ -378,6 +380,7 @@ fn snapshot(cache: &mut SnapshotSettingsCache) -> SessionSnapshot {
         game_eye_gaze: cache.want_game_eye_gaze,
         settings_hash: cache.settings_hash,
         vr_occlusion_quads,
+        vr_pc_overlay_quads,
     }
 }
 

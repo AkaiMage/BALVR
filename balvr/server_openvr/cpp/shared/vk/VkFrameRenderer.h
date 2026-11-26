@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 namespace balvr::vk {
@@ -219,6 +220,9 @@ private:
     VkImageResource m_dummyRg8{};
     VkImageResource m_dummyR16{};
     VkImageResource m_dummyRg16{};
+    VkImageResource m_dummyR32f{};
+    // Lazily allocated R32_SFLOAT per-pixel depth buffer for PC-composited VR overlay quads.
+    VkImageResource m_pcOverlayDepthImg{};
 
     // Ring of CompositeParams UBO slots (enough for multi-layer + quads across kCmdRingSize).
     static constexpr uint32_t kMaxCompositeSlots = 64;
@@ -249,6 +253,16 @@ private:
     bool m_renderedValid = false;
     uint64_t m_renderedTimestampNs = 0;
     float m_renderedShifts[2][2]{};
+
+#ifdef _WIN32
+    struct ImportedPcOverlayTex {
+        VkImageResource img{};
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint32_t dxgiFormat = 0;
+    };
+    std::unordered_map<uint64_t, ImportedPcOverlayTex> m_pcOverlayCache;
+#endif
 };
 
 } // namespace balvr::vk

@@ -43,6 +43,85 @@ unsafe extern "C" {
     fn balvr_desktop_video_seek(id: u32, seconds: f64) -> bool;
     fn balvr_desktop_video_volume(id: u32, volume: f32) -> bool;
     fn balvr_desktop_video_status(id: u32, out: *mut DesktopVideoStatus) -> bool;
+    fn balvr_desktop_export_shared(
+        sources: *const DesktopSharedSource,
+        count: u32,
+        out: *mut DesktopSharedExport,
+    ) -> u32;
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DesktopSharedSource {
+    kind: u32,
+    id: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct DesktopSharedExport {
+    kind: u32,
+    id: u64,
+    shared_handle: u64,
+    width: u32,
+    height: u32,
+    dxgi_format: u32,
+}
+
+/// Capture-only export of desktop/window/video sources into D3D11 KMT shared textures
+/// for PC-side Vulkan compositing of VR overlay overflow panels.
+pub fn export_desktop_shared(
+    sources: &[balvr_packets::StreamSourceId],
+) -> Vec<balvr_packets::overlay_ipc::PcCompositeTextureInfo> {
+    if sources.is_empty() {
+        unsafe {
+            balvr_desktop_export_shared(std::ptr::null(), 0, std::ptr::null_mut());
+        }
+        return Vec::new();
+    }
+    let ffi_sources: Vec<DesktopSharedSource> = sources
+        .iter()
+        .map(|s| match *s {
+            balvr_packets::StreamSourceId::Monitor(i) => DesktopSharedSource {
+                kind: DESKTOP_MONITOR,
+                id: u64::from(i),
+            },
+            balvr_packets::StreamSourceId::Window(hwnd) => DesktopSharedSource {
+                kind: DESKTOP_WINDOW,
+                id: hwnd,
+            },
+            balvr_packets::StreamSourceId::Video(id) => DesktopSharedSource {
+                kind: DESKTOP_VIDEO,
+                id: u64::from(id),
+            },
+        })
+        .collect();
+    let mut out = vec![DesktopSharedExport::default(); ffi_sources.len()];
+    let written = unsafe {
+        balvr_desktop_export_shared(
+            ffi_sources.as_ptr(),
+            ffi_sources.len() as u32,
+            out.as_mut_ptr(),
+        )
+    };
+    out.truncate(written as usize);
+    out.into_iter()
+        .filter_map(|e| {
+            let source = match e.kind {
+                DESKTOP_MONITOR => balvr_packets::StreamSourceId::Monitor(e.id as u32),
+                DESKTOP_WINDOW => balvr_packets::StreamSourceId::Window(e.id),
+                DESKTOP_VIDEO => balvr_packets::StreamSourceId::Video(e.id as u32),
+                _ => return None,
+            };
+            Some(balvr_packets::overlay_ipc::PcCompositeTextureInfo {
+                source,
+                shared_handle: e.shared_handle,
+                width: e.width,
+                height: e.height,
+                dxgi_format: e.dxgi_format,
+            })
+        })
+        .collect()
 }
 
 pub fn set_desktop_sink(sink: Option<Arc<dyn DesktopSink>>) {

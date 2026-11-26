@@ -963,6 +963,65 @@ extern "C" fn get_vr_occlusion_mask(timestamp_ns: u64) -> FfiVrOcclusionMask {
     out
 }
 
+#[unsafe(export_name = "GetVrPcOverlayQuads")]
+extern "C" fn get_vr_pc_overlay_quads(timestamp_ns: u64) -> FfiVrPcOverlayMask {
+    let empty = FfiVrPcOverlayMask {
+        count: 0,
+        quads: [FfiVrPcOverlayQuad {
+            position: [0.0; 3],
+            orientation: [0.0, 0.0, 0.0, 1.0],
+            size: [0.0; 2],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            opacity: 1.0,
+            curve: 0.0,
+            sharedHandle: 0,
+            width: 0,
+            height: 0,
+            dxgiFormat: 0,
+        }; 8],
+        eyes: [FfiVrOcclusionEye {
+            position: [0.0; 3],
+            orientation: [0.0, 0.0, 0.0, 1.0],
+            fov: [0.0; 4],
+        }; 2],
+    };
+    if !balvr_server_core::has_vr_pc_overlay_panels() {
+        return empty;
+    }
+    let Some((global_view_params, _)) = frame_view_params(Duration::from_nanos(timestamp_ns))
+    else {
+        return empty;
+    };
+    let quads = match &*SERVER_CORE_CONTEXT.read() {
+        Some(context) => context.vr_pc_overlay_quads_recentered(),
+        None => return empty,
+    };
+    if quads.is_empty() {
+        return empty;
+    }
+    let mut out = empty;
+    let count = quads.len().min(8);
+    out.count = count as u32;
+    for (dst, src) in out.quads.iter_mut().zip(quads.iter().take(count)) {
+        dst.position = src.position;
+        dst.orientation = src.orientation;
+        dst.size = src.size;
+        dst.uv = src.uv;
+        dst.opacity = src.opacity;
+        dst.curve = src.curve;
+        dst.sharedHandle = src.shared_handle;
+        dst.width = src.width;
+        dst.height = src.height;
+        dst.dxgiFormat = src.dxgi_format;
+    }
+    for (dst, view) in out.eyes.iter_mut().zip(global_view_params.iter()) {
+        dst.position = view.pose.position.to_array();
+        dst.orientation = view.pose.orientation.to_array();
+        dst.fov = [view.fov.left, view.fov.right, view.fov.up, view.fov.down];
+    }
+    out
+}
+
 #[unsafe(export_name = "ReportEncoderFoveationCenters")]
 extern "C" fn report_encoder_foveation_centers(
     timestamp_ns: u64,

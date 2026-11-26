@@ -435,6 +435,7 @@ fn apply_snapshot(
     sync_live_settings(snapshot.settings_hash);
     compositor_encoder::remember_color_correction(snapshot.color_correction);
     compositor_encoder::remember_vr_occlusion_quads(&snapshot.vr_occlusion_quads);
+    compositor_encoder::remember_vr_pc_overlay_quads(&snapshot.vr_pc_overlay_quads);
     ensure_encoder(state, snapshot);
     let stamp = Duration::from_nanos(snapshot.stamp_ns);
     let views = eye_views(

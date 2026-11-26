@@ -878,6 +878,24 @@ pub struct PanelPicture {
     pub stationary: bool,
 }
 
+/// Lightweight descriptor of any live panel (primary or copy), even when its source is not
+/// currently streamed to the headset (used for VR hybrid PC-composited overflow partitioning).
+#[derive(Clone, Copy, Debug)]
+pub struct VrPanelDescriptor {
+    pub id: u64,
+    pub source: StreamSourceId,
+    pub pose: Pose,
+    pub width_m: f32,
+    pub height_m: f32,
+    pub curve: f32,
+    pub opacity: f32,
+    pub pinned: bool,
+    pub in_view: bool,
+    pub grabbed: bool,
+    pub gaze_angle: Option<f32>,
+    pub stream: Option<u8>,
+}
+
 /// What one shown source needs from its stream, over every panel showing it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SourceNeed {
@@ -1162,6 +1180,62 @@ impl DesktopPanel {
                     pinned: look.pinned,
                     stationary: look.anchor == PanelAnchor::Room && grabbed != Some(id),
                 })
+            })
+            .collect()
+    }
+
+    /// Returns descriptors for all live panels (primary + copies), including panels whose source
+    /// is currently PC-composited (not streamed to the headset).
+    pub fn all_panel_descriptors(&self) -> Vec<VrPanelDescriptor> {
+        let mut panels = Vec::with_capacity(1 + self.copies.len());
+        if !self.emptied {
+            panels.push((
+                PANEL_ID,
+                self.source,
+                self.pose,
+                self.width,
+                self.height,
+                self.look,
+            ));
+        }
+        for (order, copy) in self.copies.iter().enumerate() {
+            let pose = drawn_pose(copy.pose, (order + 1) as f32 * SURFACE_BIAS_M);
+            panels.push((
+                copy.id,
+                copy.source,
+                pose,
+                copy.width,
+                copy.height,
+                copy.look,
+            ));
+        }
+        let grabbed = self.grab.is_some().then_some(self.grab_panel);
+        panels
+            .into_iter()
+            .map(|(id, source, pose, width_m, height_m, look)| {
+                let pose = Pose {
+                    orientation: pose.orientation.normalize(),
+                    position: pose.position,
+                };
+                let curve = curve_half_angle(look.curve_deg);
+                VrPanelDescriptor {
+                    id,
+                    source,
+                    pose,
+                    width_m,
+                    height_m,
+                    curve,
+                    opacity: look.opacity,
+                    pinned: look.pinned,
+                    in_view: self
+                        .view_fov
+                        .is_none_or(|fov| in_view(self.head, fov, pose, width_m, height_m, curve)),
+                    grabbed: grabbed == Some(id),
+                    gaze_angle: self
+                        .gaze
+                        .map(|gaze| gaze_angle(gaze, pose, width_m, height_m, curve)),
+                    stream: self.stream_region(source).map(|(stream, _)| stream),
+                }
             })
             .collect()
     }

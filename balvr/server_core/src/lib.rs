@@ -816,6 +816,56 @@ pub fn vr_occlusion_quads() -> Vec<balvr_packets::VrOcclusionQuad> {
     VR_OCCLUSION_QUADS.lock().clone()
 }
 
+static VR_PC_OVERLAY_PANELS: LazyLock<Mutex<Vec<balvr_packets::VrPcOverlayPanel>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+static VR_PC_COMPOSITE_SOURCES: LazyLock<Mutex<Vec<balvr_packets::StreamSourceId>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+static PC_COMPOSITE_TEXTURES: LazyLock<
+    Mutex<
+        std::collections::HashMap<
+            balvr_packets::StreamSourceId,
+            balvr_packets::overlay_ipc::PcCompositeTextureInfo,
+        >,
+    >,
+> = LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+pub fn set_vr_pc_overlay_panels_and_sources(
+    mut panels: Vec<balvr_packets::VrPcOverlayPanel>,
+    sources: Vec<balvr_packets::StreamSourceId>,
+) -> bool {
+    panels.truncate(8);
+    *VR_PC_OVERLAY_PANELS.lock() = panels;
+    let mut prev = VR_PC_COMPOSITE_SOURCES.lock();
+    if *prev != sources {
+        *prev = sources;
+        true
+    } else {
+        false
+    }
+}
+
+pub fn has_vr_pc_overlay_panels() -> bool {
+    !VR_PC_OVERLAY_PANELS.lock().is_empty() && !PC_COMPOSITE_TEXTURES.lock().is_empty()
+}
+
+pub fn set_pc_composite_textures(
+    textures: Vec<balvr_packets::overlay_ipc::PcCompositeTextureInfo>,
+) {
+    let mut map = PC_COMPOSITE_TEXTURES.lock();
+    map.clear();
+    for tex in textures {
+        map.insert(tex.source, tex);
+    }
+}
+
+pub fn clear_pc_composite_state() {
+    VR_PC_OVERLAY_PANELS.lock().clear();
+    VR_PC_COMPOSITE_SOURCES.lock().clear();
+    PC_COMPOSITE_TEXTURES.lock().clear();
+}
+
 /// Color-correction sliders of the running streamer, copied without cloning the rest of the
 /// session. `None` when the correction pass is switched off.
 pub fn color_correction_config() -> Option<ColorCorrectionConfig> {
@@ -1070,6 +1120,48 @@ impl ServerCoreContext {
             q.orientation = pose.orientation.to_array();
         }
         quads
+    }
+
+    /// Returns active PC-composited VR overlay overflow quads resolved against the sidecar's
+    /// exported D3D11 KMT shared textures and transformed into the server's recentered space.
+    pub fn vr_pc_overlay_quads_recentered(
+        &self,
+    ) -> Vec<balvr_common::openxr_session::VrPcOverlayQuad> {
+        let panels = VR_PC_OVERLAY_PANELS.lock().clone();
+        if panels.is_empty() {
+            return Vec::new();
+        }
+        let textures = PC_COMPOSITE_TEXTURES.lock();
+        if textures.is_empty() {
+            return Vec::new();
+        }
+        let tm = self.connection_context.tracking_manager.read();
+        let mut out = Vec::with_capacity(panels.len());
+        for p in &panels {
+            let Some(tex) = textures.get(&p.source) else {
+                continue;
+            };
+            if tex.shared_handle == 0 || tex.width == 0 || tex.height == 0 {
+                continue;
+            }
+            let pose = tm.recenter_pose(Pose {
+                orientation: Quat::from_array(p.orientation).normalize(),
+                position: Vec3::from_array(p.position),
+            });
+            out.push(balvr_common::openxr_session::VrPcOverlayQuad {
+                position: pose.position.to_array(),
+                orientation: pose.orientation.to_array(),
+                size: p.size,
+                uv: p.uv,
+                opacity: p.opacity,
+                curve: p.curve,
+                shared_handle: tex.shared_handle,
+                width: tex.width,
+                height: tex.height,
+                dxgi_format: tex.dxgi_format,
+            });
+        }
+        out
     }
 
     pub fn get_motion_to_photon_latency(&self) -> Duration {

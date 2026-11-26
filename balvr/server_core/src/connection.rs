@@ -2946,6 +2946,14 @@ fn connection_pipeline(
                     ClientControlPacket::DesktopOverlayActive(active) => {
                         if !desktop_session && let Some(bridge) = &mut overlay_bridge {
                             bridge.set_active(active);
+                            if !active {
+                                crate::clear_pc_composite_state();
+                                bridge.send(
+                                    &balvr_packets::overlay_ipc::OverlayIpcFromServer::SetPcCompositeSources(
+                                        Vec::new(),
+                                    ),
+                                );
+                            }
                         }
                     }
                     ClientControlPacket::VrOcclusionMask(quads) => {
@@ -2954,6 +2962,29 @@ fn connection_pipeline(
                         } else {
                             quads
                         });
+                    }
+                    ClientControlPacket::VrPcOverlayPanels(panels) => {
+                        if desktop_session {
+                            crate::clear_pc_composite_state();
+                        } else {
+                            let mut unique_sources = Vec::new();
+                            for p in &panels {
+                                if !unique_sources.contains(&p.source) {
+                                    unique_sources.push(p.source);
+                                }
+                            }
+                            let sources_changed = crate::set_vr_pc_overlay_panels_and_sources(
+                                panels,
+                                unique_sources.clone(),
+                            );
+                            if sources_changed && let Some(bridge) = &mut overlay_bridge {
+                                bridge.send(
+                                    &balvr_packets::overlay_ipc::OverlayIpcFromServer::SetPcCompositeSources(
+                                        unique_sources,
+                                    ),
+                                );
+                            }
+                        }
                     }
                 }
 
@@ -3091,6 +3122,7 @@ fn connection_pipeline(
     ctx.desktop_video.lock().disconnect();
     ctx.desktop_control.lock().detach();
     crate::set_vr_occlusion_quads(Vec::new());
+    crate::clear_pc_composite_state();
 
     *ctx.video_recording_file.lock() = None;
     ctx.has_video_recording.store(false, Ordering::Release);

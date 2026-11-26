@@ -457,6 +457,18 @@ impl ClientCoreContext {
         }
     }
 
+    /// Sends the overflow VR overlay panels (panels #3..N, plus newly promoted panels awaiting
+    /// their first decoded headset keyframe) for direct PC-GPU compositing before VR encode.
+    pub fn send_vr_pc_overlay_panels(&self, panels: Vec<balvr_packets::VrPcOverlayPanel>) {
+        dbg_client_core!("send_vr_pc_overlay_panels");
+
+        if let Some(sender) = &mut *self.connection_context.control_sender.lock() {
+            sender
+                .send(&ClientControlPacket::VrPcOverlayPanels(panels))
+                .ok();
+        }
+    }
+
     pub fn send_buttons(&self, entries: Vec<ButtonEntry>) {
         dbg_client_core!("send_buttons");
 

@@ -150,6 +150,13 @@ impl OverlayBridge {
                             .lock()
                             .send(&ServerControlPacket::DesktopShowSource(show));
                     }
+                    OverlayIpcToServer::PcCompositeTextures(textures) => {
+                        info!(
+                            "VR overlay PC composite textures updated: {} texture(s)",
+                            textures.len()
+                        );
+                        crate::set_pc_composite_textures(textures);
+                    }
                     OverlayIpcToServer::DecoderConfig {
                         stream,
                         codec,
@@ -193,6 +200,7 @@ impl OverlayBridge {
                     }
                 }
             }
+            crate::set_pc_composite_textures(Vec::new());
             info!("VR overlay desktop sidecar disconnected");
         });
 

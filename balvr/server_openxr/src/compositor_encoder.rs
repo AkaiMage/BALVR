@@ -5,7 +5,7 @@ use crate::{
     encoder_ffi::{
         ACTIVE_ENCODERS_PER_FRAME, DYNAMIC_PARAMS, EYE_TRACKED_CENTERS, FOVEAL_INSET_BITRATE_BPS,
         FRAME_VIEWS, settings_layout_matches, update_color_correction, update_dynamic_params,
-        update_vr_occlusion_quads,
+        update_vr_occlusion_quads, update_vr_pc_overlay_quads,
     },
     settings_bridge::{PictureFormat, bindings, encoder_settings},
 };
@@ -156,6 +156,11 @@ pub fn remember_color_correction(config: Option<ColorCorrectionSnapshot>) {
 /// `GetVrOcclusionMask`.
 pub fn remember_vr_occlusion_quads(quads: &[balvr_common::openxr_session::VrOcclusionQuad]) {
     update_vr_occlusion_quads(quads);
+}
+
+/// Feeds the driver snapshot's PC-composited VR overlay overflow quads into `GetVrPcOverlayQuads`.
+pub fn remember_vr_pc_overlay_quads(quads: &[balvr_common::openxr_session::VrPcOverlayQuad]) {
+    update_vr_pc_overlay_quads(quads);
 }
 
 pub fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> bindings::Settings {

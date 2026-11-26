@@ -18,6 +18,22 @@ pub struct VrOcclusionQuad {
     pub size: [f32; 2],
 }
 
+/// An overflow VR overlay panel composited directly on the PC GPU in `VkFrameRenderer` before
+/// encoding (recentered tracking space + Win32 D3D11 KMT shared texture handle).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct VrPcOverlayQuad {
+    pub position: [f32; 3],
+    pub orientation: [f32; 4],
+    pub size: [f32; 2],
+    pub uv: [f32; 4],
+    pub opacity: f32,
+    pub curve: f32,
+    pub shared_handle: u64,
+    pub width: u32,
+    pub height: u32,
+    pub dxgi_format: u32,
+}
+
 pub const PIPE_NAME: &str = r"\\.\pipe\balvr-openxr-session";
 
 pub const SNAPSHOT: u32 = 1;
@@ -104,6 +120,9 @@ pub struct SessionSnapshot {
     /// Opaque stationary VR overlay panel quads (recentered tracking space, up to 4) behind which
     /// the pre-encode compute pass writes solid black.
     pub vr_occlusion_quads: Vec<VrOcclusionQuad>,
+    /// Overflow VR overlay panels (recentered tracking space, up to 8) composited directly on the
+    /// PC GPU via shared D3D11 handles before VR encoding.
+    pub vr_pc_overlay_quads: Vec<VrPcOverlayQuad>,
 }
 
 #[derive(Clone, Copy)]
@@ -300,6 +319,25 @@ pub fn encode_snapshot(snapshot: &SessionSnapshot) -> Vec<u8> {
         push_f32(&mut out, q.size[0]);
         push_f32(&mut out, q.size[1]);
     }
+    let pc_count = snapshot.vr_pc_overlay_quads.len().min(8);
+    out.push(pc_count as u8);
+    for q in snapshot.vr_pc_overlay_quads.iter().take(pc_count) {
+        push_vec3(&mut out, q.position);
+        for c in q.orientation {
+            push_f32(&mut out, c);
+        }
+        push_f32(&mut out, q.size[0]);
+        push_f32(&mut out, q.size[1]);
+        for c in q.uv {
+            push_f32(&mut out, c);
+        }
+        push_f32(&mut out, q.opacity);
+        push_f32(&mut out, q.curve);
+        push_u64(&mut out, q.shared_handle);
+        push_u32(&mut out, q.width);
+        push_u32(&mut out, q.height);
+        push_u32(&mut out, q.dxgi_format);
+    }
     out
 }
 
@@ -420,6 +458,45 @@ pub fn decode_snapshot(bytes: &[u8]) -> io::Result<SessionSnapshot> {
                     position,
                     orientation,
                     size,
+                });
+            }
+            quads
+        },
+        vr_pc_overlay_quads: {
+            let pc_count = (take_u8(&mut cursor)? as usize).min(8);
+            let mut quads = Vec::with_capacity(pc_count);
+            for _ in 0..pc_count {
+                let position = take_vec3(&mut cursor)?;
+                let orientation = [
+                    take_f32(&mut cursor)?,
+                    take_f32(&mut cursor)?,
+                    take_f32(&mut cursor)?,
+                    take_f32(&mut cursor)?,
+                ];
+                let size = [take_f32(&mut cursor)?, take_f32(&mut cursor)?];
+                let uv = [
+                    take_f32(&mut cursor)?,
+                    take_f32(&mut cursor)?,
+                    take_f32(&mut cursor)?,
+                    take_f32(&mut cursor)?,
+                ];
+                let opacity = take_f32(&mut cursor)?;
+                let curve = take_f32(&mut cursor)?;
+                let shared_handle = take_u64(&mut cursor)?;
+                let width = take_u32(&mut cursor)?;
+                let height = take_u32(&mut cursor)?;
+                let dxgi_format = take_u32(&mut cursor)?;
+                quads.push(VrPcOverlayQuad {
+                    position,
+                    orientation,
+                    size,
+                    uv,
+                    opacity,
+                    curve,
+                    shared_handle,
+                    width,
+                    height,
+                    dxgi_format,
                 });
             }
             quads
@@ -870,6 +947,7 @@ mod tests {
             game_eye_gaze: true,
             settings_hash: 0xdead_beef_cafe,
             vr_occlusion_quads: Vec::new(),
+            vr_pc_overlay_quads: Vec::new(),
         };
         let decoded = decode_snapshot(&encode_snapshot(&snapshot)).unwrap();
         assert_eq!(decoded.foveation_centers, snapshot.foveation_centers);

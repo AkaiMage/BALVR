@@ -23,7 +23,7 @@ struct CompositeParamsUbo {
     float encodingGamma;
     uint32_t useWarp;
     uint32_t eyeVisibility;
-    uint32_t _pad0;
+    float quadOpacity;
 
     float uvBounds[2][4];
     float eyeTans[2][4];
@@ -188,6 +188,8 @@ void VkFrameRenderer::Reset() {
 
     m_ctx->DestroyBuffer(m_compositeUbo);
 
+    m_ctx->DestroyImage(m_pcOverlayDepthImg);
+    m_ctx->DestroyImage(m_dummyR32f);
     m_ctx->DestroyImage(m_dummyRg16);
     m_ctx->DestroyImage(m_dummyR16);
     m_ctx->DestroyImage(m_dummyRg8);
@@ -219,6 +221,12 @@ void VkFrameRenderer::Reset() {
     }
     m_cmdCursor = 0;
     m_timelineValue = 0;
+#ifdef _WIN32
+    for (auto& kv : m_pcOverlayCache) {
+        m_ctx->DestroyImage(kv.second.img);
+    }
+    m_pcOverlayCache.clear();
+#endif
     m_initialized = false;
     {
         std::lock_guard<std::mutex> lock(m_renderedMutex);
@@ -306,6 +314,7 @@ bool VkFrameRenderer::Startup(bool exportOutputForD3D11) {
         m_dummyRg8 = m_ctx->CreateImage2D(1, 1, VK_FORMAT_R8G8_UNORM, VK_FORMAT_R8G8_UNORM, dummyUsage);
         m_dummyR16 = m_ctx->CreateImage2D(1, 1, VK_FORMAT_R16_UNORM, VK_FORMAT_R16_UNORM, dummyUsage);
         m_dummyRg16 = m_ctx->CreateImage2D(1, 1, VK_FORMAT_R16G16_UNORM, VK_FORMAT_R16G16_UNORM, dummyUsage);
+        m_dummyR32f = m_ctx->CreateImage2D(1, 1, VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32_SFLOAT, dummyUsage);
 
         // Working images.
         const VkFormat workFmt = m_enableHdr ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
@@ -376,7 +385,8 @@ bool VkFrameRenderer::Startup(bool exportOutputForD3D11) {
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         fn.beginCommandBuffer(cmd, &bi);
         VkImageResource* dummies[] = {
-            &m_dummyRgba8, &m_dummyRgba16f, &m_dummyR8, &m_dummyRg8, &m_dummyR16, &m_dummyRg16
+            &m_dummyRgba8, &m_dummyRgba16f, &m_dummyR8, &m_dummyRg8, &m_dummyR16, &m_dummyRg16,
+            &m_dummyR32f
         };
         for (auto* d : dummies) {
             TransitionImage(
@@ -507,6 +517,7 @@ void VkFrameRenderer::CreatePipelines() {
             b(2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
             b(3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
             b(4, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER),
+            b(5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
         },
         0
     );
@@ -687,12 +698,15 @@ uint64_t VkFrameRenderer::RenderFrame(
     };
     const FfiVrOcclusionMask occlusionMask = GetVrOcclusionMask(targetTimestampNs);
     const uint32_t occlusionCount = occlusionMask.count > 4u ? 4u : occlusionMask.count;
+    const FfiVrPcOverlayMask pcOverlayMask = GetVrPcOverlayQuads(targetTimestampNs);
+    const uint32_t pcOverlayCount = pcOverlayMask.count > 8u ? 8u : pcOverlayMask.count;
 
     const bool hasValidFirst = (layerCount > 0 && layers && layers[0].leftView != VK_NULL_HANDLE
                                 && layers[0].rightView != VK_NULL_HANDLE);
     bool canSkipComposite = false;
     if (hasValidFirst && layerCount == 1 && quadCount == 0 && occlusionCount == 0
-        && layers[0].inputColorAdjust == 0 && std::abs(encodingGamma - 1.0f) < 1e-6f
+        && pcOverlayCount == 0 && layers[0].inputColorAdjust == 0
+        && std::abs(encodingGamma - 1.0f) < 1e-6f
         && isUnitBounds(layers[0].bounds[0]) && isUnitBounds(layers[0].bounds[1])
         && (m_enableGrain || m_enableFfe)) {
         const auto& l0 = layers[0];
@@ -800,9 +814,15 @@ uint64_t VkFrameRenderer::RenderFrame(
             m_enableHdr ? m_composedImg.storageView : m_dummyRgba16f.storageView,
             VK_IMAGE_LAYOUT_GENERAL
         };
+        VkDescriptorImageInfo depthInfo{
+            VK_NULL_HANDLE,
+            m_pcOverlayDepthImg.storageView != VK_NULL_HANDLE ? m_pcOverlayDepthImg.storageView
+                                                              : m_dummyR32f.storageView,
+            VK_IMAGE_LAYOUT_GENERAL
+        };
         VkDescriptorBufferInfo bufInfo{ m_compositeUbo.buffer, offset, sizeof(CompositeParamsUbo) };
 
-        VkWriteDescriptorSet writes[5]{};
+        VkWriteDescriptorSet writes[6]{};
         writes[0] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1,
                       VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &leftInfo, nullptr, nullptr };
         writes[1] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1,
@@ -813,10 +833,12 @@ uint64_t VkFrameRenderer::RenderFrame(
                       VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &hdrOutInfo, nullptr, nullptr };
         writes[4] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 4, 0, 1,
                       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bufInfo, nullptr };
+        writes[5] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 5, 0, 1,
+                      VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &depthInfo, nullptr, nullptr };
 
         fn.cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_compositePipe.pipeline);
         fn.cmdPushDescriptorSetKHR(
-            cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_compositePipe.layout, 0, 5, writes
+            cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_compositePipe.layout, 0, 6, writes
         );
         fn.cmdDispatch(cmd, groupsX, groupsY, 1);
     };
@@ -1017,6 +1039,285 @@ uint64_t VkFrameRenderer::RenderFrame(
             pushAndDispatchComposite(ubo, quad.view, quad.view);
         }
     }
+
+    // PC-composited VR overlay overflow panels (panels #3..N rendered directly on PC GPU
+    // from D3D11 KMT shared textures exported by balvr_desktop_streamer --overlay).
+#ifdef _WIN32
+    if (!m_pcOverlayCache.empty()) {
+        bool needEvict = false;
+        for (const auto& kv : m_pcOverlayCache) {
+            bool active = false;
+            for (uint32_t q = 0; q < pcOverlayCount; ++q) {
+                if (pcOverlayMask.quads[q].sharedHandle == kv.first
+                    && pcOverlayMask.quads[q].width == kv.second.width
+                    && pcOverlayMask.quads[q].height == kv.second.height
+                    && pcOverlayMask.quads[q].dxgiFormat == kv.second.dxgiFormat) {
+                    active = true;
+                    break;
+                }
+            }
+            if (!active) {
+                needEvict = true;
+                break;
+            }
+        }
+        if (needEvict) {
+            WaitTimeline(m_timelineValue);
+            for (auto it = m_pcOverlayCache.begin(); it != m_pcOverlayCache.end();) {
+                bool active = false;
+                for (uint32_t q = 0; q < pcOverlayCount; ++q) {
+                    if (pcOverlayMask.quads[q].sharedHandle == it->first
+                        && pcOverlayMask.quads[q].width == it->second.width
+                        && pcOverlayMask.quads[q].height == it->second.height
+                        && pcOverlayMask.quads[q].dxgiFormat == it->second.dxgiFormat) {
+                        active = true;
+                        break;
+                    }
+                }
+                if (!active) {
+                    m_ctx->DestroyImage(it->second.img);
+                    it = m_pcOverlayCache.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+    }
+
+    if (pcOverlayCount > 0) {
+        // Lazily allocate the per-pixel R32_SFLOAT depth buffer so opaque PC-composited quads
+        // resolve arbitrary 3D intersections pixel-exactly (zero painter's algorithm popping)
+        // and translucent quads depth-test cleanly against opaque panels.
+        if (m_pcOverlayDepthImg.image == VK_NULL_HANDLE) {
+            m_pcOverlayDepthImg = m_ctx->CreateImage2D(
+                m_renderWidth,
+                m_renderHeight,
+                VK_FORMAT_R32_SFLOAT,
+                VK_FORMAT_R32_SFLOAT,
+                VK_IMAGE_USAGE_STORAGE_BIT
+            );
+            TransitionImage(
+                cmd,
+                m_pcOverlayDepthImg.image,
+                VK_IMAGE_LAYOUT_UNDEFINED,
+                VK_IMAGE_LAYOUT_GENERAL,
+                VK_PIPELINE_STAGE_2_NONE,
+                0,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
+            );
+            m_pcOverlayDepthImg.layout = VK_IMAGE_LAYOUT_GENERAL;
+        } else {
+            TransitionImage(
+                cmd,
+                m_pcOverlayDepthImg.image,
+                VK_IMAGE_LAYOUT_GENERAL,
+                VK_IMAGE_LAYOUT_GENERAL,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
+            );
+        }
+
+        // Clear per-pixel PC overlay depth to +inf (1e30).
+        CompositeParamsUbo clearDepthUbo{};
+        clearDepthUbo.mode = 5;
+        clearDepthUbo.outputIsHdr = m_enableHdr ? 1u : 0u;
+        pushAndDispatchComposite(clearDepthUbo, VK_NULL_HANDLE, VK_NULL_HANDLE);
+
+        // Draw opaque panels first (depth-tested & depth-writing in any order), then translucent
+        // panels back-to-front (depth-tested against opaque depth).
+        uint32_t order[8];
+        float distSq[8];
+        bool isOpaqueArr[8];
+        const float eyeMid[3] = {
+            0.5f * (pcOverlayMask.eyes[0].position[0] + pcOverlayMask.eyes[1].position[0]),
+            0.5f * (pcOverlayMask.eyes[0].position[1] + pcOverlayMask.eyes[1].position[1]),
+            0.5f * (pcOverlayMask.eyes[0].position[2] + pcOverlayMask.eyes[1].position[2]),
+        };
+        for (uint32_t q = 0; q < pcOverlayCount; ++q) {
+            order[q] = q;
+            const float dx = pcOverlayMask.quads[q].position[0] - eyeMid[0];
+            const float dy = pcOverlayMask.quads[q].position[1] - eyeMid[1];
+            const float dz = pcOverlayMask.quads[q].position[2] - eyeMid[2];
+            distSq[q] = dx * dx + dy * dy + dz * dz;
+            isOpaqueArr[q] = pcOverlayMask.quads[q].opacity >= 0.999f;
+        }
+        std::sort(order, order + pcOverlayCount, [&](uint32_t a, uint32_t b) {
+            if (isOpaqueArr[a] != isOpaqueArr[b]) {
+                return isOpaqueArr[a]; // opaque before translucent
+            }
+            return distSq[a] > distSq[b]; // back-to-front for translucent
+        });
+
+        const float localU[3] = { 1.0f, 0.0f, 0.0f };
+        const float localV[3] = { 0.0f, 1.0f, 0.0f };
+        const float localN[3] = { 0.0f, 0.0f, 1.0f };
+
+        for (uint32_t idx = 0; idx < pcOverlayCount; ++idx) {
+            const auto& quad = pcOverlayMask.quads[order[idx]];
+            const bool isOpaque = isOpaqueArr[order[idx]];
+            if (quad.sharedHandle == 0 || quad.width == 0 || quad.height == 0
+                || quad.size[0] <= 0.0f || quad.size[1] <= 0.0f || quad.opacity <= 0.001f) {
+                continue;
+            }
+            auto it = m_pcOverlayCache.find(quad.sharedHandle);
+            if (it == m_pcOverlayCache.end()) {
+                try {
+                    ImportedPcOverlayTex imported{};
+                    imported.img = m_ctx->ImportWin32Image(
+                        reinterpret_cast<HANDLE>(static_cast<uintptr_t>(quad.sharedHandle)),
+                        false,
+                        quad.width,
+                        quad.height,
+                        static_cast<DXGI_FORMAT>(quad.dxgiFormat),
+                        VK_IMAGE_USAGE_SAMPLED_BIT,
+                        1,
+                        1
+                    );
+                    imported.width = quad.width;
+                    imported.height = quad.height;
+                    imported.dxgiFormat = quad.dxgiFormat;
+                    it = m_pcOverlayCache.emplace(quad.sharedHandle, imported).first;
+                    Info(
+                        "VkFrameRenderer: imported PC overlay KMT handle %llu (%ux%u fmt=%u)\n",
+                        static_cast<unsigned long long>(quad.sharedHandle),
+                        quad.width,
+                        quad.height,
+                        quad.dxgiFormat
+                    );
+                } catch (const std::exception& e) {
+                    static uint64_t lastFailedHandle = 0;
+                    if (lastFailedHandle != quad.sharedHandle) {
+                        lastFailedHandle = quad.sharedHandle;
+                        Error(
+                            "VkFrameRenderer: ImportWin32Image failed for PC overlay handle %llu (%ux%u fmt=%u): %s\n",
+                            static_cast<unsigned long long>(quad.sharedHandle),
+                            quad.width,
+                            quad.height,
+                            quad.dxgiFormat,
+                            e.what()
+                        );
+                    }
+                    continue;
+                }
+            }
+            const auto& imported = it->second;
+            if (imported.img.sampleView == VK_NULL_HANDLE) {
+                continue;
+            }
+
+            VkImageMemoryBarrier2 quadBarriers[3]{};
+            uint32_t quadBarrierCount = 0;
+            quadBarriers[quadBarrierCount++] = {
+                VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                nullptr,
+                VK_PIPELINE_STAGE_2_NONE,
+                0,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                VK_IMAGE_LAYOUT_GENERAL,
+                VK_IMAGE_LAYOUT_GENERAL,
+                VK_QUEUE_FAMILY_IGNORED,
+                VK_QUEUE_FAMILY_IGNORED,
+                imported.img.image,
+                { VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS }
+            };
+            quadBarriers[quadBarrierCount++] = {
+                VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                nullptr,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                VK_IMAGE_LAYOUT_GENERAL,
+                VK_IMAGE_LAYOUT_GENERAL,
+                VK_QUEUE_FAMILY_IGNORED,
+                VK_QUEUE_FAMILY_IGNORED,
+                m_composedImg.image,
+                { VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS }
+            };
+            quadBarriers[quadBarrierCount++] = {
+                VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                nullptr,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                VK_IMAGE_LAYOUT_GENERAL,
+                VK_IMAGE_LAYOUT_GENERAL,
+                VK_QUEUE_FAMILY_IGNORED,
+                VK_QUEUE_FAMILY_IGNORED,
+                m_pcOverlayDepthImg.image,
+                { VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS }
+            };
+            VkDependencyInfo dep{};
+            dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            dep.imageMemoryBarrierCount = quadBarrierCount;
+            dep.pImageMemoryBarriers = quadBarriers;
+            fn.cmdPipelineBarrier2(cmd, &dep);
+
+            const auto fmt = static_cast<DXGI_FORMAT>(quad.dxgiFormat);
+            const bool isUnormSrgbContent = (fmt == DXGI_FORMAT_B8G8R8A8_UNORM
+                || fmt == DXGI_FORMAT_B8G8R8X8_UNORM
+                || fmt == DXGI_FORMAT_R8G8B8A8_UNORM);
+
+            CompositeParamsUbo ubo{};
+            ubo.mode = 2;
+            ubo.blendMode = isOpaque ? 0u : 3u;
+            ubo.inputColorAdjust = isUnormSrgbContent ? 2u : 0u;
+            ubo.outputIsHdr = m_enableHdr ? 1u : 0u;
+            ubo.encodingGamma = 1.0f;
+            ubo.eyeVisibility = 0;
+            ubo.quadOpacity = quad.opacity;
+
+            float worldU[3], worldV[3], worldN[3];
+            quatRotate(quad.orientation, localU, worldU);
+            quatRotate(quad.orientation, localV, worldV);
+            quatRotate(quad.orientation, localN, worldN);
+
+            for (int e = 0; e < 2; ++e) {
+                ubo.uvBounds[e][0] = quad.uv[0];
+                ubo.uvBounds[e][1] = quad.uv[1];
+                ubo.uvBounds[e][2] = quad.uv[2];
+                ubo.uvBounds[e][3] = quad.uv[3];
+
+                const auto& ev = pcOverlayMask.eyes[e];
+                ubo.eyeTans[e][0] = std::tan(ev.fov[0]);
+                ubo.eyeTans[e][1] = std::tan(ev.fov[1]);
+                ubo.eyeTans[e][2] = std::tan(ev.fov[2]);
+                ubo.eyeTans[e][3] = std::tan(ev.fov[3]);
+
+                const float invEyeQ[4]
+                    = { -ev.orientation[0], -ev.orientation[1], -ev.orientation[2], ev.orientation[3] };
+                const float relCenter[3] = {
+                    quad.position[0] - ev.position[0],
+                    quad.position[1] - ev.position[1],
+                    quad.position[2] - ev.position[2],
+                };
+                float eyeC[3], eyeU[3], eyeV[3], eyeN[3];
+                quatRotate(invEyeQ, relCenter, eyeC);
+                quatRotate(invEyeQ, worldU, eyeU);
+                quatRotate(invEyeQ, worldV, eyeV);
+                quatRotate(invEyeQ, worldN, eyeN);
+
+                for (int k = 0; k < 3; ++k) {
+                    ubo.quadCenter[e][k] = eyeC[k];
+                    ubo.quadAxisU[e][k] = eyeU[k] / quad.size[0];
+                    ubo.quadAxisV[e][k] = eyeV[k] / quad.size[1];
+                    ubo.quadNormal[e][k] = eyeN[k];
+                }
+                ubo.quadCenter[e][3] = quad.curve;
+                ubo.quadAxisU[e][3] = quad.size[0];
+                ubo.quadAxisV[e][3] = 0.0f;
+                ubo.quadNormal[e][3] = isOpaque ? 1.0f : 2.0f;
+            }
+            pushAndDispatchComposite(ubo, imported.img.sampleView, imported.img.sampleView);
+            drewBase = true;
+        }
+    }
+#endif
 
     // Pre-encode occlusion masking behind opaque stationary headset overlay panels.
     // Writes solid linear black into m_composedImg BEFORE grain, color correction, FFR, HEVC,
@@ -1253,16 +1554,18 @@ uint64_t VkFrameRenderer::RenderPicture(
     VkDescriptorImageInfo srcInfo{ m_linearClampSampler, srcView, VK_IMAGE_LAYOUT_GENERAL };
     VkDescriptorImageInfo sdrOut{ VK_NULL_HANDLE, m_enableHdr ? m_dummyRgba8.storageView : m_composedImg.storageView, VK_IMAGE_LAYOUT_GENERAL };
     VkDescriptorImageInfo hdrOut{ VK_NULL_HANDLE, m_enableHdr ? m_composedImg.storageView : m_dummyRgba16f.storageView, VK_IMAGE_LAYOUT_GENERAL };
+    VkDescriptorImageInfo depthOut{ VK_NULL_HANDLE, m_dummyR32f.storageView, VK_IMAGE_LAYOUT_GENERAL };
     VkDescriptorBufferInfo bufInfo{ m_compositeUbo.buffer, offset, sizeof(CompositeParamsUbo) };
-    VkWriteDescriptorSet writes[5]{
+    VkWriteDescriptorSet writes[6]{
         { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &srcInfo, nullptr, nullptr },
         { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &srcInfo, nullptr, nullptr },
         { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &sdrOut, nullptr, nullptr },
         { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &hdrOut, nullptr, nullptr },
         { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 4, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bufInfo, nullptr },
+        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &depthOut, nullptr, nullptr },
     };
     fn.cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_compositePipe.pipeline);
-    fn.cmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_compositePipe.layout, 0, 5, writes);
+    fn.cmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_compositePipe.layout, 0, 6, writes);
     fn.cmdDispatch(cmd, divUp(m_renderWidth, 16), divUp(m_renderHeight, 16), 1);
 
     RecordPostPasses(cmd, targetTimestampNs);

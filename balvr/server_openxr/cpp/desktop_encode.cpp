@@ -75,6 +75,18 @@ struct MonitorCapture {
 
 static std::map<uint32_t, MonitorCapture> g_monitors;
 
+struct SharedExportTex {
+    ComPtr<ID3D11Texture2D> tex;
+    ComPtr<ID3D11RenderTargetView> rtv;
+    uint64_t handle = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    uint64_t lastSerial = UINT64_MAX;
+};
+
+static std::map<std::pair<uint32_t, uint64_t>, SharedExportTex> g_shared_exports;
+
 struct DesktopBlit {
     ComPtr<ID3D11VertexShader> vs;
     ComPtr<ID3D11PixelShader> ps;
@@ -111,6 +123,7 @@ static const char* FULLSCREEN_VS = R"(
 static void release_desktop_sources() {
     g_desktop_blit = {};
     g_desktop_warp = {};
+    g_shared_exports.clear();
     window_capture_shutdown();
     for (auto& entry : g_monitors) {
         if (entry.second.copy) {
@@ -1274,4 +1287,161 @@ extern "C" bool balvr_desktop_encode(
     window_capture_end_frame();
     video_player_end_frame();
     return every_stream;
+}
+
+struct DesktopSharedSource {
+    uint32_t kind;
+    uint64_t id;
+};
+
+struct DesktopSharedExport {
+    uint32_t kind;
+    uint64_t id;
+    uint64_t sharedHandle;
+    uint32_t width;
+    uint32_t height;
+    uint32_t dxgiFormat;
+};
+
+// Capture-only export for PC-composited VR overlay overflow panels. Copies each requested
+// source into a D3D11_RESOURCE_MISC_SHARED texture on content serial change and flushes so
+// the VR server's Vulkan compositor can sample it cross-process via KMT handle.
+extern "C" uint32_t balvr_desktop_export_shared(
+    const DesktopSharedSource* sources,
+    uint32_t count,
+    DesktopSharedExport* out
+) {
+    if (!g_device) {
+        return 0;
+    }
+    if (!sources || count == 0 || !out) {
+        g_shared_exports.clear();
+        return 0;
+    }
+
+    // Evict shared textures no longer requested.
+    for (auto it = g_shared_exports.begin(); it != g_shared_exports.end();) {
+        bool keep = false;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (it->first.first == sources[i].kind && it->first.second == sources[i].id) {
+                keep = true;
+                break;
+            }
+        }
+        if (!keep) {
+            it = g_shared_exports.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    window_capture_begin_frame();
+    struct Captured {
+        uint32_t kind;
+        uint64_t id;
+        ID3D11Texture2D* texture;
+        const uint64_t* serial;
+    };
+    std::vector<Captured> captured;
+    captured.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        DesktopRegion region{};
+        region.kind = sources[i].kind;
+        region.id = sources[i].id;
+        const uint64_t* serial = nullptr;
+        ID3D11Texture2D* texture = capture_source(region, &serial);
+        captured.push_back(Captured{ sources[i].kind, sources[i].id, texture, serial });
+    }
+    window_capture_resolve(g_device->GetContext());
+
+    ID3D11Device* device = g_device->GetDevice();
+    ID3D11DeviceContext* context = g_device->GetContext();
+    bool anyCopied = false;
+    uint32_t written = 0;
+
+    for (const auto& c : captured) {
+        if (!c.texture) {
+            continue;
+        }
+        D3D11_TEXTURE2D_DESC desc{};
+        c.texture->GetDesc(&desc);
+        if (desc.Width == 0 || desc.Height == 0) {
+            continue;
+        }
+
+        // Always export as DXGI_FORMAT_B8G8R8A8_UNORM so legacy KMT shared handles succeed
+        // across D3D11 -> Vulkan even when the desktop monitor is 10-bit/HDR/B8G8R8X8.
+        constexpr DXGI_FORMAT kExportFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
+        auto& slot = g_shared_exports[{ c.kind, c.id }];
+        if (!slot.tex || slot.width != desc.Width || slot.height != desc.Height) {
+            slot = {};
+            D3D11_TEXTURE2D_DESC sharedDesc{};
+            sharedDesc.Width = desc.Width;
+            sharedDesc.Height = desc.Height;
+            sharedDesc.MipLevels = 1;
+            sharedDesc.ArraySize = 1;
+            sharedDesc.Format = kExportFormat;
+            sharedDesc.SampleDesc.Count = 1;
+            sharedDesc.Usage = D3D11_USAGE_DEFAULT;
+            sharedDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+            sharedDesc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+
+            ComPtr<ID3D11Texture2D> tex;
+            if (FAILED(device->CreateTexture2D(&sharedDesc, nullptr, &tex)) || !tex) {
+                continue;
+            }
+            ComPtr<ID3D11RenderTargetView> rtv;
+            if (FAILED(device->CreateRenderTargetView(tex.Get(), nullptr, &rtv)) || !rtv) {
+                continue;
+            }
+            ComPtr<IDXGIResource> dxgiRes;
+            HANDLE h = nullptr;
+            if (FAILED(tex.As(&dxgiRes)) || !dxgiRes || FAILED(dxgiRes->GetSharedHandle(&h)) || !h) {
+                continue;
+            }
+            slot.tex = tex;
+            slot.rtv = rtv;
+            slot.handle = reinterpret_cast<uint64_t>(h);
+            slot.width = desc.Width;
+            slot.height = desc.Height;
+            slot.format = kExportFormat;
+            slot.lastSerial = UINT64_MAX;
+        }
+
+        const uint64_t serial = c.serial ? *c.serial : 0;
+        if (slot.lastSerial != serial || serial == 0) {
+            if (desc.Format == kExportFormat) {
+                context->CopySubresourceRegion(slot.tex.Get(), 0, 0, 0, 0, c.texture, 0, nullptr);
+            } else {
+                blit_region(
+                    c.texture,
+                    slot.rtv.Get(),
+                    0.f,
+                    0.f,
+                    static_cast<float>(desc.Width),
+                    static_cast<float>(desc.Height)
+                );
+                ID3D11RenderTargetView* unbound = nullptr;
+                context->OMSetRenderTargets(1, &unbound, nullptr);
+            }
+            slot.lastSerial = serial;
+            anyCopied = true;
+        }
+
+        out[written++] = DesktopSharedExport{
+            c.kind,
+            c.id,
+            slot.handle,
+            slot.width,
+            slot.height,
+            static_cast<uint32_t>(slot.format),
+        };
+    }
+
+    if (anyCopied) {
+        context->Flush();
+    }
+    window_capture_end_frame();
+    video_player_end_frame();
+    return written;
 }

@@ -374,9 +374,27 @@ pub enum ClientControlPacket {
     /// Opaque stationary VR overlay panel quads (in client STAGE space, already inset for ATW
     /// safety) that the PC pre-encode pass can solid-black-fill to reclaim video bitrate.
     VrOcclusionMask(Vec<VrOcclusionQuad>),
+    /// Overflow VR overlay panels (panels beyond the headset's OpenXR quad budget) to be
+    /// composited directly on the PC GPU before VR encoding (zero extra headset decoders/layers).
+    VrPcOverlayPanels(Vec<VrPcOverlayPanel>),
 }
 
-pub use balvr_common::openxr_session::VrOcclusionQuad;
+pub use balvr_common::openxr_session::{VrOcclusionQuad, VrPcOverlayQuad};
+
+/// An overflow VR overlay panel sent from headset to PC (in client STAGE space) for direct
+/// PC-side GPU compositing before VR encode.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct VrPcOverlayPanel {
+    pub panel_id: u64,
+    pub source: StreamSourceId,
+    pub position: [f32; 3],
+    pub orientation: [f32; 4],
+    pub size: [f32; 2],
+    pub uv: [f32; 4],
+    pub opacity: f32,
+    /// Half the horizontal arc angle in radians (0.0 = flat quad).
+    pub curve: f32,
+}
 
 /// The eyes' resting point on one shown desktop or window.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
@@ -992,6 +1010,17 @@ pub mod overlay_ipc {
         pub decoder_limits: Option<OverlayDecoderLimits>,
     }
 
+    /// Shared D3D11 KMT texture handle exported by the VR overlay sidecar for direct PC GPU
+    /// compositing of overflow VR overlay panels (zero video encoding / zero network video).
+    #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct PcCompositeTextureInfo {
+        pub source: StreamSourceId,
+        pub shared_handle: u64,
+        pub width: u32,
+        pub height: u32,
+        pub dxgi_format: u32,
+    }
+
     #[derive(Serialize, Deserialize, Clone, Debug)]
     pub enum OverlayIpcFromServer {
         Start(OverlayServerInit),
@@ -1007,6 +1036,8 @@ pub mod overlay_ipc {
         DesktopGaze(Option<DesktopGaze>),
         DesktopPlayer(DesktopPlayerControl),
         DesktopKey(DesktopKey),
+        /// Capture-only sources exported via shared D3D11 KMT handles for PC-side VR compositing.
+        SetPcCompositeSources(Vec<StreamSourceId>),
         Shutdown,
     }
 
@@ -1015,12 +1046,14 @@ pub mod overlay_ipc {
         Streams(DesktopStreams),
         Players(Vec<DesktopPlayerState>),
         ShowSource(DesktopShowSource),
+        PcCompositeTextures(Vec<PcCompositeTextureInfo>),
     }
 
     pub enum OverlayIpcToServer {
         Streams(DesktopStreams),
         Players(Vec<DesktopPlayerState>),
         ShowSource(DesktopShowSource),
+        PcCompositeTextures(Vec<PcCompositeTextureInfo>),
         DecoderConfig {
             stream: u8,
             codec: CodecType,
@@ -1093,6 +1126,9 @@ pub mod overlay_ipc {
             }
             OverlayIpcToServer::ShowSource(s) => {
                 write_control(w, &OverlayToServerControl::ShowSource(*s))
+            }
+            OverlayIpcToServer::PcCompositeTextures(t) => {
+                write_control(w, &OverlayToServerControl::PcCompositeTextures(t.clone()))
             }
             OverlayIpcToServer::DecoderConfig {
                 stream,
@@ -1182,6 +1218,9 @@ pub mod overlay_ipc {
                     OverlayToServerControl::Streams(s) => OverlayIpcToServer::Streams(s),
                     OverlayToServerControl::Players(p) => OverlayIpcToServer::Players(p),
                     OverlayToServerControl::ShowSource(s) => OverlayIpcToServer::ShowSource(s),
+                    OverlayToServerControl::PcCompositeTextures(t) => {
+                        OverlayIpcToServer::PcCompositeTextures(t)
+                    }
                 })
             }
             TAG_DECODER_CONFIG => {

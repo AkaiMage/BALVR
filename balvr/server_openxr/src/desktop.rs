@@ -133,6 +133,11 @@ trait DesktopSessionSink: Send + Sync {
     fn send_desktop_player_states(&self, states: Vec<DesktopPlayerState>);
     fn show_desktop_source(&self, show: DesktopShowSource);
     fn publish_desktop_streams(&self, streams: DesktopStreams);
+    fn publish_pc_composite_textures(
+        &self,
+        _textures: Vec<balvr_packets::overlay_ipc::PcCompositeTextureInfo>,
+    ) {
+    }
     fn desktop_bitrate_bps(&self) -> u64;
 }
 
@@ -246,6 +251,16 @@ impl DesktopSessionSink for OverlayIpcSink {
         );
     }
 
+    fn publish_pc_composite_textures(
+        &self,
+        textures: Vec<balvr_packets::overlay_ipc::PcCompositeTextureInfo>,
+    ) {
+        let _ = balvr_packets::overlay_ipc::write_to_server(
+            &mut *self.writer.lock(),
+            &balvr_packets::overlay_ipc::OverlayIpcToServer::PcCompositeTextures(textures),
+        );
+    }
+
     fn desktop_bitrate_bps(&self) -> u64 {
         self.bitrate_bps.load(Ordering::Relaxed)
     }
@@ -320,6 +335,8 @@ struct LiveSources {
     detail: HashMap<StreamSourceId, DesktopSourceDetail>,
     /// Where the eyes rest on a shown source, from the headset's eye tracking.
     gaze: Option<DesktopGaze>,
+    /// Sources requested for PC-side Vulkan compositing (VR overlay overflow panels #3..N).
+    pc_composite_sources: Vec<StreamSourceId>,
 }
 
 impl LiveSources {
@@ -784,7 +801,11 @@ pub fn run() {
     let context = Arc::new(context);
     context.start_connection();
     info!("Desktop streamer listening");
-    run_event_loop(context as Arc<dyn DesktopSessionSink>, events);
+    run_event_loop(
+        context as Arc<dyn DesktopSessionSink>,
+        events,
+        Arc::new(Mutex::new(LiveSources::default())),
+    );
 }
 
 /// Sidecar mode spawned on demand by a VR session (`server_openvr` or `server_openxr`).
@@ -816,6 +837,8 @@ pub fn run_overlay(port: u16) {
         bitrate_bps: AtomicU64::new(40_000_000),
     });
     let (events_tx, events_rx) = std::sync::mpsc::channel::<ServerCoreEvent>();
+    let sources = Arc::new(Mutex::new(LiveSources::default()));
+    let sources_for_reader = Arc::clone(&sources);
     let sink_for_reader = Arc::clone(&sink);
     let reader_thread = thread::spawn(move || {
         let mut reader = std::io::BufReader::new(read_stream);
@@ -890,6 +913,9 @@ pub fn run_overlay(port: u16) {
                 OverlayIpcFromServer::DesktopKey(k) => {
                     let _ = events_tx.send(ServerCoreEvent::DesktopKey(k));
                 }
+                OverlayIpcFromServer::SetPcCompositeSources(pc_sources) => {
+                    sources_for_reader.lock().pc_composite_sources = pc_sources;
+                }
                 OverlayIpcFromServer::Shutdown => {
                     let _ = events_tx.send(ServerCoreEvent::ShutdownPending);
                     break;
@@ -899,13 +925,14 @@ pub fn run_overlay(port: u16) {
         let _ = events_tx.send(ServerCoreEvent::ShutdownPending);
     });
 
-    run_event_loop(sink as Arc<dyn DesktopSessionSink>, events_rx);
+    run_event_loop(sink as Arc<dyn DesktopSessionSink>, events_rx, sources);
     let _ = reader_thread.join();
 }
 
 fn run_event_loop(
     context: Arc<dyn DesktopSessionSink>,
     events: std::sync::mpsc::Receiver<ServerCoreEvent>,
+    sources: Arc<Mutex<LiveSources>>,
 ) {
     let bytes = Arc::new(StreamBytes::default());
     desktop_encoder::set_desktop_sink(Some(Arc::new(DesktopVideo {
@@ -916,7 +943,6 @@ fn run_event_loop(
     let mut mouse = MouseHold::default();
     let mut wheel = Wheel::default();
     let mut keyboard = KeyboardHold::default();
-    let sources = Arc::new(Mutex::new(LiveSources::default()));
     let mut capture: Option<Capture> = None;
     let mut next_player_report = Instant::now();
 
@@ -964,6 +990,7 @@ fn run_event_loop(
                 // The next headset's panels are not this one's.
                 sources.detail.clear();
                 sources.gaze = None;
+                sources.pc_composite_sources.clear();
             }
             ServerCoreEvent::RequestIDR => {
                 if let Some(capture) = &capture {
@@ -1304,6 +1331,11 @@ fn capture_loop(
     let mut watched_window = 0u64;
     let mut focused_frame = false;
     let mut last_watched: Option<StreamSourceId> = None;
+    let mut last_pc_sources: Vec<StreamSourceId> = Vec::new();
+    let mut published_pc_textures: Vec<balvr_packets::overlay_ipc::PcCompositeTextureInfo> =
+        Vec::new();
+    let mut next_pc_export = Instant::now();
+    const PC_EXPORT_INTERVAL: Duration = Duration::from_millis(33);
     while shared.running.load(Ordering::Acquire) {
         let now_generation = shared.generation.load(Ordering::Acquire);
         if now_generation != generation {
@@ -1643,10 +1675,34 @@ fn capture_loop(
             }
         }
 
+        // Export capture-only D3D11 KMT shared textures for PC-composited VR overlay overflow panels.
+        let pc_sources = sources.lock().pc_composite_sources.clone();
+        let pc_sources_changed = pc_sources != last_pc_sources;
+        if pc_sources_changed {
+            last_pc_sources = pc_sources.clone();
+        }
+        let now = Instant::now();
+        if pc_sources.is_empty() {
+            if !published_pc_textures.is_empty() || pc_sources_changed {
+                let _ = desktop_encoder::export_desktop_shared(&[]);
+                if !published_pc_textures.is_empty() {
+                    published_pc_textures.clear();
+                    context.publish_pc_composite_textures(Vec::new());
+                }
+            }
+        } else if pc_sources_changed || now >= next_pc_export {
+            let exported = desktop_encoder::export_desktop_shared(&pc_sources);
+            next_pc_export = Instant::now() + PC_EXPORT_INTERVAL;
+            if exported != published_pc_textures {
+                context.publish_pc_composite_textures(exported.clone());
+                published_pc_textures = exported;
+            }
+        }
+
         // A background stream that is due but waiting out its frame period wakes then, so a
         // slow looked-at stream does not hold it there.
         let now = Instant::now();
-        let wake = streams
+        let mut wake = streams
             .iter()
             .enumerate()
             .filter(|(_, stream)| !stream.sight.paused)
@@ -1660,6 +1716,9 @@ fn capture_loop(
             })
             .min()
             .unwrap_or_else(|| Instant::now() + IDLE_WAIT);
+        if !last_pc_sources.is_empty() {
+            wake = wake.min(next_pc_export);
+        }
         let sleep = wake
             .saturating_duration_since(Instant::now())
             .min(IDLE_WAIT);
