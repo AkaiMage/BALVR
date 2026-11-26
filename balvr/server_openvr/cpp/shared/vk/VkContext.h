@@ -87,6 +87,7 @@ struct VkFuncs {
     PFN_vkCreateSemaphore createSemaphore = nullptr;
     PFN_vkDestroySemaphore destroySemaphore = nullptr;
     PFN_vkWaitSemaphores waitSemaphores = nullptr;
+    PFN_vkSignalSemaphore signalSemaphore = nullptr;
     PFN_vkGetSemaphoreCounterValue getSemaphoreCounterValue = nullptr;
     PFN_vkCreateFence createFence = nullptr;
     PFN_vkDestroyFence destroyFence = nullptr;

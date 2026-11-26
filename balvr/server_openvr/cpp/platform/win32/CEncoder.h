@@ -138,9 +138,23 @@ private:
         balvr::vk::VkImageResource resource{};
         DXGI_FORMAT dxgiFormat = DXGI_FORMAT_UNKNOWN;
     };
+    struct PendingVkFrame {
+        bool valid = false;
+        uint64_t presentationTime = 0;
+        uint64_t targetTimestampNs = 0;
+        std::vector<balvr::vk::VkStereoLayer> layers;
+        std::vector<balvr::vk::VkQuadLayer> quads;
+        balvr::vk::VkEyeView eyeViews[2]{};
+        bool hasEyeViews = false;
+        std::vector<balvr::vk::VkSemaphoreWait> waits;
+        std::vector<balvr::vk::VkSemaphoreSignal> signals;
+    };
     void InitializeVulkanBridge(std::shared_ptr<CD3DRender> d3dRender);
     void ShutdownVulkanBridge();
     void ClearVkImportCache();
+    void DiscardPendingVkFrame();
+    bool PollPendingVkFrame(uint64_t timeoutNs);
+    void SignalPendingSemaphores(const std::vector<balvr::vk::VkSemaphoreSignal>& signals);
     const ImportedVkTexture* ImportD3DTextureToVulkan(ID3D11Texture2D* texture);
     VkSemaphore ImportExternalFenceToVulkan(HANDLE fenceNtHandle);
     void TouchD3DTextureForSync(ID3D11Texture2D* texture, DXGI_FORMAT format);
@@ -182,6 +196,8 @@ private:
     std::atomic<bool> m_bExiting{ false };
     uint64_t m_presentationTime = 0;
     uint64_t m_targetTimestampNs = 0;
+    uint64_t m_lastGameTimestampNs = 0;
+    uint64_t m_lastEncodedTimestampNs = 0;
 
     struct PerEyeEncodeReport {
         std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
@@ -203,6 +219,9 @@ private:
     VkSemaphore m_vkSyncTimeline = VK_NULL_HANDLE;
     uint64_t m_syncFenceVal = 0;
     std::atomic<uint64_t> m_lastRenderTimelineVal{ 0 };
+    std::mutex m_pendingMutex;
+    PendingVkFrame m_pendingVkFrame;
+    std::atomic<bool> m_hasPendingVkFrame{ false };
     bool m_useVulkanPipeline = false;
     std::unordered_map<ID3D11Texture2D*, ImportedVkTexture> m_vkImportedTextures;
     std::unordered_map<HANDLE, VkSemaphore> m_vkImportedFences;

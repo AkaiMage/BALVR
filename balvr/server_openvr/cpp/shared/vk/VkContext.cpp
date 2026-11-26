@@ -473,6 +473,7 @@ void VkContext::LoadDeviceFuncs() {
     loadDevProc(g, m_device, "vkCreateSemaphore", m_fn.createSemaphore);
     loadDevProc(g, m_device, "vkDestroySemaphore", m_fn.destroySemaphore);
     loadDevProc(g, m_device, "vkWaitSemaphores", m_fn.waitSemaphores);
+    loadDevProc(g, m_device, "vkSignalSemaphore", m_fn.signalSemaphore);
     loadDevProc(g, m_device, "vkGetSemaphoreCounterValue", m_fn.getSemaphoreCounterValue);
     loadDevProc(g, m_device, "vkCreateFence", m_fn.createFence);
     loadDevProc(g, m_device, "vkDestroyFence", m_fn.destroyFence);

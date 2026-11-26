@@ -417,6 +417,9 @@ extern "C" FfiColorCorrection GetColorCorrection();
 extern "C" FfiFoveationCenters GetEyeTrackedFoveationCenters(unsigned long long targetTimestampNs);
 extern "C" FfiVrOcclusionMask GetVrOcclusionMask(unsigned long long targetTimestampNs);
 extern "C" FfiVrPcOverlayMask GetVrPcOverlayQuads(unsigned long long targetTimestampNs);
+extern "C" bool CloneHeadPoseForRecomposite(
+    unsigned long long srcTimestampNs, unsigned long long dstTimestampNs
+);
 extern "C" void ReportEncoderFoveationCenters(
     unsigned long long targetTimestampNs, float leftX, float leftY, float rightX, float rightY
 );

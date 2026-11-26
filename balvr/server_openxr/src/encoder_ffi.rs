@@ -782,6 +782,28 @@ extern "C" fn GetVrOcclusionMask(timestamp_ns: u64) -> bindings::FfiVrOcclusionM
 }
 
 #[unsafe(no_mangle)]
+extern "C" fn CloneHeadPoseForRecomposite(src_timestamp_ns: u64, dst_timestamp_ns: u64) -> bool {
+    if VR_PC_OVERLAY_QUADS.lock().is_empty() {
+        return false;
+    }
+    let src_ts = Duration::from_nanos(src_timestamp_ns);
+    let dst_ts = Duration::from_nanos(dst_timestamp_ns);
+    let mut views_q = FRAME_VIEWS.lock();
+    let Some(views) = views_q
+        .iter()
+        .rev()
+        .find_map(|(ts, v)| (*ts == src_ts).then_some(*v))
+    else {
+        return false;
+    };
+    views_q.push_back((dst_ts, views));
+    if views_q.len() > 360 {
+        views_q.pop_front();
+    }
+    true
+}
+
+#[unsafe(no_mangle)]
 extern "C" fn GetVrPcOverlayQuads(timestamp_ns: u64) -> bindings::FfiVrPcOverlayMask {
     let empty = bindings::FfiVrPcOverlayMask {
         count: 0,

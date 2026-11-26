@@ -4,11 +4,14 @@
 #include "balvr_server/openvr_driver_wrap.h"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
+
+struct FfiVrPcOverlayMask;
 
 namespace balvr::vk {
 
@@ -115,6 +118,12 @@ public:
         uint32_t extraSignalCount = 0
     );
 
+    // Re-composites fresh PC-composited VR overlay panels + fresh eye-tracked FFR onto the last
+    // clean VR game scene (`m_baseVrSceneImg`) independently of the game's render framerate.
+    // Returns the new RenderTimeline() value, or 0 if unavailable / no active PC panels.
+    uint64_t RecompositePcOverlayFrame(uint64_t targetTimestampNs);
+    bool HasBaseVrScene() const { return m_hasBaseVrScene.load(std::memory_order_acquire); }
+
     // Converts a slice of the rendered output image (offsetX, dst.width x dst.height) directly
     // into a multi-planar NV12 or P010 VkImage on the async compute queue.
     // Waits on `waitRenderValue` on RenderTimeline() (plus optional `waitBinarySem`) and signals
@@ -184,6 +193,13 @@ private:
         VkImageView directRightView = VK_NULL_HANDLE,
         VkImageLayout directLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
     );
+#ifdef _WIN32
+    void RecordPcOverlayPasses(
+        VkCommandBuffer cmd,
+        const FfiVrPcOverlayMask& pcOverlayMask,
+        uint32_t pcOverlayCount
+    );
+#endif
 
     std::shared_ptr<VkContext> m_ctx;
     bool m_initialized = false;
@@ -223,6 +239,10 @@ private:
     VkImageResource m_dummyR32f{};
     // Lazily allocated R32_SFLOAT per-pixel depth buffer for PC-composited VR overlay quads.
     VkImageResource m_pcOverlayDepthImg{};
+    // Lazily allocated snapshot of the clean pre-panel VR game scene for independent 90 Hz
+    // PC overlay re-compositing when the VR game drops below display refresh rate.
+    VkImageResource m_baseVrSceneImg{};
+    std::atomic<bool> m_hasBaseVrScene{ false };
 
     // Ring of CompositeParams UBO slots (enough for multi-layer + quads across kCmdRingSize).
     static constexpr uint32_t kMaxCompositeSlots = 64;

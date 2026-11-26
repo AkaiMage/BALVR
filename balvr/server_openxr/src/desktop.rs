@@ -1335,7 +1335,7 @@ fn capture_loop(
     let mut published_pc_textures: Vec<balvr_packets::overlay_ipc::PcCompositeTextureInfo> =
         Vec::new();
     let mut next_pc_export = Instant::now();
-    const PC_EXPORT_INTERVAL: Duration = Duration::from_millis(33);
+    const PC_EXPORT_INTERVAL: Duration = Duration::from_millis(11);
     while shared.running.load(Ordering::Acquire) {
         let now_generation = shared.generation.load(Ordering::Acquire);
         if now_generation != generation {

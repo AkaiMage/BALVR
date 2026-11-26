@@ -963,6 +963,31 @@ extern "C" fn get_vr_occlusion_mask(timestamp_ns: u64) -> FfiVrOcclusionMask {
     out
 }
 
+#[unsafe(export_name = "CloneHeadPoseForRecomposite")]
+extern "C" fn clone_head_pose_for_recomposite(
+    src_timestamp_ns: u64,
+    dst_timestamp_ns: u64,
+) -> bool {
+    if !balvr_server_core::has_vr_pc_overlay_panels() {
+        return false;
+    }
+    let src_ts = Duration::from_nanos(src_timestamp_ns);
+    let dst_ts = Duration::from_nanos(dst_timestamp_ns);
+    let mut queue = HEAD_POSE_QUEUE.lock();
+    let Some(pose) = queue
+        .iter()
+        .rev()
+        .find_map(|(ts, p)| (*ts == src_ts).then_some(*p))
+    else {
+        return false;
+    };
+    queue.push_back((dst_ts, pose));
+    while queue.len() > 360 {
+        queue.pop_front();
+    }
+    true
+}
+
 #[unsafe(export_name = "GetVrPcOverlayQuads")]
 extern "C" fn get_vr_pc_overlay_quads(timestamp_ns: u64) -> FfiVrPcOverlayMask {
     let empty = FfiVrPcOverlayMask {
