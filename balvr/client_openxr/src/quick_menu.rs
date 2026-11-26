@@ -42,6 +42,7 @@ pub enum QuickMenuAction {
 #[derive(Clone, Copy, Debug)]
 pub struct QuickMenuState {
     pub overlay_mode: bool,
+    pub edit_mode: bool,
     pub dark_room: bool,
     pub keyboard_shown: bool,
 }
@@ -61,27 +62,29 @@ struct MenuItem {
 
 fn items_for(state: QuickMenuState) -> Vec<MenuItem> {
     let mut items = Vec::with_capacity(8);
-    if state.overlay_mode {
+    if state.overlay_mode && state.edit_mode {
         items.push(MenuItem {
             action: QuickMenuAction::ResumeGame,
             label: "Resume VR game".to_string(),
             style: ButtonStyle::Primary,
         });
     }
-    items.push(MenuItem {
-        action: QuickMenuAction::NewPanel,
-        label: "+ New panel".to_string(),
-        style: ButtonStyle::Normal,
-    });
-    items.push(MenuItem {
-        action: QuickMenuAction::ToggleKeyboard,
-        label: if state.keyboard_shown {
-            "Hide keyboard".to_string()
-        } else {
-            "Virtual keyboard".to_string()
-        },
-        style: ButtonStyle::Normal,
-    });
+    if !state.overlay_mode || state.edit_mode {
+        items.push(MenuItem {
+            action: QuickMenuAction::NewPanel,
+            label: "+ New panel".to_string(),
+            style: ButtonStyle::Normal,
+        });
+        items.push(MenuItem {
+            action: QuickMenuAction::ToggleKeyboard,
+            label: if state.keyboard_shown {
+                "Hide keyboard".to_string()
+            } else {
+                "Virtual keyboard".to_string()
+            },
+            style: ButtonStyle::Normal,
+        });
+    }
     items.push(MenuItem {
         action: QuickMenuAction::Recenter,
         label: "Recenter view".to_string(),
@@ -206,11 +209,14 @@ impl QuickMenu {
     }
 
     /// Polls controller/hand aim rays against the Quick Menu. Returns `(hit_any_hand, clicked_action)`.
+    /// When `emit_miss_rays` is true (e.g. Quick Menu open outside Edit Mode), hands aiming beside
+    /// the card still emit a short non-hitting beam so the user can guide their pointer onto it.
     pub fn poll(
         &mut self,
         state: QuickMenuState,
         aims: [Option<Pose>; 2],
         trigger: [bool; 2],
+        emit_miss_rays: bool,
     ) -> (bool, Option<QuickMenuAction>) {
         if !self.open {
             self.prev_trigger = trigger;
@@ -238,36 +244,46 @@ impl QuickMenu {
             };
             let local_origin = inv.orientation * (aim.position - self.pose.position);
             let local_dir = inv.orientation * (aim.orientation * Vec3::NEG_Z);
-            if local_dir.z.abs() < 1e-5 {
-                continue;
-            }
-            let t = (0.016 - local_origin.z) / local_dir.z;
-            if !(0.05..=6.0).contains(&t) {
-                continue;
-            }
-            let hit = local_origin + local_dir * t;
-            if hit.x.abs() <= half_w && hit.y.abs() <= half_h {
-                hit_any = true;
-                let world_hit = self.pose.position + self.pose.orientation * hit;
-                self.markers[hand] = Some(PointerRay {
-                    origin: aim.position,
-                    end: world_hit,
-                    hit: true,
-                    pressed: down,
-                    right: hand == 1,
-                });
-                if hit.x.abs() <= BUTTON_W_M * 0.5 {
-                    for (idx, item) in items.iter().enumerate() {
-                        let cy = Self::button_center_y(count, idx);
-                        if (hit.y - cy).abs() <= BUTTON_H_M * 0.5 {
-                            hovered = Some(idx);
-                            if rising {
-                                clicked = Some(item.action);
+            let mut hit_card = false;
+            if local_dir.z.abs() >= 1e-5 {
+                let t = (0.016 - local_origin.z) / local_dir.z;
+                if (0.05..=6.0).contains(&t) {
+                    let hit = local_origin + local_dir * t;
+                    if hit.x.abs() <= half_w && hit.y.abs() <= half_h {
+                        hit_card = true;
+                        hit_any = true;
+                        let world_hit = self.pose.position + self.pose.orientation * hit;
+                        self.markers[hand] = Some(PointerRay {
+                            origin: aim.position,
+                            end: world_hit,
+                            hit: true,
+                            pressed: down,
+                            right: hand == 1,
+                        });
+                        if hit.x.abs() <= BUTTON_W_M * 0.5 {
+                            for (idx, item) in items.iter().enumerate() {
+                                let cy = Self::button_center_y(count, idx);
+                                if (hit.y - cy).abs() <= BUTTON_H_M * 0.5 {
+                                    hovered = Some(idx);
+                                    if rising {
+                                        clicked = Some(item.action);
+                                    }
+                                    break;
+                                }
                             }
-                            break;
                         }
                     }
                 }
+            }
+            if !hit_card && emit_miss_rays {
+                let world_dir = aim.orientation * Vec3::NEG_Z;
+                self.markers[hand] = Some(PointerRay {
+                    origin: aim.position,
+                    end: aim.position + world_dir * MENU_DISTANCE_M,
+                    hit: false,
+                    pressed: down,
+                    right: hand == 1,
+                });
             }
         }
         self.hovered = hovered;

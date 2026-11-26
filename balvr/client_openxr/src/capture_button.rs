@@ -18,12 +18,14 @@ const HOLD: Duration = Duration::from_millis(400);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub enum CaptureGesture {
-    /// Short tap with no chord button pressed (context-sensitive: panel menu / Quick Menu / Edit Mode).
+    /// Short tap with no chord button pressed (context-sensitive: panel menu / Quick Menu).
     Tap,
     /// `Capture + A` or `Capture + X`.
     Recenter,
     /// `Capture + B` or `Capture + Y`.
     ToggleKeyboard,
+    /// `Capture + Left/Right Grip`.
+    ToggleEditMode,
     /// `Capture + Left/Right Trigger`.
     ToggleFlashlight { right: bool },
 }
@@ -34,6 +36,7 @@ pub struct CaptureButton {
     flashlight_fired: [bool; 2],
     recenter_fired: bool,
     keyboard_fired: bool,
+    edit_mode_fired: bool,
 }
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -44,6 +47,7 @@ impl CaptureButton {
             flashlight_fired: [false; 2],
             recenter_fired: false,
             keyboard_fired: false,
+            edit_mode_fired: false,
         }
     }
 
@@ -55,6 +59,7 @@ impl CaptureButton {
         self.flashlight_fired = [false; 2];
         self.recenter_fired = false;
         self.keyboard_fired = false;
+        self.edit_mode_fired = false;
         CAPTURE_HELD.store(true, Ordering::Relaxed);
     }
 
@@ -67,10 +72,12 @@ impl CaptureButton {
             || self.flashlight_fired[1]
             || self.recenter_fired
             || self.keyboard_fired
+            || self.edit_mode_fired
             || now.saturating_duration_since(down) >= HOLD;
         self.flashlight_fired = [false; 2];
         self.recenter_fired = false;
         self.keyboard_fired = false;
+        self.edit_mode_fired = false;
         if consumed {
             None
         } else {
@@ -80,6 +87,7 @@ impl CaptureButton {
 
     /// While the capture button is held:
     /// - L/R trigger toggles that hand's passthrough flashlight;
+    /// - L/R grip toggles VR overlay Edit Mode;
     /// - A/X recenters;
     /// - B/Y toggles the virtual keyboard.
     pub fn poll(
@@ -88,6 +96,7 @@ impl CaptureButton {
         right_trigger_down: bool,
         primary_down: bool,
         secondary_down: bool,
+        grip_down: bool,
     ) -> Option<CaptureGesture> {
         if self.down_at.is_none() {
             return None;
@@ -108,6 +117,10 @@ impl CaptureButton {
             self.keyboard_fired = true;
             return Some(CaptureGesture::ToggleKeyboard);
         }
+        if grip_down && !self.edit_mode_fired {
+            self.edit_mode_fired = true;
+            return Some(CaptureGesture::ToggleEditMode);
+        }
         None
     }
 }
@@ -116,6 +129,7 @@ static LEFT_TRIGGER_DOWN: AtomicBool = AtomicBool::new(false);
 static RIGHT_TRIGGER_DOWN: AtomicBool = AtomicBool::new(false);
 static PRIMARY_BUTTON_DOWN: AtomicBool = AtomicBool::new(false);
 static SECONDARY_BUTTON_DOWN: AtomicBool = AtomicBool::new(false);
+static GRIP_BUTTON_DOWN: AtomicBool = AtomicBool::new(false);
 
 pub fn set_left_trigger_down(down: bool) {
     LEFT_TRIGGER_DOWN.store(down, Ordering::Relaxed);
@@ -151,6 +165,15 @@ pub fn set_secondary_button_down(down: bool) {
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub fn secondary_button_down() -> bool {
     SECONDARY_BUTTON_DOWN.load(Ordering::Relaxed)
+}
+
+pub fn set_grip_button_down(down: bool) {
+    GRIP_BUTTON_DOWN.store(down, Ordering::Relaxed);
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn grip_button_down() -> bool {
+    GRIP_BUTTON_DOWN.load(Ordering::Relaxed)
 }
 
 static CAPTURE_HELD: AtomicBool = AtomicBool::new(false);
@@ -309,10 +332,10 @@ mod tests {
             button.on_up(start + Duration::from_millis(200)),
             Some(CaptureGesture::Tap)
         );
-        assert_eq!(button.poll(false, false, false, false), None);
+        assert_eq!(button.poll(false, false, false, false, false), None);
 
         button.on_down(start, false);
-        assert_eq!(button.poll(false, false, false, false), None);
+        assert_eq!(button.poll(false, false, false, false, false), None);
         assert_eq!(button.on_up(start + Duration::from_millis(600)), None);
     }
 
@@ -321,29 +344,34 @@ mod tests {
         let start = Instant::now();
         let mut button = CaptureButton::new();
 
-        assert_eq!(button.poll(true, true, true, true), None);
+        assert_eq!(button.poll(true, true, true, true, true), None);
 
         button.on_down(start, false);
         assert_eq!(
-            button.poll(false, true, false, false),
+            button.poll(false, true, false, false, false),
             Some(CaptureGesture::ToggleFlashlight { right: true })
         );
-        assert_eq!(button.poll(false, true, false, false), None);
+        assert_eq!(button.poll(false, true, false, false, false), None);
         assert_eq!(
-            button.poll(true, true, false, false),
+            button.poll(true, true, false, false, false),
             Some(CaptureGesture::ToggleFlashlight { right: false })
         );
-        assert_eq!(button.poll(true, true, false, false), None);
+        assert_eq!(button.poll(true, true, false, false, false), None);
         assert_eq!(
-            button.poll(false, false, true, false),
+            button.poll(false, false, true, false, false),
             Some(CaptureGesture::Recenter)
         );
-        assert_eq!(button.poll(false, false, true, false), None);
+        assert_eq!(button.poll(false, false, true, false, false), None);
         assert_eq!(
-            button.poll(false, false, false, true),
+            button.poll(false, false, false, true, false),
             Some(CaptureGesture::ToggleKeyboard)
         );
-        assert_eq!(button.poll(false, false, false, true), None);
+        assert_eq!(button.poll(false, false, false, true, false), None);
+        assert_eq!(
+            button.poll(false, false, false, false, true),
+            Some(CaptureGesture::ToggleEditMode)
+        );
+        assert_eq!(button.poll(false, false, false, false, true), None);
         assert_eq!(button.on_up(start + Duration::from_millis(600)), None);
     }
 

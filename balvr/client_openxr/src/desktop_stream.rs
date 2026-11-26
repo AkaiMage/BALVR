@@ -1528,13 +1528,11 @@ impl DesktopStreamContext {
             return;
         }
         self.overlay_edit_mode.store(active, Ordering::Relaxed);
-        crate::capture_button::set_overlay_input_captured(active);
-        if active {
-            self.open_quick_menu();
-        } else {
+        if !active {
             self.close_quick_menu();
             self.panel.lock().close_menu();
         }
+        self.sync_overlay_input_captured();
         let stream_active = active || self.panel.lock().has_pinned_panels();
         self.core_context.send_desktop_overlay_active(stream_active);
         if !stream_active {
@@ -1643,8 +1641,15 @@ impl DesktopStreamContext {
         self.overlay_edit_mode.load(Ordering::Relaxed)
     }
 
-    /// True when the VR overlay has anything to draw (Edit Mode, pinned panels, Wrist Watch, or
-    /// an active Windows Toast Notification).
+    fn sync_overlay_input_captured(&self) {
+        if self.overlay_mode {
+            let captured = self.is_overlay_edit_mode() || self.quick_menu.lock().is_open();
+            crate::capture_button::set_overlay_input_captured(captured);
+        }
+    }
+
+    /// True when the VR overlay has anything to draw (Edit Mode, Quick Menu, pinned panels,
+    /// Wrist Watch, or an active Windows Toast Notification).
     pub fn should_render_overlay(&self) -> bool {
         let incoming = self.core_context.drain_notifications();
         if !incoming.is_empty() {
@@ -1654,6 +1659,7 @@ impl DesktopStreamContext {
             }
         }
         self.is_overlay_edit_mode()
+            || self.quick_menu.lock().is_open()
             || self.panel.lock().has_pinned_panels()
             || self.wrist_watch.lock().is_visible()
             || self.toast_banner.lock().is_visible()
@@ -1667,6 +1673,7 @@ impl DesktopStreamContext {
             return true;
         }
         !self.is_overlay_edit_mode()
+            && !self.quick_menu.lock().is_open()
             && !self.wrist_watch.lock().is_visible()
             && !self.toast_banner.lock().is_visible()
             && !self.last_vr_overlay_had_panels_layer
@@ -1709,35 +1716,55 @@ impl DesktopStreamContext {
         !self.dark_room() || self.flashlights[0] || self.flashlights[1]
     }
 
-    pub fn open_quick_menu(&mut self) {
-        let head = {
-            let mut panel = self.panel.lock();
-            panel.close_menu();
-            panel.head_pose()
-        };
-        self.quick_menu.lock().open(head);
+    /// Live HMD pose in STAGE space (falling back to the last cached `panel.head_pose()`).
+    /// Queries OpenXR directly so the very first Quick Menu spawn (before `desktop_input_loop`
+    /// has run its first tick) still appears right in front of the user instead of at `(0,0,0)`.
+    fn current_head_pose(&self) -> Pose {
+        if let Some(now) = crate::xr_runtime_now(self.xr_session.instance())
+            && let Ok(loc) = self
+                .view_reference_space
+                .locate(&self.stage_reference_space, now)
+            && loc.location_flags.contains(
+                xr::SpaceLocationFlags::POSITION_VALID | xr::SpaceLocationFlags::ORIENTATION_VALID,
+            )
+        {
+            return crate::from_xr_pose(loc.pose);
+        }
+        self.panel.lock().head_pose()
     }
 
     pub fn close_quick_menu(&mut self) {
         self.quick_menu.lock().close();
+        self.sync_overlay_input_captured();
     }
 
     pub fn drain_quick_actions(&self) -> Vec<QuickMenuAction> {
         std::mem::take(&mut *self.pending_quick_actions.lock())
     }
 
-    /// Context-sensitive Capture tap while VR Overlay Edit Mode is active:
-    /// - If a panel menu is open, close it;
-    /// - If a controller ray is aimed at a panel, close Quick Menu and open that panel's menu;
-    /// - If the Quick Menu is open (aiming at empty space), close it and exit Edit Mode;
-    /// - Otherwise, open the Quick Menu.
+    /// Context-sensitive Capture tap in VR:
+    /// - Outside Edit Mode: toggles the Quick Menu independently (never opens Edit Mode).
+    /// - In Edit Mode: closes an open panel menu, opens the aimed panel's menu, or toggles the
+    ///   Quick Menu without exiting Edit Mode (`Capture + Grip` toggles Edit Mode).
     pub fn on_overlay_capture_tap(&mut self) {
-        let (menu_open, aimed_at_panel, head) = {
+        if !self.is_overlay_edit_mode() {
+            let head = self.current_head_pose();
+            {
+                let mut qm = self.quick_menu.lock();
+                if qm.is_open() {
+                    qm.close();
+                } else {
+                    qm.open(head);
+                }
+            }
+            self.sync_overlay_input_captured();
+            return;
+        }
+        let (menu_open, aimed_at_panel) = {
             let panel = self.panel.lock();
             (
                 panel.menu_open(),
                 panel.aim_markers().iter().flatten().any(|ray| ray.hit),
-                panel.head_pose(),
             )
         };
         if menu_open {
@@ -1745,11 +1772,16 @@ impl DesktopStreamContext {
         } else if aimed_at_panel {
             self.quick_menu.lock().close();
             self.panel.lock().toggle_menu();
-        } else if self.quick_menu.lock().is_open() {
-            self.set_overlay_edit_mode(false);
         } else {
-            self.quick_menu.lock().open(head);
+            let head = self.current_head_pose();
+            let mut qm = self.quick_menu.lock();
+            if qm.is_open() {
+                qm.close();
+            } else {
+                qm.open(head);
+            }
         }
+        self.sync_overlay_input_captured();
     }
 
     /// Context-sensitive Capture tap in Desktop Mode:
@@ -1757,12 +1789,11 @@ impl DesktopStreamContext {
     /// - If aimed at a panel, close Quick Menu and open that panel's menu;
     /// - Otherwise toggle the Universal BALVR Quick Menu.
     pub fn on_capture_tap(&mut self) {
-        let (menu_open, aimed_at_panel, head) = {
+        let (menu_open, aimed_at_panel) = {
             let panel = self.panel.lock();
             (
                 panel.menu_open(),
                 panel.aim_markers().iter().flatten().any(|ray| ray.hit),
-                panel.head_pose(),
             )
         };
         if menu_open {
@@ -1771,6 +1802,7 @@ impl DesktopStreamContext {
             self.quick_menu.lock().close();
             self.panel.lock().toggle_menu();
         } else {
+            let head = self.current_head_pose();
             let mut qm = self.quick_menu.lock();
             if qm.is_open() {
                 qm.close();
@@ -2295,11 +2327,12 @@ impl DesktopStreamContext {
             }
             let qm_state = QuickMenuState {
                 overlay_mode: self.overlay_mode,
+                edit_mode: !pinned_only,
                 dark_room,
                 keyboard_shown: panel.keyboard_shown(),
             };
             let qm = self.quick_menu.lock();
-            let qm_open = !pinned_only && qm.is_open();
+            let qm_open = qm.is_open();
             let (menu_frame, menu, labels, qm_markers) = if qm_open {
                 (
                     qm.frame(qm_state),
@@ -2331,7 +2364,10 @@ impl DesktopStreamContext {
                 Vec::new()
             };
             let pointers = if pinned_only {
-                Vec::new()
+                [0, 1]
+                    .into_iter()
+                    .filter_map(|hand| qm_markers[hand])
+                    .collect::<Vec<_>>()
             } else {
                 let panel_markers = panel.aim_markers();
                 [0, 1]
@@ -3874,8 +3910,9 @@ fn desktop_input_loop(
     let mut last_iteration = Instant::now();
     while running.value() {
         let pinned_only = overlay_mode && !overlay_edit_mode.load(Ordering::Relaxed);
+        let qm_open_now = quick_menu.lock().is_open();
         let has_pinned = if pinned_only {
-            panel.lock().has_pinned_panels()
+            qm_open_now || panel.lock().has_pinned_panels()
         } else {
             true
         };
@@ -4008,7 +4045,7 @@ fn desktop_input_loop(
             .min(0.1);
         last_iteration = iteration;
         let mut right_trigger_raw = false;
-        if pinned_only {
+        if pinned_only && !qm_open_now {
             // Track grip poses for hand-anchored pinned panels without capturing VR inputs.
             for hand in 0..2 {
                 let data = interaction::get_hand_data(
@@ -4114,6 +4151,10 @@ fn desktop_input_loop(
                 &xr_session,
                 &int_ctx.button_actions,
             ));
+            crate::capture_button::set_grip_button_down(interaction::any_grip_squeezed(
+                &xr_session,
+                &int_ctx.button_actions,
+            ));
         }
         drop(int_ctx);
 
@@ -4155,13 +4196,14 @@ fn desktop_input_loop(
             let mut panel = panel.lock();
             panel.set_clock(now_instant);
             panel.set_gaze(gaze);
-            let qm_hit = if !pinned_only {
+            let qm_hit = if !pinned_only || qm_open_now {
                 let qm_state = QuickMenuState {
                     overlay_mode,
+                    edit_mode: !pinned_only,
                     dark_room: !overlay_mode && dark_room.load(Ordering::Relaxed),
                     keyboard_shown: panel.keyboard_shown(),
                 };
-                let (hit, action) = quick_menu.lock().poll(qm_state, aims, trigger);
+                let (hit, action) = quick_menu.lock().poll(qm_state, aims, trigger, pinned_only);
                 if let Some(action) = action {
                     pending_quick_actions.lock().push(action);
                 }

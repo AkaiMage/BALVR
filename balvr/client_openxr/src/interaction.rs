@@ -1221,6 +1221,18 @@ pub fn any_primary_clicked(
     })
 }
 
+/// True when either controller's grip (squeeze) is pulled.
+pub fn any_grip_squeezed(
+    xr_session: &xr::Session<xr::Vulkan>,
+    button_actions: &ButtonActions,
+) -> bool {
+    [0, 1].iter().any(|&hand| {
+        let hot = &button_actions.hot[hand];
+        scalar_value_idx(xr_session, button_actions, hot.squeeze_value) >= RIGHT_TRIGGER_PULL
+            || binary_held_idx(xr_session, button_actions, hot.squeeze_click) == Some(true)
+    })
+}
+
 /// True when B (right) or Y (left) is clicked.
 pub fn any_secondary_clicked(
     xr_session: &xr::Session<xr::Vulkan>,

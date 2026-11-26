@@ -1634,6 +1634,22 @@ fn apply_capture_actions<'a>(
                 info!("Capture + A/X: recenter");
                 core_context.request_recenter();
             }
+            (capture_button::CaptureGesture::ToggleEditMode, ActiveStream::Vr(_)) => {
+                if !session_running {
+                    continue;
+                }
+                if ensure_vr_overlay(vr_overlay)
+                    && let Some(overlay) = vr_overlay.as_mut()
+                {
+                    let next = !overlay.is_overlay_edit_mode();
+                    overlay.set_overlay_edit_mode(next);
+                    info!(
+                        "Capture + Grip: overlay edit mode {}",
+                        if next { "ON" } else { "OFF" }
+                    );
+                }
+            }
+            (capture_button::CaptureGesture::ToggleEditMode, ActiveStream::Desktop(_)) => {}
             (capture_button::CaptureGesture::Tap, ActiveStream::Vr(_)) => {
                 if !session_running {
                     continue;
@@ -1641,11 +1657,7 @@ fn apply_capture_actions<'a>(
                 if ensure_vr_overlay(vr_overlay)
                     && let Some(overlay) = vr_overlay.as_mut()
                 {
-                    if !overlay.is_overlay_edit_mode() {
-                        overlay.set_overlay_edit_mode(true);
-                    } else {
-                        overlay.on_overlay_capture_tap();
-                    }
+                    overlay.on_overlay_capture_tap();
                 }
             }
             (capture_button::CaptureGesture::Tap, ActiveStream::Desktop(desktop)) => {
@@ -2053,6 +2065,7 @@ fn android_main(app: android_activity::AndroidApp) {
             capture_button::right_trigger_down(),
             capture_button::primary_button_down(),
             capture_button::secondary_button_down(),
+            capture_button::grip_button_down(),
         ) {
             capture_button::push(gesture);
         }

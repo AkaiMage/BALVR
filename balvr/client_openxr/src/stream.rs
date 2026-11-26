@@ -2033,6 +2033,10 @@ fn stream_input_loop(
             &xr_session,
             &int_ctx.button_actions,
         ));
+        crate::capture_button::set_grip_button_down(interaction::any_grip_squeezed(
+            &xr_session,
+            &int_ctx.button_actions,
+        ));
 
         // Note: When multimodal input is enabled, we are sure that when free hands are used
         // (not holding controllers) the controller data is None.
