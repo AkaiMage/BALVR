@@ -3655,8 +3655,8 @@ pub fn audio_config_default() -> AudioConfigDefault {
 fn foveal_chroma_inset_default() -> FovealChromaInsetConfigDefault {
     FovealChromaInsetConfigDefault {
         gui_collapsed: false,
-        size: 224,
-        bitrate_mbps: 200,
+        size: 512,
+        bitrate_mbps: 400,
         follow_adaptive_bitrate: true,
         edge_fade: 0.3,
     }

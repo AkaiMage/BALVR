@@ -81,10 +81,10 @@ const LATE_LATCH_MAX_FRACTION: f32 = 0.40;
 const LATE_LATCH_MAX_INSET_SIZE: u32 = 256;
 const LATE_LATCH_INSET_RENDER_HEADROOM: Duration = Duration::from_micros(6_200);
 const LATE_LATCH_INSET_MAX_FRACTION: f32 = 0.40;
-/// Medium foveal 4:4:4 insets (257..=320 px) with Direct Vulkan + vertex-mesh FFE + octagon cutout
-/// + eye-tracked FDM + shared-device PyroWave take ~3.2–4.3 ms GPU + ~0.6 ms CPU + ~1.6 ms ATW;
+/// Medium/large foveal 4:4:4 insets (257..=640 px) with Direct Vulkan + vertex-mesh FFE
+/// + eye-tracked FDM + shared-device PyroWave + standalone per-eye OpenXR quad layers;
 /// reserve 7.4 ms headroom (~3.7 ms late-latch at 90 Hz) for lower MTP with zero late frames.
-const LATE_LATCH_MEDIUM_INSET_MAX_SIZE: u32 = 320;
+const LATE_LATCH_MEDIUM_INSET_MAX_SIZE: u32 = 640;
 const LATE_LATCH_MEDIUM_INSET_RENDER_HEADROOM: Duration = Duration::from_micros(7_400);
 const LATE_LATCH_MEDIUM_INSET_MAX_FRACTION: f32 = 0.35;
 const PER_EYE_REPORT_INTERVAL: Duration = Duration::from_secs(5);
@@ -475,6 +475,9 @@ pub struct StreamContext {
     renderer: StreamRenderer,
     swapchains: [xr::Swapchain<xr::Vulkan>; 2],
     swapchain_images: [Vec<balvr_graphics::PanelSwapchainImage>; 2],
+    /// Dedicated per-eye `CompositionLayerQuad` swapchains for the PyroWave 4:4:4 foveal inset
+    /// (declared after `renderer` so cached framebuffers/views drop before `xrDestroySwapchain`).
+    inset_quad_swapchains: Option<([xr::Swapchain<xr::Vulkan>; 2], [Vec<u64>; 2], u32)>,
     last_good_video_frame_metadata: VideoFrameMetadata,
     input_thread: Option<JoinHandle<()>>,
     input_thread_running: Arc<RelaxedAtomic>,
@@ -696,6 +699,39 @@ impl StreamContext {
         ];
         let swapchains = [swapchain_left, swapchain_right];
 
+        let inset_quad_swapchains = if use_direct_vulkan
+            && let Some(inset_size) = config.foveal_inset_size
+            && inset_size > 0
+        {
+            match (
+                graphics::create_quad_swapchain(&xr_session, UVec2::splat(inset_size), format),
+                graphics::create_quad_swapchain(&xr_session, UVec2::splat(inset_size), format),
+            ) {
+                (Ok(sc_l), Ok(sc_r)) => match (sc_l.enumerate_images(), sc_r.enumerate_images()) {
+                    (Ok(imgs_l), Ok(imgs_r)) => {
+                        info!(
+                            "Created per-eye OpenXR Quad swapchains for PyroWave 4:4:4 foveal inset ({inset_size}x{inset_size})"
+                        );
+                        Some(([sc_l, sc_r], [imgs_l, imgs_r], inset_size))
+                    }
+                    (Err(e), _) | (_, Err(e)) => {
+                        warn!(
+                            "Failed to enumerate foveal inset quad swapchain images ({e:?}); falling back to VR_PROJ inset blit"
+                        );
+                        None
+                    }
+                },
+                (Err(e), _) | (_, Err(e)) => {
+                    warn!(
+                        "Failed to create foveal inset quad swapchains ({e:?}); falling back to VR_PROJ inset blit"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         let renderer = StreamRenderer::new(
             gfx_ctx,
             config.view_resolution,
@@ -755,6 +791,7 @@ impl StreamContext {
             view_reference_space,
             swapchains,
             swapchain_images,
+            inset_quad_swapchains,
             last_good_video_frame_metadata: VideoFrameMetadata {
                 view_params: [ViewParams::DUMMY; 2],
                 foveation_center_shifts: None,
@@ -1341,6 +1378,7 @@ impl StreamContext {
         overlay: Option<&'ov mut crate::desktop_stream::DesktopStreamContext>,
     ) -> xr::Result<(
         ProjectionLayerBuilder<'a>,
+        Option<[xr::CompositionLayerQuad<'a, xr::Vulkan>; 2]>,
         Option<crate::desktop_stream::DesktopFrame<'ov>>,
         Duration,
     )> {
@@ -1548,7 +1586,40 @@ impl StreamContext {
         } else {
             None
         };
-        self.renderer.render(
+        let overlay_active = overlay
+            .as_deref()
+            .is_some_and(crate::desktop_stream::DesktopStreamContext::should_render_overlay);
+        // Use dedicated per-eye OpenXR Quads for the PyroWave 4:4:4 foveal inset when passthrough,
+        // headset desktop overlays, and custom reprojection are inactive (keeps total OpenXR layers
+        // <= 3 on Pico 4 while giving single-resample native lens distortion!).
+        let want_inset_quads = passthrough.is_none()
+            && !overlay_active
+            && !self.use_custom_reprojection
+            && self.inset_quad_swapchains.is_some();
+        let acquired_inset_quads = if want_inset_quads
+            && let Some((ref mut quad_scs, ref quad_imgs, quad_size)) = self.inset_quad_swapchains
+        {
+            match graphics::acquire_swapchain_image(&mut quad_scs[0]) {
+                Ok(idx_l) => match graphics::acquire_swapchain_image(&mut quad_scs[1]) {
+                    Ok(idx_r) => Some((
+                        [quad_imgs[0][idx_l as usize], quad_imgs[1][idx_r as usize]],
+                        quad_size,
+                    )),
+                    Err(e) => {
+                        quad_scs[0].release_image().ok();
+                        warn!("Failed to acquire right foveal inset quad image: {e:?}");
+                        None
+                    }
+                },
+                Err(e) => {
+                    warn!("Failed to acquire left foveal inset quad image: {e:?}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let rendered_inset_quad_uvs = self.renderer.render(
             frames,
             per_eye,
             foveal_inset,
@@ -1568,7 +1639,14 @@ impl StreamContext {
             flashlight,
             foveation_center_shifts.map(|centers| centers.map(Vec2::from_array)),
             fdm_centers_ndc,
+            acquired_inset_quads,
         );
+        if acquired_inset_quads.is_some()
+            && let Some((ref mut quad_scs, _, _)) = self.inset_quad_swapchains
+        {
+            let _ = quad_scs[0].release_image();
+            let _ = quad_scs[1].release_image();
+        }
         if has_next_frame {
             self.frame_gate.commit();
             self.foveal_inset_slot.discard_through(timestamp);
@@ -1693,7 +1771,62 @@ impl StreamContext {
             clientside_post_processing,
         );
 
-        Ok((layer, overlay_frame, openxr_display_time))
+        let inset_quad_layers = if let (Some(quad_uvs), Some((quad_scs, _, quad_size))) =
+            (rendered_inset_quad_uvs, &self.inset_quad_swapchains)
+        {
+            const QUAD_DEPTH_M: f32 = 10.0;
+            let quad_rect = xr::Rect2Di {
+                offset: xr::Offset2Di { x: 0, y: 0 },
+                extent: xr::Extent2Di {
+                    width: *quad_size as i32,
+                    height: *quad_size as i32,
+                },
+            };
+            let build_eye_quad = |eye: usize| {
+                let vp = output_view_params[eye];
+                let [u0, v0, u1, v1] = quad_uvs[eye];
+                let tan_l = vp.fov.left.tan();
+                let tan_r = vp.fov.right.tan();
+                let tan_u = vp.fov.up.tan();
+                let tan_d = vp.fov.down.tan();
+                let x0 = QUAD_DEPTH_M * (tan_l + (tan_r - tan_l) * u0);
+                let x1 = QUAD_DEPTH_M * (tan_l + (tan_r - tan_l) * u1);
+                let y0 = QUAD_DEPTH_M * (tan_u + (tan_d - tan_u) * v0);
+                let y1 = QUAD_DEPTH_M * (tan_u + (tan_d - tan_u) * v1);
+                let local_center = Vec3::new(0.5 * (x0 + x1), 0.5 * (y0 + y1), -QUAD_DEPTH_M);
+                let world_pose = Pose {
+                    position: vp.pose.position + vp.pose.orientation * local_center,
+                    orientation: vp.pose.orientation,
+                };
+                xr::CompositionLayerQuad::new()
+                    .layer_flags(
+                        xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA
+                            | xr::CompositionLayerFlags::UNPREMULTIPLIED_ALPHA,
+                    )
+                    .space(&self.stage_reference_space)
+                    .eye_visibility(if eye == 0 {
+                        xr::EyeVisibility::LEFT
+                    } else {
+                        xr::EyeVisibility::RIGHT
+                    })
+                    .sub_image(
+                        xr::SwapchainSubImage::new()
+                            .swapchain(&quad_scs[eye])
+                            .image_array_index(0)
+                            .image_rect(quad_rect),
+                    )
+                    .pose(crate::to_xr_pose(world_pose))
+                    .size(xr::Extent2Df {
+                        width: (x1 - x0).abs().max(1e-4),
+                        height: (y0 - y1).abs().max(1e-4),
+                    })
+            };
+            Some([build_eye_quad(0), build_eye_quad(1)])
+        } else {
+            None
+        };
+
+        Ok((layer, inset_quad_layers, overlay_frame, openxr_display_time))
     }
 }
 
@@ -2146,7 +2279,7 @@ mod input_pacing_tests {
                 && inset_320_72 <= Duration::from_micros(4_700)
         );
 
-        assert!(late_latch_delay(Duration::from_micros(11_111), Some(400)).is_none());
+        assert!(late_latch_delay(Duration::from_micros(11_111), Some(768)).is_none());
     }
 
     #[test]

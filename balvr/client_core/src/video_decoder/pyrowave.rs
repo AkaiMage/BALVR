@@ -686,8 +686,18 @@ fn decode_one(
 ) -> Result<()> {
     fill_packets(&job.payload, pointers, sizes)?;
     let (index, prev_sem_consumed, next_sem_consumed) = {
-        let locked = frames.lock();
-        let idx = free_buffer(&locked).context("no free output slot")?;
+        let mut locked = frames.lock();
+        let idx = free_buffer(&locked)
+            .or_else(|| {
+                // Evict the oldest unpinned queued frame rather than dropping the newest frame
+                // when `DirectStreamBackend` has >3 frames pinned (`FRAME_RING` + `retained_frame`).
+                let pos = locked
+                    .ready
+                    .iter()
+                    .position(|frame| locked.pinned[frame.index] == 0)?;
+                locked.ready.remove(pos).map(|frame| frame.index)
+            })
+            .context("no free output slot")?;
         // Slot is unpinned and not in `ready`, so no live consumer holds it; reuse the existing
         // Arc<AtomicBool> in place with zero heap allocation per frame.
         let prev = locked.slot_sem_consumed[idx].swap(false, Ordering::AcqRel);

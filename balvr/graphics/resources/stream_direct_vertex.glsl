@@ -222,6 +222,21 @@ void main() {
                 uv = (v == 0u) ? in0 : ((v == 1u) ? out1 : in1);
             }
         }
+    } else if (draw_mode == 5u) {
+        // Standalone S x S OpenXR quad swapchain: 8x8 grid over [0,1]^2 mapped to quad_uv_rect.
+        const uint Q_N = 8u;
+        uint cell = vid / 6u;
+        uint vc = vid - cell * 6u;
+        uint cy = cell / Q_N;
+        uint cx = cell - cy * Q_N;
+        uint vx = cx + ((vc == 1u || vc == 2u || vc == 4u) ? 1u : 0u);
+        uint vy = cy + ((vc == 2u || vc == 4u || vc == 5u) ? 1u : 0u);
+        highp vec2 corner = vec2(float(vx), float(vy)) / float(Q_N);
+        uv = mix(u.quad_uv_rect.xy, u.quad_uv_rect.zw, corner);
+        gl_Position = vec4(corner.x * 2.0 - 1.0, corner.y * 2.0 - 1.0, 0.0, 1.0);
+        highp vec2 corrected_uv = eval_ffe(uv, view_idx, enable_ffe);
+        out_uv = (corrected_uv - u.inset_rect.xy) / u.inset_rect.zw;
+        return;
     } else {
         // draw_mode == 4u: hard-edged inset quad (6 verts).
         uv = mix(u.quad_uv_rect.xy, u.quad_uv_rect.zw, quad_tri_corner(vid));

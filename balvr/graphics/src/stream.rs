@@ -60,6 +60,7 @@ struct DirectInsetSpec {
     encoding_gamma: u32,
     poly_transfer: u32,
     opaque_cutout: bool,
+    standalone_quad: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -212,7 +213,8 @@ impl StreamRenderer {
         flashlight: [[Option<FlashlightHole>; 2]; 2],
         foveation_center_shifts: Option<[Vec2; 2]>,
         fdm_centers_ndc: Option<[Vec2; 2]>,
-    ) {
+        inset_quad_targets: Option<([u64; 2], u32)>,
+    ) -> Option<[[f32; 4]; 2]> {
         match &self.backend {
             StreamBackend::Direct(d) => d.render(
                 frames,
@@ -223,17 +225,21 @@ impl StreamRenderer {
                 flashlight,
                 foveation_center_shifts,
                 fdm_centers_ndc,
+                inset_quad_targets,
             ),
-            StreamBackend::Staged(s) => s.render(
-                frames,
-                per_eye,
-                foveal_inset,
-                view_params,
-                passthrough,
-                flashlight,
-                foveation_center_shifts,
-                fdm_centers_ndc,
-            ),
+            StreamBackend::Staged(s) => {
+                s.render(
+                    frames,
+                    per_eye,
+                    foveal_inset,
+                    view_params,
+                    passthrough,
+                    flashlight,
+                    foveation_center_shifts,
+                    fdm_centers_ndc,
+                );
+                None
+            }
         }
     }
 }
@@ -309,9 +315,11 @@ struct AppFdmState {
 
 struct DirectStreamBackend {
     context: Rc<GraphicsContext>,
+    color_format: vk::Format,
     target_resolution: UVec2,
     encoded_view_resolution: UVec2,
     eyes: [DirectEyeTarget; 2],
+    inset_quad_fbs: RefCell<HashMap<(u64, u32), (vk::ImageView, vk::Framebuffer)>>,
     app_fdm: Option<RefCell<AppFdmState>>,
     vert_module: vk::ShaderModule,
     frag_module: vk::ShaderModule,
@@ -831,6 +839,7 @@ impl DirectStreamBackend {
             context,
             target_resolution: target_view_resolution,
             encoded_view_resolution,
+            color_format,
             eyes: eyes.try_into().unwrap(),
             app_fdm,
             vert_module,
@@ -839,6 +848,7 @@ impl DirectStreamBackend {
             ubo_ring,
             main_pipelines: RefCell::new(HashMap::new()),
             inset_pipelines: RefCell::new(HashMap::new()),
+            inset_quad_fbs: RefCell::new(HashMap::new()),
             foveated_encoding,
             foveation_uniforms: RefCell::new(initial_foveation_uniforms),
             precomputed_ffe: RefCell::new(precomputed_ffe),
@@ -1045,7 +1055,7 @@ impl DirectStreamBackend {
         let multisample = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
         let blend_attachments = [vk::PipelineColorBlendAttachmentState::default()
-            .blend_enable(true)
+            .blend_enable(!spec.standalone_quad)
             .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
             .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
             .color_blend_op(vk::BlendOp::ADD)
@@ -1091,6 +1101,38 @@ impl DirectStreamBackend {
         (layout, pipeline)
     }
 
+    fn get_or_create_inset_quad_fb(&self, image_raw: u64, size: u32) -> vk::Framebuffer {
+        let key = (image_raw, size);
+        if let Some(&(_, fb)) = self.inset_quad_fbs.borrow().get(&key) {
+            return fb;
+        }
+        let device = self.context.ash_device();
+        let view = create_image_view_2d(
+            device,
+            vk::Image::from_raw(image_raw),
+            self.color_format,
+            vk::ImageAspectFlags::COLOR,
+            0,
+            1,
+        );
+        let atts = [view];
+        let fb = unsafe {
+            device
+                .create_framebuffer(
+                    &vk::FramebufferCreateInfo::default()
+                        .render_pass(self.eyes[0].render_pass_plain)
+                        .attachments(&atts)
+                        .width(size)
+                        .height(size)
+                        .layers(1),
+                    None,
+                )
+                .expect("vkCreateFramebuffer (DirectStreamBackend inset quad) failed")
+        };
+        self.inset_quad_fbs.borrow_mut().insert(key, (view, fb));
+        fb
+    }
+
     #[expect(clippy::too_many_arguments)]
     fn render(
         &self,
@@ -1102,7 +1144,8 @@ impl DirectStreamBackend {
         flashlight: [[Option<FlashlightHole>; 2]; 2],
         foveation_center_shifts: Option<[Vec2; 2]>,
         fdm_centers_ndc: Option<[Vec2; 2]>,
-    ) {
+        inset_quad_targets: Option<([u64; 2], u32)>,
+    ) -> Option<[[f32; 4]; 2]> {
         let complete_input = frames[0].as_ref().is_some_and(|f| !f.is_null())
             && (!per_eye || frames[1].as_ref().is_some_and(|f| !f.is_null()));
         if complete_input {
@@ -1322,6 +1365,20 @@ impl DirectStreamBackend {
         let (base_passthrough_mode, base_blend_alpha, base_ck0, base_ck1, base_ck2) =
             pack_passthrough_params(passthrough);
 
+        let use_standalone_quad = inset_quad_targets.is_some() && inset_import.is_some();
+        let inset_quad_pass =
+            inset_quad_targets
+                .filter(|_| use_standalone_quad)
+                .map(|(imgs, size)| {
+                    (
+                        [
+                            self.get_or_create_inset_quad_fb(imgs[0], size),
+                            self.get_or_create_inset_quad_fb(imgs[1], size),
+                        ],
+                        size,
+                    )
+                });
+
         // Pre-resolve specialized pipelines before taking `cmd_ring` lock.
         let mut eye_main_pipes: [Option<(vk::PipelineLayout, vk::Pipeline)>; 2] = [None, None];
         let mut eye_inset_pipes: [Option<(vk::PipelineLayout, vk::Pipeline)>; 2] = [None, None];
@@ -1372,14 +1429,20 @@ impl DirectStreamBackend {
                     srgb_to_linear: u32::from(self.enable_srgb_correction),
                     encoding_gamma: u32::from(self.encoding_gamma != 0.0),
                     poly_transfer,
-                    opaque_cutout: base_opaque && !has_flashlight,
+                    opaque_cutout: !use_standalone_quad && base_opaque && !has_flashlight,
+                    standalone_quad: use_standalone_quad,
+                };
+                let (inset_rp, inset_fdm) = if use_standalone_quad {
+                    (self.eyes[0].render_pass_plain, false)
+                } else {
+                    (rp, eye_slot.uses_fdm)
                 };
                 eye_inset_pipes[view_idx] = Some(self.get_or_create_inset_pipeline(
                     inset_key,
                     inset_set_layout,
                     inset_spec,
-                    rp,
-                    eye_slot.uses_fdm,
+                    inset_rp,
+                    inset_fdm,
                 ));
             }
         }
@@ -1407,6 +1470,12 @@ impl DirectStreamBackend {
                 float32: [0.0, 0.0, 0.0, 1.0],
             },
         }];
+        let quad_clear_values = [vk::ClearValue {
+            color: vk::ClearColorValue {
+                float32: [0.0, 0.0, 0.0, 0.0],
+            },
+        }];
+        let mut rendered_quad_uvs: [Option<[f32; 4]>; 2] = [None, None];
 
         self.context
             .cmd_ring
@@ -1814,7 +1883,10 @@ impl DirectStreamBackend {
                                 && q[3] <= y_hi - 1e-4
                                 && (q[2] - q[0]) > 1e-3
                                 && (q[3] - q[1]) > 1e-3;
-                            can_cutout.then_some((q, (1.0 - edge_fade) * 0.94))
+                            // Slightly more conservative inset when the foveal inset is a separate
+                            // OpenXR quad so ATW bilinear filtering never exposes a seam.
+                            let safety = if use_standalone_quad { 0.90 } else { 0.94 };
+                            can_cutout.then_some((q, (1.0 - edge_fade) * safety))
                         });
 
                         const MAIN_FFE_GRID_VERTS: u32 = 33 * 33 * 6; // 6534
@@ -1877,11 +1949,13 @@ impl DirectStreamBackend {
 
                         // Draw #2: 2-ring 24-gon circular foveal 4:4:4 inset blended directly in
                         // GMEM tile memory (zero corner waste, zero `discard`, zero per-pixel FFE).
-                        if let (
-                            Some((_, _, inset_set, _, _, _, _, inset_scale)),
-                            Some((inset_pipe_layout, inset_pipeline)),
-                            Some((origin_uv, size_uv, quad_uv, edge_fade, inset_size)),
-                        ) = (&inset_import, eye_inset_pipes[view_idx], inset_geom)
+                        // Skipped when rendering into dedicated per-eye OpenXR quad swapchains.
+                        if !use_standalone_quad
+                            && let (
+                                Some((_, _, inset_set, _, _, _, _, inset_scale)),
+                                Some((inset_pipe_layout, inset_pipeline)),
+                                Some((origin_uv, size_uv, quad_uv, edge_fade, inset_size)),
+                            ) = (&inset_import, eye_inset_pipes[view_idx], inset_geom)
                         {
                             let (inset_draw_mode, inset_vert_count) = if edge_fade > 0.0 {
                                 (3u32, 72 * 3) // 24 inner + 48 outer ring tris
@@ -1940,6 +2014,99 @@ impl DirectStreamBackend {
                     unsafe {
                         device.cmd_end_render_pass(cmd);
                     }
+
+                    // Standalone per-eye OpenXR quad swapchain pass for PyroWave 4:4:4 foveal inset.
+                    if let (
+                        Some((quad_fbs, quad_size)),
+                        Some((inset, _, inset_set, _, _, _, _, inset_scale)),
+                        Some((inset_pipe_layout, inset_pipeline)),
+                    ) = (inset_quad_pass, &inset_import, eye_inset_pipes[view_idx])
+                    {
+                        let ffe_enabled = self.foveated_encoding.is_some();
+                        let enc_size = self.encoded_view_resolution.as_vec2();
+                        let origin_uv = inset.origins[view_idx].as_vec2() / enc_size;
+                        let size_uv = Vec2::splat(inset.size as f32) / enc_size;
+                        let quad_uv = inset_output_uv_rect(
+                            ffe_enabled,
+                            foveation_data.as_ref().unwrap(),
+                            view_idx,
+                            origin_uv,
+                            origin_uv + size_uv,
+                        );
+                        rendered_quad_uvs[view_idx] = Some(quad_uv);
+
+                        let ffe_eye = precomputed_ffe[view_idx];
+                        let flags = u32::from(ffe_enabled) | (u32::from(active_per_eye) << 1);
+                        let quad_scissor = [vk::Rect2D {
+                            offset: vk::Offset2D { x: 0, y: 0 },
+                            extent: vk::Extent2D {
+                                width: quad_size,
+                                height: quad_size,
+                            },
+                        }];
+                        let quad_viewport = [vk::Viewport {
+                            x: 0.0,
+                            y: 0.0,
+                            width: quad_size as f32,
+                            height: quad_size as f32,
+                            min_depth: 0.0,
+                            max_depth: 1.0,
+                        }];
+                        let quad_ubo = DirectStreamUniforms {
+                            reprojection_transform: Mat4::IDENTITY.to_cols_array(),
+                            ffe_bounds: ffe_eye.bounds,
+                            ffe_center: ffe_eye.center,
+                            ffe_left_arg: ffe_eye.left_arg,
+                            ffe_left_out: ffe_eye.left_out,
+                            ffe_right_arg: ffe_eye.right_arg,
+                            ffe_right_out: ffe_eye.right_out,
+                            transfer_poly_0,
+                            transfer_poly_1,
+                            ck_channel0: [0.0; 4],
+                            ck_channel1: [0.0; 4],
+                            ck_channel2: [0.0; 4],
+                            main_and_inset_scale: [1.0, 1.0, inset_scale.x, inset_scale.y],
+                            inset_rect: [origin_uv.x, origin_uv.y, size_uv.x, size_uv.y],
+                            inset_params: [
+                                inset.edge_fade,
+                                0.5 / inset.size as f32,
+                                self.encoding_gamma,
+                                1.0,
+                            ],
+                            quad_uv_rect: quad_uv,
+                            meta: [view_idx as u32, 0, 5u32, flags],
+                        };
+                        let quad_ubo_offset = self.ubo_ring.write(ring_slot, &quad_ubo);
+                        let quad_rp_begin = vk::RenderPassBeginInfo::default()
+                            .render_pass(self.eyes[0].render_pass_plain)
+                            .framebuffer(quad_fbs[view_idx])
+                            .render_area(quad_scissor[0])
+                            .clear_values(&quad_clear_values);
+                        unsafe {
+                            device.cmd_begin_render_pass(
+                                cmd,
+                                &quad_rp_begin,
+                                vk::SubpassContents::INLINE,
+                            );
+                            device.cmd_set_viewport(cmd, 0, &quad_viewport);
+                            device.cmd_set_scissor(cmd, 0, &quad_scissor);
+                            device.cmd_bind_pipeline(
+                                cmd,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                inset_pipeline,
+                            );
+                            device.cmd_bind_descriptor_sets(
+                                cmd,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                inset_pipe_layout,
+                                0,
+                                &[*inset_set, self.ubo_ring.descriptor_set],
+                                &[quad_ubo_offset],
+                            );
+                            device.cmd_draw(cmd, 8 * 8 * 6, 1, 0, 0);
+                            device.cmd_end_render_pass(cmd);
+                        }
+                    }
                 }
 
                 if let Some(ref timer_cell) = self.gpu_timer {
@@ -1955,6 +2122,11 @@ impl DirectStreamBackend {
                     }
                 }
             });
+
+        match rendered_quad_uvs {
+            [Some(l), Some(r)] => Some([l, r]),
+            _ => None,
+        }
     }
 }
 
@@ -2148,6 +2320,10 @@ impl Drop for DirectStreamBackend {
             for (_, cached) in self.inset_pipelines.get_mut().drain() {
                 device.destroy_pipeline(cached.pipeline, None);
                 device.destroy_pipeline_layout(cached.layout, None);
+            }
+            for (_, (view, fb)) in self.inset_quad_fbs.get_mut().drain() {
+                device.destroy_framebuffer(fb, None);
+                device.destroy_image_view(view, None);
             }
             if let Some(ref mut app_fdm_cell) = self.app_fdm {
                 let app_fdm = app_fdm_cell.get_mut();

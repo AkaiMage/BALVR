@@ -236,7 +236,11 @@ impl ActiveStream {
 
 /// The layers one frame submits after the passthrough layer.
 enum FrameLayers<'a, 'b> {
-    Projection(ProjectionLayerBuilder<'a>, Option<DesktopFrame<'b>>),
+    Projection(
+        ProjectionLayerBuilder<'a>,
+        Option<[xr::CompositionLayerQuad<'a, xr::Vulkan>; 2]>,
+        Option<DesktopFrame<'b>>,
+    ),
     Desktop(DesktopFrame<'a>),
 }
 
@@ -1408,9 +1412,9 @@ pub fn entry_point() {
                 let rendered = match &mut stream_context {
                     Some(ActiveStream::Vr(stream)) => stream
                         .render_prepared(prepared_vr.unwrap(), vsync_time, vr_overlay.as_mut())
-                        .map(|(vr_layer, overlay_frame, display_time)| {
+                        .map(|(vr_layer, inset_quads, overlay_frame, display_time)| {
                             (
-                                FrameLayers::Projection(vr_layer, overlay_frame),
+                                FrameLayers::Projection(vr_layer, inset_quads, overlay_frame),
                                 display_time,
                             )
                         }),
@@ -1419,15 +1423,15 @@ pub fn entry_point() {
                         .map(|frame| (FrameLayers::Desktop(frame), vsync_time)),
                     None => lobby
                         .render(vsync_time)
-                        .map(|layer| (FrameLayers::Projection(layer, None), vsync_time)),
+                        .map(|layer| (FrameLayers::Projection(layer, None, None), vsync_time)),
                 };
 
                 let allow_empty_retry = !platform.is_vive();
                 match rendered {
                     Ok((frame_layers, display_time)) => {
-                        // Layer order: passthrough -> VR game -> desktop panels -> menu quads -> rays.
+                        // Layer order: passthrough -> VR game -> foveal inset quads -> desktop panels -> menu quads -> rays.
                         let mut layers =
-                            Vec::<&xr::CompositionLayerBase<xr::Vulkan>>::with_capacity(6);
+                            Vec::<&xr::CompositionLayerBase<xr::Vulkan>>::with_capacity(8);
                         if let Some(passthrough_layer) = passthrough_layer.layer() {
                             layers.push(passthrough_layer);
                         }
@@ -1435,7 +1439,7 @@ pub fn entry_point() {
                         let panel_projection;
                         let overlay_projection;
                         match &frame_layers {
-                            FrameLayers::Projection(builder, overlay_frame) => {
+                            FrameLayers::Projection(builder, _, overlay_frame) => {
                                 vr_projection = Some(builder.build());
                                 panel_projection = overlay_frame
                                     .as_ref()
@@ -1456,15 +1460,22 @@ pub fn entry_point() {
                             layers.push(vr_projection);
                         }
                         match &frame_layers {
-                            FrameLayers::Projection(_, Some(overlay_frame)) => {
-                                for layer in &overlay_frame.quads {
-                                    match layer {
-                                        desktop_stream::DesktopLayer::Quad(q) => layers.push(q),
-                                        desktop_stream::DesktopLayer::Cylinder(c) => layers.push(c),
+                            FrameLayers::Projection(_, inset_quads, overlay_frame) => {
+                                if let Some(quads) = inset_quads {
+                                    layers.push(&quads[0]);
+                                    layers.push(&quads[1]);
+                                }
+                                if let Some(overlay_frame) = overlay_frame {
+                                    for layer in &overlay_frame.quads {
+                                        match layer {
+                                            desktop_stream::DesktopLayer::Quad(q) => layers.push(q),
+                                            desktop_stream::DesktopLayer::Cylinder(c) => {
+                                                layers.push(c)
+                                            }
+                                        }
                                     }
                                 }
                             }
-                            FrameLayers::Projection(_, None) => {}
                             FrameLayers::Desktop(frame) => {
                                 for layer in &frame.quads {
                                     match layer {
