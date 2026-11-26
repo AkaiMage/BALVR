@@ -63,54 +63,88 @@ pub fn maybe_unwrap_vrcompositor_launcher() -> Result<()> {
 #[derive(PartialEq)]
 enum DeviceInfo {
     Nvidia,
-    Amd { device_type: wgpu::DeviceType },
-    Intel { device_type: wgpu::DeviceType },
+    Amd {
+        device_type: ash::vk::PhysicalDeviceType,
+    },
+    Intel {
+        device_type: ash::vk::PhysicalDeviceType,
+    },
     Unknown,
 }
 
-pub fn linux_hardware_checks() {
-    let wgpu_adapters = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::VULKAN,
-        ..Default::default()
-    })
-    .enumerate_adapters(wgpu::Backends::VULKAN);
-    let device_infos = wgpu_adapters
-        .iter()
-        .filter(|adapter| {
-            adapter.get_info().device_type == wgpu::DeviceType::DiscreteGpu
-                || adapter.get_info().device_type == wgpu::DeviceType::IntegratedGpu
-        })
-        .map(|adapter| {
-            let vendor = match adapter.get_info().vendor {
+fn enumerate_vulkan_gpus() -> Vec<(String, DeviceInfo)> {
+    use ash::vk;
+    use std::ffi::CStr;
+
+    let Ok(entry) = (unsafe { ash::Entry::load() }) else {
+        return Vec::new();
+    };
+    let app_info = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_1);
+    let create_info = vk::InstanceCreateInfo::default().application_info(&app_info);
+    let Ok(instance) = (unsafe { entry.create_instance(&create_info, None) }) else {
+        return Vec::new();
+    };
+
+    let result = unsafe { instance.enumerate_physical_devices() }
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|pdev| {
+            let props = unsafe { instance.get_physical_device_properties(pdev) };
+            let dev_type = props.device_type;
+            if dev_type != vk::PhysicalDeviceType::DISCRETE_GPU
+                && dev_type != vk::PhysicalDeviceType::INTEGRATED_GPU
+            {
+                return None;
+            }
+            let driver_name = if props.api_version >= vk::API_VERSION_1_2 {
+                let mut driver_props = vk::PhysicalDeviceDriverProperties::default();
+                let mut props2 =
+                    vk::PhysicalDeviceProperties2::default().push_next(&mut driver_props);
+                unsafe { instance.get_physical_device_properties2(pdev, &mut props2) };
+                unsafe { CStr::from_ptr(driver_props.driver_name.as_ptr()) }
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                String::new()
+            };
+            let vendor = match props.vendor_id {
                 0x10de => DeviceInfo::Nvidia,
                 0x1002 => DeviceInfo::Amd {
-                    device_type: adapter.get_info().device_type,
+                    device_type: dev_type,
                 },
                 0x8086 => DeviceInfo::Intel {
-                    device_type: adapter.get_info().device_type,
+                    device_type: dev_type,
                 },
                 _ => DeviceInfo::Unknown,
             };
-
-            (adapter, vendor)
+            Some((driver_name, vendor))
         })
-        .collect::<Vec<_>>();
+        .collect();
+
+    unsafe { instance.destroy_instance(None) };
+    result
+}
+
+pub fn linux_hardware_checks() {
+    let device_infos = enumerate_vulkan_gpus();
     linux_gpu_checks(&device_infos);
     linux_encoder_checks(&device_infos);
 }
 
-fn linux_gpu_checks(device_infos: &[(&wgpu::Adapter, DeviceInfo)]) {
+fn linux_gpu_checks(device_infos: &[(String, DeviceInfo)]) {
+    use ash::vk::PhysicalDeviceType;
+
     let have_intel_igpu = device_infos.iter().any(|gpu| {
         gpu.1
             == DeviceInfo::Intel {
-                device_type: wgpu::DeviceType::IntegratedGpu,
+                device_type: PhysicalDeviceType::INTEGRATED_GPU,
             }
     });
     debug!("have_intel_igpu: {}", have_intel_igpu);
     let have_amd_igpu = device_infos.iter().any(|gpu| {
         gpu.1
             == DeviceInfo::Amd {
-                device_type: wgpu::DeviceType::IntegratedGpu,
+                device_type: PhysicalDeviceType::INTEGRATED_GPU,
             }
     });
     debug!("have_amd_igpu: {}", have_amd_igpu);
@@ -124,18 +158,18 @@ fn linux_gpu_checks(device_infos: &[(&wgpu::Adapter, DeviceInfo)]) {
     let have_amd_dgpu = device_infos.iter().any(|gpu| {
         gpu.1
             == DeviceInfo::Amd {
-                device_type: wgpu::DeviceType::DiscreteGpu,
+                device_type: PhysicalDeviceType::DISCRETE_GPU,
             }
     });
     debug!("have_amd_dgpu: {}", have_amd_dgpu);
 
     if have_amd_igpu || have_amd_dgpu {
         let is_any_amd_driver_invalid = device_infos.iter().any(|gpu| {
-            info!("Driver name: {}", gpu.0.get_info().driver);
-            match gpu.0.get_info().driver.as_str() {
-                "AMD proprietary driver" | "AMD open-source driver" => true, // AMDGPU-Pro | AMDVLK
-                _ => false,
-            }
+            info!("Driver name: {}", gpu.0);
+            matches!(
+                gpu.0.as_str(),
+                "AMD proprietary driver" | "AMD open-source driver" // AMDGPU-Pro | AMDVLK
+            )
         });
         if is_any_amd_driver_invalid {
             error!(
@@ -148,7 +182,7 @@ fn linux_gpu_checks(device_infos: &[(&wgpu::Adapter, DeviceInfo)]) {
     let have_intel_dgpu = device_infos.iter().any(|gpu| {
         gpu.1
             == DeviceInfo::Intel {
-                device_type: wgpu::DeviceType::DiscreteGpu,
+                device_type: PhysicalDeviceType::DISCRETE_GPU,
             }
     });
     debug!("have_intel_dgpu: {}", have_intel_dgpu);
@@ -213,7 +247,7 @@ fn linux_gpu_checks(device_infos: &[(&wgpu::Adapter, DeviceInfo)]) {
     }
 }
 
-fn linux_encoder_checks(device_infos: &[(&wgpu::Adapter, DeviceInfo)]) {
+fn linux_encoder_checks(device_infos: &[(String, DeviceInfo)]) {
     for device_info in device_infos {
         match device_info.1 {
             DeviceInfo::Nvidia => {

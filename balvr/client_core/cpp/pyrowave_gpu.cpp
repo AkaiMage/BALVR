@@ -123,6 +123,7 @@ struct PyroGpu {
     VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
     VkDescriptorPool descriptor_pool = VK_NULL_HANDLE;
     VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
+    VkShaderModule vert_shader = VK_NULL_HANDLE;
     VkShaderModule shader = VK_NULL_HANDLE;
 
     Plane planes[3];
@@ -857,11 +858,19 @@ bool create_pipeline(PyroGpu* gpu, VkFormat format, char* error, size_t error_le
         return false;
     }
 
+    VkShaderModuleCreateInfo vert_info = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+    vert_info.codeSize = yuv_vert_spv_words * sizeof(uint32_t);
+    vert_info.pCode = yuv_vert_spv;
+    if (vkCreateShaderModule(gpu->device, &vert_info, nullptr, &gpu->vert_shader) != VK_SUCCESS) {
+        set_error(error, error_len, "YUV vertex shader module failed");
+        return false;
+    }
+
     VkShaderModuleCreateInfo shader_info = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
-    shader_info.codeSize = yuv_shader_spv_words * sizeof(uint32_t);
-    shader_info.pCode = yuv_shader_spv;
+    shader_info.codeSize = yuv_frag_spv_words * sizeof(uint32_t);
+    shader_info.pCode = yuv_frag_spv;
     if (vkCreateShaderModule(gpu->device, &shader_info, nullptr, &gpu->shader) != VK_SUCCESS) {
-        set_error(error, error_len, "YUV shader module failed");
+        set_error(error, error_len, "YUV fragment shader module failed");
         return false;
     }
 
@@ -876,12 +885,12 @@ bool create_pipeline(PyroGpu* gpu, VkFormat format, char* error, size_t error_le
     VkPipelineShaderStageCreateInfo stages[2] = {};
     stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-    stages[0].module = gpu->shader;
-    stages[0].pName = "vs_main";
+    stages[0].module = gpu->vert_shader;
+    stages[0].pName = "main";
     stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
     stages[1].module = gpu->shader;
-    stages[1].pName = "fs_main";
+    stages[1].pName = "main";
 
     VkPipelineVertexInputStateCreateInfo vertex = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
     VkPipelineInputAssemblyStateCreateInfo assembly = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
@@ -1222,7 +1231,7 @@ bool create_compute_color(PyroGpu* gpu, char* error, size_t error_len) {
     VkPipelineShaderStageCreateInfo stage = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO };
     stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     stage.module = gpu->shader;
-    stage.pName = "cs_main";
+    stage.pName = "main";
     VkComputePipelineCreateInfo pipeline_info = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
     pipeline_info.stage = stage;
     pipeline_info.layout = gpu->pipeline_layout;
@@ -1297,6 +1306,10 @@ void release_decode_attempt(PyroGpu* gpu) {
     if (gpu->set_layout) {
         vkDestroyDescriptorSetLayout(gpu->device, gpu->set_layout, nullptr);
         gpu->set_layout = VK_NULL_HANDLE;
+    }
+    if (gpu->vert_shader) {
+        vkDestroyShaderModule(gpu->device, gpu->vert_shader, nullptr);
+        gpu->vert_shader = VK_NULL_HANDLE;
     }
     if (gpu->shader) {
         vkDestroyShaderModule(gpu->device, gpu->shader, nullptr);
@@ -1453,6 +1466,9 @@ void pyro_gpu_destroy(void* opaque) {
     }
     if (gpu->set_layout) {
         vkDestroyDescriptorSetLayout(gpu->device, gpu->set_layout, nullptr);
+    }
+    if (gpu->vert_shader) {
+        vkDestroyShaderModule(gpu->device, gpu->vert_shader, nullptr);
     }
     if (gpu->shader) {
         vkDestroyShaderModule(gpu->device, gpu->shader, nullptr);

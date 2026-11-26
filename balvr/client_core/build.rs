@@ -18,7 +18,7 @@ fn compile_pyrowave_gpu() {
     let manifest_dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let header = out_dir.join("pyrowave_yuv_spv.h");
-    std::fs::write(&header, yuv_shader_header()).expect("write yuv spirv header");
+    std::fs::write(&header, yuv_shader_header(&out_dir)).expect("write yuv spirv header");
 
     let pyrowave_include = manifest_dir.join("../../deps/pyrowave/install-android/include");
     // Same headers the Android PyroWave library was built with. The NDK 26
@@ -40,156 +40,230 @@ fn compile_pyrowave_gpu() {
     println!("cargo:rerun-if-changed=build.rs");
 }
 
-fn yuv_shader_header() -> String {
+fn find_glslc() -> Option<std::path::PathBuf> {
+    use std::{env, path::Path, process::Command};
+
+    let exe = if cfg!(windows) { "glslc.exe" } else { "glslc" };
+    let host_tag = if cfg!(target_os = "windows") {
+        "windows-x86_64"
+    } else if cfg!(target_os = "macos") {
+        "darwin-x86_64"
+    } else {
+        "linux-x86_64"
+    };
+
+    for var in ["ANDROID_NDK_HOME", "ANDROID_NDK_ROOT", "NDK_HOME"] {
+        if let Ok(ndk) = env::var(var) {
+            let candidate = Path::new(&ndk)
+                .join("shader-tools")
+                .join(host_tag)
+                .join(exe);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    if let Ok(sdk) = env::var("ANDROID_HOME").or_else(|_| env::var("ANDROID_SDK_ROOT")) {
+        let ndk_dir = Path::new(&sdk).join("ndk");
+        if let Ok(entries) = std::fs::read_dir(ndk_dir) {
+            let mut dirs: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+            dirs.sort();
+            for dir in dirs.into_iter().rev() {
+                let candidate = dir.join("shader-tools").join(host_tag).join(exe);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+
+    if let Ok(vk_sdk) = env::var("VULKAN_SDK") {
+        for sub in ["Bin", "bin"] {
+            let candidate = Path::new(&vk_sdk).join(sub).join(exe);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    if Command::new(exe).arg("--version").output().is_ok() {
+        return Some(std::path::PathBuf::from(exe));
+    }
+
+    None
+}
+
+fn compile_glsl_to_words(
+    glslc: &std::path::Path,
+    out_dir: &std::path::Path,
+    name: &str,
+    stage: &str,
+    source: &str,
+) -> Vec<u32> {
+    let src_path = out_dir.join(format!("{name}.{stage}.glsl"));
+    let spv_path = out_dir.join(format!("{name}.{stage}.spv"));
+    std::fs::write(&src_path, source).expect("write glsl source");
+    let output = std::process::Command::new(glslc)
+        .arg("--target-env=vulkan1.0")
+        .arg("-O")
+        .arg(format!("-fshader-stage={stage}"))
+        .arg(&src_path)
+        .arg("-o")
+        .arg(&spv_path)
+        .output()
+        .unwrap_or_else(|e| panic!("failed to invoke {}: {e}", glslc.display()));
+    if !output.status.success() {
+        panic!(
+            "glslc failed for {name} ({stage}):\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let bytes = std::fs::read(&spv_path).expect("read compiled spirv");
+    assert_eq!(
+        bytes.len() % 4,
+        0,
+        "SPIR-V byte length must be 4-byte aligned"
+    );
+    bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+fn yuv_shader_header(out_dir: &std::path::Path) -> String {
+    println!("cargo:rerun-if-env-changed=ANDROID_NDK_HOME");
+    println!("cargo:rerun-if-env-changed=ANDROID_NDK_ROOT");
+    println!("cargo:rerun-if-env-changed=ANDROID_HOME");
+    println!("cargo:rerun-if-env-changed=VULKAN_SDK");
+    let glslc = find_glslc().expect(
+        "glslc not found (checked ANDROID_NDK_HOME/shader-tools, ANDROID_HOME/ndk, VULKAN_SDK, and PATH)",
+    );
+
+    let yuv_vert_glsl = r#"#version 450
+void main() {
+    vec2 pos = vec2(-1.0, 3.0);
+    if (gl_VertexIndex == 0) {
+        pos = vec2(-1.0, -1.0);
+    } else if (gl_VertexIndex == 1) {
+        pos = vec2(3.0, -1.0);
+    }
+    gl_Position = vec4(pos, 0.0, 1.0);
+}
+"#;
+
     // Full-range BT.709, chroma midpoint 128/255. Gamma-encoded RGB, matching the encoder scaler.
     // Cb and Cr are 4:2:0 with center siting: each sample sits at the middle of a 2x2 luma
     // block. They are upsampled bilinearly; repeating one sample per block shifts color by
     // half a luma texel and turns colored edges into 2x2 steps.
-    let source = r#"
-@group(0) @binding(0) var y_plane: texture_2d<f32>;
-@group(0) @binding(1) var cb_plane: texture_2d<f32>;
-@group(0) @binding(2) var cr_plane: texture_2d<f32>;
+    let yuv_frag_glsl = r#"#version 450
+#extension GL_EXT_samplerless_texture_functions : require
 
-struct VertexOutput {
-    @builtin(position) position: vec4<f32>,
-}
+layout(set = 0, binding = 0) uniform texture2D y_plane;
+layout(set = 0, binding = 1) uniform texture2D cb_plane;
+layout(set = 0, binding = 2) uniform texture2D cr_plane;
 
-@vertex
-fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
-    var pos = vec2<f32>(-1.0, 3.0);
-    if (vertex_index == 0u) {
-        pos = vec2<f32>(-1.0, -1.0);
-    } else if (vertex_index == 1u) {
-        pos = vec2<f32>(3.0, -1.0);
-    }
-    var output: VertexOutput;
-    output.position = vec4<f32>(pos, 0.0, 1.0);
-    return output;
-}
+layout(location = 0) out vec4 out_color;
 
-@fragment
-fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let texel = vec2<i32>(position.xy);
-    let y = textureLoad(y_plane, texel, 0).r;
-    let chroma_max = vec2<i32>(textureDimensions(cb_plane)) - 1;
-    let chroma_pos = (vec2<f32>(texel) + 0.5) * 0.5 - 0.5;
-    let chroma_floor = floor(chroma_pos);
-    let weight = chroma_pos - chroma_floor;
-    let c0 = clamp(vec2<i32>(chroma_floor), vec2<i32>(0), chroma_max);
-    let c1 = clamp(vec2<i32>(chroma_floor) + 1, vec2<i32>(0), chroma_max);
-    let cb_top = mix(
-        textureLoad(cb_plane, c0, 0).r,
-        textureLoad(cb_plane, vec2<i32>(c1.x, c0.y), 0).r,
-        weight.x,
+void main() {
+    ivec2 texel = ivec2(gl_FragCoord.xy);
+    float y = texelFetch(y_plane, texel, 0).r;
+    ivec2 chroma_max = textureSize(cb_plane, 0) - ivec2(1);
+    vec2 chroma_pos = (vec2(texel) + 0.5) * 0.5 - 0.5;
+    vec2 chroma_floor = floor(chroma_pos);
+    vec2 weight = chroma_pos - chroma_floor;
+    ivec2 c0 = clamp(ivec2(chroma_floor), ivec2(0), chroma_max);
+    ivec2 c1 = clamp(ivec2(chroma_floor) + ivec2(1), ivec2(0), chroma_max);
+    float cb_top = mix(
+        texelFetch(cb_plane, c0, 0).r,
+        texelFetch(cb_plane, ivec2(c1.x, c0.y), 0).r,
+        weight.x
     );
-    let cb_bottom = mix(
-        textureLoad(cb_plane, vec2<i32>(c0.x, c1.y), 0).r,
-        textureLoad(cb_plane, c1, 0).r,
-        weight.x,
+    float cb_bottom = mix(
+        texelFetch(cb_plane, ivec2(c0.x, c1.y), 0).r,
+        texelFetch(cb_plane, c1, 0).r,
+        weight.x
     );
-    let cr_top = mix(
-        textureLoad(cr_plane, c0, 0).r,
-        textureLoad(cr_plane, vec2<i32>(c1.x, c0.y), 0).r,
-        weight.x,
+    float cr_top = mix(
+        texelFetch(cr_plane, c0, 0).r,
+        texelFetch(cr_plane, ivec2(c1.x, c0.y), 0).r,
+        weight.x
     );
-    let cr_bottom = mix(
-        textureLoad(cr_plane, vec2<i32>(c0.x, c1.y), 0).r,
-        textureLoad(cr_plane, c1, 0).r,
-        weight.x,
+    float cr_bottom = mix(
+        texelFetch(cr_plane, ivec2(c0.x, c1.y), 0).r,
+        texelFetch(cr_plane, c1, 0).r,
+        weight.x
     );
-    let cb = mix(cb_top, cb_bottom, weight.y) - (128.0 / 255.0);
-    let cr = mix(cr_top, cr_bottom, weight.y) - (128.0 / 255.0);
-    let kr = 0.2126;
-    let kg = 0.7152;
-    let kb = 0.0722;
-    let red = y + cr * (2.0 * (1.0 - kr));
-    let blue = y + cb * (2.0 * (1.0 - kb));
-    let green = (y - kr * red - kb * blue) / kg;
-    return vec4<f32>(clamp(red, 0.0, 1.0), clamp(green, 0.0, 1.0), clamp(blue, 0.0, 1.0), 1.0);
+    float cb = mix(cb_top, cb_bottom, weight.y) - (128.0 / 255.0);
+    float cr = mix(cr_top, cr_bottom, weight.y) - (128.0 / 255.0);
+    const float kr = 0.2126;
+    const float kg = 0.7152;
+    const float kb = 0.0722;
+    float red = y + cr * (2.0 * (1.0 - kr));
+    float blue = y + cb * (2.0 * (1.0 - kb));
+    float green = (y - kr * red - kb * blue) / kg;
+    out_color = vec4(clamp(red, 0.0, 1.0), clamp(green, 0.0, 1.0), clamp(blue, 0.0, 1.0), 1.0);
 }
 "#;
 
-    let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|error| {
-        panic!("yuv wgsl: {error:?}");
-    });
-    let mut validator = naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::all(),
+    // Same full-range BT.709 conversion as the fragment shader. The compute
+    // iDWT cannot store fused RGBA, so this pass writes the hardware buffer.
+    let color_compute_glsl = r#"#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform texture2D y_plane;
+layout(set = 0, binding = 1) uniform texture2D cb_plane;
+layout(set = 0, binding = 2) uniform texture2D cr_plane;
+layout(set = 0, binding = 3, rgba8) uniform writeonly image2D rgba_out;
+
+void main() {
+    ivec2 size = textureSize(y_plane, 0);
+    ivec2 texel = ivec2(gl_GlobalInvocationID.xy);
+    if (texel.x >= size.x || texel.y >= size.y) {
+        return;
+    }
+    float y = texelFetch(y_plane, texel, 0).r;
+    float cb = texelFetch(cb_plane, texel, 0).r - (128.0 / 255.0);
+    float cr = texelFetch(cr_plane, texel, 0).r - (128.0 / 255.0);
+    const float kr = 0.2126;
+    const float kg = 0.7152;
+    const float kb = 0.0722;
+    float red = y + cr * (2.0 * (1.0 - kr));
+    float blue = y + cb * (2.0 * (1.0 - kb));
+    float green = (y - kr * red - kb * blue) / kg;
+    imageStore(
+        rgba_out,
+        texel,
+        vec4(clamp(red, 0.0, 1.0), clamp(green, 0.0, 1.0), clamp(blue, 0.0, 1.0), 1.0)
     );
-    let info = validator
-        .validate(&module)
-        .unwrap_or_else(|error| panic!("yuv spirv validate: {error:?}"));
-    let mut options = naga::back::spv::Options::default();
-    options.lang_version = (1, 0);
-    // The triangle is already in Vulkan clip space. Naga's default flips Y for WebGPU.
-    options
-        .flags
-        .remove(naga::back::spv::WriterFlags::ADJUST_COORDINATE_SPACE);
-    let words = naga::back::spv::write_vec(&module, &info, &options, None)
-        .unwrap_or_else(|error| panic!("yuv spirv: {error:?}"));
+}
+"#;
 
     let mut header = String::from("// Generated from the YUV to RGB shaders in build.rs.\n");
-    emit_spirv(&mut header, "yuv_shader_spv", &words);
+    emit_spirv(
+        &mut header,
+        "yuv_vert_spv",
+        &compile_glsl_to_words(&glslc, out_dir, "pyrowave_yuv", "vert", yuv_vert_glsl),
+    );
+    emit_spirv(
+        &mut header,
+        "yuv_frag_spv",
+        &compile_glsl_to_words(&glslc, out_dir, "pyrowave_yuv", "frag", yuv_frag_glsl),
+    );
     emit_spirv(
         &mut header,
         "color_compute_spv",
-        &spirv_words(color_compute_source()),
+        &compile_glsl_to_words(
+            &glslc,
+            out_dir,
+            "pyrowave_color",
+            "comp",
+            color_compute_glsl,
+        ),
     );
     header
-}
-
-fn color_compute_source() -> &'static str {
-    // Same full-range BT.709 conversion as the fragment shader. The compute
-    // iDWT cannot store fused RGBA, so this pass writes the hardware buffer.
-    r#"
-@group(0) @binding(0) var y_plane: texture_2d<f32>;
-@group(0) @binding(1) var cb_plane: texture_2d<f32>;
-@group(0) @binding(2) var cr_plane: texture_2d<f32>;
-@group(0) @binding(3) var rgba_out: texture_storage_2d<rgba8unorm, write>;
-
-@compute @workgroup_size(8, 8)
-fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let size = textureDimensions(y_plane);
-    if (gid.x >= size.x || gid.y >= size.y) {
-        return;
-    }
-    let texel = vec2<i32>(i32(gid.x), i32(gid.y));
-    let y = textureLoad(y_plane, texel, 0).r;
-    let cb = textureLoad(cb_plane, texel, 0).r - (128.0 / 255.0);
-    let cr = textureLoad(cr_plane, texel, 0).r - (128.0 / 255.0);
-    let kr = 0.2126;
-    let kg = 0.7152;
-    let kb = 0.0722;
-    let red = y + cr * (2.0 * (1.0 - kr));
-    let blue = y + cb * (2.0 * (1.0 - kb));
-    let green = (y - kr * red - kb * blue) / kg;
-    textureStore(
-        rgba_out,
-        texel,
-        vec4<f32>(clamp(red, 0.0, 1.0), clamp(green, 0.0, 1.0), clamp(blue, 0.0, 1.0), 1.0),
-    );
-}
-"#
-}
-
-fn spirv_words(source: &str) -> Vec<u32> {
-    let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|error| {
-        panic!("wgsl: {error:?}");
-    });
-    let mut validator = naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::all(),
-    );
-    let info = validator
-        .validate(&module)
-        .unwrap_or_else(|error| panic!("spirv validate: {error:?}"));
-    let mut options = naga::back::spv::Options::default();
-    options.lang_version = (1, 0);
-    options
-        .flags
-        .remove(naga::back::spv::WriterFlags::ADJUST_COORDINATE_SPACE);
-    naga::back::spv::write_vec(&module, &info, &options, None)
-        .unwrap_or_else(|error| panic!("spirv: {error:?}"))
 }
 
 fn emit_spirv(header: &mut String, name: &str, words: &[u32]) {
