@@ -100,9 +100,9 @@ impl DecoderLimits {
     /// lists level 6.1 for Baseline, Main and High with a 220 Mbps bitrate range, and
     /// `OMX.qcom.video.decoder.hevc` lists high tier 6.1 for Main and Main10 with 160 Mbps.
     /// Per-eye H.264 runs cleanly at 2 x 220 = 440 Mbps, whereas both HEVC eye decoders share
-    /// the single Snapdragon XR2 Venus VPU and saturate above ~220-250 Mbps at 90 Hz (10-bit
-    /// CABAC reaches ~11 ms/frame by 320 Mbps), so per-eye HEVC is capped at 200 Mbps total.
-    /// No hardware AV1 decoder.
+    /// the single Snapdragon XR2 Venus VPU and climb to 11-18 ms/frame at 200 Mbps in busy
+    /// scenes (e.g. Beat Saber) alongside the 400 Mbps PyroWave foveal inset, so per-eye HEVC is
+    /// capped at 150 Mbps total (~6-7 ms decode). No hardware AV1 decoder.
     pub fn pico_4_enterprise(codec: CodecType) -> Option<Self> {
         match codec {
             CodecType::H264 => Some(Self {
@@ -115,7 +115,7 @@ impl DecoderLimits {
                 max_level: 61,
                 high_tier: true,
                 max_bitrate_bps: 160_000_000,
-                max_per_eye_total_bitrate_bps: 200_000_000,
+                max_per_eye_total_bitrate_bps: 150_000_000,
             }),
             CodecType::AV1 | CodecType::Pyrowave => None,
         }

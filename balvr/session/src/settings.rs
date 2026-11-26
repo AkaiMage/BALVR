@@ -3678,7 +3678,7 @@ fn foveated_encoding_default() -> SwitchDefault<FoveatedEncodingConfigDefault> {
             },
             edge_ratio: ArrayDefault {
                 gui_collapsed: false,
-                content: [4., 6.],
+                content: [3., 6.],
             },
         },
     }

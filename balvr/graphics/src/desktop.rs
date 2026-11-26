@@ -3200,7 +3200,10 @@ impl PanelGeometry {
                             &[self.pointer_ubo.descriptor_set],
                             &[dyn_off],
                         );
-                        device.cmd_draw(cmd, pointer_vertex_count(ray), 1, 0, 0);
+                        if ray.hit {
+                            device.cmd_draw(cmd, POINTER_RING, 1, POINTER_RIBBON, 0);
+                        }
+                        device.cmd_draw(cmd, POINTER_RIBBON, 1, 0, 0);
                     }
                 }
             }
@@ -5298,14 +5301,6 @@ fn pointer_params(eye: &ViewParams, ray: &PointerRay) -> (Mat4, [[f32; 4]; 4]) {
     )
 }
 
-fn pointer_vertex_count(ray: &PointerRay) -> u32 {
-    if ray.hit {
-        POINTER_RIBBON + POINTER_RING
-    } else {
-        POINTER_RIBBON
-    }
-}
-
 unsafe fn draw_pointer_vk(
     device: &ash::Device,
     cmd: vk::CommandBuffer,
@@ -5330,7 +5325,10 @@ unsafe fn draw_pointer_vk(
             0,
             &bytes,
         );
-        device.cmd_draw(cmd, pointer_vertex_count(ray), 1, 0, 0);
+        if ray.hit {
+            device.cmd_draw(cmd, POINTER_RING, 1, POINTER_RIBBON, 0);
+        }
+        device.cmd_draw(cmd, POINTER_RIBBON, 1, 0, 0);
     }
 }
 

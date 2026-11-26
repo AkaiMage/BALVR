@@ -1136,19 +1136,7 @@ pub struct DesktopStreamContext {
     cached_panel_layer: Option<CachedPanelLayer>,
     /// Incremented whenever menu/watch/toast/keyboard textures are redrawn.
     ui_redraw_gen: u64,
-    /// Last VR pre-encode occlusion quads sent to the PC server (in client STAGE space).
-    last_vr_occlusion_quads: Vec<balvr_packets::VrOcclusionQuad>,
-    /// Timestamp when `last_vr_occlusion_quads` was last transmitted.
-    last_vr_occlusion_sent: Instant,
-    /// Top-2 gaze-prioritized panel IDs assigned to headset OpenXR quad decoding in VR overlay mode.
-    vr_headset_panel_ids: Vec<u64>,
-    /// Candidate top-2 headset panel IDs awaiting gaze dwell before swapping.
-    vr_pending_headset_ids: Option<(Vec<u64>, Instant)>,
-    /// Panel selections currently active on the PC overlay sidecar (`DesktopSelect` sent).
-    vr_sidecar_selected: HashMap<u64, StreamSourceId>,
-    /// Demoted overflow panels in their brief grace period before closing their sidecar stream.
-    vr_demoted_grace: HashMap<u64, Instant>,
-    /// Last PC-composited VR overlay overflow panels sent to the PC server.
+    /// Last PC-composited VR overlay panels sent to the PC server.
     last_vr_pc_overlay_panels: Vec<balvr_packets::VrPcOverlayPanel>,
     /// Timestamp when `last_vr_pc_overlay_panels` was last transmitted.
     last_vr_pc_overlay_sent: Instant,
@@ -1498,12 +1486,6 @@ impl DesktopStreamContext {
             last_promoted_quads: 0,
             cached_panel_layer: None,
             ui_redraw_gen: 0,
-            last_vr_occlusion_quads: Vec::new(),
-            last_vr_occlusion_sent: Instant::now() - Duration::from_secs(1),
-            vr_headset_panel_ids: Vec::new(),
-            vr_pending_headset_ids: None,
-            vr_sidecar_selected: HashMap::new(),
-            vr_demoted_grace: HashMap::new(),
             last_vr_pc_overlay_panels: Vec::new(),
             last_vr_pc_overlay_sent: Instant::now() - Duration::from_secs(1),
             panel_geometry,
@@ -1556,21 +1538,12 @@ impl DesktopStreamContext {
         let stream_active = active || self.panel.lock().has_pinned_panels();
         self.core_context.send_desktop_overlay_active(stream_active);
         if !stream_active {
-            if !self.last_vr_occlusion_quads.is_empty() {
-                self.last_vr_occlusion_quads.clear();
-                self.last_vr_occlusion_sent = Instant::now();
-                self.core_context.send_vr_occlusion_mask(Vec::new());
-            }
             if !self.last_vr_pc_overlay_panels.is_empty() {
                 self.last_vr_pc_overlay_panels.clear();
                 self.shared_pc_overlay_panels.lock().clear();
                 self.last_vr_pc_overlay_sent = Instant::now();
                 self.core_context.send_vr_pc_overlay_panels(Vec::new());
             }
-            self.vr_headset_panel_ids.clear();
-            self.vr_pending_headset_ids = None;
-            self.vr_sidecar_selected.clear();
-            self.vr_demoted_grace.clear();
         }
         info!(
             "VR overlay edit mode: {} (stream active: {})",
@@ -1579,517 +1552,44 @@ impl DesktopStreamContext {
         );
     }
 
-    /// Sends the inset opaque stationary panel quads to the PC server so `composite.comp` can
-    /// solid-black-fill VR game pixels behind them before grain/FFR/HEVC/PyroWave.
-    /// Excludes any panel in `pc_composited_ids` so demoted/promoting PC-composited panels are
-    /// never blacked out underneath before handoff completes.
-    fn sync_vr_occlusion_mask(
-        &mut self,
-        pictures: &[PanelPicture],
-        eye_views: &[ViewParams; 2],
-        pc_composited_ids: &[u64],
-    ) {
-        const OCCLUSION_MARGIN_RAD: f32 = 2.5_f32.to_radians();
-        const OCCLUSION_MIN_INSET_M: f32 = 0.02;
-        const OCCLUSION_MIN_WIDTH_M: f32 = 0.08;
-        const OCCLUSION_MIN_HEIGHT_M: f32 = 0.06;
-        const MAX_OCCLUSION_QUADS: usize = 4;
-
-        let head_pos = (eye_views[0].pose.position + eye_views[1].pose.position) * 0.5;
-        let margin_tan = OCCLUSION_MARGIN_RAD.tan();
-        let mut candidates: Vec<(f32, balvr_packets::VrOcclusionQuad)> = Vec::new();
-
-        for p in pictures {
-            if !p.in_view || !p.stationary || p.opacity < 0.999 || pc_composited_ids.contains(&p.id)
-            {
-                continue;
-            }
-            if !self.pictures.get(&p.stream).is_some_and(|pic| pic.ready) {
-                continue;
-            }
-            let dist = (p.pose.position - head_pos).length().max(0.25);
-            let inset = (dist * margin_tan).max(OCCLUSION_MIN_INSET_M);
-            let (w, h) = if p.curve > 1e-3 {
-                let radius = p.width_m / (2.0 * p.curve);
-                let chord_w = 2.0 * radius * p.curve.sin();
-                let sagitta = radius * (1.0 - p.curve.cos());
-                (
-                    chord_w - 2.0 * (inset + sagitta),
-                    p.height_m - 2.0 * inset - sagitta,
-                )
-            } else {
-                (p.width_m - 2.0 * inset, p.height_m - 2.0 * inset)
-            };
-            if w < OCCLUSION_MIN_WIDTH_M || h < OCCLUSION_MIN_HEIGHT_M {
-                continue;
-            }
-            let score = (w * h) / (dist * dist);
-            candidates.push((
-                score,
-                balvr_packets::VrOcclusionQuad {
-                    position: p.pose.position.to_array(),
-                    orientation: p.pose.orientation.normalize().to_array(),
-                    size: [w, h],
-                },
-            ));
-        }
-
-        candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
-        candidates.truncate(MAX_OCCLUSION_QUADS);
-        let quads: Vec<balvr_packets::VrOcclusionQuad> =
-            candidates.into_iter().map(|(_, q)| q).collect();
-
-        let count_changed = quads.len() != self.last_vr_occlusion_quads.len();
-        let pose_changed = !count_changed
-            && quads
-                .iter()
-                .zip(self.last_vr_occlusion_quads.iter())
-                .any(|(a, b)| {
-                    let dp =
-                        Vec3::from_array(a.position).distance_squared(Vec3::from_array(b.position));
-                    let ds = (a.size[0] - b.size[0])
-                        .abs()
-                        .max((a.size[1] - b.size[1]).abs());
-                    let dq = balvr_common::glam::Quat::from_array(a.orientation)
-                        .dot(balvr_common::glam::Quat::from_array(b.orientation))
-                        .abs();
-                    dp > 0.005 * 0.005 || ds > 0.005 || dq < 0.9999
-                });
-
-        let should_send = count_changed
-            || (pose_changed
-                && self.last_vr_occlusion_sent.elapsed() >= Duration::from_millis(100));
-        if should_send {
-            self.last_vr_occlusion_quads = quads.clone();
-            self.last_vr_occlusion_sent = Instant::now();
-            self.core_context.send_vr_occlusion_mask(quads);
-        }
-    }
-
-    /// Hybrid PC-Composited Overflow manager for VR overlay mode:
-    /// - Keeps the top `MAX_VR_PROMOTED_QUADS` (2) gaze-nearest panels on the headset as native
-    ///   OpenXR quads (with 8 deg angular hysteresis so glancing across seams never thrashes).
-    /// - Routes overflow panels (#3..N) directly to PC-side Vulkan compositing (`VrPcOverlayPanels`)
-    ///   with zero extra headset MediaCodec decoders or OpenXR layers.
-    /// - Zero-blink handoff: newly promoted panels remain PC-composited until their headset stream
-    ///   decodes its first keyframe (`ready == true`), and demoted panels wait briefly before
-    ///   closing their sidecar stream so PC compositing is already live.
-    ///
-    /// Returns `(pc_owned_ids, pc_composited_ids)`:
-    /// - `pc_owned_ids`: panels currently hidden from headset quad/geometry rendering.
-    /// - `pc_composited_ids`: ALL panels currently sent in `VrPcOverlayPanels` (including demoted
-    ///   panels still in their overlap grace window), which must be excluded from
-    ///   `sync_vr_occlusion_mask` so the PC never blacks out a panel it is compositing.
+    /// Routes all visible VR overlay panels to PC-side Vulkan compositing (0 headset desktop
+    /// decoders, relying on the 512x512 4:4:4 PyroWave per-eye OpenXR Quads for foveal sharpness).
+    /// Returns the IDs of panels owned by PC compositing so headset rendering skips them.
     fn sync_vr_pc_overlay_panels(
         &mut self,
         all_panels: &[crate::desktop_panel::VrPanelDescriptor],
         pinned_only: bool,
-        eye_views: &[ViewParams; 2],
-    ) -> (Vec<u64>, Vec<u64>) {
-        const HYSTERESIS_RAD: f32 = 12.0_f32.to_radians();
-        const GAZE_SWAP_DWELL_MS: u64 = 200;
-        const DEMOTE_HIDE_HEADSET_MS: u64 = 200;
-        const DEMOTE_CLOSE_SIDECAR_MS: u64 = 350;
+    ) -> Vec<u64> {
         const MAX_PC_OVERLAY_PANELS: usize = 8;
-        /// Route ALL VR overlay panels to PC-side Vulkan compositing (0 headset desktop decoders),
-        /// relying on the 512x512 4:4:4 PyroWave per-eye OpenXR Quads for foveal sharpness.
-        const PURE_PC_VR_OVERLAY: bool = true;
 
         let now = Instant::now();
-        let head_pos = (eye_views[0].pose.position + eye_views[1].pose.position) * 0.5;
-        let head_rot = eye_views[0]
-            .pose
-            .orientation
-            .slerp(eye_views[1].pose.orientation, 0.5)
-            .normalize();
-        let head_fwd = head_rot * -Vec3::Z;
-
-        // Visible panels in current VR overlay mode (all panels in Edit Mode, pinned only in gameplay).
         let visible: Vec<&crate::desktop_panel::VrPanelDescriptor> = all_panels
             .iter()
             .filter(|p| !pinned_only || p.pinned)
             .collect();
-        let visible_ids: Vec<u64> = visible.iter().map(|p| p.id).collect();
 
-        // Pick candidate headset panels (up to `MAX_VR_PROMOTED_QUADS`) using an exact 3D
-        // surface-overlap DAG + upward-closed SCC admission:
-        // - Inside Plane 0 (PC-composited), a per-pixel R32F Z-buffer resolves all intersections.
-        // - Inside Plane 1/2 (Headset), BSP / hardware Z-buffer resolves all intersections.
-        // - Between Plane 0 and Plane 1/2, OpenXR always draws Headset ON TOP of PC; therefore the
-        //   Headset set MUST be an upward-closed prefix of the screen-overlap depth DAG (no PC
-        //   panel may ever sit in front of or intersect a Headset panel).
-        let mut candidate_ids: Vec<u64> = Vec::with_capacity(MAX_VR_PROMOTED_QUADS);
-        if PURE_PC_VR_OVERLAY {
-            // Leave `candidate_ids` empty so every visible panel is PC-composited.
-        } else if visible.len() <= MAX_VR_PROMOTED_QUADS {
-            for p in &visible {
-                candidate_ids.push(p.id);
-            }
-        } else {
-            let n = visible.len();
-            let eye0 = eye_views[0].pose.position;
-            let eye1 = eye_views[1].pose.position;
-
-            struct PanelSurf {
-                poly: Vec<Vec3>,
-                boxes: [ScreenBox; 2],
-                splitter: Option<BspSplitter>,
-            }
-            let surfs: Vec<PanelSurf> = visible
-                .iter()
-                .map(|p| {
-                    let orient = p.pose.orientation.normalize();
-                    let right = orient * Vec3::X * (p.width_m * 0.5);
-                    let up = orient * Vec3::Y * (p.height_m * 0.5);
-                    let poly = panel_surface_points(p.pose.position, right, up, p.curve);
-                    let boxes = [
-                        ScreenBox::from_poly(&eye_views[0], &poly),
-                        ScreenBox::from_poly(&eye_views[1], &poly),
-                    ];
-                    let mut normal = right.cross(up).normalize_or_zero();
-                    let splitter = if normal.length_squared() < 1e-6 {
-                        None
-                    } else if p.curve <= 1e-4 {
-                        let e0 = (eye0 - p.pose.position).dot(normal);
-                        let e1 = (eye1 - p.pose.position).dot(normal);
-                        if e0.abs() < 0.015 || e1.abs() < 0.015 || e0 * e1 <= 0.0 {
-                            None
-                        } else {
-                            if e0 < 0.0 {
-                                normal = -normal;
-                            }
-                            Some(BspSplitter::Plane {
-                                c: p.pose.position,
-                                n: normal,
-                            })
-                        }
-                    } else {
-                        let radius = right.length() / p.curve;
-                        let axis_origin = p.pose.position + normal * radius;
-                        let axis_dir = up.normalize_or_zero();
-                        let e1_vec = normal;
-                        let e2_vec = axis_dir.cross(e1_vec).normalize_or_zero();
-                        if e2_vec.length_squared() < 1e-6 {
-                            None
-                        } else {
-                            let raw = |pt: Vec3| {
-                                let rel = pt - axis_origin;
-                                let qx = rel.dot(e1_vec);
-                                let qy = rel.dot(e2_vec);
-                                radius - (qx * qx + qy * qy).sqrt()
-                            };
-                            let d0 = raw(eye0);
-                            let d1 = raw(eye1);
-                            if d0.abs() < 0.015 || d1.abs() < 0.015 || d0 * d1 <= 0.0 {
-                                None
-                            } else {
-                                Some(BspSplitter::Cylinder {
-                                    axis_origin,
-                                    e1: e1_vec,
-                                    e2: e2_vec,
-                                    radius,
-                                    sign: if d0 > 0.0 { 1.0 } else { -1.0 },
-                                })
-                            }
-                        }
-                    };
-                    PanelSurf {
-                        poly,
-                        boxes,
-                        splitter,
-                    }
-                })
-                .collect();
-
-            // Directed "requires" adjacency: `requires[i]` contains `j` iff `j` overlaps `i` on
-            // screen and is in front of OR intersects `i` (so promoting `i` to Headset requires `j`
-            // to also be on Headset). Intersecting pairs get bidirectional edges (atomic SCC).
-            const DEPTH_EPS: f32 = 0.002;
-            let mut requires: Vec<Vec<usize>> = vec![Vec::new(); n];
-            for i in 0..n {
-                for j in (i + 1)..n {
-                    let overlaps = surfs[i].boxes[0].overlaps(surfs[j].boxes[0])
-                        || surfs[i].boxes[1].overlaps(surfs[j].boxes[1]);
-                    if !overlaps {
-                        continue;
-                    }
-                    let classify = |s: &Option<BspSplitter>, poly: &[Vec3]| -> (bool, bool) {
-                        let Some(sp) = s else {
-                            return (true, true);
-                        };
-                        let (mut has_front, mut has_back) = (false, false);
-                        for &pt in poly {
-                            let d = sp.signed_dist(pt);
-                            if d > DEPTH_EPS {
-                                has_front = true;
-                            } else if d < -DEPTH_EPS {
-                                has_back = true;
-                            }
-                        }
-                        (has_front, has_back)
-                    };
-                    // `j` relative to `i`'s surface, and `i` relative to `j`'s surface.
-                    let (j_front_of_i, j_back_of_i) = classify(&surfs[i].splitter, &surfs[j].poly);
-                    let (i_front_of_j, i_back_of_j) = classify(&surfs[j].splitter, &surfs[i].poly);
-
-                    let i_strictly_in_front =
-                        (!j_front_of_i && j_back_of_i) || (i_front_of_j && !i_back_of_j);
-                    let j_strictly_in_front =
-                        (!i_front_of_j && i_back_of_j) || (j_front_of_i && !j_back_of_i);
-
-                    if i_strictly_in_front && !j_strictly_in_front {
-                        // `i` is strictly in front of `j` => promoting `j` requires `i`.
-                        requires[j].push(i);
-                    } else if j_strictly_in_front && !i_strictly_in_front {
-                        // `j` is strictly in front of `i` => promoting `i` requires `j`.
-                        requires[i].push(j);
-                    } else {
-                        // Intersecting or eye-straddling => atomic coupled cluster!
-                        requires[i].push(j);
-                        requires[j].push(i);
-                    }
-                }
-            }
-
-            // Gaze-priority ordering: a panel currently grabbed by the user always gets top
-            // priority so dragging in open space stays 90 Hz / 0 ms on the headset without
-            // demoting mid-drag, followed by in-view gaze proximity with hysteresis.
-            let mut scored: Vec<(bool, bool, f32, usize)> = visible
-                .iter()
-                .enumerate()
-                .map(|(idx, p)| {
-                    let base_angle = p.gaze_angle.unwrap_or_else(|| {
-                        let to_panel = (p.pose.position - head_pos).normalize_or_zero();
-                        head_fwd.dot(to_panel).clamp(-1.0, 1.0).acos()
-                    });
-                    let bonus = if self.vr_headset_panel_ids.contains(&p.id) {
-                        HYSTERESIS_RAD
-                    } else {
-                        0.0
-                    };
-                    (!p.grabbed, !p.in_view, (base_angle - bonus).max(0.0), idx)
-                })
-                .collect();
-            scored.sort_by(|a, b| {
-                a.0.cmp(&b.0)
-                    .then_with(|| a.1.cmp(&b.1))
-                    .then_with(|| a.2.total_cmp(&b.2))
-                    .then_with(|| visible[a.3].id.cmp(&visible[b.3].id))
-            });
-
-            // Greedily admit upward-closed sets into `MAX_VR_PROMOTED_QUADS`.
-            // Exception for actively grabbed/dragged panels: allow the grabbed panel's upward
-            // closure (up to 3 panels) onto the headset so dragging a panel through an
-            // intersecting pair renders via `PanelGeometry` (hardware Z-buffer) at 90 Hz / 0 ms
-            // hand latency instead of demoting mid-drag to PC compositing! Capping at 3 (plus
-            // immediate eviction of demoted decoders below) keeps total Qualcomm Venus VPU
-            // sessions safely below the hardware limit alongside the 2 stereo VR eye decoders.
-            const MAX_GRABBED_HEADSET_CLUSTER: usize = 3;
-            let mut chosen_idx: Vec<usize> = Vec::with_capacity(MAX_GRABBED_HEADSET_CLUSTER);
-            for &(_, _, _, start) in &scored {
-                let is_grabbed = visible[start].grabbed;
-                let budget = if is_grabbed {
-                    MAX_GRABBED_HEADSET_CLUSTER
-                } else {
-                    MAX_VR_PROMOTED_QUADS
-                };
-                if chosen_idx.len() >= budget {
-                    if !is_grabbed {
-                        break;
-                    }
-                    continue;
-                }
-                if chosen_idx.contains(&start) {
-                    continue;
-                }
-                let mut closure: Vec<usize> = Vec::new();
-                let mut stack = vec![start];
-                while let Some(u) = stack.pop() {
-                    if chosen_idx.contains(&u) || closure.contains(&u) {
-                        continue;
-                    }
-                    closure.push(u);
-                    if chosen_idx.len() + closure.len() > budget {
-                        break;
-                    }
-                    for &v in &requires[u] {
-                        if !chosen_idx.contains(&v) && !closure.contains(&v) {
-                            stack.push(v);
-                        }
-                    }
-                }
-                if chosen_idx.len() + closure.len() <= budget {
-                    chosen_idx.extend(closure);
-                }
-            }
-            for idx in chosen_idx {
-                candidate_ids.push(visible[idx].id);
-            }
-            // If the currently active headset set violates the upward-closed depth invariant
-            // (e.g., head movement caused a PC panel to cross in front of or intersect a headset
-            // panel), swap immediately instead of waiting for gaze dwell.
-            let invariant_violated = self.vr_headset_panel_ids.iter().any(|&h_id| {
-                visible.iter().position(|p| p.id == h_id).is_some_and(|u| {
-                    requires[u]
-                        .iter()
-                        .any(|&v| !self.vr_headset_panel_ids.contains(&visible[v].id))
-                })
-            });
-            if invariant_violated {
-                self.vr_pending_headset_ids = None;
-                self.vr_headset_panel_ids = candidate_ids.clone();
-            }
-        }
-        candidate_ids.sort_unstable();
-
-        // Drop any current headset panels that were deleted/unpinned; fill empty slots immediately,
-        // otherwise require `GAZE_SWAP_DWELL_MS` of steady gaze before swapping panels so quick
-        // head sweeps across 3-4+ panels never thrash encoders or flicker.
-        self.vr_headset_panel_ids
-            .retain(|id| visible_ids.contains(id));
-        self.vr_headset_panel_ids.sort_unstable();
-
-        let grabbed_wants_promote = visible.iter().any(|p| {
-            p.grabbed && candidate_ids.contains(&p.id) && !self.vr_headset_panel_ids.contains(&p.id)
-        });
-        let immediate = PURE_PC_VR_OVERLAY
-            || self.vr_headset_panel_ids.len() < candidate_ids.len()
-            || visible.len() <= MAX_VR_PROMOTED_QUADS
-            || grabbed_wants_promote;
-        if candidate_ids == self.vr_headset_panel_ids {
-            self.vr_pending_headset_ids = None;
-        } else if immediate {
-            self.vr_headset_panel_ids = candidate_ids;
-            self.vr_pending_headset_ids = None;
-        } else {
-            let dwell_elapsed = match &self.vr_pending_headset_ids {
-                Some((pending, since)) if *pending == candidate_ids => {
-                    now.saturating_duration_since(*since)
-                        >= Duration::from_millis(GAZE_SWAP_DWELL_MS)
-                }
-                _ => {
-                    self.vr_pending_headset_ids = Some((candidate_ids.clone(), now));
-                    false
-                }
-            };
-            if dwell_elapsed {
-                self.vr_headset_panel_ids = candidate_ids;
-                self.vr_pending_headset_ids = None;
-            }
-        }
-        let desired_headset_ids = self.vr_headset_panel_ids.clone();
-
-        // Close sidecar streams for panels that were deleted or hidden (not in `visible`).
-        let gone_ids: Vec<u64> = self
-            .vr_sidecar_selected
-            .keys()
-            .copied()
-            .filter(|id| !visible_ids.contains(id))
-            .collect();
-        for id in gone_ids {
-            self.vr_sidecar_selected.remove(&id);
-            self.vr_demoted_grace.remove(&id);
-            self.core_context.send_desktop_close_panel(id);
-        }
-
-        // Enforce a hard ceiling of 3 concurrent desktop decoders on the headset (alongside the
-        // 2 VR eye decoders) so rapid dragging/swapping never exhausts Qualcomm Venus VPU.
-        // Only evict oldest demoted panels when adding newly promoted panels would *exceed* the
-        // ceiling — using `>=` here previously evicted a just-demoted panel on the very next frame
-        // (11 ms later), bypassing `DEMOTE_HIDE_HEADSET_MS` and causing a 30-50 ms invisible blink!
-        const MAX_CONCURRENT_OVERLAY_DECODERS: usize = 3;
-        let new_promotions = visible
-            .iter()
-            .filter(|p| {
-                desired_headset_ids.contains(&p.id) && !self.vr_sidecar_selected.contains_key(&p.id)
-            })
-            .count();
-        while self.vr_sidecar_selected.len() + new_promotions > MAX_CONCURRENT_OVERLAY_DECODERS {
-            let Some((&oldest_id, _)) = self
-                .vr_demoted_grace
-                .iter()
-                .min_by_key(|(_, since)| **since)
-            else {
-                break;
-            };
-            self.vr_sidecar_selected.remove(&oldest_id);
-            self.vr_demoted_grace.remove(&oldest_id);
-            self.core_context.send_desktop_close_panel(oldest_id);
-        }
-
-        // Reconcile sidecar `DesktopSelect` / `DesktopClosePanel` and build PC-composited overflow list.
-        let mut pc_panels: Vec<balvr_packets::VrPcOverlayPanel> = Vec::new();
-        let mut pc_owned_ids: Vec<u64> = Vec::new();
-        let mut pc_composited_ids: Vec<u64> = Vec::new();
+        let mut pc_panels: Vec<balvr_packets::VrPcOverlayPanel> =
+            Vec::with_capacity(visible.len().min(MAX_PC_OVERLAY_PANELS));
+        let mut pc_owned_ids: Vec<u64> = Vec::with_capacity(visible.len());
+        let mut any_pc_grabbed = false;
 
         for p in &visible {
-            let is_desired_headset = desired_headset_ids.contains(&p.id);
-            let headset_ready = p
-                .stream
-                .is_some_and(|s| self.pictures.get(&s).is_some_and(|pic| pic.ready));
-
-            if is_desired_headset {
-                self.vr_demoted_grace.remove(&p.id);
-                if self.vr_sidecar_selected.get(&p.id) != Some(&p.source) {
-                    self.core_context
-                        .send_desktop_select(balvr_packets::DesktopSelect {
-                            panel: p.id,
-                            source: p.source,
-                        });
-                    self.vr_sidecar_selected.insert(p.id, p.source);
-                }
-                if !headset_ready && pc_panels.len() < MAX_PC_OVERLAY_PANELS {
-                    // Zero-blink promotion handoff: keep PC-compositing until first keyframe decodes!
-                    pc_panels.push(balvr_packets::VrPcOverlayPanel {
-                        panel_id: p.id,
-                        source: p.source,
-                        position: p.pose.position.to_array(),
-                        orientation: p.pose.orientation.normalize().to_array(),
-                        size: [p.width_m, p.height_m],
-                        uv: [0.0, 0.0, 1.0, 1.0],
-                        opacity: p.opacity,
-                        curve: p.curve,
-                    });
-                    pc_composited_ids.push(p.id);
-                    pc_owned_ids.push(p.id);
-                }
-            } else {
-                // Overflow panel (#3..N): route to PC GPU compositing.
-                if pc_panels.len() < MAX_PC_OVERLAY_PANELS {
-                    pc_panels.push(balvr_packets::VrPcOverlayPanel {
-                        panel_id: p.id,
-                        source: p.source,
-                        position: p.pose.position.to_array(),
-                        orientation: p.pose.orientation.normalize().to_array(),
-                        size: [p.width_m, p.height_m],
-                        uv: [0.0, 0.0, 1.0, 1.0],
-                        opacity: p.opacity,
-                        curve: p.curve,
-                    });
-                    pc_composited_ids.push(p.id);
-                }
-                if self.vr_sidecar_selected.contains_key(&p.id) {
-                    let demoted_at = *self.vr_demoted_grace.entry(p.id).or_insert(now);
-                    let elapsed = now.saturating_duration_since(demoted_at);
-                    // For a moving/grabbed panel, hide the headset copy after one PC round-trip
-                    // (~55 ms) so it neither blinks invisible nor leaves a long trailing PC ghost.
-                    let hide_ms = if p.grabbed {
-                        55
-                    } else {
-                        DEMOTE_HIDE_HEADSET_MS
-                    };
-                    if elapsed >= Duration::from_millis(hide_ms) {
-                        pc_owned_ids.push(p.id);
-                    }
-                    if elapsed >= Duration::from_millis(DEMOTE_CLOSE_SIDECAR_MS) {
-                        self.vr_sidecar_selected.remove(&p.id);
-                        self.vr_demoted_grace.remove(&p.id);
-                        self.core_context.send_desktop_close_panel(p.id);
-                    }
-                } else {
-                    pc_owned_ids.push(p.id);
+            if pc_panels.len() < MAX_PC_OVERLAY_PANELS {
+                pc_panels.push(balvr_packets::VrPcOverlayPanel {
+                    panel_id: p.id,
+                    source: p.source,
+                    position: p.pose.position.to_array(),
+                    orientation: p.pose.orientation.normalize().to_array(),
+                    size: [p.width_m, p.height_m],
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    opacity: p.opacity,
+                    curve: p.curve,
+                });
+                if p.grabbed {
+                    any_pc_grabbed = true;
                 }
             }
+            pc_owned_ids.push(p.id);
         }
 
         let membership_changed = pc_panels.len() != self.last_vr_pc_overlay_panels.len()
@@ -2097,9 +1597,6 @@ impl DesktopStreamContext {
                 .iter()
                 .zip(self.last_vr_pc_overlay_panels.iter())
                 .any(|(a, b)| a.panel_id != b.panel_id || a.source != b.source);
-        let any_pc_grabbed = visible
-            .iter()
-            .any(|p| p.grabbed && pc_composited_ids.contains(&p.id));
         let pose_threshold = if any_pc_grabbed {
             0.0005 * 0.0005
         } else {
@@ -2131,11 +1628,7 @@ impl DesktopStreamContext {
                 && self.last_vr_pc_overlay_sent.elapsed() >= Duration::from_millis(33));
         if should_send {
             if membership_changed {
-                info!(
-                    "VR overlay hybrid: {} headset panel(s), {} PC-composited overflow panel(s)",
-                    desired_headset_ids.len(),
-                    pc_panels.len()
-                );
+                info!("VR overlay: {} PC-composited panel(s)", pc_panels.len());
             }
             self.last_vr_pc_overlay_panels = pc_panels.clone();
             *self.shared_pc_overlay_panels.lock() = pc_panels.clone();
@@ -2143,7 +1636,7 @@ impl DesktopStreamContext {
             self.core_context.send_vr_pc_overlay_panels(pc_panels);
         }
 
-        (pc_owned_ids, pc_composited_ids)
+        pc_owned_ids
     }
 
     pub fn is_overlay_edit_mode(&self) -> bool {
@@ -2864,12 +2357,10 @@ impl DesktopStreamContext {
         };
 
         if self.overlay_mode && views_valid {
-            let (pc_owned_ids, pc_composited_ids) =
-                self.sync_vr_pc_overlay_panels(&all_vr_panels, pinned_only, &eye_views);
+            let pc_owned_ids = self.sync_vr_pc_overlay_panels(&all_vr_panels, pinned_only);
             if !pc_owned_ids.is_empty() {
                 pictures.retain(|p| !pc_owned_ids.contains(&p.id));
             }
-            self.sync_vr_occlusion_mask(&pictures, &eye_views, &pc_composited_ids);
         }
         let stream_in_view = |id: u8| {
             pictures
@@ -4208,9 +3699,6 @@ impl Drop for DesktopStreamContext {
     fn drop(&mut self) {
         if self.overlay_mode {
             crate::capture_button::set_overlay_input_captured(false);
-            if !self.last_vr_occlusion_quads.is_empty() {
-                self.core_context.send_vr_occlusion_mask(Vec::new());
-            }
             if !self.last_vr_pc_overlay_panels.is_empty() {
                 self.core_context.send_vr_pc_overlay_panels(Vec::new());
             }

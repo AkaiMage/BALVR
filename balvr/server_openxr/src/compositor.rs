@@ -99,6 +99,7 @@ static POSE_QUEUE: LazyLock<Mutex<VecDeque<TrackingSample>>> =
 static CLIENTS: AtomicUsize = AtomicUsize::new(0);
 static HAD_CLIENT: AtomicBool = AtomicBool::new(false);
 static HAND_BACK: AtomicBool = AtomicBool::new(false);
+static SESSION_PRESENTING: AtomicBool = AtomicBool::new(false);
 static SESSION_INIT: Mutex<()> = Mutex::new(());
 
 fn hand_headset_to_steamvr() -> bool {
@@ -115,6 +116,7 @@ fn hand_headset_to_steamvr() -> bool {
         let _encoder = ENCODER.lock().unwrap_or_else(|error| error.into_inner());
         compositor_encoder::stop_encoder();
     }
+    SESSION_PRESENTING.store(false, Ordering::Release);
     set_session_active(false);
     eprintln!("BALVR OpenXR: game left, SteamVR is the headset session again");
     std::process::exit(0);
@@ -248,12 +250,12 @@ pub fn run() {
 }
 
 fn begin_openxr_session(state: &Mutex<SharedState>) {
-    set_session_active(true);
+    // Pre-warm the OpenXR encoder while the game loads, but keep SteamVR streaming until the
+    // game actually submits its first frame (so the headset never stalls during loading).
     if let Some(snapshot) = session_link::snapshot() {
         apply_snapshot(state, &snapshot);
     }
-    encoder_ffi::request_idr();
-    eprintln!("BALVR OpenXR: session begun on the driver headset connection");
+    eprintln!("BALVR OpenXR: client connected, pre-warming encoder while SteamVR stays active");
 }
 
 /// What the running encoder was built for. The encoder copies the refresh rate, resolution, and
@@ -928,6 +930,11 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
                     fov: [view.fov.left, view.fov.right, view.fov.up, view.fov.down],
                 });
                 let _encoder = ENCODER.lock().unwrap_or_else(|error| error.into_inner());
+                if !SESSION_PRESENTING.swap(true, Ordering::AcqRel) {
+                    set_session_active(true);
+                    encoder_ffi::request_idr();
+                    eprintln!("BALVR OpenXR: first frame received, taking over from SteamVR");
+                }
                 let ok = unsafe {
                     compositor_encoder::balvr_openxr_encoder_submit_layers(
                         ffi_projections.as_ptr(),

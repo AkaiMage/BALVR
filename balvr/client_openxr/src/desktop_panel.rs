@@ -874,13 +874,14 @@ pub struct PanelPicture {
     pub opacity: f32,
     /// Whether this panel stays visible during VR gameplay when Edit Mode is off.
     pub pinned: bool,
-    /// True when room-anchored and not currently grabbed (safe for PC pre-encode occlusion masking).
+    /// True when room-anchored and not currently grabbed.
+    #[allow(dead_code)]
     pub stationary: bool,
 }
 
-/// Lightweight descriptor of any live panel (primary or copy), even when its source is not
-/// currently streamed to the headset (used for VR hybrid PC-composited overflow partitioning).
+/// Lightweight descriptor of any live panel (primary or copy) for PC-composited VR overlays.
 #[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
 pub struct VrPanelDescriptor {
     pub id: u64,
     pub source: StreamSourceId,
