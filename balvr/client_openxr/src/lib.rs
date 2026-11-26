@@ -235,8 +235,11 @@ impl ActiveStream {
 }
 
 /// The layers one frame submits after the passthrough layer.
-enum FrameLayers<'a> {
-    Projection(ProjectionLayerBuilder<'a>),
+enum FrameLayers<'a, 'b> {
+    Projection(
+        ProjectionLayerBuilder<'a>,
+        Vec<desktop_stream::DesktopLayer<'b>>,
+    ),
     Desktop(DesktopFrame<'a>),
 }
 
@@ -1408,15 +1411,18 @@ pub fn entry_point() {
                 let rendered = match &mut stream_context {
                     Some(ActiveStream::Vr(stream)) => stream
                         .render_prepared(prepared_vr.unwrap(), vsync_time, vr_overlay.as_mut())
-                        .map(|(vr_layer, display_time)| {
-                            (FrameLayers::Projection(vr_layer), display_time)
+                        .map(|(vr_layer, overlay_quads, display_time)| {
+                            (
+                                FrameLayers::Projection(vr_layer, overlay_quads),
+                                display_time,
+                            )
                         }),
                     Some(ActiveStream::Desktop(desktop)) => desktop
                         .render(vsync_time)
                         .map(|frame| (FrameLayers::Desktop(frame), vsync_time)),
                     None => lobby
                         .render(vsync_time)
-                        .map(|layer| (FrameLayers::Projection(layer), vsync_time)),
+                        .map(|layer| (FrameLayers::Projection(layer, Vec::new()), vsync_time)),
                 };
 
                 let allow_empty_retry = !platform.is_vive();
@@ -1432,7 +1438,7 @@ pub fn entry_point() {
                         let panel_projection;
                         let overlay_projection;
                         match &frame_layers {
-                            FrameLayers::Projection(builder) => {
+                            FrameLayers::Projection(builder, _) => {
                                 vr_projection = Some(builder.build());
                                 panel_projection = None;
                                 overlay_projection = None;
@@ -1448,11 +1454,21 @@ pub fn entry_point() {
                         if let Some(vr_projection) = &vr_projection {
                             layers.push(vr_projection);
                         }
-                        if let FrameLayers::Desktop(frame) = &frame_layers {
-                            for layer in &frame.quads {
-                                match layer {
-                                    desktop_stream::DesktopLayer::Quad(q) => layers.push(q),
-                                    desktop_stream::DesktopLayer::Cylinder(c) => layers.push(c),
+                        match &frame_layers {
+                            FrameLayers::Projection(_, overlay_quads) => {
+                                for layer in overlay_quads {
+                                    match layer {
+                                        desktop_stream::DesktopLayer::Quad(q) => layers.push(q),
+                                        desktop_stream::DesktopLayer::Cylinder(c) => layers.push(c),
+                                    }
+                                }
+                            }
+                            FrameLayers::Desktop(frame) => {
+                                for layer in &frame.quads {
+                                    match layer {
+                                        desktop_stream::DesktopLayer::Quad(q) => layers.push(q),
+                                        desktop_stream::DesktopLayer::Cylinder(c) => layers.push(c),
+                                    }
                                 }
                             }
                         }

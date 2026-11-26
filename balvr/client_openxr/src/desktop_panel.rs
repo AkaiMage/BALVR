@@ -1222,6 +1222,19 @@ impl DesktopPanel {
         self.apply_pending_shows();
     }
 
+    /// Queues a `DesktopSelect` for every currently live panel (primary + copies) so a freshly
+    /// connected desktop streamer or VR overlay sidecar knows all panel sources even when this
+    /// workspace was persisted across Desktop <-> VR transitions.
+    pub fn resync_panel_selections(&mut self) {
+        if !self.emptied {
+            self.note_source(PANEL_ID);
+        }
+        let copy_ids: Vec<u64> = self.copies.iter().map(|c| c.id).collect();
+        for id in copy_ids {
+            self.note_source(id);
+        }
+    }
+
     pub fn take_selections(&mut self) -> Vec<DesktopSelect> {
         std::mem::take(&mut self.pending_selects)
     }
@@ -1313,6 +1326,7 @@ impl DesktopPanel {
                 look: PanelLook::default(),
                 anchor_offset: None,
             });
+            self.note_source(PANEL_ID);
             self.note_source(id);
         }
         info!("Desktop panel spawned from Quick Menu");
@@ -2060,6 +2074,7 @@ impl DesktopPanel {
             look,
             anchor_offset: None,
         });
+        self.note_source(menu_id);
         self.note_source(id);
         self.close_menu();
         info!("Desktop panel duplicated");

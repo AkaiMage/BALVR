@@ -1334,12 +1334,16 @@ impl StreamContext {
         }
     }
 
-    pub fn render_prepared(
-        &mut self,
+    pub fn render_prepared<'a, 'ov>(
+        &'a mut self,
         prepared: PreparedVrFrame,
         vsync_time: Duration,
-        overlay: Option<&mut crate::desktop_stream::DesktopStreamContext>,
-    ) -> xr::Result<(ProjectionLayerBuilder<'_>, Duration)> {
+        overlay: Option<&'ov mut crate::desktop_stream::DesktopStreamContext>,
+    ) -> xr::Result<(
+        ProjectionLayerBuilder<'a>,
+        Vec<crate::desktop_stream::DesktopLayer<'ov>>,
+        Duration,
+    )> {
         let PreparedVrFrame {
             timestamp,
             frame_metadata,
@@ -1594,7 +1598,7 @@ impl StreamContext {
                 .record(foveal_inset_outcome, &self.foveal_inset_decodes);
         }
 
-        if let Some(overlay) = overlay
+        let overlay_quads = if let Some(overlay) = overlay
             && overlay.should_render_overlay()
         {
             let targets = [
@@ -1614,8 +1618,10 @@ impl StreamContext {
                 self.target_view_resolution,
                 output_view_params,
                 vsync_time,
-            );
-        }
+            )?
+        } else {
+            Vec::new()
+        };
 
         let left_release = self.swapchains[0].release_image();
         let right_release = self.swapchains[1].release_image();
@@ -1687,7 +1693,7 @@ impl StreamContext {
             clientside_post_processing,
         );
 
-        Ok((layer, openxr_display_time))
+        Ok((layer, overlay_quads, openxr_display_time))
     }
 }
 

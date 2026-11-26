@@ -555,6 +555,10 @@ struct PromotedQuad {
 /// + 1 extra panel, or a 3-panel single-split BSP).
 const MAX_PROMOTED_QUADS: usize = 4;
 
+/// Maximum promoted OpenXR quad/cylinder layers for pinned in-VR overlay panels (leaves room for
+/// the VR projection layer and optional passthrough layer within Pico 4's 4-layer 90 Hz budget).
+const MAX_VR_PROMOTED_QUADS: usize = 2;
+
 /// Unused clip plane sentinel: `dist = 1.0 + 0 + 0 = +1.0 => alpha = 1.0`.
 const UNUSED_CLIP_PLANE: [f32; 4] = [1.0, 0.0, 0.0, 0.0];
 
@@ -1251,6 +1255,8 @@ impl DesktopStreamContext {
         panel_resolution: UVec2,
         overlay_mode: bool,
     ) -> Result<Self> {
+        panel.lock().resync_panel_selections();
+
         if !overlay_mode {
             // The panels need an aim, from a controller or a hand, and eye gaze. Nothing else is tracked.
             interaction_ctx
@@ -2029,22 +2035,86 @@ impl DesktopStreamContext {
         }
     }
 
-    /// Composites in-VR overlay panels, menu, keyboard, and rays directly onto the already-rendered
-    /// VR eye swapchain targets (single OpenXR projection layer — zero extra ATW layer overhead).
+    /// Composites in-VR overlay panels, menu, keyboard, and rays onto the already-rendered VR eye
+    /// swapchain targets, and promotes opaque pinned panels (when Edit Mode is OFF) directly to
+    /// native OpenXR `CompositionLayerQuad` / `CompositionLayerCylinderKHR` layers for 0.00 ms
+    /// `PanelGeometry` GPU + single-resample compositor sharpness + independent 90 Hz ATW.
     pub fn render_into_vr_targets(
         &mut self,
         vr_targets: [PanelSwapchainImage; 2],
         vr_resolution: UVec2,
         eye_views: [ViewParams; 2],
         vsync_time: Duration,
-    ) {
-        let _ = self.render_inner(
+    ) -> xr::Result<Vec<DesktopLayer<'_>>> {
+        let (_, promoted_quads) = self.render_inner(
             eye_views,
             None,
             true,
             Some((vr_targets, vr_resolution)),
             Some(vsync_time),
-        );
+        )?;
+        Ok(self.build_promoted_layers(promoted_quads))
+    }
+
+    fn build_promoted_layers(&self, promoted_quads: Vec<PromotedQuad>) -> Vec<DesktopLayer<'_>> {
+        promoted_quads
+            .into_iter()
+            .filter_map(|quad| {
+                let (swapchain, flags) = if let Some(slot) = quad.mask_slot {
+                    let target = self.quad_mask_targets.get(&(quad.stream, slot))?;
+                    (
+                        &target.swapchain,
+                        xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA
+                            | xr::CompositionLayerFlags::UNPREMULTIPLIED_ALPHA,
+                    )
+                } else {
+                    let target = self.quad_targets.get(&quad.stream)?;
+                    (&target.swapchain, xr::CompositionLayerFlags::EMPTY)
+                };
+                let sub_image = xr::SwapchainSubImage::new()
+                    .swapchain(swapchain)
+                    .image_array_index(0)
+                    .image_rect(xr::Rect2Di {
+                        offset: xr::Offset2Di { x: 0, y: 0 },
+                        extent: xr::Extent2Di {
+                            width: quad.size.x as _,
+                            height: quad.size.y as _,
+                        },
+                    });
+                if quad.curve > 1e-4 {
+                    let radius = quad.width_m / (2.0 * quad.curve);
+                    let cyl_pose = Pose {
+                        position: quad.pose.position
+                            + (quad.pose.orientation.normalize() * Vec3::Z) * radius,
+                        orientation: quad.pose.orientation,
+                    };
+                    Some(DesktopLayer::Cylinder(
+                        xr::CompositionLayerCylinderKHR::new()
+                            .layer_flags(flags)
+                            .space(&self.stage_reference_space)
+                            .eye_visibility(xr::EyeVisibility::BOTH)
+                            .pose(crate::to_xr_pose(cyl_pose))
+                            .radius(radius)
+                            .central_angle(2.0 * quad.curve)
+                            .aspect_ratio(quad.width_m / quad.height_m.max(1e-4))
+                            .sub_image(sub_image),
+                    ))
+                } else {
+                    Some(DesktopLayer::Quad(
+                        xr::CompositionLayerQuad::new()
+                            .layer_flags(flags)
+                            .space(&self.stage_reference_space)
+                            .eye_visibility(xr::EyeVisibility::BOTH)
+                            .pose(crate::to_xr_pose(quad.pose))
+                            .size(xr::Extent2Df {
+                                width: quad.width_m,
+                                height: quad.height_m,
+                            })
+                            .sub_image(sub_image),
+                    ))
+                }
+            })
+            .collect()
     }
 
     pub fn render(&mut self, vsync_time: Duration) -> xr::Result<DesktopFrame<'_>> {
@@ -2113,64 +2183,7 @@ impl DesktopStreamContext {
                 ))
             }
         };
-        let quads = promoted_quads
-            .into_iter()
-            .filter_map(|quad| {
-                let (swapchain, flags) = if let Some(slot) = quad.mask_slot {
-                    let target = self.quad_mask_targets.get(&(quad.stream, slot))?;
-                    (
-                        &target.swapchain,
-                        xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA
-                            | xr::CompositionLayerFlags::UNPREMULTIPLIED_ALPHA,
-                    )
-                } else {
-                    let target = self.quad_targets.get(&quad.stream)?;
-                    (&target.swapchain, xr::CompositionLayerFlags::EMPTY)
-                };
-                let sub_image = xr::SwapchainSubImage::new()
-                    .swapchain(swapchain)
-                    .image_array_index(0)
-                    .image_rect(xr::Rect2Di {
-                        offset: xr::Offset2Di { x: 0, y: 0 },
-                        extent: xr::Extent2Di {
-                            width: quad.size.x as _,
-                            height: quad.size.y as _,
-                        },
-                    });
-                if quad.curve > 1e-4 {
-                    let radius = quad.width_m / (2.0 * quad.curve);
-                    let cyl_pose = Pose {
-                        position: quad.pose.position
-                            + (quad.pose.orientation.normalize() * Vec3::Z) * radius,
-                        orientation: quad.pose.orientation,
-                    };
-                    Some(DesktopLayer::Cylinder(
-                        xr::CompositionLayerCylinderKHR::new()
-                            .layer_flags(flags)
-                            .space(&self.stage_reference_space)
-                            .eye_visibility(xr::EyeVisibility::BOTH)
-                            .pose(crate::to_xr_pose(cyl_pose))
-                            .radius(radius)
-                            .central_angle(2.0 * quad.curve)
-                            .aspect_ratio(quad.width_m / quad.height_m.max(1e-4))
-                            .sub_image(sub_image),
-                    ))
-                } else {
-                    Some(DesktopLayer::Quad(
-                        xr::CompositionLayerQuad::new()
-                            .layer_flags(flags)
-                            .space(&self.stage_reference_space)
-                            .eye_visibility(xr::EyeVisibility::BOTH)
-                            .pose(crate::to_xr_pose(quad.pose))
-                            .size(xr::Extent2Df {
-                                width: quad.width_m,
-                                height: quad.height_m,
-                            })
-                            .sub_image(sub_image),
-                    ))
-                }
-            })
-            .collect();
+        let quads = self.build_promoted_layers(promoted_quads);
         Ok(DesktopFrame {
             panels,
             quads,
@@ -2512,9 +2525,19 @@ impl DesktopStreamContext {
             .exts()
             .khr_composition_layer_cylinder
             .is_some();
-        let allow_fast_path = !self.overlay_mode
-            && (!dark_room || (!self.flashlights[0] && !self.flashlights[1]))
-            && views_valid;
+        let allow_fast_path = if self.overlay_mode {
+            // Promote opaque pinned panels to native OpenXR quads/cylinders whenever Edit Mode is
+            // OFF (no rays/menus/keyboard need to draw on top). While Edit Mode is ON, demote into
+            // the VR eye pass so rays/menus/keyboard composite in front in 1 OpenXR layer.
+            pinned_only && views_valid
+        } else {
+            (!dark_room || (!self.flashlights[0] && !self.flashlights[1])) && views_valid
+        };
+        let max_promoted_quads = if self.overlay_mode {
+            MAX_VR_PROMOTED_QUADS
+        } else {
+            MAX_PROMOTED_QUADS
+        };
         if allow_fast_path {
             let visible_pics: Vec<&PanelPicture> = pictures.iter().filter(|p| p.in_view).collect();
             let panel_geom: Vec<(Vec3, Vec3, Vec3, f32, [ScreenBox; 2])> = visible_pics
@@ -2622,7 +2645,7 @@ impl DesktopStreamContext {
 
             let mut bsp_pieces: Vec<BspPiece> = Vec::new();
             for comp in components {
-                let remaining_budget = MAX_PROMOTED_QUADS.saturating_sub(bsp_pieces.len());
+                let remaining_budget = max_promoted_quads.saturating_sub(bsp_pieces.len());
                 if remaining_budget == 0 {
                     break;
                 }
@@ -2837,7 +2860,12 @@ impl DesktopStreamContext {
         }
         if promoted_quads.len() != self.last_promoted_quads {
             info!(
-                "Desktop quad fast-path: {} panel(s) promoted to OpenXR quads",
+                "{} quad fast-path: {} panel(s) promoted to OpenXR quads",
+                if self.overlay_mode {
+                    "VR overlay"
+                } else {
+                    "Desktop"
+                },
                 promoted_quads.len()
             );
             self.last_promoted_quads = promoted_quads.len();
