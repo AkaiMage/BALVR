@@ -1586,14 +1586,14 @@ impl StreamContext {
         } else {
             None
         };
-        let overlay_active = overlay
-            .as_deref()
-            .is_some_and(crate::desktop_stream::DesktopStreamContext::should_render_overlay);
+        let overlay_allows_inset_quads = overlay.as_deref().is_none_or(
+            crate::desktop_stream::DesktopStreamContext::allows_standalone_foveal_inset_quads,
+        );
         // Use dedicated per-eye OpenXR Quads for the PyroWave 4:4:4 foveal inset when passthrough,
-        // headset desktop overlays, and custom reprojection are inactive (keeps total OpenXR layers
-        // <= 3 on Pico 4 while giving single-resample native lens distortion!).
+        // custom reprojection, and VR_PROJ-drawn overlay UI are inactive and total OpenXR layers
+        // stay <= 4 on Pico 4 (`VR_PROJ + 2 inset quads + <=1 desktop panel`).
         let want_inset_quads = passthrough.is_none()
-            && !overlay_active
+            && overlay_allows_inset_quads
             && !self.use_custom_reprojection
             && self.inset_quad_swapchains.is_some();
         let acquired_inset_quads = if want_inset_quads

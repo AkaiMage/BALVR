@@ -307,9 +307,10 @@ struct AppFdmState {
     level: u8,
     images: [[StagedOptimalFdmImage; FRAME_RING]; 2],
     framebuffers: [Vec<[vk::Framebuffer; FRAME_RING]>; 2],
-    /// Last uploaded gaze center UV per `(eye, ring_slot)` so stationary/fixed FDM skips
-    /// redundant staging fills, DMA copies, and barriers.
+    /// Last uploaded gaze center UV and standalone-quad flag per `(eye, ring_slot)` so
+    /// stationary/fixed FDM skips redundant staging fills, DMA copies, and barriers.
     slot_centers: [[Option<Vec2>; FRAME_RING]; 2],
+    slot_standalone_quad: [[bool; FRAME_RING]; 2],
     logged_dynamic_update: bool,
 }
 
@@ -433,17 +434,36 @@ fn ndc_to_fdm_uv(center_ndc: Vec2) -> Vec2 {
 
 /// Fills a tightly packed `R8G8_UNORM` fragment density map with a circular eye-tracked
 /// `1x1 / 2x2 / 4x4` profile centered on `center_uv` (`(0,0)` top-left .. `(1,1)` bottom-right).
-pub(crate) fn fill_radial_fdm(dst: &mut [u8], size: UVec2, center_uv: Vec2, level: u8) {
+/// When `standalone_quad` is true, the foveal center is rendered on a dedicated per-eye OpenXR
+/// quad (with an inner octagon cutout on `VR_PROJ`), so `VR_PROJ` can step down to `2x2` / `4x4`
+/// sooner outside the inset feather ring.
+pub(crate) fn fill_radial_fdm(
+    dst: &mut [u8],
+    size: UVec2,
+    center_uv: Vec2,
+    level: u8,
+    standalone_quad: bool,
+) {
     let w = size.x as usize;
     let h = size.y as usize;
-    let (r_full, r_half, outer_val) = match level {
-        // Low: ~32% 1x1, rest 2x2 (~49% shaded fragments).
-        1 => (0.32f32, 2.0f32, FDM_DENSITY_2X2),
-        // Medium: ~21% 1x1, ~40% 2x2, ~39% 4x4 (~34% shaded fragments).
-        2 => (0.26f32, 0.44f32, FDM_DENSITY_4X4),
-        // High: ~15% 1x1 (~46 deg circle centered on pupil, wider than the 320px foveal inset),
-        // ~26% 2x2, ~59% 4x4 (~25% shaded fragments).
-        _ => (0.22f32, 0.36f32, FDM_DENSITY_4X4),
+    let (r_full, r_half, outer_val) = if standalone_quad {
+        match level {
+            1 => (0.24f32, 2.0f32, FDM_DENSITY_2X2),
+            2 => (0.18f32, 0.34f32, FDM_DENSITY_4X4),
+            // High + standalone OpenXR foveal quad: covers the 512px feather ring (r <= 0.10)
+            // with +40% margin, then steps to 2x2 / 4x4 (~13.5% shaded fragments on VR_PROJ).
+            _ => (0.14f32, 0.28f32, FDM_DENSITY_4X4),
+        }
+    } else {
+        match level {
+            // Low: ~32% 1x1, rest 2x2 (~49% shaded fragments).
+            1 => (0.32f32, 2.0f32, FDM_DENSITY_2X2),
+            // Medium: ~21% 1x1, ~40% 2x2, ~39% 4x4 (~34% shaded fragments).
+            2 => (0.26f32, 0.44f32, FDM_DENSITY_4X4),
+            // High: ~15% 1x1 (~46 deg circle centered on pupil, wider than the 320px foveal inset),
+            // ~26% 2x2, ~59% 4x4 (~25% shaded fragments).
+            _ => (0.22f32, 0.36f32, FDM_DENSITY_4X4),
+        }
     };
     let r_full_sq = r_full * r_full;
     let r_half_sq = r_half * r_half;
@@ -772,6 +792,7 @@ impl DirectStreamBackend {
                 images,
                 framebuffers: app_fdm_framebuffers,
                 slot_centers: [[None; FRAME_RING]; 2],
+                slot_standalone_quad: [[false; FRAME_RING]; 2],
                 logged_dynamic_update: false,
             })),
             _ => None,
@@ -1672,14 +1693,23 @@ impl DirectStreamBackend {
                         let center = centers_uv[view_idx];
                         if app_fdm.slot_centers[view_idx][ring_slot]
                             .is_some_and(|prev| prev.distance_squared(center) < 1e-6)
+                            && app_fdm.slot_standalone_quad[view_idx][ring_slot]
+                                == use_standalone_quad
                         {
                             continue;
                         }
                         app_fdm.slot_centers[view_idx][ring_slot] = Some(center);
+                        app_fdm.slot_standalone_quad[view_idx][ring_slot] = use_standalone_quad;
                         let fdm_img = &mut app_fdm.images[view_idx][ring_slot];
                         let size = fdm_img.size;
                         unsafe {
-                            fill_radial_fdm(fdm_img.staging_slice_mut(), size, center, level);
+                            fill_radial_fdm(
+                                fdm_img.staging_slice_mut(),
+                                size,
+                                center,
+                                level,
+                                use_standalone_quad,
+                            );
                         }
                         copy_pairs[dirty_count] = (fdm_img.staging_buffer, fdm_img.image, size);
                         pre_barriers[dirty_count] = vk::ImageMemoryBarrier::default()
@@ -3706,7 +3736,7 @@ mod tests {
         for view_idx in 0..2 {
             let center = ffe_eye_center_uv(&pre[view_idx], view_idx);
             let mut buf = vec![0u8; (size.x * size.y * 2) as usize];
-            fill_radial_fdm(&mut buf, size, center, 3);
+            fill_radial_fdm(&mut buf, size, center, 3, false);
 
             // Exact gaze center must be 1x1 (255).
             let cx = ((center.x * size.x as f32) as usize).min(79);

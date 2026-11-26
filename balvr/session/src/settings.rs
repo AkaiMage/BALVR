@@ -3670,6 +3670,29 @@ fn foveated_encoding_default() -> SwitchDefault<FoveatedEncodingConfigDefault> {
             force_enable: false,
             center_size: ArrayDefault {
                 gui_collapsed: false,
+                content: [0.25, 0.25],
+            },
+            center_shift: ArrayDefault {
+                gui_collapsed: false,
+                content: [0.4, 0.1],
+            },
+            edge_ratio: ArrayDefault {
+                gui_collapsed: false,
+                content: [4., 6.],
+            },
+        },
+    }
+}
+
+/// FFE defaults for Wi-Fi (no foveal inset, so keep a wider 1:1 center).
+fn wireless_foveated_encoding_default() -> SwitchDefault<FoveatedEncodingConfigDefault> {
+    SwitchDefault {
+        enabled: true,
+        content: FoveatedEncodingConfigDefault {
+            gui_collapsed: false,
+            force_enable: false,
+            center_size: ArrayDefault {
+                gui_collapsed: false,
                 content: [0.4, 0.4],
             },
             center_shift: ArrayDefault {
@@ -3706,7 +3729,7 @@ fn wireless_video_default() -> VideoLinkConfigDefault {
         preferred_codec: CodecTypeDefault {
             variant: CodecTypeDefaultVariant::Hevc,
         },
-        foveated_encoding: foveated_encoding_default(),
+        foveated_encoding: wireless_foveated_encoding_default(),
         encoder_config: encoder_config_default(),
         foveal_chroma_inset: SwitchDefault {
             enabled: false,

@@ -2782,7 +2782,7 @@ impl PanelGeometry {
                 }
                 app_fdm.slot_centers[eye][slot] = Some(center_uv);
                 unsafe {
-                    fill_radial_fdm(fdm_img.staging_slice_mut(), size, center_uv, level);
+                    fill_radial_fdm(fdm_img.staging_slice_mut(), size, center_uv, level, false);
                 }
                 copy_pairs[dirty_count] = (fdm_img.staging_buffer, fdm_img.image, size);
                 pre_barriers[dirty_count] = vk::ImageMemoryBarrier::default()

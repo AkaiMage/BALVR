@@ -1189,6 +1189,9 @@ pub struct DesktopStreamContext {
     watch_controllers: Arc<Mutex<[bool; 2]>>,
     live_fps: Arc<AtomicU32>,
     toast_banner: Mutex<ToastBanner>,
+    last_vr_overlay_quad_count: usize,
+    last_vr_overlay_had_panels_layer: bool,
+    last_vr_overlay_drew_into_vr_proj: bool,
 }
 
 impl DesktopStreamContext {
@@ -1524,6 +1527,9 @@ impl DesktopStreamContext {
             watch_controllers: Arc::new(Mutex::new([false, false])),
             live_fps: Arc::new(AtomicU32::new(0)),
             toast_banner: Mutex::new(ToastBanner::default()),
+            last_vr_overlay_quad_count: 0,
+            last_vr_overlay_had_panels_layer: false,
+            last_vr_overlay_drew_into_vr_proj: false,
         };
 
         this.update_reference_space();
@@ -2135,6 +2141,21 @@ impl DesktopStreamContext {
             || self.toast_banner.lock().is_visible()
     }
 
+    /// True when the VR overlay is not drawing UI elements or translucent/unpromoted panels into
+    /// `VR_PROJ` and its OpenXR layer count leaves room for the 2 per-eye foveal inset quads
+    /// within Pico 4's 4-layer budget (`VR_PROJ + 2 inset quads + <=1 panel`).
+    pub fn allows_standalone_foveal_inset_quads(&self) -> bool {
+        if !self.should_render_overlay() {
+            return true;
+        }
+        !self.is_overlay_edit_mode()
+            && !self.wrist_watch.lock().is_visible()
+            && !self.toast_banner.lock().is_visible()
+            && !self.last_vr_overlay_had_panels_layer
+            && !self.last_vr_overlay_drew_into_vr_proj
+            && self.last_vr_overlay_quad_count <= 1
+    }
+
     pub fn set_live_fps(&self, fps: u32) {
         self.live_fps.store(fps, Ordering::Relaxed);
     }
@@ -2564,6 +2585,8 @@ impl DesktopStreamContext {
             Some((vr_targets, vr_resolution)),
             Some(vsync_time),
         )?;
+        self.last_vr_overlay_quad_count = promoted_quads.len();
+        self.last_vr_overlay_had_panels_layer = !matches!(panel_submit, PanelSubmit::None);
         self.build_desktop_frame(panel_submit, xr_views, promoted_quads)
     }
 
@@ -2705,6 +2728,8 @@ impl DesktopStreamContext {
             None,
             Some(vsync_time),
         )?;
+        self.last_vr_overlay_quad_count = promoted_quads.len();
+        self.last_vr_overlay_had_panels_layer = !matches!(panel_submit, PanelSubmit::None);
         self.build_desktop_frame(panel_submit, xr_views, promoted_quads)
     }
 
@@ -3455,6 +3480,7 @@ impl DesktopStreamContext {
         let needs_dark_room_pass = dark_room && (self.flashlights[0] || self.flashlights[1]);
         let has_panels = needs_dark_room_pass || !surfaces.is_empty() || !panel_pointers.is_empty();
         let draw_into_vr_eyes = vr_targets.is_some() && promoted_quads.is_empty();
+        self.last_vr_overlay_drew_into_vr_proj = has_panels && draw_into_vr_eyes;
         let (draw_targets, panel_submit) = if !has_panels {
             self.cached_panel_layer = None;
             (None, PanelSubmit::None)
