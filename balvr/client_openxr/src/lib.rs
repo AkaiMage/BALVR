@@ -1608,7 +1608,7 @@ fn apply_capture_actions<'a>(
                 Arc::clone(shared_desktop_panel),
                 default_view_resolution,
                 UVec2::min(max_view_resolution, UVec2::splat(2160)),
-                30.0,
+                90.0,
                 vr_hdr,
             ) {
                 Ok(ctx) => {

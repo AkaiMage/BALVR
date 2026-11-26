@@ -1192,6 +1192,9 @@ pub struct DesktopStreamContext {
     last_vr_overlay_quad_count: usize,
     last_vr_overlay_had_panels_layer: bool,
     last_vr_overlay_drew_into_vr_proj: bool,
+    /// Shared mirror of `last_vr_pc_overlay_panels` so `desktop_input_loop` can push grabbed
+    /// panel pose updates at 270 Hz (eliminating 90-vs-90 beat-frequency drag microstutter).
+    shared_pc_overlay_panels: Arc<Mutex<Vec<balvr_packets::VrPcOverlayPanel>>>,
 }
 
 impl DesktopStreamContext {
@@ -1530,6 +1533,7 @@ impl DesktopStreamContext {
             last_vr_overlay_quad_count: 0,
             last_vr_overlay_had_panels_layer: false,
             last_vr_overlay_drew_into_vr_proj: false,
+            shared_pc_overlay_panels: Arc::new(Mutex::new(Vec::new())),
         };
 
         this.update_reference_space();
@@ -1559,6 +1563,7 @@ impl DesktopStreamContext {
             }
             if !self.last_vr_pc_overlay_panels.is_empty() {
                 self.last_vr_pc_overlay_panels.clear();
+                self.shared_pc_overlay_panels.lock().clear();
                 self.last_vr_pc_overlay_sent = Instant::now();
                 self.core_context.send_vr_pc_overlay_panels(Vec::new());
             }
@@ -1686,6 +1691,9 @@ impl DesktopStreamContext {
         const DEMOTE_HIDE_HEADSET_MS: u64 = 200;
         const DEMOTE_CLOSE_SIDECAR_MS: u64 = 350;
         const MAX_PC_OVERLAY_PANELS: usize = 8;
+        /// Route ALL VR overlay panels to PC-side Vulkan compositing (0 headset desktop decoders),
+        /// relying on the 512x512 4:4:4 PyroWave per-eye OpenXR Quads for foveal sharpness.
+        const PURE_PC_VR_OVERLAY: bool = true;
 
         let now = Instant::now();
         let head_pos = (eye_views[0].pose.position + eye_views[1].pose.position) * 0.5;
@@ -1711,7 +1719,9 @@ impl DesktopStreamContext {
         //   Headset set MUST be an upward-closed prefix of the screen-overlap depth DAG (no PC
         //   panel may ever sit in front of or intersect a Headset panel).
         let mut candidate_ids: Vec<u64> = Vec::with_capacity(MAX_VR_PROMOTED_QUADS);
-        if visible.len() <= MAX_VR_PROMOTED_QUADS {
+        if PURE_PC_VR_OVERLAY {
+            // Leave `candidate_ids` empty so every visible panel is PC-composited.
+        } else if visible.len() <= MAX_VR_PROMOTED_QUADS {
             for p in &visible {
                 candidate_ids.push(p.id);
             }
@@ -1942,7 +1952,8 @@ impl DesktopStreamContext {
         let grabbed_wants_promote = visible.iter().any(|p| {
             p.grabbed && candidate_ids.contains(&p.id) && !self.vr_headset_panel_ids.contains(&p.id)
         });
-        let immediate = self.vr_headset_panel_ids.len() < candidate_ids.len()
+        let immediate = PURE_PC_VR_OVERLAY
+            || self.vr_headset_panel_ids.len() < candidate_ids.len()
             || visible.len() <= MAX_VR_PROMOTED_QUADS
             || grabbed_wants_promote;
         if candidate_ids == self.vr_headset_panel_ids {
@@ -1983,9 +1994,17 @@ impl DesktopStreamContext {
 
         // Enforce a hard ceiling of 3 concurrent desktop decoders on the headset (alongside the
         // 2 VR eye decoders) so rapid dragging/swapping never exhausts Qualcomm Venus VPU.
-        // Evict oldest demoted panels from `vr_sidecar_selected` immediately when at capacity.
+        // Only evict oldest demoted panels when adding newly promoted panels would *exceed* the
+        // ceiling — using `>=` here previously evicted a just-demoted panel on the very next frame
+        // (11 ms later), bypassing `DEMOTE_HIDE_HEADSET_MS` and causing a 30-50 ms invisible blink!
         const MAX_CONCURRENT_OVERLAY_DECODERS: usize = 3;
-        while self.vr_sidecar_selected.len() >= MAX_CONCURRENT_OVERLAY_DECODERS {
+        let new_promotions = visible
+            .iter()
+            .filter(|p| {
+                desired_headset_ids.contains(&p.id) && !self.vr_sidecar_selected.contains_key(&p.id)
+            })
+            .count();
+        while self.vr_sidecar_selected.len() + new_promotions > MAX_CONCURRENT_OVERLAY_DECODERS {
             let Some((&oldest_id, _)) = self
                 .vr_demoted_grace
                 .iter()
@@ -2052,9 +2071,14 @@ impl DesktopStreamContext {
                 if self.vr_sidecar_selected.contains_key(&p.id) {
                     let demoted_at = *self.vr_demoted_grace.entry(p.id).or_insert(now);
                     let elapsed = now.saturating_duration_since(demoted_at);
-                    // For a moving/grabbed panel, hide the headset copy immediately so we never
-                    // show a duplicate trailing PC ghost alongside the 0 ms headset copy.
-                    if p.grabbed || elapsed >= Duration::from_millis(DEMOTE_HIDE_HEADSET_MS) {
+                    // For a moving/grabbed panel, hide the headset copy after one PC round-trip
+                    // (~55 ms) so it neither blinks invisible nor leaves a long trailing PC ghost.
+                    let hide_ms = if p.grabbed {
+                        55
+                    } else {
+                        DEMOTE_HIDE_HEADSET_MS
+                    };
+                    if elapsed >= Duration::from_millis(hide_ms) {
                         pc_owned_ids.push(p.id);
                     }
                     if elapsed >= Duration::from_millis(DEMOTE_CLOSE_SIDECAR_MS) {
@@ -2099,12 +2123,12 @@ impl DesktopStreamContext {
                     dp > pose_threshold || ds > 0.002 || dq < 0.99995 || da > 0.01 || dc > 0.002
                 });
 
-        // Send at full 90 Hz while a PC-composited panel is actively grabbed/dragged, and throttle
-        // to 30 Hz for passive/head-locked drift.
+        // Send membership changes immediately; pose updates for grabbed panels are pushed at
+        // 270 Hz directly from `desktop_input_loop`, while passive drift throttles to 30 Hz.
         let should_send = membership_changed
             || (pose_changed
-                && (any_pc_grabbed
-                    || self.last_vr_pc_overlay_sent.elapsed() >= Duration::from_millis(33)));
+                && !any_pc_grabbed
+                && self.last_vr_pc_overlay_sent.elapsed() >= Duration::from_millis(33));
         if should_send {
             if membership_changed {
                 info!(
@@ -2114,6 +2138,7 @@ impl DesktopStreamContext {
                 );
             }
             self.last_vr_pc_overlay_panels = pc_panels.clone();
+            *self.shared_pc_overlay_panels.lock() = pc_panels.clone();
             self.last_vr_pc_overlay_sent = now;
             self.core_context.send_vr_pc_overlay_panels(pc_panels);
         }
@@ -2314,6 +2339,7 @@ impl DesktopStreamContext {
             let watch_battery = Arc::clone(&self.watch_battery);
             let watch_trackers = Arc::clone(&self.watch_trackers);
             let watch_controllers = Arc::clone(&self.watch_controllers);
+            let shared_pc_overlay_panels = Arc::clone(&self.shared_pc_overlay_panels);
             move || {
                 // Only elevate thread priority in standalone Desktop Mode; in VR overlay mode,
                 // never contend with the VR stream's 270-360 Hz tracking thread.
@@ -2339,6 +2365,7 @@ impl DesktopStreamContext {
                     watch_battery,
                     watch_trackers,
                     watch_controllers,
+                    shared_pc_overlay_panels,
                 )
             }
         }));
@@ -4327,6 +4354,7 @@ fn desktop_input_loop(
     watch_battery: Arc<Mutex<Option<(u8, bool)>>>,
     watch_trackers: Arc<Mutex<Vec<(&'static str, Option<u8>)>>>,
     watch_controllers: Arc<Mutex<[bool; 2]>>,
+    shared_pc_overlay_panels: Arc<Mutex<Vec<balvr_packets::VrPcOverlayPanel>>>,
 ) {
     let platform = core_ctx.platform();
     let mut last_controller_poses = [Pose::IDENTITY; 2];
@@ -4634,6 +4662,7 @@ fn desktop_input_loop(
             look,
             gaze_focus,
             needs,
+            grabbed_pc_pose,
         ) = {
             let mut panel = panel.lock();
             panel.set_clock(now_instant);
@@ -4706,6 +4735,11 @@ fn desktop_input_loop(
             let look = panel.looked_source();
             let gaze_focus = panel.gaze_focus();
             let needs = should_check_needs.then(|| panel.source_needs());
+            let grabbed_pc_pose = if overlay_mode && !pinned_only {
+                panel.grabbed_panel_pose()
+            } else {
+                None
+            };
             (
                 pointers,
                 cursor,
@@ -4718,8 +4752,28 @@ fn desktop_input_loop(
                 look,
                 gaze_focus,
                 needs,
+                grabbed_pc_pose,
             )
         };
+
+        if let Some((grab_id, pose, w, h, curve, opacity)) = grabbed_pc_pose {
+            let updated = {
+                let mut list = shared_pc_overlay_panels.lock();
+                if let Some(entry) = list.iter_mut().find(|p| p.panel_id == grab_id) {
+                    entry.position = pose.position.to_array();
+                    entry.orientation = pose.orientation.to_array();
+                    entry.size = [w, h];
+                    entry.curve = curve;
+                    entry.opacity = opacity;
+                    Some(list.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(panels) = updated {
+                core_ctx.send_vr_pc_overlay_panels(panels);
+            }
+        }
 
         for pointer in pointers {
             core_ctx.send_desktop_pointer(pointer);

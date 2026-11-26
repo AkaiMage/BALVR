@@ -1240,6 +1240,45 @@ impl DesktopPanel {
             .collect()
     }
 
+    /// Returns the live pose and dimensions of the currently grabbed panel (if any) for
+    /// 270 Hz PC-composited drag updates without allocating a full descriptor list.
+    pub fn grabbed_panel_pose(&self) -> Option<(u64, Pose, f32, f32, f32, f32)> {
+        self.grab.as_ref()?;
+        let id = self.grab_panel;
+        if id == PANEL_ID && !self.emptied {
+            let pose = Pose {
+                orientation: self.pose.orientation.normalize(),
+                position: self.pose.position,
+            };
+            return Some((
+                id,
+                pose,
+                self.width,
+                self.height,
+                curve_half_angle(self.look.curve_deg),
+                self.look.opacity,
+            ));
+        }
+        for (order, copy) in self.copies.iter().enumerate() {
+            if copy.id == id {
+                let raw = drawn_pose(copy.pose, (order + 1) as f32 * SURFACE_BIAS_M);
+                let pose = Pose {
+                    orientation: raw.orientation.normalize(),
+                    position: raw.position,
+                };
+                return Some((
+                    id,
+                    pose,
+                    copy.width,
+                    copy.height,
+                    curve_half_angle(copy.look.curve_deg),
+                    copy.look.opacity,
+                ));
+            }
+        }
+        None
+    }
+
     /// What the PC can capture and which streams carry which sources. The first catalog tells
     /// the streamer each panel's choice. A later catalog only updates names and sizes, and
     /// sends a choice again when that source is gone. Re-sending every refresh was focusing
