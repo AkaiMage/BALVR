@@ -1117,6 +1117,9 @@ pub struct DesktopStreamContext {
     overlay_swapchains: [AppSwapchain; 2],
     /// Declared before `panel_swapchains` so GPU pipelines and image views drop before swapchains.
     panel_geometry: PanelGeometry,
+    /// `load_existing = true` variant used in VR overlay mode only when no OpenXR quads are
+    /// promoted so everything composites directly into `VR_PROJ` in 1 OpenXR layer.
+    vr_panel_geometry: Option<PanelGeometry>,
     panel_images: [Vec<PanelSwapchainImage>; 2],
     /// Eye buffers the panels are drawn into, at the runtime's maximum view size.
     panel_swapchains: [AppSwapchain; 2],
@@ -1347,7 +1350,9 @@ impl DesktopStreamContext {
             graphics::enumerate_panel_swapchain_images(&panel_swapchains[1], right_foveated)
                 .map_err(|error| anyhow!("{error:?}"))?,
         ];
-        let panel_geometry = PanelGeometry::new(Rc::clone(&gfx_ctx), format, None, overlay_mode);
+        let panel_geometry = PanelGeometry::new(Rc::clone(&gfx_ctx), format, None, false);
+        let vr_panel_geometry =
+            overlay_mode.then(|| PanelGeometry::new(Rc::clone(&gfx_ctx), format, None, true));
         let quad_plane_masker = QuadPlaneMasker::new(Rc::clone(&gfx_ctx), format);
         let crt_baker = CrtBaker::new(Rc::clone(&gfx_ctx));
         let frame_batcher = DesktopFrameBatcher::new(Rc::clone(&gfx_ctx));
@@ -1476,6 +1481,7 @@ impl DesktopStreamContext {
             last_vr_occlusion_quads: Vec::new(),
             last_vr_occlusion_sent: Instant::now() - Duration::from_secs(1),
             panel_geometry,
+            vr_panel_geometry,
             gpu_timer,
             panel,
             menu_picture: None,
@@ -2035,25 +2041,84 @@ impl DesktopStreamContext {
         }
     }
 
-    /// Composites in-VR overlay panels, menu, keyboard, and rays onto the already-rendered VR eye
-    /// swapchain targets, and promotes opaque pinned panels (when Edit Mode is OFF) directly to
-    /// native OpenXR `CompositionLayerQuad` / `CompositionLayerCylinderKHR` layers for 0.00 ms
-    /// `PanelGeometry` GPU + single-resample compositor sharpness + independent 90 Hz ATW.
+    /// Composites in-VR overlay panels, menu, keyboard, and rays, promoting up to
+    /// `MAX_VR_PROMOTED_QUADS` opaque flat/curved panels directly to native OpenXR
+    /// `CompositionLayerQuad` / `CompositionLayerCylinderKHR` layers (both pinned and in Edit
+    /// Mode!). When quads are promoted and UI/demoted surfaces are visible (Edit Mode rays/menus/
+    /// keyboard, watch, toasts, translucent panels), they draw into the cached `panel_swapchains`
+    /// layer on top; when no quads are promoted, everything composites into `vr_targets` in 1 layer.
     pub fn render_into_vr_targets(
         &mut self,
         vr_targets: [PanelSwapchainImage; 2],
         vr_resolution: UVec2,
         eye_views: [ViewParams; 2],
         vsync_time: Duration,
-    ) -> xr::Result<Vec<DesktopLayer<'_>>> {
-        let (_, promoted_quads) = self.render_inner(
+    ) -> xr::Result<DesktopFrame<'_>> {
+        let xr_views = [0, 1].map(|eye| xr::View {
+            pose: crate::to_xr_pose(eye_views[eye].pose),
+            fov: crate::to_xr_fov(eye_views[eye].fov),
+        });
+        let (panel_submit, promoted_quads) = self.render_inner(
             eye_views,
-            None,
+            Some(xr_views),
             true,
             Some((vr_targets, vr_resolution)),
             Some(vsync_time),
         )?;
-        Ok(self.build_promoted_layers(promoted_quads))
+        self.build_desktop_frame(panel_submit, xr_views, promoted_quads)
+    }
+
+    fn build_desktop_frame(
+        &mut self,
+        panel_submit: PanelSubmit,
+        xr_views: [xr::View; 2],
+        promoted_quads: Vec<PromotedQuad>,
+    ) -> xr::Result<DesktopFrame<'_>> {
+        let submit_views = match panel_submit {
+            PanelSubmit::None => None,
+            PanelSubmit::Rendered => {
+                let left_release = self.panel_swapchains[0].release_image();
+                let right_release = self.panel_swapchains[1].release_image();
+                left_release?;
+                right_release?;
+                Some(xr_views)
+            }
+            PanelSubmit::Cached(cached_views) => Some(cached_views),
+        };
+        // Same pose, field, and flags as the ray overlay. A tighter field, or a composition
+        // settings chain, is an opaque card on Pico and hides passthrough.
+        let panels = submit_views.map(|submit_views| {
+            ProjectionLayerBuilder::new(
+                &self.stage_reference_space,
+                [0, 1].map(|eye| {
+                    xr::CompositionLayerProjectionView::new()
+                        .pose(submit_views[eye].pose)
+                        .fov(submit_views[eye].fov)
+                        .sub_image(
+                            xr::SwapchainSubImage::new()
+                                .swapchain(&self.panel_swapchains[eye])
+                                .image_array_index(0)
+                                .image_rect(xr::Rect2Di {
+                                    offset: xr::Offset2Di { x: 0, y: 0 },
+                                    extent: xr::Extent2Di {
+                                        width: self.panel_resolution.x as _,
+                                        height: self.panel_resolution.y as _,
+                                    },
+                                }),
+                        )
+                }),
+                Some(ProjectionLayerAlphaConfig {
+                    premultiplied: false,
+                }),
+                None,
+            )
+        });
+        let quads = self.build_promoted_layers(promoted_quads);
+        Ok(DesktopFrame {
+            panels,
+            quads,
+            overlay: None,
+        })
     }
 
     fn build_promoted_layers(&self, promoted_quads: Vec<PromotedQuad>) -> Vec<DesktopLayer<'_>> {
@@ -2141,54 +2206,7 @@ impl DesktopStreamContext {
             None,
             Some(vsync_time),
         )?;
-        let panels = match panel_submit {
-            PanelSubmit::None => None,
-            PanelSubmit::Rendered | PanelSubmit::Cached(_) => {
-                let submit_views = match panel_submit {
-                    PanelSubmit::Rendered => {
-                        let left_release = self.panel_swapchains[0].release_image();
-                        let right_release = self.panel_swapchains[1].release_image();
-                        left_release?;
-                        right_release?;
-                        xr_views
-                    }
-                    PanelSubmit::Cached(cached_views) => cached_views,
-                    PanelSubmit::None => unreachable!(),
-                };
-                // Same pose, field, and flags as the ray overlay. A tighter field, or a composition
-                // settings chain, is an opaque card on Pico and hides passthrough.
-                Some(ProjectionLayerBuilder::new(
-                    &self.stage_reference_space,
-                    [0, 1].map(|eye| {
-                        xr::CompositionLayerProjectionView::new()
-                            .pose(submit_views[eye].pose)
-                            .fov(submit_views[eye].fov)
-                            .sub_image(
-                                xr::SwapchainSubImage::new()
-                                    .swapchain(&self.panel_swapchains[eye])
-                                    .image_array_index(0)
-                                    .image_rect(xr::Rect2Di {
-                                        offset: xr::Offset2Di { x: 0, y: 0 },
-                                        extent: xr::Extent2Di {
-                                            width: self.panel_resolution.x as _,
-                                            height: self.panel_resolution.y as _,
-                                        },
-                                    }),
-                            )
-                    }),
-                    Some(ProjectionLayerAlphaConfig {
-                        premultiplied: false,
-                    }),
-                    None,
-                ))
-            }
-        };
-        let quads = self.build_promoted_layers(promoted_quads);
-        Ok(DesktopFrame {
-            panels,
-            quads,
-            overlay: None,
-        })
+        self.build_desktop_frame(panel_submit, xr_views, promoted_quads)
     }
 
     fn render_inner(
@@ -2390,22 +2408,6 @@ impl DesktopStreamContext {
                 self.core_context.report_compositor_start(timestamp);
             }
         }
-        // A stream whose last frame arrived while all its panels were out of view builds its mips
-        // when a panel comes back into view, even if the desktop is still and sends no new frame.
-        let mut extra_dirty_mips: Vec<(u8, bool)> = Vec::new();
-        for (&stream, picture) in &self.pictures {
-            if !stream_in_view(stream) {
-                continue;
-            }
-            let prev_dirty = picture
-                .previous
-                .as_ref()
-                .filter(|_| picture.blend.fading)
-                .is_some_and(DesktopPictureTarget::has_dirty_mipmaps);
-            if picture.target.has_dirty_mipmaps() || prev_dirty {
-                extra_dirty_mips.push((stream, prev_dirty));
-            }
-        }
         if self.frame_blending && self.blend_report.0.elapsed() >= BLEND_REPORT_INTERVAL {
             let mut blending: Vec<u8> = self
                 .pictures
@@ -2526,10 +2528,10 @@ impl DesktopStreamContext {
             .khr_composition_layer_cylinder
             .is_some();
         let allow_fast_path = if self.overlay_mode {
-            // Promote opaque pinned panels to native OpenXR quads/cylinders whenever Edit Mode is
-            // OFF (no rays/menus/keyboard need to draw on top). While Edit Mode is ON, demote into
-            // the VR eye pass so rays/menus/keyboard composite in front in 1 OpenXR layer.
-            pinned_only && views_valid
+            // Promote up to `MAX_VR_PROMOTED_QUADS` opaque panels in BOTH pinned mode and Edit
+            // Mode so Edit Mode doesn't fall back to 3.5 ms `PanelGeometry` eye passes (rays/menus/
+            // keyboard render into the cached `panel_swapchains` layer on top instead).
+            views_valid
         } else {
             (!dark_room || (!self.flashlights[0] && !self.flashlights[1])) && views_valid
         };
@@ -2909,13 +2911,36 @@ impl DesktopStreamContext {
             })
         });
 
+        // A stream whose last frame arrived while its panels were out of view (or promoted to
+        // OpenXR quads, which only copy mip 0) only builds mipmaps when at least one demoted
+        // `PanelGeometry` surface actually needs mipmaps for that stream.
+        let mut extra_dirty_mips: Vec<(u8, bool)> = Vec::new();
+        for (&stream, picture) in &self.pictures {
+            let needs_mips = pictures
+                .iter()
+                .any(|p| p.in_view && p.stream == stream && !promoted_panel_ids.contains(&p.id));
+            if !needs_mips {
+                continue;
+            }
+            let prev_dirty = picture
+                .previous
+                .as_ref()
+                .filter(|_| picture.blend.fading)
+                .is_some_and(DesktopPictureTarget::has_dirty_mipmaps);
+            if picture.target.has_dirty_mipmaps() || prev_dirty {
+                extra_dirty_mips.push((stream, prev_dirty));
+            }
+        }
+
         let needs_dark_room_pass = dark_room && (self.flashlights[0] || self.flashlights[1]);
         let has_panels = needs_dark_room_pass || !surfaces.is_empty() || !panel_pointers.is_empty();
+        let draw_into_vr_eyes = vr_targets.is_some() && promoted_quads.is_empty();
         let (draw_targets, panel_submit) = if !has_panels {
             self.cached_panel_layer = None;
             (None, PanelSubmit::None)
-        } else if let Some((targets, res)) = vr_targets {
-            (Some((targets, res)), PanelSubmit::None)
+        } else if draw_into_vr_eyes {
+            self.cached_panel_layer = None;
+            (vr_targets, PanelSubmit::None)
         } else {
             let head_rot = eye_views[0].pose.orientation.normalize();
             let any_demoted_fading = pictures.iter().any(|p| {
@@ -3155,8 +3180,15 @@ impl DesktopStreamContext {
                             [[None, None], [None, None]]
                         };
                     rec.timer_begin(&mut self.gpu_timer, TIMED_PANELS_PASS);
+                    let panel_geom = if draw_into_vr_eyes {
+                        self.vr_panel_geometry
+                            .as_ref()
+                            .unwrap_or(&self.panel_geometry)
+                    } else {
+                        &self.panel_geometry
+                    };
                     rec.draw_panel_eyes(
-                        &self.panel_geometry,
+                        panel_geom,
                         targets,
                         target_res,
                         target_res,

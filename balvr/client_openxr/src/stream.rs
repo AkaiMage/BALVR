@@ -1341,7 +1341,7 @@ impl StreamContext {
         overlay: Option<&'ov mut crate::desktop_stream::DesktopStreamContext>,
     ) -> xr::Result<(
         ProjectionLayerBuilder<'a>,
-        Vec<crate::desktop_stream::DesktopLayer<'ov>>,
+        Option<crate::desktop_stream::DesktopFrame<'ov>>,
         Duration,
     )> {
         let PreparedVrFrame {
@@ -1598,7 +1598,7 @@ impl StreamContext {
                 .record(foveal_inset_outcome, &self.foveal_inset_decodes);
         }
 
-        let overlay_quads = if let Some(overlay) = overlay
+        let overlay_frame = if let Some(overlay) = overlay
             && overlay.should_render_overlay()
         {
             let targets = [
@@ -1613,14 +1613,14 @@ impl StreamContext {
                     foveation_size: UVec2::ZERO,
                 },
             ];
-            overlay.render_into_vr_targets(
+            Some(overlay.render_into_vr_targets(
                 targets,
                 self.target_view_resolution,
                 output_view_params,
                 vsync_time,
-            )?
+            )?)
         } else {
-            Vec::new()
+            None
         };
 
         let left_release = self.swapchains[0].release_image();
@@ -1693,7 +1693,7 @@ impl StreamContext {
             clientside_post_processing,
         );
 
-        Ok((layer, overlay_quads, openxr_display_time))
+        Ok((layer, overlay_frame, openxr_display_time))
     }
 }
 
