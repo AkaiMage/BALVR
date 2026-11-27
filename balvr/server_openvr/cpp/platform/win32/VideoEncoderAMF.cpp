@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <mutex>
 #include <string>
 
 #define AMF_THROW_IF(expr)                                                                         \
@@ -1856,7 +1857,8 @@ void VideoEncoderAMF::Shutdown() {
             m_vkCtx->DestroyYuvImageViews(m_vkYuvRing[i]);
             // Restore AMF's original AllocSurface semaphore before releasing the surface so AMF
             // destroys its own semaphore (no leak) and never double-destroys our m_vkYuvSem.
-            if (m_vkAmfSurfaceObj[i]) {
+            if (m_vkAmfSurfaceObj[i]
+                && m_vkAmfSurfaceObj[i]->GetMemoryType() == amf::AMF_MEMORY_VULKAN) {
                 amf::AMFPlane* plane0 = m_vkAmfSurfaceObj[i]->GetPlaneAt(0);
                 auto* view0
                     = plane0 ? static_cast<amf::AMFVulkanView*>(plane0->GetNative()) : nullptr;
@@ -1886,6 +1888,122 @@ void VideoEncoderAMF::Shutdown() {
     Debug("Successfully shutdown VideoEncoderAMF.\n");
 }
 
+namespace {
+
+// Some AMD drivers (notably VCN 5.0 / RDNA 4) report CAP_ROI=true while EncodeCore's
+// command packer rejects ROI_DATA with AMF_FAIL ("Unexpected QP map type") and permanently
+// poisons that encoder instance. Run a one-time throwaway probe per (codec, memoryType) so
+// broken ROI drivers are detected before touching the real encoder.
+bool ProbeAmfRoiSupport(const amf::AMFContextPtr& ctx, int codec, bool isVulkan) {
+    if (!ctx || (codec != BALVR_CODEC_H264 && codec != BALVR_CODEC_HEVC)) {
+        return false;
+    }
+    const int cacheIdx = (codec == BALVR_CODEC_HEVC ? 2 : 0) + (isVulkan ? 1 : 0);
+    static std::mutex s_probeMutex;
+    static int s_probeResult[4] = { -1, -1, -1, -1 }; // -1=untested, 0=unsupported, 1=supported
+
+    std::lock_guard<std::mutex> lock(s_probeMutex);
+    if (s_probeResult[cacheIdx] >= 0) {
+        return s_probeResult[cacheIdx] == 1;
+    }
+
+    const bool hevc = codec == BALVR_CODEC_HEVC;
+    amf::AMFComponentPtr probeEnc;
+    if (g_AMFFactory.GetFactory()->CreateComponent(
+            ctx, hevc ? AMFVideoEncoder_HEVC : AMFVideoEncoderVCE_AVC, &probeEnc
+        )
+            != AMF_OK
+        || !probeEnc) {
+        return true;
+    }
+
+    int w = 256;
+    int h = 256;
+    amf::AMFCapsPtr caps;
+    if (probeEnc->GetCaps(&caps) == AMF_OK && caps) {
+        amf::AMFIOCapsPtr inCaps;
+        if (caps->GetInputCaps(&inCaps) == AMF_OK && inCaps) {
+            amf_int32 minW = 0, maxW = 0, minH = 0, maxH = 0;
+            inCaps->GetWidthRange(&minW, &maxW);
+            inCaps->GetHeightRange(&minH, &maxH);
+            if (minW > w) {
+                w = ((minW + 63) / 64) * 64;
+            }
+            if (minH > h) {
+                h = ((minH + 63) / 64) * 64;
+            }
+        }
+    }
+
+    if (hevc) {
+        probeEnc->SetProperty(
+            AMF_VIDEO_ENCODER_HEVC_USAGE, AMF_VIDEO_ENCODER_HEVC_USAGE_ULTRA_LOW_LATENCY
+        );
+        probeEnc->SetProperty(AMF_VIDEO_ENCODER_HEVC_FRAMESIZE, ::AMFConstructSize(w, h));
+        probeEnc->SetProperty(AMF_VIDEO_ENCODER_HEVC_FRAMERATE, ::AMFConstructRate(60, 1));
+        probeEnc->SetProperty(AMF_VIDEO_ENCODER_HEVC_COLOR_BIT_DEPTH, AMF_COLOR_BIT_DEPTH_8);
+        probeEnc->SetProperty(AMF_VIDEO_ENCODER_HEVC_PROFILE, AMF_VIDEO_ENCODER_HEVC_PROFILE_MAIN);
+    } else {
+        probeEnc->SetProperty(AMF_VIDEO_ENCODER_USAGE, AMF_VIDEO_ENCODER_USAGE_ULTRA_LOW_LATENCY);
+        probeEnc->SetProperty(AMF_VIDEO_ENCODER_FRAMESIZE, ::AMFConstructSize(w, h));
+        probeEnc->SetProperty(AMF_VIDEO_ENCODER_FRAMERATE, ::AMFConstructRate(60, 1));
+    }
+
+    if (probeEnc->Init(amf::AMF_SURFACE_NV12, w, h) != AMF_OK) {
+        probeEnc->Terminate();
+        return true;
+    }
+
+    const amf::AMF_MEMORY_TYPE memType = isVulkan ? amf::AMF_MEMORY_VULKAN : amf::AMF_MEMORY_DX11;
+    amf::AMFSurfacePtr probeSurf;
+    if (ctx->AllocSurface(memType, amf::AMF_SURFACE_NV12, w, h, &probeSurf) != AMF_OK
+        || !probeSurf) {
+        probeEnc->Terminate();
+        return true;
+    }
+
+    const int block = hevc ? 64 : 16;
+    const int cols = (w + block - 1) / block;
+    const int rows = (h + block - 1) / block;
+    amf::AMFSurfacePtr probeRoi;
+    if (ctx->AllocSurface(amf::AMF_MEMORY_HOST, amf::AMF_SURFACE_GRAY32, cols, rows, &probeRoi)
+            != AMF_OK
+        || !probeRoi) {
+        probeEnc->Terminate();
+        return true;
+    }
+    if (amf::AMFPlane* pl = probeRoi->GetPlaneAt(0); pl && pl->GetNative()) {
+        std::memset(
+            pl->GetNative(),
+            0,
+            static_cast<size_t>(pl->GetHPitch()) * static_cast<size_t>(rows)
+        );
+    }
+    probeSurf->SetProperty(
+        hevc ? AMF_VIDEO_ENCODER_HEVC_ROI_DATA : AMF_VIDEO_ENCODER_ROI_DATA, probeRoi
+    );
+
+    const AMF_RESULT subRes = probeEnc->SubmitInput(probeSurf);
+    if (subRes == AMF_OK) {
+        probeEnc->Drain();
+        amf::AMFDataPtr out;
+        for (int i = 0; i < 20; ++i) {
+            const AMF_RESULT qr = probeEnc->QueryOutput(&out);
+            if (qr == AMF_OK || qr == AMF_EOF) {
+                break;
+            }
+            amf_sleep(1);
+        }
+    }
+    probeEnc->Terminate();
+
+    const bool supported = (subRes == AMF_OK);
+    s_probeResult[cacheIdx] = supported ? 1 : 0;
+    return supported;
+}
+
+} // namespace
+
 void VideoEncoderAMF::PrepareCenterRoi(amf::AMFComponentPtr encoder) {
     m_roiSurface = nullptr;
     m_roiLastValues.clear();
@@ -1911,6 +2029,14 @@ void VideoEncoderAMF::PrepareCenterRoi(amf::AMFComponentPtr encoder) {
     if (encoder->GetCaps(&caps) != AMF_OK || caps->GetProperty(capName, &supported) != AMF_OK
         || !supported) {
         Warn("AMF center bitrate map is not supported by this GPU.\n");
+        return;
+    }
+    if (!ProbeAmfRoiSupport(m_amfContext, m_codec, m_vkCtx != nullptr)) {
+        Warn(
+            "AMF advertised center bitrate map support for %s, but rejected ROI submission; "
+            "disabling center bitrate map.\n",
+            m_codec == BALVR_CODEC_HEVC ? "HEVC" : "H.264"
+        );
         return;
     }
 
@@ -2206,6 +2332,49 @@ void VideoEncoderAMF::Submit(
     m_submitted = true;
 }
 
+bool VideoEncoderAMF::ReallocateVkRingSlot(uint32_t slot) {
+    if (!m_vkCtx || !m_amfContext || slot >= kVkYuvRingSize) {
+        return false;
+    }
+    m_vkCtx->Fn().deviceWaitIdle(m_vkCtx->Device());
+    m_vkCtx->DestroyYuvImageViews(m_vkYuvRing[slot]);
+    m_vkAmfOrigSem[slot] = VK_NULL_HANDLE;
+    m_vkAmfSurfaceObj[slot] = nullptr;
+    m_vkSurfaceHadIdr[slot] = false;
+    m_vkSurfaceHadRoi[slot] = false;
+
+    AMF_RESULT res = m_amfContext->AllocSurface(
+        amf::AMF_MEMORY_VULKAN, m_surfaceFormat, m_renderWidth, m_renderHeight,
+        &m_vkAmfSurfaceObj[slot]
+    );
+    if (res != AMF_OK || !m_vkAmfSurfaceObj[slot]
+        || m_vkAmfSurfaceObj[slot]->GetMemoryType() != amf::AMF_MEMORY_VULKAN) {
+        Warn("AMF Vulkan: failed to reallocate ring slot %u (%d).\n", slot, (int)res);
+        m_vkAmfSurfaceObj[slot] = nullptr;
+        return false;
+    }
+    amf::AMFPlane* plane0 = m_vkAmfSurfaceObj[slot]->GetPlaneAt(0);
+    auto* view0 = plane0 ? static_cast<amf::AMFVulkanView*>(plane0->GetNative()) : nullptr;
+    if (!view0 || !view0->pSurface || view0->pSurface->hImage == VK_NULL_HANDLE) {
+        m_vkAmfSurfaceObj[slot] = nullptr;
+        return false;
+    }
+    try {
+        m_vkYuvRing[slot] = m_vkCtx->WrapExternalMultiplanarYuvImage(
+            view0->pSurface->hImage,
+            static_cast<uint32_t>(m_renderWidth),
+            static_cast<uint32_t>(m_renderHeight),
+            m_use10bit
+        );
+    } catch (const std::exception& e) {
+        Warn("AMF Vulkan: failed to re-wrap ring slot %u (%s).\n", slot, e.what());
+        m_vkAmfSurfaceObj[slot] = nullptr;
+        return false;
+    }
+    m_vkAmfOrigSem[slot] = view0->pSurface->Sync.hSemaphore;
+    return true;
+}
+
 void VideoEncoderAMF::SubmitVulkan(
     balvr::vk::VkFrameRenderer& renderer,
     int srcOffsetX,
@@ -2225,11 +2394,16 @@ void VideoEncoderAMF::SubmitVulkan(
     ApplyDynamicBitrate();
 
     const uint32_t slot = m_vkYuvCursor++ % kVkYuvRingSize;
-    const auto& yuv = m_vkYuvRing[slot];
     amf::AMFSurfacePtr surface = m_vkAmfSurfaceObj[slot];
-    if (!surface) {
-        return;
+    // A failed SubmitInput can leave an AMFSurface converted to AMF's internal PAL memory
+    // type instead of AMF_MEMORY_VULKAN; never cast its plane native pointer to AMFVulkanView*.
+    if (!surface || surface->GetMemoryType() != amf::AMF_MEMORY_VULKAN) {
+        if (!ReallocateVkRingSlot(slot)) {
+            return;
+        }
+        surface = m_vkAmfSurfaceObj[slot];
     }
+    const auto& yuv = m_vkYuvRing[slot];
     amf::AMFPlane* plane0 = surface->GetPlaneAt(0);
     auto* view0 = plane0 ? static_cast<amf::AMFVulkanView*>(plane0->GetNative()) : nullptr;
     amf::AMFVulkanSurface* ps = view0 ? view0->pSurface : nullptr;

@@ -136,6 +136,7 @@ private:
     );
     bool WriteEyeCenterRoi(const float shifts[2][2]);
     void AttachCenterRoi(amf::AMFData* data);
+    bool ReallocateVkRingSlot(uint32_t slot);
     static const wchar_t* START_TIME_PROPERTY;
     static const wchar_t* FRAME_INDEX_PROPERTY;
 
