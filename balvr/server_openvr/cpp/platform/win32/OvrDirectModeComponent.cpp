@@ -306,6 +306,17 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
         return;
     }
 
+    // Wait for the encoder to finish with the immediate context BEFORE acquiring the keyed mutex,
+    // so a busy encoder never holds vrcompositor's sync texture hostage for up to 200 ms.
+    bool encodeTokenAcquired = false;
+    if (m_pEncoder) {
+        if (!m_pEncoder->WaitForEncodeTimed(200)) {
+            m_presentMutex.unlock();
+            return;
+        }
+        encodeTokenAcquired = true;
+    }
+
     if (useMutex) {
         // Access to shared texture must be wrapped in AcquireSync/ReleaseSync
         // to ensure the compositor has finished rendering to it before it gets used.
@@ -324,6 +335,9 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
                 Debug(
                     "[VDispDvr] ACQUIRESYNC FAILED!!! hr=%d %p %ls", hr, hr, GetErrorStr(hr).c_str()
                 );
+                if (encodeTokenAcquired) {
+                    m_pEncoder->SignalEncodeFinished();
+                }
                 m_presentMutex.unlock();
                 return;
             }
@@ -331,6 +345,9 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
     }
 
     bool copied = CopyTexture(layerCount);
+    if (!copied && encodeTokenAcquired) {
+        m_pEncoder->SignalEncodeFinished();
+    }
 
     // On the Vulkan pipeline, CopyToStaging already signaled and flushed the D3D11->Vk fence,
     // so wake the encoder thread before releasing the keyed mutex to overlap WDDM work.
@@ -418,14 +435,6 @@ bool OvrDirectModeComponent::CopyTexture(uint32_t layerCount) {
     }
 
     if (m_pEncoder) {
-        // The encoder thread uses this immediate context, which is not thread safe.
-        // Wait until it releases the context. PyroWave does that after the copy and
-        // before the GPU encode, so this composite overlaps that encode.
-        // A finite wait so a stuck encode cannot pin SteamVR's frame thread forever.
-        if (!m_pEncoder->WaitForEncodeTimed(200)) {
-            return false;
-        }
-
         std::string debugText;
 
         uint64_t submitFrameIndex = m_targetTimestampNs;
@@ -448,9 +457,6 @@ bool OvrDirectModeComponent::CopyTexture(uint32_t layerCount) {
             m_pD3DRender->GetContext()->Flush();
         }
         if (!rendered) {
-            // Skip the frame. The wait above consumed the encoder's idle signal, and no encode
-            // follows to set it again, so hand it back.
-            m_pEncoder->SignalEncodeFinished();
             return false;
         }
     }

@@ -7,8 +7,9 @@ use balvr_common::{
     settings_schema::Switch,
 };
 use balvr_session::{
-    AppSettings, ClientsidePostProcessingConfig, CodecType, DesktopSettings, PassthroughMode,
-    PerformanceLevel, SessionConfig, Settings, StreamLink,
+    AppSettings, ClientToneMappingConfig, ClientsidePostProcessingConfig, CodecType,
+    DesktopSettings, PassthroughMode, PerformanceLevel, PicoColorBoostConfig, SessionConfig,
+    Settings, StreamLink,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -657,6 +658,8 @@ pub struct VideoPacketHeader {
     pub eye_index: u8,
     /// Top-left of each eye's inset square in that eye's encoded picture. Set on inset packets.
     pub foveal_inset_origins: Option<[[u16; 2]; 2]>,
+    /// Per-frame sRGB toe-lift transport strength `k` (`0.0` = off) used to encode this frame.
+    pub transport_toe_k: f32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -810,6 +813,8 @@ pub enum FirewallRulesAction {
 pub struct RealTimeConfig {
     pub passthrough: Option<PassthroughMode>,
     pub clientside_post_processing: Option<ClientsidePostProcessingConfig>,
+    pub pico_color_boost: Option<PicoColorBoostConfig>,
+    pub client_tone_mapping: Option<ClientToneMappingConfig>,
     pub cpu_performance_level: Option<PerformanceLevel>,
     pub gpu_performance_level: Option<PerformanceLevel>,
     pub ext_str: String,
@@ -824,6 +829,8 @@ impl RealTimeConfig {
                 .clientside_post_processing
                 .clone()
                 .into_option(),
+            pico_color_boost: settings.video.pico_color_boost.clone().into_option(),
+            client_tone_mapping: settings.video.client_tone_mapping.clone().into_option(),
             cpu_performance_level: realtime_performance_level(
                 &settings.headset.performance_level.cpu,
             ),

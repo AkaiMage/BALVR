@@ -11,6 +11,7 @@ mod interaction;
 mod lobby;
 mod passthrough;
 mod pc_launcher;
+mod pico_color;
 mod quick_menu;
 mod stream;
 mod toast_banner;
@@ -1014,6 +1015,16 @@ pub fn entry_point() {
                             lobby.update_hud_message(&message);
                         }
                         ClientCoreEvent::StreamingStarted(config) => {
+                            if let ClientStreamConfig::Vr(vr_config) = &*config {
+                                pico_color::set_config(
+                                    vr_config
+                                        .settings
+                                        .video
+                                        .pico_color_boost
+                                        .as_option()
+                                        .cloned(),
+                                );
+                            }
                             if session_running {
                                 try_start_stream(
                                     &core_context,
@@ -1104,6 +1115,7 @@ pub fn entry_point() {
                             }
                         }
                         ClientCoreEvent::RealTimeConfig(config) => {
+                            pico_color::set_config(config.pico_color_boost.clone());
                             if let Some(ActiveStream::Vr(stream)) = &mut stream_context {
                                 stream.update_real_time_config(&config);
                             }
@@ -2025,12 +2037,14 @@ fn android_main(app: android_activity::AndroidApp) {
     let mut capture_button = CaptureButton::new();
     let mut logged_capture_key = false;
     let mut capture_key_claimed = set_pico_capture_key_blocked(true);
+    pico_color::set_activity_resumed(true);
 
     let mut should_quit = false;
     while !should_quit {
         app.poll_events(Some(Duration::from_millis(100)), |event| match event {
             PollEvent::Main(MainEvent::Destroy) => {
                 APP_QUITTING.store(true, Ordering::Relaxed);
+                pico_color::set_activity_resumed(false);
                 if capture_key_claimed {
                     set_pico_capture_key_blocked(false);
                     capture_key_claimed = false;
@@ -2039,12 +2053,14 @@ fn android_main(app: android_activity::AndroidApp) {
             }
             PollEvent::Main(MainEvent::Resume { .. }) | PollEvent::Main(MainEvent::Start) => {
                 ACTIVITY_RESUMED.store(true, Ordering::Relaxed);
+                pico_color::set_activity_resumed(true);
                 if !capture_key_claimed {
                     capture_key_claimed = set_pico_capture_key_blocked(true);
                 }
             }
             PollEvent::Main(MainEvent::Pause) | PollEvent::Main(MainEvent::Stop) => {
                 ACTIVITY_RESUMED.store(false, Ordering::Relaxed);
+                pico_color::set_activity_resumed(false);
                 if capture_key_claimed {
                     set_pico_capture_key_blocked(false);
                     capture_key_claimed = false;
@@ -2085,5 +2101,6 @@ fn android_main(app: android_activity::AndroidApp) {
     }
 
     APP_QUITTING.store(true, Ordering::Relaxed);
+    pico_color::shutdown();
     rendering_thread.join().ok();
 }

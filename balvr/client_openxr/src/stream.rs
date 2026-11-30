@@ -23,9 +23,9 @@ use balvr_graphics::{
 };
 use balvr_packets::{FOVEAL_INSET_INDEX, RealTimeConfig, TrackingData, VrStreamConfig};
 use balvr_session::{
-    ClientsideFoveationConfig, ClientsideFoveationLevel, ClientsideFoveationMode,
-    ClientsidePostProcessingConfig, CodecType, MediacodecProperty, PassthroughMode,
-    UpscalingConfig,
+    ClientToneMappingConfig, ClientsideFoveationConfig, ClientsideFoveationLevel,
+    ClientsideFoveationMode, ClientsidePostProcessingConfig, CodecType, MediacodecProperty,
+    PassthroughMode, UpscalingConfig,
 };
 use balvr_system_info::Platform;
 use openxr as xr;
@@ -355,6 +355,7 @@ pub struct ParsedStreamConfig {
     pub foveated_encoding_config: Option<BalvrFoveatedEncodingParams>,
     pub clientside_foveation_config: Option<ClientsideFoveationConfig>,
     pub clientside_post_processing: Option<ClientsidePostProcessingConfig>,
+    pub client_tone_mapping: Option<ClientToneMappingConfig>,
     pub upscaling: Option<UpscalingConfig>,
     pub chroma_420_preview: bool,
     pub force_software_decoder: bool,
@@ -390,6 +391,12 @@ impl ParsedStreamConfig {
                 .settings
                 .video
                 .clientside_post_processing
+                .as_option()
+                .cloned(),
+            client_tone_mapping: config
+                .settings
+                .video
+                .client_tone_mapping
                 .as_option()
                 .cloned(),
             upscaling: config.settings.video.upscaling.as_option().cloned(),
@@ -795,6 +802,7 @@ impl StreamContext {
             last_good_video_frame_metadata: VideoFrameMetadata {
                 view_params: [ViewParams::DUMMY; 2],
                 foveation_center_shifts: None,
+                transport_toe_k: 0.0,
             },
             input_thread: None,
             input_thread_running,
@@ -984,6 +992,7 @@ impl StreamContext {
         self.last_good_video_frame_metadata = VideoFrameMetadata {
             view_params: [ViewParams::DUMMY; 2],
             foveation_center_shifts: None,
+            transport_toe_k: 0.0,
         };
         self.per_eye_report = PerEyeReport::new();
 
@@ -1071,6 +1080,7 @@ impl StreamContext {
     pub fn update_real_time_config(&mut self, config: &RealTimeConfig) {
         self.config.passthrough = config.passthrough.clone();
         self.config.clientside_post_processing = config.clientside_post_processing.clone();
+        self.config.client_tone_mapping = config.client_tone_mapping.clone();
     }
 
     /// Moves the display and the input polling to a new refresh rate without restarting the
@@ -1619,6 +1629,19 @@ impl StreamContext {
         } else {
             None
         };
+        let mut tone_params = self
+            .config
+            .client_tone_mapping
+            .as_ref()
+            .map_or([0.0; 4], |cfg| {
+                [
+                    cfg.toe_strength,
+                    cfg.shoulder_strength,
+                    if cfg.dither { 1.0 } else { 0.0 },
+                    0.0,
+                ]
+            });
+        tone_params[3] = frame_metadata.transport_toe_k;
         let rendered_inset_quad_uvs = self.renderer.render(
             frames,
             per_eye,
@@ -1640,6 +1663,7 @@ impl StreamContext {
             foveation_center_shifts.map(|centers| centers.map(Vec2::from_array)),
             fdm_centers_ndc,
             acquired_inset_quads,
+            tone_params,
         );
         if acquired_inset_quads.is_some()
             && let Some((ref mut quad_scs, _, _)) = self.inset_quad_swapchains

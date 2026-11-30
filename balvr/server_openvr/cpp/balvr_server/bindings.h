@@ -410,6 +410,8 @@ extern "C" void ShutdownRuntime();
 extern "C" unsigned long long PathStringToHash(const char* path);
 extern "C" void ReportPresent(unsigned long long timestamp_ns, unsigned long long offset_ns);
 extern "C" void ReportComposed(unsigned long long timestamp_ns, unsigned long long offset_ns);
+extern "C" void GetTransportToeConfig(float* outStrength, bool* outAdaptive);
+extern "C" void ReportEncoderTransportToe(unsigned long long timestamp_ns, float toeK);
 extern "C" FfiDynamicEncoderParams GetDynamicEncoderParams();
 // The foveal inset's bitrate when Adaptive bitrate sets it, 0 to keep m_fovealInsetBitrateMbps.
 extern "C" unsigned long long GetFovealInsetBitrateBps();

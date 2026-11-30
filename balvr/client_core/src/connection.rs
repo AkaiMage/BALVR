@@ -452,6 +452,7 @@ fn vr_video_receive_loop(
                 VideoFrameMetadata {
                     view_params: header.global_view_params,
                     foveation_center_shifts: header.foveation_center_shifts,
+                    transport_toe_k: header.transport_toe_k,
                 },
             ));
 

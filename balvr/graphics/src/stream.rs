@@ -93,9 +93,10 @@ struct DirectStreamUniforms {
     inset_params: [f32; 4],
     quad_uv_rect: [f32; 4],
     meta: [u32; 4],
+    tone_params: [f32; 4],
 }
 
-const _: () = assert!(mem::size_of::<DirectStreamUniforms>() == 320);
+const _: () = assert!(mem::size_of::<DirectStreamUniforms>() == 336);
 
 pub struct StreamViewParams {
     pub swapchain_index: u32,
@@ -214,6 +215,7 @@ impl StreamRenderer {
         foveation_center_shifts: Option<[Vec2; 2]>,
         fdm_centers_ndc: Option<[Vec2; 2]>,
         inset_quad_targets: Option<([u64; 2], u32)>,
+        tone_params: [f32; 4],
     ) -> Option<[[f32; 4]; 2]> {
         match &self.backend {
             StreamBackend::Direct(d) => d.render(
@@ -226,6 +228,7 @@ impl StreamRenderer {
                 foveation_center_shifts,
                 fdm_centers_ndc,
                 inset_quad_targets,
+                tone_params,
             ),
             StreamBackend::Staged(s) => {
                 s.render(
@@ -337,6 +340,7 @@ struct DirectStreamBackend {
     ten_bit: bool,
     encoding_gamma: f32,
     transfer_poly: Option<([f32; 4], [f32; 4])>,
+    inset_transfer_poly: Option<([f32; 4], [f32; 4])>,
     retained_frame: RefCell<Option<RetainedDirectFrame>>,
     slot_resources: RefCell<[DirectSlotResources; FRAME_RING]>,
     semaphore_pool: RefCell<Vec<vk::Semaphore>>,
@@ -525,6 +529,14 @@ impl DirectStreamBackend {
         let transfer_poly =
             if enable_srgb_correction && color_format != vk::Format::R16G16B16A16_SFLOAT {
                 fit_srgb_gamma_polynomial(encoding_gamma)
+            } else {
+                None
+            };
+        // The PyroWave 4:4:4 foveal inset is encoded in unwarped sRGB (encoding_gamma is applied
+        // only in rgb_to_yuv.comp for the main H.264/HEVC stream), so it always uses gamma 1.0.
+        let inset_transfer_poly =
+            if enable_srgb_correction && color_format != vk::Format::R16G16B16A16_SFLOAT {
+                fit_srgb_gamma_polynomial(1.0)
             } else {
                 None
             };
@@ -879,6 +891,7 @@ impl DirectStreamBackend {
             ten_bit,
             encoding_gamma,
             transfer_poly,
+            inset_transfer_poly,
             retained_frame: RefCell::new(None),
             slot_resources: RefCell::new(std::array::from_fn(|_| DirectSlotResources::default())),
             semaphore_pool: RefCell::new(Vec::with_capacity(FRAME_RING * 3)),
@@ -1166,6 +1179,7 @@ impl DirectStreamBackend {
         foveation_center_shifts: Option<[Vec2; 2]>,
         fdm_centers_ndc: Option<[Vec2; 2]>,
         inset_quad_targets: Option<([u64; 2], u32)>,
+        tone_params: [f32; 4],
     ) -> Option<[[f32; 4]; 2]> {
         let complete_input = frames[0].as_ref().is_some_and(|f| !f.is_null())
             && (!per_eye || frames[1].as_ref().is_some_and(|f| !f.is_null()));
@@ -1448,8 +1462,8 @@ impl DirectStreamBackend {
                 let inset_spec = DirectInsetSpec {
                     enable_ffe: u32::from(self.foveated_encoding.is_some()),
                     srgb_to_linear: u32::from(self.enable_srgb_correction),
-                    encoding_gamma: u32::from(self.encoding_gamma != 0.0),
-                    poly_transfer,
+                    encoding_gamma: 0,
+                    poly_transfer: u32::from(self.inset_transfer_poly.is_some()),
                     opaque_cutout: !use_standalone_quad && base_opaque && !has_flashlight,
                     standalone_quad: use_standalone_quad,
                 };
@@ -1637,6 +1651,23 @@ impl DirectStreamBackend {
 
                 let precomputed_ffe = *self.precomputed_ffe.borrow();
                 let (transfer_poly_0, transfer_poly_1) = self.transfer_poly.unwrap_or_default();
+                let (inset_poly_0, inset_poly_1) = self.inset_transfer_poly.unwrap_or_default();
+                let resolved_inset_tone_params = [
+                    tone_params[0].clamp(0.0, 0.1),
+                    tone_params[1].clamp(0.0, 0.5),
+                    if tone_params[2] > 0.0 && self.inset_transfer_poly.is_some() {
+                        0.5 / 255.0
+                    } else {
+                        0.0
+                    },
+                    0.0,
+                ];
+                let resolved_main_tone_params = [
+                    resolved_inset_tone_params[0],
+                    resolved_inset_tone_params[1],
+                    resolved_inset_tone_params[2],
+                    tone_params[3].clamp(0.0, 1.0),
+                ];
 
                 // Update per-eye app-driven OPTIMAL FDM images for this `ring_slot` (whose fence
                 // has already signaled) via a tiny 12.8 KB staging copy into
@@ -1955,6 +1986,7 @@ impl DirectStreamBackend {
                             inset_params: [cutout_r, 0.0, self.encoding_gamma, blend_alpha],
                             quad_uv_rect: main_quad_rect,
                             meta: [view_idx as u32, passthrough_mode, main_draw_mode, flags],
+                            tone_params: resolved_main_tone_params,
                         };
                         let main_ubo_offset = self.ubo_ring.write(ring_slot, &main_ubo);
 
@@ -2000,8 +2032,8 @@ impl DirectStreamBackend {
                                 ffe_left_out: ffe_eye.left_out,
                                 ffe_right_arg: ffe_eye.right_arg,
                                 ffe_right_out: ffe_eye.right_out,
-                                transfer_poly_0,
-                                transfer_poly_1,
+                                transfer_poly_0: inset_poly_0,
+                                transfer_poly_1: inset_poly_1,
                                 ck_channel0: [0.0; 4],
                                 ck_channel1: [0.0; 4],
                                 ck_channel2: [0.0; 4],
@@ -2015,11 +2047,12 @@ impl DirectStreamBackend {
                                 inset_params: [
                                     edge_fade,
                                     0.5 / inset_size as f32,
-                                    self.encoding_gamma,
+                                    1.0,
                                     blend_alpha,
                                 ],
                                 quad_uv_rect: quad_uv,
                                 meta: [view_idx as u32, 0, inset_draw_mode, flags],
+                                tone_params: resolved_inset_tone_params,
                             };
                             let inset_ubo_offset = self.ubo_ring.write(ring_slot, &inset_ubo);
                             unsafe {
@@ -2090,8 +2123,8 @@ impl DirectStreamBackend {
                             ffe_left_out: ffe_eye.left_out,
                             ffe_right_arg: ffe_eye.right_arg,
                             ffe_right_out: ffe_eye.right_out,
-                            transfer_poly_0,
-                            transfer_poly_1,
+                            transfer_poly_0: inset_poly_0,
+                            transfer_poly_1: inset_poly_1,
                             ck_channel0: [0.0; 4],
                             ck_channel1: [0.0; 4],
                             ck_channel2: [0.0; 4],
@@ -2100,11 +2133,12 @@ impl DirectStreamBackend {
                             inset_params: [
                                 inset.edge_fade,
                                 0.5 / inset.size as f32,
-                                self.encoding_gamma,
+                                1.0,
                                 1.0,
                             ],
                             quad_uv_rect: quad_uv,
                             meta: [view_idx as u32, 0, 5u32, flags],
+                            tone_params: resolved_inset_tone_params,
                         };
                         let quad_ubo_offset = self.ubo_ring.write(ring_slot, &quad_ubo);
                         let quad_rp_begin = vk::RenderPassBeginInfo::default()

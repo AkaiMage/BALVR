@@ -1374,11 +1374,13 @@ impl ServerCoreContext {
         buf
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub fn send_video_nal(
         &self,
         timestamp: Duration,
         global_view_params: [ViewParams; 2],
         foveation_center_shifts: Option<[[f32; 2]; 2]>,
+        transport_toe_k: f32,
         is_idr: bool,
         is_frame_complete: bool,
         eye_index: u8,
@@ -1469,6 +1471,7 @@ impl ServerCoreContext {
                             is_frame_complete,
                             eye_index,
                             foveal_inset_origins: None,
+                            transport_toe_k,
                         },
                         payload: nal_buffer,
                         enqueued_at: Instant::now(),
@@ -1547,6 +1550,7 @@ impl ServerCoreContext {
                     is_frame_complete: true,
                     eye_index: FOVEAL_INSET_INDEX,
                     foveal_inset_origins: Some(origins),
+                    transport_toe_k: 0.0,
                 },
                 payload: buffer,
                 enqueued_at: Instant::now(),

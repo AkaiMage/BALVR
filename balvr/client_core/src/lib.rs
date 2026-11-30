@@ -132,6 +132,8 @@ pub struct VideoFrameMetadata {
     pub view_params: [ViewParams; 2],
     /// If absent, reuse the previous centers or the negotiated centers before the first update.
     pub foveation_center_shifts: Option<[[f32; 2]; 2]>,
+    /// Per-frame sRGB toe-lift transport strength `k` (`0.0` = off).
+    pub transport_toe_k: f32,
 }
 
 pub struct ClientCoreContext {

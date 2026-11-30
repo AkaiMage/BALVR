@@ -250,6 +250,10 @@ private:
     VkDeviceSize m_compositeUboStride = 512;
     VkBufferResource m_compositeUbo{};
     uint32_t m_compositeUboCursor = 0;
+    VkBufferResource m_lumaStatsBuf{};
+    uint64_t m_lastYuvRenderValue = 0;
+    float m_smoothedLuma = 0.25f;
+    float m_activeFrameToeK = 0.0f;
 
     // Working images.
     VkImageResource m_composedImg{};

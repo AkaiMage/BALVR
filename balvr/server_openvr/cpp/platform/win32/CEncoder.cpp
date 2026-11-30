@@ -611,7 +611,11 @@ bool CEncoder::CopyToStaging(
     const DirectVulkanSync* directSync
 ) {
     std::shared_lock<std::shared_timed_mutex> composite(m_compositeMutex);
-    const bool deferVkRender = m_useVulkanPipeline && m_vkRenderer && m_vkRenderer->HasBaseVrScene();
+    // Only defer Vulkan RenderFrame submission when PC VR overlay panels are actually active;
+    // otherwise submit directly onto Q0 so doneVal never waits on CEncoder::Run().
+    const bool hasPcOverlays = GetVrPcOverlayQuads(targetTimestampNs).count > 0;
+    const bool deferVkRender
+        = m_useVulkanPipeline && m_vkRenderer && m_vkRenderer->HasBaseVrScene() && hasPcOverlays;
     if (!deferVkRender) {
         m_presentationTime = presentationTime;
         m_targetTimestampNs = targetTimestampNs;
@@ -778,6 +782,7 @@ bool CEncoder::CopyToStaging(
                 if (deferVkRender) {
                     std::lock_guard<std::mutex> pendingLock(m_pendingMutex);
                     m_pendingVkFrame.valid = true;
+                    m_pendingVkFrame.queuedAt = std::chrono::steady_clock::now();
                     m_pendingVkFrame.presentationTime = presentationTime;
                     m_pendingVkFrame.targetTimestampNs = targetTimestampNs;
                     m_pendingVkFrame.layers.assign(layerPtr, layerPtr + layerTotal);
@@ -840,6 +845,7 @@ bool CEncoder::CopyToStaging(
                 touchAllInputs();
                 std::lock_guard<std::mutex> pendingLock(m_pendingMutex);
                 m_pendingVkFrame.valid = true;
+                m_pendingVkFrame.queuedAt = std::chrono::steady_clock::now();
                 m_pendingVkFrame.presentationTime = presentationTime;
                 m_pendingVkFrame.targetTimestampNs = targetTimestampNs;
                 m_pendingVkFrame.layers.assign(layerPtr, layerPtr + layerTotal);
@@ -904,7 +910,8 @@ void CEncoder::Run() {
     bool prevWasSynthetic = false;
     while (!m_bExiting) {
         const bool canRecompositePcPanels = m_useVulkanPipeline && m_vkRenderer
-            && m_vkRenderer->HasBaseVrScene() && m_lastGameTimestampNs > 0;
+            && m_vkRenderer->HasBaseVrScene() && m_lastGameTimestampNs > 0
+            && GetVrPcOverlayQuads(m_lastGameTimestampNs).count > 0;
         bool isSyntheticRecomposite = false;
         bool consumePendingVkFrame = false;
 
@@ -1445,6 +1452,12 @@ bool CEncoder::PollPendingVkFrame(uint64_t timeoutNs) {
     {
         std::lock_guard<std::mutex> pendingLock(m_pendingMutex);
         if (!m_pendingVkFrame.valid) {
+            return true;
+        }
+        // Hard deadline: never hold vrcompositor's keyed mutex (via D3D11 Wait(doneVal)) hostage
+        // across a multi-second game launch/exit stall. Hand (waits -> signals) to Vulkan Q0 now.
+        const auto age = std::chrono::steady_clock::now() - m_pendingVkFrame.queuedAt;
+        if (age >= std::chrono::milliseconds(120)) {
             return true;
         }
         for (const auto& w : m_pendingVkFrame.waits) {

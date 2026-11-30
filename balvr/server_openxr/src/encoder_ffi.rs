@@ -880,6 +880,19 @@ extern "C" fn ReportEncoderFoveationCenters(
 }
 
 #[unsafe(no_mangle)]
+extern "C" fn GetTransportToeConfig(out_strength: *mut f32, out_adaptive: *mut bool) {
+    if !out_strength.is_null() {
+        unsafe { *out_strength = 0.0 };
+    }
+    if !out_adaptive.is_null() {
+        unsafe { *out_adaptive = false };
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn ReportEncoderTransportToe(_timestamp_ns: u64, _toe_k: f32) {}
+
+#[unsafe(no_mangle)]
 extern "C" fn GetSerialNumber(_device_id: u64, out_string: *mut c_char, out_capacity: u64) -> u64 {
     if !out_string.is_null() && out_capacity > 0 {
         unsafe { *out_string = 0 };

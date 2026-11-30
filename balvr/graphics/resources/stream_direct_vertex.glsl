@@ -33,6 +33,7 @@ layout(set = 1, binding = 0, std140) uniform StreamUniforms {
     //      4 = 2-tri quad (inset, hard-edged)
     // .w = flags: bit 0 = enable_ffe, bit 1 = per_eye
     uvec4 meta;
+    vec4 tone_params;
 } u;
 
 layout(location = 0) out highp vec2 out_uv;

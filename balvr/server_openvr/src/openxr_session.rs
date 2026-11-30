@@ -479,6 +479,7 @@ fn deliver_video(payload: &[u8]) -> io::Result<()> {
         timestamp,
         frame.views,
         frame.centers,
+        0.0,
         frame.is_idr,
         frame.is_frame_complete,
         frame.eye_index,

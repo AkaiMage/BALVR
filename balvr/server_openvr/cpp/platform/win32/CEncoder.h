@@ -140,6 +140,7 @@ private:
     };
     struct PendingVkFrame {
         bool valid = false;
+        std::chrono::steady_clock::time_point queuedAt{};
         uint64_t presentationTime = 0;
         uint64_t targetTimestampNs = 0;
         std::vector<balvr::vk::VkStereoLayer> layers;

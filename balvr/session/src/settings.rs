@@ -1402,6 +1402,74 @@ pub struct UpscalingConfig {
     pub upscale_factor: f32,
 }
 
+#[derive(SettingsSchema, Serialize, Deserialize, PartialEq, Clone, Debug)]
+pub struct PicoColorBoostConfig {
+    #[schema(
+        strings(
+            display_name = "Saturation boost",
+            help = "Linear-RGB Rec.709 saturation multiplier applied in Pico's compositor Mode 2 (1.0 = stock, 1.20 = subtle, 1.30 = balanced, 1.35 = recommended, 1.40 = strong)."
+        ),
+        flag = "real-time",
+        gui(slider(min = 1.0, max = 1.6, step = 0.01)),
+        suffix = "x"
+    )]
+    pub saturation_boost: f32,
+}
+
+#[derive(SettingsSchema, Serialize, Deserialize, PartialEq, Clone, Debug)]
+pub struct ClientToneMappingConfig {
+    #[schema(
+        strings(
+            display_name = "Shadow toe crush",
+            help = "Smoothly deepens near-black shadows (0.00 = off, 0.015 = subtle, 0.03 = strong) without hard-clipping."
+        ),
+        flag = "real-time",
+        gui(slider(min = 0.0, max = 0.06, step = 0.005))
+    )]
+    pub toe_strength: f32,
+
+    #[schema(
+        strings(
+            display_name = "Highlight shoulder",
+            help = "Gently rolls off top highlights (0.00 = off, 0.15 = subtle) so wide-gamut boosts do not hard-clip brights."
+        ),
+        flag = "real-time",
+        gui(slider(min = 0.0, max = 0.4, step = 0.02))
+    )]
+    pub shoulder_strength: f32,
+
+    #[schema(
+        strings(
+            display_name = "8-bit swapchain dithering",
+            help = "Adds sub-LSB triangular-PDF Interleaved Gradient Noise before writing to the 8-bit sRGB swapchain to hide dark gradient banding."
+        ),
+        flag = "real-time"
+    )]
+    pub dither: bool,
+}
+
+#[derive(SettingsSchema, Serialize, Deserialize, PartialEq, Clone, Debug)]
+pub struct TransportToeConfig {
+    #[schema(
+        strings(
+            display_name = "Toe strength",
+            help = "Stretches dark sRGB shadows before 10-bit HEVC/H.264 encoding via s + k*s*(1-s)^2 and inverts it frame-accurately on the headset. Boosts dark precision up to ~2x while keeping bright saturated colors near 1x slope."
+        ),
+        flag = "real-time",
+        gui(slider(min = 0.0, max = 1.0, step = 0.05))
+    )]
+    pub strength: f32,
+
+    #[schema(
+        strings(
+            display_name = "Adaptive to scene brightness",
+            help = "Automatically scales toe strength up to full strength in dark scenes and smoothly relaxes it toward 0 in bright scenes, synced per-frame in the video header."
+        ),
+        flag = "real-time"
+    )]
+    pub adaptive: bool,
+}
+
 #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
 pub struct VideoConfig {
     #[schema(flag = "real-time")]
@@ -1501,6 +1569,27 @@ For eye-tracked foveation, enable Headset > Face tracking > Sink > Eye-tracked f
     ))]
     #[schema(flag = "real-time")]
     pub clientside_post_processing: Switch<ClientsidePostProcessingConfig>,
+
+    #[schema(strings(
+        display_name = "Pico wide-gamut color boost",
+        help = "On rooted Pico 4 / 4 Pro / 4 Enterprise headsets, applies a linear-RGB saturation boost via Pico's compositor Mode 2 while BALVR is open and restores your previous color mode on pause or exit. Eye Protection mode is left untouched. Applies live."
+    ))]
+    #[schema(flag = "real-time")]
+    pub pico_color_boost: Switch<PicoColorBoostConfig>,
+
+    #[schema(strings(
+        display_name = "Client-side tone shaping & dithering",
+        help = "Post-decode headset shader options: smooth near-black toe crush, soft highlight shoulder roll-off, and sub-LSB sRGB dithering. Applies live."
+    ))]
+    #[schema(flag = "real-time")]
+    pub client_tone_mapping: Switch<ClientToneMappingConfig>,
+
+    #[schema(strings(
+        display_name = "Dark-shadow transport toe",
+        help = "Applies a bright-preserving sRGB toe-lift curve before HEVC/H.264 encoding (with optional per-frame scene-brightness adaptation) and inverts it frame-accurately on the headset. Applies live."
+    ))]
+    #[schema(flag = "real-time")]
+    pub transport_toe: Switch<TransportToeConfig>,
 
     #[schema(strings(help = "Snapdragon Game Super Resolution client-side upscaling"))]
     pub upscaling: Switch<UpscalingConfig>,
@@ -2898,6 +2987,27 @@ pub fn session_settings_default() -> SettingsDefault {
                     sharpening: ClientsidePostProcessingSharpeningModeDefault {
                         variant: ClientsidePostProcessingSharpeningModeDefaultVariant::Quality,
                     },
+                },
+            },
+            pico_color_boost: SwitchDefault {
+                enabled: true,
+                content: PicoColorBoostConfigDefault {
+                    saturation_boost: 1.35,
+                },
+            },
+            client_tone_mapping: SwitchDefault {
+                enabled: true,
+                content: ClientToneMappingConfigDefault {
+                    toe_strength: 0.0,
+                    shoulder_strength: 0.0,
+                    dither: true,
+                },
+            },
+            transport_toe: SwitchDefault {
+                enabled: false,
+                content: TransportToeConfigDefault {
+                    strength: 0.75,
+                    adaptive: true,
                 },
             },
             upscaling: SwitchDefault {

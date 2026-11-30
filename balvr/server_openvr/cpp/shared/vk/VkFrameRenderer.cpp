@@ -101,9 +101,9 @@ struct RgbToYuvPush {
     int32_t srcOffsetX;
     int32_t dstWidth;
     int32_t dstHeight;
-    uint32_t _pad0;
-    uint32_t _pad1;
-    uint32_t _pad2;
+    float encodingGamma;
+    float transportToeK;
+    uint32_t measureLuma;
     float insetDisc[4];
 };
 static_assert(sizeof(RgbToYuvPush) == 48);
@@ -188,6 +188,7 @@ void VkFrameRenderer::Reset() {
     m_ctx->DestroyImage(m_composedImg);
 
     m_ctx->DestroyBuffer(m_compositeUbo);
+    m_ctx->DestroyBuffer(m_lumaStatsBuf);
 
     m_ctx->DestroyImage(m_pcOverlayDepthImg);
     m_ctx->DestroyImage(m_baseVrSceneImg);
@@ -308,6 +309,10 @@ bool VkFrameRenderer::Startup(bool exportOutputForD3D11) {
         m_compositeUbo = m_ctx->CreateHostBuffer(
             m_compositeUboStride * kMaxCompositeSlots, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT
         );
+        m_lumaStatsBuf = m_ctx->CreateHostBuffer(16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        if (m_lumaStatsBuf.mapped) {
+            std::memset(m_lumaStatsBuf.mapped, 0, 16);
+        }
 
         // 1x1 dummy images for unused shader descriptor slots.
         const VkImageUsageFlags dummyUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -587,6 +592,7 @@ void VkFrameRenderer::CreatePipelines() {
             b(2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
             b(3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
             b(4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+            b(5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
         },
         sizeof(RgbToYuvPush)
     );
@@ -691,7 +697,10 @@ uint64_t VkFrameRenderer::RenderFrame(
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     fn.beginCommandBuffer(cmd, &bi);
 
-    const float encodingGamma = static_cast<float>(1.0 / Settings_Instance()->m_encodingGamma);
+    // Transport encoding_gamma is applied at the very end in rgb_to_yuv.comp (directly into
+    // 10-bit P010 / 8-bit NV12) so 8-bit SDR working buffers, grain, color correction, FFR,
+    // and the 4:4:4 PyroWave foveal inset all operate on clean, unwarped sRGB.
+    const float encodingGamma = 1.0f;
 
     // Single-layer identity fast path: when there is exactly one full-FOV stereo layer with no
     // quads, no color/gamma adjustment, and a downstream pass that directly consumes split-eye
@@ -1890,7 +1899,7 @@ uint64_t VkFrameRenderer::RenderPicture(
     ubo.blendMode = 0;
     ubo.inputColorAdjust = inputColorAdjust;
     ubo.outputIsHdr = m_enableHdr ? 1u : 0u;
-    ubo.encodingGamma = static_cast<float>(1.0 / Settings_Instance()->m_encodingGamma);
+    ubo.encodingGamma = 1.0f;
 
     const uint32_t uboSlot = m_compositeUboCursor;
     m_compositeUboCursor = (m_compositeUboCursor + 1) % kMaxCompositeSlots;
@@ -2553,23 +2562,73 @@ bool VkFrameRenderer::ConvertToYuv(
     VkDescriptorImageInfo y16Info{ VK_NULL_HANDLE, dstYuv.tenBit ? dstYuv.yStorageView : m_dummyR16.storageView, VK_IMAGE_LAYOUT_GENERAL };
     VkDescriptorImageInfo uv16Info{ VK_NULL_HANDLE, dstYuv.tenBit ? dstYuv.uvStorageView : m_dummyRg16.storageView, VK_IMAGE_LAYOUT_GENERAL };
 
-    VkWriteDescriptorSet writes[5]{
+    VkDescriptorBufferInfo lumaStatsInfo{ m_lumaStatsBuf.buffer, 0, 16 };
+    VkWriteDescriptorSet writes[6]{
         { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &srcInfo, nullptr, nullptr },
         { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &y8Info, nullptr, nullptr },
         { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &uv8Info, nullptr, nullptr },
         { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &y16Info, nullptr, nullptr },
         { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &uv16Info, nullptr, nullptr },
+        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &lumaStatsInfo, nullptr },
     };
 
     fn.cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_rgbToYuvPipe.pipeline);
-    fn.cmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_rgbToYuvPipe.layout, 0, 5, writes);
+    fn.cmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_rgbToYuvPipe.layout, 0, 6, writes);
 
+    const bool isFirstEye = (waitRenderValue == 0 || waitRenderValue != m_lastYuvRenderValue);
+    bool measureLuma = false;
+    if (isFirstEye) {
+        m_lastYuvRenderValue = waitRenderValue;
+        float toeStrength = 0.0f;
+        bool toeAdaptive = false;
+        GetTransportToeConfig(&toeStrength, &toeAdaptive);
+        if (m_enableHdr || !std::isfinite(toeStrength) || toeStrength <= 1e-4f) {
+            m_activeFrameToeK = 0.0f;
+        } else if (toeAdaptive) {
+            measureLuma = true;
+            if (m_lumaStatsBuf.mapped) {
+                auto* stats = static_cast<volatile uint32_t*>(m_lumaStatsBuf.mapped);
+                const uint32_t sum = stats[0];
+                const uint32_t count = stats[1];
+                stats[0] = 0;
+                stats[1] = 0;
+                if (count > 0) {
+                    const float avgLuma = std::clamp(
+                        static_cast<float>(sum) / (1024.0f * static_cast<float>(count)),
+                        0.0f,
+                        1.0f
+                    );
+                    m_smoothedLuma = 0.90f * m_smoothedLuma + 0.10f * avgLuma;
+                }
+            }
+            // Full toe strength in dark scenes (<= 0.15 avg sRGB luma), smoothly relaxing to 0 in
+            // bright scenes (>= 0.45 avg sRGB luma).
+            const float t = std::clamp((0.45f - m_smoothedLuma) / (0.45f - 0.15f), 0.0f, 1.0f);
+            const float smooth = t * t * (3.0f - 2.0f * t);
+            m_activeFrameToeK = std::clamp(toeStrength * smooth, 0.0f, 1.0f);
+        } else {
+            m_activeFrameToeK = std::clamp(toeStrength, 0.0f, 1.0f);
+        }
+        uint64_t renderedTs = 0;
+        {
+            std::lock_guard<std::mutex> lock(m_renderedMutex);
+            renderedTs = m_renderedTimestampNs;
+        }
+        if (renderedTs != 0) {
+            ReportEncoderTransportToe(renderedTs, m_activeFrameToeK);
+        }
+    }
+
+    const float rawEncGamma = static_cast<float>(Settings_Instance()->m_encodingGamma);
     RgbToYuvPush push{};
     push.tenBit = dstYuv.tenBit ? 1u : 0u;
     push.hdr = m_enableHdr ? 1u : 0u;
     push.srcOffsetX = srcOffsetX;
     push.dstWidth = static_cast<int32_t>(dstYuv.width);
     push.dstHeight = static_cast<int32_t>(dstYuv.height);
+    push.encodingGamma = (std::isfinite(rawEncGamma) && rawEncGamma >= 0.05f) ? rawEncGamma : 1.0f;
+    push.transportToeK = m_activeFrameToeK;
+    push.measureLuma = measureLuma ? 1u : 0u;
     push.insetDisc[0] = insetDisc.centerX;
     push.insetDisc[1] = insetDisc.centerY;
     push.insetDisc[2] = insetDisc.radiusSq;

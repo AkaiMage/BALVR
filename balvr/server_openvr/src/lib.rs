@@ -97,6 +97,7 @@ pub(crate) static LIVE_STREAM: Mutex<LiveStream> = Mutex::new(LiveStream::empty(
 static HEAD_POSE_QUEUE: Mutex<VecDeque<(Duration, Pose)>> = Mutex::new(VecDeque::new());
 static FOVEATION_CENTER_QUEUE: Mutex<VecDeque<(Duration, [[f32; 2]; 2])>> =
     Mutex::new(VecDeque::new());
+static TRANSPORT_TOE_QUEUE: Mutex<VecDeque<(Duration, f32)>> = Mutex::new(VecDeque::new());
 static EYE_TRACKED_FOVEATION: Mutex<Option<EyeTrackedFoveation>> = Mutex::new(None);
 static EVENT_LOOP_HANDLE: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(None);
 static IDLE_INIT_HANDLE: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(None);
@@ -1065,6 +1066,33 @@ extern "C" fn report_encoder_foveation_centers(
     }
 }
 
+#[unsafe(export_name = "GetTransportToeConfig")]
+extern "C" fn get_transport_toe_config(out_strength: *mut f32, out_adaptive: *mut bool) {
+    let (strength, adaptive) = balvr_server_core::with_settings(|s| {
+        s.video
+            .transport_toe
+            .as_option()
+            .map_or((0.0, false), |cfg| {
+                (cfg.strength.clamp(0.0, 1.0), cfg.adaptive)
+            })
+    });
+    if !out_strength.is_null() {
+        unsafe { *out_strength = strength };
+    }
+    if !out_adaptive.is_null() {
+        unsafe { *out_adaptive = adaptive };
+    }
+}
+
+#[unsafe(export_name = "ReportEncoderTransportToe")]
+extern "C" fn report_encoder_transport_toe(timestamp_ns: u64, toe_k: f32) {
+    let queue_mut = &mut *TRANSPORT_TOE_QUEUE.lock();
+    queue_mut.push_back((Duration::from_nanos(timestamp_ns), toe_k.clamp(0.0, 1.0)));
+    while queue_mut.len() > FOVEATION_CENTER_HISTORY_CAPACITY {
+        queue_mut.pop_front();
+    }
+}
+
 #[unsafe(export_name = "VideoSend")]
 extern "C" fn send_video(
     timestamp_ns: u64,
@@ -1084,11 +1112,18 @@ extern "C" fn send_video(
             // We can't submit the frame without its pose
             return;
         };
+        let transport_toe_k = TRANSPORT_TOE_QUEUE
+            .lock()
+            .iter()
+            .rev()
+            .find(|(ts, _)| *ts == timestamp)
+            .map_or(0.0, |(_, k)| *k);
 
         context.send_video_nal(
             timestamp,
             global_view_params,
             foveation_center_shifts,
+            transport_toe_k,
             is_idr,
             is_frame_complete,
             eye_index,
