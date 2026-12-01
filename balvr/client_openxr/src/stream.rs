@@ -370,6 +370,9 @@ pub struct ParsedStreamConfig {
     pub foveal_inset_size: Option<u32>,
     /// Fraction of the inset's radius over which it fades into the H.264 picture.
     pub foveal_inset_edge_fade: f32,
+    /// When true, submit the foveal inset as separate per-eye OpenXR quad layers instead of
+    /// blending directly into the main projection pass in GMEM.
+    pub foveal_inset_standalone_quad: bool,
 }
 
 impl ParsedStreamConfig {
@@ -424,6 +427,12 @@ impl ParsedStreamConfig {
                 .foveal_chroma_inset
                 .as_option()
                 .map_or(0.0, |inset| inset.edge_fade.clamp(0.0, 1.0)),
+            foveal_inset_standalone_quad: config
+                .settings
+                .video
+                .foveal_chroma_inset
+                .as_option()
+                .is_none_or(|inset| inset.standalone_quad_layer),
         }
     }
 }
@@ -706,7 +715,8 @@ impl StreamContext {
         ];
         let swapchains = [swapchain_left, swapchain_right];
 
-        let inset_quad_swapchains = if use_direct_vulkan
+        let inset_quad_swapchains = if config.foveal_inset_standalone_quad
+            && use_direct_vulkan
             && let Some(inset_size) = config.foveal_inset_size
             && inset_size > 0
         {

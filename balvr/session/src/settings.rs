@@ -1657,6 +1657,13 @@ pub struct FovealChromaInsetConfig {
     ))]
     #[schema(gui(slider(min = 0.0, max = 1.0, step = 0.05)))]
     pub edge_fade: f32,
+
+    #[schema(strings(
+        display_name = "Standalone OpenXR quad layer",
+        help = "Submit the foveal inset as separate per-eye OpenXR quad layers for 1:1 sharpness through ATW. Turning this off blends the inset directly into the main projection pass in tile memory, saving ~0.9 ms client GPU and ~7% GPU load at the cost of one extra bilinear resample."
+    ))]
+    #[schema(flag = "stream-restart")]
+    pub standalone_quad_layer: bool,
 }
 
 /// How the headset reaches the streamer. Each link has its own bandwidth settings.
@@ -3769,6 +3776,7 @@ fn foveal_chroma_inset_default() -> FovealChromaInsetConfigDefault {
         bitrate_mbps: 400,
         follow_adaptive_bitrate: true,
         edge_fade: 0.3,
+        standalone_quad_layer: true,
     }
 }
 
