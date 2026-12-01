@@ -139,12 +139,14 @@ private:
     // the compositor thread.
     void DrainPendingJob();
 
+    enum class MailboxState { Empty, HasJob, Exiting };
+    enum class FenceWaitMode { Armed, Disarmed };
+
     std::thread m_encodeWorker;
     std::mutex m_jobMutex;
     std::condition_variable m_jobCv;
     FrameJob m_job {};
-    bool m_jobPending = false;
-    bool m_workerExit = false;
+    MailboxState m_mailboxState = MailboxState::Empty;
     // Serializes encoder access: the worker's per-frame enc.present against
     // the compositor thread's rebuild and shutdown paths. Never held together
     // with m_jobMutex.
@@ -162,7 +164,7 @@ private:
     // disarms for the session so a wedged writer degrades the stream once
     // instead of taxing every frame.
     uint32_t m_gpuWaitConsecTimeouts = 0;
-    bool m_gpuWaitPollDisarmed = false;
+    FenceWaitMode m_gpuWaitMode = FenceWaitMode::Armed;
 
     // Written by the event loop thread in SetViewParams, read by the worker.
     // Invalid until the client's projection arrives, and the reprojection

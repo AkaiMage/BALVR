@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -253,9 +254,12 @@ private:
     VkBufferResource m_compositeUbo{};
     uint32_t m_compositeUboCursor = 0;
     VkBufferResource m_lumaStatsBuf{};
-    uint64_t m_lastYuvRenderValue = 0;
-    float m_smoothedLuma = 0.25f;
-    float m_activeFrameToeK = 0.0f;
+    struct YuvToeSessionState {
+        uint64_t lastYuvRenderValue = 0;
+        float smoothedLuma = 0.25f;
+        float activeFrameToeK = 0.0f;
+    };
+    YuvToeSessionState m_yuvToeState{};
 
     // Working images.
     VkImageResource m_composedImg{};
@@ -277,10 +281,12 @@ private:
     // Specialized by [tenBit][hasToeOrMeasure]; default [use10bit][0] is pre-built at startup.
     ComputePipeline m_rgbToYuvPipes[2][2]{};
 
+    struct RenderedFrameMeta {
+        uint64_t timestampNs = 0;
+        float shifts[2][2]{};
+    };
     mutable std::mutex m_renderedMutex;
-    bool m_renderedValid = false;
-    uint64_t m_renderedTimestampNs = 0;
-    float m_renderedShifts[2][2]{};
+    std::optional<RenderedFrameMeta> m_renderedMeta;
 
 #ifdef _WIN32
     struct ImportedPcOverlayTex {

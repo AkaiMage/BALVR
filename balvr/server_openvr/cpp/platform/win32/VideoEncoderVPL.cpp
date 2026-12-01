@@ -127,22 +127,24 @@ void VideoEncoderVPL::Transmit(
     mfxEncodeCtrl encodeCtrl = {};
     encodeCtrl.FrameType = insertIDR ? MFX_FRAMETYPE_IDR : 0;
 
+    enum class VplStep { Submitting, Draining, Done };
+
     mfxStatus sts = MFX_ERR_NONE;
     mfxSyncPoint syncp = {};
-    bool isEncGoing = true;
-    bool isDraining = false;
+    VplStep step = encSurface ? VplStep::Submitting : VplStep::Draining;
 
-    while (isEncGoing) {
-        isDraining = encSurface == nullptr;
+    while (step != VplStep::Done) {
+        mfxFrameSurface1* submitSurface = (step == VplStep::Submitting) ? encSurface : nullptr;
         sts = MFXVideoENCODE_EncodeFrameAsync(
-            m_vplSession, &encodeCtrl, encSurface, &m_vplBitstream, &syncp
+            m_vplSession, &encodeCtrl, submitSurface, &m_vplBitstream, &syncp
         );
 
         // On MFX_WRN_DEVICE_BUSY, VPL did not consume `encSurface` yet and expects the retry to
         // pass the same surface again; only release it once VPL accepted or rejected it.
-        if (encSurface && sts != MFX_WRN_DEVICE_BUSY) {
+        if (step == VplStep::Submitting && sts != MFX_WRN_DEVICE_BUSY) {
             VPL_VERIFY(encSurface->FrameInterface->Release(encSurface));
             encSurface = nullptr;
+            step = VplStep::Draining;
         }
 
         switch (sts) {
@@ -174,8 +176,9 @@ void VideoEncoderVPL::Transmit(
             ERROR_THROW("not enough buffer");
 
         case MFX_ERR_MORE_DATA:
-            if (isDraining == true)
-                isEncGoing = false;
+            if (step == VplStep::Draining) {
+                step = VplStep::Done;
+            }
             break;
 
         case MFX_ERR_DEVICE_LOST:

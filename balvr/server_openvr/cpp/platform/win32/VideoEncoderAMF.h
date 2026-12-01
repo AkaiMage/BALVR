@@ -182,17 +182,38 @@ private:
     // m_amfVkDevice must outlive m_amfContext.
     amf::AMFVulkanDevice m_amfVkDevice{};
     static constexpr uint32_t kVkYuvRingSize = 4;
+    enum class SurfacePropState : uint8_t { Clean, HasRoi, HasIdr };
     // VCN-native linear multi-planar surfaces allocated by AMFContext::AllocSurface so SubmitInput
     // feeds VCN directly (~0.06 ms) with zero internal detile/copy pass. Our rgb_to_yuv.comp writes
     // directly into their PLANE_0 / PLANE_1 storage views.
-    amf::AMFSurfacePtr m_vkAmfSurfaceObj[kVkYuvRingSize];
-    balvr::vk::VkYuvImageResource m_vkYuvRing[kVkYuvRingSize]{};
-    // Fallback ping-pong binary semaphores only used if an AMF AllocSurface doesn't provide its own.
-    VkSemaphore m_vkAmfOrigSem[kVkYuvRingSize]{};
-    VkSemaphore m_vkYuvSem[kVkYuvRingSize][2]{};
-    uint32_t m_vkYuvSemIdx[kVkYuvRingSize]{};
-    bool m_vkSurfaceHadIdr[kVkYuvRingSize]{};
-    bool m_vkSurfaceHadRoi[kVkYuvRingSize]{};
+    struct VkYuvRingSlot {
+        amf::AMFSurfacePtr surface;
+        balvr::vk::VkYuvImageResource yuv{};
+        // Fallback ping-pong binary semaphores only used if an AMF AllocSurface doesn't provide its own.
+        VkSemaphore amfOrigSem = VK_NULL_HANDLE;
+        VkSemaphore fallbackSem[2]{};
+        uint32_t fallbackSemIdx = 0;
+        SurfacePropState propState = SurfacePropState::Clean;
+
+        // Restore AMF's original AllocSurface semaphore before dropping `surface` so AMF destroys
+        // its own semaphore (no leak) and never double-destroys `fallbackSem`.
+        void ReleaseSurface(balvr::vk::VkContext& ctx) {
+            ctx.DestroyYuvImageViews(yuv);
+            if (surface && surface->GetMemoryType() == amf::AMF_MEMORY_VULKAN) {
+                amf::AMFPlane* plane0 = surface->GetPlaneAt(0);
+                auto* view0
+                    = plane0 ? static_cast<amf::AMFVulkanView*>(plane0->GetNative()) : nullptr;
+                if (view0 && view0->pSurface) {
+                    view0->pSurface->Sync.hSemaphore = amfOrigSem;
+                    view0->pSurface->Sync.bSubmitted = false;
+                }
+            }
+            amfOrigSem = VK_NULL_HANDLE;
+            surface = nullptr;
+            propState = SurfacePropState::Clean;
+        }
+    };
+    VkYuvRingSlot m_vkRing[kVkYuvRingSize]{};
     uint32_t m_vkYuvCursor = 0;
 
     bool m_use10bit;
@@ -233,18 +254,58 @@ private:
     float m_roiEyeShifts[2][2] = {};
     RgbToNv12::InsetDisc m_roiInsetDisc;
 
-    bool m_sliceOutput;
-    int m_slicesPerFrame;
-    int m_packetSlices;
-    int m_slicesSeen;
-    int m_buffersThisFrame;
-    bool m_sawBufferType;
-    bool m_frameComplete;
-    bool m_frameIsIdr;
-    uint64_t m_activeTimestamp;
-    bool m_loggedSlices;
-    bool m_submitted = false;
-    bool m_receivedCurrentFrame = false;
+    enum class AmfOutputMode : uint8_t {
+        WholeFrame,
+        PostEncodePacketize,
+        StreamingSlices,
+    };
+    enum class SliceBoundaryMode : uint8_t {
+        Detecting,
+        DriverBufferType,
+        VclCountFallback,
+    };
+    enum class FrameDrainPhase : uint8_t {
+        Idle,
+        Submitted,
+        AssemblingSlices,
+        Complete,
+    };
+    struct AmfFrameState {
+        FrameDrainPhase phase = FrameDrainPhase::Idle;
+        uint64_t submittedTimestampNs = 0;
+        uint64_t assemblingTimestampNs = 0;
+        bool isIdr = false;
+        bool receivedCurrentFrame = false;
+        int slicesSeen = 0;
+        int buffersSeen = 0;
+
+        void ResetToIdle() {
+            phase = FrameDrainPhase::Idle;
+            receivedCurrentFrame = false;
+            slicesSeen = 0;
+            buffersSeen = 0;
+        }
+        void BeginSubmit(uint64_t ts, bool idr) {
+            phase = FrameDrainPhase::Submitted;
+            submittedTimestampNs = ts;
+            assemblingTimestampNs = ts;
+            isIdr = idr;
+            receivedCurrentFrame = false;
+            slicesSeen = 0;
+            buffersSeen = 0;
+        }
+        void CompleteFrame() {
+            phase = FrameDrainPhase::Complete;
+            slicesSeen = 0;
+            buffersSeen = 0;
+        }
+    };
+
+    AmfOutputMode m_outputMode = AmfOutputMode::WholeFrame;
+    int m_slicesPerFrame = 1;
+    SliceBoundaryMode m_sliceBoundaryMode = SliceBoundaryMode::Detecting;
+    bool m_loggedSlices = false;
+    AmfFrameState m_frameState{};
     struct OutputReport {
         amf_pts start = amf_high_precision_clock();
         uint32_t submissions = 0;

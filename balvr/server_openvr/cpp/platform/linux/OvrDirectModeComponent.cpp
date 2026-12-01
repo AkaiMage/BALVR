@@ -159,8 +159,7 @@ OvrDirectModeComponent::~OvrDirectModeComponent() {
     StopVsyncAnnouncer();
     {
         std::lock_guard<std::mutex> lock(m_jobMutex);
-        m_workerExit = true;
-        m_jobPending = false;
+        m_mailboxState = MailboxState::Exiting;
     }
     m_jobCv.notify_one();
     if (m_encodeWorker.joinable()) {
@@ -177,10 +176,10 @@ OvrDirectModeComponent::~OvrDirectModeComponent() {
 
 void OvrDirectModeComponent::DrainPendingJob() {
     std::lock_guard<std::mutex> lock(m_jobMutex);
-    if (m_jobPending) {
+    if (m_mailboxState == MailboxState::HasJob) {
         closeWaitFds(m_job.waitFds);
+        m_mailboxState = MailboxState::Empty;
     }
-    m_jobPending = false;
 }
 
 void OvrDirectModeComponent::EncodeWorkerLoop() {
@@ -188,12 +187,12 @@ void OvrDirectModeComponent::EncodeWorkerLoop() {
         FrameJob job;
         {
             std::unique_lock<std::mutex> lock(m_jobMutex);
-            m_jobCv.wait(lock, [this] { return m_jobPending || m_workerExit; });
-            if (m_workerExit) {
+            m_jobCv.wait(lock, [this] { return m_mailboxState != MailboxState::Empty; });
+            if (m_mailboxState == MailboxState::Exiting) {
                 break;
             }
             job = m_job;
-            m_jobPending = false;
+            m_mailboxState = MailboxState::Empty;
         }
 
         auto const ageLimit = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -207,7 +206,7 @@ void OvrDirectModeComponent::EncodeWorkerLoop() {
         // Bounded gate on the writer's fences, before the encoder lock. On
         // timeout close the fds and present unguarded instead of wedging.
         if (job.waitFds[0] >= 0 || job.waitFds[1] >= 0) {
-            bool dropFds = m_gpuWaitPollDisarmed;
+            bool dropFds = (m_gpuWaitMode == FenceWaitMode::Disarmed);
             if (!dropFds) {
                 struct pollfd pfds[2] = {};
                 nfds_t count = 0;
@@ -244,7 +243,7 @@ void OvrDirectModeComponent::EncodeWorkerLoop() {
                 } else {
                     dropFds = true;
                     if (++m_gpuWaitConsecTimeouts >= GpuWaitDisarmThreshold) {
-                        m_gpuWaitPollDisarmed = true;
+                        m_gpuWaitMode = FenceWaitMode::Disarmed;
                         Info(
                             "Encode worker: writer fences timed out %u frames in a row; "
                             "GPU wait disarmed for this session\n",
@@ -327,7 +326,8 @@ void OvrDirectModeComponent::EncodeWorkerLoop() {
                 // std::terminate this handler exists to prevent.
                 Error("Encode worker: teardown also failed: %s\n", e2.what());
             }
-            m_encoderState = EncoderState::Idle;
+            EncoderState expected = EncoderState::Streaming;
+            m_encoderState.compare_exchange_strong(expected, EncoderState::Idle);
         }
     }
 }
@@ -521,6 +521,7 @@ void OvrDirectModeComponent::SubmitLayer(const SubmitLayerPerEye_t (&perEye)[2])
 
 /** Submits queued layers for display. */
 void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
+    std::lock_guard<std::mutex> presentLock(m_presentMutex);
     m_submitLayer = 0;
 
     switch (m_encoderState.load()) {
@@ -531,7 +532,10 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
         m_encGeneration++;
         enc.shutdown();
         layer0Texts.fill(0);
-        m_encoderState = EncoderState::Streaming;
+        EncoderState expected = EncoderState::RebuildRequested;
+        if (!m_encoderState.compare_exchange_strong(expected, EncoderState::Streaming)) {
+            return;
+        }
         break;
     }
     case EncoderState::ShutdownRequested: {
@@ -540,7 +544,8 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
         m_encGeneration++;
         enc.shutdown();
         layer0Texts.fill(0);
-        m_encoderState = EncoderState::Idle;
+        EncoderState expected = EncoderState::ShutdownRequested;
+        m_encoderState.compare_exchange_strong(expected, EncoderState::Idle);
         return;
     }
     // Before a client connects there are no negotiated settings, so building
@@ -645,7 +650,8 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
             );
             enc.shutdown();
             layer0Texts.fill(0);
-            m_encoderState = EncoderState::Idle;
+            EncoderState expected = EncoderState::Streaming;
+            m_encoderState.compare_exchange_strong(expected, EncoderState::Idle);
         }
 
         // We'll get em next time
@@ -680,18 +686,18 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
 
     {
         std::lock_guard<std::mutex> lock(m_jobMutex);
-        if (m_workerExit) {
+        if (m_mailboxState == MailboxState::Exiting) {
             // Teardown already drained the mailbox; do not repopulate it.
             closeWaitFds(job.waitFds);
             return;
         }
         // Latest wins: a still-pending job is replaced, and its fences will
         // never be waited on, so close them here.
-        if (m_jobPending) {
+        if (m_mailboxState == MailboxState::HasJob) {
             closeWaitFds(m_job.waitFds);
         }
         m_job = job;
-        m_jobPending = true;
+        m_mailboxState = MailboxState::HasJob;
     }
     m_jobCv.notify_one();
 }

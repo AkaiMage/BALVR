@@ -346,6 +346,7 @@ void VideoEncoderPyrowave::Initialize() {
 }
 
 void VideoEncoderPyrowave::Shutdown() {
+    m_pendingVkInset.reset();
     if (m_vkCtx && m_vkTimeline != VK_NULL_HANDLE && m_vkTimelineVal > 0) {
         VkSemaphoreWaitInfo wi{
             VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &m_vkTimeline, &m_vkTimelineVal
@@ -481,7 +482,10 @@ bool VideoEncoderPyrowave::SubmitInsetVulkan(
     const D3D11_BOX boxes[2],
     const uint16_t origins[2][2]
 ) {
-    m_pendingVkInset.active = false;
+    if (m_pendingVkInset) {
+        Warn("PyroWave inset: previous in-flight inset was not finished before new submit; discarding.\n");
+        m_pendingVkInset.reset();
+    }
     if (!m_encoder || !m_vkCtx || packedImage == VK_NULL_HANDLE || !m_inset) {
         return false;
     }
@@ -498,21 +502,22 @@ bool VideoEncoderPyrowave::SubmitInsetVulkan(
         return false;
     }
 
-    m_pendingVkInset.active = true;
-    m_pendingVkInset.releaseVal = relVal;
-    m_pendingVkInset.targetBytes = m_insetTargetBytes;
-    m_pendingVkInset.targetTimestampNs = targetTimestampNs;
-    memcpy(m_pendingVkInset.origins, origins, sizeof(m_pendingVkInset.origins));
-    m_pendingVkInset.submitTime = start;
+    PendingVulkanInset pending{};
+    pending.releaseVal = relVal;
+    pending.targetBytes = m_insetTargetBytes;
+    pending.targetTimestampNs = targetTimestampNs;
+    memcpy(pending.origins, origins, sizeof(pending.origins));
+    pending.submitTime = start;
+    m_pendingVkInset = pending;
     return true;
 }
 
 void VideoEncoderPyrowave::FinishInsetVulkan() {
-    if (!m_pendingVkInset.active) {
+    if (!m_pendingVkInset) {
         return;
     }
-    const PendingVulkanInset pending = m_pendingVkInset;
-    m_pendingVkInset.active = false;
+    const PendingVulkanInset pending = *m_pendingVkInset;
+    m_pendingVkInset.reset();
 
     const size_t size = FinishEncodeVulkan(pending.releaseVal, pending.targetBytes);
     if (size == 0) {
@@ -657,12 +662,12 @@ size_t VideoEncoderPyrowave::Encode(
     auto* context = m_d3dRender->GetContext();
     bool contextHeld = true;
     try {
-    if (m_gpuReleaseArmed) {
+    if (m_d3dFenceState == D3d11FenceState::ArmedNeedsSignal) {
         // The previous encode never queued its release signal. Publish it now,
         // while this thread owns the context, so the wait below cannot hang.
         m_context4->Signal(m_fence.Get(), m_timeline);
         context->Flush();
-        m_gpuReleaseArmed = false;
+        m_d3dFenceState = D3d11FenceState::Idle;
     }
     if (m_timeline > 0) {
         m_context4->Wait(m_fence.Get(), m_timeline);
@@ -724,7 +729,7 @@ size_t VideoEncoderPyrowave::Encode(
     // source texture while compute encodes this one. Do not touch the context
     // after this point: the present thread may own it. The inset encoder has no
     // release callback, so its caller keeps the context.
-    m_gpuReleaseArmed = true;
+    m_d3dFenceState = D3d11FenceState::ArmedNeedsSignal;
     contextHeld = false;
     ReleaseContext();
 
@@ -735,7 +740,7 @@ size_t VideoEncoderPyrowave::Encode(
         "encode_gpu_scaled"
     );
     // The compute queue signals releaseValue when the encode finishes.
-    m_gpuReleaseArmed = false;
+    m_d3dFenceState = D3d11FenceState::Idle;
 
     return PacketizeEncoded(targetBytes);
     } catch (const std::exception& e) {
@@ -745,10 +750,10 @@ size_t VideoEncoderPyrowave::Encode(
             // the armed release value before it waits.
             return 0;
         }
-        if (m_gpuReleaseArmed && m_fence && m_context4) {
+        if (m_d3dFenceState == D3d11FenceState::ArmedNeedsSignal && m_fence && m_context4) {
             m_context4->Signal(m_fence.Get(), m_timeline);
             context->Flush();
-            m_gpuReleaseArmed = false;
+            m_d3dFenceState = D3d11FenceState::Idle;
         }
         ReleaseContext();
         return 0;
@@ -898,7 +903,7 @@ bool VideoEncoderPyrowave::SubmitEncodeVulkan(
             }
 
             acqSem = m_vkTimeline;
-            acqVal = ++m_vkTimelineVal;
+            acqVal = m_vkTimelineVal + 1;
             VkSemaphoreSubmitInfo sigInfo{
                 VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
                 nullptr,
@@ -928,10 +933,11 @@ bool VideoEncoderPyrowave::SubmitEncodeVulkan(
                     throw MakeException("PyroWave inset vkQueueSubmit2 failed");
                 }
             }
+            m_vkTimelineVal = acqVal;
             encodeImg = m_vkInsetImg.image;
         }
 
-        const uint64_t relVal = ++m_vkTimelineVal;
+        const uint64_t relVal = m_vkTimelineVal + 1;
         pyrowave_gpu_sync_operation acquire{};
         acquire.sync.semaphore = acqSem;
         acquire.sync.value = acqVal;
@@ -964,6 +970,7 @@ bool VideoEncoderPyrowave::SubmitEncodeVulkan(
             ),
             "encode_gpu_scaled"
         );
+        m_vkTimelineVal = relVal;
         *outReleaseVal = relVal;
         return true;
     } catch (const std::exception& e) {

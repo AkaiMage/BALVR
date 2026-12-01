@@ -158,9 +158,17 @@ void VideoEncoderSW::Transmit(
         m_codecContext->rc_max_rate = m_codecContext->bit_rate;
     }
 
-    // Setup staging texture if not defined yet; we can only define it here as we now have the
-    // texture's size
-    if (!m_stagingTex) {
+    // Setup staging texture if not defined yet or if input dimensions/format changed.
+    D3D11_TEXTURE2D_DESC inputDesc {};
+    pTexture->GetDesc(&inputDesc);
+    if (!m_stagingTex || m_stagingTexDesc.Width != inputDesc.Width
+        || m_stagingTexDesc.Height != inputDesc.Height
+        || m_stagingTexDesc.Format != inputDesc.Format) {
+        m_stagingTex.Reset();
+        if (m_scalerContext) {
+            sws_freeContext(m_scalerContext);
+            m_scalerContext = nullptr;
+        }
         HRESULT hr = SetupStagingTexture(pTexture);
         if (FAILED(hr)) {
             Error("Failed to create staging texture: %p %ls", hr, GetErrorStr(hr).c_str());
@@ -178,7 +186,17 @@ void VideoEncoderSW::Transmit(
         Error("Failed to copy texture to staging: %p %ls", hr, GetErrorStr(hr).c_str());
         return;
     }
-    // Debug("Success in mapping staging texture");
+
+    struct ScopedStagingUnmap {
+        ID3D11DeviceContext* ctx;
+        ID3D11Resource* res;
+        ~ScopedStagingUnmap() {
+            if (ctx && res) {
+                ctx->Unmap(res, 0);
+            }
+        }
+    };
+    ScopedStagingUnmap unmapGuard { m_d3dRender->GetContext(), m_stagingTex.Get() };
 
     AVPixelFormat inputFormat = AV_PIX_FMT_RGBA;
     if (m_stagingTexDesc.Format == DXGI_FORMAT_NV12) {
@@ -204,7 +222,6 @@ void VideoEncoderSW::Transmit(
         );
         if (!m_scalerContext) {
             Error("Couldn't initialize SWScaler.");
-            m_d3dRender->GetContext()->Unmap(m_stagingTex.Get(), 0);
             return;
         }
         Debug("Successfully initialized SWScaler.");
@@ -212,7 +229,6 @@ void VideoEncoderSW::Transmit(
 
     int err = av_frame_make_writable(m_encoderFrame);
     if (err < 0) {
-        m_d3dRender->GetContext()->Unmap(m_stagingTex.Get(), 0);
         Error("Failed to make software encoder frame writable: %d", err);
         return;
     }
@@ -229,7 +245,8 @@ void VideoEncoderSW::Transmit(
         m_scalerContext, planes, strides, 0, m_stagingTexDesc.Height,
         m_encoderFrame->data, m_encoderFrame->linesize
     );
-    m_d3dRender->GetContext()->Unmap(m_stagingTex.Get(), 0);
+    unmapGuard.ctx->Unmap(unmapGuard.res, 0);
+    unmapGuard.res = nullptr;
     if (rows != m_encoderFrame->height) {
         Error("SWScale did not produce a complete frame: %d rows", rows);
         return;

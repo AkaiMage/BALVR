@@ -98,37 +98,40 @@ bool TrackedDevice::register_device(bool await_activation) {
     }
 
     if (await_activation) {
-        auto lock = std::unique_lock<std::mutex>(this->activation_mutex);
-        this->activation_condvar.wait_for(lock, std::chrono::seconds(1), [this] {
-            return this->activation_state.load(std::memory_order_acquire)
-                != ActivationState::Pending;
-        });
-
-        return this->activation_state.load(std::memory_order_acquire) == ActivationState::Success;
+        return this->wait_for_activation(std::chrono::seconds(1));
     } else {
         return true;
     }
 }
 
 bool TrackedDevice::is_activated() {
-    return this->activation_state.load(std::memory_order_acquire) == ActivationState::Success;
+    return this->activation_state.load(std::memory_order_acquire) == ActivationState::Active;
+}
+
+bool TrackedDevice::wait_for_activation(std::chrono::milliseconds timeout) {
+    if (this->is_activated()) {
+        return true;
+    }
+    auto lock = std::unique_lock<std::mutex>(this->activation_mutex);
+    this->activation_condvar.wait_for(lock, timeout, [this] {
+        return this->activation_state.load(std::memory_order_acquire) != ActivationState::Pending;
+    });
+    return this->activation_state.load(std::memory_order_acquire) == ActivationState::Active;
 }
 
 vr::EVRInitError TrackedDevice::Activate(vr::TrackedDeviceIndex_t object_id) {
     this->object_id = object_id;
     this->prop_container = vr::VRProperties()->TrackedDeviceToPropertyContainer(this->object_id);
 
+    ActivationState nextState;
     {
         auto guard = std::lock_guard<std::mutex>(this->activation_mutex);
 
-        if (this->activate()) {
-            this->activation_state.store(ActivationState::Success, std::memory_order_release);
-        } else {
-            this->activation_state.store(ActivationState::Failure, std::memory_order_release);
-        }
+        nextState = this->activate() ? ActivationState::Active : ActivationState::Failed;
+        this->activation_state.store(nextState, std::memory_order_release);
     }
-    this->activation_condvar.notify_one();
+    this->activation_condvar.notify_all();
 
-    return this->activation_state == ActivationState::Success ? vr::VRInitError_None
-                                                              : vr::VRInitError_Driver_Failed;
+    return nextState == ActivationState::Active ? vr::VRInitError_None
+                                                : vr::VRInitError_Driver_Failed;
 }

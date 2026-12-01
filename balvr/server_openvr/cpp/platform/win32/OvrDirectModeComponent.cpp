@@ -308,13 +308,10 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
 
     // Wait for the encoder to finish with the immediate context BEFORE acquiring the keyed mutex,
     // so a busy encoder never holds vrcompositor's sync texture hostage for up to 200 ms.
-    bool encodeTokenAcquired = false;
-    if (m_pEncoder) {
-        if (!m_pEncoder->WaitForEncodeTimed(200)) {
-            m_presentMutex.unlock();
-            return;
-        }
-        encodeTokenAcquired = true;
+    CEncoder::CompositeLease encodeLease(m_pEncoder.get(), 200);
+    if (m_pEncoder && !encodeLease.Acquired()) {
+        m_presentMutex.unlock();
+        return;
     }
 
     if (useMutex) {
@@ -335,9 +332,6 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
                 Debug(
                     "[VDispDvr] ACQUIRESYNC FAILED!!! hr=%d %p %ls", hr, hr, GetErrorStr(hr).c_str()
                 );
-                if (encodeTokenAcquired) {
-                    m_pEncoder->SignalEncodeFinished();
-                }
                 m_presentMutex.unlock();
                 return;
             }
@@ -345,16 +339,13 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
     }
 
     bool copied = CopyTexture(layerCount);
-    if (!copied && encodeTokenAcquired) {
-        m_pEncoder->SignalEncodeFinished();
-    }
 
     // On the Vulkan pipeline, CopyToStaging already signaled and flushed the D3D11->Vk fence,
     // so wake the encoder thread before releasing the keyed mutex to overlap WDDM work.
     const bool wakeEarly = copied && m_pEncoder && m_pEncoder->IsVulkanPipeline();
     if (wakeEarly) {
         ReportComposed(m_targetTimestampNs, 0);
-        m_pEncoder->NewFrameReady();
+        encodeLease.Publish();
     }
 
     if (useMutex) {
@@ -370,10 +361,7 @@ void OvrDirectModeComponent::Present(vr::SharedTextureHandle_t syncTexture) {
 
     if (!wakeEarly) {
         ReportComposed(m_targetTimestampNs, 0);
-
-        if (m_pEncoder) {
-            m_pEncoder->NewFrameReady();
-        }
+        encodeLease.Publish();
     }
 
     m_presentMutex.unlock();

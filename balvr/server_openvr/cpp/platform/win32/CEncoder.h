@@ -19,8 +19,11 @@
 #include <unordered_map>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
+#include <variant>
 #include <wincodec.h>
 #include <wincodecsdk.h>
 #include <wrl.h>
@@ -113,6 +116,40 @@ public:
     bool TryWaitForEncode();
     void SignalEncodeFinished();
 
+    // Scoped producer lease: acquires the frame slot (Idle -> Compositing) and automatically
+    // returns it to Idle via SignalEncodeFinished() on early exit unless Publish() is called.
+    class CompositeLease {
+    public:
+        CompositeLease() = default;
+        CompositeLease(CEncoder* encoder, uint32_t timeoutMs)
+            : m_encoder(encoder)
+            , m_acquired(encoder && encoder->WaitForEncodeTimed(timeoutMs)) { }
+        ~CompositeLease() {
+            if (m_acquired && m_encoder) {
+                m_encoder->SignalEncodeFinished();
+            }
+        }
+        CompositeLease(const CompositeLease&) = delete;
+        CompositeLease& operator=(const CompositeLease&) = delete;
+        bool Acquired() const { return m_acquired; }
+        void Publish() {
+            if (m_acquired && m_encoder) {
+                m_acquired = false;
+                m_encoder->NewFrameReady();
+            }
+        }
+        void Release() {
+            if (m_acquired && m_encoder) {
+                m_acquired = false;
+                m_encoder->SignalEncodeFinished();
+            }
+        }
+
+    private:
+        CEncoder* m_encoder = nullptr;
+        bool m_acquired = false;
+    };
+
     void OnStreamStart();
 
     void InsertIDR();
@@ -131,15 +168,24 @@ public:
 
     // Number of video encoders that consume GetDynamicEncoderParams() per frame (2 for per-eye
     // AMF, 1 otherwise).
-    uint32_t ActiveEncoderCount() const { return (m_perEye && m_rightEncoder) ? 2 : 1; }
+    uint32_t ActiveEncoderCount() const {
+        return (std::holds_alternative<VkAmfPerEyePipeline>(m_pipeline)
+                || std::holds_alternative<D3d11AmfPerEyePipeline>(m_pipeline))
+            ? 2u
+            : 1u;
+    }
 
 private:
     struct ImportedVkTexture {
         balvr::vk::VkImageResource resource{};
         DXGI_FORMAT dxgiFormat = DXGI_FORMAT_UNKNOWN;
     };
+    struct FramePayload {
+        uint64_t presentationTime = 0;
+        uint64_t targetTimestampNs = 0;
+        uint64_t renderTimelineVal = 0;
+    };
     struct PendingVkFrame {
-        bool valid = false;
         std::chrono::steady_clock::time_point queuedAt{};
         uint64_t presentationTime = 0;
         uint64_t targetTimestampNs = 0;
@@ -150,25 +196,70 @@ private:
         std::vector<balvr::vk::VkSemaphoreWait> waits;
         std::vector<balvr::vk::VkSemaphoreSignal> signals;
     };
+    enum class FrameSlotState {
+        Idle,
+        Compositing,
+        ReadyImmediate,
+        PendingVkFence,
+        EncodingReal,
+        Stopping,
+    };
+    struct VkPyrowavePipeline {
+        std::shared_ptr<VideoEncoderPyrowave> encoder;
+    };
+    struct VkAmfSinglePipeline {
+        std::shared_ptr<VideoEncoderAMF> encoder;
+    };
+    struct VkAmfPerEyePipeline {
+        std::shared_ptr<VideoEncoderAMF> left;
+        std::shared_ptr<VideoEncoderAMF> right;
+        std::shared_ptr<VideoEncoderPyrowave> inset;
+        int insetSize = 0;
+    };
+    struct D3d11AmfPerEyePipeline {
+        std::shared_ptr<VideoEncoderAMF> left;
+        std::shared_ptr<VideoEncoderAMF> right;
+        ComPtr<ID3D11Texture2D> eyeTexture[2];
+        std::shared_ptr<VideoEncoderPyrowave> inset;
+        int insetSize = 0;
+    };
+    struct D3d11SinglePipeline {
+        std::shared_ptr<VideoEncoder> encoder;
+        VideoEncoderAMF* amf = nullptr;
+    };
+    using ActivePipeline = std::variant<
+        std::monostate,
+        VkPyrowavePipeline,
+        VkAmfSinglePipeline,
+        VkAmfPerEyePipeline,
+        D3d11AmfPerEyePipeline,
+        D3d11SinglePipeline>;
+
     void InitializeVulkanBridge(std::shared_ptr<CD3DRender> d3dRender);
     void ShutdownVulkanBridge();
     void ClearVkImportCache();
     void DiscardPendingVkFrame();
     bool PollPendingVkFrame(uint64_t timeoutNs);
     void SignalPendingSemaphores(const std::vector<balvr::vk::VkSemaphoreSignal>& signals);
+    void ReleaseFrameSlot();
     const ImportedVkTexture* ImportD3DTextureToVulkan(ID3D11Texture2D* texture);
     VkSemaphore ImportExternalFenceToVulkan(HANDLE fenceNtHandle);
     void TouchD3DTextureForSync(ID3D11Texture2D* texture, DXGI_FORMAT format);
     // Throws if no video encoder is available.
     void CreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender);
-    // Per-eye streams only. Leaves m_insetEncoder null when the inset is off or fails to start.
-    void CreateInsetEncoder(std::shared_ptr<CD3DRender> d3dRender);
-    void ShutdownInsetEncoder();
+    void ShutdownPipeline();
+    // Per-eye streams only. Returns null when the inset is off or fails to start.
+    std::pair<std::shared_ptr<VideoEncoderPyrowave>, int>
+    CreateInsetEncoder(std::shared_ptr<CD3DRender> d3dRender, bool vulkan);
     // The foveal inset squares of the frame rendered for targetTimestampNs: boxes in the packed
     // side-by-side texture and origins [eye][x, y] in each eye's picture. False when that
     // frame's center shifts are not available.
     bool ComputeInsetRects(
-        bool gotShifts, const float shifts[2][2], D3D11_BOX boxes[2], uint16_t origins[2][2]
+        int insetSize,
+        bool gotShifts,
+        const float shifts[2][2],
+        D3D11_BOX boxes[2],
+        uint16_t origins[2][2]
     );
     // CPU call timing only. AMF output and socket completion reports match actual timestamps;
     // Finish may return an older picture, so these durations are not a same-frame send gap.
@@ -176,28 +267,21 @@ private:
         std::chrono::steady_clock::duration left, std::chrono::steady_clock::duration right
     );
 
-    CThreadEvent m_newFrameReady, m_encodeFinished;
+    // Explicit producer/consumer frame mailbox replacing separate Win32 events & pending flags.
+    std::mutex m_mailboxMutex;
+    std::condition_variable m_mailboxCv;
+    FrameSlotState m_slotState = FrameSlotState::Idle;
+    std::optional<FramePayload> m_stagedImmediate;
+    std::optional<PendingVkFrame> m_stagedPendingVk;
+
     // Held shared by CopyToStaging and exclusively while the video encoder is replaced.
     std::shared_timed_mutex m_compositeMutex;
     // Held by the encoder thread while it transmits one frame.
     std::timed_mutex m_videoEncoderMutex;
-    std::shared_ptr<VideoEncoder> m_videoEncoder;
-    // Cached typed non-owning aliases of m_videoEncoder to avoid per-frame dynamic_cast.
-    VideoEncoderAMF* m_videoEncoderAmf = nullptr;
-    VideoEncoderPyrowave* m_videoEncoderPyro = nullptr;
-    // Per-eye streams only. m_videoEncoder is then the left eye's VideoEncoderAMF.
-    std::shared_ptr<VideoEncoderAMF> m_rightEncoder;
-    ComPtr<ID3D11Texture2D> m_eyeTexture[2];
-    // Foveal 4:4:4 inset, next to the per-eye streams only. It reads the packed frame on the
-    // encoder thread while that thread owns the context, between the AMF submits and finishes.
-    std::shared_ptr<VideoEncoderPyrowave> m_insetEncoder;
-    int m_insetSize = 0;
+    ActivePipeline m_pipeline;
     bool m_insetShiftsMissingLogged = false;
-    bool m_perEye = false;
     std::atomic<bool> m_bExiting{ false };
-    uint64_t m_presentationTime = 0;
-    uint64_t m_targetTimestampNs = 0;
-    uint64_t m_lastGameTimestampNs = 0;
+    std::atomic<uint64_t> m_lastGameTimestampNs{ 0 };
     uint64_t m_lastEncodedTimestampNs = 0;
 
     struct PerEyeEncodeReport {
@@ -219,10 +303,9 @@ private:
     ComPtr<ID3D11Fence> m_d3dToVkFence;
     VkSemaphore m_vkSyncTimeline = VK_NULL_HANDLE;
     uint64_t m_syncFenceVal = 0;
-    std::atomic<uint64_t> m_lastRenderTimelineVal{ 0 };
-    std::mutex m_pendingMutex;
-    PendingVkFrame m_pendingVkFrame;
-    std::atomic<bool> m_hasPendingVkFrame{ false };
+    // High-water mark of the last VkFrameRenderer timeline value submitted to Q0, used only to
+    // wait for GPU completion before evicting/destroying imported Vulkan images or fences.
+    std::atomic<uint64_t> m_lastSubmittedRenderVal{ 0 };
     bool m_useVulkanPipeline = false;
     std::unordered_map<ID3D11Texture2D*, ImportedVkTexture> m_vkImportedTextures;
     std::unordered_map<HANDLE, VkSemaphore> m_vkImportedFences;

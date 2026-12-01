@@ -225,6 +225,7 @@ void VkFrameRenderer::Reset() {
     }
     m_cmdCursor = 0;
     m_timelineValue = 0;
+    m_yuvToeState = {};
 #ifdef _WIN32
     for (auto& kv : m_pcOverlayCache) {
         m_ctx->DestroyImage(kv.second.img);
@@ -234,8 +235,7 @@ void VkFrameRenderer::Reset() {
     m_initialized = false;
     {
         std::lock_guard<std::mutex> lock(m_renderedMutex);
-        m_renderedValid = false;
-        m_renderedTimestampNs = 0;
+        m_renderedMeta.reset();
     }
 }
 
@@ -1587,11 +1587,11 @@ void VkFrameRenderer::RecordPcOverlayPasses(
             shiftR[1] = eyeCenters.centerShifts[1][1];
         } else {
             std::lock_guard<std::mutex> lock(m_renderedMutex);
-            if (m_renderedValid) {
-                shiftL[0] = m_renderedShifts[0][0];
-                shiftL[1] = m_renderedShifts[0][1];
-                shiftR[0] = m_renderedShifts[1][0];
-                shiftR[1] = m_renderedShifts[1][1];
+            if (m_renderedMeta) {
+                shiftL[0] = m_renderedMeta->shifts[0][0];
+                shiftL[1] = m_renderedMeta->shifts[0][1];
+                shiftR[0] = m_renderedMeta->shifts[1][0];
+                shiftR[1] = m_renderedMeta->shifts[1][1];
             }
         }
         gazeCenters[0] = std::clamp(0.5f + 0.5f * shiftL[0], 0.0f, 1.0f);
@@ -2238,12 +2238,13 @@ void VkFrameRenderer::RecordPostPasses(
 #endif
         {
             std::lock_guard<std::mutex> lock(m_renderedMutex);
-            m_renderedValid = true;
-            m_renderedTimestampNs = targetTimestampNs;
-            m_renderedShifts[0][0] = ffrPush.centerShiftLeft[0];
-            m_renderedShifts[0][1] = ffrPush.centerShiftLeft[1];
-            m_renderedShifts[1][0] = ffrPush.centerShiftRight[0];
-            m_renderedShifts[1][1] = ffrPush.centerShiftRight[1];
+            RenderedFrameMeta meta{};
+            meta.timestampNs = targetTimestampNs;
+            meta.shifts[0][0] = ffrPush.centerShiftLeft[0];
+            meta.shifts[0][1] = ffrPush.centerShiftLeft[1];
+            meta.shifts[1][0] = ffrPush.centerShiftRight[0];
+            meta.shifts[1][1] = ffrPush.centerShiftRight[1];
+            m_renderedMeta = meta;
         }
         ReportEncoderFoveationCenters(
             targetTimestampNs,
@@ -2630,15 +2631,15 @@ bool VkFrameRenderer::ConvertToYuv(
         { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &lumaStatsInfo, nullptr },
     };
 
-    const bool isFirstEye = (waitRenderValue == 0 || waitRenderValue != m_lastYuvRenderValue);
+    const bool isFirstEye = (waitRenderValue == 0 || waitRenderValue != m_yuvToeState.lastYuvRenderValue);
     bool measureLuma = false;
     if (isFirstEye) {
-        m_lastYuvRenderValue = waitRenderValue;
+        m_yuvToeState.lastYuvRenderValue = waitRenderValue;
         float toeStrength = 0.0f;
         bool toeAdaptive = false;
         GetTransportToeConfig(&toeStrength, &toeAdaptive);
         if (m_enableHdr || !std::isfinite(toeStrength) || toeStrength <= 1e-4f) {
-            m_activeFrameToeK = 0.0f;
+            m_yuvToeState.activeFrameToeK = 0.0f;
         } else if (toeAdaptive) {
             measureLuma = true;
             if (m_lumaStatsBuf.mapped) {
@@ -2658,28 +2659,30 @@ bool VkFrameRenderer::ConvertToYuv(
                         0.0f,
                         1.0f
                     );
-                    m_smoothedLuma = 0.90f * m_smoothedLuma + 0.10f * avgLuma;
+                    m_yuvToeState.smoothedLuma = 0.90f * m_yuvToeState.smoothedLuma + 0.10f * avgLuma;
                 }
             }
             // Full toe strength in dark scenes (<= 0.15 avg sRGB luma), smoothly relaxing to 0 in
             // bright scenes (>= 0.45 avg sRGB luma).
-            const float t = std::clamp((0.45f - m_smoothedLuma) / (0.45f - 0.15f), 0.0f, 1.0f);
+            const float t = std::clamp((0.45f - m_yuvToeState.smoothedLuma) / (0.45f - 0.15f), 0.0f, 1.0f);
             const float smooth = t * t * (3.0f - 2.0f * t);
-            m_activeFrameToeK = std::clamp(toeStrength * smooth, 0.0f, 1.0f);
+            m_yuvToeState.activeFrameToeK = std::clamp(toeStrength * smooth, 0.0f, 1.0f);
         } else {
-            m_activeFrameToeK = std::clamp(toeStrength, 0.0f, 1.0f);
+            m_yuvToeState.activeFrameToeK = std::clamp(toeStrength, 0.0f, 1.0f);
         }
         uint64_t renderedTs = 0;
         {
             std::lock_guard<std::mutex> lock(m_renderedMutex);
-            renderedTs = m_renderedTimestampNs;
+            if (m_renderedMeta) {
+                renderedTs = m_renderedMeta->timestampNs;
+            }
         }
         if (renderedTs != 0) {
-            ReportEncoderTransportToe(renderedTs, m_activeFrameToeK);
+            ReportEncoderTransportToe(renderedTs, m_yuvToeState.activeFrameToeK);
         }
     }
 
-    const bool hasToeOrMeasure = (!m_enableHdr) && (m_activeFrameToeK > 1e-4f || measureLuma);
+    const bool hasToeOrMeasure = (!m_enableHdr) && (m_yuvToeState.activeFrameToeK > 1e-4f || measureLuma);
     const auto& yuvPipe = GetOrCreateRgbToYuvPipeline(dstYuv.tenBit, hasToeOrMeasure);
     fn.cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, yuvPipe.pipeline);
     fn.cmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, yuvPipe.layout, 0, 6, writes);
@@ -2692,7 +2695,7 @@ bool VkFrameRenderer::ConvertToYuv(
     push.dstWidth = static_cast<int32_t>(dstYuv.width);
     push.dstHeight = static_cast<int32_t>(dstYuv.height);
     push.encodingGamma = (std::isfinite(rawEncGamma) && rawEncGamma >= 0.05f) ? rawEncGamma : 1.0f;
-    push.transportToeK = m_activeFrameToeK;
+    push.transportToeK = m_yuvToeState.activeFrameToeK;
     push.measureLuma = measureLuma ? 1u : 0u;
     push.insetDisc[0] = insetDisc.centerX;
     push.insetDisc[1] = insetDisc.centerY;
@@ -2781,12 +2784,12 @@ void VkFrameRenderer::GetEncodingResolution(uint32_t* width, uint32_t* height) c
 
 bool VkFrameRenderer::GetFoveationCenterShifts(uint64_t targetTimestampNs, float shifts[2][2]) const {
     std::lock_guard<std::mutex> lock(m_renderedMutex);
-    if (!m_enableFfe || !m_renderedValid || m_renderedTimestampNs != targetTimestampNs) {
+    if (!m_enableFfe || !m_renderedMeta || m_renderedMeta->timestampNs != targetTimestampNs) {
         return false;
     }
     for (int eye = 0; eye < 2; ++eye) {
-        shifts[eye][0] = m_renderedShifts[eye][0];
-        shifts[eye][1] = m_renderedShifts[eye][1];
+        shifts[eye][0] = m_renderedMeta->shifts[eye][0];
+        shifts[eye][1] = m_renderedMeta->shifts[eye][1];
     }
     return true;
 }

@@ -86,18 +86,25 @@ static const char* const kRefreshSettingSection = vr::k_pch_SteamVR_Section;
 static const char* const kRefreshSettingKey = vr::k_pch_SteamVR_PreferredRefreshRate;
 
 // The last value of the setting this driver has either written or seen, so a write of its own is
-// not mistaken for a pick in the picker. Negative until the first look after launch.
-static std::atomic<float> g_lastSeenRefreshSetting { -1.0f };
+// not mistaken for a pick in the picker. Starts Uninitialized until the first look after launch.
+struct RefreshRateSyncState {
+    enum class Phase { Uninitialized, Synced };
+    Phase phase = Phase::Uninitialized;
+    float lastSeenHz = 0.0f;
+};
+static std::mutex g_refreshSyncMutex;
+static RefreshRateSyncState g_refreshSyncState;
 
 void PublishRefreshRate(float refreshRate) {
     if (refreshRate <= 0.0f) {
         return;
     }
 
+    std::lock_guard<std::mutex> lock(g_refreshSyncMutex);
     vr::EVRSettingsError error = vr::VRSettingsError_None;
     const float current
         = vr::VRSettings()->GetFloat(kRefreshSettingSection, kRefreshSettingKey, &error);
-    g_lastSeenRefreshSetting = refreshRate;
+    g_refreshSyncState = { RefreshRateSyncState::Phase::Synced, refreshRate };
     if (error == vr::VRSettingsError_None && current == refreshRate) {
         return;
     }
@@ -122,33 +129,49 @@ static void RefreshRateSync(bool force) {
     }
     nextPoll = now + std::chrono::milliseconds(500);
 
-    vr::EVRSettingsError error = vr::VRSettingsError_None;
-    const float picked
-        = vr::VRSettings()->GetFloat(kRefreshSettingSection, kRefreshSettingKey, &error);
-    const float seen = g_lastSeenRefreshSetting;
-    if (error != vr::VRSettingsError_None || picked == seen) {
-        return;
+    bool needsPublish = false;
+    float streaming = 0.0f;
+    float pickedToSet = 0.0f;
+
+    {
+        std::lock_guard<std::mutex> lock(g_refreshSyncMutex);
+        vr::EVRSettingsError error = vr::VRSettingsError_None;
+        const float picked
+            = vr::VRSettings()->GetFloat(kRefreshSettingSection, kRefreshSettingKey, &error);
+        if (error != vr::VRSettingsError_None) {
+            return;
+        }
+        if (g_refreshSyncState.phase == RefreshRateSyncState::Phase::Synced
+            && picked == g_refreshSyncState.lastSeenHz) {
+            return;
+        }
+
+        streaming = static_cast<float>(Settings_Instance()->m_refreshRate);
+        if (g_refreshSyncState.phase == RefreshRateSyncState::Phase::Uninitialized) {
+            // First look since SteamVR launched. The setting keeps whatever was picked last time,
+            // which says nothing about what BALVR will stream, so BALVR's rate wins.
+            g_refreshSyncState = { RefreshRateSyncState::Phase::Synced, picked };
+            needsPublish = true;
+        } else {
+            g_refreshSyncState = { RefreshRateSyncState::Phase::Synced, picked };
+            if (picked != streaming) {
+                pickedToSet = picked;
+            }
+        }
     }
 
-    const float streaming = static_cast<float>(Settings_Instance()->m_refreshRate);
-    if (seen < 0.0f) {
-        // First look since SteamVR launched. The setting keeps whatever was picked last time,
-        // which says nothing about what BALVR will stream, so BALVR's rate wins.
-        g_lastSeenRefreshSetting = picked;
+    if (needsPublish) {
         PublishRefreshRate(streaming);
         return;
     }
 
-    g_lastSeenRefreshSetting = picked;
-    if (picked == streaming) {
-        return;
+    if (pickedToSet > 0.0f) {
+        Warn("[refresh-rate sync] SteamVR picker set %.1f Hz while streaming %.1f Hz, using it as the "
+             "preferred FPS for the next connection\n",
+             pickedToSet,
+             streaming);
+        SetPreferredRefreshRate(pickedToSet);
     }
-
-    Warn("[refresh-rate sync] SteamVR picker set %.1f Hz while streaming %.1f Hz, using it as the "
-         "preferred FPS for the next connection\n",
-         picked,
-         streaming);
-    SetPreferredRefreshRate(picked);
 }
 
 class DriverProvider : public vr::IServerTrackedDeviceProvider {

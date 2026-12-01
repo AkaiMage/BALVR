@@ -21,9 +21,7 @@ Hmd::Hmd()
           HEAD_ID,
           Settings_Instance()->m_trackingRefOnly ? vr::TrackedDeviceClass_TrackingReference
                                                  : vr::TrackedDeviceClass_HMD
-      )
-    , m_baseComponentsInitialized(false)
-    , m_streamComponentsInitialized(false) {
+      ) {
     Debug("Hmd::constructor");
 
     auto dummy_fov = FfiFov { -1.0, 1.0, 1.0, -1.0 };
@@ -128,12 +126,10 @@ bool Hmd::activate() {
     HmdMatrix_SetIdentity(&m_eyeToHeadLeft);
     HmdMatrix_SetIdentity(&m_eyeToHeadRight);
 
-    if (!m_baseComponentsInitialized) {
-        m_baseComponentsInitialized = true;
-
+    if (m_lifecycleState == HmdLifecycleState::Unactivated) {
         if (this->device_class == vr::TrackedDeviceClass_HMD) {
 #ifdef _WIN32
-            m_D3DRender = std::make_shared<CD3DRender>();
+            auto d3dRender = std::make_shared<CD3DRender>();
 
             // Use the same adapter as vrcompositor uses. If another adapter is used, vrcompositor
             // says "failed to open shared texture" and then crashes. It seems vrcompositor selects
@@ -142,7 +138,7 @@ bool Hmd::activate() {
             // Prop_GraphicsAdapterLuid_Uint64 is only for redirect display and is ignored on direct
             // mode driver. So we can't specify an adapter for vrcompositor. m_nAdapterIndex is set
             // 0 on the dashboard.
-            if (!m_D3DRender->Initialize(Settings_Instance()->m_nAdapterIndex)) {
+            if (!d3dRender->Initialize(Settings_Instance()->m_nAdapterIndex)) {
                 Error(
                     "Could not create graphics device for adapter %d.",
                     Settings_Instance()->m_nAdapterIndex
@@ -151,7 +147,7 @@ bool Hmd::activate() {
             }
 
             int32_t nDisplayAdapterIndex;
-            if (!m_D3DRender->GetAdapterInfo(&nDisplayAdapterIndex, m_adapterName)) {
+            if (!d3dRender->GetAdapterInfo(&nDisplayAdapterIndex, m_adapterName)) {
                 Error("Failed to get primary adapter info!\n");
                 return false;
             }
@@ -159,6 +155,7 @@ bool Hmd::activate() {
             Info("Using %ls as primary graphics adapter.\n", m_adapterName.c_str());
             Info("OSVer: %ls\n", GetWindowsOSVersion().c_str());
 
+            m_D3DRender = std::move(d3dRender);
             m_directModeComponent
                 = std::make_shared<OvrDirectModeComponent>(m_D3DRender, m_poseHistory);
 #elif __linux__
@@ -166,6 +163,7 @@ bool Hmd::activate() {
 #endif
         }
 
+        m_lifecycleState = HmdLifecycleState::BaseReady;
         DriverReadyIdle(this->device_class == vr::TrackedDeviceClass_HMD);
     }
 
@@ -341,7 +339,7 @@ void Hmd::RebuildEncoderForStreamSettings() {
         return;
     }
 
-    if (!m_streamComponentsInitialized) {
+    if (m_lifecycleState != HmdLifecycleState::StreamReady) {
         // StartStreaming records the generations when it builds the encoder.
         return;
     }
@@ -385,7 +383,7 @@ bool Hmd::StartStreaming() {
 
     vr::VRDriverInput()->UpdateBooleanComponent(m_proximity, true, 0.0);
 
-    if (m_streamComponentsInitialized) {
+    if (m_lifecycleState == HmdLifecycleState::StreamReady) {
 #ifdef _WIN32
         RebuildEncoderForRefreshRate();
 #endif
@@ -405,13 +403,10 @@ bool Hmd::StartStreaming() {
 #ifdef _WIN32
         // When early_hmd_initialization is false, InitializeStreaming() registers the HMD and
         // immediately calls StartStreaming() before SteamVR has finished invoking Hmd::Activate()
-        // on its own thread. Wait briefly for activation instead of failing and killing SteamVR.
-        for (int wait_ms = 0; wait_ms < 5000
-             && (!m_D3DRender || !m_D3DRender->GetDevice() || !m_directModeComponent);
-             wait_ms += 10) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        }
-        if (!m_D3DRender || !m_D3DRender->GetDevice() || !m_directModeComponent) {
+        // on its own thread. Wait on TrackedDevice's activation condvar (which synchronizes-with
+        // Activate()'s release store) instead of polling non-atomic shared_ptrs.
+        if (!this->wait_for_activation(std::chrono::milliseconds(5000)) || !m_D3DRender
+            || !m_D3DRender->GetDevice() || !m_directModeComponent) {
             Error("Cannot start streaming before the HMD D3D11 device is activated.\n");
             vr::VRDriverInput()->UpdateBooleanComponent(m_proximity, false, 0.0);
             return false;
@@ -419,6 +414,13 @@ bool Hmd::StartStreaming() {
         m_encoder = std::make_shared<CEncoder>();
         try {
             m_encoder->Initialize(m_D3DRender);
+            if (m_hasViewParams) {
+                auto left_transform = pose_to_mat(m_viewParams[0].pose);
+                auto right_transform = pose_to_mat(m_viewParams[1].pose);
+                auto left_proj = fov_to_tangents(m_viewParams[0].fov);
+                auto right_proj = fov_to_tangents(m_viewParams[1].fov);
+                m_encoder->SetViewParams(left_proj, left_transform, right_proj, right_transform);
+            }
             m_encoder->OnStreamStart();
             m_encoder->Start();
         } catch (const std::exception& e) {
@@ -446,7 +448,7 @@ bool Hmd::StartStreaming() {
 
     m_builtStreamGeneration = Settings_Instance()->m_streamGeneration;
     m_builtFramePipelineGeneration = Settings_Instance()->m_framePipelineGeneration;
-    m_streamComponentsInitialized = true;
+    m_lifecycleState = HmdLifecycleState::StreamReady;
     return true;
 }
 
@@ -461,6 +463,7 @@ void Hmd::SetViewParams(const FfiViewParams params[2]) {
 
     this->m_viewParams[0] = params[0];
     this->m_viewParams[1] = params[1];
+    this->m_hasViewParams = true;
 
     // The OpenXR spec defines the HMD position as the midpoint
     // between the eyes, so conversion to this is handled by the

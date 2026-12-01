@@ -7,24 +7,40 @@
 #include <vector>
 
 CEncoder::CEncoder()
-    : m_bExiting(false)
-    , m_targetTimestampNs(0) {
-    m_encodeFinished.Set();
-}
+    : m_bExiting(false) { }
 
 CEncoder::~CEncoder() {
-    ShutdownInsetEncoder();
-    if (m_rightEncoder) {
-        m_rightEncoder->Shutdown();
-        m_rightEncoder.reset();
-    }
-    if (m_videoEncoder) {
-        m_videoEncoder->Shutdown();
-        m_videoEncoder.reset();
-    }
-    m_videoEncoderAmf = nullptr;
-    m_videoEncoderPyro = nullptr;
+    ShutdownPipeline();
     ShutdownVulkanBridge();
+}
+
+void CEncoder::ShutdownPipeline() {
+    std::visit(
+        [](auto& p) {
+            using T = std::decay_t<decltype(p)>;
+            if constexpr (std::is_same_v<T, VkPyrowavePipeline>
+                          || std::is_same_v<T, VkAmfSinglePipeline>
+                          || std::is_same_v<T, D3d11SinglePipeline>) {
+                if (p.encoder) {
+                    p.encoder->Shutdown();
+                }
+            } else if constexpr (std::is_same_v<T, VkAmfPerEyePipeline>
+                                 || std::is_same_v<T, D3d11AmfPerEyePipeline>) {
+                if (p.inset) {
+                    p.inset->Shutdown();
+                }
+                if (p.right) {
+                    p.right->Shutdown();
+                }
+                if (p.left) {
+                    p.left->Shutdown();
+                }
+            }
+        },
+        m_pipeline
+    );
+    m_pipeline = std::monostate{};
+    m_useVulkanPipeline = false;
 }
 
 void CEncoder::InitializeVulkanBridge(std::shared_ptr<CD3DRender> d3dRender) {
@@ -76,7 +92,7 @@ void CEncoder::InitializeVulkanBridge(std::shared_ptr<CD3DRender> d3dRender) {
         }
         CloseHandle(fenceHandle);
         m_syncFenceVal = 0;
-        m_lastRenderTimelineVal = 0;
+        m_lastSubmittedRenderVal.store(0, std::memory_order_release);
     } catch (const std::exception& e) {
         Warn("CEncoder: Vulkan pipeline init failed (%s); falling back to D3D11.\n", e.what());
         ShutdownVulkanBridge();
@@ -89,8 +105,9 @@ void CEncoder::ClearVkImportCache() {
         m_vkImportedFences.clear();
         return;
     }
-    if (m_vkRenderer && m_lastRenderTimelineVal > 0) {
-        m_vkRenderer->WaitTimeline(m_lastRenderTimelineVal);
+    const uint64_t lastVal = m_lastSubmittedRenderVal.load(std::memory_order_acquire);
+    if (m_vkRenderer && lastVal > 0) {
+        m_vkRenderer->WaitTimeline(lastVal);
     }
     for (auto& kv : m_vkImportedTextures) {
         m_vkCtx->DestroyImage(kv.second.resource);
@@ -121,7 +138,7 @@ void CEncoder::ShutdownVulkanBridge() {
     m_d3dTouchScratch.clear();
     m_vkCtx.reset();
     m_syncFenceVal = 0;
-    m_lastRenderTimelineVal = 0;
+    m_lastSubmittedRenderVal.store(0, std::memory_order_release);
     m_useVulkanPipeline = false;
 }
 
@@ -286,25 +303,19 @@ bool CEncoder::RecreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender, bool 
         }
     }
 
-    ShutdownInsetEncoder();
-    if (m_rightEncoder) {
-        m_rightEncoder->Shutdown();
-        m_rightEncoder.reset();
-    }
-    m_eyeTexture[0].Reset();
-    m_eyeTexture[1].Reset();
-    m_perEye = false;
-    if (m_videoEncoder) {
-        m_videoEncoder->Shutdown();
-        m_videoEncoder.reset();
-    }
-    m_videoEncoderAmf = nullptr;
-    m_videoEncoderPyro = nullptr;
+    ShutdownPipeline();
+    m_lastSubmittedRenderVal.store(0, std::memory_order_release);
     // VkFrameRenderer::Startup() recreates the render timeline semaphore starting at 0;
-    // discard any pre-rebuild frame signal so Run() cannot wait on a stale timeline value.
-    m_lastRenderTimelineVal = 0;
-    m_newFrameReady.Reset();
-    m_encodeFinished.Set();
+    // reset the mailbox to Idle so Run() cannot wait on a stale timeline value.
+    {
+        std::lock_guard<std::mutex> mbLock(m_mailboxMutex);
+        m_stagedImmediate.reset();
+        m_stagedPendingVk.reset();
+        if (m_slotState != FrameSlotState::Stopping) {
+            m_slotState = FrameSlotState::Idle;
+        }
+    }
+    m_mailboxCv.notify_all();
 
     try {
         CreateVideoEncoder(d3dRender);
@@ -315,9 +326,7 @@ bool CEncoder::RecreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender, bool 
     } catch (const std::exception& e) {
         // Run() skips frames while there is no encoder.
         Error("CEncoder: failed to recreate the video encoder: %s\n", e.what());
-        m_videoEncoder.reset();
-        m_videoEncoderAmf = nullptr;
-        m_videoEncoderPyro = nullptr;
+        ShutdownPipeline();
         return false;
     }
 
@@ -326,9 +335,8 @@ bool CEncoder::RecreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender, bool 
 }
 
 void CEncoder::CreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender) {
+    m_pipeline = std::monostate{};
     m_useVulkanPipeline = false;
-    m_videoEncoderAmf = nullptr;
-    m_videoEncoderPyro = nullptr;
 
     const bool wantPyrowave = Settings_Instance()->m_codec == BALVR_CODEC_PYROWAVE;
     const bool wantAmfVulkan = m_vkCtx && m_vkRenderer && m_vkCtx->IsAmd()
@@ -347,8 +355,7 @@ void CEncoder::CreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender) {
                     );
                     pyro->SetPicture(EncodedPicture::BothEyes);
                     pyro->Initialize();
-                    m_videoEncoder = pyro;
-                    m_videoEncoderPyro = pyro.get();
+                    m_pipeline = VkPyrowavePipeline{ std::move(pyro) };
                     m_useVulkanPipeline = true;
                     Info("Streamer pipeline: Vulkan REALTIME Async Compute + shared-VkDevice PyroWave\n");
                     return;
@@ -370,10 +377,10 @@ void CEncoder::CreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender) {
                     right->SetEyeIndex(1);
                     right->Initialize();
 
-                    m_videoEncoder = left;
-                    m_videoEncoderAmf = left.get();
-                    m_rightEncoder = right;
-                    m_perEye = true;
+                    auto [inset, insetSize] = CreateInsetEncoder(d3dRender, true);
+                    m_pipeline = VkAmfPerEyePipeline{
+                        std::move(left), std::move(right), std::move(inset), insetSize
+                    };
                     m_useVulkanPipeline = true;
                     Info(
                         "Streamer pipeline: Vulkan REALTIME Async Compute + per-eye AMF Vulkan "
@@ -382,14 +389,9 @@ void CEncoder::CreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender) {
                         encoderHeight,
                         Settings_Instance()->m_use10bitEncoder ? "P010" : "NV12"
                     );
-                    CreateInsetEncoder(d3dRender);
                     return;
                 } catch (const std::exception& e) {
                     Warn("Per-eye AMF Vulkan init failed (%s). Trying single-frame AMF Vulkan.\n", e.what());
-                    m_videoEncoder.reset();
-                    m_videoEncoderAmf = nullptr;
-                    m_rightEncoder.reset();
-                    m_perEye = false;
                 }
             }
 
@@ -400,8 +402,7 @@ void CEncoder::CreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender) {
                     );
                     amf->SetPicture(EncodedPicture::BothEyes);
                     amf->Initialize();
-                    m_videoEncoder = amf;
-                    m_videoEncoderAmf = amf.get();
+                    m_pipeline = VkAmfSinglePipeline{ std::move(amf) };
                     m_useVulkanPipeline = true;
                     Info(
                         "Streamer pipeline: Vulkan REALTIME Async Compute + AMF Vulkan (%ux%u)\n",
@@ -411,8 +412,6 @@ void CEncoder::CreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender) {
                     return;
                 } catch (const std::exception& e) {
                     Warn("AMF Vulkan init failed (%s); falling back to D3D11.\n", e.what());
-                    m_videoEncoder.reset();
-                    m_videoEncoderAmf = nullptr;
                 }
             }
         }
@@ -430,12 +429,10 @@ void CEncoder::CreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender) {
         && encoderWidth >= 2 && encoderWidth % 2 == 0;
     if (wantPerEye) {
         const uint32_t eyeWidth = encoderWidth / 2;
-        std::shared_ptr<VideoEncoderAMF> left;
-        std::shared_ptr<VideoEncoderAMF> right;
         try {
-            left = std::make_shared<VideoEncoderAMF>(d3dRender, eyeWidth, encoderHeight);
+            auto left = std::make_shared<VideoEncoderAMF>(d3dRender, eyeWidth, encoderHeight);
             left->Initialize();
-            right = std::make_shared<VideoEncoderAMF>(d3dRender, eyeWidth, encoderHeight);
+            auto right = std::make_shared<VideoEncoderAMF>(d3dRender, eyeWidth, encoderHeight);
             right->SetEyeIndex(1);
             right->Initialize();
 
@@ -451,19 +448,25 @@ void CEncoder::CreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender) {
             desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
             desc.CPUAccessFlags = 0;
             desc.MiscFlags = 0;
+            ComPtr<ID3D11Texture2D> eyeTex[2];
             for (int eye = 0; eye < 2; ++eye) {
                 HRESULT hr = d3dRender->GetDevice()->CreateTexture2D(
-                    &desc, nullptr, m_eyeTexture[eye].ReleaseAndGetAddressOf()
+                    &desc, nullptr, eyeTex[eye].ReleaseAndGetAddressOf()
                 );
                 if (FAILED(hr)) {
                     throw MakeException("Failed to create per-eye texture %d", eye);
                 }
             }
 
-            m_videoEncoder = left;
-            m_videoEncoderAmf = left.get();
-            m_rightEncoder = right;
-            m_perEye = true;
+            auto [inset, insetSize] = CreateInsetEncoder(d3dRender, false);
+            D3d11AmfPerEyePipeline pipe{};
+            pipe.left = std::move(left);
+            pipe.right = std::move(right);
+            pipe.eyeTexture[0] = std::move(eyeTex[0]);
+            pipe.eyeTexture[1] = std::move(eyeTex[1]);
+            pipe.inset = std::move(inset);
+            pipe.insetSize = insetSize;
+            m_pipeline = std::move(pipe);
             Info(
                 "Per-eye streams: each eye is encoded at %ux%u instead of one %ux%u frame.\n",
                 eyeWidth,
@@ -471,23 +474,15 @@ void CEncoder::CreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender) {
                 encoderWidth,
                 encoderHeight
             );
-            CreateInsetEncoder(d3dRender);
             return;
         } catch (const std::exception& e) {
             Warn("Per-eye AMF init failed (%s). Using one side-by-side frame.\n", e.what());
-            m_videoEncoder.reset();
-            m_videoEncoderAmf = nullptr;
-            m_rightEncoder.reset();
-            m_eyeTexture[0].Reset();
-            m_eyeTexture[1].Reset();
-            m_perEye = false;
         }
     }
 
-    m_videoEncoder
-        = CreatePictureEncoder(d3dRender, encoderWidth, encoderHeight, EncodedPicture::BothEyes);
-    m_videoEncoderAmf = dynamic_cast<VideoEncoderAMF*>(m_videoEncoder.get());
-    m_videoEncoderPyro = dynamic_cast<VideoEncoderPyrowave*>(m_videoEncoder.get());
+    auto enc = CreatePictureEncoder(d3dRender, encoderWidth, encoderHeight, EncodedPicture::BothEyes);
+    auto* amfPtr = dynamic_cast<VideoEncoderAMF*>(enc.get());
+    m_pipeline = D3d11SinglePipeline{ std::move(enc), amfPtr };
 }
 
 std::shared_ptr<VideoEncoder> CreatePictureEncoder(
@@ -616,11 +611,6 @@ bool CEncoder::CopyToStaging(
     const bool hasPcOverlays = GetVrPcOverlayQuads(targetTimestampNs).count > 0;
     const bool deferVkRender
         = m_useVulkanPipeline && m_vkRenderer && m_vkRenderer->HasBaseVrScene() && hasPcOverlays;
-    if (!deferVkRender) {
-        m_presentationTime = presentationTime;
-        m_targetTimestampNs = targetTimestampNs;
-        m_lastGameTimestampNs = targetTimestampNs;
-    }
     try {
         if (m_useVulkanPipeline && m_vkRenderer && m_d3dContext4 && m_d3dToVkFence) {
             constexpr size_t kInlineMax = 16;
@@ -780,25 +770,27 @@ bool CEncoder::CopyToStaging(
                 const balvr::vk::VkSemaphoreSignal* sigPtr
                     = sigCount ? (useFenceHeap ? sigHeap.data() : sigStack) : nullptr;
                 if (deferVkRender) {
+                    PendingVkFrame pending{};
+                    pending.queuedAt = std::chrono::steady_clock::now();
+                    pending.presentationTime = presentationTime;
+                    pending.targetTimestampNs = targetTimestampNs;
+                    pending.layers.assign(layerPtr, layerPtr + layerTotal);
+                    pending.quads.assign(quadPtr, quadPtr + quadTotal);
+                    pending.hasEyeViews = quadTotal > 0;
+                    if (quadTotal > 0) {
+                        std::memcpy(pending.eyeViews, vkEyes, sizeof(vkEyes));
+                    }
+                    pending.waits.assign(waitPtr, waitPtr + waitCount);
+                    pending.signals.assign(sigPtr, sigPtr + sigCount);
+
                     std::vector<balvr::vk::VkSemaphoreSignal> orphanedSignals;
                     {
-                        std::lock_guard<std::mutex> pendingLock(m_pendingMutex);
-                        if (m_pendingVkFrame.valid) {
-                            orphanedSignals = std::move(m_pendingVkFrame.signals);
+                        std::lock_guard<std::mutex> mbLock(m_mailboxMutex);
+                        if (m_stagedPendingVk) {
+                            orphanedSignals = std::move(m_stagedPendingVk->signals);
                         }
-                        m_pendingVkFrame.valid = true;
-                        m_pendingVkFrame.queuedAt = std::chrono::steady_clock::now();
-                        m_pendingVkFrame.presentationTime = presentationTime;
-                        m_pendingVkFrame.targetTimestampNs = targetTimestampNs;
-                        m_pendingVkFrame.layers.assign(layerPtr, layerPtr + layerTotal);
-                        m_pendingVkFrame.quads.assign(quadPtr, quadPtr + quadTotal);
-                        m_pendingVkFrame.hasEyeViews = quadTotal > 0;
-                        if (quadTotal > 0) {
-                            std::memcpy(m_pendingVkFrame.eyeViews, vkEyes, sizeof(vkEyes));
-                        }
-                        m_pendingVkFrame.waits.assign(waitPtr, waitPtr + waitCount);
-                        m_pendingVkFrame.signals.assign(sigPtr, sigPtr + sigCount);
-                        m_hasPendingVkFrame.store(true, std::memory_order_release);
+                        m_stagedImmediate.reset();
+                        m_stagedPendingVk = std::move(pending);
                     }
                     if (!orphanedSignals.empty()) {
                         SignalPendingSemaphores(orphanedSignals);
@@ -821,7 +813,13 @@ bool CEncoder::CopyToStaging(
                 if (renderVal == 0) {
                     return false;
                 }
-                m_lastRenderTimelineVal = renderVal;
+                m_lastSubmittedRenderVal.store(renderVal, std::memory_order_release);
+                {
+                    std::lock_guard<std::mutex> mbLock(m_mailboxMutex);
+                    m_stagedPendingVk.reset();
+                    m_stagedImmediate = FramePayload{ presentationTime, targetTimestampNs, renderVal };
+                }
+                m_lastGameTimestampNs.store(targetTimestampNs, std::memory_order_release);
                 return true;
             }
 
@@ -852,25 +850,27 @@ bool CEncoder::CopyToStaging(
                 // VRChat taking 45 ms on the 3D queue).
                 m_d3dContext4->Wait(m_d3dToVkFence.Get(), doneVal);
                 touchAllInputs();
+                PendingVkFrame pending{};
+                pending.queuedAt = std::chrono::steady_clock::now();
+                pending.presentationTime = presentationTime;
+                pending.targetTimestampNs = targetTimestampNs;
+                pending.layers.assign(layerPtr, layerPtr + layerTotal);
+                pending.quads.assign(quadPtr, quadPtr + quadTotal);
+                pending.hasEyeViews = quadTotal > 0;
+                if (quadTotal > 0) {
+                    std::memcpy(pending.eyeViews, vkEyes, sizeof(vkEyes));
+                }
+                pending.waits.assign(1, waitInfo);
+                pending.signals.assign(1, sigInfo);
+
                 std::vector<balvr::vk::VkSemaphoreSignal> orphanedSignals;
                 {
-                    std::lock_guard<std::mutex> pendingLock(m_pendingMutex);
-                    if (m_pendingVkFrame.valid) {
-                        orphanedSignals = std::move(m_pendingVkFrame.signals);
+                    std::lock_guard<std::mutex> mbLock(m_mailboxMutex);
+                    if (m_stagedPendingVk) {
+                        orphanedSignals = std::move(m_stagedPendingVk->signals);
                     }
-                    m_pendingVkFrame.valid = true;
-                    m_pendingVkFrame.queuedAt = std::chrono::steady_clock::now();
-                    m_pendingVkFrame.presentationTime = presentationTime;
-                    m_pendingVkFrame.targetTimestampNs = targetTimestampNs;
-                    m_pendingVkFrame.layers.assign(layerPtr, layerPtr + layerTotal);
-                    m_pendingVkFrame.quads.assign(quadPtr, quadPtr + quadTotal);
-                    m_pendingVkFrame.hasEyeViews = quadTotal > 0;
-                    if (quadTotal > 0) {
-                        std::memcpy(m_pendingVkFrame.eyeViews, vkEyes, sizeof(vkEyes));
-                    }
-                    m_pendingVkFrame.waits.assign(1, waitInfo);
-                    m_pendingVkFrame.signals.assign(1, sigInfo);
-                    m_hasPendingVkFrame.store(true, std::memory_order_release);
+                    m_stagedImmediate.reset();
+                    m_stagedPendingVk = std::move(pending);
                 }
                 if (!orphanedSignals.empty()) {
                     SignalPendingSemaphores(orphanedSignals);
@@ -897,11 +897,17 @@ bool CEncoder::CopyToStaging(
             }
             m_d3dContext4->Wait(m_d3dToVkFence.Get(), doneVal);
             touchAllInputs();
-            m_lastRenderTimelineVal = renderVal;
+            m_lastSubmittedRenderVal.store(renderVal, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> mbLock(m_mailboxMutex);
+                m_stagedPendingVk.reset();
+                m_stagedImmediate = FramePayload{ presentationTime, targetTimestampNs, renderVal };
+            }
+            m_lastGameTimestampNs.store(targetTimestampNs, std::memory_order_release);
             return true;
         }
 
-        return m_FrameRender->Startup() && m_FrameRender->RenderFrame(
+        const bool ok = m_FrameRender->Startup() && m_FrameRender->RenderFrame(
             pTexture,
             bounds,
             poses,
@@ -914,6 +920,13 @@ bool CEncoder::CopyToStaging(
             quadCount,
             eyeViews
         );
+        if (ok) {
+            std::lock_guard<std::mutex> mbLock(m_mailboxMutex);
+            m_stagedPendingVk.reset();
+            m_stagedImmediate = FramePayload{ presentationTime, targetTimestampNs, 0 };
+            m_lastGameTimestampNs.store(targetTimestampNs, std::memory_order_release);
+        }
+        return ok;
     } catch (const std::exception& e) {
         Error("CEncoder: failed to render frame: %s\n", e.what());
         return false;
@@ -927,13 +940,94 @@ void CEncoder::Run() {
     auto lastEncodeStart = std::chrono::steady_clock::now();
     bool prevWasSynthetic = false;
     while (!m_bExiting) {
+        const uint64_t lastGameTs = m_lastGameTimestampNs.load(std::memory_order_acquire);
         const bool canRecompositePcPanels = m_useVulkanPipeline && m_vkRenderer
-            && m_vkRenderer->HasBaseVrScene() && m_lastGameTimestampNs > 0
-            && GetVrPcOverlayQuads(m_lastGameTimestampNs).count > 0;
-        bool isSyntheticRecomposite = false;
-        bool consumePendingVkFrame = false;
+            && m_vkRenderer->HasBaseVrScene() && lastGameTs > 0
+            && GetVrPcOverlayQuads(lastGameTs).count > 0;
 
-        if (m_hasPendingVkFrame.load(std::memory_order_acquire)) {
+        enum class WakeKind { None, RealImmediate, RealPendingVk, SyntheticRecomposite, Exit };
+        WakeKind wake = WakeKind::None;
+        FramePayload payload{};
+
+        {
+            std::unique_lock<std::mutex> mbLock(m_mailboxMutex);
+            if (m_slotState == FrameSlotState::Stopping || m_bExiting) {
+                wake = WakeKind::Exit;
+            } else if (m_slotState == FrameSlotState::ReadyImmediate) {
+                if (m_stagedImmediate) {
+                    payload = *m_stagedImmediate;
+                    m_stagedImmediate.reset();
+                }
+                m_slotState = FrameSlotState::EncodingReal;
+                wake = WakeKind::RealImmediate;
+            } else if (m_slotState == FrameSlotState::PendingVkFence) {
+                wake = WakeKind::RealPendingVk;
+            } else if (canRecompositePcPanels) {
+                const float hz
+                    = std::max(30.0f, static_cast<float>(Settings_Instance()->m_refreshRate));
+                const double frameMs = 1000.0 / hz;
+                // After a real game frame, wait 1.5x the display interval (~16.7 ms at 90 Hz) so we
+                // NEVER collide with a normal 90 Hz game; once in synthetic fill mode (e.g. 26-45
+                // FPS VRChat), pace at 1.0x frameMs from the previous encode start.
+                const double targetGapMs = prevWasSynthetic ? frameMs : (frameMs * 1.5);
+                const double elapsedMs = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - lastEncodeStart
+                ).count();
+                const uint32_t waitMs = elapsedMs >= targetGapMs
+                    ? 1u
+                    : static_cast<uint32_t>(std::ceil(targetGapMs - elapsedMs));
+                const bool signaled = m_mailboxCv.wait_for(
+                    mbLock,
+                    std::chrono::milliseconds(waitMs),
+                    [this]() {
+                        return m_slotState == FrameSlotState::ReadyImmediate
+                            || m_slotState == FrameSlotState::PendingVkFence
+                            || m_slotState == FrameSlotState::Stopping || m_bExiting;
+                    }
+                );
+                if (m_slotState == FrameSlotState::Stopping || m_bExiting) {
+                    wake = WakeKind::Exit;
+                } else if (signaled && m_slotState == FrameSlotState::ReadyImmediate) {
+                    if (m_stagedImmediate) {
+                        payload = *m_stagedImmediate;
+                        m_stagedImmediate.reset();
+                    }
+                    m_slotState = FrameSlotState::EncodingReal;
+                    wake = WakeKind::RealImmediate;
+                } else if (signaled && m_slotState == FrameSlotState::PendingVkFence) {
+                    wake = WakeKind::RealPendingVk;
+                } else {
+                    wake = WakeKind::SyntheticRecomposite;
+                }
+            } else {
+                m_mailboxCv.wait(mbLock, [this]() {
+                    return m_slotState == FrameSlotState::ReadyImmediate
+                        || m_slotState == FrameSlotState::PendingVkFence
+                        || m_slotState == FrameSlotState::Stopping || m_bExiting;
+                });
+                if (m_slotState == FrameSlotState::Stopping || m_bExiting) {
+                    wake = WakeKind::Exit;
+                } else if (m_slotState == FrameSlotState::ReadyImmediate) {
+                    if (m_stagedImmediate) {
+                        payload = *m_stagedImmediate;
+                        m_stagedImmediate.reset();
+                    }
+                    m_slotState = FrameSlotState::EncodingReal;
+                    wake = WakeKind::RealImmediate;
+                } else if (m_slotState == FrameSlotState::PendingVkFence) {
+                    wake = WakeKind::RealPendingVk;
+                }
+            }
+        }
+
+        if (wake == WakeKind::Exit) {
+            break;
+        }
+
+        bool isSyntheticRecomposite = false;
+        bool shouldReleaseSlot = (wake == WakeKind::RealImmediate);
+
+        if (wake == WakeKind::RealPendingVk) {
             // A real game frame is waiting on the game's 3D GPU render fence.
             // Wait up to the remaining display frame budget:
             // - At 90 FPS: the fence signals quickly -> render & encode the real frame immediately.
@@ -952,332 +1046,333 @@ void CEncoder::Run() {
                 waitNs = static_cast<uint64_t>(remMs * 1'000'000.0);
             }
             if (PollPendingVkFrame(waitNs)) {
-                consumePendingVkFrame = true;
+                // Fence signaled (or 120 ms deadline reached): consume below under m_videoEncoderMutex.
             } else if (m_bExiting) {
                 break;
             } else if (canRecompositePcPanels) {
-                isSyntheticRecomposite = true;
+                wake = WakeKind::SyntheticRecomposite;
             } else {
                 continue;
             }
-        } else if (canRecompositePcPanels) {
-            const float hz = std::max(30.0f, static_cast<float>(Settings_Instance()->m_refreshRate));
-            const double frameMs = 1000.0 / hz;
-            // After a real game frame, wait 1.5x the display interval (~16.7 ms at 90 Hz) so we
-            // NEVER collide with a normal 90 Hz game; once in synthetic fill mode (e.g. 26-45 FPS
-            // VRChat), pace at 1.0x frameMs from the previous encode start for smooth 90 Hz panels.
-            const double targetGapMs = prevWasSynthetic ? frameMs : (frameMs * 1.5);
-            const double elapsedMs = std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - lastEncodeStart
-            ).count();
-            const uint32_t waitMs = elapsedMs >= targetGapMs
-                ? 1u
-                : static_cast<uint32_t>(std::ceil(targetGapMs - elapsedMs));
-            if (!m_newFrameReady.Wait(waitMs)) {
-                if (m_bExiting) {
-                    break;
-                }
-                isSyntheticRecomposite = true;
-            } else if (m_hasPendingVkFrame.load(std::memory_order_acquire)) {
-                // CopyToStaging just deferred a frame; immediately poll its GPU fence.
-                continue;
-            }
-        } else {
-            m_newFrameReady.Wait();
-            if (m_hasPendingVkFrame.load(std::memory_order_acquire)) {
-                continue;
-            }
         }
-        if (m_bExiting)
+
+        if (m_bExiting) {
+            if (shouldReleaseSlot) {
+                ReleaseFrameSlot();
+            }
             break;
+        }
 
         std::lock_guard<std::timed_mutex> lock(m_videoEncoderMutex);
-        bool shouldSignalEncodeFinished = true;
-        auto maybeSignalEncodeFinished = [&]() {
-            if (shouldSignalEncodeFinished
-                && !m_hasPendingVkFrame.load(std::memory_order_acquire)) {
-                m_encodeFinished.Set();
-            }
-        };
-        if (consumePendingVkFrame) {
+
+        if (wake == WakeKind::RealPendingVk) {
             std::shared_lock<std::shared_timed_mutex> compLock(m_compositeMutex);
-            PendingVkFrame pending{};
+            std::optional<PendingVkFrame> pending;
             {
-                std::lock_guard<std::mutex> pendingLock(m_pendingMutex);
-                if (!m_pendingVkFrame.valid) {
-                    m_hasPendingVkFrame.store(false, std::memory_order_release);
+                std::lock_guard<std::mutex> mbLock(m_mailboxMutex);
+                if (m_slotState != FrameSlotState::PendingVkFence || !m_stagedPendingVk) {
                     continue;
                 }
-                pending = std::move(m_pendingVkFrame);
-                m_pendingVkFrame = PendingVkFrame{};
-                m_hasPendingVkFrame.store(false, std::memory_order_release);
+                pending = std::move(m_stagedPendingVk);
+                m_stagedPendingVk.reset();
+                m_slotState = FrameSlotState::EncodingReal;
             }
-            // Clear any queued NewFrameReady signal for this deferred frame before m_encodeFinished
-            // is signaled after SubmitVulkan (no new CopyToStaging can run while m_encodeFinished
-            // is reset).
-            m_newFrameReady.Reset();
+            shouldReleaseSlot = true;
+
             const uint64_t renderVal = m_vkRenderer ? m_vkRenderer->RenderFrame(
-                pending.layers.empty() ? nullptr : pending.layers.data(),
-                static_cast<uint32_t>(pending.layers.size()),
-                pending.targetTimestampNs,
-                pending.quads.empty() ? nullptr : pending.quads.data(),
-                static_cast<uint32_t>(pending.quads.size()),
-                pending.hasEyeViews ? pending.eyeViews : nullptr,
-                pending.waits.empty() ? nullptr : pending.waits.data(),
-                static_cast<uint32_t>(pending.waits.size()),
-                pending.signals.empty() ? nullptr : pending.signals.data(),
-                static_cast<uint32_t>(pending.signals.size())
+                pending->layers.empty() ? nullptr : pending->layers.data(),
+                static_cast<uint32_t>(pending->layers.size()),
+                pending->targetTimestampNs,
+                pending->quads.empty() ? nullptr : pending->quads.data(),
+                static_cast<uint32_t>(pending->quads.size()),
+                pending->hasEyeViews ? pending->eyeViews : nullptr,
+                pending->waits.empty() ? nullptr : pending->waits.data(),
+                static_cast<uint32_t>(pending->waits.size()),
+                pending->signals.empty() ? nullptr : pending->signals.data(),
+                static_cast<uint32_t>(pending->signals.size())
             ) : 0;
             if (renderVal == 0) {
-                SignalPendingSemaphores(pending.signals);
-                m_encodeFinished.Set();
+                SignalPendingSemaphores(pending->signals);
+                ReleaseFrameSlot();
                 continue;
             }
-            m_presentationTime = pending.presentationTime;
-            m_targetTimestampNs = pending.targetTimestampNs;
-            m_lastGameTimestampNs = pending.targetTimestampNs;
-            m_lastRenderTimelineVal = renderVal;
-        } else if (isSyntheticRecomposite) {
+            m_lastSubmittedRenderVal.store(renderVal, std::memory_order_release);
+            payload = FramePayload{ pending->presentationTime, pending->targetTimestampNs, renderVal };
+            m_lastGameTimestampNs.store(pending->targetTimestampNs, std::memory_order_release);
+        } else if (wake == WakeKind::SyntheticRecomposite) {
+            isSyntheticRecomposite = true;
             // Take exclusive try_lock on m_compositeMutex so we never overlap CopyToStaging.
-            // If a real game frame is still pending on its GPU fence, m_encodeFinished is ALREADY
-            // reset and MUST stay reset until the real game frame is consumed and submitted!
             std::unique_lock<std::shared_timed_mutex> compLock(m_compositeMutex, std::try_to_lock);
+            const uint64_t gameTs = m_lastGameTimestampNs.load(std::memory_order_acquire);
             if (!compLock.owns_lock() || !m_vkRenderer || !m_vkRenderer->HasBaseVrScene()
-                || m_lastGameTimestampNs == 0) {
+                || gameTs == 0) {
                 lastEncodeStart = std::chrono::steady_clock::now();
                 continue;
             }
-            const bool realFramePending = m_hasPendingVkFrame.load(std::memory_order_acquire);
-            const uint64_t recompTs
-                = std::max(m_lastEncodedTimestampNs, m_lastGameTimestampNs) + 1000ULL;
-            if (!CloneHeadPoseForRecomposite(m_lastGameTimestampNs, recompTs)) {
+
+            // Only run synthetic recomposite when the slot is Idle (claim it as EncodingReal so
+            // CopyToStaging cannot collide with OutputImage) or PendingVkFence (slot is already
+            // held by the deferred frame, so keep it in PendingVkFence and do NOT release it).
+            {
+                std::lock_guard<std::mutex> mbLock(m_mailboxMutex);
+                if (m_slotState == FrameSlotState::Idle) {
+                    m_slotState = FrameSlotState::EncodingReal;
+                    shouldReleaseSlot = true;
+                } else if (m_slotState == FrameSlotState::PendingVkFence) {
+                    shouldReleaseSlot = false;
+                } else {
+                    lastEncodeStart = std::chrono::steady_clock::now();
+                    continue;
+                }
+            }
+
+            const uint64_t recompTs = std::max(m_lastEncodedTimestampNs, gameTs) + 1000ULL;
+            if (!CloneHeadPoseForRecomposite(gameTs, recompTs)) {
+                if (shouldReleaseSlot) {
+                    ReleaseFrameSlot();
+                }
                 lastEncodeStart = std::chrono::steady_clock::now();
                 continue;
             }
             const uint64_t renderVal = m_vkRenderer->RecompositePcOverlayFrame(recompTs);
             if (renderVal == 0) {
+                if (shouldReleaseSlot) {
+                    ReleaseFrameSlot();
+                }
                 lastEncodeStart = std::chrono::steady_clock::now();
                 continue;
             }
-            if (realFramePending) {
-                shouldSignalEncodeFinished = false;
-            } else {
-                m_encodeFinished.Reset();
-            }
-            m_targetTimestampNs = recompTs;
-            m_lastRenderTimelineVal = renderVal;
+            m_lastSubmittedRenderVal.store(renderVal, std::memory_order_release);
+            payload = FramePayload{ 0, recompTs, renderVal };
+        } else if (wake != WakeKind::RealImmediate) {
+            continue;
         }
+
         lastEncodeStart = std::chrono::steady_clock::now();
         prevWasSynthetic = isSyntheticRecomposite;
-        m_lastEncodedTimestampNs = m_targetTimestampNs;
-        const bool hasFrame = m_useVulkanPipeline
-            ? (m_videoEncoder && m_vkRenderer && m_lastRenderTimelineVal > 0)
-            : (m_videoEncoder && m_FrameRender && m_FrameRender->GetTexture());
+        m_lastEncodedTimestampNs = payload.targetTimestampNs;
+
+        const bool hasPipeline = !std::holds_alternative<std::monostate>(m_pipeline);
+        const bool hasFrame = hasPipeline
+            && (m_useVulkanPipeline
+                    ? (m_vkRenderer && payload.renderTimelineVal > 0)
+                    : (m_FrameRender && m_FrameRender->GetTexture()));
+
+        bool released = false;
+        auto releaseOnce = [&]() {
+            if (!released) {
+                released = true;
+                if (shouldReleaseSlot) {
+                    ReleaseFrameSlot();
+                }
+            }
+        };
+
         if (hasFrame) {
             const bool insertIdr = m_scheduler.CheckIDRInsertion();
-            // PyroWave signals this after the shared-texture copy, before the
-            // GPU encode. Setting it again afterwards would race the next frame.
-            bool released = false;
             // Run is the start function of a bare std::thread: an exception escaping it is
             // std::terminate, which takes vrserver with it. Encoders throw on routine failures
             // (surface allocation, reconfigure), so log, request an IDR and keep going.
             try {
-                if (!m_perEye && !m_useVulkanPipeline) {
-                    m_videoEncoder->SetContextReleased([&] {
-                        released = true;
-                        maybeSignalEncodeFinished();
-                    });
-                }
-                // Fetch rendered foveation shifts once (used for both inset rect placement and
-                // per-eye AMF ROI map updates).
                 float frameShifts[2][2]{};
                 const bool gotShifts = m_useVulkanPipeline
-                    ? m_vkRenderer->GetFoveationCenterShifts(m_targetTimestampNs, frameShifts)
-                    : m_FrameRender->GetFoveationCenterShifts(m_targetTimestampNs, frameShifts);
+                    ? m_vkRenderer->GetFoveationCenterShifts(payload.targetTimestampNs, frameShifts)
+                    : m_FrameRender->GetFoveationCenterShifts(payload.targetTimestampNs, frameShifts);
 
-                D3D11_BOX insetBoxes[2];
-                uint16_t insetOrigins[2][2];
-                const bool sendInset = m_perEye && m_rightEncoder && m_insetEncoder
-                    && ComputeInsetRects(gotShifts, frameShifts, insetBoxes, insetOrigins);
-                if (m_perEye && m_rightEncoder) {
-                    auto& left = static_cast<VideoEncoderAMF&>(*m_videoEncoder);
-                    if (sendInset) {
-                        left.SetFovealInsetRect(insetOrigins[0][0], insetOrigins[0][1], m_insetSize);
-                        m_rightEncoder->SetFovealInsetRect(
-                            insetOrigins[1][0], insetOrigins[1][1], m_insetSize
-                        );
-                    } else {
-                        left.SetFovealInsetRect(0, 0, 0);
-                        m_rightEncoder->SetFovealInsetRect(0, 0, 0);
-                    }
-                }
+                std::visit(
+                    [&](auto& p) {
+                        using T = std::decay_t<decltype(p)>;
+                        if constexpr (std::is_same_v<T, VkAmfPerEyePipeline>) {
+                            D3D11_BOX insetBoxes[2];
+                            uint16_t insetOrigins[2][2];
+                            const bool sendInset = p.inset
+                                && ComputeInsetRects(
+                                    p.insetSize, gotShifts, frameShifts, insetBoxes, insetOrigins
+                                );
+                            if (sendInset) {
+                                p.left->SetFovealInsetRect(
+                                    insetOrigins[0][0], insetOrigins[0][1], p.insetSize
+                                );
+                                p.right->SetFovealInsetRect(
+                                    insetOrigins[1][0], insetOrigins[1][1], p.insetSize
+                                );
+                            } else {
+                                p.left->SetFovealInsetRect(0, 0, 0);
+                                p.right->SetFovealInsetRect(0, 0, 0);
+                            }
+                            if (gotShifts) {
+                                p.left->UpdateEyeCenterRoi(frameShifts);
+                                p.right->UpdateEyeCenterRoi(frameShifts);
+                            }
 
-                // The center bitrate map follows the region this frame was packed around (and
-                // hollows out the opaque inset core set above so H.264/HEVC bits go to visible pixels).
-                if (gotShifts) {
-                    if (m_videoEncoderAmf) {
-                        m_videoEncoderAmf->UpdateEyeCenterRoi(frameShifts);
-                    }
-                    if (m_rightEncoder) {
-                        m_rightEncoder->UpdateEyeCenterRoi(frameShifts);
-                    }
-                }
+                            uint32_t encW = 0, encH = 0;
+                            m_vkRenderer->GetEncodingResolution(&encW, &encH);
+                            const int eyeW = static_cast<int>(encW / 2);
+                            const auto leftStart = std::chrono::steady_clock::now();
+                            p.left->SubmitVulkan(
+                                *m_vkRenderer,
+                                0,
+                                payload.renderTimelineVal,
+                                payload.presentationTime,
+                                payload.targetTimestampNs,
+                                insertIdr
+                            );
+                            p.right->SubmitVulkan(
+                                *m_vkRenderer,
+                                eyeW,
+                                payload.renderTimelineVal,
+                                payload.presentationTime,
+                                payload.targetTimestampNs,
+                                insertIdr
+                            );
+                            bool insetSubmitted = false;
+                            if (sendInset) {
+                                insetSubmitted = p.inset->SubmitInsetVulkan(
+                                    m_vkRenderer->OutputImage().image,
+                                    m_vkRenderer->RenderTimeline(),
+                                    payload.renderTimelineVal,
+                                    payload.targetTimestampNs,
+                                    insetBoxes,
+                                    insetOrigins
+                                );
+                            }
 
-                if (m_useVulkanPipeline) {
-                    // Snapshot per-frame metadata before releasing m_encodeFinished early so
-                    // CopyToStaging can immediately pipeline the next frame's RenderFrame on Q0
-                    // while VCN encodes this frame.
-                    const uint64_t framePresTime = m_presentationTime;
-                    const uint64_t frameTargetTs = m_targetTimestampNs;
-                    const uint64_t frameRenderVal = m_lastRenderTimelineVal;
+                            // All reads of m_vkRenderer->OutputImage() are queued FIFO on Q0.
+                            // Release CopyToStaging now so frame N+1 can render on Q0 while VCN
+                            // and PyroWave Q1 finish frame N.
+                            releaseOnce();
 
-                    if (m_perEye && m_rightEncoder) {
-                        uint32_t encW = 0, encH = 0;
-                        m_vkRenderer->GetEncodingResolution(&encW, &encH);
-                        const int eyeW = static_cast<int>(encW / 2);
-                        auto& left = static_cast<VideoEncoderAMF&>(*m_videoEncoder);
-                        const auto leftStart = std::chrono::steady_clock::now();
-                        left.SubmitVulkan(
-                            *m_vkRenderer,
-                            0,
-                            frameRenderVal,
-                            framePresTime,
-                            frameTargetTs,
-                            insertIdr
-                        );
-                        m_rightEncoder->SubmitVulkan(
-                            *m_vkRenderer,
-                            eyeW,
-                            frameRenderVal,
-                            framePresTime,
-                            frameTargetTs,
-                            insertIdr
-                        );
-                        bool insetSubmitted = false;
-                        if (sendInset) {
-                            insetSubmitted = m_insetEncoder->SubmitInsetVulkan(
+                            p.left->Finish();
+                            const auto rightStart = std::chrono::steady_clock::now();
+                            p.right->Finish();
+                            ReportPerEyeEncode(
+                                rightStart - leftStart,
+                                std::chrono::steady_clock::now() - rightStart
+                            );
+                            if (insetSubmitted) {
+                                p.inset->FinishInsetVulkan();
+                            }
+                        } else if constexpr (std::is_same_v<T, VkAmfSinglePipeline>) {
+                            if (gotShifts) {
+                                p.encoder->UpdateEyeCenterRoi(frameShifts);
+                            }
+                            p.encoder->SubmitVulkan(
+                                *m_vkRenderer,
+                                0,
+                                payload.renderTimelineVal,
+                                payload.presentationTime,
+                                payload.targetTimestampNs,
+                                insertIdr
+                            );
+                            releaseOnce();
+                            p.encoder->Finish();
+                        } else if constexpr (std::is_same_v<T, VkPyrowavePipeline>) {
+                            p.encoder->TransmitVulkan(
                                 m_vkRenderer->OutputImage().image,
                                 m_vkRenderer->RenderTimeline(),
-                                frameRenderVal,
-                                frameTargetTs,
-                                insetBoxes,
-                                insetOrigins
+                                payload.renderTimelineVal,
+                                payload.presentationTime,
+                                payload.targetTimestampNs,
+                                insertIdr
+                            );
+                        } else if constexpr (std::is_same_v<T, D3d11AmfPerEyePipeline>) {
+                            D3D11_BOX insetBoxes[2];
+                            uint16_t insetOrigins[2][2];
+                            const bool sendInset = p.inset
+                                && ComputeInsetRects(
+                                    p.insetSize, gotShifts, frameShifts, insetBoxes, insetOrigins
+                                );
+                            if (sendInset) {
+                                p.left->SetFovealInsetRect(
+                                    insetOrigins[0][0], insetOrigins[0][1], p.insetSize
+                                );
+                                p.right->SetFovealInsetRect(
+                                    insetOrigins[1][0], insetOrigins[1][1], p.insetSize
+                                );
+                            } else {
+                                p.left->SetFovealInsetRect(0, 0, 0);
+                                p.right->SetFovealInsetRect(0, 0, 0);
+                            }
+                            if (gotShifts) {
+                                p.left->UpdateEyeCenterRoi(frameShifts);
+                                p.right->UpdateEyeCenterRoi(frameShifts);
+                            }
+
+                            D3D11_TEXTURE2D_DESC eyeDesc;
+                            p.eyeTexture[0]->GetDesc(&eyeDesc);
+                            D3D11_BOX leftBox = { 0, 0, 0, eyeDesc.Width, eyeDesc.Height, 1 };
+                            D3D11_BOX rightBox
+                                = { eyeDesc.Width, 0, 0, eyeDesc.Width * 2, eyeDesc.Height, 1 };
+                            ComPtr<ID3D11Device> device;
+                            p.eyeTexture[0]->GetDevice(device.GetAddressOf());
+                            ComPtr<ID3D11DeviceContext> deviceContext;
+                            device->GetImmediateContext(deviceContext.GetAddressOf());
+                            deviceContext->CopySubresourceRegion(
+                                p.eyeTexture[0].Get(),
+                                0,
+                                0,
+                                0,
+                                0,
+                                m_FrameRender->GetTexture().Get(),
+                                0,
+                                &leftBox
+                            );
+                            deviceContext->CopySubresourceRegion(
+                                p.eyeTexture[1].Get(),
+                                0,
+                                0,
+                                0,
+                                0,
+                                m_FrameRender->GetTexture().Get(),
+                                0,
+                                &rightBox
+                            );
+                            const auto leftStart = std::chrono::steady_clock::now();
+                            p.left->Submit(
+                                p.eyeTexture[0].Get(),
+                                payload.presentationTime,
+                                payload.targetTimestampNs,
+                                insertIdr
+                            );
+                            p.right->Submit(
+                                p.eyeTexture[1].Get(),
+                                payload.presentationTime,
+                                payload.targetTimestampNs,
+                                insertIdr
+                            );
+                            std::chrono::steady_clock::duration insetDuration {};
+                            if (sendInset) {
+                                const auto insetStart = std::chrono::steady_clock::now();
+                                p.inset->TransmitInset(
+                                    m_FrameRender->GetTexture().Get(),
+                                    payload.targetTimestampNs,
+                                    insetBoxes,
+                                    insetOrigins
+                                );
+                                insetDuration = std::chrono::steady_clock::now() - insetStart;
+                            }
+                            p.left->Finish();
+                            const auto rightStart = std::chrono::steady_clock::now();
+                            p.right->Finish();
+                            ReportPerEyeEncode(
+                                rightStart - leftStart - insetDuration,
+                                std::chrono::steady_clock::now() - rightStart
+                            );
+                        } else if constexpr (std::is_same_v<T, D3d11SinglePipeline>) {
+                            if (gotShifts && p.amf) {
+                                p.amf->UpdateEyeCenterRoi(frameShifts);
+                            }
+                            p.encoder->SetContextReleased([&] { releaseOnce(); });
+                            p.encoder->Transmit(
+                                m_FrameRender->GetTexture().Get(),
+                                payload.presentationTime,
+                                payload.targetTimestampNs,
+                                insertIdr
                             );
                         }
-
-                        // All reads of m_vkRenderer->OutputImage() (left YUV, right YUV, inset
-                        // copy) are now queued FIFO on Q0 and all per-frame fields are snapshotted.
-                        // Release CopyToStaging now so frame N+1 can render on Q0 while VCN and
-                        // PyroWave Q1 finish frame N.
-                        released = true;
-                        maybeSignalEncodeFinished();
-
-                        // Drain Left and Right back-to-back so the 250 KB foveal inset is never
-                        // queued between them on the USB pipe (keeping R-L arrival skew minimal).
-                        // PyroWave finishes in parallel on Q1 during VCN and still decodes faster
-                        // on the headset (~3.6 ms) than Right Eye HEVC (~6.6 ms).
-                        left.Finish();
-                        const auto rightStart = std::chrono::steady_clock::now();
-                        m_rightEncoder->Finish();
-                        ReportPerEyeEncode(
-                            rightStart - leftStart,
-                            std::chrono::steady_clock::now() - rightStart
-                        );
-
-                        if (insetSubmitted) {
-                            m_insetEncoder->FinishInsetVulkan();
-                        }
-                    } else if (m_videoEncoderAmf) {
-                        m_videoEncoderAmf->SubmitVulkan(
-                            *m_vkRenderer,
-                            0,
-                            frameRenderVal,
-                            framePresTime,
-                            frameTargetTs,
-                            insertIdr
-                        );
-                        released = true;
-                        maybeSignalEncodeFinished();
-                        m_videoEncoderAmf->Finish();
-                    } else if (m_videoEncoderPyro) {
-                        m_videoEncoderPyro->TransmitVulkan(
-                            m_vkRenderer->OutputImage().image,
-                            m_vkRenderer->RenderTimeline(),
-                            frameRenderVal,
-                            framePresTime,
-                            frameTargetTs,
-                            insertIdr
-                        );
-                    }
-                } else if (m_perEye && m_rightEncoder) {
-                    D3D11_TEXTURE2D_DESC eyeDesc;
-                    m_eyeTexture[0]->GetDesc(&eyeDesc);
-                    D3D11_BOX leftBox = { 0, 0, 0, eyeDesc.Width, eyeDesc.Height, 1 };
-                    D3D11_BOX rightBox
-                        = { eyeDesc.Width, 0, 0, eyeDesc.Width * 2, eyeDesc.Height, 1 };
-                    ComPtr<ID3D11Device> device;
-                    m_eyeTexture[0]->GetDevice(device.GetAddressOf());
-                    ComPtr<ID3D11DeviceContext> deviceContext;
-                    device->GetImmediateContext(deviceContext.GetAddressOf());
-                    deviceContext->CopySubresourceRegion(
-                        m_eyeTexture[0].Get(),
-                        0,
-                        0,
-                        0,
-                        0,
-                        m_FrameRender->GetTexture().Get(),
-                        0,
-                        &leftBox
-                    );
-                    deviceContext->CopySubresourceRegion(
-                        m_eyeTexture[1].Get(),
-                        0,
-                        0,
-                        0,
-                        0,
-                        m_FrameRender->GetTexture().Get(),
-                        0,
-                        &rightBox
-                    );
-                    // Per-eye streams are AMF only (CreateVideoEncoder). Submit both inputs
-                    // before querying either output; no CPU thread or wait is added to overlap
-                    // GPU work. The inset copy and encode run while AMF encodes, so they do not
-                    // delay the submits. This thread keeps the context until both Finish calls
-                    // return.
-                    auto& left = static_cast<VideoEncoderAMF&>(*m_videoEncoder);
-                    const auto leftStart = std::chrono::steady_clock::now();
-                    left.Submit(
-                        m_eyeTexture[0].Get(), m_presentationTime, m_targetTimestampNs, insertIdr
-                    );
-                    m_rightEncoder->Submit(
-                        m_eyeTexture[1].Get(), m_presentationTime, m_targetTimestampNs, insertIdr
-                    );
-                    std::chrono::steady_clock::duration insetDuration {};
-                    if (sendInset) {
-                        const auto insetStart = std::chrono::steady_clock::now();
-                        m_insetEncoder->TransmitInset(
-                            m_FrameRender->GetTexture().Get(),
-                            m_targetTimestampNs,
-                            insetBoxes,
-                            insetOrigins
-                        );
-                        insetDuration = std::chrono::steady_clock::now() - insetStart;
-                    }
-                    left.Finish();
-                    const auto rightStart = std::chrono::steady_clock::now();
-                    m_rightEncoder->Finish();
-                    ReportPerEyeEncode(
-                        rightStart - leftStart - insetDuration,
-                        std::chrono::steady_clock::now() - rightStart
-                    );
-                } else {
-                    m_videoEncoder->Transmit(
-                        m_FrameRender->GetTexture().Get(),
-                        m_presentationTime,
-                        m_targetTimestampNs,
-                        insertIdr
-                    );
-                }
+                    },
+                    m_pipeline
+                );
             } catch (std::exception const& e) {
                 Error("CEncoder: failed to encode a frame: %s\n", e.what());
                 m_scheduler.InsertIDR();
@@ -1285,26 +1380,26 @@ void CEncoder::Run() {
                 Error("CEncoder: failed to encode a frame (unknown exception)\n");
                 m_scheduler.InsertIDR();
             }
-            if (!released) {
-                m_videoEncoder->SetContextReleased({});
-                maybeSignalEncodeFinished();
+            if (auto* d3dSingle = std::get_if<D3d11SinglePipeline>(&m_pipeline)) {
+                d3dSingle->encoder->SetContextReleased({});
             }
+            releaseOnce();
         } else {
-            maybeSignalEncodeFinished();
+            releaseOnce();
         }
     }
 }
 
-void CEncoder::CreateInsetEncoder(std::shared_ptr<CD3DRender> d3dRender) {
-    ShutdownInsetEncoder();
+std::pair<std::shared_ptr<VideoEncoderPyrowave>, int>
+CEncoder::CreateInsetEncoder(std::shared_ptr<CD3DRender> d3dRender, bool vulkan) {
     const auto* settings = Settings_Instance();
     const int size = (int)settings->m_fovealInsetSize;
     if (size <= 0) {
-        return;
+        return { nullptr, 0 };
     }
 
     uint32_t encoderWidth, encoderHeight;
-    if (m_useVulkanPipeline && m_vkRenderer) {
+    if (vulkan && m_vkRenderer) {
         m_vkRenderer->GetEncodingResolution(&encoderWidth, &encoderHeight);
     } else {
         m_FrameRender->GetEncodingResolution(&encoderWidth, &encoderHeight);
@@ -1327,32 +1422,28 @@ void CEncoder::CreateInsetEncoder(std::shared_ptr<CD3DRender> d3dRender) {
             encoderHeight,
             settings->m_enableFoveatedEncoding ? "on" : "off"
         );
-        return;
+        return { nullptr, 0 };
     }
 
     try {
-        auto inset = (m_useVulkanPipeline && m_vkCtx)
+        auto inset = (vulkan && m_vkCtx)
             ? VideoEncoderPyrowave::CreateInsetVulkan(m_vkCtx, size)
             : VideoEncoderPyrowave::CreateInset(d3dRender, size);
         inset->Initialize();
-        m_insetEncoder = inset;
-        m_insetSize = size;
         m_insetShiftsMissingLogged = false;
+        return { std::move(inset), size };
     } catch (Exception e) {
         Error("Foveal inset disabled: PyroWave inset encoder init failed (%s)\n", e.what());
+        return { nullptr, 0 };
     }
-}
-
-void CEncoder::ShutdownInsetEncoder() {
-    if (m_insetEncoder) {
-        m_insetEncoder->Shutdown();
-        m_insetEncoder.reset();
-    }
-    m_insetSize = 0;
 }
 
 bool CEncoder::ComputeInsetRects(
-    bool gotShifts, const float shifts[2][2], D3D11_BOX boxes[2], uint16_t origins[2][2]
+    int insetSize,
+    bool gotShifts,
+    const float shifts[2][2],
+    D3D11_BOX boxes[2],
+    uint16_t origins[2][2]
 ) {
     if (!gotShifts) {
         if (!m_insetShiftsMissingLogged) {
@@ -1363,7 +1454,7 @@ bool CEncoder::ComputeInsetRects(
     }
 
     const auto& foveation = Settings_Instance()->m_foveatedEncoding;
-    const long size = m_insetSize;
+    const long size = insetSize;
     for (int eye = 0; eye < 2; ++eye) {
         long start[2];
         for (int a = 0; a < 2; ++a) {
@@ -1443,19 +1534,20 @@ void CEncoder::SignalPendingSemaphores(
 }
 
 void CEncoder::DiscardPendingVkFrame() {
-    PendingVkFrame dropped{};
+    std::optional<PendingVkFrame> dropped;
     {
-        std::lock_guard<std::mutex> pendingLock(m_pendingMutex);
-        if (!m_pendingVkFrame.valid) {
-            m_hasPendingVkFrame.store(false, std::memory_order_release);
+        std::lock_guard<std::mutex> mbLock(m_mailboxMutex);
+        if (!m_stagedPendingVk) {
             return;
         }
-        dropped = std::move(m_pendingVkFrame);
-        m_pendingVkFrame = PendingVkFrame{};
-        m_hasPendingVkFrame.store(false, std::memory_order_release);
+        dropped = std::move(m_stagedPendingVk);
+        m_stagedPendingVk.reset();
+        if (m_slotState == FrameSlotState::PendingVkFence) {
+            m_slotState = FrameSlotState::Idle;
+        }
     }
-    SignalPendingSemaphores(dropped.signals);
-    m_encodeFinished.Set();
+    SignalPendingSemaphores(dropped->signals);
+    m_mailboxCv.notify_all();
 }
 
 bool CEncoder::PollPendingVkFrame(uint64_t timeoutNs) {
@@ -1466,17 +1558,17 @@ bool CEncoder::PollPendingVkFrame(uint64_t timeoutNs) {
     uint64_t vals[16]{};
     uint32_t count = 0;
     {
-        std::lock_guard<std::mutex> pendingLock(m_pendingMutex);
-        if (!m_pendingVkFrame.valid) {
+        std::lock_guard<std::mutex> mbLock(m_mailboxMutex);
+        if (m_slotState != FrameSlotState::PendingVkFence || !m_stagedPendingVk) {
             return true;
         }
         // Hard deadline: never hold vrcompositor's keyed mutex (via D3D11 Wait(doneVal)) hostage
         // across a multi-second game launch/exit stall. Hand (waits -> signals) to Vulkan Q0 now.
-        const auto age = std::chrono::steady_clock::now() - m_pendingVkFrame.queuedAt;
+        const auto age = std::chrono::steady_clock::now() - m_stagedPendingVk->queuedAt;
         if (age >= std::chrono::milliseconds(120)) {
             return true;
         }
-        for (const auto& w : m_pendingVkFrame.waits) {
+        for (const auto& w : m_stagedPendingVk->waits) {
             if (w.semaphore == VK_NULL_HANDLE || w.value == 0) {
                 continue;
             }
@@ -1499,38 +1591,98 @@ bool CEncoder::PollPendingVkFrame(uint64_t timeoutNs) {
     return vr != VK_TIMEOUT;
 }
 
+void CEncoder::ReleaseFrameSlot() {
+    {
+        std::lock_guard<std::mutex> mbLock(m_mailboxMutex);
+        if (m_slotState == FrameSlotState::EncodingReal) {
+            m_slotState = FrameSlotState::Idle;
+        }
+    }
+    m_mailboxCv.notify_all();
+}
+
 void CEncoder::Stop() {
-    m_bExiting = true;
-    m_newFrameReady.Set();
+    {
+        std::lock_guard<std::mutex> mbLock(m_mailboxMutex);
+        m_bExiting = true;
+        m_slotState = FrameSlotState::Stopping;
+    }
+    m_mailboxCv.notify_all();
     Join();
     DiscardPendingVkFrame();
-    ShutdownInsetEncoder();
-    if (m_rightEncoder) {
-        m_rightEncoder->Shutdown();
-        m_rightEncoder.reset();
-    }
-    if (m_videoEncoder) {
-        m_videoEncoder->Shutdown();
-        m_videoEncoder.reset();
-    }
-    m_videoEncoderAmf = nullptr;
-    m_videoEncoderPyro = nullptr;
+    ShutdownPipeline();
     ShutdownVulkanBridge();
     m_FrameRender.reset();
 }
 
 void CEncoder::NewFrameReady() {
-    m_encodeFinished.Reset();
-    m_newFrameReady.Set();
+    {
+        std::lock_guard<std::mutex> mbLock(m_mailboxMutex);
+        if (m_slotState == FrameSlotState::Stopping) {
+            return;
+        }
+        if (m_stagedPendingVk) {
+            m_slotState = FrameSlotState::PendingVkFence;
+        } else {
+            m_slotState = FrameSlotState::ReadyImmediate;
+        }
+    }
+    m_mailboxCv.notify_all();
 }
 
-void CEncoder::WaitForEncode() { m_encodeFinished.Wait(); }
+void CEncoder::WaitForEncode() {
+    std::unique_lock<std::mutex> mbLock(m_mailboxMutex);
+    m_mailboxCv.wait(mbLock, [this]() {
+        return m_slotState == FrameSlotState::Idle || m_slotState == FrameSlotState::Stopping;
+    });
+    if (m_slotState == FrameSlotState::Idle) {
+        m_slotState = FrameSlotState::Compositing;
+    }
+}
 
-bool CEncoder::WaitForEncodeTimed(uint32_t timeoutMs) { return m_encodeFinished.Wait(timeoutMs); }
+bool CEncoder::WaitForEncodeTimed(uint32_t timeoutMs) {
+    std::unique_lock<std::mutex> mbLock(m_mailboxMutex);
+    const bool ready = m_mailboxCv.wait_for(
+        mbLock,
+        std::chrono::milliseconds(timeoutMs),
+        [this]() {
+            return m_slotState == FrameSlotState::Idle || m_slotState == FrameSlotState::Stopping;
+        }
+    );
+    if (ready && m_slotState == FrameSlotState::Idle) {
+        m_slotState = FrameSlotState::Compositing;
+        return true;
+    }
+    return false;
+}
 
-bool CEncoder::TryWaitForEncode() { return m_encodeFinished.Wait(0); }
+bool CEncoder::TryWaitForEncode() {
+    std::lock_guard<std::mutex> mbLock(m_mailboxMutex);
+    if (m_slotState == FrameSlotState::Idle) {
+        m_slotState = FrameSlotState::Compositing;
+        return true;
+    }
+    return false;
+}
 
-void CEncoder::SignalEncodeFinished() { m_encodeFinished.Set(); }
+void CEncoder::SignalEncodeFinished() {
+    std::vector<balvr::vk::VkSemaphoreSignal> orphanedSignals;
+    {
+        std::lock_guard<std::mutex> mbLock(m_mailboxMutex);
+        if (m_stagedPendingVk) {
+            orphanedSignals = std::move(m_stagedPendingVk->signals);
+            m_stagedPendingVk.reset();
+        }
+        m_stagedImmediate.reset();
+        if (m_slotState != FrameSlotState::Stopping) {
+            m_slotState = FrameSlotState::Idle;
+        }
+    }
+    if (!orphanedSignals.empty()) {
+        SignalPendingSemaphores(orphanedSignals);
+    }
+    m_mailboxCv.notify_all();
+}
 
 void CEncoder::OnStreamStart() { m_scheduler.OnStreamStart(); }
 
@@ -1552,8 +1704,9 @@ void CEncoder::EvictInputView(ID3D11Texture2D* texture) {
     }
     m_externalNtHandles.erase(texture);
     if (auto it = m_vkImportedTextures.find(texture); it != m_vkImportedTextures.end()) {
-        if (m_vkRenderer && m_lastRenderTimelineVal > 0) {
-            m_vkRenderer->WaitTimeline(m_lastRenderTimelineVal);
+        const uint64_t lastVal = m_lastSubmittedRenderVal.load(std::memory_order_acquire);
+        if (m_vkRenderer && lastVal > 0) {
+            m_vkRenderer->WaitTimeline(lastVal);
         }
         if (m_vkCtx) {
             m_vkCtx->DestroyImage(it->second.resource);
@@ -1569,8 +1722,9 @@ void CEncoder::EvictExternalFence(HANDLE fenceNtHandle) {
     std::unique_lock<std::shared_timed_mutex> composite(m_compositeMutex);
     DiscardPendingVkFrame();
     if (auto it = m_vkImportedFences.find(fenceNtHandle); it != m_vkImportedFences.end()) {
-        if (m_vkRenderer && m_lastRenderTimelineVal > 0) {
-            m_vkRenderer->WaitTimeline(m_lastRenderTimelineVal);
+        const uint64_t lastVal = m_lastSubmittedRenderVal.load(std::memory_order_acquire);
+        if (m_vkRenderer && lastVal > 0) {
+            m_vkRenderer->WaitTimeline(lastVal);
         }
         if (m_vkCtx && it->second != VK_NULL_HANDLE) {
             m_vkCtx->Fn().destroySemaphore(m_vkCtx->Device(), it->second, nullptr);

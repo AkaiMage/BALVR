@@ -51,10 +51,16 @@ private:
     // Set when SteamVR games get the eye gaze (Prop_SupportsXrEyeGazeInteraction_Bool).
     vr::VRInputComponentHandle_t m_eyeTracking = vr::k_ulInvalidInputComponentHandle;
 
-    FfiViewParams m_viewParams[2];
+    enum class HmdLifecycleState {
+        Unactivated,
+        BaseReady,
+        StreamReady,
+    };
 
-    bool m_baseComponentsInitialized;
-    bool m_streamComponentsInitialized;
+    FfiViewParams m_viewParams[2];
+    bool m_hasViewParams = false;
+
+    HmdLifecycleState m_lifecycleState = HmdLifecycleState::Unactivated;
 
     vr::HmdMatrix34_t m_eyeToHeadLeft;
     vr::HmdMatrix34_t m_eyeToHeadRight;

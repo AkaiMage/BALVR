@@ -3,6 +3,7 @@
 #include "bindings.h"
 #include "openvr_driver_wrap.h"
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <map>
 #include <mutex>
@@ -10,8 +11,9 @@
 
 enum class ActivationState {
     Pending,
-    Success,
-    Failure,
+    Active,
+    Failed,
+    Deactivated,
 };
 
 class TrackedDevice : vr::ITrackedDeviceServerDriver {
@@ -25,6 +27,8 @@ public:
     // Whether SteamVR activated the device. Synchronizes with Activate(), which runs on a SteamVR
     // thread, so object_id and prop_container are safe to read afterwards.
     bool is_activated();
+    // Waits up to timeout for Activate() to leave Pending. Returns true iff state is Active.
+    bool wait_for_activation(std::chrono::milliseconds timeout);
 
 protected:
     uint64_t device_id;
@@ -44,8 +48,13 @@ private:
     // ITrackedDeviceServerDriver
     vr::EVRInitError Activate(vr::TrackedDeviceIndex_t object_id) final;
     void Deactivate() final {
-        this->device_id = vr::k_unTrackedDeviceIndexInvalid;
-        this->prop_container = vr::k_ulInvalidPropertyContainer;
+        {
+            auto guard = std::lock_guard<std::mutex>(this->activation_mutex);
+            this->object_id = vr::k_unTrackedDeviceIndexInvalid;
+            this->prop_container = vr::k_ulInvalidPropertyContainer;
+            this->activation_state.store(ActivationState::Deactivated, std::memory_order_release);
+        }
+        this->activation_condvar.notify_all();
     }
     void EnterStandby() final { }
     void* GetComponent(const char* component_name_and_version) final {

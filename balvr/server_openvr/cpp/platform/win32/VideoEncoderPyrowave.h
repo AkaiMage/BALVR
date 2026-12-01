@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 #include <wrl/client.h>
 
@@ -108,13 +109,13 @@ private:
     uint64_t m_vkWaitedTimelineVal = 0;
     balvr::vk::VkImageResource m_vkInsetImg{};
     struct PendingVulkanInset {
-        bool active = false;
         uint64_t releaseVal = 0;
         size_t targetBytes = 0;
         uint64_t targetTimestampNs = 0;
         uint16_t origins[2][2]{};
         std::chrono::steady_clock::time_point submitTime{};
-    } m_pendingVkInset;
+    };
+    std::optional<PendingVulkanInset> m_pendingVkInset;
     int m_width;
     int m_height;
     int m_refreshRate;
@@ -132,10 +133,14 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Texture2D> m_sharedTexture;
     Microsoft::WRL::ComPtr<ID3D11Fence> m_fence;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext4> m_context4;
+    enum class D3d11FenceState {
+        Idle,
+        // releaseValue was allocated on m_timeline, but the GPU encode was not submitted yet
+        // (or threw after ReleaseContext()). The next Encode() must signal it before waiting.
+        ArmedNeedsSignal,
+    };
     uint64_t m_timeline = 0;
-    // Set when releaseValue was published but the GPU encode was not submitted.
-    // The next Transmit signals it before waiting, so a failed encode cannot wedge the copy.
-    bool m_gpuReleaseArmed = false;
+    D3d11FenceState m_d3dFenceState = D3d11FenceState::Idle;
     bool m_configSent = false;
     // Reused so a multi-megabit frame does not allocate on the way to the socket.
     std::vector<uint8_t> m_bitstream;
