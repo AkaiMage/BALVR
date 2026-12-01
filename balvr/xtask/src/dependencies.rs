@@ -8,7 +8,7 @@ use xshell::{Shell, cmd};
 
 const PYROWAVE_REPO: &str = "https://github.com/AkaiMage/pyrowave";
 // Branch alvr: upstream PyroWave with BALVR's fixes, plus granite-alvr.patch for its Granite.
-const PYROWAVE_COMMIT: &str = "737b40820cb636113e07f7b3f264b1076ec50607";
+const PYROWAVE_COMMIT: &str = "7b535d43a1f272ca8ee6fdc91d28d7d6ca1685c1";
 const GRANITE_REPO: &str = "https://github.com/Themaister/Granite";
 
 pub fn choco_install(sh: &Shell, packages: &[&str]) -> Result<(), xshell::Error> {
