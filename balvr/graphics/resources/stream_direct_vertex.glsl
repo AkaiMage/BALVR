@@ -40,6 +40,8 @@ layout(location = 0) out highp vec2 out_uv;
 
 const uint N_WING = 16u;
 const uint N_CELLS = N_WING * 2u + 1u; // 33 cells per axis: [0..15]=left wing, 16=center, [17..32]=right wing
+const uint N_VERTS_AXIS = N_CELLS + 1u; // 34 unique vertices per axis (1156 unique grid verts)
+const uint GRID_UNIQUE_VERTS = N_VERTS_AXIS * N_VERTS_AXIS;
 const float PI = 3.14159265359;
 const uint INSET_SEGS = 24u;
 // Circumscribed factor 1 / cos(PI / 24) so the 24-gon strictly encloses the unit circle.
@@ -92,26 +94,6 @@ highp vec2 quad_tri_corner(uint vert_in_cell) {
     return vec2(0.0, 1.0);
 }
 
-highp vec2 cutout_perim_pt(uint k, highp vec4 rect) {
-    highp float mx = 0.5 * (rect.x + rect.z);
-    highp float my = 0.5 * (rect.y + rect.w);
-    if (k == 0u) return vec2(rect.z, my);
-    if (k == 1u) return vec2(rect.z, rect.w);
-    if (k == 2u) return vec2(mx, rect.w);
-    if (k == 3u) return vec2(rect.x, rect.w);
-    if (k == 4u) return vec2(rect.x, my);
-    if (k == 5u) return vec2(rect.x, rect.y);
-    if (k == 6u) return vec2(mx, rect.y);
-    return vec2(rect.z, rect.y);
-}
-
-highp vec2 cutout_oct_pt(uint k, highp vec4 rect, highp float r_cut) {
-    highp vec2 center = 0.5 * (rect.xy + rect.zw);
-    highp vec2 half_sz = 0.5 * (rect.zw - rect.xy) * r_cut;
-    highp float a = float(k) * (0.25 * PI);
-    return center + half_sz * vec2(cos(a), sin(a));
-}
-
 highp vec2 cutout_vertex_uv(uint local_vid, highp vec4 outer_rect, highp vec4 inset_rect, highp float r_cut) {
     uint tri = local_vid / 3u;
     uint v = local_vid - tri * 3u;
@@ -133,14 +115,20 @@ highp vec2 cutout_vertex_uv(uint local_vid, highp vec4 outer_rect, highp vec4 in
         bool bottom_edge = (vc == 2u || vc == 4u || vc == 5u);
         return vec2(right_edge ? sr.z : sr.x, bottom_edge ? sr.w : sr.y);
     }
-    // 8-gon ring: 8 sectors x 2 tris = 16 tris (tri 8..23)
+    // 16-gon ring: 16 radial trapezoid sectors x 2 tris = 32 tris (tri 8..39)
     uint rtri = tri - 8u;
     uint k = rtri >> 1u;
-    uint kn = (k + 1u) & 7u;
-    highp vec2 p0 = cutout_perim_pt(k, inset_rect);
-    highp vec2 p1 = cutout_perim_pt(kn, inset_rect);
-    highp vec2 q0 = cutout_oct_pt(k, inset_rect, r_cut);
-    highp vec2 q1 = cutout_oct_pt(kn, inset_rect, r_cut);
+    uint kn = (k + 1u) & 15u;
+    highp float a0 = float(k) * (0.125 * PI);
+    highp float a1 = float(kn) * (0.125 * PI);
+    highp vec2 d0 = vec2(cos(a0), sin(a0));
+    highp vec2 d1 = vec2(cos(a1), sin(a1));
+    highp vec2 center = 0.5 * (inset_rect.xy + inset_rect.zw);
+    highp vec2 half_sz = 0.5 * (inset_rect.zw - inset_rect.xy);
+    highp vec2 p0 = center + half_sz * (d0 / max(abs(d0.x), abs(d0.y)));
+    highp vec2 p1 = center + half_sz * (d1 / max(abs(d1.x), abs(d1.y)));
+    highp vec2 q0 = center + (half_sz * r_cut) * d0;
+    highp vec2 q1 = center + (half_sz * r_cut) * d1;
     if ((rtri & 1u) == 0u) {
         if (v == 0u) return p0;
         if (v == 1u) return p1;
@@ -167,21 +155,11 @@ void main() {
         highp float x_hi = enable_ffe ? ((view_idx == 1u) ? (1.0 - u.ffe_bounds.x) : u.ffe_bounds.z) : 1.0;
         highp float y_lo = enable_ffe ? u.ffe_bounds.y : 0.0;
         highp float y_hi = enable_ffe ? u.ffe_bounds.w : 1.0;
-        uint grid_verts = enable_ffe ? (N_CELLS * N_CELLS * 6u) : 0u;
+        uint grid_verts = enable_ffe ? GRID_UNIQUE_VERTS : 0u;
 
         if (vid < grid_verts) {
-            uint cell = vid / 6u;
-            uint vc = vid - cell * 6u;
-            uint cy = cell / N_CELLS;
-            uint cx = cell - cy * N_CELLS;
-            if (draw_mode == 2u && cx == N_WING && cy == N_WING) {
-                // Skip center cell; replaced by watertight 8-gon cutout appended after grid_verts.
-                gl_Position = vec4(0.0, 0.0, 0.0, 1.0);
-                out_uv = vec2(0.0);
-                return;
-            }
-            uint vx = cx + ((vc == 1u || vc == 2u || vc == 4u) ? 1u : 0u);
-            uint vy = cy + ((vc == 2u || vc == 4u || vc == 5u) ? 1u : 0u);
+            uint vy = vid / N_VERTS_AXIS;
+            uint vx = vid - vy * N_VERTS_AXIS;
             uv = vec2(grid_coord(vx, x_lo, x_hi), grid_coord(vy, y_lo, y_hi));
         } else {
             uv = cutout_vertex_uv(

@@ -337,6 +337,8 @@ struct DirectStreamBackend {
     vert_module: vk::ShaderModule,
     frag_module: vk::ShaderModule,
     inset_frag_module: vk::ShaderModule,
+    ffe_index_buffer: vk::Buffer,
+    ffe_index_memory: vk::DeviceMemory,
     ubo_ring: DynamicUboRing,
     main_pipelines: RefCell<HashMap<(AhbLayoutKey, DirectMainSpec, bool), DirectCachedPipeline>>,
     inset_pipelines: RefCell<HashMap<(AhbLayoutKey, DirectInsetSpec, bool), DirectCachedPipeline>>,
@@ -827,6 +829,83 @@ impl DirectStreamBackend {
         // Up to 4 draws (2 eyes x (main + foveal inset)) per frame in the ring.
         let ubo_ring = DynamicUboRing::new(core, 4, mem::size_of::<DirectStreamUniforms>() as u64);
 
+        // Static u16 index buffer for the 33x33 FFE mesh (1,156 unique vertices vs 6,534
+        // unindexed = 5.65x fewer VS invocations/eye):
+        //   Range A [0..6534): full 33x33 grid (draw_mode == 1)
+        //   Range B [6534..13182): 33x33 grid minus center cell (16,16) + 120 16-gon cutout verts
+        const FFE_N_WING: u16 = 16;
+        const FFE_N_CELLS: u16 = FFE_N_WING * 2 + 1; // 33
+        const FFE_N_VERTS_AXIS: u16 = FFE_N_CELLS + 1; // 34
+        const FFE_GRID_UNIQUE_VERTS: u16 = FFE_N_VERTS_AXIS * FFE_N_VERTS_AXIS; // 1156
+        const FFE_CUTOUT_VERTS: u16 = 40 * 3; // 120 (8 frame tris + 32 16-gon ring tris)
+        let mut ffe_indices = Vec::with_capacity(
+            (FFE_N_CELLS as usize * FFE_N_CELLS as usize * 6) * 2 + FFE_CUTOUT_VERTS as usize,
+        );
+        let push_grid = |out: &mut Vec<u16>, skip_center: bool| {
+            for cy in 0..FFE_N_CELLS {
+                for cx in 0..FFE_N_CELLS {
+                    if skip_center && cx == FFE_N_WING && cy == FFE_N_WING {
+                        continue;
+                    }
+                    let v00 = cy * FFE_N_VERTS_AXIS + cx;
+                    let v10 = v00 + 1;
+                    let v01 = v00 + FFE_N_VERTS_AXIS;
+                    let v11 = v01 + 1;
+                    out.extend_from_slice(&[v00, v10, v11, v00, v11, v01]);
+                }
+            }
+        };
+        push_grid(&mut ffe_indices, false);
+        push_grid(&mut ffe_indices, true);
+        for i in 0..FFE_CUTOUT_VERTS {
+            ffe_indices.push(FFE_GRID_UNIQUE_VERTS + i);
+        }
+        let ffe_index_bytes = (ffe_indices.len() * mem::size_of::<u16>()) as u64;
+        let (ffe_index_buffer, ffe_index_memory) = unsafe {
+            let buffer = device
+                .create_buffer(
+                    &vk::BufferCreateInfo::default()
+                        .size(ffe_index_bytes)
+                        .usage(vk::BufferUsageFlags::INDEX_BUFFER)
+                        .sharing_mode(vk::SharingMode::EXCLUSIVE),
+                    None,
+                )
+                .expect("vkCreateBuffer (FFE index buffer) failed");
+            let req = device.get_buffer_memory_requirements(buffer);
+            let mem_type = core
+                .find_memory_type(
+                    req.memory_type_bits,
+                    vk::MemoryPropertyFlags::DEVICE_LOCAL
+                        | vk::MemoryPropertyFlags::HOST_VISIBLE
+                        | vk::MemoryPropertyFlags::HOST_COHERENT,
+                )
+                .or_else(|| {
+                    core.find_memory_type(
+                        req.memory_type_bits,
+                        vk::MemoryPropertyFlags::HOST_VISIBLE
+                            | vk::MemoryPropertyFlags::HOST_COHERENT,
+                    )
+                })
+                .expect("No HOST_VISIBLE|HOST_COHERENT memory type for FFE index buffer");
+            let memory = device
+                .allocate_memory(
+                    &vk::MemoryAllocateInfo::default()
+                        .allocation_size(req.size)
+                        .memory_type_index(mem_type),
+                    None,
+                )
+                .expect("vkAllocateMemory (FFE index buffer) failed");
+            device
+                .bind_buffer_memory(buffer, memory, 0)
+                .expect("vkBindBufferMemory (FFE index buffer) failed");
+            let ptr = device
+                .map_memory(memory, 0, ffe_index_bytes, vk::MemoryMapFlags::empty())
+                .expect("vkMapMemory (FFE index buffer) failed") as *mut u16;
+            std::ptr::copy_nonoverlapping(ffe_indices.as_ptr(), ptr, ffe_indices.len());
+            device.unmap_memory(memory);
+            (buffer, memory)
+        };
+
         // Gate per-frame Vulkan timestamp queries behind `BALVR_DIRECT_GPU_TIMER` because
         // `BOTTOM_OF_PIPE` timestamps force an Adreno 650 `CP_WAIT_FOR_IDLE` pipeline drain
         // every frame.
@@ -897,6 +976,8 @@ impl DirectStreamBackend {
             vert_module,
             frag_module,
             inset_frag_module,
+            ffe_index_buffer,
+            ffe_index_memory,
             ubo_ring,
             main_pipelines: RefCell::new(HashMap::new()),
             inset_pipelines: RefCell::new(HashMap::new()),
@@ -2072,28 +2153,49 @@ impl DirectStreamBackend {
                             && (q[3] - q[1]) > 1e-3;
                         // Slightly more conservative inset when the foveal inset is a separate
                         // OpenXR quad so ATW bilinear filtering never exposes a seam.
-                        let safety = if use_standalone_quad { 0.90 } else { 0.94 };
+                        let safety = if use_standalone_quad { 0.95 } else { 0.96 };
                         can_cutout.then_some((q, (1.0 - edge_fade) * safety))
                     });
 
-                    const MAIN_FFE_GRID_VERTS: u32 = 33 * 33 * 6; // 6534
-                    const CUTOUT_VERTS: u32 = 24 * 3; // 72 (4 frame strips + 8-gon ring)
-                    let (main_draw_mode, main_vert_count, main_quad_rect, cutout_r) =
-                        if let Some((crect, r_cut)) = cutout_rect_and_r {
-                            let verts = if ffe_enabled {
-                                MAIN_FFE_GRID_VERTS + CUTOUT_VERTS
-                            } else {
-                                CUTOUT_VERTS
-                            };
-                            (2u32, verts, crect, r_cut)
-                        } else if ffe_enabled {
-                            (1u32, MAIN_FFE_GRID_VERTS, [0.0, 0.0, 1.0, 1.0], 0.0)
+                    const FFE_FULL_INDICES: u32 = 33 * 33 * 6; // 6534
+                    const FFE_CUTOUT_FIRST_INDEX: u32 = FFE_FULL_INDICES;
+                    const CUTOUT_VERTS: u32 = 40 * 3; // 120 (8 frame tris + 32 16-gon ring tris)
+                    const FFE_CUTOUT_INDICES: u32 = (33 * 33 - 1) * 6 + CUTOUT_VERTS; // 6648
+                    let (
+                        main_draw_mode,
+                        main_indexed,
+                        main_count,
+                        main_first_index,
+                        main_quad_rect,
+                        cutout_r,
+                    ) = if let Some((crect, r_cut)) = cutout_rect_and_r {
+                        if ffe_enabled {
+                            (
+                                2u32,
+                                true,
+                                FFE_CUTOUT_INDICES,
+                                FFE_CUTOUT_FIRST_INDEX,
+                                crect,
+                                r_cut,
+                            )
                         } else {
-                            (0u32, 6u32, [0.0, 0.0, 1.0, 1.0], 0.0)
-                        };
+                            (2u32, false, CUTOUT_VERTS, 0u32, crect, r_cut)
+                        }
+                    } else if ffe_enabled {
+                        (
+                            1u32,
+                            true,
+                            FFE_FULL_INDICES,
+                            0u32,
+                            [0.0, 0.0, 1.0, 1.0],
+                            0.0,
+                        )
+                    } else {
+                        (0u32, false, 6u32, 0u32, [0.0, 0.0, 1.0, 1.0], 0.0)
+                    };
 
-                    // Draw #1: Vertex-mesh FFE main eye (zero per-pixel sqrt/FFE branches, and
-                    // watertight 8-gon cutout around the opaque foveal inset core).
+                    // Draw #1: Indexed vertex-mesh FFE main eye (1,156 unique grid verts, zero
+                    // per-pixel sqrt/FFE branches, and watertight 16-gon inset cutout).
                     let main_ubo = DirectStreamUniforms {
                         reprojection_transform: transform.to_cols_array(),
                         ffe_bounds: ffe_eye.bounds,
@@ -2128,7 +2230,17 @@ impl DirectStreamBackend {
                             &[main_set, self.ubo_ring.descriptor_set],
                             &[main_ubo_offset],
                         );
-                        device.cmd_draw(cmd, main_vert_count, 1, 0, 0);
+                        if main_indexed {
+                            device.cmd_bind_index_buffer(
+                                cmd,
+                                self.ffe_index_buffer,
+                                0,
+                                vk::IndexType::UINT16,
+                            );
+                            device.cmd_draw_indexed(cmd, main_count, 1, main_first_index, 0, 0);
+                        } else {
+                            device.cmd_draw(cmd, main_count, 1, 0, 0);
+                        }
                     }
 
                     // Draw #2: 2-ring 24-gon circular foveal 4:4:4 inset blended directly in
@@ -2567,6 +2679,8 @@ impl Drop for DirectStreamBackend {
             if let Some(ref timer) = self.gpu_timer {
                 device.destroy_query_pool(timer.borrow().pool, None);
             }
+            device.destroy_buffer(self.ffe_index_buffer, None);
+            device.free_memory(self.ffe_index_memory, None);
             for (_, cached) in self.main_pipelines.get_mut().drain() {
                 device.destroy_pipeline(cached.pipeline, None);
                 device.destroy_pipeline_layout(cached.layout, None);
