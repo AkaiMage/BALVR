@@ -1,6 +1,6 @@
 use super::{
     DecodedFrame, GraphicsContext, MAX_PUSH_CONSTANTS_SIZE, PanelSwapchainImage,
-    ahb::AhbLayoutKey,
+    ahb::{AhbLayoutKey, PreparedImport},
     staging::{FovealInset, StagingRenderer, picture_scale_from_size},
     vk_util::{
         DynamicUboRing, FRAME_RING, StagedOptimalFdmImage, as_bytes, cmd_image_barrier,
@@ -259,26 +259,82 @@ impl StreamRenderer {
 #[derive(Debug)]
 struct DirectEyeSlot {
     color_view: vk::ImageView,
-    fdm_view: vk::ImageView,
     /// Single-attachment (`color_view`) framebuffer for `render_pass_plain` /
     /// `render_pass_plain_noclear`. Also used for clear-only frames (before the first video frame
     /// arrives) so we never submit a 0-draw FDM render pass — Adreno 650's `vulkan.kona.so`
     /// dereferences `NULL + 0x10` in `vkEndCommandBuffer` when an FDM render pass has an empty
     /// draw list.
     plain_framebuffer: vk::Framebuffer,
-    /// Runtime-FDM framebuffer (`[color_view, fdm_view]`), or `null` when using `app_fdm` or
-    /// plain swapchains.
-    fdm_framebuffer: vk::Framebuffer,
-    uses_fdm: bool,
 }
 
 #[derive(Debug)]
 struct DirectEyeTarget {
     render_pass_plain: vk::RenderPass,
     render_pass_plain_noclear: vk::RenderPass,
-    render_pass_fdm: Option<vk::RenderPass>,
-    render_pass_fdm_noclear: Option<vk::RenderPass>,
     slots: Vec<DirectEyeSlot>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FdmRenderPasses {
+    clear: vk::RenderPass,
+    noclear: vk::RenderPass,
+}
+
+#[derive(Debug)]
+struct RuntimeFdmSlot {
+    fdm_view: vk::ImageView,
+    fdm_framebuffer: vk::Framebuffer,
+}
+
+#[derive(Clone, Copy)]
+struct UploadedFdmKey {
+    center: Vec2,
+    standalone_quad: bool,
+}
+
+struct AppFdmState {
+    level: u8,
+    images: [[StagedOptimalFdmImage; FRAME_RING]; 2],
+    framebuffers: [Vec<[vk::Framebuffer; FRAME_RING]>; 2],
+    /// Last uploaded gaze center UV and standalone-quad flag per `(eye, ring_slot)` so
+    /// stationary/fixed FDM skips redundant staging fills, DMA copies, and barriers.
+    uploaded: [[Option<UploadedFdmKey>; FRAME_RING]; 2],
+    logged_dynamic_update: bool,
+}
+
+enum DirectFdmMode {
+    Disabled,
+    Runtime {
+        passes: [Option<FdmRenderPasses>; 2],
+        slots: [Vec<Option<RuntimeFdmSlot>>; 2],
+    },
+    App {
+        passes: [FdmRenderPasses; 2],
+        state: RefCell<AppFdmState>,
+    },
+}
+
+impl DirectFdmMode {
+    fn passes_for(&self, eye: usize, slot: usize) -> Option<FdmRenderPasses> {
+        match self {
+            Self::Disabled => None,
+            Self::Runtime { passes, slots } => {
+                if slots[eye].get(slot).and_then(Option::as_ref).is_some() {
+                    passes[eye]
+                } else {
+                    None
+                }
+            }
+            Self::App { passes, .. } => Some(passes[eye]),
+        }
+    }
+
+    fn runtime_framebuffer(&self, eye: usize, slot: usize) -> Option<vk::Framebuffer> {
+        match self {
+            Self::Runtime { slots, .. } => slots[eye][slot].as_ref().map(|s| s.fdm_framebuffer),
+            Self::Disabled | Self::App { .. } => None,
+        }
+    }
 }
 
 struct DirectCachedPipeline {
@@ -287,10 +343,23 @@ struct DirectCachedPipeline {
 }
 
 #[derive(Clone)]
+enum RetainedStereoFrame {
+    SideBySide(DecodedFrame),
+    PerEye([DecodedFrame; 2]),
+}
+
+#[derive(Clone)]
 struct RetainedDirectFrame {
-    frames: [Option<DecodedFrame>; 2],
-    per_eye: bool,
+    stereo: RetainedStereoFrame,
     foveal_inset: Option<FovealInset>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum SlotTiming {
+    #[default]
+    None,
+    MainOnly,
+    MainAndQuad,
 }
 
 #[derive(Default)]
@@ -298,8 +367,7 @@ struct DirectSlotResources {
     frames: [Option<DecodedFrame>; 3],
     wait_semaphores: [vk::Semaphore; 3],
     wait_semaphore_count: usize,
-    has_timing: bool,
-    has_quad_timing: bool,
+    timing: SlotTiming,
 }
 
 struct DirectGpuTimer {
@@ -315,17 +383,6 @@ struct DirectGpuTimer {
     max_ms: f64,
 }
 
-struct AppFdmState {
-    level: u8,
-    images: [[StagedOptimalFdmImage; FRAME_RING]; 2],
-    framebuffers: [Vec<[vk::Framebuffer; FRAME_RING]>; 2],
-    /// Last uploaded gaze center UV and standalone-quad flag per `(eye, ring_slot)` so
-    /// stationary/fixed FDM skips redundant staging fills, DMA copies, and barriers.
-    slot_centers: [[Option<Vec2>; FRAME_RING]; 2],
-    slot_standalone_quad: [[bool; FRAME_RING]; 2],
-    logged_dynamic_update: bool,
-}
-
 struct DirectStreamBackend {
     context: Rc<GraphicsContext>,
     color_format: vk::Format,
@@ -333,7 +390,7 @@ struct DirectStreamBackend {
     encoded_view_resolution: UVec2,
     eyes: [DirectEyeTarget; 2],
     inset_quad_fbs: RefCell<HashMap<(u64, u32), (vk::ImageView, vk::Framebuffer)>>,
-    app_fdm: Option<RefCell<AppFdmState>>,
+    fdm: DirectFdmMode,
     vert_module: vk::ShaderModule,
     frag_module: vk::ShaderModule,
     inset_frag_module: vk::ShaderModule,
@@ -348,7 +405,6 @@ struct DirectStreamBackend {
     last_foveation_center_shifts: Cell<Option<[Vec2; 2]>>,
     enable_srgb_correction: bool,
     fix_limited_range: bool,
-    ten_bit: bool,
     encoding_gamma: f32,
     transfer_poly: Option<([f32; 4], [f32; 4], f32)>,
     toe_transfer_poly_cache: RefCell<(f32, ([f32; 4], [f32; 4], f32))>,
@@ -516,7 +572,7 @@ impl DirectStreamBackend {
         foveated_encoding: Option<BalvrFoveatedEncodingParams>,
         enable_srgb_correction: bool,
         fix_limited_range: bool,
-        ten_bit: bool,
+        _ten_bit: bool,
         encoding_gamma: f32,
         app_fdm_level: Option<u8>,
     ) -> Self {
@@ -671,8 +727,11 @@ impl DirectStreamBackend {
             });
 
         let mut eyes = Vec::with_capacity(2);
+        let mut app_fdm_passes: [Option<FdmRenderPasses>; 2] = [None, None];
         let mut app_fdm_framebuffers: [Vec<[vk::Framebuffer; FRAME_RING]>; 2] =
             [Vec::new(), Vec::new()];
+        let mut runtime_fdm_passes: [Option<FdmRenderPasses>; 2] = [None, None];
+        let mut runtime_fdm_slots: [Vec<Option<RuntimeFdmSlot>>; 2] = [Vec::new(), Vec::new()];
         let mut any_fdm = false;
         let mut fdm_size = UVec2::ZERO;
         for (eye_idx, eye_images) in swapchain_images.into_iter().enumerate() {
@@ -684,14 +743,10 @@ impl DirectStreamBackend {
                 None,
                 vk::AttachmentLoadOp::DONT_CARE,
             );
-            let eye_has_runtime_fdm = core.supports_fragment_density_map
+            let eye_has_runtime_fdm = use_app_fdm_level.is_none()
+                && core.supports_fragment_density_map
                 && eye_images.iter().any(|img| img.foveation_image != 0);
-            let fdm_layout = if use_app_fdm_level.is_some() || eye_has_runtime_fdm {
-                Some(vk::ImageLayout::FRAGMENT_DENSITY_MAP_OPTIMAL_EXT)
-            } else {
-                None
-            };
-            let render_pass_fdm = fdm_layout.map(|layout| {
+            let fdm_passes = if use_app_fdm_level.is_some() || eye_has_runtime_fdm {
                 any_fdm = true;
                 if fdm_size == UVec2::ZERO {
                     if let Some(ref imgs) = app_fdm_images {
@@ -701,21 +756,29 @@ impl DirectStreamBackend {
                         fdm_size = img.foveation_size;
                     }
                 }
-                create_direct_render_pass(
-                    device,
-                    color_format,
-                    Some(layout),
-                    vk::AttachmentLoadOp::CLEAR,
-                )
-            });
-            let render_pass_fdm_noclear = fdm_layout.map(|layout| {
-                create_direct_render_pass(
-                    device,
-                    color_format,
-                    Some(layout),
-                    vk::AttachmentLoadOp::DONT_CARE,
-                )
-            });
+                let layout = vk::ImageLayout::FRAGMENT_DENSITY_MAP_OPTIMAL_EXT;
+                Some(FdmRenderPasses {
+                    clear: create_direct_render_pass(
+                        device,
+                        color_format,
+                        Some(layout),
+                        vk::AttachmentLoadOp::CLEAR,
+                    ),
+                    noclear: create_direct_render_pass(
+                        device,
+                        color_format,
+                        Some(layout),
+                        vk::AttachmentLoadOp::DONT_CARE,
+                    ),
+                })
+            } else {
+                None
+            };
+            if use_app_fdm_level.is_some() {
+                app_fdm_passes[eye_idx] = fdm_passes;
+            } else if eye_has_runtime_fdm {
+                runtime_fdm_passes[eye_idx] = fdm_passes;
+            }
 
             let mut slots = Vec::with_capacity(eye_images.len());
             for img in eye_images {
@@ -742,7 +805,7 @@ impl DirectStreamBackend {
                         .expect("vkCreateFramebuffer (DirectStreamBackend plain) failed")
                 };
                 if let Some(ref fdm_imgs) = app_fdm_images {
-                    let rp = render_pass_fdm.unwrap();
+                    let rp = fdm_passes.unwrap().clear;
                     let ring_fbs = std::array::from_fn(|ring_slot| {
                         let atts = [color_view, fdm_imgs[eye_idx][ring_slot].view];
                         unsafe {
@@ -760,66 +823,60 @@ impl DirectStreamBackend {
                         }
                     });
                     app_fdm_framebuffers[eye_idx].push(ring_fbs);
-                    slots.push(DirectEyeSlot {
-                        color_view,
-                        fdm_view: vk::ImageView::null(),
-                        plain_framebuffer,
-                        fdm_framebuffer: vk::Framebuffer::null(),
-                        uses_fdm: true,
-                    });
-                } else {
-                    let uses_fdm = render_pass_fdm.is_some() && img.foveation_image != 0;
-                    let (fdm_view, fdm_framebuffer) = if uses_fdm {
-                        let view = create_fdm_image_view_2d(
-                            core,
-                            vk::Image::from_raw(img.foveation_image),
-                        );
-                        let atts_fdm = [color_view, view];
-                        let fb = unsafe {
-                            device
-                                .create_framebuffer(
-                                    &vk::FramebufferCreateInfo::default()
-                                        .render_pass(render_pass_fdm.unwrap())
-                                        .attachments(&atts_fdm)
-                                        .width(target_view_resolution.x)
-                                        .height(target_view_resolution.y)
-                                        .layers(1),
-                                    None,
-                                )
-                                .expect("vkCreateFramebuffer (DirectStreamBackend FDM) failed")
-                        };
-                        (view, fb)
-                    } else {
-                        (vk::ImageView::null(), vk::Framebuffer::null())
+                } else if let Some(passes) = fdm_passes
+                    && img.foveation_image != 0
+                {
+                    let fdm_view =
+                        create_fdm_image_view_2d(core, vk::Image::from_raw(img.foveation_image));
+                    let atts_fdm = [color_view, fdm_view];
+                    let fdm_framebuffer = unsafe {
+                        device
+                            .create_framebuffer(
+                                &vk::FramebufferCreateInfo::default()
+                                    .render_pass(passes.clear)
+                                    .attachments(&atts_fdm)
+                                    .width(target_view_resolution.x)
+                                    .height(target_view_resolution.y)
+                                    .layers(1),
+                                None,
+                            )
+                            .expect("vkCreateFramebuffer (DirectStreamBackend FDM) failed")
                     };
-                    slots.push(DirectEyeSlot {
-                        color_view,
+                    runtime_fdm_slots[eye_idx].push(Some(RuntimeFdmSlot {
                         fdm_view,
-                        plain_framebuffer,
                         fdm_framebuffer,
-                        uses_fdm,
-                    });
+                    }));
+                } else if eye_has_runtime_fdm {
+                    runtime_fdm_slots[eye_idx].push(None);
                 }
+                slots.push(DirectEyeSlot {
+                    color_view,
+                    plain_framebuffer,
+                });
             }
             eyes.push(DirectEyeTarget {
                 render_pass_plain,
                 render_pass_plain_noclear,
-                render_pass_fdm,
-                render_pass_fdm_noclear,
                 slots,
             });
         }
 
-        let app_fdm = match (use_app_fdm_level, app_fdm_images.take()) {
-            (Some(level), Some(images)) => Some(RefCell::new(AppFdmState {
-                level,
-                images,
-                framebuffers: app_fdm_framebuffers,
-                slot_centers: [[None; FRAME_RING]; 2],
-                slot_standalone_quad: [[false; FRAME_RING]; 2],
-                logged_dynamic_update: false,
-            })),
-            _ => None,
+        let fdm = match (use_app_fdm_level, app_fdm_images.take()) {
+            (Some(level), Some(images)) => DirectFdmMode::App {
+                passes: [app_fdm_passes[0].unwrap(), app_fdm_passes[1].unwrap()],
+                state: RefCell::new(AppFdmState {
+                    level,
+                    images,
+                    framebuffers: app_fdm_framebuffers,
+                    uploaded: [[None; FRAME_RING]; 2],
+                    logged_dynamic_update: false,
+                }),
+            },
+            _ if any_fdm => DirectFdmMode::Runtime {
+                passes: runtime_fdm_passes,
+                slots: runtime_fdm_slots,
+            },
+            _ => DirectFdmMode::Disabled,
         };
 
         let vert_module = create_shader_module(device, STREAM_DIRECT_VERT_SPV);
@@ -972,7 +1029,7 @@ impl DirectStreamBackend {
             encoded_view_resolution,
             color_format,
             eyes: eyes.try_into().unwrap(),
-            app_fdm,
+            fdm,
             vert_module,
             frag_module,
             inset_frag_module,
@@ -988,7 +1045,6 @@ impl DirectStreamBackend {
             last_foveation_center_shifts: Cell::new(None),
             enable_srgb_correction,
             fix_limited_range,
-            ten_bit,
             encoding_gamma,
             transfer_poly,
             toe_transfer_poly_cache: RefCell::new((
@@ -1290,12 +1346,22 @@ impl DirectStreamBackend {
         inset_quad_targets: Option<([u64; 2], u32)>,
         tone_params: [f32; 4],
     ) -> Option<[[f32; 4]; 2]> {
-        let complete_input = frames[0].as_ref().is_some_and(|f| !f.is_null())
-            && (!per_eye || frames[1].as_ref().is_some_and(|f| !f.is_null()));
-        if complete_input {
+        let next_stereo = if per_eye {
+            match frames {
+                [Some(l), Some(r)] if !l.is_null() && !r.is_null() => {
+                    Some(RetainedStereoFrame::PerEye([l, r]))
+                }
+                _ => None,
+            }
+        } else {
+            match frames {
+                [Some(sbs), _] if !sbs.is_null() => Some(RetainedStereoFrame::SideBySide(sbs)),
+                _ => None,
+            }
+        };
+        if let Some(stereo) = next_stereo {
             *self.retained_frame.borrow_mut() = Some(RetainedDirectFrame {
-                frames,
-                per_eye,
+                stereo,
                 foveal_inset,
             });
         }
@@ -1338,32 +1404,12 @@ impl DirectStreamBackend {
         let mut pinned_frames: [Option<DecodedFrame>; 3] = [None, None, None];
         let mut pinned_count = 0usize;
 
-        #[allow(clippy::type_complexity)]
-        let mut eye_imports: [Option<(
-            vk::Image,
-            vk::DescriptorSet,
-            AhbLayoutKey,
-            vk::DescriptorSetLayout,
-            bool,
-            bool,
-            bool,
-            Vec2,
-        )>; 2] = [None, None];
-        #[allow(clippy::type_complexity)]
-        let mut inset_import: Option<(
-            InsetMeta,
-            vk::Image,
-            vk::DescriptorSet,
-            AhbLayoutKey,
-            vk::DescriptorSetLayout,
-            bool,
-            bool,
-            Vec2,
-        )> = None;
+        let mut eye_imports: [Option<PreparedImport>; 2] = [None, None];
+        let mut inset_import: Option<(InsetMeta, PreparedImport)> = None;
         let mut active_per_eye = per_eye;
 
         if let Some(ref retained) = *active_ref {
-            active_per_eye = retained.per_eye;
+            active_per_eye = matches!(retained.stereo, RetainedStereoFrame::PerEye(_));
 
             let mut sem_pool = self.semaphore_pool.borrow_mut();
             let mut attach_frame_sync = |frame: &DecodedFrame, is_inset: bool| {
@@ -1392,68 +1438,37 @@ impl DirectStreamBackend {
             };
 
             let mut cache = self.context.ahb_cache.borrow_mut();
-            if retained.per_eye {
-                for eye in 0..2 {
-                    let Some(ref frame) = retained.frames[eye] else {
-                        continue;
-                    };
-                    if frame.is_null() {
-                        continue;
+            match &retained.stereo {
+                RetainedStereoFrame::PerEye(eye_frames) => {
+                    for (eye, frame) in eye_frames.iter().enumerate() {
+                        attach_frame_sync(frame, false);
+                        let buffer = frame.as_ptr();
+                        if let Some(imported) =
+                            unsafe { cache.import(buffer, self.fix_limited_range, false) }
+                        {
+                            let scale = picture_scale_from_size(
+                                imported.size,
+                                self.encoded_view_resolution,
+                                &self.logged_padded_main,
+                            );
+                            eye_imports[eye] = Some(PreparedImport::from_ahb(imported, scale));
+                        }
                     }
+                }
+                RetainedStereoFrame::SideBySide(frame) => {
                     attach_frame_sync(frame, false);
                     let buffer = frame.as_ptr();
+                    let picture = self.encoded_view_resolution * UVec2::new(2, 1);
                     if let Some(imported) =
                         unsafe { cache.import(buffer, self.fix_limited_range, false) }
                     {
                         let scale = picture_scale_from_size(
                             imported.size,
-                            self.encoded_view_resolution,
+                            picture,
                             &self.logged_padded_main,
                         );
-                        let image = imported.image;
-                        let desc_set = imported.descriptor_set;
-                        let layout_key = imported.layout_key;
-                        let set_layout = imported.set_layout;
-                        let shader_id = imported.shader_ycbcr_identity;
-                        let is_ext = imported.is_external_yuv;
-                        let first_use = !imported.transitioned;
-                        imported.transitioned = true;
-                        eye_imports[eye] = Some((
-                            image, desc_set, layout_key, set_layout, shader_id, is_ext, first_use,
-                            scale,
-                        ));
-                    }
-                }
-            } else if let Some(ref frame) = retained.frames[0]
-                && !frame.is_null()
-            {
-                attach_frame_sync(frame, false);
-                let buffer = frame.as_ptr();
-                let picture = self.encoded_view_resolution * UVec2::new(2, 1);
-                if let Some(imported) =
-                    unsafe { cache.import(buffer, self.fix_limited_range, false) }
-                {
-                    let scale =
-                        picture_scale_from_size(imported.size, picture, &self.logged_padded_main);
-                    let image = imported.image;
-                    let desc_set = imported.descriptor_set;
-                    let layout_key = imported.layout_key;
-                    let set_layout = imported.set_layout;
-                    let shader_id = imported.shader_ycbcr_identity;
-                    let is_ext = imported.is_external_yuv;
-                    let first_use = !imported.transitioned;
-                    imported.transitioned = true;
-                    for eye in 0..2 {
-                        eye_imports[eye] = Some((
-                            image,
-                            desc_set,
-                            layout_key,
-                            set_layout,
-                            shader_id,
-                            is_ext,
-                            first_use && eye == 0,
-                            scale,
-                        ));
+                        let prepared = PreparedImport::from_ahb(imported, scale);
+                        eye_imports = [Some(prepared), Some(prepared)];
                     }
                 }
             }
@@ -1481,13 +1496,13 @@ impl DirectStreamBackend {
                     );
                     inset_import = Some((
                         inset_meta,
-                        native.image,
-                        desc_set,
-                        layout_key,
-                        set_layout,
-                        true,
-                        false,
-                        inset_scale,
+                        PreparedImport::from_native_vk(
+                            native.image,
+                            desc_set,
+                            layout_key,
+                            set_layout,
+                            inset_scale,
+                        ),
                     ));
                 } else if let Some(imported) =
                     unsafe { cache.import(inset.frame.as_ptr(), false, false) }
@@ -1497,23 +1512,8 @@ impl DirectStreamBackend {
                         inset_picture,
                         &self.logged_padded_inset,
                     );
-                    let image = imported.image;
-                    let desc_set = imported.descriptor_set;
-                    let layout_key = imported.layout_key;
-                    let set_layout = imported.set_layout;
-                    let is_ext = imported.is_external_yuv;
-                    let first_use = !imported.transitioned;
-                    imported.transitioned = true;
-                    inset_import = Some((
-                        inset_meta,
-                        image,
-                        desc_set,
-                        layout_key,
-                        set_layout,
-                        is_ext,
-                        first_use,
-                        inset_scale,
-                    ));
+                    inset_import =
+                        Some((inset_meta, PreparedImport::from_ahb(imported, inset_scale)));
                 }
             }
         }
@@ -1551,27 +1551,22 @@ impl DirectStreamBackend {
         let base_opaque = base_passthrough_mode == 0 && base_blend_alpha >= 0.999;
         for view_idx in 0..2 {
             let slot_idx = view_params[view_idx].swapchain_index as usize;
-            let eye_slot = &self.eyes[view_idx].slots[slot_idx];
-            let rp = if eye_slot.uses_fdm {
-                self.eyes[view_idx].render_pass_fdm.unwrap()
-            } else {
-                self.eyes[view_idx].render_pass_plain
-            };
+            let fdm_passes = self.fdm.passes_for(view_idx, slot_idx);
+            let uses_fdm = fdm_passes.is_some();
+            let rp = fdm_passes
+                .map(|p| p.clear)
+                .unwrap_or(self.eyes[view_idx].render_pass_plain);
             let has_flashlight =
                 flashlight[view_idx][0].is_some() || flashlight[view_idx][1].is_some();
-            if let Some((_, _, layout_key, set_layout, shader_ycbcr_id, is_ext_yuv, _, _)) =
-                eye_imports[view_idx]
-            {
+            if let Some(imp) = eye_imports[view_idx] {
                 let main_spec = DirectMainSpec {
                     per_eye: u32::from(active_per_eye),
                     enable_ffe: u32::from(self.foveated_encoding.is_some()),
                     srgb_to_linear: u32::from(self.enable_srgb_correction),
                     encoding_gamma: u32::from(self.encoding_gamma != 0.0),
-                    ycbcr_identity: u32::from(shader_ycbcr_id),
-                    ten_bit_yuv: u32::from(shader_ycbcr_id && self.ten_bit),
-                    fix_limited_range: u32::from(
-                        !shader_ycbcr_id && !is_ext_yuv && self.fix_limited_range,
-                    ),
+                    ycbcr_identity: 0,
+                    ten_bit_yuv: 0,
+                    fix_limited_range: u32::from(!imp.is_external_yuv && self.fix_limited_range),
                     passthrough_mode: if has_flashlight {
                         0
                     } else {
@@ -1584,14 +1579,14 @@ impl DirectStreamBackend {
                     poly_dark_cubic,
                 };
                 eye_main_pipes[view_idx] = Some(self.get_or_create_main_pipeline(
-                    layout_key,
-                    set_layout,
+                    imp.layout_key,
+                    imp.set_layout,
                     main_spec,
                     rp,
-                    eye_slot.uses_fdm,
+                    uses_fdm,
                 ));
             }
-            if let Some((_, _, _, inset_key, inset_set_layout, _, _, _)) = inset_import {
+            if let Some((_, inset_imp)) = inset_import {
                 let inset_spec = DirectInsetSpec {
                     enable_ffe: u32::from(self.foveated_encoding.is_some()),
                     srgb_to_linear: u32::from(self.enable_srgb_correction),
@@ -1605,11 +1600,11 @@ impl DirectStreamBackend {
                 let (inset_rp, inset_fdm) = if use_standalone_quad {
                     (self.eyes[0].render_pass_plain_noclear, false)
                 } else {
-                    (rp, eye_slot.uses_fdm)
+                    (rp, uses_fdm)
                 };
                 eye_inset_pipes[view_idx] = Some(self.get_or_create_inset_pipeline(
-                    inset_key,
-                    inset_set_layout,
+                    inset_imp.layout_key,
+                    inset_imp.set_layout,
                     inset_spec,
                     inset_rp,
                     inset_fdm,
@@ -1708,38 +1703,16 @@ impl DirectStreamBackend {
             main_wait_count += 1;
         }
 
-        let make_ahb_barrier = |img: vk::Image, is_ext: bool, first_use: bool| {
-            let dst_layout = if is_ext {
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-            } else {
-                vk::ImageLayout::GENERAL
-            };
-            vk::ImageMemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::empty())
-                .dst_access_mask(vk::AccessFlags::SHADER_READ)
-                .old_layout(if first_use {
-                    vk::ImageLayout::UNDEFINED
-                } else {
-                    dst_layout
-                })
-                .new_layout(dst_layout)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .image(img)
-                .subresource_range(vk::ImageSubresourceRange {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    base_mip_level: 0,
-                    level_count: 1,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                })
-        };
-
         let record_main = |cmd: vk::CommandBuffer, ring_slot: usize| {
             // `cmd_ring` has already waited on `fences[ring_slot]`, so all frames, semaphores,
             // and GPU timestamps from `FRAME_RING` submits ago are ready.
             self.ubo_ring.reset_slot(ring_slot);
-            let (prev_had_timing, prev_had_quad_timing) = {
+            let next_timing = match (self.gpu_timer.is_some(), split_quad_submit) {
+                (false, _) => SlotTiming::None,
+                (true, false) => SlotTiming::MainOnly,
+                (true, true) => SlotTiming::MainAndQuad,
+            };
+            let prev_timing = {
                 let mut slots = self.slot_resources.borrow_mut();
                 let old = mem::replace(
                     &mut slots[ring_slot],
@@ -1747,8 +1720,7 @@ impl DirectStreamBackend {
                         frames: pinned_frames,
                         wait_semaphores: pooled_semaphores,
                         wait_semaphore_count: pooled_count,
-                        has_timing: self.gpu_timer.is_some(),
-                        has_quad_timing: split_quad_submit && self.gpu_timer.is_some(),
+                        timing: next_timing,
                     },
                 );
                 // Fence for `ring_slot` has signaled, so temporary SYNC_FD payloads are
@@ -1757,13 +1729,14 @@ impl DirectStreamBackend {
                     .borrow_mut()
                     .extend_from_slice(&old.wait_semaphores[..old.wait_semaphore_count]);
                 drop(old.frames);
-                (old.has_timing, old.has_quad_timing)
+                old.timing
             };
 
             if let Some(ref timer_cell) = self.gpu_timer {
                 let mut timer = timer_cell.borrow_mut();
                 let base_q = (ring_slot * 4) as u32;
-                if prev_had_timing {
+                if prev_timing != SlotTiming::None {
+                    let prev_had_quad_timing = prev_timing == SlotTiming::MainAndQuad;
                     let mut ts = [0u64; 4];
                     let query_slice = if prev_had_quad_timing {
                         &mut ts[..4]
@@ -1847,19 +1820,16 @@ impl DirectStreamBackend {
             let mut image_barriers = [vk::ImageMemoryBarrier::default(); 3];
             let mut barrier_count = 0usize;
             for (eye, imp) in eye_imports.iter().enumerate() {
-                if let Some((img, _, _, _, _, is_ext, first_use, _)) = *imp {
+                if let Some(imp) = *imp {
                     if !active_per_eye && eye == 1 {
                         continue;
                     }
-                    image_barriers[barrier_count] = make_ahb_barrier(img, is_ext, first_use);
+                    image_barriers[barrier_count] = imp.to_shader_read_barrier();
                     barrier_count += 1;
                 }
             }
-            if !split_quad_submit
-                && let Some((_, inset_img, _, _, _, inset_is_ext, first_use, _)) = inset_import
-            {
-                image_barriers[barrier_count] =
-                    make_ahb_barrier(inset_img, inset_is_ext, first_use);
+            if !split_quad_submit && let Some((_, inset_imp)) = inset_import {
+                image_barriers[barrier_count] = inset_imp.to_shader_read_barrier();
                 barrier_count += 1;
             }
             if barrier_count > 0 {
@@ -1883,8 +1853,13 @@ impl DirectStreamBackend {
             // render pass to avoid an Adreno 650 `vulkan.kona.so` SIGSEGV on 0-draw FDM).
             let has_any_draw =
                 (0..2).any(|i| eye_imports[i].is_some() && eye_main_pipes[i].is_some());
-            let mut app_fdm_fbs = [vk::Framebuffer::null(); 2];
-            if has_any_draw && let Some(ref app_fdm_cell) = self.app_fdm {
+            let mut app_fdm_fbs: [Option<vk::Framebuffer>; 2] = [None, None];
+            if has_any_draw
+                && let DirectFdmMode::App {
+                    state: ref app_fdm_cell,
+                    ..
+                } = self.fdm
+            {
                 let mut app_fdm = app_fdm_cell.borrow_mut();
                 let level = app_fdm.level;
                 let mut centers_uv = [Vec2::splat(0.5); 2];
@@ -1926,22 +1901,25 @@ impl DirectStreamBackend {
                     layer_count: 1,
                 };
                 for (view_idx, vp) in view_params.iter().enumerate() {
-                    app_fdm_fbs[view_idx] =
-                        app_fdm.framebuffers[view_idx][vp.swapchain_index as usize][ring_slot];
+                    app_fdm_fbs[view_idx] = Some(
+                        app_fdm.framebuffers[view_idx][vp.swapchain_index as usize][ring_slot],
+                    );
                     let center = centers_uv[view_idx];
                     let size = app_fdm.images[view_idx][ring_slot].size;
                     // Skip redundant DMA copies + TRANSFER -> FRAGMENT_DENSITY_PROCESS_EXT stalls
                     // when gaze jitter is smaller than half an FDM texel (~16 px at 80x80).
                     let half_texel = 0.5 / size.x.max(1) as f32;
                     let dirty_thresh_sq = half_texel * half_texel;
-                    if app_fdm.slot_centers[view_idx][ring_slot]
-                        .is_some_and(|prev| prev.distance_squared(center) < dirty_thresh_sq)
-                        && app_fdm.slot_standalone_quad[view_idx][ring_slot] == use_standalone_quad
-                    {
+                    if app_fdm.uploaded[view_idx][ring_slot].is_some_and(|prev| {
+                        prev.standalone_quad == use_standalone_quad
+                            && prev.center.distance_squared(center) < dirty_thresh_sq
+                    }) {
                         continue;
                     }
-                    app_fdm.slot_centers[view_idx][ring_slot] = Some(center);
-                    app_fdm.slot_standalone_quad[view_idx][ring_slot] = use_standalone_quad;
+                    app_fdm.uploaded[view_idx][ring_slot] = Some(UploadedFdmKey {
+                        center,
+                        standalone_quad: use_standalone_quad,
+                    });
                     let fdm_img = &mut app_fdm.images[view_idx][ring_slot];
                     let byte_len = (size.x as usize) * (size.y as usize) * 2;
                     if byte_len <= 16384 {
@@ -2042,7 +2020,8 @@ impl DirectStreamBackend {
             }
 
             for (view_idx, vp) in view_params.iter().enumerate() {
-                let eye_slot = &self.eyes[view_idx].slots[vp.swapchain_index as usize];
+                let slot_idx = vp.swapchain_index as usize;
+                let eye_slot = &self.eyes[view_idx].slots[slot_idx];
                 let has_draw =
                     eye_imports[view_idx].is_some() && eye_main_pipes[view_idx].is_some();
                 let is_identity_reproj =
@@ -2050,19 +2029,28 @@ impl DirectStreamBackend {
                 let full_opaque_draw = has_draw && is_identity_reproj;
                 // Never begin an FDM render pass with 0 draws: Adreno 650's `vulkan.kona.so`
                 // dereferences `NULL + 0x10` in `vkEndCommandBuffer` on an empty FDM draw list.
-                let use_fdm_pass = eye_slot.uses_fdm && has_draw;
-                let render_pass = match (use_fdm_pass, full_opaque_draw) {
-                    (true, true) => self.eyes[view_idx].render_pass_fdm_noclear.unwrap(),
-                    (true, false) => self.eyes[view_idx].render_pass_fdm.unwrap(),
-                    (false, true) => self.eyes[view_idx].render_pass_plain_noclear,
-                    (false, false) => self.eyes[view_idx].render_pass_plain,
-                };
-                let framebuffer = if !use_fdm_pass {
-                    eye_slot.plain_framebuffer
-                } else if app_fdm_fbs[view_idx] != vk::Framebuffer::null() {
-                    app_fdm_fbs[view_idx]
+                let fdm_passes = if has_draw {
+                    self.fdm.passes_for(view_idx, slot_idx)
                 } else {
-                    eye_slot.fdm_framebuffer
+                    None
+                };
+                let (render_pass, framebuffer) = if let Some(passes) = fdm_passes {
+                    let rp = if full_opaque_draw {
+                        passes.noclear
+                    } else {
+                        passes.clear
+                    };
+                    let fb = app_fdm_fbs[view_idx]
+                        .or_else(|| self.fdm.runtime_framebuffer(view_idx, slot_idx))
+                        .unwrap_or(eye_slot.plain_framebuffer);
+                    (rp, fb)
+                } else {
+                    let rp = if full_opaque_draw {
+                        self.eyes[view_idx].render_pass_plain_noclear
+                    } else {
+                        self.eyes[view_idx].render_pass_plain
+                    };
+                    (rp, eye_slot.plain_framebuffer)
                 };
                 let rp_clear_values: &[vk::ClearValue] =
                     if full_opaque_draw { &[] } else { &clear_values };
@@ -2076,11 +2064,11 @@ impl DirectStreamBackend {
                     device.cmd_begin_render_pass(cmd, &rp_begin, vk::SubpassContents::INLINE);
                 }
 
-                if let (
-                    Some((_, main_set, _, _, _, _, _, main_scale)),
-                    Some((pipe_layout, pipeline)),
-                ) = (eye_imports[view_idx], eye_main_pipes[view_idx])
+                if let (Some(main_imp), Some((pipe_layout, pipeline))) =
+                    (eye_imports[view_idx], eye_main_pipes[view_idx])
                 {
+                    let main_set = main_imp.descriptor_set;
+                    let main_scale = main_imp.scale;
                     let transform = if is_identity_reproj {
                         Mat4::from_scale(Vec3::new(2.0, 2.0, 1.0))
                     } else {
@@ -2248,11 +2236,13 @@ impl DirectStreamBackend {
                     // Skipped when rendering into dedicated per-eye OpenXR quad swapchains.
                     if !use_standalone_quad
                         && let (
-                            Some((_, _, inset_set, _, _, _, _, inset_scale)),
+                            Some((_, inset_imp)),
                             Some((inset_pipe_layout, inset_pipeline)),
                             Some((origin_uv, size_uv, quad_uv, edge_fade, inset_size)),
-                        ) = (&inset_import, eye_inset_pipes[view_idx], inset_geom)
+                        ) = (inset_import, eye_inset_pipes[view_idx], inset_geom)
                     {
+                        let inset_set = &inset_imp.descriptor_set;
+                        let inset_scale = inset_imp.scale;
                         let (inset_draw_mode, inset_vert_count) = if edge_fade > 0.0 {
                             (3u32, 72 * 3) // 24 inner + 48 outer ring tris
                         } else {
@@ -2339,8 +2329,8 @@ impl DirectStreamBackend {
                     }
                 }
 
-                if let Some((_, inset_img, _, _, _, inset_is_ext, first_use, _)) = inset_import {
-                    let barrier = [make_ahb_barrier(inset_img, inset_is_ext, first_use)];
+                if let Some((_, inset_imp)) = inset_import {
+                    let barrier = [inset_imp.to_shader_read_barrier()];
                     unsafe {
                         device.cmd_pipeline_barrier(
                             cmd,
@@ -2354,11 +2344,11 @@ impl DirectStreamBackend {
                     }
                 }
 
-                if let (
-                    Some((quad_fbs, quad_size)),
-                    Some((_, _, inset_set, _, _, _, _, inset_scale)),
-                ) = (inset_quad_pass, &inset_import)
+                if let (Some((quad_fbs, quad_size)), Some((_, inset_imp))) =
+                    (inset_quad_pass, inset_import)
                 {
+                    let inset_set = &inset_imp.descriptor_set;
+                    let inset_scale = inset_imp.scale;
                     let flags = u32::from(ffe_enabled) | (u32::from(active_per_eye) << 1);
                     let quad_scissor = [vk::Rect2D {
                         offset: vk::Offset2D { x: 0, y: 0 },
@@ -2693,39 +2683,44 @@ impl Drop for DirectStreamBackend {
                 device.destroy_framebuffer(fb, None);
                 device.destroy_image_view(view, None);
             }
-            if let Some(ref mut app_fdm_cell) = self.app_fdm {
-                let app_fdm = app_fdm_cell.get_mut();
-                for eye_fbs in &app_fdm.framebuffers {
-                    for ring_fbs in eye_fbs {
-                        for &fb in ring_fbs {
-                            device.destroy_framebuffer(fb, None);
+            match &mut self.fdm {
+                DirectFdmMode::Disabled => {}
+                DirectFdmMode::Runtime { passes, slots } => {
+                    for eye_slots in slots {
+                        for slot in eye_slots.iter().flatten() {
+                            device.destroy_framebuffer(slot.fdm_framebuffer, None);
+                            device.destroy_image_view(slot.fdm_view, None);
                         }
                     }
+                    for p in passes.iter().flatten() {
+                        device.destroy_render_pass(p.clear, None);
+                        device.destroy_render_pass(p.noclear, None);
+                    }
                 }
-                for eye_imgs in &mut app_fdm.images {
-                    for img in eye_imgs {
-                        img.destroy(device);
+                DirectFdmMode::App { passes, state } => {
+                    let app_fdm = state.get_mut();
+                    for eye_fbs in &app_fdm.framebuffers {
+                        for ring_fbs in eye_fbs {
+                            for &fb in ring_fbs {
+                                device.destroy_framebuffer(fb, None);
+                            }
+                        }
+                    }
+                    for eye_imgs in &mut app_fdm.images {
+                        for img in eye_imgs {
+                            img.destroy(device);
+                        }
+                    }
+                    for p in passes {
+                        device.destroy_render_pass(p.clear, None);
+                        device.destroy_render_pass(p.noclear, None);
                     }
                 }
             }
             for eye in &self.eyes {
                 for slot in &eye.slots {
-                    if slot.plain_framebuffer != vk::Framebuffer::null() {
-                        device.destroy_framebuffer(slot.plain_framebuffer, None);
-                    }
-                    if slot.fdm_framebuffer != vk::Framebuffer::null() {
-                        device.destroy_framebuffer(slot.fdm_framebuffer, None);
-                    }
+                    device.destroy_framebuffer(slot.plain_framebuffer, None);
                     device.destroy_image_view(slot.color_view, None);
-                    if slot.fdm_view != vk::ImageView::null() {
-                        device.destroy_image_view(slot.fdm_view, None);
-                    }
-                }
-                if let Some(rp) = eye.render_pass_fdm {
-                    device.destroy_render_pass(rp, None);
-                }
-                if let Some(rp) = eye.render_pass_fdm_noclear {
-                    device.destroy_render_pass(rp, None);
                 }
                 device.destroy_render_pass(eye.render_pass_plain, None);
                 device.destroy_render_pass(eye.render_pass_plain_noclear, None);

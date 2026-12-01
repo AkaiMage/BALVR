@@ -17,7 +17,7 @@ mod audio;
 pub mod video_decoder;
 
 use balvr_common::{
-    ConnectionState, LifecycleState, ViewParams, dbg_client_core, error,
+    LifecycleState, ViewParams, dbg_client_core, error,
     glam::{UVec2, Vec2},
     parking_lot::{Mutex, RwLock},
 };
@@ -31,7 +31,7 @@ use std::{
     collections::{HashSet, VecDeque},
     sync::Arc,
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use storage::Config;
 
@@ -211,10 +211,7 @@ impl ClientCoreContext {
     /// stale pre-pause frame metadata and requests a fresh IDR frame without triggering
     /// adaptive-bitrate decoder-saturation backoff.
     pub fn set_video_paused(&self, paused: bool) {
-        let was_paused = self
-            .connection_context
-            .video_paused
-            .swap(paused, std::sync::atomic::Ordering::AcqRel);
+        let was_paused = self.connection_context.set_video_paused(paused);
         if was_paused && !paused {
             self.connection_context
                 .video_frame_metadata_queue
@@ -236,27 +233,11 @@ impl ClientCoreContext {
 
         *self.lifecycle_state.write() = LifecycleState::Idle;
 
-        // disconnected_notif has no predicate. Recheck the connection state so
-        // a notify that arrives before the wait cannot park this thread.
-        let started = Instant::now();
-        let disconnected_notif = &self.connection_context.disconnected_notif;
-        loop {
-            let mut connection_state_lock = self.connection_context.state.write();
-            if *connection_state_lock == ConnectionState::Disconnected {
-                break;
-            }
-            if started.elapsed() > Duration::from_secs(5) {
-                error!("Timed out waiting for the stream to disconnect");
-                break;
-            }
-            let mutex = balvr_common::parking_lot::Mutex::new(());
-            let mut guard = mutex.lock();
-            balvr_common::parking_lot::RwLockWriteGuard::unlocked(
-                &mut connection_state_lock,
-                move || {
-                    disconnected_notif.wait_for(&mut guard, Duration::from_millis(200));
-                },
-            );
+        if !self
+            .connection_context
+            .wait_disconnected(Duration::from_secs(5))
+        {
+            error!("Timed out waiting for the stream to disconnect");
         }
     }
 
@@ -578,9 +559,7 @@ impl ClientCoreContext {
     pub fn report_fatal_decoder_error(&self, error: &str) {
         error!("Fatal decoder error, restarting connection: {error}");
 
-        // The connection loop observes changes on this value
-        self.connection_context
-            .set_state(ConnectionState::Disconnecting);
+        self.connection_context.request_disconnect();
     }
 
     /// Records compositor start in statistics without scanning the metadata queue.

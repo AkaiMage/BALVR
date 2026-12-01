@@ -164,10 +164,32 @@ pub const LOBBY_LAUNCH_BUTTON_RECTS: [(LobbyButton, [f32; 4]); 2] = [
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LobbyStatus {
+    Searching { headline: String, detail: String },
+    Error { headline: String, detail: String },
+    Connecting { headline: String, detail: String },
+}
+
+impl LobbyStatus {
+    fn from_message(headline: String, detail: String) -> Self {
+        let lower = headline.to_ascii_lowercase();
+        if lower.contains("fail") || lower.contains("error") {
+            Self::Error { headline, detail }
+        } else if lower.contains("searching")
+            || lower.contains("disconnected")
+            || lower.contains("timed out")
+        {
+            Self::Searching { headline, detail }
+        } else {
+            Self::Connecting { headline, detail }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LobbyCardState {
     pub version: String,
-    pub headline: String,
-    pub detail: String,
+    pub status: LobbyStatus,
     pub hostname: String,
     pub ip: String,
     pub usb_connected: bool,
@@ -206,18 +228,14 @@ impl LobbyCardState {
                 body_lines.push(line);
             }
         }
-        if let Some((first, rest)) = body_lines.split_first() {
-            self.headline = (*first).to_owned();
-            self.detail = rest.join("\n");
+        self.status = if let Some((first, rest)) = body_lines.split_first() {
+            LobbyStatus::from_message((*first).to_owned(), rest.join("\n"))
         } else {
-            self.headline = "Searching for streamer...".to_owned();
-            self.detail = "Open BALVR on your PC to connect".to_owned();
-        }
-    }
-
-    fn is_idle_searching(&self) -> bool {
-        let h = self.headline.to_ascii_lowercase();
-        h.contains("searching") || h.contains("disconnected") || h.contains("timed out")
+            LobbyStatus::Searching {
+                headline: "Searching for streamer...".to_owned(),
+                detail: "Open BALVR on your PC to connect".to_owned(),
+            }
+        };
     }
 }
 
@@ -225,8 +243,10 @@ impl Default for LobbyCardState {
     fn default() -> Self {
         Self {
             version: String::new(),
-            headline: "Searching for streamer...".to_owned(),
-            detail: "Open BALVR on your PC to connect".to_owned(),
+            status: LobbyStatus::Searching {
+                headline: "Searching for streamer...".to_owned(),
+                detail: "Open BALVR on your PC to connect".to_owned(),
+            },
             hostname: String::new(),
             ip: String::new(),
             usb_connected: false,
@@ -1796,52 +1816,47 @@ impl LobbyRenderer {
             None,
         );
 
-        let is_error = state.headline.to_ascii_lowercase().contains("fail")
-            || state.headline.to_ascii_lowercase().contains("error");
-        let usb_idle = state.usb_connected && state.is_idle_searching();
         let pc_ready_headline;
         let pc_ready_detail;
-        let (headline_text, detail_text, dot_col, glow_col) = if is_error {
-            (
-                state.headline.as_str(),
-                state.detail.as_str(),
+        let (headline_text, detail_text, dot_col, glow_col) = match &state.status {
+            LobbyStatus::Error { headline, detail } => (
+                headline.as_str(),
+                detail.as_str(),
                 [248, 113, 113, 255],
                 [248, 113, 113, 70],
-            )
-        } else if let Some(launching) = &state.launching {
-            (
-                launching.as_str(),
+            ),
+            _ if state.launching.is_some() => (
+                state.launching.as_deref().unwrap(),
                 "Your PC is starting the streamer and will connect automatically.",
                 [74, 172, 255, 255],
                 [74, 172, 255, 70],
-            )
-        } else if let Some((pc_name, via)) = &state.pc_agent
-            && state.is_idle_searching()
-        {
-            pc_ready_headline = format!("PC Ready · {pc_name}");
-            pc_ready_detail = format!(
-                "Connected to your PC agent over {via}.\nChoose Start VR or Start Desktop below."
-            );
-            (
-                pc_ready_headline.as_str(),
-                pc_ready_detail.as_str(),
-                [76, 224, 178, 255],
-                [76, 224, 178, 70],
-            )
-        } else if usb_idle {
-            (
+            ),
+            LobbyStatus::Searching { .. } if state.pc_agent.is_some() => {
+                let (pc_name, via) = state.pc_agent.as_ref().unwrap();
+                pc_ready_headline = format!("PC Ready · {pc_name}");
+                pc_ready_detail = format!(
+                    "Connected to your PC agent over {via}.\nChoose Start VR or Start Desktop below."
+                );
+                (
+                    pc_ready_headline.as_str(),
+                    pc_ready_detail.as_str(),
+                    [76, 224, 178, 255],
+                    [76, 224, 178, 70],
+                )
+            }
+            LobbyStatus::Searching { .. } if state.usb_connected => (
                 "USB Connected · Waiting for PC",
                 "Headset is plugged in and reachable over ADB.\nLaunch BALVR on your PC to start streaming.",
                 [76, 224, 178, 255],
                 [76, 224, 178, 70],
-            )
-        } else {
-            (
-                state.headline.as_str(),
-                state.detail.as_str(),
+            ),
+            LobbyStatus::Searching { headline, detail }
+            | LobbyStatus::Connecting { headline, detail } => (
+                headline.as_str(),
+                detail.as_str(),
                 [74, 172, 255, 255],
                 [74, 172, 255, 70],
-            )
+            ),
         };
 
         draw_circle(&mut buf, 108.0, 226.0, 17.0, glow_col);

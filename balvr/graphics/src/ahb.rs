@@ -13,7 +13,7 @@
 
 use crate::vk_util::VulkanCore;
 use ash::vk::{self, Handle as _};
-use balvr_common::glam::UVec2;
+use balvr_common::glam::{UVec2, Vec2};
 use std::{collections::HashMap, ffi::c_void, sync::Arc};
 
 #[cfg(target_os = "android")]
@@ -37,9 +37,6 @@ pub(crate) struct AhbSamplerProfile {
     pub conversion: vk::SamplerYcbcrConversion,
     pub sampler: vk::Sampler,
     pub set_layout: vk::DescriptorSetLayout,
-    /// True if the YCbCr conversion uses `YCBCR_IDENTITY` (shader must apply BT.709 full matrix).
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-    pub shader_ycbcr_identity: bool,
 }
 
 pub(crate) struct ImportedAhb {
@@ -53,12 +50,93 @@ pub(crate) struct ImportedAhb {
     pub desc_pool: vk::DescriptorPool,
     pub layout_key: AhbLayoutKey,
     pub set_layout: vk::DescriptorSetLayout,
-    pub shader_ycbcr_identity: bool,
-    pub is_external_yuv: bool,
-    /// False before the first Vulkan barrier on this `VkImage` (`initialLayout = UNDEFINED`).
-    pub transitioned: bool,
+    /// Current Vulkan image layout (`UNDEFINED` before first barrier, then `sample_layout`).
+    pub current_layout: vk::ImageLayout,
+    /// Target layout expected by the descriptor set (`SHADER_READ_ONLY_OPTIMAL` for external YUV,
+    /// `GENERAL` for PyroWave RGBA AHB).
+    pub sample_layout: vk::ImageLayout,
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub last_used: u64,
+}
+
+impl ImportedAhb {
+    pub fn is_external_yuv(&self) -> bool {
+        matches!(self.layout_key, AhbLayoutKey::ExternalYuv { .. })
+    }
+
+    /// Advances `current_layout` to `sample_layout` and returns `(old_layout, new_layout)`
+    /// for a Vulkan image memory barrier.
+    pub fn take_sample_barrier_layouts(&mut self) -> (vk::ImageLayout, vk::ImageLayout) {
+        let old = self.current_layout;
+        self.current_layout = self.sample_layout;
+        (old, self.sample_layout)
+    }
+}
+
+/// Snapshot of an imported AHB or native Vulkan image ready for shader sampling in a frame.
+#[derive(Clone, Copy)]
+pub(crate) struct PreparedImport {
+    pub image: vk::Image,
+    pub descriptor_set: vk::DescriptorSet,
+    pub layout_key: AhbLayoutKey,
+    pub set_layout: vk::DescriptorSetLayout,
+    pub is_external_yuv: bool,
+    pub old_layout: vk::ImageLayout,
+    pub new_layout: vk::ImageLayout,
+    pub scale: Vec2,
+}
+
+impl PreparedImport {
+    pub fn from_ahb(imported: &mut ImportedAhb, scale: Vec2) -> Self {
+        let (old_layout, new_layout) = imported.take_sample_barrier_layouts();
+        Self {
+            image: imported.image,
+            descriptor_set: imported.descriptor_set,
+            layout_key: imported.layout_key,
+            set_layout: imported.set_layout,
+            is_external_yuv: imported.is_external_yuv(),
+            old_layout,
+            new_layout,
+            scale,
+        }
+    }
+
+    pub fn from_native_vk(
+        image: vk::Image,
+        descriptor_set: vk::DescriptorSet,
+        layout_key: AhbLayoutKey,
+        set_layout: vk::DescriptorSetLayout,
+        scale: Vec2,
+    ) -> Self {
+        Self {
+            image,
+            descriptor_set,
+            layout_key,
+            set_layout,
+            is_external_yuv: true,
+            old_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            new_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            scale,
+        }
+    }
+
+    pub fn to_shader_read_barrier(self) -> vk::ImageMemoryBarrier<'static> {
+        vk::ImageMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::empty())
+            .dst_access_mask(vk::AccessFlags::SHADER_READ)
+            .old_layout(self.old_layout)
+            .new_layout(self.new_layout)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(self.image)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -103,10 +181,6 @@ impl AhbImportCache {
             native_entries: HashMap::new(),
             use_counter: 0,
         }
-    }
-
-    pub fn get_profile(&self, key: AhbLayoutKey) -> Option<&AhbSamplerProfile> {
-        self.profiles.get(&key)
     }
 
     /// Ensures the standard (non-YCbCr) immutable-sampler layout exists and returns it.
@@ -156,7 +230,6 @@ impl AhbImportCache {
                     conversion: vk::SamplerYcbcrConversion::null(),
                     sampler,
                     set_layout,
-                    shader_ycbcr_identity: false,
                 },
             );
         }
@@ -241,7 +314,7 @@ impl AhbImportCache {
             let is_external_yuv =
                 format_props.format == vk::Format::UNDEFINED && format_props.external_format != 0;
 
-            let (layout_key, conversion, set_layout, shader_ycbcr_identity) = if is_external_yuv {
+            let (layout_key, conversion, set_layout) = if is_external_yuv {
                 let lkey = AhbLayoutKey::ExternalYuv {
                     external_format: format_props.external_format,
                     fix_limited_range,
@@ -251,14 +324,13 @@ impl AhbImportCache {
                     self.profiles.insert(lkey, profile);
                 }
                 let p = self.profiles.get(&lkey).unwrap();
-                (lkey, p.conversion, p.set_layout, p.shader_ycbcr_identity)
+                (lkey, p.conversion, p.set_layout)
             } else {
                 let p = self.ensure_standard_profile(nearest);
                 (
                     AhbLayoutKey::Standard { nearest },
                     vk::SamplerYcbcrConversion::null(),
                     p.set_layout,
-                    false,
                 )
             };
 
@@ -427,9 +499,8 @@ impl AhbImportCache {
                 desc_pool,
                 layout_key,
                 set_layout,
-                shader_ycbcr_identity,
-                is_external_yuv,
-                transitioned: false,
+                current_layout: vk::ImageLayout::UNDEFINED,
+                sample_layout: image_layout,
                 last_used: tick,
             });
             self.entries.last_mut()
@@ -553,7 +624,6 @@ impl AhbImportCache {
             conversion,
             sampler,
             set_layout,
-            shader_ycbcr_identity: false,
         })
     }
 

@@ -8,9 +8,9 @@ use crate::{
     storage::Config,
 };
 use balvr_common::{
-    AnyhowToCon, BALVR_GIT_COMMIT, ConResult, ConnectionError, ConnectionState, LifecycleState,
-    dbg_connection, debug, error, info,
-    parking_lot::{Condvar, Mutex, RwLock, RwLockWriteGuard},
+    AnyhowToCon, BALVR_GIT_COMMIT, ConResult, ConnectionError, LifecycleState, dbg_connection,
+    debug, error, info,
+    parking_lot::{Condvar, Mutex, RwLock},
     warn,
 };
 use balvr_packets::{
@@ -79,12 +79,26 @@ pub struct ReceivedFovealInset {
     pub received: Instant,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConnectionPhase {
+    #[default]
+    Disconnected,
+    Connecting,
+    Streaming {
+        video_paused: bool,
+        disconnect_requested: bool,
+    },
+    Disconnecting,
+}
+
 #[derive(Default)]
 pub struct ConnectionContext {
-    pub state: RwLock<ConnectionState>,
-    /// Lock-free mirror of `*state == ConnectionState::Streaming` for hot receive loops.
-    pub streaming: AtomicBool,
-    pub disconnected_notif: Condvar,
+    phase: Mutex<ConnectionPhase>,
+    phase_notif: Condvar,
+    /// Lock-free mirror of `matches!(*phase, ConnectionPhase::Streaming { .. })` for hot loops.
+    streaming: AtomicBool,
+    /// Lock-free mirror of `matches!(*phase, ConnectionPhase::Streaming { video_paused: true, .. })`.
+    video_paused: AtomicBool,
     pub control_sender: Mutex<Option<ControlSocketSender<ClientControlPacket>>>,
     pub tracking_sender: Mutex<Option<StreamSender<TrackingData>>>,
     pub statistics_sender: Mutex<Option<StreamSender<ClientStatistics>>>,
@@ -98,25 +112,84 @@ pub struct ConnectionContext {
     /// Lock-free mirrors (nanoseconds) for 270-360 Hz head prediction offset reads.
     pub max_prediction_ns: AtomicU64,
     pub avg_pipeline_latency_ns: AtomicU64,
-    // Set before disconnect_notif is signaled. The streaming wait cannot use
-    // the connection state as its condition: that state stays Streaming until
-    // the wait returns, so a lost wakeup would park the pipeline forever.
-    pub disconnect_requested: AtomicBool,
-    /// True while the OpenXR session is temporarily stopped (e.g. double-tap system passthrough).
-    /// Keeps the stream connected and drops incoming video frames until rendering resumes.
-    pub video_paused: AtomicBool,
 }
 
 impl ConnectionContext {
-    pub fn set_state(&self, state: ConnectionState) {
-        let mut guard = self.state.write();
-        self.set_state_locked(&mut guard, state);
+    pub fn set_phase(&self, next: ConnectionPhase) {
+        let mut phase = self.phase.lock();
+        *phase = next;
+        let (is_streaming, is_paused) = match next {
+            ConnectionPhase::Streaming { video_paused, .. } => (true, video_paused),
+            _ => (false, false),
+        };
+        self.streaming.store(is_streaming, Ordering::Release);
+        self.video_paused.store(is_paused, Ordering::Release);
+        self.phase_notif.notify_all();
     }
 
-    pub fn set_state_locked(&self, guard: &mut ConnectionState, state: ConnectionState) {
-        let is_streaming = state == ConnectionState::Streaming;
-        *guard = state;
-        self.streaming.store(is_streaming, Ordering::Release);
+    /// Requests that the active streaming session disconnect and immediately wakes the
+    /// connection pipeline thread.
+    pub fn request_disconnect(&self) {
+        let mut phase = self.phase.lock();
+        match &mut *phase {
+            ConnectionPhase::Streaming {
+                disconnect_requested,
+                ..
+            } => {
+                *disconnect_requested = true;
+            }
+            ConnectionPhase::Connecting => {
+                *phase = ConnectionPhase::Disconnecting;
+            }
+            ConnectionPhase::Disconnected | ConnectionPhase::Disconnecting => return,
+        }
+        self.phase_notif.notify_all();
+    }
+
+    /// Blocks until a disconnect is requested or the phase leaves `Streaming`.
+    pub fn wait_for_disconnect(&self) {
+        let mut phase = self.phase.lock();
+        while matches!(
+            *phase,
+            ConnectionPhase::Streaming {
+                disconnect_requested: false,
+                ..
+            }
+        ) {
+            self.phase_notif.wait(&mut phase);
+        }
+    }
+
+    /// Blocks until the connection reaches `Disconnected` or `timeout` elapses.
+    /// Returns `true` if disconnected, `false` on timeout.
+    pub fn wait_disconnected(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut phase = self.phase.lock();
+        while *phase != ConnectionPhase::Disconnected {
+            if self
+                .phase_notif
+                .wait_until(&mut phase, deadline)
+                .timed_out()
+            {
+                return *phase == ConnectionPhase::Disconnected;
+            }
+        }
+        true
+    }
+
+    /// Updates the video-pause flag while streaming. Returns `true` if video was previously
+    /// paused (and is now being resumed). Cleared automatically on disconnect.
+    pub fn set_video_paused(&self, paused: bool) -> bool {
+        let mut phase = self.phase.lock();
+        if let ConnectionPhase::Streaming { video_paused, .. } = &mut *phase {
+            let was_paused = *video_paused;
+            *video_paused = paused;
+            self.video_paused.store(paused, Ordering::Release);
+            was_paused
+        } else {
+            self.video_paused.store(false, Ordering::Release);
+            false
+        }
     }
 }
 
@@ -135,11 +208,6 @@ fn set_hud_message(event_queue: &Mutex<VecDeque<ClientCoreEvent>>, message: &str
 #[inline]
 fn is_streaming(ctx: &ConnectionContext) -> bool {
     ctx.streaming.load(Ordering::Acquire)
-}
-
-fn request_disconnect(ctx: &ConnectionContext, notif: &Condvar) {
-    ctx.disconnect_requested.store(true, Ordering::Release);
-    notif.notify_one();
 }
 
 fn request_idr(ctx: &ConnectionContext) {
@@ -187,18 +255,31 @@ impl IdrGate {
     }
 }
 
-/// Joins the slices of one desktop stream into whole frames and tracks whether the stream
-/// can be decoded or must wait for an IDR.
-struct SliceAssembler {
-    timestamp: Option<Duration>,
-    buffer: Vec<u8>,
-    /// A slice of the frame being joined belongs to an IDR.
-    key_frame: bool,
-    corrupted: bool,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamHealth {
+    Healthy,
+    Corrupted,
     /// The decoder rejected a frame because its input queue was saturated; hold back dependent
     /// P-frames until an IDR arrives even when `avoid_video_glitching` is false, so the decoder
     /// drains instead of rendering corrupted frames and cascading drops.
-    saturated: bool,
+    Saturated,
+}
+
+#[derive(Clone, Copy)]
+enum AssemblyPhase {
+    Idle,
+    Partial {
+        timestamp: Duration,
+        key_frame: bool,
+    },
+}
+
+/// Joins the slices of one desktop stream into whole frames and tracks whether the stream
+/// can be decoded or must wait for an IDR.
+struct SliceAssembler {
+    phase: AssemblyPhase,
+    health: StreamHealth,
+    buffer: Vec<u8>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -233,26 +314,27 @@ struct SliceOutcome<'a> {
 impl SliceAssembler {
     fn new() -> Self {
         Self {
-            timestamp: None,
+            phase: AssemblyPhase::Idle,
+            health: StreamHealth::Corrupted,
             buffer: Vec::new(),
-            key_frame: false,
-            corrupted: true,
-            saturated: false,
         }
     }
 
     /// Drops the partial frame; the stream is unusable until the next IDR.
     fn mark_corrupted(&mut self) {
-        self.corrupted = true;
+        if self.health != StreamHealth::Saturated {
+            self.health = StreamHealth::Corrupted;
+        }
         self.buffer.clear();
-        self.timestamp = None;
+        self.phase = AssemblyPhase::Idle;
     }
 
     /// Drops the partial frame and holds back subsequent P-frames until the recovery IDR arrives,
     /// letting the saturated hardware decoder drain its queue instead of decoding corrupted frames.
     fn mark_saturated(&mut self) {
-        self.saturated = true;
-        self.mark_corrupted();
+        self.health = StreamHealth::Saturated;
+        self.buffer.clear();
+        self.phase = AssemblyPhase::Idle;
     }
 
     /// Hands back a submitted frame's allocation so the next multi-slice frame reuses its capacity.
@@ -275,7 +357,9 @@ impl SliceAssembler {
     ) -> SliceOutcome<'a> {
         let mut request_idr = false;
 
-        if let Some(pending) = self.timestamp
+        if let AssemblyPhase::Partial {
+            timestamp: pending, ..
+        } = self.phase
             && pending != timestamp
             && !self.buffer.is_empty()
         {
@@ -285,11 +369,15 @@ impl SliceAssembler {
         }
 
         if is_idr {
-            self.corrupted = false;
-            self.saturated = false;
+            self.health = StreamHealth::Healthy;
         }
 
-        if (self.saturated || (self.corrupted && avoid_video_glitching)) && !is_idr {
+        let blocked = match self.health {
+            StreamHealth::Healthy => false,
+            StreamHealth::Corrupted => avoid_video_glitching,
+            StreamHealth::Saturated => true,
+        };
+        if blocked && !is_idr {
             return SliceOutcome {
                 frame: None,
                 key_frame: false,
@@ -298,7 +386,7 @@ impl SliceAssembler {
         }
 
         // Fast path: single-packet complete frames bypass the staging buffer completely.
-        if self.timestamp.is_none() && is_frame_complete {
+        if matches!(self.phase, AssemblyPhase::Idle) && is_frame_complete {
             return SliceOutcome {
                 frame: Some(AssembledFrame::Borrowed(slice)),
                 key_frame: is_idr,
@@ -306,32 +394,41 @@ impl SliceAssembler {
             };
         }
 
-        if self.timestamp != Some(timestamp) {
-            self.timestamp = Some(timestamp);
-            self.buffer.clear();
-            self.key_frame = false;
-        }
-        self.buffer.extend_from_slice(slice);
-        self.key_frame |= is_idr;
-
-        let frame = if is_frame_complete {
-            self.timestamp = None;
-            Some(AssembledFrame::Owned(std::mem::take(&mut self.buffer)))
-        } else {
-            None
+        let key_frame = match self.phase {
+            AssemblyPhase::Partial {
+                timestamp: pending,
+                key_frame,
+            } if pending == timestamp => key_frame | is_idr,
+            _ => {
+                self.buffer.clear();
+                is_idr
+            }
         };
+        self.buffer.extend_from_slice(slice);
 
-        SliceOutcome {
-            key_frame: frame.is_some() && self.key_frame,
-            frame,
-            request_idr,
+        if is_frame_complete {
+            self.phase = AssemblyPhase::Idle;
+            SliceOutcome {
+                frame: Some(AssembledFrame::Owned(std::mem::take(&mut self.buffer))),
+                key_frame,
+                request_idr,
+            }
+        } else {
+            self.phase = AssemblyPhase::Partial {
+                timestamp,
+                key_frame,
+            };
+            SliceOutcome {
+                frame: None,
+                key_frame: false,
+                request_idr,
+            }
         }
     }
 }
 
 fn vr_video_receive_loop(
     ctx: Arc<ConnectionContext>,
-    disconnect_notif: Arc<Condvar>,
     mut video_receiver: StreamReceiver<VideoPacketHeader>,
     avoid_video_glitching: bool,
 ) {
@@ -347,7 +444,7 @@ fn vr_video_receive_loop(
                 // A dead video socket used to leave the pipeline in
                 // Streaming until some other thread timed out.
                 warn!("VR video receive loop disconnecting: {e}");
-                request_disconnect(&ctx, &disconnect_notif);
+                ctx.request_disconnect();
                 return;
             }
         };
@@ -355,7 +452,7 @@ fn vr_video_receive_loop(
             Ok(pair) => pair,
             Err(e) => {
                 warn!("VR video packet decode failed, disconnecting: {e}");
-                request_disconnect(&ctx, &disconnect_notif);
+                ctx.request_disconnect();
                 return;
             }
         };
@@ -484,7 +581,6 @@ fn vr_video_receive_loop(
 
 fn desktop_video_receive_loop(
     ctx: Arc<ConnectionContext>,
-    disconnect_notif: Arc<Condvar>,
     mut video_receiver: StreamReceiver<DesktopVideoPacketHeader>,
     avoid_video_glitching: bool,
     report_stats: bool,
@@ -499,7 +595,7 @@ fn desktop_video_receive_loop(
             Err(ConnectionError::TryAgain(_)) => continue,
             Err(ConnectionError::Other(e)) => {
                 warn!("Desktop video receive loop disconnecting: {e}");
-                request_disconnect(&ctx, &disconnect_notif);
+                ctx.request_disconnect();
                 return;
             }
         };
@@ -507,7 +603,7 @@ fn desktop_video_receive_loop(
             Ok(pair) => pair,
             Err(e) => {
                 warn!("Desktop video packet decode failed, disconnecting: {e}");
-                request_disconnect(&ctx, &disconnect_notif);
+                ctx.request_disconnect();
                 return;
             }
         };
@@ -627,8 +723,7 @@ pub fn connection_lifecycle_loop(
             debug!("Skip try connection because the device is sleeping");
         }
 
-        ctx.set_state(ConnectionState::Disconnected);
-        ctx.disconnected_notif.notify_all();
+        ctx.set_phase(ConnectionPhase::Disconnected);
 
         thread::sleep(CONNECTION_RETRY_INTERVAL);
     }
@@ -673,10 +768,7 @@ fn connection_pipeline(
         }
     };
 
-    let mut connection_state_lock = ctx.state.write();
-    let disconnect_notif = Arc::new(Condvar::new());
-
-    ctx.set_state_locked(&mut connection_state_lock, ConnectionState::Connecting);
+    ctx.set_phase(ConnectionPhase::Connecting);
 
     // TODO: Don't fetch cpal sample rate, get directly from AAudio
     let microphone_sample_rate = match *cached_mic_sample_rate {
@@ -863,31 +955,23 @@ fn connection_pipeline(
 
     // Publish Streaming state before spawning threads so `is_streaming(&ctx)` is already true and
     // no worker can race with `disconnect_requested` reset.
-    ctx.disconnect_requested.store(false, Ordering::Release);
-    ctx.set_state_locked(&mut connection_state_lock, ConnectionState::Streaming);
+    ctx.set_phase(ConnectionPhase::Streaming {
+        video_paused: false,
+        disconnect_requested: false,
+    });
 
     // A sliced frame is several packets. The socket recycles a buffer only after the
     // receive thread drops it, so the pool has to cover a few frames of slices.
     let vr_video_receive_thread = vr_video_receiver.map(|video_receiver| {
         thread::spawn({
             let ctx = Arc::clone(&ctx);
-            let disconnect_notif = Arc::clone(&disconnect_notif);
-            move || {
-                vr_video_receive_loop(ctx, disconnect_notif, video_receiver, avoid_video_glitching)
-            }
+            move || vr_video_receive_loop(ctx, video_receiver, avoid_video_glitching)
         })
     });
     let desktop_video_receive_thread = thread::spawn({
         let ctx = Arc::clone(&ctx);
-        let disconnect_notif = Arc::clone(&disconnect_notif);
         move || {
-            desktop_video_receive_loop(
-                ctx,
-                disconnect_notif,
-                desktop_video_receiver,
-                avoid_video_glitching,
-                !is_vr,
-            )
+            desktop_video_receive_loop(ctx, desktop_video_receiver, avoid_video_glitching, !is_vr)
         }
     });
 
@@ -973,7 +1057,6 @@ fn connection_pipeline(
     let control_send_thread = thread::spawn({
         let ctx = Arc::clone(&ctx);
         let event_queue = Arc::clone(&event_queue);
-        let disconnect_notif = Arc::clone(&disconnect_notif);
         move || {
             let mut keepalive_deadline = Instant::now();
 
@@ -1048,14 +1131,13 @@ fn connection_pipeline(
                     );
                 }
             }
-            request_disconnect(&ctx, &disconnect_notif);
+            ctx.request_disconnect();
         }
     });
 
     let control_receive_thread = thread::spawn({
         let ctx = Arc::clone(&ctx);
         let event_queue = Arc::clone(&event_queue);
-        let disconnect_notif = Arc::clone(&disconnect_notif);
         move || {
             let mut disconnection_deadline = Instant::now() + KEEPALIVE_TIMEOUT;
             while is_streaming(&ctx) {
@@ -1073,7 +1155,7 @@ fn connection_pipeline(
                     Ok(ServerControlPacket::Restarting) => {
                         info!("{SERVER_RESTART_MESSAGE}");
                         set_hud_message(&event_queue, SERVER_RESTART_MESSAGE);
-                        request_disconnect(&ctx, &disconnect_notif);
+                        ctx.request_disconnect();
                     }
                     Ok(ServerControlPacket::RealTimeConfig(config)) => {
                         event_queue
@@ -1131,7 +1213,7 @@ fn connection_pipeline(
                         if Instant::now() > disconnection_deadline {
                             info!("{CONNECTION_TIMEOUT_MESSAGE}");
                             set_hud_message(&event_queue, CONNECTION_TIMEOUT_MESSAGE);
-                            request_disconnect(&ctx, &disconnect_notif);
+                            ctx.request_disconnect();
                         } else {
                             continue;
                         }
@@ -1139,7 +1221,7 @@ fn connection_pipeline(
                     Err(e) => {
                         info!("{SERVER_DISCONNECTED_MESSAGE} Cause: {e}");
                         set_hud_message(&event_queue, SERVER_DISCONNECTED_MESSAGE);
-                        request_disconnect(&ctx, &disconnect_notif);
+                        ctx.request_disconnect();
                     }
                 }
 
@@ -1151,7 +1233,6 @@ fn connection_pipeline(
     let stream_receive_thread = thread::spawn({
         let ctx = Arc::clone(&ctx);
         let event_queue = Arc::clone(&event_queue);
-        let disconnect_notif = Arc::clone(&disconnect_notif);
         move || {
             // Every stream's packets, audio's too, come through this one thread.
             #[cfg(target_os = "android")]
@@ -1163,7 +1244,7 @@ fn connection_pipeline(
                     Err(e) => {
                         info!("Client disconnected. Cause: {e}");
                         set_hud_message(&event_queue, SERVER_DISCONNECTED_MESSAGE);
-                        request_disconnect(&ctx, &disconnect_notif);
+                        ctx.request_disconnect();
                     }
                 }
             }
@@ -1172,32 +1253,15 @@ fn connection_pipeline(
 
     dbg_connection!("connection_pipeline: Unlock streams");
 
-    // Unlock CONNECTION_STATE and block until a disconnect is requested.
-    // The flag is the condition. The 200 ms wake covers a notify that lands
-    // after the flag check and before the condvar wait.
-    loop {
-        if ctx.disconnect_requested.load(Ordering::Acquire)
-            || *connection_state_lock == ConnectionState::Disconnecting
-        {
-            break;
-        }
-        let mutex = Mutex::new(());
-        let mut guard = mutex.lock();
-        let notif = &*disconnect_notif;
-        RwLockWriteGuard::unlocked(&mut connection_state_lock, move || {
-            notif.wait_for(&mut guard, Duration::from_millis(200));
-        });
-    }
+    // Block until a disconnect is requested or the phase leaves Streaming.
+    ctx.wait_for_disconnect();
 
-    ctx.set_state_locked(&mut connection_state_lock, ConnectionState::Disconnecting);
+    ctx.set_phase(ConnectionPhase::Disconnecting);
 
     *ctx.control_sender.lock() = None;
     *ctx.tracking_sender.lock() = None;
     *ctx.statistics_sender.lock() = None;
     *LOG_CHANNEL_SENDER.lock() = None;
-
-    // Remove lock to allow threads to properly exit:
-    drop(connection_state_lock);
 
     dbg_connection!("connection_pipeline: Destroying streams");
 

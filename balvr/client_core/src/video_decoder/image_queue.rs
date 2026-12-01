@@ -1,10 +1,10 @@
 use std::collections::VecDeque;
 
-// The front may be borrowed by the consumer across calls. Producer-side eviction must never
+// `held` may be borrowed by the consumer across calls. Producer-side eviction must never
 // release it; only a successful dequeue of its replacement or source teardown may do that.
 pub(super) struct ImageQueue<T> {
-    images: VecDeque<T>,
-    front_in_use: bool,
+    held: Option<T>,
+    pending: VecDeque<T>,
     capacity: usize,
 }
 
@@ -12,31 +12,31 @@ impl<T> ImageQueue<T> {
     pub(super) fn new(capacity: usize) -> Self {
         assert!(capacity >= 2);
         Self {
-            images: VecDeque::with_capacity(capacity),
-            front_in_use: false,
+            held: None,
+            pending: VecDeque::with_capacity(capacity),
             capacity,
         }
     }
 
+    fn total_len(&self) -> usize {
+        self.pending.len() + usize::from(self.held.is_some())
+    }
+
     pub(super) fn has_held_image(&self) -> bool {
-        self.front_in_use
+        self.held.is_some()
     }
 
     pub(super) fn pending_len(&self) -> usize {
-        self.images.len() - usize::from(self.front_in_use)
+        self.pending.len()
     }
 
     pub(super) fn latest_pending(&self) -> Option<&T> {
-        if self.pending_len() == 0 {
-            None
-        } else {
-            self.images.back()
-        }
+        self.pending.back()
     }
 
     // Make room before acquiring another ImageReader buffer, including at its acquisition limit.
     pub(super) fn prepare_for_acquire(&mut self) -> bool {
-        if self.images.len() == self.capacity {
+        if self.total_len() == self.capacity {
             self.discard_oldest_unconsumed()
         } else {
             false
@@ -44,53 +44,41 @@ impl<T> ImageQueue<T> {
     }
 
     pub(super) fn push(&mut self, image: T) {
-        debug_assert!(self.images.len() < self.capacity);
-        self.images.push_back(image);
+        debug_assert!(self.total_len() < self.capacity);
+        self.pending.push_back(image);
     }
 
     pub(super) fn discard_oldest_unconsumed(&mut self) -> bool {
-        self.images.remove(usize::from(self.front_in_use)).is_some()
+        self.pending.pop_front().is_some()
     }
 
     pub(super) fn discard_unconsumed(&mut self) {
-        self.images.truncate(usize::from(self.front_in_use));
+        self.pending.clear();
     }
 
     pub(super) fn dequeue(&mut self, discard_oldest: bool) -> Option<&T> {
-        if self.pending_len() == 0 {
+        if self.pending.is_empty() {
             return None;
         }
-
-        if self.front_in_use {
-            self.images.pop_front();
+        if discard_oldest && self.pending.len() > 1 {
+            self.pending.pop_front();
         }
-        if discard_oldest && self.images.len() > 1 {
-            self.images.pop_front();
-        }
-        self.front_in_use = true;
-        self.images.front()
+        self.held = self.pending.pop_front();
+        self.held.as_ref()
     }
 
     /// Strict zero-buffer dequeue: drops the previously held image (if any) and every older
     /// unconsumed image so the consumer always receives the single newest decoded frame.
     pub(super) fn dequeue_latest(&mut self) -> Option<&T> {
-        if self.pending_len() == 0 {
-            return None;
-        }
-
-        if self.front_in_use {
-            self.images.pop_front();
-        }
-        while self.images.len() > 1 {
-            self.images.pop_front();
-        }
-        self.front_in_use = true;
-        self.images.front()
+        let latest = self.pending.pop_back()?;
+        self.pending.clear();
+        self.held = Some(latest);
+        self.held.as_ref()
     }
 
     pub(super) fn release_all(&mut self) {
-        self.images.clear();
-        self.front_in_use = false;
+        self.pending.clear();
+        self.held = None;
     }
 }
 
@@ -130,7 +118,7 @@ mod tests {
     #[test]
     fn overflow_keeps_returned_image_and_discards_oldest_unconsumed() {
         let mut queue = ImageQueue::new(3);
-        let allocated_capacity = queue.images.capacity();
+        let allocated_capacity = queue.pending.capacity();
         assert!(allocated_capacity >= 3);
         let (held, held_alive) = Image::new(1);
         queue.push(held);
@@ -143,7 +131,7 @@ mod tests {
             assert!(queue.prepare_for_acquire());
             queue.push(Image::new(value).0);
             assert_eq!(queue.pending_len(), 2);
-            assert_eq!(queue.images.capacity(), allocated_capacity);
+            assert_eq!(queue.pending.capacity(), allocated_capacity);
             assert!(held_alive.get());
             // The consumer may still read its returned buffer after any number of callbacks.
             assert_eq!(unsafe { *pointer }, 1);

@@ -200,6 +200,7 @@ pub(crate) struct CmdRing {
     fences: [vk::Fence; FRAME_RING],
     submitted: [bool; FRAME_RING],
     cursor: usize,
+    submit_gen: u64,
 }
 
 impl CmdRing {
@@ -240,8 +241,14 @@ impl CmdRing {
                 fences: fences.try_into().unwrap(),
                 submitted: [false; FRAME_RING],
                 cursor: 0,
+                submit_gen: 0,
             }
         }
+    }
+
+    /// Returns the monotonic generation id that will be assigned to the next submission.
+    pub fn next_submit_gen(&self) -> u64 {
+        self.submit_gen + 1
     }
 
     /// Records commands into the next ring slot and submits to the shared graphics queue.
@@ -262,6 +269,7 @@ impl CmdRing {
         debug_assert_eq!(wait_semaphores.len(), wait_stages.len());
         let slot = self.cursor;
         self.cursor = (self.cursor + 1) % FRAME_RING;
+        self.submit_gen += 1;
         let cmd = self.cmds[slot];
         let fence = self.fences[slot];
 
@@ -323,6 +331,7 @@ impl CmdRing {
         debug_assert_eq!(second_waits.len(), second_stages.len());
         let slot = self.cursor;
         self.cursor = (self.cursor + 1) % FRAME_RING;
+        self.submit_gen += 1;
         let cmd_first = self.cmds[slot];
         let cmd_second = self.aux_cmds[slot];
         let fence = self.fences[slot];

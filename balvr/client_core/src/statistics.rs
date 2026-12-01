@@ -5,16 +5,45 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Clone, Copy)]
+enum EyeTiming {
+    Pending,
+    Received {
+        at: Instant,
+        bytes: usize,
+    },
+    Decoded {
+        received_at: Instant,
+        decoded_at: Instant,
+        bytes: usize,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum FrameStage {
+    InputAcquired,
+    PacketReceived {
+        at: Instant,
+    },
+    Decoded {
+        received_at: Instant,
+        decode: Duration,
+    },
+    Compositing {
+        received_at: Instant,
+        decode: Duration,
+        decoder_queue: Duration,
+    },
+    Submitted,
+}
+
 struct HistoryFrame {
     input_acquired: Instant,
-    video_packet_received: Option<Instant>,
+    stage: FrameStage,
     // When each eye's picture finished arriving and decoding, and its encoded size. Only
     // per-eye streams set eye 1.
-    eye_received: [Option<Instant>; 2],
-    eye_decoded: [Option<Instant>; 2],
-    eye_bytes: [usize; 2],
+    eyes: [EyeTiming; 2],
     client_stats: ClientStatistics,
-    submitted: bool,
 }
 
 /// How much later the right eye's picture got through each stage than the left eye's, in
@@ -81,15 +110,12 @@ impl StatisticsManager {
                 target_timestamp,
                 HistoryFrame {
                     input_acquired: Instant::now(),
-                    video_packet_received: None,
-                    eye_received: [None; 2],
-                    eye_decoded: [None; 2],
-                    eye_bytes: [0; 2],
+                    stage: FrameStage::InputAcquired,
+                    eyes: [EyeTiming::Pending; 2],
                     client_stats: ClientStatistics {
                         target_timestamp,
                         ..Default::default()
                     },
-                    submitted: false,
                 },
             );
         }
@@ -98,7 +124,9 @@ impl StatisticsManager {
     pub fn report_video_packet_received(&mut self, target_timestamp: Duration) {
         let now = Instant::now();
         if let Some(frame) = self.frame_mut(target_timestamp) {
-            frame.video_packet_received.get_or_insert(now);
+            if matches!(frame.stage, FrameStage::InputAcquired) {
+                frame.stage = FrameStage::PacketReceived { at: now };
+            }
         } else {
             // Desktop frames carry a server capture timestamp with no client tracking poll.
             // Recording arrival here measures client dwell (decode + queue + render) and lets
@@ -107,26 +135,44 @@ impl StatisticsManager {
                 target_timestamp,
                 HistoryFrame {
                     input_acquired: now,
-                    video_packet_received: Some(now),
-                    eye_received: [None; 2],
-                    eye_decoded: [None; 2],
-                    eye_bytes: [0; 2],
+                    stage: FrameStage::PacketReceived { at: now },
+                    eyes: [EyeTiming::Pending; 2],
                     client_stats: ClientStatistics {
                         target_timestamp,
                         ..Default::default()
                     },
-                    submitted: false,
                 },
             );
         }
     }
 
     pub fn report_frame_decoded(&mut self, target_timestamp: Duration) {
-        if let Some(frame) = self.frame_mut(target_timestamp)
-            && let Some(received) = frame.video_packet_received
-        {
-            let decode = Instant::now().saturating_duration_since(received);
-            frame.client_stats.video_decode = frame.client_stats.video_decode.max(decode);
+        if let Some(frame) = self.frame_mut(target_timestamp) {
+            let now = Instant::now();
+            match frame.stage {
+                FrameStage::PacketReceived { at } => {
+                    let decode = now.saturating_duration_since(at);
+                    frame.client_stats.video_decode = decode;
+                    frame.stage = FrameStage::Decoded {
+                        received_at: at,
+                        decode,
+                    };
+                }
+                FrameStage::Decoded {
+                    received_at,
+                    decode,
+                } => {
+                    let next_decode = decode.max(now.saturating_duration_since(received_at));
+                    frame.client_stats.video_decode = next_decode;
+                    frame.stage = FrameStage::Decoded {
+                        received_at,
+                        decode: next_decode,
+                    };
+                }
+                FrameStage::InputAcquired
+                | FrameStage::Compositing { .. }
+                | FrameStage::Submitted => {}
+            }
         }
     }
 
@@ -137,14 +183,36 @@ impl StatisticsManager {
         bytes: usize,
     ) {
         if let Some(frame) = self.frame_mut(target_timestamp) {
-            frame.eye_received[eye] = Some(Instant::now());
-            frame.eye_bytes[eye] = bytes;
+            let now = Instant::now();
+            frame.eyes[eye] = match frame.eyes[eye] {
+                EyeTiming::Decoded { decoded_at, .. } => EyeTiming::Decoded {
+                    received_at: now,
+                    decoded_at,
+                    bytes,
+                },
+                EyeTiming::Pending | EyeTiming::Received { .. } => {
+                    EyeTiming::Received { at: now, bytes }
+                }
+            };
         }
     }
 
     pub fn report_eye_frame_decoded(&mut self, target_timestamp: Duration, eye: usize) {
         if let Some(frame) = self.frame_mut(target_timestamp) {
-            frame.eye_decoded[eye] = Some(Instant::now());
+            let now = Instant::now();
+            if let EyeTiming::Received { at, bytes }
+            | EyeTiming::Decoded {
+                received_at: at,
+                bytes,
+                ..
+            } = frame.eyes[eye]
+            {
+                frame.eyes[eye] = EyeTiming::Decoded {
+                    received_at: at,
+                    decoded_at: now,
+                    bytes,
+                };
+            }
         }
     }
 
@@ -152,18 +220,32 @@ impl StatisticsManager {
     pub fn eye_skew(&self, target_timestamp: Duration) -> Option<EyeSkew> {
         let idx = self.find_index(target_timestamp)?;
         let frame = &self.history_buffer[idx];
-        let skew = |[left, right]: [Option<Instant>; 2]| {
-            let (left, right) = (left?, right?);
-            Some(if right >= left {
+        let [
+            EyeTiming::Decoded {
+                received_at: left_rx,
+                decoded_at: left_dec,
+                bytes: left_bytes,
+            },
+            EyeTiming::Decoded {
+                received_at: right_rx,
+                decoded_at: right_dec,
+                bytes: right_bytes,
+            },
+        ] = frame.eyes
+        else {
+            return None;
+        };
+        let skew = |left: Instant, right: Instant| {
+            if right >= left {
                 (right - left).as_secs_f32()
             } else {
                 -(left - right).as_secs_f32()
-            })
+            }
         };
         Some(EyeSkew {
-            received: skew(frame.eye_received)?,
-            decoded: skew(frame.eye_decoded)?,
-            bytes: frame.eye_bytes,
+            received: skew(left_rx, right_rx),
+            decoded: skew(left_dec, right_dec),
+            bytes: [left_bytes, right_bytes],
         })
     }
 
@@ -175,10 +257,18 @@ impl StatisticsManager {
 
     pub fn report_compositor_start(&mut self, target_timestamp: Duration) {
         if let Some(frame) = self.frame_mut(target_timestamp)
-            && let Some(received) = frame.video_packet_received
+            && let FrameStage::Decoded {
+                received_at,
+                decode,
+            } = frame.stage
         {
-            frame.client_stats.video_decoder_queue = Instant::now()
-                .saturating_duration_since(received + frame.client_stats.video_decode);
+            let decoder_queue = Instant::now().saturating_duration_since(received_at + decode);
+            frame.client_stats.video_decoder_queue = decoder_queue;
+            frame.stage = FrameStage::Compositing {
+                received_at,
+                decode,
+                decoder_queue,
+            };
         }
     }
 
@@ -201,15 +291,30 @@ impl StatisticsManager {
 
         let idx = self.find_index(target_timestamp)?;
         let frame = &mut self.history_buffer[idx];
-        if frame.submitted {
+        if matches!(frame.stage, FrameStage::Submitted) {
             return None;
         }
-        frame.submitted = true;
-        if let Some(received) = frame.video_packet_received {
-            frame.client_stats.rendering = now.saturating_duration_since(
-                received + frame.client_stats.video_decode + frame.client_stats.video_decoder_queue,
-            );
+        match frame.stage {
+            FrameStage::Compositing {
+                received_at,
+                decode,
+                decoder_queue,
+            } => {
+                frame.client_stats.rendering =
+                    now.saturating_duration_since(received_at + decode + decoder_queue);
+            }
+            FrameStage::Decoded {
+                received_at,
+                decode,
+            } => {
+                frame.client_stats.rendering = now.saturating_duration_since(received_at + decode);
+            }
+            FrameStage::PacketReceived { at } => {
+                frame.client_stats.rendering = now.saturating_duration_since(at);
+            }
+            FrameStage::InputAcquired | FrameStage::Submitted => {}
         }
+        frame.stage = FrameStage::Submitted;
         frame.client_stats.vsync_queue = vsync_queue;
         frame.client_stats.total_pipeline_latency =
             now.saturating_duration_since(frame.input_acquired) + vsync_queue;

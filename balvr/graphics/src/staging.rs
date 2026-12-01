@@ -1,7 +1,7 @@
 use super::GraphicsContext;
 use crate::{
     DecodedFrame,
-    ahb::AhbLayoutKey,
+    ahb::{AhbLayoutKey, PreparedImport},
     vk_util::{
         FRAME_RING, as_bytes, cmd_image_barrier, create_image_view_2d, create_shader_module,
         main_entry_name,
@@ -25,8 +25,6 @@ const INSET_COLOR_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 pub(crate) const FLAG_FIX_LIMITED_RANGE: u32 = 1 << 0;
 pub(crate) const FLAG_SRGB_TO_LINEAR: u32 = 1 << 1;
 pub(crate) const FLAG_ENCODING_GAMMA: u32 = 1 << 2;
-pub(crate) const FLAG_YCBCR_IDENTITY: u32 = 1 << 3;
-pub(crate) const FLAG_TEN_BIT_YUV: u32 = 1 << 4;
 pub(crate) const FLAG_POLY_TRANSFER: u32 = 1 << 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -157,7 +155,6 @@ pub struct StagingRenderer {
     inset_pipelines: RefCell<HashMap<AhbLayoutKey, CachedPipeline>>,
     viewport_size: UVec2,
     fix_limited_range: bool,
-    ten_bit: bool,
     /// Diagnostic readback that compares H.264/HEVC pixels against PyroWave 4:4:4 inset pixels.
     inset_color_check: bool,
     last_inset_color_check: Cell<Option<Instant>>,
@@ -178,7 +175,7 @@ impl StagingRenderer {
         staging_format: vk::Format,
         view_resolution: UVec2,
         fix_limited_range: bool,
-        ten_bit: bool,
+        _ten_bit: bool,
         inset_color_check: bool,
     ) -> Self {
         let device = context.ash_device();
@@ -273,7 +270,6 @@ impl StagingRenderer {
             inset_pipelines: RefCell::new(HashMap::new()),
             viewport_size: view_resolution,
             fix_limited_range,
-            ten_bit,
             inset_color_check,
             last_inset_color_check: Cell::new(None),
             logged_padded_buffer: Cell::new(None),
@@ -445,16 +441,7 @@ impl StagingRenderer {
         let device = self.context.ash_device();
 
         // Import main picture buffer(s).
-        let mut eye_imports: [Option<(
-            vk::Image,
-            vk::DescriptorSet,
-            AhbLayoutKey,
-            vk::DescriptorSetLayout,
-            bool,
-            bool,
-            bool,
-            Vec2,
-        )>; 2] = [None, None];
+        let mut eye_imports: [Option<PreparedImport>; 2] = [None, None];
 
         {
             let mut cache = self.context.ahb_cache.borrow_mut();
@@ -470,18 +457,7 @@ impl StagingRenderer {
                     if let Some(imported) =
                         unsafe { cache.import(buffer, self.fix_limited_range, false) }
                     {
-                        let image = imported.image;
-                        let desc_set = imported.descriptor_set;
-                        let layout_key = imported.layout_key;
-                        let shader_id = imported.shader_ycbcr_identity;
-                        let is_ext = imported.is_external_yuv;
-                        let first_use = !imported.transitioned;
-                        imported.transitioned = true;
-                        let set_layout = cache.get_profile(layout_key).unwrap().set_layout;
-                        eye_imports[eye] = Some((
-                            image, desc_set, layout_key, set_layout, shader_id, is_ext, first_use,
-                            scale,
-                        ));
+                        eye_imports[eye] = Some(PreparedImport::from_ahb(imported, scale));
                     }
                 }
             } else if !hardware_buffers[0].is_null() {
@@ -491,26 +467,8 @@ impl StagingRenderer {
                 if let Some(imported) =
                     unsafe { cache.import(buffer, self.fix_limited_range, false) }
                 {
-                    let image = imported.image;
-                    let desc_set = imported.descriptor_set;
-                    let layout_key = imported.layout_key;
-                    let shader_id = imported.shader_ycbcr_identity;
-                    let is_ext = imported.is_external_yuv;
-                    let first_use = !imported.transitioned;
-                    imported.transitioned = true;
-                    let set_layout = cache.get_profile(layout_key).unwrap().set_layout;
-                    for eye in 0..2 {
-                        eye_imports[eye] = Some((
-                            image,
-                            desc_set,
-                            layout_key,
-                            set_layout,
-                            shader_id,
-                            is_ext,
-                            first_use && eye == 0,
-                            scale,
-                        ));
-                    }
+                    let prepared = PreparedImport::from_ahb(imported, scale);
+                    eye_imports = [Some(prepared), Some(prepared)];
                 }
             }
         }
@@ -521,7 +479,7 @@ impl StagingRenderer {
 
         // Import optional PyroWave foveal inset buffer (NEAREST filter, full-range RGB).
         let mut inset_wait_sem: Option<vk::Semaphore> = None;
-        let inset_import = foveal_inset.and_then(|inset| {
+        let inset_import: Option<(FovealInset, PreparedImport)> = foveal_inset.and_then(|inset| {
             if inset.frame.is_null() || inset.size == 0 {
                 return None;
             }
@@ -531,26 +489,18 @@ impl StagingRenderer {
                 let (desc_set, layout_key, set_layout) = cache.import_native_vk(native.view, true);
                 Some((
                     inset,
-                    native.image,
-                    desc_set,
-                    layout_key,
-                    set_layout,
-                    true,
-                    false,
+                    PreparedImport::from_native_vk(
+                        native.image,
+                        desc_set,
+                        layout_key,
+                        set_layout,
+                        Vec2::ONE,
+                    ),
                 ))
             } else {
                 inset.frame.wait_acquire_fence_cpu();
                 let imported = unsafe { cache.import(inset.frame.as_ptr(), false, true)? };
-                let image = imported.image;
-                let desc_set = imported.descriptor_set;
-                let layout_key = imported.layout_key;
-                let is_ext = imported.is_external_yuv;
-                let first_use = !imported.transitioned;
-                imported.transitioned = true;
-                let set_layout = cache.get_profile(layout_key).unwrap().set_layout;
-                Some((
-                    inset, image, desc_set, layout_key, set_layout, is_ext, first_use,
-                ))
+                Some((inset, PreparedImport::from_ahb(imported, Vec2::ONE)))
             }
         });
 
@@ -563,21 +513,19 @@ impl StagingRenderer {
 
         // Prepare pipelines before opening the command buffer.
         let eye_pipes: [Option<(vk::PipelineLayout, vk::Pipeline)>; 2] = [0, 1].map(|eye| {
-            eye_imports[eye].map(|(_, _, key, set_layout, shader_id, is_ext, _, _)| {
+            eye_imports[eye].map(|imp| {
                 let spec = StagingFragSpec {
-                    ycbcr_identity: u32::from(shader_id),
-                    ten_bit_yuv: u32::from(shader_id && self.ten_bit),
-                    fix_limited_range: u32::from(!shader_id && self.fix_limited_range && !is_ext),
+                    ycbcr_identity: 0,
+                    ten_bit_yuv: 0,
+                    fix_limited_range: u32::from(self.fix_limited_range && !imp.is_external_yuv),
                     ..Default::default()
                 };
-                self.get_or_create_pipeline(key, set_layout, Some(spec))
+                self.get_or_create_pipeline(imp.layout_key, imp.set_layout, Some(spec))
             })
         });
         let inset_pipe = inset_import
             .as_ref()
-            .map(|(_, _, _, key, set_layout, _, _)| {
-                self.get_or_create_pipeline(*key, *set_layout, None)
-            });
+            .map(|(_, imp)| self.get_or_create_pipeline(imp.layout_key, imp.set_layout, None));
 
         let full_vp = [vk::Viewport {
             x: 0.0,
@@ -598,8 +546,7 @@ impl StagingRenderer {
         // When debug inset color check triggers (once every 5s in debug builds), draw main picture
         // first, read back eye 0's inset square, then draw the inset and read back again.
         if check_colors {
-            let (inset, inset_img, inset_set, _, _, inset_is_ext, inset_first) =
-                inset_import.unwrap();
+            let (inset, inset_imp) = inset_import.unwrap();
             let (inset_layout, inset_pipeline) = inset_pipe.unwrap();
             let h264 = {
                 self.context
@@ -638,15 +585,7 @@ impl StagingRenderer {
                         per_eye,
                         &full_vp,
                         &full_scissor,
-                        Some((
-                            inset.clone(),
-                            inset_img,
-                            inset_set,
-                            inset_is_ext,
-                            inset_first,
-                            inset_layout,
-                            inset_pipeline,
-                        )),
+                        Some((inset.clone(), inset_imp, inset_layout, inset_pipeline)),
                     );
                 });
             let drawn = self.read_rgba(
@@ -661,11 +600,9 @@ impl StagingRenderer {
             return;
         }
 
-        let inset_draw = inset_import.zip(inset_pipe).map(
-            |((inset, img, set, _, _, is_ext, first), (layout, pipe))| {
-                (inset, img, set, is_ext, first, layout, pipe)
-            },
-        );
+        let inset_draw = inset_import
+            .zip(inset_pipe)
+            .map(|((inset, imp), (layout, pipe))| (inset, imp, layout, pipe));
         let mut wait_sems = [vk::Semaphore::null(); 1];
         let wait_stages = [vk::PipelineStageFlags::FRAGMENT_SHADER; 1];
         let wait_count = if let Some(sem) = inset_wait_sem {
@@ -703,61 +640,39 @@ impl StagingRenderer {
             );
     }
 
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    #[allow(clippy::too_many_arguments)]
     fn record_main_eyes(
         &self,
         device: &ash::Device,
         cmd: vk::CommandBuffer,
-        eye_imports: &[Option<(
-            vk::Image,
-            vk::DescriptorSet,
-            AhbLayoutKey,
-            vk::DescriptorSetLayout,
-            bool,
-            bool,
-            bool,
-            Vec2,
-        )>; 2],
+        eye_imports: &[Option<PreparedImport>; 2],
         eye_pipes: &[Option<(vk::PipelineLayout, vk::Pipeline)>; 2],
         per_eye: bool,
         full_vp: &[vk::Viewport; 1],
         full_scissor: &[vk::Rect2D; 1],
         inset_draw: Option<(
             FovealInset,
-            vk::Image,
-            vk::DescriptorSet,
-            bool,
-            bool,
+            PreparedImport,
             vk::PipelineLayout,
             vk::Pipeline,
         )>,
     ) {
         unsafe {
             // Barrier imported main AHB image(s) for fragment sampling.
-            for eye in 0..2 {
-                if let Some((img, _, _, _, _, is_ext, first_use, _)) = eye_imports[eye] {
+            for (eye, imp) in eye_imports.iter().enumerate() {
+                if let Some(imp) = *imp {
                     if !per_eye && eye == 1 {
                         continue;
                     }
-                    let target_layout = if is_ext {
-                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-                    } else {
-                        vk::ImageLayout::GENERAL
-                    };
-                    let old_layout = if first_use {
-                        vk::ImageLayout::UNDEFINED
-                    } else {
-                        target_layout
-                    };
                     cmd_image_barrier(
                         device,
                         cmd,
-                        img,
+                        imp.image,
                         vk::ImageAspectFlags::COLOR,
                         0,
                         1,
-                        old_layout,
-                        target_layout,
+                        imp.old_layout,
+                        imp.new_layout,
                         vk::AccessFlags::empty(),
                         vk::AccessFlags::SHADER_READ,
                         vk::PipelineStageFlags::TOP_OF_PIPE,
@@ -765,26 +680,16 @@ impl StagingRenderer {
                     );
                 }
             }
-            if let Some((_, inset_img, _, is_ext, first_use, _, _)) = inset_draw {
-                let target_layout = if is_ext {
-                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-                } else {
-                    vk::ImageLayout::GENERAL
-                };
-                let old_layout = if first_use {
-                    vk::ImageLayout::UNDEFINED
-                } else {
-                    target_layout
-                };
+            if let Some((_, inset_imp, _, _)) = &inset_draw {
                 cmd_image_barrier(
                     device,
                     cmd,
-                    inset_img,
+                    inset_imp.image,
                     vk::ImageAspectFlags::COLOR,
                     0,
                     1,
-                    old_layout,
-                    target_layout,
+                    inset_imp.old_layout,
+                    inset_imp.new_layout,
                     vk::AccessFlags::empty(),
                     vk::AccessFlags::SHADER_READ,
                     vk::PipelineStageFlags::TOP_OF_PIPE,
@@ -794,8 +699,7 @@ impl StagingRenderer {
 
             // Render each eye in one render pass (full picture + foveal inset blended in tile memory).
             for eye in 0..2 {
-                let Some((_, desc_set, _, _, shader_id, is_ext, _, scale)) = eye_imports[eye]
-                else {
+                let Some(imp) = eye_imports[eye] else {
                     continue;
                 };
                 let Some((pipe_layout, pipeline)) = eye_pipes[eye] else {
@@ -819,24 +723,19 @@ impl StagingRenderer {
                     vk::PipelineBindPoint::GRAPHICS,
                     pipe_layout,
                     0,
-                    &[desc_set],
+                    &[imp.descriptor_set],
                     &[],
                 );
 
                 let mut flags = 0u32;
-                if shader_id {
-                    flags |= FLAG_YCBCR_IDENTITY;
-                    if self.ten_bit {
-                        flags |= FLAG_TEN_BIT_YUV;
-                    }
-                } else if self.fix_limited_range && !is_ext {
+                if self.fix_limited_range && !imp.is_external_yuv {
                     // External YUV uses hardware YCBCR_709 + ITU_FULL directly.
                     flags |= FLAG_FIX_LIMITED_RANGE;
                 }
                 let pc = BlitPushConstants {
                     view_idx: eye as i32,
                     per_eye: i32::from(per_eye),
-                    picture_scale: [scale.x, scale.y],
+                    picture_scale: [imp.scale.x, imp.scale.y],
                     edge_fade: 0.0,
                     encoding_gamma: 0.0,
                     flags,
@@ -853,9 +752,7 @@ impl StagingRenderer {
                 );
                 device.cmd_draw(cmd, 4, 1, 0, 0);
 
-                if let Some((ref inset, _, inset_set, _, _, inset_layout, inset_pipeline)) =
-                    inset_draw
-                {
+                if let Some((ref inset, inset_imp, inset_layout, inset_pipeline)) = inset_draw {
                     let origin = inset.origins[eye];
                     let inset_vp = [vk::Viewport {
                         x: origin.x as f32,
@@ -883,7 +780,7 @@ impl StagingRenderer {
                         vk::PipelineBindPoint::GRAPHICS,
                         inset_layout,
                         0,
-                        &[inset_set],
+                        &[inset_imp.descriptor_set],
                         &[],
                     );
                     let inset_pc = BlitPushConstants {

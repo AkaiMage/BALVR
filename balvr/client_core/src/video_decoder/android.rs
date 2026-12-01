@@ -22,11 +22,7 @@ use std::{
     ops::Deref,
     os::fd::IntoRawFd,
     ptr,
-    sync::{
-        Arc, Once, Weak,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
+    sync::{Arc, Once, Weak, mpsc},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -49,9 +45,9 @@ type SharedMediaCodec = Arc<FakeThreadSafe<MediaCodec>>;
 /// reporting decoder saturation. Eliminates false `TryAgainLater` drops on transient backpressure.
 const ASYNC_INPUT_WAIT_TIMEOUT: Duration = Duration::from_millis(2);
 
-struct AsyncInputState {
-    available: VecDeque<usize>,
-    closed: bool,
+enum AsyncInputState {
+    Open(VecDeque<usize>),
+    Closed,
 }
 
 struct AsyncInputQueue {
@@ -62,59 +58,69 @@ struct AsyncInputQueue {
 impl AsyncInputQueue {
     fn new() -> Self {
         Self {
-            state: Mutex::new(AsyncInputState {
-                available: VecDeque::with_capacity(16),
-                closed: false,
-            }),
+            state: Mutex::new(AsyncInputState::Open(VecDeque::with_capacity(16))),
             notify: Condvar::new(),
         }
     }
 
     fn reset(&self) {
         let mut state = self.state.lock();
-        state.available.clear();
-        state.closed = false;
+        match &mut *state {
+            AsyncInputState::Open(available) => available.clear(),
+            AsyncInputState::Closed => {
+                *state = AsyncInputState::Open(VecDeque::with_capacity(16));
+            }
+        }
     }
 
     fn push(&self, index: usize) {
         let mut state = self.state.lock();
-        if !state.closed {
-            state.available.push_back(index);
+        if let AsyncInputState::Open(available) = &mut *state {
+            available.push_back(index);
             self.notify.notify_one();
         }
     }
 
     fn pop_wait(&self, timeout: Duration) -> Option<usize> {
         let mut state = self.state.lock();
-        if let Some(index) = state.available.pop_front() {
-            return Some(index);
-        }
-        if state.closed {
-            return None;
+        match &mut *state {
+            AsyncInputState::Open(available) => {
+                if let Some(index) = available.pop_front() {
+                    return Some(index);
+                }
+            }
+            AsyncInputState::Closed => return None,
         }
         let deadline = Instant::now() + timeout;
         loop {
-            if let Some(index) = state.available.pop_front() {
-                return Some(index);
+            match &mut *state {
+                AsyncInputState::Open(available) => {
+                    if let Some(index) = available.pop_front() {
+                        return Some(index);
+                    }
+                }
+                AsyncInputState::Closed => return None,
             }
-            if state.closed || self.notify.wait_until(&mut state, deadline).timed_out() {
-                return state.available.pop_front();
+            if self.notify.wait_until(&mut state, deadline).timed_out() {
+                return match &mut *state {
+                    AsyncInputState::Open(available) => available.pop_front(),
+                    AsyncInputState::Closed => None,
+                };
             }
         }
     }
 
     fn close(&self) {
         let mut state = self.state.lock();
-        state.closed = true;
-        state.available.clear();
+        *state = AsyncInputState::Closed;
         self.notify.notify_all();
     }
 }
 
-struct AsyncOutputState {
-    ready: VecDeque<(usize, i64)>,
-    stop_requested: bool,
-    fatal_error: Option<String>,
+enum AsyncOutputState {
+    Running(VecDeque<(usize, i64)>),
+    Stopped,
+    FatalError(String),
 }
 
 enum AsyncOutputEvent {
@@ -137,40 +143,41 @@ struct AsyncOutputQueue {
 impl AsyncOutputQueue {
     fn new() -> Self {
         Self {
-            state: Mutex::new(AsyncOutputState {
-                ready: VecDeque::with_capacity(16),
-                stop_requested: false,
-                fatal_error: None,
-            }),
+            state: Mutex::new(AsyncOutputState::Running(VecDeque::with_capacity(16))),
             notify: Condvar::new(),
         }
     }
 
     fn reset(&self) {
         let mut state = self.state.lock();
-        state.ready.clear();
-        state.stop_requested = false;
-        state.fatal_error = None;
+        match &mut *state {
+            AsyncOutputState::Running(ready) => ready.clear(),
+            AsyncOutputState::Stopped | AsyncOutputState::FatalError(_) => {
+                *state = AsyncOutputState::Running(VecDeque::with_capacity(16));
+            }
+        }
     }
 
     fn push(&self, index: usize, presentation_time_ns: i64) {
         let mut state = self.state.lock();
-        if !state.stop_requested {
-            state.ready.push_back((index, presentation_time_ns));
+        if let AsyncOutputState::Running(ready) = &mut *state {
+            ready.push_back((index, presentation_time_ns));
             self.notify.notify_one();
         }
     }
 
     fn request_stop(&self) {
         let mut state = self.state.lock();
-        state.stop_requested = true;
+        if matches!(*state, AsyncOutputState::Running(_)) {
+            *state = AsyncOutputState::Stopped;
+        }
         self.notify.notify_all();
     }
 
     fn report_fatal_error(&self, message: String) {
         let mut state = self.state.lock();
-        if state.fatal_error.is_none() {
-            state.fatal_error = Some(message);
+        if !matches!(*state, AsyncOutputState::FatalError(_)) {
+            *state = AsyncOutputState::FatalError(message);
         }
         self.notify.notify_all();
     }
@@ -178,27 +185,46 @@ impl AsyncOutputQueue {
     fn wait_next(&self, running: &RelaxedAtomic) -> AsyncOutputEvent {
         let mut state = self.state.lock();
         loop {
-            if let Some(err) = state.fatal_error.take() {
-                return AsyncOutputEvent::FatalError(err);
-            }
-            if !running.value() || state.stop_requested {
-                return AsyncOutputEvent::Stopped;
-            }
-            if let Some((index, presentation_time_ns)) = state.ready.pop_front() {
-                return AsyncOutputEvent::Output {
-                    index,
-                    presentation_time_ns,
-                };
+            match &mut *state {
+                AsyncOutputState::FatalError(_) => {
+                    let AsyncOutputState::FatalError(err) =
+                        std::mem::replace(&mut *state, AsyncOutputState::Stopped)
+                    else {
+                        unreachable!()
+                    };
+                    return AsyncOutputEvent::FatalError(err);
+                }
+                AsyncOutputState::Stopped => return AsyncOutputEvent::Stopped,
+                AsyncOutputState::Running(_) if !running.value() => {
+                    *state = AsyncOutputState::Stopped;
+                    return AsyncOutputEvent::Stopped;
+                }
+                AsyncOutputState::Running(ready) => {
+                    if let Some((index, presentation_time_ns)) = ready.pop_front() {
+                        return AsyncOutputEvent::Output {
+                            index,
+                            presentation_time_ns,
+                        };
+                    }
+                }
             }
             self.notify.wait(&mut state);
         }
     }
 }
 
+enum SinkState {
+    Starting,
+    Sync(SharedMediaCodec),
+    Async {
+        codec: SharedMediaCodec,
+        input: Arc<AsyncInputQueue>,
+    },
+    Closed,
+}
+
 pub struct VideoDecoderSink {
-    inner: Arc<Mutex<Option<SharedMediaCodec>>>,
-    async_input: Arc<AsyncInputQueue>,
-    async_mode: Arc<AtomicBool>,
+    state: Arc<Mutex<SinkState>>,
 }
 
 unsafe impl Send for VideoDecoderSink {}
@@ -206,14 +232,21 @@ unsafe impl Send for VideoDecoderSink {}
 impl VideoDecoderSink {
     // Block until the buffer has been written or timeout is reached. Returns false if timeout.
     pub fn push_frame_nal(&mut self, timestamp: Duration, data: &[u8]) -> Result<bool> {
-        if self.async_mode.load(Ordering::Acquire) {
-            // Wait for a free input buffer index without holding `self.inner` so teardown never
+        let async_input = match &*self.state.lock() {
+            SinkState::Async { input, .. } => Some(Arc::clone(input)),
+            SinkState::Sync(_) => None,
+            SinkState::Starting | SinkState::Closed => return Ok(false),
+        };
+
+        if let Some(async_input) = async_input {
+            // Wait for a free input buffer index without holding `self.state` so teardown never
             // blocks on input availability.
-            let Some(index) = self.async_input.pop_wait(ASYNC_INPUT_WAIT_TIMEOUT) else {
+            let Some(index) = async_input.pop_wait(ASYNC_INPUT_WAIT_TIMEOUT) else {
                 return Ok(false);
             };
 
-            let Some(decoder) = &*self.inner.lock() else {
+            let guard = self.state.lock();
+            let SinkState::Async { codec: decoder, .. } = &*guard else {
                 // This might happen only during destruction
                 return Ok(false);
             };
@@ -248,7 +281,8 @@ impl VideoDecoderSink {
             return Ok(true);
         }
 
-        let Some(decoder) = &*self.inner.lock() else {
+        let guard = self.state.lock();
+        let SinkState::Sync(decoder) = &*guard else {
             // This might happen only during destruction
             return Ok(false);
         };
@@ -578,9 +612,8 @@ fn decoder_lifecycle(
     csd_0: Vec<u8>,
     frame_result_callback: Weak<impl Fn(Result<Duration>) + Send + Sync + 'static>,
     running: Arc<RelaxedAtomic>,
-    decoder_sink: Arc<Mutex<Option<SharedMediaCodec>>>,
+    decoder_sink: Arc<Mutex<SinkState>>,
     async_input: Arc<AsyncInputQueue>,
-    async_mode: Arc<AtomicBool>,
     async_output: Arc<AsyncOutputQueue>,
     decoder_ready: mpsc::SyncSender<()>,
     image_queue: Arc<Mutex<DecoderImages>>,
@@ -766,8 +799,14 @@ fn decoder_lifecycle(
         if use_async { "async" } else { "sync" }
     );
 
-    async_mode.store(use_async, Ordering::Release);
-    *decoder_sink.lock() = Some(Arc::clone(&decoder));
+    *decoder_sink.lock() = if use_async {
+        SinkState::Async {
+            codec: Arc::clone(&decoder),
+            input: Arc::clone(&async_input),
+        }
+    } else {
+        SinkState::Sync(Arc::clone(&decoder))
+    };
     let _ = decoder_ready.send(());
     drop(decoder_ready);
 
@@ -800,7 +839,7 @@ fn decoder_lifecycle(
 
         // Stop accepting new frames before stopping the codec so `push_frame_nal` finishes cleanly.
         async_input.close();
-        decoder_sink.lock().take();
+        *decoder_sink.lock() = SinkState::Closed;
         let stop_result = decoder.stop();
         drop(decoder);
 
@@ -844,7 +883,7 @@ fn decoder_lifecycle(
     }
 
     // Destroy all resources
-    decoder_sink.lock().take(); // Make sure the shared ref is deleted first
+    *decoder_sink.lock() = SinkState::Closed; // Make sure the shared ref is deleted first
     decoder.stop()?;
     drop(decoder);
 
@@ -858,9 +897,8 @@ pub fn video_decoder_split(
     frame_result_callback: impl Fn(Result<Duration>) + Send + Sync + 'static,
 ) -> (VideoDecoderSink, VideoDecoderSource) {
     let running = Arc::new(RelaxedAtomic::new(true));
-    let decoder_sink = Arc::new(Mutex::new(None::<SharedMediaCodec>));
+    let decoder_sink = Arc::new(Mutex::new(SinkState::Starting));
     let async_input = Arc::new(AsyncInputQueue::new());
-    let async_mode = Arc::new(AtomicBool::new(false));
     let async_output = Arc::new(AsyncOutputQueue::new());
     let (decoder_ready, ready_receiver) = mpsc::sync_channel(1);
     // Keep the target buffering in the middle of the queue, reserving room for a held image,
@@ -881,7 +919,6 @@ pub fn video_decoder_split(
         let running = Arc::clone(&running);
         let decoder_sink = Arc::clone(&decoder_sink);
         let async_input = Arc::clone(&async_input);
-        let async_mode = Arc::clone(&async_mode);
         let async_output = Arc::clone(&async_output);
         let image_queue = Arc::clone(&image_queue);
         let reader_keepalive = Arc::clone(&reader_keepalive);
@@ -898,6 +935,7 @@ pub fn video_decoder_split(
                 Ok(reader) => reader,
                 Err(e) => {
                     async_input.close();
+                    *decoder_sink.lock() = SinkState::Closed;
                     drop(decoder_ready);
                     frame_notify.notify_all();
                     frame_result_callback(Err(anyhow!("{e}")));
@@ -912,9 +950,8 @@ pub fn video_decoder_split(
                 csd_0,
                 Arc::downgrade(&frame_result_callback),
                 running,
-                decoder_sink,
+                Arc::clone(&decoder_sink),
                 Arc::clone(&async_input),
-                async_mode,
                 async_output,
                 decoder_ready,
                 Arc::clone(&image_queue),
@@ -923,6 +960,7 @@ pub fn video_decoder_split(
                 &mut image_reader,
             ) {
                 async_input.close();
+                *decoder_sink.lock() = SinkState::Closed;
                 frame_result_callback(Err(e));
             }
 
@@ -942,9 +980,7 @@ pub fn video_decoder_split(
     let _ = ready_receiver.recv();
 
     let sink = VideoDecoderSink {
-        inner: decoder_sink,
-        async_input: Arc::clone(&async_input),
-        async_mode,
+        state: decoder_sink,
     };
     let source = VideoDecoderSource {
         running,

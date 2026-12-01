@@ -149,26 +149,42 @@ impl OutputPool {
     }
 }
 
+enum ReadySync {
+    None,
+    AhbFence(OwnedFd),
+    NativeSemaphore { raw: u64, consumed: Arc<AtomicBool> },
+}
+
 struct ReadyFrame {
     timestamp: Duration,
     index: usize,
-    acquire_fence_fd: Option<OwnedFd>,
-    ready_semaphore: u64,
-    sem_consumed: Option<Arc<AtomicBool>>,
+    sync: ReadySync,
     gpu: Arc<GpuDecoder>,
 }
 
-struct Frames {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlotState {
+    Free,
+    Decoding,
+    Ready,
+    Pinned(u32),
+}
+
+struct ActiveFrames {
     pool: OutputPool,
     ready: VecDeque<ReadyFrame>,
-    // Per-slot active lease count. A buffer cannot be decoded into again while pinned > 0.
-    pinned: Vec<u32>,
+    slots: Vec<SlotState>,
     // Per-slot flag tracking whether queue 0 consumed the previous binary semaphore for this slot.
     slot_sem_consumed: Vec<Arc<AtomicBool>>,
 }
 
+enum FramesState {
+    Uninitialized,
+    Active(ActiveFrames),
+}
+
 struct PyroWaveLease {
-    frames: Arc<Mutex<Frames>>,
+    frames: Arc<Mutex<FramesState>>,
     index: usize,
     _gpu: Arc<GpuDecoder>,
 }
@@ -176,8 +192,14 @@ struct PyroWaveLease {
 impl Drop for PyroWaveLease {
     fn drop(&mut self) {
         let mut frames = self.frames.lock();
-        if let Some(count) = frames.pinned.get_mut(self.index) {
-            *count = count.saturating_sub(1);
+        if let FramesState::Active(active) = &mut *frames
+            && let Some(slot) = active.slots.get_mut(self.index)
+        {
+            *slot = match *slot {
+                SlotState::Pinned(count) if count > 1 => SlotState::Pinned(count - 1),
+                SlotState::Pinned(_) => SlotState::Free,
+                other => other,
+            };
         }
     }
 }
@@ -189,7 +211,7 @@ struct Job {
 
 #[derive(Default)]
 struct JobQueue {
-    pending: VecDeque<Job>,
+    pending: Option<Job>,
     /// Recycled payload buffer returned by `decode_loop` so `push_frame` avoids a 150 KB–1.4 MB
     /// heap allocation on `vr_video_receive_loop` every frame.
     recycle: Option<Vec<u8>>,
@@ -211,26 +233,22 @@ impl DecoderSink {
         // pending job's buffer) in a single lock acquisition, copy outside the lock, then publish.
         let mut buffer = {
             let mut queue = self.queue.lock();
-            let buf = queue
+            queue
                 .pending
-                .pop_front()
+                .take()
                 .map(|job| job.payload)
                 .or_else(|| queue.recycle.take())
-                .unwrap_or_default();
-            queue.pending.clear();
-            buf
+                .unwrap_or_default()
         };
         buffer.clear();
         buffer.extend_from_slice(payload);
         let mut queue = self.queue.lock();
-        if let Some(old) = queue.pending.pop_front() {
-            queue.recycle = Some(old.payload);
-        }
-        queue.pending.clear();
-        queue.pending.push_back(Job {
+        if let Some(old) = queue.pending.replace(Job {
             timestamp,
             payload: buffer,
-        });
+        }) {
+            queue.recycle = Some(old.payload);
+        }
         self.notify.notify_one();
         true
     }
@@ -249,7 +267,7 @@ impl Drop for DecoderSink {
 }
 
 pub struct DecoderSource {
-    frames: Arc<Mutex<Frames>>,
+    frames: Arc<Mutex<FramesState>>,
     notify: Arc<Condvar>,
 }
 
@@ -261,15 +279,21 @@ impl DecoderSource {
 
     pub fn peek_latest_timestamp(&self) -> Option<Duration> {
         let frames = self.frames.lock();
-        frames.ready.back().map(|entry| entry.timestamp)
+        match &*frames {
+            FramesState::Active(active) => active.ready.back().map(|entry| entry.timestamp),
+            FramesState::Uninitialized => None,
+        }
     }
 
     pub fn has_frame_at(&self, timestamp: Duration) -> bool {
         let frames = self.frames.lock();
-        frames
-            .ready
-            .iter()
-            .any(|entry| entry.timestamp == timestamp)
+        match &*frames {
+            FramesState::Active(active) => active
+                .ready
+                .iter()
+                .any(|entry| entry.timestamp == timestamp),
+            FramesState::Uninitialized => false,
+        }
     }
 
     /// Sleep until the decode thread publishes a frame or `timeout` elapses.
@@ -304,21 +328,28 @@ impl DecoderSource {
 
 /// Ready frames are in decode order, which is arrival order, so frames are oldest first.
 fn take_ready_at(
-    frames_arc: &Arc<Mutex<Frames>>,
-    frames: &mut Frames,
+    frames_arc: &Arc<Mutex<FramesState>>,
+    frames: &mut FramesState,
     timestamp: Duration,
 ) -> FrameAt {
-    while frames
+    let FramesState::Active(active) = frames else {
+        return FrameAt::Pending;
+    };
+    while active
         .ready
         .front()
         .is_some_and(|entry| entry.timestamp < timestamp)
     {
-        frames.ready.pop_front();
+        if let Some(dropped) = active.ready.pop_front()
+            && active.slots[dropped.index] == SlotState::Ready
+        {
+            active.slots[dropped.index] = SlotState::Free;
+        }
     }
-    match frames.ready.front() {
+    match active.ready.front() {
         Some(entry) if entry.timestamp == timestamp => {
-            let entry = frames.ready.pop_front().unwrap();
-            FrameAt::Ready(pin_frame(frames_arc, frames, entry))
+            let entry = active.ready.pop_front().unwrap();
+            FrameAt::Ready(pin_frame(frames_arc, active, entry))
         }
         Some(_) => FrameAt::Superseded,
         None => FrameAt::Pending,
@@ -326,49 +357,60 @@ fn take_ready_at(
 }
 
 fn take_ready(
-    frames_arc: &Arc<Mutex<Frames>>,
-    frames: &mut Frames,
+    frames_arc: &Arc<Mutex<FramesState>>,
+    frames: &mut FramesState,
 ) -> Option<(Duration, DecodedFrame)> {
-    let entry = frames.ready.pop_back()?;
-    frames.ready.clear();
+    let FramesState::Active(active) = frames else {
+        return None;
+    };
+    let entry = active.ready.pop_back()?;
+    for dropped in active.ready.drain(..) {
+        if active.slots[dropped.index] == SlotState::Ready {
+            active.slots[dropped.index] = SlotState::Free;
+        }
+    }
     let ts = entry.timestamp;
-    Some((ts, pin_frame(frames_arc, frames, entry)))
+    Some((ts, pin_frame(frames_arc, active, entry)))
 }
 
 fn pin_frame(
-    frames_arc: &Arc<Mutex<Frames>>,
-    frames: &mut Frames,
+    frames_arc: &Arc<Mutex<FramesState>>,
+    active: &mut ActiveFrames,
     entry: ReadyFrame,
 ) -> DecodedFrame {
     let index = entry.index;
-    frames.pinned[index] += 1;
+    active.slots[index] = match active.slots[index] {
+        SlotState::Pinned(count) => SlotState::Pinned(count + 1),
+        _ => SlotState::Pinned(1),
+    };
     let lease = Arc::new(PyroWaveLease {
         frames: Arc::clone(frames_arc),
         index,
         _gpu: entry.gpu,
     });
-    match &frames.pool {
+    match &active.pool {
         OutputPool::Ahb(buffers) => {
             let ptr = buffers[index].buffer.as_ptr().cast::<c_void>();
-            DecodedFrame::with_lease(
-                ptr,
-                lease,
-                entry.acquire_fence_fd.map(IntoRawFd::into_raw_fd),
-            )
+            let fence_fd = match entry.sync {
+                ReadySync::AhbFence(fd) => Some(fd.into_raw_fd()),
+                _ => None,
+            };
+            DecodedFrame::with_lease(ptr, lease, fence_fd)
         }
         OutputPool::NativeVk {
             images,
             views,
             size,
         } => {
-            let sem_consumed = entry
-                .sem_consumed
-                .unwrap_or_else(|| Arc::new(AtomicBool::new(true)));
+            let (raw_sem, sem_consumed) = match entry.sync {
+                ReadySync::NativeSemaphore { raw, consumed } => (raw, consumed),
+                _ => (0, Arc::new(AtomicBool::new(true))),
+            };
             DecodedFrame::with_native_vulkan(
                 images[index],
                 views[index],
                 *size,
-                entry.ready_semaphore,
+                raw_sem,
                 sem_consumed,
                 lease,
             )
@@ -383,12 +425,7 @@ pub fn create(
     let queue = Arc::new(Mutex::new(JobQueue::default()));
     let notify = Arc::new(Condvar::new());
     let running = Arc::new(AtomicBool::new(true));
-    let frames = Arc::new(Mutex::new(Frames {
-        pool: OutputPool::Ahb(Vec::new()),
-        ready: VecDeque::new(),
-        pinned: Vec::new(),
-        slot_sem_consumed: Vec::new(),
-    }));
+    let frames = Arc::new(Mutex::new(FramesState::Uninitialized));
     let ready_notify = Arc::new(Condvar::new());
 
     let thread = thread::spawn({
@@ -516,7 +553,7 @@ fn decode_loop(
     queue: Arc<Mutex<JobQueue>>,
     notify: Arc<Condvar>,
     running: Arc<AtomicBool>,
-    frames: Arc<Mutex<Frames>>,
+    frames: Arc<Mutex<FramesState>>,
     ready_notify: Arc<Condvar>,
 ) {
     crate::raise_thread_priority();
@@ -539,12 +576,14 @@ fn decode_loop(
     };
     {
         let pool_len = pool.len();
-        let mut locked = frames.lock();
-        locked.pinned = vec![0; pool_len];
-        locked.slot_sem_consumed = (0..pool_len)
-            .map(|_| Arc::new(AtomicBool::new(true)))
-            .collect();
-        locked.pool = pool;
+        *frames.lock() = FramesState::Active(ActiveFrames {
+            pool,
+            ready: VecDeque::with_capacity(READY_HOLD + 1),
+            slots: vec![SlotState::Free; pool_len],
+            slot_sem_consumed: (0..pool_len)
+                .map(|_| Arc::new(AtomicBool::new(true)))
+                .collect(),
+        });
     }
 
     let mut decoded_frames = 0u32;
@@ -555,13 +594,10 @@ fn decode_loop(
     loop {
         let job = {
             let mut queue = queue.lock();
-            while queue.pending.is_empty() && running.load(Ordering::Relaxed) {
+            while queue.pending.is_none() && running.load(Ordering::Relaxed) {
                 notify.wait(&mut queue);
             }
-            if queue.pending.is_empty() {
-                break;
-            }
-            queue.pending.pop_front()
+            queue.pending.take()
         };
         let Some(job) = job else {
             break;
@@ -601,7 +637,13 @@ fn decode_loop(
 
     // Clear unconsumed ready frames so their `Arc<GpuDecoder>` refs release immediately; any
     // frame still leased by the renderer will drop `GpuDecoder` cleanly once queue 0 finishes.
-    frames.lock().ready.clear();
+    if let FramesState::Active(active) = &mut *frames.lock() {
+        for dropped in active.ready.drain(..) {
+            if active.slots[dropped.index] == SlotState::Ready {
+                active.slots[dropped.index] = SlotState::Free;
+            }
+        }
+    }
 }
 
 fn parse_config(buffer: &[u8]) -> Result<(i32, i32, i32)> {
@@ -678,7 +720,7 @@ fn allocate_pool(width: i32, height: i32, usage: HardwareBufferUsage) -> Result<
 
 fn decode_one(
     gpu: &Arc<GpuDecoder>,
-    frames: &Mutex<Frames>,
+    frames: &Mutex<FramesState>,
     ready_notify: &Condvar,
     job: &Job,
     pointers: &mut Vec<*const u8>,
@@ -687,21 +729,28 @@ fn decode_one(
     fill_packets(&job.payload, pointers, sizes)?;
     let (index, prev_sem_consumed, next_sem_consumed) = {
         let mut locked = frames.lock();
-        let idx = free_buffer(&locked)
+        let FramesState::Active(active) = &mut *locked else {
+            bail!("PyroWave frames pool uninitialized");
+        };
+        let idx = active
+            .slots
+            .iter()
+            .position(|slot| *slot == SlotState::Free)
             .or_else(|| {
                 // Evict the oldest unpinned queued frame rather than dropping the newest frame
                 // when `DirectStreamBackend` has >3 frames pinned (`FRAME_RING` + `retained_frame`).
-                let pos = locked
+                let pos = active
                     .ready
                     .iter()
-                    .position(|frame| locked.pinned[frame.index] == 0)?;
-                locked.ready.remove(pos).map(|frame| frame.index)
+                    .position(|frame| active.slots[frame.index] == SlotState::Ready)?;
+                active.ready.remove(pos).map(|frame| frame.index)
             })
             .context("no free output slot")?;
-        // Slot is unpinned and not in `ready`, so no live consumer holds it; reuse the existing
+        active.slots[idx] = SlotState::Decoding;
+        // Slot is now exclusively in `Decoding`, so no live consumer holds it; reuse the existing
         // Arc<AtomicBool> in place with zero heap allocation per frame.
-        let prev = locked.slot_sem_consumed[idx].swap(false, Ordering::AcqRel);
-        let next = Arc::clone(&locked.slot_sem_consumed[idx]);
+        let prev = active.slot_sem_consumed[idx].swap(false, Ordering::AcqRel);
+        let next = Arc::clone(&active.slot_sem_consumed[idx]);
         (idx, prev, next)
     };
 
@@ -727,32 +776,48 @@ fn decode_one(
         // Restore the previous consumed state if decode failed before signaling the semaphore,
         // so an unconsumed signaled semaphore from an earlier frame is still recreated next time.
         next_sem_consumed.store(prev_sem_consumed, Ordering::Release);
+        if let FramesState::Active(active) = &mut *frames.lock()
+            && active.slots[index] == SlotState::Decoding
+        {
+            active.slots[index] = SlotState::Free;
+        }
         bail!("{}", c_message(&error_bytes));
     }
 
-    let mut frames = frames.lock();
-    if frames.pinned[index] > 0 || frames.ready.iter().any(|frame| frame.index == index) {
-        bail!("output slot {index} was reused while it was still queued");
+    let sync = if ready_semaphore != 0 {
+        ReadySync::NativeSemaphore {
+            raw: ready_semaphore,
+            consumed: next_sem_consumed,
+        }
+    } else if let Some(fd) = acquire_fence_fd {
+        ReadySync::AhbFence(fd)
+    } else {
+        ReadySync::None
+    };
+
+    let mut locked = frames.lock();
+    let FramesState::Active(active) = &mut *locked else {
+        bail!("PyroWave frames pool uninitialized");
+    };
+    if active.slots[index] != SlotState::Decoding {
+        bail!("output slot {index} changed state while decoding");
     }
-    frames.ready.push_back(ReadyFrame {
+    active.slots[index] = SlotState::Ready;
+    active.ready.push_back(ReadyFrame {
         timestamp: job.timestamp,
         index,
-        acquire_fence_fd,
-        ready_semaphore,
-        sem_consumed: (ready_semaphore != 0).then_some(next_sem_consumed),
+        sync,
         gpu: Arc::clone(gpu),
     });
-    while frames.ready.len() > READY_HOLD {
-        frames.ready.pop_front();
+    while active.ready.len() > READY_HOLD {
+        if let Some(dropped) = active.ready.pop_front()
+            && active.slots[dropped.index] == SlotState::Ready
+        {
+            active.slots[dropped.index] = SlotState::Free;
+        }
     }
     ready_notify.notify_one();
     Ok(())
-}
-
-fn free_buffer(frames: &Frames) -> Option<usize> {
-    (0..frames.pool.len()).find(|index| {
-        frames.pinned[*index] == 0 && frames.ready.iter().all(|frame| frame.index != *index)
-    })
 }
 
 fn c_message(bytes: &[u8]) -> String {

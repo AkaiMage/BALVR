@@ -4,11 +4,10 @@
 
 use super::{
     DecodedFrame, GraphicsContext,
-    ahb::AhbLayoutKey,
+    ahb::{AhbLayoutKey, PreparedImport},
     staging::{
         BlitPushConstants, FLAG_ENCODING_GAMMA, FLAG_FIX_LIMITED_RANGE, FLAG_POLY_TRANSFER,
-        FLAG_SRGB_TO_LINEAR, FLAG_YCBCR_IDENTITY, STAGING_FRAG_SPV, StagingFragSpec,
-        picture_scale_from_size,
+        FLAG_SRGB_TO_LINEAR, STAGING_FRAG_SPV, StagingFragSpec, picture_scale_from_size,
     },
     stream::{
         FlashlightHole, fill_radial_fdm, fit_srgb_gamma_polynomial, foveated_encoding_data,
@@ -109,7 +108,9 @@ const TIMER_DEPTH: usize = 16;
 
 /// GPU time of named passes using Vulkan timestamp queries, averaged per frame and logged every
 /// five seconds.
-pub struct GpuPassTimer {
+pub struct GpuPassTimer(Option<ActiveGpuPassTimer>);
+
+struct ActiveGpuPassTimer {
     context: Rc<GraphicsContext>,
     pool: vk::QueryPool,
     passes: Vec<TimedPass>,
@@ -117,14 +118,22 @@ pub struct GpuPassTimer {
     since: std::time::Instant,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum QuerySlotState {
+    #[default]
+    Idle,
+    Recording,
+    InFlight,
+}
+
 struct TimedPass {
     name: &'static str,
     base_query: u32,
-    in_flight: [bool; TIMER_DEPTH],
+    slots: [QuerySlotState; TIMER_DEPTH],
     next: usize,
     total_ns: u64,
     runs: u32,
-    active_slot: Option<usize>,
+    recording_slot: Option<usize>,
 }
 
 impl GpuPassTimer {
@@ -132,73 +141,111 @@ impl GpuPassTimer {
         let core = context.vk_core();
         let supported =
             core.timestamp_valid_bits > 0 && core.timestamp_period_ns > 0.0 && !names.is_empty();
-        let (pool, passes) = if supported {
-            let total_queries = (names.len() * TIMER_DEPTH * 2) as u32;
-            let pool = unsafe {
-                core.device
-                    .create_query_pool(
-                        &vk::QueryPoolCreateInfo::default()
-                            .query_type(vk::QueryType::TIMESTAMP)
-                            .query_count(total_queries),
-                        None,
-                    )
-                    .ok()
-            };
-            if let Some(pool) = pool {
-                let passes = names
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, &name)| TimedPass {
-                        name,
-                        base_query: (idx * TIMER_DEPTH * 2) as u32,
-                        in_flight: [false; TIMER_DEPTH],
-                        next: 0,
-                        total_ns: 0,
-                        runs: 0,
-                        active_slot: None,
-                    })
-                    .collect();
-                (pool, passes)
-            } else {
-                (vk::QueryPool::null(), Vec::new())
-            }
-        } else {
+        if !supported {
             balvr_common::info!("Desktop GPU timing unavailable: no Vulkan queue timestamps");
-            (vk::QueryPool::null(), Vec::new())
+            return Self(None);
+        }
+        let total_queries = (names.len() * TIMER_DEPTH * 2) as u32;
+        let pool = unsafe {
+            core.device
+                .create_query_pool(
+                    &vk::QueryPoolCreateInfo::default()
+                        .query_type(vk::QueryType::TIMESTAMP)
+                        .query_count(total_queries),
+                    None,
+                )
+                .ok()
         };
-        Self {
+        let Some(pool) = pool else {
+            return Self(None);
+        };
+        let passes = names
+            .iter()
+            .enumerate()
+            .map(|(idx, &name)| TimedPass {
+                name,
+                base_query: (idx * TIMER_DEPTH * 2) as u32,
+                slots: [QuerySlotState::Idle; TIMER_DEPTH],
+                next: 0,
+                total_ns: 0,
+                runs: 0,
+                recording_slot: None,
+            })
+            .collect();
+        Self(Some(ActiveGpuPassTimer {
             context,
             pool,
             passes,
             frames: 0,
             since: std::time::Instant::now(),
-        }
+        }))
     }
 
     pub fn begin(&mut self, index: usize) {
-        if self.pool == vk::QueryPool::null() {
+        let Some(active) = &mut self.0 else {
             return;
-        }
-        let context = Rc::clone(&self.context);
+        };
+        let context = Rc::clone(&active.context);
         context.cmd_ring.borrow_mut().record_and_submit(|cmd, _| {
-            self.cmd_begin(cmd, index);
+            active.cmd_begin(cmd, index);
         });
     }
 
     pub fn end(&mut self, index: usize) {
-        if self.pool == vk::QueryPool::null() {
+        let Some(active) = &mut self.0 else {
             return;
-        }
-        let context = Rc::clone(&self.context);
+        };
+        let context = Rc::clone(&active.context);
         context.cmd_ring.borrow_mut().record_and_submit(|cmd, _| {
-            self.cmd_end(cmd, index);
+            active.cmd_end(cmd, index);
         });
     }
 
     pub(crate) fn cmd_begin(&mut self, cmd: vk::CommandBuffer, index: usize) {
-        if self.pool == vk::QueryPool::null() {
+        if let Some(active) = &mut self.0 {
+            active.cmd_begin(cmd, index);
+        }
+    }
+
+    pub(crate) fn cmd_end(&mut self, cmd: vk::CommandBuffer, index: usize) {
+        if let Some(active) = &mut self.0 {
+            active.cmd_end(cmd, index);
+        }
+    }
+
+    pub fn end_frame(&mut self) {
+        let Some(active) = &mut self.0 else {
+            return;
+        };
+        active.frames += 1;
+        if active.since.elapsed().as_secs() < 5 {
             return;
         }
+        let report = active
+            .passes
+            .iter()
+            .map(|pass| {
+                let per_run = pass.total_ns as f64 / f64::from(pass.runs.max(1)) / 1e6;
+                let per_frame = pass.total_ns as f64 / f64::from(active.frames.max(1)) / 1e6;
+                format!(
+                    "{} {per_run:.2} ms x {} runs ({per_frame:.2} ms per frame)",
+                    pass.name, pass.runs
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        balvr_common::info!("Desktop GPU over {} frames: {report}", active.frames);
+        for pass in &mut active.passes {
+            pass.total_ns = 0;
+            pass.runs = 0;
+        }
+        active.frames = 0;
+        active.since = std::time::Instant::now();
+    }
+}
+
+impl ActiveGpuPassTimer {
+    fn cmd_begin(&mut self, cmd: vk::CommandBuffer, index: usize) {
         let Some(pass) = self.passes.get_mut(index) else {
             return;
         };
@@ -206,29 +253,33 @@ impl GpuPassTimer {
         let start_q = pass.base_query + (slot * 2) as u32;
         let core = self.context.vk_core();
 
-        if pass.in_flight[slot] {
-            let mut results = [0u64; 2];
-            let ready = unsafe {
-                core.device.get_query_pool_results(
-                    self.pool,
-                    start_q,
-                    &mut results,
-                    vk::QueryResultFlags::TYPE_64,
-                )
-            };
-            if ready.is_err() {
-                return;
+        match pass.slots[slot] {
+            QuerySlotState::Recording => return,
+            QuerySlotState::InFlight => {
+                let mut results = [0u64; 2];
+                let ready = unsafe {
+                    core.device.get_query_pool_results(
+                        self.pool,
+                        start_q,
+                        &mut results,
+                        vk::QueryResultFlags::TYPE_64,
+                    )
+                };
+                if ready.is_err() {
+                    return;
+                }
+                let mask = if core.timestamp_valid_bits >= 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << core.timestamp_valid_bits) - 1
+                };
+                let delta = results[1].wrapping_sub(results[0]) & mask;
+                let ns = (delta as f64 * f64::from(core.timestamp_period_ns)) as u64;
+                pass.total_ns += ns;
+                pass.runs += 1;
+                pass.slots[slot] = QuerySlotState::Idle;
             }
-            let mask = if core.timestamp_valid_bits >= 64 {
-                u64::MAX
-            } else {
-                (1u64 << core.timestamp_valid_bits) - 1
-            };
-            let delta = results[1].wrapping_sub(results[0]) & mask;
-            let ns = (delta as f64 * f64::from(core.timestamp_period_ns)) as u64;
-            pass.total_ns += ns;
-            pass.runs += 1;
-            pass.in_flight[slot] = false;
+            QuerySlotState::Idle => {}
         }
 
         let device = &core.device;
@@ -241,18 +292,16 @@ impl GpuPassTimer {
                 start_q,
             );
         }
-        pass.active_slot = Some(slot);
+        pass.slots[slot] = QuerySlotState::Recording;
+        pass.recording_slot = Some(slot);
         pass.next = (slot + 1) % TIMER_DEPTH;
     }
 
-    pub(crate) fn cmd_end(&mut self, cmd: vk::CommandBuffer, index: usize) {
-        if self.pool == vk::QueryPool::null() {
-            return;
-        }
+    fn cmd_end(&mut self, cmd: vk::CommandBuffer, index: usize) {
         let Some(pass) = self.passes.get_mut(index) else {
             return;
         };
-        let Some(slot) = pass.active_slot.take() else {
+        let Some(slot) = pass.recording_slot.take() else {
             return;
         };
         let end_q = pass.base_query + (slot * 2 + 1) as u32;
@@ -265,46 +314,17 @@ impl GpuPassTimer {
                 end_q,
             );
         }
-        pass.in_flight[slot] = true;
-    }
-
-    pub fn end_frame(&mut self) {
-        self.frames += 1;
-        if self.passes.is_empty() || self.since.elapsed().as_secs() < 5 {
-            return;
-        }
-        let report = self
-            .passes
-            .iter()
-            .map(|pass| {
-                let per_run = pass.total_ns as f64 / f64::from(pass.runs.max(1)) / 1e6;
-                let per_frame = pass.total_ns as f64 / f64::from(self.frames.max(1)) / 1e6;
-                format!(
-                    "{} {per_run:.2} ms x {} runs ({per_frame:.2} ms per frame)",
-                    pass.name, pass.runs
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        balvr_common::info!("Desktop GPU over {} frames: {report}", self.frames);
-        for pass in &mut self.passes {
-            pass.total_ns = 0;
-            pass.runs = 0;
-        }
-        self.frames = 0;
-        self.since = std::time::Instant::now();
+        pass.slots[slot] = QuerySlotState::InFlight;
     }
 }
 
-impl Drop for GpuPassTimer {
+impl Drop for ActiveGpuPassTimer {
     fn drop(&mut self) {
-        if self.pool != vk::QueryPool::null() {
-            self.context.wait_idle();
-            unsafe {
-                self.context
-                    .ash_device()
-                    .destroy_query_pool(self.pool, None);
-            }
+        self.context.wait_idle();
+        unsafe {
+            self.context
+                .ash_device()
+                .destroy_query_pool(self.pool, None);
         }
     }
 }
@@ -531,6 +551,7 @@ pub struct DesktopPictureBlitter {
     encoding_gamma: f32,
     transfer_poly: Option<([f32; 4], [f32; 4])>,
     logged_padded_buffer: Cell<Option<UVec2>>,
+    last_reset_gen: Cell<u64>,
 }
 
 /// How a foveated desktop picture was squeezed: `params` describe one view, `views` (across,
@@ -579,6 +600,7 @@ impl DesktopPictureBlitter {
             encoding_gamma,
             transfer_poly,
             logged_padded_buffer: Cell::new(None),
+            last_reset_gen: Cell::new(0),
         }
     }
 
@@ -718,20 +740,19 @@ impl DesktopPictureBlitter {
         foveation: Option<FoveatedFrame<'_>>,
     ) {
         let context = Rc::clone(&self.context);
-        context
-            .cmd_ring
-            .borrow_mut()
-            .record_and_submit(|cmd, slot| unsafe {
-                self.record_blit(
-                    cmd,
-                    slot,
-                    true,
-                    buffer,
-                    target,
-                    foveation,
-                    vk::PipelineStageFlags::TOP_OF_PIPE,
-                );
-            });
+        let mut ring = context.cmd_ring.borrow_mut();
+        let submit_gen = ring.next_submit_gen();
+        ring.record_and_submit(|cmd, slot| unsafe {
+            self.record_blit(
+                cmd,
+                slot,
+                submit_gen,
+                buffer,
+                target,
+                foveation,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+            );
+        });
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -739,7 +760,7 @@ impl DesktopPictureBlitter {
         &self,
         cmd: vk::CommandBuffer,
         slot: usize,
-        reset_ubo: bool,
+        submit_gen: u64,
         buffer: *mut c_void,
         target: &DesktopPictureTarget,
         foveation: Option<FoveatedFrame<'_>>,
@@ -751,38 +772,22 @@ impl DesktopPictureBlitter {
         let decoded = foveation.map_or(target.size, |foveation| {
             foveation.views * UVec2::from_array(foveation.params.encoded_view_resolution)
         });
-        let (
-            ahb_img,
-            ahb_set,
-            ahb_layout_key,
-            ahb_set_layout,
-            shader_id,
-            is_ext,
-            first_use,
-            ahb_size,
-        ) = {
+        let prepared = {
             let mut cache = self.context.ahb_cache.borrow_mut();
             let Some(imported) = (unsafe { cache.import(buffer, self.fix_limited_range, false) })
             else {
                 return;
             };
-            let img = imported.image;
-            let set = imported.descriptor_set;
-            let lkey = imported.layout_key;
-            let sid = imported.shader_ycbcr_identity;
-            let ext = imported.is_external_yuv;
-            let first = !imported.transitioned;
-            let size = imported.size;
-            imported.transitioned = true;
-            let slayout = cache.get_profile(lkey).unwrap().set_layout;
-            (img, set, lkey, slayout, sid, ext, first, size)
+            let scale = picture_scale_from_size(imported.size, decoded, &self.logged_padded_buffer);
+            PreparedImport::from_ahb(imported, scale)
         };
-        let scale = picture_scale_from_size(ahb_size, decoded, &self.logged_padded_buffer);
+        let ahb_set = prepared.descriptor_set;
+        let ahb_layout_key = prepared.layout_key;
+        let ahb_set_layout = prepared.set_layout;
+        let scale = prepared.scale;
 
         let mut flags = 0u32;
-        if shader_id {
-            flags |= FLAG_YCBCR_IDENTITY;
-        } else if self.fix_limited_range && !is_ext {
+        if self.fix_limited_range && !prepared.is_external_yuv {
             flags |= FLAG_FIX_LIMITED_RANGE;
         }
         let use_poly =
@@ -805,7 +810,7 @@ impl DesktopPictureBlitter {
             fix_limited_range: u32::from((flags & FLAG_FIX_LIMITED_RANGE) != 0),
             srgb_to_linear: u32::from((flags & FLAG_SRGB_TO_LINEAR) != 0),
             encoding_gamma: u32::from((flags & FLAG_ENCODING_GAMMA) != 0),
-            ycbcr_identity: u32::from((flags & FLAG_YCBCR_IDENTITY) != 0),
+            ycbcr_identity: 0,
             ten_bit_yuv: 0,
             poly_transfer: u32::from(use_poly),
             poly_dark_quad: u32::from(use_poly && !enc_gamma_is_identity),
@@ -894,24 +899,15 @@ impl DesktopPictureBlitter {
         };
 
         unsafe {
-            let target_layout = if is_ext {
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-            } else {
-                vk::ImageLayout::GENERAL
-            };
             cmd_image_barrier(
                 device,
                 cmd,
-                ahb_img,
+                prepared.image,
                 vk::ImageAspectFlags::COLOR,
                 0,
                 1,
-                if first_use {
-                    vk::ImageLayout::UNDEFINED
-                } else {
-                    target_layout
-                },
-                target_layout,
+                prepared.old_layout,
+                prepared.new_layout,
                 vk::AccessFlags::empty(),
                 vk::AccessFlags::SHADER_READ,
                 ahb_src_stage,
@@ -938,7 +934,7 @@ impl DesktopPictureBlitter {
                 &[],
             );
             if let Some(ubo) = &fov_ubo_data {
-                if reset_ubo {
+                if self.last_reset_gen.replace(submit_gen) != submit_gen {
                     self.foveation_ubo.reset_slot(slot);
                 }
                 let dyn_off = self.foveation_ubo.write(slot, ubo);
@@ -1473,6 +1469,7 @@ pub struct CrtBaker {
     sampler_linear: vk::Sampler,
     pipeline_layout: vk::PipelineLayout,
     pipelines: RefCell<HashMap<vk::Format, vk::Pipeline>>,
+    last_reset_gen: Cell<u64>,
 }
 
 impl CrtBaker {
@@ -1565,6 +1562,7 @@ impl CrtBaker {
             sampler_linear,
             pipeline_layout,
             pipelines: RefCell::new(HashMap::new()),
+            last_reset_gen: Cell::new(0),
         }
     }
 
@@ -1638,12 +1636,11 @@ impl CrtBaker {
         crt: &CrtEffect,
     ) {
         let context = Rc::clone(&self.context);
-        context
-            .cmd_ring
-            .borrow_mut()
-            .record_and_submit(|cmd, slot| {
-                self.record_bake(cmd, slot, true, target, picture, uv, color, crt);
-            });
+        let mut ring = context.cmd_ring.borrow_mut();
+        let submit_gen = ring.next_submit_gen();
+        ring.record_and_submit(|cmd, slot| {
+            self.record_bake(cmd, slot, submit_gen, target, picture, uv, color, crt);
+        });
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -1651,13 +1648,14 @@ impl CrtBaker {
         &self,
         cmd: vk::CommandBuffer,
         slot: usize,
-        reset_slot: bool,
+        submit_gen: u64,
         target: &CrtTarget,
         picture: &DesktopPictureTarget,
         uv: [f32; 4],
         color: &PanelColor,
         crt: &CrtEffect,
     ) {
+        let reset_slot = self.last_reset_gen.replace(submit_gen) != submit_gen;
         picture.record_ensure_mipmaps(cmd);
         let pipeline = self.get_or_create_pipeline(target);
         let device = self.context.ash_device();
@@ -1853,13 +1851,13 @@ struct DepthAttachment {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct PanelFbKey {
     color_image: u64,
-    foveation_image: u64,
+    foveation_image: Option<u64>,
     size: UVec2,
 }
 
 struct CachedPanelFb {
     color_view: vk::ImageView,
-    fdm_view: vk::ImageView,
+    fdm_view: Option<vk::ImageView>,
     framebuffer: vk::Framebuffer,
 }
 
@@ -1867,6 +1865,25 @@ struct PanelAppFdm {
     swapchain_size: UVec2,
     images: [[StagedOptimalFdmImage; FRAME_RING]; 2],
     slot_centers: [[Option<Vec2>; FRAME_RING]; 2],
+}
+
+enum PanelFdm {
+    Disabled,
+    Runtime(PanelPipelineSet),
+    App {
+        pipelines: PanelPipelineSet,
+        level: u8,
+        state: RefCell<Option<PanelAppFdm>>,
+    },
+}
+
+impl PanelFdm {
+    fn pipelines(&self) -> Option<&PanelPipelineSet> {
+        match self {
+            Self::Disabled => None,
+            Self::Runtime(set) | Self::App { pipelines: set, .. } => Some(set),
+        }
+    }
 }
 
 /// Draws curved panel rectangles into an eye Vulkan swapchain with a depth/stencil buffer and
@@ -1878,7 +1895,6 @@ pub struct PanelGeometry {
     depth_format: vk::Format,
     has_stencil: bool,
     load_existing: bool,
-    app_fdm_level: Option<u8>,
     panel_ubo: DynamicUboRing,
     pointer_ubo: DynamicUboRing,
     tex_set_layout: vk::DescriptorSetLayout,
@@ -1889,9 +1905,8 @@ pub struct PanelGeometry {
     pointer_layout: vk::PipelineLayout,
     flashlight_layout: vk::PipelineLayout,
     plain_set: PanelPipelineSet,
-    fdm_set: Option<PanelPipelineSet>,
+    fdm: PanelFdm,
     depth: RefCell<Option<DepthAttachment>>,
-    app_fdm: RefCell<Option<PanelAppFdm>>,
     framebuffers: RefCell<HashMap<PanelFbKey, CachedPanelFb>>,
 }
 
@@ -2590,10 +2605,19 @@ impl PanelGeometry {
             device.destroy_shader_module(flashlight_fs, None);
         }
 
-        let app_fdm_level = if core.supports_app_fdm {
-            app_fdm_level.filter(|&lvl| lvl > 0)
-        } else {
-            None
+        let fdm = match (
+            fdm_set,
+            core.supports_app_fdm
+                .then(|| app_fdm_level.filter(|&lvl| lvl > 0))
+                .flatten(),
+        ) {
+            (Some(pipelines), Some(level)) => PanelFdm::App {
+                pipelines,
+                level,
+                state: RefCell::new(None),
+            },
+            (Some(pipelines), None) => PanelFdm::Runtime(pipelines),
+            (None, _) => PanelFdm::Disabled,
         };
 
         Self {
@@ -2602,7 +2626,6 @@ impl PanelGeometry {
             depth_format,
             has_stencil,
             load_existing,
-            app_fdm_level,
             panel_ubo,
             pointer_ubo,
             tex_set_layout,
@@ -2613,9 +2636,8 @@ impl PanelGeometry {
             pointer_layout,
             flashlight_layout,
             plain_set,
-            fdm_set,
+            fdm,
             depth: RefCell::new(None),
-            app_fdm: RefCell::new(None),
             framebuffers: RefCell::new(HashMap::new()),
         }
     }
@@ -2669,8 +2691,8 @@ impl PanelGeometry {
             unsafe {
                 device.destroy_framebuffer(fb.framebuffer, None);
                 device.destroy_image_view(fb.color_view, None);
-                if fb.fdm_view != vk::ImageView::null() {
-                    device.destroy_image_view(fb.fdm_view, None);
+                if let Some(fdm_view) = fb.fdm_view {
+                    device.destroy_image_view(fdm_view, None);
                 }
             }
         }
@@ -2678,15 +2700,15 @@ impl PanelGeometry {
 
     fn get_or_create_framebuffer(
         &self,
-        target: PanelSwapchainImage,
+        color_image: u64,
+        foveation_image: Option<u64>,
         size: UVec2,
         depth_view: vk::ImageView,
         render_pass: vk::RenderPass,
-        use_fdm: bool,
     ) -> vk::Framebuffer {
         let key = PanelFbKey {
-            color_image: target.color_image,
-            foveation_image: if use_fdm { target.foveation_image } else { 0 },
+            color_image,
+            foveation_image,
             size,
         };
         if let Some(fb) = self.framebuffers.borrow().get(&key) {
@@ -2695,23 +2717,21 @@ impl PanelGeometry {
         let device = self.context.ash_device();
         let color_view = create_image_view_2d(
             device,
-            vk::Image::from_raw(target.color_image),
+            vk::Image::from_raw(color_image),
             self.color_format,
             vk::ImageAspectFlags::COLOR,
             0,
             1,
         );
-        let fdm_view = if use_fdm && target.foveation_image != 0 {
-            create_fdm_image_view_2d(
-                self.context.vk_core(),
-                vk::Image::from_raw(target.foveation_image),
-            )
-        } else {
-            vk::ImageView::null()
-        };
+        let fdm_view = foveation_image
+            .map(|raw| create_fdm_image_view_2d(self.context.vk_core(), vk::Image::from_raw(raw)));
         let atts_plain = [color_view, depth_view];
-        let atts_fdm = [color_view, depth_view, fdm_view];
-        let attachments: &[vk::ImageView] = if fdm_view != vk::ImageView::null() {
+        let atts_fdm = [
+            color_view,
+            depth_view,
+            fdm_view.unwrap_or(vk::ImageView::null()),
+        ];
+        let attachments: &[vk::ImageView] = if fdm_view.is_some() {
             &atts_fdm
         } else {
             &atts_plain
@@ -2740,8 +2760,8 @@ impl PanelGeometry {
         framebuffer
     }
 
-    fn ensure_app_fdm(&self, swapchain_size: UVec2) {
-        let mut slot = self.app_fdm.borrow_mut();
+    fn ensure_app_fdm(&self, state: &RefCell<Option<PanelAppFdm>>, swapchain_size: UVec2) {
+        let mut slot = state.borrow_mut();
         if slot
             .as_ref()
             .is_some_and(|fdm| fdm.swapchain_size == swapchain_size)
@@ -2794,6 +2814,7 @@ impl PanelGeometry {
         if swapchain.x == 0 || swapchain.y == 0 || viewport.x == 0 || viewport.y == 0 {
             return;
         }
+        let fdm_image = (target.foveation_image != 0).then_some(target.foveation_image);
         let context = Rc::clone(&self.context);
         context
             .cmd_ring
@@ -2803,7 +2824,8 @@ impl PanelGeometry {
                     cmd,
                     slot,
                     true,
-                    target,
+                    target.color_image,
+                    fdm_image,
                     swapchain,
                     viewport,
                     eye,
@@ -2824,7 +2846,7 @@ impl PanelGeometry {
         &self,
         cmd: vk::CommandBuffer,
         slot: usize,
-        mut targets: [PanelSwapchainImage; 2],
+        targets: [PanelSwapchainImage; 2],
         swapchain: UVec2,
         viewport: UVec2,
         eyes: &[ViewParams; 2],
@@ -2838,13 +2860,16 @@ impl PanelGeometry {
             return;
         }
         let device = self.context.ash_device();
-        if let Some(level) = self.app_fdm_level
-            && self.fdm_set.is_some()
-            && targets[0].foveation_image == 0
-            && targets[1].foveation_image == 0
+        let mut fdm_images: [Option<u64>; 2] =
+            targets.map(|t| (t.foveation_image != 0).then_some(t.foveation_image));
+        if let PanelFdm::App {
+            level, ref state, ..
+        } = self.fdm
+            && fdm_images[0].is_none()
+            && fdm_images[1].is_none()
         {
-            self.ensure_app_fdm(swapchain);
-            let mut app_fdm_ref = self.app_fdm.borrow_mut();
+            self.ensure_app_fdm(state, swapchain);
+            let mut app_fdm_ref = state.borrow_mut();
             let app_fdm = app_fdm_ref.as_mut().unwrap();
             let subresource = vk::ImageSubresourceRange {
                 aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -2861,8 +2886,7 @@ impl PanelGeometry {
                 let center_uv = gaze_to_fdm_uv(&eyes[eye], gaze);
                 let fdm_img = &mut app_fdm.images[eye][slot];
                 let size = fdm_img.size;
-                targets[eye].foveation_image = fdm_img.image.as_raw();
-                targets[eye].foveation_size = size;
+                fdm_images[eye] = Some(fdm_img.image.as_raw());
                 let dirty = app_fdm.slot_centers[eye][slot]
                     .is_none_or(|prev| prev.distance_squared(center_uv) >= 1e-12);
                 if !dirty {
@@ -2948,7 +2972,8 @@ impl PanelGeometry {
                 cmd,
                 slot,
                 eye == 0,
-                targets[eye],
+                targets[eye].color_image,
+                fdm_images[eye],
                 swapchain,
                 viewport,
                 &eyes[eye],
@@ -2968,7 +2993,8 @@ impl PanelGeometry {
         cmd: vk::CommandBuffer,
         slot: usize,
         reset_slot: bool,
-        target: PanelSwapchainImage,
+        color_image: u64,
+        foveation_image: Option<u64>,
         swapchain: UVec2,
         viewport: UVec2,
         eye: &ViewParams,
@@ -2979,19 +3005,17 @@ impl PanelGeometry {
         dark_room: bool,
         flashlights: [Option<FlashlightHole>; 2],
     ) {
-        let use_fdm = target.foveation_image != 0 && self.fdm_set.is_some();
-        let pipes = if use_fdm {
-            self.fdm_set.as_ref().unwrap()
-        } else {
-            &self.plain_set
+        let (pipes, active_fdm_image) = match (foveation_image, self.fdm.pipelines()) {
+            (Some(raw), Some(fdm_pipes)) => (fdm_pipes, Some(raw)),
+            _ => (&self.plain_set, None),
         };
         let depth_view = self.ensure_depth(swapchain);
         let framebuffer = self.get_or_create_framebuffer(
-            target,
+            color_image,
+            active_fdm_image,
             swapchain,
             depth_view,
             pipes.render_pass,
-            use_fdm,
         );
 
         let view_proj_mat = eye_view_projection(eye);
@@ -3317,11 +3341,22 @@ impl Drop for PanelGeometry {
         self.context.wait_idle();
         self.clear_framebuffers();
         let device = self.context.ash_device();
-        if let Some(mut app_fdm) = self.app_fdm.borrow_mut().take() {
-            for eye in &mut app_fdm.images {
-                for img in eye {
-                    unsafe { img.destroy(device) };
+        match &mut self.fdm {
+            PanelFdm::Disabled => {}
+            PanelFdm::Runtime(pipes) => {
+                pipes.destroy(device);
+            }
+            PanelFdm::App {
+                pipelines, state, ..
+            } => {
+                if let Some(mut app_fdm) = state.get_mut().take() {
+                    for eye in &mut app_fdm.images {
+                        for img in eye {
+                            unsafe { img.destroy(device) };
+                        }
+                    }
                 }
+                pipelines.destroy(device);
             }
         }
         if let Some(depth) = self.depth.borrow_mut().take() {
@@ -3332,9 +3367,6 @@ impl Drop for PanelGeometry {
             }
         }
         self.plain_set.destroy(device);
-        if let Some(fdm) = &self.fdm_set {
-            fdm.destroy(device);
-        }
         unsafe {
             device.destroy_pipeline_layout(self.panel_layout, None);
             device.destroy_pipeline_layout(self.pointer_layout, None);
@@ -3370,9 +3402,7 @@ pub struct DesktopFrameBatcher {
 pub struct DesktopFrameRecorder {
     cmd: vk::CommandBuffer,
     slot: usize,
-    blitter_reset: bool,
-    crt_reset: bool,
-    masker_reset: bool,
+    submit_gen: u64,
 }
 
 impl DesktopFrameBatcher {
@@ -3408,30 +3438,27 @@ impl DesktopFrameBatcher {
             }
         }
 
-        self.context
-            .cmd_ring
-            .borrow_mut()
-            .record_and_submit_with_waits(&wait_semaphores, &wait_stages, |cmd, slot| {
-                // `record_and_submit_with_waits` waited on `fences[slot]`, so old frames and
-                // temporary SYNC_FD semaphores from `FRAME_RING` submits ago can be recycled.
-                {
-                    let mut slots = self.slot_resources.borrow_mut();
-                    let slot_res = &mut slots[slot];
-                    self.semaphore_pool
-                        .borrow_mut()
-                        .extend(slot_res.wait_semaphores.drain(..));
-                    slot_res.wait_semaphores.extend_from_slice(&wait_semaphores);
-                    slot_res.frames = decoded_frames;
-                }
-                let mut rec = DesktopFrameRecorder {
-                    cmd,
-                    slot,
-                    blitter_reset: false,
-                    crt_reset: false,
-                    masker_reset: false,
-                };
-                f(&mut rec);
-            });
+        let mut ring = self.context.cmd_ring.borrow_mut();
+        let submit_gen = ring.next_submit_gen();
+        ring.record_and_submit_with_waits(&wait_semaphores, &wait_stages, |cmd, slot| {
+            // `record_and_submit_with_waits` waited on `fences[slot]`, so old frames and
+            // temporary SYNC_FD semaphores from `FRAME_RING` submits ago can be recycled.
+            {
+                let mut slots = self.slot_resources.borrow_mut();
+                let slot_res = &mut slots[slot];
+                self.semaphore_pool
+                    .borrow_mut()
+                    .extend(slot_res.wait_semaphores.drain(..));
+                slot_res.wait_semaphores.extend_from_slice(&wait_semaphores);
+                slot_res.frames = decoded_frames;
+            }
+            let mut rec = DesktopFrameRecorder {
+                cmd,
+                slot,
+                submit_gen,
+            };
+            f(&mut rec);
+        });
     }
 }
 
@@ -3471,15 +3498,11 @@ impl DesktopFrameRecorder {
         target: &DesktopPictureTarget,
         foveation: Option<FoveatedFrame<'_>>,
     ) {
-        let reset = foveation.is_some() && !self.blitter_reset;
-        if foveation.is_some() {
-            self.blitter_reset = true;
-        }
         unsafe {
             blitter.record_blit(
                 self.cmd,
                 self.slot,
-                reset,
+                self.submit_gen,
                 buffer,
                 target,
                 foveation,
@@ -3607,9 +3630,16 @@ impl DesktopFrameRecorder {
         color: &PanelColor,
         crt: &CrtEffect,
     ) {
-        let reset = !self.crt_reset;
-        self.crt_reset = true;
-        baker.record_bake(self.cmd, self.slot, reset, target, picture, uv, color, crt);
+        baker.record_bake(
+            self.cmd,
+            self.slot,
+            self.submit_gen,
+            target,
+            picture,
+            uv,
+            color,
+            crt,
+        );
     }
 
     pub fn mask_quad_swapchain(
@@ -3620,9 +3650,15 @@ impl DesktopFrameRecorder {
         size: UVec2,
         params: QuadMaskParams,
     ) {
-        let reset = !self.masker_reset;
-        self.masker_reset = true;
-        masker.record_mask(self.cmd, self.slot, reset, src, dst_vk_image, size, params);
+        masker.record_mask(
+            self.cmd,
+            self.slot,
+            self.submit_gen,
+            src,
+            dst_vk_image,
+            size,
+            params,
+        );
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -3750,6 +3786,7 @@ pub struct QuadPlaneMasker {
     sampler: vk::Sampler,
     desc_pools: [vk::DescriptorPool; FRAME_RING],
     framebuffers: RefCell<HashMap<(u64, UVec2), (vk::ImageView, vk::Framebuffer)>>,
+    last_reset_gen: Cell<u64>,
 }
 
 impl QuadPlaneMasker {
@@ -3922,6 +3959,7 @@ impl QuadPlaneMasker {
             sampler,
             desc_pools,
             framebuffers: RefCell::new(HashMap::new()),
+            last_reset_gen: Cell::new(0),
         }
     }
 
@@ -3979,12 +4017,13 @@ impl QuadPlaneMasker {
         &self,
         cmd: vk::CommandBuffer,
         slot: usize,
-        reset_slot: bool,
+        submit_gen: u64,
         src: &DesktopPictureTarget,
         dst_vk_image: u64,
         size: UVec2,
         params: QuadMaskParams,
     ) {
+        let reset_slot = self.last_reset_gen.replace(submit_gen) != submit_gen;
         let device = self.context.ash_device();
         let fb = self.get_or_create_fb(dst_vk_image, size);
         let pool = self.desc_pools[slot];
@@ -4284,39 +4323,77 @@ impl LabelAtlas {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SurfaceAlphaMode {
+    Premultiplied,
+    #[allow(dead_code)]
+    Resolved,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BoundOverlayPipeline {
+    None,
+    Menu,
+    Label,
+}
+
 /// One surface's text and the images it is drawn into.
 struct SurfaceState {
     style: LabelStyle,
     /// Drawn premultiplied straight into its target, for the panel pass's cutout program,
     /// instead of resolved to straight alpha for a quad layer.
-    premultiplied: bool,
+    alpha_mode: SurfaceAlphaMode,
     label_atlas: RefCell<LabelAtlas>,
     label_lines: RefCell<Vec<String>>,
     /// Target views and framebuffers, recreated when the surface's pixel size changes.
-    views: RefCell<Option<MenuViews>>,
+    targets: RefCell<SurfaceTargets>,
 }
 
-struct MenuViews {
-    resolution: UVec2,
-    target_views: Vec<vk::ImageView>,
-    framebuffers: Vec<vk::Framebuffer>,
-    /// Tile-transient premultiplied attachment for straight-alpha surfaces (`None` for
-    /// premultiplied surfaces like `Keyboard`).
-    transient: Option<TransientResolveAttachment>,
+enum SurfaceTargets {
+    Unbound,
+    Premultiplied {
+        resolution: UVec2,
+        target_views: Vec<vk::ImageView>,
+        framebuffers: Vec<vk::Framebuffer>,
+    },
+    Resolved {
+        resolution: UVec2,
+        target_views: Vec<vk::ImageView>,
+        framebuffers: Vec<vk::Framebuffer>,
+        transient: TransientResolveAttachment,
+    },
 }
 
-impl MenuViews {
-    unsafe fn destroy(&self, device: &ash::Device) {
-        unsafe {
-            for &fb in &self.framebuffers {
-                device.destroy_framebuffer(fb, None);
-            }
-            for &view in &self.target_views {
-                device.destroy_image_view(view, None);
-            }
-            if let Some(transient) = &self.transient {
+impl SurfaceTargets {
+    unsafe fn destroy(self, device: &ash::Device) {
+        match self {
+            Self::Unbound => {}
+            Self::Premultiplied {
+                target_views,
+                framebuffers,
+                ..
+            } => unsafe {
+                for fb in framebuffers {
+                    device.destroy_framebuffer(fb, None);
+                }
+                for view in target_views {
+                    device.destroy_image_view(view, None);
+                }
+            },
+            Self::Resolved {
+                target_views,
+                framebuffers,
+                transient,
+                ..
+            } => unsafe {
+                for fb in framebuffers {
+                    device.destroy_framebuffer(fb, None);
+                }
+                for view in target_views {
+                    device.destroy_image_view(view, None);
+                }
                 transient.destroy(device);
-            }
+            },
         }
     }
 }
@@ -4721,20 +4798,20 @@ impl DesktopOverlayRenderer {
         }
 
         let surfaces = [
-            (MENU_LABELS, true),
-            (KEY_LABELS, true),
-            (WATCH_LABELS, true),
-            (TOAST_LABELS, true),
+            (MENU_LABELS, SurfaceAlphaMode::Premultiplied),
+            (KEY_LABELS, SurfaceAlphaMode::Premultiplied),
+            (WATCH_LABELS, SurfaceAlphaMode::Premultiplied),
+            (TOAST_LABELS, SurfaceAlphaMode::Premultiplied),
         ]
-        .map(|(style, premultiplied)| {
+        .map(|(style, alpha_mode)| {
             let lines = vec![" ".to_owned()];
             let atlas = LabelAtlas::new(&context, label_set_layout, label_sampler, &lines, style);
             SurfaceState {
                 style,
-                premultiplied,
+                alpha_mode,
                 label_atlas: RefCell::new(atlas),
                 label_lines: RefCell::new(lines),
-                views: RefCell::new(None),
+                targets: RefCell::new(SurfaceTargets::Unbound),
             }
         });
 
@@ -4807,63 +4884,89 @@ impl DesktopOverlayRenderer {
         let device = &core.device;
         let state = &self.surfaces[surface as usize];
 
-        let transient = (!state.premultiplied).then(|| {
-            TransientResolveAttachment::new(core, resolution, self.format, self.resolve_set_layout)
-        });
         let mut target_views = Vec::with_capacity(vk_images.len());
         let mut framebuffers = Vec::with_capacity(vk_images.len());
-        for &raw_img in vk_images {
-            let view = create_image_view_2d(
-                device,
-                vk::Image::from_raw(raw_img),
-                self.format,
-                vk::ImageAspectFlags::COLOR,
-                0,
-                1,
-            );
-            let fb = unsafe {
-                if let Some(tr) = transient.as_ref() {
-                    let atts = [tr.view, view];
-                    device
-                        .create_framebuffer(
-                            &vk::FramebufferCreateInfo::default()
-                                .render_pass(self.render_pass_resolved)
-                                .attachments(&atts)
-                                .width(resolution.x)
-                                .height(resolution.y)
-                                .layers(1),
-                            None,
-                        )
-                        .expect("vkCreateFramebuffer (overlay menu) failed")
-                } else {
-                    let atts = [view];
-                    device
-                        .create_framebuffer(
-                            &vk::FramebufferCreateInfo::default()
-                                .render_pass(self.render_pass_premultiplied)
-                                .attachments(&atts)
-                                .width(resolution.x)
-                                .height(resolution.y)
-                                .layers(1),
-                            None,
-                        )
-                        .expect("vkCreateFramebuffer (overlay keyboard) failed")
+        let next_targets = match state.alpha_mode {
+            SurfaceAlphaMode::Resolved => {
+                let transient = TransientResolveAttachment::new(
+                    core,
+                    resolution,
+                    self.format,
+                    self.resolve_set_layout,
+                );
+                for &raw_img in vk_images {
+                    let view = create_image_view_2d(
+                        device,
+                        vk::Image::from_raw(raw_img),
+                        self.format,
+                        vk::ImageAspectFlags::COLOR,
+                        0,
+                        1,
+                    );
+                    let atts = [transient.view, view];
+                    let fb = unsafe {
+                        device
+                            .create_framebuffer(
+                                &vk::FramebufferCreateInfo::default()
+                                    .render_pass(self.render_pass_resolved)
+                                    .attachments(&atts)
+                                    .width(resolution.x)
+                                    .height(resolution.y)
+                                    .layers(1),
+                                None,
+                            )
+                            .expect("vkCreateFramebuffer (overlay menu) failed")
+                    };
+                    target_views.push(view);
+                    framebuffers.push(fb);
                 }
-            };
-            target_views.push(view);
-            framebuffers.push(fb);
-        }
+                SurfaceTargets::Resolved {
+                    resolution,
+                    target_views,
+                    framebuffers,
+                    transient,
+                }
+            }
+            SurfaceAlphaMode::Premultiplied => {
+                for &raw_img in vk_images {
+                    let view = create_image_view_2d(
+                        device,
+                        vk::Image::from_raw(raw_img),
+                        self.format,
+                        vk::ImageAspectFlags::COLOR,
+                        0,
+                        1,
+                    );
+                    let atts = [view];
+                    let fb = unsafe {
+                        device
+                            .create_framebuffer(
+                                &vk::FramebufferCreateInfo::default()
+                                    .render_pass(self.render_pass_premultiplied)
+                                    .attachments(&atts)
+                                    .width(resolution.x)
+                                    .height(resolution.y)
+                                    .layers(1),
+                                None,
+                            )
+                            .expect("vkCreateFramebuffer (overlay keyboard) failed")
+                    };
+                    target_views.push(view);
+                    framebuffers.push(fb);
+                }
+                SurfaceTargets::Premultiplied {
+                    resolution,
+                    target_views,
+                    framebuffers,
+                }
+            }
+        };
 
-        let old_views = state.views.replace(Some(MenuViews {
-            resolution,
-            target_views,
-            framebuffers,
-            transient,
-        }));
-        if let Some(old) = old_views {
+        let old_targets = state.targets.replace(next_targets);
+        if !matches!(old_targets, SurfaceTargets::Unbound) {
             self.context.cmd_ring.borrow().wait_all();
             unsafe {
-                old.destroy(device);
+                old_targets.destroy(device);
             }
         }
     }
@@ -4877,28 +4980,61 @@ impl DesktopOverlayRenderer {
         quads: &[MenuQuad],
     ) {
         let state = &self.surfaces[surface as usize];
-        let framed = state.views.borrow();
-        let Some(framed) = framed.as_ref() else {
-            return;
-        };
-        let Some(&framebuffer) = framed.framebuffers.get(image_index as usize) else {
-            return;
-        };
+        let targets = state.targets.borrow();
+        let (resolution, framebuffer, render_pass, menu_pipeline, label_pipeline, resolve_desc_set) =
+            match &*targets {
+                SurfaceTargets::Unbound => return,
+                SurfaceTargets::Premultiplied {
+                    resolution,
+                    framebuffers,
+                    ..
+                } => {
+                    let Some(&fb) = framebuffers.get(image_index as usize) else {
+                        return;
+                    };
+                    (
+                        *resolution,
+                        fb,
+                        self.render_pass_premultiplied,
+                        self.menu_pipeline_premul,
+                        self.label_pipeline_premul,
+                        None,
+                    )
+                }
+                SurfaceTargets::Resolved {
+                    resolution,
+                    framebuffers,
+                    transient,
+                    ..
+                } => {
+                    let Some(&fb) = framebuffers.get(image_index as usize) else {
+                        return;
+                    };
+                    (
+                        *resolution,
+                        fb,
+                        self.render_pass_resolved,
+                        self.menu_pipeline_resolved,
+                        self.label_pipeline_resolved,
+                        Some(transient.desc_set),
+                    )
+                }
+            };
 
         let device = self.context.ash_device();
         let viewport = [vk::Viewport {
             x: 0.0,
             y: 0.0,
-            width: framed.resolution.x as f32,
-            height: framed.resolution.y as f32,
+            width: resolution.x as f32,
+            height: resolution.y as f32,
             min_depth: 0.0,
             max_depth: 1.0,
         }];
         let scissor = [vk::Rect2D {
             offset: vk::Offset2D { x: 0, y: 0 },
             extent: vk::Extent2D {
-                width: framed.resolution.x,
-                height: framed.resolution.y,
+                width: resolution.x,
+                height: resolution.y,
             },
         }];
         let clear_transparent = vk::ClearValue {
@@ -4909,22 +5045,6 @@ impl DesktopOverlayRenderer {
         let clear_values = [clear_transparent, clear_transparent];
         let label_desc_set = state.label_atlas.borrow().desc_set;
         let view_proj = view_projection(view).to_cols_array();
-        let (render_pass, menu_pipeline, label_pipeline, resolve_desc_set) =
-            if let Some(tr) = framed.transient.as_ref() {
-                (
-                    self.render_pass_resolved,
-                    self.menu_pipeline_resolved,
-                    self.label_pipeline_resolved,
-                    Some(tr.desc_set),
-                )
-            } else {
-                (
-                    self.render_pass_premultiplied,
-                    self.menu_pipeline_premul,
-                    self.label_pipeline_premul,
-                    None,
-                )
-            };
 
         self.context
             .cmd_ring
@@ -4944,10 +5064,10 @@ impl DesktopOverlayRenderer {
                 device.cmd_set_viewport(cmd, 0, &viewport);
                 device.cmd_set_scissor(cmd, 0, &scissor);
 
-                let mut bound_label: Option<bool> = None;
+                let mut bound = BoundOverlayPipeline::None;
                 for quad in quads {
                     if quad.label {
-                        if bound_label != Some(true) {
+                        if bound != BoundOverlayPipeline::Label {
                             device.cmd_bind_pipeline(
                                 cmd,
                                 vk::PipelineBindPoint::GRAPHICS,
@@ -4961,17 +5081,17 @@ impl DesktopOverlayRenderer {
                                 &[label_desc_set],
                                 &[],
                             );
-                            bound_label = Some(true);
+                            bound = BoundOverlayPipeline::Label;
                         }
                         draw_menu_vk(device, cmd, self.label_pipeline_layout, &view_proj, quad);
                     } else {
-                        if bound_label != Some(false) {
+                        if bound != BoundOverlayPipeline::Menu {
                             device.cmd_bind_pipeline(
                                 cmd,
                                 vk::PipelineBindPoint::GRAPHICS,
                                 menu_pipeline,
                             );
-                            bound_label = Some(false);
+                            bound = BoundOverlayPipeline::Menu;
                         }
                         draw_menu_vk(device, cmd, self.menu_pipeline_layout, &view_proj, quad);
                     }
@@ -5054,10 +5174,10 @@ impl DesktopOverlayRenderer {
 
                     if !menu.is_empty() {
                         let view_proj = view_projection(&view.view_params).to_cols_array();
-                        let mut bound_label: Option<bool> = None;
+                        let mut bound = BoundOverlayPipeline::None;
                         for quad in menu {
                             if quad.label {
-                                if bound_label != Some(true) {
+                                if bound != BoundOverlayPipeline::Label {
                                     device.cmd_bind_pipeline(
                                         cmd,
                                         vk::PipelineBindPoint::GRAPHICS,
@@ -5071,7 +5191,7 @@ impl DesktopOverlayRenderer {
                                         &[label_desc_set],
                                         &[],
                                     );
-                                    bound_label = Some(true);
+                                    bound = BoundOverlayPipeline::Label;
                                 }
                                 draw_menu_vk(
                                     device,
@@ -5081,13 +5201,13 @@ impl DesktopOverlayRenderer {
                                     quad,
                                 );
                             } else {
-                                if bound_label != Some(false) {
+                                if bound != BoundOverlayPipeline::Menu {
                                     device.cmd_bind_pipeline(
                                         cmd,
                                         vk::PipelineBindPoint::GRAPHICS,
                                         self.menu_pipeline_resolved,
                                     );
-                                    bound_label = Some(false);
+                                    bound = BoundOverlayPipeline::Menu;
                                 }
                                 draw_menu_vk(
                                     device,
@@ -5145,9 +5265,8 @@ impl Drop for DesktopOverlayRenderer {
         let device = self.context.ash_device();
         unsafe {
             for surface in &self.surfaces {
-                if let Some(views) = surface.views.borrow_mut().take() {
-                    views.destroy(device);
-                }
+                let targets = surface.targets.replace(SurfaceTargets::Unbound);
+                targets.destroy(device);
                 surface.label_atlas.borrow().destroy(device);
             }
             for fbs in &self.eye_framebuffers {
