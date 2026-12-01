@@ -22,11 +22,11 @@ layout(set = 1, binding = 0, std140) uniform StreamUniforms {
     vec4 ffe_left_out;    // .xy = view_ratio/(2*a_left), .zw = -b_left*scale
     vec4 ffe_right_arg;   // .xy = 4*a_right, .zw = b_right^2 - 4*c_right
     vec4 ffe_right_out;   // .xy = view_ratio/(2*a_right), .zw = -b_right*scale
-    // Precomputed zero-SFU transfer polynomial for SDR sRGB + encoding_gamma:
-    //   bright (c >= 0.04045): c0 + c*(c1 + c*(c2 + c*(c3 + c*c4)))
-    //   dark   (c <  0.04045): c*(d1 + c*d2)
-    mediump vec4 transfer_poly_0; // (c0, c1, c2, c3)
-    mediump vec4 transfer_poly_1; // (c4, d1, d2, 0)
+    // Precomputed zero-SFU transfer polynomial for SDR sRGB + encoding_gamma + transport_toe:
+    //   bright (c >= thresh): t = c - thresh; b0 + t*(b1 + t*(b2 + t*(b3 + t*b4)))
+    //   dark   (c <  thresh): c*(d1 + c*(d2 + c*d3))
+    mediump vec4 transfer_poly_0; // (b0, b1, b2, b3)
+    mediump vec4 transfer_poly_1; // (b4, d1, d2, d3)
     vec4 ck_channel0;
     vec4 ck_channel1;
     mediump vec4 ck_channel2;
@@ -35,12 +35,8 @@ layout(set = 1, binding = 0, std140) uniform StreamUniforms {
     vec4 inset_params;
     vec4 quad_uv_rect;
     uvec4 meta;
-    // .x = toe_strength, .y = shoulder_strength, .z = dither_scale, .w = transport_toe_k
+    // .x = toe_strength, .y = shoulder_strength, .z = dither_scale, .w = poly_split_thresh
     mediump vec4 tone_params;
-    // Zero-SFU degree-5 inverse transport_toe polynomial P(y):
-    //   s = y - y * (1 - y) * (c0 + y*(c1 + y*(c2 + y*(c3 + y*(c4 + y*c5)))))
-    mediump vec4 inv_toe_poly_0; // (c0, c1, c2, c3)
-    mediump vec4 inv_toe_poly_1; // (c4, c5, 0, 0)
 } u;
 
 const mediump float DIV12 = 1.0 / 12.92;
@@ -107,13 +103,15 @@ mediump float chroma_key_mask(mediump vec3 color) {
 mediump vec3 apply_color_transfer(mediump vec3 color) {
     if (SPEC_POLY_TRANSFER != 0u) {
         mediump vec3 c = max(color, vec3(0.0));
+        mediump float thresh = u.tone_params.w;
+        mediump vec3 t = c - vec3(thresh);
         mediump vec3 p = vec3(u.transfer_poly_1.x);
-        p = fma(p, c, vec3(u.transfer_poly_0.w));
-        p = fma(p, c, vec3(u.transfer_poly_0.z));
-        p = fma(p, c, vec3(u.transfer_poly_0.y));
-        p = fma(p, c, vec3(u.transfer_poly_0.x));
-        mediump vec3 dark = c * fma(c, vec3(u.transfer_poly_1.z), vec3(u.transfer_poly_1.y));
-        return max(mix(p, dark, lessThan(c, vec3(THRESHOLD))), vec3(0.0));
+        p = fma(p, t, vec3(u.transfer_poly_0.w));
+        p = fma(p, t, vec3(u.transfer_poly_0.z));
+        p = fma(p, t, vec3(u.transfer_poly_0.y));
+        p = fma(p, t, vec3(u.transfer_poly_0.x));
+        mediump vec3 dark = c * fma(c, fma(c, vec3(u.transfer_poly_1.w), vec3(u.transfer_poly_1.z)), vec3(u.transfer_poly_1.y));
+        return max(mix(p, dark, lessThan(c, vec3(thresh))), vec3(0.0));
     }
     if (SPEC_SRGB_TO_LINEAR != 0u && SPEC_ENCODING_GAMMA != 0u) {
         highp float enc_gamma = u.inset_params.z;
@@ -138,17 +136,6 @@ mediump vec3 apply_color_transfer(mediump vec3 color) {
         return lin;
     }
     return color;
-}
-
-mediump vec3 inv_transport_toe_srgb(mediump vec3 y_in) {
-    mediump vec3 y = clamp(y_in, vec3(0.0), vec3(1.0));
-    mediump vec3 p = vec3(u.inv_toe_poly_1.y);
-    p = fma(p, y, vec3(u.inv_toe_poly_1.x));
-    p = fma(p, y, vec3(u.inv_toe_poly_0.w));
-    p = fma(p, y, vec3(u.inv_toe_poly_0.z));
-    p = fma(p, y, vec3(u.inv_toe_poly_0.y));
-    p = fma(p, y, vec3(u.inv_toe_poly_0.x));
-    return clamp(y - (y * (vec3(1.0) - y)) * p, vec3(0.0), vec3(1.0));
 }
 
 mediump float ign_fast(mediump vec2 p) {
@@ -190,10 +177,6 @@ void main() {
         color = clamp(YCBCR_TO_RGB_FULL_BT709 * ycbcr, 0.0, 1.0);
     } else if (SPEC_FIX_LIMITED_RANGE != 0u) {
         color = LIMITED_MIN + ((LIMITED_MAX - LIMITED_MIN) * color);
-    }
-
-    if (u.tone_params.w > 1e-4) {
-        color = inv_transport_toe_srgb(color);
     }
 
     // Zero-SFU sRGB dither before EOTF: 1 sRGB LSB is constant in sRGB space (no 3x sqrt()).

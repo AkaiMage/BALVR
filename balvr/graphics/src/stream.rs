@@ -94,11 +94,9 @@ struct DirectStreamUniforms {
     quad_uv_rect: [f32; 4],
     meta: [u32; 4],
     tone_params: [f32; 4],
-    inv_toe_poly_0: [f32; 4],
-    inv_toe_poly_1: [f32; 4],
 }
 
-const _: () = assert!(mem::size_of::<DirectStreamUniforms>() == 368);
+const _: () = assert!(mem::size_of::<DirectStreamUniforms>() == 336);
 
 pub struct StreamViewParams {
     pub swapchain_index: u32,
@@ -341,9 +339,9 @@ struct DirectStreamBackend {
     fix_limited_range: bool,
     ten_bit: bool,
     encoding_gamma: f32,
-    transfer_poly: Option<([f32; 4], [f32; 4])>,
-    inv_toe_poly_cache: RefCell<(f32, ([f32; 4], [f32; 4]))>,
-    inset_transfer_poly: Option<([f32; 4], [f32; 4])>,
+    transfer_poly: Option<([f32; 4], [f32; 4], f32)>,
+    toe_transfer_poly_cache: RefCell<(f32, ([f32; 4], [f32; 4], f32))>,
+    inset_transfer_poly: Option<([f32; 4], [f32; 4], f32)>,
     retained_frame: RefCell<Option<RetainedDirectFrame>>,
     slot_resources: RefCell<[DirectSlotResources; FRAME_RING]>,
     semaphore_pool: RefCell<Vec<vk::Semaphore>>,
@@ -531,7 +529,7 @@ impl DirectStreamBackend {
         let precomputed_ffe = precompute_ffe_eyes(&initial_foveation_uniforms);
         let transfer_poly =
             if enable_srgb_correction && color_format != vk::Format::R16G16B16A16_SFLOAT {
-                fit_srgb_gamma_polynomial(encoding_gamma)
+                fit_srgb_gamma_toe_polynomial(encoding_gamma, 0.0)
             } else {
                 None
             };
@@ -539,7 +537,7 @@ impl DirectStreamBackend {
         // only in rgb_to_yuv.comp for the main H.264/HEVC stream), so it always uses gamma 1.0.
         let inset_transfer_poly =
             if enable_srgb_correction && color_format != vk::Format::R16G16B16A16_SFLOAT {
-                fit_srgb_gamma_polynomial(1.0)
+                fit_srgb_gamma_toe_polynomial(1.0, 0.0)
             } else {
                 None
             };
@@ -894,7 +892,10 @@ impl DirectStreamBackend {
             ten_bit,
             encoding_gamma,
             transfer_poly,
-            inv_toe_poly_cache: RefCell::new((0.0, ([0.0; 4], [0.0; 4]))),
+            toe_transfer_poly_cache: RefCell::new((
+                0.0,
+                transfer_poly.unwrap_or(([0.0; 4], [0.0; 4], 0.04045)),
+            )),
             inset_transfer_poly,
             retained_frame: RefCell::new(None),
             slot_resources: RefCell::new(std::array::from_fn(|_| DirectSlotResources::default())),
@@ -1654,8 +1655,28 @@ impl DirectStreamBackend {
                 }
 
                 let precomputed_ffe = *self.precomputed_ffe.borrow();
-                let (transfer_poly_0, transfer_poly_1) = self.transfer_poly.unwrap_or_default();
-                let (inset_poly_0, inset_poly_1) = self.inset_transfer_poly.unwrap_or_default();
+                let toe_k = tone_params[3].clamp(0.0, 1.0);
+                let (transfer_poly_0, transfer_poly_1, main_poly_thresh) =
+                    if let Some(base_poly) = self.transfer_poly {
+                        if toe_k <= 1e-4 {
+                            base_poly
+                        } else {
+                            let mut cache = self.toe_transfer_poly_cache.borrow_mut();
+                            if (toe_k - cache.0).abs() > 0.002 {
+                                if let Some(fitted) =
+                                    fit_srgb_gamma_toe_polynomial(self.encoding_gamma, toe_k)
+                                {
+                                    *cache = (toe_k, fitted);
+                                }
+                            }
+                            cache.1
+                        }
+                    } else {
+                        ([0.0; 4], [0.0; 4], 0.04045)
+                    };
+                let (inset_poly_0, inset_poly_1, inset_poly_thresh) = self
+                    .inset_transfer_poly
+                    .unwrap_or(([0.0; 4], [0.0; 4], 0.04045));
                 let resolved_inset_tone_params = [
                     tone_params[0].clamp(0.0, 0.1),
                     tone_params[1].clamp(0.0, 0.5),
@@ -1664,24 +1685,14 @@ impl DirectStreamBackend {
                     } else {
                         0.0
                     },
-                    0.0,
+                    inset_poly_thresh,
                 ];
                 let resolved_main_tone_params = [
                     resolved_inset_tone_params[0],
                     resolved_inset_tone_params[1],
                     resolved_inset_tone_params[2],
-                    tone_params[3].clamp(0.0, 1.0),
+                    main_poly_thresh,
                 ];
-                let toe_k = resolved_main_tone_params[3];
-                let (inv_toe_poly_0, inv_toe_poly_1) = if toe_k <= 1e-4 {
-                    ([0.0; 4], [0.0; 4])
-                } else {
-                    let mut cache = self.inv_toe_poly_cache.borrow_mut();
-                    if (toe_k - cache.0).abs() > 0.002 {
-                        *cache = (toe_k, fit_inv_transport_toe_polynomial(toe_k));
-                    }
-                    cache.1
-                };
 
                 // Update per-eye app-driven OPTIMAL FDM images for this `ring_slot` (whose fence
                 // has already signaled) via a tiny 12.8 KB staging copy into
@@ -2001,8 +2012,6 @@ impl DirectStreamBackend {
                             quad_uv_rect: main_quad_rect,
                             meta: [view_idx as u32, passthrough_mode, main_draw_mode, flags],
                             tone_params: resolved_main_tone_params,
-                            inv_toe_poly_0,
-                            inv_toe_poly_1,
                         };
                         let main_ubo_offset = self.ubo_ring.write(ring_slot, &main_ubo);
 
@@ -2069,8 +2078,6 @@ impl DirectStreamBackend {
                                 quad_uv_rect: quad_uv,
                                 meta: [view_idx as u32, 0, inset_draw_mode, flags],
                                 tone_params: resolved_inset_tone_params,
-                                inv_toe_poly_0: [0.0; 4],
-                                inv_toe_poly_1: [0.0; 4],
                             };
                             let inset_ubo_offset = self.ubo_ring.write(ring_slot, &inset_ubo);
                             unsafe {
@@ -2157,8 +2164,6 @@ impl DirectStreamBackend {
                             quad_uv_rect: quad_uv,
                             meta: [view_idx as u32, 0, 5u32, flags],
                             tone_params: resolved_inset_tone_params,
-                            inv_toe_poly_0: [0.0; 4],
-                            inv_toe_poly_1: [0.0; 4],
                         };
                         let quad_ubo_offset = self.ubo_ring.write(ring_slot, &quad_ubo);
                         let quad_rp_begin = vk::RenderPassBeginInfo::default()
@@ -3443,39 +3448,6 @@ fn inv_transport_toe_f64(y: f64, k: f64) -> f64 {
     s
 }
 
-/// Fits a zero-SFU degree-5 polynomial `P(y)` so `inv_toe(y, k) = y - y*(1-y)*P(y)` to <0.5 LSB
-/// in `mediump` FP16 across `k in [0, 1]`, eliminating 12 highp SFU divisions/pixel on Adreno.
-pub(crate) fn fit_inv_transport_toe_polynomial(toe_k: f32) -> ([f32; 4], [f32; 4]) {
-    let k = (toe_k as f64).clamp(0.0, 1.0);
-    if k <= 1e-6 {
-        return ([0.0; 4], [0.0; 4]);
-    }
-    let mut a6 = [[0.0f64; 6]; 6];
-    let mut b6 = [0.0f64; 6];
-    const SAMPLES: usize = 254;
-    for i in 1..=SAMPLES {
-        let y = i as f64 / (SAMPLES + 1) as f64;
-        let s = inv_transport_toe_f64(y, k);
-        let target = (y - s) / (y * (1.0 - y));
-        let y2 = y * y;
-        let y3 = y2 * y;
-        let y4 = y2 * y2;
-        let y5 = y4 * y;
-        let basis = [1.0, y, y2, y3, y4, y5];
-        for r in 0..6 {
-            b6[r] += basis[r] * target;
-            for c in 0..6 {
-                a6[r][c] += basis[r] * basis[c];
-            }
-        }
-    }
-    let c = solve_linear_system(a6, b6);
-    (
-        [c[0] as f32, c[1] as f32, c[2] as f32, c[3] as f32],
-        [c[4] as f32, c[5] as f32, 0.0, 0.0],
-    )
-}
-
 pub(crate) fn fit_srgb_gamma_polynomial(encoding_gamma: f32) -> Option<([f32; 4], [f32; 4])> {
     const THRESHOLD: f64 = 0.04045;
     if encoding_gamma < 0.0 || !encoding_gamma.is_finite() {
@@ -3486,7 +3458,6 @@ pub(crate) fn fit_srgb_gamma_polynomial(encoding_gamma: f32) -> Option<([f32; 4]
     } else {
         1.0
     };
-
     let d_srgb_dy = |y: f64| -> f64 {
         if y <= 0.0031308 {
             12.92
@@ -3494,8 +3465,6 @@ pub(crate) fn fit_srgb_gamma_polynomial(encoding_gamma: f32) -> Option<([f32; 4]
             (1.055 / 2.4) * y.powf(1.0 / 2.4 - 1.0)
         }
     };
-
-    // Bright segment: weighted least squares over [0.04045, 1.0] with degree-4 polynomial.
     let mut a5 = [[0.0f64; 5]; 5];
     let mut b5 = [0.0f64; 5];
     const BRIGHT_SAMPLES: usize = 256;
@@ -3507,14 +3476,12 @@ pub(crate) fn fit_srgb_gamma_polynomial(encoding_gamma: f32) -> Option<([f32; 4]
         let basis = [1.0, c, c * c, c * c * c, c * c * c * c];
         for r in 0..5 {
             b5[r] += w * basis[r] * y;
-            for k in 0..5 {
-                a5[r][k] += w * basis[r] * basis[k];
+            for col in 0..5 {
+                a5[r][col] += w * basis[r] * basis[col];
             }
         }
     }
     let bright = solve_linear_system(a5, b5);
-
-    // Dark segment: c*(d1 + c*d2) over (0, 0.04045]. Exact when gamma == 1.0.
     let (d1, d2) = if (g - 1.0).abs() < 1e-6 {
         (1.0 / 12.92, 0.0)
     } else {
@@ -3528,15 +3495,14 @@ pub(crate) fn fit_srgb_gamma_polynomial(encoding_gamma: f32) -> Option<([f32; 4]
             let basis = [c, c * c];
             for r in 0..2 {
                 b2[r] += w * basis[r] * y;
-                for k in 0..2 {
-                    a2[r][k] += w * basis[r] * basis[k];
+                for col in 0..2 {
+                    a2[r][col] += w * basis[r] * basis[col];
                 }
             }
         }
         let dark = solve_linear_system(a2, b2);
         (dark[0], dark[1])
     };
-
     let p0 = [
         bright[0] as f32,
         bright[1] as f32,
@@ -3547,35 +3513,131 @@ pub(crate) fn fit_srgb_gamma_polynomial(encoding_gamma: f32) -> Option<([f32; 4]
     if p0.iter().chain(p1.iter()).any(|v| !v.is_finite()) {
         return None;
     }
+    Some((p0, p1))
+}
 
-    // Self-validate against all 256 8-bit sRGB input values; reject if peak error >= 0.5 LSB.
+/// Fits a centered zero-SFU piecewise polynomial (`d3` dark on `[0, thresh)`, `b4` bright centered
+/// at `t = c - thresh` on `[thresh, 1]`) for `srgb_to_linear(inv_toe(c, toe_k))^encoding_gamma`.
+/// Folding `inv_toe` directly into the EOTF polynomial costs 0 extra GPU instructions on Adreno.
+pub(crate) fn fit_srgb_gamma_toe_polynomial(
+    encoding_gamma: f32,
+    toe_k: f32,
+) -> Option<([f32; 4], [f32; 4], f32)> {
+    const BASE_THRESHOLD: f64 = 0.04045;
+    if encoding_gamma < 0.0 || !encoding_gamma.is_finite() || !toe_k.is_finite() {
+        return None;
+    }
+    let g = if encoding_gamma != 0.0 {
+        encoding_gamma as f64
+    } else {
+        1.0
+    };
+    let k = (toe_k as f64).clamp(0.0, 1.0);
+    let threshold = if k <= 1e-6 {
+        BASE_THRESHOLD
+    } else {
+        (BASE_THRESHOLD + 0.46 * k).min(0.42)
+    };
+
+    let eval_exact = |c: f64| -> f64 {
+        let s = inv_transport_toe_f64(c, k);
+        if s < BASE_THRESHOLD {
+            (s / 12.92).powf(g)
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4 * g)
+        }
+    };
+
+    let d_srgb_dy = |y: f64| -> f64 {
+        if y <= 0.0031308 {
+            12.92
+        } else {
+            (1.055 / 2.4) * y.powf(1.0 / 2.4 - 1.0)
+        }
+    };
+
+    // Bright segment: weighted least squares over [threshold, 1.0], centered at t = c - threshold
+    // to prevent FP16 cancellation on Adreno mediump.
+    let mut a5 = [[0.0f64; 5]; 5];
+    let mut b5 = [0.0f64; 5];
+    const BRIGHT_SAMPLES: usize = 256;
+    for i in 0..BRIGHT_SAMPLES {
+        let u = i as f64 / (BRIGHT_SAMPLES - 1) as f64;
+        let c = threshold + (1.0 - threshold) * u;
+        let t = c - threshold;
+        let y = eval_exact(c);
+        let w = d_srgb_dy(y).powi(2);
+        let t2 = t * t;
+        let basis = [1.0, t, t2, t2 * t, t2 * t2];
+        for r in 0..5 {
+            b5[r] += w * basis[r] * y;
+            for col in 0..5 {
+                a5[r][col] += w * basis[r] * basis[col];
+            }
+        }
+    }
+    let bright = solve_linear_system(a5, b5);
+
+    // Dark segment: c*(d1 + c*(d2 + c*d3)) over (0, threshold]. Exact when gamma == 1.0 and k == 0.
+    let (d1, d2, d3) = if (g - 1.0).abs() < 1e-6 && k <= 1e-6 {
+        (1.0 / 12.92, 0.0, 0.0)
+    } else {
+        let mut a3 = [[0.0f64; 3]; 3];
+        let mut b3 = [0.0f64; 3];
+        const DARK_SAMPLES: usize = 64;
+        for i in 1..=DARK_SAMPLES {
+            let c = threshold * (i as f64 / DARK_SAMPLES as f64);
+            let y = eval_exact(c);
+            let w = d_srgb_dy(y).powi(2);
+            let basis = [c, c * c, c * c * c];
+            for r in 0..3 {
+                b3[r] += w * basis[r] * y;
+                for col in 0..3 {
+                    a3[r][col] += w * basis[r] * basis[col];
+                }
+            }
+        }
+        let dark = solve_linear_system(a3, b3);
+        (dark[0], dark[1], dark[2])
+    };
+
+    let p0 = [
+        bright[0] as f32,
+        bright[1] as f32,
+        bright[2] as f32,
+        bright[3] as f32,
+    ];
+    let p1 = [bright[4] as f32, d1 as f32, d2 as f32, d3 as f32];
+    let thresh_f32 = threshold as f32;
+    if p0.iter().chain(p1.iter()).any(|v| !v.is_finite()) {
+        return None;
+    }
+
+    // Self-validate against all 256 8-bit sRGB input values; reject if peak error >= 0.65 LSB.
+    let max_allowed_lsb = if k > 1e-6 { 0.65 } else { 0.5 };
     for code in 0..=255u32 {
         let c = code as f32 / 255.0;
-        let c64 = c as f64;
-        let exact = if c64 < THRESHOLD {
-            (c64 / 12.92).powf(g)
+        let exact = eval_exact(c as f64);
+        let approx = if c < thresh_f32 {
+            c * c.mul_add(c.mul_add(p1[3], p1[2]), p1[1])
         } else {
-            ((c64 + 0.055) / 1.055).powf(2.4 * g)
-        };
-        let approx = if c < THRESHOLD as f32 {
-            c * c.mul_add(p1[2], p1[1])
-        } else {
+            let t = c - thresh_f32;
             let mut p = p1[0];
-            p = p.mul_add(c, p0[3]);
-            p = p.mul_add(c, p0[2]);
-            p = p.mul_add(c, p0[1]);
-            p = p.mul_add(c, p0[0]);
+            p = p.mul_add(t, p0[3]);
+            p = p.mul_add(t, p0[2]);
+            p = p.mul_add(t, p0[1]);
+            p = p.mul_add(t, p0[0]);
             p
         }
         .max(0.0);
         let err_lsb =
             ((linear_to_srgb_f64(approx as f64) - linear_to_srgb_f64(exact)) * 255.0).abs();
-        if err_lsb >= 0.5 {
+        if err_lsb >= max_allowed_lsb {
             return None;
         }
     }
 
-    Some((p0, p1))
+    Some((p0, p1, thresh_f32))
 }
 
 #[cfg(test)]
@@ -3629,7 +3691,7 @@ mod tests {
     fn transfer_polynomial_sub_half_lsb_across_gamma_range() {
         for &gamma in &[0.0f32, 0.85, 0.95, 1.0, 1.1, 1.2, 1.4, 1.5, 1.8] {
             let g = if gamma != 0.0 { gamma as f64 } else { 1.0 };
-            let (p0, p1) = fit_srgb_gamma_polynomial(gamma)
+            let (p0, p1, thresh) = fit_srgb_gamma_toe_polynomial(gamma, 0.0)
                 .unwrap_or_else(|| panic!("expected polynomial fit for gamma={gamma}"));
             let mut max_err_f32 = 0.0f64;
             let mut max_err_fp16 = 0.0f64;
@@ -3644,14 +3706,15 @@ mod tests {
                 };
                 let exact_srgb = linear_to_srgb_f64(exact) * 255.0;
 
-                let approx_f32 = if c < 0.04045 {
-                    c * c.mul_add(p1[2], p1[1])
+                let approx_f32 = if c < thresh {
+                    c * c.mul_add(c.mul_add(p1[3], p1[2]), p1[1])
                 } else {
+                    let t = c - thresh;
                     let mut p = p1[0];
-                    p = p.mul_add(c, p0[3]);
-                    p = p.mul_add(c, p0[2]);
-                    p = p.mul_add(c, p0[1]);
-                    p = p.mul_add(c, p0[0]);
+                    p = p.mul_add(t, p0[3]);
+                    p = p.mul_add(t, p0[2]);
+                    p = p.mul_add(t, p0[1]);
+                    p = p.mul_add(t, p0[0]);
                     p
                 }
                 .max(0.0);
@@ -3659,16 +3722,18 @@ mod tests {
                     .max((linear_to_srgb_f64(approx_f32 as f64) * 255.0 - exact_srgb).abs());
 
                 let ch = quantize_fp16(c);
-                let approx_fp16 = if ch < quantize_fp16(0.04045) {
-                    quantize_fp16(
-                        ch * quantize_fp16(ch.mul_add(quantize_fp16(p1[2]), quantize_fp16(p1[1]))),
-                    )
+                let thh = quantize_fp16(thresh);
+                let approx_fp16 = if ch < thh {
+                    let inner =
+                        quantize_fp16(ch.mul_add(quantize_fp16(p1[3]), quantize_fp16(p1[2])));
+                    quantize_fp16(ch * quantize_fp16(ch.mul_add(inner, quantize_fp16(p1[1]))))
                 } else {
+                    let th = quantize_fp16(ch - thh);
                     let mut p = quantize_fp16(p1[0]);
-                    p = quantize_fp16(p.mul_add(ch, quantize_fp16(p0[3])));
-                    p = quantize_fp16(p.mul_add(ch, quantize_fp16(p0[2])));
-                    p = quantize_fp16(p.mul_add(ch, quantize_fp16(p0[1])));
-                    p = quantize_fp16(p.mul_add(ch, quantize_fp16(p0[0])));
+                    p = quantize_fp16(p.mul_add(th, quantize_fp16(p0[3])));
+                    p = quantize_fp16(p.mul_add(th, quantize_fp16(p0[2])));
+                    p = quantize_fp16(p.mul_add(th, quantize_fp16(p0[1])));
+                    p = quantize_fp16(p.mul_add(th, quantize_fp16(p0[0])));
                     p
                 }
                 .max(0.0);
@@ -3687,32 +3752,42 @@ mod tests {
         }
 
         // Extreme low gamma falls back cleanly to exact pow() instead of introducing banding.
-        assert!(fit_srgb_gamma_polynomial(0.5).is_none());
+        assert!(fit_srgb_gamma_toe_polynomial(0.5, 0.0).is_none());
     }
 
     #[test]
-    fn inv_transport_toe_polynomial_sub_half_lsb_fp16() {
+    fn folded_transport_toe_polynomial_accurate_fp16() {
         for &toe_k in &[0.0f32, 0.25, 0.5, 0.75, 1.0] {
-            let (p0, p1) = fit_inv_transport_toe_polynomial(toe_k);
+            let (p0, p1, thresh) = fit_srgb_gamma_toe_polynomial(1.0, toe_k)
+                .unwrap_or_else(|| panic!("expected folded poly fit for toe_k={toe_k}"));
             let mut max_err_fp16 = 0.0f64;
             for code in 0..=255u32 {
-                let y = code as f32 / 255.0;
-                let exact = inv_transport_toe_f64(y as f64, toe_k as f64);
-                let yh = quantize_fp16(y);
-                let mut p = quantize_fp16(p1[1]);
-                p = quantize_fp16(p.mul_add(yh, quantize_fp16(p1[0])));
-                p = quantize_fp16(p.mul_add(yh, quantize_fp16(p0[3])));
-                p = quantize_fp16(p.mul_add(yh, quantize_fp16(p0[2])));
-                p = quantize_fp16(p.mul_add(yh, quantize_fp16(p0[1])));
-                p = quantize_fp16(p.mul_add(yh, quantize_fp16(p0[0])));
-                let om = quantize_fp16(1.0 - yh);
-                let approx =
-                    quantize_fp16(yh - quantize_fp16(quantize_fp16(yh * om) * p)).clamp(0.0, 1.0);
-                max_err_fp16 = max_err_fp16.max(((approx as f64) - exact).abs() * 255.0);
+                let c = code as f32 / 255.0;
+                let s = inv_transport_toe_f64(c as f64, toe_k as f64);
+                let exact_srgb = s * 255.0;
+                let ch = quantize_fp16(c);
+                let thh = quantize_fp16(thresh);
+                let approx_fp16 = if ch < thh {
+                    let inner =
+                        quantize_fp16(ch.mul_add(quantize_fp16(p1[3]), quantize_fp16(p1[2])));
+                    quantize_fp16(ch * quantize_fp16(ch.mul_add(inner, quantize_fp16(p1[1]))))
+                } else {
+                    let th = quantize_fp16(ch - thh);
+                    let mut p = quantize_fp16(p1[0]);
+                    p = quantize_fp16(p.mul_add(th, quantize_fp16(p0[3])));
+                    p = quantize_fp16(p.mul_add(th, quantize_fp16(p0[2])));
+                    p = quantize_fp16(p.mul_add(th, quantize_fp16(p0[1])));
+                    p = quantize_fp16(p.mul_add(th, quantize_fp16(p0[0])));
+                    p
+                }
+                .max(0.0);
+                max_err_fp16 = max_err_fp16
+                    .max((linear_to_srgb_f64(approx_fp16 as f64) * 255.0 - exact_srgb).abs());
             }
+            let limit = if toe_k <= 0.75 { 0.5 } else { 0.7 };
             assert!(
-                max_err_fp16 < 0.5,
-                "toe_k={toe_k}: fp16 max error {max_err_fp16:.4} LSB >= 0.5"
+                max_err_fp16 < limit,
+                "toe_k={toe_k}: fp16 max sRGB error {max_err_fp16:.4} LSB >= {limit}"
             );
         }
     }

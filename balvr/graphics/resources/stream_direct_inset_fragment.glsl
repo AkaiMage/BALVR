@@ -40,13 +40,15 @@ layout(location = 0) out mediump vec4 out_color;
 mediump vec3 apply_color_transfer(mediump vec3 color) {
     if (SPEC_POLY_TRANSFER != 0u) {
         mediump vec3 c = max(color, vec3(0.0));
+        mediump float thresh = u.tone_params.w;
+        mediump vec3 t = c - vec3(thresh);
         mediump vec3 p = vec3(u.transfer_poly_1.x);
-        p = fma(p, c, vec3(u.transfer_poly_0.w));
-        p = fma(p, c, vec3(u.transfer_poly_0.z));
-        p = fma(p, c, vec3(u.transfer_poly_0.y));
-        p = fma(p, c, vec3(u.transfer_poly_0.x));
-        mediump vec3 dark = c * fma(c, vec3(u.transfer_poly_1.z), vec3(u.transfer_poly_1.y));
-        return max(mix(p, dark, lessThan(c, vec3(THRESHOLD))), vec3(0.0));
+        p = fma(p, t, vec3(u.transfer_poly_0.w));
+        p = fma(p, t, vec3(u.transfer_poly_0.z));
+        p = fma(p, t, vec3(u.transfer_poly_0.y));
+        p = fma(p, t, vec3(u.transfer_poly_0.x));
+        mediump vec3 dark = c * fma(c, fma(c, vec3(u.transfer_poly_1.w), vec3(u.transfer_poly_1.z)), vec3(u.transfer_poly_1.y));
+        return max(mix(p, dark, lessThan(c, vec3(thresh))), vec3(0.0));
     }
     if (SPEC_SRGB_TO_LINEAR != 0u && SPEC_ENCODING_GAMMA != 0u) {
         highp float enc_gamma = u.inset_params.z;
