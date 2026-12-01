@@ -35,15 +35,27 @@ struct FilteredGaze {
     diopters: Option<f32>,
 }
 
+#[derive(Clone, Copy)]
+enum GazeTrackState {
+    Static,
+    Tracking {
+        sample: FilteredGaze,
+        /// Tracking timestamp and centers of the last update that produced valid gaze centers.
+        last_centers: Option<(Duration, [[f32; 2]; 2])>,
+    },
+    Returning {
+        started_at: Duration,
+        from_centers: [[f32; 2]; 2],
+    },
+}
+
 pub struct EyeTrackedFoveation {
     pub view_params: Option<[ViewParams; 2]>,
     params: BalvrFoveatedEncodingParams,
     // Total non-central extent on each axis, in pixels (both edges combined).
     edge_size: Vec2,
     last_update_timestamp: Option<Duration>,
-    last_valid_sample: Option<FilteredGaze>,
-    // Tracking timestamp and centers of the last update that had a gaze, held ones included.
-    last_gaze_centers: Option<(Duration, [[f32; 2]; 2])>,
+    track_state: GazeTrackState,
     center_history: VecDeque<(Duration, [[f32; 2]; 2])>,
 }
 
@@ -56,8 +68,7 @@ impl EyeTrackedFoveation {
             params,
             edge_size: resolution - Vec2::from_array(params.center_size) * resolution,
             last_update_timestamp: None,
-            last_valid_sample: None,
-            last_gaze_centers: None,
+            track_state: GazeTrackState::Static,
             center_history: VecDeque::new(),
         }
     }
@@ -84,11 +95,21 @@ impl EyeTrackedFoveation {
         }
         self.last_update_timestamp = Some(timestamp);
 
-        if self.last_valid_sample.is_some_and(|previous| {
-            timestamp.saturating_sub(previous.timestamp) > INVALID_GAZE_HOLD_DURATION
-                || now.saturating_duration_since(previous.processed_at) > INVALID_GAZE_HOLD_DURATION
-        }) {
-            self.last_valid_sample = None;
+        if let GazeTrackState::Tracking {
+            sample: previous,
+            last_centers,
+        } = self.track_state
+            && (timestamp.saturating_sub(previous.timestamp) > INVALID_GAZE_HOLD_DURATION
+                || now.saturating_duration_since(previous.processed_at)
+                    > INVALID_GAZE_HOLD_DURATION)
+        {
+            self.track_state = match last_centers {
+                Some((lost_at, from_centers)) => GazeTrackState::Returning {
+                    started_at: lost_at,
+                    from_centers,
+                },
+                None => GazeTrackState::Static,
+            };
         }
 
         // A blink holds the last gaze instead of following the eyelid.
@@ -109,7 +130,18 @@ impl EyeTrackedFoveation {
                     .fixation_distance
                     .filter(|distance| distance.is_finite() && *distance > 0.0)
                     .map(|distance| 1.0 / distance);
-                let filtered = match self.last_valid_sample {
+                let (prev_sample, prev_centers) = match self.track_state {
+                    GazeTrackState::Tracking {
+                        sample,
+                        last_centers,
+                    } => (Some(sample), last_centers),
+                    GazeTrackState::Returning {
+                        started_at,
+                        from_centers,
+                    } => (None, Some((started_at, from_centers))),
+                    GazeTrackState::Static => (None, None),
+                };
+                let filtered = match prev_sample {
                     Some(previous)
                         if previous.direction.angle_between(direction) <= SACCADE_SNAP_ANGLE =>
                     {
@@ -141,33 +173,50 @@ impl EyeTrackedFoveation {
                         diopters: diopters.or(previous.and_then(|previous| previous.diopters)),
                     },
                 };
-                self.last_valid_sample = Some(filtered);
+                self.track_state = GazeTrackState::Tracking {
+                    sample: filtered,
+                    last_centers: prev_centers,
+                };
             }
         }
 
-        let centers = if let Some(FilteredGaze {
-            direction,
-            diopters,
-            ..
-        }) = self.last_valid_sample
-        {
-            let Some(centers) = self.gaze_centers(direction, diopters) else {
-                return;
-            };
-            self.last_gaze_centers = Some((timestamp, centers));
-            centers
-        } else if let Some((lost_at, last)) = self.last_gaze_centers {
-            // The held gaze expired: ease back to the configured centers instead of jumping
-            // there, which shows as the sharp region snapping across the view.
-            let progress = timestamp.saturating_sub(lost_at).as_secs_f32()
-                / GAZE_LOSS_RETURN_DURATION.as_secs_f32();
-            if progress >= 1.0 {
-                self.last_gaze_centers = None;
-                return;
+        let centers = match self.track_state {
+            GazeTrackState::Tracking {
+                sample:
+                    FilteredGaze {
+                        direction,
+                        diopters,
+                        ..
+                    },
+                ..
+            } => {
+                let Some(centers) = self.gaze_centers(direction, diopters) else {
+                    return;
+                };
+                if let GazeTrackState::Tracking {
+                    ref mut last_centers,
+                    ..
+                } = self.track_state
+                {
+                    *last_centers = Some((timestamp, centers));
+                }
+                centers
             }
-            self.static_blend(last, progress)
-        } else {
-            return;
+            GazeTrackState::Returning {
+                started_at,
+                from_centers,
+            } => {
+                // The held gaze expired: ease back to the configured centers instead of jumping
+                // there, which shows as the sharp region snapping across the view.
+                let progress = timestamp.saturating_sub(started_at).as_secs_f32()
+                    / GAZE_LOSS_RETURN_DURATION.as_secs_f32();
+                if progress >= 1.0 {
+                    self.track_state = GazeTrackState::Static;
+                    return;
+                }
+                self.static_blend(from_centers, progress)
+            }
+            GazeTrackState::Static => return,
         };
         self.center_history.push_back((timestamp, centers));
         while self.center_history.len() > CENTER_HISTORY_CAPACITY {

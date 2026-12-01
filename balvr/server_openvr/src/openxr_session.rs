@@ -5,8 +5,8 @@
 //! headset stays in this process.
 
 use crate::{
-    BUTTONS, EYE_TRACKED_FOVEATION, HEAD_POSE_QUEUE, LIVE_STREAM, LOCAL_VIEW_PARAMS,
-    SERVER_CORE_CONTEXT, tracking,
+    BUTTONS, HEAD_POSE_QUEUE, LOCAL_VIEW_PARAMS, LiveStream, SERVER_CORE_CONTEXT,
+    STREAMING_SESSION, StreamingSession, tracking,
 };
 use balvr_common::{
     DeviceMotion, HAND_LEFT_ID, HAND_LEFT_OPENXR_AIM_ID, HAND_LEFT_OPENXR_GRIP_ID, HAND_RIGHT_ID,
@@ -23,24 +23,31 @@ use std::{
     fs::File,
     io,
     os::windows::io::FromRawHandle,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
 };
 
+enum OpenxrSessionOwner {
+    Inactive,
+    Active { owner_id: u64 },
+}
+
+static SESSION_OWNER: Mutex<OpenxrSessionOwner> = Mutex::new(OpenxrSessionOwner::Inactive);
+static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 pub static SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
 static REQUEST_IDR: AtomicBool = AtomicBool::new(false);
 /// The bitrate manager reports a constant bitrate once. SteamVR's encoder takes that
 /// report, so the game's encoder would otherwise keep the 30 Mbps fallback.
-static LAST_BITRATE: Mutex<(u64, f32)> = Mutex::new((0, 0.0));
+static LAST_BITRATE: Mutex<Option<(u64, f32)>> = Mutex::new(None);
 
 pub fn note_bitrate(bitrate_bps: u64, framerate: f32) {
     if bitrate_bps > 0 {
-        *LAST_BITRATE.lock() = (bitrate_bps, framerate);
+        *LAST_BITRATE.lock() = Some((bitrate_bps, framerate));
     }
 }
 
 pub fn clear_bitrate() {
-    *LAST_BITRATE.lock() = (0, 0.0);
+    *LAST_BITRATE.lock() = None;
 }
 
 #[unsafe(no_mangle)]
@@ -55,9 +62,22 @@ pub fn note_idr() {
 /// When the compositor stops sending frames, SteamVR's encoder takes over on reference frames
 /// the headset never decoded: its pictures turn to blocks over the game's last frame until a key
 /// frame. So it starts with one, whether the compositor ended the session or its pipe dropped.
-fn set_session_active(active: bool) {
-    let was_active = SESSION_ACTIVE.swap(active, Ordering::Relaxed);
-    if was_active && !active {
+fn set_session_active(conn_id: u64, active: bool) {
+    let request_idr = {
+        let mut owner = SESSION_OWNER.lock();
+        if active {
+            *owner = OpenxrSessionOwner::Active { owner_id: conn_id };
+            SESSION_ACTIVE.store(true, Ordering::Relaxed);
+            false
+        } else if matches!(*owner, OpenxrSessionOwner::Active { owner_id } if owner_id == conn_id) {
+            *owner = OpenxrSessionOwner::Inactive;
+            SESSION_ACTIVE.store(false, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    };
+    if request_idr {
         unsafe { crate::RequestIDR() };
     }
 }
@@ -68,18 +88,16 @@ pub fn serve() {
         match accept(first) {
             Ok(mut file) => {
                 first = false;
+                let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
                 // Handle each pipe connection on its own thread so the compositor's bulk video
                 // writes never serialize behind or stall its tracking/control snapshots.
                 std::thread::spawn(move || {
                     thread_priority();
                     warn!("OpenXR session client connected");
-                    let mut owned_session = false;
-                    if let Err(error) = serve_one(&mut file, &mut owned_session) {
+                    if let Err(error) = serve_one(&mut file, conn_id) {
                         warn!("OpenXR session client ended: {error}");
                     }
-                    if owned_session {
-                        set_session_active(false);
-                    }
+                    set_session_active(conn_id, false);
                 });
             }
             Err(error) => {
@@ -100,7 +118,7 @@ fn thread_priority() {
     }
 }
 
-fn serve_one(file: &mut File, owned_session: &mut bool) -> io::Result<()> {
+fn serve_one(file: &mut File, conn_id: u64) -> io::Result<()> {
     const ACK: &[u8] = &[1];
     let mut payload = Vec::new();
     let mut settings_cache = SnapshotSettingsCache::default();
@@ -121,8 +139,7 @@ fn serve_one(file: &mut File, owned_session: &mut bool) -> io::Result<()> {
             }
             openxr_session::SESSION => {
                 let active = payload.first().copied().unwrap_or(0) != 0;
-                *owned_session = active;
-                set_session_active(active);
+                set_session_active(conn_id, active);
                 warn!("OpenXR session {}", if active { "begun" } else { "ended" });
                 openxr_session::write_packet(file, tag, ACK)?;
             }
@@ -237,13 +254,16 @@ fn snapshot(cache: &mut SnapshotSettingsCache) -> SessionSnapshot {
         .iter()
         .map(|(id, value)| (*id, *value))
         .collect();
-    let live = *LIVE_STREAM.lock();
-    // The driver filters gaze on every tracking sample, keyed by the same poll time the
-    // compositor stamps its frame with.
-    let foveation_centers = EYE_TRACKED_FOVEATION
-        .lock()
-        .as_ref()
-        .and_then(|foveation| foveation.centers(stamp));
+    let (live, foveation_centers) = match &*STREAMING_SESSION.lock() {
+        StreamingSession::Connected(session) => (
+            session.live,
+            session
+                .eye_tracked_foveation
+                .as_ref()
+                .and_then(|foveation| foveation.centers(stamp)),
+        ),
+        StreamingSession::Disconnected => (LiveStream::empty(), None),
+    };
     let mut photon_ns = 20_000_000u64;
     let mut bitrate_bps = 0u64;
     let mut framerate = live.refresh;
@@ -548,8 +568,7 @@ fn configured_bitrate() -> (u64, f32) {
     {
         note_bitrate(params.bitrate_bps as u64, params.framerate);
     }
-    let cached = *LAST_BITRATE.lock();
-    if cached.0 > 0 {
+    if let Some(cached) = *LAST_BITRATE.lock() {
         return cached;
     }
     let settings = balvr_server_core::settings();
@@ -567,7 +586,10 @@ fn configured_bitrate() -> (u64, f32) {
             },
         },
     };
-    let refresh = LIVE_STREAM.lock().refresh.max(1.0);
+    let refresh = match &*STREAMING_SESSION.lock() {
+        StreamingSession::Connected(session) => session.live.refresh.max(1.0),
+        StreamingSession::Disconnected => LiveStream::empty().refresh.max(1.0),
+    };
     ((mbps * 1_000_000.0) as u64, refresh)
 }
 

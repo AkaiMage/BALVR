@@ -101,23 +101,62 @@ fn record_transition(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DirectBarrierState {
+    AppState,
+    Common,
+}
+
+enum ResourceLayout {
+    Direct {
+        wait_alloc: ID3D12CommandAllocator,
+        wait_list: ID3D12GraphicsCommandList,
+        state: DirectBarrierState,
+    },
+    MsaaResolve {
+        resolve_texture: ID3D12Resource,
+        resolve_format: DXGI_FORMAT,
+        array_size: u32,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum FenceOwnership {
+    Unused,
+    Released { release_fence: u64 },
+    CompositorInFlight { release_fence: u64, done_fence: u64 },
+}
+
+impl FenceOwnership {
+    fn wait_target(self) -> u64 {
+        match self {
+            Self::Unused => 0,
+            Self::Released { release_fence } => release_fence,
+            Self::CompositorInFlight { done_fence, .. } => done_fence,
+        }
+    }
+
+    fn release_fence(self) -> u64 {
+        match self {
+            Self::Unused => 0,
+            Self::Released { release_fence } | Self::CompositorInFlight { release_fence, .. } => {
+                release_fence
+            }
+        }
+    }
+}
+
 struct SharedSync {
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
     fence_handle: OwnedHandle,
     event: Arc<OwnedHandle>,
-    wait_alloc: ID3D12CommandAllocator,
-    wait_list: ID3D12GraphicsCommandList,
     release_alloc: ID3D12CommandAllocator,
     release_list: ID3D12GraphicsCommandList,
-    resolve_texture: Option<ID3D12Resource>,
-    resolve_format: DXGI_FORMAT,
-    array_size: u32,
+    layout: ResourceLayout,
     app_state: D3D12_RESOURCE_STATES,
-    in_common: bool,
     fence_value: u64,
-    release_fence_value: u64,
-    expected_value: u64,
+    ownership: FenceOwnership,
 }
 
 pub struct D3D12Image {
@@ -133,7 +172,7 @@ unsafe impl Send for D3D12Image {}
 impl Drop for D3D12Image {
     fn drop(&mut self) {
         if let Some(sync) = &self.sync {
-            let target = sync.release_fence_value;
+            let target = sync.ownership.release_fence();
             if target > 0 && unsafe { sync.fence.GetCompletedValue() } < target {
                 let raw_event = HANDLE(sync.event.as_raw_handle());
                 if unsafe { sync.fence.SetEventOnCompletion(target, raw_event) }.is_ok() {
@@ -167,7 +206,7 @@ impl D3D12Image {
             Some(sync) => D3D12ImageWait {
                 fence: Some(sync.fence.clone()),
                 event: Some(Arc::clone(&sync.event)),
-                expected: sync.expected_value,
+                expected: sync.ownership.wait_target(),
             },
             None => D3D12ImageWait {
                 fence: None,
@@ -183,23 +222,31 @@ impl D3D12Image {
         let Some(sync) = &mut self.sync else {
             return Ok(());
         };
-        if !sync.in_common || sync.resolve_texture.is_some() {
+        let ResourceLayout::Direct {
+            wait_alloc,
+            wait_list,
+            state,
+        } = &mut sync.layout
+        else {
+            return Ok(());
+        };
+        if *state != DirectBarrierState::Common {
             return Ok(());
         }
         unsafe {
-            sync.wait_alloc.Reset()?;
-            sync.wait_list.Reset(&sync.wait_alloc, None)?;
+            wait_alloc.Reset()?;
+            wait_list.Reset(&*wait_alloc, None)?;
             record_transition(
-                &sync.wait_list,
+                wait_list,
                 &self.texture,
                 D3D12_RESOURCE_STATE_COMMON,
                 sync.app_state,
             );
-            sync.wait_list.Close()?;
-            let cmd: ID3D12CommandList = sync.wait_list.cast()?;
+            wait_list.Close()?;
+            let cmd: ID3D12CommandList = wait_list.cast()?;
             sync.queue.ExecuteCommandLists(&[Some(cmd)]);
         }
-        sync.in_common = false;
+        *state = DirectBarrierState::AppState;
         Ok(())
     }
 
@@ -209,14 +256,16 @@ impl D3D12Image {
         let Some(sync) = &mut self.sync else {
             return Ok(());
         };
-        let need_cmd =
-            sync.resolve_texture.is_some() || sync.app_state != D3D12_RESOURCE_STATE_COMMON;
-        if need_cmd {
-            unsafe {
-                sync.release_alloc.Reset()?;
-                sync.release_list.Reset(&sync.release_alloc, None)?;
-            }
-            if let Some(resolve_tex) = &sync.resolve_texture {
+        let transitioned_to_common = match &sync.layout {
+            ResourceLayout::MsaaResolve {
+                resolve_texture,
+                resolve_format,
+                array_size,
+            } => {
+                unsafe {
+                    sync.release_alloc.Reset()?;
+                    sync.release_list.Reset(&sync.release_alloc, None)?;
+                }
                 record_transition(
                     &sync.release_list,
                     &self.texture,
@@ -225,18 +274,18 @@ impl D3D12Image {
                 );
                 record_transition(
                     &sync.release_list,
-                    resolve_tex,
+                    resolve_texture,
                     D3D12_RESOURCE_STATE_COMMON,
                     D3D12_RESOURCE_STATE_RESOLVE_DEST,
                 );
-                for slice in 0..sync.array_size {
+                for slice in 0..*array_size {
                     unsafe {
                         sync.release_list.ResolveSubresource(
-                            resolve_tex,
+                            resolve_texture,
                             slice,
                             &self.texture,
                             slice,
-                            sync.resolve_format,
+                            *resolve_format,
                         );
                     }
                 }
@@ -248,50 +297,76 @@ impl D3D12Image {
                 );
                 record_transition(
                     &sync.release_list,
-                    resolve_tex,
+                    resolve_texture,
                     D3D12_RESOURCE_STATE_RESOLVE_DEST,
                     D3D12_RESOURCE_STATE_COMMON,
                 );
-            } else {
+                unsafe {
+                    sync.release_list.Close()?;
+                    let cmd: ID3D12CommandList = sync.release_list.cast()?;
+                    sync.queue.ExecuteCommandLists(&[Some(cmd)]);
+                }
+                false
+            }
+            ResourceLayout::Direct { .. } if sync.app_state != D3D12_RESOURCE_STATE_COMMON => {
+                unsafe {
+                    sync.release_alloc.Reset()?;
+                    sync.release_list.Reset(&sync.release_alloc, None)?;
+                }
                 record_transition(
                     &sync.release_list,
                     &self.texture,
                     sync.app_state,
                     D3D12_RESOURCE_STATE_COMMON,
                 );
-                sync.in_common = true;
+                unsafe {
+                    sync.release_list.Close()?;
+                    let cmd: ID3D12CommandList = sync.release_list.cast()?;
+                    sync.queue.ExecuteCommandLists(&[Some(cmd)]);
+                }
+                true
             }
-            unsafe {
-                sync.release_list.Close()?;
-                let cmd: ID3D12CommandList = sync.release_list.cast()?;
-                sync.queue.ExecuteCommandLists(&[Some(cmd)]);
-            }
+            ResourceLayout::Direct { .. } => false,
+        };
+        if transitioned_to_common && let ResourceLayout::Direct { state, .. } = &mut sync.layout {
+            *state = DirectBarrierState::Common;
         }
         sync.fence_value += 1;
         unsafe { sync.queue.Signal(&sync.fence, sync.fence_value)? };
-        sync.release_fence_value = sync.fence_value;
-        sync.expected_value = sync.fence_value;
+        sync.ownership = FenceOwnership::Released {
+            release_fence: sync.fence_value,
+        };
         Ok(())
     }
 
-    /// Allocates `(wait_value, signal_value, prev_expected)` for `xrEndFrame`.
-    pub fn prepare_submit(&mut self, is_static: bool) -> (u64, u64, u64) {
+    /// Allocates `(wait_value, signal_value)` for `xrEndFrame`.
+    pub fn prepare_submit(&mut self, is_static: bool) -> (u64, u64) {
         let Some(sync) = &mut self.sync else {
-            return (0, 0, 0);
+            return (0, 0);
         };
-        let prev = sync.expected_value;
+        let release_fence = sync.ownership.release_fence();
         if is_static {
-            return (sync.release_fence_value, 0, prev);
+            return (release_fence, 0);
         }
         sync.fence_value += 1;
-        sync.expected_value = sync.fence_value;
-        (sync.release_fence_value, sync.fence_value, prev)
+        let done_fence = sync.fence_value;
+        sync.ownership = FenceOwnership::CompositorInFlight {
+            release_fence,
+            done_fence,
+        };
+        (release_fence, done_fence)
     }
 
-    /// Restores `expected_value` if the compositor dropped the frame without signaling the fence.
-    pub fn rollback_submit(&mut self, prev_expected: u64) {
-        if let Some(sync) = &mut self.sync {
-            sync.expected_value = prev_expected;
+    /// Restores fence ownership if the compositor dropped the frame without signaling the fence.
+    pub fn rollback_submit(&mut self) {
+        if let Some(sync) = &mut self.sync
+            && let FenceOwnership::CompositorInFlight { release_fence, .. } = sync.ownership
+        {
+            sync.ownership = if release_fence > 0 {
+                FenceOwnership::Released { release_fence }
+            } else {
+                FenceOwnership::Unused
+            };
         }
     }
 }
@@ -564,18 +639,31 @@ impl D3D12Device {
             .map_err(|error| format!("CreateEventW failed: {error}"))?;
         let event = Arc::new(unsafe { OwnedHandle::from_raw_handle(raw_event.0) });
 
-        let wait_alloc: ID3D12CommandAllocator = unsafe {
-            self.device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
-        }
-        .map_err(|error| format!("D3D12 CreateCommandAllocator (wait) failed: {error}"))?;
-        let wait_list: ID3D12GraphicsCommandList = unsafe {
-            self.device
-                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &wait_alloc, None)
-        }
-        .map_err(|error| format!("D3D12 CreateCommandList (wait) failed: {error}"))?;
-        unsafe { wait_list.Close() }
-            .map_err(|error| format!("D3D12 wait_list.Close failed: {error}"))?;
+        let layout = if let Some(resolve_texture) = resolve_texture {
+            ResourceLayout::MsaaResolve {
+                resolve_texture,
+                resolve_format,
+                array_size: u32::from(desc.DepthOrArraySize),
+            }
+        } else {
+            let wait_alloc: ID3D12CommandAllocator = unsafe {
+                self.device
+                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+            }
+            .map_err(|error| format!("D3D12 CreateCommandAllocator (wait) failed: {error}"))?;
+            let wait_list: ID3D12GraphicsCommandList = unsafe {
+                self.device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &wait_alloc, None)
+            }
+            .map_err(|error| format!("D3D12 CreateCommandList (wait) failed: {error}"))?;
+            unsafe { wait_list.Close() }
+                .map_err(|error| format!("D3D12 wait_list.Close failed: {error}"))?;
+            ResourceLayout::Direct {
+                wait_alloc,
+                wait_list,
+                state: DirectBarrierState::AppState,
+            }
+        };
 
         let release_alloc: ID3D12CommandAllocator = unsafe {
             self.device
@@ -598,18 +686,12 @@ impl D3D12Device {
                 fence,
                 fence_handle,
                 event,
-                wait_alloc,
-                wait_list,
                 release_alloc,
                 release_list,
-                resolve_texture,
-                resolve_format,
-                array_size: u32::from(desc.DepthOrArraySize),
+                layout,
                 app_state,
-                in_common: false,
                 fence_value: 0,
-                release_fence_value: 0,
-                expected_value: 0,
+                ownership: FenceOwnership::Unused,
             }),
             width: desc.Width as u32,
             height: desc.Height,

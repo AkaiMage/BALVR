@@ -670,10 +670,13 @@ private:
     // m_encoder when it is AMF, which splits submitting from finishing.
     VideoEncoderAMF* m_amf = nullptr;
     IDRScheduler m_scheduler;
+    enum class FrameStage : uint8_t { Idle, Composed, SubmittedAmf };
+    enum class WarpState : uint8_t { Disabled, DirtyConstants, Ready, Failed };
+
     // Picture-sized target that several sources are drawn into before the color passes.
     ComPtr<ID3D11Texture2D> m_atlas;
     ComPtr<ID3D11RenderTargetView> m_atlasView;
-    bool m_composed = false;
+    FrameStage m_frameStage = FrameStage::Idle;
     // Serial each source had when this stream last encoded it.
     std::map<std::pair<uint32_t, uint64_t>, uint64_t> m_seen;
     int m_settleFrames = 0;
@@ -685,9 +688,7 @@ private:
     ComPtr<ID3D11RenderTargetView> m_warpedView;
     ComPtr<ID3D11ShaderResourceView> m_pictureView;
     ComPtr<ID3D11Buffer> m_warpConstants;
-    bool m_warpConstantsDirty = true;
-    // The squeeze cannot run. The encoder only takes squeezed pictures, so nothing is submitted.
-    bool m_warpFailed = false;
+    WarpState m_warpState = WarpState::Disabled;
     struct FrameCenter {
         uint64_t timestampNs;
         float shift[2];
@@ -764,7 +765,7 @@ void DesktopEncodeSession::Start() {
                 m_foveation->viewRatio, m_centerShift, m_foveation->views
             );
         }
-        m_warpFailed = !StartWarp();
+        m_warpState = StartWarp() ? WarpState::DirtyConstants : WarpState::Failed;
         if (m_foveation->views[0] == 1 && m_foveation->views[1] == 1) {
             fprintf(
                 stderr,
@@ -897,7 +898,9 @@ void DesktopEncodeSession::SetFoveationCenter(float shiftX, float shiftY) {
     SessionScope scope(this);
     m_centerShift[0] = shiftX;
     m_centerShift[1] = shiftY;
-    m_warpConstantsDirty = true;
+    if (m_warpState == WarpState::Ready) {
+        m_warpState = WarpState::DirtyConstants;
+    }
     if (m_amf) {
         m_amf->UpdateCenterRoi(
             m_foveation->viewRatio, m_centerShift, m_foveation->views
@@ -949,14 +952,17 @@ bool DesktopEncodeSession::WantsFrame(const std::vector<DesktopLayer>& layers) {
 }
 
 bool DesktopEncodeSession::Compose(const std::vector<DesktopLayer>& layers, uint64_t timestampNs) {
-    m_composed = false;
+    m_frameStage = FrameStage::Idle;
     if (layers.empty()) {
         return false;
     }
     // One source over the whole picture is scaled by the color pass itself.
     if (layers.size() == 1 && covers_picture(*layers[0].region)) {
-        m_composed = m_render->RenderPicture(layers[0].texture, timestampNs);
-        return m_composed;
+        if (m_render->RenderPicture(layers[0].texture, timestampNs)) {
+            m_frameStage = FrameStage::Composed;
+            return true;
+        }
+        return false;
     }
     auto* context = g_device->GetContext();
     float black[4] = { 0.f, 0.f, 0.f, 1.f };
@@ -980,50 +986,56 @@ bool DesktopEncodeSession::Compose(const std::vector<DesktopLayer>& layers, uint
     if (!drawn) {
         return false;
     }
-    m_composed = m_render->RenderPicture(m_atlas.Get(), timestampNs);
-    return m_composed;
+    if (m_render->RenderPicture(m_atlas.Get(), timestampNs)) {
+        m_frameStage = FrameStage::Composed;
+        return true;
+    }
+    return false;
 }
 
 bool DesktopEncodeSession::Submit(uint64_t timestampNs) {
-    if (!m_composed || !m_encoder) {
-        m_composed = false;
+    if (m_frameStage != FrameStage::Composed || !m_encoder) {
+        m_frameStage = FrameStage::Idle;
         return false;
     }
+    // Transition out of Composed before submitting so a thrown Submit() never leaves Finish()
+    // thinking a frame is in flight.
+    m_frameStage = FrameStage::Idle;
     ID3D11Texture2D* picture = m_render->GetTexture().Get();
     if (m_foveation) {
         // The encoder was made at the squeezed size, so an unsqueezed picture cannot stand in.
         // Why the squeeze cannot run was logged when it first failed.
-        if (!m_warpFailed) {
-            const DesktopFoveation& foveation = *m_foveation;
-            if (m_warpConstantsDirty) {
-                const DesktopWarpConstants constants = {
-                    { static_cast<float>(m_settings.m_renderWidth),
-                      static_cast<float>(m_settings.m_renderHeight) },
-                    { static_cast<float>(foveation.encodedWidth),
-                      static_cast<float>(foveation.encodedHeight) },
-                    { foveation.viewRatio[0], foveation.viewRatio[1] },
-                    { foveation.centerSize[0], foveation.centerSize[1] },
-                    { foveation.edgeRatio[0], foveation.edgeRatio[1] },
-                    { m_centerShift[0], m_centerShift[1] },
-                    { static_cast<float>(foveation.views[0]),
-                      static_cast<float>(foveation.views[1]) },
-                    { 0.f, 0.f },
-                };
-                g_device->GetContext()->UpdateSubresource(
-                    m_warpConstants.Get(), 0, nullptr, &constants, 0, 0
-                );
-                m_warpConstantsDirty = false;
-            }
-            m_warpFailed = !warp_picture(
+        if (m_warpState == WarpState::Failed || m_warpState == WarpState::Disabled) {
+            return false;
+        }
+        const DesktopFoveation& foveation = *m_foveation;
+        if (m_warpState == WarpState::DirtyConstants) {
+            const DesktopWarpConstants constants = {
+                { static_cast<float>(m_settings.m_renderWidth),
+                  static_cast<float>(m_settings.m_renderHeight) },
+                { static_cast<float>(foveation.encodedWidth),
+                  static_cast<float>(foveation.encodedHeight) },
+                { foveation.viewRatio[0], foveation.viewRatio[1] },
+                { foveation.centerSize[0], foveation.centerSize[1] },
+                { foveation.edgeRatio[0], foveation.edgeRatio[1] },
+                { m_centerShift[0], m_centerShift[1] },
+                { static_cast<float>(foveation.views[0]),
+                  static_cast<float>(foveation.views[1]) },
+                { 0.f, 0.f },
+            };
+            g_device->GetContext()->UpdateSubresource(
+                m_warpConstants.Get(), 0, nullptr, &constants, 0, 0
+            );
+            m_warpState = WarpState::Ready;
+        }
+        if (!warp_picture(
                 m_pictureView.Get(),
                 m_warpedView.Get(),
                 m_warpConstants.Get(),
                 foveation.encodedWidth,
                 foveation.encodedHeight
-            );
-        }
-        if (m_warpFailed) {
-            m_composed = false;
+            )) {
+            m_warpState = WarpState::Failed;
             return false;
         }
         picture = m_warped.Get();
@@ -1037,18 +1049,20 @@ bool DesktopEncodeSession::Submit(uint64_t timestampNs) {
     const bool insertIdr = m_scheduler.CheckIDRInsertion();
     if (m_amf) {
         m_amf->Submit(picture, timestampNs, timestampNs, insertIdr);
+        m_frameStage = FrameStage::SubmittedAmf;
     } else {
-        m_composed = false;
         m_encoder->Transmit(picture, timestampNs, timestampNs, insertIdr);
     }
     return true;
 }
 
 void DesktopEncodeSession::Finish() {
-    if (m_composed && m_amf) {
+    if (m_frameStage == FrameStage::SubmittedAmf && m_amf) {
+        m_frameStage = FrameStage::Idle;
         m_amf->Finish();
+    } else {
+        m_frameStage = FrameStage::Idle;
     }
-    m_composed = false;
 }
 
 static bool init_device(uint32_t adapter_index) {

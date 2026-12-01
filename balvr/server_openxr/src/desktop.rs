@@ -841,16 +841,22 @@ pub fn run_overlay(port: u16) {
     let sources_for_reader = Arc::clone(&sources);
     let sink_for_reader = Arc::clone(&sink);
     let reader_thread = thread::spawn(move || {
+        enum OverlaySidecarState {
+            AwaitingStart { desired_active: bool },
+            Inactive { config: DesktopServerConfig },
+            Active { config: DesktopServerConfig },
+        }
         let mut reader = std::io::BufReader::new(read_stream);
-        let mut server_cfg: Option<DesktopServerConfig> = None;
-        let mut active = false;
+        let mut state = OverlaySidecarState::AwaitingStart {
+            desired_active: false,
+        };
         while let Ok(msg) = overlay_ipc::read_from_server(&mut reader) {
             match msg {
                 OverlayIpcFromServer::Start(init) => {
                     sink_for_reader
                         .bitrate_bps
                         .store(init.total_bitrate_bps, Ordering::Relaxed);
-                    server_cfg = Some(DesktopServerConfig {
+                    let config = DesktopServerConfig {
                         refresh_rate: init.refresh_rate,
                         codec: init.codec,
                         h264_profile: init.h264_profile,
@@ -865,21 +871,39 @@ pub fn run_overlay(port: u16) {
                                 max_per_eye_total_bitrate_bps: l.max_per_eye_total_bitrate_bps,
                             }
                         }),
-                    });
-                }
-                OverlayIpcFromServer::SetActive(next_active) => {
-                    if next_active == active {
-                        continue;
-                    }
-                    active = next_active;
-                    if active {
-                        if let Some(cfg) = server_cfg.clone() {
-                            let _ = events_tx.send(ServerCoreEvent::DesktopClientConnected(cfg));
-                        }
+                    };
+                    let was_active = matches!(
+                        state,
+                        OverlaySidecarState::AwaitingStart {
+                            desired_active: true
+                        } | OverlaySidecarState::Active { .. }
+                    );
+                    if was_active {
+                        let _ =
+                            events_tx.send(ServerCoreEvent::DesktopClientConnected(config.clone()));
+                        state = OverlaySidecarState::Active { config };
                     } else {
-                        let _ = events_tx.send(ServerCoreEvent::ClientDisconnected);
+                        state = OverlaySidecarState::Inactive { config };
                     }
                 }
+                OverlayIpcFromServer::SetActive(next_active) => match (&mut state, next_active) {
+                    (OverlaySidecarState::AwaitingStart { desired_active }, next) => {
+                        *desired_active = next;
+                    }
+                    (OverlaySidecarState::Inactive { config }, true) => {
+                        let cfg = config.clone();
+                        let _ =
+                            events_tx.send(ServerCoreEvent::DesktopClientConnected(cfg.clone()));
+                        state = OverlaySidecarState::Active { config: cfg };
+                    }
+                    (OverlaySidecarState::Active { config }, false) => {
+                        let cfg = config.clone();
+                        let _ = events_tx.send(ServerCoreEvent::ClientDisconnected);
+                        state = OverlaySidecarState::Inactive { config: cfg };
+                    }
+                    (OverlaySidecarState::Inactive { .. }, false)
+                    | (OverlaySidecarState::Active { .. }, true) => {}
+                },
                 OverlayIpcFromServer::DesktopPointer(p) => {
                     let _ = events_tx.send(ServerCoreEvent::DesktopPointer(p));
                 }
@@ -1886,10 +1910,25 @@ fn primary_output_rect() -> Option<RECT> {
     })
 }
 
+#[derive(Clone, Copy)]
+enum MouseButton {
+    Left,
+    Right,
+}
+
+impl MouseButton {
+    fn from_right(right: bool) -> Self {
+        if right { Self::Right } else { Self::Left }
+    }
+
+    fn is_right(self) -> bool {
+        matches!(self, Self::Right)
+    }
+}
+
 #[derive(Default)]
 struct MouseHold {
-    down: bool,
-    right: bool,
+    held: Option<MouseButton>,
     x: f32,
     y: f32,
     source: StreamSourceId,
@@ -1903,16 +1942,15 @@ impl MouseHold {
         let x = pointer.x.clamp(0.0, 1.0);
         let y = pointer.y.clamp(0.0, 1.0);
         if pointer.pressed {
-            if self.down {
+            if self.held.is_some() {
                 place_cursor(sources, x, y, pointer.source);
             } else {
-                mouse_button(sources, x, y, pointer.right_button, true, pointer.source);
-                self.down = true;
-                self.right = pointer.right_button;
+                let button = MouseButton::from_right(pointer.right_button);
+                mouse_button(sources, x, y, button.is_right(), true, pointer.source);
+                self.held = Some(button);
             }
-        } else if self.down {
-            mouse_button(sources, x, y, self.right, false, self.source);
-            self.down = false;
+        } else if let Some(button) = self.held.take() {
+            mouse_button(sources, x, y, button.is_right(), false, self.source);
         }
         self.x = x;
         self.y = y;
@@ -1927,7 +1965,7 @@ impl MouseHold {
 
     /// Follow a ray while no button is held. A press keeps the cursor still until it becomes a drag.
     fn track(&mut self, sources: &LiveSources, cursor: balvr_packets::DesktopCursor) {
-        if self.down || !cursor.x.is_finite() || !cursor.y.is_finite() {
+        if self.held.is_some() || !cursor.x.is_finite() || !cursor.y.is_finite() {
             return;
         }
         let x = cursor.x.clamp(0.0, 1.0);
@@ -1939,9 +1977,15 @@ impl MouseHold {
     }
 
     fn release(&mut self, sources: &LiveSources) {
-        if self.down {
-            mouse_button(sources, self.x, self.y, self.right, false, self.source);
-            self.down = false;
+        if let Some(button) = self.held.take() {
+            mouse_button(
+                sources,
+                self.x,
+                self.y,
+                button.is_right(),
+                false,
+                self.source,
+            );
         }
     }
 }

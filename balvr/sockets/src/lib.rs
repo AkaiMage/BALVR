@@ -245,7 +245,7 @@ impl SocketConnection {
         Ok(ControlSocketReceiver {
             inner: self.control_socket.inner.try_clone().to_con()?,
             buffer: vec![],
-            recv_cursor: 0,
+            read_phase: control_socket::FrameReadPhase::new(),
             _phantom: PhantomData,
         })
     }

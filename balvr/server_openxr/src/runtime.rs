@@ -228,16 +228,16 @@ impl SwapchainImage {
         }
     }
 
-    fn prepare_submit(&mut self, is_static: bool) -> (u64, u64, u64) {
+    fn prepare_submit(&mut self, is_static: bool) -> (u64, u64) {
         match self {
-            Self::D3D11(_) => (0, 0, 0),
+            Self::D3D11(_) => (0, 0),
             Self::D3D12(img) => img.prepare_submit(is_static),
         }
     }
 
-    fn rollback_submit(&mut self, prev_expected: u64) {
+    fn rollback_submit(&mut self) {
         if let Self::D3D12(img) = self {
-            img.rollback_submit(prev_expected);
+            img.rollback_submit();
         }
     }
 }
@@ -256,24 +256,49 @@ impl ImageWaiter {
     }
 }
 
+#[derive(Clone, Copy)]
+enum SwapchainMode {
+    Dynamic { next_index: u32 },
+    Static { acquired: bool },
+}
+
+impl SwapchainMode {
+    fn is_static(self) -> bool {
+        matches!(self, Self::Static { .. })
+    }
+}
+
 struct SwapchainRec {
     images: Vec<SwapchainImage>,
     acquired: VecDeque<u32>,
-    next_index: u32,
+    mode: SwapchainMode,
     wait_state: ImageWaitState,
     last_released: Option<u32>,
-    static_image: bool,
-    static_acquired: bool,
     width: u32,
     height: u32,
     array_size: u32,
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ImageWaitState {
     Idle,
-    Waiting,
-    Ready,
+    Waiting { index: u32 },
+    Ready { index: u32 },
+    Releasing { index: u32 },
+}
+
+#[derive(Clone, Copy)]
+enum RuntimeEvent {
+    SessionState(xr::SessionState),
+    ProfileChanged,
+}
+
+enum ActionSetState {
+    Detached,
+    Attached {
+        attached: HashSet<u64>,
+        active: Vec<(u64, u64)>,
+    },
 }
 
 fn pick_swapchain_image(
@@ -437,13 +462,11 @@ struct Runtime {
     hand_trackers: HashMap<u64, HandTrackerRec>,
     action_sets: HashSet<u64>,
     actions: HashMap<u64, ActionRec>,
-    attached_action_sets: HashSet<u64>,
-    active_action_sets: Vec<(u64, u64)>,
+    action_set_state: ActionSetState,
     paths: HashMap<u64, String>,
     path_by_string: HashMap<String, u64>,
     next_id: u64,
-    events: VecDeque<xr::SessionState>,
-    attached: bool,
+    events: VecDeque<RuntimeEvent>,
     qpc_origin: i64,
     qpc_freq: i64,
     eye_w: u32,
@@ -487,8 +510,6 @@ struct Runtime {
     /// Runtime time the current gaze arrived. The pipe carries no sample time; the head pose that
     /// comes with the gaze is treated as sampled now in the same way.
     gaze_time: i64,
-    /// An interaction profile became current, which the game hears from xrPollEvent.
-    profile_changed: bool,
     buttons: HashMap<u64, f32>,
     last_input: HashMap<(u64, u64), (f32, f32, i64)>,
     synced_inputs: HashMap<(u64, u64), SyncedInput>,
@@ -853,13 +874,11 @@ unsafe extern "system" fn xr_create_instance(
         hand_trackers: HashMap::new(),
         action_sets: HashSet::new(),
         actions: HashMap::new(),
-        attached_action_sets: HashSet::new(),
-        active_action_sets: Vec::new(),
+        action_set_state: ActionSetState::Detached,
         paths: HashMap::new(),
         path_by_string: HashMap::new(),
         next_id: 10,
         events: VecDeque::new(),
-        attached: false,
         qpc_origin: qpc_now(),
         qpc_freq: qpc_freq(),
         tracking: VecDeque::with_capacity(TRACKING_HISTORY_CAPACITY),
@@ -888,7 +907,6 @@ unsafe extern "system" fn xr_create_instance(
         eye_gaze_supported: link_eye_gaze,
         gaze: PoseMsg::INVALID,
         gaze_time: 0,
-        profile_changed: false,
         buttons: HashMap::new(),
         last_input: HashMap::new(),
         synced_inputs: HashMap::new(),
@@ -1187,8 +1205,12 @@ unsafe extern "system" fn xr_create_session(
             ),
             wait_timer: Arc::new(WaitTimer::new()),
         });
-        runtime.events.push_back(xr::SessionState::IDLE);
-        runtime.events.push_back(xr::SessionState::READY);
+        runtime
+            .events
+            .push_back(RuntimeEvent::SessionState(xr::SessionState::IDLE));
+        runtime
+            .events
+            .push_back(RuntimeEvent::SessionState(xr::SessionState::READY));
         xr::Result::SUCCESS
     });
     if result == Ok(xr::Result::SUCCESS) {
@@ -1206,9 +1228,8 @@ unsafe extern "system" fn xr_destroy_session(session: xr::Session) -> xr::Result
         runtime.events.clear();
         runtime.tracking.clear();
         runtime.local_origin = None;
-        runtime.attached = false;
-        runtime.attached_action_sets.clear();
-        runtime.active_action_sets.clear();
+        runtime.action_set_state = ActionSetState::Detached;
+        runtime.last_input.clear();
         runtime.synced_inputs.clear();
         runtime.hand_trackers.clear();
         Some((
@@ -1457,10 +1478,13 @@ impl Runtime {
         let Some(rec) = self.actions.get(&action) else {
             return true;
         };
-        if self.active_action_sets.is_empty() {
+        let ActionSetState::Attached { active, .. } = &self.action_set_state else {
+            return false;
+        };
+        if active.is_empty() {
             return false;
         }
-        self.active_action_sets.iter().any(|&(set_id, active_sub)| {
+        active.iter().any(|&(set_id, active_sub)| {
             set_id == rec.action_set
                 && (active_sub == 0 || subaction == 0 || active_sub == subaction)
         })
@@ -1763,9 +1787,15 @@ unsafe extern "system" fn xr_begin_session(
             frame_deadline: None,
         };
         runtime.tracking.clear();
-        runtime.events.push_back(xr::SessionState::SYNCHRONIZED);
-        runtime.events.push_back(xr::SessionState::VISIBLE);
-        runtime.events.push_back(xr::SessionState::FOCUSED);
+        runtime
+            .events
+            .push_back(RuntimeEvent::SessionState(xr::SessionState::SYNCHRONIZED));
+        runtime
+            .events
+            .push_back(RuntimeEvent::SessionState(xr::SessionState::VISIBLE));
+        runtime
+            .events
+            .push_back(RuntimeEvent::SessionState(xr::SessionState::FOCUSED));
         xr::Result::SUCCESS
     })
     .unwrap_or(xr::Result::ERROR_HANDLE_INVALID)
@@ -1786,8 +1816,12 @@ unsafe extern "system" fn xr_end_session(session: xr::Session) -> xr::Result {
                 session.phase = SessionPhase::Idle;
             }
         }
-        runtime.events.push_back(xr::SessionState::IDLE);
-        runtime.events.push_back(xr::SessionState::EXITING);
+        runtime
+            .events
+            .push_back(RuntimeEvent::SessionState(xr::SessionState::IDLE));
+        runtime
+            .events
+            .push_back(RuntimeEvent::SessionState(xr::SessionState::EXITING));
         xr::Result::SUCCESS
     })
     .unwrap_or(xr::Result::ERROR_HANDLE_INVALID)
@@ -1805,9 +1839,15 @@ unsafe extern "system" fn xr_request_exit_session(session: xr::Session) -> xr::R
             SessionPhase::Idle => return xr::Result::ERROR_SESSION_NOT_RUNNING,
             SessionPhase::Running { frame_deadline } => {
                 session.phase = SessionPhase::Stopping { frame_deadline };
-                runtime.events.push_back(xr::SessionState::VISIBLE);
-                runtime.events.push_back(xr::SessionState::SYNCHRONIZED);
-                runtime.events.push_back(xr::SessionState::STOPPING);
+                runtime
+                    .events
+                    .push_back(RuntimeEvent::SessionState(xr::SessionState::VISIBLE));
+                runtime
+                    .events
+                    .push_back(RuntimeEvent::SessionState(xr::SessionState::SYNCHRONIZED));
+                runtime
+                    .events
+                    .push_back(RuntimeEvent::SessionState(xr::SessionState::STOPPING));
             }
             SessionPhase::Stopping { .. } => {}
         }
@@ -1823,22 +1863,15 @@ unsafe extern "system" fn xr_poll_event(
     if instance.into_raw() != INSTANCE_ID || event.is_null() {
         return xr::Result::ERROR_VALIDATION_FAILURE;
     }
-    enum Pending {
-        State(xr::SessionState),
-        ProfileChanged,
-    }
-    let Some(pending) = with_runtime(|runtime| {
-        runtime.events.pop_front().map(Pending::State).or_else(|| {
-            std::mem::take(&mut runtime.profile_changed).then_some(Pending::ProfileChanged)
-        })
-    })
-    .ok()
-    .flatten() else {
+    let Some(pending) = with_runtime(|runtime| runtime.events.pop_front())
+        .ok()
+        .flatten()
+    else {
         return xr::Result::EVENT_UNAVAILABLE;
     };
     let state = match pending {
-        Pending::State(state) => state,
-        Pending::ProfileChanged => {
+        RuntimeEvent::SessionState(state) => state,
+        RuntimeEvent::ProfileChanged => {
             let data = xr::EventDataInteractionProfileChanged {
                 ty: xr::StructureType::EVENT_DATA_INTERACTION_PROFILE_CHANGED,
                 next: std::ptr::null(),
@@ -2357,11 +2390,13 @@ unsafe extern "system" fn xr_create_swapchain(
             SwapchainRec {
                 images,
                 acquired: VecDeque::new(),
-                next_index: 0,
+                mode: if static_image {
+                    SwapchainMode::Static { acquired: false }
+                } else {
+                    SwapchainMode::Dynamic { next_index: 0 }
+                },
                 wait_state: ImageWaitState::Idle,
                 last_released: None,
-                static_image,
-                static_acquired: false,
                 width,
                 height,
                 array_size: info.array_size.max(1),
@@ -2463,20 +2498,29 @@ unsafe extern "system" fn xr_acquire_swapchain_image(
         let Some(chain) = runtime.swapchains.get_mut(&swapchain.into_raw()) else {
             return xr::Result::ERROR_HANDLE_INVALID;
         };
-        if chain.static_image && chain.static_acquired {
-            return xr::Result::ERROR_CALL_ORDER_INVALID;
-        }
-        let Some(next) = pick_swapchain_image(
-            chain.images.len() as u32,
-            &mut chain.next_index,
-            &chain.acquired,
-            chain.last_released,
-        ) else {
-            return xr::Result::ERROR_CALL_ORDER_INVALID;
+        let next = match &mut chain.mode {
+            SwapchainMode::Static { acquired: true } => {
+                return xr::Result::ERROR_CALL_ORDER_INVALID;
+            }
+            SwapchainMode::Static { acquired } => {
+                if chain.images.is_empty() {
+                    return xr::Result::ERROR_CALL_ORDER_INVALID;
+                }
+                *acquired = true;
+                0
+            }
+            SwapchainMode::Dynamic { next_index } => {
+                let Some(next) = pick_swapchain_image(
+                    chain.images.len() as u32,
+                    next_index,
+                    &chain.acquired,
+                    chain.last_released,
+                ) else {
+                    return xr::Result::ERROR_CALL_ORDER_INVALID;
+                };
+                next
+            }
         };
-        if chain.static_image {
-            chain.static_acquired = true;
-        }
         chain.acquired.push_back(next);
         unsafe { *index = next };
         xr::Result::SUCCESS
@@ -2514,7 +2558,7 @@ unsafe extern "system" fn xr_wait_swapchain_image(
         if chain.wait_state != ImageWaitState::Idle {
             return Err(xr::Result::ERROR_CALL_ORDER_INVALID);
         }
-        chain.wait_state = ImageWaitState::Waiting;
+        chain.wait_state = ImageWaitState::Waiting { index };
         Ok((index, chain.images[index as usize].waiter()))
     })
     .and_then(|result| result)
@@ -2527,13 +2571,16 @@ unsafe extern "system" fn xr_wait_swapchain_image(
         let Some(chain) = runtime.swapchains.get_mut(&handle) else {
             return xr::Result::ERROR_HANDLE_INVALID;
         };
+        if chain.wait_state != (ImageWaitState::Waiting { index }) {
+            return xr::Result::ERROR_CALL_ORDER_INVALID;
+        }
         match acquired {
             Ok(true) => {
                 if chain.images[index as usize].on_wait_ready().is_err() {
                     chain.wait_state = ImageWaitState::Idle;
                     return xr::Result::ERROR_RUNTIME_FAILURE;
                 }
-                chain.wait_state = ImageWaitState::Ready;
+                chain.wait_state = ImageWaitState::Ready { index };
                 if chain.last_released == Some(index) {
                     chain.last_released = None;
                 }
@@ -2557,25 +2604,29 @@ unsafe extern "system" fn xr_release_swapchain_image(
     _info: *const xr::SwapchainImageReleaseInfo,
 ) -> xr::Result {
     let handle = swapchain.into_raw();
-    let device = match with_runtime(|runtime| {
+    let (index, device) = match with_runtime(|runtime| {
         let chain = runtime
             .swapchains
-            .get(&handle)
+            .get_mut(&handle)
             .ok_or(xr::Result::ERROR_HANDLE_INVALID)?;
-        if chain.wait_state != ImageWaitState::Ready {
+        let ImageWaitState::Ready { index } = chain.wait_state else {
             return Err(xr::Result::ERROR_CALL_ORDER_INVALID);
-        }
+        };
         let session = runtime
             .session
             .as_ref()
             .ok_or(xr::Result::ERROR_HANDLE_INVALID)?;
-        Ok(chain.images[0]
-            .shared_handle()
-            .map(|_| session.device.share()))
+        chain.wait_state = ImageWaitState::Releasing { index };
+        Ok((
+            index,
+            chain.images[0]
+                .shared_handle()
+                .map(|_| session.device.share()),
+        ))
     })
     .and_then(|result| result)
     {
-        Ok(device) => device,
+        Ok(pair) => pair,
         Err(error) => return error,
     };
     // Publish the application's queued rendering before handing the keyed mutex to the reader.
@@ -2586,13 +2637,15 @@ unsafe extern "system" fn xr_release_swapchain_image(
         let Some(chain) = runtime.swapchains.get_mut(&handle) else {
             return xr::Result::ERROR_HANDLE_INVALID;
         };
-        if chain.wait_state != ImageWaitState::Ready {
+        if chain.wait_state != (ImageWaitState::Releasing { index }) {
             return xr::Result::ERROR_CALL_ORDER_INVALID;
         }
-        let Some(index) = chain.acquired.front().copied() else {
+        if chain.acquired.front().copied() != Some(index) {
+            chain.wait_state = ImageWaitState::Idle;
             return xr::Result::ERROR_CALL_ORDER_INVALID;
-        };
+        }
         if chain.images[index as usize].release().is_err() {
+            chain.wait_state = ImageWaitState::Ready { index };
             return xr::Result::ERROR_RUNTIME_FAILURE;
         }
         chain.acquired.pop_front();
@@ -2744,7 +2797,7 @@ unsafe extern "system" fn xr_end_frame(
     // Keep submissions ordered with image deregistration on the same pipe.
     let mut link = link.lock().unwrap_or_else(|error| error.into_inner());
     const MAX_FENCE_ALLOCS: usize = 64;
-    let prepared = with_runtime(|runtime| -> Result<Option<(Submit, [(u64, u32, u64); MAX_FENCE_ALLOCS], usize)>, xr::Result> {
+    let prepared = with_runtime(|runtime| -> Result<Option<(Submit, [(u64, u32); MAX_FENCE_ALLOCS], usize)>, xr::Result> {
         #[cfg(debug_assertions)]
         if !runtime.tracking.is_empty()
             && !runtime
@@ -2764,29 +2817,40 @@ unsafe extern "system" fn xr_end_frame(
         let mut projections = Vec::with_capacity(1);
         let mut quads = Vec::new();
         let mut skipped_unsupported = false;
+        #[derive(Clone, Copy, Default)]
+        struct FenceAlloc {
+            chain_id: u64,
+            image_index: u32,
+            wait: u64,
+            signal: u64,
+        }
         // Deduplicate fence signal allocation when the same swapchain image appears multiple
         // times in one xrEndFrame (e.g. single-pass stereo array or side-by-side texture).
         // Up to 16 projection layers (2 eyes each) + 16 quad layers = 48 distinct images max.
-        let mut fence_alloc = [(0u64, 0u32, 0u64, 0u64, 0u64); MAX_FENCE_ALLOCS];
+        let mut fence_alloc = [FenceAlloc::default(); MAX_FENCE_ALLOCS];
         let mut fence_alloc_len = 0usize;
         let build_result: Result<bool, xr::Result> = (|| {
             let mut get_fence_sync = |swapchains: &mut HashMap<u64, SwapchainRec>,
                                       chain_id: u64,
                                       image_index: u32|
              -> (u64, u64) {
-                for &(cid, idx, wait, signal, _) in &fence_alloc[..fence_alloc_len] {
-                    if cid == chain_id && idx == image_index {
-                        return (wait, signal);
+                for alloc in &fence_alloc[..fence_alloc_len] {
+                    if alloc.chain_id == chain_id && alloc.image_index == image_index {
+                        return (alloc.wait, alloc.signal);
                     }
                 }
                 let Some(chain) = swapchains.get_mut(&chain_id) else {
                     return (0, 0);
                 };
-                let is_static = chain.static_image;
-                let (wait, signal, prev) =
-                    chain.images[image_index as usize].prepare_submit(is_static);
+                let is_static = chain.mode.is_static();
+                let (wait, signal) = chain.images[image_index as usize].prepare_submit(is_static);
                 if signal > 0 && fence_alloc_len < fence_alloc.len() {
-                    fence_alloc[fence_alloc_len] = (chain_id, image_index, wait, signal, prev);
+                    fence_alloc[fence_alloc_len] = FenceAlloc {
+                        chain_id,
+                        image_index,
+                        wait,
+                        signal,
+                    };
                     fence_alloc_len += 1;
                 }
                 (wait, signal)
@@ -2972,11 +3036,11 @@ unsafe extern "system" fn xr_end_frame(
         })();
         if let Err(err) = build_result {
             // Roll back any D3D12 fence allocations made before the mid-frame error.
-            for &(chain_id, img_idx, _, _, prev) in &fence_alloc[..fence_alloc_len] {
-                if let Some(chain) = runtime.swapchains.get_mut(&chain_id)
-                    && let Some(image) = chain.images.get_mut(img_idx as usize)
+            for alloc in &fence_alloc[..fence_alloc_len] {
+                if let Some(chain) = runtime.swapchains.get_mut(&alloc.chain_id)
+                    && let Some(image) = chain.images.get_mut(alloc.image_index as usize)
                 {
-                    image.rollback_submit(prev);
+                    image.rollback_submit();
                 }
             }
             return Err(err);
@@ -2990,12 +3054,12 @@ unsafe extern "system" fn xr_end_frame(
         if projections.is_empty() && quads.is_empty() {
             return Ok(None);
         }
-        let mut rollbacks = [(0u64, 0u32, 0u64); MAX_FENCE_ALLOCS];
-        for (dst, &(chain_id, img_idx, _, _, prev)) in rollbacks
+        let mut rollbacks = [(0u64, 0u32); MAX_FENCE_ALLOCS];
+        for (dst, alloc) in rollbacks
             .iter_mut()
             .zip(&fence_alloc[..fence_alloc_len])
         {
-            *dst = (chain_id, img_idx, prev);
+            *dst = (alloc.chain_id, alloc.image_index);
         }
         Ok(Some((
             Submit {
@@ -3015,16 +3079,16 @@ unsafe extern "system" fn xr_end_frame(
         Err(error) => return error,
     };
     let rollbacks = &rollbacks[..rollbacks_len];
-    let rollback_fences = |rollbacks: &[(u64, u32, u64)]| {
+    let rollback_fences = |rollbacks: &[(u64, u32)]| {
         if rollbacks.is_empty() {
             return;
         }
         let _ = with_runtime(|runtime| {
-            for &(chain_id, img_idx, prev) in rollbacks {
+            for &(chain_id, img_idx) in rollbacks {
                 if let Some(chain) = runtime.swapchains.get_mut(&chain_id)
                     && let Some(image) = chain.images.get_mut(img_idx as usize)
                 {
-                    image.rollback_submit(prev);
+                    image.rollback_submit();
                 }
             }
         });
@@ -3131,8 +3195,10 @@ unsafe extern "system" fn xr_destroy_action_set(action_set: xr::ActionSet) -> xr
         if !runtime.action_sets.remove(&set_id) {
             return xr::Result::ERROR_HANDLE_INVALID;
         }
-        runtime.attached_action_sets.remove(&set_id);
-        runtime.active_action_sets.retain(|&(id, _)| id != set_id);
+        if let ActionSetState::Attached { attached, active } = &mut runtime.action_set_state {
+            attached.remove(&set_id);
+            active.retain(|&(id, _)| id != set_id);
+        }
         let removed_actions: HashSet<u64> = runtime
             .actions
             .iter()
@@ -3282,7 +3348,7 @@ unsafe extern "system" fn xr_attach_session_action_sets(
         sets.push(unsafe { *info.action_sets.add(index) }.into_raw());
     }
     with_runtime(|runtime| {
-        if runtime.attached {
+        if matches!(runtime.action_set_state, ActionSetState::Attached { .. }) {
             return xr::Result::ERROR_ACTIONSETS_ALREADY_ATTACHED;
         }
         for &set_id in &sets {
@@ -3290,10 +3356,14 @@ unsafe extern "system" fn xr_attach_session_action_sets(
                 return xr::Result::ERROR_HANDLE_INVALID;
             }
         }
-        runtime.attached_action_sets = sets.into_iter().collect();
-        runtime.attached = true;
+        runtime.action_set_state = ActionSetState::Attached {
+            attached: sets.into_iter().collect(),
+            active: Vec::new(),
+        };
         // The suggested profiles are current from here on.
-        runtime.profile_changed = !runtime.bindings.is_empty();
+        if !runtime.bindings.is_empty() {
+            runtime.events.push_back(RuntimeEvent::ProfileChanged);
+        }
         xr::Result::SUCCESS
     })
     .unwrap_or(xr::Result::ERROR_HANDLE_INVALID)
@@ -3356,12 +3426,18 @@ unsafe extern "system" fn xr_sync_actions(
         active_sets.push((entry.action_set.into_raw(), entry.subaction_path.into_raw()));
     }
     let valid = with_runtime(|runtime| {
-        if !runtime.attached && !active_sets.is_empty() {
-            return xr::Result::ERROR_ACTIONSET_NOT_ATTACHED;
-        }
-        for &(set_id, _) in &active_sets {
-            if !runtime.attached_action_sets.contains(&set_id) {
-                return xr::Result::ERROR_ACTIONSET_NOT_ATTACHED;
+        match &runtime.action_set_state {
+            ActionSetState::Detached => {
+                if !active_sets.is_empty() {
+                    return xr::Result::ERROR_ACTIONSET_NOT_ATTACHED;
+                }
+            }
+            ActionSetState::Attached { attached, .. } => {
+                for &(set_id, _) in &active_sets {
+                    if !attached.contains(&set_id) {
+                        return xr::Result::ERROR_ACTIONSET_NOT_ATTACHED;
+                    }
+                }
             }
         }
         xr::Result::SUCCESS
@@ -3374,7 +3450,9 @@ unsafe extern "system" fn xr_sync_actions(
         .ok()
         .and_then(Result::ok);
     with_runtime(|runtime| {
-        runtime.active_action_sets = active_sets;
+        if let ActionSetState::Attached { active, .. } = &mut runtime.action_set_state {
+            *active = active_sets;
+        }
         if let Some(msg) = controllers {
             runtime.apply_controllers(msg);
         }

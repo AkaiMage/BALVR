@@ -548,6 +548,12 @@ pub fn receive_samples_loop(
     batch_frames_count: usize,
     average_buffer_frames_count: usize,
 ) -> Result<()> {
+    #[derive(Clone, Copy)]
+    enum PlaybackBufferState {
+        Streaming,
+        Recovering { has_crossfade_tail: bool },
+    }
+
     // The overflow cross-fade below needs at least one batch left in the buffer after draining.
     let average_buffer_frames_count = average_buffer_frames_count.max(batch_frames_count);
     let batch_samples = batch_frames_count * channels_count;
@@ -555,6 +561,9 @@ pub fn receive_samples_loop(
     let mut recovery_sample_buffer =
         Vec::with_capacity((average_buffer_frames_count + batch_frames_count * 2) * channels_count);
     let mut overflow_fade_scratch = Vec::with_capacity(batch_samples);
+    let mut playback_state = PlaybackBufferState::Recovering {
+        has_crossfade_tail: false,
+    };
 
     while is_running() {
         let data = match receiver.recv(Duration::from_millis(500)) {
@@ -581,54 +590,65 @@ pub fn receive_samples_loop(
             let mut sample_buffer_ref = sample_buffer.lock();
 
             if had_packet_loss {
-                if sample_buffer_ref.len() / channels_count < batch_frames_count {
-                    sample_buffer_ref.clear();
-                } else {
-                    // clear remaining samples
-                    sample_buffer_ref.drain(batch_samples..);
-                }
-
+                let has_crossfade_tail =
+                    if sample_buffer_ref.len() / channels_count < batch_frames_count {
+                        sample_buffer_ref.clear();
+                        false
+                    } else {
+                        // Keep one batch as a cross-fade tail, clear remaining samples.
+                        sample_buffer_ref.drain(batch_samples..);
+                        true
+                    };
                 recovery_sample_buffer.clear();
-            }
-
-            if sample_buffer_ref.len() / channels_count < batch_frames_count {
+                playback_state = PlaybackBufferState::Recovering { has_crossfade_tail };
+            } else if sample_buffer_ref.len() / channels_count < batch_frames_count {
+                if matches!(playback_state, PlaybackBufferState::Streaming) {
+                    recovery_sample_buffer.clear();
+                }
                 recovery_sample_buffer.extend(sample_buffer_ref.drain(..));
+                playback_state = PlaybackBufferState::Recovering {
+                    has_crossfade_tail: false,
+                };
             }
 
-            if sample_buffer_ref.is_empty() || had_packet_loss {
-                recovery_sample_buffer.extend_from_slice(&new_samples);
+            match playback_state {
+                PlaybackBufferState::Recovering { has_crossfade_tail } => {
+                    recovery_sample_buffer.extend_from_slice(&new_samples);
 
-                if recovery_sample_buffer.len() / channels_count
-                    > average_buffer_frames_count + batch_frames_count
-                {
-                    // Fade-in
-                    for f in 0..batch_frames_count {
-                        let volume = f as f32 / batch_frames_count as f32;
-                        for c in 0..channels_count {
-                            recovery_sample_buffer[f * channels_count + c] *= volume;
-                        }
-                    }
-
-                    if had_packet_loss
-                        && sample_buffer_ref.len() / channels_count == batch_frames_count
+                    if recovery_sample_buffer.len() / channels_count
+                        > average_buffer_frames_count + batch_frames_count
                     {
-                        // Add a fade-out to make a cross-fade.
+                        // Fade-in
                         for f in 0..batch_frames_count {
-                            let volume = 1. - f as f32 / batch_frames_count as f32;
+                            let volume = f as f32 / batch_frames_count as f32;
                             for c in 0..channels_count {
-                                recovery_sample_buffer[f * channels_count + c] +=
-                                    sample_buffer_ref[f * channels_count + c] * volume;
+                                recovery_sample_buffer[f * channels_count + c] *= volume;
                             }
                         }
 
-                        sample_buffer_ref.clear();
-                    }
+                        if has_crossfade_tail
+                            && sample_buffer_ref.len() / channels_count == batch_frames_count
+                        {
+                            // Add a fade-out to make a cross-fade.
+                            for f in 0..batch_frames_count {
+                                let volume = 1. - f as f32 / batch_frames_count as f32;
+                                for c in 0..channels_count {
+                                    recovery_sample_buffer[f * channels_count + c] +=
+                                        sample_buffer_ref[f * channels_count + c] * volume;
+                                }
+                            }
 
-                    sample_buffer_ref.extend(recovery_sample_buffer.drain(..));
-                    logged_recovered = true;
+                            sample_buffer_ref.clear();
+                        }
+
+                        sample_buffer_ref.extend(recovery_sample_buffer.drain(..));
+                        playback_state = PlaybackBufferState::Streaming;
+                        logged_recovered = true;
+                    }
                 }
-            } else {
-                sample_buffer_ref.extend(new_samples.iter().copied());
+                PlaybackBufferState::Streaming => {
+                    sample_buffer_ref.extend(new_samples.iter().copied());
+                }
             }
 
             // todo: use smarter policy with EventTiming

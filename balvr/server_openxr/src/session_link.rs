@@ -15,11 +15,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+enum PipeConnection {
+    Disconnected,
+    Connected { file: File, sent_active: bool },
+}
+
 struct Link {
-    file: Option<File>,
+    conn: PipeConnection,
     response: Vec<u8>,
     desired_active: bool,
-    sent_active: bool,
 }
 
 struct PipeChannel {
@@ -35,10 +39,9 @@ impl PipeChannel {
         Self {
             manages_session,
             pipe: Mutex::new(Link {
-                file: None,
+                conn: PipeConnection::Disconnected,
                 response: Vec::new(),
                 desired_active: false,
-                sent_active: false,
             }),
             connect: Mutex::new(None),
         }
@@ -76,38 +79,39 @@ impl PipeChannel {
 
     fn with_link<T>(&self, f: impl FnOnce(&mut File, &mut Vec<u8>) -> io::Result<T>) -> Option<T> {
         let mut guard = self.lock_pipe();
-        if guard.file.is_none() {
+        if matches!(guard.conn, PipeConnection::Disconnected) {
             drop(guard);
             self.reconnect();
             guard = self.lock_pipe();
         }
         let Link {
-            file,
+            conn,
             response,
             desired_active,
-            sent_active,
         } = &mut *guard;
-        let pipe = file.as_mut()?;
-        if self.manages_session && desired_active != sent_active {
+        let PipeConnection::Connected { file, sent_active } = conn else {
+            return None;
+        };
+        if self.manages_session && *desired_active != *sent_active {
             let tag = openxr_session::SESSION;
-            let reply = openxr_session::write_packet(pipe, tag, &[u8::from(*desired_active)])
+            let reply = openxr_session::write_packet(file, tag, &[u8::from(*desired_active)])
                 .and_then(|()| {
-                    openxr_session::read_framed(pipe, response, openxr_session::MAX_PAYLOAD)
+                    openxr_session::read_framed(file, response, openxr_session::MAX_PAYLOAD)
                 });
             if !matches!(reply, Ok(response_tag) if response_tag == tag)
                 || response.as_slice() != [1]
             {
-                *file = None;
+                *conn = PipeConnection::Disconnected;
                 return None;
             }
             *sent_active = *desired_active;
         }
-        match f(pipe, response) {
+        match f(file, response) {
             Ok(value) => Some(value),
             // An oversized packet is refused before anything is written, so the pipe is still good.
             Err(error) if error.kind() == io::ErrorKind::InvalidInput => None,
             Err(_) => {
-                *file = None;
+                *conn = PipeConnection::Disconnected;
                 None
             }
         }
@@ -124,7 +128,7 @@ impl PipeChannel {
         if last_failure.is_some_and(|failed| failed.elapsed() < CONNECT_RETRY) {
             return;
         }
-        if self.lock_pipe().file.is_some() {
+        if matches!(self.lock_pipe().conn, PipeConnection::Connected { .. }) {
             return;
         }
         match File::options()
@@ -134,8 +138,10 @@ impl PipeChannel {
         {
             Ok(file) => {
                 let mut link = self.lock_pipe();
-                link.file = Some(file);
-                link.sent_active = false;
+                link.conn = PipeConnection::Connected {
+                    file,
+                    sent_active: false,
+                };
                 *last_failure = None;
             }
             Err(_) => *last_failure = Some(Instant::now()),

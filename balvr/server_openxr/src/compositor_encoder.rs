@@ -91,12 +91,7 @@ pub fn start_encoder(settings: &bindings::Settings) -> Option<u64> {
     }
     let mut luid = 0u64;
     // New encoders start at the encoder's default bitrate until they are given one.
-    {
-        let mut params = DYNAMIC_PARAMS.lock();
-        params.sent = None;
-        params.resolved_at = None;
-        params.pending = 0;
-    }
+    DYNAMIC_PARAMS.lock().reset_for_new_encoder();
     let ok = unsafe { balvr_openxr_encoder_init(settings, &mut luid) };
     if !ok {
         ACTIVE_ENCODERS_PER_FRAME.store(1, Ordering::Relaxed);

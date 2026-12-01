@@ -92,6 +92,108 @@ pub struct FovealInsetBudget {
     pub follows_adaptive: bool,
 }
 
+struct LinkProbes {
+    bytes: SlidingWindowAverage<f32>,
+    latency: SlidingWindowAverage<Duration>,
+}
+
+enum AdaptiveLinkState {
+    ColdStart,
+    /// Grace window after resuming from a client display pause (e.g. double-tap passthrough)
+    /// during which transient wake-up latency spikes are ignored and the pre-pause bitrate is held.
+    ResumeGrace {
+        until: Instant,
+        probes: Option<LinkProbes>,
+    },
+    Probing {
+        probes: LinkProbes,
+        /// Everything sent when the link last congested.
+        congested_total_bps: Option<f32>,
+    },
+    CongestionHold {
+        probes: LinkProbes,
+        backoff_at: Instant,
+        backoff_queueing: Duration,
+        congested_total_bps: f32,
+    },
+}
+
+impl AdaptiveLinkState {
+    fn take_probes(&mut self) -> Option<LinkProbes> {
+        match std::mem::replace(self, Self::ColdStart) {
+            Self::ColdStart => None,
+            Self::ResumeGrace { probes, .. } => probes,
+            Self::Probing { probes, .. } | Self::CongestionHold { probes, .. } => Some(probes),
+        }
+    }
+
+    fn is_in_resume_grace(&mut self, now: Instant) -> bool {
+        if let Self::ResumeGrace { until, .. } = *self {
+            if now < until {
+                return true;
+            }
+            let probes = self.take_probes();
+            *self = match probes {
+                Some(probes) => Self::Probing {
+                    probes,
+                    congested_total_bps: None,
+                },
+                None => Self::ColdStart,
+            };
+        }
+        false
+    }
+
+    fn has_probes(&self) -> bool {
+        matches!(self, Self::Probing { .. } | Self::CongestionHold { .. })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DecoderLimiterState {
+    Uncapped {
+        overstep_count: usize,
+    },
+    Capped {
+        max_bps: f32,
+        overstep_count: usize,
+        last_saturation: Option<Instant>,
+    },
+}
+
+impl DecoderLimiterState {
+    fn max_bps(self) -> f32 {
+        match self {
+            Self::Uncapped { .. } => f32::MAX,
+            Self::Capped { max_bps, .. } => max_bps,
+        }
+    }
+
+    fn capped_bps(self) -> Option<f32> {
+        match self {
+            Self::Uncapped { .. } => None,
+            Self::Capped { max_bps, .. } => Some(max_bps),
+        }
+    }
+
+    fn overstep_count_mut(&mut self) -> &mut usize {
+        match self {
+            Self::Uncapped { overstep_count } | Self::Capped { overstep_count, .. } => {
+                overstep_count
+            }
+        }
+    }
+
+    fn last_saturation(self) -> Option<Instant> {
+        match self {
+            Self::Uncapped { .. } => None,
+            Self::Capped {
+                last_saturation, ..
+            } => last_saturation,
+        }
+    }
+}
+
 pub struct BitrateManager {
     max_history_size: usize,
     nominal_frame_interval: Duration,
@@ -102,25 +204,18 @@ pub struct BitrateManager {
     packet_bytes_history: VecDeque<(Duration, usize)>,
     // Capacity probes exclude tiny idle skip-frames on an unloaded link, so static desktop
     // windows do not poison the bandwidth estimate or collapse bitrate before a scroll.
-    probe_bytes_average: SlidingWindowAverage<f32>,
-    probe_latency_average: SlidingWindowAverage<Duration>,
+    link_state: AdaptiveLinkState,
     network_latency_average: SlidingWindowAverage<Duration>,
     latency_samples: VecDeque<(Instant, Duration)>,
     latency_scratch: Vec<Duration>,
     latency_floor: Option<Duration>,
-    /// When the last congestion backoff happened, and the queueing delay that caused it.
-    last_backoff: Option<(Instant, Duration)>,
-    /// Everything sent when the link last congested.
-    congested_total_bps: Option<f32>,
     encoder_latency_average: SlidingWindowAverage<Duration>,
     decoder_latency_average: SlidingWindowAverage<Duration>,
-    decoder_latency_overstep_count: usize,
-    last_decoder_saturation: Option<Instant>,
+    decoder_limiter: DecoderLimiterState,
     last_frame_instant: Instant,
     last_update_instant: Instant,
     /// H.264 bytes only: the decoder limiter and the idle check are about the picture.
     sent_bytes_since_update: usize,
-    dynamic_decoder_max_bps: f32,
     decoder_max_bitrate_bps: Option<f32>,
     last_requested_bps: f32,
     foveal_inset: Option<FovealInsetBudget>,
@@ -129,12 +224,8 @@ pub struct BitrateManager {
     inset_bps_average: Option<f32>,
     /// The inset's last target when it follows Adaptive bitrate, else what it was measured at.
     last_inset_bps: f32,
-    has_probe_samples: bool,
     previous_config: Option<BitrateConfig>,
     update_needed: bool,
-    /// Grace window after resuming from a client display pause (e.g. double-tap passthrough)
-    /// during which transient wake-up latency spikes are ignored and the pre-pause bitrate is held.
-    resume_grace_until: Option<Instant>,
     report: AdaptiveReport,
 }
 
@@ -147,7 +238,6 @@ impl BitrateManager {
     fn new_at(now: Instant, max_history_size: usize, initial_framerate: f32) -> Self {
         let history = max_history_size.max(8);
         let fast_window = history.clamp(8, 32);
-        let probe_window = history.clamp(8, 48);
         Self {
             max_history_size: history,
             nominal_frame_interval: Duration::from_secs_f32(1.0 / initial_framerate.max(1.0)),
@@ -160,11 +250,7 @@ impl BitrateManager {
                 fast_window,
             ),
             packet_bytes_history: VecDeque::new(),
-            probe_bytes_average: SlidingWindowAverage::new(50_000.0, probe_window),
-            probe_latency_average: SlidingWindowAverage::new(
-                Duration::from_millis(5),
-                probe_window,
-            ),
+            link_state: AdaptiveLinkState::ColdStart,
             network_latency_average: SlidingWindowAverage::new(
                 Duration::from_millis(5),
                 fast_window,
@@ -172,19 +258,15 @@ impl BitrateManager {
             latency_samples: VecDeque::new(),
             latency_scratch: Vec::new(),
             latency_floor: None,
-            congested_total_bps: None,
-            last_backoff: None,
             encoder_latency_average: SlidingWindowAverage::new(Duration::from_millis(5), history),
             decoder_latency_average: SlidingWindowAverage::new(
                 Duration::from_millis(5),
                 fast_window,
             ),
-            decoder_latency_overstep_count: 0,
-            last_decoder_saturation: None,
+            decoder_limiter: DecoderLimiterState::Uncapped { overstep_count: 0 },
             last_frame_instant: now,
             last_update_instant: now,
             sent_bytes_since_update: 0,
-            dynamic_decoder_max_bps: f32::MAX,
             decoder_max_bitrate_bps: None,
             last_requested_bps: 0.0,
             foveal_inset: None,
@@ -192,10 +274,8 @@ impl BitrateManager {
             inset_bytes_since_update: 0,
             inset_bps_average: None,
             last_inset_bps: 0.0,
-            has_probe_samples: false,
             previous_config: None,
             update_needed: true,
-            resume_grace_until: None,
             report: AdaptiveReport::default(),
         }
     }
@@ -448,7 +528,7 @@ impl BitrateManager {
         network_latency: Duration,
         decoder_latency: Duration,
     ) {
-        if network_latency.is_zero() || self.resume_grace_until.is_some_and(|until| now < until) {
+        if network_latency.is_zero() || self.link_state.is_in_resume_grace(now) {
             return;
         }
 
@@ -473,20 +553,29 @@ impl BitrateManager {
         let congested = self.is_network_congested(config, network_latency);
         let last_total_bps = self.last_requested_bps + self.last_inset_bps;
 
-        if !self.has_probe_samples
+        let accept_probe = !self.link_state.has_probes()
             || congested
             || self.last_requested_bps <= 0.0
             || frame_rate_bps >= last_total_bps * IDLE_UTILIZATION_RATIO
-            || inst_throughput_bps >= last_total_bps
-        {
-            if !self.has_probe_samples {
-                let window = self.max_history_size.clamp(8, 48);
-                self.probe_bytes_average = SlidingWindowAverage::new(size_bytes as f32, window);
-                self.probe_latency_average = SlidingWindowAverage::new(network_latency, window);
-                self.has_probe_samples = true;
-            } else {
-                self.probe_bytes_average.submit_sample(size_bytes as f32);
-                self.probe_latency_average.submit_sample(network_latency);
+            || inst_throughput_bps >= last_total_bps;
+        if accept_probe {
+            match &mut self.link_state {
+                AdaptiveLinkState::ColdStart => {
+                    let window = self.max_history_size.clamp(8, 48);
+                    self.link_state = AdaptiveLinkState::Probing {
+                        probes: LinkProbes {
+                            bytes: SlidingWindowAverage::new(size_bytes as f32, window),
+                            latency: SlidingWindowAverage::new(network_latency, window),
+                        },
+                        congested_total_bps: None,
+                    };
+                }
+                AdaptiveLinkState::Probing { probes, .. }
+                | AdaptiveLinkState::CongestionHold { probes, .. } => {
+                    probes.bytes.submit_sample(size_bytes as f32);
+                    probes.latency.submit_sample(network_latency);
+                }
+                AdaptiveLinkState::ResumeGrace { .. } => unreachable!(),
             }
         }
 
@@ -506,23 +595,29 @@ impl BitrateManager {
                 } else {
                     1
                 };
-                self.decoder_latency_overstep_count += weight;
+                *self.decoder_limiter.overstep_count_mut() += weight;
 
-                if self.decoder_latency_overstep_count >= limiter.latency_overstep_frames.max(1) {
+                if *self.decoder_limiter.overstep_count_mut()
+                    >= limiter.latency_overstep_frames.max(1)
+                {
                     let active_bps = self.estimated_active_bps(now);
-                    let base_bps = f32::min(self.dynamic_decoder_max_bps, active_bps);
+                    let base_bps = f32::min(self.decoder_limiter.max_bps(), active_bps);
                     let severity =
                         (max_decoder_s / decoder_latency.as_secs_f32().max(1e-4)).clamp(0.70, 0.99);
                     let factor =
                         f32::min(limiter.latency_overstep_multiplier, severity).clamp(0.70, 0.99);
-                    self.dynamic_decoder_max_bps =
-                        (base_bps * factor).max(MIN_ADAPTIVE_BITRATE_BPS);
+                    let new_max = (base_bps * factor).max(MIN_ADAPTIVE_BITRATE_BPS);
+                    let last_saturation = self.decoder_limiter.last_saturation();
+                    self.decoder_limiter = DecoderLimiterState::Capped {
+                        max_bps: new_max,
+                        overstep_count: 0,
+                        last_saturation,
+                    };
                     self.update_needed = true;
-                    self.decoder_latency_overstep_count = 0;
                 }
             } else {
-                self.decoder_latency_overstep_count =
-                    self.decoder_latency_overstep_count.saturating_sub(1);
+                let count = self.decoder_limiter.overstep_count_mut();
+                *count = count.saturating_sub(1);
             }
         }
     }
@@ -543,11 +638,13 @@ impl BitrateManager {
         self.inset_bytes_since_update = 0;
         self.packet_bytes_history.clear();
         self.pending_inset_bytes.clear();
-        self.congested_total_bps = None;
-        self.last_backoff = None;
-        self.decoder_latency_overstep_count = 0;
+        let probes = self.link_state.take_probes();
+        self.link_state = AdaptiveLinkState::ResumeGrace {
+            until: now + Duration::from_secs(2),
+            probes,
+        };
+        *self.decoder_limiter.overstep_count_mut() = 0;
         self.update_needed = false;
-        self.resume_grace_until = Some(now + Duration::from_secs(2));
     }
 
     /// Called when the client requests an IDR frame. On an uncongested link where the hardware
@@ -559,6 +656,9 @@ impl BitrateManager {
     }
 
     fn report_decoder_saturation_at(&mut self, now: Instant, config: &BitrateMode) {
+        if self.link_state.is_in_resume_grace(now) {
+            return;
+        }
         let BitrateMode::Adaptive {
             decoder_latency_limiter: Switch::Enabled(_),
             ..
@@ -568,7 +668,8 @@ impl BitrateManager {
         };
 
         if self
-            .last_decoder_saturation
+            .decoder_limiter
+            .last_saturation()
             .is_some_and(|at| now.saturating_duration_since(at) < DECODER_SATURATION_COOLDOWN)
         {
             return;
@@ -581,11 +682,13 @@ impl BitrateManager {
         }
 
         let active_bps = self.estimated_active_bps(now);
-        let base_bps = f32::min(self.dynamic_decoder_max_bps, active_bps);
+        let base_bps = f32::min(self.decoder_limiter.max_bps(), active_bps);
         let new_max = (base_bps * DECODER_SATURATION_BACKOFF).max(MIN_ADAPTIVE_BITRATE_BPS);
-        self.dynamic_decoder_max_bps = new_max;
-        self.last_decoder_saturation = Some(now);
-        self.decoder_latency_overstep_count = 0;
+        self.decoder_limiter = DecoderLimiterState::Capped {
+            max_bps: new_max,
+            overstep_count: 0,
+            last_saturation: Some(now),
+        };
         self.update_needed = true;
         info!(
             "Decoder saturation IDR: capping adaptive bitrate at {:.0} Mbps (decode avg {:.1} ms)",
@@ -616,7 +719,7 @@ impl BitrateManager {
         now: Instant,
         config: &BitrateConfig,
     ) -> Option<(DynamicEncoderParams, BitrateDirectives)> {
-        if self.resume_grace_until.is_some_and(|until| now < until) {
+        if self.link_state.is_in_resume_grace(now) {
             self.last_update_instant = now;
             self.sent_bytes_since_update = 0;
             self.inset_bytes_since_update = 0;
@@ -707,7 +810,7 @@ impl BitrateManager {
                         inset.max_bps.min(prev_bps * 0.5)
                     }
                 });
-                let picture_ceiling_bps = ceiling_bps.min(self.dynamic_decoder_max_bps);
+                let picture_ceiling_bps = ceiling_bps.min(self.decoder_limiter.max_bps());
                 // The link's total split into (picture, following inset target).
                 let split = |total_bps: f32| match following_inset {
                     Some(inset) => {
@@ -720,123 +823,157 @@ impl BitrateManager {
 
                 // What the link carries for the picture, for limiters that scale it.
                 let mut link_picture_bps = None;
-                let mut throughput_bps = if !self.has_probe_samples {
-                    inset_target_bps = prev_inset_bps;
-                    prev_bps
-                } else {
-                    let floor = self.latency_floor.unwrap_or_default();
-                    let transmission = self
-                        .probe_latency_average
-                        .get_average()
-                        .saturating_sub(floor)
-                        .max(MIN_TRANSMISSION);
-                    let link_bps =
-                        self.probe_bytes_average.get_average() * 8.0 * saturation_multiplier
+                let has_probe_samples = self.link_state.has_probes();
+                let mut throughput_bps = match &self.link_state {
+                    AdaptiveLinkState::ColdStart | AdaptiveLinkState::ResumeGrace { .. } => {
+                        inset_target_bps = prev_inset_bps;
+                        prev_bps
+                    }
+                    AdaptiveLinkState::Probing { probes, .. }
+                    | AdaptiveLinkState::CongestionHold { probes, .. } => {
+                        let floor = self.latency_floor.unwrap_or_default();
+                        let transmission = probes
+                            .latency
+                            .get_average()
+                            .saturating_sub(floor)
+                            .max(MIN_TRANSMISSION);
+                        let link_bps = probes.bytes.get_average() * 8.0 * saturation_multiplier
                             / transmission.as_secs_f32();
-                    bitrate_directives.scaled_calculated_throughput_bps = Some(link_bps);
-                    link_picture_bps = Some(split(link_bps).0.max(MIN_ADAPTIVE_BITRATE_BPS));
+                        bitrate_directives.scaled_calculated_throughput_bps = Some(link_bps);
+                        link_picture_bps = Some(split(link_bps).0.max(MIN_ADAPTIVE_BITRATE_BPS));
 
-                    let net_avg = self.network_latency_average.get_average();
-                    let queueing = self.queueing_delay(net_avg);
-                    let congested = self.is_network_congested(&config.mode, net_avg);
-                    self.report.queueing_sum += queueing;
-                    self.report.link_sum_bps += link_bps;
+                        let net_avg = self.network_latency_average.get_average();
+                        let queueing = self.queueing_delay(net_avg);
+                        let congested = self.is_network_congested(&config.mode, net_avg);
+                        self.report.queueing_sum += queueing;
+                        self.report.link_sum_bps += link_bps;
 
-                    if congested && !max_network_latency_ms.enabled() {
-                        let held = self.last_backoff.is_some_and(|(at, at_queueing)| {
-                            let draining = now.saturating_duration_since(at) < CONGESTION_HOLD
-                                || queueing < at_queueing;
-                            draining
-                                && queueing.as_secs_f32()
-                                    <= at_queueing.as_secs_f32() * CONGESTION_GROWTH
-                        });
-                        if held {
-                            // The last backoff is still draining the queue.
-                            self.report.holds += 1;
-                            inset_target_bps = prev_inset_bps;
-                            prev_bps
-                        } else {
-                            // Back off from what the link carried, not from the last request, and
-                            // only once per hold: a latency the bitrate cannot lower is not cut
-                            // again every update, and joins the floor instead.
-                            self.last_backoff = Some((now, queueing));
-                            self.report.backoffs += 1;
-                            let carried_bps = actual_sent_bps + inset_sent_bps;
-                            let carried_bps = if carried_bps > 0.0 {
-                                carried_bps
+                        if congested && !max_network_latency_ms.enabled() {
+                            let held = matches!(
+                                self.link_state,
+                                AdaptiveLinkState::CongestionHold {
+                                    backoff_at,
+                                    backoff_queueing,
+                                    ..
+                                } if (now.saturating_duration_since(backoff_at) < CONGESTION_HOLD
+                                    || queueing < backoff_queueing)
+                                    && queueing.as_secs_f32()
+                                        <= backoff_queueing.as_secs_f32() * CONGESTION_GROWTH
+                            );
+                            if held {
+                                // The last backoff is still draining the queue.
+                                self.report.holds += 1;
+                                inset_target_bps = prev_inset_bps;
+                                prev_bps
                             } else {
-                                prev_bps + prev_inset_bps.unwrap_or(fixed_inset_bps)
+                                // Back off from what the link carried, not from the last request, and
+                                // only once per hold: a latency the bitrate cannot lower is not cut
+                                // again every update, and joins the floor instead.
+                                self.report.backoffs += 1;
+                                let carried_bps = actual_sent_bps + inset_sent_bps;
+                                let carried_bps = if carried_bps > 0.0 {
+                                    carried_bps
+                                } else {
+                                    prev_bps + prev_inset_bps.unwrap_or(fixed_inset_bps)
+                                };
+                                let total_bps = carried_bps * CONGESTION_BACKOFF;
+                                let probes = self.link_state.take_probes().unwrap();
+                                self.link_state = AdaptiveLinkState::CongestionHold {
+                                    probes,
+                                    backoff_at: now,
+                                    backoff_queueing: queueing,
+                                    congested_total_bps: carried_bps,
+                                };
+                                bitrate_directives.network_latency_limiter_bps = Some(total_bps);
+                                let (picture_bps, inset_bps) = split(total_bps);
+                                inset_target_bps = inset_bps;
+                                picture_bps
+                            }
+                        } else {
+                            if !congested
+                                && let AdaptiveLinkState::CongestionHold {
+                                    congested_total_bps,
+                                    ..
+                                } = self.link_state
+                            {
+                                let probes = self.link_state.take_probes().unwrap();
+                                self.link_state = AdaptiveLinkState::Probing {
+                                    probes,
+                                    congested_total_bps: Some(congested_total_bps),
+                                };
+                            }
+                            let congested_level = match self.link_state {
+                                AdaptiveLinkState::Probing {
+                                    congested_total_bps,
+                                    ..
+                                } => congested_total_bps,
+                                AdaptiveLinkState::CongestionHold {
+                                    congested_total_bps,
+                                    ..
+                                } => Some(congested_total_bps),
+                                _ => None,
                             };
-                            let total_bps = carried_bps * CONGESTION_BACKOFF;
-                            self.congested_total_bps = Some(carried_bps);
-                            bitrate_directives.network_latency_limiter_bps = Some(total_bps);
+                            // Without congestion nothing comes down: the estimate only leads the
+                            // climb. A still picture's small frames or latency samples left from a
+                            // drained queue would otherwise pull it under what the link carries.
+                            let prev_total_bps =
+                                prev_bps + prev_inset_bps.unwrap_or(fixed_inset_bps);
+                            let total_bps = if congested {
+                                link_bps
+                            } else {
+                                link_bps.max(prev_total_bps)
+                            };
+                            // Near where the link last congested the climb probes gently, so it does
+                            // not overshoot into a queue of its own; far below it climbs quickly.
+                            let (step_factor, step_add_bps) = if congested_level
+                                .is_some_and(|level| prev_total_bps >= level * SLOW_CLIMB_FROM)
+                            {
+                                (SLOW_STEP_UP_FACTOR, 0.0)
+                            } else {
+                                (MAX_STEP_UP_FACTOR, MAX_STEP_UP_ADD_BPS)
+                            };
                             let (picture_bps, inset_bps) = split(total_bps);
-                            inset_target_bps = inset_bps;
-                            picture_bps
+                            inset_target_bps = inset_bps.map(|inset_bps| {
+                                let prev = prev_inset_bps.unwrap_or(inset_bps);
+                                inset_bps.min(prev * step_factor + step_add_bps)
+                            });
+                            picture_bps.min(prev_bps * step_factor + step_add_bps)
                         }
-                    } else {
-                        if !congested {
-                            self.last_backoff = None;
-                        }
-                        // Without congestion nothing comes down: the estimate only leads the
-                        // climb. A still picture's small frames or latency samples left from a
-                        // drained queue would otherwise pull it under what the link carries.
-                        let prev_total_bps = prev_bps + prev_inset_bps.unwrap_or(fixed_inset_bps);
-                        let total_bps = if congested {
-                            link_bps
-                        } else {
-                            link_bps.max(prev_total_bps)
-                        };
-                        // Near where the link last congested the climb probes gently, so it does
-                        // not overshoot into a queue of its own; far below it climbs quickly.
-                        let (step_factor, step_add_bps) = if self
-                            .congested_total_bps
-                            .is_some_and(|level| prev_total_bps >= level * SLOW_CLIMB_FROM)
-                        {
-                            (SLOW_STEP_UP_FACTOR, 0.0)
-                        } else {
-                            (MAX_STEP_UP_FACTOR, MAX_STEP_UP_ADD_BPS)
-                        };
-                        let (picture_bps, inset_bps) = split(total_bps);
-                        inset_target_bps = inset_bps.map(|inset_bps| {
-                            let prev = prev_inset_bps.unwrap_or(inset_bps);
-                            inset_bps.min(prev * step_factor + step_add_bps)
-                        });
-                        picture_bps.min(prev_bps * step_factor + step_add_bps)
                     }
                 };
 
                 if let Switch::Enabled(limiter) = decoder_latency_limiter {
                     let max_decoder_s = limiter.max_decoder_latency_ms as f32 / 1000.0;
-                    let recovery_held = self.last_decoder_saturation.is_some_and(|at| {
-                        now.saturating_duration_since(at) < DECODER_SATURATION_RECOVERY_HOLD
-                    });
-                    if self.dynamic_decoder_max_bps < ceiling_bps
-                        && !recovery_held
-                        && self.decoder_latency_overstep_count == 0
-                        && self.decoder_latency_average.get_average().as_secs_f32()
-                            < max_decoder_s * 0.6
-                        && prev_bps >= self.dynamic_decoder_max_bps * 0.9
-                        && actual_sent_bps
-                            >= self.dynamic_decoder_max_bps * DECODER_RECOVERY_MIN_UTILIZATION
+                    if let DecoderLimiterState::Capped {
+                        ref mut max_bps,
+                        overstep_count,
+                        last_saturation,
+                    } = self.decoder_limiter
                     {
-                        self.dynamic_decoder_max_bps = (self.dynamic_decoder_max_bps
-                            * DECODER_RECOVERY_FACTOR)
-                            .min(ceiling_bps);
+                        let recovery_held = last_saturation.is_some_and(|at| {
+                            now.saturating_duration_since(at) < DECODER_SATURATION_RECOVERY_HOLD
+                        });
+                        if *max_bps < ceiling_bps
+                            && !recovery_held
+                            && overstep_count == 0
+                            && self.decoder_latency_average.get_average().as_secs_f32()
+                                < max_decoder_s * 0.6
+                            && prev_bps >= *max_bps * 0.9
+                            && actual_sent_bps >= *max_bps * DECODER_RECOVERY_MIN_UTILIZATION
+                        {
+                            *max_bps = (*max_bps * DECODER_RECOVERY_FACTOR).min(ceiling_bps);
+                        }
                     }
-                    if self.dynamic_decoder_max_bps < throughput_bps.min(ceiling_bps) {
-                        self.report.decoder_caps += 1;
-                    }
-                    throughput_bps = f32::min(throughput_bps, self.dynamic_decoder_max_bps);
-                    if self.dynamic_decoder_max_bps < f32::MAX {
-                        bitrate_directives.decoder_latency_limiter_bps =
-                            Some(self.dynamic_decoder_max_bps);
+                    if let Some(capped_bps) = self.decoder_limiter.capped_bps() {
+                        if capped_bps < throughput_bps.min(ceiling_bps) {
+                            self.report.decoder_caps += 1;
+                        }
+                        throughput_bps = f32::min(throughput_bps, capped_bps);
+                        bitrate_directives.decoder_latency_limiter_bps = Some(capped_bps);
                     }
                 }
 
-                if self.has_probe_samples
-                    && let Switch::Enabled(max_ms) = max_network_latency_ms
-                {
+                if has_probe_samples && let Switch::Enabled(max_ms) = max_network_latency_ms {
                     let net_s = self
                         .network_latency_average
                         .get_average()
@@ -1356,7 +1493,7 @@ mod tests {
 
         // An IDR request while decode latency is low (5 ms) must NOT cap the decoder.
         mgr.report_decoder_saturation_at(now, &cfg.mode);
-        assert_eq!(mgr.dynamic_decoder_max_bps, f32::MAX);
+        assert_eq!(mgr.decoder_limiter.max_bps(), f32::MAX);
 
         // Push decode latency to 16 ms (heavy VPU load, still below 30 ms limiter) on uncongested USB.
         for _ in 0..32 {
@@ -1382,9 +1519,9 @@ mod tests {
         );
 
         // A second IDR inside the 2 s cooldown must not compound the backoff.
-        let first_cap = mgr.dynamic_decoder_max_bps;
+        let first_cap = mgr.decoder_limiter.max_bps();
         mgr.report_decoder_saturation_at(now + Duration::from_millis(500), &cfg.mode);
-        assert_eq!(mgr.dynamic_decoder_max_bps, first_cap);
+        assert_eq!(mgr.decoder_limiter.max_bps(), first_cap);
 
         // Once cooldown passes, an IDR during network congestion must still be ignored.
         now += DECODER_SATURATION_COOLDOWN + Duration::from_millis(100);
@@ -1401,7 +1538,7 @@ mod tests {
             );
         }
         mgr.report_decoder_saturation_at(now, &cfg.mode);
-        assert_eq!(mgr.dynamic_decoder_max_bps, first_cap);
+        assert_eq!(mgr.decoder_limiter.max_bps(), first_cap);
     }
 
     #[test]
@@ -1431,7 +1568,7 @@ mod tests {
             );
         }
         let (capped, _) = mgr.get_encoder_params_at(now, &cfg).unwrap();
-        let cap_before_low_fps = mgr.dynamic_decoder_max_bps;
+        let cap_before_low_fps = mgr.decoder_limiter.max_bps();
         assert!(
             cap_before_low_fps < 190e6,
             "expected backoff, got {cap_before_low_fps}"
@@ -1448,17 +1585,18 @@ mod tests {
             &mut mgr, &cfg, &mut now, &mut ts, &mut usb, &low_fps, 6.0, None,
         );
         assert_eq!(
-            mgr.dynamic_decoder_max_bps, cap_before_low_fps,
+            mgr.decoder_limiter.max_bps(),
+            cap_before_low_fps,
             "low-FPS stretch falsely raised dynamic_decoder_max_bps from {cap_before_low_fps} to {}",
-            mgr.dynamic_decoder_max_bps
+            mgr.decoder_limiter.max_bps()
         );
 
         // Once full 90 FPS returns and decodes comfortably fast (5 ms), the cap recovers.
         simulate(&mut mgr, &cfg, &mut now, &mut ts, &mut usb, 3.0, None);
         assert!(
-            mgr.dynamic_decoder_max_bps > cap_before_low_fps * 1.1,
+            mgr.decoder_limiter.max_bps() > cap_before_low_fps * 1.1,
             "expected recovery at full 90 FPS above {cap_before_low_fps}, got {}",
-            mgr.dynamic_decoder_max_bps
+            mgr.decoder_limiter.max_bps()
         );
     }
 
@@ -1492,7 +1630,7 @@ mod tests {
             );
         }
         assert!(
-            mgr.dynamic_decoder_max_bps < f32::MAX,
+            mgr.decoder_limiter.max_bps() < f32::MAX,
             "severe 48 ms decode spike should back off in 18 frames, not wait for 90"
         );
     }

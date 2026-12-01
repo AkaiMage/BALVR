@@ -543,23 +543,34 @@ extern "C" fn ReportComposed(timestamp_ns: u64, offset_ns: u64) {
 /// explicit `ENCODER_PARAMS` pipe poll if no snapshot has updated `DYNAMIC_PARAMS` for this long.
 const PARAMS_REFRESH: Duration = Duration::from_millis(500);
 
+#[derive(Clone, Copy)]
+enum DeliveryState {
+    Unsent,
+    Delivering { params: (u64, f32), remaining: u8 },
+    Delivered { params: (u64, f32) },
+}
+
 pub struct DynamicParams {
     /// Last bitrate and frame rate resolved, for when the driver cannot be asked.
-    resolved: (u64, f32),
+    resolved: Option<(u64, f32)>,
     /// When `resolved` was last refreshed. None until something was resolved.
-    pub resolved_at: Option<Instant>,
-    /// What the encoders were last given. None until the current encoders got anything.
-    pub sent: Option<(u64, f32)>,
-    /// Encoders still to be given `sent`.
-    pub pending: u8,
+    resolved_at: Option<Instant>,
+    delivery: DeliveryState,
+}
+
+impl DynamicParams {
+    #[allow(dead_code)]
+    pub fn reset_for_new_encoder(&mut self) {
+        self.resolved_at = None;
+        self.delivery = DeliveryState::Unsent;
+    }
 }
 
 pub static DYNAMIC_PARAMS: balvr_common::parking_lot::Mutex<DynamicParams> =
     balvr_common::parking_lot::Mutex::new(DynamicParams {
-        resolved: (0, 0.0),
+        resolved: None,
         resolved_at: None,
-        sent: None,
-        pending: 0,
+        delivery: DeliveryState::Unsent,
     });
 
 /// Feeds the latest bitrate and frame rate from a `SessionSnapshot` into `DYNAMIC_PARAMS`,
@@ -570,7 +581,7 @@ pub fn update_dynamic_params(bitrate_bps: u64, framerate: f32) {
         return;
     }
     let mut state = DYNAMIC_PARAMS.lock();
-    state.resolved = (bitrate_bps, framerate);
+    state.resolved = Some((bitrate_bps, framerate));
     state.resolved_at = Some(Instant::now());
 }
 
@@ -625,33 +636,45 @@ extern "C" fn GetDynamicEncoderParams() -> bindings::FfiDynamicEncoderParams {
             .resolved_at
             .is_none_or(|at| at.elapsed() >= PARAMS_REFRESH)
         {
-            state.resolved = fetched.unwrap_or_else(|| {
-                if state.resolved.0 > 0 {
-                    state.resolved
-                } else {
-                    session_bitrate()
-                }
-            });
+            state.resolved = Some(fetched.or(state.resolved).unwrap_or_else(session_bitrate));
             state.resolved_at = Some(Instant::now());
         }
     }
     let mut state = DYNAMIC_PARAMS.lock();
-    let resolved = state.resolved;
-    if resolved.0 == 0 {
+    let Some(resolved) = state.resolved else {
         return bindings::FfiDynamicEncoderParams::default();
+    };
+    let needs_delivery = match state.delivery {
+        DeliveryState::Unsent => true,
+        DeliveryState::Delivering { params, .. } | DeliveryState::Delivered { params } => {
+            params != resolved
+        }
+    };
+    if needs_delivery {
+        state.delivery = DeliveryState::Delivering {
+            params: resolved,
+            remaining: ACTIVE_ENCODERS_PER_FRAME.load(Ordering::Relaxed).max(1),
+        };
     }
-    if state.sent != Some(resolved) {
-        state.sent = Some(resolved);
-        state.pending = ACTIVE_ENCODERS_PER_FRAME.load(Ordering::Relaxed).max(1);
-    }
-    if state.pending == 0 {
-        return bindings::FfiDynamicEncoderParams::default();
-    }
-    state.pending -= 1;
-    bindings::FfiDynamicEncoderParams {
-        updated: 1,
-        bitrate_bps: resolved.0,
-        framerate: resolved.1,
+    match state.delivery {
+        DeliveryState::Delivering { params, remaining } => {
+            state.delivery = if remaining > 1 {
+                DeliveryState::Delivering {
+                    params,
+                    remaining: remaining - 1,
+                }
+            } else {
+                DeliveryState::Delivered { params }
+            };
+            bindings::FfiDynamicEncoderParams {
+                updated: 1,
+                bitrate_bps: params.0,
+                framerate: params.1,
+            }
+        }
+        DeliveryState::Unsent | DeliveryState::Delivered { .. } => {
+            bindings::FfiDynamicEncoderParams::default()
+        }
     }
 }
 

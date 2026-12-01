@@ -91,18 +91,26 @@ fn should_autolaunch(launched: Option<&str>, package: &str) -> bool {
     launched != Some(package)
 }
 
+enum AttachedDeviceState {
+    Detached,
+    Attached {
+        serial: String,
+        checked_client: Option<(String, String)>,
+        launched_client: Option<String>,
+    },
+}
+
+enum PrepareMode {
+    Dashboard,
+    Streamer { control_port: u16, stream_port: u16 },
+}
+
 pub struct WiredConnection {
     adb_path: String,
-    /// Serial found by the latest `setup` call. The Wi-Fi lookup reuses it so it does not
-    /// issue a second `adb devices` on the streaming cable.
-    device_serial: Mutex<Option<String>>,
+    /// Attached USB headset state (serial, client check cache, autolaunch memory).
+    attached: Mutex<AttachedDeviceState>,
     /// The APK next to the streamer, `None` when the build did not ship one.
     bundled_client: Option<BundledClient>,
-    /// `(serial, flavor, package)` whose installed client was last compared with the bundled APK.
-    /// Cleared when the cable is unplugged, so plugging in again checks again.
-    client_checked_serial: Mutex<Option<(String, String, String)>>,
-    /// Do not reopen a client the user closed while the cable remains attached.
-    launched_client: Mutex<Option<String>>,
 }
 
 struct BundledClient {
@@ -148,10 +156,8 @@ impl WiredConnection {
         let bundled_client = BundledClient::load(&layout.client_apk())?;
         Ok(Self {
             adb_path,
-            device_serial: Mutex::new(None),
+            attached: Mutex::new(AttachedDeviceState::Detached),
             bundled_client,
-            client_checked_serial: Mutex::new(None),
-            launched_client: Mutex::new(None),
         })
     }
 
@@ -163,7 +169,10 @@ impl WiredConnection {
         client_autolaunch: Option<WiredClientAutoLaunchConfig>,
     ) -> Result<WiredConnectionStatus> {
         self.prepare_inner(
-            Some((control_port, stream_port)),
+            PrepareMode::Streamer {
+                control_port,
+                stream_port,
+            },
             client_type,
             client_autolaunch,
             |_| {},
@@ -178,12 +187,17 @@ impl WiredConnection {
         client_autolaunch: Option<WiredClientAutoLaunchConfig>,
         progress: impl Fn(&str),
     ) -> Result<WiredConnectionStatus> {
-        self.prepare_inner(None, client_type, client_autolaunch, progress)
+        self.prepare_inner(
+            PrepareMode::Dashboard,
+            client_type,
+            client_autolaunch,
+            progress,
+        )
     }
 
     fn prepare_inner(
         &self,
-        ports: Option<(u16, u16)>,
+        mode: PrepareMode,
         client_type: &ClientFlavor,
         client_autolaunch: Option<WiredClientAutoLaunchConfig>,
         progress: impl Fn(&str),
@@ -201,9 +215,7 @@ impl WiredConnection {
                 })
             })
         else {
-            *self.device_serial.lock().unwrap() = None;
-            *self.client_checked_serial.lock().unwrap() = None;
-            *self.launched_client.lock().unwrap() = None;
+            *self.attached.lock().unwrap() = AttachedDeviceState::Detached;
             return Ok(WiredConnectionStatus::NoDevice);
         };
         if matches!(
@@ -215,28 +227,47 @@ impl WiredConnection {
             );
         }
         let device_serial = device.serial.unwrap();
-        let mut previous_serial = self.device_serial.lock().unwrap();
-        if previous_serial.as_deref() != Some(&device_serial) {
-            *self.client_checked_serial.lock().unwrap() = None;
-            *self.launched_client.lock().unwrap() = None;
+        {
+            let mut attached = self.attached.lock().unwrap();
+            let same_device = matches!(
+                &*attached,
+                AttachedDeviceState::Attached { serial, .. } if serial == &device_serial
+            );
+            if !same_device {
+                *attached = AttachedDeviceState::Attached {
+                    serial: device_serial.clone(),
+                    checked_client: None,
+                    launched_client: None,
+                };
+            }
         }
-        *previous_serial = Some(device_serial.clone());
-        drop(previous_serial);
         match device.connection_state {
             Some(parse::ConnectionState::Unauthorized | parse::ConnectionState::Authorizing) => {
-                *self.client_checked_serial.lock().unwrap() = None;
+                if let AttachedDeviceState::Attached { checked_client, .. } =
+                    &mut *self.attached.lock().unwrap()
+                {
+                    *checked_client = None;
+                }
                 return Ok(WiredConnectionStatus::AuthorizationNeeded);
             }
             Some(parse::ConnectionState::Device) => {}
             _ => {
-                *self.client_checked_serial.lock().unwrap() = None;
+                if let AttachedDeviceState::Attached { checked_client, .. } =
+                    &mut *self.attached.lock().unwrap()
+                {
+                    *checked_client = None;
+                }
                 bail!(
                     "Headset is offline or not in Android mode. Wake or restart it and reconnect the USB cable."
                 );
             }
         }
 
-        if let Some((control_port, stream_port)) = ports {
+        if let PrepareMode::Streamer {
+            control_port,
+            stream_port,
+        } = mode
+        {
             let ports = HashSet::from([control_port, stream_port]);
             let forwarded_ports: HashSet<u16> =
                 commands::list_forwarded_ports(&self.adb_path, &device_serial)?
@@ -254,11 +285,13 @@ impl WiredConnection {
             ClientFlavor::Github => "github",
             ClientFlavor::Custom(name) => name,
         };
-        let cached_process = {
-            let checked = self.client_checked_serial.lock().unwrap();
-            checked.as_ref().and_then(|(serial, flavor, package)| {
-                (serial == &device_serial && flavor == flavor_key).then(|| package.clone())
-            })
+        let cached_process = match &*self.attached.lock().unwrap() {
+            AttachedDeviceState::Attached {
+                serial,
+                checked_client: Some((flavor, package)),
+                ..
+            } if serial == &device_serial && flavor == flavor_key => Some(package.clone()),
+            _ => None,
         };
         let process_name = if let Some(package) = cached_process {
             package
@@ -282,39 +315,51 @@ impl WiredConnection {
                 selected
             }
             .context("No suitable BALVR client is installed. Install the selected client or select the bundled GitHub client in Advanced.")?;
-            *self.client_checked_serial.lock().unwrap() = Some((
-                device_serial.clone(),
-                flavor_key.to_owned(),
-                resolved.clone(),
-            ));
+            if let AttachedDeviceState::Attached {
+                serial,
+                checked_client,
+                ..
+            } = &mut *self.attached.lock().unwrap()
+                && serial == &device_serial
+            {
+                *checked_client = Some((flavor_key.to_owned(), resolved.clone()));
+            }
             resolved
         };
 
-        if ports.is_none()
-            && (client_autolaunch.is_none()
-                || !should_autolaunch(
-                    self.launched_client.lock().unwrap().as_deref(),
-                    &process_name,
-                ))
-        {
-            return Ok(WiredConnectionStatus::Ready);
+        let is_dashboard = matches!(mode, PrepareMode::Dashboard);
+        if is_dashboard {
+            let already_launched = match &*self.attached.lock().unwrap() {
+                AttachedDeviceState::Attached {
+                    launched_client, ..
+                } => !should_autolaunch(launched_client.as_deref(), &process_name),
+                AttachedDeviceState::Detached => false,
+            };
+            if client_autolaunch.is_none() || already_launched {
+                return Ok(WiredConnectionStatus::Ready);
+            }
         }
 
         let process_running =
             commands::get_process_id(&self.adb_path, &device_serial, &process_name)?.is_some();
-        if ports.is_none()
+        if is_dashboard
             && process_running
             && commands::is_activity_resumed(&self.adb_path, &device_serial, &process_name)?
         {
             // An app already in front counts as handled for this attachment. If the user
             // closes or backgrounds it later, preparation must not take focus back.
-            *self.launched_client.lock().unwrap() = Some(process_name);
+            if let AttachedDeviceState::Attached {
+                launched_client, ..
+            } = &mut *self.attached.lock().unwrap()
+            {
+                *launched_client = Some(process_name);
+            }
             return Ok(WiredConnectionStatus::Ready);
         }
 
         // The dashboard may foreground a running, paused client once on a new attachment.
         // Streaming keeps its existing policy: only launch when the process is absent.
-        if !process_running || ports.is_none() {
+        if !process_running || is_dashboard {
             if let Some(client_autolaunch) = client_autolaunch {
                 if client_autolaunch.boot_delay > 0 {
                     match commands::get_uptime(&self.adb_path, &device_serial) {
@@ -333,15 +378,20 @@ impl WiredConnection {
 
                 progress("Opening headset app");
                 commands::start_application(&self.adb_path, &device_serial, &process_name)?;
-                *self.launched_client.lock().unwrap() = Some(process_name);
-                if ports.is_none() {
+                if let AttachedDeviceState::Attached {
+                    launched_client, ..
+                } = &mut *self.attached.lock().unwrap()
+                {
+                    *launched_client = Some(process_name);
+                }
+                if is_dashboard {
                     return Ok(WiredConnectionStatus::Ready);
                 }
                 Ok(WiredConnectionStatus::NotReady(
                     "Starting BALVR client".to_owned(),
                 ))
             } else {
-                if ports.is_none() {
+                if is_dashboard {
                     return Ok(WiredConnectionStatus::Ready);
                 }
                 Ok(WiredConnectionStatus::NotReady(
@@ -358,14 +408,18 @@ impl WiredConnection {
     /// Whether the latest successful `adb devices` listed a USB headset. Later `setup` steps can
     /// fail (unauthorized, offline) while the cable is still attached.
     pub fn device_present(&self) -> bool {
-        self.device_serial.lock().unwrap().is_some()
+        matches!(
+            *self.attached.lock().unwrap(),
+            AttachedDeviceState::Attached { .. }
+        )
     }
 
     /// Wi-Fi address of the USB-attached headset. `None` when the cable is unplugged or Wi-Fi
     /// has no IPv4 address. Uses the serial from the last `setup` call.
     pub fn wifi_ipv4(&self) -> Result<Option<std::net::Ipv4Addr>> {
-        let Some(device_serial) = self.device_serial.lock().unwrap().clone() else {
-            return Ok(None);
+        let device_serial = match &*self.attached.lock().unwrap() {
+            AttachedDeviceState::Attached { serial, .. } => serial.clone(),
+            AttachedDeviceState::Detached => return Ok(None),
         };
 
         commands::wifi_ipv4(&self.adb_path, &device_serial)

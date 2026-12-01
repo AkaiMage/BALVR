@@ -17,7 +17,7 @@ use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     sync::{
         Arc, LazyLock, Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -55,7 +55,28 @@ struct GameClient;
 
 impl Drop for GameClient {
     fn drop(&mut self) {
-        CLIENTS.fetch_sub(1, Ordering::AcqRel);
+        let mut lc = LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+        *lc = match *lc {
+            CompositorLifecycle::PreWarming { clients } if clients > 1 => {
+                CompositorLifecycle::PreWarming {
+                    clients: clients - 1,
+                }
+            }
+            CompositorLifecycle::PreWarming { .. } => CompositorLifecycle::Draining {
+                since: Instant::now(),
+                was_presenting: false,
+            },
+            CompositorLifecycle::Presenting { clients } if clients > 1 => {
+                CompositorLifecycle::Presenting {
+                    clients: clients - 1,
+                }
+            }
+            CompositorLifecycle::Presenting { .. } => CompositorLifecycle::Draining {
+                since: Instant::now(),
+                was_presenting: true,
+            },
+            other => other,
+        };
     }
 }
 
@@ -94,29 +115,48 @@ struct TrackingSample {
 static POSE_QUEUE: LazyLock<Mutex<VecDeque<TrackingSample>>> =
     LazyLock::new(|| Mutex::new(VecDeque::with_capacity(360)));
 
-// SteamVR stays running for the whole session. These track the game's pipe clients so we can
-// give the headset back when the last one leaves, instead of exiting SteamVR.
-static CLIENTS: AtomicUsize = AtomicUsize::new(0);
-static HAD_CLIENT: AtomicBool = AtomicBool::new(false);
-static HAND_BACK: AtomicBool = AtomicBool::new(false);
-static SESSION_PRESENTING: AtomicBool = AtomicBool::new(false);
+// SteamVR stays running for the whole session. This state machine tracks the game's pipe clients
+// so we can give the headset back when the last one leaves, instead of exiting SteamVR.
+// Lock order: `LIFECYCLE` is always a leaf lock (never held across `ENCODER` or pipe I/O).
+#[derive(Clone, Copy)]
+enum CompositorLifecycle {
+    AwaitingFirstClient,
+    PreWarming {
+        clients: usize,
+    },
+    Presenting {
+        clients: usize,
+    },
+    Draining {
+        since: Instant,
+        was_presenting: bool,
+    },
+    HandingBack,
+}
+
+static LIFECYCLE: Mutex<CompositorLifecycle> = Mutex::new(CompositorLifecycle::AwaitingFirstClient);
 static SESSION_INIT: Mutex<()> = Mutex::new(());
 
 fn hand_headset_to_steamvr() -> bool {
     let _init = SESSION_INIT
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    if CLIENTS.load(Ordering::Acquire) > 0 {
-        return false;
-    }
-    if HAND_BACK.swap(true, Ordering::AcqRel) {
-        return true;
+    {
+        let mut lc = LIFECYCLE.lock().unwrap_or_else(|error| error.into_inner());
+        match *lc {
+            CompositorLifecycle::HandingBack => return true,
+            CompositorLifecycle::Draining { since, .. }
+                if since.elapsed() >= Duration::from_secs(3) =>
+            {
+                *lc = CompositorLifecycle::HandingBack;
+            }
+            _ => return false,
+        }
     }
     {
         let _encoder = ENCODER.lock().unwrap_or_else(|error| error.into_inner());
         compositor_encoder::stop_encoder();
     }
-    SESSION_PRESENTING.store(false, Ordering::Release);
     set_session_active(false);
     eprintln!("BALVR OpenXR: game left, SteamVR is the headset session again");
     std::process::exit(0);
@@ -124,21 +164,19 @@ fn hand_headset_to_steamvr() -> bool {
 
 fn watch_for_game_exit() {
     thread::spawn(|| {
-        let mut idle: Option<Instant> = None;
         loop {
             thread::sleep(Duration::from_millis(200));
-            if HAND_BACK.load(Ordering::Acquire) {
-                break;
-            }
-            if !HAD_CLIENT.load(Ordering::Acquire) || CLIENTS.load(Ordering::Acquire) > 0 {
-                idle = None;
-                continue;
-            }
-            let start = idle.get_or_insert_with(Instant::now);
-            // Beat Saber opens the runtime twice at startup. Wait so a reconnect is not treated
-            // as the game quitting.
-            if start.elapsed() >= Duration::from_secs(3) && !hand_headset_to_steamvr() {
-                idle = None;
+            let state = *LIFECYCLE.lock().unwrap_or_else(|error| error.into_inner());
+            match state {
+                CompositorLifecycle::HandingBack => break,
+                // Beat Saber opens the runtime twice at startup. Wait so a reconnect is not
+                // treated as the game quitting.
+                CompositorLifecycle::Draining { since, .. }
+                    if since.elapsed() >= Duration::from_secs(3) =>
+                {
+                    let _ = hand_headset_to_steamvr();
+                }
+                _ => {}
             }
         }
     });
@@ -285,31 +323,31 @@ struct EncoderKey {
     settings_hash: u64,
 }
 
-struct EncoderLifecycle {
-    active: Option<EncoderKey>,
-    failed: Option<(EncoderKey, Instant)>,
+enum EncoderLifecycle {
+    Stopped,
+    Active(EncoderKey),
+    FailedBackoff { key: EncoderKey, failed_at: Instant },
 }
 
 impl EncoderLifecycle {
     fn should_skip(&self, key: EncoderKey, now: Instant) -> bool {
-        if self.active == Some(key) {
-            return true;
-        }
-        matches!(
-            self.failed,
-            Some((failed_key, failed_at))
-                if failed_key == key
+        match *self {
+            Self::Active(active_key) => active_key == key,
+            Self::FailedBackoff {
+                key: failed_key,
+                failed_at,
+            } => {
+                failed_key == key
                     && now.saturating_duration_since(failed_at) < ENCODER_RETRY_BACKOFF
-        )
+            }
+            Self::Stopped => false,
+        }
     }
 }
 
 const ENCODER_RETRY_BACKOFF: Duration = Duration::from_secs(2);
 
-static STARTED_ENCODER: Mutex<EncoderLifecycle> = Mutex::new(EncoderLifecycle {
-    active: None,
-    failed: None,
-});
+static STARTED_ENCODER: Mutex<EncoderLifecycle> = Mutex::new(EncoderLifecycle::Stopped);
 
 /// Last non-zero `settings_hash` observed from `vrserver`, so we reload `session.json` once per
 /// dashboard edit.
@@ -372,7 +410,7 @@ fn ensure_encoder(
     if lifecycle.should_skip(key, Instant::now()) {
         return;
     }
-    if let Some(previous) = lifecycle.active {
+    if let EncoderLifecycle::Active(previous) = *lifecycle {
         info!("OpenXR encoder restarting for new stream parameters: {previous:?} -> {key:?}");
     }
     let mut settings = compositor_encoder::make_settings(None);
@@ -404,10 +442,9 @@ fn ensure_encoder(
     settings.m_fovealInsetBitrateMbps =
         u32::try_from(snapshot.foveal_inset_bitrate_bps / 1_000_000).unwrap_or(u32::MAX);
     let _encoder = ENCODER.lock().unwrap_or_else(|error| error.into_inner());
-    lifecycle.active = None;
+    *lifecycle = EncoderLifecycle::Stopped;
     if let Some(luid) = compositor_encoder::start_encoder(&settings) {
-        lifecycle.active = Some(key);
-        lifecycle.failed = None;
+        *lifecycle = EncoderLifecycle::Active(key);
         if let Ok(mut shared) = state.lock() {
             shared.luid = luid;
         }
@@ -424,7 +461,10 @@ fn ensure_encoder(
             snapshot.foveal_inset_size
         );
     } else {
-        lifecycle.failed = Some((key, Instant::now()));
+        *lifecycle = EncoderLifecycle::FailedBackoff {
+            key,
+            failed_at: Instant::now(),
+        };
         error!("OpenXR encoder failed to start");
     }
     encoder_ffi::request_idr();
@@ -727,13 +767,40 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
                     let _init = SESSION_INIT
                         .lock()
                         .unwrap_or_else(|error| error.into_inner());
-                    if HAND_BACK.load(Ordering::Acquire) {
-                        return Err(io::Error::other("compositor shutting down"));
-                    }
-                    let previous = CLIENTS.fetch_add(1, Ordering::AcqRel);
+                    let is_first_active_client = {
+                        let mut lc = LIFECYCLE.lock().unwrap_or_else(|error| error.into_inner());
+                        match *lc {
+                            CompositorLifecycle::HandingBack => {
+                                return Err(io::Error::other("compositor shutting down"));
+                            }
+                            CompositorLifecycle::AwaitingFirstClient => {
+                                *lc = CompositorLifecycle::PreWarming { clients: 1 };
+                                true
+                            }
+                            CompositorLifecycle::Draining { was_presenting, .. } => {
+                                *lc = if was_presenting {
+                                    CompositorLifecycle::Presenting { clients: 1 }
+                                } else {
+                                    CompositorLifecycle::PreWarming { clients: 1 }
+                                };
+                                true
+                            }
+                            CompositorLifecycle::PreWarming { clients } => {
+                                *lc = CompositorLifecycle::PreWarming {
+                                    clients: clients + 1,
+                                };
+                                false
+                            }
+                            CompositorLifecycle::Presenting { clients } => {
+                                *lc = CompositorLifecycle::Presenting {
+                                    clients: clients + 1,
+                                };
+                                false
+                            }
+                        }
+                    };
                     client = Some(GameClient);
-                    HAD_CLIENT.store(true, Ordering::Release);
-                    if previous == 0 {
+                    if is_first_active_client {
                         begin_openxr_session(state);
                     }
                     let snapshot = state.lock().unwrap_or_else(|error| error.into_inner());
@@ -930,7 +997,27 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
                     fov: [view.fov.left, view.fov.right, view.fov.up, view.fov.down],
                 });
                 let _encoder = ENCODER.lock().unwrap_or_else(|error| error.into_inner());
-                if !SESSION_PRESENTING.swap(true, Ordering::AcqRel) {
+                let first_frame = {
+                    let mut lc = LIFECYCLE.lock().unwrap_or_else(|error| error.into_inner());
+                    match *lc {
+                        CompositorLifecycle::PreWarming { clients } => {
+                            *lc = CompositorLifecycle::Presenting { clients };
+                            true
+                        }
+                        CompositorLifecycle::Draining {
+                            since,
+                            was_presenting: false,
+                        } => {
+                            *lc = CompositorLifecycle::Draining {
+                                since,
+                                was_presenting: true,
+                            };
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if first_frame {
                     set_session_active(true);
                     encoder_ffi::request_idr();
                     eprintln!("BALVR OpenXR: first frame received, taking over from SteamVR");

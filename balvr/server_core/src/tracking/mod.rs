@@ -504,10 +504,19 @@ impl TrackingManager {
 }
 
 #[derive(Default)]
-struct TrackingTraceRecorder {
-    writer: Option<(PathBuf, BufWriter<File>, u64)>,
-    failed: bool,
+enum TraceState {
+    #[default]
+    Idle,
+    Recording {
+        path: PathBuf,
+        writer: BufWriter<File>,
+        samples: u64,
+    },
+    Failed,
 }
+
+#[derive(Default)]
+struct TrackingTraceRecorder(TraceState);
 
 impl TrackingTraceRecorder {
     fn trace_path() -> Option<PathBuf> {
@@ -522,15 +531,19 @@ impl TrackingTraceRecorder {
     }
 
     fn set_enabled(&mut self, enabled: bool) {
-        if enabled && self.writer.is_none() && !self.failed {
-            let Some(path) = Self::trace_path() else {
-                self.failed = true;
-                return;
-            };
-            self.start_at_path(path);
-        } else if !enabled {
-            self.failed = false;
-            self.finish();
+        match (enabled, &self.0) {
+            (true, TraceState::Idle) => {
+                let Some(path) = Self::trace_path() else {
+                    self.0 = TraceState::Failed;
+                    return;
+                };
+                self.start_at_path(path);
+            }
+            (false, _) => {
+                self.finish();
+                self.0 = TraceState::Idle;
+            }
+            (true, TraceState::Recording { .. } | TraceState::Failed) => {}
         }
     }
 
@@ -543,7 +556,7 @@ impl TrackingTraceRecorder {
                 "Failed to create tracking trace directory {}: {error}",
                 parent.display()
             );
-            self.failed = true;
+            self.0 = TraceState::Failed;
             return;
         }
         match File::create(&path) {
@@ -554,18 +567,22 @@ impl TrackingTraceRecorder {
                     "ts_ns,mtp_ns,hand,px,py,pz,qx,qy,qz,qw,vx,vy,vz,wx,wy,wz"
                 ) {
                     warn!("Failed to write tracking trace header: {error}");
-                    self.failed = true;
+                    self.0 = TraceState::Failed;
                     return;
                 }
                 info!("Recording controller tracking trace to {}", path.display());
-                self.writer = Some((path, writer, 0));
+                self.0 = TraceState::Recording {
+                    path,
+                    writer,
+                    samples: 0,
+                };
             }
             Err(error) => {
                 warn!(
                     "Failed to create tracking trace {}: {error}",
                     path.display()
                 );
-                self.failed = true;
+                self.0 = TraceState::Failed;
             }
         }
     }
@@ -577,7 +594,12 @@ impl TrackingTraceRecorder {
         left: Option<DeviceMotion>,
         right: Option<DeviceMotion>,
     ) {
-        let Some((path, writer, samples)) = &mut self.writer else {
+        let TraceState::Recording {
+            path,
+            writer,
+            samples,
+        } = &mut self.0
+        else {
             return;
         };
         let ts_ns = timestamp.as_nanos() as u64;
@@ -596,8 +618,7 @@ impl TrackingTraceRecorder {
                 p.x, p.y, p.z, q.x, q.y, q.z, q.w, v.x, v.y, v.z, w.x, w.y, w.z
             ) {
                 warn!("Stopping tracking trace {}: {error}", path.display());
-                self.writer = None;
-                self.failed = true;
+                self.0 = TraceState::Failed;
                 return;
             }
             *samples += 1;
@@ -605,7 +626,12 @@ impl TrackingTraceRecorder {
     }
 
     fn finish(&mut self) {
-        if let Some((path, mut writer, samples)) = self.writer.take() {
+        if let TraceState::Recording {
+            path,
+            mut writer,
+            samples,
+        } = std::mem::replace(&mut self.0, TraceState::Idle)
+        {
             let _ = writer.flush();
             info!(
                 "Saved controller tracking trace ({samples} samples) to {}",

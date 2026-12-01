@@ -15,12 +15,25 @@ const SEQUENCE_RESET_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_DATAGRAM_SIZE: usize = 256;
 const MAX_PACKETS_PER_POLL: usize = 64;
 
+#[derive(Clone, Copy)]
+enum GazeReceiverState {
+    Active { last_packet: Option<(u32, Instant)> },
+    Draining { last_packet: Option<(u32, Instant)> },
+}
+
+impl GazeReceiverState {
+    fn last_packet(self) -> Option<(u32, Instant)> {
+        match self {
+            Self::Active { last_packet } | Self::Draining { last_packet } => last_packet,
+        }
+    }
+}
+
 pub struct EyeGazeReceiver {
     socket: UdpSocket,
-    last_packet: Option<(u32, Instant)>,
+    state: GazeReceiverState,
     last_tracking_timestamp: Option<Duration>,
     last_polled_at: Instant,
-    discard_queued: bool,
 }
 
 impl EyeGazeReceiver {
@@ -30,10 +43,9 @@ impl EyeGazeReceiver {
 
         Ok(Self {
             socket,
-            last_packet: None,
+            state: GazeReceiverState::Active { last_packet: None },
             last_tracking_timestamp: None,
             last_polled_at: Instant::now(),
-            discard_queued: false,
         })
     }
 
@@ -49,7 +61,11 @@ impl EyeGazeReceiver {
 
         let now = Instant::now();
         // After a tracking stall, drain the socket before accepting fresh observations again.
-        self.discard_queued |= now.duration_since(self.last_polled_at) > MAX_SAMPLE_AGE;
+        if now.duration_since(self.last_polled_at) > MAX_SAMPLE_AGE {
+            self.state = GazeReceiverState::Draining {
+                last_packet: self.state.last_packet(),
+            };
+        }
         self.last_polled_at = now;
         let mut gaze = None;
         // One extra byte lets us reject oversized datagrams even if recv truncates them.
@@ -59,7 +75,9 @@ impl EyeGazeReceiver {
             let size = match self.socket.recv(&mut buffer) {
                 Ok(size) => size,
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                    self.discard_queued = false;
+                    self.state = GazeReceiverState::Active {
+                        last_packet: self.state.last_packet(),
+                    };
 
                     return Ok(gaze);
                 }
@@ -68,7 +86,8 @@ impl EyeGazeReceiver {
                 Err(error) if error.raw_os_error() == Some(10040) => continue,
                 Err(error) => return Err(error.into()),
             };
-            if self.discard_queued || size > MAX_DATAGRAM_SIZE {
+            if matches!(self.state, GazeReceiverState::Draining { .. }) || size > MAX_DATAGRAM_SIZE
+            {
                 continue;
             }
             let Some(packet) = buffer.get(..size) else {
@@ -121,7 +140,7 @@ impl EyeGazeReceiver {
             };
             // Interpret the OSC signed integer as the bit pattern of a wrapping u32 counter.
             let sequence = *sequence as u32;
-            if let Some((previous, received_at)) = self.last_packet {
+            if let Some((previous, received_at)) = self.state.last_packet() {
                 let distance = sequence.wrapping_sub(previous);
                 if distance == 0
                     || (now.duration_since(received_at) <= SEQUENCE_RESET_TIMEOUT
@@ -131,12 +150,16 @@ impl EyeGazeReceiver {
                 }
             }
 
-            self.last_packet = Some((sequence, now));
+            self.state = GazeReceiverState::Active {
+                last_packet: Some((sequence, now)),
+            };
             gaze = orientation;
         }
 
         // Do not block head/controller tracking or use a potentially backlogged sample in a flood.
-        self.discard_queued = true;
+        self.state = GazeReceiverState::Draining {
+            last_packet: self.state.last_packet(),
+        };
 
         Ok(None)
     }

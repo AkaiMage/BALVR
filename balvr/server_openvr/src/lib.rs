@@ -34,7 +34,6 @@ use balvr_server_core::{
     HandType, ServerCoreContext, ServerCoreEvent, ServerNegotiatedStreamingConfig,
 };
 
-static LAST_NEGOTIATED: Mutex<Option<ServerNegotiatedStreamingConfig>> = Mutex::new(None);
 use balvr_session::{BodyTrackingSinkConfig, CodecType, ControllersEmulationMode};
 use foveated_encoding::EyeTrackedFoveation;
 use std::{
@@ -93,14 +92,32 @@ impl LiveStream {
         }
     }
 }
-pub(crate) static LIVE_STREAM: Mutex<LiveStream> = Mutex::new(LiveStream::empty());
+pub(crate) struct ConnectedSession {
+    pub negotiated: ServerNegotiatedStreamingConfig,
+    pub live: LiveStream,
+    pub eye_tracked_foveation: Option<EyeTrackedFoveation>,
+}
+pub(crate) enum StreamingSession {
+    Disconnected,
+    Connected(Box<ConnectedSession>),
+}
+pub(crate) static STREAMING_SESSION: Mutex<StreamingSession> =
+    Mutex::new(StreamingSession::Disconnected);
+enum DynamicParamDelivery {
+    Idle,
+    Pending {
+        bitrate_bps: u64,
+        framerate: f32,
+        remaining: u8,
+    },
+}
+static DYNAMIC_PARAMS: Mutex<DynamicParamDelivery> = Mutex::new(DynamicParamDelivery::Idle);
 static HEAD_POSE_QUEUE: Mutex<VecDeque<(Duration, Pose)>> = Mutex::new(VecDeque::new());
 static FOVEATION_CENTER_QUEUE: Mutex<VecDeque<(Duration, [[f32; 2]; 2])>> =
     Mutex::new(VecDeque::new());
 static TRANSPORT_TOE_QUEUE: Mutex<VecDeque<(Duration, f32)>> = Mutex::new(VecDeque::new());
 static HAS_ACTIVE_TRANSPORT_TOE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-static EYE_TRACKED_FOVEATION: Mutex<Option<EyeTrackedFoveation>> = Mutex::new(None);
 static EVENT_LOOP_HANDLE: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(None);
 static IDLE_INIT_HANDLE: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(None);
 static FACTORY_INIT_DATA: Mutex<Option<FactoryInitData>> = Mutex::new(None);
@@ -422,9 +439,11 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                     props::set_openvr_prop(None, device_id, prop)
                 }
                 ServerCoreEvent::ClientConnected(config) => unsafe {
-                    *LAST_NEGOTIATED.lock() = Some(config.clone());
                     FOVEATION_CENTER_QUEUE.lock().clear();
-                    *EYE_TRACKED_FOVEATION.lock() = config
+                    TRANSPORT_TOE_QUEUE.lock().clear();
+                    HAS_ACTIVE_TRANSPORT_TOE.store(false, std::sync::atomic::Ordering::Relaxed);
+                    *DYNAMIC_PARAMS.lock() = DynamicParamDelivery::Idle;
+                    let eye_tracked_foveation = config
                         .foveated_encoding
                         .filter(|_| {
                             balvr_server_core::settings()
@@ -435,7 +454,7 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                         .map(|params| {
                             EyeTrackedFoveation::new(params, config.transcoding_view_resolution)
                         });
-                    *LIVE_STREAM.lock() = LiveStream {
+                    let live = LiveStream {
                         eye_w: config.transcoding_view_resolution.x,
                         eye_h: config.transcoding_view_resolution.y,
                         emulated_w: config.emulated_headset_view_resolution.x,
@@ -452,6 +471,12 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                         foveated: config.foveated_encoding,
                         foveal_inset_size: config.foveal_inset_size.unwrap_or(0),
                     };
+                    *STREAMING_SESSION.lock() =
+                        StreamingSession::Connected(Box::new(ConnectedSession {
+                            negotiated: config.clone(),
+                            live,
+                            eye_tracked_foveation,
+                        }));
                     if InitializeStreaming(make_settings(Some(&config))) {
                         RequestDriverResync();
                     } else {
@@ -462,22 +487,30 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                 },
 
                 ServerCoreEvent::ClientDisconnected => unsafe {
-                    *LIVE_STREAM.lock() = LiveStream::empty();
+                    *STREAMING_SESSION.lock() = StreamingSession::Disconnected;
+                    *DYNAMIC_PARAMS.lock() = DynamicParamDelivery::Idle;
                     #[cfg(windows)]
                     openxr_session::clear_bitrate();
                     DeinitializeStreaming();
-                    *EYE_TRACKED_FOVEATION.lock() = None;
                     FOVEATION_CENTER_QUEUE.lock().clear();
+                    TRANSPORT_TOE_QUEUE.lock().clear();
+                    HAS_ACTIVE_TRANSPORT_TOE.store(false, std::sync::atomic::Ordering::Relaxed);
                 },
                 ServerCoreEvent::StreamSettingsChanged => unsafe {
-                    if let Some(config) = LAST_NEGOTIATED.lock().clone() {
+                    let config = match &*STREAMING_SESSION.lock() {
+                        StreamingSession::Connected(session) => Some(session.negotiated.clone()),
+                        StreamingSession::Disconnected => None,
+                    };
+                    if let Some(config) = config {
                         ApplyStreamSettings(make_settings(Some(&config)));
                     }
                 },
                 ServerCoreEvent::RefreshRateChanged(refresh_rate) => unsafe {
                     // The OpenXR compositor reads the rate from this snapshot and restarts its own
                     // encoder when it changes.
-                    LIVE_STREAM.lock().refresh = refresh_rate;
+                    if let StreamingSession::Connected(session) = &mut *STREAMING_SESSION.lock() {
+                        session.live.refresh = refresh_rate;
+                    }
                     vsync::set_refresh_rate(refresh_rate);
                     ChangeStreamRefreshRate(refresh_rate);
                 },
@@ -493,7 +526,9 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                         params[0].fov, params[1].fov
                     );
                     *LOCAL_VIEW_PARAMS.write() = params;
-                    if let Some(foveation) = &mut *EYE_TRACKED_FOVEATION.lock() {
+                    if let StreamingSession::Connected(session) = &mut *STREAMING_SESSION.lock()
+                        && let Some(foveation) = &mut session.eye_tracked_foveation
+                    {
                         foveation.view_params = Some(params);
                     }
 
@@ -687,7 +722,9 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                             prev_predicted_head = Some(predicted.pose.orientation);
                         }
 
-                        if let Some(foveation) = &mut *EYE_TRACKED_FOVEATION.lock() {
+                        if let StreamingSession::Connected(session) = &mut *STREAMING_SESSION.lock()
+                            && let Some(foveation) = &mut session.eye_tracked_foveation
+                        {
                             // The frame is rendered with the predicted head orientation.
                             let head_correction = head_motion.zip(predicted_head_motion).map_or(
                                 Quat::IDENTITY,
@@ -917,10 +954,13 @@ extern "C" fn set_video_config_nals(buffer_ptr: *const u8, len: i32, codec: i32)
 
 #[unsafe(export_name = "GetEyeTrackedFoveationCenters")]
 extern "C" fn get_eye_tracked_foveation_centers(timestamp_ns: u64) -> FfiFoveationCenters {
-    let centers = EYE_TRACKED_FOVEATION
-        .lock()
-        .as_ref()
-        .and_then(|foveation| foveation.centers(Duration::from_nanos(timestamp_ns)));
+    let centers = match &*STREAMING_SESSION.lock() {
+        StreamingSession::Connected(session) => session
+            .eye_tracked_foveation
+            .as_ref()
+            .and_then(|foveation| foveation.centers(Duration::from_nanos(timestamp_ns))),
+        StreamingSession::Disconnected => None,
+    };
 
     FfiFoveationCenters {
         valid: centers.is_some(),
@@ -1263,34 +1303,50 @@ extern "C" fn get_color_correction() -> FfiColorCorrection {
 
 #[unsafe(export_name = "GetDynamicEncoderParams")]
 extern "C" fn get_dynamic_encoder_params() -> FfiDynamicEncoderParams {
-    use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
     // Constant mode publishes one update. A second encoder session would otherwise
     // stay on the 30 Mbps AMF default, so hand that update to both sessions.
-    static PENDING: AtomicU8 = AtomicU8::new(0);
-    static BITRATE: AtomicU64 = AtomicU64::new(0);
-    static FRAMERATE_BITS: AtomicU32 = AtomicU32::new(0);
+    let fresh = SERVER_CORE_CONTEXT
+        .read()
+        .as_ref()
+        .and_then(|context| context.get_dynamic_encoder_params())
+        .map(|params| (params.bitrate_bps as u64, params.framerate));
 
-    if let Some(context) = &*SERVER_CORE_CONTEXT.read()
-        && let Some(params) = context.get_dynamic_encoder_params()
-    {
-        let bitrate_bps = params.bitrate_bps as u64;
+    if let Some((bitrate_bps, framerate)) = fresh {
         #[cfg(windows)]
-        openxr_session::note_bitrate(bitrate_bps, params.framerate);
-        BITRATE.store(bitrate_bps, Ordering::Relaxed);
-        FRAMERATE_BITS.store(params.framerate.to_bits(), Ordering::Relaxed);
-        PENDING.store(2, Ordering::Relaxed);
+        openxr_session::note_bitrate(bitrate_bps, framerate);
     }
 
-    let pending = PENDING.load(Ordering::Relaxed);
-    if pending > 0 {
-        PENDING.fetch_sub(1, Ordering::Relaxed);
-        FfiDynamicEncoderParams {
-            updated: 1,
-            bitrate_bps: BITRATE.load(Ordering::Relaxed),
-            framerate: f32::from_bits(FRAMERATE_BITS.load(Ordering::Relaxed)),
+    let mut delivery = DYNAMIC_PARAMS.lock();
+    if let Some((bitrate_bps, framerate)) = fresh {
+        *delivery = DynamicParamDelivery::Pending {
+            bitrate_bps,
+            framerate,
+            remaining: 2,
+        };
+    }
+
+    match *delivery {
+        DynamicParamDelivery::Pending {
+            bitrate_bps,
+            framerate,
+            remaining,
+        } => {
+            *delivery = if remaining > 1 {
+                DynamicParamDelivery::Pending {
+                    bitrate_bps,
+                    framerate,
+                    remaining: remaining - 1,
+                }
+            } else {
+                DynamicParamDelivery::Idle
+            };
+            FfiDynamicEncoderParams {
+                updated: 1,
+                bitrate_bps,
+                framerate,
+            }
         }
-    } else {
-        FfiDynamicEncoderParams::default()
+        DynamicParamDelivery::Idle => FfiDynamicEncoderParams::default(),
     }
 }
 

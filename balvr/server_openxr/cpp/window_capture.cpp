@@ -213,17 +213,31 @@ CaptureItem item_for_window(HWND hwnd) {
 // at once.
 constexpr uint32_t DIFF_SLOTS = 64;
 
+enum class DiffState : uint8_t { Uninitialized, Ready, Failed };
+
 struct FrameDiff {
+    DiffState state = DiffState::Uninitialized;
     ID3D11Device* device = nullptr;
     winrt::com_ptr<ID3D11ComputeShader> shader;
     winrt::com_ptr<ID3D11Buffer> constants;
     winrt::com_ptr<ID3D11Buffer> results;
     winrt::com_ptr<ID3D11UnorderedAccessView> resultsView;
     winrt::com_ptr<ID3D11Buffer> staging;
-    bool failed = false;
     uint32_t queued = 0;
 };
 FrameDiff g_diff;
+
+// Per-HWND heuristics kept at file scope so they are pruned when a window dies or on shutdown
+// instead of accumulating stale state across recycled HWNDs.
+std::map<uint64_t, uint8_t> g_was_video;
+std::map<uint64_t, uint64_t> g_stall_restarted_at;
+std::map<uint64_t, uint64_t> g_resize_restarted_at;
+
+void prune_hwnd_heuristics(uint64_t hwnd_value) {
+    g_was_video.erase(hwnd_value);
+    g_stall_restarted_at.erase(hwnd_value);
+    g_resize_restarted_at.erase(hwnd_value);
+}
 
 const char* const DIFF_SHADER = R"(
 Texture2D<float4> next : register(t0);
@@ -250,10 +264,10 @@ void main(uint3 id : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex) {
 )";
 
 bool diff_ready(ID3D11Device* device) {
-    if (g_diff.failed) {
+    if (g_diff.state == DiffState::Failed) {
         return false;
     }
-    if (g_diff.device == device && g_diff.shader) {
+    if (g_diff.state == DiffState::Ready && g_diff.device == device) {
         return true;
     }
     g_diff = FrameDiff{};
@@ -286,9 +300,10 @@ bool diff_ready(ID3D11Device* device) {
         || FAILED(device->CreateBuffer(&staging, nullptr, g_diff.staging.put()))) {
         fprintf(stderr, "BALVR desktop: frame comparison unavailable; every window frame counts as new\n");
         g_diff = FrameDiff{};
-        g_diff.failed = true;
+        g_diff.state = DiffState::Failed;
         return false;
     }
+    g_diff.state = DiffState::Ready;
     return true;
 }
 
@@ -476,6 +491,9 @@ void open_capture(WindowCapture& capture, ID3D11Device* device, HWND hwnd, uint6
 
 void window_capture_shutdown() {
     g_windows.clear();
+    g_was_video.clear();
+    g_stall_restarted_at.clear();
+    g_resize_restarted_at.clear();
     g_diff = FrameDiff{};
     g_winrt_device = nullptr;
     g_device_raw = nullptr;
@@ -604,12 +622,11 @@ static ID3D11Texture2D* capture_window_picture(
     {
         std::lock_guard<std::mutex> lock(capture.cb->mu);
         const uint64_t now = g_frame_ms;
-        static std::map<uint64_t, uint8_t> was_video;
         if (capture.cb->fast_interval_ms > 0 && capture.cb->fast_interval_ms < 200) {
-            was_video[hwnd_value] = 1;
+            g_was_video[hwnd_value] = 1;
         }
-        const auto video_it = was_video.find(hwnd_value);
-        const bool video = video_it != was_video.end() && video_it->second != 0;
+        const auto video_it = g_was_video.find(hwnd_value);
+        const bool video = video_it != g_was_video.end() && video_it->second != 0;
         bool foreground = g_foreground == hwnd;
         bool gained = foreground && !capture.was_foreground;
         capture.was_foreground = foreground;
@@ -628,11 +645,10 @@ static ID3D11Texture2D* capture_window_picture(
         restart = stalled || focus_returned || focused_and_silent;
     }
     if (restart) {
-        static std::map<uint64_t, uint64_t> restarted_at;
         uint64_t now = GetTickCount64();
-        auto at = restarted_at.find(hwnd_value);
-        if (at == restarted_at.end() || (now > at->second && now - at->second > 800)) {
-            restarted_at[hwnd_value] = now;
+        auto at = g_stall_restarted_at.find(hwnd_value);
+        if (at == g_stall_restarted_at.end() || (now > at->second && now - at->second > 800)) {
+            g_stall_restarted_at[hwnd_value] = now;
             g_windows.erase(hwnd_value);
             fprintf(
                 stderr,
@@ -654,6 +670,7 @@ static ID3D11Texture2D* capture_window_picture(
     }
     if (dead) {
         g_windows.erase(hwnd_value);
+        prune_hwnd_heuristics(hwnd_value);
         return nullptr;
     }
     // No frame since the last copy: the window drew nothing new.
@@ -675,11 +692,10 @@ static ID3D11Texture2D* capture_window_picture(
         if (size.Width > 16 && size.Height > 16
             && (std::abs(size.Width - capture.pool_width) > 16
                 || std::abs(size.Height - capture.pool_height) > 16)) {
-            static std::map<uint64_t, uint64_t> restarted_at;
             uint64_t now = GetTickCount64();
-            auto at = restarted_at.find(hwnd_value);
-            if (at == restarted_at.end() || now - at->second > 1000) {
-                restarted_at[hwnd_value] = now;
+            auto at = g_resize_restarted_at.find(hwnd_value);
+            if (at == g_resize_restarted_at.end() || now - at->second > 1000) {
+                g_resize_restarted_at[hwnd_value] = now;
                 g_windows.erase(hwnd_value);
                 fprintf(
                     stderr,

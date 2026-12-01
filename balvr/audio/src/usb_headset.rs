@@ -539,8 +539,7 @@ fn b_or(buf: Vec<u8>) -> Vec<u8> {
 struct LinearMonoResampler {
     step: f64,
     frac: f64,
-    prev: f32,
-    has_prev: bool,
+    prev: Option<f32>,
 }
 
 impl LinearMonoResampler {
@@ -548,8 +547,7 @@ impl LinearMonoResampler {
         Self {
             step: in_rate.max(1) as f64 / out_rate.max(1) as f64,
             frac: 0.0,
-            prev: 0.0,
-            has_prev: false,
+            prev: None,
         }
     }
 
@@ -567,19 +565,16 @@ impl LinearMonoResampler {
         let sample_at =
             |idx: usize| -> f32 { i16::from_le_bytes([in_le[idx * 2], in_le[idx * 2 + 1]]) as f32 };
 
-        if !self.has_prev {
-            self.prev = sample_at(0);
-            self.has_prev = true;
-        }
+        let prev = *self.prev.get_or_insert_with(|| sample_at(0));
 
-        // Virtual stream indices: -1 is `self.prev`, 0..n are `in_le`.
+        // Virtual stream indices: -1 is `prev`, 0..n are `in_le`.
         let mut pos = self.frac;
         let limit = n as f64;
         while pos < limit {
             let idx = pos.floor() as isize;
             let t = (pos - idx as f64) as f32;
             let s0 = if idx < 0 {
-                self.prev
+                prev
             } else {
                 sample_at(idx as usize)
             };
@@ -593,7 +588,7 @@ impl LinearMonoResampler {
             pos += self.step;
         }
         self.frac = pos - limit;
-        self.prev = sample_at(n - 1);
+        self.prev = Some(sample_at(n - 1));
     }
 }
 
@@ -606,13 +601,19 @@ pub fn receive_usb_mic_loop(
     in_sample_rate: u32,
     config: AudioBufferingConfig,
 ) -> Result<()> {
+    #[derive(Clone, Copy)]
+    enum MicStreamState {
+        AwaitingFadeIn,
+        Streaming,
+    }
+
     let target_ms = config.average_buffering_ms.max(20) as usize;
     let target_bytes = target_ms * MIC_BYTES_PER_MS;
     let max_bytes = (target_ms * 2 + 20) * MIC_BYTES_PER_MS;
 
     let mut resampler = LinearMonoResampler::new(in_sample_rate, SAMPLE_RATE);
     let mut resampled = Vec::<u8>::with_capacity(MIC_BYTES_PER_MS * 32);
-    let mut need_fade_in = true;
+    let mut stream_state = MicStreamState::AwaitingFadeIn;
 
     while is_running() {
         let data = match receiver.recv(Duration::from_millis(500)) {
@@ -623,11 +624,11 @@ pub fn receive_usb_mic_loop(
         let (_, packet) = data.get()?;
 
         if data.had_packet_loss() || audio.mic_buffered_bytes() < MIC_BYTES_PER_MS * 2 {
-            need_fade_in = true;
+            stream_state = MicStreamState::AwaitingFadeIn;
         }
 
         resampler.resample_i16_le(packet, &mut resampled);
-        if need_fade_in && !resampled.is_empty() {
+        if matches!(stream_state, MicStreamState::AwaitingFadeIn) && !resampled.is_empty() {
             // 5 ms linear fade-in (240 samples @ 48 kHz) to prevent clicks on start/recovery.
             let fade_samples = (SAMPLE_RATE as usize / 200).min(resampled.len() / 2);
             for i in 0..fade_samples {
@@ -637,7 +638,7 @@ pub fn receive_usb_mic_loop(
                 resampled[i * 2] = bytes[0];
                 resampled[i * 2 + 1] = bytes[1];
             }
-            need_fade_in = false;
+            stream_state = MicStreamState::Streaming;
         }
 
         audio.push_mic_pcm_bounded(&resampled, max_bytes, target_bytes);

@@ -54,18 +54,23 @@ public:
         return refs;
     }
 
+    enum class LoadState : uint8_t { Loading, Loaded, Failed };
+
     STDMETHODIMP EventNotify(DWORD event, DWORD_PTR param1, DWORD param2) override {
         switch (event) {
-        case MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA:
-            m_loaded.store(true);
+        case MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA: {
+            LoadState expected = LoadState::Loading;
+            m_state.compare_exchange_strong(expected, LoadState::Loaded);
             break;
+        }
         case MF_MEDIA_ENGINE_EVENT_ERROR: {
             // param1 is the MF_MEDIA_ENGINE_ERR code, param2 the HRESULT behind it.
             int32_t error = static_cast<int32_t>(param2);
             if (error == 0) {
                 error = param1 != 0 ? static_cast<int32_t>(param1) : static_cast<int32_t>(E_FAIL);
             }
-            m_error.store(error);
+            m_error.store(error, std::memory_order_release);
+            m_state.store(LoadState::Failed, std::memory_order_release);
             break;
         }
         default:
@@ -74,12 +79,16 @@ public:
         return S_OK;
     }
 
-    bool Loaded() const { return m_loaded.load(); }
-    int32_t Error() const { return m_error.load(); }
+    bool Loaded() const { return m_state.load(std::memory_order_acquire) == LoadState::Loaded; }
+    int32_t Error() const {
+        return m_state.load(std::memory_order_acquire) == LoadState::Failed
+            ? m_error.load(std::memory_order_acquire)
+            : 0;
+    }
 
 private:
     std::atomic<ULONG> m_refs{ 1 };
-    std::atomic<bool> m_loaded{ false };
+    std::atomic<LoadState> m_state{ LoadState::Loading };
     std::atomic<int32_t> m_error{ 0 };
 };
 

@@ -162,14 +162,21 @@ impl MultiplexedSocketWriter for MultiplexedTcpWriter {
 }
 
 /// A packet whose shards are arriving. Its stream's shards come in order, between shards of other
-/// streams. `buffer` is None while the shards are read and dropped: the stream is unknown, has no
-/// free buffer, or the packet's start was missed.
+/// Storage mode for a packet currently being reassembled on a multiplexed stream.
+enum PacketBuffer {
+    Collecting {
+        buffer: Vec<u8>,
+        size: usize,
+    },
+    /// The stream is unknown, had no free buffer, or missed shard 0: read and drop remaining shards.
+    Draining,
+}
+
 struct InProgressPacket {
     packet_index: u32,
     shards_count: usize,
     next_shard: usize,
-    buffer: Option<Vec<u8>>,
-    buffer_size: usize,
+    storage: PacketBuffer,
 }
 
 /// The shard being read: whose packet it belongs to, where its payload goes in the packet buffer
@@ -179,6 +186,23 @@ struct ShardRead {
     offset: usize,
     size: usize,
     cursor: usize,
+}
+
+enum TcpReadPhase {
+    ReadingPrefix {
+        buf: [u8; SHARD_PREFIX_SIZE],
+        cursor: usize,
+    },
+    ReadingShard(ShardRead),
+}
+
+impl TcpReadPhase {
+    const fn reading_prefix() -> Self {
+        Self::ReadingPrefix {
+            buf: [0; SHARD_PREFIX_SIZE],
+            cursor: 0,
+        }
+    }
 }
 
 struct TcpStreamInProgress {
@@ -240,9 +264,7 @@ pub struct MultiplexedTcpReader {
     read_buf: Vec<u8>,
     read_pos: usize,
     read_len: usize,
-    prefix: [u8; SHARD_PREFIX_SIZE],
-    prefix_cursor: usize,
-    shard: Option<ShardRead>,
+    phase: TcpReadPhase,
     in_progress_packets: TcpStreamInProgress,
 }
 
@@ -268,8 +290,11 @@ fn fill_read_buf(
 impl MultiplexedTcpReader {
     /// Starts reading the shard described by the prefix: continues its packet, or begins a new one
     /// with a free buffer of its stream, which a waiting old packet of the stream gives back.
-    fn start_shard(&mut self, stream_queues: &StreamQueueTable) -> ConResult {
-        let prefix = &self.prefix;
+    fn start_shard(
+        in_progress_packets: &mut TcpStreamInProgress,
+        prefix: &[u8; SHARD_PREFIX_SIZE],
+        stream_queues: &StreamQueueTable,
+    ) -> ConResult<ShardRead> {
         let stream_id = u16::from_le_bytes(prefix[0..2].try_into().unwrap());
         let packet_index = u32::from_le_bytes(prefix[2..6].try_into().unwrap());
         let shards_count = u32::from_le_bytes(prefix[6..10].try_into().unwrap()) as usize;
@@ -289,27 +314,25 @@ impl MultiplexedTcpReader {
             );
         }
 
-        let continues = self
-            .in_progress_packets
-            .get(stream_id)
-            .is_some_and(|packet| {
-                packet.packet_index == packet_index
-                    && packet.shards_count == shards_count
-                    && packet.next_shard == shard_index
-            });
+        let continues = in_progress_packets.get(stream_id).is_some_and(|packet| {
+            packet.packet_index == packet_index
+                && packet.shards_count == shards_count
+                && packet.next_shard == shard_index
+        });
         if !continues {
-            if let Some(old) = self.in_progress_packets.remove(stream_id)
-                && let (Some(buffer), Some(queues)) = (old.buffer, stream_queues.get(stream_id))
+            if let Some(old) = in_progress_packets.remove(stream_id)
+                && let (PacketBuffer::Collecting { buffer, .. }, Some(queues)) =
+                    (old.storage, stream_queues.get(stream_id))
             {
                 queues.used_buffers.lock().push(buffer);
             }
 
             // Without a free buffer the packet is read and dropped rather than waited for: one
             // slow stream must not hold up the shards of every other stream behind it.
-            let buffer = (shard_index == 0)
+            let storage = (shard_index == 0)
                 .then(|| stream_queues.get(stream_id)?.used_buffers.lock().pop())
                 .flatten()
-                .map(|mut buffer| {
+                .map_or(PacketBuffer::Draining, |mut buffer| {
                     buffer.clear();
                     buffer.reserve(SHARD_PREFIX_SIZE + MAX_SHARD_PAYLOAD * shards_count);
                     // Receivers skip the prefix; it is copied so every byte up to the length is
@@ -317,29 +340,29 @@ impl MultiplexedTcpReader {
                     for (byte, value) in buffer.spare_capacity_mut().iter_mut().zip(prefix) {
                         byte.write(*value);
                     }
-                    buffer
+                    PacketBuffer::Collecting {
+                        buffer,
+                        size: SHARD_PREFIX_SIZE,
+                    }
                 });
 
-            self.in_progress_packets.insert(
+            in_progress_packets.insert(
                 stream_id,
                 InProgressPacket {
                     packet_index,
                     shards_count,
                     next_shard: shard_index,
-                    buffer,
-                    buffer_size: SHARD_PREFIX_SIZE,
+                    storage,
                 },
             );
         }
 
-        self.shard = Some(ShardRead {
+        Ok(ShardRead {
             stream_id,
             offset: SHARD_PREFIX_SIZE + shard_index * MAX_SHARD_PAYLOAD,
             size: shard_size,
             cursor: 0,
-        });
-
-        Ok(())
+        })
     }
 }
 
@@ -353,42 +376,39 @@ impl MultiplexedSocketReader for MultiplexedTcpReader {
     // issuing a second blocking read once at least one shard has been processed.
     fn recv(&mut self, stream_queues: &StreamQueueTable) -> ConResult {
         for processed in 0..16usize {
-            if self.shard.is_none() {
-                // After completing >=1 shard, stop if read_buf doesn't hold the next prefix so we
-                // don't block on another socket read before letting the caller check shutdown.
-                if processed > 0 && self.read_len - self.read_pos < SHARD_PREFIX_SIZE {
-                    break;
-                }
-                while self.prefix_cursor < SHARD_PREFIX_SIZE {
-                    if self.read_pos == self.read_len {
-                        fill_read_buf(
-                            &self.inner,
-                            &mut self.read_buf,
-                            &mut self.read_pos,
-                            &mut self.read_len,
-                        )?;
-                    }
-                    let available = self.read_len - self.read_pos;
-                    let take = available.min(SHARD_PREFIX_SIZE - self.prefix_cursor);
-                    self.prefix[self.prefix_cursor..self.prefix_cursor + take]
-                        .copy_from_slice(&self.read_buf[self.read_pos..self.read_pos + take]);
-                    self.read_pos += take;
-                    self.prefix_cursor += take;
-                }
-                self.prefix_cursor = 0;
-                self.start_shard(stream_queues)?;
-            }
-
             let Self {
                 inner,
                 read_buf,
                 read_pos,
                 read_len,
-                shard: shard_slot,
+                phase,
                 in_progress_packets,
-                ..
             } = self;
-            let shard = shard_slot.as_mut().unwrap();
+
+            if let TcpReadPhase::ReadingPrefix { buf, cursor } = phase {
+                // After completing >=1 shard, stop if read_buf doesn't hold the next prefix so we
+                // don't block on another socket read before letting the caller check shutdown.
+                if processed > 0 && *read_len - *read_pos < SHARD_PREFIX_SIZE - *cursor {
+                    break;
+                }
+                while *cursor < SHARD_PREFIX_SIZE {
+                    if *read_pos == *read_len {
+                        fill_read_buf(inner, read_buf, read_pos, read_len)?;
+                    }
+                    let available = *read_len - *read_pos;
+                    let take = available.min(SHARD_PREFIX_SIZE - *cursor);
+                    buf[*cursor..*cursor + take]
+                        .copy_from_slice(&read_buf[*read_pos..*read_pos + take]);
+                    *read_pos += take;
+                    *cursor += take;
+                }
+                let shard = Self::start_shard(in_progress_packets, buf, stream_queues)?;
+                *phase = TcpReadPhase::ReadingShard(shard);
+            }
+
+            let TcpReadPhase::ReadingShard(shard) = phase else {
+                unreachable!()
+            };
             let packet = in_progress_packets.get_mut(shard.stream_id).unwrap();
 
             // After completing >=1 shard, only consume the next shard if its full payload is
@@ -403,7 +423,7 @@ impl MultiplexedSocketReader for MultiplexedTcpReader {
                 }
                 let available = *read_len - *read_pos;
                 let take = available.min(shard.size - shard.cursor);
-                if let Some(buffer) = &mut packet.buffer {
+                if let PacketBuffer::Collecting { buffer, .. } = &mut packet.storage {
                     let start = shard.offset + shard.cursor;
                     let dest = &mut buffer.spare_capacity_mut()[start..start + take];
                     // Safety: `MaybeUninit<u8>` has the same layout as `u8`.
@@ -419,18 +439,20 @@ impl MultiplexedSocketReader for MultiplexedTcpReader {
                 shard.cursor += take;
             }
 
-            packet.buffer_size = usize::max(packet.buffer_size, shard.offset + shard.size);
+            if let PacketBuffer::Collecting { size, .. } = &mut packet.storage {
+                *size = usize::max(*size, shard.offset + shard.size);
+            }
             packet.next_shard += 1;
             let stream_id = shard.stream_id;
-            *shard_slot = None;
+            *phase = TcpReadPhase::reading_prefix();
 
             if packet.next_shard == packet.shards_count {
                 let packet = in_progress_packets.remove(stream_id).unwrap();
-                if let (Some(mut buffer), Some(queues)) =
-                    (packet.buffer, stream_queues.get(stream_id))
+                if let (PacketBuffer::Collecting { mut buffer, size }, Some(queues)) =
+                    (packet.storage, stream_queues.get(stream_id))
                 {
-                    // Safety: the prefix and every shard up to buffer_size were written above
-                    unsafe { buffer.set_len(packet.buffer_size) };
+                    // Safety: the prefix and every shard up to size were written above
+                    unsafe { buffer.set_len(size) };
                     queues
                         .packet_queue
                         .send(ReconstructedPacket {
@@ -456,9 +478,7 @@ pub(super) fn split_multiplexed(socket: TcpStream) -> Result<(SocketWriter, Sock
         read_buf: vec![0u8; TCP_READ_BUFFER_SIZE],
         read_pos: 0,
         read_len: 0,
-        prefix: [0; SHARD_PREFIX_SIZE],
-        prefix_cursor: 0,
-        shard: None,
+        phase: TcpReadPhase::reading_prefix(),
         in_progress_packets: TcpStreamInProgress::new(),
     };
 

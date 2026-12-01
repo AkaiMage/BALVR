@@ -7,10 +7,20 @@
 use balvr_packets::VrNotification;
 
 #[cfg(windows)]
+enum WatcherState {
+    Disabled,
+    Seeding {
+        listener: windows::UI::Notifications::Management::UserNotificationListener,
+    },
+    Watching {
+        listener: windows::UI::Notifications::Management::UserNotificationListener,
+        seen_ids: std::collections::HashSet<u32>,
+    },
+}
+
+#[cfg(windows)]
 pub struct NotificationWatcher {
-    listener: Option<windows::UI::Notifications::Management::UserNotificationListener>,
-    seen_ids: std::collections::HashSet<u32>,
-    initialized: bool,
+    state: WatcherState,
     com_initialized: bool,
 }
 
@@ -51,9 +61,10 @@ impl NotificationWatcher {
         });
 
         Self {
-            listener,
-            seen_ids: std::collections::HashSet::new(),
-            initialized: false,
+            state: match listener {
+                Some(listener) => WatcherState::Seeding { listener },
+                None => WatcherState::Disabled,
+            },
             com_initialized,
         }
     }
@@ -61,8 +72,11 @@ impl NotificationWatcher {
     pub fn poll_new(&mut self) -> Vec<VrNotification> {
         use windows::UI::Notifications::{KnownNotificationBindings, NotificationKinds};
 
-        let Some(listener) = &self.listener else {
-            return Vec::new();
+        let listener = match &self.state {
+            WatcherState::Disabled => return Vec::new(),
+            WatcherState::Seeding { listener } | WatcherState::Watching { listener, .. } => {
+                listener
+            }
         };
         let Ok(op) = listener.GetNotificationsAsync(NotificationKinds::Toast) else {
             return Vec::new();
@@ -74,6 +88,29 @@ impl NotificationWatcher {
         let mut out = Vec::new();
         let mut current_ids = std::collections::HashSet::with_capacity(count as usize);
 
+        if matches!(self.state, WatcherState::Seeding { .. }) {
+            for i in 0..count {
+                if let Ok(notif) = list.GetAt(i)
+                    && let Ok(id) = notif.Id()
+                {
+                    current_ids.insert(id);
+                }
+            }
+            if let WatcherState::Seeding { listener } =
+                std::mem::replace(&mut self.state, WatcherState::Disabled)
+            {
+                self.state = WatcherState::Watching {
+                    listener,
+                    seen_ids: current_ids,
+                };
+            }
+            return out;
+        }
+
+        let WatcherState::Watching { seen_ids, .. } = &mut self.state else {
+            return out;
+        };
+
         for i in 0..count {
             let Ok(notif) = list.GetAt(i) else {
                 continue;
@@ -82,11 +119,7 @@ impl NotificationWatcher {
                 continue;
             };
             current_ids.insert(id);
-            if !self.initialized {
-                self.seen_ids.insert(id);
-                continue;
-            }
-            if !self.seen_ids.insert(id) {
+            if !seen_ids.insert(id) {
                 continue;
             }
 
@@ -133,8 +166,7 @@ impl NotificationWatcher {
         }
 
         // Prune dismissed IDs so seen_ids stays bounded.
-        self.seen_ids.retain(|id| current_ids.contains(id));
-        self.initialized = true;
+        seen_ids.retain(|id| current_ids.contains(id));
         out
     }
 }

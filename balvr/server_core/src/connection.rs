@@ -79,10 +79,26 @@ struct VideoWriteCompletion {
 }
 
 #[derive(Clone, Copy)]
+enum EyeWriteState {
+    Pending,
+    Succeeded(VideoWriteCompletion),
+    Failed,
+}
+
+impl EyeWriteState {
+    fn is_pending(self) -> bool {
+        matches!(self, Self::Pending)
+    }
+
+    fn is_succeeded(self) -> bool {
+        matches!(self, Self::Succeeded(_))
+    }
+}
+
+#[derive(Clone, Copy)]
 struct VideoWriteFrame {
     timestamp: Duration,
-    seen: [bool; 2],
-    eyes: [Option<VideoWriteCompletion>; 2],
+    eyes: [EyeWriteState; 2],
 }
 
 #[derive(Default)]
@@ -175,19 +191,19 @@ impl VideoWriteReport {
                 let slot = self.next_slot;
                 self.next_slot = (slot + 1) % VIDEO_WRITE_HISTORY_CAPACITY;
                 if let Some(frame) = self.history[slot]
-                    && frame.eyes[0].is_some() != frame.eyes[1].is_some()
+                    && frame.eyes[0].is_succeeded() != frame.eyes[1].is_succeeded()
+                    && (frame.eyes[0].is_pending() || frame.eyes[1].is_pending())
                 {
                     self.evicted_unmatched += 1;
                 }
                 self.history[slot] = Some(VideoWriteFrame {
                     timestamp,
-                    seen: [false; 2],
-                    eyes: [None; 2],
+                    eyes: [EyeWriteState::Pending; 2],
                 });
                 slot
             });
         let frame = self.history[slot].as_mut().unwrap();
-        if frame.seen[eye] {
+        if !frame.eyes[eye].is_pending() {
             self.duplicates += 1;
             // Still account for a failed duplicate write, never turn it into a success.
             if !succeeded {
@@ -195,9 +211,9 @@ impl VideoWriteReport {
             }
             return;
         }
-        frame.seen[eye] = true;
         let stats = &mut self.eyes[eye];
         if !succeeded {
+            frame.eyes[eye] = EyeWriteState::Failed;
             stats.failed += 1;
             return;
         }
@@ -208,11 +224,15 @@ impl VideoWriteReport {
         stats.write_max_ms = stats.write_max_ms.max(write_ms);
         stats.queue_sum_ms += queue_ms;
         stats.queue_max_ms = stats.queue_max_ms.max(queue_ms);
-        frame.eyes[eye] = Some(VideoWriteCompletion {
+        frame.eyes[eye] = EyeWriteState::Succeeded(VideoWriteCompletion {
             enqueued_at,
             completed_at,
         });
-        if let [Some(left), Some(right)] = frame.eyes {
+        if let [
+            EyeWriteState::Succeeded(left),
+            EyeWriteState::Succeeded(right),
+        ] = frame.eyes
+        {
             self.enqueue_skew
                 .record(left.enqueued_at, right.enqueued_at);
             self.completion_skew
@@ -229,7 +249,10 @@ impl VideoWriteReport {
             .history
             .iter()
             .flatten()
-            .filter(|frame| frame.eyes[0].is_some() != frame.eyes[1].is_some())
+            .filter(|frame| {
+                frame.eyes[0].is_succeeded() != frame.eyes[1].is_succeeded()
+                    && (frame.eyes[0].is_pending() || frame.eyes[1].is_pending())
+            })
             .count();
         let [left, right] = &self.eyes;
         let left_count = left.succeeded.max(1) as f64;

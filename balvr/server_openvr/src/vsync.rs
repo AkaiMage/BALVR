@@ -10,7 +10,10 @@
 
 use balvr_common::{error, parking_lot::Mutex};
 use std::{
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -26,28 +29,25 @@ const RUNNING_START: Duration = Duration::from_micros(2000);
 /// tracks a refresh rate change the same way reading the setting each tick did.
 static FRAME_INTERVAL_NS: AtomicU64 = AtomicU64::new(0);
 
-static ANNOUNCER_EXIT: AtomicBool = AtomicBool::new(false);
-static ANNOUNCER: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
-static GRID: Mutex<Grid> = Mutex::new(Grid::EMPTY);
-
-struct Grid {
-    /// The next tick. None until the first one is placed, which is one interval after the grid
-    /// starts running.
-    next_vsync: Option<Instant>,
-    /// The tick most recently declared. Present is paced from this rather than from the next tick,
-    /// so shedding a tick does not lengthen the hold.
-    last_tick: Option<Instant>,
-    /// Ticks the grid passed without declaring, because the announcer did not run in time.
-    skipped_vsyncs: u64,
+struct AnnouncerHandle {
+    exit: Arc<AtomicBool>,
+    thread: JoinHandle<()>,
 }
 
-impl Grid {
-    const EMPTY: Self = Self {
-        next_vsync: None,
-        last_tick: None,
-        skipped_vsyncs: 0,
-    };
+enum GridState {
+    Idle,
+    Primed {
+        next_vsync: Instant,
+    },
+    Running {
+        next_vsync: Instant,
+        last_tick: Instant,
+        skipped_vsyncs: u64,
+    },
 }
+
+static ANNOUNCER: Mutex<Option<AnnouncerHandle>> = Mutex::new(None);
+static GRID: Mutex<GridState> = Mutex::new(GridState::Idle);
 
 fn frame_interval() -> Duration {
     Duration::from_nanos(FRAME_INTERVAL_NS.load(Ordering::Relaxed))
@@ -141,18 +141,17 @@ pub fn set_refresh_rate(refresh_rate: f32) {
     FRAME_INTERVAL_NS.store((1e9 / refresh_rate as f64) as u64, Ordering::Relaxed);
 }
 
-fn announcer_loop() {
-    {
-        let mut grid = GRID.lock();
-        *grid = Grid::EMPTY;
-        grid.next_vsync = Some(Instant::now() + frame_interval());
-    }
+fn announcer_loop(exit: Arc<AtomicBool>) {
+    *GRID.lock() = GridState::Primed {
+        next_vsync: Instant::now() + frame_interval(),
+    };
 
-    while !ANNOUNCER_EXIT.load(Ordering::Relaxed) {
+    while !exit.load(Ordering::Relaxed) {
         let interval = frame_interval();
 
-        let Some(next) = GRID.lock().next_vsync else {
-            break;
+        let next = match *GRID.lock() {
+            GridState::Primed { next_vsync } | GridState::Running { next_vsync, .. } => next_vsync,
+            GridState::Idle => break,
         };
 
         // Wake a lead before the tick and declare the vsync at that announce point, so releasing
@@ -163,7 +162,7 @@ fn announcer_loop() {
             sleep_precise(announce - before);
         }
 
-        if ANNOUNCER_EXIT.load(Ordering::Relaxed) {
+        if exit.load(Ordering::Relaxed) {
             break;
         }
 
@@ -181,18 +180,25 @@ fn announcer_loop() {
         // Advance along the grid, losing whole ticks that were missed rather than accumulating
         // debt and snapping.
         let mut grid = GRID.lock();
-        grid.last_tick = Some(next);
-
-        let mut next = next + interval;
+        let prev_skipped = match *grid {
+            GridState::Running { skipped_vsyncs, .. } => skipped_vsyncs,
+            GridState::Primed { .. } | GridState::Idle => 0,
+        };
+        let mut next_vsync = next + interval;
+        let mut skipped_vsyncs = prev_skipped;
         let now = Instant::now();
-        while next <= now {
-            next += interval;
-            grid.skipped_vsyncs += 1;
+        while next_vsync <= now {
+            next_vsync += interval;
+            skipped_vsyncs += 1;
         }
-        grid.next_vsync = Some(next);
+        *grid = GridState::Running {
+            next_vsync,
+            last_tick: next,
+            skipped_vsyncs,
+        };
     }
 
-    *GRID.lock() = Grid::EMPTY;
+    *GRID.lock() = GridState::Idle;
 }
 
 #[unsafe(export_name = "StartVsyncAnnouncer")]
@@ -207,17 +213,20 @@ extern "C" fn start_vsync_announcer() {
         return;
     }
 
-    ANNOUNCER_EXIT.store(false, Ordering::Relaxed);
-    *announcer = Some(thread::spawn(announcer_loop));
+    let exit = Arc::new(AtomicBool::new(false));
+    let thread_exit = Arc::clone(&exit);
+    *announcer = Some(AnnouncerHandle {
+        exit,
+        thread: thread::spawn(move || announcer_loop(thread_exit)),
+    });
 }
 
 #[unsafe(export_name = "StopVsyncAnnouncer")]
 extern "C" fn stop_vsync_announcer() {
-    ANNOUNCER_EXIT.store(true, Ordering::Relaxed);
-
     let handle = ANNOUNCER.lock().take();
     if let Some(handle) = handle {
-        handle.join().ok();
+        handle.exit.store(true, Ordering::Relaxed);
+        handle.thread.join().ok();
     }
 }
 
@@ -231,7 +240,7 @@ extern "C" fn stop_vsync_announcer() {
 extern "C" fn pace_after_present(throttle_frames: u32) {
     let interval = frame_interval();
 
-    let Some(last_tick) = GRID.lock().last_tick else {
+    let GridState::Running { last_tick, .. } = *GRID.lock() else {
         // No tick has been declared yet, so there is no grid position to measure from.
         sleep_precise(interval);
         return;
@@ -248,8 +257,15 @@ extern "C" fn pace_after_present(throttle_frames: u32) {
 #[unsafe(export_name = "TakeSkippedVsyncs")]
 extern "C" fn take_skipped_vsyncs() -> u32 {
     let mut grid = GRID.lock();
-    let skipped = grid.skipped_vsyncs;
-    grid.skipped_vsyncs = 0;
-
-    skipped.min(u32::MAX as u64) as u32
+    if let GridState::Running {
+        ref mut skipped_vsyncs,
+        ..
+    } = *grid
+    {
+        let skipped = *skipped_vsyncs;
+        *skipped_vsyncs = 0;
+        skipped.min(u32::MAX as u64) as u32
+    } else {
+        0
+    }
 }

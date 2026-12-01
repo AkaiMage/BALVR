@@ -6,10 +6,10 @@ use balvr_common::{
 use balvr_packets::{ButtonEntry, ButtonValue};
 use balvr_session::HandTrackingInteractionConfig;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     hash::Hash,
     sync::LazyLock,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 fn lerp_pose(a: Pose, b: Pose, fac: f32) -> Pose {
@@ -56,14 +56,20 @@ pub struct HandGesture {
     pub value: f32,
 }
 
-pub struct GestureAction {
-    last_activated: u128,
-    last_deactivated: u128,
-    entering: bool,
-    entering_since: u128,
-    exiting: bool,
-    exiting_since: u128,
-    active: bool,
+#[derive(Clone, Copy)]
+enum GestureState {
+    Inactive { last_deactivated: Option<Instant> },
+    Entering { since: Instant },
+    Active,
+    Exiting { since: Instant },
+}
+
+impl Default for GestureState {
+    fn default() -> Self {
+        Self::Inactive {
+            last_deactivated: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Eq, Hash, PartialEq)]
@@ -86,16 +92,28 @@ pub enum HandGestureId {
     JoystickY,
 }
 
+impl HandGestureId {
+    fn pinch_slot(self) -> usize {
+        match self {
+            Self::ThumbIndexPinch => 0,
+            Self::ThumbMiddlePinch => 1,
+            Self::ThumbRingPinch => 2,
+            Self::ThumbLittlePinch => 3,
+            _ => unreachable!("is_gesture_active is only called for pinch gestures"),
+        }
+    }
+}
+
 pub struct HandGestureManager {
-    gesture_data_left: HashMap<HandGestureId, GestureAction>,
-    gesture_data_right: HashMap<HandGestureId, GestureAction>,
+    gesture_data_left: [GestureState; 4],
+    gesture_data_right: [GestureState; 4],
 }
 
 impl HandGestureManager {
     pub fn new() -> Self {
         Self {
-            gesture_data_left: HashMap::new(),
-            gesture_data_right: HashMap::new(),
+            gesture_data_left: [GestureState::default(); 4],
+            gesture_data_right: [GestureState::default(); 4],
         }
     }
 
@@ -384,67 +402,50 @@ impl HandGestureManager {
         } else {
             &mut self.gesture_data_right
         };
+        let state = &mut gesture_data[gesture_id.pinch_slot()];
+        let now = Instant::now();
+        let repeat_delay = Duration::from_millis(u64::from(repeat_delay));
+        let in_delay = Duration::from_millis(u64::from(in_delay));
+        let out_delay = Duration::from_millis(u64::from(out_delay));
 
-        gesture_data.entry(gesture_id).or_insert(GestureAction {
-            last_activated: 0,
-            last_deactivated: 0,
-            entering: false,
-            entering_since: 0,
-            exiting: false,
-            exiting_since: 0,
-            active: false,
-        });
-        let g: &mut GestureAction = gesture_data.get_mut(&gesture_id).unwrap();
-
-        // Disable entering/exiting state if we leave/enter range
-        if in_range {
-            g.exiting = false;
-        } else {
-            g.entering = false;
-        }
-
-        // Get current time, for comparison
-        let time_millis = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or(Duration::from_millis(0))
-            .as_millis();
-
-        // Transitioning from inactive to active
-        if in_range && !g.active {
-            // Don't transition state unless the duration of repeat_delay has passed since last deactivation
-            if g.last_deactivated < time_millis - u128::from(repeat_delay) {
-                if g.entering {
-                    // Don't transition state unless gesture has been in range for the duration of in_delay
-                    if g.entering_since < time_millis - u128::from(in_delay) {
-                        g.last_activated = time_millis;
-                        g.entering = false;
-                        g.active = true;
+        *state = match (*state, in_range) {
+            (GestureState::Inactive { last_deactivated }, true) => {
+                let cooled_down = last_deactivated
+                    .is_none_or(|at| now.saturating_duration_since(at) > repeat_delay);
+                if cooled_down {
+                    GestureState::Entering { since: now }
+                } else {
+                    GestureState::Inactive { last_deactivated }
+                }
+            }
+            (GestureState::Inactive { last_deactivated }, false) => {
+                GestureState::Inactive { last_deactivated }
+            }
+            (GestureState::Entering { since }, true) => {
+                if now.saturating_duration_since(since) > in_delay {
+                    GestureState::Active
+                } else {
+                    GestureState::Entering { since }
+                }
+            }
+            (GestureState::Entering { .. }, false) => GestureState::Inactive {
+                last_deactivated: None,
+            },
+            (GestureState::Active, true) => GestureState::Active,
+            (GestureState::Active, false) => GestureState::Exiting { since: now },
+            (GestureState::Exiting { .. }, true) => GestureState::Active,
+            (GestureState::Exiting { since }, false) => {
+                if now.saturating_duration_since(since) > out_delay {
+                    GestureState::Inactive {
+                        last_deactivated: Some(now),
                     }
                 } else {
-                    // Begin tracking entering state
-                    g.entering = true;
-                    g.entering_since = time_millis;
+                    GestureState::Exiting { since }
                 }
             }
-        }
+        };
 
-        // Transitioning from inactive to active
-        if !in_range && g.active {
-            if g.exiting {
-                // Don't transition state unless gesture has been out of range for the duration of out_delay
-                if g.exiting_since < time_millis - u128::from(out_delay) {
-                    g.last_deactivated = time_millis;
-                    g.exiting = false;
-                    g.active = false;
-                }
-            } else {
-                // Begin tracking exiting state
-                g.exiting = true;
-                g.exiting_since = time_millis;
-            }
-        }
-
-        g.active
+        matches!(*state, GestureState::Active | GestureState::Exiting { .. })
     }
 
     fn test_gesture_dist(

@@ -117,11 +117,18 @@ pub fn gaze_weight(gaze_deg: f32, halving_deg: f32) -> f64 {
 /// once, so a glance or the edge of a turn does not move the bitrate back and forth.
 const SIGHT_HOLD: Duration = Duration::from_secs(1);
 
+#[derive(Clone, Copy)]
+enum Visibility {
+    InView,
+    OutOfView { since: Instant },
+    Paused,
+}
+
 /// How the headset sees a stream's panels, held so brief changes do not move its bitrate.
 pub struct StreamSight {
+    visibility: Visibility,
     /// No panel of the stream is in view, and has not been for `SIGHT_HOLD`.
     pub paused: bool,
-    out_since: Option<Instant>,
     /// Degrees from the gaze to the stream's nearest panel, at least as near as reported in the
     /// last `SIGHT_HOLD`.
     pub gaze_deg: f32,
@@ -131,8 +138,8 @@ pub struct StreamSight {
 impl StreamSight {
     pub fn new(now: Instant) -> Self {
         Self {
+            visibility: Visibility::InView,
             paused: false,
-            out_since: None,
             gaze_deg: 0.0,
             held_since: now,
         }
@@ -141,16 +148,25 @@ impl StreamSight {
     /// Takes what the headset reports. `pause` allows pausing at all. True when `paused`
     /// changed.
     pub fn update(&mut self, in_view: bool, gaze_deg: f32, pause: bool, now: Instant) -> bool {
-        let paused = if in_view || !pause {
-            self.out_since = None;
-            false
+        self.visibility = if in_view || !pause {
+            Visibility::InView
         } else {
-            now - *self.out_since.get_or_insert(now) >= SIGHT_HOLD
+            match self.visibility {
+                Visibility::InView => Visibility::OutOfView { since: now },
+                Visibility::OutOfView { since }
+                    if now.saturating_duration_since(since) >= SIGHT_HOLD =>
+                {
+                    Visibility::Paused
+                }
+                other => other,
+            }
         };
-        if gaze_deg <= self.gaze_deg || now - self.held_since >= SIGHT_HOLD {
+        if gaze_deg <= self.gaze_deg || now.saturating_duration_since(self.held_since) >= SIGHT_HOLD
+        {
             self.gaze_deg = gaze_deg;
             self.held_since = now;
         }
+        let paused = matches!(self.visibility, Visibility::Paused);
         let changed = paused != self.paused;
         self.paused = paused;
         changed

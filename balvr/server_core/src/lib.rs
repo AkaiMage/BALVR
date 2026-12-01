@@ -349,15 +349,19 @@ impl StreamRecovery {
     }
 }
 
+#[derive(Clone, Copy)]
+enum RollingRotation {
+    Recording { started_at: Instant },
+    AwaitingIdr { last_request_at: Instant },
+}
+
 /// The VR video queue of the current connection and the send state that belongs to it. Each
 /// connection starts from a fresh one.
 struct VideoChannel {
     sender: SyncSender<VideoPacket>,
     /// Starts waiting for the initial IDR.
     recovery: StreamRecovery,
-    last_idr_instant: Instant,
-    /// When a rolling recording last asked for the IDR that starts its next file.
-    last_rolling_idr_request: Option<Instant>,
+    rolling: RollingRotation,
     /// Bytes of the picture each eye is still sending, by timestamp.
     pending_frame_bytes: [Option<(Duration, usize)>; 2],
 }
@@ -367,8 +371,9 @@ impl VideoChannel {
         Self {
             sender,
             recovery: StreamRecovery::WaitingForIdr,
-            last_idr_instant: Instant::now(),
-            last_rolling_idr_request: None,
+            rolling: RollingRotation::Recording {
+                started_at: Instant::now(),
+            },
             pending_frame_bytes: [None; 2],
         }
     }
@@ -1471,22 +1476,32 @@ impl ServerCoreContext {
 
             if let Some(interval) = rolling_interval {
                 let now = Instant::now();
-                if now > channel.last_idr_instant + interval {
+                let due = match channel.rolling {
+                    RollingRotation::Recording { started_at } => now > started_at + interval,
+                    RollingRotation::AwaitingIdr { .. } => true,
+                };
+                if due {
                     if is_idr {
                         let codec =
                             codec_from_u8(HOT_SETTINGS.preferred_codec.load(Ordering::Relaxed));
                         create_recording_file(&self.connection_context, codec);
-                        channel.last_idr_instant = now;
-                        channel.last_rolling_idr_request = None;
-                    } else if channel
-                        .last_rolling_idr_request
-                        .is_none_or(|then| now.duration_since(then) >= ROLLING_IDR_RETRY_INTERVAL)
-                    {
-                        self.connection_context
-                            .events_sender
-                            .send(ServerCoreEvent::RequestIDR)
-                            .ok();
-                        channel.last_rolling_idr_request = Some(now);
+                        channel.rolling = RollingRotation::Recording { started_at: now };
+                    } else {
+                        let should_request = match channel.rolling {
+                            RollingRotation::Recording { .. } => true,
+                            RollingRotation::AwaitingIdr { last_request_at } => {
+                                now.duration_since(last_request_at) >= ROLLING_IDR_RETRY_INTERVAL
+                            }
+                        };
+                        if should_request {
+                            self.connection_context
+                                .events_sender
+                                .send(ServerCoreEvent::RequestIDR)
+                                .ok();
+                            channel.rolling = RollingRotation::AwaitingIdr {
+                                last_request_at: now,
+                            };
+                        }
                     }
                 }
             }
