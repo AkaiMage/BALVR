@@ -53,6 +53,9 @@ struct OutputTarget {
     VkImageView view = VK_NULL_HANDLE;
     VkFramebuffer framebuffer = VK_NULL_HANDLE;
     VkSemaphore ready_sem = VK_NULL_HANDLE;
+    VkCommandBuffer cached_cmd = VK_NULL_HANDLE;
+    uint64_t cached_gen = 0;
+    bool cached_valid = false;
     bool sem_signaled = false;
     bool released = false;
 };
@@ -98,6 +101,8 @@ struct PyroGpu {
     // The command buffer is still queued. Resetting it, or waiting for the device
     // to go idle, sticks the decode thread until the process is killed.
     bool submit_pending = false;
+    bool last_submit_was_cached = false;
+    uint64_t active_cached_gen = 0;
     bool pending_has_stats = false;
     double pending_push_ms = 0;
     double pending_record_ms = 0;
@@ -113,6 +118,7 @@ struct PyroGpu {
     double acc_wavelet_ms = 0;
     double acc_color_ms = 0;
     int acc_frames = 0;
+    int acc_cached_hits = 0;
     VkQueryPool timestamps = VK_NULL_HANDLE;
     float timestamp_period = 0;
     uint32_t timestamp_bits = 0;
@@ -292,13 +298,15 @@ void collect_completed_stats(PyroGpu* gpu, double wait_ms) {
         __android_log_print(
             ANDROID_LOG_INFO,
             "balvr",
-            "PyroWave decode split: push %.2f ms, record %.2f ms, submit %.2f ms, fence %.2f ms, wavelet %.2f ms, color %.2f ms%s",
+            "PyroWave decode split: push %.2f ms, record %.2f ms, submit %.2f ms, fence %.2f ms, wavelet %.2f ms, color %.2f ms, cached %d/%d%s",
             gpu->acc_push_ms / frames,
             gpu->acc_record_ms / frames,
             gpu->acc_submit_ms / frames,
             gpu->acc_wait_ms / frames,
             gpu->acc_wavelet_ms / frames,
             gpu->acc_color_ms / frames,
+            gpu->acc_cached_hits,
+            gpu->acc_frames,
             gpu->shared_device
                 ? " (shared VkDevice)"
                 : (gpu->async_sync_fd ? " (async SyncFD)" : "")
@@ -310,6 +318,7 @@ void collect_completed_stats(PyroGpu* gpu, double wait_ms) {
         gpu->acc_wavelet_ms = 0;
         gpu->acc_color_ms = 0;
         gpu->acc_frames = 0;
+        gpu->acc_cached_hits = 0;
     }
 }
 
@@ -349,7 +358,10 @@ bool reclaim_command(PyroGpu* gpu, char* error, size_t error_len) {
         return false;
     }
     collect_completed_stats(gpu, wait_ms);
-    vkResetCommandBuffer(gpu->command, 0);
+    if (!gpu->last_submit_was_cached) {
+        vkResetCommandBuffer(gpu->command, 0);
+    }
+    gpu->last_submit_was_cached = false;
     note_submit_finished(gpu);
     return true;
 }
@@ -473,17 +485,22 @@ bool submit_shared_semaphore(
     PyroGpu* gpu,
     int buffer_index,
     int prev_sem_consumed,
+    VkCommandBuffer cmd,
+    bool already_ended,
     uint64_t* out_semaphore,
     char* error,
     size_t error_len
 ) {
-    VkResult result = vkEndCommandBuffer(gpu->command);
-    if (result != VK_SUCCESS) {
-        vkResetCommandBuffer(gpu->command, 0);
-        gpu->pending_output = -1;
-        gpu->pending_has_stats = false;
-        set_error(error, error_len, "vkEndCommandBuffer failed");
-        return false;
+    VkResult result = VK_SUCCESS;
+    if (!already_ended) {
+        result = vkEndCommandBuffer(cmd);
+        if (result != VK_SUCCESS) {
+            vkResetCommandBuffer(cmd, 0);
+            gpu->pending_output = -1;
+            gpu->pending_has_stats = false;
+            set_error(error, error_len, "vkEndCommandBuffer failed");
+            return false;
+        }
     }
 
     OutputTarget* out = &gpu->outputs[buffer_index];
@@ -496,7 +513,9 @@ bool submit_shared_semaphore(
         }
         VkSemaphoreCreateInfo sem_info = { VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
         if (vkCreateSemaphore(gpu->device, &sem_info, nullptr, &out->ready_sem) != VK_SUCCESS) {
-            vkResetCommandBuffer(gpu->command, 0);
+            if (!already_ended) {
+                vkResetCommandBuffer(cmd, 0);
+            }
             gpu->pending_output = -1;
             gpu->pending_has_stats = false;
             set_error(error, error_len, "vkCreateSemaphore (slot reset) failed");
@@ -508,7 +527,7 @@ bool submit_shared_semaphore(
     vkResetFences(gpu->device, 1, &gpu->fence);
     VkSubmitInfo submit = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     submit.commandBufferCount = 1;
-    submit.pCommandBuffers = &gpu->command;
+    submit.pCommandBuffers = &cmd;
     submit.signalSemaphoreCount = 1;
     submit.pSignalSemaphores = &out->ready_sem;
 
@@ -519,7 +538,9 @@ bool submit_shared_semaphore(
     ).count();
     gpu->pending_submit_ms = gpu->last_submit_ms;
     if (result != VK_SUCCESS) {
-        vkResetCommandBuffer(gpu->command, 0);
+        if (!already_ended) {
+            vkResetCommandBuffer(cmd, 0);
+        }
         gpu->pending_output = -1;
         gpu->pending_has_stats = false;
         set_error(error, error_len, "vkQueueSubmit (shared) failed");
@@ -1887,6 +1908,18 @@ void* pyro_gpu_create_shared(
         pyro_gpu_destroy(gpu);
         return nullptr;
     }
+    if (is_fused_444(gpu) && buffer_count > 0 && buffer_count <= kMaxBuffers) {
+        VkCommandBuffer cached_cmds[kMaxBuffers] = {};
+        VkCommandBufferAllocateInfo cached_info = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+        cached_info.commandPool = gpu->command_pool;
+        cached_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cached_info.commandBufferCount = (uint32_t)buffer_count;
+        if (vkAllocateCommandBuffers(gpu->device, &cached_info, cached_cmds) == VK_SUCCESS) {
+            for (int i = 0; i < buffer_count; ++i) {
+                gpu->outputs[i].cached_cmd = cached_cmds[i];
+            }
+        }
+    }
     VkFenceCreateInfo fence_info = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     if (vkCreateFence(gpu->device, &fence_info, nullptr, &gpu->fence) != VK_SUCCESS) {
         set_error(error, error_len, "shared fence creation failed");
@@ -1969,11 +2002,72 @@ int pyro_gpu_decode(
         return -1;
     }
     auto pushed = clock::now();
+    auto millis = [](clock::duration span) {
+        return std::chrono::duration<double, std::milli>(span).count();
+    };
 
-    if (!begin_command(gpu, error, error_len)) {
+    const bool fused = is_fused_444(gpu);
+    OutputTarget* out = &gpu->outputs[buffer_index];
+
+    // Fast path (PW-3): on UMA with direct host upload and a previously recorded reusable command
+    // buffer for this output slot, only copy the new payload + dequant offsets into host-mapped GPU
+    // memory and replay the pre-recorded command buffer with zero Vulkan recording overhead.
+    if (gpu->shared_device && fused && out->released && out->cached_valid && out->cached_cmd != VK_NULL_HANDLE) {
+        uint64_t gen = 0;
+        if (pyrowave_decoder_upload_host_only(gpu->decoder, &gen) == PYROWAVE_SUCCESS &&
+            gen == out->cached_gen) {
+            auto recorded = clock::now();
+            gpu->pending_output = buffer_index;
+            gpu->pending_push_ms = millis(pushed - started);
+            gpu->pending_record_ms = millis(recorded - pushed);
+            gpu->pending_has_stats = true;
+            gpu->last_submit_was_cached = true;
+            gpu->acc_cached_hits += 1;
+            if (!submit_shared_semaphore(
+                    gpu, buffer_index, prev_sem_consumed, out->cached_cmd, true,
+                    out_semaphore, error, error_len
+                )) {
+                gpu->last_submit_was_cached = false;
+                return -1;
+            }
+            return 0;
+        }
+        // Payload buffer grew or direct upload unavailable: invalidate all cached slot cmds
+        // and pump Granite's frame context once so old descriptor pools can be reclaimed.
+        for (int i = 0; i < gpu->output_count; ++i) {
+            gpu->outputs[i].cached_valid = false;
+        }
+        gpu->active_cached_gen = 0;
+        pyrowave_device_set_preserve_descriptors(gpu->pyro, false);
+        pyrowave_device_next_frame(gpu->pyro);
+    }
+
+    const bool record_into_cache =
+        gpu->shared_device && fused && out->released && out->cached_cmd != VK_NULL_HANDLE &&
+        pyrowave_decoder_last_upload_was_direct(gpu->decoder);
+    bool any_cached = false;
+    for (int i = 0; i < gpu->output_count; ++i) {
+        if (gpu->outputs[i].cached_valid) {
+            any_cached = true;
+            break;
+        }
+    }
+    pyrowave_device_set_preserve_descriptors(gpu->pyro, record_into_cache || any_cached);
+
+    VkCommandBuffer saved_cmd = gpu->command;
+    if (record_into_cache) {
+        vkResetCommandBuffer(out->cached_cmd, 0);
+        VkCommandBufferBeginInfo begin = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+        begin.flags = 0; // Reusable across frames.
+        if (vkBeginCommandBuffer(out->cached_cmd, &begin) != VK_SUCCESS) {
+            set_error(error, error_len, "vkBeginCommandBuffer (cached) failed");
+            return -1;
+        }
+        gpu->command = out->cached_cmd;
+    } else if (!begin_command(gpu, error, error_len)) {
         return -1;
     }
-    const bool fused = is_fused_444(gpu);
+
     if (gpu->timestamps) {
         vkCmdResetQueryPool(gpu->command, gpu->timestamps, 0, fused ? 2 : 3);
         vkCmdWriteTimestamp(gpu->command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, gpu->timestamps, 0);
@@ -2005,6 +2099,7 @@ int pyro_gpu_decode(
     pyrowave_device_set_command_buffer(gpu->pyro, VK_NULL_HANDLE);
     if (decoded != PYROWAVE_SUCCESS) {
         vkResetCommandBuffer(gpu->command, 0);
+        gpu->command = saved_cmd;
         pyrowave_decoder_clear(gpu->decoder);
         set_error(error, error_len, "decode_gpu_buffer failed");
         return -1;
@@ -2032,20 +2127,36 @@ int pyro_gpu_decode(
             fused ? 1 : 2
         );
     }
+    VkCommandBuffer submit_cmd = gpu->command;
+    gpu->command = saved_cmd;
+
     auto recorded = clock::now();
-    auto millis = [](clock::duration span) {
-        return std::chrono::duration<double, std::milli>(span).count();
-    };
     gpu->pending_output = buffer_index;
     gpu->pending_push_ms = millis(pushed - started);
     gpu->pending_record_ms = millis(recorded - pushed);
     gpu->pending_has_stats = true;
 
     if (gpu->shared_device) {
+        gpu->last_submit_was_cached = record_into_cache;
         if (!submit_shared_semaphore(
-                gpu, buffer_index, prev_sem_consumed, out_semaphore, error, error_len
+                gpu, buffer_index, prev_sem_consumed, submit_cmd, false,
+                out_semaphore, error, error_len
             )) {
+            gpu->last_submit_was_cached = false;
             return -1;
+        }
+        if (record_into_cache && pyrowave_decoder_last_upload_was_direct(gpu->decoder)) {
+            const uint64_t new_gen = pyrowave_decoder_get_buffer_generation(gpu->decoder);
+            if (gpu->active_cached_gen != 0 && new_gen != gpu->active_cached_gen) {
+                for (int i = 0; i < gpu->output_count; ++i) {
+                    if (gpu->outputs[i].cached_gen != new_gen) {
+                        gpu->outputs[i].cached_valid = false;
+                    }
+                }
+            }
+            gpu->active_cached_gen = new_gen;
+            out->cached_gen = new_gen;
+            out->cached_valid = true;
         }
     } else if (gpu->async_sync_fd) {
         if (!submit_async_sync_fd(gpu, out_sync_fd, error, error_len)) {
