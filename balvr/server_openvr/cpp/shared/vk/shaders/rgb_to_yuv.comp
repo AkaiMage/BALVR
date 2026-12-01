@@ -14,9 +14,10 @@ layout(set = 0, binding = 1, r8) uniform writeonly image2D yOut8;
 layout(set = 0, binding = 2, rg8) uniform writeonly image2D uvOut8;
 layout(set = 0, binding = 3, r16) uniform writeonly image2D yOut16;
 layout(set = 0, binding = 4, rg16) uniform writeonly image2D uvOut16;
-layout(set = 0, binding = 5, std430) buffer LumaStats {
-    uint lumaSum;
-    uint lumaCount;
+// 16x16 non-atomic sampled luma grid (256 uints = 1 KB). Eliminates PCIe atomicAdd stalls
+// on host-visible memory while giving 256 evenly spaced scene samples per eye.
+layout(set = 0, binding = 5, std430) writeonly buffer LumaStats {
+    uint samples[256];
 } lumaStats;
 
 layout(push_constant) uniform RgbToYuvParams {
@@ -203,9 +204,12 @@ void main() {
     }
 
     if (tid == 0u && params.measureLuma != 0u) {
-        uint sampleLuma = uint(clamp(dot(origRgb, Y_ROW_709), 0.0, 1.0) * 1024.0 + 0.5);
-        atomicAdd(lumaStats.lumaSum, sampleLuma);
-        atomicAdd(lumaStats.lumaCount, 1u);
+        uvec2 grid = (gl_WorkGroupID.xy * 16u) / max(gl_NumWorkGroups.xy, uvec2(1u));
+        uvec2 cellStart = (grid * gl_NumWorkGroups.xy + 15u) / 16u;
+        if (gl_WorkGroupID.x == cellStart.x && gl_WorkGroupID.y == cellStart.y && grid.x < 16u && grid.y < 16u) {
+            uint sampleLuma = uint(clamp(dot(origRgb, Y_ROW_709), 0.0, 1.0) * 1023.0 + 0.5);
+            lumaStats.samples[grid.y * 16u + grid.x] = 0x40000000u | sampleLuma;
+        }
     }
 
     float encGamma = params.encodingGamma;

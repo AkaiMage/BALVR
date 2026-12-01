@@ -309,9 +309,9 @@ bool VkFrameRenderer::Startup(bool exportOutputForD3D11) {
         m_compositeUbo = m_ctx->CreateHostBuffer(
             m_compositeUboStride * kMaxCompositeSlots, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT
         );
-        m_lumaStatsBuf = m_ctx->CreateHostBuffer(16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        m_lumaStatsBuf = m_ctx->CreateHostBuffer(256 * sizeof(uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         if (m_lumaStatsBuf.mapped) {
-            std::memset(m_lumaStatsBuf.mapped, 0, 16);
+            std::memset(m_lumaStatsBuf.mapped, 0, 256 * sizeof(uint32_t));
         }
 
         // 1x1 dummy images for unused shader descriptor slots.
@@ -2562,7 +2562,7 @@ bool VkFrameRenderer::ConvertToYuv(
     VkDescriptorImageInfo y16Info{ VK_NULL_HANDLE, dstYuv.tenBit ? dstYuv.yStorageView : m_dummyR16.storageView, VK_IMAGE_LAYOUT_GENERAL };
     VkDescriptorImageInfo uv16Info{ VK_NULL_HANDLE, dstYuv.tenBit ? dstYuv.uvStorageView : m_dummyRg16.storageView, VK_IMAGE_LAYOUT_GENERAL };
 
-    VkDescriptorBufferInfo lumaStatsInfo{ m_lumaStatsBuf.buffer, 0, 16 };
+    VkDescriptorBufferInfo lumaStatsInfo{ m_lumaStatsBuf.buffer, 0, 256 * sizeof(uint32_t) };
     VkWriteDescriptorSet writes[6]{
         { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &srcInfo, nullptr, nullptr },
         { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &y8Info, nullptr, nullptr },
@@ -2587,14 +2587,19 @@ bool VkFrameRenderer::ConvertToYuv(
         } else if (toeAdaptive) {
             measureLuma = true;
             if (m_lumaStatsBuf.mapped) {
-                auto* stats = static_cast<volatile uint32_t*>(m_lumaStatsBuf.mapped);
-                const uint32_t sum = stats[0];
-                const uint32_t count = stats[1];
-                stats[0] = 0;
-                stats[1] = 0;
+                const auto* samples = static_cast<const uint32_t*>(m_lumaStatsBuf.mapped);
+                uint32_t sum = 0;
+                uint32_t count = 0;
+                for (uint32_t i = 0; i < 256; ++i) {
+                    const uint32_t v = samples[i];
+                    if ((v & 0x40000000u) != 0u) {
+                        sum += (v & 0x3FFu);
+                        ++count;
+                    }
+                }
                 if (count > 0) {
                     const float avgLuma = std::clamp(
-                        static_cast<float>(sum) / (1024.0f * static_cast<float>(count)),
+                        static_cast<float>(sum) / (1023.0f * static_cast<float>(count)),
                         0.0f,
                         1.0f
                     );
