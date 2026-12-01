@@ -299,6 +299,7 @@ struct DirectSlotResources {
     wait_semaphores: [vk::Semaphore; 3],
     wait_semaphore_count: usize,
     has_timing: bool,
+    has_quad_timing: bool,
 }
 
 struct DirectGpuTimer {
@@ -308,6 +309,9 @@ struct DirectGpuTimer {
     window_start: Instant,
     samples: u32,
     sum_ms: f64,
+    sum_main_ms: f64,
+    sum_quad_ms: f64,
+    quad_samples: u32,
     max_ms: f64,
 }
 
@@ -828,7 +832,7 @@ impl DirectStreamBackend {
                 device.create_query_pool(
                     &vk::QueryPoolCreateInfo::default()
                         .query_type(vk::QueryType::TIMESTAMP)
-                        .query_count((FRAME_RING * 2) as u32),
+                        .query_count((FRAME_RING * 4) as u32),
                     None,
                 )
             }
@@ -846,6 +850,9 @@ impl DirectStreamBackend {
                     window_start: Instant::now(),
                     samples: 0,
                     sum_ms: 0.0,
+                    sum_main_ms: 0.0,
+                    sum_quad_ms: 0.0,
+                    quad_samples: 0,
                     max_ms: 0.0,
                 })
             })
@@ -1232,8 +1239,12 @@ impl DirectStreamBackend {
         // Collect async decoder acquire fences -> Vulkan binary wait semaphores (GPU-side wait,
         // zero CPU blocking!) and pin all sampled DecodedFrames until this command buffer's fence
         // signals (max 3: 2 eyes + 1 foveal inset, inline on stack with zero heap allocations).
-        let mut wait_semaphores = [vk::Semaphore::null(); 3];
-        let mut wait_count = 0usize;
+        // Keep main-eye waits separate from the foveal-inset wait so standalone OpenXR quad passes
+        // can be submitted independently, letting main eyes render in parallel with PyroWave.
+        let mut main_wait_semaphores = [vk::Semaphore::null(); 3];
+        let mut main_wait_count = 0usize;
+        let mut inset_wait_semaphores = [vk::Semaphore::null(); 1];
+        let mut inset_wait_count = 0usize;
         let mut pooled_semaphores = [vk::Semaphore::null(); 3];
         let mut pooled_count = 0usize;
         let wait_stages = [vk::PipelineStageFlags::FRAGMENT_SHADER; 3];
@@ -1268,19 +1279,28 @@ impl DirectStreamBackend {
             active_per_eye = retained.per_eye;
 
             let mut sem_pool = self.semaphore_pool.borrow_mut();
-            let mut attach_frame_sync = |frame: &DecodedFrame| {
+            let mut attach_frame_sync = |frame: &DecodedFrame, is_inset: bool| {
                 pinned_frames[pinned_count] = Some(frame.clone());
                 pinned_count += 1;
-                if let Some(sem) = frame.take_acquire_semaphore() {
-                    wait_semaphores[wait_count] = sem;
-                    wait_count += 1;
+                let sem = if let Some(sem) = frame.take_acquire_semaphore() {
+                    Some(sem)
                 } else if let Some(fd) = frame.take_acquire_fence_fd()
                     && let Some(sem) = consume_sync_fd_into_semaphore(core, fd, &mut sem_pool)
                 {
-                    wait_semaphores[wait_count] = sem;
-                    wait_count += 1;
                     pooled_semaphores[pooled_count] = sem;
                     pooled_count += 1;
+                    Some(sem)
+                } else {
+                    None
+                };
+                if let Some(sem) = sem {
+                    if is_inset {
+                        inset_wait_semaphores[inset_wait_count] = sem;
+                        inset_wait_count += 1;
+                    } else {
+                        main_wait_semaphores[main_wait_count] = sem;
+                        main_wait_count += 1;
+                    }
                 }
             };
 
@@ -1293,7 +1313,7 @@ impl DirectStreamBackend {
                     if frame.is_null() {
                         continue;
                     }
-                    attach_frame_sync(frame);
+                    attach_frame_sync(frame, false);
                     let buffer = frame.as_ptr();
                     if let Some(imported) =
                         unsafe { cache.import(buffer, self.fix_limited_range, false) }
@@ -1320,7 +1340,7 @@ impl DirectStreamBackend {
             } else if let Some(ref frame) = retained.frames[0]
                 && !frame.is_null()
             {
-                attach_frame_sync(frame);
+                attach_frame_sync(frame, false);
                 let buffer = frame.as_ptr();
                 let picture = self.encoded_view_resolution * UVec2::new(2, 1);
                 if let Some(imported) =
@@ -1355,7 +1375,7 @@ impl DirectStreamBackend {
                 && !inset.frame.is_null()
                 && inset.size > 0
             {
-                attach_frame_sync(&inset.frame);
+                attach_frame_sync(&inset.frame, true);
                 let inset_picture = UVec2::new(inset.size * 2, inset.size);
                 // Direct eye pass samples the inset with LINEAR filtering (half-texel clamped in
                 // shader so the side-by-side seam never bleeds).
@@ -1538,132 +1558,654 @@ impl DirectStreamBackend {
                 float32: [0.0, 0.0, 0.0, 0.0],
             },
         }];
-        let mut rendered_quad_uvs: [Option<[f32; 4]>; 2] = [None, None];
 
-        self.context
-            .cmd_ring
-            .borrow_mut()
-            .record_and_submit_with_waits(
-                &wait_semaphores[..wait_count],
-                &wait_stages[..wait_count],
-                |cmd, ring_slot| {
-                    // `record_and_submit_with_waits` has already waited on `fences[ring_slot]`, so all
-                    // frames, semaphores, and GPU timestamps from `FRAME_RING` submits ago are ready.
-                    self.ubo_ring.reset_slot(ring_slot);
-                    let prev_had_timing = {
-                        let mut slots = self.slot_resources.borrow_mut();
-                        let old = mem::replace(
-                            &mut slots[ring_slot],
-                            DirectSlotResources {
-                                frames: pinned_frames,
-                                wait_semaphores: pooled_semaphores,
-                                wait_semaphore_count: pooled_count,
-                                has_timing: self.gpu_timer.is_some(),
-                            },
-                        );
-                        // Fence for `ring_slot` has signaled, so temporary SYNC_FD payloads are
-                        // automatically discarded and the VkSemaphores are clean to recycle.
-                        self.semaphore_pool
-                            .borrow_mut()
-                            .extend_from_slice(&old.wait_semaphores[..old.wait_semaphore_count]);
-                        drop(old.frames);
-                        old.has_timing
+        let precomputed_ffe = *self.precomputed_ffe.borrow();
+        let toe_k = tone_params[3].clamp(0.0, 1.0);
+        let (transfer_poly_0, transfer_poly_1, main_poly_thresh) = if let Some(base_poly) =
+            self.transfer_poly
+        {
+            if toe_k <= 1e-4 {
+                base_poly
+            } else {
+                let mut cache = self.toe_transfer_poly_cache.borrow_mut();
+                if (toe_k - cache.0).abs() > 0.002 {
+                    if let Some(fitted) = fit_srgb_gamma_toe_polynomial(self.encoding_gamma, toe_k)
+                    {
+                        *cache = (toe_k, fitted);
+                    }
+                }
+                cache.1
+            }
+        } else {
+            ([0.0; 4], [0.0; 4], 0.04045)
+        };
+        let (inset_poly_0, inset_poly_1, inset_poly_thresh) = self
+            .inset_transfer_poly
+            .unwrap_or(([0.0; 4], [0.0; 4], 0.04045));
+        let resolved_inset_tone_params = [
+            tone_params[0].clamp(0.0, 0.1),
+            tone_params[1].clamp(0.0, 0.5),
+            if tone_params[2] > 0.0 && self.inset_transfer_poly.is_some() {
+                0.5 / 255.0
+            } else {
+                0.0
+            },
+            inset_poly_thresh,
+        ];
+        let resolved_main_tone_params = [
+            resolved_inset_tone_params[0],
+            resolved_inset_tone_params[1],
+            resolved_inset_tone_params[2],
+            main_poly_thresh,
+        ];
+
+        // Precompute exact unpadded inset output-space UV rects once per eye so both the main-eye
+        // 8-gon cutout and the foveal inset pass (in-pass 24-gon or standalone OpenXR quad) reuse
+        // the same geometry without duplicating `inset_output_uv_rect`.
+        let ffe_enabled = self.foveated_encoding.is_some();
+        let inset_geoms: [Option<(Vec2, Vec2, [f32; 4], f32, u32)>; 2] =
+            std::array::from_fn(|view_idx| {
+                let (inset, ..) = inset_import.as_ref()?;
+                eye_inset_pipes[view_idx]?;
+                let enc_size = self.encoded_view_resolution.as_vec2();
+                let origin_uv = inset.origins[view_idx].as_vec2() / enc_size;
+                let size_uv = Vec2::splat(inset.size as f32) / enc_size;
+                let quad_uv = inset_output_uv_rect(
+                    ffe_enabled,
+                    foveation_data.as_ref().unwrap(),
+                    view_idx,
+                    origin_uv,
+                    origin_uv + size_uv,
+                );
+                Some((origin_uv, size_uv, quad_uv, inset.edge_fade, inset.size))
+            });
+
+        let split_quad_submit = use_standalone_quad && inset_quad_pass.is_some();
+        if !split_quad_submit && inset_wait_count > 0 {
+            main_wait_semaphores[main_wait_count] = inset_wait_semaphores[0];
+            main_wait_count += 1;
+        }
+
+        let make_ahb_barrier = |img: vk::Image, is_ext: bool, first_use: bool| {
+            let dst_layout = if is_ext {
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+            } else {
+                vk::ImageLayout::GENERAL
+            };
+            vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::empty())
+                .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                .old_layout(if first_use {
+                    vk::ImageLayout::UNDEFINED
+                } else {
+                    dst_layout
+                })
+                .new_layout(dst_layout)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(img)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+        };
+
+        let record_main = |cmd: vk::CommandBuffer, ring_slot: usize| {
+            // `cmd_ring` has already waited on `fences[ring_slot]`, so all frames, semaphores,
+            // and GPU timestamps from `FRAME_RING` submits ago are ready.
+            self.ubo_ring.reset_slot(ring_slot);
+            let (prev_had_timing, prev_had_quad_timing) = {
+                let mut slots = self.slot_resources.borrow_mut();
+                let old = mem::replace(
+                    &mut slots[ring_slot],
+                    DirectSlotResources {
+                        frames: pinned_frames,
+                        wait_semaphores: pooled_semaphores,
+                        wait_semaphore_count: pooled_count,
+                        has_timing: self.gpu_timer.is_some(),
+                        has_quad_timing: split_quad_submit && self.gpu_timer.is_some(),
+                    },
+                );
+                // Fence for `ring_slot` has signaled, so temporary SYNC_FD payloads are
+                // automatically discarded and the VkSemaphores are clean to recycle.
+                self.semaphore_pool
+                    .borrow_mut()
+                    .extend_from_slice(&old.wait_semaphores[..old.wait_semaphore_count]);
+                drop(old.frames);
+                (old.has_timing, old.has_quad_timing)
+            };
+
+            if let Some(ref timer_cell) = self.gpu_timer {
+                let mut timer = timer_cell.borrow_mut();
+                let base_q = (ring_slot * 4) as u32;
+                if prev_had_timing {
+                    let mut ts = [0u64; 4];
+                    let query_slice = if prev_had_quad_timing {
+                        &mut ts[..4]
+                    } else {
+                        &mut ts[..2]
                     };
-
-                if let Some(ref timer_cell) = self.gpu_timer {
-                    let mut timer = timer_cell.borrow_mut();
-                    let base_q = (ring_slot * 2) as u32;
-                    if prev_had_timing {
-                        let mut ts = [0u64; 2];
-                        let ok = unsafe {
-                            device.get_query_pool_results(
-                                timer.pool,
-                                base_q,
-                                &mut ts,
-                                vk::QueryResultFlags::TYPE_64,
-                            )
-                        }
-                        .is_ok();
-                        if ok {
-                            let ticks = ts[1].wrapping_sub(ts[0]) & timer.mask;
-                            let ms = ticks as f64 * timer.period_ms;
-                            if ms >= 0.0 && ms < 200.0 {
-                                timer.samples += 1;
-                                timer.sum_ms += ms;
-                                timer.max_ms = timer.max_ms.max(ms);
+                    let ok = unsafe {
+                        device.get_query_pool_results(
+                            timer.pool,
+                            base_q,
+                            query_slice,
+                            vk::QueryResultFlags::TYPE_64,
+                        )
+                    }
+                    .is_ok();
+                    if ok {
+                        let main_ticks = ts[1].wrapping_sub(ts[0]) & timer.mask;
+                        let main_ms = main_ticks as f64 * timer.period_ms;
+                        let quad_ms = if prev_had_quad_timing {
+                            let quad_ticks = ts[3].wrapping_sub(ts[2]) & timer.mask;
+                            quad_ticks as f64 * timer.period_ms
+                        } else {
+                            0.0
+                        };
+                        let total_ms = main_ms + quad_ms;
+                        if main_ms >= 0.0 && quad_ms >= 0.0 && total_ms < 200.0 {
+                            timer.samples += 1;
+                            timer.sum_ms += total_ms;
+                            timer.sum_main_ms += main_ms;
+                            if prev_had_quad_timing {
+                                timer.sum_quad_ms += quad_ms;
+                                timer.quad_samples += 1;
                             }
+                            timer.max_ms = timer.max_ms.max(total_ms);
                         }
-                        if timer.window_start.elapsed() >= Duration::from_secs(5)
-                            && timer.samples > 0
-                        {
+                    }
+                    if timer.window_start.elapsed() >= Duration::from_secs(5) && timer.samples > 0 {
+                        if timer.quad_samples > 0 {
+                            balvr_common::info!(
+                                "Direct VR stream GPU over {} frames: {:.2} ms avg (main {:.2} ms, quad {:.2} ms, max {:.2} ms)",
+                                timer.samples,
+                                timer.sum_ms / timer.samples as f64,
+                                timer.sum_main_ms / timer.samples as f64,
+                                timer.sum_quad_ms / timer.quad_samples as f64,
+                                timer.max_ms,
+                            );
+                        } else {
                             balvr_common::info!(
                                 "Direct VR stream GPU over {} frames: {:.2} ms avg (max {:.2} ms)",
                                 timer.samples,
                                 timer.sum_ms / timer.samples as f64,
                                 timer.max_ms,
                             );
-                            timer.window_start = Instant::now();
-                            timer.samples = 0;
-                            timer.sum_ms = 0.0;
-                            timer.max_ms = 0.0;
+                        }
+                        timer.window_start = Instant::now();
+                        timer.samples = 0;
+                        timer.sum_ms = 0.0;
+                        timer.sum_main_ms = 0.0;
+                        timer.sum_quad_ms = 0.0;
+                        timer.quad_samples = 0;
+                        timer.max_ms = 0.0;
+                    }
+                }
+                unsafe {
+                    device.cmd_reset_query_pool(cmd, timer.pool, base_q, 2);
+                    device.cmd_write_timestamp(
+                        cmd,
+                        vk::PipelineStageFlags::TOP_OF_PIPE,
+                        timer.pool,
+                        base_q,
+                    );
+                }
+            }
+
+            // Transition / make visible external AHB images in one batched barrier before any
+            // render pass begins. `src_stage = FRAGMENT_SHADER` chains after the
+            // `FRAGMENT_SHADER` external `SYNC_FD` semaphore waits so texture cache
+            // invalidation happens after writes complete on the producer queue.
+            // When `split_quad_submit` is active, the inset image is transitioned in the second
+            // command buffer after its own semaphore wait.
+            let mut image_barriers = [vk::ImageMemoryBarrier::default(); 3];
+            let mut barrier_count = 0usize;
+            for (eye, imp) in eye_imports.iter().enumerate() {
+                if let Some((img, _, _, _, _, is_ext, first_use, _)) = *imp {
+                    if !active_per_eye && eye == 1 {
+                        continue;
+                    }
+                    image_barriers[barrier_count] = make_ahb_barrier(img, is_ext, first_use);
+                    barrier_count += 1;
+                }
+            }
+            if !split_quad_submit
+                && let Some((_, inset_img, _, _, _, inset_is_ext, first_use, _)) = inset_import
+            {
+                image_barriers[barrier_count] =
+                    make_ahb_barrier(inset_img, inset_is_ext, first_use);
+                barrier_count += 1;
+            }
+            if barrier_count > 0 {
+                unsafe {
+                    device.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &image_barriers[..barrier_count],
+                    );
+                }
+            }
+
+            // Update per-eye app-driven OPTIMAL FDM images for this `ring_slot` (whose fence
+            // has already signaled) via a tiny 12.8 KB staging copy into
+            // `FRAGMENT_DENSITY_MAP_OPTIMAL_EXT` layout before binning/rasterization.
+            // Skip when neither eye has a draw (clear-only startup frames use the plain
+            // render pass to avoid an Adreno 650 `vulkan.kona.so` SIGSEGV on 0-draw FDM).
+            let has_any_draw =
+                (0..2).any(|i| eye_imports[i].is_some() && eye_main_pipes[i].is_some());
+            let mut app_fdm_fbs = [vk::Framebuffer::null(); 2];
+            if has_any_draw && let Some(ref app_fdm_cell) = self.app_fdm {
+                let mut app_fdm = app_fdm_cell.borrow_mut();
+                let level = app_fdm.level;
+                let mut centers_uv = [Vec2::splat(0.5); 2];
+                for (view_idx, center_uv) in centers_uv.iter_mut().enumerate() {
+                    *center_uv = if self.foveated_encoding.is_some() {
+                        ffe_eye_center_uv(&precomputed_ffe[view_idx], view_idx)
+                    } else {
+                        ndc_to_fdm_uv(fdm_centers_ndc.unwrap_or([Vec2::ZERO; 2])[view_idx])
+                    };
+                }
+                if !app_fdm.logged_dynamic_update
+                    && let Some(shifts) = foveation_center_shifts
+                    && (shifts[0].length_squared() > 1e-4 || shifts[1].length_squared() > 1e-4)
+                {
+                    app_fdm.logged_dynamic_update = true;
+                    balvr_common::info!(
+                        "App-driven eye-tracked FDM updated to dynamic gaze: \
+                             L shift=({:.2},{:.2}) center_uv=({:.2},{:.2}), \
+                             R shift=({:.2},{:.2}) center_uv=({:.2},{:.2})",
+                        shifts[0].x,
+                        shifts[0].y,
+                        centers_uv[0].x,
+                        centers_uv[0].y,
+                        shifts[1].x,
+                        shifts[1].y,
+                        centers_uv[1].x,
+                        centers_uv[1].y,
+                    );
+                }
+                let mut pre_barriers = [vk::ImageMemoryBarrier::default(); 2];
+                let mut post_barriers = [vk::ImageMemoryBarrier::default(); 2];
+                let mut copy_pairs = [(vk::Buffer::null(), vk::Image::null(), UVec2::ZERO); 2];
+                let mut dirty_count = 0usize;
+                let subresource = vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                };
+                for (view_idx, vp) in view_params.iter().enumerate() {
+                    app_fdm_fbs[view_idx] =
+                        app_fdm.framebuffers[view_idx][vp.swapchain_index as usize][ring_slot];
+                    let center = centers_uv[view_idx];
+                    if app_fdm.slot_centers[view_idx][ring_slot]
+                        .is_some_and(|prev| prev.distance_squared(center) < 1e-6)
+                        && app_fdm.slot_standalone_quad[view_idx][ring_slot] == use_standalone_quad
+                    {
+                        continue;
+                    }
+                    app_fdm.slot_centers[view_idx][ring_slot] = Some(center);
+                    app_fdm.slot_standalone_quad[view_idx][ring_slot] = use_standalone_quad;
+                    let fdm_img = &mut app_fdm.images[view_idx][ring_slot];
+                    let size = fdm_img.size;
+                    unsafe {
+                        fill_radial_fdm(
+                            fdm_img.staging_slice_mut(),
+                            size,
+                            center,
+                            level,
+                            use_standalone_quad,
+                        );
+                    }
+                    copy_pairs[dirty_count] = (fdm_img.staging_buffer, fdm_img.image, size);
+                    pre_barriers[dirty_count] = vk::ImageMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::empty())
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .old_layout(vk::ImageLayout::UNDEFINED)
+                        .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(fdm_img.image)
+                        .subresource_range(subresource);
+                    post_barriers[dirty_count] = vk::ImageMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::FRAGMENT_DENSITY_MAP_READ_EXT)
+                        .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                        .new_layout(vk::ImageLayout::FRAGMENT_DENSITY_MAP_OPTIMAL_EXT)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(fdm_img.image)
+                        .subresource_range(subresource);
+                    dirty_count += 1;
+                }
+                if dirty_count > 0 {
+                    unsafe {
+                        device.cmd_pipeline_barrier(
+                            cmd,
+                            vk::PipelineStageFlags::TOP_OF_PIPE,
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::DependencyFlags::empty(),
+                            &[],
+                            &[],
+                            &pre_barriers[..dirty_count],
+                        );
+                        for &(src_buf, dst_img, size) in &copy_pairs[..dirty_count] {
+                            let region = [vk::BufferImageCopy {
+                                buffer_offset: 0,
+                                buffer_row_length: 0,
+                                buffer_image_height: 0,
+                                image_subresource: vk::ImageSubresourceLayers {
+                                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                                    mip_level: 0,
+                                    base_array_layer: 0,
+                                    layer_count: 1,
+                                },
+                                image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                                image_extent: vk::Extent3D {
+                                    width: size.x,
+                                    height: size.y,
+                                    depth: 1,
+                                },
+                            }];
+                            device.cmd_copy_buffer_to_image(
+                                cmd,
+                                src_buf,
+                                dst_img,
+                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                &region,
+                            );
+                        }
+                        device.cmd_pipeline_barrier(
+                            cmd,
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::PipelineStageFlags::FRAGMENT_DENSITY_PROCESS_EXT,
+                            vk::DependencyFlags::empty(),
+                            &[],
+                            &[],
+                            &post_barriers[..dirty_count],
+                        );
+                    }
+                }
+            }
+
+            for (view_idx, vp) in view_params.iter().enumerate() {
+                let eye_slot = &self.eyes[view_idx].slots[vp.swapchain_index as usize];
+                let has_draw =
+                    eye_imports[view_idx].is_some() && eye_main_pipes[view_idx].is_some();
+                let is_identity_reproj =
+                    view_params_eq(vp.input_view_params, vp.output_view_params);
+                let full_opaque_draw = has_draw && is_identity_reproj;
+                // Never begin an FDM render pass with 0 draws: Adreno 650's `vulkan.kona.so`
+                // dereferences `NULL + 0x10` in `vkEndCommandBuffer` on an empty FDM draw list.
+                let use_fdm_pass = eye_slot.uses_fdm && has_draw;
+                let render_pass = match (use_fdm_pass, full_opaque_draw) {
+                    (true, true) => self.eyes[view_idx].render_pass_fdm_noclear.unwrap(),
+                    (true, false) => self.eyes[view_idx].render_pass_fdm.unwrap(),
+                    (false, true) => self.eyes[view_idx].render_pass_plain_noclear,
+                    (false, false) => self.eyes[view_idx].render_pass_plain,
+                };
+                let framebuffer = if !use_fdm_pass {
+                    eye_slot.plain_framebuffer
+                } else if app_fdm_fbs[view_idx] != vk::Framebuffer::null() {
+                    app_fdm_fbs[view_idx]
+                } else {
+                    eye_slot.fdm_framebuffer
+                };
+                let rp_clear_values: &[vk::ClearValue] =
+                    if full_opaque_draw { &[] } else { &clear_values };
+                let rp_begin = vk::RenderPassBeginInfo::default()
+                    .render_pass(render_pass)
+                    .framebuffer(framebuffer)
+                    .render_area(scissor[0])
+                    .clear_values(rp_clear_values);
+
+                unsafe {
+                    device.cmd_begin_render_pass(cmd, &rp_begin, vk::SubpassContents::INLINE);
+                }
+
+                if let (
+                    Some((_, main_set, _, _, _, _, _, main_scale)),
+                    Some((pipe_layout, pipeline)),
+                ) = (eye_imports[view_idx], eye_main_pipes[view_idx])
+                {
+                    let transform = if is_identity_reproj {
+                        Mat4::from_scale(Vec3::new(2.0, 2.0, 1.0))
+                    } else {
+                        compute_reprojection_transform(vp.input_view_params, vp.output_view_params)
+                    };
+                    let ffe_eye = precomputed_ffe[view_idx];
+
+                    let (mut passthrough_mode, mut blend_alpha, mut ck0, mut ck1, ck2) = (
+                        base_passthrough_mode,
+                        base_blend_alpha,
+                        base_ck0,
+                        base_ck1,
+                        base_ck2,
+                    );
+                    let view_holes = flashlight[view_idx];
+                    if view_holes[0].is_some() || view_holes[1].is_some() {
+                        passthrough_mode = 0;
+                        blend_alpha = match passthrough {
+                            Some(PassthroughMode::Blend { threshold, .. }) => 1.0 - threshold,
+                            _ => 1.0,
+                        };
+                        let hole_vec = |h: Option<FlashlightHole>| match h {
+                            Some(hole) => Vec4::new(
+                                hole.center_px.x,
+                                hole.center_px.y,
+                                hole.radius_px,
+                                hole.feather_px,
+                            ),
+                            None => Vec4::ZERO,
+                        };
+                        ck0 = hole_vec(view_holes[0]);
+                        ck1 = hole_vec(view_holes[1]);
+                    }
+
+                    let flags = u32::from(ffe_enabled) | (u32::from(active_per_eye) << 1);
+                    let has_flashlight = view_holes[0].is_some() || view_holes[1].is_some();
+
+                    let inset_geom = inset_geoms[view_idx];
+
+                    let (x_lo, x_hi, y_lo, y_hi) = if ffe_enabled {
+                        if view_idx == 1 {
+                            (
+                                1.0 - ffe_eye.bounds[2],
+                                1.0 - ffe_eye.bounds[0],
+                                ffe_eye.bounds[1],
+                                ffe_eye.bounds[3],
+                            )
+                        } else {
+                            (
+                                ffe_eye.bounds[0],
+                                ffe_eye.bounds[2],
+                                ffe_eye.bounds[1],
+                                ffe_eye.bounds[3],
+                            )
+                        }
+                    } else {
+                        (0.0, 1.0, 0.0, 1.0)
+                    };
+
+                    let cutout_rect_and_r = inset_geom.and_then(|(_, _, q, edge_fade, _)| {
+                        let can_cutout = passthrough_mode == 0
+                            && !has_flashlight
+                            && blend_alpha >= 0.999
+                            && edge_fade < 0.85
+                            && q[0] >= x_lo + 1e-4
+                            && q[2] <= x_hi - 1e-4
+                            && q[1] >= y_lo + 1e-4
+                            && q[3] <= y_hi - 1e-4
+                            && (q[2] - q[0]) > 1e-3
+                            && (q[3] - q[1]) > 1e-3;
+                        // Slightly more conservative inset when the foveal inset is a separate
+                        // OpenXR quad so ATW bilinear filtering never exposes a seam.
+                        let safety = if use_standalone_quad { 0.90 } else { 0.94 };
+                        can_cutout.then_some((q, (1.0 - edge_fade) * safety))
+                    });
+
+                    const MAIN_FFE_GRID_VERTS: u32 = 33 * 33 * 6; // 6534
+                    const CUTOUT_VERTS: u32 = 24 * 3; // 72 (4 frame strips + 8-gon ring)
+                    let (main_draw_mode, main_vert_count, main_quad_rect, cutout_r) =
+                        if let Some((crect, r_cut)) = cutout_rect_and_r {
+                            let verts = if ffe_enabled {
+                                MAIN_FFE_GRID_VERTS + CUTOUT_VERTS
+                            } else {
+                                CUTOUT_VERTS
+                            };
+                            (2u32, verts, crect, r_cut)
+                        } else if ffe_enabled {
+                            (1u32, MAIN_FFE_GRID_VERTS, [0.0, 0.0, 1.0, 1.0], 0.0)
+                        } else {
+                            (0u32, 6u32, [0.0, 0.0, 1.0, 1.0], 0.0)
+                        };
+
+                    // Draw #1: Vertex-mesh FFE main eye (zero per-pixel sqrt/FFE branches, and
+                    // watertight 8-gon cutout around the opaque foveal inset core).
+                    let main_ubo = DirectStreamUniforms {
+                        reprojection_transform: transform.to_cols_array(),
+                        ffe_bounds: ffe_eye.bounds,
+                        ffe_center: ffe_eye.center,
+                        ffe_left_arg: ffe_eye.left_arg,
+                        ffe_left_out: ffe_eye.left_out,
+                        ffe_right_arg: ffe_eye.right_arg,
+                        ffe_right_out: ffe_eye.right_out,
+                        transfer_poly_0,
+                        transfer_poly_1,
+                        ck_channel0: ck0.to_array(),
+                        ck_channel1: ck1.to_array(),
+                        ck_channel2: ck2.to_array(),
+                        main_and_inset_scale: [main_scale.x, main_scale.y, 1.0, 1.0],
+                        inset_rect: [0.0, 0.0, 1.0, 1.0],
+                        inset_params: [cutout_r, 0.0, self.encoding_gamma, blend_alpha],
+                        quad_uv_rect: main_quad_rect,
+                        meta: [view_idx as u32, passthrough_mode, main_draw_mode, flags],
+                        tone_params: resolved_main_tone_params,
+                    };
+                    let main_ubo_offset = self.ubo_ring.write(ring_slot, &main_ubo);
+
+                    unsafe {
+                        device.cmd_set_viewport(cmd, 0, &viewport);
+                        device.cmd_set_scissor(cmd, 0, &scissor);
+                        device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
+                        device.cmd_bind_descriptor_sets(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            pipe_layout,
+                            0,
+                            &[main_set, self.ubo_ring.descriptor_set],
+                            &[main_ubo_offset],
+                        );
+                        device.cmd_draw(cmd, main_vert_count, 1, 0, 0);
+                    }
+
+                    // Draw #2: 2-ring 24-gon circular foveal 4:4:4 inset blended directly in
+                    // GMEM tile memory (zero corner waste, zero `discard`, zero per-pixel FFE).
+                    // Skipped when rendering into dedicated per-eye OpenXR quad swapchains.
+                    if !use_standalone_quad
+                        && let (
+                            Some((_, _, inset_set, _, _, _, _, inset_scale)),
+                            Some((inset_pipe_layout, inset_pipeline)),
+                            Some((origin_uv, size_uv, quad_uv, edge_fade, inset_size)),
+                        ) = (&inset_import, eye_inset_pipes[view_idx], inset_geom)
+                    {
+                        let (inset_draw_mode, inset_vert_count) = if edge_fade > 0.0 {
+                            (3u32, 72 * 3) // 24 inner + 48 outer ring tris
+                        } else {
+                            (4u32, 6u32)
+                        };
+                        let inset_ubo = DirectStreamUniforms {
+                            reprojection_transform: transform.to_cols_array(),
+                            ffe_bounds: ffe_eye.bounds,
+                            ffe_center: ffe_eye.center,
+                            ffe_left_arg: ffe_eye.left_arg,
+                            ffe_left_out: ffe_eye.left_out,
+                            ffe_right_arg: ffe_eye.right_arg,
+                            ffe_right_out: ffe_eye.right_out,
+                            transfer_poly_0: inset_poly_0,
+                            transfer_poly_1: inset_poly_1,
+                            ck_channel0: [0.0; 4],
+                            ck_channel1: [0.0; 4],
+                            ck_channel2: [0.0; 4],
+                            main_and_inset_scale: [
+                                main_scale.x,
+                                main_scale.y,
+                                inset_scale.x,
+                                inset_scale.y,
+                            ],
+                            inset_rect: [origin_uv.x, origin_uv.y, size_uv.x, size_uv.y],
+                            inset_params: [edge_fade, 0.5 / inset_size as f32, 1.0, blend_alpha],
+                            quad_uv_rect: quad_uv,
+                            meta: [view_idx as u32, 0, inset_draw_mode, flags],
+                            tone_params: resolved_inset_tone_params,
+                        };
+                        let inset_ubo_offset = self.ubo_ring.write(ring_slot, &inset_ubo);
+                        unsafe {
+                            device.cmd_bind_pipeline(
+                                cmd,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                inset_pipeline,
+                            );
+                            device.cmd_bind_descriptor_sets(
+                                cmd,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                inset_pipe_layout,
+                                0,
+                                &[*inset_set, self.ubo_ring.descriptor_set],
+                                &[inset_ubo_offset],
+                            );
+                            device.cmd_draw(cmd, inset_vert_count, 1, 0, 0);
                         }
                     }
+                }
+
+                unsafe {
+                    device.cmd_end_render_pass(cmd);
+                }
+            }
+
+            if let Some(ref timer_cell) = self.gpu_timer {
+                let timer = timer_cell.borrow();
+                let base_q = (ring_slot * 4) as u32;
+                unsafe {
+                    device.cmd_write_timestamp(
+                        cmd,
+                        vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                        timer.pool,
+                        base_q + 1,
+                    );
+                }
+            }
+        };
+
+        let rendered_quad_uvs = if split_quad_submit {
+            let record_quad = |cmd: vk::CommandBuffer, ring_slot: usize| {
+                let mut quad_uvs: [Option<[f32; 4]>; 2] = [None, None];
+                if let Some(ref timer_cell) = self.gpu_timer {
+                    let timer = timer_cell.borrow();
+                    let base_q = (ring_slot * 4) as u32;
                     unsafe {
-                        device.cmd_reset_query_pool(cmd, timer.pool, base_q, 2);
+                        device.cmd_reset_query_pool(cmd, timer.pool, base_q + 2, 2);
                         device.cmd_write_timestamp(
                             cmd,
                             vk::PipelineStageFlags::TOP_OF_PIPE,
                             timer.pool,
-                            base_q,
+                            base_q + 2,
                         );
                     }
                 }
 
-                // Transition / make visible external AHB images in one batched barrier before any
-                // render pass begins. `src_stage = FRAGMENT_SHADER` chains after the
-                // `FRAGMENT_SHADER` external `SYNC_FD` semaphore waits so texture cache
-                // invalidation happens after writes complete on the producer queue.
-                let mut image_barriers = [vk::ImageMemoryBarrier::default(); 3];
-                let mut barrier_count = 0usize;
-                let mut push_ahb_barrier = |img: vk::Image, is_ext: bool, first_use: bool| {
-                    let dst_layout = if is_ext {
-                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-                    } else {
-                        vk::ImageLayout::GENERAL
-                    };
-                    image_barriers[barrier_count] = vk::ImageMemoryBarrier::default()
-                        .src_access_mask(vk::AccessFlags::empty())
-                        .dst_access_mask(vk::AccessFlags::SHADER_READ)
-                        .old_layout(if first_use {
-                            vk::ImageLayout::UNDEFINED
-                        } else {
-                            dst_layout
-                        })
-                        .new_layout(dst_layout)
-                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .image(img)
-                        .subresource_range(vk::ImageSubresourceRange {
-                            aspect_mask: vk::ImageAspectFlags::COLOR,
-                            base_mip_level: 0,
-                            level_count: 1,
-                            base_array_layer: 0,
-                            layer_count: 1,
-                        });
-                    barrier_count += 1;
-                };
-                for (eye, imp) in eye_imports.iter().enumerate() {
-                    if let Some((img, _, _, _, _, is_ext, first_use, _)) = *imp {
-                        if !active_per_eye && eye == 1 {
-                            continue;
-                        }
-                        push_ahb_barrier(img, is_ext, first_use);
-                    }
-                }
                 if let Some((_, inset_img, _, _, _, inset_is_ext, first_use, _)) = inset_import {
-                    push_ahb_barrier(inset_img, inset_is_ext, first_use);
-                }
-                if barrier_count > 0 {
+                    let barrier = [make_ahb_barrier(inset_img, inset_is_ext, first_use)];
                     unsafe {
                         device.cmd_pipeline_barrier(
                             cmd,
@@ -1672,497 +2214,42 @@ impl DirectStreamBackend {
                             vk::DependencyFlags::empty(),
                             &[],
                             &[],
-                            &image_barriers[..barrier_count],
+                            &barrier,
                         );
                     }
                 }
 
-                let precomputed_ffe = *self.precomputed_ffe.borrow();
-                let toe_k = tone_params[3].clamp(0.0, 1.0);
-                let (transfer_poly_0, transfer_poly_1, main_poly_thresh) =
-                    if let Some(base_poly) = self.transfer_poly {
-                        if toe_k <= 1e-4 {
-                            base_poly
-                        } else {
-                            let mut cache = self.toe_transfer_poly_cache.borrow_mut();
-                            if (toe_k - cache.0).abs() > 0.002 {
-                                if let Some(fitted) =
-                                    fit_srgb_gamma_toe_polynomial(self.encoding_gamma, toe_k)
-                                {
-                                    *cache = (toe_k, fitted);
-                                }
-                            }
-                            cache.1
-                        }
-                    } else {
-                        ([0.0; 4], [0.0; 4], 0.04045)
-                    };
-                let (inset_poly_0, inset_poly_1, inset_poly_thresh) = self
-                    .inset_transfer_poly
-                    .unwrap_or(([0.0; 4], [0.0; 4], 0.04045));
-                let resolved_inset_tone_params = [
-                    tone_params[0].clamp(0.0, 0.1),
-                    tone_params[1].clamp(0.0, 0.5),
-                    if tone_params[2] > 0.0 && self.inset_transfer_poly.is_some() {
-                        0.5 / 255.0
-                    } else {
-                        0.0
-                    },
-                    inset_poly_thresh,
-                ];
-                let resolved_main_tone_params = [
-                    resolved_inset_tone_params[0],
-                    resolved_inset_tone_params[1],
-                    resolved_inset_tone_params[2],
-                    main_poly_thresh,
-                ];
-
-                // Update per-eye app-driven OPTIMAL FDM images for this `ring_slot` (whose fence
-                // has already signaled) via a tiny 12.8 KB staging copy into
-                // `FRAGMENT_DENSITY_MAP_OPTIMAL_EXT` layout before binning/rasterization.
-                // Skip when neither eye has a draw (clear-only startup frames use the plain
-                // render pass to avoid an Adreno 650 `vulkan.kona.so` SIGSEGV on 0-draw FDM).
-                let has_any_draw = (0..2)
-                    .any(|i| eye_imports[i].is_some() && eye_main_pipes[i].is_some());
-                let mut app_fdm_fbs = [vk::Framebuffer::null(); 2];
-                if has_any_draw && let Some(ref app_fdm_cell) = self.app_fdm {
-                    let mut app_fdm = app_fdm_cell.borrow_mut();
-                    let level = app_fdm.level;
-                    let mut centers_uv = [Vec2::splat(0.5); 2];
-                    for (view_idx, center_uv) in centers_uv.iter_mut().enumerate() {
-                        *center_uv = if self.foveated_encoding.is_some() {
-                            ffe_eye_center_uv(&precomputed_ffe[view_idx], view_idx)
-                        } else {
-                            ndc_to_fdm_uv(fdm_centers_ndc.unwrap_or([Vec2::ZERO; 2])[view_idx])
-                        };
-                    }
-                    if !app_fdm.logged_dynamic_update
-                        && let Some(shifts) = foveation_center_shifts
-                        && (shifts[0].length_squared() > 1e-4 || shifts[1].length_squared() > 1e-4)
-                    {
-                        app_fdm.logged_dynamic_update = true;
-                        balvr_common::info!(
-                            "App-driven eye-tracked FDM updated to dynamic gaze: \
-                             L shift=({:.2},{:.2}) center_uv=({:.2},{:.2}), \
-                             R shift=({:.2},{:.2}) center_uv=({:.2},{:.2})",
-                            shifts[0].x,
-                            shifts[0].y,
-                            centers_uv[0].x,
-                            centers_uv[0].y,
-                            shifts[1].x,
-                            shifts[1].y,
-                            centers_uv[1].x,
-                            centers_uv[1].y,
-                        );
-                    }
-                    let mut pre_barriers = [vk::ImageMemoryBarrier::default(); 2];
-                    let mut post_barriers = [vk::ImageMemoryBarrier::default(); 2];
-                    let mut copy_pairs = [(vk::Buffer::null(), vk::Image::null(), UVec2::ZERO); 2];
-                    let mut dirty_count = 0usize;
-                    let subresource = vk::ImageSubresourceRange {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        base_mip_level: 0,
-                        level_count: 1,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    };
-                    for (view_idx, vp) in view_params.iter().enumerate() {
-                        app_fdm_fbs[view_idx] =
-                            app_fdm.framebuffers[view_idx][vp.swapchain_index as usize][ring_slot];
-                        let center = centers_uv[view_idx];
-                        if app_fdm.slot_centers[view_idx][ring_slot]
-                            .is_some_and(|prev| prev.distance_squared(center) < 1e-6)
-                            && app_fdm.slot_standalone_quad[view_idx][ring_slot]
-                                == use_standalone_quad
-                        {
+                if let (
+                    Some((quad_fbs, quad_size)),
+                    Some((_, _, inset_set, _, _, _, _, inset_scale)),
+                ) = (inset_quad_pass, &inset_import)
+                {
+                    let flags = u32::from(ffe_enabled) | (u32::from(active_per_eye) << 1);
+                    let quad_scissor = [vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent: vk::Extent2D {
+                            width: quad_size,
+                            height: quad_size,
+                        },
+                    }];
+                    let quad_viewport = [vk::Viewport {
+                        x: 0.0,
+                        y: 0.0,
+                        width: quad_size as f32,
+                        height: quad_size as f32,
+                        min_depth: 0.0,
+                        max_depth: 1.0,
+                    }];
+                    for view_idx in 0..2 {
+                        let (
+                            Some((inset_pipe_layout, inset_pipeline)),
+                            Some((origin_uv, size_uv, quad_uv, edge_fade, inset_size)),
+                        ) = (eye_inset_pipes[view_idx], inset_geoms[view_idx])
+                        else {
                             continue;
-                        }
-                        app_fdm.slot_centers[view_idx][ring_slot] = Some(center);
-                        app_fdm.slot_standalone_quad[view_idx][ring_slot] = use_standalone_quad;
-                        let fdm_img = &mut app_fdm.images[view_idx][ring_slot];
-                        let size = fdm_img.size;
-                        unsafe {
-                            fill_radial_fdm(
-                                fdm_img.staging_slice_mut(),
-                                size,
-                                center,
-                                level,
-                                use_standalone_quad,
-                            );
-                        }
-                        copy_pairs[dirty_count] = (fdm_img.staging_buffer, fdm_img.image, size);
-                        pre_barriers[dirty_count] = vk::ImageMemoryBarrier::default()
-                            .src_access_mask(vk::AccessFlags::empty())
-                            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                            .old_layout(vk::ImageLayout::UNDEFINED)
-                            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                            .image(fdm_img.image)
-                            .subresource_range(subresource);
-                        post_barriers[dirty_count] = vk::ImageMemoryBarrier::default()
-                            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                            .dst_access_mask(vk::AccessFlags::FRAGMENT_DENSITY_MAP_READ_EXT)
-                            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                            .new_layout(vk::ImageLayout::FRAGMENT_DENSITY_MAP_OPTIMAL_EXT)
-                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                            .image(fdm_img.image)
-                            .subresource_range(subresource);
-                        dirty_count += 1;
-                    }
-                    if dirty_count > 0 {
-                        unsafe {
-                            device.cmd_pipeline_barrier(
-                                cmd,
-                                vk::PipelineStageFlags::TOP_OF_PIPE,
-                                vk::PipelineStageFlags::TRANSFER,
-                                vk::DependencyFlags::empty(),
-                                &[],
-                                &[],
-                                &pre_barriers[..dirty_count],
-                            );
-                            for &(src_buf, dst_img, size) in &copy_pairs[..dirty_count] {
-                                let region = [vk::BufferImageCopy {
-                                    buffer_offset: 0,
-                                    buffer_row_length: 0,
-                                    buffer_image_height: 0,
-                                    image_subresource: vk::ImageSubresourceLayers {
-                                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                                        mip_level: 0,
-                                        base_array_layer: 0,
-                                        layer_count: 1,
-                                    },
-                                    image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
-                                    image_extent: vk::Extent3D {
-                                        width: size.x,
-                                        height: size.y,
-                                        depth: 1,
-                                    },
-                                }];
-                                device.cmd_copy_buffer_to_image(
-                                    cmd,
-                                    src_buf,
-                                    dst_img,
-                                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                                    &region,
-                                );
-                            }
-                            device.cmd_pipeline_barrier(
-                                cmd,
-                                vk::PipelineStageFlags::TRANSFER,
-                                vk::PipelineStageFlags::FRAGMENT_DENSITY_PROCESS_EXT,
-                                vk::DependencyFlags::empty(),
-                                &[],
-                                &[],
-                                &post_barriers[..dirty_count],
-                            );
-                        }
-                    }
-                }
-
-                for (view_idx, vp) in view_params.iter().enumerate() {
-                    let eye_slot = &self.eyes[view_idx].slots[vp.swapchain_index as usize];
-                    let has_draw =
-                        eye_imports[view_idx].is_some() && eye_main_pipes[view_idx].is_some();
-                    let is_identity_reproj =
-                        view_params_eq(vp.input_view_params, vp.output_view_params);
-                    let full_opaque_draw = has_draw && is_identity_reproj;
-                    // Never begin an FDM render pass with 0 draws: Adreno 650's `vulkan.kona.so`
-                    // dereferences `NULL + 0x10` in `vkEndCommandBuffer` on an empty FDM draw list.
-                    let use_fdm_pass = eye_slot.uses_fdm && has_draw;
-                    let render_pass = match (use_fdm_pass, full_opaque_draw) {
-                        (true, true) => self.eyes[view_idx].render_pass_fdm_noclear.unwrap(),
-                        (true, false) => self.eyes[view_idx].render_pass_fdm.unwrap(),
-                        (false, true) => self.eyes[view_idx].render_pass_plain_noclear,
-                        (false, false) => self.eyes[view_idx].render_pass_plain,
-                    };
-                    let framebuffer = if !use_fdm_pass {
-                        eye_slot.plain_framebuffer
-                    } else if app_fdm_fbs[view_idx] != vk::Framebuffer::null() {
-                        app_fdm_fbs[view_idx]
-                    } else {
-                        eye_slot.fdm_framebuffer
-                    };
-                    let rp_clear_values: &[vk::ClearValue] =
-                        if full_opaque_draw { &[] } else { &clear_values };
-                    let rp_begin = vk::RenderPassBeginInfo::default()
-                        .render_pass(render_pass)
-                        .framebuffer(framebuffer)
-                        .render_area(scissor[0])
-                        .clear_values(rp_clear_values);
-
-                    unsafe {
-                        device.cmd_begin_render_pass(cmd, &rp_begin, vk::SubpassContents::INLINE);
-                    }
-
-                    if let (
-                        Some((_, main_set, _, _, _, _, _, main_scale)),
-                        Some((pipe_layout, pipeline)),
-                    ) = (eye_imports[view_idx], eye_main_pipes[view_idx])
-                    {
-                        let transform = if is_identity_reproj {
-                            Mat4::from_scale(Vec3::new(2.0, 2.0, 1.0))
-                        } else {
-                            compute_reprojection_transform(
-                                vp.input_view_params,
-                                vp.output_view_params,
-                            )
                         };
+                        quad_uvs[view_idx] = Some(quad_uv);
                         let ffe_eye = precomputed_ffe[view_idx];
-
-                        let (mut passthrough_mode, mut blend_alpha, mut ck0, mut ck1, ck2) = (
-                            base_passthrough_mode,
-                            base_blend_alpha,
-                            base_ck0,
-                            base_ck1,
-                            base_ck2,
-                        );
-                        let view_holes = flashlight[view_idx];
-                        if view_holes[0].is_some() || view_holes[1].is_some() {
-                            passthrough_mode = 0;
-                            blend_alpha = match passthrough {
-                                Some(PassthroughMode::Blend { threshold, .. }) => 1.0 - threshold,
-                                _ => 1.0,
-                            };
-                            let hole_vec = |h: Option<FlashlightHole>| match h {
-                                Some(hole) => Vec4::new(
-                                    hole.center_px.x,
-                                    hole.center_px.y,
-                                    hole.radius_px,
-                                    hole.feather_px,
-                                ),
-                                None => Vec4::ZERO,
-                            };
-                            ck0 = hole_vec(view_holes[0]);
-                            ck1 = hole_vec(view_holes[1]);
-                        }
-
-                        let ffe_enabled = self.foveated_encoding.is_some();
-                        let flags = u32::from(ffe_enabled) | (u32::from(active_per_eye) << 1);
-                        let has_flashlight =
-                            view_holes[0].is_some() || view_holes[1].is_some();
-
-                        // Precompute exact unpadded inset output-space UV rect so Draw #1 can cut
-                        // out the opaque 8-gon interior (zero main-eye overdraw on 1x1 FDM tiles!)
-                        // and Draw #2 can rasterize a tight 24-gon disk with zero `discard`.
-                        let inset_geom = inset_import.as_ref().and_then(|(inset, ..)| {
-                            eye_inset_pipes[view_idx]?;
-                            let enc_size = self.encoded_view_resolution.as_vec2();
-                            let origin_uv = inset.origins[view_idx].as_vec2() / enc_size;
-                            let size_uv = Vec2::splat(inset.size as f32) / enc_size;
-                            let quad_uv = inset_output_uv_rect(
-                                ffe_enabled,
-                                foveation_data.as_ref().unwrap(),
-                                view_idx,
-                                origin_uv,
-                                origin_uv + size_uv,
-                            );
-                            Some((origin_uv, size_uv, quad_uv, inset.edge_fade, inset.size))
-                        });
-
-                        let (x_lo, x_hi, y_lo, y_hi) = if ffe_enabled {
-                            if view_idx == 1 {
-                                (
-                                    1.0 - ffe_eye.bounds[2],
-                                    1.0 - ffe_eye.bounds[0],
-                                    ffe_eye.bounds[1],
-                                    ffe_eye.bounds[3],
-                                )
-                            } else {
-                                (
-                                    ffe_eye.bounds[0],
-                                    ffe_eye.bounds[2],
-                                    ffe_eye.bounds[1],
-                                    ffe_eye.bounds[3],
-                                )
-                            }
-                        } else {
-                            (0.0, 1.0, 0.0, 1.0)
-                        };
-
-                        let cutout_rect_and_r = inset_geom.and_then(|(_, _, q, edge_fade, _)| {
-                            let can_cutout = passthrough_mode == 0
-                                && !has_flashlight
-                                && blend_alpha >= 0.999
-                                && edge_fade < 0.85
-                                && q[0] >= x_lo + 1e-4
-                                && q[2] <= x_hi - 1e-4
-                                && q[1] >= y_lo + 1e-4
-                                && q[3] <= y_hi - 1e-4
-                                && (q[2] - q[0]) > 1e-3
-                                && (q[3] - q[1]) > 1e-3;
-                            // Slightly more conservative inset when the foveal inset is a separate
-                            // OpenXR quad so ATW bilinear filtering never exposes a seam.
-                            let safety = if use_standalone_quad { 0.90 } else { 0.94 };
-                            can_cutout.then_some((q, (1.0 - edge_fade) * safety))
-                        });
-
-                        const MAIN_FFE_GRID_VERTS: u32 = 33 * 33 * 6; // 6534
-                        const CUTOUT_VERTS: u32 = 24 * 3; // 72 (4 frame strips + 8-gon ring)
-                        let (main_draw_mode, main_vert_count, main_quad_rect, cutout_r) =
-                            if let Some((crect, r_cut)) = cutout_rect_and_r {
-                                let verts = if ffe_enabled {
-                                    MAIN_FFE_GRID_VERTS + CUTOUT_VERTS
-                                } else {
-                                    CUTOUT_VERTS
-                                };
-                                (2u32, verts, crect, r_cut)
-                            } else if ffe_enabled {
-                                (1u32, MAIN_FFE_GRID_VERTS, [0.0, 0.0, 1.0, 1.0], 0.0)
-                            } else {
-                                (0u32, 6u32, [0.0, 0.0, 1.0, 1.0], 0.0)
-                            };
-
-                        // Draw #1: Vertex-mesh FFE main eye (zero per-pixel sqrt/FFE branches, and
-                        // watertight 8-gon cutout around the opaque foveal inset core).
-                        let main_ubo = DirectStreamUniforms {
-                            reprojection_transform: transform.to_cols_array(),
-                            ffe_bounds: ffe_eye.bounds,
-                            ffe_center: ffe_eye.center,
-                            ffe_left_arg: ffe_eye.left_arg,
-                            ffe_left_out: ffe_eye.left_out,
-                            ffe_right_arg: ffe_eye.right_arg,
-                            ffe_right_out: ffe_eye.right_out,
-                            transfer_poly_0,
-                            transfer_poly_1,
-                            ck_channel0: ck0.to_array(),
-                            ck_channel1: ck1.to_array(),
-                            ck_channel2: ck2.to_array(),
-                            main_and_inset_scale: [main_scale.x, main_scale.y, 1.0, 1.0],
-                            inset_rect: [0.0, 0.0, 1.0, 1.0],
-                            inset_params: [cutout_r, 0.0, self.encoding_gamma, blend_alpha],
-                            quad_uv_rect: main_quad_rect,
-                            meta: [view_idx as u32, passthrough_mode, main_draw_mode, flags],
-                            tone_params: resolved_main_tone_params,
-                        };
-                        let main_ubo_offset = self.ubo_ring.write(ring_slot, &main_ubo);
-
-                        unsafe {
-                            device.cmd_set_viewport(cmd, 0, &viewport);
-                            device.cmd_set_scissor(cmd, 0, &scissor);
-                            device.cmd_bind_pipeline(
-                                cmd,
-                                vk::PipelineBindPoint::GRAPHICS,
-                                pipeline,
-                            );
-                            device.cmd_bind_descriptor_sets(
-                                cmd,
-                                vk::PipelineBindPoint::GRAPHICS,
-                                pipe_layout,
-                                0,
-                                &[main_set, self.ubo_ring.descriptor_set],
-                                &[main_ubo_offset],
-                            );
-                            device.cmd_draw(cmd, main_vert_count, 1, 0, 0);
-                        }
-
-                        // Draw #2: 2-ring 24-gon circular foveal 4:4:4 inset blended directly in
-                        // GMEM tile memory (zero corner waste, zero `discard`, zero per-pixel FFE).
-                        // Skipped when rendering into dedicated per-eye OpenXR quad swapchains.
-                        if !use_standalone_quad
-                            && let (
-                                Some((_, _, inset_set, _, _, _, _, inset_scale)),
-                                Some((inset_pipe_layout, inset_pipeline)),
-                                Some((origin_uv, size_uv, quad_uv, edge_fade, inset_size)),
-                            ) = (&inset_import, eye_inset_pipes[view_idx], inset_geom)
-                        {
-                            let (inset_draw_mode, inset_vert_count) = if edge_fade > 0.0 {
-                                (3u32, 72 * 3) // 24 inner + 48 outer ring tris
-                            } else {
-                                (4u32, 6u32)
-                            };
-                            let inset_ubo = DirectStreamUniforms {
-                                reprojection_transform: transform.to_cols_array(),
-                                ffe_bounds: ffe_eye.bounds,
-                                ffe_center: ffe_eye.center,
-                                ffe_left_arg: ffe_eye.left_arg,
-                                ffe_left_out: ffe_eye.left_out,
-                                ffe_right_arg: ffe_eye.right_arg,
-                                ffe_right_out: ffe_eye.right_out,
-                                transfer_poly_0: inset_poly_0,
-                                transfer_poly_1: inset_poly_1,
-                                ck_channel0: [0.0; 4],
-                                ck_channel1: [0.0; 4],
-                                ck_channel2: [0.0; 4],
-                                main_and_inset_scale: [
-                                    main_scale.x,
-                                    main_scale.y,
-                                    inset_scale.x,
-                                    inset_scale.y,
-                                ],
-                                inset_rect: [origin_uv.x, origin_uv.y, size_uv.x, size_uv.y],
-                                inset_params: [
-                                    edge_fade,
-                                    0.5 / inset_size as f32,
-                                    1.0,
-                                    blend_alpha,
-                                ],
-                                quad_uv_rect: quad_uv,
-                                meta: [view_idx as u32, 0, inset_draw_mode, flags],
-                                tone_params: resolved_inset_tone_params,
-                            };
-                            let inset_ubo_offset = self.ubo_ring.write(ring_slot, &inset_ubo);
-                            unsafe {
-                                device.cmd_bind_pipeline(
-                                    cmd,
-                                    vk::PipelineBindPoint::GRAPHICS,
-                                    inset_pipeline,
-                                );
-                                device.cmd_bind_descriptor_sets(
-                                    cmd,
-                                    vk::PipelineBindPoint::GRAPHICS,
-                                    inset_pipe_layout,
-                                    0,
-                                    &[*inset_set, self.ubo_ring.descriptor_set],
-                                    &[inset_ubo_offset],
-                                );
-                                device.cmd_draw(cmd, inset_vert_count, 1, 0, 0);
-                            }
-                        }
-                    }
-
-                    unsafe {
-                        device.cmd_end_render_pass(cmd);
-                    }
-
-                    // Standalone per-eye OpenXR quad swapchain pass for PyroWave 4:4:4 foveal inset.
-                    if let (
-                        Some((quad_fbs, quad_size)),
-                        Some((inset, _, inset_set, _, _, _, _, inset_scale)),
-                        Some((inset_pipe_layout, inset_pipeline)),
-                    ) = (inset_quad_pass, &inset_import, eye_inset_pipes[view_idx])
-                    {
-                        let ffe_enabled = self.foveated_encoding.is_some();
-                        let enc_size = self.encoded_view_resolution.as_vec2();
-                        let origin_uv = inset.origins[view_idx].as_vec2() / enc_size;
-                        let size_uv = Vec2::splat(inset.size as f32) / enc_size;
-                        let quad_uv = inset_output_uv_rect(
-                            ffe_enabled,
-                            foveation_data.as_ref().unwrap(),
-                            view_idx,
-                            origin_uv,
-                            origin_uv + size_uv,
-                        );
-                        rendered_quad_uvs[view_idx] = Some(quad_uv);
-
-                        let ffe_eye = precomputed_ffe[view_idx];
-                        let flags = u32::from(ffe_enabled) | (u32::from(active_per_eye) << 1);
-                        let quad_scissor = [vk::Rect2D {
-                            offset: vk::Offset2D { x: 0, y: 0 },
-                            extent: vk::Extent2D {
-                                width: quad_size,
-                                height: quad_size,
-                            },
-                        }];
-                        let quad_viewport = [vk::Viewport {
-                            x: 0.0,
-                            y: 0.0,
-                            width: quad_size as f32,
-                            height: quad_size as f32,
-                            min_depth: 0.0,
-                            max_depth: 1.0,
-                        }];
                         let quad_ubo = DirectStreamUniforms {
                             reprojection_transform: Mat4::IDENTITY.to_cols_array(),
                             ffe_bounds: ffe_eye.bounds,
@@ -2178,12 +2265,7 @@ impl DirectStreamBackend {
                             ck_channel2: [0.0; 4],
                             main_and_inset_scale: [1.0, 1.0, inset_scale.x, inset_scale.y],
                             inset_rect: [origin_uv.x, origin_uv.y, size_uv.x, size_uv.y],
-                            inset_params: [
-                                inset.edge_fade,
-                                0.5 / inset.size as f32,
-                                1.0,
-                                1.0,
-                            ],
+                            inset_params: [edge_fade, 0.5 / inset_size as f32, 1.0, 1.0],
                             quad_uv_rect: quad_uv,
                             meta: [view_idx as u32, 0, 5u32, flags],
                             tone_params: resolved_inset_tone_params,
@@ -2223,17 +2305,37 @@ impl DirectStreamBackend {
 
                 if let Some(ref timer_cell) = self.gpu_timer {
                     let timer = timer_cell.borrow();
-                    let base_q = (ring_slot * 2) as u32;
+                    let base_q = (ring_slot * 4) as u32;
                     unsafe {
                         device.cmd_write_timestamp(
                             cmd,
                             vk::PipelineStageFlags::BOTTOM_OF_PIPE,
                             timer.pool,
-                            base_q + 1,
+                            base_q + 3,
                         );
                     }
                 }
-            });
+                quad_uvs
+            };
+            self.context.cmd_ring.borrow_mut().record_and_submit_split(
+                &main_wait_semaphores[..main_wait_count],
+                &wait_stages[..main_wait_count],
+                &inset_wait_semaphores[..inset_wait_count],
+                &wait_stages[..inset_wait_count],
+                record_main,
+                record_quad,
+            )
+        } else {
+            self.context
+                .cmd_ring
+                .borrow_mut()
+                .record_and_submit_with_waits(
+                    &main_wait_semaphores[..main_wait_count],
+                    &wait_stages[..main_wait_count],
+                    record_main,
+                );
+            [None, None]
+        };
 
         match rendered_quad_uvs {
             [Some(l), Some(r)] => Some([l, r]),

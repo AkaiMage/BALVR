@@ -196,6 +196,7 @@ pub(crate) struct CmdRing {
     queue: vk::Queue,
     pool: vk::CommandPool,
     cmds: [vk::CommandBuffer; FRAME_RING],
+    aux_cmds: [vk::CommandBuffer; FRAME_RING],
     fences: [vk::Fence; FRAME_RING],
     submitted: [bool; FRAME_RING],
     cursor: usize,
@@ -217,7 +218,7 @@ impl CmdRing {
                     &vk::CommandBufferAllocateInfo::default()
                         .command_pool(pool)
                         .level(vk::CommandBufferLevel::PRIMARY)
-                        .command_buffer_count(FRAME_RING as u32),
+                        .command_buffer_count((FRAME_RING * 2) as u32),
                 )
                 .expect("vkAllocateCommandBuffers failed");
             let mut fences = Vec::with_capacity(FRAME_RING);
@@ -234,7 +235,8 @@ impl CmdRing {
                 device,
                 queue,
                 pool,
-                cmds: cmds_vec.try_into().unwrap(),
+                cmds: cmds_vec[..FRAME_RING].try_into().unwrap(),
+                aux_cmds: cmds_vec[FRAME_RING..].try_into().unwrap(),
                 fences: fences.try_into().unwrap(),
                 submitted: [false; FRAME_RING],
                 cursor: 0,
@@ -298,6 +300,95 @@ impl CmdRing {
             self.device
                 .queue_submit(self.queue, &[submit], fence)
                 .expect("vkQueueSubmit failed");
+            self.submitted[slot] = true;
+            result
+        }
+    }
+
+    /// Records two sequential command buffers within the same ring slot and submits them in two
+    /// separate `vkQueueSubmit` calls with independent wait semaphores. The first submission is
+    /// kicked to the GPU immediately (with no fence) so it can overlap with producer work that
+    /// feeds the second submission; the ring slot's fence is signaled by the second submission
+    /// (which, per Vulkan 1.1 §7.4, covers all earlier submissions on the same queue).
+    pub fn record_and_submit_split<R>(
+        &mut self,
+        first_waits: &[vk::Semaphore],
+        first_stages: &[vk::PipelineStageFlags],
+        second_waits: &[vk::Semaphore],
+        second_stages: &[vk::PipelineStageFlags],
+        record_first: impl FnOnce(vk::CommandBuffer, usize),
+        record_second: impl FnOnce(vk::CommandBuffer, usize) -> R,
+    ) -> R {
+        debug_assert_eq!(first_waits.len(), first_stages.len());
+        debug_assert_eq!(second_waits.len(), second_stages.len());
+        let slot = self.cursor;
+        self.cursor = (self.cursor + 1) % FRAME_RING;
+        let cmd_first = self.cmds[slot];
+        let cmd_second = self.aux_cmds[slot];
+        let fence = self.fences[slot];
+
+        unsafe {
+            if self.submitted[slot] {
+                self.device
+                    .wait_for_fences(&[fence], true, u64::MAX)
+                    .expect("vkWaitForFences failed");
+            }
+            self.device
+                .reset_fences(&[fence])
+                .expect("vkResetFences failed");
+
+            // Submission 1: main eyes (waits only on main decoder SYNC_FDs).
+            self.device
+                .reset_command_buffer(cmd_first, vk::CommandBufferResetFlags::empty())
+                .expect("vkResetCommandBuffer failed");
+            self.device
+                .begin_command_buffer(
+                    cmd_first,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .expect("vkBeginCommandBuffer failed");
+            record_first(cmd_first, slot);
+            self.device
+                .end_command_buffer(cmd_first)
+                .expect("vkEndCommandBuffer failed");
+            let first_cmds = [cmd_first];
+            let mut submit_first = vk::SubmitInfo::default().command_buffers(&first_cmds);
+            if !first_waits.is_empty() {
+                submit_first = submit_first
+                    .wait_semaphores(first_waits)
+                    .wait_dst_stage_mask(first_stages);
+            }
+            self.device
+                .queue_submit(self.queue, &[submit_first], vk::Fence::null())
+                .expect("vkQueueSubmit (first) failed");
+
+            // Submission 2: standalone inset quads (waits only on inset/PyroWave semaphore).
+            self.device
+                .reset_command_buffer(cmd_second, vk::CommandBufferResetFlags::empty())
+                .expect("vkResetCommandBuffer failed");
+            self.device
+                .begin_command_buffer(
+                    cmd_second,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .expect("vkBeginCommandBuffer failed");
+            let result = record_second(cmd_second, slot);
+            self.device
+                .end_command_buffer(cmd_second)
+                .expect("vkEndCommandBuffer failed");
+            let second_cmds = [cmd_second];
+            let mut submit_second = vk::SubmitInfo::default().command_buffers(&second_cmds);
+            if !second_waits.is_empty() {
+                submit_second = submit_second
+                    .wait_semaphores(second_waits)
+                    .wait_dst_stage_mask(second_stages);
+            }
+            self.device
+                .queue_submit(self.queue, &[submit_second], fence)
+                .expect("vkQueueSubmit (second) failed");
+
             self.submitted[slot] = true;
             result
         }
