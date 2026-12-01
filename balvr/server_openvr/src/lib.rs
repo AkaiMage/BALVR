@@ -98,6 +98,8 @@ static HEAD_POSE_QUEUE: Mutex<VecDeque<(Duration, Pose)>> = Mutex::new(VecDeque:
 static FOVEATION_CENTER_QUEUE: Mutex<VecDeque<(Duration, [[f32; 2]; 2])>> =
     Mutex::new(VecDeque::new());
 static TRANSPORT_TOE_QUEUE: Mutex<VecDeque<(Duration, f32)>> = Mutex::new(VecDeque::new());
+static HAS_ACTIVE_TRANSPORT_TOE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 static EYE_TRACKED_FOVEATION: Mutex<Option<EyeTrackedFoveation>> = Mutex::new(None);
 static EVENT_LOOP_HANDLE: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(None);
 static IDLE_INIT_HANDLE: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(None);
@@ -408,6 +410,8 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
         let mut prev_sampled_head: Option<Quat> = None;
         let mut prev_predicted_head: Option<Quat> = None;
         let mut last_head_jump_log: Option<Instant> = None;
+        let mut cached_tracking_settings_gen: u64 = 0;
+        let mut cached_tracking_settings = (false, false, None, None);
         loop {
             let Ok(event) = events_receiver.recv() else {
                 break;
@@ -500,8 +504,9 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                     SetLocalViewParams(ffi_params.as_ptr());
                 },
                 ServerCoreEvent::Tracking { poll_timestamp } => {
-                    let (track_body, detached_controllers, controller_settings, hand_settings) =
-                        balvr_server_core::with_settings(|settings| {
+                    let settings_gen = balvr_server_core::settings_generation();
+                    if settings_gen != cached_tracking_settings_gen {
+                        cached_tracking_settings = balvr_server_core::with_settings(|settings| {
                             let headset = &settings.headset;
                             let controllers = headset.controllers.as_option().filter(|c| c.tracked);
                             (
@@ -534,6 +539,10 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                                 }),
                             )
                         });
+                        cached_tracking_settings_gen = settings_gen;
+                    }
+                    let (track_body, detached_controllers, controller_settings, hand_settings) =
+                        cached_tracking_settings;
 
                     if let Some(context) = &*SERVER_CORE_CONTEXT.read() {
                         let motion_to_photon = context.get_motion_to_photon_latency();
@@ -1068,14 +1077,7 @@ extern "C" fn report_encoder_foveation_centers(
 
 #[unsafe(export_name = "GetTransportToeConfig")]
 extern "C" fn get_transport_toe_config(out_strength: *mut f32, out_adaptive: *mut bool) {
-    let (strength, adaptive) = balvr_server_core::with_settings(|s| {
-        s.video
-            .transport_toe
-            .as_option()
-            .map_or((0.0, false), |cfg| {
-                (cfg.strength.clamp(0.0, 1.0), cfg.adaptive)
-            })
-    });
+    let (strength, adaptive) = balvr_server_core::cached_transport_toe_config();
     if !out_strength.is_null() {
         unsafe { *out_strength = strength };
     }
@@ -1086,10 +1088,21 @@ extern "C" fn get_transport_toe_config(out_strength: *mut f32, out_adaptive: *mu
 
 #[unsafe(export_name = "ReportEncoderTransportToe")]
 extern "C" fn report_encoder_transport_toe(timestamp_ns: u64, toe_k: f32) {
+    let clamped = toe_k.clamp(0.0, 1.0);
+    if clamped <= 1e-4 && !HAS_ACTIVE_TRANSPORT_TOE.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    if clamped > 1e-4 {
+        HAS_ACTIVE_TRANSPORT_TOE.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     let queue_mut = &mut *TRANSPORT_TOE_QUEUE.lock();
-    queue_mut.push_back((Duration::from_nanos(timestamp_ns), toe_k.clamp(0.0, 1.0)));
+    queue_mut.push_back((Duration::from_nanos(timestamp_ns), clamped));
     while queue_mut.len() > FOVEATION_CENTER_HISTORY_CAPACITY {
         queue_mut.pop_front();
+    }
+    if clamped <= 1e-4 && queue_mut.iter().all(|(_, k)| *k <= 1e-4) {
+        queue_mut.clear();
+        HAS_ACTIVE_TRANSPORT_TOE.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -1112,12 +1125,17 @@ extern "C" fn send_video(
             // We can't submit the frame without its pose
             return;
         };
-        let transport_toe_k = TRANSPORT_TOE_QUEUE
-            .lock()
-            .iter()
-            .rev()
-            .find(|(ts, _)| *ts == timestamp)
-            .map_or(0.0, |(_, k)| *k);
+        let transport_toe_k = if HAS_ACTIVE_TRANSPORT_TOE.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            TRANSPORT_TOE_QUEUE
+                .lock()
+                .iter()
+                .rev()
+                .find(|(ts, _)| *ts == timestamp)
+                .map_or(0.0, |(_, k)| *k)
+        } else {
+            0.0
+        };
 
         context.send_video_nal(
             timestamp,
@@ -1337,7 +1355,7 @@ extern "C" fn wait_for_vsync() {
         .and_then(|ctx| ctx.duration_until_next_vsync());
 
     if let Some(duration) = sleep_duration {
-        if balvr_server_core::with_settings(|settings| settings.video.enforce_server_frame_pacing) {
+        if balvr_server_core::cached_enforce_server_frame_pacing() {
             thread::sleep(duration);
         } else {
             thread::yield_now();

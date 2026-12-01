@@ -60,24 +60,101 @@ trait MultiplexedSocketWriter {
     ) -> Result<()>;
 }
 
+enum SocketWriter {
+    Udp(udp::MultiplexedUdpWriter),
+    Tcp(tcp::MultiplexedTcpWriter),
+}
+
+impl SocketWriter {
+    #[inline]
+    fn payload_offset(&self) -> usize {
+        match self {
+            Self::Udp(w) => w.payload_offset(),
+            Self::Tcp(w) => w.payload_offset(),
+        }
+    }
+
+    #[inline]
+    fn max_shard_payload(&self) -> usize {
+        match self {
+            Self::Udp(w) => w.max_shard_payload(),
+            Self::Tcp(w) => w.max_shard_payload(),
+        }
+    }
+
+    #[inline]
+    fn send_shard_range(
+        &mut self,
+        stream_id: u16,
+        packet_index: u32,
+        buffer: &mut [u8],
+        start: usize,
+        end: usize,
+        shards_count: usize,
+    ) -> Result<()> {
+        match self {
+            Self::Udp(w) => {
+                for idx in start..end {
+                    w.send_shard(stream_id, packet_index, buffer, idx, shards_count)?;
+                }
+            }
+            Self::Tcp(w) => {
+                for idx in start..end {
+                    w.send_shard(stream_id, packet_index, buffer, idx, shards_count)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+enum SocketReader {
+    Udp(udp::MultiplexedUdpReader),
+    Tcp(tcp::MultiplexedTcpReader),
+}
+
+impl SocketReader {
+    #[inline]
+    fn payload_offset(&self) -> usize {
+        match self {
+            Self::Udp(r) => r.payload_offset(),
+            Self::Tcp(r) => r.payload_offset(),
+        }
+    }
+
+    #[inline]
+    fn recv(&mut self, stream_queues: &StreamQueueTable) -> ConResult {
+        match self {
+            Self::Udp(r) => r.recv(stream_queues),
+            Self::Tcp(r) => r.recv(stream_queues),
+        }
+    }
+}
+
 /// The writer all streams of a socket share.
 struct SharedWriter {
-    writer: Mutex<Box<dyn MultiplexedSocketWriter + Send>>,
+    writer: Mutex<SocketWriter>,
     payload_offset: usize,
     max_shard_payload: usize,
+    shards_per_burst: usize,
     /// Priority senders holding or waiting for `writer`. Bulk senders wait between shards while
     /// this is not zero.
     priority_senders: AtomicUsize,
 }
 
 impl SharedWriter {
-    fn new(writer: Box<dyn MultiplexedSocketWriter + Send>) -> Arc<Self> {
+    fn new(writer: SocketWriter) -> Arc<Self> {
         let payload_offset = writer.payload_offset();
         let max_shard_payload = writer.max_shard_payload();
+        // Batch bulk shards up to ~16 KB per writer-lock acquisition (1 shard on 16 KB TCP,
+        // ~11 shards on 1.4 KB UDP), cutting UDP lock/unlock traffic ~12x while keeping the
+        // same ~16 KB preemption latency for priority audio/haptics.
+        let shards_per_burst = (16 * 1024 / max_shard_payload.max(1)).max(1);
         Arc::new(Self {
             writer: Mutex::new(writer),
             payload_offset,
             max_shard_payload,
+            shards_per_burst,
             priority_senders: AtomicUsize::new(0),
         })
     }
@@ -182,6 +259,7 @@ pub struct StreamSender<H> {
     priority: bool,
     payload_offset: usize,
     max_shard_payload: usize,
+    shards_per_burst: usize,
     next_packet_index: u32,
     used_buffers: Vec<Vec<u8>>,
     _phantom: PhantomData<H>,
@@ -192,7 +270,11 @@ impl<H> StreamSender<H> {
     /// The prefix of each shard is written over the previously sent shard to avoid reallocations.
     pub fn send(&mut self, mut buffer: Buffer<H>) -> Result<()> {
         let payload_size = buffer.inner.len() - self.payload_offset;
-        let shards_count = payload_size.div_ceil(self.max_shard_payload).max(1);
+        let shards_count = if payload_size <= self.max_shard_payload {
+            1
+        } else {
+            payload_size.div_ceil(self.max_shard_payload)
+        };
         let packet_index = self.next_packet_index;
 
         if self.priority {
@@ -201,40 +283,34 @@ impl<H> StreamSender<H> {
                 .fetch_add(1, AtomicOrdering::AcqRel);
             let result = {
                 let mut writer = self.inner.writer.lock();
-                (0..shards_count).try_for_each(|shard_index| {
-                    writer.send_shard(
-                        self.stream_id,
-                        packet_index,
-                        &mut buffer.inner,
-                        shard_index,
-                        shards_count,
-                    )
-                })
+                writer.send_shard_range(
+                    self.stream_id,
+                    packet_index,
+                    &mut buffer.inner,
+                    0,
+                    shards_count,
+                    shards_count,
+                )
             };
             self.inner
                 .priority_senders
                 .fetch_sub(1, AtomicOrdering::AcqRel);
             result?;
         } else {
-            // Batch bulk shards up to ~16 KB per writer-lock acquisition (1 shard on 16 KB TCP,
-            // ~11 shards on 1.4 KB UDP), cutting UDP lock/unlock traffic ~12x while keeping the
-            // same ~16 KB preemption latency for priority audio/haptics.
-            let shards_per_burst = (16 * 1024 / self.max_shard_payload.max(1)).max(1);
             let mut shard_index = 0;
             while shard_index < shards_count {
                 self.inner.yield_to_priority();
-                let burst_end = (shard_index + shards_per_burst).min(shards_count);
+                let burst_end = (shard_index + self.shards_per_burst).min(shards_count);
                 {
                     let mut writer = self.inner.writer.lock();
-                    for idx in shard_index..burst_end {
-                        writer.send_shard(
-                            self.stream_id,
-                            packet_index,
-                            &mut buffer.inner,
-                            idx,
-                            shards_count,
-                        )?;
-                    }
+                    writer.send_shard_range(
+                        self.stream_id,
+                        packet_index,
+                        &mut buffer.inner,
+                        shard_index,
+                        burst_end,
+                        shards_count,
+                    )?;
                 }
                 shard_index = burst_end;
             }
@@ -486,7 +562,7 @@ impl StreamSocketBuilder {
 
 pub struct StreamSocket {
     send_socket: Arc<SharedWriter>,
-    receive_socket: Box<dyn MultiplexedSocketReader + Send>,
+    receive_socket: SocketReader,
     queues: StreamQueueTable,
 }
 
@@ -508,6 +584,7 @@ impl StreamSocket {
             priority,
             payload_offset: self.send_socket.payload_offset,
             max_shard_payload: self.send_socket.max_shard_payload,
+            shards_per_burst: self.send_socket.shards_per_burst,
             next_packet_index: 0,
             used_buffers: vec![],
             _phantom: PhantomData,

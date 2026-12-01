@@ -681,7 +681,10 @@ mod tests {
         assert_eq!(compute_bitstream_contract_hash(&preset), contract_hash);
 
         let mut codec = settings;
-        codec.video.preferred_codec = balvr_session::CodecType::Hevc;
+        codec.video.preferred_codec = match codec.video.preferred_codec {
+            balvr_session::CodecType::Hevc => balvr_session::CodecType::H264,
+            _ => balvr_session::CodecType::Hevc,
+        };
         assert_eq!(compute_restart_settings_hash(&init, &codec), steamvr_hash);
         assert_ne!(compute_stream_settings_hash(&codec), stream_hash);
         assert_ne!(compute_bitstream_contract_hash(&codec), contract_hash);
@@ -2702,27 +2705,19 @@ fn connection_pipeline(
                         ctx.dashboard_status.lock().report_motion_trackers(trackers);
                     }
                     ClientControlPacket::Buttons(entries) => {
-                        {
-                            let session_manager_lock = SESSION_MANAGER.read();
-                            if session_manager_lock
-                                .settings()
-                                .extra
-                                .logging
-                                .log_button_presses
-                            {
-                                balvr_events::send_event(EventType::Buttons(
-                                    entries
-                                        .iter()
-                                        .map(|e| ButtonEvent {
-                                            path: BUTTON_INFO.get(&e.path_id).map_or_else(
-                                                || format!("Unknown (ID: {:#16x})", e.path_id),
-                                                |info| info.path.to_owned(),
-                                            ),
-                                            value: e.value,
-                                        })
-                                        .collect(),
-                                ));
-                            }
+                        if crate::cached_log_button_presses() {
+                            balvr_events::send_event(EventType::Buttons(
+                                entries
+                                    .iter()
+                                    .map(|e| ButtonEvent {
+                                        path: BUTTON_INFO.get(&e.path_id).map_or_else(
+                                            || format!("Unknown (ID: {:#16x})", e.path_id),
+                                            |info| info.path.to_owned(),
+                                        ),
+                                        value: e.value,
+                                    })
+                                    .collect(),
+                            ));
                         }
 
                         if let Some(manager) = vr_input

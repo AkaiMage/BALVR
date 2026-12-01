@@ -1009,7 +1009,8 @@ pub fn get_hand_data(
         (None, None, None)
     };
 
-    let detached_grip_motion = if let Some(detached_grip_action) = &hand_source.detached_grip_action
+    let detached_grip_motion = if !skip_skeleton_if_grip
+        && let Some(detached_grip_action) = &hand_source.detached_grip_action
         && detached_grip_action
             .is_active(xr_session, xr::Path::NULL)
             .unwrap_or(false)

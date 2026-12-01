@@ -7,6 +7,12 @@
 // samples into PLANE_0 with zero PLANE_1 VRAM readback and zero inter-pass pipeline barrier.
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
+layout(constant_id = 0) const uint SPEC_TEN_BIT = 1u;
+layout(constant_id = 1) const uint SPEC_HDR = 0u;
+layout(constant_id = 2) const uint SPEC_HAS_ENC_GAMMA = 0u;
+layout(constant_id = 3) const uint SPEC_HAS_TRANSPORT_TOE = 0u;
+layout(constant_id = 4) const uint SPEC_MEASURE_LUMA = 0u;
+
 // Gamma-encoded SDR RGBA (UNORM view, linear clamp sampler) or HDR FP16 RGBA.
 layout(set = 0, binding = 0) uniform sampler2D sourceTex;
 // Multi-planar NV12 (R8/R8G8) or P010 (R16/R16G16) output planes written directly to AMF's VkImage.
@@ -62,7 +68,7 @@ const float CHROMA_MIDPOINT_10 = 512.0 / 1023.0;
 shared vec2 chromaTile[10][10];
 
 float chromaMidpoint() {
-    return (params.tenBit != 0u) ? CHROMA_MIDPOINT_10 : CHROMA_MIDPOINT_8;
+    return (SPEC_TEN_BIT != 0u) ? CHROMA_MIDPOINT_10 : CHROMA_MIDPOINT_8;
 }
 
 vec2 chromaOf709(vec3 rgb) {
@@ -113,15 +119,15 @@ vec3 invToeSrgb(vec3 y, float k) {
 }
 
 vec3 encodeTransportSrgb(vec3 srgb, float encGamma, float toeK) {
-    vec3 c = encodeGammaSrgb(srgb, encGamma);
-    if (toeK > 1e-4) {
+    vec3 c = (SPEC_HAS_ENC_GAMMA != 0u) ? encodeGammaSrgb(srgb, encGamma) : srgb;
+    if (SPEC_HAS_TRANSPORT_TOE != 0u && toeK > 1e-4) {
         c = encodeToeSrgb(c, toeK);
     }
     return c;
 }
 
 void storeY(ivec2 px, float yVal) {
-    if (params.tenBit != 0u) {
+    if (SPEC_TEN_BIT != 0u) {
         float e = floor(clamp(yVal, 0.0, 1.0) * 1023.0 + 0.5) * (64.0 / 65535.0);
         imageStore(yOut16, px, vec4(e, 0.0, 0.0, 1.0));
     } else {
@@ -143,7 +149,10 @@ void main() {
         ivec2 blk = wgBlk + ivec2(cx - 1, cy - 1);
         ivec2 cBlk = clamp(blk, ivec2(0), chromaSize - 1);
         vec3 avg;
-        if (params.hdr == 0u && (abs(params.encodingGamma - 1.0) >= 1e-4 || params.transportToeK > 1e-4)) {
+        bool phase1Warp = (SPEC_HDR == 0u)
+            && ((SPEC_HAS_ENC_GAMMA != 0u && abs(params.encodingGamma - 1.0) >= 1e-4)
+                || (SPEC_HAS_TRANSPORT_TOE != 0u && params.transportToeK > 1e-4));
+        if (phase1Warp) {
             ivec2 srcMax = textureSize(sourceTex, 0) - ivec2(1);
             ivec2 base = ivec2(params.srcOffsetX + cBlk.x * 2, cBlk.y * 2);
             vec3 c00 = encodeTransportSrgb(texelFetch(sourceTex, clamp(base, ivec2(0), srcMax), 0).rgb, params.encodingGamma, params.transportToeK);
@@ -160,9 +169,9 @@ void main() {
         bool isInner = (cx >= 1 && cx <= 8 && cy >= 1 && cy <= 8
                         && blk.x < chromaSize.x && blk.y < chromaSize.y);
 
-        if (params.hdr != 0u) {
+        if (SPEC_HDR != 0u) {
             if (isInner) {
-                if (params.tenBit != 0u) {
+                if (SPEC_TEN_BIT != 0u) {
                     vec2 uv = vec2(dot(avg, CB_ROW_2020_10), dot(avg, CR_ROW_2020_10)) + CHROMA_MIDPOINT_10;
                     vec2 e = floor(clamp(uv, 0.0, 1.0) * 1023.0 + 0.5) * (64.0 / 65535.0);
                     imageStore(uvOut16, blk, vec4(e, 0.0, 1.0));
@@ -173,7 +182,7 @@ void main() {
             }
         } else {
             vec2 uv = chromaOf709(avg) + chromaMidpoint();
-            if (params.tenBit != 0u) {
+            if (SPEC_TEN_BIT != 0u) {
                 vec2 q10 = floor(clamp(uv, 0.0, 1.0) * 1023.0 + 0.5);
                 chromaTile[cy][cx] = q10 * (1.0 / 1023.0) - CHROMA_MIDPOINT_10;
                 if (isInner) {
@@ -198,12 +207,12 @@ void main() {
     }
 
     vec3 origRgb = texelFetch(sourceTex, ivec2(params.srcOffsetX + px.x, px.y), 0).rgb;
-    if (params.hdr != 0u) {
+    if (SPEC_HDR != 0u) {
         storeY(px, dot(origRgb, Y_ROW_2020));
         return;
     }
 
-    if (tid == 0u && params.measureLuma != 0u) {
+    if (SPEC_MEASURE_LUMA != 0u && tid == 0u && params.measureLuma != 0u) {
         uvec2 grid = (gl_WorkGroupID.xy * 16u) / max(gl_NumWorkGroups.xy, uvec2(1u));
         uvec2 cellStart = (grid * gl_NumWorkGroups.xy + 15u) / 16u;
         if (gl_WorkGroupID.x == cellStart.x && gl_WorkGroupID.y == cellStart.y && grid.x < 16u && grid.y < 16u) {
@@ -214,8 +223,8 @@ void main() {
 
     float encGamma = params.encodingGamma;
     float toeK = params.transportToeK;
-    bool hasEncGamma = abs(encGamma - 1.0) >= 1e-4;
-    bool hasToe = toeK > 1e-4;
+    bool hasEncGamma = (SPEC_HAS_ENC_GAMMA != 0u) && abs(encGamma - 1.0) >= 1e-4;
+    bool hasToe = (SPEC_HAS_TRANSPORT_TOE != 0u) && toeK > 1e-4;
     vec3 rgb = (hasEncGamma || hasToe) ? encodeTransportSrgb(origRgb, encGamma, toeK) : origRgb;
     float plainY = dot(rgb, Y_ROW_709);
 
@@ -236,7 +245,7 @@ void main() {
         + 0.1875 * (chromaTile[by][bx + sx] + chromaTile[by + sy][bx])
         + 0.0625 * chromaTile[by + sy][bx + sx];
 
-    float flatEps = (params.tenBit != 0u) ? (0.5 / 1023.0) : (0.5 / 255.0);
+    float flatEps = (SPEC_TEN_BIT != 0u) ? (0.5 / 1023.0) : (0.5 / 255.0);
     vec2 chromaDelta = abs(c - chromaOf709(rgb));
     if (max(chromaDelta.x, chromaDelta.y) < flatEps) {
         storeY(px, plainY);

@@ -10,6 +10,9 @@ layout(constant_id = 6) const uint SPEC_FIX_LIMITED_RANGE = 0u;
 layout(constant_id = 7) const uint SPEC_PASSTHROUGH_MODE = 0u; // 0: none/blend, 1: RGB CK, 2: HSV CK
 layout(constant_id = 8) const uint SPEC_FLASHLIGHT = 0u;
 layout(constant_id = 9) const uint SPEC_POLY_TRANSFER = 0u;
+layout(constant_id = 10) const uint SPEC_TONE_SHAPING = 0u;
+layout(constant_id = 11) const uint SPEC_DITHER = 0u;
+layout(constant_id = 12) const uint SPEC_POLY_DARK_CUBIC = 0u;
 
 layout(set = 0, binding = 0) uniform mediump sampler2D main_tex;
 
@@ -103,14 +106,16 @@ mediump float chroma_key_mask(mediump vec3 color) {
 mediump vec3 apply_color_transfer(mediump vec3 color) {
     if (SPEC_POLY_TRANSFER != 0u) {
         mediump vec3 c = max(color, vec3(0.0));
-        mediump float thresh = u.tone_params.w;
+        mediump float thresh = (SPEC_POLY_DARK_CUBIC != 0u) ? u.tone_params.w : THRESHOLD;
         mediump vec3 t = c - vec3(thresh);
         mediump vec3 p = vec3(u.transfer_poly_1.x);
         p = fma(p, t, vec3(u.transfer_poly_0.w));
         p = fma(p, t, vec3(u.transfer_poly_0.z));
         p = fma(p, t, vec3(u.transfer_poly_0.y));
         p = fma(p, t, vec3(u.transfer_poly_0.x));
-        mediump vec3 dark = c * fma(c, fma(c, vec3(u.transfer_poly_1.w), vec3(u.transfer_poly_1.z)), vec3(u.transfer_poly_1.y));
+        mediump vec3 dark = (SPEC_POLY_DARK_CUBIC != 0u)
+            ? (c * fma(c, fma(c, vec3(u.transfer_poly_1.w), vec3(u.transfer_poly_1.z)), vec3(u.transfer_poly_1.y)))
+            : (c * DIV12);
         return max(mix(p, dark, lessThan(c, vec3(thresh))), vec3(0.0));
     }
     if (SPEC_SRGB_TO_LINEAR != 0u && SPEC_ENCODING_GAMMA != 0u) {
@@ -180,14 +185,15 @@ void main() {
     }
 
     // Zero-SFU sRGB dither before EOTF: 1 sRGB LSB is constant in sRGB space (no 3x sqrt()).
-    mediump float dither_scale = u.tone_params.z;
-    if (dither_scale > 0.0) {
-        mediump float n = (ign_fast(gl_FragCoord.xy) - 0.5) * (2.0 * dither_scale);
+    if (SPEC_DITHER != 0u) {
+        mediump float n = (ign_fast(gl_FragCoord.xy) - 0.5) * (1.0 / 255.0);
         color = max(color + step(vec3(1e-4), color) * n, vec3(0.0));
     }
 
     color = apply_color_transfer(color);
-    color = apply_tone(color);
+    if (SPEC_TONE_SHAPING != 0u) {
+        color = apply_tone(color);
+    }
 
     mediump float alpha = u.inset_params.w;
     if (SPEC_PASSTHROUGH_MODE == 1u) {

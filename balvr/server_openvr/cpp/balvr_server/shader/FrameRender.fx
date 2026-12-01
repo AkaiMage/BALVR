@@ -88,7 +88,9 @@ float4 PS(PS_INPUT input) : SV_Target
 		color = clamp(color, 0.0, 1.0);
 	}
 
-	color = EncodingLinearToNonlinearRGB(color, encodingGamma);
+	if (encodingGamma != 1.0) {
+		color = EncodingLinearToNonlinearRGB(color, encodingGamma);
+	}
 
 	if (correctionType == (uint)1) { // Left View sRGB
 		color = LinearToNonlinearRGB(color, SRGB_GAMMA_TO_NONLINEAR);

@@ -385,6 +385,11 @@ struct HotSettingsCache {
     preferred_codec: AtomicU8,
     gaze_yaw_offset_bits: std::sync::atomic::AtomicU32,
     gaze_pitch_offset_bits: std::sync::atomic::AtomicU32,
+    log_button_presses: AtomicBool,
+    enforce_server_frame_pacing: AtomicBool,
+    transport_toe_strength_bits: std::sync::atomic::AtomicU32,
+    transport_toe_adaptive: AtomicBool,
+    adapt_to_framerate_enabled: AtomicBool,
 }
 
 static HOT_SETTINGS: HotSettingsCache = HotSettingsCache {
@@ -395,6 +400,11 @@ static HOT_SETTINGS: HotSettingsCache = HotSettingsCache {
     preferred_codec: AtomicU8::new(0),
     gaze_yaw_offset_bits: std::sync::atomic::AtomicU32::new(0),
     gaze_pitch_offset_bits: std::sync::atomic::AtomicU32::new(0),
+    log_button_presses: AtomicBool::new(false),
+    enforce_server_frame_pacing: AtomicBool::new(true),
+    transport_toe_strength_bits: std::sync::atomic::AtomicU32::new(0),
+    transport_toe_adaptive: AtomicBool::new(false),
+    adapt_to_framerate_enabled: AtomicBool::new(false),
 };
 
 fn codec_to_u8(codec: CodecType) -> u8 {
@@ -447,6 +457,30 @@ pub(crate) fn sync_hot_settings_from(settings: &Settings) {
             .to_bits(),
         Ordering::Relaxed,
     );
+    HOT_SETTINGS
+        .log_button_presses
+        .store(settings.extra.logging.log_button_presses, Ordering::Relaxed);
+    HOT_SETTINGS.enforce_server_frame_pacing.store(
+        settings.video.enforce_server_frame_pacing,
+        Ordering::Relaxed,
+    );
+    let (toe_strength, toe_adaptive) = settings
+        .video
+        .transport_toe
+        .as_option()
+        .map_or((0.0_f32, false), |cfg| {
+            (cfg.strength.clamp(0.0, 1.0), cfg.adaptive)
+        });
+    HOT_SETTINGS
+        .transport_toe_strength_bits
+        .store(toe_strength.to_bits(), Ordering::Relaxed);
+    HOT_SETTINGS
+        .transport_toe_adaptive
+        .store(toe_adaptive, Ordering::Relaxed);
+    HOT_SETTINGS.adapt_to_framerate_enabled.store(
+        settings.video.bitrate.adapt_to_framerate.enabled(),
+        Ordering::Relaxed,
+    );
     HOT_SETTINGS.generation.fetch_add(1, Ordering::Release);
 }
 
@@ -459,6 +493,27 @@ pub(crate) fn sync_hot_settings() {
 /// Callers can cache derived settings/snapshots and only re-read `SESSION_MANAGER` when this moves.
 pub fn settings_generation() -> u64 {
     HOT_SETTINGS.generation.load(Ordering::Acquire)
+}
+
+pub fn cached_enforce_server_frame_pacing() -> bool {
+    HOT_SETTINGS
+        .enforce_server_frame_pacing
+        .load(Ordering::Relaxed)
+}
+
+pub fn cached_transport_toe_config() -> (f32, bool) {
+    (
+        f32::from_bits(
+            HOT_SETTINGS
+                .transport_toe_strength_bits
+                .load(Ordering::Relaxed),
+        ),
+        HOT_SETTINGS.transport_toe_adaptive.load(Ordering::Relaxed),
+    )
+}
+
+pub(crate) fn cached_log_button_presses() -> bool {
+    HOT_SETTINGS.log_button_presses.load(Ordering::Relaxed)
 }
 
 pub(crate) fn cached_gaze_offsets_deg() -> (f32, f32) {
@@ -1632,12 +1687,22 @@ impl ServerCoreContext {
             stats.report_frame_present(target_timestamp, offset);
         }
 
-        with_cached_bitrate_config(|cfg| {
+        if HOT_SETTINGS
+            .adapt_to_framerate_enabled
+            .load(Ordering::Relaxed)
+        {
+            with_cached_bitrate_config(|cfg| {
+                self.connection_context
+                    .bitrate_manager
+                    .lock()
+                    .report_frame_present(&cfg.adapt_to_framerate);
+            });
+        } else {
             self.connection_context
                 .bitrate_manager
                 .lock()
-                .report_frame_present(&cfg.adapt_to_framerate);
-        });
+                .report_frame_present(&Switch::Disabled);
+        }
     }
 
     pub fn duration_until_next_vsync(&self) -> Option<Duration> {

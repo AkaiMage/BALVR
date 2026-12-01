@@ -29,6 +29,31 @@ pub(crate) const FLAG_YCBCR_IDENTITY: u32 = 1 << 3;
 pub(crate) const FLAG_TEN_BIT_YUV: u32 = 1 << 4;
 pub(crate) const FLAG_POLY_TRANSFER: u32 = 1 << 5;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub(crate) struct StagingFragSpec {
+    pub fix_limited_range: u32,
+    pub srgb_to_linear: u32,
+    pub encoding_gamma: u32,
+    pub ycbcr_identity: u32,
+    pub ten_bit_yuv: u32,
+    pub poly_transfer: u32,
+    pub poly_dark_quad: u32,
+}
+
+impl StagingFragSpec {
+    pub(crate) fn spec_vals(&self) -> [u32; 7] {
+        [
+            self.fix_limited_range,
+            self.srgb_to_linear,
+            self.encoding_gamma,
+            self.ycbcr_identity,
+            self.ten_bit_yuv,
+            self.poly_transfer,
+            self.poly_dark_quad,
+        ]
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct BlitPushConstants {
@@ -126,8 +151,8 @@ pub struct StagingRenderer {
     vert_module: vk::ShaderModule,
     frag_module: vk::ShaderModule,
     inset_frag_module: vk::ShaderModule,
-    /// Full-frame pipelines keyed by `AhbLayoutKey` (external YCbCr profiles vs standard RGBA).
-    pipelines: RefCell<HashMap<AhbLayoutKey, CachedPipeline>>,
+    /// Full-frame pipelines keyed by `(AhbLayoutKey, StagingFragSpec)`.
+    pipelines: RefCell<HashMap<(AhbLayoutKey, StagingFragSpec), CachedPipeline>>,
     /// Foveal inset pipelines keyed by `AhbLayoutKey`.
     inset_pipelines: RefCell<HashMap<AhbLayoutKey, CachedPipeline>>,
     viewport_size: UVec2,
@@ -272,14 +297,14 @@ impl StagingRenderer {
         &self,
         key: AhbLayoutKey,
         set_layout: vk::DescriptorSetLayout,
-        inset: bool,
+        spec: Option<StagingFragSpec>,
     ) -> (vk::PipelineLayout, vk::Pipeline) {
-        let cache = if inset {
-            &self.inset_pipelines
-        } else {
-            &self.pipelines
-        };
-        if let Some(existing) = cache.borrow().get(&key) {
+        let inset = spec.is_none();
+        if let Some(frag_spec) = spec {
+            if let Some(existing) = self.pipelines.borrow().get(&(key, frag_spec)) {
+                return (existing.layout, existing.pipeline);
+            }
+        } else if let Some(existing) = self.inset_pipelines.borrow().get(&key) {
             return (existing.layout, existing.pipeline);
         }
 
@@ -301,20 +326,41 @@ impl StagingRenderer {
                 .expect("vkCreatePipelineLayout (staging) failed")
         };
 
+        let spec_vals = spec.unwrap_or_default().spec_vals();
+        let spec_entries: [vk::SpecializationMapEntry; 7] =
+            std::array::from_fn(|i| vk::SpecializationMapEntry {
+                constant_id: i as u32,
+                offset: (i * std::mem::size_of::<u32>()) as u32,
+                size: std::mem::size_of::<u32>(),
+            });
+        let spec_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(
+                spec_vals.as_ptr().cast::<u8>(),
+                std::mem::size_of_val(&spec_vals),
+            )
+        };
+        let spec_info = vk::SpecializationInfo::default()
+            .map_entries(&spec_entries)
+            .data(spec_bytes);
+
         let entry = main_entry_name();
+        let mut frag_stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(if inset {
+                self.inset_frag_module
+            } else {
+                self.frag_module
+            })
+            .name(entry);
+        if spec.is_some() {
+            frag_stage = frag_stage.specialization_info(&spec_info);
+        }
         let stages = [
             vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::VERTEX)
                 .module(self.vert_module)
                 .name(entry),
-            vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::FRAGMENT)
-                .module(if inset {
-                    self.inset_frag_module
-                } else {
-                    self.frag_module
-                })
-                .name(entry),
+            frag_stage,
         ];
         let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
         let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
@@ -368,9 +414,15 @@ impl StagingRenderer {
                 .create_graphics_pipelines(self.context.vk_core().pipeline_cache, &pipe_info, None)
                 .expect("vkCreateGraphicsPipelines (staging) failed")[0]
         };
-        cache
-            .borrow_mut()
-            .insert(key, CachedPipeline { layout, pipeline });
+        if let Some(frag_spec) = spec {
+            self.pipelines
+                .borrow_mut()
+                .insert((key, frag_spec), CachedPipeline { layout, pipeline });
+        } else {
+            self.inset_pipelines
+                .borrow_mut()
+                .insert(key, CachedPipeline { layout, pipeline });
+        }
         (layout, pipeline)
     }
 
@@ -511,14 +563,20 @@ impl StagingRenderer {
 
         // Prepare pipelines before opening the command buffer.
         let eye_pipes: [Option<(vk::PipelineLayout, vk::Pipeline)>; 2] = [0, 1].map(|eye| {
-            eye_imports[eye].map(|(_, _, key, set_layout, _, _, _, _)| {
-                self.get_or_create_pipeline(key, set_layout, false)
+            eye_imports[eye].map(|(_, _, key, set_layout, shader_id, is_ext, _, _)| {
+                let spec = StagingFragSpec {
+                    ycbcr_identity: u32::from(shader_id),
+                    ten_bit_yuv: u32::from(shader_id && self.ten_bit),
+                    fix_limited_range: u32::from(!shader_id && self.fix_limited_range && !is_ext),
+                    ..Default::default()
+                };
+                self.get_or_create_pipeline(key, set_layout, Some(spec))
             })
         });
         let inset_pipe = inset_import
             .as_ref()
             .map(|(_, _, _, key, set_layout, _, _)| {
-                self.get_or_create_pipeline(*key, *set_layout, true)
+                self.get_or_create_pipeline(*key, *set_layout, None)
             });
 
         let full_vp = [vk::Viewport {

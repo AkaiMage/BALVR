@@ -51,6 +51,9 @@ struct DirectMainSpec {
     passthrough_mode: u32,
     flashlight: u32,
     poly_transfer: u32,
+    tone_shaping: u32,
+    dither: u32,
+    poly_dark_cubic: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -59,6 +62,8 @@ struct DirectInsetSpec {
     srgb_to_linear: u32,
     encoding_gamma: u32,
     poly_transfer: u32,
+    tone_shaping: u32,
+    dither: u32,
     opaque_cutout: bool,
     standalone_quad: bool,
 }
@@ -947,8 +952,11 @@ impl DirectStreamBackend {
             spec.passthrough_mode,
             spec.flashlight,
             spec.poly_transfer,
+            spec.tone_shaping,
+            spec.dither,
+            spec.poly_dark_cubic,
         ];
-        let spec_entries: [vk::SpecializationMapEntry; 10] =
+        let spec_entries: [vk::SpecializationMapEntry; 13] =
             std::array::from_fn(|i| vk::SpecializationMapEntry {
                 constant_id: i as u32,
                 offset: (i * mem::size_of::<u32>()) as u32,
@@ -1051,8 +1059,10 @@ impl DirectStreamBackend {
             spec.srgb_to_linear,
             spec.encoding_gamma,
             spec.poly_transfer,
+            spec.tone_shaping,
+            spec.dither,
         ];
-        let spec_entries: [vk::SpecializationMapEntry; 4] =
+        let spec_entries: [vk::SpecializationMapEntry; 6] =
             std::array::from_fn(|i| vk::SpecializationMapEntry {
                 constant_id: i as u32,
                 offset: (i * mem::size_of::<u32>()) as u32,
@@ -1423,6 +1433,14 @@ impl DirectStreamBackend {
         let mut eye_main_pipes: [Option<(vk::PipelineLayout, vk::Pipeline)>; 2] = [None, None];
         let mut eye_inset_pipes: [Option<(vk::PipelineLayout, vk::Pipeline)>; 2] = [None, None];
         let poly_transfer = u32::from(self.transfer_poly.is_some());
+        let tone_shaping =
+            u32::from(tone_params[0].clamp(0.0, 0.1) > 0.0 || tone_params[1].clamp(0.0, 0.5) > 0.0);
+        let dither = u32::from(tone_params[2] > 0.0 && self.inset_transfer_poly.is_some());
+        let toe_k = tone_params[3].clamp(0.0, 1.0);
+        let enc_gamma_is_identity =
+            self.encoding_gamma == 0.0 || (self.encoding_gamma - 1.0).abs() < 1e-6;
+        let poly_dark_cubic =
+            u32::from(self.transfer_poly.is_some() && (!enc_gamma_is_identity || toe_k > 1e-4));
         let base_opaque = base_passthrough_mode == 0 && base_blend_alpha >= 0.999;
         for view_idx in 0..2 {
             let slot_idx = view_params[view_idx].swapchain_index as usize;
@@ -1454,6 +1472,9 @@ impl DirectStreamBackend {
                     },
                     flashlight: u32::from(has_flashlight),
                     poly_transfer,
+                    tone_shaping,
+                    dither,
+                    poly_dark_cubic,
                 };
                 eye_main_pipes[view_idx] = Some(self.get_or_create_main_pipeline(
                     layout_key,
@@ -1469,6 +1490,8 @@ impl DirectStreamBackend {
                     srgb_to_linear: u32::from(self.enable_srgb_correction),
                     encoding_gamma: 0,
                     poly_transfer: u32::from(self.inset_transfer_poly.is_some()),
+                    tone_shaping,
+                    dither,
                     opaque_cutout: !use_standalone_quad && base_opaque && !has_flashlight,
                     standalone_quad: use_standalone_quad,
                 };

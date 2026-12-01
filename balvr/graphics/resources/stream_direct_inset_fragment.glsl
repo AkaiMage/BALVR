@@ -4,6 +4,8 @@ layout(constant_id = 0) const uint SPEC_ENABLE_FFE = 0u;
 layout(constant_id = 1) const uint SPEC_SRGB_TO_LINEAR = 0u;
 layout(constant_id = 2) const uint SPEC_ENCODING_GAMMA = 0u;
 layout(constant_id = 3) const uint SPEC_POLY_TRANSFER = 0u;
+layout(constant_id = 4) const uint SPEC_TONE_SHAPING = 0u;
+layout(constant_id = 5) const uint SPEC_DITHER = 0u;
 
 layout(set = 0, binding = 0) uniform mediump sampler2D inset_tex;
 
@@ -40,15 +42,14 @@ layout(location = 0) out mediump vec4 out_color;
 mediump vec3 apply_color_transfer(mediump vec3 color) {
     if (SPEC_POLY_TRANSFER != 0u) {
         mediump vec3 c = max(color, vec3(0.0));
-        mediump float thresh = u.tone_params.w;
-        mediump vec3 t = c - vec3(thresh);
+        mediump vec3 t = c - vec3(THRESHOLD);
         mediump vec3 p = vec3(u.transfer_poly_1.x);
         p = fma(p, t, vec3(u.transfer_poly_0.w));
         p = fma(p, t, vec3(u.transfer_poly_0.z));
         p = fma(p, t, vec3(u.transfer_poly_0.y));
         p = fma(p, t, vec3(u.transfer_poly_0.x));
-        mediump vec3 dark = c * fma(c, fma(c, vec3(u.transfer_poly_1.w), vec3(u.transfer_poly_1.z)), vec3(u.transfer_poly_1.y));
-        return max(mix(p, dark, lessThan(c, vec3(thresh))), vec3(0.0));
+        mediump vec3 dark = c * DIV12;
+        return max(mix(p, dark, lessThan(c, vec3(THRESHOLD))), vec3(0.0));
     }
     if (SPEC_SRGB_TO_LINEAR != 0u && SPEC_ENCODING_GAMMA != 0u) {
         highp float enc_gamma = u.inset_params.z;
@@ -116,12 +117,13 @@ void main() {
     highp vec2 inset_uv = vec2((float(u.meta.x) + clamped.x) * 0.5, clamped.y)
         * u.main_and_inset_scale.zw;
     mediump vec3 color = textureLod(inset_tex, inset_uv, 0.0).rgb;
-    mediump float dither_scale = u.tone_params.z;
-    if (dither_scale > 0.0) {
-        mediump float n = (ign_fast(gl_FragCoord.xy) - 0.5) * (2.0 * dither_scale);
+    if (SPEC_DITHER != 0u) {
+        mediump float n = (ign_fast(gl_FragCoord.xy) - 0.5) * (1.0 / 255.0);
         color = max(color + step(vec3(1e-4), color) * n, vec3(0.0));
     }
     color = apply_color_transfer(color);
-    color = apply_tone(color);
+    if (SPEC_TONE_SHAPING != 0u) {
+        color = apply_tone(color);
+    }
     out_color = vec4(color, weight);
 }

@@ -1,6 +1,6 @@
 use super::{
     INLINE_STREAMS, MultiplexedSocketReader, MultiplexedSocketWriter, ReconstructedPacket,
-    StreamQueueTable,
+    SocketReader, SocketWriter, StreamQueueTable,
 };
 use crate::LOCAL_IP;
 use balvr_common::{
@@ -177,6 +177,7 @@ impl UdpStreamInProgress {
 pub struct MultiplexedUdpReader {
     inner: Socket,
     max_packet_size: usize,
+    max_shards: usize,
     in_progress_packets: UdpStreamInProgress,
     free_bitsets: Vec<Vec<u64>>,
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -187,6 +188,7 @@ pub struct MultiplexedUdpReader {
 
 fn process_datagram(
     max_packet_size: usize,
+    max_shards: usize,
     in_progress_table: &mut UdpStreamInProgress,
     free_bitsets: &mut Vec<Vec<u64>>,
     stream_queues: &StreamQueueTable,
@@ -209,7 +211,7 @@ fn process_datagram(
     // Every shard but the last is full. A short non-final shard would leave uninitialized bytes
     // inside the packet, so reject it before updating packet state.
     if maybe_shards_count == 0
-        || maybe_shards_count > super::MAX_PACKET_BYTES.div_ceil(max_shard_data_size)
+        || maybe_shards_count > max_shards
         || shard_index >= maybe_shards_count
         || (shard_index + 1 < maybe_shards_count && received_size != max_packet_size)
     {
@@ -360,6 +362,7 @@ impl MultiplexedSocketReader for MultiplexedUdpReader {
 
         let Self {
             max_packet_size,
+            max_shards,
             in_progress_packets,
             free_bitsets,
             scratch,
@@ -377,6 +380,7 @@ impl MultiplexedSocketReader for MultiplexedUdpReader {
             let start = i * slot_stride;
             process_datagram(
                 *max_packet_size,
+                *max_shards,
                 in_progress_packets,
                 free_bitsets,
                 stream_queues,
@@ -405,6 +409,7 @@ impl MultiplexedSocketReader for MultiplexedUdpReader {
 
         let Self {
             max_packet_size,
+            max_shards,
             in_progress_packets,
             free_bitsets,
             scratch,
@@ -415,6 +420,7 @@ impl MultiplexedSocketReader for MultiplexedUdpReader {
             unsafe { std::slice::from_raw_parts(scratch.as_ptr().cast::<u8>(), received_size) };
         process_datagram(
             *max_packet_size,
+            *max_shards,
             in_progress_packets,
             free_bitsets,
             stream_queues,
@@ -425,13 +431,10 @@ impl MultiplexedSocketReader for MultiplexedUdpReader {
     }
 }
 
-pub fn split_multiplexed(
+pub(super) fn split_multiplexed(
     socket: UdpSocket,
     max_packet_size: usize,
-) -> Result<(
-    Box<dyn MultiplexedSocketWriter + Send>,
-    Box<dyn MultiplexedSocketReader + Send>,
-)> {
+) -> Result<(SocketWriter, SocketReader)> {
     ensure!(
         (SHARD_PREFIX_SIZE + 1..=65_507).contains(&max_packet_size),
         "Invalid UDP packet size: {max_packet_size}"
@@ -446,13 +449,15 @@ pub fn split_multiplexed(
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let scratch = vec![MaybeUninit::uninit(); max_packet_size + 1];
 
+    let max_shards = super::MAX_PACKET_BYTES.div_ceil(max_packet_size - SHARD_PREFIX_SIZE);
     let reader = MultiplexedUdpReader {
         inner: socket.into(),
         max_packet_size,
+        max_shards,
         in_progress_packets: UdpStreamInProgress::new(),
         free_bitsets: Vec::new(),
         scratch,
     };
 
-    Ok((Box::new(writer), Box::new(reader)))
+    Ok((SocketWriter::Udp(writer), SocketReader::Udp(reader)))
 }

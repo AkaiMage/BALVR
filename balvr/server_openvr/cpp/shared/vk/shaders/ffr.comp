@@ -2,6 +2,10 @@
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
+layout(constant_id = 0) const uint SPEC_OUTPUT_IS_HDR = 0u;
+layout(constant_id = 1) const uint SPEC_APPLY_GRAIN = 1u;
+layout(constant_id = 2) const uint SPEC_APPLY_COLOR = 1u;
+
 layout(set = 0, binding = 0) uniform sampler2D compositionTex;
 layout(set = 0, binding = 1, rgba8) uniform writeonly image2D outSdr;
 layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D outHdr;
@@ -144,7 +148,7 @@ void main() {
         pixel = sampleSource(cUV, isRightEye).rgb;
 
         // Exact 3x3 bilateral grain filter in the 1:1 foveal center.
-        if (params.applyGrain != 0u) {
+        if (SPEC_APPLY_GRAIN != 0u && params.applyGrain != 0u) {
             vec2 localUV = isRightEye ? vec2(1.0 - cUV.x, cUV.y) : cUV;
             ivec2 eyeDim = ivec2(sourceEyeSize);
             ivec2 srcEyePx = clamp(ivec2(floor(localUV * sourceEyeSize)), ivec2(0), eyeDim - 1);
@@ -180,7 +184,7 @@ void main() {
         // as footPx crosses any integer width. On grain-masked blocks, smoothly expands narrow
         // axes up to W=3.0 (exact match to the 1:1 3x3 grain filter) with zero edge blur.
         vec2 effFootPx = footPx;
-        if (params.applyGrain != 0u && (footPx.x < 3.0 || footPx.y < 3.0)) {
+        if (SPEC_APPLY_GRAIN != 0u && params.applyGrain != 0u && (footPx.x < 3.0 || footPx.y < 3.0)) {
             vec2 localUV = isRightEye ? vec2(1.0 - cUV.x, cUV.y) : cUV;
             ivec2 eyeDim = ivec2(sourceEyeSize);
             ivec2 srcEyePx = clamp(ivec2(floor(localUV * sourceEyeSize)), ivec2(0), eyeDim - 1);
@@ -221,7 +225,7 @@ void main() {
     // Smoothly faded unsharp-mask sharpening: 100% across the 1:1 foveal center (maxFoot == 1.0),
     // gliding C1-smoothly to 0% over maxFoot in [1.0, 3.0] (~13-20 deg) so there is zero vertical
     // sharpening cliff on menu text.
-    if (params.applyColor != 0u && params.sharpening != 0.0) {
+    if (SPEC_APPLY_COLOR != 0u && params.applyColor != 0u && params.sharpening != 0.0) {
         float sharpEff = params.sharpening * smoothstep(3.0, 1.0, maxFoot);
         if (sharpEff > 1e-4) {
             vec3 nbSum;
@@ -252,14 +256,14 @@ void main() {
         }
     }
 
-    if (params.applyColor != 0u) {
+    if (SPEC_APPLY_COLOR != 0u && params.applyColor != 0u) {
         pixel += params.brightness;
         pixel = (pixel - 0.5) * params.contrast + 0.5;
         pixel = saturateWithinGamut(pixel, vec3(params.red, params.green, params.blue));
     }
 
-    if (params.outputIsHdr != 0u) {
-        if (params.applyColor != 0u) {
+    if (SPEC_OUTPUT_IS_HDR != 0u) {
+        if (SPEC_APPLY_COLOR != 0u && params.applyColor != 0u) {
             pixel = clamp(pixel, 0.0, 1.0);
             if (params.invGamma != 1.0) {
                 pixel = pow(pixel, vec3(params.invGamma));

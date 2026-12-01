@@ -171,8 +171,10 @@ private:
         const uint32_t* spvWords,
         size_t spvBytes,
         const std::vector<VkDescriptorSetLayoutBinding>& bindings,
-        uint32_t pushConstantBytes
+        uint32_t pushConstantBytes,
+        const std::vector<uint32_t>& specVals = {}
     );
+    const ComputePipeline& GetOrCreateRgbToYuvPipeline(bool tenBit, bool hasToeOrMeasure);
 
     void TransitionImage(
         VkCommandBuffer cmd,
@@ -272,7 +274,8 @@ private:
     ComputePipeline m_grainFilterPipe{};
     ComputePipeline m_colorCorrectionPipe{};
     ComputePipeline m_ffrPipe{};
-    ComputePipeline m_rgbToYuvPipe{};
+    // Specialized by [tenBit][hasToeOrMeasure]; default [use10bit][0] is pre-built at startup.
+    ComputePipeline m_rgbToYuvPipes[2][2]{};
 
     mutable std::mutex m_renderedMutex;
     bool m_renderedValid = false;

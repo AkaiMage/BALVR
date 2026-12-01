@@ -80,6 +80,10 @@ impl BodyTrackingSink {
         }
     }
 
+    pub fn needs_motions(&self) -> bool {
+        !matches!(self.config, BodyTrackingSinkConfig::FakeViveTracker)
+    }
+
     pub fn send_tracking(&self, device_motions: &[(u64, DeviceMotion)]) {
         match self.config {
             BodyTrackingSinkConfig::VrchatBodyOsc { .. } => {

@@ -346,14 +346,16 @@ bool VkFrameRenderer::Startup(bool exportOutputForD3D11) {
                 m_renderWidth / 2, m_renderHeight / 2, VK_FORMAT_R8_UNORM, VK_FORMAT_R8_UNORM,
                 VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
             );
-            m_grainOutImg = m_ctx->CreateImage2D(
-                m_renderWidth, m_renderHeight, workFmt, workSampleFmt, workUsage, true,
-                exportOutputForD3D11 && finalIsGrain
-            );
-            m_outputImg = &m_grainOutImg;
+            if (!m_enableFfe) {
+                m_grainOutImg = m_ctx->CreateImage2D(
+                    m_renderWidth, m_renderHeight, workFmt, workSampleFmt, workUsage, true,
+                    exportOutputForD3D11 && finalIsGrain
+                );
+                m_outputImg = &m_grainOutImg;
+            }
         }
 
-        if (m_enableColorCorrection) {
+        if (m_enableColorCorrection && !m_enableFfe) {
             m_colorOutImg = m_ctx->CreateImage2D(
                 m_renderWidth, m_renderHeight, workFmt, workSampleFmt, workUsage, true,
                 exportOutputForD3D11 && finalIsColor
@@ -450,7 +452,8 @@ VkFrameRenderer::ComputePipeline VkFrameRenderer::BuildPipeline(
     const uint32_t* spvWords,
     size_t spvBytes,
     const std::vector<VkDescriptorSetLayoutBinding>& bindings,
-    uint32_t pushConstantBytes
+    uint32_t pushConstantBytes,
+    const std::vector<uint32_t>& specVals
 ) {
     const auto& fn = m_ctx->Fn();
     VkDevice dev = m_ctx->Device();
@@ -494,12 +497,30 @@ VkFrameRenderer::ComputePipeline VkFrameRenderer::BuildPipeline(
         throw MakeException("VkFrameRenderer: createShaderModule failed");
     }
 
+    std::vector<VkSpecializationMapEntry> specEntries;
+    VkSpecializationInfo specInfo{};
+    if (!specVals.empty()) {
+        specEntries.resize(specVals.size());
+        for (size_t i = 0; i < specVals.size(); ++i) {
+            specEntries[i].constantID = static_cast<uint32_t>(i);
+            specEntries[i].offset = static_cast<uint32_t>(i * sizeof(uint32_t));
+            specEntries[i].size = sizeof(uint32_t);
+        }
+        specInfo.mapEntryCount = static_cast<uint32_t>(specEntries.size());
+        specInfo.pMapEntries = specEntries.data();
+        specInfo.dataSize = specVals.size() * sizeof(uint32_t);
+        specInfo.pData = specVals.data();
+    }
+
     VkComputePipelineCreateInfo cpci{};
     cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
     cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     cpci.stage.module = mod;
     cpci.stage.pName = "main";
+    if (!specVals.empty()) {
+        cpci.stage.pSpecializationInfo = &specInfo;
+    }
     cpci.layout = p.layout;
     VkResult vr = fn.createComputePipelines(dev, VK_NULL_HANDLE, 1, &cpci, nullptr, &p.pipeline);
     fn.destroyShaderModule(dev, mod, nullptr);
@@ -509,6 +530,42 @@ VkFrameRenderer::ComputePipeline VkFrameRenderer::BuildPipeline(
         throw MakeException("VkFrameRenderer: createComputePipelines failed (%d)", (int)vr);
     }
     return p;
+}
+
+const VkFrameRenderer::ComputePipeline& VkFrameRenderer::GetOrCreateRgbToYuvPipeline(
+    bool tenBit, bool hasToeOrMeasure
+) {
+    auto& slot = m_rgbToYuvPipes[tenBit ? 1 : 0][hasToeOrMeasure ? 1 : 0];
+    if (slot.pipeline != VK_NULL_HANDLE) {
+        return slot;
+    }
+    auto b = [](uint32_t binding, VkDescriptorType type) {
+        return VkDescriptorSetLayoutBinding{ binding, type, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr };
+    };
+    const float rawEncGamma = static_cast<float>(Settings_Instance()->m_encodingGamma);
+    const float encGamma = (std::isfinite(rawEncGamma) && rawEncGamma >= 0.05f) ? rawEncGamma : 1.0f;
+    const uint32_t hasEncGamma = (std::fabs(encGamma - 1.0f) >= 1e-4f) ? 1u : 0u;
+    slot = BuildPipeline(
+        shaders::krgb_to_yuv_spv,
+        shaders::krgb_to_yuv_spv_size,
+        {
+            b(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+            b(1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+            b(2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+            b(3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+            b(4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+            b(5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
+        },
+        sizeof(RgbToYuvPush),
+        {
+            tenBit ? 1u : 0u,
+            m_enableHdr ? 1u : 0u,
+            hasEncGamma,
+            hasToeOrMeasure ? 1u : 0u,
+            hasToeOrMeasure ? 1u : 0u,
+        }
+    );
+    return slot;
 }
 
 void VkFrameRenderer::CreatePipelines() {
@@ -527,7 +584,8 @@ void VkFrameRenderer::CreatePipelines() {
             b(4, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER),
             b(5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
         },
-        0
+        0,
+        { m_enableHdr ? 1u : 0u, 0u }
     );
 
     if (m_enableGrain) {
@@ -541,21 +599,23 @@ void VkFrameRenderer::CreatePipelines() {
             },
             sizeof(GrainMaskPush)
         );
-        m_grainFilterPipe = BuildPipeline(
-            shaders::kgrain_filter_spv,
-            shaders::kgrain_filter_spv_size,
-            {
-                b(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
-                b(1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
-                b(2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
-                b(3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
-                b(4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
-            },
-            sizeof(GrainFilterPush)
-        );
+        if (!m_enableFfe) {
+            m_grainFilterPipe = BuildPipeline(
+                shaders::kgrain_filter_spv,
+                shaders::kgrain_filter_spv_size,
+                {
+                    b(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+                    b(1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+                    b(2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+                    b(3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
+                    b(4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+                },
+                sizeof(GrainFilterPush)
+            );
+        }
     }
 
-    if (m_enableColorCorrection) {
+    if (m_enableColorCorrection && !m_enableFfe) {
         m_colorCorrectionPipe = BuildPipeline(
             shaders::kcolor_correction_spv,
             shaders::kcolor_correction_spv_size,
@@ -579,23 +639,17 @@ void VkFrameRenderer::CreatePipelines() {
                 b(3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
                 b(4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
             },
-            sizeof(FoveationPush)
+            sizeof(FoveationPush),
+            {
+                m_enableHdr ? 1u : 0u,
+                m_enableGrain ? 1u : 0u,
+                m_enableColorCorrection ? 1u : 0u,
+            }
         );
     }
 
-    m_rgbToYuvPipe = BuildPipeline(
-        shaders::krgb_to_yuv_spv,
-        shaders::krgb_to_yuv_spv_size,
-        {
-            b(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
-            b(1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
-            b(2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
-            b(3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
-            b(4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
-            b(5, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER),
-        },
-        sizeof(RgbToYuvPush)
-    );
+    // Pre-build the default (no transport toe) RGB->YUV compute pipeline for the active bit depth.
+    (void)GetOrCreateRgbToYuvPipeline(Settings_Instance()->m_use10bitEncoder, false);
 }
 
 void VkFrameRenderer::DestroyPipelines() {
@@ -615,7 +669,11 @@ void VkFrameRenderer::DestroyPipelines() {
             p.dsl = VK_NULL_HANDLE;
         }
     };
-    destroy(m_rgbToYuvPipe);
+    for (int i = 0; i < 2; ++i) {
+        for (int j = 0; j < 2; ++j) {
+            destroy(m_rgbToYuvPipes[i][j]);
+        }
+    }
     destroy(m_ffrPipe);
     destroy(m_colorCorrectionPipe);
     destroy(m_grainFilterPipe);
@@ -2572,9 +2630,6 @@ bool VkFrameRenderer::ConvertToYuv(
         { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &lumaStatsInfo, nullptr },
     };
 
-    fn.cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_rgbToYuvPipe.pipeline);
-    fn.cmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_rgbToYuvPipe.layout, 0, 6, writes);
-
     const bool isFirstEye = (waitRenderValue == 0 || waitRenderValue != m_lastYuvRenderValue);
     bool measureLuma = false;
     if (isFirstEye) {
@@ -2624,6 +2679,11 @@ bool VkFrameRenderer::ConvertToYuv(
         }
     }
 
+    const bool hasToeOrMeasure = (!m_enableHdr) && (m_activeFrameToeK > 1e-4f || measureLuma);
+    const auto& yuvPipe = GetOrCreateRgbToYuvPipeline(dstYuv.tenBit, hasToeOrMeasure);
+    fn.cmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, yuvPipe.pipeline);
+    fn.cmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, yuvPipe.layout, 0, 6, writes);
+
     const float rawEncGamma = static_cast<float>(Settings_Instance()->m_encodingGamma);
     RgbToYuvPush push{};
     push.tenBit = dstYuv.tenBit ? 1u : 0u;
@@ -2639,7 +2699,7 @@ bool VkFrameRenderer::ConvertToYuv(
     push.insetDisc[2] = insetDisc.radiusSq;
     push.insetDisc[3] = 0.0f;
 
-    fn.cmdPushConstants(cmd, m_rgbToYuvPipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+    fn.cmdPushConstants(cmd, yuvPipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
     fn.cmdDispatch(cmd, divUp(dstYuv.width, 16), divUp(dstYuv.height, 16), 1);
 
     // Make compute writes available for VCN via the signaled semaphore without stalling

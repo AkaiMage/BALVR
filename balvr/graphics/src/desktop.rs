@@ -7,7 +7,8 @@ use super::{
     ahb::AhbLayoutKey,
     staging::{
         BlitPushConstants, FLAG_ENCODING_GAMMA, FLAG_FIX_LIMITED_RANGE, FLAG_POLY_TRANSFER,
-        FLAG_SRGB_TO_LINEAR, FLAG_YCBCR_IDENTITY, STAGING_FRAG_SPV, picture_scale_from_size,
+        FLAG_SRGB_TO_LINEAR, FLAG_YCBCR_IDENTITY, STAGING_FRAG_SPV, StagingFragSpec,
+        picture_scale_from_size,
     },
     stream::{
         FlashlightHole, fill_radial_fdm, fit_srgb_gamma_polynomial, foveated_encoding_data,
@@ -508,6 +509,7 @@ struct BlitterPipeKey {
     format: vk::Format,
     ahb_layout: AhbLayoutKey,
     foveated: bool,
+    spec: StagingFragSpec,
 }
 
 struct CachedBlitPipe {
@@ -586,11 +588,13 @@ impl DesktopPictureBlitter {
         ahb_layout: AhbLayoutKey,
         ahb_set_layout: vk::DescriptorSetLayout,
         foveated: bool,
+        spec: StagingFragSpec,
     ) -> (vk::PipelineLayout, vk::Pipeline) {
         let key = BlitterPipeKey {
             format: target.format,
             ahb_layout,
             foveated,
+            spec,
         };
         if let Some(p) = self.pipelines.borrow().get(&key) {
             return (p.layout, p.pipeline);
@@ -620,6 +624,23 @@ impl DesktopPictureBlitter {
                 .expect("vkCreatePipelineLayout (DesktopPictureBlitter) failed")
         };
 
+        let spec_vals = spec.spec_vals();
+        let spec_entries: [vk::SpecializationMapEntry; 7] =
+            std::array::from_fn(|i| vk::SpecializationMapEntry {
+                constant_id: i as u32,
+                offset: (i * std::mem::size_of::<u32>()) as u32,
+                size: std::mem::size_of::<u32>(),
+            });
+        let spec_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(
+                spec_vals.as_ptr().cast::<u8>(),
+                std::mem::size_of_val(&spec_vals),
+            )
+        };
+        let spec_info = vk::SpecializationInfo::default()
+            .map_entries(&spec_entries)
+            .data(spec_bytes);
+
         let entry = main_entry_name();
         let stages = [
             vk::PipelineShaderStageCreateInfo::default()
@@ -633,7 +654,8 @@ impl DesktopPictureBlitter {
             vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::FRAGMENT)
                 .module(self.frag_module)
-                .name(entry),
+                .name(entry)
+                .specialization_info(&spec_info),
         ];
         let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
         let input_assembly =
@@ -757,13 +779,6 @@ impl DesktopPictureBlitter {
         };
         let scale = picture_scale_from_size(ahb_size, decoded, &self.logged_padded_buffer);
 
-        let (pipe_layout, pipeline) = self.get_or_create_pipeline(
-            target,
-            ahb_layout_key,
-            ahb_set_layout,
-            foveation.is_some(),
-        );
-
         let mut flags = 0u32;
         if shader_id {
             flags |= FLAG_YCBCR_IDENTITY;
@@ -784,6 +799,25 @@ impl DesktopPictureBlitter {
             }
             ([0.0; 4], [0.0; 4])
         };
+        let enc_gamma_is_identity =
+            self.encoding_gamma == 0.0 || (self.encoding_gamma - 1.0).abs() < 1e-6;
+        let spec = StagingFragSpec {
+            fix_limited_range: u32::from((flags & FLAG_FIX_LIMITED_RANGE) != 0),
+            srgb_to_linear: u32::from((flags & FLAG_SRGB_TO_LINEAR) != 0),
+            encoding_gamma: u32::from((flags & FLAG_ENCODING_GAMMA) != 0),
+            ycbcr_identity: u32::from((flags & FLAG_YCBCR_IDENTITY) != 0),
+            ten_bit_yuv: 0,
+            poly_transfer: u32::from(use_poly),
+            poly_dark_quad: u32::from(use_poly && !enc_gamma_is_identity),
+        };
+
+        let (pipe_layout, pipeline) = self.get_or_create_pipeline(
+            target,
+            ahb_layout_key,
+            ahb_set_layout,
+            foveation.is_some(),
+            spec,
+        );
 
         let fov_ubo_data = foveation.map(
             |FoveatedFrame {
@@ -1762,16 +1796,21 @@ struct DarkRoomFlashlightPush {
     viewport_px: [f32; 2],
 }
 
+/// `[0]` = fast path (no frame blending, neutral tone),
+/// `[1]` = frame blending + neutral tone,
+/// `[2]` = general (frame blending + tone adjustment).
+type PanelPipeVariants = [vk::Pipeline; 3];
+
 struct PanelPipelineSet {
     render_pass: vk::RenderPass,
-    plain_no_stencil: vk::Pipeline,
-    plain_write_stencil: vk::Pipeline,
-    plain_blend_existing: vk::Pipeline,
-    cutout_no_stencil: vk::Pipeline,
-    cutout_write_stencil: vk::Pipeline,
-    cutout_blend_over_empty: vk::Pipeline,
-    cutout_blend_over_panel: vk::Pipeline,
-    cutout_blend_existing: vk::Pipeline,
+    plain_no_stencil: PanelPipeVariants,
+    plain_write_stencil: PanelPipeVariants,
+    plain_blend_existing: PanelPipeVariants,
+    cutout_no_stencil: PanelPipeVariants,
+    cutout_write_stencil: PanelPipeVariants,
+    cutout_blend_over_empty: PanelPipeVariants,
+    cutout_blend_over_panel: PanelPipeVariants,
+    cutout_blend_existing: PanelPipeVariants,
     pointer_over_panels: vk::Pipeline,
     pointer_over_empty: vk::Pipeline,
     pointer_over_existing: vk::Pipeline,
@@ -1781,14 +1820,20 @@ struct PanelPipelineSet {
 impl PanelPipelineSet {
     fn destroy(&self, device: &ash::Device) {
         unsafe {
-            device.destroy_pipeline(self.plain_no_stencil, None);
-            device.destroy_pipeline(self.plain_write_stencil, None);
-            device.destroy_pipeline(self.plain_blend_existing, None);
-            device.destroy_pipeline(self.cutout_no_stencil, None);
-            device.destroy_pipeline(self.cutout_write_stencil, None);
-            device.destroy_pipeline(self.cutout_blend_over_empty, None);
-            device.destroy_pipeline(self.cutout_blend_over_panel, None);
-            device.destroy_pipeline(self.cutout_blend_existing, None);
+            for group in [
+                self.plain_no_stencil,
+                self.plain_write_stencil,
+                self.plain_blend_existing,
+                self.cutout_no_stencil,
+                self.cutout_write_stencil,
+                self.cutout_blend_over_empty,
+                self.cutout_blend_over_panel,
+                self.cutout_blend_existing,
+            ] {
+                for pipe in group {
+                    device.destroy_pipeline(pipe, None);
+                }
+            }
             device.destroy_pipeline(self.pointer_over_panels, None);
             device.destroy_pipeline(self.pointer_over_empty, None);
             device.destroy_pipeline(self.pointer_over_existing, None);
@@ -1987,20 +2032,41 @@ fn build_panel_pipeline_set(
     };
 
     let entry = main_entry_name();
-    let make_pipe = |vs: vk::ShaderModule,
-                     fs: vk::ShaderModule,
-                     layout: vk::PipelineLayout,
-                     depth_stencil: vk::PipelineDepthStencilStateCreateInfo<'_>,
-                     blend: vk::PipelineColorBlendAttachmentState| {
+    let make_pipe_spec = |vs: vk::ShaderModule,
+                          fs: vk::ShaderModule,
+                          layout: vk::PipelineLayout,
+                          depth_stencil: vk::PipelineDepthStencilStateCreateInfo<'_>,
+                          blend: vk::PipelineColorBlendAttachmentState,
+                          spec_vals: Option<[u32; 2]>| {
+        let spec_data = spec_vals.unwrap_or([0, 0]);
+        let spec_entries: [vk::SpecializationMapEntry; 2] =
+            std::array::from_fn(|i| vk::SpecializationMapEntry {
+                constant_id: i as u32,
+                offset: (i * std::mem::size_of::<u32>()) as u32,
+                size: std::mem::size_of::<u32>(),
+            });
+        let spec_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(
+                spec_data.as_ptr().cast::<u8>(),
+                std::mem::size_of_val(&spec_data),
+            )
+        };
+        let spec_info = vk::SpecializationInfo::default()
+            .map_entries(&spec_entries)
+            .data(spec_bytes);
+        let mut frag_stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(fs)
+            .name(entry);
+        if spec_vals.is_some() {
+            frag_stage = frag_stage.specialization_info(&spec_info);
+        }
         let stages = [
             vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::VERTEX)
                 .module(vs)
                 .name(entry),
-            vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::FRAGMENT)
-                .module(fs)
-                .name(entry),
+            frag_stage,
         ];
         let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
         let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
@@ -2039,6 +2105,16 @@ fn build_panel_pipeline_set(
                 .create_graphics_pipelines(pipeline_cache, &pipe_info, None)
                 .expect("vkCreateGraphicsPipelines (PanelGeometry) failed")[0]
         }
+    };
+    let make_pipe = |vs, fs, layout, depth_stencil, blend| {
+        make_pipe_spec(vs, fs, layout, depth_stencil, blend, None)
+    };
+    let make_panel_variants = |vs, fs, layout, depth_stencil, blend| -> PanelPipeVariants {
+        [
+            make_pipe_spec(vs, fs, layout, depth_stencil, blend, Some([0, 0])),
+            make_pipe_spec(vs, fs, layout, depth_stencil, blend, Some([1, 0])),
+            make_pipe_spec(vs, fs, layout, depth_stencil, blend, Some([1, 1])),
+        ]
     };
 
     let no_blend = vk::PipelineColorBlendAttachmentState::default()
@@ -2124,44 +2200,56 @@ fn build_panel_pipeline_set(
 
     PanelPipelineSet {
         render_pass,
-        plain_no_stencil: make_pipe(panel_vs, panel_plain_fs, panel_layout, ds_plain, no_blend),
-        plain_write_stencil: make_pipe(
+        plain_no_stencil: make_panel_variants(
+            panel_vs,
+            panel_plain_fs,
+            panel_layout,
+            ds_plain,
+            no_blend,
+        ),
+        plain_write_stencil: make_panel_variants(
             panel_vs,
             panel_plain_fs,
             panel_layout,
             ds_write_stencil,
             no_blend,
         ),
-        plain_blend_existing: make_pipe(
+        plain_blend_existing: make_panel_variants(
             panel_vs,
             panel_plain_fs,
             panel_layout,
             ds_plain,
             blend_over_panel_state,
         ),
-        cutout_no_stencil: make_pipe(panel_vs, panel_cutout_fs, panel_layout, ds_plain, no_blend),
-        cutout_write_stencil: make_pipe(
+        cutout_no_stencil: make_panel_variants(
+            panel_vs,
+            panel_cutout_fs,
+            panel_layout,
+            ds_plain,
+            no_blend,
+        ),
+        cutout_write_stencil: make_panel_variants(
             panel_vs,
             panel_cutout_fs,
             panel_layout,
             ds_write_stencil,
             no_blend,
         ),
-        cutout_blend_over_empty: make_pipe(
+        cutout_blend_over_empty: make_panel_variants(
             panel_vs,
             panel_cutout_fs,
             panel_layout,
             ds_stencil_0,
             no_blend,
         ),
-        cutout_blend_over_panel: make_pipe(
+        cutout_blend_over_panel: make_panel_variants(
             panel_vs,
             panel_cutout_fs,
             panel_layout,
             ds_stencil_1,
             blend_over_panel_state,
         ),
-        cutout_blend_existing: make_pipe(
+        cutout_blend_existing: make_panel_variants(
             panel_vs,
             panel_cutout_fs,
             panel_layout,
@@ -3007,8 +3095,19 @@ impl PanelGeometry {
                 device.cmd_draw(cmd, 3, 1, 0, 0);
             }
 
-            let draw_one_panel = |panel: &PanelSurface, pipeline: vk::Pipeline| {
+            let draw_one_panel = |panel: &PanelSurface, variants: PanelPipeVariants| {
                 let blended = panel.blend < 1.0 && panel.previous[eye_index] != 0;
+                let tone_active = panel.color.brightness != 0.0
+                    || panel.color.contrast != 1.0
+                    || panel.color.saturation != 1.0
+                    || panel.color.gamma != 1.0;
+                let pipeline = if tone_active {
+                    variants[2]
+                } else if blended {
+                    variants[1]
+                } else {
+                    variants[0]
+                };
                 let pic_view = vk::ImageView::from_raw(panel.texture[eye_index]);
                 let prev_view = if blended {
                     vk::ImageView::from_raw(panel.previous[eye_index])

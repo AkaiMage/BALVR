@@ -1,6 +1,6 @@
 use super::{
     INLINE_STREAMS, MultiplexedSocketReader, MultiplexedSocketWriter, ReconstructedPacket,
-    StreamQueueTable,
+    SocketReader, SocketWriter, StreamQueueTable,
 };
 use crate::LOCAL_IP;
 use balvr_common::{ConResult, HandleTryAgain, ToCon, anyhow::Result, con_bail, info};
@@ -446,12 +446,7 @@ impl MultiplexedSocketReader for MultiplexedTcpReader {
     }
 }
 
-pub fn split_multiplexed(
-    socket: TcpStream,
-) -> Result<(
-    Box<dyn MultiplexedSocketWriter + Send>,
-    Box<dyn MultiplexedSocketReader + Send>,
-)> {
+pub(super) fn split_multiplexed(socket: TcpStream) -> Result<(SocketWriter, SocketReader)> {
     let writer = MultiplexedTcpWriter {
         inner: socket.try_clone()?,
     };
@@ -467,5 +462,5 @@ pub fn split_multiplexed(
         in_progress_packets: TcpStreamInProgress::new(),
     };
 
-    Ok((Box::new(writer), Box::new(reader)))
+    Ok((SocketWriter::Tcp(writer), SocketReader::Tcp(reader)))
 }

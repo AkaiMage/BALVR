@@ -1,5 +1,13 @@
 #version 450
 
+layout(constant_id = 0) const uint SPEC_FIX_LIMITED_RANGE = 0u;
+layout(constant_id = 1) const uint SPEC_SRGB_TO_LINEAR = 0u;
+layout(constant_id = 2) const uint SPEC_ENCODING_GAMMA = 0u;
+layout(constant_id = 3) const uint SPEC_YCBCR_IDENTITY = 0u;
+layout(constant_id = 4) const uint SPEC_TEN_BIT_YUV = 0u;
+layout(constant_id = 5) const uint SPEC_POLY_TRANSFER = 0u;
+layout(constant_id = 6) const uint SPEC_POLY_DARK_QUAD = 0u;
+
 layout(set = 0, binding = 0) uniform mediump sampler2D tex;
 
 layout(push_constant) uniform PushConstants {
@@ -99,33 +107,35 @@ void main() {
     highp vec2 sample_uv = uv;
 #endif
     mediump vec3 color = textureLod(tex, sample_uv, 0.0).rgb;
-    if ((pc.flags & FLAG_YCBCR_IDENTITY) != 0u) {
-        mediump float midpoint = ((pc.flags & FLAG_TEN_BIT_YUV) != 0u)
+    if (SPEC_YCBCR_IDENTITY != 0u) {
+        mediump float midpoint = (SPEC_TEN_BIT_YUV != 0u)
             ? (512.0 / 1023.0)
             : (128.0 / 255.0);
         // Vulkan YCBCR_IDENTITY maps R=Cr, G=Y, B=Cb.
         mediump vec3 ycbcr = vec3(color.g, color.b - midpoint, color.r - midpoint);
         color = clamp(YCBCR_TO_RGB_FULL_BT709 * ycbcr, 0.0, 1.0);
-    } else if ((pc.flags & FLAG_FIX_LIMITED_RANGE) != 0u) {
+    } else if (SPEC_FIX_LIMITED_RANGE != 0u) {
         color = LIMITED_MIN + ((LIMITED_MAX - LIMITED_MIN) * color);
     }
-    if ((pc.flags & FLAG_POLY_TRANSFER) != 0u) {
+    if (SPEC_POLY_TRANSFER != 0u) {
         mediump vec3 c = max(color, vec3(0.0));
         mediump vec3 p = vec3(pc.transfer_poly_1.x);
         p = fma(p, c, vec3(pc.transfer_poly_0.w));
         p = fma(p, c, vec3(pc.transfer_poly_0.z));
         p = fma(p, c, vec3(pc.transfer_poly_0.y));
         p = fma(p, c, vec3(pc.transfer_poly_0.x));
-        mediump vec3 dark = c * fma(c, vec3(pc.transfer_poly_1.z), vec3(pc.transfer_poly_1.y));
+        mediump vec3 dark = (SPEC_POLY_DARK_QUAD != 0u)
+            ? (c * fma(c, vec3(pc.transfer_poly_1.z), vec3(pc.transfer_poly_1.y)))
+            : (c * (1.0 / 12.92));
         color = max(mix(p, dark, lessThan(c, vec3(THRESHOLD))), vec3(0.0));
     } else {
-        if ((pc.flags & FLAG_SRGB_TO_LINEAR) != 0u) {
+        if (SPEC_SRGB_TO_LINEAR != 0u) {
             color = mix(
                 color / 12.92,
                 pow((color + 0.055) / 1.055, vec3(2.4)),
                 step(THRESHOLD, color));
         }
-        if ((pc.flags & FLAG_ENCODING_GAMMA) != 0u) {
+        if (SPEC_ENCODING_GAMMA != 0u) {
             color = pow(max(color, vec3(0.0)), vec3(pc.encoding_gamma));
         }
     }

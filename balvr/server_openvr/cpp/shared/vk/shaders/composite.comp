@@ -2,6 +2,9 @@
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
+layout(constant_id = 0) const uint SPEC_OUTPUT_IS_HDR = 0u;
+layout(constant_id = 1) const uint SPEC_HAS_ENC_GAMMA = 0u;
+
 layout(set = 0, binding = 0) uniform sampler2D txLeft;
 layout(set = 0, binding = 1) uniform sampler2D txRight;
 layout(set = 0, binding = 2, rgba8) uniform image2D outSdr;
@@ -91,7 +94,7 @@ vec4 nonlinearToLinearRGB(vec4 color) {
 }
 
 vec4 loadDstLinear(ivec2 px) {
-    if (params.outputIsHdr != 0u) {
+    if (SPEC_OUTPUT_IS_HDR != 0u) {
         return imageLoad(outHdr, px);
     }
     vec4 s = imageLoad(outSdr, px);
@@ -99,7 +102,7 @@ vec4 loadDstLinear(ivec2 px) {
 }
 
 void storeDstLinear(ivec2 px, vec4 linearColor) {
-    if (params.outputIsHdr != 0u) {
+    if (SPEC_OUTPUT_IS_HDR != 0u) {
         imageStore(outHdr, px, linearColor);
     } else {
         imageStore(outSdr, px, vec4(clamp(linearToSrgb(linearColor.rgb), 0.0, 1.0), clamp(linearColor.a, 0.0, 1.0)));
@@ -112,7 +115,7 @@ vec4 applyInputAdjust(vec4 color) {
     if (shouldClamp == 1u) {
         color = clamp(color, 0.0, 1.0);
     }
-    if (params.encodingGamma != 1.0) {
+    if (SPEC_HAS_ENC_GAMMA != 0u && params.encodingGamma != 1.0) {
         color = encodingLinearToNonlinearRGB(color, params.encodingGamma);
     }
     if (correctionType == 1u) {

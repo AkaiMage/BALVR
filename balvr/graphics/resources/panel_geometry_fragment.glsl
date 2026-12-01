@@ -53,29 +53,38 @@ mediump vec3 apply_tone(mediump vec3 linear, mediump vec4 tone) {
 }
 
 #ifndef CRT
+layout(constant_id = 0) const uint SPEC_FRAME_BLENDING = 1u;
+layout(constant_id = 1) const uint SPEC_TONE_ADJUST = 1u;
+
 mediump vec4 picture_at(highp vec2 p) {
     mediump vec4 current = texture(picture, p);
-    mediump float blend = u.right_blend.w;
-    if (blend < 1.0) {
-        current = mix(texture(previous, p), current, blend);
+    if (SPEC_FRAME_BLENDING != 0u) {
+        mediump float blend = u.right_blend.w;
+        if (blend < 1.0) {
+            current = mix(texture(previous, p), current, blend);
+        }
     }
     return current;
 }
 
 mediump vec4 picture_grad(highp vec2 p, highp vec2 dx, highp vec2 dy) {
     mediump vec4 current = textureGrad(picture, p, dx, dy);
-    mediump float blend = u.right_blend.w;
-    if (blend < 1.0) {
-        current = mix(textureGrad(previous, p, dx, dy), current, blend);
+    if (SPEC_FRAME_BLENDING != 0u) {
+        mediump float blend = u.right_blend.w;
+        if (blend < 1.0) {
+            current = mix(textureGrad(previous, p, dx, dy), current, blend);
+        }
     }
     return current;
 }
 
 mediump vec4 picture_lod(highp vec2 p, mediump float lod) {
     mediump vec4 current = textureLod(picture, p, lod);
-    mediump float blend = u.right_blend.w;
-    if (blend < 1.0) {
-        current = mix(textureLod(previous, p, lod), current, blend);
+    if (SPEC_FRAME_BLENDING != 0u) {
+        mediump float blend = u.right_blend.w;
+        if (blend < 1.0) {
+            current = mix(textureLod(previous, p, lod), current, blend);
+        }
     }
     return current;
 }
@@ -308,7 +317,7 @@ void main() {
     } else {
         sampled = picture_grad(clamped_uv, grad_dx, grad_dy).rgb;
     }
-    if (u.tone != NEUTRAL_TONE) {
+    if (SPEC_TONE_ADJUST != 0u && u.tone != NEUTRAL_TONE) {
         sampled = apply_tone(sampled, u.tone);
     }
     color = vec4(sampled * u.up_shade.w, u.opacity_pad.x);

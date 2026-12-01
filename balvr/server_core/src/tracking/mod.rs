@@ -945,7 +945,10 @@ pub fn tracking_loop(
             .ok();
 
         let need_vmc = publish_vmc && vmc_sink.is_some();
-        let need_body = track_body && body_tracking_sink.is_some();
+        let need_body = track_body
+            && body_tracking_sink
+                .as_ref()
+                .is_some_and(BodyTrackingSink::needs_motions);
         if need_vmc || need_body {
             sink_motions.clear();
             {
