@@ -223,8 +223,15 @@ void main() {
                 uv = (v == 0u) ? in0 : ((v == 1u) ? out1 : in1);
             }
         }
+    } else if (draw_mode == 6u) {
+        // Standalone S x S OpenXR quad swapchain inside the affine FFE center:
+        // single 3-vertex fullscreen triangle (zero diagonal seam, zero eval_ffe).
+        highp vec2 corner = vec2((vid == 1u) ? 2.0 : 0.0, (vid == 2u) ? 2.0 : 0.0);
+        gl_Position = vec4(corner.x * 2.0 - 1.0, corner.y * 2.0 - 1.0, 0.0, 1.0);
+        out_uv = corner;
+        return;
     } else if (draw_mode == 5u) {
-        // Standalone S x S OpenXR quad swapchain: 8x8 grid over [0,1]^2 mapped to quad_uv_rect.
+        // Standalone S x S OpenXR quad swapchain overlapping FFE wings: 8x8 grid over [0,1]^2.
         const uint Q_N = 8u;
         uint cell = vid / 6u;
         uint vc = vid - cell * 6u;

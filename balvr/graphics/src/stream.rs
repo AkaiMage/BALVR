@@ -827,7 +827,13 @@ impl DirectStreamBackend {
         // Up to 4 draws (2 eyes x (main + foveal inset)) per frame in the ring.
         let ubo_ring = DynamicUboRing::new(core, 4, mem::size_of::<DirectStreamUniforms>() as u64);
 
-        let gpu_timer = if core.timestamp_valid_bits > 0 && core.timestamp_period_ns > 0.0 {
+        // Gate per-frame Vulkan timestamp queries behind `BALVR_DIRECT_GPU_TIMER` because
+        // `BOTTOM_OF_PIPE` timestamps force an Adreno 650 `CP_WAIT_FOR_IDLE` pipeline drain
+        // every frame.
+        let gpu_timer = if std::env::var_os("BALVR_DIRECT_GPU_TIMER").is_some()
+            && core.timestamp_valid_bits > 0
+            && core.timestamp_period_ns > 0.0
+        {
             let pool = unsafe {
                 device.create_query_pool(
                     &vk::QueryPoolCreateInfo::default()
@@ -1516,7 +1522,7 @@ impl DirectStreamBackend {
                     standalone_quad: use_standalone_quad,
                 };
                 let (inset_rp, inset_fdm) = if use_standalone_quad {
-                    (self.eyes[0].render_pass_plain, false)
+                    (self.eyes[0].render_pass_plain_noclear, false)
                 } else {
                     (rp, eye_slot.uses_fdm)
                 };
@@ -1551,11 +1557,6 @@ impl DirectStreamBackend {
         let clear_values = [vk::ClearValue {
             color: vk::ClearColorValue {
                 float32: [0.0, 0.0, 0.0, 1.0],
-            },
-        }];
-        let quad_clear_values = [vk::ClearValue {
-            color: vk::ClearColorValue {
-                float32: [0.0, 0.0, 0.0, 0.0],
             },
         }];
 
@@ -1847,8 +1848,13 @@ impl DirectStreamBackend {
                     app_fdm_fbs[view_idx] =
                         app_fdm.framebuffers[view_idx][vp.swapchain_index as usize][ring_slot];
                     let center = centers_uv[view_idx];
+                    let size = app_fdm.images[view_idx][ring_slot].size;
+                    // Skip redundant DMA copies + TRANSFER -> FRAGMENT_DENSITY_PROCESS_EXT stalls
+                    // when gaze jitter is smaller than half an FDM texel (~16 px at 80x80).
+                    let half_texel = 0.5 / size.x.max(1) as f32;
+                    let dirty_thresh_sq = half_texel * half_texel;
                     if app_fdm.slot_centers[view_idx][ring_slot]
-                        .is_some_and(|prev| prev.distance_squared(center) < 1e-6)
+                        .is_some_and(|prev| prev.distance_squared(center) < dirty_thresh_sq)
                         && app_fdm.slot_standalone_quad[view_idx][ring_slot] == use_standalone_quad
                     {
                         continue;
@@ -1856,15 +1862,32 @@ impl DirectStreamBackend {
                     app_fdm.slot_centers[view_idx][ring_slot] = Some(center);
                     app_fdm.slot_standalone_quad[view_idx][ring_slot] = use_standalone_quad;
                     let fdm_img = &mut app_fdm.images[view_idx][ring_slot];
-                    let size = fdm_img.size;
-                    unsafe {
+                    let byte_len = (size.x as usize) * (size.y as usize) * 2;
+                    if byte_len <= 16384 {
+                        // Fill in cached L1 stack memory, then burst-copy into WC staging buffer.
+                        let mut scratch = [0u8; 16384];
                         fill_radial_fdm(
-                            fdm_img.staging_slice_mut(),
+                            &mut scratch[..byte_len],
                             size,
                             center,
                             level,
                             use_standalone_quad,
                         );
+                        unsafe {
+                            fdm_img
+                                .staging_slice_mut()
+                                .copy_from_slice(&scratch[..byte_len]);
+                        }
+                    } else {
+                        unsafe {
+                            fill_radial_fdm(
+                                fdm_img.staging_slice_mut(),
+                                size,
+                                center,
+                                level,
+                                use_standalone_quad,
+                            );
+                        }
                     }
                     copy_pairs[dirty_count] = (fdm_img.staging_buffer, fdm_img.image, size);
                     pre_barriers[dirty_count] = vk::ImageMemoryBarrier::default()
@@ -2250,6 +2273,24 @@ impl DirectStreamBackend {
                         };
                         quad_uvs[view_idx] = Some(quad_uv);
                         let ffe_eye = precomputed_ffe[view_idx];
+                        let in_ffe_center = if ffe_enabled {
+                            let (x_lo, x_hi) = if view_idx == 1 {
+                                (1.0 - ffe_eye.bounds[2], 1.0 - ffe_eye.bounds[0])
+                            } else {
+                                (ffe_eye.bounds[0], ffe_eye.bounds[2])
+                            };
+                            quad_uv[0] >= x_lo + 1e-4
+                                && quad_uv[2] <= x_hi - 1e-4
+                                && quad_uv[1] >= ffe_eye.bounds[1] + 1e-4
+                                && quad_uv[3] <= ffe_eye.bounds[3] - 1e-4
+                        } else {
+                            true
+                        };
+                        let (quad_draw_mode, quad_verts) = if in_ffe_center {
+                            (6u32, 3u32)
+                        } else {
+                            (5u32, 8 * 8 * 6)
+                        };
                         let quad_ubo = DirectStreamUniforms {
                             reprojection_transform: Mat4::IDENTITY.to_cols_array(),
                             ffe_bounds: ffe_eye.bounds,
@@ -2267,15 +2308,14 @@ impl DirectStreamBackend {
                             inset_rect: [origin_uv.x, origin_uv.y, size_uv.x, size_uv.y],
                             inset_params: [edge_fade, 0.5 / inset_size as f32, 1.0, 1.0],
                             quad_uv_rect: quad_uv,
-                            meta: [view_idx as u32, 0, 5u32, flags],
+                            meta: [view_idx as u32, 0, quad_draw_mode, flags],
                             tone_params: resolved_inset_tone_params,
                         };
                         let quad_ubo_offset = self.ubo_ring.write(ring_slot, &quad_ubo);
                         let quad_rp_begin = vk::RenderPassBeginInfo::default()
-                            .render_pass(self.eyes[0].render_pass_plain)
+                            .render_pass(self.eyes[0].render_pass_plain_noclear)
                             .framebuffer(quad_fbs[view_idx])
-                            .render_area(quad_scissor[0])
-                            .clear_values(&quad_clear_values);
+                            .render_area(quad_scissor[0]);
                         unsafe {
                             device.cmd_begin_render_pass(
                                 cmd,
@@ -2297,7 +2337,7 @@ impl DirectStreamBackend {
                                 &[*inset_set, self.ubo_ring.descriptor_set],
                                 &[quad_ubo_offset],
                             );
-                            device.cmd_draw(cmd, 8 * 8 * 6, 1, 0, 0);
+                            device.cmd_draw(cmd, quad_verts, 1, 0, 0);
                             device.cmd_end_render_pass(cmd);
                         }
                     }

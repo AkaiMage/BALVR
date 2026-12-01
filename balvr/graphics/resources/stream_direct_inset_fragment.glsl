@@ -110,6 +110,10 @@ void main() {
     if (edge_fade > 0.0) {
         mediump float radius = length(vec2(inset_local) - 0.5) * 2.0;
         weight = 1.0 - smoothstep(1.0 - edge_fade, 1.0, radius);
+        if (weight <= 0.0) {
+            out_color = vec4(0.0);
+            return;
+        }
     }
 
     highp float half_texel = u.inset_params.y;
