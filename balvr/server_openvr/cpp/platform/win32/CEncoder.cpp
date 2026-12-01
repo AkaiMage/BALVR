@@ -780,20 +780,29 @@ bool CEncoder::CopyToStaging(
                 const balvr::vk::VkSemaphoreSignal* sigPtr
                     = sigCount ? (useFenceHeap ? sigHeap.data() : sigStack) : nullptr;
                 if (deferVkRender) {
-                    std::lock_guard<std::mutex> pendingLock(m_pendingMutex);
-                    m_pendingVkFrame.valid = true;
-                    m_pendingVkFrame.queuedAt = std::chrono::steady_clock::now();
-                    m_pendingVkFrame.presentationTime = presentationTime;
-                    m_pendingVkFrame.targetTimestampNs = targetTimestampNs;
-                    m_pendingVkFrame.layers.assign(layerPtr, layerPtr + layerTotal);
-                    m_pendingVkFrame.quads.assign(quadPtr, quadPtr + quadTotal);
-                    m_pendingVkFrame.hasEyeViews = quadTotal > 0;
-                    if (quadTotal > 0) {
-                        std::memcpy(m_pendingVkFrame.eyeViews, vkEyes, sizeof(vkEyes));
+                    std::vector<balvr::vk::VkSemaphoreSignal> orphanedSignals;
+                    {
+                        std::lock_guard<std::mutex> pendingLock(m_pendingMutex);
+                        if (m_pendingVkFrame.valid) {
+                            orphanedSignals = std::move(m_pendingVkFrame.signals);
+                        }
+                        m_pendingVkFrame.valid = true;
+                        m_pendingVkFrame.queuedAt = std::chrono::steady_clock::now();
+                        m_pendingVkFrame.presentationTime = presentationTime;
+                        m_pendingVkFrame.targetTimestampNs = targetTimestampNs;
+                        m_pendingVkFrame.layers.assign(layerPtr, layerPtr + layerTotal);
+                        m_pendingVkFrame.quads.assign(quadPtr, quadPtr + quadTotal);
+                        m_pendingVkFrame.hasEyeViews = quadTotal > 0;
+                        if (quadTotal > 0) {
+                            std::memcpy(m_pendingVkFrame.eyeViews, vkEyes, sizeof(vkEyes));
+                        }
+                        m_pendingVkFrame.waits.assign(waitPtr, waitPtr + waitCount);
+                        m_pendingVkFrame.signals.assign(sigPtr, sigPtr + sigCount);
+                        m_hasPendingVkFrame.store(true, std::memory_order_release);
                     }
-                    m_pendingVkFrame.waits.assign(waitPtr, waitPtr + waitCount);
-                    m_pendingVkFrame.signals.assign(sigPtr, sigPtr + sigCount);
-                    m_hasPendingVkFrame.store(true, std::memory_order_release);
+                    if (!orphanedSignals.empty()) {
+                        SignalPendingSemaphores(orphanedSignals);
+                    }
                     return true;
                 }
 
@@ -843,20 +852,29 @@ bool CEncoder::CopyToStaging(
                 // VRChat taking 45 ms on the 3D queue).
                 m_d3dContext4->Wait(m_d3dToVkFence.Get(), doneVal);
                 touchAllInputs();
-                std::lock_guard<std::mutex> pendingLock(m_pendingMutex);
-                m_pendingVkFrame.valid = true;
-                m_pendingVkFrame.queuedAt = std::chrono::steady_clock::now();
-                m_pendingVkFrame.presentationTime = presentationTime;
-                m_pendingVkFrame.targetTimestampNs = targetTimestampNs;
-                m_pendingVkFrame.layers.assign(layerPtr, layerPtr + layerTotal);
-                m_pendingVkFrame.quads.assign(quadPtr, quadPtr + quadTotal);
-                m_pendingVkFrame.hasEyeViews = quadTotal > 0;
-                if (quadTotal > 0) {
-                    std::memcpy(m_pendingVkFrame.eyeViews, vkEyes, sizeof(vkEyes));
+                std::vector<balvr::vk::VkSemaphoreSignal> orphanedSignals;
+                {
+                    std::lock_guard<std::mutex> pendingLock(m_pendingMutex);
+                    if (m_pendingVkFrame.valid) {
+                        orphanedSignals = std::move(m_pendingVkFrame.signals);
+                    }
+                    m_pendingVkFrame.valid = true;
+                    m_pendingVkFrame.queuedAt = std::chrono::steady_clock::now();
+                    m_pendingVkFrame.presentationTime = presentationTime;
+                    m_pendingVkFrame.targetTimestampNs = targetTimestampNs;
+                    m_pendingVkFrame.layers.assign(layerPtr, layerPtr + layerTotal);
+                    m_pendingVkFrame.quads.assign(quadPtr, quadPtr + quadTotal);
+                    m_pendingVkFrame.hasEyeViews = quadTotal > 0;
+                    if (quadTotal > 0) {
+                        std::memcpy(m_pendingVkFrame.eyeViews, vkEyes, sizeof(vkEyes));
+                    }
+                    m_pendingVkFrame.waits.assign(1, waitInfo);
+                    m_pendingVkFrame.signals.assign(1, sigInfo);
+                    m_hasPendingVkFrame.store(true, std::memory_order_release);
                 }
-                m_pendingVkFrame.waits.assign(1, waitInfo);
-                m_pendingVkFrame.signals.assign(1, sigInfo);
-                m_hasPendingVkFrame.store(true, std::memory_order_release);
+                if (!orphanedSignals.empty()) {
+                    SignalPendingSemaphores(orphanedSignals);
+                }
                 return true;
             }
 
@@ -975,6 +993,12 @@ void CEncoder::Run() {
 
         std::lock_guard<std::timed_mutex> lock(m_videoEncoderMutex);
         bool shouldSignalEncodeFinished = true;
+        auto maybeSignalEncodeFinished = [&]() {
+            if (shouldSignalEncodeFinished
+                && !m_hasPendingVkFrame.load(std::memory_order_acquire)) {
+                m_encodeFinished.Set();
+            }
+        };
         if (consumePendingVkFrame) {
             std::shared_lock<std::shared_timed_mutex> compLock(m_compositeMutex);
             PendingVkFrame pending{};
@@ -1061,9 +1085,7 @@ void CEncoder::Run() {
                 if (!m_perEye && !m_useVulkanPipeline) {
                     m_videoEncoder->SetContextReleased([&] {
                         released = true;
-                        if (shouldSignalEncodeFinished) {
-                            m_encodeFinished.Set();
-                        }
+                        maybeSignalEncodeFinished();
                     });
                 }
                 // Fetch rendered foveation shifts once (used for both inset rect placement and
@@ -1148,9 +1170,7 @@ void CEncoder::Run() {
                         // Release CopyToStaging now so frame N+1 can render on Q0 while VCN and
                         // PyroWave Q1 finish frame N.
                         released = true;
-                        if (shouldSignalEncodeFinished) {
-                            m_encodeFinished.Set();
-                        }
+                        maybeSignalEncodeFinished();
 
                         // Drain Left and Right back-to-back so the 250 KB foveal inset is never
                         // queued between them on the USB pipe (keeping R-L arrival skew minimal).
@@ -1177,9 +1197,7 @@ void CEncoder::Run() {
                             insertIdr
                         );
                         released = true;
-                        if (shouldSignalEncodeFinished) {
-                            m_encodeFinished.Set();
-                        }
+                        maybeSignalEncodeFinished();
                         m_videoEncoderAmf->Finish();
                     } else if (m_videoEncoderPyro) {
                         m_videoEncoderPyro->TransmitVulkan(
@@ -1269,12 +1287,10 @@ void CEncoder::Run() {
             }
             if (!released) {
                 m_videoEncoder->SetContextReleased({});
-                if (shouldSignalEncodeFinished) {
-                    m_encodeFinished.Set();
-                }
+                maybeSignalEncodeFinished();
             }
-        } else if (shouldSignalEncodeFinished) {
-            m_encodeFinished.Set();
+        } else {
+            maybeSignalEncodeFinished();
         }
     }
 }
