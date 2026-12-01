@@ -72,11 +72,12 @@ mediump vec3 apply_color_transfer(mediump vec3 color) {
     return color;
 }
 
-mediump float ign(highp vec2 p) {
-    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+mediump float ign_fast(mediump vec2 p) {
+    mediump vec2 q = p - 64.0 * floor(p * (1.0 / 64.0));
+    return fract(52.9829 * fract(dot(q, vec2(0.06711056, 0.00583715))));
 }
 
-mediump vec3 apply_tone_and_dither(mediump vec3 color) {
+mediump vec3 apply_tone(mediump vec3 color) {
     mediump float toe = u.tone_params.x;
     mediump float shoulder = u.tone_params.y;
     if (toe > 0.0 || shoulder > 0.0) {
@@ -96,13 +97,6 @@ mediump vec3 apply_tone_and_dither(mediump vec3 color) {
             color *= target_luma / luma;
         }
     }
-    mediump float dither_scale = u.tone_params.z;
-    if (dither_scale > 0.0) {
-        mediump float tpdf = ign(gl_FragCoord.xy) + ign(gl_FragCoord.xy + vec2(47.0, 17.0)) - 1.0;
-        mediump vec3 srgb_slope = max(2.275 * sqrt(max(color, vec3(0.0))), vec3(0.0774));
-        mediump vec3 non_black = step(vec3(1e-5), color);
-        color = max(color + non_black * (tpdf * dither_scale) * srgb_slope, vec3(0.0));
-    }
     return color;
 }
 
@@ -119,7 +113,13 @@ void main() {
     highp vec2 clamped = clamp(inset_local, vec2(half_texel), vec2(1.0 - half_texel));
     highp vec2 inset_uv = vec2((float(u.meta.x) + clamped.x) * 0.5, clamped.y)
         * u.main_and_inset_scale.zw;
-    mediump vec3 color = apply_color_transfer(textureLod(inset_tex, inset_uv, 0.0).rgb);
-    color = apply_tone_and_dither(color);
+    mediump vec3 color = textureLod(inset_tex, inset_uv, 0.0).rgb;
+    mediump float dither_scale = u.tone_params.z;
+    if (dither_scale > 0.0) {
+        mediump float n = (ign_fast(gl_FragCoord.xy) - 0.5) * (2.0 * dither_scale);
+        color = max(color + step(vec3(1e-4), color) * n, vec3(0.0));
+    }
+    color = apply_color_transfer(color);
+    color = apply_tone(color);
     out_color = vec4(color, weight);
 }

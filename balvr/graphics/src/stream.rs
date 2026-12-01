@@ -94,9 +94,11 @@ struct DirectStreamUniforms {
     quad_uv_rect: [f32; 4],
     meta: [u32; 4],
     tone_params: [f32; 4],
+    inv_toe_poly_0: [f32; 4],
+    inv_toe_poly_1: [f32; 4],
 }
 
-const _: () = assert!(mem::size_of::<DirectStreamUniforms>() == 336);
+const _: () = assert!(mem::size_of::<DirectStreamUniforms>() == 368);
 
 pub struct StreamViewParams {
     pub swapchain_index: u32,
@@ -340,6 +342,7 @@ struct DirectStreamBackend {
     ten_bit: bool,
     encoding_gamma: f32,
     transfer_poly: Option<([f32; 4], [f32; 4])>,
+    inv_toe_poly_cache: RefCell<(f32, ([f32; 4], [f32; 4]))>,
     inset_transfer_poly: Option<([f32; 4], [f32; 4])>,
     retained_frame: RefCell<Option<RetainedDirectFrame>>,
     slot_resources: RefCell<[DirectSlotResources; FRAME_RING]>,
@@ -891,6 +894,7 @@ impl DirectStreamBackend {
             ten_bit,
             encoding_gamma,
             transfer_poly,
+            inv_toe_poly_cache: RefCell::new((0.0, ([0.0; 4], [0.0; 4]))),
             inset_transfer_poly,
             retained_frame: RefCell::new(None),
             slot_resources: RefCell::new(std::array::from_fn(|_| DirectSlotResources::default())),
@@ -1668,6 +1672,16 @@ impl DirectStreamBackend {
                     resolved_inset_tone_params[2],
                     tone_params[3].clamp(0.0, 1.0),
                 ];
+                let toe_k = resolved_main_tone_params[3];
+                let (inv_toe_poly_0, inv_toe_poly_1) = if toe_k <= 1e-4 {
+                    ([0.0; 4], [0.0; 4])
+                } else {
+                    let mut cache = self.inv_toe_poly_cache.borrow_mut();
+                    if (toe_k - cache.0).abs() > 0.002 {
+                        *cache = (toe_k, fit_inv_transport_toe_polynomial(toe_k));
+                    }
+                    cache.1
+                };
 
                 // Update per-eye app-driven OPTIMAL FDM images for this `ring_slot` (whose fence
                 // has already signaled) via a tiny 12.8 KB staging copy into
@@ -1987,6 +2001,8 @@ impl DirectStreamBackend {
                             quad_uv_rect: main_quad_rect,
                             meta: [view_idx as u32, passthrough_mode, main_draw_mode, flags],
                             tone_params: resolved_main_tone_params,
+                            inv_toe_poly_0,
+                            inv_toe_poly_1,
                         };
                         let main_ubo_offset = self.ubo_ring.write(ring_slot, &main_ubo);
 
@@ -2053,6 +2069,8 @@ impl DirectStreamBackend {
                                 quad_uv_rect: quad_uv,
                                 meta: [view_idx as u32, 0, inset_draw_mode, flags],
                                 tone_params: resolved_inset_tone_params,
+                                inv_toe_poly_0: [0.0; 4],
+                                inv_toe_poly_1: [0.0; 4],
                             };
                             let inset_ubo_offset = self.ubo_ring.write(ring_slot, &inset_ubo);
                             unsafe {
@@ -2139,6 +2157,8 @@ impl DirectStreamBackend {
                             quad_uv_rect: quad_uv,
                             meta: [view_idx as u32, 0, 5u32, flags],
                             tone_params: resolved_inset_tone_params,
+                            inv_toe_poly_0: [0.0; 4],
+                            inv_toe_poly_1: [0.0; 4],
                         };
                         let quad_ubo_offset = self.ubo_ring.write(ring_slot, &quad_ubo);
                         let quad_rp_begin = vk::RenderPassBeginInfo::default()
@@ -3407,6 +3427,55 @@ fn linear_to_srgb_f64(y: f64) -> f64 {
 /// 8-bit sRGB error across all 256 input codes is strictly below `0.5 LSB`:
 /// - Bright (`c >= 0.04045`): degree-4 Horner polynomial `c0 + c*(c1 + c*(c2 + c*(c3 + c*c4)))`
 /// - Dark (`c < 0.04045`): `c*(d1 + c*d2)` (exact zero at `c = 0`)
+fn inv_transport_toe_f64(y: f64, k: f64) -> f64 {
+    let y = y.clamp(0.0, 1.0);
+    if k <= 1e-9 {
+        return y;
+    }
+    let om0 = 1.0 - y;
+    let mut s = y / (1.0 + k * om0 * om0);
+    for _ in 0..8 {
+        let om = 1.0 - s;
+        let f = s + k * s * om * om - y;
+        let df = 1.0 + k * om * (1.0 - 3.0 * s);
+        s = (s - f / df).clamp(0.0, 1.0);
+    }
+    s
+}
+
+/// Fits a zero-SFU degree-5 polynomial `P(y)` so `inv_toe(y, k) = y - y*(1-y)*P(y)` to <0.5 LSB
+/// in `mediump` FP16 across `k in [0, 1]`, eliminating 12 highp SFU divisions/pixel on Adreno.
+pub(crate) fn fit_inv_transport_toe_polynomial(toe_k: f32) -> ([f32; 4], [f32; 4]) {
+    let k = (toe_k as f64).clamp(0.0, 1.0);
+    if k <= 1e-6 {
+        return ([0.0; 4], [0.0; 4]);
+    }
+    let mut a6 = [[0.0f64; 6]; 6];
+    let mut b6 = [0.0f64; 6];
+    const SAMPLES: usize = 254;
+    for i in 1..=SAMPLES {
+        let y = i as f64 / (SAMPLES + 1) as f64;
+        let s = inv_transport_toe_f64(y, k);
+        let target = (y - s) / (y * (1.0 - y));
+        let y2 = y * y;
+        let y3 = y2 * y;
+        let y4 = y2 * y2;
+        let y5 = y4 * y;
+        let basis = [1.0, y, y2, y3, y4, y5];
+        for r in 0..6 {
+            b6[r] += basis[r] * target;
+            for c in 0..6 {
+                a6[r][c] += basis[r] * basis[c];
+            }
+        }
+    }
+    let c = solve_linear_system(a6, b6);
+    (
+        [c[0] as f32, c[1] as f32, c[2] as f32, c[3] as f32],
+        [c[4] as f32, c[5] as f32, 0.0, 0.0],
+    )
+}
+
 pub(crate) fn fit_srgb_gamma_polynomial(encoding_gamma: f32) -> Option<([f32; 4], [f32; 4])> {
     const THRESHOLD: f64 = 0.04045;
     if encoding_gamma < 0.0 || !encoding_gamma.is_finite() {
@@ -3619,6 +3688,33 @@ mod tests {
 
         // Extreme low gamma falls back cleanly to exact pow() instead of introducing banding.
         assert!(fit_srgb_gamma_polynomial(0.5).is_none());
+    }
+
+    #[test]
+    fn inv_transport_toe_polynomial_sub_half_lsb_fp16() {
+        for &toe_k in &[0.0f32, 0.25, 0.5, 0.75, 1.0] {
+            let (p0, p1) = fit_inv_transport_toe_polynomial(toe_k);
+            let mut max_err_fp16 = 0.0f64;
+            for code in 0..=255u32 {
+                let y = code as f32 / 255.0;
+                let exact = inv_transport_toe_f64(y as f64, toe_k as f64);
+                let yh = quantize_fp16(y);
+                let mut p = quantize_fp16(p1[1]);
+                p = quantize_fp16(p.mul_add(yh, quantize_fp16(p1[0])));
+                p = quantize_fp16(p.mul_add(yh, quantize_fp16(p0[3])));
+                p = quantize_fp16(p.mul_add(yh, quantize_fp16(p0[2])));
+                p = quantize_fp16(p.mul_add(yh, quantize_fp16(p0[1])));
+                p = quantize_fp16(p.mul_add(yh, quantize_fp16(p0[0])));
+                let om = quantize_fp16(1.0 - yh);
+                let approx =
+                    quantize_fp16(yh - quantize_fp16(quantize_fp16(yh * om) * p)).clamp(0.0, 1.0);
+                max_err_fp16 = max_err_fp16.max(((approx as f64) - exact).abs() * 255.0);
+            }
+            assert!(
+                max_err_fp16 < 0.5,
+                "toe_k={toe_k}: fp16 max error {max_err_fp16:.4} LSB >= 0.5"
+            );
+        }
     }
 
     #[test]

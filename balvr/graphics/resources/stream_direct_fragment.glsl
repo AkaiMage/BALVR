@@ -37,6 +37,10 @@ layout(set = 1, binding = 0, std140) uniform StreamUniforms {
     uvec4 meta;
     // .x = toe_strength, .y = shoulder_strength, .z = dither_scale, .w = transport_toe_k
     mediump vec4 tone_params;
+    // Zero-SFU degree-5 inverse transport_toe polynomial P(y):
+    //   s = y - y * (1 - y) * (c0 + y*(c1 + y*(c2 + y*(c3 + y*(c4 + y*c5)))))
+    mediump vec4 inv_toe_poly_0; // (c0, c1, c2, c3)
+    mediump vec4 inv_toe_poly_1; // (c4, c5, 0, 0)
 } u;
 
 const mediump float DIV12 = 1.0 / 12.92;
@@ -136,24 +140,24 @@ mediump vec3 apply_color_transfer(mediump vec3 color) {
     return color;
 }
 
-mediump vec3 inv_transport_toe_srgb(mediump vec3 y_in, highp float k) {
-    highp vec3 y = clamp(vec3(y_in), vec3(0.0), vec3(1.0));
-    highp vec3 om0 = vec3(1.0) - y;
-    highp vec3 s = y / (vec3(1.0) + k * om0 * om0);
-    for (int i = 0; i < 3; ++i) {
-        highp vec3 om = vec3(1.0) - s;
-        highp vec3 f = s + k * s * om * om - y;
-        highp vec3 df = vec3(1.0) + k * om * (vec3(1.0) - 3.0 * s);
-        s = clamp(s - f / df, vec3(0.0), vec3(1.0));
-    }
-    return s;
+mediump vec3 inv_transport_toe_srgb(mediump vec3 y_in) {
+    mediump vec3 y = clamp(y_in, vec3(0.0), vec3(1.0));
+    mediump vec3 p = vec3(u.inv_toe_poly_1.y);
+    p = fma(p, y, vec3(u.inv_toe_poly_1.x));
+    p = fma(p, y, vec3(u.inv_toe_poly_0.w));
+    p = fma(p, y, vec3(u.inv_toe_poly_0.z));
+    p = fma(p, y, vec3(u.inv_toe_poly_0.y));
+    p = fma(p, y, vec3(u.inv_toe_poly_0.x));
+    return clamp(y - (y * (vec3(1.0) - y)) * p, vec3(0.0), vec3(1.0));
 }
 
-mediump float ign(highp vec2 p) {
-    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+mediump float ign_fast(mediump vec2 p) {
+    // Wrap fragcoord into [0, 64) so mediump FP16 has exact integer precision (0..63).
+    mediump vec2 q = p - 64.0 * floor(p * (1.0 / 64.0));
+    return fract(52.9829 * fract(dot(q, vec2(0.06711056, 0.00583715))));
 }
 
-mediump vec3 apply_tone_and_dither(mediump vec3 color) {
+mediump vec3 apply_tone(mediump vec3 color) {
     mediump float toe = u.tone_params.x;
     mediump float shoulder = u.tone_params.y;
     if (toe > 0.0 || shoulder > 0.0) {
@@ -173,13 +177,6 @@ mediump vec3 apply_tone_and_dither(mediump vec3 color) {
             color *= target_luma / luma;
         }
     }
-    mediump float dither_scale = u.tone_params.z;
-    if (dither_scale > 0.0) {
-        mediump float tpdf = ign(gl_FragCoord.xy) + ign(gl_FragCoord.xy + vec2(47.0, 17.0)) - 1.0;
-        mediump vec3 srgb_slope = max(2.275 * sqrt(max(color, vec3(0.0))), vec3(0.0774));
-        mediump vec3 non_black = step(vec3(1e-5), color);
-        color = max(color + non_black * (tpdf * dither_scale) * srgb_slope, vec3(0.0));
-    }
     return color;
 }
 
@@ -196,11 +193,18 @@ void main() {
     }
 
     if (u.tone_params.w > 1e-4) {
-        color = inv_transport_toe_srgb(color, float(u.tone_params.w));
+        color = inv_transport_toe_srgb(color);
+    }
+
+    // Zero-SFU sRGB dither before EOTF: 1 sRGB LSB is constant in sRGB space (no 3x sqrt()).
+    mediump float dither_scale = u.tone_params.z;
+    if (dither_scale > 0.0) {
+        mediump float n = (ign_fast(gl_FragCoord.xy) - 0.5) * (2.0 * dither_scale);
+        color = max(color + step(vec3(1e-4), color) * n, vec3(0.0));
     }
 
     color = apply_color_transfer(color);
-    color = apply_tone_and_dither(color);
+    color = apply_tone(color);
 
     mediump float alpha = u.inset_params.w;
     if (SPEC_PASSTHROUGH_MODE == 1u) {
