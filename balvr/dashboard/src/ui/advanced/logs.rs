@@ -129,6 +129,12 @@ impl Row {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LogViewState {
+    OffScreen,
+    Visible,
+}
+
 pub struct LogsTab {
     logs: Entity<LogModel>,
     /// Mirror of `LogModel.records`, oldest first
@@ -140,14 +146,14 @@ pub struct LogsTab {
     filter: Filter,
     scroller: Entity<MessageScrollerState>,
     /// Avoids mirroring and notifying on every log event while the Logs tab is off-screen.
-    rendered: bool,
+    view_state: LogViewState,
     _subscription: Subscription,
 }
 
 impl LogsTab {
     pub fn new(models: &Models, _: &mut Window, cx: &mut Context<Self>) -> Self {
         let subscription = cx.observe(&models.logs, |this, _, cx| {
-            if this.rendered {
+            if this.view_state == LogViewState::Visible {
                 this.sync(true, cx);
             }
         });
@@ -158,9 +164,17 @@ impl LogsTab {
             visible: VecDeque::new(),
             filter: Filter::All,
             scroller: cx.new(|cx| MessageScrollerState::new(0, cx)),
-            rendered: false,
+            view_state: LogViewState::OffScreen,
             _subscription: subscription,
         }
+    }
+
+    pub fn set_visible(&mut self, visible: bool) {
+        self.view_state = if visible {
+            LogViewState::Visible
+        } else {
+            LogViewState::OffScreen
+        };
     }
 
     /// Brings the mirror up to date with the log model. The model only drops its oldest records
@@ -359,7 +373,7 @@ fn render_row(row: &Row, index: usize, cx: &App) -> impl IntoElement {
 
 impl Render for LogsTab {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.rendered = true;
+        self.view_state = LogViewState::Visible;
         self.sync(false, cx);
 
         let theme = cx.theme();

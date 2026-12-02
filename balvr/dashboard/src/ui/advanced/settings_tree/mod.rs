@@ -98,11 +98,12 @@ impl SettingsRoot {
         }
     }
 
-    fn json<'a>(self, session: &'a SessionModel) -> &'a Rc<json::Value> {
-        match self {
-            Self::Vr => &session.session_settings_json,
-            Self::Desktop => &session.desktop_settings_json,
-        }
+    fn json<'a>(self, session: &'a SessionModel) -> Option<&'a Rc<json::Value>> {
+        let snapshot = session.loaded()?;
+        Some(match self {
+            Self::Vr => &snapshot.session_settings_json,
+            Self::Desktop => &snapshot.desktop_settings_json,
+        })
     }
 
     fn schema(self) -> settings_schema::SchemaNode {
@@ -115,17 +116,63 @@ impl SettingsRoot {
     }
 }
 
+enum SettingsView {
+    Loading,
+    Section {
+        json: Rc<json::Value>,
+        selected: usize,
+    },
+    Search {
+        json: Rc<json::Value>,
+        results: Rc<SearchResults>,
+        /// Restored when the search input is cleared.
+        previous_section: usize,
+    },
+}
+
+impl SettingsView {
+    fn json(&self) -> Option<&Rc<json::Value>> {
+        match self {
+            Self::Loading => None,
+            Self::Section { json, .. } | Self::Search { json, .. } => Some(json),
+        }
+    }
+
+    fn json_mut(&mut self) -> Option<&mut Rc<json::Value>> {
+        match self {
+            Self::Loading => None,
+            Self::Section { json, .. } | Self::Search { json, .. } => Some(json),
+        }
+    }
+
+    fn selected_section(&self) -> usize {
+        match self {
+            Self::Loading => 0,
+            Self::Section { selected, .. } => *selected,
+            Self::Search {
+                previous_section, ..
+            } => *previous_section,
+        }
+    }
+
+    fn search(&self) -> Option<&Rc<SearchResults>> {
+        match self {
+            Self::Search { results, .. } => Some(results),
+            Self::Loading | Self::Section { .. } => None,
+        }
+    }
+}
+
 pub struct SettingsTree {
     session: Entity<SessionModel>,
     root: SettingsRoot,
     top_level: Rc<Vec<Entry>>,
     /// Per-link entries show and edit this link's values
     link: StreamLink,
-    /// `session_settings`, with this view's edits applied until the server echoes them
-    json: Rc<json::Value>,
-    selected: usize,
+    /// Default section index used when the first session arrives.
+    default_section: usize,
+    view: SettingsView,
     search_input: Entity<InputState>,
-    search: Option<Rc<SearchResults>>,
     /// Element nodes of vectors and dictionaries, keyed by the list node key
     dynamic_nodes: HashMap<SharedString, Vec<Rc<Node>>>,
     // Component states, keyed by node key and created when first shown
@@ -187,7 +234,7 @@ impl SettingsTree {
                 this.session_changed(window, cx)
             }),
             cx.observe(&models.link, |this, link, cx| {
-                let link = link.read(cx).link;
+                let link = link.read(cx).link();
                 if link != this.link {
                     this.link = link;
                     this.update_search(cx);
@@ -204,17 +251,23 @@ impl SettingsTree {
             ),
         ];
 
-        let selected = entries.iter().position(|entry| !entry.hidden).unwrap_or(0);
+        let default_section = entries.iter().position(|entry| !entry.hidden).unwrap_or(0);
+        let view = match root_kind.json(models.session.read(cx)) {
+            Some(json) => SettingsView::Section {
+                json: Rc::clone(json),
+                selected: default_section,
+            },
+            None => SettingsView::Loading,
+        };
 
         Self {
             session: models.session.clone(),
             root: root_kind,
             top_level: Rc::new(entries),
-            link: models.link.read(cx).link,
-            json: Rc::clone(root_kind.json(models.session.read(cx))),
-            selected,
+            link: models.link.read(cx).link(),
+            default_section,
+            view,
             search_input,
-            search: None,
             dynamic_nodes: HashMap::new(),
             texts: HashMap::new(),
             sliders: HashMap::new(),
@@ -224,11 +277,34 @@ impl SettingsTree {
     }
 
     fn session_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let session_json = self.root.json(self.session.read(cx));
-        if Rc::ptr_eq(&self.json, session_json) || **session_json == *self.json {
+        let Some(session_json) = self.root.json(self.session.read(cx)).cloned() else {
+            return;
+        };
+        if let Some(current) = self.view.json()
+            && (Rc::ptr_eq(current, &session_json) || **current == *session_json)
+        {
             return;
         }
-        self.json = Rc::clone(session_json);
+        match &mut self.view {
+            SettingsView::Loading => {
+                let query = self.search_input.read(cx).value().trim().to_lowercase();
+                self.view = if query.is_empty() {
+                    SettingsView::Section {
+                        json: session_json,
+                        selected: self.default_section,
+                    }
+                } else {
+                    SettingsView::Search {
+                        json: session_json,
+                        results: Rc::new(SearchResults::new(&self.top_level, self.link, &query)),
+                        previous_section: self.default_section,
+                    }
+                };
+            }
+            SettingsView::Section { json, .. } | SettingsView::Search { json, .. } => {
+                *json = session_json;
+            }
+        }
 
         self.sync_controls(window, cx);
         cx.notify();
@@ -237,7 +313,9 @@ impl SettingsTree {
     /// Shows the session values in the component states, except in the field being edited and
     /// the slider being dragged. Drops the states of list elements that no longer exist.
     fn sync_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let json = self.json.clone();
+        let Some(json) = self.view.json().cloned() else {
+            return;
+        };
 
         self.texts
             .retain(|_, control| lookup(&json, &control.path).is_some());
@@ -299,10 +377,13 @@ impl SettingsTree {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if lookup(&self.json, &path) == Some(&value) {
+        let Some(json) = self.view.json_mut() else {
+            return;
+        };
+        if lookup(json, &path) == Some(&value) {
             return;
         }
-        if let Some(slot) = lookup_mut(Rc::make_mut(&mut self.json), &path) {
+        if let Some(slot) = lookup_mut(Rc::make_mut(json), &path) {
             *slot = value.clone();
         }
         models::set_session_values(cx, vec![PathValuePair { path, value }]);
@@ -319,7 +400,12 @@ impl SettingsTree {
         let state = control.state.clone();
         let path = control.path.clone();
         let ty = control.number.as_ref().map(|(ty, _)| *ty);
-        let Some(current) = lookup(&self.json, &path).cloned() else {
+        let Some(current) = self
+            .view
+            .json()
+            .and_then(|json| lookup(json, &path))
+            .cloned()
+        else {
             return;
         };
 
@@ -365,7 +451,12 @@ impl SettingsTree {
             .trim()
             .parse::<f64>()
             .ok()
-            .or_else(|| lookup(&self.json, &path).and_then(json::Value::as_f64))
+            .or_else(|| {
+                self.view
+                    .json()
+                    .and_then(|json| lookup(json, &path))
+                    .and_then(json::Value::as_f64)
+            })
             .unwrap_or(0.0);
         let step = format::step(gui, ty, current);
 
@@ -445,7 +536,7 @@ impl SettingsTree {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(list) = lookup(&self.json, list_path) else {
+        let Some(list) = self.view.json().and_then(|json| lookup(json, list_path)) else {
             return;
         };
         let mut content = list["content"].as_array().cloned().unwrap_or_default();
@@ -461,8 +552,21 @@ impl SettingsTree {
 
     fn update_search(&mut self, cx: &mut Context<Self>) {
         let query = self.search_input.read(cx).value().trim().to_lowercase();
-        self.search = (!query.is_empty())
-            .then(|| Rc::new(SearchResults::new(&self.top_level, self.link, &query)));
+        if let Some(json) = self.view.json().cloned() {
+            let section = self.view.selected_section();
+            self.view = if query.is_empty() {
+                SettingsView::Section {
+                    json,
+                    selected: section,
+                }
+            } else {
+                SettingsView::Search {
+                    json,
+                    results: Rc::new(SearchResults::new(&self.top_level, self.link, &query)),
+                    previous_section: section,
+                }
+            };
+        }
         cx.notify();
     }
 
@@ -634,8 +738,15 @@ impl SettingsTree {
         elements.clone()
     }
 
-    fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.search = None;
+    fn select_section(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(json) = self.view.json().cloned() {
+            self.view = SettingsView::Section {
+                json,
+                selected: index,
+            };
+        } else {
+            self.default_section = index;
+        }
         self.search_input
             .update(cx, |state, cx| state.set_value("", window, cx));
     }
@@ -658,8 +769,11 @@ impl SettingsTree {
                     .enumerate()
                     .filter(|(_, entry)| !entry.hidden)
                     .map(|(index, entry)| {
-                        let count = self.search.as_ref().map(|search| search.counts[index]);
-                        let selected = count.is_none() && index == self.selected;
+                        let count = self.view.search().map(|search| search.counts[index]);
+                        let selected = matches!(
+                            self.view,
+                            SettingsView::Section { selected, .. } if selected == index
+                        );
 
                         h_flex()
                             .id(ElementId::named_usize("settings-tree-nav", index))
@@ -692,8 +806,7 @@ impl SettingsTree {
                                 this.child(Tag::secondary().xsmall().child(count.to_string()))
                             })
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.selected = index;
-                                this.clear_search(window, cx);
+                                this.select_section(index, window, cx);
                                 cx.notify();
                             }))
                     }),
@@ -719,52 +832,55 @@ impl SettingsTree {
 impl Render for SettingsTree {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let top_level = self.top_level.clone();
-        let json = self.json.clone();
-        let search = self.search.clone();
         let compact = window.viewport_size().width < px(1100.);
 
-        let body: Vec<AnyElement> = if json.is_null() {
-            vec![Self::empty_state(
-                IconName::Hourglass,
-                "Waiting for the session",
-                cx,
-            )]
-        } else if let Some(search) = &search {
-            if search.total() == 0 {
-                let query = self.search_input.read(cx).value();
+        let (body, scroll_id): (Vec<AnyElement>, ElementId) = match &self.view {
+            SettingsView::Loading => (
                 vec![Self::empty_state(
-                    IconName::Search,
-                    format!("No settings match \"{}\"", query.trim()),
+                    IconName::Hourglass,
+                    "Waiting for the session",
                     cx,
-                )]
-            } else {
-                top_level
-                    .iter()
-                    .enumerate()
-                    .filter(|(index, _)| search.counts[*index] > 0)
-                    .map(|(_, entry)| {
-                        self.render_top_level(entry, &json[entry.id.as_str()], true, window, cx)
-                    })
-                    .collect()
+                )],
+                ElementId::Name("settings-tree-scroll-loading".into()),
+            ),
+            SettingsView::Search { json, results, .. } => {
+                let json = json.clone();
+                let results = results.clone();
+                let body = if results.total() == 0 {
+                    let query = self.search_input.read(cx).value();
+                    vec![Self::empty_state(
+                        IconName::Search,
+                        format!("No settings match \"{}\"", query.trim()),
+                        cx,
+                    )]
+                } else {
+                    top_level
+                        .iter()
+                        .enumerate()
+                        .filter(|(index, _)| results.counts[*index] > 0)
+                        .map(|(_, entry)| {
+                            self.render_top_level(entry, &json[entry.id.as_str()], true, window, cx)
+                        })
+                        .collect()
+                };
+                (body, ElementId::Name("settings-tree-scroll-search".into()))
             }
-        } else {
-            top_level
-                .get(self.selected)
-                .map(|entry| {
-                    self.render_top_level(entry, &json[entry.id.as_str()], false, window, cx)
-                })
-                .into_iter()
-                .collect()
+            SettingsView::Section { json, selected } => {
+                let json = json.clone();
+                let selected = *selected;
+                let body = top_level
+                    .get(selected)
+                    .map(|entry| {
+                        self.render_top_level(entry, &json[entry.id.as_str()], false, window, cx)
+                    })
+                    .into_iter()
+                    .collect();
+                (
+                    body,
+                    ElementId::named_usize("settings-tree-scroll", selected),
+                )
+            }
         };
-
-        let scroll_id = ElementId::named_usize(
-            "settings-tree-scroll",
-            if search.is_some() {
-                usize::MAX
-            } else {
-                self.selected
-            },
-        );
         let muted = cx.theme().muted_foreground;
 
         h_flex()

@@ -257,6 +257,12 @@ impl Plot {
     }
 }
 
+enum RefreshState {
+    Unrendered,
+    Rendered { last_refresh: Instant },
+    PendingRedraw,
+}
+
 pub struct PerformancePage {
     live: Entity<LiveModel>,
     /// Graph under the mouse and the mouse position, in window coordinates
@@ -265,10 +271,8 @@ pub struct PerformancePage {
     plot_bounds: [Rc<Cell<Bounds<Pixels>>>; 3],
     /// Reused buffer for the quantiles that scale the graphs
     scratch: Vec<f64>,
-    /// Last time the page rendered, used to throttle 90–120 Hz live updates to ~15 Hz
-    last_refresh: Instant,
-    /// Cleared before `cx.notify()` and set in `render()`, so off-screen instances stop redrawing
-    rendered: bool,
+    /// Throttles 90–120 Hz live updates to ~15 Hz and pauses redraws when off-screen
+    refresh: RefreshState,
     _subscription: Subscription,
 }
 
@@ -279,11 +283,12 @@ impl PerformancePage {
             hover: None,
             plot_bounds: Default::default(),
             scratch: Vec::with_capacity(2 * GRAPH_HISTORY_LEN),
-            last_refresh: Instant::now() - MIN_REFRESH_INTERVAL,
-            rendered: false,
+            refresh: RefreshState::Unrendered,
             _subscription: cx.observe(&models.live, |this, _, cx| {
-                if this.rendered && this.last_refresh.elapsed() >= MIN_REFRESH_INTERVAL {
-                    this.rendered = false;
+                if let RefreshState::Rendered { last_refresh } = this.refresh
+                    && last_refresh.elapsed() >= MIN_REFRESH_INTERVAL
+                {
+                    this.refresh = RefreshState::PendingRedraw;
                     cx.notify();
                 }
             }),
@@ -657,8 +662,9 @@ impl PerformancePage {
 
 impl Render for PerformancePage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.rendered = true;
-        self.last_refresh = Instant::now();
+        self.refresh = RefreshState::Rendered {
+            last_refresh: Instant::now(),
+        };
         let live_entity = self.live.clone();
         let live = live_entity.read(cx);
         let body = page(

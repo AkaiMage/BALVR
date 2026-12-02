@@ -44,23 +44,28 @@ fn notification_timeout(severity: LogSeverity) -> Option<Duration> {
     }
 }
 
-struct Notification {
+struct ActiveNotification {
     message: SharedString,
     severity: LogSeverity,
     received: Instant,
+    /// Cancels automatically when replaced, dismissed, or dropped.
+    _expiry: Option<Task<()>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TipState {
+    Disabled,
+    Visible(usize),
+    Dismissed,
 }
 
 /// Slim bar at the bottom of the window showing the latest notification, or a tip.
 pub struct NotificationBar {
     session: Entity<SessionModel>,
     min_notification_level: LogSeverity,
-    notification: Option<Notification>,
-    /// Index into `NOTIFICATION_TIPS`, present while tips are enabled
-    tip: Option<usize>,
-    tip_dismissed: bool,
+    notification: Option<ActiveNotification>,
+    tip: TipState,
     expanded: bool,
-    /// Clears the notification once it times out
-    expiry: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -77,10 +82,8 @@ impl NotificationBar {
             session: models.session.clone(),
             min_notification_level: LogSeverity::Debug,
             notification: None,
-            tip: None,
-            tip_dismissed: false,
+            tip: TipState::Disabled,
             expanded: false,
-            expiry: None,
             _subscriptions: subscriptions,
         };
         this.update_settings(cx);
@@ -89,27 +92,25 @@ impl NotificationBar {
     }
 
     fn update_settings(&mut self, cx: &mut Context<Self>) {
-        let Some(settings) = &self.session.read(cx).settings else {
+        let Some(settings) = self.session.read(cx).settings() else {
             return;
         };
         let logging = &settings.extra.logging;
         let prev_level = self.min_notification_level;
         let prev_tip = self.tip;
-        let prev_dismissed = self.tip_dismissed;
         self.min_notification_level = logging.notification_level;
 
         if logging.show_notification_tip {
-            if self.tip.is_none() {
-                self.tip = Some(random_tip_index());
-                self.tip_dismissed = false;
+            if self.tip == TipState::Disabled {
+                self.tip = TipState::Visible(random_tip_index());
             }
         } else {
-            self.tip = None;
+            if self.notification.is_none() {
+                self.expanded = false;
+            }
+            self.tip = TipState::Disabled;
         }
-        if self.min_notification_level != prev_level
-            || self.tip != prev_tip
-            || self.tip_dismissed != prev_dismissed
-        {
+        if self.min_notification_level != prev_level || self.tip != prev_tip {
             cx.notify();
         }
     }
@@ -134,12 +135,7 @@ impl NotificationBar {
         });
 
         if severity >= min_severity && replaces_current {
-            self.notification = Some(Notification {
-                message: event.entry.content.clone().into(),
-                severity,
-                received: now,
-            });
-            self.expiry = notification_timeout(severity).map(|timeout| {
+            let expiry = notification_timeout(severity).map(|timeout| {
                 cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(timeout).await;
                     this.update(cx, |this, cx| {
@@ -150,22 +146,26 @@ impl NotificationBar {
                     .ok();
                 })
             });
+            self.notification = Some(ActiveNotification {
+                message: event.entry.content.clone().into(),
+                severity,
+                received: now,
+                _expiry: expiry,
+            });
             cx.notify();
         }
     }
 
     fn dismiss(&mut self, cx: &mut Context<Self>) {
-        if self.notification.take().is_some() {
-            self.expiry = None;
-        } else {
-            self.tip_dismissed = true;
+        if self.notification.take().is_none() && matches!(self.tip, TipState::Visible(_)) {
+            self.tip = TipState::Dismissed;
         }
         self.expanded = false;
         cx.notify();
     }
 
     fn next_tip(&mut self, cx: &mut Context<Self>) {
-        if let Some(tip) = &mut self.tip {
+        if let TipState::Visible(tip) = &mut self.tip {
             *tip = (*tip + 1) % NOTIFICATION_TIPS.len();
             cx.notify();
         }
@@ -190,7 +190,7 @@ impl Render for NotificationBar {
                     LogSeverity::Debug => (IconName::Bug, theme.muted_foreground, "Debug"),
                 };
                 (icon, accent, label, notification.message.clone(), false)
-            } else if let Some(tip) = self.tip.filter(|_| !self.tip_dismissed) {
+            } else if let TipState::Visible(tip) = self.tip {
                 (
                     IconName::Lightbulb,
                     theme.muted_foreground,

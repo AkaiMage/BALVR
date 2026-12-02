@@ -51,11 +51,31 @@ enum StreamAction {
     Stop,
 }
 
+enum StreamActionState {
+    Idle,
+    Pending {
+        action: StreamAction,
+        _timeout: Task<()>,
+    },
+}
+
+impl StreamActionState {
+    fn pending_action(&self) -> Option<StreamAction> {
+        match self {
+            Self::Idle => None,
+            Self::Pending { action, .. } => Some(*action),
+        }
+    }
+
+    fn is_pending(&self) -> bool {
+        matches!(self, Self::Pending { .. })
+    }
+}
+
 pub struct HomePage {
     session: Entity<SessionModel>,
     device_status: DeviceStatus,
-    pending: Option<StreamAction>,
-    action_timeout: Option<Task<()>>,
+    action_state: StreamActionState,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -63,18 +83,19 @@ impl HomePage {
     pub fn new(models: &Models, _: &mut Window, cx: &mut Context<Self>) -> Self {
         let subscriptions = vec![
             cx.observe(&models.session, |this, session, cx| {
-                let session = session.read(cx);
-                let finished = match this.pending {
+                let streamer = session.read(cx).streamer_kind();
+                let finished = match this.action_state.pending_action() {
                     Some(StreamAction::Desktop) => {
-                        session.server_connected && session.desktop_streamer
+                        streamer == Some(crate::data_sources::StreamerKind::Desktop)
                     }
-                    Some(StreamAction::Vr) => session.server_connected && !session.desktop_streamer,
-                    Some(StreamAction::Stop) => !session.server_connected,
+                    Some(StreamAction::Vr) => {
+                        streamer == Some(crate::data_sources::StreamerKind::SteamVr)
+                    }
+                    Some(StreamAction::Stop) => streamer.is_none(),
                     None => false,
                 };
                 if finished {
-                    this.pending = None;
-                    this.action_timeout = None;
+                    this.action_state = StreamActionState::Idle;
                 }
                 cx.notify();
             }),
@@ -90,17 +111,15 @@ impl HomePage {
         Self {
             session: models.session.clone(),
             device_status: models.live.read(cx).device_status.clone(),
-            pending: None,
-            action_timeout: None,
+            action_state: StreamActionState::Idle,
             _subscriptions: subscriptions,
         }
     }
 
     fn stream_action(&mut self, action: StreamAction, cx: &mut Context<Self>) {
-        if self.pending.is_some() {
+        if self.action_state.is_pending() {
             return;
         }
-        self.pending = Some(action);
         match action {
             StreamAction::Desktop => cx
                 .background_executor()
@@ -118,17 +137,20 @@ impl HomePage {
         }
         // A failed launch must not leave the controls disabled indefinitely. The backend owns
         // error reporting; elapsed time never means that a streamer is running.
-        self.action_timeout = Some(cx.spawn(async move |this, cx| {
+        let timeout = cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_secs(15))
                 .await;
             this.update(cx, |this, cx| {
-                this.pending = None;
-                this.action_timeout = None;
+                this.action_state = StreamActionState::Idle;
                 cx.notify();
             })
             .ok();
-        }));
+        });
+        self.action_state = StreamActionState::Pending {
+            action,
+            _timeout: timeout,
+        };
         cx.notify();
     }
 
@@ -255,8 +277,8 @@ impl HomePage {
 
     fn audio_card(&self, streaming: bool, cx: &mut Context<Self>) -> Div {
         let model = self.session.read(cx);
-        let desktop_active = model.server_connected && model.desktop_streamer;
-        let audio = model.session.as_ref().map(|s| {
+        let desktop_active = model.is_desktop_streamer();
+        let audio = model.session().map(|s| {
             if desktop_active {
                 &s.desktop_settings.audio
             } else {
@@ -354,10 +376,9 @@ impl HomePage {
 
     fn tracking_details(&self, cx: &App) -> Div {
         let session = self.session.read(cx);
-        let streaming = session.server_connected
+        let streaming = session.is_connected()
             && session
-                .session
-                .as_ref()
+                .session()
                 .and_then(featured_client)
                 .is_some_and(|client| client.connection_state == ConnectionState::Streaming);
         let status = &self.device_status;
@@ -396,20 +417,21 @@ impl HomePage {
 
     fn streamer_card(
         &self,
-        desktop: bool,
-        connected: bool,
-        desktop_active: bool,
+        kind: crate::data_sources::StreamerKind,
+        active_streamer: Option<crate::data_sources::StreamerKind>,
         cx: &mut Context<Self>,
     ) -> Div {
-        let active = connected && desktop == desktop_active;
-        let other_active = connected && !active;
+        let desktop = kind == crate::data_sources::StreamerKind::Desktop;
+        let active = active_streamer == Some(kind);
+        let other_active = active_streamer.is_some() && !active;
         let action = if desktop {
             StreamAction::Desktop
         } else {
             StreamAction::Vr
         };
-        let starting = self.pending == Some(action);
-        let stopping = active && self.pending == Some(StreamAction::Stop);
+        let pending = self.action_state.pending_action();
+        let starting = pending == Some(action);
+        let stopping = active && pending == Some(StreamAction::Stop);
         let unsupported = desktop && !cfg!(windows);
         let state = if stopping {
             "Stopping"
@@ -479,7 +501,7 @@ impl HomePage {
                     })
                     .when(!active, |button| button.primary())
                     .when(active, |button| button.outline())
-                    .disabled(self.pending.is_some() || other_active || unsupported)
+                    .disabled(self.action_state.is_pending() || other_active || unsupported)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.stream_action(if active { StreamAction::Stop } else { action }, cx)
                     })),
@@ -503,7 +525,7 @@ impl HomePage {
                             .label("Restart VR")
                             .icon(IconName::RotateCw)
                             .ghost()
-                            .disabled(self.pending.is_some() || restarting)
+                            .disabled(self.action_state.is_pending() || restarting)
                             .on_click(move |_, _, cx| {
                                 session.update(cx, |model, cx| model.restart_steamvr(cx));
                             }),
@@ -515,17 +537,17 @@ impl HomePage {
 
 impl Render for HomePage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (connected, desktop, streaming, client, preparation, title, guidance, art) = {
+        let (active_streamer, streaming, client, preparation, title, guidance, art) = {
             let session = self.session.read(cx);
-            let connected = session.server_connected;
-            let desktop = session.desktop_streamer;
-            let client = session.session.as_ref().and_then(featured_client).cloned();
+            let active_streamer = session.streamer_kind();
+            let connected = active_streamer.is_some();
+            let client = session.session().and_then(featured_client).cloned();
             let streaming = connected
                 && client
                     .as_ref()
                     .is_some_and(|c| c.connection_state == ConnectionState::Streaming);
             let preparation = session.wired_preparation.clone();
-            let loading = session.session.is_none();
+            let loading = session.session().is_none();
             let (title, guidance) = if loading {
                 (
                     "Getting things ready",
@@ -563,8 +585,7 @@ impl Render for HomePage {
                 "devices/generic-headset.svg"
             };
             (
-                connected,
-                desktop,
+                active_streamer,
                 streaming,
                 client,
                 preparation,
@@ -573,7 +594,8 @@ impl Render for HomePage {
                 art,
             )
         };
-        let headset = self.headset_card(client.as_ref(), connected, &preparation, cx);
+        let headset =
+            self.headset_card(client.as_ref(), active_streamer.is_some(), &preparation, cx);
         let audio = self.audio_card(streaming, cx);
         let compact = window.viewport_size().height < px(680.);
         let hero = h_flex()
@@ -630,8 +652,16 @@ impl Render for HomePage {
                     .min_h_0()
                     .gap_3()
                     .items_stretch()
-                    .child(self.streamer_card(true, connected, desktop, cx))
-                    .child(self.streamer_card(false, connected, desktop, cx)),
+                    .child(self.streamer_card(
+                        crate::data_sources::StreamerKind::Desktop,
+                        active_streamer,
+                        cx,
+                    ))
+                    .child(self.streamer_card(
+                        crate::data_sources::StreamerKind::SteamVr,
+                        active_streamer,
+                        cx,
+                    )),
             )
     }
 }

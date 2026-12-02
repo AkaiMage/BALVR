@@ -78,8 +78,8 @@ fn set_wired_preparation(
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum StreamerKind {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamerKind {
     SteamVr,
     Desktop,
 }
@@ -106,17 +106,15 @@ impl StreamerState {
         }
     }
 
-    fn is_connected(&self) -> bool {
-        matches!(self, Self::Connected { .. })
+    fn connected_kind(&self) -> Option<StreamerKind> {
+        match self {
+            Self::Connected { kind } => Some(*kind),
+            Self::Probing { .. } | Self::Disconnected { .. } | Self::VersionMismatch { .. } => None,
+        }
     }
 
-    fn is_desktop_streamer(&self) -> bool {
-        matches!(
-            self,
-            Self::Connected {
-                kind: StreamerKind::Desktop
-            }
-        )
+    fn is_connected(&self) -> bool {
+        self.connected_kind().is_some()
     }
 
     fn take_local_or_reload(&mut self) -> Box<ServerSessionManager> {
@@ -895,7 +893,7 @@ impl DataSources {
 
                     let (changed, state_variant_changed, newly_connected, now_connected) = {
                         let mut state = streamer_state.lock();
-                        let prev = (state.is_connected(), state.is_desktop_streamer());
+                        let prev = state.connected_kind();
                         let prev_discriminant = std::mem::discriminant(&*state);
                         let mut newly_connected = false;
                         match connected_version_match {
@@ -925,13 +923,13 @@ impl DataSources {
                                 }
                             }
                         }
-                        let next = (state.is_connected(), state.is_desktop_streamer());
+                        let next = state.connected_kind();
                         let next_discriminant = std::mem::discriminant(&*state);
                         (
                             prev != next,
                             prev_discriminant != next_discriminant,
                             newly_connected,
-                            next.0,
+                            next.is_some(),
                         )
                     };
 
@@ -985,12 +983,8 @@ impl DataSources {
         self.events_receiver.try_recv().ok()
     }
 
-    pub fn server_connected(&self) -> bool {
-        self.streamer_state.lock().is_connected()
-    }
-
-    pub fn desktop_streamer(&self) -> bool {
-        self.streamer_state.lock().is_desktop_streamer()
+    pub fn connected_streamer(&self) -> Option<StreamerKind> {
+        self.streamer_state.lock().connected_kind()
     }
 
     pub fn wired_preparation(&self) -> WiredPreparationStatus {

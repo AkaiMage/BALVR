@@ -170,21 +170,39 @@ pub struct ServerSessionManager {
     session_path: Option<PathBuf>,
 }
 
+enum LoadedSessionFile {
+    /// File was missing, empty, invalid JSON, or failed migration; contains defaults.
+    MissingOrInvalid(SessionConfig),
+    /// Loaded cleanly with no schema changes.
+    Loaded(SessionConfig),
+    /// Loaded via migration from an older schema and should be persisted back to disk.
+    Migrated(SessionConfig),
+}
+
 impl ServerSessionManager {
     pub fn new(session_path: Option<PathBuf>) -> Self {
         let session_config = if let Some(session_path) = &session_path {
             let config_dir = session_path.parent().unwrap();
             fs::create_dir_all(config_dir).ok();
-            let (mut session_config, loaded, migrated) = Self::load_session(session_path, true);
             // Never persist a default session that came from a missing or invalid file.
-            if loaded
-                && (session_config.turn_on_body_tracking_once() || migrated)
-                && let Err(error) = save_session_to_disk(&session_config, session_path)
-            {
-                error!("Failed to save migrated session.json: {error}");
+            match Self::load_session(session_path, true) {
+                LoadedSessionFile::MissingOrInvalid(session_config) => session_config,
+                LoadedSessionFile::Loaded(mut session_config) => {
+                    if session_config.turn_on_body_tracking_once()
+                        && let Err(error) = save_session_to_disk(&session_config, session_path)
+                    {
+                        error!("Failed to save migrated session.json: {error}");
+                    }
+                    session_config
+                }
+                LoadedSessionFile::Migrated(mut session_config) => {
+                    session_config.turn_on_body_tracking_once();
+                    if let Err(error) = save_session_to_disk(&session_config, session_path) {
+                        error!("Failed to save migrated session.json: {error}");
+                    }
+                    session_config
+                }
             }
-
-            session_config
         } else {
             SessionConfig::default()
         };
@@ -194,10 +212,14 @@ impl ServerSessionManager {
 
     /// Loads settings without writing migrations, backups or defaults to disk.
     pub fn read_only(path: &Path) -> Self {
-        let (mut session_config, loaded, _) = Self::load_session(path, false);
-        if loaded {
-            session_config.turn_on_body_tracking_once();
-        }
+        let session_config = match Self::load_session(path, false) {
+            LoadedSessionFile::MissingOrInvalid(session_config) => session_config,
+            LoadedSessionFile::Loaded(mut session_config)
+            | LoadedSessionFile::Migrated(mut session_config) => {
+                session_config.turn_on_body_tracking_once();
+                session_config
+            }
+        };
         Self::from_config(session_config, None)
     }
 
@@ -213,8 +235,7 @@ impl ServerSessionManager {
         }
     }
 
-    /// Returns the session, whether it loaded successfully, and whether its schema changed.
-    fn load_session(session_path: &Path, backup: bool) -> (SessionConfig, bool, bool) {
+    fn load_session(session_path: &Path, backup: bool) -> LoadedSessionFile {
         let config_dir = session_path.parent().unwrap_or_else(|| Path::new("."));
         let session_string = match fs::read_to_string(session_path) {
             Ok(string) => string,
@@ -222,12 +243,12 @@ impl ServerSessionManager {
                 if e.kind() != std::io::ErrorKind::NotFound {
                     error!("Failed to read session.json: {e}");
                 }
-                return (SessionConfig::default(), false, false);
+                return LoadedSessionFile::MissingOrInvalid(SessionConfig::default());
             }
         };
 
         if session_string.trim().is_empty() {
-            return (SessionConfig::default(), false, false);
+            return LoadedSessionFile::MissingOrInvalid(SessionConfig::default());
         }
 
         let session_json = match json::from_str::<json::Value>(&session_string) {
@@ -241,12 +262,12 @@ impl ServerSessionManager {
                 if backup {
                     fs::write(config_dir.join("session_invalid.json"), &session_string).ok();
                 }
-                return (SessionConfig::default(), false, false);
+                return LoadedSessionFile::MissingOrInvalid(SessionConfig::default());
             }
         };
 
         if let Ok(session) = json::from_value::<SessionConfig>(session_json.clone()) {
-            return (session, true, false);
+            return LoadedSessionFile::Loaded(session);
         }
 
         if backup {
@@ -254,10 +275,10 @@ impl ServerSessionManager {
         }
         let mut session_desc = SessionConfig::default();
         match session_desc.merge_from_json(&session_json) {
-            Ok(()) => (session_desc, true, true),
+            Ok(()) => LoadedSessionFile::Migrated(session_desc),
             Err(error) => {
                 error!("Failed to migrate session.json: {error}");
-                (session_desc, false, false)
+                LoadedSessionFile::MissingOrInvalid(session_desc)
             }
         }
     }

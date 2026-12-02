@@ -32,7 +32,7 @@ impl DebugTab {
 
 impl Render for DebugTab {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let disabled = !self.models.session.read(cx).server_connected;
+        let disabled = !self.models.session.read(cx).is_connected();
 
         let video = widgets::card(cx)
             .flex_none()

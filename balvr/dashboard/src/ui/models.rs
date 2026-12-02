@@ -42,21 +42,67 @@ pub struct Models {
     pub link: Entity<LinkModel>,
 }
 
-pub struct SessionModel {
-    /// Whether a streamer (SteamVR driver, OpenXR compositor, or desktop streamer) answers.
-    /// While it doesn't, the dashboard edits session.json directly.
-    pub server_connected: bool,
-    /// The answering process is the desktop streamer, so SteamVR is not the session owner.
-    pub desktop_streamer: bool,
-    pub session: Option<SessionConfig>,
+#[derive(Clone, Copy, PartialEq)]
+pub enum StreamerConnection {
+    /// No streamer answers; the dashboard edits `session.json` directly.
+    Disconnected,
+    /// A version-matched streamer (SteamVR or Desktop) owns the session.
+    Connected {
+        kind: crate::data_sources::StreamerKind,
+        adb_download_progress: Option<f32>,
+    },
+}
+
+impl StreamerConnection {
+    pub fn is_connected(self) -> bool {
+        matches!(self, Self::Connected { .. })
+    }
+
+    pub fn kind(self) -> Option<crate::data_sources::StreamerKind> {
+        match self {
+            Self::Disconnected => None,
+            Self::Connected { kind, .. } => Some(kind),
+        }
+    }
+
+    pub fn is_desktop(self) -> bool {
+        self.kind() == Some(crate::data_sources::StreamerKind::Desktop)
+    }
+
+    pub fn is_steamvr(self) -> bool {
+        self.kind() == Some(crate::data_sources::StreamerKind::SteamVr)
+    }
+
+    pub fn adb_download_progress(self) -> Option<f32> {
+        match self {
+            Self::Disconnected => None,
+            Self::Connected {
+                adb_download_progress,
+                ..
+            } => adb_download_progress,
+        }
+    }
+}
+
+pub struct SessionSnapshot {
+    pub session: SessionConfig,
     /// `session.to_settings()`, the resolved settings
-    pub settings: Option<Settings>,
+    pub settings: Settings,
     /// `session.session_settings` as JSON, the form the settings pages read and write
     pub session_settings_json: Rc<json::Value>,
     /// `session.desktop_settings` as JSON
     pub desktop_settings_json: Rc<json::Value>,
+}
+
+pub enum LoadedSession {
+    Loading,
+    Ready(Box<SessionSnapshot>),
+}
+
+pub struct SessionModel {
+    pub connection: StreamerConnection,
+    pub loaded: LoadedSession,
     pub drivers: Vec<PathBuf>,
-    pub adb_download_progress: Option<f32>,
     pub steamvr_restarting: bool,
     pub wired_preparation: WiredPreparationStatus,
     pub new_version: Option<NewVersion>,
@@ -89,18 +135,49 @@ pub struct NewVersion {
 }
 
 impl SessionModel {
+    pub fn loaded(&self) -> Option<&SessionSnapshot> {
+        match &self.loaded {
+            LoadedSession::Loading => None,
+            LoadedSession::Ready(snapshot) => Some(snapshot),
+        }
+    }
+
+    pub fn session(&self) -> Option<&SessionConfig> {
+        self.loaded().map(|s| &s.session)
+    }
+
+    pub fn settings(&self) -> Option<&Settings> {
+        self.loaded().map(|s| &s.settings)
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.connection.is_connected()
+    }
+
+    pub fn streamer_kind(&self) -> Option<crate::data_sources::StreamerKind> {
+        self.connection.kind()
+    }
+
+    pub fn is_desktop_streamer(&self) -> bool {
+        self.connection.is_desktop()
+    }
+
+    pub fn is_steamvr_streamer(&self) -> bool {
+        self.connection.is_steamvr()
+    }
+
+    pub fn adb_download_progress(&self) -> Option<f32> {
+        self.connection.adb_download_progress()
+    }
+
     /// The streaming or connecting client, if any
     pub fn active_client(&self) -> Option<(&String, &balvr_session::ClientConnectionConfig)> {
-        self.session
-            .as_ref()?
-            .client_connections
-            .iter()
-            .find(|(_, c)| {
-                matches!(
-                    c.connection_state,
-                    ConnectionState::Streaming | ConnectionState::Connecting
-                )
-            })
+        self.session()?.client_connections.iter().find(|(_, c)| {
+            matches!(
+                c.connection_state,
+                ConnectionState::Streaming | ConnectionState::Connecting
+            )
+        })
     }
 
     pub fn restart_steamvr(&mut self, cx: &mut Context<Self>) {
@@ -195,19 +272,37 @@ impl LiveModel {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LinkSelection {
+    /// Follows whichever link the running stream uses.
+    FollowStream(StreamLink),
+    /// The user explicitly picked USB or Wi-Fi.
+    Pinned(StreamLink),
+}
+
+impl LinkSelection {
+    pub fn link(self) -> StreamLink {
+        match self {
+            Self::FollowStream(link) | Self::Pinned(link) => link,
+        }
+    }
+}
+
 /// The stream link whose bandwidth settings the Settings and Advanced pages edit.
 pub struct LinkModel {
-    pub link: StreamLink,
-    /// The user picked USB or Wi-Fi. Until then `link` follows the running stream.
-    pub pinned: bool,
+    pub selection: LinkSelection,
 }
 
 impl LinkModel {
+    pub fn link(&self) -> StreamLink {
+        self.selection.link()
+    }
+
     /// The user's pick, kept from then on.
     pub fn select(&mut self, link: StreamLink, cx: &mut Context<Self>) {
-        self.pinned = true;
-        if self.link != link {
-            self.link = link;
+        let prev = self.link();
+        self.selection = LinkSelection::Pinned(link);
+        if prev != link {
             cx.notify();
         }
     }
@@ -252,16 +347,17 @@ impl Models {
             // Live data arrives every frame; only the stream link matters here
             cx.observe(&live, |this: &mut LinkModel, live, cx| {
                 let link = live.read(cx).stream_link();
-                if !this.pinned && link != this.link {
-                    this.link = link;
+                if let LinkSelection::FollowStream(current) = &mut this.selection
+                    && *current != link
+                {
+                    *current = link;
                     cx.notify();
                 }
             })
             .detach();
 
             LinkModel {
-                link: StreamLink::Usb,
-                pinned: false,
+                selection: LinkSelection::FollowStream(StreamLink::Usb),
             }
         });
 
@@ -275,14 +371,9 @@ impl Models {
                     AudioDriverStatus::NotInstalled
                 };
                 let mut model = SessionModel {
-                    server_connected: false,
-                    desktop_streamer: false,
-                    session: None,
-                    settings: None,
-                    session_settings_json: Rc::new(json::Value::Null),
-                    desktop_settings_json: Rc::new(json::Value::Null),
+                    connection: StreamerConnection::Disconnected,
+                    loaded: LoadedSession::Loading,
                     drivers: vec![],
-                    adb_download_progress: None,
                     steamvr_restarting: false,
                     wired_preparation: WiredPreparationStatus::Checking,
                     new_version: None,
@@ -306,8 +397,7 @@ impl Models {
         while let Some(event) = cx.global::<Backend>().0.poll_event() {
             events.push(event);
         }
-        let server_connected = cx.global::<Backend>().0.server_connected();
-        let desktop_streamer = server_connected && cx.global::<Backend>().0.desktop_streamer();
+        let connected_streamer = cx.global::<Backend>().0.connected_streamer();
         let wired_preparation = cx.global::<Backend>().0.wired_preparation();
 
         let mut session_changed = false;
@@ -320,31 +410,44 @@ impl Models {
                 model.wired_preparation = wired_preparation;
                 session_changed = true;
             }
-            if model.server_connected != server_connected
-                || model.desktop_streamer != desktop_streamer
-            {
-                model.server_connected = server_connected;
-                model.desktop_streamer = desktop_streamer;
+            if model.connection.kind() != connected_streamer {
+                model.connection = match connected_streamer {
+                    Some(kind) => StreamerConnection::Connected {
+                        kind,
+                        adb_download_progress: None,
+                    },
+                    None => StreamerConnection::Disconnected,
+                };
                 session_changed = true;
-                if !server_connected {
-                    model.adb_download_progress = None;
-                }
             }
 
             for PolledEvent { inner, .. } in &events {
                 match &inner.event_type {
                     EventType::Session(session) => {
-                        first_session |= model.session.is_none();
-                        model.settings = Some(session.to_settings());
+                        let settings = session.to_settings();
                         let next_vr = json::to_value(&session.session_settings).unwrap();
-                        if *model.session_settings_json != next_vr {
-                            model.session_settings_json = Rc::new(next_vr);
-                        }
                         let next_desktop = json::to_value(&session.desktop_settings).unwrap();
-                        if *model.desktop_settings_json != next_desktop {
-                            model.desktop_settings_json = Rc::new(next_desktop);
+                        match &mut model.loaded {
+                            LoadedSession::Loading => {
+                                first_session = true;
+                                model.loaded = LoadedSession::Ready(Box::new(SessionSnapshot {
+                                    session: (**session).clone(),
+                                    settings,
+                                    session_settings_json: Rc::new(next_vr),
+                                    desktop_settings_json: Rc::new(next_desktop),
+                                }));
+                            }
+                            LoadedSession::Ready(snapshot) => {
+                                snapshot.settings = settings;
+                                if *snapshot.session_settings_json != next_vr {
+                                    snapshot.session_settings_json = Rc::new(next_vr);
+                                }
+                                if *snapshot.desktop_settings_json != next_desktop {
+                                    snapshot.desktop_settings_json = Rc::new(next_desktop);
+                                }
+                                snapshot.session = (**session).clone();
+                            }
                         }
-                        model.session = Some((**session).clone());
                         session_changed = true;
                     }
                     EventType::DriversList(list) => {
@@ -355,8 +458,13 @@ impl Models {
                     }
                     EventType::Adb(adb) => {
                         let next = (adb.download_progress < 1.0).then_some(adb.download_progress);
-                        if model.adb_download_progress != next {
-                            model.adb_download_progress = next;
+                        if let StreamerConnection::Connected {
+                            adb_download_progress,
+                            ..
+                        } = &mut model.connection
+                            && *adb_download_progress != next
+                        {
+                            *adb_download_progress = next;
                             session_changed = true;
                         }
                     }
@@ -375,12 +483,7 @@ impl Models {
             if session_changed {
                 cx.notify();
             }
-            if first_session
-                && model
-                    .settings
-                    .as_ref()
-                    .is_some_and(|s| s.extra.open_setup_wizard)
-            {
+            if first_session && model.settings().is_some_and(|s| s.extra.open_setup_wizard) {
                 cx.emit(OpenSetupWizardRequested);
             }
         });
@@ -423,7 +526,7 @@ impl Models {
                 model.summary = None;
                 live_changed = true;
             }
-            if !server_connected && model.device_status != DeviceStatus::default() {
+            if connected_streamer.is_none() && model.device_status != DeviceStatus::default() {
                 model.device_status = DeviceStatus::default();
                 live_changed = true;
             }
@@ -434,7 +537,7 @@ impl Models {
         });
 
         // Same filter as the session's raw event logging settings
-        let show_raw_events = self.session.read(cx).settings.as_ref().map_or(
+        let show_raw_events = self.session.read(cx).settings().map_or(
             Switch::Enabled(RawEventsConfig {
                 hide_spammy_events: false,
             }),

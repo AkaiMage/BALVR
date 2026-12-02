@@ -163,8 +163,8 @@ impl SettingsTree {
     ) -> AnyElement {
         let filter = filter
             && !self
-                .search
-                .as_ref()
+                .view
+                .search()
                 .is_some_and(|search| search.matched.contains(&entry.node.key));
         let parts = self.render_node(&entry.node, value, filter, window, cx);
 
@@ -203,7 +203,9 @@ impl SettingsTree {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let json = self.json.clone();
+        let Some(json) = self.view.json().cloned() else {
+            return vec![];
+        };
         let mut rows = vec![];
         for entry in entries {
             if entry.hidden {
@@ -217,7 +219,7 @@ impl SettingsTree {
                 _ => (entry, &value[entry.id.as_str()]),
             };
 
-            let (visible, filter_content) = match &self.search {
+            let (visible, filter_content) = match self.view.search() {
                 Some(search) if filter => (
                     search.visible.contains(&entry.node.key),
                     !search.matched.contains(&entry.node.key),
@@ -346,7 +348,7 @@ impl SettingsTree {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Parts {
-        let searching = self.search.is_some();
+        let searching = self.view.search().is_some();
 
         match &node.kind {
             NodeKind::Section {
@@ -801,7 +803,7 @@ impl SettingsTree {
             _ => None,
         };
         let dictionary = default_key.is_some();
-        let searching = self.search.is_some();
+        let searching = self.view.search().is_some();
         let collapsed = !searching && value["gui_collapsed"].as_bool() == Some(true);
         let content = value["content"].as_array().map_or(&[][..], Vec::as_slice);
         let changed = !json_list_eq(content, default);

@@ -45,7 +45,7 @@ pub struct DevicesPage {
 
 impl DevicesPage {
     pub fn new(models: &Models, _window: &mut Window, cx: &mut Context<Self>) -> Self {
-        if models.session.read(cx).session.is_none() {
+        if models.session.read(cx).session().is_none() {
             request(cx, ServerRequest::GetSession);
         }
 
@@ -60,12 +60,12 @@ impl DevicesPage {
 impl Render for DevicesPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let model = self.models.session.read(cx);
-        let server_connected = model.server_connected;
-        let adb_download_progress = model.adb_download_progress;
+        let server_connected = model.is_connected();
+        let adb_download_progress = model.adb_download_progress();
         let preparation = model.wired_preparation.clone();
         let show_audio_driver =
             cfg!(windows) && !matches!(model.audio_driver, AudioDriverStatus::Installed);
-        let clients = model.session.as_ref().map(|session| {
+        let clients = model.session().map(|session| {
             let mut clients = session
                 .client_connections
                 .iter()
@@ -660,11 +660,19 @@ fn open_client_editor(
     });
 }
 
+enum ClientEditorMode {
+    AddNew {
+        hostname: Entity<InputState>,
+        _subscription: Subscription,
+    },
+    EditExisting {
+        hostname: String,
+    },
+}
+
 struct ClientEditor {
-    new_device: bool,
-    hostname: Entity<InputState>,
+    mode: ClientEditorMode,
     ips: Vec<(Entity<InputState>, Subscription)>,
-    _hostname_subscription: Subscription,
 }
 
 impl ClientEditor {
@@ -675,14 +683,17 @@ impl ClientEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let hostname = cx.new(|cx| InputState::new(window, cx).default_value(hostname));
-        let hostname_subscription = cx.observe(&hostname, |_, _, cx| cx.notify());
-        let mut this = Self {
-            new_device,
-            hostname,
-            ips: vec![],
-            _hostname_subscription: hostname_subscription,
+        let mode = if new_device {
+            let input = cx.new(|cx| InputState::new(window, cx).default_value(hostname));
+            let subscription = cx.observe(&input, |_, _, cx| cx.notify());
+            ClientEditorMode::AddNew {
+                hostname: input,
+                _subscription: subscription,
+            }
+        } else {
+            ClientEditorMode::EditExisting { hostname }
         };
+        let mut this = Self { mode, ips: vec![] };
         for ip in ips {
             this.push_ip(ip, window, cx);
         }
@@ -704,24 +715,30 @@ impl ClientEditor {
     /// Sends the edit. Addresses that don't parse are left out. Returns whether the dialog can
     /// close.
     fn save(&self, cx: &App) -> bool {
-        let hostname = self.hostname.read(cx).value().to_string();
-        if hostname.trim().is_empty() {
-            return false;
-        }
-
         let manual_ips = self
             .ips
             .iter()
             .filter_map(|(input, _)| input.read(cx).value().trim().parse().ok())
             .collect();
 
-        let action = if self.new_device {
-            ClientConnectionsAction::AddIfMissing {
-                trusted: true,
-                manual_ips,
+        let (hostname, action) = match &self.mode {
+            ClientEditorMode::AddNew { hostname, .. } => {
+                let hostname = hostname.read(cx).value().to_string();
+                if hostname.trim().is_empty() {
+                    return false;
+                }
+                (
+                    hostname,
+                    ClientConnectionsAction::AddIfMissing {
+                        trusted: true,
+                        manual_ips,
+                    },
+                )
             }
-        } else {
-            ClientConnectionsAction::SetManualIps(manual_ips)
+            ClientEditorMode::EditExisting { hostname } => (
+                hostname.clone(),
+                ClientConnectionsAction::SetManualIps(manual_ips),
+            ),
         };
         request(cx, ServerRequest::UpdateClientList { hostname, action });
 
@@ -732,7 +749,6 @@ impl ClientEditor {
 impl Render for ClientEditor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let warning = cx.theme().warning;
-        let hostname_empty = self.hostname.read(cx).value().trim().is_empty();
 
         let ip_rows = self
             .ips
@@ -773,9 +789,9 @@ impl Render for ClientEditor {
             })
             .collect::<Vec<_>>();
 
-        v_flex()
-            .gap_5()
-            .child(
+        let hostname_section = match &self.mode {
+            ClientEditorMode::AddNew { hostname, .. } => {
+                let hostname_empty = hostname.read(cx).value().trim().is_empty();
                 v_flex()
                     .gap_1p5()
                     .child(
@@ -784,55 +800,74 @@ impl Render for ClientEditor {
                             .font_weight(FontWeight::MEDIUM)
                             .child("Hostname"),
                     )
-                    .child(Input::new(&self.hostname).disabled(!self.new_device))
-                    .child(if self.new_device {
-                        caption(
-                            "As shown by BALVR on the headset, for example 1234.client.local.",
-                            cx,
-                        )
-                    } else {
-                        caption(
-                            "The hostname identifies the headset and can't be changed.",
-                            cx,
-                        )
-                    })
-                    .when(self.new_device && hostname_empty, |this| {
+                    .child(Input::new(hostname))
+                    .child(caption(
+                        "As shown by BALVR on the headset, for example 1234.client.local.",
+                        cx,
+                    ))
+                    .when(hostname_empty, |this| {
                         this.child(
                             div()
                                 .text_xs()
                                 .text_color(warning)
                                 .child("Enter the hostname of the headset."),
                         )
-                    }),
-            )
-            .child(
-                v_flex()
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child("IP addresses"),
-                    )
-                    .child(caption(
-                        "Addresses the streamer connects to directly, for networks where the \
+                    })
+            }
+            ClientEditorMode::EditExisting { hostname } => v_flex()
+                .gap_1p5()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child("Hostname"),
+                )
+                .child(
+                    div()
+                        .px_3()
+                        .py_1p5()
+                        .rounded(cx.theme().radius)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().muted.opacity(0.4))
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(hostname.clone()),
+                )
+                .child(caption(
+                    "The hostname identifies the headset and can't be changed.",
+                    cx,
+                )),
+        };
+
+        v_flex().gap_5().child(hostname_section).child(
+            v_flex()
+                .gap_1p5()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child("IP addresses"),
+                )
+                .child(caption(
+                    "Addresses the streamer connects to directly, for networks where the \
                          headset is not discovered automatically.",
-                        cx,
-                    ))
-                    .children(ip_rows)
-                    .child(
-                        h_flex().child(
-                            Button::new("add-ip")
-                                .label("Add address")
-                                .icon(IconName::Plus)
-                                .ghost()
-                                .small()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.push_ip(String::new(), window, cx);
-                                    cx.notify();
-                                })),
-                        ),
+                    cx,
+                ))
+                .children(ip_rows)
+                .child(
+                    h_flex().child(
+                        Button::new("add-ip")
+                            .label("Add address")
+                            .icon(IconName::Plus)
+                            .ghost()
+                            .small()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.push_ip(String::new(), window, cx);
+                                cx.notify();
+                            })),
                     ),
-            )
+                ),
+        )
     }
 }

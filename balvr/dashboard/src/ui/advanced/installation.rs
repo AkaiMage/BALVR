@@ -21,19 +21,26 @@ use gpui_kit::{
     div,
     prelude::FluentBuilder,
 };
-use std::{mem, time::Duration};
+use std::time::Duration;
 
 /// How often the driver list is refreshed while the tab is on screen, as SteamVR or other
 /// tools may change it at any time.
 const DRIVER_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
 
+enum DriverPollState {
+    Idle,
+    /// Refreshes the driver list while the tab is on screen. Dropping `_task` stops the refresh.
+    Active {
+        _task: Task<()>,
+        /// Set by every render and cleared by every refresh: still unset at the next refresh means
+        /// the tab went off screen.
+        rendered_since_tick: bool,
+    },
+}
+
 pub struct InstallationTab {
     models: Models,
-    /// Refreshes the driver list while the tab is on screen. Dropping it stops the refresh.
-    poll: Option<Task<()>>,
-    /// Set by every render and cleared by every refresh: still unset at the next refresh means
-    /// the tab went off screen.
-    rendered: bool,
+    poll: DriverPollState,
     _subscription: Subscription,
 }
 
@@ -41,53 +48,64 @@ impl InstallationTab {
     pub fn new(models: &Models, _: &mut Window, cx: &mut Context<Self>) -> Self {
         Self {
             models: models.clone(),
-            poll: None,
-            rendered: false,
+            poll: DriverPollState::Idle,
             _subscription: cx.observe(&models.session, |_, _, cx| cx.notify()),
         }
     }
 
     /// Stops refreshing the driver list, until the tab is shown again.
     pub fn stop_polling(&mut self) {
-        self.poll = None;
+        self.poll = DriverPollState::Idle;
     }
 
-    fn ensure_polling(&mut self, cx: &mut Context<Self>) {
-        if self.poll.is_some() {
-            return;
-        }
-
-        self.poll = Some(cx.spawn(async move |this, cx| {
-            loop {
-                let shown = this
-                    .update(cx, |this, cx| {
-                        if mem::take(&mut this.rendered) {
-                            models::request(cx, ServerRequest::GetDriverList);
-                            // Renders again only if still on screen, which marks it as shown
-                            cx.notify();
-
-                            true
-                        } else {
-                            this.poll = None;
-
-                            false
-                        }
-                    })
-                    .unwrap_or(false);
-                if !shown {
-                    break;
-                }
-
-                cx.background_executor().timer(DRIVER_UPDATE_INTERVAL).await;
+    fn on_render(&mut self, cx: &mut Context<Self>) {
+        match &mut self.poll {
+            DriverPollState::Active {
+                rendered_since_tick,
+                ..
+            } => {
+                *rendered_since_tick = true;
             }
-        }));
+            DriverPollState::Idle => {
+                let task = cx.spawn(async move |this, cx| {
+                    loop {
+                        let shown = this
+                            .update(cx, |this, cx| match &mut this.poll {
+                                DriverPollState::Active {
+                                    rendered_since_tick,
+                                    ..
+                                } if *rendered_since_tick => {
+                                    *rendered_since_tick = false;
+                                    models::request(cx, ServerRequest::GetDriverList);
+                                    // Renders again only if still on screen, which marks it as shown
+                                    cx.notify();
+                                    true
+                                }
+                                _ => {
+                                    this.poll = DriverPollState::Idle;
+                                    false
+                                }
+                            })
+                            .unwrap_or(false);
+                        if !shown {
+                            break;
+                        }
+
+                        cx.background_executor().timer(DRIVER_UPDATE_INTERVAL).await;
+                    }
+                });
+                self.poll = DriverPollState::Active {
+                    _task: task,
+                    rendered_since_tick: true,
+                };
+            }
+        }
     }
 }
 
 impl Render for InstallationTab {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.rendered = true;
-        self.ensure_polling(cx);
+        self.on_render(cx);
 
         let drivers = self.models.session.read(cx).drivers.clone();
 

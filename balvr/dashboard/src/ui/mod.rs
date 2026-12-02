@@ -158,8 +158,9 @@ struct Shell {
     page: Page,
     advanced_expanded: bool,
     pages: Vec<(Page, AnyView)>,
+    advanced_page: Option<Entity<advanced::AdvancedPage>>,
     notification_bar: Entity<notifications::NotificationBar>,
-    setup_wizard: Option<Entity<setup_wizard::SetupWizard>>,
+    setup_wizard: Option<(Entity<setup_wizard::SetupWizard>, Subscription)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -185,10 +186,10 @@ impl Shell {
             let session = models.session.clone();
             let shutting_down = std::rc::Rc::new(std::cell::Cell::new(false));
             move |_, cx| {
-                let close_steamvr =
-                    session.read(cx).settings.as_ref().is_some_and(|s| {
-                        s.extra.steamvr_launcher.open_close_steamvr_with_dashboard
-                    });
+                let close_steamvr = session
+                    .read(cx)
+                    .settings()
+                    .is_some_and(|s| s.extra.steamvr_launcher.open_close_steamvr_with_dashboard);
                 if !close_steamvr {
                     return true;
                 }
@@ -219,6 +220,7 @@ impl Shell {
             page: Page::Home,
             advanced_expanded: false,
             pages: vec![],
+            advanced_page: None,
             notification_bar,
             setup_wizard: None,
             _subscriptions: subscriptions,
@@ -239,9 +241,11 @@ impl Shell {
             Page::Performance => cx
                 .new(|cx| performance::PerformancePage::new(models, window, cx))
                 .into(),
-            Page::Advanced => cx
-                .new(|cx| advanced::AdvancedPage::new(models, window, cx))
-                .into(),
+            Page::Advanced => {
+                let entity = cx.new(|cx| advanced::AdvancedPage::new(models, window, cx));
+                self.advanced_page = Some(entity.clone());
+                entity.into()
+            }
             Page::About => cx
                 .new(|cx| about::AboutPage::new(models, window, cx))
                 .into(),
@@ -257,7 +261,7 @@ impl Shell {
         }
 
         let wizard = cx.new(|cx| setup_wizard::SetupWizard::new(&self.models, window, cx));
-        self._subscriptions.push(cx.subscribe(
+        let subscription = cx.subscribe(
             &wizard,
             |this, _, event: &setup_wizard::SetupWizardEvent, cx| {
                 let setup_wizard::SetupWizardEvent::Close { finished } = *event;
@@ -276,15 +280,22 @@ impl Shell {
                 this.setup_wizard = None;
                 cx.notify();
             },
-        ));
-        self.setup_wizard = Some(wizard);
+        );
+        self.setup_wizard = Some((wizard, subscription));
         cx.notify();
     }
 
     fn select_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        let was_advanced = self.page == Page::Advanced;
         self.page = page;
         if page.is_advanced() {
             self.advanced_expanded = true;
+        }
+        if was_advanced
+            && page != Page::Advanced
+            && let Some(advanced) = &self.advanced_page
+        {
+            advanced.update(cx, |advanced, cx| advanced.on_hide(cx));
         }
         cx.notify();
     }
@@ -529,7 +540,7 @@ impl Render for Shell {
                 .child(self.render_drop_overlay(cx));
         }
 
-        if let Some(wizard) = &self.setup_wizard {
+        if let Some((wizard, _)) = &self.setup_wizard {
             return root
                 .child(wizard.clone())
                 .child(self.render_drop_overlay(cx));

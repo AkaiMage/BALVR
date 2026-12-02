@@ -90,12 +90,27 @@ impl AdvancedTab {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsTargetMode {
+    /// Follows whichever streamer is currently running.
+    FollowStreamer,
+    /// The user explicitly picked VR or Desktop.
+    Pinned(SettingsTarget),
+}
+
+impl SettingsTargetMode {
+    fn resolve(self, desktop_streamer: bool) -> SettingsTarget {
+        match self {
+            Self::FollowStreamer => SettingsTarget::from_streamer(desktop_streamer),
+            Self::Pinned(target) => target,
+        }
+    }
+}
+
 pub struct AdvancedPage {
     models: Models,
     tab: AdvancedTab,
-    settings_target: SettingsTarget,
-    /// The user picked VR or Desktop. Until then Settings follows whichever streamer is running.
-    settings_target_pinned: bool,
+    settings_target_mode: SettingsTargetMode,
     // Tabs are created when first shown and kept alive, so they keep their state
     vr_settings: Option<Entity<settings_tree::SettingsTree>>,
     desktop_settings: Option<Entity<settings_tree::SettingsTree>>,
@@ -107,7 +122,6 @@ pub struct AdvancedPage {
 
 impl AdvancedPage {
     pub fn new(models: &Models, _: &mut Window, cx: &mut Context<Self>) -> Self {
-        let desktop = models.session.read(cx).desktop_streamer;
         let subscriptions = vec![
             cx.observe(&models.link, |_, _, cx| cx.notify()),
             cx.observe(&models.session, |_, _, cx| cx.notify()),
@@ -115,14 +129,24 @@ impl AdvancedPage {
         Self {
             models: models.clone(),
             tab: AdvancedTab::Settings,
-            settings_target: SettingsTarget::from_streamer(desktop),
-            settings_target_pinned: false,
+            settings_target_mode: SettingsTargetMode::FollowStreamer,
             vr_settings: None,
             desktop_settings: None,
             logs: None,
             installation: None,
             debug: None,
             _subscriptions: subscriptions,
+        }
+    }
+
+    /// Called by `Shell` when navigating away from the Advanced page so background polling and
+    /// off-screen log mirroring pause immediately.
+    pub fn on_hide(&mut self, cx: &mut Context<Self>) {
+        if let Some(installation) = &self.installation {
+            installation.update(cx, |installation, _| installation.stop_polling());
+        }
+        if let Some(logs) = &self.logs {
+            logs.update(cx, |logs, _| logs.set_visible(false));
         }
     }
 
@@ -135,23 +159,26 @@ impl AdvancedPage {
         {
             installation.update(cx, |installation, _| installation.stop_polling());
         }
+        if self.tab == AdvancedTab::Logs
+            && let Some(logs) = &self.logs
+        {
+            logs.update(cx, |logs, _| logs.set_visible(false));
+        }
         self.tab = tab;
         cx.notify();
     }
 
     fn settings_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        if !self.settings_target_pinned {
-            let desktop = self.models.session.read(cx).desktop_streamer;
-            self.settings_target = SettingsTarget::from_streamer(desktop);
-        }
+        let desktop = self.models.session.read(cx).is_desktop_streamer();
+        let settings_target = self.settings_target_mode.resolve(desktop);
         let models = &self.models;
         let selected = SettingsTarget::ALL
             .iter()
-            .position(|target| *target == self.settings_target)
+            .position(|target| *target == settings_target)
             .unwrap_or(0);
-        let link = self.models.link.read(cx).link;
+        let link = self.models.link.read(cx).link();
         let selected_link = LINKS.iter().position(|l| *l == link).unwrap_or(0);
-        let tree = match self.settings_target {
+        let tree = match settings_target {
             SettingsTarget::Vr => self
                 .vr_settings
                 .get_or_insert_with(|| {
@@ -203,8 +230,8 @@ impl AdvancedPage {
                                             .map(|target| Tab::new().label(target.label())),
                                     )
                                     .on_click(cx.listener(|this, index: &usize, _, cx| {
-                                        this.settings_target_pinned = true;
-                                        this.settings_target = SettingsTarget::ALL[*index];
+                                        this.settings_target_mode =
+                                            SettingsTargetMode::Pinned(SettingsTarget::ALL[*index]);
                                         cx.notify();
                                     })),
                             )
@@ -233,8 +260,7 @@ impl AdvancedPage {
 
     fn tools_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let session = self.models.session.read(cx);
-        let can_restart =
-            session.server_connected && !session.desktop_streamer && !session.steamvr_restarting;
+        let can_restart = session.is_steamvr_streamer() && !session.steamvr_restarting;
 
         v_flex()
             .size_full()

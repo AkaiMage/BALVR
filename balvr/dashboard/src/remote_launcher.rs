@@ -71,14 +71,40 @@ pub fn wait_for_usb_change(
     *generation
 }
 
-struct LaunchState {
-    launching: Option<(LauncherMode, Instant)>,
+#[derive(Clone, Copy)]
+enum LaunchTarget {
+    Vr,
+    Desktop,
+}
+
+impl LaunchTarget {
+    fn to_launcher_mode(self) -> LauncherMode {
+        match self {
+            Self::Vr => LauncherMode::LaunchingVr,
+            Self::Desktop => LauncherMode::LaunchingDesktop,
+        }
+    }
+}
+
+enum LaunchState {
+    Idle,
+    Launching {
+        target: LaunchTarget,
+        started: Instant,
+    },
+}
+
+#[cfg(windows)]
+enum UsbWatcherState {
+    Starting,
+    Running(isize),
+    Stopped,
 }
 
 pub struct RemoteLauncherHandle {
     shutdown: Arc<AtomicBool>,
     #[cfg(windows)]
-    usb_watcher_hwnd: Arc<Mutex<(bool, Option<isize>)>>,
+    usb_watcher: Arc<Mutex<UsbWatcherState>>,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -100,12 +126,8 @@ impl Drop for RemoteLauncherHandle {
                 Foundation::{HWND, LPARAM, WPARAM},
                 UI::WindowsAndMessaging::{PostMessageW, WM_QUIT},
             };
-            let maybe_hwnd = {
-                let mut state = self.usb_watcher_hwnd.lock();
-                state.0 = true;
-                state.1
-            };
-            if let Some(raw) = maybe_hwnd {
+            let prev = std::mem::replace(&mut *self.usb_watcher.lock(), UsbWatcherState::Stopped);
+            if let UsbWatcherState::Running(raw) = prev {
                 unsafe {
                     let _ = PostMessageW(
                         Some(HWND(raw as *mut std::ffi::c_void)),
@@ -167,11 +189,11 @@ fn current_mode(launch_state: &Mutex<LaunchState>) -> LauncherMode {
         return LauncherMode::Desktop;
     }
     let mut state = launch_state.lock();
-    if let Some((mode, started)) = state.launching {
+    if let LaunchState::Launching { target, started } = *state {
         if started.elapsed() < LAUNCH_GRACE {
-            return mode;
+            return target.to_launcher_mode();
         }
-        state.launching = None;
+        *state = LaunchState::Idle;
     }
     LauncherMode::Idle
 }
@@ -241,7 +263,10 @@ pub fn stop_all_sync() {
 
 fn trigger_launch_vr(launch_state: Option<&Arc<Mutex<LaunchState>>>) {
     if let Some(state) = launch_state {
-        state.lock().launching = Some((LauncherMode::LaunchingVr, Instant::now()));
+        *state.lock() = LaunchState::Launching {
+            target: LaunchTarget::Vr,
+            started: Instant::now(),
+        };
     }
     thread::spawn(|| {
         if is_desktop_streamer_running() {
@@ -256,7 +281,10 @@ fn trigger_launch_vr(launch_state: Option<&Arc<Mutex<LaunchState>>>) {
 
 fn trigger_launch_desktop(layout: afs::Layout, launch_state: Option<&Arc<Mutex<LaunchState>>>) {
     if let Some(state) = launch_state {
-        state.lock().launching = Some((LauncherMode::LaunchingDesktop, Instant::now()));
+        *state.lock() = LaunchState::Launching {
+            target: LaunchTarget::Desktop,
+            started: Instant::now(),
+        };
     }
     thread::spawn(move || {
         if steamvr_launcher::is_steamvr_running() {
@@ -322,7 +350,7 @@ fn handle_tcp_client(
                 let state = Arc::clone(launch_state);
                 thread::spawn(move || {
                     stop_all_sync();
-                    state.lock().launching = None;
+                    *state.lock() = LaunchState::Idle;
                 });
                 LauncherResponse::Accepted(LauncherStatus {
                     pc_name: pc_hostname(),
@@ -341,7 +369,7 @@ fn handle_tcp_client(
 }
 
 #[cfg(windows)]
-fn spawn_usb_device_watcher(hwnd_cell: Arc<Mutex<(bool, Option<isize>)>>) -> JoinHandle<()> {
+fn spawn_usb_device_watcher(watcher: Arc<Mutex<UsbWatcherState>>) -> JoinHandle<()> {
     thread::spawn(move || {
         use std::os::windows::ffi::OsStrExt;
         use windows::{
@@ -403,14 +431,14 @@ fn spawn_usb_device_watcher(hwnd_cell: Arc<Mutex<(bool, Option<isize>)>>) -> Joi
         };
 
         {
-            let mut state = hwnd_cell.lock();
-            if state.0 {
+            let mut state = watcher.lock();
+            if matches!(*state, UsbWatcherState::Stopped) {
                 unsafe {
                     let _ = DestroyWindow(hwnd);
                 }
                 return;
             }
-            state.1 = Some(hwnd.0 as isize);
+            *state = UsbWatcherState::Running(hwnd.0 as isize);
         }
 
         unsafe {
@@ -426,14 +454,14 @@ fn spawn_usb_device_watcher(hwnd_cell: Arc<Mutex<(bool, Option<isize>)>>) -> Joi
 
 pub fn start(layout: afs::Layout, watch_usb_events: bool) -> RemoteLauncherHandle {
     let shutdown = Arc::new(AtomicBool::new(false));
-    let launch_state = Arc::new(Mutex::new(LaunchState { launching: None }));
+    let launch_state = Arc::new(Mutex::new(LaunchState::Idle));
     #[cfg(windows)]
-    let usb_watcher_hwnd = Arc::new(Mutex::new((false, None)));
+    let usb_watcher = Arc::new(Mutex::new(UsbWatcherState::Starting));
     let mut threads = Vec::with_capacity(4);
 
     #[cfg(windows)]
     if watch_usb_events {
-        threads.push(spawn_usb_device_watcher(Arc::clone(&usb_watcher_hwnd)));
+        threads.push(spawn_usb_device_watcher(Arc::clone(&usb_watcher)));
     }
     #[cfg(not(windows))]
     let _ = watch_usb_events;
@@ -572,7 +600,7 @@ pub fn start(layout: afs::Layout, watch_usb_events: bool) -> RemoteLauncherHandl
     RemoteLauncherHandle {
         shutdown,
         #[cfg(windows)]
-        usb_watcher_hwnd,
+        usb_watcher,
         threads,
     }
 }
