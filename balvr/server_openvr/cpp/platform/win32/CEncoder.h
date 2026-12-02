@@ -184,6 +184,7 @@ private:
         uint64_t presentationTime = 0;
         uint64_t targetTimestampNs = 0;
         uint64_t renderTimelineVal = 0;
+        uint64_t pipelineEpoch = 0;
     };
     struct PendingVkFrame {
         std::chrono::steady_clock::time_point queuedAt{};
@@ -306,6 +307,9 @@ private:
     // High-water mark of the last VkFrameRenderer timeline value submitted to Q0, used only to
     // wait for GPU completion before evicting/destroying imported Vulkan images or fences.
     std::atomic<uint64_t> m_lastSubmittedRenderVal{ 0 };
+    // Incremented on every RecreateVideoEncoder() so Run() discards any frame payload popped
+    // before the rebuild (whose renderTimelineVal belongs to the destroyed timeline semaphore).
+    std::atomic<uint64_t> m_pipelineEpoch{ 0 };
     bool m_useVulkanPipeline = false;
     std::unordered_map<ID3D11Texture2D*, ImportedVkTexture> m_vkImportedTextures;
     std::unordered_map<HANDLE, VkSemaphore> m_vkImportedFences;

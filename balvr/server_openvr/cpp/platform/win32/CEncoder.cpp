@@ -305,13 +305,18 @@ bool CEncoder::RecreateVideoEncoder(std::shared_ptr<CD3DRender> d3dRender, bool 
 
     ShutdownPipeline();
     m_lastSubmittedRenderVal.store(0, std::memory_order_release);
+    if (resetFrameRender) {
+        m_lastGameTimestampNs.store(0, std::memory_order_release);
+    }
     // VkFrameRenderer::Startup() recreates the render timeline semaphore starting at 0;
-    // reset the mailbox to Idle so Run() cannot wait on a stale timeline value.
+    // bump m_pipelineEpoch so Run() discards any stale payload popped before this rebuild,
+    // and clear the mailbox without clobbering an active CompositeLease (Compositing).
     {
         std::lock_guard<std::mutex> mbLock(m_mailboxMutex);
+        m_pipelineEpoch.fetch_add(1, std::memory_order_acq_rel);
         m_stagedImmediate.reset();
         m_stagedPendingVk.reset();
-        if (m_slotState != FrameSlotState::Stopping) {
+        if (m_slotState != FrameSlotState::Stopping && m_slotState != FrameSlotState::Compositing) {
             m_slotState = FrameSlotState::Idle;
         }
     }
@@ -817,7 +822,12 @@ bool CEncoder::CopyToStaging(
                 {
                     std::lock_guard<std::mutex> mbLock(m_mailboxMutex);
                     m_stagedPendingVk.reset();
-                    m_stagedImmediate = FramePayload{ presentationTime, targetTimestampNs, renderVal };
+                    m_stagedImmediate = FramePayload{
+                        presentationTime,
+                        targetTimestampNs,
+                        renderVal,
+                        m_pipelineEpoch.load(std::memory_order_acquire)
+                    };
                 }
                 m_lastGameTimestampNs.store(targetTimestampNs, std::memory_order_release);
                 return true;
@@ -901,7 +911,12 @@ bool CEncoder::CopyToStaging(
             {
                 std::lock_guard<std::mutex> mbLock(m_mailboxMutex);
                 m_stagedPendingVk.reset();
-                m_stagedImmediate = FramePayload{ presentationTime, targetTimestampNs, renderVal };
+                m_stagedImmediate = FramePayload{
+                    presentationTime,
+                    targetTimestampNs,
+                    renderVal,
+                    m_pipelineEpoch.load(std::memory_order_acquire)
+                };
             }
             m_lastGameTimestampNs.store(targetTimestampNs, std::memory_order_release);
             return true;
@@ -923,7 +938,12 @@ bool CEncoder::CopyToStaging(
         if (ok) {
             std::lock_guard<std::mutex> mbLock(m_mailboxMutex);
             m_stagedPendingVk.reset();
-            m_stagedImmediate = FramePayload{ presentationTime, targetTimestampNs, 0 };
+            m_stagedImmediate = FramePayload{
+                presentationTime,
+                targetTimestampNs,
+                0,
+                m_pipelineEpoch.load(std::memory_order_acquire)
+            };
             m_lastGameTimestampNs.store(targetTimestampNs, std::memory_order_release);
         }
         return ok;
@@ -1064,6 +1084,14 @@ void CEncoder::Run() {
         }
 
         std::lock_guard<std::timed_mutex> lock(m_videoEncoderMutex);
+
+        if (wake == WakeKind::RealImmediate
+            && payload.pipelineEpoch != m_pipelineEpoch.load(std::memory_order_acquire)) {
+            // RecreateVideoEncoder() rebuilt the pipeline (and its Vulkan timeline semaphore)
+            // while we were waiting on m_videoEncoderMutex, and already reset m_slotState.
+            // Never submit a stale renderTimelineVal onto Q0 or release a newer lease's slot.
+            continue;
+        }
 
         if (wake == WakeKind::RealPendingVk) {
             std::shared_lock<std::shared_timed_mutex> compLock(m_compositeMutex);
@@ -1623,8 +1651,11 @@ void CEncoder::NewFrameReady() {
         }
         if (m_stagedPendingVk) {
             m_slotState = FrameSlotState::PendingVkFence;
-        } else {
+        } else if (m_stagedImmediate) {
             m_slotState = FrameSlotState::ReadyImmediate;
+        } else {
+            // RecreateVideoEncoder() cleared the staged frame before Publish(); return to Idle.
+            m_slotState = FrameSlotState::Idle;
         }
     }
     m_mailboxCv.notify_all();
