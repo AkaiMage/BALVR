@@ -79,14 +79,17 @@ const FU_VOLUME_CONTROL: u8 = 0x02;
 
 const MAX_RING_BYTES: usize = 48_000 * 2 * 2 / 4; // 250 ms safety cap
 
+enum SpeakerOutput {
+    Buffered(VecDeque<u8>),
+    Callback(Box<dyn FnMut(&[u8]) + Send>),
+}
+
 /// Shared PCM buffers and stats between the USB/IP device and the BALVR audio pipeline.
 pub struct UsbHeadsetAudio {
-    /// Stereo 48 kHz i16 LE PCM played by Windows into `Speakers (BALVR Headset)`.
-    speaker_pcm: Mutex<VecDeque<u8>>,
+    /// Stereo 48 kHz i16 LE PCM output: either a ring buffer or a direct low-latency callback.
+    speaker_output: Mutex<SpeakerOutput>,
     /// Mono 48 kHz i16 LE PCM injected into `Microphone (BALVR Headset)`.
     mic_pcm: Mutex<VecDeque<u8>>,
-    /// Optional direct callback invoked on every received speaker packet (for low-latency streaming).
-    speaker_sink: Mutex<Option<Box<dyn FnMut(&[u8]) + Send>>>,
     /// When enabled, downmixes `Speakers (BALVR Headset)` straight into `Microphone (BALVR Headset)`.
     pub loopback: AtomicBool,
     pub speaker_active: AtomicBool,
@@ -106,9 +109,10 @@ impl Default for UsbHeadsetAudio {
     fn default() -> Self {
         let unity = 1.0f32.to_bits();
         Self {
-            speaker_pcm: Mutex::new(VecDeque::with_capacity(SPEAKER_BYTES_PER_MS * 64)),
+            speaker_output: Mutex::new(SpeakerOutput::Buffered(VecDeque::with_capacity(
+                SPEAKER_BYTES_PER_MS * 64,
+            ))),
             mic_pcm: Mutex::new(VecDeque::with_capacity(MIC_BYTES_PER_MS * 64)),
-            speaker_sink: Mutex::new(None),
             loopback: AtomicBool::new(false),
             speaker_active: AtomicBool::new(false),
             mic_active: AtomicBool::new(false),
@@ -139,7 +143,10 @@ impl UsbHeadsetAudio {
     /// Installs a callback invoked with raw 48 kHz stereo i16 LE PCM whenever Windows writes to
     /// `Speakers (BALVR Headset)`.
     pub fn set_speaker_callback(&self, cb: Option<Box<dyn FnMut(&[u8]) + Send>>) {
-        *self.speaker_sink.lock() = cb;
+        *self.speaker_output.lock() = match cb {
+            Some(cb) => SpeakerOutput::Callback(cb),
+            None => SpeakerOutput::Buffered(VecDeque::with_capacity(SPEAKER_BYTES_PER_MS * 64)),
+        };
     }
 
     /// Pushes 48 kHz mono i16 LE PCM bytes to be read by Windows from `Microphone (BALVR Headset)`.
@@ -165,7 +172,10 @@ impl UsbHeadsetAudio {
     /// Drains up to `out.len()` bytes of 48 kHz stereo i16 LE PCM written by Windows to
     /// `Speakers (BALVR Headset)`, returning the number of bytes copied.
     pub fn pop_speaker_pcm(&self, out: &mut [u8]) -> usize {
-        let mut q = self.speaker_pcm.lock();
+        let mut output = self.speaker_output.lock();
+        let SpeakerOutput::Buffered(q) = &mut *output else {
+            return 0;
+        };
         let take = q.len().min(out.len());
         let (a, b) = q.as_slices();
         let n1 = a.len().min(take);
@@ -196,18 +206,17 @@ impl UsbHeadsetAudio {
             self.push_mic_pcm(&mono);
         }
 
-        if let Some(cb) = self.speaker_sink.lock().as_mut() {
-            cb(pcm_le);
-            return;
+        match &mut *self.speaker_output.lock() {
+            SpeakerOutput::Callback(cb) => cb(pcm_le),
+            SpeakerOutput::Buffered(q) => {
+                if q.len() + pcm_le.len() > MAX_RING_BYTES {
+                    let excess = (q.len() + pcm_le.len()) - MAX_RING_BYTES;
+                    let drop_bytes = (excess & !3).min(q.len());
+                    drop(q.drain(..drop_bytes));
+                }
+                q.extend(pcm_le);
+            }
         }
-
-        let mut q = self.speaker_pcm.lock();
-        if q.len() + pcm_le.len() > MAX_RING_BYTES {
-            let excess = (q.len() + pcm_le.len()) - MAX_RING_BYTES;
-            let drop_bytes = (excess & !3).min(q.len());
-            drop(q.drain(..drop_bytes));
-        }
-        q.extend(pcm_le);
     }
 
     fn apply_speaker_gain(&self, pcm_le: &mut [u8]) {

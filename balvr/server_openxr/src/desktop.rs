@@ -12,8 +12,9 @@ use crate::{
 use balvr_common::{error, info, parking_lot::Mutex, warn};
 use balvr_filesystem as afs;
 use balvr_packets::{
-    DesktopGaze, DesktopKey, DesktopPlayerCommand, DesktopPlayerState, DesktopShowSource,
-    DesktopSourceDetail, DesktopSourceInfo, DesktopStreamInfo, DesktopStreams, StreamSourceId,
+    DesktopGaze, DesktopKey, DesktopPlaybackState, DesktopPlayerCommand, DesktopPlayerState,
+    DesktopShowSource, DesktopSourceDetail, DesktopSourceInfo, DesktopStreamInfo, DesktopStreams,
+    StreamSourceId,
 };
 use balvr_server_core::{DesktopServerConfig, ServerCoreContext, ServerCoreEvent, StreamerKind};
 use balvr_session::{AppSettings, CodecType, DesktopSettings, DesktopStreamLayout};
@@ -302,6 +303,24 @@ impl encoder_ffi::DesktopSink for DesktopVideo {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VideoLoadState {
+    Loading,
+    ReadyPendingAnnounce { width: u32, height: u32 },
+    Announced { width: u32, height: u32 },
+}
+
+impl VideoLoadState {
+    fn size(self) -> Option<(u32, u32)> {
+        match self {
+            Self::Loading => None,
+            Self::ReadyPendingAnnounce { width, height } | Self::Announced { width, height } => {
+                Some((width, height))
+            }
+        }
+    }
+}
+
 /// A video file the streamer plays, shown like a window.
 struct OpenVideo {
     /// The player's id, `StreamSourceId::Video`'s too.
@@ -309,19 +328,59 @@ struct OpenVideo {
     path: PathBuf,
     /// The file name, the source's name in the catalog.
     name: String,
-    /// Native picture size, 0 x 0 until the player knows it. Only a sized video is a source.
-    width: u32,
-    height: u32,
-    /// The headset was told to open a panel for it. Told once, whichever headset gets it.
-    announced: bool,
+    state: VideoLoadState,
+}
+
+#[derive(Default)]
+enum PanelSelection {
+    #[default]
+    DefaultFirstMonitor,
+    Explicit(BTreeMap<u64, StreamSourceId>),
+}
+
+impl PanelSelection {
+    fn reset(&mut self) {
+        *self = Self::DefaultFirstMonitor;
+    }
+
+    fn select(&mut self, panel: u64, source: StreamSourceId) -> bool {
+        let map = match self {
+            Self::DefaultFirstMonitor => {
+                *self = Self::Explicit(BTreeMap::new());
+                let Self::Explicit(map) = self else {
+                    unreachable!();
+                };
+                map
+            }
+            Self::Explicit(map) => map,
+        };
+        map.insert(panel, source) != Some(source)
+    }
+
+    fn close(&mut self, panel: u64) {
+        if let Self::Explicit(map) = self {
+            map.remove(&panel);
+        }
+    }
+
+    fn retain_source(&mut self, mut keep: impl FnMut(StreamSourceId) -> bool) {
+        if let Self::Explicit(map) = self {
+            map.retain(|_, source| keep(*source));
+        }
+    }
+
+    fn explicit_values(&self) -> impl Iterator<Item = &StreamSourceId> {
+        match self {
+            Self::DefaultFirstMonitor => None.into_iter().flatten(),
+            Self::Explicit(map) => Some(map.values()).into_iter().flatten(),
+        }
+    }
 }
 
 /// Desktops, windows, and videos the headset can show, plus which panel is showing which one.
 #[derive(Default)]
 struct LiveSources {
-    selected: BTreeMap<u64, StreamSourceId>,
-    /// A panel has picked a source since the headset connected.
-    chosen: bool,
+    selection: PanelSelection,
     monitors: Vec<(StreamSourceId, RECT, u32, u32)>,
     windows: Vec<DesktopSourceInfo>,
     /// Shown windows kept in `windows` although the last refresh did not list them.
@@ -357,17 +416,15 @@ impl LiveSources {
             });
         }
         sources.extend(self.windows.iter().cloned());
-        sources.extend(
-            self.videos
-                .iter()
-                .filter(|video| video.width > 0)
-                .map(|video| DesktopSourceInfo {
-                    id: StreamSourceId::Video(video.id),
-                    name: video.name.clone(),
-                    width: video.width,
-                    height: video.height,
-                }),
-        );
+        sources.extend(self.videos.iter().filter_map(|video| {
+            let (width, height) = video.state.size()?;
+            Some(DesktopSourceInfo {
+                id: StreamSourceId::Video(video.id),
+                name: video.name.clone(),
+                width,
+                height,
+            })
+        }));
         sources
     }
 
@@ -386,8 +443,8 @@ impl LiveSources {
             StreamSourceId::Video(video) => self
                 .videos
                 .iter()
-                .find(|open| open.id == video && open.width > 0)
-                .map(|open| (open.width, open.height)),
+                .find(|open| open.id == video)
+                .and_then(|open| open.state.size()),
         }
     }
 
@@ -396,7 +453,7 @@ impl LiveSources {
     fn forget_video(&mut self, id: u32) -> Option<OpenVideo> {
         let index = self.videos.iter().position(|video| video.id == id)?;
         let source = StreamSourceId::Video(id);
-        self.selected.retain(|_, selected| *selected != source);
+        self.selection.retain_source(|selected| selected != source);
         Some(self.videos.remove(index))
     }
 
@@ -435,10 +492,15 @@ impl LiveSources {
     /// is the first monitor. With every panel deleted it is none. A source that is gone, such as
     /// a closed window, is left out.
     fn shown_sources(&self) -> Vec<ShownSource> {
-        let mut ids: Vec<StreamSourceId> = self.selected.values().copied().collect();
-        if ids.is_empty() && !self.chosen {
-            ids.extend(self.monitors.first().map(|(id, ..)| *id));
-        }
+        let ids: Vec<StreamSourceId> = match &self.selection {
+            PanelSelection::DefaultFirstMonitor => self
+                .monitors
+                .first()
+                .map(|(id, ..)| *id)
+                .into_iter()
+                .collect(),
+            PanelSelection::Explicit(map) => map.values().copied().collect(),
+        };
         let mut shown: Vec<ShownSource> = Vec::with_capacity(ids.len());
         for id in ids {
             if shown.iter().any(|source| source.id == id) {
@@ -1008,8 +1070,7 @@ fn run_event_loop(
                     capture.stop();
                 }
                 let mut sources = sources.lock();
-                sources.selected.clear();
-                sources.chosen = false;
+                sources.selection.reset();
                 sources.attention.clear();
                 // The next headset's panels are not this one's.
                 sources.detail.clear();
@@ -1068,13 +1129,7 @@ fn run_event_loop(
                 }
             }
             ServerCoreEvent::DesktopSelect(select) => {
-                let changed = {
-                    let mut sources = sources.lock();
-                    let changed = sources.selected.get(&select.panel) != Some(&select.source);
-                    sources.selected.insert(select.panel, select.source);
-                    sources.chosen = true;
-                    changed
-                };
+                let changed = sources.lock().selection.select(select.panel, select.source);
                 // A catalog refresh repeats the same choice. Focusing then makes the real
                 // windows fight for the foreground.
                 if changed {
@@ -1084,7 +1139,7 @@ fn run_event_loop(
                 }
             }
             ServerCoreEvent::DesktopClosePanel(panel) => {
-                sources.lock().selected.remove(&panel);
+                sources.lock().selection.close(panel);
             }
             ServerCoreEvent::DesktopDetail(detail) => {
                 sources.lock().detail = detail
@@ -1109,9 +1164,7 @@ fn run_event_loop(
                             id,
                             path,
                             name,
-                            width: 0,
-                            height: 0,
-                            announced: false,
+                            state: VideoLoadState::Loading,
                         });
                         players_changed = true;
                     }
@@ -1199,7 +1252,10 @@ fn report_players(
     now: bool,
 ) {
     let mut sources = sources.lock();
-    let loading = sources.videos.iter().any(|video| video.width == 0);
+    let loading = sources
+        .videos
+        .iter()
+        .any(|video| matches!(video.state, VideoLoadState::Loading));
     let now_inst = Instant::now();
     if !now && (sources.videos.is_empty() || now_inst < *next_report) {
         return;
@@ -1229,25 +1285,45 @@ fn report_players(
             continue;
         };
         if status.width > 0 && status.height > 0 {
-            if video.width == 0 {
-                info!(
-                    "Desktop video {} is {}x{}: {}",
-                    video.id,
-                    status.width,
-                    status.height,
-                    video.path.display()
-                );
-            }
-            video.width = status.width;
-            video.height = status.height;
+            video.state = match video.state {
+                VideoLoadState::Loading => {
+                    info!(
+                        "Desktop video {} is {}x{}: {}",
+                        video.id,
+                        status.width,
+                        status.height,
+                        video.path.display()
+                    );
+                    VideoLoadState::ReadyPendingAnnounce {
+                        width: status.width,
+                        height: status.height,
+                    }
+                }
+                VideoLoadState::ReadyPendingAnnounce { .. } => {
+                    VideoLoadState::ReadyPendingAnnounce {
+                        width: status.width,
+                        height: status.height,
+                    }
+                }
+                VideoLoadState::Announced { .. } => VideoLoadState::Announced {
+                    width: status.width,
+                    height: status.height,
+                },
+            };
         }
+        let playback = if status.ended != 0 {
+            DesktopPlaybackState::Ended
+        } else if status.playing != 0 {
+            DesktopPlaybackState::Playing
+        } else {
+            DesktopPlaybackState::Paused
+        };
         states.push(DesktopPlayerState {
             source: StreamSourceId::Video(video.id),
             duration: status.duration,
             position: status.position,
-            playing: status.playing != 0,
+            playback,
             volume: status.volume,
-            ended: status.ended != 0,
         });
     }
     for id in failed {
@@ -1270,16 +1346,25 @@ fn announce_videos(
         return;
     };
     let mut sources = sources.lock();
-    for video in sources.videos.iter_mut().filter(|video| !video.announced) {
+    for video in &mut sources.videos {
+        let VideoLoadState::ReadyPendingAnnounce { width, height } = video.state else {
+            continue;
+        };
         let source = StreamSourceId::Video(video.id);
         if !published.sources.iter().any(|listed| listed.id == source) {
             continue;
         }
-        let layout = stereo_layout(&video.name, video.width, video.height);
+        let layout = stereo_layout(&video.name, width, height);
         info!("Desktop video {} shown as {layout:?}", video.id);
         context.show_desktop_source(DesktopShowSource { source, layout });
-        video.announced = true;
+        video.state = VideoLoadState::Announced { width, height };
     }
+}
+
+#[derive(Clone, Copy)]
+struct GrantedRate {
+    bps: u64,
+    fps: f32,
 }
 
 /// A desktop stream being encoded.
@@ -1287,10 +1372,8 @@ struct LiveStream {
     plan: PlannedStream,
     encoder: DesktopEncoder,
     next_due: Instant,
-    /// Bitrate this stream's encoder was last given.
-    granted_bps: Option<u64>,
-    /// Frame rate the encoder was last told to spread that bitrate over.
-    granted_fps: Option<f32>,
+    /// Bitrate and frame rate this stream's encoder was last given.
+    granted: Option<GrantedRate>,
     /// Most frames per second this stream is encoded at: the plan's rate, or slower where the
     /// headset's panels limit it. The source being watched keeps that rate; the others are held
     /// to the background frame rate.
@@ -1375,7 +1458,7 @@ fn capture_loop(
             let videos_changed = sources
                 .videos
                 .iter()
-                .filter(|video| video.width > 0)
+                .filter(|video| video.state.size().is_some())
                 .map(|video| StreamSourceId::Video(video.id))
                 .ne(catalog
                     .iter()
@@ -1482,7 +1565,7 @@ fn capture_loop(
                 }
                 sight_changed = true;
                 let number = stream.plan.info.stream;
-                if stream.sight.paused {
+                if stream.sight.is_paused() {
                     stream.focused = false;
                     info!("Desktop stream {number} paused: none of its panels is in view");
                 } else {
@@ -1524,14 +1607,14 @@ fn capture_loop(
                             .min()
                             .unwrap_or(usize::MAX),
                         used_bps: usage.used_bps(info.stream),
-                        granted_bps: stream.granted_bps,
+                        granted_bps: stream.granted.map(|g| g.bps),
                         gaze: focus.map_or(1.0, |focus| {
                             desktop_bitrate::gaze_weight(
                                 stream.sight.gaze_deg,
                                 focus.gaze_halving_deg,
                             )
                         }),
-                        paused: stream.sight.paused,
+                        paused: stream.sight.is_paused(),
                     }
                 }));
             }
@@ -1570,7 +1653,7 @@ fn capture_loop(
                     None => desktop_bitrate::look_rank(&demands, index) == 0 && leaders == 1,
                 };
                 let was_focused = stream.focused;
-                stream.focused = focus.is_some() && front && !stream.sight.paused;
+                stream.focused = focus.is_some() && front && !stream.sight.is_paused();
                 let next_cap = match &focus {
                     Some(focus) if !front => focus.background_fps.clamp(1.0, rates[index].max(1.0)),
                     _ => rates[index],
@@ -1586,31 +1669,31 @@ fn capture_loop(
                 );
                 // Each change reconfigures the encoder, and with "Image corruption fix" on, costs
                 // a key frame. A small move from lending is not worth either.
-                let bitrate_moved = stream
-                    .granted_bps
-                    .is_none_or(|granted| rate_moved(granted, bitrate_bps));
-                let fps_moved = stream
-                    .granted_fps
-                    .is_none_or(|granted| (fps - granted).abs() >= granted * RATE_STEP as f32);
+                let rate_changed = stream.granted.is_none_or(|g| {
+                    rate_moved(g.bps, bitrate_bps)
+                        || (fps - g.fps).abs() >= g.fps * RATE_STEP as f32
+                });
                 // A paused stream encodes nothing; it gets its share when it resumes.
-                if stream.sight.paused || (!bitrate_moved && !fps_moved) {
+                if stream.sight.is_paused() || !rate_changed {
                     continue;
                 }
-                stream.granted_bps = Some(bitrate_bps);
-                stream.granted_fps = Some(fps);
+                stream.granted = Some(GrantedRate {
+                    bps: bitrate_bps,
+                    fps,
+                });
                 desktop_encoder::set_desktop_stream_rate(stream.plan.info.stream, bitrate_bps, fps);
             }
             if (look_moved || sight_changed) && streams.len() > 1 {
                 let split: Vec<String> = streams
                     .iter()
                     .map(|stream| {
-                        if stream.sight.paused {
+                        if stream.sight.is_paused() {
                             return format!("{} paused", stream.plan.info.stream);
                         }
                         format!(
                             "{} {} Mbps / {} fps",
                             stream.plan.info.stream,
-                            stream.granted_bps.unwrap_or(0) / 1_000_000,
+                            stream.granted.map_or(0, |g| g.bps) / 1_000_000,
                             stream.frame_cap.round()
                         )
                     })
@@ -1625,12 +1708,12 @@ fn capture_loop(
         let now = Instant::now();
         let focused = streams
             .iter()
-            .position(|stream| stream.focused && !stream.sight.paused);
+            .position(|stream| stream.focused && !stream.sight.is_paused());
         match focused {
             None => {
                 due.clear();
                 due.extend((0..streams.len()).filter(|&index| {
-                    streams[index].next_due <= now && !streams[index].sight.paused
+                    streams[index].next_due <= now && !streams[index].sight.is_paused()
                 }));
                 if !due.is_empty() {
                     encode_streams(
@@ -1670,7 +1753,7 @@ fn capture_loop(
                     let Some(next) = (0..streams.len())
                         .filter(|&index| {
                             if index == focused
-                                || streams[index].sight.paused
+                                || streams[index].sight.is_paused()
                                 || streams[index].next_due > now
                             {
                                 return false;
@@ -1729,7 +1812,7 @@ fn capture_loop(
         let mut wake = streams
             .iter()
             .enumerate()
-            .filter(|(_, stream)| !stream.sight.paused)
+            .filter(|(_, stream)| !stream.sight.is_paused())
             .map(|(index, stream)| {
                 if focused.is_none_or(|focused| index == focused) || stream.next_due > now {
                     stream.next_due
@@ -1866,8 +1949,7 @@ fn apply_plan(streams: &mut Vec<LiveStream>, plan: &[PlannedStream], config: &En
                 plan: planned.clone(),
                 encoder,
                 next_due: Instant::now(),
-                granted_bps: None,
-                granted_fps: None,
+                granted: None,
                 frame_cap: planned.fps,
                 focused: false,
                 frame_pace: None,
@@ -2341,7 +2423,12 @@ fn refresh_sources(sources: &mut LiveSources) {
     let previous = mem::take(&mut sources.windows);
     let mut windows = enumerate_windows();
     let is_open = |hwnd: u64| unsafe { IsWindow(Some(HWND(hwnd as *mut _))).as_bool() };
-    let held = hold_shown_windows(&mut windows, &previous, sources.selected.values(), is_open);
+    let held = hold_shown_windows(
+        &mut windows,
+        &previous,
+        sources.selection.explicit_values(),
+        is_open,
+    );
     for window in windows.iter().filter(|window| held.contains(&window.id)) {
         if !sources.held_windows.contains(&window.id) {
             info!(
@@ -2749,9 +2836,8 @@ mod tests {
         assert_eq!(sources.shown_sources(), vec![shown(monitor, 1920, 1080)]);
 
         // Every panel deleted: nothing is shown, so nothing is encoded.
-        sources.selected.insert(3, monitor);
-        sources.chosen = true;
-        sources.selected.remove(&3);
+        sources.selection.select(3, monitor);
+        sources.selection.close(3);
         assert!(sources.shown_sources().is_empty());
     }
 

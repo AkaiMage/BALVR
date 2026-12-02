@@ -128,6 +128,8 @@ struct VkImageResource {
 };
 
 struct VkYuvImageResource {
+    enum class Ownership : uint8_t { Owned, External };
+
     VkImage image = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkDeviceSize memorySize = 0;
@@ -138,6 +140,7 @@ struct VkYuvImageResource {
     uint32_t width = 0;
     uint32_t height = 0;
     bool tenBit = false;
+    Ownership ownership = Ownership::Owned;
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
 };
 
@@ -216,11 +219,10 @@ public:
 
     VkYuvImageResource CreateMultiplanarYuvImage(uint32_t width, uint32_t height, bool tenBit) const;
     // Creates plane storage/sample views for an externally-owned multiplanar NV12/P010 VkImage
-    // (such as an AMF AllocSurface image); caller destroys only the views with DestroyYuvImageViews.
+    // (such as an AMF AllocSurface image); DestroyYuvImage respects Ownership::External.
     VkYuvImageResource WrapExternalMultiplanarYuvImage(
         VkImage image, uint32_t width, uint32_t height, bool tenBit
     ) const;
-    void DestroyYuvImageViews(VkYuvImageResource& res) const;
     void DestroyYuvImage(VkYuvImageResource& res) const;
 
     VkBufferResource CreateHostBuffer(VkDeviceSize size, VkBufferUsageFlags usage) const;

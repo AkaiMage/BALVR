@@ -643,7 +643,7 @@ struct QuadSwapchain {
     swapchain: AppSwapchain,
     images: Vec<u64>,
     size: UVec2,
-    last_copies: u64,
+    last_copies: Option<u64>,
 }
 
 /// OpenXR `CompositionLayerQuad` backing swapchain for an alpha-masked BSP piece of a flat panel
@@ -652,8 +652,7 @@ struct QuadMaskSwapchain {
     swapchain: AppSwapchain,
     images: Vec<u64>,
     size: UVec2,
-    last_copies: u64,
-    last_params: QuadMaskParams,
+    last_rendered: Option<(u64, QuadMaskParams)>,
 }
 
 /// Metadata for a panel (or BSP-clipped piece) promoted to an OpenXR Quad or Cylinder layer.
@@ -1268,15 +1267,50 @@ struct DesktopStreamSlot {
     decoder: Option<(VideoDecoderConfig, VideoDecoderSource)>,
 }
 
+#[derive(Clone, Copy, Default)]
+enum PendingLayoutIdr {
+    #[default]
+    None,
+    AwaitingIdr {
+        created_at: Instant,
+    },
+    Submitted {
+        created_at: Instant,
+        idr_timestamp: Duration,
+    },
+}
+
+impl PendingLayoutIdr {
+    fn on_idr_submitted(&mut self, timestamp: Duration) {
+        if let Self::AwaitingIdr { created_at } = *self {
+            *self = Self::Submitted {
+                created_at,
+                idr_timestamp: timestamp,
+            };
+        }
+    }
+
+    fn is_ready_for(self, timestamp: Duration) -> bool {
+        match self {
+            Self::None => false,
+            Self::AwaitingIdr { created_at } => created_at.elapsed() >= Duration::from_millis(150),
+            Self::Submitted {
+                created_at,
+                idr_timestamp,
+            } => timestamp >= idr_timestamp || created_at.elapsed() >= Duration::from_millis(150),
+        }
+    }
+}
+
 /// Receive-callback per-stream state shared across threads under a single lock.
 #[derive(Default)]
 struct RxStreamSlot {
     sink: Option<(VideoDecoderSink, Feed)>,
     frame_centers: FrameCenters,
-    /// When a stream's layout changes (`PictureSlot::Transitioning`), records
-    /// `(created_at, first_idr_timestamp)` so `render` promotes the new layout on the exact IDR
-    /// frame even when Android MediaCodec reuses a larger `AHardwareBuffer`.
-    pending_keyframe: Option<(Instant, Option<Duration>)>,
+    /// When a stream's layout changes (`PictureSlot::Transitioning`), tracks the first IDR
+    /// timestamp so `render` promotes the new layout on the exact IDR frame even when Android
+    /// MediaCodec reuses a larger `AHardwareBuffer`.
+    pending_keyframe: PendingLayoutIdr,
 }
 
 struct DesktopEnvironment {
@@ -1454,8 +1488,7 @@ pub struct DesktopStreamContext {
     /// redrawn when a new notification appears).
     toast_picture: Option<MenuPicture>,
     keyboard_picture: Option<KeyboardPicture>,
-    input_thread: Option<JoinHandle<()>>,
-    input_thread_running: Arc<RelaxedAtomic>,
+    input_thread: crate::ManagedThread,
     /// The refresh rate the input thread paces itself by, as `f32` bits.
     refresh_rate: Arc<AtomicU32>,
     /// Universal BALVR Quick Menu (shared between VR Edit Mode and Desktop Mode).
@@ -1717,8 +1750,8 @@ impl DesktopStreamContext {
                 }
                 let submitted = sink.push_nal(timestamp, nal);
                 if submitted {
-                    if key_frame && let Some((_, kf_ts @ None)) = &mut slot.pending_keyframe {
-                        *kf_ts = Some(timestamp);
+                    if key_frame {
+                        slot.pending_keyframe.on_idr_submitted(timestamp);
                     }
                     if let Some(center) = foveation_center {
                         slot.frame_centers.push(timestamp, Vec2::from_array(center));
@@ -1782,8 +1815,7 @@ impl DesktopStreamContext {
             watch_picture: None,
             toast_picture: None,
             keyboard_picture: None,
-            input_thread: None,
-            input_thread_running: Arc::new(RelaxedAtomic::new(false)),
+            input_thread: crate::ManagedThread::new("desktop input"),
             refresh_rate: Arc::new(AtomicU32::new(negotiated.refresh_rate_hint.to_bits())),
             quick_menu: Arc::new(Mutex::new(QuickMenu::default())),
             pending_quick_actions: Arc::new(Mutex::new(Vec::new())),
@@ -2117,21 +2149,18 @@ impl DesktopStreamContext {
             }
         };
 
-        self.stop_input_thread();
-        // A thread that missed the timeout keeps the old flag, which stays false.
-        self.input_thread_running = Arc::new(RelaxedAtomic::new(true));
+        self.input_thread.stop();
         self.stage_reference_space = stage_reference_space;
         self.view_reference_space = view_reference_space;
         self.cached_panel_layer = None;
 
-        self.input_thread = Some(thread::spawn({
+        self.input_thread.restart({
             let core_ctx = Arc::clone(&self.core_context);
             let xr_session = self.xr_session.clone();
             let interaction_ctx = Arc::clone(&self.interaction_context);
             let stage_reference_space = Arc::clone(&self.stage_reference_space);
             let view_reference_space = Arc::clone(&self.view_reference_space);
             let refresh_rate = Arc::clone(&self.refresh_rate);
-            let running = Arc::clone(&self.input_thread_running);
             let panel = Arc::clone(&self.panel);
             let input_mode = self.host_mode.input_mode();
             let quick_menu = Arc::clone(&self.quick_menu);
@@ -2141,7 +2170,7 @@ impl DesktopStreamContext {
             let watch_battery = Arc::clone(&self.watch_battery);
             let watch_trackers = Arc::clone(&self.watch_trackers);
             let watch_controllers = Arc::clone(&self.watch_controllers);
-            move || {
+            move |running| {
                 // Only elevate thread priority in standalone Desktop Mode; in VR overlay mode,
                 // never contend with the VR stream's 270-360 Hz tracking thread.
                 if !input_mode.is_overlay() {
@@ -2166,14 +2195,7 @@ impl DesktopStreamContext {
                     watch_controllers,
                 )
             }
-        }));
-    }
-
-    fn stop_input_thread(&mut self) {
-        self.input_thread_running.set(false);
-        if let Some(thread) = self.input_thread.take() {
-            balvr_common::join_or_detach(thread, Duration::from_millis(500), "desktop input");
-        }
+        });
     }
 
     /// Moves the display and the input polling to a new refresh rate.
@@ -2249,7 +2271,7 @@ impl DesktopStreamContext {
             {
                 slot.picture.clear_pending();
                 if let Some(rx_slot) = rx.get_mut(&stream) {
-                    rx_slot.pending_keyframe = None;
+                    rx_slot.pending_keyframe = PendingLayoutIdr::None;
                 }
             }
             if slot
@@ -2259,7 +2281,7 @@ impl DesktopStreamContext {
             {
                 slot.picture.clear_pending();
                 if let Some(rx_slot) = rx.get_mut(&stream) {
-                    rx_slot.pending_keyframe = None;
+                    rx_slot.pending_keyframe = PendingLayoutIdr::None;
                 }
                 continue;
             }
@@ -2282,7 +2304,9 @@ impl DesktopStreamContext {
             let picture = self.create_picture(size, foveation, views);
             let slot = self.streams.entry(stream).or_default();
             if slot.picture.set_or_stage(picture) {
-                rx.entry(stream).or_default().pending_keyframe = Some((Instant::now(), None));
+                rx.entry(stream).or_default().pending_keyframe = PendingLayoutIdr::AwaitingIdr {
+                    created_at: Instant::now(),
+                };
             }
         }
         drop(rx);
@@ -2713,17 +2737,13 @@ impl DesktopStreamContext {
                         rx_slot.frame_centers.take(timestamp),
                         rx_slot.pending_keyframe,
                     ),
-                    None => (None, None),
+                    None => (None, PendingLayoutIdr::None),
                 }
             };
             // Decoded sizes: a foveated stream's buffers hold its encoded resolution.
             let shown = slot.picture.shown().map(StreamPicture::decoded_size);
             let takes_pending = slot.picture.pending().is_some_and(|pending| {
-                let by_keyframe = pending_kf.is_some_and(|(created_at, kf_ts)| {
-                    kf_ts.is_some_and(|ts| timestamp >= ts)
-                        || created_at.elapsed() >= Duration::from_millis(150)
-                });
-                by_keyframe
+                pending_kf.is_ready_for(timestamp)
                     || shown.is_none_or(|shown| {
                         // Safety: `buffer` is the decoder's AHardwareBuffer, pinned in `pinned_frames`.
                         let size = unsafe { balvr_graphics::hardware_buffer_size(buffer) };
@@ -2732,7 +2752,7 @@ impl DesktopStreamContext {
             });
             if takes_pending {
                 if let Some(rx_slot) = self.rx_streams.lock().get_mut(&stream) {
-                    rx_slot.pending_keyframe = None;
+                    rx_slot.pending_keyframe = PendingLayoutIdr::None;
                 }
                 // The stream's rate carries over. The new picture has nothing to fade from
                 // until its first frame is in, so that one shows at once.
@@ -3104,7 +3124,7 @@ impl DesktopStreamContext {
                                         },
                                         images,
                                         size,
-                                        last_copies: 0,
+                                        last_copies: None,
                                     },
                                 );
                             }
@@ -3117,7 +3137,7 @@ impl DesktopStreamContext {
                     if let Some(qt) = self.quad_targets.get_mut(&pic.stream) {
                         let already_acquired =
                             acquired_quad_streams.iter().any(|&(s, _)| s == pic.stream);
-                        if !already_acquired && qt.last_copies != copies {
+                        if !already_acquired && qt.last_copies != Some(copies) {
                             match graphics::acquire_swapchain_image(&mut qt.swapchain) {
                                 Ok(img_idx) => {
                                     let dst_vk = qt.images[img_idx as usize];
@@ -3188,8 +3208,7 @@ impl DesktopStreamContext {
                                         },
                                         images,
                                         size,
-                                        last_copies: 0,
-                                        last_params: QuadMaskParams::nan(),
+                                        last_rendered: None,
                                     },
                                 );
                             }
@@ -3200,7 +3219,11 @@ impl DesktopStreamContext {
                         }
                     }
                     if let Some(mt) = self.quad_mask_targets.get_mut(&key) {
-                        if mt.last_copies != copies || mask_params.differs_from(&mt.last_params) {
+                        let needs_redraw =
+                            mt.last_rendered.is_none_or(|(last_copies, last_params)| {
+                                last_copies != copies || mask_params.differs_from(&last_params)
+                            });
+                        if needs_redraw {
                             match graphics::acquire_swapchain_image(&mut mt.swapchain) {
                                 Ok(img_idx) => {
                                     let dst_vk = mt.images[img_idx as usize];
@@ -3665,14 +3688,13 @@ impl DesktopStreamContext {
 
         for (stream, copies) in acquired_quad_streams {
             if let Some(qt) = self.quad_targets.get_mut(&stream) {
-                qt.last_copies = copies;
+                qt.last_copies = Some(copies);
                 let _ = qt.swapchain.release_image();
             }
         }
         for (key, copies, params) in acquired_mask_keys {
             if let Some(mt) = self.quad_mask_targets.get_mut(&key) {
-                mt.last_copies = copies;
-                mt.last_params = params;
+                mt.last_rendered = Some((copies, params));
                 let _ = mt.swapchain.release_image();
             }
         }
@@ -4101,7 +4123,7 @@ impl Drop for DesktopStreamContext {
             }
             self.core_context.send_desktop_overlay_active(false);
         }
-        self.stop_input_thread();
+        self.input_thread.stop();
         self.rx_streams.lock().clear();
     }
 }

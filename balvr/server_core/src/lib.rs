@@ -35,7 +35,7 @@ use balvr_events::{EventType, HapticsEvent};
 use balvr_filesystem as afs;
 use balvr_packets::{
     BatteryInfo, ButtonEntry, ClientConnectionsAction, DecoderInitializationConfig, DesktopCursor,
-    DesktopPointer, DesktopScroll, DesktopStreams, FOVEAL_INSET_INDEX, Haptics, VideoPacketHeader,
+    DesktopPointer, DesktopScroll, DesktopStreams, Haptics, VideoFrameKind, VideoPacketHeader,
 };
 use balvr_server_io::ServerSessionManager;
 use balvr_session::{
@@ -1543,6 +1543,11 @@ impl ServerCoreContext {
                         file.write_all(&nal_buffer).ok();
                     }
 
+                    let kind = if eye_index == 0 {
+                        VideoFrameKind::LeftOrSideBySide
+                    } else {
+                        VideoFrameKind::Right
+                    };
                     let sender_result = channel.sender.try_send(VideoPacket {
                         header: VideoPacketHeader {
                             timestamp,
@@ -1550,8 +1555,7 @@ impl ServerCoreContext {
                             foveation_center_shifts,
                             is_idr,
                             is_frame_complete,
-                            eye_index,
-                            foveal_inset_origins: None,
+                            kind,
                             transport_toe_k,
                         },
                         payload: nal_buffer,
@@ -1629,8 +1633,7 @@ impl ServerCoreContext {
                     foveation_center_shifts,
                     is_idr: false,
                     is_frame_complete: true,
-                    eye_index: FOVEAL_INSET_INDEX,
-                    foveal_inset_origins: Some(origins),
+                    kind: VideoFrameKind::FovealInset { origins },
                     transport_toe_k: 0.0,
                 },
                 payload: buffer,

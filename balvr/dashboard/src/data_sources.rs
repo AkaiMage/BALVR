@@ -1,5 +1,5 @@
 use balvr_common::{
-    BALVR_VERSION, LogEntry, RelaxedAtomic, debug, error, info,
+    BALVR_VERSION, LogEntry, debug, error, info,
     parking_lot::{Condvar, Mutex},
     semver::{Version, VersionReq},
     warn,
@@ -226,30 +226,56 @@ pub struct PolledEvent {
     pub from_dashboard: bool,
 }
 
-/// Waits until `deadline` or until shutdown is signaled. Returns `true` if shutting down.
-fn wait_until_or_shutdown(shutdown: &(Mutex<bool>, Condvar), deadline: Instant) -> bool {
-    let mut stopped = shutdown.0.lock();
-    while !*stopped {
-        if shutdown.1.wait_until(&mut stopped, deadline).timed_out() {
-            return false;
-        }
-    }
-    true
+struct ShutdownSignal {
+    stopped: Mutex<bool>,
+    cv: Condvar,
 }
 
-/// Waits until shutdown or any `notify_all` wakeup (zero idle wakeups).
-fn wait_until_wakeup_or_shutdown(shutdown: &(Mutex<bool>, Condvar)) -> bool {
-    let mut stopped = shutdown.0.lock();
-    if *stopped {
-        return true;
+impl ShutdownSignal {
+    fn new() -> Self {
+        Self {
+            stopped: Mutex::new(false),
+            cv: Condvar::new(),
+        }
     }
-    shutdown.1.wait(&mut stopped);
-    *stopped
+
+    fn is_stopped(&self) -> bool {
+        *self.stopped.lock()
+    }
+
+    fn notify_wakeup(&self) {
+        self.cv.notify_all();
+    }
+
+    fn signal(&self) {
+        *self.stopped.lock() = true;
+        self.cv.notify_all();
+    }
+
+    /// Waits until `deadline` or until shutdown is signaled. Returns `true` if shutting down.
+    fn wait_until(&self, deadline: Instant) -> bool {
+        let mut stopped = self.stopped.lock();
+        while !*stopped {
+            if self.cv.wait_until(&mut stopped, deadline).timed_out() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Waits until shutdown or any `notify_wakeup` wakeup (zero idle wakeups).
+    fn wait_until_wakeup(&self) -> bool {
+        let mut stopped = self.stopped.lock();
+        if *stopped {
+            return true;
+        }
+        self.cv.wait(&mut stopped);
+        *stopped
+    }
 }
 
 pub struct DataSources {
-    running: Arc<RelaxedAtomic>,
-    shutdown: Arc<(Mutex<bool>, Condvar)>,
+    shutdown: Arc<ShutdownSignal>,
     requests_sender: Option<mpsc::Sender<ServerRequest>>,
     events_receiver: mpsc::Receiver<PolledEvent>,
     streamer_state: Arc<Mutex<StreamerState>>,
@@ -269,8 +295,7 @@ impl DataSources {
     ) -> Self {
         let filesystem_layout = crate::get_filesystem_layout();
 
-        let running = Arc::new(RelaxedAtomic::new(true));
-        let shutdown = Arc::new((Mutex::new(false), Condvar::new()));
+        let shutdown = Arc::new(ShutdownSignal::new());
         let (requests_sender, requests_receiver) = mpsc::channel();
 
         let session_manager = get_local_session_source();
@@ -282,7 +307,7 @@ impl DataSources {
         }));
         let wired_preparation = Arc::new(Mutex::new(WiredPreparationStatus::Checking));
         let wired_thread = thread::spawn({
-            let running = Arc::clone(&running);
+            let shutdown = Arc::clone(&shutdown);
             let streamer_state = Arc::clone(&streamer_state);
             let status = Arc::clone(&wired_preparation);
             let waker = Arc::clone(&waker);
@@ -313,7 +338,7 @@ impl DataSources {
                     phase: WiredWaitPhase::Ready,
                 };
                 let mut last_gen = crate::remote_launcher::current_usb_generation();
-                while running.value() {
+                while !shutdown.is_stopped() {
                     let publish = |next| set_wired_preparation(&status, next, &waker);
                     enum WiredAction {
                         Checking,
@@ -473,10 +498,10 @@ impl DataSources {
                     // Sleep until USB change, state change, shutdown, or retry deadline.
                     let next_gen = crate::remote_launcher::wait_for_usb_change(
                         last_gen,
-                        || !running.value(),
+                        || shutdown.is_stopped(),
                         max_wait,
                     );
-                    if !running.value() {
+                    if shutdown.is_stopped() {
                         return;
                     }
                     if next_gen != last_gen {
@@ -555,7 +580,7 @@ impl DataSources {
         });
 
         let requests_thread = thread::spawn({
-            let running = Arc::clone(&running);
+            let shutdown = Arc::clone(&shutdown);
             let waker = Arc::clone(&waker);
             let streamer_state = Arc::clone(&streamer_state);
             let events_sender = events_sender.clone();
@@ -566,7 +591,7 @@ impl DataSources {
                     .build()
                     .into();
 
-                while running.value() {
+                while !shutdown.is_stopped() {
                     let Ok(request) = requests_receiver.recv() else {
                         break;
                     };
@@ -750,15 +775,14 @@ impl DataSources {
         });
 
         let events_thread = thread::spawn({
-            let running = Arc::clone(&running);
             let shutdown = Arc::clone(&shutdown);
             let waker = Arc::clone(&waker);
             let streamer_state = Arc::clone(&streamer_state);
             move || {
-                while running.value() {
+                while !shutdown.is_stopped() {
                     if !streamer_state.lock().is_connected() {
                         // Woken immediately when `ping_thread` connects to a streamer or on shutdown.
-                        if wait_until_wakeup_or_shutdown(&shutdown) {
+                        if shutdown.wait_until_wakeup() {
                             return;
                         }
 
@@ -772,10 +796,7 @@ impl DataSources {
                         Duration::from_millis(500),
                     );
                     let Ok(socket) = maybe_socket else {
-                        if wait_until_or_shutdown(
-                            &shutdown,
-                            Instant::now() + Duration::from_millis(500),
-                        ) {
+                        if shutdown.wait_until(Instant::now() + Duration::from_millis(500)) {
                             return;
                         }
 
@@ -789,10 +810,7 @@ impl DataSources {
                     socket.set_read_timeout(Some(Duration::from_secs(2))).ok();
 
                     let Ok((mut ws, _)) = tungstenite::client(req, socket) else {
-                        if wait_until_or_shutdown(
-                            &shutdown,
-                            Instant::now() + Duration::from_millis(500),
-                        ) {
+                        if shutdown.wait_until(Instant::now() + Duration::from_millis(500)) {
                             return;
                         }
 
@@ -800,12 +818,12 @@ impl DataSources {
                     };
 
                     // Blocking read with a short timeout wakes immediately on incoming events
-                    // instead of polling with 50 ms sleeps, while still checking `running` cleanly.
+                    // instead of polling with 50 ms sleeps, while still checking `shutdown` cleanly.
                     ws.get_mut()
                         .set_read_timeout(Some(Duration::from_millis(250)))
                         .ok();
 
-                    while running.value() {
+                    while !shutdown.is_stopped() {
                         match ws.read() {
                             Ok(tungstenite::Message::Text(json_string)) => {
                                 if let Ok(event) = serde_json::from_str::<Event>(&json_string) {
@@ -838,7 +856,7 @@ impl DataSources {
                     // The streamer closed the event WebSocket (or crashed). Transition immediately
                     // to `Disconnected` instead of waiting for `ping_thread`'s next poll + HTTP
                     // timeout so the UI reflects VR/Desktop shutdown right away.
-                    if running.value() {
+                    if !shutdown.is_stopped() {
                         let disconnected = {
                             let mut state = streamer_state.lock();
                             if state.is_connected() {
@@ -852,7 +870,7 @@ impl DataSources {
                         };
                         if disconnected {
                             waker();
-                            shutdown.1.notify_all();
+                            shutdown.notify_wakeup();
                             crate::remote_launcher::notify_usb_change();
                         }
                     }
@@ -980,7 +998,7 @@ impl DataSources {
                     };
 
                     if transition.newly_connected {
-                        shutdown.1.notify_all();
+                        shutdown.notify_wakeup();
                     }
                     if transition.variant_changed {
                         crate::remote_launcher::notify_usb_change();
@@ -1000,7 +1018,7 @@ impl DataSources {
                     };
                     deadline = (deadline + interval).max(Instant::now());
 
-                    if wait_until_or_shutdown(&shutdown, deadline) {
+                    if shutdown.wait_until(deadline) {
                         return;
                     }
                 }
@@ -1011,7 +1029,6 @@ impl DataSources {
             requests_sender: Some(requests_sender),
             events_receiver,
             streamer_state,
-            running,
             shutdown,
             version_check_thread: Some(version_check_thread),
             requests_thread: Some(requests_thread),
@@ -1043,13 +1060,8 @@ impl DataSources {
 
 impl Drop for DataSources {
     fn drop(&mut self) {
-        self.running.set(false);
         self.requests_sender.take();
-        {
-            let mut stopped = self.shutdown.0.lock();
-            *stopped = true;
-            self.shutdown.1.notify_all();
-        }
+        self.shutdown.signal();
         crate::remote_launcher::notify_usb_change();
 
         self.version_check_thread.take().unwrap().join().ok();

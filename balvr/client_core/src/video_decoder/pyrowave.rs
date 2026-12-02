@@ -136,6 +136,8 @@ enum OutputPool {
     NativeVk {
         images: Vec<u64>,
         views: Vec<u64>,
+        /// Per-slot flag tracking whether queue 0 consumed the previous binary semaphore.
+        sem_consumed: Vec<Arc<AtomicBool>>,
         size: UVec2,
     },
 }
@@ -174,8 +176,6 @@ struct ActiveFrames {
     pool: OutputPool,
     ready: VecDeque<ReadyFrame>,
     slots: Vec<SlotState>,
-    // Per-slot flag tracking whether queue 0 consumed the previous binary semaphore for this slot.
-    slot_sem_consumed: Vec<Arc<AtomicBool>>,
 }
 
 enum FramesState {
@@ -401,6 +401,7 @@ fn pin_frame(
             images,
             views,
             size,
+            ..
         } => {
             let (raw_sem, sem_consumed) = match entry.sync {
                 ReadySync::NativeSemaphore { raw, consumed } => (raw, consumed),
@@ -508,6 +509,7 @@ fn init_gpu_decoder(width: i32, height: i32, chroma: i32) -> Result<(Arc<GpuDeco
                 let pool = OutputPool::NativeVk {
                     images: out_images,
                     views: out_views,
+                    sem_consumed: (0..POOL).map(|_| Arc::new(AtomicBool::new(true))).collect(),
                     size: UVec2::new(width as u32, height as u32),
                 };
                 return Ok((gpu, pool));
@@ -580,9 +582,6 @@ fn decode_loop(
             pool,
             ready: VecDeque::with_capacity(READY_HOLD + 1),
             slots: vec![SlotState::Free; pool_len],
-            slot_sem_consumed: (0..pool_len)
-                .map(|_| Arc::new(AtomicBool::new(true)))
-                .collect(),
         });
     }
 
@@ -748,9 +747,14 @@ fn decode_one(
             .context("no free output slot")?;
         active.slots[idx] = SlotState::Decoding;
         // Slot is now exclusively in `Decoding`, so no live consumer holds it; reuse the existing
-        // Arc<AtomicBool> in place with zero heap allocation per frame.
-        let prev = active.slot_sem_consumed[idx].swap(false, Ordering::AcqRel);
-        let next = Arc::clone(&active.slot_sem_consumed[idx]);
+        // Arc<AtomicBool> in place with zero heap allocation per frame (NativeVk path only).
+        let (prev, next) = match &active.pool {
+            OutputPool::NativeVk { sem_consumed, .. } => {
+                let prev = sem_consumed[idx].swap(false, Ordering::AcqRel);
+                (prev, Some(Arc::clone(&sem_consumed[idx])))
+            }
+            OutputPool::Ahb(_) => (true, None),
+        };
         (idx, prev, next)
     };
 
@@ -775,7 +779,9 @@ fn decode_one(
     if result != 0 {
         // Restore the previous consumed state if decode failed before signaling the semaphore,
         // so an unconsumed signaled semaphore from an earlier frame is still recreated next time.
-        next_sem_consumed.store(prev_sem_consumed, Ordering::Release);
+        if let Some(consumed) = next_sem_consumed {
+            consumed.store(prev_sem_consumed, Ordering::Release);
+        }
         if let FramesState::Active(active) = &mut *frames.lock()
             && active.slots[index] == SlotState::Decoding
         {
@@ -784,10 +790,12 @@ fn decode_one(
         bail!("{}", c_message(&error_bytes));
     }
 
-    let sync = if ready_semaphore != 0 {
+    let sync = if ready_semaphore != 0
+        && let Some(consumed) = next_sem_consumed
+    {
         ReadySync::NativeSemaphore {
             raw: ready_semaphore,
-            consumed: next_sem_consumed,
+            consumed,
         }
     } else if let Some(fd) = acquire_fence_fd {
         ReadySync::AhbFence(fd)

@@ -74,6 +74,19 @@ const OVERLAY_RESOLVE_FRAG_SPV: &[u8] = include_bytes!(concat!(
     "/overlay_resolve_fragment.frag.spv"
 ));
 
+/// What a `MenuQuad` draws: either a rounded solid fill or a text line from the label atlas.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MenuQuadKind {
+    Fill {
+        /// Rounded fill corner radius in meters.
+        corner_radius: f32,
+    },
+    Label {
+        /// Top and bottom of this line in the label atlas.
+        span: [f32; 2],
+    },
+}
+
 /// A flat rectangle in the room, such as a dimmed desktop or a menu control.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MenuQuad {
@@ -82,14 +95,19 @@ pub struct MenuQuad {
     pub right: Vec3,
     /// Center to the top edge.
     pub up: Vec3,
-    /// Rounded fill corner radius in meters. Ignored for labels.
-    pub corner_radius: f32,
     /// Straight alpha. Drawing premultiplies it.
     pub color: [f32; 4],
-    /// Draw text from the label atlas in this color instead of a flat fill.
-    pub label: bool,
-    /// Top and bottom of this line in the label atlas. Ignored unless `label`.
-    pub label_span: [f32; 2],
+    pub kind: MenuQuadKind,
+}
+
+impl MenuQuad {
+    pub fn is_label(&self) -> bool {
+        matches!(self.kind, MenuQuadKind::Label { .. })
+    }
+
+    pub fn set_corner_radius(&mut self, corner_radius: f32) {
+        self.kind = MenuQuadKind::Fill { corner_radius };
+    }
 }
 
 /// A controller ray and, when it meets the desktop, a ring at the hit.
@@ -801,7 +819,7 @@ impl DesktopPictureBlitter {
         let scale = prepared.scale;
 
         let mut flags = 0u32;
-        if self.fix_limited_range && !prepared.is_external_yuv {
+        if self.fix_limited_range && prepared.color_space.needs_limited_range_fix() {
             flags |= FLAG_FIX_LIMITED_RANGE;
         }
         let use_poly =
@@ -1845,43 +1863,75 @@ struct DarkRoomFlashlightPush {
 /// `[2]` = general (frame blending + tone adjustment).
 type PanelPipeVariants = [vk::Pipeline; 3];
 
+enum PanelModePipelines {
+    Standalone {
+        plain_write_stencil: PanelPipeVariants,
+        cutout_no_stencil: PanelPipeVariants,
+        cutout_write_stencil: PanelPipeVariants,
+        cutout_blend_over_empty: PanelPipeVariants,
+        cutout_blend_over_panel: PanelPipeVariants,
+        pointer_over_panels: vk::Pipeline,
+        pointer_over_empty: vk::Pipeline,
+        dark_room_flashlight: vk::Pipeline,
+    },
+    CompositeOverExisting {
+        plain_blend_existing: PanelPipeVariants,
+        cutout_blend_existing: PanelPipeVariants,
+        pointer_over_existing: vk::Pipeline,
+    },
+}
+
 struct PanelPipelineSet {
     render_pass: vk::RenderPass,
     plain_no_stencil: PanelPipeVariants,
-    plain_write_stencil: PanelPipeVariants,
-    plain_blend_existing: PanelPipeVariants,
-    cutout_no_stencil: PanelPipeVariants,
-    cutout_write_stencil: PanelPipeVariants,
-    cutout_blend_over_empty: PanelPipeVariants,
-    cutout_blend_over_panel: PanelPipeVariants,
-    cutout_blend_existing: PanelPipeVariants,
-    pointer_over_panels: vk::Pipeline,
-    pointer_over_empty: vk::Pipeline,
-    pointer_over_existing: vk::Pipeline,
-    dark_room_flashlight: vk::Pipeline,
+    mode: PanelModePipelines,
 }
 
 impl PanelPipelineSet {
     fn destroy(&self, device: &ash::Device) {
         unsafe {
-            for group in [
-                self.plain_no_stencil,
-                self.plain_write_stencil,
-                self.plain_blend_existing,
-                self.cutout_no_stencil,
-                self.cutout_write_stencil,
-                self.cutout_blend_over_empty,
-                self.cutout_blend_over_panel,
-                self.cutout_blend_existing,
-            ] {
-                for pipe in group {
-                    device.destroy_pipeline(pipe, None);
+            for pipe in self.plain_no_stencil {
+                device.destroy_pipeline(pipe, None);
+            }
+            match &self.mode {
+                PanelModePipelines::Standalone {
+                    plain_write_stencil,
+                    cutout_no_stencil,
+                    cutout_write_stencil,
+                    cutout_blend_over_empty,
+                    cutout_blend_over_panel,
+                    pointer_over_panels,
+                    pointer_over_empty,
+                    dark_room_flashlight,
+                } => {
+                    for group in [
+                        plain_write_stencil,
+                        cutout_no_stencil,
+                        cutout_write_stencil,
+                        cutout_blend_over_empty,
+                        cutout_blend_over_panel,
+                    ] {
+                        for &pipe in group {
+                            device.destroy_pipeline(pipe, None);
+                        }
+                    }
+                    device.destroy_pipeline(*pointer_over_panels, None);
+                    device.destroy_pipeline(*pointer_over_empty, None);
+                    device.destroy_pipeline(*dark_room_flashlight, None);
+                }
+                PanelModePipelines::CompositeOverExisting {
+                    plain_blend_existing,
+                    cutout_blend_existing,
+                    pointer_over_existing,
+                } => {
+                    for group in [plain_blend_existing, cutout_blend_existing] {
+                        for &pipe in group {
+                            device.destroy_pipeline(pipe, None);
+                        }
+                    }
+                    device.destroy_pipeline(*pointer_over_existing, None);
                 }
             }
-            device.destroy_pipeline(self.pointer_over_panels, None);
-            device.destroy_pipeline(self.pointer_over_empty, None);
-            device.destroy_pipeline(self.pointer_over_existing, None);
-            device.destroy_pipeline(self.dark_room_flashlight, None);
             device.destroy_render_pass(self.render_pass, None);
         }
     }
@@ -2259,6 +2309,95 @@ fn build_panel_pipeline_set(
         .depth_test_enable(false)
         .depth_write_enable(false);
 
+    let mode = if load_existing {
+        PanelModePipelines::CompositeOverExisting {
+            plain_blend_existing: make_panel_variants(
+                panel_vs,
+                panel_plain_fs,
+                panel_layout,
+                ds_plain,
+                blend_over_panel_state,
+            ),
+            cutout_blend_existing: make_panel_variants(
+                panel_vs,
+                panel_cutout_fs,
+                panel_layout,
+                ds_plain,
+                blend_over_panel_state,
+            ),
+            pointer_over_existing: make_pipe(
+                pointer_vs,
+                pointer_fs,
+                pointer_layout,
+                ds_no_depth,
+                pointer_blend_add,
+            ),
+        }
+    } else {
+        PanelModePipelines::Standalone {
+            plain_write_stencil: make_panel_variants(
+                panel_vs,
+                panel_plain_fs,
+                panel_layout,
+                ds_write_stencil,
+                no_blend,
+            ),
+            cutout_no_stencil: make_panel_variants(
+                panel_vs,
+                panel_cutout_fs,
+                panel_layout,
+                ds_plain,
+                no_blend,
+            ),
+            cutout_write_stencil: make_panel_variants(
+                panel_vs,
+                panel_cutout_fs,
+                panel_layout,
+                ds_write_stencil,
+                no_blend,
+            ),
+            cutout_blend_over_empty: make_panel_variants(
+                panel_vs,
+                panel_cutout_fs,
+                panel_layout,
+                ds_stencil_0,
+                no_blend,
+            ),
+            cutout_blend_over_panel: make_panel_variants(
+                panel_vs,
+                panel_cutout_fs,
+                panel_layout,
+                ds_stencil_1,
+                blend_over_panel_state,
+            ),
+            pointer_over_panels: make_pipe(
+                pointer_vs,
+                pointer_fs,
+                pointer_layout,
+                ds_pointer_panels,
+                pointer_blend_add,
+            ),
+            pointer_over_empty: make_pipe(
+                pointer_vs,
+                pointer_fs,
+                pointer_layout,
+                ds_pointer_empty,
+                pointer_blend_max,
+            ),
+            dark_room_flashlight: make_pipe(
+                flashlight_vs,
+                flashlight_fs,
+                flashlight_layout,
+                vk::PipelineDepthStencilStateCreateInfo::default()
+                    .depth_test_enable(false)
+                    .depth_write_enable(false),
+                vk::PipelineColorBlendAttachmentState::default()
+                    .blend_enable(false)
+                    .color_write_mask(vk::ColorComponentFlags::A),
+            ),
+        }
+    };
+
     PanelPipelineSet {
         render_pass,
         plain_no_stencil: make_panel_variants(
@@ -2268,87 +2407,7 @@ fn build_panel_pipeline_set(
             ds_plain,
             no_blend,
         ),
-        plain_write_stencil: make_panel_variants(
-            panel_vs,
-            panel_plain_fs,
-            panel_layout,
-            ds_write_stencil,
-            no_blend,
-        ),
-        plain_blend_existing: make_panel_variants(
-            panel_vs,
-            panel_plain_fs,
-            panel_layout,
-            ds_plain,
-            blend_over_panel_state,
-        ),
-        cutout_no_stencil: make_panel_variants(
-            panel_vs,
-            panel_cutout_fs,
-            panel_layout,
-            ds_plain,
-            no_blend,
-        ),
-        cutout_write_stencil: make_panel_variants(
-            panel_vs,
-            panel_cutout_fs,
-            panel_layout,
-            ds_write_stencil,
-            no_blend,
-        ),
-        cutout_blend_over_empty: make_panel_variants(
-            panel_vs,
-            panel_cutout_fs,
-            panel_layout,
-            ds_stencil_0,
-            no_blend,
-        ),
-        cutout_blend_over_panel: make_panel_variants(
-            panel_vs,
-            panel_cutout_fs,
-            panel_layout,
-            ds_stencil_1,
-            blend_over_panel_state,
-        ),
-        cutout_blend_existing: make_panel_variants(
-            panel_vs,
-            panel_cutout_fs,
-            panel_layout,
-            ds_plain,
-            blend_over_panel_state,
-        ),
-        pointer_over_panels: make_pipe(
-            pointer_vs,
-            pointer_fs,
-            pointer_layout,
-            ds_pointer_panels,
-            pointer_blend_add,
-        ),
-        pointer_over_empty: make_pipe(
-            pointer_vs,
-            pointer_fs,
-            pointer_layout,
-            ds_pointer_empty,
-            pointer_blend_max,
-        ),
-        pointer_over_existing: make_pipe(
-            pointer_vs,
-            pointer_fs,
-            pointer_layout,
-            ds_no_depth,
-            pointer_blend_add,
-        ),
-        dark_room_flashlight: make_pipe(
-            flashlight_vs,
-            flashlight_fs,
-            flashlight_layout,
-            vk::PipelineDepthStencilStateCreateInfo::default()
-                .depth_test_enable(false)
-                .depth_write_enable(false),
-            vk::PipelineColorBlendAttachmentState::default()
-                .blend_enable(false)
-                .color_write_mask(vk::ColorComponentFlags::A),
-        ),
+        mode,
     }
 }
 
@@ -3153,7 +3212,13 @@ impl PanelGeometry {
             device.cmd_set_viewport(cmd, 0, &vp);
             device.cmd_set_scissor(cmd, 0, &scissor);
 
-            if dark_room && (flashlights[0].is_some() || flashlights[1].is_some()) {
+            if dark_room
+                && (flashlights[0].is_some() || flashlights[1].is_some())
+                && let PanelModePipelines::Standalone {
+                    dark_room_flashlight,
+                    ..
+                } = &pipes.mode
+            {
                 let pack = |h: Option<FlashlightHole>| match h {
                     Some(h) => [h.center_px.x, h.center_px.y, h.radius_px, h.feather_px],
                     None => [0.0; 4],
@@ -3166,7 +3231,7 @@ impl PanelGeometry {
                 device.cmd_bind_pipeline(
                     cmd,
                     vk::PipelineBindPoint::GRAPHICS,
-                    pipes.dark_room_flashlight,
+                    *dark_room_flashlight,
                 );
                 device.cmd_push_constants(
                     cmd,
@@ -3299,55 +3364,72 @@ impl PanelGeometry {
                 device.cmd_draw(cmd, columns * 6, 1, 0, 0);
             };
 
-            if self.load_existing {
-                // Single-layer VR compositing: VR game pixels are already in the color buffer,
-                // so opaque panels write directly while translucent/cutout surfaces blend over them.
-                for panel in panels.iter().filter(|p| !p.compositing.is_blend_over()) {
-                    let pipe = match panel.compositing {
-                        PanelCompositing::Opaque => pipes.plain_no_stencil,
-                        PanelCompositing::Translucent { .. } => pipes.plain_blend_existing,
-                        PanelCompositing::Cutout { .. } => pipes.cutout_blend_existing,
-                    };
-                    draw_one_panel(panel, pipe);
+            match &pipes.mode {
+                PanelModePipelines::CompositeOverExisting {
+                    plain_blend_existing,
+                    cutout_blend_existing,
+                    ..
+                } => {
+                    // Single-layer VR compositing: VR game pixels are already in the color buffer,
+                    // so opaque panels write directly while translucent/cutout surfaces blend over them.
+                    for panel in panels.iter().filter(|p| !p.compositing.is_blend_over()) {
+                        let pipe = match panel.compositing {
+                            PanelCompositing::Opaque => pipes.plain_no_stencil,
+                            PanelCompositing::Translucent { .. } => *plain_blend_existing,
+                            PanelCompositing::Cutout { .. } => *cutout_blend_existing,
+                        };
+                        draw_one_panel(panel, pipe);
+                    }
+                    for panel in panels.iter().filter(|p| p.compositing.is_blend_over()) {
+                        draw_one_panel(panel, *cutout_blend_existing);
+                    }
                 }
-                for panel in panels.iter().filter(|p| p.compositing.is_blend_over()) {
-                    draw_one_panel(panel, pipes.cutout_blend_existing);
-                }
-            } else {
-                for panel in panels.iter().filter(|p| !p.compositing.is_blend_over()) {
-                    let pipe = match (panel.compositing, use_stencil) {
-                        (PanelCompositing::Cutout { .. }, false) => pipes.cutout_no_stencil,
-                        (PanelCompositing::Cutout { .. }, true) => pipes.cutout_write_stencil,
-                        (_, false) => pipes.plain_no_stencil,
-                        (_, true) => pipes.plain_write_stencil,
-                    };
-                    draw_one_panel(panel, pipe);
-                }
+                PanelModePipelines::Standalone {
+                    plain_write_stencil,
+                    cutout_no_stencil,
+                    cutout_write_stencil,
+                    cutout_blend_over_empty,
+                    cutout_blend_over_panel,
+                    ..
+                } => {
+                    for panel in panels.iter().filter(|p| !p.compositing.is_blend_over()) {
+                        let pipe = match (panel.compositing, use_stencil) {
+                            (PanelCompositing::Cutout { .. }, false) => *cutout_no_stencil,
+                            (PanelCompositing::Cutout { .. }, true) => *cutout_write_stencil,
+                            (_, false) => pipes.plain_no_stencil,
+                            (_, true) => *plain_write_stencil,
+                        };
+                        draw_one_panel(panel, pipe);
+                    }
 
-                if has_blend_over {
-                    if use_stencil {
-                        for panel in panels.iter().filter(|p| p.compositing.is_blend_over()) {
-                            draw_one_panel(panel, pipes.cutout_blend_over_empty);
-                        }
-                        for panel in panels.iter().filter(|p| p.compositing.is_blend_over()) {
-                            draw_one_panel(panel, pipes.cutout_blend_over_panel);
-                        }
-                    } else {
-                        for panel in panels.iter().filter(|p| p.compositing.is_blend_over()) {
-                            draw_one_panel(panel, pipes.cutout_no_stencil);
+                    if has_blend_over {
+                        if use_stencil {
+                            for panel in panels.iter().filter(|p| p.compositing.is_blend_over()) {
+                                draw_one_panel(panel, *cutout_blend_over_empty);
+                            }
+                            for panel in panels.iter().filter(|p| p.compositing.is_blend_over()) {
+                                draw_one_panel(panel, *cutout_blend_over_panel);
+                            }
+                        } else {
+                            for panel in panels.iter().filter(|p| p.compositing.is_blend_over()) {
+                                draw_one_panel(panel, *cutout_no_stencil);
+                            }
                         }
                     }
                 }
             }
 
             if !pointers.is_empty() {
-                let pointer_passes: &[(vk::Pipeline, u32)] = if self.load_existing {
-                    &[(pipes.pointer_over_existing, 0u32)]
-                } else {
-                    &[
-                        (pipes.pointer_over_panels, 0u32),
-                        (pipes.pointer_over_empty, 1u32),
-                    ]
+                let pointer_passes: &[(vk::Pipeline, u32)] = match &pipes.mode {
+                    PanelModePipelines::CompositeOverExisting {
+                        pointer_over_existing,
+                        ..
+                    } => &[(*pointer_over_existing, 0u32)],
+                    PanelModePipelines::Standalone {
+                        pointer_over_panels,
+                        pointer_over_empty,
+                        ..
+                    } => &[(*pointer_over_panels, 0u32), (*pointer_over_empty, 1u32)],
                 };
                 for &(pipeline, straight) in pointer_passes {
                     device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
@@ -3809,15 +3891,6 @@ impl QuadMaskParams {
             || diff4(self.cyl_x, other.cyl_x)
             || diff4(self.cyl_y, other.cyl_y)
             || diff4(self.cyl_params, other.cyl_params)
-    }
-
-    pub fn nan() -> Self {
-        Self {
-            planes: [[f32::NAN; 4]; 3],
-            cyl_x: [f32::NAN; 4],
-            cyl_y: [f32::NAN; 4],
-            cyl_params: [f32::NAN; 4],
-        }
     }
 }
 
@@ -5114,7 +5187,7 @@ impl DesktopOverlayRenderer {
 
                 let mut bound = BoundOverlayPipeline::None;
                 for quad in quads {
-                    if quad.label {
+                    if quad.is_label() {
                         if bound != BoundOverlayPipeline::Label {
                             device.cmd_bind_pipeline(
                                 cmd,
@@ -5224,7 +5297,7 @@ impl DesktopOverlayRenderer {
                         let view_proj = view_projection(&view.view_params).to_cols_array();
                         let mut bound = BoundOverlayPipeline::None;
                         for quad in menu {
-                            if quad.label {
+                            if quad.is_label() {
                                 if bound != BoundOverlayPipeline::Label {
                                     device.cmd_bind_pipeline(
                                         cmd,
@@ -5502,19 +5575,23 @@ unsafe fn draw_menu_vk(
 ) {
     let mut bytes = [0u8; 128];
     let alpha = quad.color[3];
+    let (label_span, corner_radius) = match quad.kind {
+        MenuQuadKind::Fill { corner_radius } => ([0.0, 1.0], corner_radius),
+        MenuQuadKind::Label { span } => (span, 0.0),
+    };
     let values = view_proj.iter().copied().chain([
         quad.center.x,
         quad.center.y,
         quad.center.z,
-        quad.label_span[0],
+        label_span[0],
         quad.right.x,
         quad.right.y,
         quad.right.z,
-        quad.label_span[1],
+        label_span[1],
         quad.up.x,
         quad.up.y,
         quad.up.z,
-        quad.corner_radius,
+        corner_radius,
         quad.color[0] * alpha,
         quad.color[1] * alpha,
         quad.color[2] * alpha,

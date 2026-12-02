@@ -8,7 +8,7 @@ use balvr_common::{
     Pose,
     glam::{Mat3, Quat, Vec3},
 };
-use balvr_graphics::MenuQuad;
+use balvr_graphics::{MenuQuad, MenuQuadKind};
 use balvr_packets::VrNotification;
 use std::{
     collections::VecDeque,
@@ -179,16 +179,12 @@ impl ToastBanner {
                  q_hh: f32,
                  depth: f32,
                  color: [f32; 4],
-                 radius: f32,
-                 label: bool,
-                 label_span: [f32; 2]| MenuQuad {
+                 kind: MenuQuadKind| MenuQuad {
             center: Vec3::new(x, y, depth),
             right: Vec3::X * q_hw,
             up: Vec3::Y * q_hh,
-            corner_radius: radius,
             color,
-            label,
-            label_span,
+            kind,
         };
 
         let mut quads = Vec::with_capacity(3 + row_count);
@@ -199,9 +195,9 @@ impl ToastBanner {
             hh + 0.0025,
             0.002,
             BG_BORDER,
-            0.015,
-            false,
-            [0.0, 1.0],
+            MenuQuadKind::Fill {
+                corner_radius: 0.015,
+            },
         ));
         quads.push(q(
             0.0,
@@ -210,9 +206,9 @@ impl ToastBanner {
             hh,
             0.004,
             BG_CARD,
-            0.013,
-            false,
-            [0.0, 1.0],
+            MenuQuadKind::Fill {
+                corner_radius: 0.013,
+            },
         ));
         // Left accent stripe
         quads.push(q(
@@ -222,9 +218,9 @@ impl ToastBanner {
             hh - 0.012,
             0.006,
             ACCENT_BAR,
-            0.002,
-            false,
-            [0.0, 1.0],
+            MenuQuadKind::Fill {
+                corner_radius: 0.002,
+            },
         ));
 
         let row_colors = [TEXT_APP, TEXT_TITLE, TEXT_BODY];
@@ -238,9 +234,7 @@ impl ToastBanner {
                 TOAST_ROW_H_M * 0.52,
                 0.007,
                 row_colors[idx.min(row_colors.len() - 1)],
-                0.0,
-                true,
-                span(idx),
+                MenuQuadKind::Label { span: span(idx) },
             ));
         }
 

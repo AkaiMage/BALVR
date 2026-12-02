@@ -42,11 +42,12 @@ use balvr_common::{
     glam::{Mat3, Quat, Vec2, Vec3},
     info,
 };
-use balvr_graphics::{CrtEffect, MenuQuad, PanelColor, PanelEffect, PointerRay};
+use balvr_graphics::{CrtEffect, MenuQuad, MenuQuadKind, PanelColor, PanelEffect, PointerRay};
 use balvr_packets::{
-    DesktopCursor, DesktopGaze, DesktopKey, DesktopPlayerCommand, DesktopPlayerControl,
-    DesktopPlayerState, DesktopPointer, DesktopScroll, DesktopSelect, DesktopShowSource,
-    DesktopSourceInfo, DesktopStereoLayout, DesktopStreamInfo, DesktopStreams, StreamSourceId,
+    DesktopCursor, DesktopGaze, DesktopKey, DesktopPlaybackState, DesktopPlayerCommand,
+    DesktopPlayerControl, DesktopPlayerState, DesktopPointer, DesktopScroll, DesktopSelect,
+    DesktopShowSource, DesktopSourceInfo, DesktopStereoLayout, DesktopStreamInfo, DesktopStreams,
+    StreamSourceId,
 };
 use std::time::{Duration, Instant};
 
@@ -77,8 +78,6 @@ const HELD_ROTATION_RATE: f32 = 14.0;
 const DRAG_SLOP_M: f32 = 0.02;
 /// The first picture. Copies use the ids after this one. A click on any other id closes the menu.
 const PANEL_ID: u64 = 0;
-/// The virtual keyboard, where grabs and sizing treat it like a panel.
-const KEYBOARD_ID: u64 = u64::MAX;
 /// The first menu control. It copies the panel the menu is open on.
 const DUPLICATE_BUTTON: usize = 0;
 /// Removes the panel the menu is open on.
@@ -561,9 +560,8 @@ fn unknown_player(source: StreamSourceId) -> DesktopPlayerState {
         source,
         duration: 0.0,
         position: 0.0,
-        playing: true,
+        playback: DesktopPlaybackState::Playing,
         volume: 1.0,
-        ended: false,
     }
 }
 
@@ -896,15 +894,7 @@ pub struct DesktopPanel {
     hands: [HandInteraction; 2],
     /// Ray from each controller, for the ring drawn where it meets the picture.
     markers: [Option<PointerRay>; 2],
-    /// This hand's aim was on the picture last poll.
-    was_on: [bool; 2],
-    /// Poll when the ray moved onto the picture.
-    entered_frame: [Option<u64>; 2],
-    /// Poll when this hand last pressed the trigger on the picture.
-    clicked_frame: [Option<u64>; 2],
-    frame: u64,
-    /// Last point sent to the desktop cursor, so a still ray does not repeat it.
-    last_cursor: Option<(f32, f32, StreamSourceId)>,
+    cursor_ownership: CursorOwnership,
     /// Latest head pose. The menu uses it only before eye tracking has produced a sample.
     head: Pose,
     /// Latest hand grip poses (left, right), used for hand-anchored panels.
@@ -1049,6 +1039,60 @@ pub struct MenuFrame {
 }
 
 #[derive(Default)]
+struct CursorOwnership {
+    /// This hand's aim was on the picture last poll.
+    was_on: [bool; 2],
+    /// Poll when the ray moved onto the picture.
+    entered_frame: [Option<u64>; 2],
+    /// Poll when this hand last pressed the trigger on the picture.
+    clicked_frame: [Option<u64>; 2],
+    frame: u64,
+    /// Last point sent to the desktop cursor, so a still ray does not repeat it.
+    last_cursor: Option<(f32, f32, StreamSourceId)>,
+}
+
+impl CursorOwnership {
+    fn record_click(&mut self, hand: usize) {
+        self.clicked_frame[hand] = Some(self.frame.wrapping_add(1));
+    }
+
+    fn update_hits(&mut self, on: [bool; 2]) {
+        self.frame = self.frame.wrapping_add(1);
+        for hand in 0..2 {
+            if on[hand] && !self.was_on[hand] {
+                self.entered_frame[hand] = Some(self.frame);
+            }
+            self.was_on[hand] = on[hand];
+        }
+    }
+
+    /// Both rays are on the picture. The hand that clicked last wins. Otherwise the hand that
+    /// moved onto the picture last wins, and the right hand wins a tie.
+    fn prefer_right_hand(&self) -> bool {
+        match (self.clicked_frame[0], self.clicked_frame[1]) {
+            (Some(left), Some(right)) => right >= left,
+            (Some(_), None) => false,
+            (None, Some(_)) => true,
+            (None, None) => match (self.entered_frame[0], self.entered_frame[1]) {
+                (Some(left), Some(right)) => right >= left,
+                (Some(_), None) => false,
+                (None, Some(_)) | (None, None) => true,
+            },
+        }
+    }
+
+    fn emit_if_moved(&mut self, x: f32, y: f32, source: StreamSourceId) -> Option<DesktopCursor> {
+        if self.last_cursor.is_some_and(|(px, py, previous)| {
+            previous == source && (px - x).abs() < 1e-4 && (py - y).abs() < 1e-4
+        }) {
+            return None;
+        }
+        self.last_cursor = Some((x, y, source));
+        Some(DesktopCursor { x, y, source })
+    }
+}
+
+#[derive(Default)]
 struct VideoBarState {
     /// The video panel each ray is on, from the latest pointer poll.
     rays: [Option<u64>; 2],
@@ -1138,9 +1182,24 @@ impl HandInteraction {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GrabTarget {
+    Panel(u64),
+    Keyboard,
+}
+
+impl GrabTarget {
+    fn panel_id(self) -> Option<u64> {
+        match self {
+            Self::Panel(id) => Some(id),
+            Self::Keyboard => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ActiveGrab {
-    panel: u64,
+    target: GrabTarget,
     kind: Grab,
 }
 
@@ -1192,11 +1251,7 @@ impl DesktopPanel {
             trigger_was_down: [false; 2],
             hands: [HandInteraction::Idle; 2],
             markers: [None; 2],
-            was_on: [false; 2],
-            entered_frame: [None; 2],
-            clicked_frame: [None; 2],
-            frame: 0,
-            last_cursor: None,
+            cursor_ownership: CursorOwnership::default(),
             head: Pose {
                 orientation: Quat::IDENTITY,
                 position: Vec3::ZERO,
@@ -1291,7 +1346,7 @@ impl DesktopPanel {
                 copy.look,
             ));
         }
-        let grabbed = self.grab.map(|g| g.panel);
+        let grabbed = self.grab.and_then(|g| g.target.panel_id());
         panels
             .into_iter()
             .filter_map(|(id, source, pose, width_m, height_m, look)| {
@@ -1375,7 +1430,7 @@ impl DesktopPanel {
                 copy.look,
             ));
         }
-        let grabbed = self.grab.map(|g| g.panel);
+        let grabbed = self.grab.and_then(|g| g.target.panel_id());
         panels
             .into_iter()
             .map(|(id, source, pose, width_m, height_m, look)| {
@@ -1409,7 +1464,7 @@ impl DesktopPanel {
     /// Returns the live pose and dimensions of the currently grabbed panel (if any) for
     /// 270 Hz PC-composited drag updates without allocating a full descriptor list.
     pub fn grabbed_panel_pose(&self) -> Option<(u64, Pose, f32, f32, f32, f32)> {
-        let id = self.grab?.panel;
+        let id = self.grab?.target.panel_id()?;
         if id == PANEL_ID && self.primary_state.has_primary() {
             let pose = Pose {
                 orientation: self.pose.orientation.normalize(),
@@ -1617,7 +1672,7 @@ impl DesktopPanel {
     pub fn update_anchors(&mut self, head: Pose, hands: [Option<Pose>; 2]) {
         self.head = head;
         self.last_hands = hands;
-        let grabbed = self.grab.map(|g| g.panel);
+        let grabbed = self.grab.and_then(|g| g.target.panel_id());
         if self.primary_state.has_primary() && grabbed != Some(PANEL_ID) {
             self.look.attachment.apply(&mut self.pose, head, hands);
         }
@@ -1667,15 +1722,15 @@ impl DesktopPanel {
             None => false,
         };
         if !same_grab {
-            self.grab = self.grab_target(holding).and_then(|panel| {
-                self.begin_grab(panel, hands, holding)
-                    .map(|kind| ActiveGrab { panel, kind })
+            self.grab = self.grab_target(holding).and_then(|target| {
+                self.begin_grab(target, hands, holding)
+                    .map(|kind| ActiveGrab { target, kind })
             });
         }
 
         match self.grab {
             Some(ActiveGrab {
-                panel,
+                target: grab_target,
                 kind: Grab::One { hand, offset },
             }) => {
                 let Some(hand_pose) = hands[hand] else {
@@ -1685,9 +1740,9 @@ impl DesktopPanel {
                 let stick = stick[hand];
                 let scale_input = stick_curve(stick.x);
                 if scale_input != 0.0 {
-                    let (width, _) = self.panel_size(panel);
-                    self.scale_panel(
-                        panel,
+                    let (width, _) = self.grab_size(grab_target);
+                    self.scale_grab_target(
+                        grab_target,
                         width * (scale_input * STICK_SCALE_PER_SEC * dt).exp(),
                     );
                 }
@@ -1696,17 +1751,17 @@ impl DesktopPanel {
                     target.position =
                         self.pushed(target.position, push_input * STICK_PUSH_PER_SEC * dt);
                     self.grab = Some(ActiveGrab {
-                        panel,
+                        target: grab_target,
                         kind: Grab::One {
                             hand,
                             offset: hand_pose.inverse() * target,
                         },
                     });
                 }
-                self.follow(panel, target, dt);
+                self.follow(grab_target, target, dt);
             }
             Some(ActiveGrab {
-                panel,
+                target: grab_target,
                 kind:
                     Grab::Two {
                         initial_left,
@@ -1728,8 +1783,8 @@ impl DesktopPanel {
                     initial_width,
                     initial_height,
                 ) {
-                    self.set_panel_size(panel, width, height);
-                    self.follow(panel, target, dt);
+                    self.set_grab_size(grab_target, width, height);
+                    self.follow(grab_target, target, dt);
                 }
             }
             None => {}
@@ -1979,7 +2034,7 @@ impl DesktopPanel {
                 false,
                 [0.0, 1.0],
             );
-            card.corner_radius = bh * (0.24 + padding);
+            card.set_corner_radius(bh * (0.24 + padding));
             quads.push(card);
         }
         quads.push(self.labeled(
@@ -2077,7 +2132,7 @@ impl DesktopPanel {
                     false,
                     [0.0, 1.0],
                 );
-                outer.corner_radius = half * 0.3;
+                outer.set_corner_radius(half * 0.3);
                 quads.push(outer);
                 if checked {
                     let a = Vec2::new(x - half * 0.55, y);
@@ -2111,7 +2166,7 @@ impl DesktopPanel {
                         false,
                         [0.0, 1.0],
                     );
-                    inner.corner_radius = inner_half * 0.3;
+                    inner.set_corner_radius(inner_half * 0.3);
                     quads.push(inner);
                 }
             }
@@ -2264,7 +2319,7 @@ impl DesktopPanel {
                     };
                     let mut key =
                         self.quad(pose, x, y, half, half, 0.021, key_fill, false, [0.0, 1.0]);
-                    key.corner_radius = half * 0.3;
+                    key.set_corner_radius(half * 0.3);
                     quads.push(key);
                     quads.push(self.stroke(
                         pose,
@@ -2545,7 +2600,7 @@ impl DesktopPanel {
                     return false;
                 }
                 let state = self.player_state(self.panel_source(*id));
-                !state.playing || state.ended
+                state.playback != DesktopPlaybackState::Playing
             })
     }
 
@@ -2637,7 +2692,7 @@ impl DesktopPanel {
                 false,
                 [0.0, 1.0],
             );
-            pill.corner_radius = h * 0.28 + pad;
+            pill.set_corner_radius(h * 0.28 + pad);
             quads.push(pill);
         }
 
@@ -2670,7 +2725,7 @@ impl DesktopPanel {
 
         // Play, pause, or replay glyph on the first key.
         let stroke_w = h * 0.024;
-        if state.ended {
+        if state.playback == DesktopPlaybackState::Ended {
             let r = h * 0.16;
             let pts = [
                 Vec2::new(bar.play_x - r, y + r * 0.5),
@@ -2704,7 +2759,7 @@ impl DesktopPanel {
                     MENU_ACCENT,
                 ));
             }
-        } else if state.playing {
+        } else if state.playback == DesktopPlaybackState::Playing {
             for side in [-1.0f32, 1.0] {
                 quads.push(self.quad(
                     pose,
@@ -2805,7 +2860,7 @@ impl DesktopPanel {
                 false,
                 [0.0, 1.0],
             );
-            track.corner_radius = track_hh;
+            track.set_corner_radius(track_hh);
             quads.push(track);
 
             let fraction = self
@@ -2838,7 +2893,7 @@ impl DesktopPanel {
                     false,
                     [0.0, 1.0],
                 );
-                fill.corner_radius = track_hh;
+                fill.set_corner_radius(track_hh);
                 quads.push(fill);
             }
             let knob_r = if active { h * 0.15 } else { h * 0.11 };
@@ -2853,7 +2908,7 @@ impl DesktopPanel {
                 false,
                 [0.0, 1.0],
             );
-            knob.corner_radius = knob_r;
+            knob.set_corner_radius(knob_r);
             quads.push(knob);
         }
 
@@ -2903,7 +2958,9 @@ impl DesktopPanel {
                     self.send_player(scrub.source, DesktopPlayerCommand::Seek(target));
                     let stored = self.player_state_mut(scrub.source);
                     stored.position = target;
-                    stored.ended = false;
+                    if stored.playback == DesktopPlaybackState::Ended {
+                        stored.playback = DesktopPlaybackState::Paused;
+                    }
                 }
                 return;
             }
@@ -2918,7 +2975,9 @@ impl DesktopPanel {
                 self.send_player(scrub.source, DesktopPlayerCommand::Seek(target));
                 let stored = self.player_state_mut(scrub.source);
                 stored.position = target;
-                stored.ended = false;
+                if stored.playback == DesktopPlaybackState::Ended {
+                    stored.playback = DesktopPlaybackState::Paused;
+                }
                 scrub.sent = Some((scrub.fraction, self.clock));
             }
             self.hands[hand] = HandInteraction::VideoScrub(scrub);
@@ -2947,19 +3006,22 @@ impl DesktopPanel {
         match part {
             Some(BarPart::Play) | None => {
                 let state = self.player_state(source);
-                if state.ended {
-                    self.send_player(source, DesktopPlayerCommand::Seek(0.0));
-                    self.send_player(source, DesktopPlayerCommand::Play);
-                    let stored = self.player_state_mut(source);
-                    stored.position = 0.0;
-                    stored.ended = false;
-                    stored.playing = true;
-                } else if state.playing {
-                    self.send_player(source, DesktopPlayerCommand::Pause);
-                    self.player_state_mut(source).playing = false;
-                } else {
-                    self.send_player(source, DesktopPlayerCommand::Play);
-                    self.player_state_mut(source).playing = true;
+                match state.playback {
+                    DesktopPlaybackState::Ended => {
+                        self.send_player(source, DesktopPlayerCommand::Seek(0.0));
+                        self.send_player(source, DesktopPlayerCommand::Play);
+                        let stored = self.player_state_mut(source);
+                        stored.position = 0.0;
+                        stored.playback = DesktopPlaybackState::Playing;
+                    }
+                    DesktopPlaybackState::Playing => {
+                        self.send_player(source, DesktopPlayerCommand::Pause);
+                        self.player_state_mut(source).playback = DesktopPlaybackState::Paused;
+                    }
+                    DesktopPlaybackState::Paused => {
+                        self.send_player(source, DesktopPlayerCommand::Play);
+                        self.player_state_mut(source).playback = DesktopPlaybackState::Playing;
+                    }
                 }
             }
             Some(BarPart::Scrub) => {
@@ -2970,7 +3032,9 @@ impl DesktopPanel {
                     self.send_player(source, DesktopPlayerCommand::Seek(target));
                     let stored = self.player_state_mut(source);
                     stored.position = target;
-                    stored.ended = false;
+                    if stored.playback == DesktopPlaybackState::Ended {
+                        stored.playback = DesktopPlaybackState::Paused;
+                    }
                     (fraction, self.clock)
                 });
                 self.hands[hand] = HandInteraction::VideoScrub(Scrub {
@@ -3451,7 +3515,7 @@ impl DesktopPanel {
                 [0.030, 0.045, 0.070, 1.0]
             };
             let mut key = self.quad(pose, x, y, half, half, 0.021, key_fill, false, [0.0, 1.0]);
-            key.corner_radius = half * 0.3;
+            key.set_corner_radius(half * 0.3);
             quads.push(key);
             quads.push(self.stroke(pose, x, y, bh * 0.13, bh * 0.016, 0.0, 0.022, MENU_TEXT));
             if part == RowPart::Plus {
@@ -3486,9 +3550,13 @@ impl DesktopPanel {
             right: pose.orientation * Vec3::X * half_width,
             up: pose.orientation * Vec3::Y * half_height,
             color,
-            label,
-            label_span,
-            corner_radius: half_height.min(half_width) * 0.20,
+            kind: if label {
+                MenuQuadKind::Label { span: label_span }
+            } else {
+                MenuQuadKind::Fill {
+                    corner_radius: half_height.min(half_width) * 0.20,
+                }
+            },
         }
     }
 
@@ -3518,7 +3586,7 @@ impl DesktopPanel {
         let rotation = pose.orientation * Quat::from_rotation_z(angle);
         stroke.right = rotation * Vec3::X * half_length;
         stroke.up = rotation * Vec3::Y * half_thickness;
-        stroke.corner_radius = half_thickness;
+        stroke.set_corner_radius(half_thickness);
         stroke
     }
 
@@ -3909,7 +3977,7 @@ impl DesktopPanel {
                         right,
                         panel: cast.panel,
                     };
-                    self.clicked_frame[hand] = Some(self.frame.wrapping_add(1));
+                    self.cursor_ownership.record_click(hand);
                     let press = self.source_point(cast.panel, cast.u, cast.v);
                     events.push(DesktopPointer {
                         x: press.0,
@@ -4047,7 +4115,6 @@ impl DesktopPanel {
         if self.menu.is_some() {
             return None;
         }
-        self.frame = self.frame.wrapping_add(1);
         let mut hits = [None, None];
         for hand in 0..2 {
             // A hand on the keyboard leaves the cursor where it is.
@@ -4062,38 +4129,20 @@ impl DesktopPanel {
                         })
                     })
                 });
-            let on = hits[hand].is_some();
-            if on && !self.was_on[hand] {
-                self.entered_frame[hand] = Some(self.frame);
-            }
-            self.was_on[hand] = on;
         }
+        self.cursor_ownership
+            .update_hits([hits[0].is_some(), hits[1].is_some()]);
         if self.hands.iter().any(|h| h.is_desktop_click()) {
             return None;
         }
         let (x, y, source) = self.tracked_point(hits)?;
-        if self.last_cursor.is_some_and(|(px, py, previous)| {
-            previous == source && (px - x).abs() < 1e-4 && (py - y).abs() < 1e-4
-        }) {
-            return None;
-        }
-        self.last_cursor = Some((x, y, source));
-        Some(DesktopCursor { x, y, source })
+        self.cursor_ownership.emit_if_moved(x, y, source)
     }
 
     /// Both rays are on the picture. The hand that clicked last wins. Otherwise the hand that
     /// moved onto the picture last wins, and the right hand wins a tie.
     fn prefer_right_hand(&self) -> bool {
-        match (self.clicked_frame[0], self.clicked_frame[1]) {
-            (Some(left), Some(right)) => right >= left,
-            (Some(_), None) => false,
-            (None, Some(_)) => true,
-            (None, None) => match (self.entered_frame[0], self.entered_frame[1]) {
-                (Some(left), Some(right)) => right >= left,
-                (Some(_), None) => false,
-                (None, Some(_)) | (None, None) => true,
-            },
-        }
+        self.cursor_ownership.prefer_right_hand()
     }
 
     fn tracked_point(
@@ -4245,7 +4294,9 @@ impl DesktopPanel {
                 self.send_player(source, DesktopPlayerCommand::Seek(target));
                 let stored = self.player_state_mut(source);
                 stored.position = target;
-                stored.ended = false;
+                if stored.playback == DesktopPlaybackState::Ended {
+                    stored.playback = DesktopPlaybackState::Paused;
+                }
             }
         } else {
             self.video_bar.seek_accum = None;
@@ -4657,12 +4708,7 @@ impl DesktopPanel {
     }
 
     fn panel_geom(&self, id: u64) -> Option<(Pose, f32, f32)> {
-        if id == KEYBOARD_ID {
-            let (width, height) = self.keyboard.size();
-            self.keyboard
-                .shown()
-                .then_some((self.keyboard.pose(), width, height))
-        } else if id == PANEL_ID {
+        if id == PANEL_ID {
             self.primary_state
                 .has_primary()
                 .then_some((self.pose, self.width, self.height))
@@ -4671,6 +4717,20 @@ impl DesktopPanel {
                 .iter()
                 .find(|copy| copy.id == id)
                 .map(|copy| (copy.pose, copy.width, copy.height))
+        }
+    }
+
+    fn grab_pose(&self, target: GrabTarget) -> Pose {
+        match target {
+            GrabTarget::Keyboard => self.keyboard.pose(),
+            GrabTarget::Panel(id) => self.panel_pose(id),
+        }
+    }
+
+    fn grab_size(&self, target: GrabTarget) -> (f32, f32) {
+        match target {
+            GrabTarget::Keyboard => self.keyboard.size(),
+            GrabTarget::Panel(id) => self.panel_size(id),
         }
     }
 
@@ -4687,7 +4747,7 @@ impl DesktopPanel {
     /// The pose the picture is drawn at. Copies step forward so two overlapping pictures keep a
     /// stable order, and the ray hits that drawn surface.
     fn surface_pose(&self, id: u64, pose: Pose) -> Pose {
-        if id == PANEL_ID || id == KEYBOARD_ID {
+        if id == PANEL_ID {
             return pose;
         }
         let order = self
@@ -4711,10 +4771,6 @@ impl DesktopPanel {
     }
 
     fn set_panel_pose(&mut self, id: u64, pose: Pose) {
-        if id == KEYBOARD_ID {
-            self.keyboard.set_pose(pose);
-            return;
-        }
         // Grabs fold the runtime's not-quite-unit hand rotation into the pose every frame.
         let orientation = pose.orientation.normalize();
         let orientation = if self.panel_allows_rotation(id) {
@@ -4733,10 +4789,15 @@ impl DesktopPanel {
         }
     }
 
+    fn set_grab_pose(&mut self, target: GrabTarget, pose: Pose) {
+        match target {
+            GrabTarget::Keyboard => self.keyboard.set_pose(pose),
+            GrabTarget::Panel(id) => self.set_panel_pose(id, pose),
+        }
+    }
+
     fn set_panel_size(&mut self, id: u64, width: f32, height: f32) {
-        if id == KEYBOARD_ID {
-            self.keyboard.set_width(width);
-        } else if id == PANEL_ID {
+        if id == PANEL_ID {
             self.width = width;
             self.height = height;
         } else if let Some(copy) = self.copies.iter_mut().find(|copy| copy.id == id) {
@@ -4745,8 +4806,15 @@ impl DesktopPanel {
         }
     }
 
+    fn set_grab_size(&mut self, target: GrabTarget, width: f32, height: f32) {
+        match target {
+            GrabTarget::Keyboard => self.keyboard.set_width(width),
+            GrabTarget::Panel(id) => self.set_panel_size(id, width, height),
+        }
+    }
+
     /// The picture a squeezing hand is pointing at. With one picture, a squeeze anywhere grabs it.
-    fn grab_target(&self, holding: [bool; 2]) -> Option<u64> {
+    fn grab_target(&self, holding: [bool; 2]) -> Option<GrabTarget> {
         if !holding[0] && !holding[1] {
             return None;
         }
@@ -4761,31 +4829,31 @@ impl DesktopPanel {
             (Some(_), None) if holding == [true, true] && !self.copies.is_empty() => None,
             (Some(only), None) => Some(*only),
             (None, _) if self.copies.is_empty() && self.primary_state.has_primary() => {
-                Some(PANEL_ID)
+                Some(GrabTarget::Panel(PANEL_ID))
             }
             _ => None,
         }
     }
 
     /// What a squeeze with this aim takes: the keyboard when the ray meets it before any panel.
-    fn grab_hit(&self, aim: Pose) -> Option<u64> {
+    fn grab_hit(&self, aim: Pose) -> Option<GrabTarget> {
         let panel = self.raycast(aim);
         match self.keyboard.ray_hit(aim) {
             Some(keyboard) if panel.as_ref().is_none_or(|panel| keyboard.t < panel.t) => {
-                Some(KEYBOARD_ID)
+                Some(GrabTarget::Keyboard)
             }
-            _ => panel.map(|hit| hit.panel),
+            _ => panel.map(|hit| GrabTarget::Panel(hit.panel)),
         }
     }
 
     fn begin_grab(
         &mut self,
-        panel: u64,
+        target: GrabTarget,
         hands: [Option<Pose>; 2],
         holding: [bool; 2],
     ) -> Option<Grab> {
-        let pose = self.panel_pose(panel);
-        let (width, height) = self.panel_size(panel);
+        let pose = self.grab_pose(target);
+        let (width, height) = self.grab_size(target);
         match holding {
             [true, false] => Some(Grab::One {
                 hand: 0,
@@ -4812,13 +4880,13 @@ impl DesktopPanel {
 
     /// Eases a held picture toward `target`. Unless it may roll, it faces the head, level, instead
     /// of copying the hand's angle, so a wrist twist does not tilt it.
-    fn follow(&mut self, id: u64, target: Pose, dt: f32) {
-        let orientation = if id == KEYBOARD_ID {
-            desktop_keyboard::facing(self.head.position, target.position)
-        } else if self.panel_allows_rotation(id) {
-            target.orientation
-        } else {
-            level_facing(self.head.position - target.position, target.orientation)
+    fn follow(&mut self, grab_target: GrabTarget, target: Pose, dt: f32) {
+        let orientation = match grab_target {
+            GrabTarget::Keyboard => desktop_keyboard::facing(self.head.position, target.position),
+            GrabTarget::Panel(id) if self.panel_allows_rotation(id) => target.orientation,
+            GrabTarget::Panel(_) => {
+                level_facing(self.head.position - target.position, target.orientation)
+            }
         };
         let ease = |rate: f32| {
             if dt.is_finite() {
@@ -4827,9 +4895,9 @@ impl DesktopPanel {
                 1.0
             }
         };
-        let current = self.panel_pose(id);
-        self.set_panel_pose(
-            id,
+        let current = self.grab_pose(grab_target);
+        self.set_grab_pose(
+            grab_target,
             Pose {
                 orientation: current
                     .orientation
@@ -4839,7 +4907,9 @@ impl DesktopPanel {
                     .lerp(target.position, ease(HELD_POSITION_RATE)),
             },
         );
-        if id != KEYBOARD_ID && !self.panel_look(id).attachment.is_room() {
+        if let GrabTarget::Panel(id) = grab_target
+            && !self.panel_look(id).attachment.is_room()
+        {
             self.refresh_anchor_offset(id);
         }
     }
@@ -4871,18 +4941,19 @@ impl DesktopPanel {
         self.head.position + dir * next
     }
 
-    fn scale_panel(&mut self, id: u64, width: f32) {
-        let (current_width, current_height) = self.panel_size(id);
+    fn scale_grab_target(&mut self, target: GrabTarget, width: f32) {
+        let (current_width, current_height) = self.grab_size(target);
         if current_width <= f32::EPSILON {
             return;
         }
-        let width = if id == KEYBOARD_ID {
-            width.clamp(desktop_keyboard::MIN_WIDTH_M, desktop_keyboard::MAX_WIDTH_M)
-        } else {
-            width.clamp(MIN_WIDTH_M, MAX_WIDTH_M)
+        let width = match target {
+            GrabTarget::Keyboard => {
+                width.clamp(desktop_keyboard::MIN_WIDTH_M, desktop_keyboard::MAX_WIDTH_M)
+            }
+            GrabTarget::Panel(_) => width.clamp(MIN_WIDTH_M, MAX_WIDTH_M),
         };
         let aspect = current_height / current_width;
-        self.set_panel_size(id, width, width * aspect);
+        self.set_grab_size(target, width, width * aspect);
     }
 }
 
@@ -6161,7 +6232,7 @@ mod tests {
         let expected =
             panel.copies[0].pose.position + panel.copies[0].pose.orientation * Vec3::Z * 0.010;
         assert!((card.center - expected).length() < 1e-3);
-        assert!(!card.label);
+        assert!(!card.is_label());
     }
 
     #[test]
@@ -7225,9 +7296,8 @@ mod tests {
             source: video,
             duration: 100.0,
             position: 20.0,
-            playing: true,
+            playback: DesktopPlaybackState::Playing,
             volume: 1.0,
-            ended: false,
         }]);
         let video_pose = panel.surface_pose(copy_id, copy_pose);
         let center = aim_through(Vec3::ZERO, video_pose.position);

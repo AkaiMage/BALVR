@@ -310,10 +310,10 @@ fn is_streaming_flag(flag: &AtomicBool) -> bool {
     flag.load(Ordering::Acquire)
 }
 
-/// The refresh rate the client supports that is closest to `preferred`. `0` when the client
-/// reports no refresh rates at all.
-pub(crate) fn closest_refresh_rate(supported: &[f32], preferred: f32) -> f32 {
-    let mut best_match = 0_f32;
+/// The refresh rate the client supports that is closest to `preferred`, or `None` when the client
+/// reports no positive finite refresh rates.
+pub(crate) fn closest_refresh_rate(supported: &[f32], preferred: f32) -> Option<f32> {
+    let mut best_match = None;
     let mut min_diff = f32::MAX;
     for &rate in supported {
         if !rate.is_finite() || rate <= 0.0 {
@@ -321,7 +321,7 @@ pub(crate) fn closest_refresh_rate(supported: &[f32], preferred: f32) -> f32 {
         }
         let diff = (rate - preferred).abs();
         if diff < min_diff {
-            best_match = rate;
+            best_match = Some(rate);
             min_diff = diff;
         }
     }
@@ -942,12 +942,12 @@ mod tests {
     #[test]
     fn closest_refresh_rate_picks_the_nearest_supported_rate() {
         let supported = [72.0, 90.0, 120.0];
-        assert_eq!(closest_refresh_rate(&supported, 90.0), 90.0);
-        assert_eq!(closest_refresh_rate(&supported, 80.0), 72.0);
-        assert_eq!(closest_refresh_rate(&supported, 100.0), 90.0);
-        assert_eq!(closest_refresh_rate(&supported, 60.0), 72.0);
-        assert_eq!(closest_refresh_rate(&supported, 144.0), 120.0);
-        assert_eq!(closest_refresh_rate(&[], 90.0), 0.0);
+        assert_eq!(closest_refresh_rate(&supported, 90.0), Some(90.0));
+        assert_eq!(closest_refresh_rate(&supported, 80.0), Some(72.0));
+        assert_eq!(closest_refresh_rate(&supported, 100.0), Some(90.0));
+        assert_eq!(closest_refresh_rate(&supported, 60.0), Some(72.0));
+        assert_eq!(closest_refresh_rate(&supported, 144.0), Some(120.0));
+        assert_eq!(closest_refresh_rate(&[], 90.0), None);
     }
 
     #[test]
@@ -1720,7 +1720,7 @@ fn send_video_packet(
         let completed_at = Instant::now();
         report.record(
             packet.header.timestamp,
-            packet.header.eye_index,
+            packet.header.kind.eye_index(),
             packet.enqueued_at,
             write_started,
             completed_at,
@@ -2459,10 +2459,12 @@ fn connection_pipeline(
         let streaming = Arc::clone(&streaming);
         let supported_refresh_rates = streaming_caps.refresh_rates.clone();
         move || {
+            enum RefreshRateDebouncer {
+                Stable { current: f32 },
+                Pending { current: f32, candidate: f32 },
+            }
             let mut previous_config = None;
-            let mut streaming_refresh_rate = fps;
-            // The rate a changed preferred FPS asked for, seen on the previous check.
-            let mut pending_refresh_rate = None;
+            let mut refresh_debouncer = RefreshRateDebouncer::Stable { current: fps };
             while is_streaming_flag(&streaming) {
                 // The real-time headset options are VR settings. A desktop session only follows
                 // its preferred FPS.
@@ -2500,21 +2502,33 @@ fn connection_pipeline(
                 // A new preferred FPS (from the dashboard or SteamVR's refresh rate picker) moves
                 // the running stream to the closest rate the client supports. Wait for the request
                 // to survive one check so a run of quick picks changes the rate once.
-                if wanted_refresh_rate == streaming_refresh_rate {
-                    pending_refresh_rate = None;
-                } else if pending_refresh_rate == Some(wanted_refresh_rate) {
-                    pending_refresh_rate = None;
-                    if !change_streaming_refresh_rate(
-                        &ctx,
-                        &control_sender,
-                        streaming_refresh_rate,
-                        wanted_refresh_rate,
-                    ) {
-                        return;
+                if let Some(wanted) = wanted_refresh_rate {
+                    match refresh_debouncer {
+                        RefreshRateDebouncer::Stable { current } if wanted == current => {}
+                        RefreshRateDebouncer::Pending { current, .. } if wanted == current => {
+                            refresh_debouncer = RefreshRateDebouncer::Stable { current };
+                        }
+                        RefreshRateDebouncer::Pending { current, candidate }
+                            if wanted == candidate =>
+                        {
+                            if !change_streaming_refresh_rate(
+                                &ctx,
+                                &control_sender,
+                                current,
+                                wanted,
+                            ) {
+                                return;
+                            }
+                            refresh_debouncer = RefreshRateDebouncer::Stable { current: wanted };
+                        }
+                        RefreshRateDebouncer::Stable { current }
+                        | RefreshRateDebouncer::Pending { current, .. } => {
+                            refresh_debouncer = RefreshRateDebouncer::Pending {
+                                current,
+                                candidate: wanted,
+                            };
+                        }
                     }
-                    streaming_refresh_rate = wanted_refresh_rate;
-                } else {
-                    pending_refresh_rate = Some(wanted_refresh_rate);
                 }
 
                 thread::sleep(REAL_TIME_UPDATE_INTERVAL);
@@ -2528,7 +2542,7 @@ fn connection_pipeline(
         let streaming = Arc::clone(&streaming);
         move || {
             let mut sys = sysinfo::System::new();
-            let mut last_telemetry = Instant::now() - Duration::from_secs(10);
+            let mut last_telemetry: Option<Instant> = None;
             let mut notif_watcher = crate::notifications::NotificationWatcher::new();
             let mut last_notif_poll = Instant::now();
             while is_streaming_flag(&streaming) {
@@ -2540,8 +2554,8 @@ fn connection_pipeline(
                     return;
                 }
 
-                if last_telemetry.elapsed() >= Duration::from_secs(2) {
-                    last_telemetry = Instant::now();
+                if last_telemetry.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
+                    last_telemetry = Some(Instant::now());
                     sys.refresh_cpu_usage();
                     sys.refresh_memory();
                     let cpu_pct = sys.global_cpu_usage().round().clamp(0.0, 100.0) as u8;
@@ -3314,7 +3328,8 @@ fn negotiate_vr(
     let fps = closest_refresh_rate(
         &streaming_caps.refresh_rates,
         initial_settings.video.preferred_fps,
-    );
+    )
+    .unwrap_or(initial_settings.video.preferred_fps.max(1.0));
 
     if !streaming_caps
         .refresh_rates

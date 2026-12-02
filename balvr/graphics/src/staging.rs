@@ -517,7 +517,9 @@ impl StagingRenderer {
                 let spec = StagingFragSpec {
                     ycbcr_identity: 0,
                     ten_bit_yuv: 0,
-                    fix_limited_range: u32::from(self.fix_limited_range && !imp.is_external_yuv),
+                    fix_limited_range: u32::from(
+                        self.fix_limited_range && imp.color_space.needs_limited_range_fix(),
+                    ),
                     ..Default::default()
                 };
                 self.get_or_create_pipeline(imp.layout_key, imp.set_layout, Some(spec))
@@ -728,7 +730,7 @@ impl StagingRenderer {
                 );
 
                 let mut flags = 0u32;
-                if self.fix_limited_range && !imp.is_external_yuv {
+                if self.fix_limited_range && imp.color_space.needs_limited_range_fix() {
                     // External YUV uses hardware YCBCR_709 + ITU_FULL directly.
                     flags |= FLAG_FIX_LIMITED_RANGE;
                 }

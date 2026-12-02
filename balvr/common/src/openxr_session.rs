@@ -36,14 +36,50 @@ pub struct VrPcOverlayQuad {
 
 pub const PIPE_NAME: &str = r"\\.\pipe\balvr-openxr-session";
 
-pub const SNAPSHOT: u32 = 1;
-pub const VIDEO: u32 = 2;
-pub const HAPTICS: u32 = 3;
-pub const SESSION: u32 = 4;
-pub const CONFIG_NALS: u32 = 5;
-pub const ENCODER_PARAMS: u32 = 6;
-pub const INSET: u32 = 7;
-pub const REFRESH_RATE: u32 = 8;
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PacketTag {
+    Snapshot = 1,
+    Video = 2,
+    Haptics = 3,
+    Session = 4,
+    ConfigNals = 5,
+    EncoderParams = 6,
+    Inset = 7,
+    RefreshRate = 8,
+}
+
+impl PacketTag {
+    pub fn from_u32(raw: u32) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Snapshot),
+            2 => Some(Self::Video),
+            3 => Some(Self::Haptics),
+            4 => Some(Self::Session),
+            5 => Some(Self::ConfigNals),
+            6 => Some(Self::EncoderParams),
+            7 => Some(Self::Inset),
+            8 => Some(Self::RefreshRate),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecoderLimitsSnapshot {
+    /// Codec level times ten (61 is 6.1).
+    pub max_level: u32,
+    pub high_tier: bool,
+    pub max_bitrate: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FovealInsetSnapshot {
+    /// Side of each eye's foveal 4:4:4 inset square in encoded pixels (`> 0`).
+    pub size: u32,
+    /// Target bitrate for the inset: Adaptive bitrate's share for it, or its setting.
+    pub bitrate_bps: u64,
+}
 
 pub const MAX_PAYLOAD: usize = 8 * 1024 * 1024;
 const HEADER_LEN: usize = 8;
@@ -91,10 +127,8 @@ pub struct SessionSnapshot {
     pub use_10bit: bool,
     pub encoding_gamma: f32,
     pub enable_hdr: bool,
-    /// Client decoder limits for `codec`; 0 when unknown. Level is times ten (61 is 6.1).
-    pub decoder_max_level: u32,
-    pub decoder_high_tier: bool,
-    pub decoder_max_bitrate: u64,
+    /// Client decoder limits for `codec`, or `None` when unknown.
+    pub decoder_limits: Option<DecoderLimitsSnapshot>,
     pub foveated: Option<BalvrFoveatedEncodingParams>,
     /// Eye-tracked foveation centers for `stamp_ns`, already aligned, in left/right eye and X/Y
     /// order. Absent when eye-tracked foveation is off or no gaze was usable for that sample.
@@ -102,11 +136,8 @@ pub struct SessionSnapshot {
     /// The gaze ray for `stamp_ns` in the head's tracking space, -Z along the gaze, when eye gaze
     /// for games is on and the eyes are open and tracked.
     pub eye_gaze: Option<Pose>,
-    /// Side of each eye's foveal 4:4:4 inset square in encoded pixels; 0 when the headset gets no
-    /// inset.
-    pub foveal_inset_size: u32,
-    /// What the inset is to be encoded at: Adaptive bitrate's share for it, or its setting.
-    pub foveal_inset_bitrate_bps: u64,
+    /// Foveal 4:4:4 inset configuration, or `None` when the headset gets no inset.
+    pub foveal_inset: Option<FovealInsetSnapshot>,
     /// Nanoseconds from snapshot time until the headset's next estimated VSync; 0 when unknown.
     pub next_vsync_ns: u64,
     /// Live color-correction sliders from the dashboard, or `None` when disabled.
@@ -190,7 +221,13 @@ fn write_parts(
 }
 
 pub fn write_config_nals(writer: &mut impl Write, codec: u8, nal: &[u8]) -> io::Result<()> {
-    write_parts(writer, CONFIG_NALS, &[codec], nal, MAX_PAYLOAD)
+    write_parts(
+        writer,
+        PacketTag::ConfigNals as u32,
+        &[codec],
+        nal,
+        MAX_PAYLOAD,
+    )
 }
 
 pub fn write_framed(
@@ -227,8 +264,18 @@ pub fn read_framed(
     Ok(tag)
 }
 
-pub fn write_packet(writer: &mut impl Write, tag: u32, payload: &[u8]) -> io::Result<()> {
-    write_framed(writer, tag, payload, MAX_PAYLOAD)
+pub fn write_packet(writer: &mut impl Write, tag: PacketTag, payload: &[u8]) -> io::Result<()> {
+    write_framed(writer, tag as u32, payload, MAX_PAYLOAD)
+}
+
+pub fn read_packet(reader: &mut impl Read, payload: &mut Vec<u8>) -> io::Result<PacketTag> {
+    let raw = read_framed(reader, payload, MAX_PAYLOAD)?;
+    PacketTag::from_u32(raw).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unknown session tag {raw}"),
+        )
+    })
 }
 
 pub fn encode_snapshot(snapshot: &SessionSnapshot) -> Vec<u8> {
@@ -272,9 +319,13 @@ pub fn encode_snapshot(snapshot: &SessionSnapshot) -> Vec<u8> {
     out.push(u8::from(snapshot.use_10bit));
     out.push(u8::from(snapshot.enable_hdr));
     push_f32(&mut out, snapshot.encoding_gamma);
-    push_u32(&mut out, snapshot.decoder_max_level);
-    out.push(u8::from(snapshot.decoder_high_tier));
-    push_u64(&mut out, snapshot.decoder_max_bitrate);
+    let (max_level, high_tier, max_bitrate) = match snapshot.decoder_limits {
+        Some(limits) => (limits.max_level, limits.high_tier, limits.max_bitrate),
+        None => (0, false, 0),
+    };
+    push_u32(&mut out, max_level);
+    out.push(u8::from(high_tier));
+    push_u64(&mut out, max_bitrate);
     match snapshot.foveated {
         Some(params) => {
             out.push(1);
@@ -290,8 +341,12 @@ pub fn encode_snapshot(snapshot: &SessionSnapshot) -> Vec<u8> {
         }
         None => out.push(0),
     }
-    push_u32(&mut out, snapshot.foveal_inset_size);
-    push_u64(&mut out, snapshot.foveal_inset_bitrate_bps);
+    let (inset_size, inset_bitrate_bps) = match snapshot.foveal_inset {
+        Some(inset) => (inset.size, inset.bitrate_bps),
+        None => (0, 0),
+    };
+    push_u32(&mut out, inset_size);
+    push_u64(&mut out, inset_bitrate_bps);
     push_u64(&mut out, snapshot.next_vsync_ns);
     match snapshot.color_correction {
         Some(cc) => {
@@ -409,9 +464,16 @@ pub fn decode_snapshot(bytes: &[u8]) -> io::Result<SessionSnapshot> {
         use_10bit: take_u8(&mut cursor)? != 0,
         enable_hdr: take_u8(&mut cursor)? != 0,
         encoding_gamma: take_f32(&mut cursor)?,
-        decoder_max_level: take_u32(&mut cursor)?,
-        decoder_high_tier: take_u8(&mut cursor)? != 0,
-        decoder_max_bitrate: take_u64(&mut cursor)?,
+        decoder_limits: {
+            let max_level = take_u32(&mut cursor)?;
+            let high_tier = take_u8(&mut cursor)? != 0;
+            let max_bitrate = take_u64(&mut cursor)?;
+            (max_level > 0 || max_bitrate > 0).then_some(DecoderLimitsSnapshot {
+                max_level,
+                high_tier,
+                max_bitrate,
+            })
+        },
         foveated: if take_u8(&mut cursor)? != 0 {
             Some(take_foveation(&mut cursor)?)
         } else {
@@ -423,8 +485,11 @@ pub fn decode_snapshot(bytes: &[u8]) -> io::Result<SessionSnapshot> {
         } else {
             None
         },
-        foveal_inset_size: take_u32(&mut cursor)?,
-        foveal_inset_bitrate_bps: take_u64(&mut cursor)?,
+        foveal_inset: {
+            let size = take_u32(&mut cursor)?;
+            let bitrate_bps = take_u64(&mut cursor)?;
+            (size > 0).then_some(FovealInsetSnapshot { size, bitrate_bps })
+        },
         next_vsync_ns: take_u64(&mut cursor)?,
         color_correction: if take_u8(&mut cursor)? != 0 {
             Some(ColorCorrectionSnapshot {
@@ -553,7 +618,13 @@ pub fn write_video(writer: &mut impl Write, frame: VideoFrame<'_>) -> io::Result
     ])?;
     write_views_and_centers(&mut out, frame.views, frame.centers)?;
     let used = METADATA_LEN - out.len();
-    write_parts(writer, VIDEO, &metadata[..used], frame.nal, MAX_PAYLOAD)
+    write_parts(
+        writer,
+        PacketTag::Video as u32,
+        &metadata[..used],
+        frame.nal,
+        MAX_PAYLOAD,
+    )
 }
 
 pub fn decode_video(bytes: &[u8]) -> io::Result<VideoFrame<'_>> {
@@ -590,7 +661,13 @@ pub fn write_inset(writer: &mut impl Write, frame: InsetFrame<'_>) -> io::Result
     }
     write_views_and_centers(&mut out, frame.views, frame.centers)?;
     let used = METADATA_LEN - out.len();
-    write_parts(writer, INSET, &metadata[..used], frame.nal, MAX_PAYLOAD)
+    write_parts(
+        writer,
+        PacketTag::Inset as u32,
+        &metadata[..used],
+        frame.nal,
+        MAX_PAYLOAD,
+    )
 }
 
 pub fn decode_inset(bytes: &[u8]) -> io::Result<InsetFrame<'_>> {
@@ -811,7 +888,7 @@ mod tests {
     #[test]
     fn rejects_oversized_payload_before_writing() {
         let mut wire = Vec::new();
-        let error = write_framed(&mut wire, VIDEO, &[0; 5], 4).unwrap_err();
+        let error = write_framed(&mut wire, PacketTag::Video as u32, &[0; 5], 4).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert!(wire.is_empty());
     }
@@ -832,13 +909,13 @@ mod tests {
             nal: &nal,
         };
         write_video(&mut wire, frame).unwrap();
-        write_packet(&mut wire, SNAPSHOT, &[]).unwrap();
+        write_packet(&mut wire, PacketTag::Snapshot, &[]).unwrap();
         let mut reader = wire.as_slice();
         let mut buffer = Vec::with_capacity(1024);
         let expected_ptr = buffer.as_ptr();
         assert_eq!(
-            read_framed(&mut reader, &mut buffer, MAX_PAYLOAD).unwrap(),
-            VIDEO
+            read_packet(&mut reader, &mut buffer).unwrap(),
+            PacketTag::Video
         );
         let decoded = decode_video(&buffer).unwrap();
         assert_eq!(decoded.timestamp_ns, frame.timestamp_ns);
@@ -851,8 +928,8 @@ mod tests {
         assert_eq!(decoded.nal, frame.nal);
         assert_eq!(buffer.as_ptr(), expected_ptr);
         assert_eq!(
-            read_framed(&mut reader, &mut buffer, MAX_PAYLOAD).unwrap(),
-            SNAPSHOT
+            read_packet(&mut reader, &mut buffer).unwrap(),
+            PacketTag::Snapshot
         );
         assert!(buffer.is_empty());
         assert_eq!(buffer.as_ptr(), expected_ptr);
@@ -872,8 +949,8 @@ mod tests {
         write_inset(&mut wire, frame).unwrap();
         let mut buffer = Vec::new();
         assert_eq!(
-            read_framed(&mut wire.as_slice(), &mut buffer, MAX_PAYLOAD).unwrap(),
-            INSET
+            read_packet(&mut wire.as_slice(), &mut buffer).unwrap(),
+            PacketTag::Inset
         );
         let decoded = decode_inset(&buffer).unwrap();
         assert_eq!(decoded.timestamp_ns, frame.timestamp_ns);
@@ -925,14 +1002,18 @@ mod tests {
             use_10bit: false,
             encoding_gamma: 1.0,
             enable_hdr: false,
-            decoder_max_level: 61,
-            decoder_high_tier: true,
-            decoder_max_bitrate: 7,
+            decoder_limits: Some(DecoderLimitsSnapshot {
+                max_level: 61,
+                high_tier: true,
+                max_bitrate: 7,
+            }),
             foveated: None,
             foveation_centers: Some([[0.1, 0.2], [0.3, 0.4]]),
             eye_gaze: Some(gaze),
-            foveal_inset_size: 400,
-            foveal_inset_bitrate_bps: 600_000_000,
+            foveal_inset: Some(FovealInsetSnapshot {
+                size: 400,
+                bitrate_bps: 600_000_000,
+            }),
             next_vsync_ns: 6_500_000,
             color_correction: Some(ColorCorrectionSnapshot {
                 brightness: 0.1,
@@ -951,11 +1032,8 @@ mod tests {
         };
         let decoded = decode_snapshot(&encode_snapshot(&snapshot)).unwrap();
         assert_eq!(decoded.foveation_centers, snapshot.foveation_centers);
-        assert_eq!(decoded.foveal_inset_size, snapshot.foveal_inset_size);
-        assert_eq!(
-            decoded.foveal_inset_bitrate_bps,
-            snapshot.foveal_inset_bitrate_bps
-        );
+        assert_eq!(decoded.decoder_limits, snapshot.decoder_limits);
+        assert_eq!(decoded.foveal_inset, snapshot.foveal_inset);
         assert_eq!(decoded.next_vsync_ns, snapshot.next_vsync_ns);
         assert_eq!(decoded.color_correction, snapshot.color_correction);
         assert_eq!(decoded.game_eye_gaze, snapshot.game_eye_gaze);

@@ -544,21 +544,26 @@ pub fn start(layout: afs::Layout, watch_usb_events: bool) -> RemoteLauncherHandl
     threads.push(thread::spawn({
         let shutdown = Arc::clone(&shutdown);
         move || {
-            let mut last_reversed_serial: Option<String> = None;
+            enum ReverseWatcherState {
+                Idle,
+                Active { serial: String },
+                PostHotplugRecheck,
+            }
+
+            let mut state = ReverseWatcherState::Idle;
             let mut last_gen = current_usb_generation();
-            let mut follow_up_recheck = false;
 
             while !shutdown.load(Ordering::Acquire) {
-                let status = WiredConnection::ensure_reverse_port(
-                    &layout,
-                    LAUNCHER_PORT,
-                    last_reversed_serial.as_deref(),
-                );
+                let last_serial = match &state {
+                    ReverseWatcherState::Active { serial } => Some(serial.as_str()),
+                    ReverseWatcherState::Idle | ReverseWatcherState::PostHotplugRecheck => None,
+                };
+                let status =
+                    WiredConnection::ensure_reverse_port(&layout, LAUNCHER_PORT, last_serial);
 
                 let max_wait = match status {
                     Ok(ReversePortStatus::Active(serial)) => {
-                        last_reversed_serial = Some(serial);
-                        follow_up_recheck = false;
+                        state = ReverseWatcherState::Active { serial };
                         if cfg!(windows) {
                             None
                         } else {
@@ -566,16 +571,15 @@ pub fn start(layout: afs::Layout, watch_usb_events: bool) -> RemoteLauncherHandl
                         }
                     }
                     Ok(ReversePortStatus::Pending) => {
-                        last_reversed_serial = None;
-                        follow_up_recheck = false;
+                        state = ReverseWatcherState::Idle;
                         Some(Duration::from_secs(3))
                     }
                     Ok(ReversePortStatus::NoDevice) | Err(_) => {
-                        last_reversed_serial = None;
-                        if follow_up_recheck {
+                        let was_hotplug = matches!(state, ReverseWatcherState::PostHotplugRecheck);
+                        state = ReverseWatcherState::Idle;
+                        if was_hotplug {
                             // One delayed recheck after a USB plug-in event in case Android's
                             // `adbd` interface took ~1s to enumerate after `WM_DEVICECHANGE`.
-                            follow_up_recheck = false;
                             Some(Duration::from_millis(1500))
                         } else if cfg!(windows) {
                             None
@@ -588,7 +592,7 @@ pub fn start(layout: afs::Layout, watch_usb_events: bool) -> RemoteLauncherHandl
                 let next_gen =
                     wait_for_usb_change(last_gen, || shutdown.load(Ordering::Acquire), max_wait);
                 if next_gen != last_gen {
-                    follow_up_recheck = true;
+                    state = ReverseWatcherState::PostHotplugRecheck;
                     // Coalesce bursty `WM_DEVICECHANGE` notifications on plug/unplug.
                     thread::sleep(Duration::from_millis(400));
                     last_gen = current_usb_generation();

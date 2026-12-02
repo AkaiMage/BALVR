@@ -799,6 +799,7 @@ VkYuvImageResource VkContext::WrapExternalMultiplanarYuvImage(
     res.width = width;
     res.height = height;
     res.tenBit = tenBit;
+    res.ownership = VkYuvImageResource::Ownership::External;
     res.format = tenBit ? VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
                         : VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
 
@@ -814,7 +815,7 @@ VkYuvImageResource VkContext::WrapExternalMultiplanarYuvImage(
     yvci.format = tenBit ? VK_FORMAT_R16_UNORM : VK_FORMAT_R8_UNORM;
     yvci.subresourceRange = { VK_IMAGE_ASPECT_PLANE_0_BIT, 0, 1, 0, 1 };
     if (m_fn.createImageView(m_device, &yvci, nullptr, &res.yStorageView) != VK_SUCCESS) {
-        DestroyYuvImageViews(res);
+        DestroyYuvImage(res);
         throw MakeException("VkContext: external Y plane storage view failed");
     }
 
@@ -822,7 +823,7 @@ VkYuvImageResource VkContext::WrapExternalMultiplanarYuvImage(
     uvStorageCi.format = tenBit ? VK_FORMAT_R16G16_UNORM : VK_FORMAT_R8G8_UNORM;
     uvStorageCi.subresourceRange = { VK_IMAGE_ASPECT_PLANE_1_BIT, 0, 1, 0, 1 };
     if (m_fn.createImageView(m_device, &uvStorageCi, nullptr, &res.uvStorageView) != VK_SUCCESS) {
-        DestroyYuvImageViews(res);
+        DestroyYuvImage(res);
         throw MakeException("VkContext: external UV plane storage view failed");
     }
 
@@ -832,14 +833,14 @@ VkYuvImageResource VkContext::WrapExternalMultiplanarYuvImage(
     VkImageViewCreateInfo uvSampleCi = uvStorageCi;
     uvSampleCi.pNext = &sampleUsage;
     if (m_fn.createImageView(m_device, &uvSampleCi, nullptr, &res.uvSampleView) != VK_SUCCESS) {
-        DestroyYuvImageViews(res);
+        DestroyYuvImage(res);
         throw MakeException("VkContext: external UV plane sample view failed");
     }
 
     return res;
 }
 
-void VkContext::DestroyYuvImageViews(VkYuvImageResource& res) const {
+void VkContext::DestroyYuvImage(VkYuvImageResource& res) const {
     if (res.uvSampleView != VK_NULL_HANDLE) {
         m_fn.destroyImageView(m_device, res.uvSampleView, nullptr);
         res.uvSampleView = VK_NULL_HANDLE;
@@ -852,21 +853,18 @@ void VkContext::DestroyYuvImageViews(VkYuvImageResource& res) const {
         m_fn.destroyImageView(m_device, res.yStorageView, nullptr);
         res.yStorageView = VK_NULL_HANDLE;
     }
+    if (res.ownership == VkYuvImageResource::Ownership::Owned) {
+        if (res.image != VK_NULL_HANDLE) {
+            m_fn.destroyImage(m_device, res.image, nullptr);
+        }
+        if (res.memory != VK_NULL_HANDLE) {
+            m_fn.freeMemory(m_device, res.memory, nullptr);
+        }
+    }
     res.image = VK_NULL_HANDLE;
     res.memory = VK_NULL_HANDLE;
+    res.memorySize = 0;
     res.layout = VK_IMAGE_LAYOUT_UNDEFINED;
-}
-
-void VkContext::DestroyYuvImage(VkYuvImageResource& res) const {
-    VkImage img = res.image;
-    VkDeviceMemory mem = res.memory;
-    DestroyYuvImageViews(res);
-    if (img != VK_NULL_HANDLE) {
-        m_fn.destroyImage(m_device, img, nullptr);
-    }
-    if (mem != VK_NULL_HANDLE) {
-        m_fn.freeMemory(m_device, mem, nullptr);
-    }
 }
 
 VkBufferResource VkContext::CreateHostBuffer(VkDeviceSize size, VkBufferUsageFlags usage) const {

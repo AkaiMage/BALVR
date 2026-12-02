@@ -51,7 +51,12 @@ impl PipeChannel {
         self.pipe.lock().unwrap_or_else(|error| error.into_inner())
     }
 
-    fn request<T>(&self, tag: u32, payload: &[u8], decode: impl FnOnce(&[u8]) -> T) -> Option<T> {
+    fn request<T>(
+        &self,
+        tag: openxr_session::PacketTag,
+        payload: &[u8],
+        decode: impl FnOnce(&[u8]) -> T,
+    ) -> Option<T> {
         self.exchange(
             tag,
             |file| openxr_session::write_packet(file, tag, payload),
@@ -61,13 +66,13 @@ impl PipeChannel {
 
     fn exchange<T>(
         &self,
-        tag: u32,
+        tag: openxr_session::PacketTag,
         send: impl FnOnce(&mut File) -> io::Result<()>,
         decode: impl FnOnce(&[u8]) -> T,
     ) -> Option<T> {
         self.with_link(|pipe, response| {
             send(pipe)?;
-            if openxr_session::read_framed(pipe, response, openxr_session::MAX_PAYLOAD)? != tag {
+            if openxr_session::read_packet(pipe, response)? != tag {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "session response tag mismatch",
@@ -93,11 +98,9 @@ impl PipeChannel {
             return None;
         };
         if self.manages_session && *desired_active != *sent_active {
-            let tag = openxr_session::SESSION;
+            let tag = openxr_session::PacketTag::Session;
             let reply = openxr_session::write_packet(file, tag, &[u8::from(*desired_active)])
-                .and_then(|()| {
-                    openxr_session::read_framed(file, response, openxr_session::MAX_PAYLOAD)
-                });
+                .and_then(|()| openxr_session::read_packet(file, response));
             if !matches!(reply, Ok(response_tag) if response_tag == tag)
                 || response.as_slice() != [1]
             {
@@ -161,7 +164,7 @@ const CONNECT_RETRY: Duration = Duration::from_secs(1);
 #[allow(dead_code)]
 pub fn snapshot() -> Option<SessionSnapshot> {
     CONTROL
-        .request(openxr_session::SNAPSHOT, &[], |payload| {
+        .request(openxr_session::PacketTag::Snapshot, &[], |payload| {
             openxr_session::decode_snapshot(payload).ok()
         })
         .flatten()
@@ -191,7 +194,7 @@ pub fn send_video(
     };
     VIDEO
         .exchange(
-            openxr_session::VIDEO,
+            openxr_session::PacketTag::Video,
             |file| openxr_session::write_video(file, frame),
             |response| response == [1],
         )
@@ -201,7 +204,7 @@ pub fn send_video(
 pub fn send_inset(inset: InsetFrame<'_>) -> bool {
     VIDEO
         .exchange(
-            openxr_session::INSET,
+            openxr_session::PacketTag::Inset,
             |file| openxr_session::write_inset(file, inset),
             |response| response == [1],
         )
@@ -210,7 +213,7 @@ pub fn send_inset(inset: InsetFrame<'_>) -> bool {
 
 pub fn config_nals(codec: i32, nal: &[u8]) {
     let _ = VIDEO.exchange(
-        openxr_session::CONFIG_NALS,
+        openxr_session::PacketTag::ConfigNals,
         |file| openxr_session::write_config_nals(file, codec as u8, nal),
         |_| (),
     );
@@ -218,7 +221,7 @@ pub fn config_nals(codec: i32, nal: &[u8]) {
 
 pub fn encoder_params() -> Option<(u64, f32)> {
     CONTROL
-        .request(openxr_session::ENCODER_PARAMS, &[], |payload| {
+        .request(openxr_session::PacketTag::EncoderParams, &[], |payload| {
             if payload.len() != 13 || payload[0] == 0 {
                 return None;
             }
@@ -230,7 +233,7 @@ pub fn encoder_params() -> Option<(u64, f32)> {
 }
 
 #[allow(dead_code)]
-pub fn rpc(tag: u32, payload: &[u8]) {
+pub fn rpc(tag: openxr_session::PacketTag, payload: &[u8]) {
     let _ = CONTROL.request(tag, payload, |_| ());
 }
 

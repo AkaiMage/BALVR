@@ -385,6 +385,8 @@ fn ensure_encoder(
     } else {
         1.0
     };
+    let decoder_limits = snapshot.decoder_limits;
+    let foveal_inset = snapshot.foveal_inset;
     let key = EncoderKey {
         eye_w: snapshot.eye_w,
         eye_h: snapshot.eye_h,
@@ -396,11 +398,11 @@ fn ensure_encoder(
         use_10bit: snapshot.use_10bit,
         enable_hdr: snapshot.enable_hdr,
         encoding_gamma_bits: encoding_gamma.to_bits(),
-        decoder_max_level: snapshot.decoder_max_level,
-        decoder_high_tier: snapshot.decoder_high_tier,
-        decoder_max_bitrate: snapshot.decoder_max_bitrate,
+        decoder_max_level: decoder_limits.map_or(0, |l| l.max_level),
+        decoder_high_tier: decoder_limits.is_some_and(|l| l.high_tier),
+        decoder_max_bitrate: decoder_limits.map_or(0, |l| l.max_bitrate),
         foveated: snapshot.foveated,
-        foveal_inset_size: snapshot.foveal_inset_size,
+        foveal_inset_size: foveal_inset.map_or(0, |i| i.size),
         settings_hash: snapshot.settings_hash,
     };
     // Held across the restart so concurrent pipe clients cannot start two encoders.
@@ -423,9 +425,9 @@ fn ensure_encoder(
     settings.m_h264Profile = snapshot.h264_profile;
     settings.m_use10bitEncoder = snapshot.use_10bit;
     settings.m_enableHdr = snapshot.enable_hdr;
-    settings.m_decoderMaxLevel = snapshot.decoder_max_level;
-    settings.m_decoderHighTier = snapshot.decoder_high_tier;
-    settings.m_decoderMaxBitrate = snapshot.decoder_max_bitrate;
+    settings.m_decoderMaxLevel = key.decoder_max_level;
+    settings.m_decoderHighTier = key.decoder_high_tier;
+    settings.m_decoderMaxBitrate = key.decoder_max_bitrate;
     settings.m_encodingGamma = f64::from(encoding_gamma);
     settings.m_enableFoveatedEncoding = snapshot.foveated.is_some();
     if let Some(params) = snapshot.foveated {
@@ -438,9 +440,9 @@ fn ensure_encoder(
         };
     }
     // The headset pastes these squares over the eye pictures; 0 starts no inset encoder.
-    settings.m_fovealInsetSize = snapshot.foveal_inset_size;
+    settings.m_fovealInsetSize = key.foveal_inset_size;
     settings.m_fovealInsetBitrateMbps =
-        u32::try_from(snapshot.foveal_inset_bitrate_bps / 1_000_000).unwrap_or(u32::MAX);
+        u32::try_from(foveal_inset.map_or(0, |i| i.bitrate_bps) / 1_000_000).unwrap_or(u32::MAX);
     let _encoder = ENCODER.lock().unwrap_or_else(|error| error.into_inner());
     *lifecycle = EncoderLifecycle::Stopped;
     if let Some(luid) = compositor_encoder::start_encoder(&settings) {
@@ -458,7 +460,7 @@ fn ensure_encoder(
             encoded[1],
             snapshot.codec,
             snapshot.foveated.is_some(),
-            snapshot.foveal_inset_size
+            key.foveal_inset_size
         );
     } else {
         *lifecycle = EncoderLifecycle::FailedBackoff {
@@ -490,7 +492,9 @@ fn apply_snapshot(
     if let Some(centers) = snapshot.foveation_centers {
         compositor_encoder::remember_eye_tracked_centers(snapshot.stamp_ns, centers);
     }
-    compositor_encoder::remember_foveal_inset_bitrate(snapshot.foveal_inset_bitrate_bps);
+    compositor_encoder::remember_foveal_inset_bitrate(
+        snapshot.foveal_inset.map_or(0, |f| f.bitrate_bps),
+    );
     if snapshot.bitrate_bps > 0 {
         compositor_encoder::remember_dynamic_params(snapshot.bitrate_bps, snapshot.framerate);
     }
@@ -1128,7 +1132,10 @@ fn serve_connected(mut file: File, state: &Mutex<SharedState>) -> io::Result<()>
                 let ok = if payload.len() >= 4 {
                     let rate = f32::from_le_bytes(payload[..4].try_into().unwrap());
                     if rate.is_finite() && rate > 1.0 {
-                        session_link::rpc(openxr_session::REFRESH_RATE, &rate.to_le_bytes());
+                        session_link::rpc(
+                            openxr_session::PacketTag::RefreshRate,
+                            &rate.to_le_bytes(),
+                        );
                         true
                     } else {
                         false
@@ -1192,7 +1199,7 @@ fn send_haptics(hand: u8, duration_ns: u64, frequency: f32, amplitude: f32) {
     payload[1..9].copy_from_slice(&duration_ns.to_le_bytes());
     payload[9..13].copy_from_slice(&frequency.to_le_bytes());
     payload[13..17].copy_from_slice(&amplitude.to_le_bytes());
-    session_link::rpc(openxr_session::HAPTICS, &payload);
+    session_link::rpc(openxr_session::PacketTag::Haptics, &payload);
 }
 
 /// Projects a cached `next_vsync_ns` offset forward by `elapsed_ns`, wrapping modulo `period_ns`

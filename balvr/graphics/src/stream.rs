@@ -57,6 +57,12 @@ struct DirectMainSpec {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum InsetBlendMode {
+    StandaloneQuad,
+    BlendedOverMain { opaque_cutout: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct DirectInsetSpec {
     enable_ffe: u32,
     srgb_to_linear: u32,
@@ -64,8 +70,7 @@ struct DirectInsetSpec {
     poly_transfer: u32,
     tone_shaping: u32,
     dither: u32,
-    opaque_cutout: bool,
-    standalone_quad: bool,
+    blend_mode: InsetBlendMode,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -419,6 +424,37 @@ impl MainTransferMode {
     }
 }
 
+struct DirectFoveationCache {
+    config: BalvrFoveatedEncodingParams,
+    uniforms: [Vec4; FOVEATION_UNIFORM_VEC4_COUNT],
+    precomputed_ffe: [DirectFfeEye; 2],
+    last_center_shifts: Option<[Vec2; 2]>,
+}
+
+impl DirectFoveationCache {
+    fn new(config: BalvrFoveatedEncodingParams) -> Self {
+        let uniforms = foveated_encoding_data(&config, config.center_shifts.map(Vec2::from_array));
+        let precomputed_ffe = precompute_ffe_eyes(&uniforms);
+        Self {
+            config,
+            uniforms,
+            precomputed_ffe,
+            last_center_shifts: None,
+        }
+    }
+
+    fn update_center_shifts(&mut self, foveation_center_shifts: Option<[Vec2; 2]>) {
+        if self.last_center_shifts != foveation_center_shifts {
+            let center_shifts = foveation_center_shifts
+                .unwrap_or_else(|| self.config.center_shifts.map(Vec2::from_array));
+            let uniforms = foveated_encoding_data(&self.config, center_shifts);
+            self.precomputed_ffe = precompute_ffe_eyes(&uniforms);
+            self.uniforms = uniforms;
+            self.last_center_shifts = foveation_center_shifts;
+        }
+    }
+}
+
 struct DirectStreamBackend {
     context: Rc<GraphicsContext>,
     color_format: vk::Format,
@@ -435,10 +471,7 @@ struct DirectStreamBackend {
     ubo_ring: DynamicUboRing,
     main_pipelines: RefCell<HashMap<(AhbLayoutKey, DirectMainSpec, bool), DirectCachedPipeline>>,
     inset_pipelines: RefCell<HashMap<(AhbLayoutKey, DirectInsetSpec, bool), DirectCachedPipeline>>,
-    foveated_encoding: Option<BalvrFoveatedEncodingParams>,
-    foveation_uniforms: RefCell<[Vec4; FOVEATION_UNIFORM_VEC4_COUNT]>,
-    precomputed_ffe: RefCell<[DirectFfeEye; 2]>,
-    last_foveation_center_shifts: Cell<Option<[Vec2; 2]>>,
+    foveation: Option<RefCell<DirectFoveationCache>>,
     enable_srgb_correction: bool,
     fix_limited_range: bool,
     encoding_gamma: f32,
@@ -615,20 +648,12 @@ impl DirectStreamBackend {
         let device = &core.device;
         let color_format = vk::Format::from_raw(target_format as i32);
 
-        let (encoded_view_resolution, initial_foveation_uniforms) =
-            if let Some(config) = &foveated_encoding {
-                (
-                    UVec2::from_array(config.encoded_view_resolution),
-                    foveated_encoding_data(config, config.center_shifts.map(Vec2::from_array)),
-                )
-            } else {
-                (
-                    base_view_resolution,
-                    [Vec4::ZERO; FOVEATION_UNIFORM_VEC4_COUNT],
-                )
-            };
-
-        let precomputed_ffe = precompute_ffe_eyes(&initial_foveation_uniforms);
+        let encoded_view_resolution = foveated_encoding
+            .as_ref()
+            .map(|config| UVec2::from_array(config.encoded_view_resolution))
+            .unwrap_or(base_view_resolution);
+        let foveation =
+            foveated_encoding.map(|config| RefCell::new(DirectFoveationCache::new(config)));
         let transfer_poly =
             if enable_srgb_correction && color_format != vk::Format::R16G16B16A16_SFLOAT {
                 fit_srgb_gamma_toe_polynomial(encoding_gamma, 0.0)
@@ -1074,10 +1099,7 @@ impl DirectStreamBackend {
             main_pipelines: RefCell::new(HashMap::new()),
             inset_pipelines: RefCell::new(HashMap::new()),
             inset_quad_fbs: RefCell::new(HashMap::new()),
-            foveated_encoding,
-            foveation_uniforms: RefCell::new(initial_foveation_uniforms),
-            precomputed_ffe: RefCell::new(precomputed_ffe),
-            last_foveation_center_shifts: Cell::new(None),
+            foveation,
             enable_srgb_correction,
             fix_limited_range,
             encoding_gamma,
@@ -1284,21 +1306,26 @@ impl DirectStreamBackend {
             .line_width(1.0);
         let multisample = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let (blend_enable, src_alpha, dst_alpha) = match spec.blend_mode {
+            InsetBlendMode::StandaloneQuad => (false, vk::BlendFactor::ZERO, vk::BlendFactor::ONE),
+            InsetBlendMode::BlendedOverMain {
+                opaque_cutout: true,
+            } => (
+                true,
+                vk::BlendFactor::ONE,
+                vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+            ),
+            InsetBlendMode::BlendedOverMain {
+                opaque_cutout: false,
+            } => (true, vk::BlendFactor::ZERO, vk::BlendFactor::ONE),
+        };
         let blend_attachments = [vk::PipelineColorBlendAttachmentState::default()
-            .blend_enable(!spec.standalone_quad)
+            .blend_enable(blend_enable)
             .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
             .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
             .color_blend_op(vk::BlendOp::ADD)
-            .src_alpha_blend_factor(if spec.opaque_cutout {
-                vk::BlendFactor::ONE
-            } else {
-                vk::BlendFactor::ZERO
-            })
-            .dst_alpha_blend_factor(if spec.opaque_cutout {
-                vk::BlendFactor::ONE_MINUS_SRC_ALPHA
-            } else {
-                vk::BlendFactor::ONE
-            })
+            .src_alpha_blend_factor(src_alpha)
+            .dst_alpha_blend_factor(dst_alpha)
             .alpha_blend_op(vk::BlendOp::ADD)
             .color_write_mask(vk::ColorComponentFlags::RGBA)];
         let color_blend =
@@ -1397,17 +1424,13 @@ impl DirectStreamBackend {
             });
         }
 
-        if let Some(config) = &self.foveated_encoding
-            && self.last_foveation_center_shifts.get() != foveation_center_shifts
-        {
-            let center_shifts = foveation_center_shifts
-                .unwrap_or_else(|| config.center_shifts.map(Vec2::from_array));
-            let uniforms = foveated_encoding_data(config, center_shifts);
-            *self.precomputed_ffe.borrow_mut() = precompute_ffe_eyes(&uniforms);
-            *self.foveation_uniforms.borrow_mut() = uniforms;
-            self.last_foveation_center_shifts
-                .set(foveation_center_shifts);
-        }
+        let (foveation_data, precomputed_ffe) = if let Some(ref fov_cell) = self.foveation {
+            let mut fov = fov_cell.borrow_mut();
+            fov.update_center_shifts(foveation_center_shifts);
+            (Some(fov.uniforms), fov.precomputed_ffe)
+        } else {
+            (None, [DirectFfeEye::default(); 2])
+        };
 
         #[derive(Clone, Copy)]
         struct InsetMeta {
@@ -1550,22 +1573,32 @@ impl DirectStreamBackend {
         }
         drop(active_ref);
 
-        let (base_passthrough_mode, base_blend_alpha, base_ck0, base_ck1, base_ck2) =
-            pack_passthrough_params(passthrough);
+        let eye_passthrough = [
+            resolve_eye_passthrough(passthrough, flashlight[0]),
+            resolve_eye_passthrough(passthrough, flashlight[1]),
+        ];
 
-        let use_standalone_quad = inset_quad_targets.is_some() && inset_import.is_some();
-        let inset_quad_pass =
-            inset_quad_targets
-                .filter(|_| use_standalone_quad)
-                .map(|(imgs, size)| {
-                    (
-                        [
-                            self.get_or_create_inset_quad_fb(imgs[0], size),
-                            self.get_or_create_inset_quad_fb(imgs[1], size),
-                        ],
-                        size,
-                    )
-                });
+        #[derive(Clone, Copy)]
+        enum InsetDelivery {
+            None,
+            InlineInMainPass,
+            StandaloneQuad {
+                fbs: [vk::Framebuffer; 2],
+                size: u32,
+            },
+        }
+        let inset_delivery = match (inset_import.is_some(), inset_quad_targets) {
+            (false, _) => InsetDelivery::None,
+            (true, Some((imgs, size))) => InsetDelivery::StandaloneQuad {
+                fbs: [
+                    self.get_or_create_inset_quad_fb(imgs[0], size),
+                    self.get_or_create_inset_quad_fb(imgs[1], size),
+                ],
+                size,
+            },
+            (true, None) => InsetDelivery::InlineInMainPass,
+        };
+        let use_standalone_quad = matches!(inset_delivery, InsetDelivery::StandaloneQuad { .. });
 
         // Pre-resolve specialized pipelines before taking `cmd_ring` lock.
         let mut eye_main_pipes: [Option<(vk::PipelineLayout, vk::Pipeline)>; 2] = [None, None];
@@ -1580,7 +1613,7 @@ impl DirectStreamBackend {
             self.encoding_gamma == 0.0 || (self.encoding_gamma - 1.0).abs() < 1e-6;
         let poly_dark_cubic =
             u32::from(active_main_poly.is_some() && (!enc_gamma_is_identity || toe_k > 1e-4));
-        let base_opaque = base_passthrough_mode == 0 && base_blend_alpha >= 0.999;
+        let ffe_enabled = self.foveation.is_some();
         for view_idx in 0..2 {
             let slot_idx = view_params[view_idx].swapchain_index as usize;
             let fdm_passes = self.fdm.passes_for(view_idx, slot_idx);
@@ -1588,23 +1621,20 @@ impl DirectStreamBackend {
             let rp = fdm_passes
                 .map(|p| p.clear)
                 .unwrap_or(self.eyes[view_idx].render_pass_plain);
-            let has_flashlight =
-                flashlight[view_idx][0].is_some() || flashlight[view_idx][1].is_some();
+            let pt = eye_passthrough[view_idx];
             if let Some(imp) = eye_imports[view_idx] {
                 let main_spec = DirectMainSpec {
                     per_eye: u32::from(active_per_eye),
-                    enable_ffe: u32::from(self.foveated_encoding.is_some()),
+                    enable_ffe: u32::from(ffe_enabled),
                     srgb_to_linear: u32::from(self.enable_srgb_correction),
                     encoding_gamma: u32::from(self.encoding_gamma != 0.0),
                     ycbcr_identity: 0,
                     ten_bit_yuv: 0,
-                    fix_limited_range: u32::from(!imp.is_external_yuv && self.fix_limited_range),
-                    passthrough_mode: if has_flashlight {
-                        0
-                    } else {
-                        base_passthrough_mode
-                    },
-                    flashlight: u32::from(has_flashlight),
+                    fix_limited_range: u32::from(
+                        imp.color_space.needs_limited_range_fix() && self.fix_limited_range,
+                    ),
+                    passthrough_mode: pt.mode,
+                    flashlight: u32::from(pt.flashlight),
                     poly_transfer,
                     tone_shaping,
                     dither,
@@ -1619,20 +1649,28 @@ impl DirectStreamBackend {
                 ));
             }
             if let Some((_, inset_imp)) = inset_import {
+                let (blend_mode, inset_rp, inset_fdm) = match inset_delivery {
+                    InsetDelivery::StandaloneQuad { .. } => (
+                        InsetBlendMode::StandaloneQuad,
+                        self.eyes[0].render_pass_plain_noclear,
+                        false,
+                    ),
+                    InsetDelivery::InlineInMainPass | InsetDelivery::None => (
+                        InsetBlendMode::BlendedOverMain {
+                            opaque_cutout: pt.is_opaque(),
+                        },
+                        rp,
+                        uses_fdm,
+                    ),
+                };
                 let inset_spec = DirectInsetSpec {
-                    enable_ffe: u32::from(self.foveated_encoding.is_some()),
+                    enable_ffe: u32::from(ffe_enabled),
                     srgb_to_linear: u32::from(self.enable_srgb_correction),
                     encoding_gamma: 0,
                     poly_transfer: u32::from(self.inset_transfer_poly.is_some()),
                     tone_shaping,
                     dither,
-                    opaque_cutout: !use_standalone_quad && base_opaque && !has_flashlight,
-                    standalone_quad: use_standalone_quad,
-                };
-                let (inset_rp, inset_fdm) = if use_standalone_quad {
-                    (self.eyes[0].render_pass_plain_noclear, false)
-                } else {
-                    (rp, uses_fdm)
+                    blend_mode,
                 };
                 eye_inset_pipes[view_idx] = Some(self.get_or_create_inset_pipeline(
                     inset_imp.layout_key,
@@ -1644,9 +1682,6 @@ impl DirectStreamBackend {
             }
         }
 
-        let foveation_data = inset_import
-            .is_some()
-            .then(|| *self.foveation_uniforms.borrow());
         let viewport = [vk::Viewport {
             x: 0.0,
             y: 0.0,
@@ -1668,7 +1703,6 @@ impl DirectStreamBackend {
             },
         }];
 
-        let precomputed_ffe = *self.precomputed_ffe.borrow();
         let (transfer_poly_0, transfer_poly_1, main_poly_thresh) =
             active_main_poly.unwrap_or(([0.0; 4], [0.0; 4], 0.04045));
         let (inset_poly_0, inset_poly_1, inset_poly_thresh) = self
@@ -1694,7 +1728,7 @@ impl DirectStreamBackend {
         // Precompute exact unpadded inset output-space UV rects once per eye so both the main-eye
         // 8-gon cutout and the foveal inset pass (in-pass 24-gon or standalone OpenXR quad) reuse
         // the same geometry without duplicating `inset_output_uv_rect`.
-        let ffe_enabled = self.foveated_encoding.is_some();
+        let zero_foveation = [Vec4::ZERO; FOVEATION_UNIFORM_VEC4_COUNT];
         let inset_geoms: [Option<(Vec2, Vec2, [f32; 4], f32, u32)>; 2] =
             std::array::from_fn(|view_idx| {
                 let (inset, ..) = inset_import.as_ref()?;
@@ -1704,7 +1738,7 @@ impl DirectStreamBackend {
                 let size_uv = Vec2::splat(inset.size as f32) / enc_size;
                 let quad_uv = inset_output_uv_rect(
                     ffe_enabled,
-                    foveation_data.as_ref().unwrap(),
+                    foveation_data.as_ref().unwrap_or(&zero_foveation),
                     view_idx,
                     origin_uv,
                     origin_uv + size_uv,
@@ -1712,8 +1746,7 @@ impl DirectStreamBackend {
                 Some((origin_uv, size_uv, quad_uv, inset.edge_fade, inset.size))
             });
 
-        let split_quad_submit = use_standalone_quad && inset_quad_pass.is_some();
-        if !split_quad_submit && inset_wait_count > 0 {
+        if !use_standalone_quad && inset_wait_count > 0 {
             main_wait_semaphores[main_wait_count] = inset_wait_semaphores[0];
             main_wait_count += 1;
         }
@@ -1722,7 +1755,7 @@ impl DirectStreamBackend {
             // `cmd_ring` has already waited on `fences[ring_slot]`, so all frames, semaphores,
             // and GPU timestamps from `FRAME_RING` submits ago are ready.
             self.ubo_ring.reset_slot(ring_slot);
-            let next_timing = match (self.gpu_timer.is_some(), split_quad_submit) {
+            let next_timing = match (self.gpu_timer.is_some(), use_standalone_quad) {
                 (false, _) => SlotTiming::None,
                 (true, false) => SlotTiming::MainOnly,
                 (true, true) => SlotTiming::MainAndQuad,
@@ -1843,7 +1876,7 @@ impl DirectStreamBackend {
                     barrier_count += 1;
                 }
             }
-            if !split_quad_submit && let Some((_, inset_imp)) = inset_import {
+            if !use_standalone_quad && let Some((_, inset_imp)) = inset_import {
                 image_barriers[barrier_count] = inset_imp.to_shader_read_barrier();
                 barrier_count += 1;
             }
@@ -1879,7 +1912,7 @@ impl DirectStreamBackend {
                 let level = app_fdm.level;
                 let mut centers_uv = [Vec2::splat(0.5); 2];
                 for (view_idx, center_uv) in centers_uv.iter_mut().enumerate() {
-                    *center_uv = if self.foveated_encoding.is_some() {
+                    *center_uv = if ffe_enabled {
                         ffe_eye_center_uv(&precomputed_ffe[view_idx], view_idx)
                     } else {
                         ndc_to_fdm_uv(fdm_centers_ndc.unwrap_or([Vec2::ZERO; 2])[view_idx])
@@ -2091,35 +2124,8 @@ impl DirectStreamBackend {
                     };
                     let ffe_eye = precomputed_ffe[view_idx];
 
-                    let (mut passthrough_mode, mut blend_alpha, mut ck0, mut ck1, ck2) = (
-                        base_passthrough_mode,
-                        base_blend_alpha,
-                        base_ck0,
-                        base_ck1,
-                        base_ck2,
-                    );
-                    let view_holes = flashlight[view_idx];
-                    if view_holes[0].is_some() || view_holes[1].is_some() {
-                        passthrough_mode = 0;
-                        blend_alpha = match passthrough {
-                            Some(PassthroughMode::Blend { threshold, .. }) => 1.0 - threshold,
-                            _ => 1.0,
-                        };
-                        let hole_vec = |h: Option<FlashlightHole>| match h {
-                            Some(hole) => Vec4::new(
-                                hole.center_px.x,
-                                hole.center_px.y,
-                                hole.radius_px,
-                                hole.feather_px,
-                            ),
-                            None => Vec4::ZERO,
-                        };
-                        ck0 = hole_vec(view_holes[0]);
-                        ck1 = hole_vec(view_holes[1]);
-                    }
-
+                    let pt = eye_passthrough[view_idx];
                     let flags = u32::from(ffe_enabled) | (u32::from(active_per_eye) << 1);
-                    let has_flashlight = view_holes[0].is_some() || view_holes[1].is_some();
 
                     let inset_geom = inset_geoms[view_idx];
 
@@ -2143,10 +2149,14 @@ impl DirectStreamBackend {
                         (0.0, 1.0, 0.0, 1.0)
                     };
 
-                    let cutout_rect_and_r = inset_geom.and_then(|(_, _, q, edge_fade, _)| {
-                        let can_cutout = passthrough_mode == 0
-                            && !has_flashlight
-                            && blend_alpha >= 0.999
+                    enum MainEyeDraw {
+                        FullscreenQuad,
+                        FfeMesh,
+                        CutoutQuad { rect: [f32; 4], radius: f32 },
+                        CutoutFfeMesh { rect: [f32; 4], radius: f32 },
+                    }
+                    let cutout = inset_geom.and_then(|(_, _, q, edge_fade, _)| {
+                        let can_cutout = pt.is_opaque()
                             && edge_fade < 0.85
                             && q[0] >= x_lo + 1e-4
                             && q[2] <= x_hi - 1e-4
@@ -2159,42 +2169,17 @@ impl DirectStreamBackend {
                         let safety = if use_standalone_quad { 0.95 } else { 0.96 };
                         can_cutout.then_some((q, (1.0 - edge_fade) * safety))
                     });
-
-                    const FFE_FULL_INDICES: u32 = 33 * 33 * 6; // 6534
-                    const FFE_CUTOUT_FIRST_INDEX: u32 = FFE_FULL_INDICES;
-                    const CUTOUT_VERTS: u32 = 40 * 3; // 120 (8 frame tris + 32 16-gon ring tris)
-                    const FFE_CUTOUT_INDICES: u32 = (33 * 33 - 1) * 6 + CUTOUT_VERTS; // 6648
-                    let (
-                        main_draw_mode,
-                        main_indexed,
-                        main_count,
-                        main_first_index,
-                        main_quad_rect,
-                        cutout_r,
-                    ) = if let Some((crect, r_cut)) = cutout_rect_and_r {
-                        if ffe_enabled {
-                            (
-                                2u32,
-                                true,
-                                FFE_CUTOUT_INDICES,
-                                FFE_CUTOUT_FIRST_INDEX,
-                                crect,
-                                r_cut,
-                            )
-                        } else {
-                            (2u32, false, CUTOUT_VERTS, 0u32, crect, r_cut)
-                        }
-                    } else if ffe_enabled {
-                        (
-                            1u32,
-                            true,
-                            FFE_FULL_INDICES,
-                            0u32,
-                            [0.0, 0.0, 1.0, 1.0],
-                            0.0,
-                        )
-                    } else {
-                        (0u32, false, 6u32, 0u32, [0.0, 0.0, 1.0, 1.0], 0.0)
+                    let main_draw = match (cutout, ffe_enabled) {
+                        (Some((rect, radius)), true) => MainEyeDraw::CutoutFfeMesh { rect, radius },
+                        (Some((rect, radius)), false) => MainEyeDraw::CutoutQuad { rect, radius },
+                        (None, true) => MainEyeDraw::FfeMesh,
+                        (None, false) => MainEyeDraw::FullscreenQuad,
+                    };
+                    let (main_draw_mode, main_quad_rect, cutout_r) = match main_draw {
+                        MainEyeDraw::FullscreenQuad => (0u32, [0.0, 0.0, 1.0, 1.0], 0.0),
+                        MainEyeDraw::FfeMesh => (1u32, [0.0, 0.0, 1.0, 1.0], 0.0),
+                        MainEyeDraw::CutoutQuad { rect, radius }
+                        | MainEyeDraw::CutoutFfeMesh { rect, radius } => (2u32, rect, radius),
                     };
 
                     // Draw #1: Indexed vertex-mesh FFE main eye (1,156 unique grid verts, zero
@@ -2209,18 +2194,22 @@ impl DirectStreamBackend {
                         ffe_right_out: ffe_eye.right_out,
                         transfer_poly_0,
                         transfer_poly_1,
-                        ck_channel0: ck0.to_array(),
-                        ck_channel1: ck1.to_array(),
-                        ck_channel2: ck2.to_array(),
+                        ck_channel0: pt.ck0.to_array(),
+                        ck_channel1: pt.ck1.to_array(),
+                        ck_channel2: pt.ck2.to_array(),
                         main_and_inset_scale: [main_scale.x, main_scale.y, 1.0, 1.0],
                         inset_rect: [0.0, 0.0, 1.0, 1.0],
-                        inset_params: [cutout_r, 0.0, self.encoding_gamma, blend_alpha],
+                        inset_params: [cutout_r, 0.0, self.encoding_gamma, pt.blend_alpha],
                         quad_uv_rect: main_quad_rect,
-                        meta: [view_idx as u32, passthrough_mode, main_draw_mode, flags],
+                        meta: [view_idx as u32, pt.mode, main_draw_mode, flags],
                         tone_params: resolved_main_tone_params,
                     };
                     let main_ubo_offset = self.ubo_ring.write(ring_slot, &main_ubo);
 
+                    const FFE_FULL_INDICES: u32 = 33 * 33 * 6; // 6534
+                    const FFE_CUTOUT_FIRST_INDEX: u32 = FFE_FULL_INDICES;
+                    const CUTOUT_VERTS: u32 = 40 * 3; // 120 (8 frame tris + 32 16-gon ring tris)
+                    const FFE_CUTOUT_INDICES: u32 = (33 * 33 - 1) * 6 + CUTOUT_VERTS; // 6648
                     unsafe {
                         device.cmd_set_viewport(cmd, 0, &viewport);
                         device.cmd_set_scissor(cmd, 0, &scissor);
@@ -2233,23 +2222,43 @@ impl DirectStreamBackend {
                             &[main_set, self.ubo_ring.descriptor_set],
                             &[main_ubo_offset],
                         );
-                        if main_indexed {
-                            device.cmd_bind_index_buffer(
-                                cmd,
-                                self.ffe_index_buffer,
-                                0,
-                                vk::IndexType::UINT16,
-                            );
-                            device.cmd_draw_indexed(cmd, main_count, 1, main_first_index, 0, 0);
-                        } else {
-                            device.cmd_draw(cmd, main_count, 1, 0, 0);
+                        match main_draw {
+                            MainEyeDraw::FullscreenQuad => device.cmd_draw(cmd, 6, 1, 0, 0),
+                            MainEyeDraw::CutoutQuad { .. } => {
+                                device.cmd_draw(cmd, CUTOUT_VERTS, 1, 0, 0)
+                            }
+                            MainEyeDraw::FfeMesh => {
+                                device.cmd_bind_index_buffer(
+                                    cmd,
+                                    self.ffe_index_buffer,
+                                    0,
+                                    vk::IndexType::UINT16,
+                                );
+                                device.cmd_draw_indexed(cmd, FFE_FULL_INDICES, 1, 0, 0, 0);
+                            }
+                            MainEyeDraw::CutoutFfeMesh { .. } => {
+                                device.cmd_bind_index_buffer(
+                                    cmd,
+                                    self.ffe_index_buffer,
+                                    0,
+                                    vk::IndexType::UINT16,
+                                );
+                                device.cmd_draw_indexed(
+                                    cmd,
+                                    FFE_CUTOUT_INDICES,
+                                    1,
+                                    FFE_CUTOUT_FIRST_INDEX,
+                                    0,
+                                    0,
+                                );
+                            }
                         }
                     }
 
                     // Draw #2: 2-ring 24-gon circular foveal 4:4:4 inset blended directly in
                     // GMEM tile memory (zero corner waste, zero `discard`, zero per-pixel FFE).
                     // Skipped when rendering into dedicated per-eye OpenXR quad swapchains.
-                    if !use_standalone_quad
+                    if matches!(inset_delivery, InsetDelivery::InlineInMainPass)
                         && let (
                             Some((_, inset_imp)),
                             Some((inset_pipe_layout, inset_pipeline)),
@@ -2283,7 +2292,7 @@ impl DirectStreamBackend {
                                 inset_scale.y,
                             ],
                             inset_rect: [origin_uv.x, origin_uv.y, size_uv.x, size_uv.y],
-                            inset_params: [edge_fade, 0.5 / inset_size as f32, 1.0, blend_alpha],
+                            inset_params: [edge_fade, 0.5 / inset_size as f32, 1.0, pt.blend_alpha],
                             quad_uv_rect: quad_uv,
                             meta: [view_idx as u32, 0, inset_draw_mode, flags],
                             tone_params: resolved_inset_tone_params,
@@ -2327,7 +2336,11 @@ impl DirectStreamBackend {
             }
         };
 
-        let rendered_quad_uvs = if split_quad_submit {
+        let rendered_quad_uvs = if let InsetDelivery::StandaloneQuad {
+            fbs: quad_fbs,
+            size: quad_size,
+        } = inset_delivery
+        {
             let record_quad = |cmd: vk::CommandBuffer, ring_slot: usize| {
                 let mut quad_uvs: [Option<[f32; 4]>; 2] = [None, None];
                 if let Some(ref timer_cell) = self.gpu_timer {
@@ -2359,9 +2372,7 @@ impl DirectStreamBackend {
                     }
                 }
 
-                if let (Some((quad_fbs, quad_size)), Some((_, inset_imp))) =
-                    (inset_quad_pass, inset_import)
-                {
+                if let Some((_, inset_imp)) = inset_import {
                     let inset_set = &inset_imp.descriptor_set;
                     let inset_scale = inset_imp.scale;
                     let flags = u32::from(ffe_enabled) | (u32::from(active_per_eye) << 1);
@@ -2792,6 +2803,34 @@ struct StagedViewObjects {
     framebuffers: Vec<vk::Framebuffer>,
 }
 
+struct StagedFoveationCache {
+    config: BalvrFoveatedEncodingParams,
+    bytes: [u8; FOVEATION_UNIFORM_SIZE],
+    last_center_shifts: Option<[Vec2; 2]>,
+}
+
+impl StagedFoveationCache {
+    fn new(config: BalvrFoveatedEncodingParams) -> Self {
+        let uniforms = foveated_encoding_data(&config, config.center_shifts.map(Vec2::from_array));
+        let bytes = foveation_uniform_bytes(&uniforms);
+        Self {
+            config,
+            bytes,
+            last_center_shifts: None,
+        }
+    }
+
+    fn update_center_shifts(&mut self, foveation_center_shifts: Option<[Vec2; 2]>) {
+        if self.last_center_shifts != foveation_center_shifts {
+            let center_shifts = foveation_center_shifts
+                .unwrap_or_else(|| self.config.center_shifts.map(Vec2::from_array));
+            let uniforms = foveated_encoding_data(&self.config, center_shifts);
+            self.bytes = foveation_uniform_bytes(&uniforms);
+            self.last_center_shifts = foveation_center_shifts;
+        }
+    }
+}
+
 struct StagedStreamBackend {
     context: Rc<GraphicsContext>,
     target_resolution: UVec2,
@@ -2808,9 +2847,7 @@ struct StagedStreamBackend {
     pipeline: vk::Pipeline,
     foveation_ring: DynamicUboRing,
     views_objects: [StagedViewObjects; 2],
-    foveated_encoding: Option<BalvrFoveatedEncodingParams>,
-    foveation_bytes: RefCell<[u8; FOVEATION_UNIFORM_SIZE]>,
-    last_foveation_center_shifts: Cell<Option<[Vec2; 2]>>,
+    foveation: Option<RefCell<StagedFoveationCache>>,
     has_staged_frame: Cell<bool>,
 }
 
@@ -2838,23 +2875,12 @@ impl StagedStreamBackend {
             other => other,
         };
 
-        let (staging_resolution, initial_foveation_uniforms) =
-            if let Some(config) = &foveated_encoding {
-                (
-                    UVec2::from_array(config.encoded_view_resolution),
-                    foveated_encoding_data(config, config.center_shifts.map(Vec2::from_array)),
-                )
-            } else {
-                (
-                    base_view_resolution,
-                    [Vec4::ZERO; FOVEATION_UNIFORM_VEC4_COUNT],
-                )
-            };
-        if foveated_encoding.is_none() {
-            debug_assert_eq!(staging_resolution, base_view_resolution);
-        }
-
-        let foveation_bytes = foveation_uniform_bytes(&initial_foveation_uniforms);
+        let staging_resolution = foveated_encoding
+            .as_ref()
+            .map(|config| UVec2::from_array(config.encoded_view_resolution))
+            .unwrap_or(base_view_resolution);
+        let foveation =
+            foveated_encoding.map(|config| RefCell::new(StagedFoveationCache::new(config)));
         let foveation_ring = DynamicUboRing::new(core, 2, FOVEATION_UNIFORM_SIZE as u64);
 
         let attachments = [vk::AttachmentDescription::default()
@@ -3217,9 +3243,7 @@ impl StagedStreamBackend {
             pipeline,
             foveation_ring,
             views_objects: views_objects.try_into().ok().unwrap(),
-            foveated_encoding,
-            foveation_bytes: RefCell::new(foveation_bytes),
-            last_foveation_center_shifts: Cell::new(None),
+            foveation,
             has_staged_frame: Cell::new(false),
         }
     }
@@ -3256,16 +3280,13 @@ impl StagedStreamBackend {
             self.has_staged_frame.set(true);
         }
 
-        if let Some(config) = &self.foveated_encoding
-            && self.last_foveation_center_shifts.get() != foveation_center_shifts
-        {
-            let center_shifts = foveation_center_shifts
-                .unwrap_or_else(|| config.center_shifts.map(Vec2::from_array));
-            let uniforms = foveated_encoding_data(config, center_shifts);
-            *self.foveation_bytes.borrow_mut() = foveation_uniform_bytes(&uniforms);
-            self.last_foveation_center_shifts
-                .set(foveation_center_shifts);
-        }
+        let foveation_data = if let Some(ref fov_cell) = self.foveation {
+            let mut fov = fov_cell.borrow_mut();
+            fov.update_center_shifts(foveation_center_shifts);
+            fov.bytes
+        } else {
+            [0u8; FOVEATION_UNIFORM_SIZE]
+        };
 
         let device = self.context.ash_device();
         let viewport = [vk::Viewport {
@@ -3289,9 +3310,10 @@ impl StagedStreamBackend {
             },
         }];
         let has_frame = self.has_staged_frame.get();
-        let (base_mode, base_alpha, base_ck0, base_ck1, base_ck2) =
-            pack_passthrough_params(passthrough);
-        let foveation_data = *self.foveation_bytes.borrow();
+        let eye_passthrough = [
+            resolve_eye_passthrough(passthrough, flashlight[0]),
+            resolve_eye_passthrough(passthrough, flashlight[1]),
+        ];
 
         self.context
             .cmd_ring
@@ -3319,44 +3341,16 @@ impl StagedStreamBackend {
                             vp.input_view_params,
                             vp.output_view_params,
                         );
-                        let (passthrough_mode, blend_alpha, flashlight_flag, ck0, ck1) = {
-                            let view_holes = flashlight[view_idx];
-                            if view_holes[0].is_some() || view_holes[1].is_some() {
-                                let alpha = match passthrough {
-                                    Some(PassthroughMode::Blend { threshold, .. }) => {
-                                        1.0 - threshold
-                                    }
-                                    _ => 1.0,
-                                };
-                                let hole_vec = |h: Option<FlashlightHole>| match h {
-                                    Some(hole) => Vec4::new(
-                                        hole.center_px.x,
-                                        hole.center_px.y,
-                                        hole.radius_px,
-                                        hole.feather_px,
-                                    ),
-                                    None => Vec4::ZERO,
-                                };
-                                (
-                                    0u32,
-                                    alpha,
-                                    1u32,
-                                    hole_vec(view_holes[0]),
-                                    hole_vec(view_holes[1]),
-                                )
-                            } else {
-                                (base_mode, base_alpha, 0u32, base_ck0, base_ck1)
-                            }
-                        };
+                        let pt = eye_passthrough[view_idx];
                         let pc = StagedPushConstants {
                             reprojection_transform: transform.to_cols_array(),
                             view_idx: view_idx as u32,
-                            passthrough_mode,
-                            blend_alpha,
-                            flashlight: flashlight_flag,
-                            ck_channel0: ck0.to_array(),
-                            ck_channel1: ck1.to_array(),
-                            ck_channel2: base_ck2.to_array(),
+                            passthrough_mode: pt.mode,
+                            blend_alpha: pt.blend_alpha,
+                            flashlight: u32::from(pt.flashlight),
+                            ck_channel0: pt.ck0.to_array(),
+                            ck_channel1: pt.ck1.to_array(),
+                            ck_channel2: pt.ck2.to_array(),
                         };
 
                         device.cmd_set_viewport(cmd, 0, &viewport);
@@ -3457,6 +3451,61 @@ fn compute_reprojection_transform(input: ViewParams, output: ViewParams) -> Mat4
     let proj_mat = super::projection_from_fov(output.fov);
 
     proj_mat * view_mat * model_mat
+}
+
+#[derive(Clone, Copy)]
+struct ResolvedEyePassthrough {
+    mode: u32,
+    blend_alpha: f32,
+    flashlight: bool,
+    ck0: Vec4,
+    ck1: Vec4,
+    ck2: Vec4,
+}
+
+impl ResolvedEyePassthrough {
+    fn is_opaque(self) -> bool {
+        self.mode == 0 && !self.flashlight && self.blend_alpha >= 0.999
+    }
+}
+
+fn resolve_eye_passthrough(
+    config: Option<&PassthroughMode>,
+    holes: [Option<FlashlightHole>; 2],
+) -> ResolvedEyePassthrough {
+    let (base_mode, base_alpha, base_ck0, base_ck1, base_ck2) = pack_passthrough_params(config);
+    if holes[0].is_some() || holes[1].is_some() {
+        let blend_alpha = match config {
+            Some(PassthroughMode::Blend { threshold, .. }) => 1.0 - threshold,
+            _ => 1.0,
+        };
+        let hole_vec = |h: Option<FlashlightHole>| match h {
+            Some(hole) => Vec4::new(
+                hole.center_px.x,
+                hole.center_px.y,
+                hole.radius_px,
+                hole.feather_px,
+            ),
+            None => Vec4::ZERO,
+        };
+        ResolvedEyePassthrough {
+            mode: 0,
+            blend_alpha,
+            flashlight: true,
+            ck0: hole_vec(holes[0]),
+            ck1: hole_vec(holes[1]),
+            ck2: base_ck2,
+        }
+    } else {
+        ResolvedEyePassthrough {
+            mode: base_mode,
+            blend_alpha: base_alpha,
+            flashlight: false,
+            ck0: base_ck0,
+            ck1: base_ck1,
+            ck2: base_ck2,
+        }
+    }
 }
 
 fn pack_passthrough_params(config: Option<&PassthroughMode>) -> (u32, f32, Vec4, Vec4, Vec4) {

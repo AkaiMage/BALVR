@@ -99,8 +99,12 @@ public:
         const DirectVulkanSync* directSync = nullptr
     );
 
-    bool IsVulkanPipeline() const { return m_useVulkanPipeline; }
-    bool SupportsDirectVulkanFence() const { return m_useVulkanPipeline && m_vkCtx != nullptr; }
+    bool IsVulkanPipeline() const {
+        return std::holds_alternative<VkPyrowavePipeline>(m_pipeline)
+            || std::holds_alternative<VkAmfSinglePipeline>(m_pipeline)
+            || std::holds_alternative<VkAmfPerEyePipeline>(m_pipeline);
+    }
+    bool SupportsDirectVulkanFence() const { return IsVulkanPipeline() && m_vk.has_value(); }
 
     virtual void Run();
 
@@ -164,7 +168,7 @@ public:
     // IDXGIResource1::CreateSharedHandle on it.
     void RegisterExternalNtHandle(ID3D11Texture2D* texture, HANDLE ntHandle);
 
-    bool IsUsingVulkanPipeline() const { return m_useVulkanPipeline; }
+    bool IsUsingVulkanPipeline() const { return IsVulkanPipeline(); }
 
     // Number of video encoders that consume GetDynamicEncoderParams() per frame (2 for per-eye
     // AMF, 1 otherwise).
@@ -297,27 +301,32 @@ private:
     std::shared_ptr<FrameRender> m_FrameRender;
 
     // Shared Vulkan compute renderer + D3D11-to-Vulkan timeline fence bridge.
+    struct VulkanBridge {
+        std::shared_ptr<balvr::vk::VkContext> ctx;
+        std::shared_ptr<balvr::vk::VkFrameRenderer> renderer;
+        ComPtr<ID3D11DeviceContext4> d3dContext4;
+        ComPtr<ID3D11Fence> d3dToVkFence;
+        VkSemaphore syncTimeline = VK_NULL_HANDLE;
+        uint64_t syncFenceVal = 0;
+        std::unordered_map<ID3D11Texture2D*, ImportedVkTexture> importedTextures;
+        std::unordered_map<HANDLE, VkSemaphore> importedFences;
+        std::unordered_map<DXGI_FORMAT, ComPtr<ID3D11Texture2D>> d3dTouchScratch;
+    };
+    struct CachedViewParams {
+        vr::HmdRect2_t viewProj[2]{};
+        vr::HmdMatrix34_t eyeToHead[2]{};
+    };
+
     std::shared_ptr<CD3DRender> m_d3dRender;
-    std::shared_ptr<balvr::vk::VkContext> m_vkCtx;
-    std::shared_ptr<balvr::vk::VkFrameRenderer> m_vkRenderer;
-    ComPtr<ID3D11DeviceContext4> m_d3dContext4;
-    ComPtr<ID3D11Fence> m_d3dToVkFence;
-    VkSemaphore m_vkSyncTimeline = VK_NULL_HANDLE;
-    uint64_t m_syncFenceVal = 0;
+    std::optional<VulkanBridge> m_vk;
     // High-water mark of the last VkFrameRenderer timeline value submitted to Q0, used only to
     // wait for GPU completion before evicting/destroying imported Vulkan images or fences.
     std::atomic<uint64_t> m_lastSubmittedRenderVal{ 0 };
     // Incremented on every RecreateVideoEncoder() so Run() discards any frame payload popped
     // before the rebuild (whose renderTimelineVal belongs to the destroyed timeline semaphore).
     std::atomic<uint64_t> m_pipelineEpoch{ 0 };
-    bool m_useVulkanPipeline = false;
-    std::unordered_map<ID3D11Texture2D*, ImportedVkTexture> m_vkImportedTextures;
-    std::unordered_map<HANDLE, VkSemaphore> m_vkImportedFences;
-    std::unordered_map<DXGI_FORMAT, ComPtr<ID3D11Texture2D>> m_d3dTouchScratch;
     std::unordered_map<ID3D11Texture2D*, HANDLE> m_externalNtHandles;
-    vr::HmdRect2_t m_cachedViewProj[2]{};
-    vr::HmdMatrix34_t m_cachedEyeToHead[2]{};
-    bool m_hasCachedViewParams = false;
+    std::optional<CachedViewParams> m_cachedViewParams;
 
     IDRScheduler m_scheduler;
 };

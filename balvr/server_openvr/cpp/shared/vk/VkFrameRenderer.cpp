@@ -215,15 +215,10 @@ void VkFrameRenderer::Reset() {
         fn.destroySemaphore(dev, m_renderTimeline, nullptr);
         m_renderTimeline = VK_NULL_HANDLE;
     }
-    if (m_cmdPool != VK_NULL_HANDLE) {
-        fn.destroyCommandPool(dev, m_cmdPool, nullptr);
-        m_cmdPool = VK_NULL_HANDLE;
+    if (m_cmdRing.pool != VK_NULL_HANDLE) {
+        fn.destroyCommandPool(dev, m_cmdRing.pool, nullptr);
     }
-    for (uint32_t i = 0; i < kCmdRingSize; ++i) {
-        m_cmdBufs[i] = VK_NULL_HANDLE;
-        m_cmdValues[i] = 0;
-    }
-    m_cmdCursor = 0;
+    m_cmdRing = {};
     m_timelineValue = 0;
     m_yuvToeState = {};
 #ifdef _WIN32
@@ -277,15 +272,15 @@ bool VkFrameRenderer::Startup(bool exportOutputForD3D11) {
         cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
         cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
         cpci.queueFamilyIndex = m_ctx->ComputeQueueFamily();
-        if (fn.createCommandPool(dev, &cpci, nullptr, &m_cmdPool) != VK_SUCCESS) {
+        if (fn.createCommandPool(dev, &cpci, nullptr, &m_cmdRing.pool) != VK_SUCCESS) {
             throw MakeException("VkFrameRenderer: vkCreateCommandPool failed");
         }
         VkCommandBufferAllocateInfo cbai{};
         cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-        cbai.commandPool = m_cmdPool;
+        cbai.commandPool = m_cmdRing.pool;
         cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
         cbai.commandBufferCount = kCmdRingSize;
-        if (fn.allocateCommandBuffers(dev, &cbai, m_cmdBufs) != VK_SUCCESS) {
+        if (fn.allocateCommandBuffers(dev, &cbai, m_cmdRing.bufs) != VK_SUCCESS) {
             throw MakeException("VkFrameRenderer: vkAllocateCommandBuffers failed");
         }
 
@@ -398,11 +393,7 @@ bool VkFrameRenderer::Startup(bool exportOutputForD3D11) {
         CreatePipelines();
 
         // Transition dummy images to GENERAL once so validation and hardware stay happy.
-        VkCommandBuffer cmd = m_cmdBufs[0];
-        VkCommandBufferBeginInfo bi{};
-        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        fn.beginCommandBuffer(cmd, &bi);
+        const auto [initSlot, cmd] = AcquireCmdBuffer();
         VkImageResource* dummies[] = {
             &m_dummyRgba8, &m_dummyRgba16f, &m_dummyR8, &m_dummyRg8, &m_dummyR16, &m_dummyRg16,
             &m_dummyR32f
@@ -416,13 +407,14 @@ bool VkFrameRenderer::Startup(bool exportOutputForD3D11) {
             d->layout = VK_IMAGE_LAYOUT_GENERAL;
         }
         fn.endCommandBuffer(cmd);
+        const uint64_t initVal = m_timelineValue + 1;
         VkCommandBufferSubmitInfo cbsi{};
         cbsi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
         cbsi.commandBuffer = cmd;
         VkSemaphoreSubmitInfo sig{};
         sig.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
         sig.semaphore = m_renderTimeline;
-        sig.value = ++m_timelineValue;
+        sig.value = initVal;
         sig.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
         VkSubmitInfo2 si{};
         si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
@@ -434,8 +426,7 @@ bool VkFrameRenderer::Startup(bool exportOutputForD3D11) {
             std::lock_guard<std::mutex> lock(m_ctx->QueueMutex());
             fn.queueSubmit2(m_ctx->RenderComputeQueue(), 1, &si, VK_NULL_HANDLE);
         }
-        m_cmdValues[0] = m_timelineValue;
-        m_cmdCursor = 1 % kCmdRingSize;
+        CommitCmdBuffer(initSlot, initVal);
 
         m_initialized = true;
         Info(
@@ -733,6 +724,27 @@ bool VkFrameRenderer::WaitTimeline(uint64_t timelineValue, uint64_t timeoutNs) c
     return m_ctx->Fn().waitSemaphores(m_ctx->Device(), &wi, timeoutNs) == VK_SUCCESS;
 }
 
+VkFrameRenderer::AcquiredCmd VkFrameRenderer::AcquireCmdBuffer() {
+    const uint32_t slot = m_cmdRing.cursor;
+    m_cmdRing.cursor = (m_cmdRing.cursor + 1) % kCmdRingSize;
+    if (m_cmdRing.values[slot] > 0) {
+        WaitTimeline(m_cmdRing.values[slot]);
+    }
+    const auto& fn = m_ctx->Fn();
+    VkCommandBuffer cmd = m_cmdRing.bufs[slot];
+    fn.resetCommandBuffer(cmd, 0);
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    fn.beginCommandBuffer(cmd, &bi);
+    return { slot, cmd };
+}
+
+void VkFrameRenderer::CommitCmdBuffer(uint32_t slot, uint64_t timelineVal) {
+    m_timelineValue = timelineVal;
+    m_cmdRing.values[slot] = timelineVal;
+}
+
 uint64_t VkFrameRenderer::RenderFrame(
     const VkStereoLayer* layers,
     uint32_t layerCount,
@@ -750,19 +762,8 @@ uint64_t VkFrameRenderer::RenderFrame(
     }
 
     std::lock_guard<std::mutex> recordLock(m_recordMutex);
-    const uint32_t slot = m_cmdCursor;
-    m_cmdCursor = (m_cmdCursor + 1) % kCmdRingSize;
-    if (m_cmdValues[slot] > 0) {
-        WaitTimeline(m_cmdValues[slot]);
-    }
-
     const auto& fn = m_ctx->Fn();
-    VkCommandBuffer cmd = m_cmdBufs[slot];
-    fn.resetCommandBuffer(cmd, 0);
-    VkCommandBufferBeginInfo bi{};
-    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    fn.beginCommandBuffer(cmd, &bi);
+    const auto [slot, cmd] = AcquireCmdBuffer();
 
     // Transport encoding_gamma is applied at the very end in rgb_to_yuv.comp (directly into
     // 10-bit P010 / 8-bit NV12) so 8-bit SDR working buffers, grain, color correction, FFR,
@@ -1392,8 +1393,7 @@ uint64_t VkFrameRenderer::RenderFrame(
         Error("VkFrameRenderer::RenderFrame queueSubmit2 failed (%d)\n", (int)vr);
         return 0;
     }
-    m_timelineValue = nextVal;
-    m_cmdValues[slot] = nextVal;
+    CommitCmdBuffer(slot, nextVal);
     return nextVal;
 }
 
@@ -1800,19 +1800,8 @@ uint64_t VkFrameRenderer::RecompositePcOverlayFrame(uint64_t targetTimestampNs) 
     }
     SyncAndEvictOverlayCache(pcOverlayMask, pcOverlayCount);
 
-    const uint32_t slot = m_cmdCursor;
-    m_cmdCursor = (m_cmdCursor + 1) % kCmdRingSize;
-    if (m_cmdValues[slot] > 0) {
-        WaitTimeline(m_cmdValues[slot]);
-    }
-
     const auto& fn = m_ctx->Fn();
-    VkCommandBuffer cmd = m_cmdBufs[slot];
-    fn.resetCommandBuffer(cmd, 0);
-    VkCommandBufferBeginInfo bi{};
-    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    fn.beginCommandBuffer(cmd, &bi);
+    const auto [slot, cmd] = AcquireCmdBuffer();
 
     // Restore clean pre-panel VR game scene from m_pcOverlay.baseVrSceneImg -> m_composedImg.
     VkImageMemoryBarrier2 preCopy[2]{};
@@ -1916,8 +1905,7 @@ uint64_t VkFrameRenderer::RecompositePcOverlayFrame(uint64_t targetTimestampNs) 
         Error("VkFrameRenderer::RecompositePcOverlayFrame queueSubmit2 failed (%d)\n", (int)vr);
         return 0;
     }
-    m_timelineValue = nextVal;
-    m_cmdValues[slot] = nextVal;
+    CommitCmdBuffer(slot, nextVal);
     return nextVal;
 #endif
 }
@@ -1936,19 +1924,8 @@ uint64_t VkFrameRenderer::RenderPicture(
         return 0;
     }
     std::lock_guard<std::mutex> recordLock(m_recordMutex);
-    const uint32_t slot = m_cmdCursor;
-    m_cmdCursor = (m_cmdCursor + 1) % kCmdRingSize;
-    if (m_cmdValues[slot] > 0) {
-        WaitTimeline(m_cmdValues[slot]);
-    }
-
     const auto& fn = m_ctx->Fn();
-    VkCommandBuffer cmd = m_cmdBufs[slot];
-    fn.resetCommandBuffer(cmd, 0);
-    VkCommandBufferBeginInfo bi{};
-    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    fn.beginCommandBuffer(cmd, &bi);
+    const auto [slot, cmd] = AcquireCmdBuffer();
 
     if (srcImage != VK_NULL_HANDLE) {
         TransitionImage(
@@ -2078,8 +2055,7 @@ uint64_t VkFrameRenderer::RenderPicture(
             return 0;
         }
     }
-    m_timelineValue = nextVal;
-    m_cmdValues[slot] = nextVal;
+    CommitCmdBuffer(slot, nextVal);
     return nextVal;
 }
 
@@ -2601,19 +2577,8 @@ bool VkFrameRenderer::ConvertToYuv(
     }
 
     std::lock_guard<std::mutex> recordLock(m_recordMutex);
-    const uint32_t slot = m_cmdCursor;
-    m_cmdCursor = (m_cmdCursor + 1) % kCmdRingSize;
-    if (m_cmdValues[slot] > 0) {
-        WaitTimeline(m_cmdValues[slot]);
-    }
-
     const auto& fn = m_ctx->Fn();
-    VkCommandBuffer cmd = m_cmdBufs[slot];
-    fn.resetCommandBuffer(cmd, 0);
-    VkCommandBufferBeginInfo bi{};
-    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    fn.beginCommandBuffer(cmd, &bi);
+    const auto [slot, cmd] = AcquireCmdBuffer();
 
     // Transition multi-planar YUV target into GENERAL for direct plane writes.
     // srcStageMask must match (or follow) the COMPUTE_SHADER_BIT semaphore wait stage so the
@@ -2787,8 +2752,7 @@ bool VkFrameRenderer::ConvertToYuv(
         Error("VkFrameRenderer::ConvertToYuv queueSubmit2 failed (%d)\n", (int)vr);
         return false;
     }
-    m_timelineValue = nextVal;
-    m_cmdValues[slot] = nextVal;
+    CommitCmdBuffer(slot, nextVal);
     return true;
 }
 

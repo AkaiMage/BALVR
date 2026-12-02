@@ -155,15 +155,24 @@ impl LatencyLogWindow {
     }
 }
 
+enum HistoryFrameKind {
+    Vr {
+        tracking_received: Instant,
+        frame_present: Instant,
+        frame_composed: Instant,
+        frame_encoded: Instant,
+    },
+    Desktop {
+        started_at: Instant,
+        frame_encoded: Instant,
+    },
+}
+
 pub struct HistoryFrame {
     target_timestamp: Duration,
-    tracking_received: Instant,
-    frame_present: Instant,
-    frame_composed: Instant,
-    frame_encoded: Instant,
+    kind: HistoryFrameKind,
     video_packet_bytes: usize,
     total_pipeline_latency: Duration,
-    is_desktop: bool,
 }
 
 fn find_frame_mut(
@@ -182,23 +191,36 @@ fn find_frame_mut(
 }
 
 impl HistoryFrame {
-    fn new(target_timestamp: Duration, now: Instant, is_desktop: bool) -> Self {
+    fn new_vr(target_timestamp: Duration, now: Instant) -> Self {
         Self {
             target_timestamp,
-            tracking_received: now,
-            frame_present: now,
-            frame_composed: now,
-            frame_encoded: now,
+            kind: HistoryFrameKind::Vr {
+                tracking_received: now,
+                frame_present: now,
+                frame_composed: now,
+                frame_encoded: now,
+            },
             video_packet_bytes: 0,
             total_pipeline_latency: Duration::ZERO,
-            is_desktop,
+        }
+    }
+
+    fn new_desktop(target_timestamp: Duration, now: Instant) -> Self {
+        Self {
+            target_timestamp,
+            kind: HistoryFrameKind::Desktop {
+                started_at: now,
+                frame_encoded: now,
+            },
+            video_packet_bytes: 0,
+            total_pipeline_latency: Duration::ZERO,
         }
     }
 }
 
 impl Default for HistoryFrame {
     fn default() -> Self {
-        Self::new(Duration::ZERO, Instant::now(), false)
+        Self::new_vr(Duration::ZERO, Instant::now())
     }
 }
 
@@ -275,11 +297,8 @@ impl StatisticsManager {
                 .any(|frame| frame.target_timestamp == target_timestamp),
         };
         if is_new {
-            self.history_buffer.push_front(HistoryFrame::new(
-                target_timestamp,
-                Instant::now(),
-                false,
-            ));
+            self.history_buffer
+                .push_front(HistoryFrame::new_vr(target_timestamp, Instant::now()));
         }
 
         if self.history_buffer.len() > self.max_history_size {
@@ -288,20 +307,24 @@ impl StatisticsManager {
     }
 
     pub fn report_frame_present(&mut self, target_timestamp: Duration, offset: Duration) {
-        if let Some(frame) = find_frame_mut(&mut self.history_buffer, target_timestamp) {
+        if let Some(frame) = find_frame_mut(&mut self.history_buffer, target_timestamp)
+            && let HistoryFrameKind::Vr { frame_present, .. } = &mut frame.kind
+        {
             let now = Instant::now() - offset;
 
             self.last_frame_present_interval =
                 now.saturating_duration_since(self.last_frame_present_instant);
             self.last_frame_present_instant = now;
 
-            frame.frame_present = now;
+            *frame_present = now;
         }
     }
 
     pub fn report_frame_composed(&mut self, target_timestamp: Duration, offset: Duration) {
-        if let Some(frame) = find_frame_mut(&mut self.history_buffer, target_timestamp) {
-            frame.frame_composed = Instant::now() - offset;
+        if let Some(frame) = find_frame_mut(&mut self.history_buffer, target_timestamp)
+            && let HistoryFrameKind::Vr { frame_composed, .. } = &mut frame.kind
+        {
+            *frame_composed = Instant::now() - offset;
         }
     }
 
@@ -317,14 +340,27 @@ impl StatisticsManager {
         self.video_bytes_partial_sum += bytes_count;
 
         if let Some(frame) = find_frame_mut(&mut self.history_buffer, target_timestamp) {
-            frame.frame_encoded = Instant::now();
-
+            let now = Instant::now();
             // The foveal inset of this frame may already have been counted.
             frame.video_packet_bytes += bytes_count;
 
-            frame
-                .frame_encoded
-                .saturating_duration_since(frame.frame_composed)
+            match &mut frame.kind {
+                HistoryFrameKind::Vr {
+                    frame_composed,
+                    frame_encoded,
+                    ..
+                } => {
+                    *frame_encoded = now;
+                    now.saturating_duration_since(*frame_composed)
+                }
+                HistoryFrameKind::Desktop {
+                    started_at,
+                    frame_encoded,
+                } => {
+                    *frame_encoded = now;
+                    now.saturating_duration_since(*started_at)
+                }
+            }
         } else {
             Duration::ZERO
         }
@@ -360,14 +396,15 @@ impl StatisticsManager {
         };
         if is_new {
             self.history_buffer
-                .push_front(HistoryFrame::new(target_timestamp, now, true));
+                .push_front(HistoryFrame::new_desktop(target_timestamp, now));
             if self.history_buffer.len() > self.max_history_size {
                 self.history_buffer.pop_back();
             }
         } else if let Some(frame) = find_frame_mut(&mut self.history_buffer, target_timestamp) {
-            frame.frame_present = now;
-            frame.frame_composed = now;
-            frame.is_desktop = true;
+            frame.kind = HistoryFrameKind::Desktop {
+                started_at: now,
+                frame_encoded: now,
+            };
         }
     }
 
@@ -382,49 +419,71 @@ impl StatisticsManager {
 
         if let Some(frame) = find_frame_mut(&mut self.history_buffer, client_stats.target_timestamp)
         {
-            let game_time_latency = frame
-                .frame_present
-                .saturating_duration_since(frame.tracking_received);
-
-            let server_compositor_latency = frame
-                .frame_composed
-                .saturating_duration_since(frame.frame_present);
-
-            let encoder_latency = frame
-                .frame_encoded
-                .saturating_duration_since(frame.frame_composed);
-
-            let (network_latency, total_pipeline_latency) = if frame.is_desktop {
-                // Desktop frames originate on the PC clock with no client tracking poll: subtract
-                // client dwell (receive -> submit) from PC round-trip (first slice sent -> stats
-                // received) so clock offset between PC and headset cancels identically.
-                let client_dwell = client_stats
-                    .total_pipeline_latency
-                    .saturating_sub(client_stats.vsync_queue);
-                let round_trip = now.saturating_duration_since(frame.frame_composed);
-                let net = round_trip.saturating_sub(client_dwell);
-                (
-                    net,
-                    encoder_latency
-                        .saturating_add(net)
-                        .saturating_add(client_stats.total_pipeline_latency),
-                )
-            } else {
-                // The network latency cannot be estimated directly. It is what's left of the total
-                // latency after subtracting all other latency intervals.
-                let total = client_stats.total_pipeline_latency;
-                let known = game_time_latency
-                    .saturating_add(server_compositor_latency)
-                    .saturating_add(encoder_latency)
-                    .saturating_add(client_stats.video_decode)
-                    .saturating_add(client_stats.video_decoder_queue)
-                    .saturating_add(client_stats.rendering)
-                    .saturating_add(client_stats.vsync_queue);
-                let net = total.saturating_sub(known);
-                (net, total)
+            let (
+                is_desktop,
+                game_time_latency,
+                server_compositor_latency,
+                encoder_latency,
+                network_latency,
+                total_pipeline_latency,
+            ) = match frame.kind {
+                HistoryFrameKind::Desktop {
+                    started_at,
+                    frame_encoded,
+                } => {
+                    let encoder_latency = frame_encoded.saturating_duration_since(started_at);
+                    // Desktop frames originate on the PC clock with no client tracking poll: subtract
+                    // client dwell (receive -> submit) from PC round-trip (first slice sent -> stats
+                    // received) so clock offset between PC and headset cancels identically.
+                    let client_dwell = client_stats
+                        .total_pipeline_latency
+                        .saturating_sub(client_stats.vsync_queue);
+                    let round_trip = now.saturating_duration_since(started_at);
+                    let net = round_trip.saturating_sub(client_dwell);
+                    (
+                        true,
+                        Duration::ZERO,
+                        Duration::ZERO,
+                        encoder_latency,
+                        net,
+                        encoder_latency
+                            .saturating_add(net)
+                            .saturating_add(client_stats.total_pipeline_latency),
+                    )
+                }
+                HistoryFrameKind::Vr {
+                    tracking_received,
+                    frame_present,
+                    frame_composed,
+                    frame_encoded,
+                } => {
+                    let game_time_latency =
+                        frame_present.saturating_duration_since(tracking_received);
+                    let server_compositor_latency =
+                        frame_composed.saturating_duration_since(frame_present);
+                    let encoder_latency = frame_encoded.saturating_duration_since(frame_composed);
+                    // The network latency cannot be estimated directly. It is what's left of the total
+                    // latency after subtracting all other latency intervals.
+                    let total = client_stats.total_pipeline_latency;
+                    let known = game_time_latency
+                        .saturating_add(server_compositor_latency)
+                        .saturating_add(encoder_latency)
+                        .saturating_add(client_stats.video_decode)
+                        .saturating_add(client_stats.video_decoder_queue)
+                        .saturating_add(client_stats.rendering)
+                        .saturating_add(client_stats.vsync_queue);
+                    let net = total.saturating_sub(known);
+                    (
+                        false,
+                        game_time_latency,
+                        server_compositor_latency,
+                        encoder_latency,
+                        net,
+                        total,
+                    )
+                }
             };
 
-            let is_desktop = frame.is_desktop;
             frame.total_pipeline_latency = total_pipeline_latency;
             self.motion_to_photon_latency_average
                 .submit_sample(total_pipeline_latency);

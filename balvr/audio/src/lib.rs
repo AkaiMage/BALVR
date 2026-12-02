@@ -153,7 +153,7 @@ pub fn input_sample_rate(dev: &Device) -> Result<u32> {
 pub enum AudioRecordState {
     Recording,
     ShouldStop,
-    Err(Option<anyhow::Error>),
+    Err(anyhow::Error),
 }
 
 pub enum AudioChannel {
@@ -370,7 +370,10 @@ pub fn record_audio_blocking(
                 let mut pcm = Vec::<u8>::with_capacity(8192);
                 move |data, _| {
                     if !is_running() {
-                        *state.lock() = AudioRecordState::ShouldStop;
+                        let mut guard = state.lock();
+                        if matches!(*guard, AudioRecordState::Recording) {
+                            *guard = AudioRecordState::ShouldStop;
+                        }
                         return;
                     }
                     let mut out = match recycle_receiver.try_recv() {
@@ -444,7 +447,7 @@ pub fn record_audio_blocking(
             },
             {
                 let state = Arc::clone(&state);
-                move |e| *state.lock() = AudioRecordState::Err(Some(e.into()))
+                move |e| *state.lock() = AudioRecordState::Err(e.into())
             },
             None,
         )?;
@@ -465,8 +468,10 @@ pub fn record_audio_blocking(
                 thread::sleep(Duration::from_millis(500))
             }
 
-            if let AudioRecordState::Err(e) = &mut *state.lock() {
-                res = Err(e.take().unwrap());
+            if let AudioRecordState::Err(e) =
+                std::mem::replace(&mut *state.lock(), AudioRecordState::ShouldStop)
+            {
+                res = Err(e);
             }
         }
 

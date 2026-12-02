@@ -14,13 +14,20 @@ struct PendingFrame {
     frame: DecodedFrame,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StereoGateMode {
+    SideBySide,
+    PerEyeUnchecked,
+    PerEyeConfirmed,
+}
+
 /// Pending decoder images are not presentation state. Only an equal-timestamp pair (or one
 /// side-by-side image) may replace the renderer's retained stereo image. Each `PendingFrame` holds
 /// an RAII `DecodedFrame` lease so `AImage` / PyroWave pool buffers stay pinned until released.
 pub(super) struct StereoFrameGate {
     pending: [Option<PendingFrame>; 2],
     presented: Option<Duration>,
-    per_eye: bool,
+    mode: StereoGateMode,
 }
 
 impl StereoFrameGate {
@@ -28,12 +35,26 @@ impl StereoFrameGate {
         Self {
             pending: [None, None],
             presented: None,
-            per_eye,
+            mode: if per_eye {
+                StereoGateMode::PerEyeUnchecked
+            } else {
+                StereoGateMode::SideBySide
+            },
         }
     }
 
     pub fn per_eye(&self) -> bool {
-        self.per_eye
+        !matches!(self.mode, StereoGateMode::SideBySide)
+    }
+
+    pub fn needs_side_by_side_check(&self) -> bool {
+        matches!(self.mode, StereoGateMode::PerEyeUnchecked)
+    }
+
+    pub fn confirm_per_eye(&mut self) {
+        if matches!(self.mode, StereoGateMode::PerEyeUnchecked) {
+            self.mode = StereoGateMode::PerEyeConfirmed;
+        }
     }
 
     pub fn presented(&self) -> Option<Duration> {
@@ -43,12 +64,13 @@ impl StereoFrameGate {
     /// Hold the leading eye; advance only an empty or older candidate. This preserves a
     /// potential match across render deadlines instead of letting the faster eye run ahead.
     pub fn needs_frame(&self, eye: usize) -> bool {
-        if eye == 1 && !self.per_eye {
+        let per_eye = self.per_eye();
+        if eye == 1 && !per_eye {
             return false;
         }
         match (&self.pending[eye], &self.pending[1 - eye]) {
             (None, _) => true,
-            (Some(frame), Some(other)) if self.per_eye => frame.timestamp < other.timestamp,
+            (Some(frame), Some(other)) if per_eye => frame.timestamp < other.timestamp,
             _ => false,
         }
     }
@@ -67,14 +89,14 @@ impl StereoFrameGate {
 
     /// Server-side AMF initialization can fall back to one side-by-side picture on eye 0.
     pub fn use_side_by_side(&mut self) {
-        self.per_eye = false;
+        self.mode = StereoGateMode::SideBySide;
         self.pending[1] = None;
     }
 
     /// Zero-clone timestamp check for whether a complete frame pair is ready.
     pub fn ready_timestamp(&self) -> Option<Duration> {
         let left = self.pending[0].as_ref()?;
-        if self.per_eye {
+        if self.per_eye() {
             let right = self.pending[1].as_ref()?;
             if left.timestamp != right.timestamp {
                 return None;
@@ -84,8 +106,9 @@ impl StereoFrameGate {
     }
 
     pub fn ready(&self) -> Option<FrameUpdate> {
+        let per_eye = self.per_eye();
         let left = self.pending[0].as_ref()?;
-        let right = if self.per_eye {
+        let right = if per_eye {
             let right = self.pending[1].as_ref()?;
             if left.timestamp != right.timestamp {
                 return None;
@@ -97,7 +120,7 @@ impl StereoFrameGate {
         Some(FrameUpdate {
             timestamp: left.timestamp,
             frames: [Some(left.frame.clone()), right],
-            per_eye: self.per_eye,
+            per_eye,
         })
     }
 
@@ -117,7 +140,9 @@ impl StereoFrameGate {
     }
 
     pub fn has_unpaired_candidate(&self) -> bool {
-        self.per_eye && self.pending.iter().any(Option::is_some) && self.ready_timestamp().is_none()
+        self.per_eye()
+            && self.pending.iter().any(Option::is_some)
+            && self.ready_timestamp().is_none()
     }
 }
 

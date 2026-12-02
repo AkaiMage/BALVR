@@ -123,39 +123,39 @@ fn serve_one(file: &mut File, conn_id: u64) -> io::Result<()> {
     let mut payload = Vec::new();
     let mut settings_cache = SnapshotSettingsCache::default();
     loop {
-        let tag = openxr_session::read_framed(file, &mut payload, openxr_session::MAX_PAYLOAD)?;
+        let tag = openxr_session::read_packet(file, &mut payload)?;
         match tag {
-            openxr_session::SNAPSHOT => {
+            openxr_session::PacketTag::Snapshot => {
                 let response = openxr_session::encode_snapshot(&snapshot(&mut settings_cache));
                 openxr_session::write_packet(file, tag, &response)?;
             }
-            openxr_session::VIDEO => {
+            openxr_session::PacketTag::Video => {
                 deliver_video(&payload)?;
                 openxr_session::write_packet(file, tag, ACK)?;
             }
-            openxr_session::HAPTICS => {
+            openxr_session::PacketTag::Haptics => {
                 deliver_haptics(&payload);
                 openxr_session::write_packet(file, tag, ACK)?;
             }
-            openxr_session::SESSION => {
+            openxr_session::PacketTag::Session => {
                 let active = payload.first().copied().unwrap_or(0) != 0;
                 set_session_active(conn_id, active);
                 warn!("OpenXR session {}", if active { "begun" } else { "ended" });
                 openxr_session::write_packet(file, tag, ACK)?;
             }
-            openxr_session::CONFIG_NALS => {
+            openxr_session::PacketTag::ConfigNals => {
                 deliver_config_nals(&payload);
                 openxr_session::write_packet(file, tag, ACK)?;
             }
-            openxr_session::INSET => {
+            openxr_session::PacketTag::Inset => {
                 deliver_inset(&payload)?;
                 openxr_session::write_packet(file, tag, ACK)?;
             }
-            openxr_session::ENCODER_PARAMS => {
+            openxr_session::PacketTag::EncoderParams => {
                 let response = encode_encoder_params();
                 openxr_session::write_packet(file, tag, &response)?;
             }
-            openxr_session::REFRESH_RATE => {
+            openxr_session::PacketTag::RefreshRate => {
                 if payload.len() >= 4 {
                     let rate = f32::from_le_bytes(payload[..4].try_into().unwrap());
                     if rate.is_finite() && rate > 1.0 {
@@ -164,7 +164,6 @@ fn serve_one(file: &mut File, conn_id: u64) -> io::Result<()> {
                 }
                 openxr_session::write_packet(file, tag, ACK)?;
             }
-            _ => return Err(io::Error::other(format!("unknown session tag {tag}"))),
         }
     }
 }
@@ -382,9 +381,13 @@ fn snapshot(cache: &mut SnapshotSettingsCache) -> SessionSnapshot {
         use_10bit: live.use_10bit,
         encoding_gamma: live.encoding_gamma,
         enable_hdr: live.enable_hdr,
-        decoder_max_level: live.decoder_max_level,
-        decoder_high_tier: live.decoder_high_tier,
-        decoder_max_bitrate: live.decoder_max_bitrate,
+        decoder_limits: (live.decoder_max_level > 0 || live.decoder_max_bitrate > 0).then_some(
+            openxr_session::DecoderLimitsSnapshot {
+                max_level: live.decoder_max_level,
+                high_tier: live.decoder_high_tier,
+                max_bitrate: live.decoder_max_bitrate,
+            },
+        ),
         foveated: live.foveated,
         foveation_centers,
         eye_gaze,
@@ -393,8 +396,10 @@ fn snapshot(cache: &mut SnapshotSettingsCache) -> SessionSnapshot {
         params_updated,
         request_idr: REQUEST_IDR.swap(false, Ordering::Relaxed),
         streaming,
-        foveal_inset_size: live.foveal_inset_size,
-        foveal_inset_bitrate_bps,
+        foveal_inset: (live.foveal_inset_size > 0).then_some(openxr_session::FovealInsetSnapshot {
+            size: live.foveal_inset_size,
+            bitrate_bps: foveal_inset_bitrate_bps,
+        }),
         next_vsync_ns,
         color_correction: cache.color_correction,
         game_eye_gaze: cache.want_game_eye_gaze,

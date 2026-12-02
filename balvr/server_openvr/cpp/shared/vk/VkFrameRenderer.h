@@ -266,11 +266,21 @@ private:
     vr::HmdMatrix34_t m_eyeToHead[2]{};
 
     std::mutex m_recordMutex;
-    VkCommandPool m_cmdPool = VK_NULL_HANDLE;
     static constexpr uint32_t kCmdRingSize = 8;
-    VkCommandBuffer m_cmdBufs[kCmdRingSize]{};
-    uint64_t m_cmdValues[kCmdRingSize]{};
-    uint32_t m_cmdCursor = 0;
+    struct AcquiredCmd {
+        uint32_t slot = 0;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+    };
+    struct CmdRing {
+        VkCommandPool pool = VK_NULL_HANDLE;
+        VkCommandBuffer bufs[kCmdRingSize]{};
+        uint64_t values[kCmdRingSize]{};
+        uint32_t cursor = 0;
+    };
+    CmdRing m_cmdRing{};
+    // Caller must hold m_recordMutex. Waits on the ring slot's prior timeline value, resets, and begins it.
+    AcquiredCmd AcquireCmdBuffer();
+    void CommitCmdBuffer(uint32_t slot, uint64_t timelineVal);
 
     VkSemaphore m_renderTimeline = VK_NULL_HANDLE;
     uint64_t m_timelineValue = 0;

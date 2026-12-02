@@ -127,8 +127,6 @@ enum Visibility {
 /// How the headset sees a stream's panels, held so brief changes do not move its bitrate.
 pub struct StreamSight {
     visibility: Visibility,
-    /// No panel of the stream is in view, and has not been for `SIGHT_HOLD`.
-    pub paused: bool,
     /// Degrees from the gaze to the stream's nearest panel, at least as near as reported in the
     /// last `SIGHT_HOLD`.
     pub gaze_deg: f32,
@@ -139,15 +137,20 @@ impl StreamSight {
     pub fn new(now: Instant) -> Self {
         Self {
             visibility: Visibility::InView,
-            paused: false,
             gaze_deg: 0.0,
             held_since: now,
         }
     }
 
-    /// Takes what the headset reports. `pause` allows pausing at all. True when `paused`
+    /// True when no panel of the stream has been in view for `SIGHT_HOLD`.
+    pub fn is_paused(&self) -> bool {
+        matches!(self.visibility, Visibility::Paused)
+    }
+
+    /// Takes what the headset reports. `pause` allows pausing at all. True when paused state
     /// changed.
     pub fn update(&mut self, in_view: bool, gaze_deg: f32, pause: bool, now: Instant) -> bool {
+        let was_paused = self.is_paused();
         self.visibility = if in_view || !pause {
             Visibility::InView
         } else {
@@ -166,10 +169,7 @@ impl StreamSight {
             self.gaze_deg = gaze_deg;
             self.held_since = now;
         }
-        let paused = matches!(self.visibility, Visibility::Paused);
-        let changed = paused != self.paused;
-        self.paused = paused;
-        changed
+        self.is_paused() != was_paused
     }
 }
 
@@ -423,14 +423,14 @@ mod tests {
         assert!(!sight.update(false, 90.0, true, start));
         assert!(!sight.update(false, 90.0, true, start + SIGHT_HOLD / 2));
         assert!(sight.update(false, 90.0, true, start + SIGHT_HOLD));
-        assert!(sight.paused);
+        assert!(sight.is_paused());
         // Back in view, even for a moment, it runs again.
         assert!(sight.update(true, 60.0, true, start + SIGHT_HOLD * 2));
-        assert!(!sight.paused);
+        assert!(!sight.is_paused());
         // Never paused when pausing is off.
         let mut kept = StreamSight::new(start);
         assert!(!kept.update(false, 90.0, false, start + SIGHT_HOLD * 3));
-        assert!(!kept.paused);
+        assert!(!kept.is_paused());
     }
 
     #[test]

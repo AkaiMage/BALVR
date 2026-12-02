@@ -45,11 +45,15 @@ struct ResolveTarget {
     array_size: u32,
 }
 
+struct SharedColorExport {
+    keyed: IDXGIKeyedMutex,
+    shared: OwnedHandle,
+}
+
 pub struct SharedImage {
     texture: ID3D11Texture2D,
     resolve: Option<ResolveTarget>,
-    keyed: Option<IDXGIKeyedMutex>,
-    shared: Option<OwnedHandle>,
+    export: Option<SharedColorExport>,
     pub width: u32,
     pub height: u32,
 }
@@ -65,14 +69,14 @@ impl SharedImage {
     }
 
     pub fn shared_handle(&self) -> Option<u64> {
-        self.shared
+        self.export
             .as_ref()
-            .map(|handle| handle.as_raw_handle() as usize as u64)
+            .map(|export| export.shared.as_raw_handle() as usize as u64)
     }
 
     /// The image's keyed mutex, for waiting on after the runtime lock is dropped.
     pub fn waiter(&self) -> ImageWait {
-        ImageWait(self.keyed.clone())
+        ImageWait(self.export.as_ref().map(|export| export.keyed.clone()))
     }
 
     pub fn release(&self) -> windows::core::Result<()> {
@@ -89,8 +93,8 @@ impl SharedImage {
                 }
             }
         }
-        match &self.keyed {
-            Some(keyed) => unsafe { keyed.ReleaseSync(0) },
+        match &self.export {
+            Some(export) => unsafe { export.keyed.ReleaseSync(0) },
             None => Ok(()),
         }
     }
@@ -308,7 +312,7 @@ impl GpuDevice {
         };
 
         let shared_texture = resolve.as_ref().map_or(&texture, |r| &r.texture);
-        let (shared, keyed) = if share {
+        let export = if share {
             let resource: IDXGIResource1 = shared_texture
                 .cast()
                 .map_err(|error| format!("IDXGIResource1: {error}"))?;
@@ -323,18 +327,17 @@ impl GpuDevice {
                 )
             }
             .map_err(|error| format!("CreateSharedHandle failed: {error}"))?;
-            (
-                Some(unsafe { OwnedHandle::from_raw_handle(handle.0) }),
-                Some(keyed),
-            )
+            Some(SharedColorExport {
+                keyed,
+                shared: unsafe { OwnedHandle::from_raw_handle(handle.0) },
+            })
         } else {
-            (None, None)
+            None
         };
         Ok(SharedImage {
             texture,
             resolve,
-            keyed,
-            shared,
+            export,
             width: desc.Width,
             height: desc.Height,
         })

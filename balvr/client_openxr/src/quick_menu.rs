@@ -6,7 +6,7 @@ use balvr_common::{
     Pose,
     glam::{Mat3, Quat, Vec3},
 };
-use balvr_graphics::{MenuQuad, PointerRay};
+use balvr_graphics::{MenuQuad, MenuQuadKind, PointerRay};
 
 const MENU_DISTANCE_M: f32 = 1.15;
 const BUTTON_W_M: f32 = 0.42;
@@ -318,23 +318,16 @@ impl QuickMenu {
         let up_dir = pose.orientation * Vec3::Y;
         let fwd_dir = pose.orientation * Vec3::Z;
 
-        let make_quad = |x: f32,
-                         y: f32,
-                         hw: f32,
-                         hh: f32,
-                         depth: f32,
-                         color: [f32; 4],
-                         radius: f32,
-                         label: bool,
-                         span: [f32; 2]| MenuQuad {
-            center: pose.position + right_dir * x + up_dir * y + fwd_dir * depth,
-            right: right_dir * hw,
-            up: up_dir * hh,
-            corner_radius: radius,
-            color,
-            label,
-            label_span: span,
-        };
+        let make_quad =
+            |x: f32, y: f32, hw: f32, hh: f32, depth: f32, color: [f32; 4], kind: MenuQuadKind| {
+                MenuQuad {
+                    center: pose.position + right_dir * x + up_dir * y + fwd_dir * depth,
+                    right: right_dir * hw,
+                    up: up_dir * hh,
+                    color,
+                    kind,
+                }
+            };
 
         let mut quads = Vec::with_capacity(6 + count * 2);
         for (pad, depth, color) in [
@@ -349,9 +342,9 @@ impl QuickMenu {
                 top + bh * pad,
                 depth,
                 color,
-                bh * (0.24 + pad),
-                false,
-                [0.0, 1.0],
+                MenuQuadKind::Fill {
+                    corner_radius: bh * (0.24 + pad),
+                },
             ));
         }
 
@@ -363,9 +356,7 @@ impl QuickMenu {
             bh * 0.5,
             0.020,
             TEXT_MAIN,
-            0.0,
-            true,
-            line_span(0),
+            MenuQuadKind::Label { span: line_span(0) },
         ));
 
         // Buttons
@@ -391,9 +382,9 @@ impl QuickMenu {
                 bh * 0.46,
                 0.016,
                 fill,
-                bh * 0.18,
-                false,
-                [0.0, 1.0],
+                MenuQuadKind::Fill {
+                    corner_radius: bh * 0.18,
+                },
             ));
             quads.push(make_quad(
                 0.0,
@@ -402,9 +393,9 @@ impl QuickMenu {
                 bh * 0.48,
                 0.020,
                 text_col,
-                0.0,
-                true,
-                line_span(idx + 1),
+                MenuQuadKind::Label {
+                    span: line_span(idx + 1),
+                },
             ));
         }
 
@@ -417,9 +408,9 @@ impl QuickMenu {
             bh * hint_scale * 0.5,
             0.020,
             TEXT_MUTED,
-            0.0,
-            true,
-            line_span(count + 1),
+            MenuQuadKind::Label {
+                span: line_span(count + 1),
+            },
         ));
 
         quads

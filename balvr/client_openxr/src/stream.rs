@@ -35,7 +35,7 @@ use std::{
         Arc,
         atomic::{AtomicU32, Ordering},
     },
-    thread::{self, JoinHandle},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -495,13 +495,11 @@ pub struct StreamContext {
     /// (declared after `renderer` so cached framebuffers/views drop before `xrDestroySwapchain`).
     inset_quad_swapchains: Option<([xr::Swapchain<xr::Vulkan>; 2], [Vec<u64>; 2], u32)>,
     last_good_video_frame_metadata: VideoFrameMetadata,
-    input_thread: Option<JoinHandle<()>>,
-    input_thread_running: Arc<RelaxedAtomic>,
+    input_thread: crate::ManagedThread,
     /// The refresh rate the input thread paces itself by, as `f32` bits. Changes while streaming.
     refresh_rate: Arc<AtomicU32>,
     config: ParsedStreamConfig,
     /// Capture-button hold plus left/right trigger. A user-facing passthrough circle on each hand.
-    flashlights: [bool; 2],
     flashlights_active: [Arc<RelaxedAtomic>; 2],
     hand_grips: Arc<Mutex<[Option<Pose>; 2]>>,
     target_view_resolution: UVec2,
@@ -513,10 +511,9 @@ pub struct StreamContext {
     foveal_inset: Option<FovealInsetPipeline>,
     per_eye_report: PerEyeReport,
     jump_diag: JumpDiagState,
-    side_by_side_checked: bool,
-    eye_tracked_fdm: bool,
+    /// Last eye-tracked FDM centers in NDC when app-driven eye-tracked FDM is active.
+    eye_tracked_fdm: Option<[Vec2; 2]>,
     pending_submit_report: Option<(Duration, Duration)>,
-    last_fdm_centers_ndc: [Vec2; 2],
     /// Real PC game FPS (counts `has_next_frame` incoming VR frames, NOT 90 Hz headset display).
     game_fps_window: Instant,
     game_fps_frames: u32,
@@ -577,9 +574,15 @@ impl StreamContext {
             error!("Failed to request display refresh rate: {error:?}");
         }
 
+        enum FoveationSetup {
+            Disabled,
+            AppFdm { level: u8, eye_tracked: bool },
+            SwapchainFoveation { profile: xr::FoveationProfileFB },
+        }
+
         let use_direct_vulkan =
             balvr_graphics::stream_uses_direct_vulkan(&config.upscaling, config.chroma_420_preview);
-        let (foveation_profile, app_fdm_level, eye_tracked_fdm) = if use_direct_vulkan
+        let foveation_setup = if use_direct_vulkan
             && let Some(fov_cfg) = &config.clientside_foveation_config
         {
             let (cfg_level, dynamic) = match fov_cfg.mode {
@@ -608,11 +611,10 @@ impl StreamContext {
                         "XR_META_foveation_eye_tracked"
                     }
                 );
-                (
-                    None,
-                    Some(app_level),
-                    xr_exts.meta_foveation_eye_tracked.is_some(),
-                )
+                FoveationSetup::AppFdm {
+                    level: app_level,
+                    eye_tracked: xr_exts.meta_foveation_eye_tracked.is_some(),
+                }
             } else if gfx_ctx.supports_fragment_density_map()
                 && xr_exts.fb_swapchain_update_state.is_some()
                 && xr_exts.fb_foveation.is_some()
@@ -633,7 +635,7 @@ impl StreamContext {
                     dynamic,
                 ) {
                     info!("Stream swapchain Vulkan foveation follows the eyes");
-                    (Some(profile), None, true)
+                    FoveationSetup::SwapchainFoveation { profile }
                 } else {
                     let profile = xr_session
                         .create_foveation_profile(Some(xr::FoveationLevelProfile {
@@ -642,14 +644,16 @@ impl StreamContext {
                             dynamic: xr::FoveationDynamicFB::from_raw(dynamic as i32),
                         }))
                         .ok();
-                    if profile.is_some() {
+                    if let Some(profile) = profile {
                         warn!(
                             "Stream swapchain Vulkan foveation fell back to FIXED center-locked \
                              foveation (level={level:?}, dynamic={dynamic}); peripheral shading \
                              will not follow eye gaze"
                         );
+                        FoveationSetup::SwapchainFoveation { profile }
+                    } else {
+                        FoveationSetup::Disabled
                     }
-                    (profile, None, false)
                 }
             } else if gfx_ctx.supports_app_fdm() {
                 warn!(
@@ -657,13 +661,32 @@ impl StreamContext {
                      foveation (level={level_name}): neither FFE nor XR_META_foveation_eye_tracked \
                      is available"
                 );
-                (None, Some(app_level), false)
+                FoveationSetup::AppFdm {
+                    level: app_level,
+                    eye_tracked: false,
+                }
             } else {
-                (None, None, false)
+                FoveationSetup::Disabled
             }
         } else {
-            (None, None, false)
+            FoveationSetup::Disabled
         };
+
+        let foveation_profile = match &foveation_setup {
+            FoveationSetup::SwapchainFoveation { profile } => Some(profile),
+            _ => None,
+        };
+        let app_fdm_level = match foveation_setup {
+            FoveationSetup::AppFdm { level, .. } => Some(level),
+            _ => None,
+        };
+        let query_eye_tracked_fdm = matches!(
+            foveation_setup,
+            FoveationSetup::AppFdm {
+                eye_tracked: true,
+                ..
+            }
+        ) && config.foveated_encoding_config.is_none();
 
         let requested_view_resolution = balvr_graphics::compute_target_view_resolution(
             config.view_resolution,
@@ -709,7 +732,7 @@ impl StreamContext {
             &gfx_ctx,
             target_view_resolution,
             format,
-            foveation_profile.as_ref(),
+            foveation_profile,
         )
         .map_err(|error| anyhow!("{error:?}"))?;
         let (swapchain_right, foveated_right) = graphics::create_swapchain_foveated(
@@ -717,7 +740,7 @@ impl StreamContext {
             &gfx_ctx,
             target_view_resolution,
             format,
-            foveation_profile.as_ref(),
+            foveation_profile,
         )
         .map_err(|error| anyhow!("{error:?}"))?;
         let swapchain_images = [
@@ -798,8 +821,6 @@ impl StreamContext {
             );
         }
 
-        let input_thread_running = Arc::new(RelaxedAtomic::new(false));
-
         let stage_reference_space = Arc::new(
             interaction::get_reference_space(&xr_session, xr::ReferenceSpaceType::STAGE)
                 .map_err(|error| anyhow!("{error:?}"))?,
@@ -809,8 +830,6 @@ impl StreamContext {
                 .map_err(|error| anyhow!("{error:?}"))?,
         );
 
-        let query_eye_tracked_fdm =
-            eye_tracked_fdm && app_fdm_level.is_some() && config.foveated_encoding_config.is_none();
         let frame_gate = StereoFrameGate::new(config.per_eye_streams);
         let mut this = StreamContext {
             use_custom_reprojection: core_ctx.platform().is_yvr(),
@@ -827,8 +846,7 @@ impl StreamContext {
                 foveation_center_shifts: None,
                 transport_toe_k: 0.0,
             },
-            input_thread: None,
-            input_thread_running,
+            input_thread: crate::ManagedThread::new("stream input"),
             refresh_rate: Arc::new(AtomicU32::new(config.refresh_rate_hint.to_bits())),
             config,
             target_view_resolution,
@@ -839,11 +857,8 @@ impl StreamContext {
             foveal_inset: None,
             per_eye_report: PerEyeReport::new(),
             jump_diag: JumpDiagState::default(),
-            side_by_side_checked: false,
-            eye_tracked_fdm: query_eye_tracked_fdm,
+            eye_tracked_fdm: query_eye_tracked_fdm.then_some([Vec2::ZERO; 2]),
             pending_submit_report: None,
-            last_fdm_centers_ndc: [Vec2::ZERO; 2],
-            flashlights: [false; 2],
             flashlights_active: [
                 Arc::new(RelaxedAtomic::new(false)),
                 Arc::new(RelaxedAtomic::new(false)),
@@ -868,24 +883,24 @@ impl StreamContext {
     }
 
     pub fn wants_passthrough_layer(&self) -> bool {
-        self.flashlights[0] || self.flashlights[1] || self.uses_passthrough()
+        self.flashlights_active[0].value()
+            || self.flashlights_active[1].value()
+            || self.uses_passthrough()
     }
 
     pub fn set_flashlight(&mut self, right: bool, enabled: bool) {
-        let idx = usize::from(right);
-        self.flashlights[idx] = enabled;
-        self.flashlights_active[idx].set(enabled);
+        self.flashlights_active[usize::from(right)].set(enabled);
     }
 
     pub fn toggle_flashlight(&mut self, right: bool) -> bool {
         let idx = usize::from(right);
-        self.flashlights[idx] = !self.flashlights[idx];
-        self.flashlights_active[idx].set(self.flashlights[idx]);
-        self.flashlights[idx]
+        let next = !self.flashlights_active[idx].value();
+        self.flashlights_active[idx].set(next);
+        next
     }
 
     fn effective_passthrough(&self) -> Option<PassthroughMode> {
-        if self.flashlights[0] || self.flashlights[1] {
+        if self.flashlights_active[0].value() || self.flashlights_active[1].value() {
             Some(match &self.config.passthrough {
                 Some(PassthroughMode::Blend {
                     threshold,
@@ -925,12 +940,7 @@ impl StreamContext {
             }
         };
 
-        self.input_thread_running.set(false);
-        if let Some(thread) = self.input_thread.take() {
-            balvr_common::join_or_detach(thread, Duration::from_millis(500), "stream input");
-        }
-        // A thread that missed the timeout keeps the old flag, which stays false.
-        self.input_thread_running = Arc::new(RelaxedAtomic::new(true));
+        self.input_thread.stop();
         self.stage_reference_space = stage_reference_space;
         self.view_reference_space = view_reference_space;
 
@@ -942,20 +952,19 @@ impl StreamContext {
                 .map(|a| Vec2::new(a.width, a.height)),
         );
 
-        self.input_thread = Some(thread::spawn({
+        self.input_thread.restart({
             let core_ctx = Arc::clone(&self.core_context);
             let xr_session = self.xr_session.clone();
             let interaction_ctx = Arc::clone(&self.interaction_context);
             let stage_reference_space = Arc::clone(&self.stage_reference_space);
             let view_reference_space = Arc::clone(&self.view_reference_space);
             let refresh_rate = Arc::clone(&self.refresh_rate);
-            let running = Arc::clone(&self.input_thread_running);
             let flashlights_active = [
                 Arc::clone(&self.flashlights_active[0]),
                 Arc::clone(&self.flashlights_active[1]),
             ];
             let hand_grips = Arc::clone(&self.hand_grips);
-            move || {
+            move |running| {
                 balvr_client_core::raise_input_thread_priority();
                 stream_input_loop(
                     &core_ctx,
@@ -969,7 +978,7 @@ impl StreamContext {
                     hand_grips,
                 )
             }
-        }));
+        });
     }
 
     pub fn maybe_initialize_decoder(&mut self, codec: CodecType, config_nal: Vec<u8>) {
@@ -1007,7 +1016,6 @@ impl StreamContext {
         });
         self.decoders[0] = Some((new_config.clone(), source));
         self.frame_gate = StereoFrameGate::new(self.config.per_eye_streams);
-        self.side_by_side_checked = false;
         self.last_good_video_frame_metadata = VideoFrameMetadata {
             view_params: [ViewParams::DUMMY; 2],
             foveation_center_shifts: None,
@@ -1318,9 +1326,12 @@ impl StreamContext {
                     }
                 });
                 if let Some((timestamp, frame)) = frame {
-                    let is_sbs = if eye == 0 && per_eye && !self.side_by_side_checked {
-                        self.side_by_side_checked = true;
-                        self.is_side_by_side(frame.as_ptr())
+                    let is_sbs = if eye == 0 && self.frame_gate.needs_side_by_side_check() {
+                        let sbs = self.is_side_by_side(frame.as_ptr());
+                        if !sbs {
+                            self.frame_gate.confirm_per_eye();
+                        }
+                        sbs
                     } else {
                         false
                     };
@@ -1593,11 +1604,15 @@ impl StreamContext {
             self.core_context.record_compositor_start(timestamp);
         }
         let passthrough = self.effective_passthrough();
-        let flashlight = if self.flashlights[0] || self.flashlights[1] {
+        let flashlight_on = [
+            self.flashlights_active[0].value(),
+            self.flashlights_active[1].value(),
+        ];
+        let flashlight = if flashlight_on[0] || flashlight_on[1] {
             let grips = *self.hand_grips.lock();
             std::array::from_fn(|view_idx| {
                 std::array::from_fn(|hand_idx| {
-                    if self.flashlights[hand_idx] {
+                    if flashlight_on[hand_idx] {
                         grips[hand_idx].and_then(|pose| {
                             user_facing_circle(
                                 output_view_params[view_idx],
@@ -1613,14 +1628,12 @@ impl StreamContext {
         } else {
             [[None, None], [None, None]]
         };
-        let fdm_centers_ndc = if self.eye_tracked_fdm {
+        let fdm_centers_ndc = self.eye_tracked_fdm.as_mut().map(|last| {
             if let Some(centers) = graphics::get_eye_tracked_foveation_centers(&self.xr_session) {
-                self.last_fdm_centers_ndc = centers;
+                *last = centers;
             }
-            Some(self.last_fdm_centers_ndc)
-        } else {
-            None
-        };
+            *last
+        });
         let overlay_allows_inset_quads = overlay.as_deref().is_none_or(
             crate::desktop_stream::DesktopStreamContext::allows_standalone_foveal_inset_quads,
         );
@@ -1879,15 +1892,6 @@ impl StreamContext {
         };
 
         Ok((layer, inset_quad_layers, overlay_frame, openxr_display_time))
-    }
-}
-
-impl Drop for StreamContext {
-    fn drop(&mut self) {
-        self.input_thread_running.set(false);
-        if let Some(thread) = self.input_thread.take() {
-            balvr_common::join_or_detach(thread, Duration::from_millis(500), "stream input");
-        }
     }
 }
 

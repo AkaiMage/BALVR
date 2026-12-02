@@ -153,6 +153,7 @@ struct SharedSync {
     event: Arc<OwnedHandle>,
     release_alloc: ID3D12CommandAllocator,
     release_list: ID3D12GraphicsCommandList,
+    shared: OwnedHandle,
     layout: ResourceLayout,
     app_state: D3D12_RESOURCE_STATES,
     fence_value: u64,
@@ -161,7 +162,6 @@ struct SharedSync {
 
 pub struct D3D12Image {
     texture: ID3D12Resource,
-    shared: Option<OwnedHandle>,
     sync: Option<SharedSync>,
     pub width: u32,
     pub height: u32,
@@ -189,9 +189,9 @@ impl D3D12Image {
     }
 
     pub fn shared_handle(&self) -> Option<u64> {
-        self.shared
+        self.sync
             .as_ref()
-            .map(|handle| handle.as_raw_handle() as usize as u64)
+            .map(|sync| sync.shared.as_raw_handle() as usize as u64)
     }
 
     pub fn fence_handle(&self) -> Option<u64> {
@@ -202,18 +202,15 @@ impl D3D12Image {
 
     /// Snapshot of the fence and target value to wait on after the runtime lock is dropped.
     pub fn waiter(&self) -> D3D12ImageWait {
-        match &self.sync {
-            Some(sync) => D3D12ImageWait {
-                fence: Some(sync.fence.clone()),
-                event: Some(Arc::clone(&sync.event)),
-                expected: sync.ownership.wait_target(),
-            },
-            None => D3D12ImageWait {
-                fence: None,
-                event: None,
-                expected: 0,
-            },
-        }
+        let pending = self.sync.as_ref().and_then(|sync| {
+            let expected = sync.ownership.wait_target();
+            (expected > 0).then(|| PendingFenceWait {
+                fence: sync.fence.clone(),
+                event: Arc::clone(&sync.event),
+                expected,
+            })
+        });
+        D3D12ImageWait(pending)
     }
 
     /// Called once `D3D12ImageWait::wait` completes. Transitions a 1x color image back from
@@ -371,31 +368,36 @@ impl D3D12Image {
     }
 }
 
-pub struct D3D12ImageWait {
-    fence: Option<ID3D12Fence>,
-    event: Option<Arc<OwnedHandle>>,
+struct PendingFenceWait {
+    fence: ID3D12Fence,
+    event: Arc<OwnedHandle>,
     expected: u64,
 }
+
+pub struct D3D12ImageWait(Option<PendingFenceWait>);
 
 unsafe impl Send for D3D12ImageWait {}
 
 impl D3D12ImageWait {
     pub fn wait(&self, timeout_ms: u32) -> Result<bool, ()> {
-        let (Some(fence), Some(event)) = (&self.fence, &self.event) else {
+        let Some(pending) = &self.0 else {
             return Ok(true);
         };
-        if self.expected == 0 {
-            return Ok(true);
-        }
-        let completed = unsafe { fence.GetCompletedValue() };
+        let completed = unsafe { pending.fence.GetCompletedValue() };
         if completed == u64::MAX {
             return Err(());
         }
-        if completed >= self.expected {
+        if completed >= pending.expected {
             return Ok(true);
         }
-        let raw_event = HANDLE(event.as_raw_handle());
-        if unsafe { fence.SetEventOnCompletion(self.expected, raw_event) }.is_err() {
+        let raw_event = HANDLE(pending.event.as_raw_handle());
+        if unsafe {
+            pending
+                .fence
+                .SetEventOnCompletion(pending.expected, raw_event)
+        }
+        .is_err()
+        {
             return Err(());
         }
         let res = unsafe { WaitForSingleObject(raw_event, timeout_ms) };
@@ -585,7 +587,6 @@ impl D3D12Device {
         if !share {
             return Ok(D3D12Image {
                 texture,
-                shared: None,
                 sync: None,
                 width: desc.Width as u32,
                 height: desc.Height,
@@ -621,7 +622,7 @@ impl D3D12Device {
                 .CreateSharedHandle(&child, None, GENERIC_ALL.0, PCWSTR::null())
         }
         .map_err(|error| format!("D3D12 CreateSharedHandle (resource) failed: {error}"))?;
-        let shared = Some(unsafe { OwnedHandle::from_raw_handle(tex_handle.0) });
+        let shared = unsafe { OwnedHandle::from_raw_handle(tex_handle.0) };
 
         let fence: ID3D12Fence = unsafe { self.device.CreateFence(0, D3D12_FENCE_FLAG_SHARED) }
             .map_err(|error| format!("D3D12 CreateFence failed: {error}"))?;
@@ -680,7 +681,6 @@ impl D3D12Device {
 
         Ok(D3D12Image {
             texture,
-            shared,
             sync: Some(SharedSync {
                 queue: self.queue.clone(),
                 fence,
@@ -688,6 +688,7 @@ impl D3D12Device {
                 event,
                 release_alloc,
                 release_list,
+                shared,
                 layout,
                 app_state,
                 fence_value: 0,

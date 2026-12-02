@@ -9,7 +9,7 @@ use balvr_common::{
     Pose,
     glam::{Mat3, Quat, Vec3},
 };
-use balvr_graphics::MenuQuad;
+use balvr_graphics::{MenuQuad, MenuQuadKind};
 use balvr_packets::PcTelemetry;
 use std::time::{Duration, Instant};
 
@@ -286,21 +286,14 @@ impl WristWatch {
         let hw = WATCH_W_M * 0.5;
         let hh = card_h * 0.5;
 
-        let q = |y: f32,
-                 q_hw: f32,
-                 q_hh: f32,
-                 depth: f32,
-                 color: [f32; 4],
-                 radius: f32,
-                 label: bool,
-                 label_span: [f32; 2]| MenuQuad {
-            center: Vec3::new(0.0, y, depth),
-            right: Vec3::X * q_hw,
-            up: Vec3::Y * q_hh,
-            corner_radius: radius,
-            color,
-            label,
-            label_span,
+        let q = |y: f32, q_hw: f32, q_hh: f32, depth: f32, color: [f32; 4], kind: MenuQuadKind| {
+            MenuQuad {
+                center: Vec3::new(0.0, y, depth),
+                right: Vec3::X * q_hw,
+                up: Vec3::Y * q_hh,
+                color,
+                kind,
+            }
         };
 
         let mut quads = Vec::with_capacity(2 + row_count);
@@ -310,11 +303,20 @@ impl WristWatch {
             hh + 0.0018,
             0.002,
             BG_BORDER,
-            0.009,
-            false,
-            [0.0, 1.0],
+            MenuQuadKind::Fill {
+                corner_radius: 0.009,
+            },
         ));
-        quads.push(q(0.0, hw, hh, 0.004, BG_CARD, 0.008, false, [0.0, 1.0]));
+        quads.push(q(
+            0.0,
+            hw,
+            hh,
+            0.004,
+            BG_CARD,
+            MenuQuadKind::Fill {
+                corner_radius: 0.008,
+            },
+        ));
 
         let row_colors = [TEXT_TIME, TEXT_SUB, TEXT_BATT, TEXT_MUTED];
         let top_y = hh - WATCH_PAD_Y_M - WATCH_ROW_H_M * 0.5;
@@ -326,9 +328,7 @@ impl WristWatch {
                 WATCH_ROW_H_M * 0.50,
                 0.007,
                 row_colors[idx.min(row_colors.len() - 1)],
-                0.0,
-                true,
-                span(idx),
+                MenuQuadKind::Label { span: span(idx) },
             ));
         }
 

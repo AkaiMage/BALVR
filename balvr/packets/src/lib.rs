@@ -494,6 +494,14 @@ pub struct DesktopShowSource {
     pub layout: DesktopStereoLayout,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DesktopPlaybackState {
+    Playing,
+    Paused,
+    /// Played to its end and stopped there.
+    Ended,
+}
+
 /// Where one video's playback is, for its panels' controls.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 pub struct DesktopPlayerState {
@@ -501,11 +509,9 @@ pub struct DesktopPlayerState {
     /// Seconds. 0 while unknown.
     pub duration: f64,
     pub position: f64,
-    pub playing: bool,
+    pub playback: DesktopPlaybackState,
     /// 0 to 1.
     pub volume: f32,
-    /// It played to its end and stopped there.
-    pub ended: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
@@ -643,6 +649,27 @@ pub struct TrackingData {
 /// `VideoPacketHeader::eye_index` of the foveal 4:4:4 inset stream.
 pub const FOVEAL_INSET_INDEX: u8 = 2;
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoFrameKind {
+    /// Left eye (or single side-by-side stereo picture).
+    LeftOrSideBySide,
+    /// Right eye when each eye is its own encoded picture.
+    Right,
+    /// Foveal 4:4:4 inset: both eyes' squares side by side, left eye first, with each eye's
+    /// top-left origin in that eye's encoded picture.
+    FovealInset { origins: [[u16; 2]; 2] },
+}
+
+impl VideoFrameKind {
+    pub fn eye_index(self) -> u8 {
+        match self {
+            Self::LeftOrSideBySide => 0,
+            Self::Right => 1,
+            Self::FovealInset { .. } => FOVEAL_INSET_INDEX,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct VideoPacketHeader {
     pub timestamp: Duration,
@@ -653,11 +680,7 @@ pub struct VideoPacketHeader {
     /// False while more slices of this timestamp are still coming. The decoder submits the
     /// concatenated slices once, on the packet that finishes the frame.
     pub is_frame_complete: bool,
-    /// 0 is the left eye, 1 is the right eye. A side-by-side frame uses 0.
-    /// 2 is the foveal 4:4:4 inset: both eyes' squares side by side, left eye first.
-    pub eye_index: u8,
-    /// Top-left of each eye's inset square in that eye's encoded picture. Set on inset packets.
-    pub foveal_inset_origins: Option<[[u16; 2]; 2]>,
+    pub kind: VideoFrameKind,
     /// Per-frame sRGB toe-lift transport strength `k` (`0.0` = off) used to encode this frame.
     pub transport_toe_k: f32,
 }

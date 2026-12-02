@@ -57,6 +57,48 @@ use stream::StreamContext;
 
 /// How long a stream that wants passthrough waits before asking again after a failed creation.
 const PASSTHROUGH_RETRY: Duration = Duration::from_secs(1);
+
+/// RAII wrapper for a restartable background thread paired with its stop flag.
+/// A thread that exceeds the join timeout keeps its own old `Arc<RelaxedAtomic>` (already `false`),
+/// so restarting never accidentally re-enables a detached thread.
+pub(crate) struct ManagedThread {
+    name: &'static str,
+    running: Arc<balvr_common::RelaxedAtomic>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl ManagedThread {
+    pub(crate) fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            running: Arc::new(balvr_common::RelaxedAtomic::new(false)),
+            handle: None,
+        }
+    }
+
+    pub(crate) fn stop(&mut self) {
+        self.running.set(false);
+        if let Some(handle) = self.handle.take() {
+            balvr_common::join_or_detach(handle, Duration::from_millis(500), self.name);
+        }
+    }
+
+    pub(crate) fn restart(
+        &mut self,
+        f: impl FnOnce(Arc<balvr_common::RelaxedAtomic>) + Send + 'static,
+    ) {
+        self.stop();
+        let running = Arc::new(balvr_common::RelaxedAtomic::new(true));
+        self.running = Arc::clone(&running);
+        self.handle = Some(thread::spawn(move || f(running)));
+    }
+}
+
+impl Drop for ManagedThread {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
 /// A gap this long between frames can make Pico tear its passthrough down.
 const PASSTHROUGH_STALL: Duration = Duration::from_millis(500);
 /// Frames to wait after a stall before creating the passthrough layer again.

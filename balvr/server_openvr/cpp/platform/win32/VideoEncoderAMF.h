@@ -6,6 +6,7 @@
 #include "shared/vk/VkFrameRenderer.h"
 
 #include <memory>
+#include <optional>
 
 #include "../../shared/amf/public/common/AMFFactory.h"
 #include "../../shared/amf/public/common/AMFSTL.h"
@@ -198,7 +199,7 @@ private:
         // Restore AMF's original AllocSurface semaphore before dropping `surface` so AMF destroys
         // its own semaphore (no leak) and never double-destroys `fallbackSem`.
         void ReleaseSurface(balvr::vk::VkContext& ctx) {
-            ctx.DestroyYuvImageViews(yuv);
+            ctx.DestroyYuvImage(yuv);
             if (surface && surface->GetMemoryType() == amf::AMF_MEMORY_VULKAN) {
                 amf::AMFPlane* plane0 = surface->GetPlaneAt(0);
                 auto* view0
@@ -236,23 +237,28 @@ private:
     // a second are encoded, because the target is spread over m_refreshRate frames.
     amf_int64 m_bitrateLimit = 0;
     // Last rate-control properties applied to AMF; skip redundant SetProperty calls when steady.
-    amf_int64 m_appliedBitrate = -1;
-    amf_int64 m_appliedPeakBitrate = -1;
-    amf_int64 m_appliedVbvBufferSize = -1;
+    struct AppliedRateControl {
+        amf_int64 bitrate = 0;
+        amf_int64 peakBitrate = 0;
+        amf_int64 vbvBufferSize = 0;
+    };
+    std::optional<AppliedRateControl> m_appliedRateControl;
 
     bool m_hasQueryTimeout;
     bool m_hasPreAnalysis;
-    bool m_hasCenterRoi;
-    amf::AMFSurfacePtr m_roiSurface;
-    // Cached integer block map so micro-jitter in eye tracking doesn't reallocate and re-upload
-    // an identical GRAY32 ROI surface to the GPU every frame.
-    std::vector<uint32_t> m_roiScratch;
-    std::vector<uint32_t> m_roiLastValues;
-    int m_roiLastCols = 0;
-    int m_roiLastRows = 0;
-    // Eye center shifts the ROI map was last written for.
-    float m_roiEyeShifts[2][2] = {};
-    RgbToNv12::InsetDisc m_roiInsetDisc;
+    struct CenterRoiState {
+        amf::AMFSurfacePtr surface;
+        // Cached integer block map so micro-jitter in eye tracking doesn't reallocate and re-upload
+        // an identical GRAY32 ROI surface to the GPU every frame.
+        std::vector<uint32_t> scratch;
+        std::vector<uint32_t> lastValues;
+        int lastCols = 0;
+        int lastRows = 0;
+        // Eye center shifts the ROI map was last written for.
+        float eyeShifts[2][2] = {};
+        RgbToNv12::InsetDisc insetDisc{};
+    };
+    std::optional<CenterRoiState> m_centerRoi;
 
     enum class AmfOutputMode : uint8_t {
         WholeFrame,

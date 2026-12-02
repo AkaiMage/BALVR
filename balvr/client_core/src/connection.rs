@@ -17,7 +17,7 @@ use balvr_packets::{
     AUDIO, ClientConnectionResult, ClientControlPacket, ClientStatistics, ClientStreamConfig,
     ConnectionAcceptedInfo, DESKTOP_VIDEO, DesktopVideoPacketHeader, FOVEAL_INSET_INDEX, HAPTICS,
     Haptics, STATISTICS, ServerControlPacket, StreamConfigPacket, TRACKING, TrackingData, VIDEO,
-    VideoPacketHeader, VideoStreamingCapabilities, VideoStreamingCapabilitiesExt,
+    VideoFrameKind, VideoPacketHeader, VideoStreamingCapabilities, VideoStreamingCapabilitiesExt,
 };
 use balvr_session::{SocketProtocol, settings_schema::Switch};
 use balvr_sockets::{
@@ -464,47 +464,48 @@ fn vr_video_receive_loop(
             continue;
         }
 
-        if header.eye_index == FOVEAL_INSET_INDEX {
-            // A gap in the shared video stream may have been an H.264 packet. This
-            // inset packet itself arrived whole and is still decoded.
-            if data.had_packet_loss() {
-                let now = Instant::now();
-                for assembler in &mut assemblers {
-                    assembler.mark_corrupted();
+        let eye = match header.kind {
+            VideoFrameKind::FovealInset { origins } => {
+                // A gap in the shared video stream may have been an H.264 packet. This
+                // inset packet itself arrived whole and is still decoded.
+                if data.had_packet_loss() {
+                    let now = Instant::now();
+                    for assembler in &mut assemblers {
+                        assembler.mark_corrupted();
+                    }
+                    if idr_gate.request(0, now) | idr_gate.request(1, now) {
+                        request_idr(&ctx);
+                        warn!("Network dropped video packet");
+                    }
                 }
-                if idr_gate.request(0, now) | idr_gate.request(1, now) {
-                    request_idr(&ctx);
-                    warn!("Network dropped video packet");
+                // The inset is optional and intra-only: it never takes part in IDR
+                // recovery, frame metadata or statistics. One packet is one whole inset.
+                if !header.is_frame_complete {
+                    continue;
                 }
-            }
-            // The inset is optional and intra-only: it never takes part in IDR
-            // recovery, frame metadata or statistics. One packet is one whole inset.
-            let Some(origins) = header.foveal_inset_origins else {
+                {
+                    // Origins must be available before the decoder can return this inset.
+                    let queue_mut = &mut *ctx.foveal_inset_queue.lock();
+                    queue_mut.push_back((
+                        header.timestamp,
+                        ReceivedFovealInset {
+                            origins,
+                            received: Instant::now(),
+                        },
+                    ));
+                    while queue_mut.len() > FOVEAL_INSET_HISTORY_SIZE {
+                        queue_mut.pop_front();
+                    }
+                }
+                // A saturated inset decoder only costs this frame's inset.
+                if let Some(callback) = &mut *ctx.decoder_callback.lock() {
+                    callback(header.timestamp, FOVEAL_INSET_INDEX, nal);
+                }
                 continue;
-            };
-            if !header.is_frame_complete {
-                continue;
             }
-            {
-                // Origins must be available before the decoder can return this inset.
-                let queue_mut = &mut *ctx.foveal_inset_queue.lock();
-                queue_mut.push_back((
-                    header.timestamp,
-                    ReceivedFovealInset {
-                        origins,
-                        received: Instant::now(),
-                    },
-                ));
-                while queue_mut.len() > FOVEAL_INSET_HISTORY_SIZE {
-                    queue_mut.pop_front();
-                }
-            }
-            // A saturated inset decoder only costs this frame's inset.
-            if let Some(callback) = &mut *ctx.decoder_callback.lock() {
-                callback(header.timestamp, header.eye_index, nal);
-            }
-            continue;
-        }
+            VideoFrameKind::LeftOrSideBySide => 0usize,
+            VideoFrameKind::Right => 1usize,
+        };
 
         if data.had_packet_loss() {
             // Both eyes share one video stream, so a lost packet may belong to either eye.
@@ -519,7 +520,6 @@ fn vr_video_receive_loop(
             continue;
         }
 
-        let eye = usize::from(header.eye_index.min(1));
         let outcome = assemblers[eye].push(
             header.timestamp,
             header.is_idr,
@@ -541,7 +541,7 @@ fn vr_video_receive_loop(
             stats.report_video_packet_received(header.timestamp);
         }
 
-        if header.eye_index == 0 {
+        if eye == 0 {
             // Metadata must be available before the decoder can return this frame.
             let queue_mut = &mut *ctx.video_frame_metadata_queue.lock();
             queue_mut.push_back((
@@ -562,7 +562,7 @@ fn vr_video_receive_loop(
             .decoder_callback
             .lock()
             .as_mut()
-            .is_some_and(|callback| callback(header.timestamp, header.eye_index, &frame));
+            .is_some_and(|callback| callback(header.timestamp, eye as u8, &frame));
         assemblers[eye].recycle(frame);
 
         if submitted {

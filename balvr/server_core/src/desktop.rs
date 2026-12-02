@@ -70,7 +70,8 @@ pub fn negotiate(
     game_audio_sample_rate: u32,
     wired: bool,
 ) -> (DesktopNegotiatedConfig, DesktopServerConfig) {
-    let refresh_rate = connection::closest_refresh_rate(&caps.refresh_rates, picture.preferred_fps);
+    let refresh_rate = connection::closest_refresh_rate(&caps.refresh_rates, picture.preferred_fps)
+        .unwrap_or(picture.preferred_fps.max(1.0));
     if !caps.refresh_rates.contains(&picture.preferred_fps) {
         warn!("Chosen refresh rate not supported. Using {refresh_rate}Hz");
     }
@@ -254,25 +255,33 @@ pub struct DesktopSendOutcome {
     pub request_idr: bool,
 }
 
+#[derive(Default)]
+enum DesktopVideoState {
+    #[default]
+    Disconnected,
+    Connected {
+        sender: SyncSender<DesktopVideoPacket>,
+        streams: BTreeMap<u8, StreamSendState>,
+        recent_frames: VecDeque<RecentFrame>,
+    },
+}
+
 /// The desktop video queue of the connected headset, with per-stream IDR and loss handling.
 #[derive(Default)]
-pub struct DesktopVideo {
-    sender: Option<SyncSender<DesktopVideoPacket>>,
-    streams: BTreeMap<u8, StreamSendState>,
-    recent_frames: VecDeque<RecentFrame>,
-}
+pub struct DesktopVideo(DesktopVideoState);
 
 impl DesktopVideo {
     /// A headset connected. Every stream waits for an IDR again.
     pub fn connect(&mut self, sender: SyncSender<DesktopVideoPacket>) {
-        *self = Self {
-            sender: Some(sender),
-            ..Default::default()
+        self.0 = DesktopVideoState::Connected {
+            sender,
+            streams: BTreeMap::new(),
+            recent_frames: VecDeque::new(),
         };
     }
 
     pub fn disconnect(&mut self) {
-        *self = Self::default();
+        self.0 = DesktopVideoState::Disconnected;
     }
 
     /// Queues one packet. None while no headset is connected.
@@ -286,29 +295,35 @@ impl DesktopVideo {
         payload: Vec<u8>,
         avoid_video_glitching: bool,
     ) -> Option<DesktopSendOutcome> {
-        let sender = self.sender.as_ref()?;
+        let DesktopVideoState::Connected {
+            sender,
+            streams,
+            recent_frames,
+        } = &mut self.0
+        else {
+            return None;
+        };
         let mut outcome = DesktopSendOutcome::default();
 
-        let frame_index = match self
-            .recent_frames
+        let frame_index = match recent_frames
             .iter()
             .position(|frame| frame.timestamp == timestamp)
         {
             Some(index) => index,
             None => {
                 outcome.frame_started = true;
-                if self.recent_frames.len() == RECENT_FRAMES {
-                    self.recent_frames.pop_front();
+                if recent_frames.len() == RECENT_FRAMES {
+                    recent_frames.pop_front();
                 }
-                self.recent_frames.push_back(RecentFrame {
+                recent_frames.push_back(RecentFrame {
                     timestamp,
                     counted: false,
                 });
-                self.recent_frames.len() - 1
+                recent_frames.len() - 1
             }
         };
 
-        let state = self.streams.entry(stream).or_default();
+        let state = streams.entry(stream).or_default();
 
         let bytes = match &mut state.pending_bytes {
             Some((pending_timestamp, bytes)) if *pending_timestamp == timestamp => {
@@ -322,7 +337,7 @@ impl DesktopVideo {
         };
         if is_frame_complete {
             state.pending_bytes = None;
-            let frame = &mut self.recent_frames[frame_index];
+            let frame = &mut recent_frames[frame_index];
             outcome.picture_complete = Some((bytes, !frame.counted));
             frame.counted = true;
         }

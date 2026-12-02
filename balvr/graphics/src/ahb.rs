@@ -73,6 +73,23 @@ impl ImportedAhb {
     }
 }
 
+/// Color-space / range provenance of an imported frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImportColorSpace {
+    /// Standard AHB RGBA/RGB texture (may require limited-range expansion if configured).
+    StandardAhb,
+    /// External YUV AHB with hardware `VkSamplerYcbcrConversion` (range handled by sampler).
+    ExternalYuvAhb,
+    /// Same-device native Vulkan RGBA image produced by PyroWave (already full-range).
+    NativeFullRangeVk,
+}
+
+impl ImportColorSpace {
+    pub fn needs_limited_range_fix(self) -> bool {
+        matches!(self, Self::StandardAhb)
+    }
+}
+
 /// Snapshot of an imported AHB or native Vulkan image ready for shader sampling in a frame.
 #[derive(Clone, Copy)]
 pub(crate) struct PreparedImport {
@@ -80,7 +97,7 @@ pub(crate) struct PreparedImport {
     pub descriptor_set: vk::DescriptorSet,
     pub layout_key: AhbLayoutKey,
     pub set_layout: vk::DescriptorSetLayout,
-    pub is_external_yuv: bool,
+    pub color_space: ImportColorSpace,
     pub old_layout: vk::ImageLayout,
     pub new_layout: vk::ImageLayout,
     pub scale: Vec2,
@@ -94,7 +111,11 @@ impl PreparedImport {
             descriptor_set: imported.descriptor_set,
             layout_key: imported.layout_key,
             set_layout: imported.set_layout,
-            is_external_yuv: imported.is_external_yuv(),
+            color_space: if imported.is_external_yuv() {
+                ImportColorSpace::ExternalYuvAhb
+            } else {
+                ImportColorSpace::StandardAhb
+            },
             old_layout,
             new_layout,
             scale,
@@ -113,7 +134,7 @@ impl PreparedImport {
             descriptor_set,
             layout_key,
             set_layout,
-            is_external_yuv: true,
+            color_space: ImportColorSpace::NativeFullRangeVk,
             old_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             new_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             scale,

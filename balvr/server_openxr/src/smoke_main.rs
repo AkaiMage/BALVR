@@ -210,14 +210,11 @@ fn fake_snapshot() -> SessionSnapshot {
         use_10bit: false,
         encoding_gamma: 1.0,
         enable_hdr: false,
-        decoder_max_level: 0,
-        decoder_high_tier: false,
-        decoder_max_bitrate: 0,
+        decoder_limits: None,
         foveated: None,
         foveation_centers: None,
         eye_gaze: Some(gaze_pose()),
-        foveal_inset_size: 0,
-        foveal_inset_bitrate_bps: 0,
+        foveal_inset: None,
         next_vsync_ns: 0,
         color_correction: None,
         game_eye_gaze: true,
@@ -294,10 +291,8 @@ fn start_fake_driver() -> Result<(), String> {
 
 fn serve_fake_driver(mut pipe: File) {
     let mut payload = Vec::new();
-    while let Ok(tag) =
-        openxr_session::read_framed(&mut pipe, &mut payload, openxr_session::MAX_PAYLOAD)
-    {
-        let response = if tag == openxr_session::SNAPSHOT {
+    while let Ok(tag) = openxr_session::read_packet(&mut pipe, &mut payload) {
+        let response = if tag == openxr_session::PacketTag::Snapshot {
             openxr_session::encode_snapshot(&fake_snapshot())
         } else {
             vec![1]

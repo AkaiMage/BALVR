@@ -452,6 +452,31 @@ struct SessionRec {
 
 const TRACKING_HISTORY_CAPACITY: usize = 32;
 
+#[derive(Clone, Copy)]
+struct TrackedMotion {
+    pose: PoseMsg,
+    linear_vel: Vec3,
+    angular_vel: Vec3,
+}
+
+impl TrackedMotion {
+    fn from_msg(pose: PoseMsg, linear_vel: [f32; 3], angular_vel: [f32; 3]) -> Option<Self> {
+        pose.valid.then(|| Self {
+            pose,
+            linear_vel: Vec3::from_array(linear_vel),
+            angular_vel: Vec3::from_array(angular_vel),
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct GazeSample {
+    pose: PoseMsg,
+    /// Runtime time the current gaze arrived. The pipe carries no sample time; the head pose that
+    /// comes with the gaze is treated as sampled now in the same way.
+    time: i64,
+}
+
 struct Runtime {
     /// Pipe to the compositor. Clone the `Arc` and drop the runtime lock before any call that
     /// waits, so the render thread can still release swapchain images.
@@ -480,18 +505,8 @@ struct Runtime {
     bindings: Vec<Binding>,
     cached_left_profile: Option<u64>,
     cached_right_profile: Option<u64>,
-    left_pose: PoseMsg,
-    left_linear_vel: [f32; 3],
-    left_angular_vel: [f32; 3],
-    right_pose: PoseMsg,
-    right_linear_vel: [f32; 3],
-    right_angular_vel: [f32; 3],
-    left_aim_pose: PoseMsg,
-    left_aim_linear_vel: [f32; 3],
-    left_aim_angular_vel: [f32; 3],
-    right_aim_pose: PoseMsg,
-    right_aim_linear_vel: [f32; 3],
-    right_aim_angular_vel: [f32; 3],
+    grip: [Option<TrackedMotion>; 2],
+    aim: [Option<TrackedMotion>; 2],
     /// OpenXR runtime time (nanoseconds) that the latest controller poses are already predicted to.
     controllers_target_time: i64,
     left_skeleton: Option<[PoseMsg; 26]>,
@@ -504,12 +519,9 @@ struct Runtime {
     hand_tracking_extension: bool,
     /// The compositor may give games the eye gaze.
     eye_gaze_supported: bool,
-    /// In the head's tracking space, -Z along the gaze. Not valid while the eyes are closed or
+    /// In the head's tracking space, -Z along the gaze. `None` while the eyes are closed or
     /// untracked.
-    gaze: PoseMsg,
-    /// Runtime time the current gaze arrived. The pipe carries no sample time; the head pose that
-    /// comes with the gaze is treated as sampled now in the same way.
-    gaze_time: i64,
+    gaze: Option<GazeSample>,
     buttons: HashMap<u64, f32>,
     last_input: HashMap<(u64, u64), (f32, f32, i64)>,
     synced_inputs: HashMap<(u64, u64), SyncedInput>,
@@ -886,18 +898,8 @@ unsafe extern "system" fn xr_create_instance(
         bindings: Vec::new(),
         cached_left_profile: None,
         cached_right_profile: None,
-        left_pose: PoseMsg::INVALID,
-        left_linear_vel: [0.0; 3],
-        left_angular_vel: [0.0; 3],
-        right_pose: PoseMsg::INVALID,
-        right_linear_vel: [0.0; 3],
-        right_angular_vel: [0.0; 3],
-        left_aim_pose: PoseMsg::INVALID,
-        left_aim_linear_vel: [0.0; 3],
-        left_aim_angular_vel: [0.0; 3],
-        right_aim_pose: PoseMsg::INVALID,
-        right_aim_linear_vel: [0.0; 3],
-        right_aim_angular_vel: [0.0; 3],
+        grip: [None; 2],
+        aim: [None; 2],
         controllers_target_time: 0,
         left_skeleton: None,
         right_skeleton: None,
@@ -905,8 +907,7 @@ unsafe extern "system" fn xr_create_instance(
         eye_gaze_extension,
         hand_tracking_extension,
         eye_gaze_supported: link_eye_gaze,
-        gaze: PoseMsg::INVALID,
-        gaze_time: 0,
+        gaze: None,
         buttons: HashMap::new(),
         last_input: HashMap::new(),
         synced_inputs: HashMap::new(),
@@ -1380,18 +1381,22 @@ impl Runtime {
 
     fn apply_controllers(&mut self, msg: crate::protocol::ControllersMsg) {
         let now = self.qpc_to_time(qpc_now());
-        self.left_pose = msg.left;
-        self.left_linear_vel = msg.left_linear_vel;
-        self.left_angular_vel = msg.left_angular_vel;
-        self.right_pose = msg.right;
-        self.right_linear_vel = msg.right_linear_vel;
-        self.right_angular_vel = msg.right_angular_vel;
-        self.left_aim_pose = msg.left_aim;
-        self.left_aim_linear_vel = msg.left_aim_linear_vel;
-        self.left_aim_angular_vel = msg.left_aim_angular_vel;
-        self.right_aim_pose = msg.right_aim;
-        self.right_aim_linear_vel = msg.right_aim_linear_vel;
-        self.right_aim_angular_vel = msg.right_aim_angular_vel;
+        self.grip = [
+            TrackedMotion::from_msg(msg.left, msg.left_linear_vel, msg.left_angular_vel),
+            TrackedMotion::from_msg(msg.right, msg.right_linear_vel, msg.right_angular_vel),
+        ];
+        self.aim = [
+            TrackedMotion::from_msg(
+                msg.left_aim,
+                msg.left_aim_linear_vel,
+                msg.left_aim_angular_vel,
+            ),
+            TrackedMotion::from_msg(
+                msg.right_aim,
+                msg.right_aim_linear_vel,
+                msg.right_aim_angular_vel,
+            ),
+        ];
         let age_ns = i64::try_from(msg.snapshot_age_ns)
             .unwrap_or(0)
             .clamp(0, 100_000_000);
@@ -1401,10 +1406,10 @@ impl Runtime {
         self.controllers_target_time = now.saturating_sub(age_ns).saturating_add(latency_ns);
         self.left_skeleton = msg.left_skeleton;
         self.right_skeleton = msg.right_skeleton;
-        if msg.gaze.valid {
-            self.gaze_time = now;
-        }
-        self.gaze = msg.gaze;
+        self.gaze = msg.gaze.valid.then_some(GazeSample {
+            pose: msg.gaze,
+            time: now,
+        });
         self.buttons.clear();
         self.buttons.extend(msg.buttons);
     }
@@ -1612,48 +1617,27 @@ impl Runtime {
         let binding = self.active_bindings(action, subaction).next()?;
         let path = &binding.path;
         if is_gaze_path(path) {
-            return Some((self.gaze, Vec3::ZERO, Vec3::ZERO))
-                .filter(|(gaze, _, _)| gaze.valid && self.gaze_available());
+            return self
+                .gaze_available()
+                .then_some(self.gaze)
+                .flatten()
+                .map(|gaze| (gaze.pose, Vec3::ZERO, Vec3::ZERO));
         }
-        let is_right = path.contains("/right");
+        let hand = usize::from(path.contains("/right"));
+        if path.contains("aim")
+            && let Some(aim) = self.aim[hand]
+        {
+            return Some((aim.pose, aim.linear_vel, aim.angular_vel));
+        }
+        let grip = self.grip[hand]?;
         if path.contains("aim") {
-            let (aim, aim_lin, aim_ang) = if is_right {
-                (
-                    self.right_aim_pose,
-                    Vec3::from_array(self.right_aim_linear_vel),
-                    Vec3::from_array(self.right_aim_angular_vel),
-                )
-            } else {
-                (
-                    self.left_aim_pose,
-                    Vec3::from_array(self.left_aim_linear_vel),
-                    Vec3::from_array(self.left_aim_angular_vel),
-                )
-            };
-            if aim.valid {
-                return Some((aim, aim_lin, aim_ang));
-            }
-        }
-        let (pose, lin, ang) = if is_right {
-            (
-                self.right_pose,
-                Vec3::from_array(self.right_linear_vel),
-                Vec3::from_array(self.right_angular_vel),
-            )
+            Some(fallback_aim_pose_and_vel(
+                grip.pose,
+                grip.linear_vel,
+                grip.angular_vel,
+            ))
         } else {
-            (
-                self.left_pose,
-                Vec3::from_array(self.left_linear_vel),
-                Vec3::from_array(self.left_angular_vel),
-            )
-        };
-        if !pose.valid {
-            return None;
-        }
-        if path.contains("aim") {
-            Some(fallback_aim_pose_and_vel(pose, lin, ang))
-        } else {
-            Some((pose, lin, ang))
+            Some((grip.pose, grip.linear_vel, grip.angular_vel))
         }
     }
 
@@ -1720,7 +1704,7 @@ impl Runtime {
                 }
                 let pose = base * rec.offset;
                 let offset_lin = lin + ang.cross(base.orientation * rec.offset.position);
-                let gaze_time = is_gaze.then_some(self.gaze_time);
+                let gaze_time = is_gaze.then(|| self.gaze.map(|g| g.time)).flatten();
                 Ok(Some((pose, offset_lin, ang, tracked, gaze_time)))
             }
         }

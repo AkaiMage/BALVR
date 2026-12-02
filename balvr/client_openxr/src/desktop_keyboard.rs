@@ -11,7 +11,7 @@ use balvr_common::{
     Pose,
     glam::{Mat3, Quat, Vec3},
 };
-use balvr_graphics::{KEY_LABEL_ASPECT, MenuQuad};
+use balvr_graphics::{KEY_LABEL_ASPECT, MenuQuad, MenuQuadKind};
 use balvr_packets::DesktopKey;
 use std::time::{Duration, Instant};
 
@@ -1212,10 +1212,10 @@ fn rect(center_x: f32, center_y: f32, half_w: f32, half_h: f32, radius: f32) -> 
         center: Vec3::new(center_x, center_y, 0.0),
         right: Vec3::new(half_w.max(0.0), 0.0, 0.0),
         up: Vec3::new(0.0, half_h.max(0.0), 0.0),
-        corner_radius: radius,
         color: [1.0; 4],
-        label: false,
-        label_span: [0.0, 1.0],
+        kind: MenuQuadKind::Fill {
+            corner_radius: radius,
+        },
     }
 }
 
@@ -1233,10 +1233,10 @@ fn stroke(
         center: Vec3::new(center_x, center_y, 0.0),
         right: Vec3::new(cos, sin, 0.0) * half_length,
         up: Vec3::new(-sin, cos, 0.0) * half_thickness,
-        corner_radius: half_thickness,
         color,
-        label: false,
-        label_span: [0.0, 1.0],
+        kind: MenuQuadKind::Fill {
+            corner_radius: half_thickness,
+        },
     }
 }
 
@@ -1245,10 +1245,8 @@ fn legend(center_x: f32, center_y: f32, height: f32, span: [f32; 2], color: [f32
         center: Vec3::new(center_x, center_y, 0.0),
         right: Vec3::new(height * KEY_LABEL_ASPECT * 0.5, 0.0, 0.0),
         up: Vec3::new(0.0, height * 0.5, 0.0),
-        corner_radius: 0.0,
         color,
-        label: true,
-        label_span: span,
+        kind: MenuQuadKind::Label { span },
     }
 }
 

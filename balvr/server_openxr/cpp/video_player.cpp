@@ -244,25 +244,60 @@ private:
     ComPtr<IMFSourceResolver> m_resolver;
 };
 
+// Capture-thread-only video frame surface; resizing atomically clears has_frame.
+struct VideoSurface {
+    ComPtr<ID3D11Texture2D> texture;
+    bool has_frame = false;
+
+    bool ensure_size(ID3D11Device* device, UINT width, UINT height) {
+        if (texture) {
+            D3D11_TEXTURE2D_DESC have{};
+            texture->GetDesc(&have);
+            if (have.Width == width && have.Height == height) {
+                return true;
+            }
+            texture.Reset();
+            has_frame = false;
+        }
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = width;
+        desc.Height = height;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(device->CreateTexture2D(&desc, nullptr, &texture))) {
+            fprintf(stderr, "BALVR desktop: no %ux%u texture for a video\n", width, height);
+            return false;
+        }
+        return true;
+    }
+
+    ID3D11Texture2D* ready_texture() const { return has_frame ? texture.Get() : nullptr; }
+};
+
 struct Video {
     // Held for every engine call, so a close cannot shut the engine down under another call.
     std::mutex lock;
     ComPtr<IMFDXGIDeviceManager> manager;
     ComPtr<VideoNotify> notify;
     ComPtr<VideoSourceExtension> extension;
+    // Reset to null immediately after Shutdown(); null means shut down.
     ComPtr<IMFMediaEngine> engine;
-    // The engine was shut down by a close; no call may reach it after that.
-    bool shut = false;
     // Capture thread only: the latest frame at the native size, once one was transferred.
-    ComPtr<ID3D11Texture2D> texture;
-    bool framed = false;
+    VideoSurface surface;
     uint64_t serial = 0;
 
-    ~Video() {
-        if (engine && !shut) {
+    void shutdown_locked() {
+        if (engine) {
             engine->Shutdown();
+            engine.Reset();
         }
     }
+
+    ~Video() { shutdown_locked(); }
 };
 
 std::mutex g_videos_lock;
@@ -292,40 +327,13 @@ bool media_foundation_ready() {
     return ready;
 }
 
-// A render target for the engine's video processor and a shader resource for composition.
-bool ensure_texture(ID3D11Device* device, Video& video, UINT width, UINT height) {
-    if (video.texture) {
-        D3D11_TEXTURE2D_DESC have{};
-        video.texture->GetDesc(&have);
-        if (have.Width == width && have.Height == height) {
-            return true;
-        }
-        video.texture.Reset();
-        video.framed = false;
-    }
-    D3D11_TEXTURE2D_DESC desc{};
-    desc.Width = width;
-    desc.Height = height;
-    desc.MipLevels = 1;
-    desc.ArraySize = 1;
-    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    desc.SampleDesc.Count = 1;
-    desc.Usage = D3D11_USAGE_DEFAULT;
-    desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-    if (FAILED(device->CreateTexture2D(&desc, nullptr, &video.texture))) {
-        fprintf(stderr, "BALVR desktop: no %ux%u texture for a video\n", width, height);
-        return false;
-    }
-    return true;
-}
-
 template <typename Call> bool with_engine(uint32_t id, Call call) {
     std::shared_ptr<Video> video = find_video(id);
     if (!video) {
         return false;
     }
     std::lock_guard<std::mutex> guard(video->lock);
-    return !video->shut && SUCCEEDED(call(video->engine.Get()));
+    return video->engine && SUCCEEDED(call(video->engine.Get()));
 }
 
 } // namespace
@@ -419,22 +427,22 @@ ID3D11Texture2D* video_player_capture(ID3D11Device* device, uint32_t id, const u
     std::lock_guard<std::mutex> guard(video->lock);
     LONGLONG pts = 0;
     // S_OK only when the engine has a frame due that was not handed out yet.
-    if (!video->shut && video->engine->OnVideoStreamTick(&pts) == S_OK) {
+    if (video->engine && video->engine->OnVideoStreamTick(&pts) == S_OK) {
         DWORD width = 0;
         DWORD height = 0;
         if (SUCCEEDED(video->engine->GetNativeVideoSize(&width, &height)) && width && height
-            && ensure_texture(device, *video, width, height)) {
+            && video->surface.ensure_size(device, width, height)) {
             RECT target{ 0, 0, static_cast<LONG>(width), static_cast<LONG>(height) };
             MFARGB black{ 0, 0, 0, 255 };
             if (SUCCEEDED(video->engine->TransferVideoFrame(
-                    video->texture.Get(), nullptr, &target, &black
+                    video->surface.texture.Get(), nullptr, &target, &black
                 ))) {
-                video->framed = true;
+                video->surface.has_frame = true;
                 video->serial = next_content_serial();
             }
         }
     }
-    return video->framed ? video->texture.Get() : nullptr;
+    return video->surface.ready_texture();
 }
 
 void video_player_end_frame() { g_frame_videos.clear(); }
@@ -452,10 +460,7 @@ extern "C" void balvr_desktop_video_close(uint32_t id) {
         g_videos.erase(found);
     }
     std::lock_guard<std::mutex> guard(video->lock);
-    if (!video->shut) {
-        video->engine->Shutdown();
-        video->shut = true;
-    }
+    video->shutdown_locked();
 }
 
 // Playing after the end starts over from the beginning.
@@ -497,7 +502,7 @@ extern "C" bool balvr_desktop_video_status(uint32_t id, DesktopVideoStatus* out)
         return false;
     }
     std::lock_guard<std::mutex> guard(video->lock);
-    if (video->shut) {
+    if (!video->engine) {
         return false;
     }
     IMFMediaEngine* engine = video->engine.Get();

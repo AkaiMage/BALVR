@@ -923,8 +923,7 @@ VideoEncoderAMF::VideoEncoderAMF(std::shared_ptr<CD3DRender> d3dRender, int widt
     , m_surfaceFormat(amf::AMF_SURFACE_RGBA)
     , m_use10bit(Settings_Instance()->m_use10bitEncoder)
     , m_hasQueryTimeout(false)
-    , m_hasPreAnalysis(false)
-    , m_hasCenterRoi(false) {
+    , m_hasPreAnalysis(false) {
     if (Settings_Instance()->m_enableHdr) {
         // Bypass preprocessor and converters for HDR, since it will already be YUV
         m_surfaceFormat = m_use10bit ? amf::AMF_SURFACE_P010 : amf::AMF_SURFACE_NV12;
@@ -946,8 +945,7 @@ VideoEncoderAMF::VideoEncoderAMF(
       )
     , m_use10bit(Settings_Instance()->m_use10bitEncoder)
     , m_hasQueryTimeout(false)
-    , m_hasPreAnalysis(false)
-    , m_hasCenterRoi(false) { }
+    , m_hasPreAnalysis(false) { }
 
 VideoEncoderAMF::~VideoEncoderAMF() {
     if (m_factoryInitialized) {
@@ -1075,13 +1073,11 @@ bool VideoEncoderAMF::SetBitrate(
         peak = (std::min)(AmfPeakBitrate(bitRate), (amf_int64)m_bitrateLimit);
     }
     const amf_int64 vbv = AmfVbvBufferSize(codec, bitRate, frameRate, startup);
-    if (!startup && bitRate == m_appliedBitrate && peak == m_appliedPeakBitrate
-        && vbv == m_appliedVbvBufferSize) {
+    if (!startup && m_appliedRateControl && bitRate == m_appliedRateControl->bitrate
+        && peak == m_appliedRateControl->peakBitrate && vbv == m_appliedRateControl->vbvBufferSize) {
         return false;
     }
-    m_appliedBitrate = bitRate;
-    m_appliedPeakBitrate = peak;
-    m_appliedVbvBufferSize = vbv;
+    m_appliedRateControl = AppliedRateControl{ bitRate, peak, vbv };
     encoder->SetProperty(
         AmfProp(
             codec,
@@ -1820,11 +1816,8 @@ void VideoEncoderAMF::Initialize() {
 void VideoEncoderAMF::Shutdown() {
     Debug("Shutting down VideoEncoderAMF.\n");
 
-    m_roiSurface = nullptr;
-    m_roiLastValues.clear();
-    m_roiLastCols = 0;
-    m_roiLastRows = 0;
-    m_hasCenterRoi = false;
+    m_centerRoi.reset();
+    m_appliedRateControl.reset();
 
     delete m_pipeline;
     m_pipeline = nullptr;
@@ -1976,11 +1969,7 @@ bool ProbeAmfRoiSupport(const amf::AMFContextPtr& ctx, int codec, bool isVulkan)
 } // namespace
 
 void VideoEncoderAMF::PrepareCenterRoi(amf::AMFComponentPtr encoder) {
-    m_roiSurface = nullptr;
-    m_roiLastValues.clear();
-    m_roiLastCols = 0;
-    m_roiLastRows = 0;
-    m_hasCenterRoi = false;
+    m_centerRoi.reset();
     const bool foveated = Settings_Instance()->m_enableFoveatedEncoding;
     if (!Settings_Instance()->m_amf.centerBitratePriority
         || (Picture() == EncodedPicture::Flat && !foveated)) {
@@ -2011,6 +2000,7 @@ void VideoEncoderAMF::PrepareCenterRoi(amf::AMFComponentPtr encoder) {
         return;
     }
 
+    m_centerRoi.emplace();
     bool written;
     if (Picture() == EncodedPicture::Flat) {
         // A desktop stream moves its map with UpdateCenterRoi once its views are known.
@@ -2023,9 +2013,9 @@ void VideoEncoderAMF::PrepareCenterRoi(amf::AMFComponentPtr encoder) {
         written = WriteEyeCenterRoi(Settings_Instance()->m_foveatedEncoding.centerShifts);
     }
     if (!written) {
+        m_centerRoi.reset();
         return;
     }
-    m_hasCenterRoi = true;
     const uint32_t views[2]
         = { Picture() == EncodedPicture::BothEyes && m_renderWidth >= 2 ? 2u : 1u, 1u };
     const int block = m_codec == BALVR_CODEC_H264 ? 16 : 64;
@@ -2043,9 +2033,10 @@ void VideoEncoderAMF::PrepareCenterRoi(amf::AMFComponentPtr encoder) {
 bool VideoEncoderAMF::WriteCenterRoi(
     const float viewRatio[2], const uint32_t views[2], const CenterRoiTile* tiles
 ) {
-    if (!m_amfContext) {
+    if (!m_amfContext || !m_centerRoi) {
         return false;
     }
+    auto& roi = *m_centerRoi;
     const int block = m_codec == BALVR_CODEC_HEVC ? 64 : 16;
     const int cols = (m_renderWidth + block - 1) / block;
     const int rows = (m_renderHeight + block - 1) / block;
@@ -2054,7 +2045,7 @@ bool VideoEncoderAMF::WriteCenterRoi(
     const auto& fov = Settings_Instance()->m_foveatedEncoding;
     const float edgeRatio[2]
         = { foveated ? fov.edgeRatio[0] : 1.0f, foveated ? fov.edgeRatio[1] : 1.0f };
-    m_roiScratch.resize(static_cast<size_t>(cols) * static_cast<size_t>(rows));
+    roi.scratch.resize(static_cast<size_t>(cols) * static_cast<size_t>(rows));
     FillCenterRoiMap(
         m_renderWidth,
         m_renderHeight,
@@ -2064,7 +2055,7 @@ bool VideoEncoderAMF::WriteCenterRoi(
         viewRatio,
         views,
         tiles,
-        m_roiScratch.data(),
+        roi.scratch.data(),
         cols
     );
     if (m_fovealInsetDisc.radiusSq > 0.0f && Picture() != EncodedPicture::Flat) {
@@ -2075,17 +2066,17 @@ bool VideoEncoderAMF::WriteCenterRoi(
             m_fovealInsetDisc.centerX,
             m_fovealInsetDisc.centerY,
             std::sqrt(m_fovealInsetDisc.radiusSq),
-            m_roiScratch.data(),
+            roi.scratch.data(),
             cols
         );
     }
     // Skip surface allocation and host->GPU re-upload when the coarse block map did not change.
-    if (m_roiSurface && m_roiLastCols == cols && m_roiLastRows == rows
-        && m_roiLastValues == m_roiScratch) {
+    if (roi.surface && roi.lastCols == cols && roi.lastRows == rows
+        && roi.lastValues == roi.scratch) {
         return true;
     }
 
-    // Allocate a fresh host surface on every actual map change: once a frame submits m_roiSurface
+    // Allocate a fresh host surface on every actual map change: once a frame submits roi.surface
     // to AMF, AMF converts that surface in place to GPU memory (GetNative() becomes the D3D11 or
     // Vulkan resource rather than a host byte pointer) and may still be reading the previous one.
     amf::AMFSurfacePtr roiSurface;
@@ -2107,18 +2098,21 @@ bool VideoEncoderAMF::WriteCenterRoi(
     for (int r = 0; r < rows; ++r) {
         std::memcpy(
             bytes + static_cast<size_t>(r) * static_cast<size_t>(pitch),
-            m_roiScratch.data() + static_cast<size_t>(r) * static_cast<size_t>(cols),
+            roi.scratch.data() + static_cast<size_t>(r) * static_cast<size_t>(cols),
             rowBytes
         );
     }
-    m_roiLastValues = m_roiScratch;
-    m_roiLastCols = cols;
-    m_roiLastRows = rows;
-    m_roiSurface = roiSurface;
+    roi.lastValues = roi.scratch;
+    roi.lastCols = cols;
+    roi.lastRows = rows;
+    roi.surface = roiSurface;
     return true;
 }
 
 bool VideoEncoderAMF::WriteEyeCenterRoi(const float shifts[2][2]) {
+    if (!m_centerRoi) {
+        return false;
+    }
     const auto* settings = Settings_Instance();
     // The packed eye fills `viewRatio` of its tile, the rest is alignment padding.
     const float viewRatio[2] = {
@@ -2138,8 +2132,8 @@ bool VideoEncoderAMF::WriteEyeCenterRoi(const float shifts[2][2]) {
         written = WriteCenterRoi(viewRatio, views, EyeIndex() == 1 ? &right : &left);
     }
     if (written) {
-        std::memcpy(m_roiEyeShifts, shifts, sizeof(m_roiEyeShifts));
-        m_roiInsetDisc = m_fovealInsetDisc;
+        std::memcpy(m_centerRoi->eyeShifts, shifts, sizeof(m_centerRoi->eyeShifts));
+        m_centerRoi->insetDisc = m_fovealInsetDisc;
     }
     return written;
 }
@@ -2147,7 +2141,7 @@ bool VideoEncoderAMF::WriteEyeCenterRoi(const float shifts[2][2]) {
 void VideoEncoderAMF::UpdateCenterRoi(
     const float viewRatio[2], const float centerShift[2], const uint32_t views[2]
 ) {
-    if (!m_hasCenterRoi) {
+    if (!m_centerRoi) {
         return;
     }
     const uint32_t count = (views[0] ? views[0] : 1u) * (views[1] ? views[1] : 1u);
@@ -2158,27 +2152,30 @@ void VideoEncoderAMF::UpdateCenterRoi(
 }
 
 void VideoEncoderAMF::UpdateEyeCenterRoi(const float shifts[2][2]) {
+    if (!m_centerRoi || Picture() == EncodedPicture::Flat) {
+        return;
+    }
+    const auto& roi = *m_centerRoi;
     const bool shiftsUnchanged = Picture() == EncodedPicture::OneEye
-        ? (shifts[EyeIndex()][0] == m_roiEyeShifts[EyeIndex()][0]
-           && shifts[EyeIndex()][1] == m_roiEyeShifts[EyeIndex()][1])
-        : (std::memcmp(shifts, m_roiEyeShifts, sizeof(m_roiEyeShifts)) == 0);
-    const bool insetUnchanged = m_fovealInsetDisc.centerX == m_roiInsetDisc.centerX
-        && m_fovealInsetDisc.centerY == m_roiInsetDisc.centerY
-        && m_fovealInsetDisc.radiusSq == m_roiInsetDisc.radiusSq;
-    if (!m_hasCenterRoi || Picture() == EncodedPicture::Flat
-        || (shiftsUnchanged && insetUnchanged)) {
+        ? (shifts[EyeIndex()][0] == roi.eyeShifts[EyeIndex()][0]
+           && shifts[EyeIndex()][1] == roi.eyeShifts[EyeIndex()][1])
+        : (std::memcmp(shifts, roi.eyeShifts, sizeof(roi.eyeShifts)) == 0);
+    const bool insetUnchanged = m_fovealInsetDisc.centerX == roi.insetDisc.centerX
+        && m_fovealInsetDisc.centerY == roi.insetDisc.centerY
+        && m_fovealInsetDisc.radiusSq == roi.insetDisc.radiusSq;
+    if (shiftsUnchanged && insetUnchanged) {
         return;
     }
     WriteEyeCenterRoi(shifts);
 }
 
 void VideoEncoderAMF::AttachCenterRoi(amf::AMFData* data) {
-    if (!m_hasCenterRoi || !m_roiSurface || !data) {
+    if (!m_centerRoi || !m_centerRoi->surface || !data) {
         return;
     }
     const wchar_t* name = m_codec == BALVR_CODEC_HEVC ? AMF_VIDEO_ENCODER_HEVC_ROI_DATA
                                                      : AMF_VIDEO_ENCODER_ROI_DATA;
-    data->SetProperty(name, m_roiSurface);
+    data->SetProperty(name, m_centerRoi->surface);
 }
 
 void VideoEncoderAMF::SetFovealInsetRect(uint32_t originX, uint32_t originY, uint32_t size) {
@@ -2419,7 +2416,7 @@ void VideoEncoderAMF::SubmitVulkan(
     // Only wipe AMFSurface properties when this ring slot carries stale IDR flags or stale
     // ROI_DATA that must not be sent on this frame. Routine P-frames overwrite START_TIME,
     // FRAME_INDEX, and ROI_DATA in place without tearing down AMF's internal property map.
-    const bool attachRoi = !insertIDR && m_amfComponents.size() == 1 && m_hasCenterRoi && m_roiSurface;
+    const bool attachRoi = !insertIDR && m_amfComponents.size() == 1 && m_centerRoi && m_centerRoi->surface;
     if (slot.propState == SurfacePropState::HasIdr
         || (slot.propState == SurfacePropState::HasRoi && !attachRoi)) {
         surface->Clear();

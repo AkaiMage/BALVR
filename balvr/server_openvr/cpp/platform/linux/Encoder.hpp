@@ -2,6 +2,7 @@
 
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <type_traits>
 
@@ -89,22 +90,43 @@ inline auto makeFoveation(Settings const& settings) {
 }
 
 class Encoder {
+    // Owns renderer, frame, and encoder together so teardown always destroys them
+    // in strict reverse dependency order: encoder -> frame -> renderer.
+    struct ActiveEncodeSession {
+        VkContext& vkCtx;
+        render::Renderer renderer;
+        std::unique_ptr<VkFrame> frame;
+        std::unique_ptr<EncodePipeline> encoder;
+        // Whether the pass chain ends in a shader carrying the warp fold (ffr.comp or quad.comp).
+        bool warpCapableChain = false;
+
+        ActiveEncodeSession(
+            VkContext& ctx,
+            render::RendererCreateInfo const& rendererCI,
+            std::vector<render::PipelineCreateInfo> const& pipeCIs,
+            bool warpCapable
+        )
+            : vkCtx(ctx)
+            , renderer(ctx, rendererCI, pipeCIs)
+            , warpCapableChain(warpCapable) { }
+
+        ActiveEncodeSession(ActiveEncodeSession const&) = delete;
+        ActiveEncodeSession& operator=(ActiveEncodeSession const&) = delete;
+
+        ~ActiveEncodeSession() {
+            encoder.reset();
+            frame.reset();
+            renderer.destroy(vkCtx);
+        }
+    };
+
     vk::Extent2D outExtent;
 
     VkContext vkCtx;
 
-    Optional<render::Renderer> renderer;
-
-    std::unique_ptr<EncodePipeline> encoder;
-    std::unique_ptr<VkFrame> frame;
+    std::optional<ActiveEncodeSession> session;
     bool encoderMissingLogged = false;
     IDRScheduler idrScheduler;
-
-    // Whether the current pass chain ends in a shader carrying the warp fold,
-    // which is ffr.comp or quad.comp. A colour-correction-only chain does not,
-    // and warping there would move the frame's stamp while leaving the pixels
-    // unwarped, which is worse than not warping at all.
-    bool warpCapableChain = false;
 
 public:
     // TODO: How are we supposed to match the physical device with direct mode?
@@ -112,10 +134,7 @@ public:
         : vkCtx(std::vector<u8> {}) { }
 
     void createImages(render::RendererCreateInfo rendererCI) {
-        if (renderer.hasValue()) {
-            renderer.get().destroy(vkCtx);
-            renderer.reset();
-        }
+        session.reset();
 
         auto const& settings = Settings_Instance();
 
@@ -137,22 +156,23 @@ public:
             pipeCIs.push_back(info);
         }
 
+        bool warpCapable = false;
         if (pipeCIs.empty()) {
             pipeCIs.push_back({
                 .shaderData = std::vector(
                     QUAD_SHADER_COMP_SPV_PTR, QUAD_SHADER_COMP_SPV_PTR + QUAD_SHADER_COMP_SPV_LEN
                 ),
             });
-            warpCapableChain = true;
+            warpCapable = true;
         } else {
-            warpCapableChain = settings->m_enableFoveatedEncoding;
+            warpCapable = settings->m_enableFoveatedEncoding;
         }
 
         outExtent = rendererCI.outputExtent;
-        renderer.emplace(vkCtx, rendererCI, pipeCIs);
-        renderer.get().colorCorrectionEnabled = settings->m_enableColorCorrection;
+        session.emplace(vkCtx, rendererCI, pipeCIs, warpCapable);
+        session->renderer.colorCorrectionEnabled = settings->m_enableColorCorrection;
         if (settings->m_enableColorCorrection) {
-            renderer.get().colorCorrection = {
+            session->renderer.colorCorrection = {
                 .brightness = settings->m_brightness,
                 .contrast = settings->m_contrast + 1.f,
                 .saturation = settings->m_saturation + 1.f,
@@ -166,6 +186,9 @@ public:
     }
 
     void initEncoding() {
+        if (!session) {
+            throw std::runtime_error("createImages() must be called before initEncoding()");
+        }
         auto const& settings = Settings_Instance();
 
         VkPhysicalDeviceDrmPropertiesEXT drmProps = {};
@@ -203,17 +226,18 @@ public:
 
         // av_log_set_level(AV_LOG_DEBUG);
 
-        auto out = renderer.get().getOutput();
+        auto out = session->renderer.getOutput();
 
         // TODO: Fix Nvidia
 
-        frame = std::make_unique<VkFrame>(
+        session->frame = std::make_unique<VkFrame>(
             vkCtx, out.image.image, out.imageCI, out.size, out.image.memory, out.drm
         );
 
-        encoder
-            = EncodePipeline::Create(vkCtx, devicePath, *frame, outExtent.width, outExtent.height);
-        if (!encoder) {
+        session->encoder = EncodePipeline::Create(
+            vkCtx, devicePath, *session->frame, outExtent.width, outExtent.height
+        );
+        if (!session->encoder) {
             throw std::runtime_error("no usable encoder for the current settings");
         }
         encoderMissingLogged = false;
@@ -222,8 +246,7 @@ public:
     }
 
     // Tears down the encode pipeline so the next createImages + initEncoding
-    // rebuilds from current settings. The pipeline references the frame, so
-    // destroy it first. Only call this from the thread that runs present().
+    // rebuilds from current settings. Only call this from the thread that runs present().
     void shutdown() {
         // Drain the queue before releasing the frame. Nothing on the VAAPI
         // path leaves Vulkan work in flight, but the Nvidia path signals the
@@ -231,12 +254,7 @@ public:
         // it comes back.
         vkCtx.dev.waitIdle();
 
-        encoder.reset();
-        frame.reset();
-        if (renderer.hasValue()) {
-            renderer.get().destroy(vkCtx);
-            renderer.reset();
-        }
+        session.reset();
         encoderMissingLogged = false;
     }
 
@@ -249,7 +267,7 @@ public:
         render::WarpParams const& warp,
         int const waitFds[2]
     ) {
-        if (!encoder) {
+        if (!session || !session->encoder) {
             for (int e = 0; e < 2; ++e) {
                 if (waitFds[e] >= 0) {
                     close(waitFds[e]);
@@ -262,24 +280,24 @@ public:
             }
             return;
         }
-        renderer.get().warpParams = warp;
+        session->renderer.warpParams = warp;
         ReportPresent(targetTimestampNs, 0);
         updateFoveationCenters(targetTimestampNs);
         updateColorCorrection();
-        renderer.get().render(vkCtx, leftIdx, rightIdx, waitFds);
+        session->renderer.render(vkCtx, leftIdx, rightIdx, waitFds);
         ReportComposed(targetTimestampNs, 0);
 
-        encoder->SetParams(GetDynamicEncoderParams());
-        encoder->PushFrame(0, idrScheduler.CheckIDRInsertion());
+        session->encoder->SetParams(GetDynamicEncoderParams());
+        session->encoder->PushFrame(0, idrScheduler.CheckIDRInsertion());
 
         balvr::FramePacket framePacket {};
-        if (!encoder->GetEncoded(framePacket)) {
+        if (!session->encoder->GetEncoded(framePacket)) {
             // No packet for this frame (EAGAIN); framePacket holds nothing to parse.
             return;
         }
 
         ParseFrameNals(
-            encoder->GetCodec(),
+            session->encoder->GetCodec(),
             framePacket.data,
             framePacket.size,
             targetTimestampNs,
@@ -293,12 +311,11 @@ public:
 
     // True when engaging the reprojection actually warps pixels with the
     // current pass chain. Also false while the encoder has not been built.
-    // Non-const because Optional::hasValue() is not const-qualified.
-    bool warpCapable() { return renderer.hasValue() && warpCapableChain; }
+    bool warpCapable() const { return session && session->warpCapableChain; }
 
 private:
     void updateColorCorrection() {
-        if (!renderer.hasValue() || !renderer.get().colorCorrectionEnabled) {
+        if (!session || !session->renderer.colorCorrectionEnabled) {
             return;
         }
 
@@ -307,7 +324,7 @@ private:
             return;
         }
 
-        auto& cc = renderer.get().colorCorrection;
+        auto& cc = session->renderer.colorCorrection;
         cc.brightness = params.brightness;
         cc.contrast = params.contrast + 1.f;
         cc.saturation = params.saturation + 1.f;
@@ -324,7 +341,7 @@ private:
     // decodes the frame with the same centers it was encoded with.
     void updateFoveationCenters(u64 targetTimestampNs) {
         auto const& settings = Settings_Instance();
-        if (!settings->m_enableFoveatedEncoding) {
+        if (!session || !settings->m_enableFoveatedEncoding) {
             return;
         }
 
@@ -332,7 +349,7 @@ private:
         auto const& centers = gazeCenters.valid ? gazeCenters.centerShifts
                                                 : settings->m_foveatedEncoding.centerShifts;
 
-        auto& shifts = renderer.get().foveationCenterShifts;
+        auto& shifts = session->renderer.foveationCenterShifts;
         shifts.left[0] = centers[0][0];
         shifts.left[1] = centers[0][1];
         shifts.right[0] = centers[1][0];
@@ -345,17 +362,9 @@ private:
 
 public:
     ~Encoder() {
-        // The device dies in this body, but members are destroyed after the
-        // body runs. Release the pipeline and the frame first so ~VkFrame
-        // does not destroy its semaphore on a dead device.
-        encoder.reset();
-        frame.reset();
-
-        if (renderer.hasValue()) {
-            renderer.get().destroy(vkCtx);
-            renderer.reset();
-        }
-
+        // Destroy the active session before vkCtx.destroy() so ~VkFrame and
+        // renderer.destroy() never touch a dead device.
+        session.reset();
         vkCtx.destroy();
     }
 };

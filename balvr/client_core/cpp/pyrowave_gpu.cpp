@@ -110,6 +110,12 @@ struct PyroSharedVk {
     uint8_t* leaked_flag;
 };
 
+enum class YuvPlanesState {
+    UnusedFused444,
+    Uninitialized,
+    Ready,
+};
+
 struct PyroGpu {
     pyrowave_device pyro = nullptr;
     pyrowave_decoder decoder = nullptr;
@@ -128,7 +134,7 @@ struct PyroGpu {
     // ATTACHMENT_OPTIMAL needs synchronization2. The Pico 4 (Vulkan 1.1, Android 10)
     // lacks it and takes COLOR_ATTACHMENT_OPTIMAL. Granite resolves its own layouts the same way.
     VkImageLayout attachment_layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    bool yuv_ready = false;
+    YuvPlanesState yuv_state = YuvPlanesState::Uninitialized;
 
     VkCommandPool command_pool = VK_NULL_HANDLE;
     VkCommandBuffer command = VK_NULL_HANDLE;
@@ -137,7 +143,7 @@ struct PyroGpu {
     // The command buffer is still queued while pending.is_pending(). Resetting it,
     // or waiting for the device to go idle, sticks the decode thread until the process is killed.
     PendingSubmit pending = {};
-    uint32_t cached_valid_mask = 0;
+    // Non-zero when at least one OutputTarget has a reusable cached_cmd matching this generation.
     uint64_t active_cached_gen = 0;
     double acc_push_ms = 0;
     double acc_record_ms = 0;
@@ -171,19 +177,10 @@ struct PyroGpu {
     PFN_vkGetSemaphoreFdKHR get_semaphore_fd = nullptr;
 };
 
-static_assert(kMaxBuffers <= 32, "cached_valid_mask requires kMaxBuffers <= 32");
-
 inline bool is_slot_cached(const PyroGpu* gpu, int index) {
-    return (gpu->cached_valid_mask & (uint32_t{1} << index)) != 0;
-}
-
-inline void set_slot_cached(PyroGpu* gpu, int index, bool valid) {
-    const uint32_t bit = uint32_t{1} << index;
-    if (valid) {
-        gpu->cached_valid_mask |= bit;
-    } else {
-        gpu->cached_valid_mask &= ~bit;
-    }
+    return gpu->active_cached_gen != 0 &&
+           gpu->outputs[index].cached_cmd != VK_NULL_HANDLE &&
+           gpu->outputs[index].cached_gen == gpu->active_cached_gen;
 }
 
 void log_queue_caps(VkPhysicalDevice physical, const VkQueueFamilyProperties* families, uint32_t family_count, uint32_t decode_family) {
@@ -383,7 +380,7 @@ void complete_pending_submit(PyroGpu* gpu, double wait_ms) {
             break;
         case PendingSubmit::Kind::YuvPrepare:
             vkResetCommandBuffer(gpu->command, 0);
-            gpu->yuv_ready = true;
+            gpu->yuv_state = YuvPlanesState::Ready;
             break;
         case PendingSubmit::Kind::FrameDecode:
             collect_completed_stats(gpu, done.stats, wait_ms);
@@ -605,7 +602,7 @@ bool prepare_yuv(PyroGpu* gpu, char* error, size_t error_len) {
     if (!reclaim_command(gpu, error, error_len)) {
         return false;
     }
-    if (gpu->yuv_ready) {
+    if (gpu->yuv_state != YuvPlanesState::Uninitialized) {
         return true;
     }
     if (!begin_command(gpu, error, error_len)) {
@@ -1410,7 +1407,7 @@ void release_decode_attempt(PyroGpu* gpu) {
             plane.memory = VK_NULL_HANDLE;
         }
     }
-    gpu->yuv_ready = false;
+    gpu->yuv_state = YuvPlanesState::Uninitialized;
 }
 
 bool bind_queue(PyroGpu* gpu, bool fragment, uint32_t family, char* error, size_t error_len) {
@@ -1468,7 +1465,7 @@ bool assemble_decoder(
     // Fused 4:4:4 fragment writes directly to the RGBA AHardwareBuffer; skip allocating unused
     // intermediate YUV planes, framebuffers, color-conversion pipeline, and frame-0 YUV flush.
     if (is_fused_444(gpu)) {
-        gpu->yuv_ready = true;
+        gpu->yuv_state = YuvPlanesState::UnusedFused444;
         return true;
     }
     for (int index = 0; index < 3; ++index) {
@@ -2064,8 +2061,7 @@ int pyro_gpu_decode(
     // Fast path (PW-3): on UMA with direct host upload and a previously recorded reusable command
     // buffer for this output slot, only copy the new payload + dequant offsets into host-mapped GPU
     // memory and replay the pre-recorded command buffer with zero Vulkan recording overhead.
-    if (shared_handoff && fused && slot_ready && is_slot_cached(gpu, buffer_index) &&
-        out->cached_cmd != VK_NULL_HANDLE) {
+    if (shared_handoff && fused && slot_ready && is_slot_cached(gpu, buffer_index)) {
         uint64_t gen = 0;
         if (pyrowave_decoder_upload_host_only(gpu->decoder, &gen) == PYROWAVE_SUCCESS &&
             gen == out->cached_gen) {
@@ -2087,7 +2083,6 @@ int pyro_gpu_decode(
         }
         // Payload buffer grew or direct upload unavailable: invalidate all cached slot cmds
         // and pump Granite's frame context once so old descriptor pools can be reclaimed.
-        gpu->cached_valid_mask = 0;
         gpu->active_cached_gen = 0;
         pyrowave_device_set_preserve_descriptors(gpu->pyro, false);
         pyrowave_device_next_frame(gpu->pyro);
@@ -2096,7 +2091,9 @@ int pyro_gpu_decode(
     const bool record_into_cache =
         shared_handoff && fused && slot_ready && out->cached_cmd != VK_NULL_HANDLE &&
         pyrowave_decoder_last_upload_was_direct(gpu->decoder);
-    pyrowave_device_set_preserve_descriptors(gpu->pyro, record_into_cache || gpu->cached_valid_mask != 0);
+    pyrowave_device_set_preserve_descriptors(
+        gpu->pyro, record_into_cache || gpu->active_cached_gen != 0
+    );
 
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     if (record_into_cache) {
@@ -2191,16 +2188,10 @@ int pyro_gpu_decode(
             }
             if (record_into_cache && pyrowave_decoder_last_upload_was_direct(gpu->decoder)) {
                 const uint64_t new_gen = pyrowave_decoder_get_buffer_generation(gpu->decoder);
-                if (gpu->active_cached_gen != 0 && new_gen != gpu->active_cached_gen) {
-                    for (int i = 0; i < gpu->output_count; ++i) {
-                        if (gpu->outputs[i].cached_gen != new_gen) {
-                            set_slot_cached(gpu, i, false);
-                        }
-                    }
-                }
+                // Advancing active_cached_gen automatically invalidates any slots recorded
+                // against an older generation since is_slot_cached checks cached_gen == active_cached_gen.
                 gpu->active_cached_gen = new_gen;
                 out->cached_gen = new_gen;
-                set_slot_cached(gpu, buffer_index, true);
             }
             break;
         case HandoffMode::StandaloneSyncFd:
